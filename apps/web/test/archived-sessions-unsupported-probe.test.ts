@@ -344,4 +344,50 @@ describe('archivedSessionsStore — unsupported gateway endpoint probing', () =>
     expect(gwBAttempt).toBe(2);
     expect(JSON.parse(localStorage.getItem(`osmat.archivedRemoteSessions.v1.${scope}.pending`) || '{}')).toEqual({});
   });
+
+  it('preserves pending entry for Gateway B retry after A(S) -> B(S, failed) -> C(T) -> A ACK -> B(S)', async () => {
+    const scopeS = 'acct-scope-s';
+    const scopeT = 'acct-scope-t';
+    const runners = [{ id: 'runner-1' }];
+    let resolveA!: (value: { scope: string; revision: number; keys: string[] }) => void;
+    const sendA = () => new Promise<{ scope: string; revision: number; keys: string[] }>((resolve) => {
+      resolveA = resolve;
+    });
+    let gwBAttempt = 0;
+    const sendB = async (sc: string, changes: Record<string, boolean>) => {
+      gwBAttempt += 1;
+      if (gwBAttempt === 1) throw new Error('network_timeout');
+      return { scope: sc, revision: 1, keys: Object.keys(changes).filter((k) => changes[k]) };
+    };
+    const sendC = async (sc: string, changes: Record<string, boolean>) => ({
+      scope: sc,
+      revision: 1,
+      keys: Object.keys(changes).filter((k) => changes[k]),
+    });
+
+    // 1. Gateway A (scope S) starts flushing s1 and stays in flight.
+    await syncRemoteArchives({ scope: scopeS, revision: 0, keys: [] }, runners, sendA, undefined, 'https://gw-a.example.com');
+    writeArchivedRemoteSessionKeys(new Set(['h:runner-1:s1']));
+    await Promise.resolve();
+
+    // 2. Switch to Gateway B (same scope S); B attempts s1 and fails, leaving pending(S) = { s1: seq1 }.
+    expect(await syncRemoteArchives({ scope: scopeS, revision: 0, keys: [] }, runners, sendB, undefined, 'https://gw-b.example.com')).toBe('failed');
+    expect(gwBAttempt).toBe(1);
+    expect(Object.keys(JSON.parse(localStorage.getItem(`osmat.archivedRemoteSessions.v1.${scopeS}.pending`) || '{}'))).toEqual(['h:runner-1:s1']);
+
+    // 3. Switch to Gateway C on a different scope T.
+    expect(await syncRemoteArchives({ scope: scopeT, revision: 0, keys: [] }, runners, sendC, undefined, 'https://gw-c.example.com')).toBe('noop');
+
+    // 4. Stale Gateway A ACK arrives while active scope is T; it must NOT delete Gateway B's pending(S) entry.
+    resolveA({ scope: scopeS, revision: 1, keys: ['h:runner-1:s1'] });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(Object.keys(JSON.parse(localStorage.getItem(`osmat.archivedRemoteSessions.v1.${scopeS}.pending`) || '{}'))).toEqual(['h:runner-1:s1']);
+
+    // 5. Returning to Gateway B (scope S) retries and syncs s1, then clears pending(S).
+    expect(await syncRemoteArchives({ scope: scopeS, revision: 0, keys: [] }, runners, sendB, undefined, 'https://gw-b.example.com')).toBe('synced');
+    expect(gwBAttempt).toBe(2);
+    expect([...readArchivedRemoteSessionKeys()]).toEqual(['h:runner-1:s1']);
+    expect(JSON.parse(localStorage.getItem(`osmat.archivedRemoteSessions.v1.${scopeS}.pending`) || '{}')).toEqual({});
+  });
 });

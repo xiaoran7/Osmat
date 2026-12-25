@@ -47,6 +47,7 @@ const applying = new Set<string>();
 let retryMirror = false;
 let nextMutationSeq = 0;
 const capabilityByScope = new Map<string, { status: ArchiveSyncCapabilityStatus; reason?: string }>();
+const scopeOwnerCapKey = new Map<string, string>();
 const unsupportedNotifiedScopes = new Set<string>();
 const capabilityListeners = new Set<() => void>();
 const pendingKey = () => storageKey + '.pending';
@@ -291,7 +292,7 @@ export async function flushArchiveChanges(): Promise<ArchiveFlushStatus> {
     if (result.scope !== scope || !Array.isArray(result.keys) || !Number.isSafeInteger(result.revision)) throw new Error('invalid_archive_response');
     setScopeCapability(capKey, 'supported');
     const sameActive = scope === shared?.scope && capKey === activeCapabilityKey();
-    if (sameActive || scope !== shared?.scope) {
+    if (sameActive || scopeOwnerCapKey.get(scope) === capKey) {
       const remaining = readPendingMap(keyForUpload);
       for (const [key, entry] of entries) {
         if (remaining[key]?.seq === entry.seq) delete remaining[key];
@@ -367,6 +368,7 @@ export function syncRemoteArchives(
     shared = undefined;
   }
   const capKey = capabilityScopeKey(snapshot.scope, nextOrigin);
+  scopeOwnerCapKey.set(snapshot.scope, capKey);
   if (capabilityByScope.get(capKey)?.status === 'unsupported') {
     shared = snapshot;
     if (Object.keys(readPendingMap()).length > 0) writeLocalJson(pendingKey(), {});
@@ -430,6 +432,7 @@ export function resetArchivedRemoteSessionCacheForTests(): void {
   sending.clear();
   applying.clear();
   capabilityByScope.clear();
+  scopeOwnerCapKey.clear();
   unsupportedNotifiedScopes.clear();
   refreshCapabilitySnapshot(false);
 }
