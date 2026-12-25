@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Web 网关外壳（`PlatformGatewayShell`）在主动登出后残留 `runner`/`session` 深链查询参数及登出或会话过期后登录页主题状态不同步的问题：在 `signOut` 中调用 `syncRemoteDeepLinkTargetToWindow(null)` 清理深链参数（保留其他查询参数与 hash，`notifyAuthExpired` 被动过期保持参数以便重登续接），并在 `signOut` 与 `notifyAuthExpired` 中同步调用 `setThemeMode(readStoredOsmatTheme())` 确保应用内切换主题后登录页首击即可正确切换，补充 `apps/web/test/platform-tenant-isolation.test.ts` 行为回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
