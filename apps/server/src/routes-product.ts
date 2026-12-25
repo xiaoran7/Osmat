@@ -17,6 +17,7 @@ import type { CollabRuntime } from './routes-collab.js';
 import type { CrossDeviceBridge } from './cross-device-bridge.js';
 import type { DesktopNativeBridge } from './desktop-bridge.js';
 import { JsonResponseCache } from './http-perf.js';
+import { handleAutomationRoute, type AutomationServices } from './routes-automation.js';
 import { SERVER_VERSION } from './index.js';
 import type { DovetPluginStore } from './dovet-plugin-store.js';
 import type { FcmPushService } from './fcm-push.js';
@@ -37,11 +38,12 @@ import {
   readJsonBody,
   sendJson,
 } from './routes-v2.js';
+import { handleSkillSourcesRoute } from './routes-skill-sources.js';
 import type { OsmatHubStore } from './store.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 import { NodeWorkspaceOperations } from './workspace-ops.js';
 
-export interface OsmatProductRouteOptions {
+export interface OsmatProductRouteOptions extends AutomationServices {
   productStore: ProductStore;
   workspace: NodeWorkspaceOperations;
   desktopBridge: DesktopNativeBridge;
@@ -117,12 +119,16 @@ export async function handleOsmatProductRoute(
   if (method === 'GET' && pathname === '/v1/product/bootstrap') {
     const settings = productStore.getSettings();
     const effectiveMagpieUrl = settings.upstreamBaseUrl || options.magpieUrl;
+    const effectiveApiKey =
+      settings.upstreamBaseUrl.trim() && hasSameUrlOrigin(effectiveMagpieUrl, settings.upstreamBaseUrl)
+        ? settings.upstreamApiKey
+        : '';
     const includeArchived = parseBoolParam(reqUrl.searchParams.get('includeArchived'));
     const forceRefresh = parseBoolParam(reqUrl.searchParams.get('refresh'));
     const summaryMode = parseBoolParam(reqUrl.searchParams.get('summary'));
     const fastMode = parseBoolParam(reqUrl.searchParams.get('fast'));
     const [discovery, hostCapabilities, workspaces] = await Promise.all([
-      discoverMagpieModelsReadOnly(store, effectiveMagpieUrl, settings.upstreamApiKey, options.fetchImpl, {
+      discoverMagpieModelsReadOnly(store, effectiveMagpieUrl, effectiveApiKey, options.fetchImpl, {
         useCache: !forceRefresh,
         allowStale: !forceRefresh,
         timeoutMs: fastMode ? 800 : 3_500,
@@ -342,7 +348,7 @@ export async function handleOsmatProductRoute(
     const clearKey = body.clearUpstreamApiKey === true || body.clearApiKey === true;
     const clearHubToken = body.clearAgentHubToken === true;
     const clearHubCookie = body.clearAgentHubCookie === true;
-    const clearHubCfSecret = body.clearAgentHubCfSecret === true;
+    const clearHubCfSecret = body.clearAgentHubCfSecret === true || body.clearAgentHubCfClientSecret === true;
     const rawUpstreamKey =
       typeof body.upstreamApiKey === 'string' && body.upstreamApiKey.trim()
         ? body.upstreamApiKey.trim()
@@ -648,6 +654,8 @@ export async function handleOsmatProductRoute(
     return true;
   }
 
+  if (await handleSkillSourcesRoute(req, res, reqUrl, productStore)) return true;
+
   if (method === 'GET' && pathname === '/v1/skills') {
     const wsParam = reqUrl.searchParams.get('workspacePath')?.trim();
     const resolvedWs = wsParam ? resolveStrictRegisteredWorkspace(wsParam, options) : null;
@@ -714,6 +722,7 @@ export async function handleOsmatProductRoute(
     }
   }
 
+  if (await handleAutomationRoute(req, res, pathname, method, options)) return true;
   if (await handleLocalMcpRoute(req, res, reqUrl, options)) return true;
 
   return handleProductRuntimeRoute(req, res, pathname, method, store, options);

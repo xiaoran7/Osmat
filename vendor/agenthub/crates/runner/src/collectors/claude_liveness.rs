@@ -230,7 +230,11 @@ mod tests {
             .set_times(FileTimes::new().set_modified(stale_time))
             .unwrap();
 
-        assert!(!reconcile_registered_writer(&transcript, "ed367a1c-test", true));
+        assert!(!reconcile_registered_writer(
+            &transcript,
+            "ed367a1c-test",
+            true
+        ));
     }
 
     #[test]

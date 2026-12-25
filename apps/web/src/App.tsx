@@ -84,6 +84,15 @@ const OsmatSettingsPage = lazy(() =>
   preloadSettingsPage().then((m) => ({ default: m.OsmatSettingsPage })),
 );
 
+export function resolveEffectiveDesktopZoom(
+  hostPlatform: string | undefined,
+  connectionMode: string | undefined,
+  isMobileViewport: boolean,
+  zoomPct: number,
+): number {
+  return isMobilePlatformContext(hostPlatform, connectionMode, isMobileViewport) ? 1 : zoomPct / 100;
+}
+
 export function App() {
   const [initialStage] = useState(readPersistedStageState);
   const [primaryStage, setPrimaryStage] = useState<PrimaryStageId>(initialStage.stage);
@@ -313,12 +322,15 @@ export function App() {
   }, [inTauriHost, prefs.chat.closeToTray]);
 
   useEffect(() => {
-    if (isMobile) {
-      void syncDesktopWindowZoom(1);
-      return;
-    }
-    void syncDesktopWindowZoom(prefs.chat.zoomPct / 100);
-  }, [isMobile, prefs.chat.zoomPct]);
+    void syncDesktopWindowZoom(
+      resolveEffectiveDesktopZoom(
+        store.hostCapabilities.platform,
+        store.connectionMode,
+        isMobile,
+        prefs.chat.zoomPct,
+      ),
+    );
+  }, [store.hostCapabilities.platform, store.connectionMode, isMobile, prefs.chat.zoomPct]);
 
   useEffect(() => {
     try {
@@ -536,7 +548,10 @@ export function App() {
             >
               {agentHub.activeSession ? (
                 <div className={`osmat-stage-pane${showRemoteSession ? '' : ' is-cached-hidden'}`} inert={!showRemoteSession || undefined} aria-hidden={!showRemoteSession}>
-                  <LazyStageSlot scope="agenthub-stage" locale={prefs.locale} loadingLabel={msg.lazyLoadingSession} onDismiss={agentHub.clearRemoteTarget}>
+                  <LazyStageSlot
+                    scope="agenthub-stage" locale={prefs.locale} loadingLabel={msg.lazyLoadingSession} onDismiss={agentHub.clearRemoteTarget}
+                    resetKey={`${agentHub.activeSession.runnerId}:${agentHub.activeSession.hubSessionId}`}
+                  >
                     <AgentHubMainStage
                       key={`${agentHub.activeSession.runnerId}:${agentHub.activeSession.hubSessionId}`}
                       stageVisible={showRemoteSession && !store.settingsOpen}
@@ -707,6 +722,7 @@ export function App() {
             dovetPlugin={dovetPlugin}
             remoteDesktop={remoteDesktop}
             onOpenDovetStage={() => switchPrimaryStage('dovet')}
+            onOpenLocalSession={(sid) => { store.setSettingsOpen(false); switchPrimaryStage('local', { clearRemote: true }); store.selectSession(sid); }}
             onOpenShortcuts={() => setShortcutsModalOpen(true)}
             isMobile={isMobile}
             inTauriHost={inTauriHost}

@@ -274,7 +274,7 @@ export async function fetchWakeSessionSummaries(
 ): Promise<PersistentChatSession[] | null> {
   if (connectionMode === 'server-hub') return fetchHubSessionSummaries();
   if (connectionMode !== 'android-standalone') return null;
-  const url = resolveHubApiUrl('/v1/sessions?summary=1');
+  const url = resolveHubApiUrl('/v1/sessions?includeArchived=1&summary=1');
   try {
     const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: AbortSignal.timeout(3_500) }));
     if (!res.ok || !(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) return null;
@@ -354,11 +354,14 @@ export function registerWakeFreshnessListeners(params: {
         }
       });
   };
+  // Runs and conversations the hub starts itself reach an already focused window this way.
+  const timer = params.connectionMode === 'server-hub' ? setInterval(onWake, 30_000) : undefined;
   window.addEventListener('focus', onWake);
   window.addEventListener('online', onWake);
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onWake);
   return () => {
     disposed = true;
+    clearInterval(timer);
     window.removeEventListener('focus', onWake);
     window.removeEventListener('online', onWake);
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onWake);

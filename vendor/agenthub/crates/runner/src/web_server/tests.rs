@@ -452,14 +452,25 @@ fn oversized_content_length_returns_413_without_oom() {
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
     let huge = "A".repeat(MAX_HTTP_LINE_BYTES + 128);
-    write!(
-        long_hdr,
-        "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Huge: {huge}\r\n\r\n"
-    )
-    .unwrap();
-    long_hdr.flush().unwrap();
+    let long_req = format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Huge: {huge}\r\n\r\n");
+    if let Err(err) = long_hdr.write_all(long_req.as_bytes()) {
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ),
+            "unexpected write error: {err}"
+        );
+    }
+    let _ = long_hdr.flush();
     let mut resp2 = String::new();
-    long_hdr.read_to_string(&mut resp2).unwrap();
+    if let Err(err) = long_hdr.read_to_string(&mut resp2) {
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionReset,
+            "unexpected read error: {err}"
+        );
+    }
     assert!(
         resp2.starts_with("HTTP/1.1 431"),
         "expected 431 Request Header Fields Too Large, got: {resp2}"
@@ -538,28 +549,27 @@ fn dashboard_cache_clears_ghost_sessions_once_store_is_ready_and_empty() {
         },
     });
     let identity = crate::device_name::default_identity_path();
-    invalidate_dashboard_summary_cache();
+    let cache = RwLock::new(None);
 
     let (bytes1, _) =
-        build_cached_dashboard_payload_with_store_ready(&handler, 44299, &identity, true);
+        build_cached_dashboard_payload_with_store_ready(&handler, 44299, &identity, true, &cache);
     let v1: serde_json::Value = serde_json::from_slice(&bytes1).unwrap();
     assert_eq!(v1["stats"]["total_sessions"], 1);
 
     // Delete last session; while store is still loading, previous cached session is kept.
     has_session.store(false, Ordering::Relaxed);
     let (bytes_loading, _) =
-        build_cached_dashboard_payload_with_store_ready(&handler, 44298, &identity, false);
+        build_cached_dashboard_payload_with_store_ready(&handler, 44298, &identity, false, &cache);
     let v_loading: serde_json::Value = serde_json::from_slice(&bytes_loading).unwrap();
     assert_eq!(v_loading["stats"]["total_sessions"], 1);
     assert_eq!(v_loading["sessions_loading"], true);
 
     // Once store is ready and returns 0 sessions, cache must clear and serve empty list.
     let (bytes2, _) =
-        build_cached_dashboard_payload_with_store_ready(&handler, 44297, &identity, true);
+        build_cached_dashboard_payload_with_store_ready(&handler, 44297, &identity, true, &cache);
     let v2: serde_json::Value = serde_json::from_slice(&bytes2).unwrap();
     assert_eq!(v2["stats"]["total_sessions"], 0);
     assert!(v2["sessions"].as_array().unwrap().is_empty());
-    invalidate_dashboard_summary_cache();
 }
 
 #[test]

@@ -161,7 +161,7 @@ export async function handleRemoteRunnerSystemRoute(
     if (localDirect && ctx.systemTelemetry && await localDirect.matchesLocalRunnerId(targetRunnerId)) {
       const force = reqUrl.searchParams.get('force') === '1' || reqUrl.searchParams.get('force') === 'true';
       const snapshot = await ctx.systemTelemetry.getSnapshot(force);
-      if (!res.writableEnded && !res.destroyed) sendJson(res, 200, snapshot);
+      if (!res.writableEnded && !res.destroyed && !signal.aborted) sendJson(res, 200, snapshot);
       return true;
     }
     if (signal.aborted) return true;
