@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Android 直连协议路由、Gemini 思考门控与模型探测与 TypeScript 端对齐（`apps/android-edge`）：`PhoneDirectWireClient`/`PhoneWireGeminiAndPayloads` 在剥离 `/v1` 前判定裸 `/openai` 路径以修复 `/openai/v1` 误路由并同步扩展 `supportsOpenAiReasoningContent` 排除 `/openai/` 路径；`buildGeminiPayload` 在 `reasoningEffort` 回退前增加 Gemini 思考模型校验避免对 `gemini-2.0-flash` 等非思考模型下发 `thinkingConfig`；`stripProviderPrefix` 改用 `lastIndexOf('/')` 并拆分 `max_completion_tokens` 与推理强度正则以保持 `deepseek-r1`/`qwq` 使用 `max_tokens`；`MagpieCloudGatewayClient`/`MagpieModelProbeSupport` 支持原生 Gemini `/v1beta/models`（`x-goog-api-key` 且省略 Bearer）与裸 `/openai` `/models` 探测、安全剥离末尾 `/v1beta`（保留 `/v1beta/openai`），并补齐错误详情对 URL 查询参数、userinfo 与 `cfClientSecret` 的脱敏及回归测试 `AndroidWireRoutingAndProbeParityTest.kt`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
