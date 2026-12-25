@@ -156,7 +156,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     model: activeModel, decision, diy, strengthProfile: options.strengthProfile,
     capabilities: options.hostCapabilities ?? { platform: 'browser', workspaceRoot: workspace.rootDir },
     agentsMdContent: options.agentsMdContent, skills: frozenSkills, memory: frozenMemory,
-    startInstruction: options.startInstruction, activeToolNames: currentToolNames(),
+    startInstruction: options.startInstruction, activeToolNames: currentToolNames(), toolSchemas: activeTools,
     conversationDate: options.conversationDate,
   }, branchSlot.currentKey());
 
@@ -326,7 +326,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   const meter = () => contextMeter(activePrompt.systemBlocks, activeTools, messages, activeModel.contextWindow, totalUsage, protocolUsed);
   const stageCompaction = (request: CheckpointRequest, baselineMessages: WireConversationMessage[] = messages): StagedCheckpoint =>
     prepareCheckpoint({
-      request, entries, leaf: lastEntryId, messages: baselineMessages, system: activePrompt.systemBlocks, protocol: protocolUsed,
+      request, entries, leaf: lastEntryId, messages: baselineMessages, system: activePrompt.systemBlocks, tools: activeTools, protocol: protocolUsed,
       currentPromptId: currentPrompt.id, currentPrompt: wirePromptContent,
       keepRecentTokens: options.keepRecentTokens, readFiles: readFilesSet, todos, constraints: decision.enabledGuards,
       modifiedFiles: [...new Set([...priorModifiedPaths, ...workspaceFilesModified])],

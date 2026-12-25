@@ -168,4 +168,226 @@ describe('archivedSessionsStore — unsupported gateway endpoint probing', () =>
     expect(getArchiveSyncCapability().status).toBe('supported');
     expect(syncedScopes).toEqual(['acct-b', 'acct-a', 'acct-a']);
   });
+
+  it('flushes immediately on gateway-origin switch with the same scope while previous origin patch is in flight', async () => {
+    const scope = 'acct-shared';
+    const runners = [{ id: 'runner-1' }];
+    let resolveA!: (value: { scope: string; revision: number; keys: string[] }) => void;
+    const gwACalls: Array<Record<string, boolean>> = [];
+    const sendA = (_sc: string, changes: Record<string, boolean>) => {
+      gwACalls.push({ ...changes });
+      return new Promise<{ scope: string; revision: number; keys: string[] }>((resolve) => {
+        resolveA = resolve;
+      });
+    };
+    const gwBCalls: Array<Record<string, boolean>> = [];
+    const sendB = async (sc: string, changes: Record<string, boolean>) => {
+      gwBCalls.push({ ...changes });
+      const keys = Object.entries(changes).filter(([, archived]) => archived).map(([k]) => k);
+      return { scope: sc, revision: gwBCalls.length, keys };
+    };
+
+    await syncRemoteArchives({ scope, revision: 0, keys: [] }, runners, sendA, undefined, 'https://gw-a.example.com');
+    writeArchivedRemoteSessionKeys(new Set(['h:runner-1:s1']));
+    await Promise.resolve();
+    expect(gwACalls).toEqual([{ 'h:runner-1:s1': true }]);
+
+    // Switch to Gateway B under the same scope while Gateway A is still in flight.
+    const switchStatus = await syncRemoteArchives({ scope, revision: 0, keys: [] }, runners, sendB, undefined, 'https://gw-b.example.com');
+    expect(switchStatus).toBe('synced');
+    expect(gwBCalls).toEqual([{ 'h:runner-1:s1': true }]);
+
+    // Queue another archive on Gateway B before Gateway A resolves.
+    writeArchivedRemoteSessionKeys(new Set(['h:runner-1:s1', 'h:runner-1:s2']));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(gwBCalls).toEqual([{ 'h:runner-1:s1': true }, { 'h:runner-1:s2': true }]);
+
+    // Stale Gateway A resolves later with an older key set; it must not clobber Gateway B's state or leave stranded pending keys.
+    resolveA({ scope, revision: 99, keys: ['h:runner-1:stale-only'] });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(JSON.parse(localStorage.getItem(`osmat.archivedRemoteSessions.v1.${scope}.pending`) || '{}')).toEqual({});
+    expect([...readArchivedRemoteSessionKeys()].sort()).toEqual(['h:runner-1:s2']);
+
+    // Subsequent polls on Gateway B must not duplicate sends.
+    const callsBeforePoll = gwBCalls.length;
+    expect(await syncRemoteArchives({ scope, revision: 2, keys: ['h:runner-1:s1', 'h:runner-1:s2'] }, runners, sendB, undefined, 'https://gw-b.example.com')).toBe('noop');
+    expect(await flushArchiveChanges()).toBe('noop');
+    expect(gwBCalls.length).toBe(callsBeforePoll);
+  });
+
+  it('drains pending updates after rapid switch-back (A -> B -> A) while Gateway A first patch is still in flight', async () => {
+    const scope = 'acct-shared';
+    const runners = [{ id: 'runner-1' }];
+    let resolveA1!: (value: { scope: string; revision: number; keys: string[] }) => void;
+    const gwACalls: Array<Record<string, boolean>> = [];
+    const sendA = (sc: string, changes: Record<string, boolean>) => {
+      gwACalls.push({ ...changes });
+      if (gwACalls.length === 1) {
+        return new Promise<{ scope: string; revision: number; keys: string[] }>((resolve) => {
+          resolveA1 = resolve;
+        });
+      }
+      return Promise.resolve({
+        scope: sc,
+        revision: gwACalls.length,
+        keys: ['h:runner-1:s1', ...Object.keys(changes).filter((k) => changes[k])],
+      });
+    };
+    const gwBCalls: Array<Record<string, boolean>> = [];
+    const sendB = async (sc: string, changes: Record<string, boolean>) => {
+      gwBCalls.push({ ...changes });
+      return { scope: sc, revision: 1, keys: Object.keys(changes).filter((k) => changes[k]) };
+    };
+
+    await syncRemoteArchives({ scope, revision: 0, keys: [] }, runners, sendA, undefined, 'https://gw-a.example.com');
+    writeArchivedRemoteSessionKeys(new Set(['h:runner-1:s1']));
+    await Promise.resolve();
+    expect(gwACalls).toEqual([{ 'h:runner-1:s1': true }]);
+
+    // Switch A -> B (B flushes s1) -> A while A's first patch is still in flight.
+    expect(await syncRemoteArchives({ scope, revision: 0, keys: [] }, runners, sendB, undefined, 'https://gw-b.example.com')).toBe('synced');
+    expect(gwBCalls).toEqual([{ 'h:runner-1:s1': true }]);
+
+    expect(await syncRemoteArchives({ scope, revision: 0, keys: [] }, runners, sendA, undefined, 'https://gw-a.example.com')).toBe('noop');
+    writeArchivedRemoteSessionKeys(new Set(['h:runner-1:s2']));
+    await Promise.resolve();
+    expect(gwACalls.length).toBe(1);
+
+    // Once A's first patch finishes and clears capKeyA, s2 must drain immediately.
+    resolveA1({ scope, revision: 1, keys: ['h:runner-1:s1'] });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(gwACalls).toEqual([{ 'h:runner-1:s1': true }, { 'h:runner-1:s2': true }]);
+    expect(JSON.parse(localStorage.getItem(`osmat.archivedRemoteSessions.v1.${scope}.pending`) || '{}')).toEqual({});
+    expect(await flushArchiveChanges()).toBe('noop');
+    expect(gwACalls.length).toBe(2);
+  });
+
+  it('ignores stale Gateway A rejection after switching to Gateway B without firing onFailure or marking Gateway B unsupported', async () => {
+    const scope = 'acct-shared';
+    const runners = [{ id: 'runner-1' }];
+    const warnings: Array<ArchiveFailureKind | undefined> = [];
+    let rejectA!: (reason?: unknown) => void;
+    const sendA = () => new Promise<never>((_resolve, reject) => {
+      rejectA = reject;
+    });
+    const gwBCalls: Array<Record<string, boolean>> = [];
+    const sendB = async (sc: string, changes: Record<string, boolean>) => {
+      gwBCalls.push({ ...changes });
+      return { scope: sc, revision: gwBCalls.length, keys: Object.keys(changes).filter((k) => changes[k]) };
+    };
+
+    await syncRemoteArchives({ scope, revision: 0, keys: [] }, runners, sendA, (k) => warnings.push(k), 'https://gw-a.example.com');
+    writeArchivedRemoteSessionKeys(new Set(['h:runner-1:s1']));
+    await Promise.resolve();
+
+    // Switch to Gateway B and flush s1 immediately.
+    expect(await syncRemoteArchives({ scope, revision: 0, keys: [] }, runners, sendB, (k) => warnings.push(k), 'https://gw-b.example.com')).toBe('synced');
+    expect(gwBCalls).toEqual([{ 'h:runner-1:s1': true }]);
+
+    // Stale Gateway A rejects with HTTP 404 unsupported; Gateway B must remain supported and silent.
+    rejectA(Object.assign(new Error('HTTP_404'), { status: 404, code: 'HTTP_404' }));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(warnings).toEqual([]);
+    expect(getArchiveSyncCapability()).toMatchObject({ status: 'supported', localOnly: false });
+    expect(JSON.parse(localStorage.getItem(`osmat.archivedRemoteSessions.v1.${scope}.pending`) || '{}')).toEqual({});
+
+    // Further updates on Gateway B continue syncing normally.
+    writeArchivedRemoteSessionKeys(new Set(['h:runner-1:s1', 'h:runner-1:s2']));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(gwBCalls).toEqual([{ 'h:runner-1:s1': true }, { 'h:runner-1:s2': true }]);
+  });
+
+  it('preserves pending entry for Gateway B retry if stale Gateway A resolves while Gateway B transiently fails', async () => {
+    const scope = 'acct-shared';
+    const runners = [{ id: 'runner-1' }];
+    let resolveA!: (value: { scope: string; revision: number; keys: string[] }) => void;
+    const sendA = () => new Promise<{ scope: string; revision: number; keys: string[] }>((resolve) => {
+      resolveA = resolve;
+    });
+    let rejectB1!: (reason?: unknown) => void;
+    let gwBAttempt = 0;
+    const sendB = (sc: string, changes: Record<string, boolean>) => {
+      gwBAttempt += 1;
+      if (gwBAttempt === 1) {
+        return new Promise<never>((_resolve, reject) => {
+          rejectB1 = reject;
+        });
+      }
+      return Promise.resolve({ scope: sc, revision: 1, keys: Object.keys(changes).filter((k) => changes[k]) });
+    };
+
+    await syncRemoteArchives({ scope, revision: 0, keys: [] }, runners, sendA, undefined, 'https://gw-a.example.com');
+    writeArchivedRemoteSessionKeys(new Set(['h:runner-1:s1']));
+    await Promise.resolve();
+
+    const switchPromise = syncRemoteArchives({ scope, revision: 0, keys: [] }, runners, sendB, undefined, 'https://gw-b.example.com');
+    await Promise.resolve();
+    expect(gwBAttempt).toBe(1);
+
+    // Stale Gateway A resolves before Gateway B fails; it must not delete Gateway B's pending entry.
+    resolveA({ scope, revision: 1, keys: ['h:runner-1:s1'] });
+    await Promise.resolve();
+    rejectB1(new Error('network_timeout'));
+    expect(await switchPromise).toBe('failed');
+
+    expect(Object.keys(JSON.parse(localStorage.getItem(`osmat.archivedRemoteSessions.v1.${scope}.pending`) || '{}'))).toEqual(['h:runner-1:s1']);
+    expect(await syncRemoteArchives({ scope, revision: 0, keys: [] }, runners, sendB, undefined, 'https://gw-b.example.com')).toBe('synced');
+    expect(gwBAttempt).toBe(2);
+    expect(JSON.parse(localStorage.getItem(`osmat.archivedRemoteSessions.v1.${scope}.pending`) || '{}')).toEqual({});
+  });
+
+  it('preserves pending entry for Gateway B retry after A(S) -> B(S, failed) -> C(T) -> A ACK -> B(S)', async () => {
+    const scopeS = 'acct-scope-s';
+    const scopeT = 'acct-scope-t';
+    const runners = [{ id: 'runner-1' }];
+    let resolveA!: (value: { scope: string; revision: number; keys: string[] }) => void;
+    const sendA = () => new Promise<{ scope: string; revision: number; keys: string[] }>((resolve) => {
+      resolveA = resolve;
+    });
+    let gwBAttempt = 0;
+    const sendB = async (sc: string, changes: Record<string, boolean>) => {
+      gwBAttempt += 1;
+      if (gwBAttempt === 1) throw new Error('network_timeout');
+      return { scope: sc, revision: 1, keys: Object.keys(changes).filter((k) => changes[k]) };
+    };
+    const sendC = async (sc: string, changes: Record<string, boolean>) => ({
+      scope: sc,
+      revision: 1,
+      keys: Object.keys(changes).filter((k) => changes[k]),
+    });
+
+    // 1. Gateway A (scope S) starts flushing s1 and stays in flight.
+    await syncRemoteArchives({ scope: scopeS, revision: 0, keys: [] }, runners, sendA, undefined, 'https://gw-a.example.com');
+    writeArchivedRemoteSessionKeys(new Set(['h:runner-1:s1']));
+    await Promise.resolve();
+
+    // 2. Switch to Gateway B (same scope S); B attempts s1 and fails, leaving pending(S) = { s1: seq1 }.
+    expect(await syncRemoteArchives({ scope: scopeS, revision: 0, keys: [] }, runners, sendB, undefined, 'https://gw-b.example.com')).toBe('failed');
+    expect(gwBAttempt).toBe(1);
+    expect(Object.keys(JSON.parse(localStorage.getItem(`osmat.archivedRemoteSessions.v1.${scopeS}.pending`) || '{}'))).toEqual(['h:runner-1:s1']);
+
+    // 3. Switch to Gateway C on a different scope T.
+    expect(await syncRemoteArchives({ scope: scopeT, revision: 0, keys: [] }, runners, sendC, undefined, 'https://gw-c.example.com')).toBe('noop');
+
+    // 4. Stale Gateway A ACK arrives while active scope is T; it must NOT delete Gateway B's pending(S) entry.
+    resolveA({ scope: scopeS, revision: 1, keys: ['h:runner-1:s1'] });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(Object.keys(JSON.parse(localStorage.getItem(`osmat.archivedRemoteSessions.v1.${scopeS}.pending`) || '{}'))).toEqual(['h:runner-1:s1']);
+
+    // 5. Returning to Gateway B (scope S) retries and syncs s1, then clears pending(S).
+    expect(await syncRemoteArchives({ scope: scopeS, revision: 0, keys: [] }, runners, sendB, undefined, 'https://gw-b.example.com')).toBe('synced');
+    expect(gwBAttempt).toBe(2);
+    expect([...readArchivedRemoteSessionKeys()]).toEqual(['h:runner-1:s1']);
+    expect(JSON.parse(localStorage.getItem(`osmat.archivedRemoteSessions.v1.${scopeS}.pending`) || '{}')).toEqual({});
+  });
 });

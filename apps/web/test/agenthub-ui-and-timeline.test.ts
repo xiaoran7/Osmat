@@ -35,7 +35,7 @@ import {
   sanitizeSessionTitle,
 } from '../src/lib/agenthubSessionTree';
 import { DEFAULT_UI_PREFS } from '../src/state/uiPreferences';
-import { interventionKey, questionAttemptKey } from '../src/state/agentHubFsm';
+import { approvalAttemptKey, questionAttemptKey } from '../src/state/agentHubFsm';
 import type { AgentHubGlobalStore, MergedRemoteTranscriptItem } from '../src/state/useAgentHubStore';
 import type { OsmatProductStore } from '../src/types/product';
 
@@ -617,7 +617,7 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
       ],
       activePendingQuestions: [questionB],
       resolvingIds: new Set<string>([
-        interventionKey('r1', 'hub-A', 'shared-app'),
+        approvalAttemptKey('r1', { hubSessionId: 'hub-A', approvalId: 'shared-app', hostGeneration: 'g1', turnId: 'tB' }),
         questionAttemptKey('r1', { ...questionB, hubSessionId: 'hub-A' }),
       ]),
       refreshActiveHistory: async () => {},
@@ -660,7 +660,7 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
           agentHub: {
             ...baseHub,
             resolvingIds: new Set<string>([
-              interventionKey('r1', 'hub-B', 'shared-app'),
+              approvalAttemptKey('r1', { hubSessionId: 'hub-B', approvalId: 'shared-app', hostGeneration: 'g1', turnId: 'tB' }),
               questionAttemptKey('r1', questionB),
             ]),
           } as unknown as AgentHubGlobalStore,
