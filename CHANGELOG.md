@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复跨会话搜索跳转（`OsmatRemoteTimeline`）期间停用 `useOsmatChatViewportStage` 导致回底按钮（`JumpToLatest`）消失、滚动持久化中断、清除高亮时 `scrollTop` 跳变并卸载早期命中条目的问题：仅在页内查找（`Boolean(findQuery)`）时暂停视口阶段；在 `useChatViewportStage.ts` 新增一次性定位移交 `jumpToMessage`（居中滚动目标 `[data-message-id]`、支持滚轮/指针打断、落位后按 `keepHistoryPosition(0)` 语义提交 `readingTop`/`lastTop`/`historyStart = 0` 与消息锚点并刷新 `showScrollToBottom`，发新消息时立即取消在途动画恢复流式跟随）；在 `OsmatRemoteTimeline` 的 `useEffect` 中于命中早期条目时扩展 `windowLimit` 防止清除高亮后条目卸载；抽离共享 `SearchHitBadge` 统一覆盖助手、用户与工具组搜索命中并在 `product-v2.css` 中补齐浅/深色 `>= 4.5:1` 对比度与布局样式，新增 `apps/web/test/search-jump-viewport-stage.test.ts` 回归测试。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
