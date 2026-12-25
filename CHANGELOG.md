@@ -8,6 +8,9 @@
 
 - 修复工作树槽位探测单点 Git 失败导致整仓协作总览返回 HTTP 500 及外部删除槽位目录遗留租约与分支的问题（`worktree-git-helpers.ts`、`worktree-slot-manager.ts`）：`probeSlotChanges` 改为返回结构化 `error` 结果，`applySlotProbeUpdates` 在保留 `merged`/`removed` 守卫的前提下持久化 `status = 'error'` 与 `last_error`（后续探测恢复时自动复原为 `active` 并清除 `last_error`）；`scanOverlapRadar` 仍返回异常槽位供诊断但将其排除出重叠告警计算，`getSlotDiff` 对 `error`/`removed` 槽位返回 `{ ok: false, error }`；槽位因目录缺失转为 `removed` 时自动按仓去重执行 `git worktree prune`、删除 `osmat/slot/*` 分支并释放 `RepoArbiter` 租约，补充回归测试。
 
+## [2.11.1] - 2026-12-25
+
+- 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
