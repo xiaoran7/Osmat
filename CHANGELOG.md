@@ -6,7 +6,9 @@
 
 ## [Unreleased]
 
+- 加固 Android `shizuku-shell` 命令白名单与默认策略审批门控：`ShizukuShellUserService.validateAllowedArgv` 与 `EmbeddedPosixShell.tokenizeAllowlistedShizukuCommand` 将 `cmd` 失败关闭收紧至 `cmd package` 下的只读查询操作（保留 `resolve-activity`/`list`/`path`/`dump`），并共用严格 `extractDumpsysService`（覆盖 `-t`/`-T`/`--timeout`/`--priority` 并失败关闭拒绝 `--skip`、未知 `-*` 标志与非法服务名）在双层边界同步拒绝隐私敏感 `dumpsys` 目标（`notification`/`clipboard`/`autofill`/`account`/`credential`/`trust`/`sms`/`isms`/`telecom`/`iphonesubinfo` 与全量裸 `dumpsys`）；`EmbeddedPosixShell.isReadOnlyDumpsysTokens` 改为显式诊断服务白名单（`activity`/`battery`/`display`/`gfxinfo`/`meminfo`/`cpuinfo`/`power`/`thermalservice`/`wifi`/`connectivity`/`package`/`diskstats`）叠加变更参数校验；`OnDeviceAgentHelpers` 扩展 `HIGH_RISK_SHELL_RE` 与 `evaluateToolApproval`，在默认 `"auto"` 策略下对 `settings`/`device_config` 写操作、非只读 `cmd` 及变更型 `shizuku-shell` 命令（如变更 `wm` 与非只读 `dumpsys`）强制触发 `HIGH_RISK_SHELL_APPROVAL` 人工确认。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
+
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
 - 同步 `Osmat v2.10.9` 各端版本号（`#422`）：对齐工作区 `package.json`/`package-lock.json`、Tauri/Cargo、Android `versionCode`/`versionName` 与 `docs/00-INDEX.md`。
