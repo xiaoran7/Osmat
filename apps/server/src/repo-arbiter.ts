@@ -75,6 +75,7 @@ export interface RecordChangeInput {
   prevHash: string;
   nextHash: string;
   authorRunId: string;
+  authorSessionId?: string;
   authorLabel?: string;
   taskTitle?: string;
   intentSummary?: string;
@@ -288,26 +289,60 @@ export class RepoArbiter {
       const rows = scopedWorkspace !== undefined
         ? this.db
             .prepare(
-              'SELECT * FROM file_change_ledger WHERE repo_key = ? AND workspace_path = ? AND rel_path = ? ORDER BY created_at DESC LIMIT ?',
+              'SELECT * FROM file_change_ledger WHERE repo_key = ? AND workspace_path = ? AND rel_path = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
             )
             .all(repoKey, scopedWorkspace, norm, clamped)
         : this.db
-            .prepare('SELECT * FROM file_change_ledger WHERE repo_key = ? AND rel_path = ? ORDER BY created_at DESC LIMIT ?')
+            .prepare(
+              'SELECT * FROM file_change_ledger WHERE repo_key = ? AND rel_path = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
+            )
             .all(repoKey, norm, clamped);
       return rows.map(rowToLedgerEntry);
     }
     const rows = scopedWorkspace !== undefined
       ? this.db
-          .prepare('SELECT * FROM file_change_ledger WHERE repo_key = ? AND workspace_path = ? ORDER BY created_at DESC LIMIT ?')
+          .prepare(
+            'SELECT * FROM file_change_ledger WHERE repo_key = ? AND workspace_path = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
+          )
           .all(repoKey, scopedWorkspace, clamped)
       : this.db
-          .prepare('SELECT * FROM file_change_ledger WHERE repo_key = ? ORDER BY created_at DESC LIMIT ?')
+          .prepare('SELECT * FROM file_change_ledger WHERE repo_key = ? ORDER BY created_at DESC, rowid DESC LIMIT ?')
           .all(repoKey, clamped);
     return rows.map(rowToLedgerEntry);
   }
 
+  hasReadOrSameSessionMatch(params: {
+    runId: string;
+    sessionId?: string;
+    repoKey: string;
+    workspacePath?: string;
+    relPath: string;
+    currentDiskHash?: string;
+    expectedReadHash?: string;
+  }): boolean {
+    const normPath = normalizeCollabRelPath(params.relPath);
+    if (!normPath) return false;
+    const lease = this.getLease(params.runId);
+    const targetWorkspacePath = normalizeWorkspacePath(
+      params.workspacePath?.trim() ? params.workspacePath : lease?.workspacePath,
+    );
+    const recordedHash =
+      params.expectedReadHash ?? this.getReadSnapshot(params.runId, params.repoKey, normPath, targetWorkspacePath);
+    if (recordedHash) return true;
+    const callerSessionId = params.sessionId?.trim() || lease?.sessionId?.trim() || '';
+    if (!callerSessionId || !params.currentDiskHash) return false;
+    const scopedChanges = this.listRecentChanges(params.repoKey, normPath, 4, targetWorkspacePath);
+    const legacyChanges = targetWorkspacePath ? this.listRecentChanges(params.repoKey, normPath, 4, '') : [];
+    const latest = [...scopedChanges, ...legacyChanges]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+    return Boolean(
+      latest && latest.authorSessionId === callerSessionId && latest.nextHash === params.currentDiskHash,
+    );
+  }
+
   checkWriteAllowed(params: {
     runId: string;
+    sessionId?: string;
     repoKey: string;
     workspacePath?: string;
     relPath: string;
@@ -374,6 +409,7 @@ export class RepoArbiter {
     const targetWorkspacePath = normalizeWorkspacePath(
       params.workspacePath?.trim() ? params.workspacePath : lease?.workspacePath,
     );
+    const callerSessionId = params.sessionId?.trim() || lease?.sessionId?.trim() || '';
     const effectiveDiskHash = params.fileExists === false ? 'DELETED' : params.currentDiskHash;
     if (effectiveDiskHash) {
       const recordedHash =
@@ -382,17 +418,25 @@ export class RepoArbiter {
       const legacyChanges = targetWorkspacePath
         ? this.listRecentChanges(params.repoKey, normPath, 8, '')
         : [];
-      const siblingChanges = [...scopedChanges, ...legacyChanges]
-        .filter((e) => e.authorRunId !== params.runId)
+      const recentChanges = [...scopedChanges, ...legacyChanges]
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
         .slice(0, 8);
+      const isSameActor = (e: FileChangeLedgerEntry): boolean =>
+        e.authorRunId === params.runId || Boolean(callerSessionId && e.authorSessionId === callerSessionId);
+      const siblingChanges = recentChanges.filter((e) => !isSameActor(e));
+      const latestChange = recentChanges[0];
+      const latestIsSameSession = Boolean(
+        callerSessionId && latestChange && latestChange.authorSessionId === callerSessionId,
+      );
       const isStaleRead = Boolean(recordedHash && recordedHash !== effectiveDiskHash);
+      const sameSessionContinuity = !recordedHash && latestIsSameSession && latestChange!.nextHash === effectiveDiskHash;
+      const sameSessionStale = !recordedHash && latestIsSameSession && latestChange!.nextHash !== effectiveDiskHash;
       const latestSibling = siblingChanges[0];
       const activeDeleter = params.fileExists === false && latestSibling?.nextHash === 'DELETED'
         ? this.getLease(latestSibling.authorRunId)
         : null;
       const activeDeleterWorkspace = activeDeleter ? normalizeWorkspacePath(activeDeleter.workspacePath) : '';
-      const unreadSiblingEdited = !recordedHash && (
+      const unreadSiblingEdited = !recordedHash && !sameSessionContinuity && (
         params.fileExists === false
           ? Boolean(
               activeDeleter &&
@@ -401,7 +445,7 @@ export class RepoArbiter {
             )
           : siblingChanges.length > 0
       );
-      if (isStaleRead || unreadSiblingEdited) {
+      if (isStaleRead || sameSessionStale || unreadSiblingEdited) {
         const feedback = formatStaleConflictFeedback(normPath, siblingChanges, effectiveDiskHash);
         return {
           allowed: false,
@@ -426,6 +470,7 @@ export class RepoArbiter {
     );
     const id = `chg_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const createdAt = new Date().toISOString();
+    const authorSessionId = input.authorSessionId?.trim() || lease?.sessionId?.trim() || null;
     const authorLabel = input.authorLabel?.trim() || lease?.agentLabel || 'osmat';
     const taskTitle = input.taskTitle?.trim() || lease?.taskTitle || 'Workspace Edit';
     const intentSummary = input.intentSummary?.trim() || lease?.intentSummary || taskTitle;
@@ -434,9 +479,9 @@ export class RepoArbiter {
 
     this.db.prepare(`
       INSERT INTO file_change_ledger (
-        id, repo_key, workspace_path, rel_path, prev_hash, next_hash, author_run_id,
+        id, repo_key, workspace_path, rel_path, prev_hash, next_hash, author_run_id, author_session_id,
         author_label, task_title, intent_summary, additions, deletions, changed_summary, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       input.repoKey,
@@ -445,6 +490,7 @@ export class RepoArbiter {
       input.prevHash,
       input.nextHash,
       input.authorRunId,
+      authorSessionId,
       authorLabel,
       taskTitle,
       intentSummary,
@@ -479,6 +525,7 @@ export class RepoArbiter {
       prevHash: input.prevHash,
       nextHash: input.nextHash,
       authorRunId: input.authorRunId,
+      ...(authorSessionId ? { authorSessionId } : {}),
       authorLabel,
       taskTitle,
       intentSummary,

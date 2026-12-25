@@ -55,6 +55,15 @@ export function shouldOfferExpandAllOnly(expandClicks: number, remaining: number
   return remaining > 0 && (expandClicks >= EXPAND_ALL_AFTER_CLICKS || remaining <= pageSize);
 }
 
+export function resolveParentExpanded(
+  item: Conversation,
+  expandedOverrides: ReadonlyMap<string, boolean>,
+  autoExpand: boolean,
+): boolean {
+  const manualExpand = expandedOverrides.get(conversationSelectionKey(item));
+  return manualExpand !== undefined ? manualExpand : autoExpand;
+}
+
 export interface SidebarAgentHubPanelProps {
   store: OsmatProductStore;
   agentHub: AgentHubGlobalStore;
@@ -138,13 +147,13 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     selectedRunnerId,
     runners: sortedRunners,
     hasSeparateLocal,
-    lastLocalRunnerId: localRunner?.id ?? lastLocalRunnerIdRef.current,
+    lastLocalRunnerId: lastLocalRunnerIdRef.current,
   });
   useEffect(() => {
-    if (selectedRunnerId === LOCAL_DEVICE && localRunner?.id) {
+    if (localRunner?.id && device === localRunner.id && selectedRunnerId !== localRunner.id) {
       setSelectedRunnerId(localRunner.id);
     }
-  }, [localRunner?.id, selectedRunnerId]);
+  }, [device, localRunner?.id, selectedRunnerId]);
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const warmTimerRef = useRef<number | null>(null);
   useEffect(() => () => { if (warmTimerRef.current !== null) window.clearTimeout(warmTimerRef.current); }, []);
@@ -192,11 +201,12 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   const deviceOptions = useMemo<CdsSelectOption[]>(() => {
     const opts: CdsSelectOption[] = [];
     if (deviceCount > 1 || device !== 'all') {
-      const anyOnline = agentHub.onlineRunners.length > 0;
+      const onlineDeviceCount = agentHub.onlineRunners.length + Number(hasSeparateLocal);
+      const anyOnline = onlineDeviceCount > 0;
       opts.push({
         value: 'all',
         label: isEn ? 'All devices' : '全部设备',
-        badge: `${agentHub.onlineRunners.length}/${sortedRunners.length}`,
+        badge: `${onlineDeviceCount}/${deviceCount}`,
         icon: <span className={`remote-status-dot ${anyOnline ? 'online' : ''}`} />,
       });
     }
@@ -659,10 +669,11 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                 const hasSearchMatchChild = Boolean(
                   searchLower && item.kind !== 'local' && item.childItems?.some((sub) => subItemMatchesQuery(sub, searchLower)),
                 );
-                const manualExpand = expandedOverrides.get(item.key);
-                const isExpanded = manualExpand !== undefined
-                  ? manualExpand
-                  : Boolean(selectedChild || hasSearchMatchChild);
+                const isExpanded = resolveParentExpanded(
+                  item,
+                  expandedOverrides,
+                  Boolean(selectedChild || hasSearchMatchChild),
+                );
                 const isChecked = batchMode && batchSelectedKeys.has(selectionKey);
                 const reconnecting = isSelected && item.status.dotClass === 'running' && hasActiveRetry;
                 const isRenaming = item.kind === 'local' && renamingId === item.session.sessionId;

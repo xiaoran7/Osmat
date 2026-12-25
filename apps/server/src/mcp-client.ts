@@ -19,6 +19,7 @@ import {
   deleteHttpSessionEntry,
   disposeLocalMcpPool,
   getHttpSessionPool,
+  getHttpSignatureVersion,
   getLocalMcpPoolStats,
   reconcileMcpPoolScope,
   setHttpSessionEntry,
@@ -190,16 +191,30 @@ export function loadLocalMcpServers(input?: string | LocalMcpLoadOptions): Local
     baseSource = 'home';
   }
   if (baseFile) mergeMcpConfigLayer(merged, baseFile, baseSource);
+  const resolvedBaseFile = baseFile ? resolve(baseFile) : '';
+  const baseFileSignatures = Array.from(merged.values(), (s) => buildMcpServerSignature(s));
 
   const wsRoot = opts.workspaceRoot?.trim();
   const projectFile = wsRoot ? join(wsRoot, '.Osmat', 'mcp.json') : '';
-  if (projectFile && (!baseFile || resolve(projectFile) !== resolve(baseFile))) {
+  if (projectFile && (!baseFile || resolve(projectFile) !== resolvedBaseFile)) {
     mergeMcpConfigLayer(merged, projectFile, 'project', wsRoot);
   }
 
   const servers = Array.from(merged.values());
-  const scopeKey = JSON.stringify([baseFile ? resolve(baseFile) : '', projectFile ? resolve(projectFile) : '']);
-  reconcileMcpPoolScope(scopeKey, servers.map((s) => buildMcpServerSignature(s)));
+  const baseSignatures: string[] = [];
+  const projectSignatures: string[] = [];
+  for (const s of servers) {
+    const sig = buildMcpServerSignature(s);
+    if (s.source === 'project') projectSignatures.push(sig);
+    else baseSignatures.push(sig);
+  }
+  const scopeKey = JSON.stringify([resolvedBaseFile, projectFile ? resolve(projectFile) : '']);
+  reconcileMcpPoolScope(scopeKey, [...baseSignatures, ...projectSignatures], {
+    baseFile: resolvedBaseFile,
+    baseFileSignatures,
+    baseSignatures,
+    projectSignatures,
+  });
   return servers;
 }
 
@@ -364,6 +379,18 @@ async function invokeStdioMcp(
   return conn.call(method, params, timeoutMs, signal);
 }
 
+function mergeHttpHeaders(...layers: Array<Record<string, string> | undefined>): Record<string, string> {
+  const merged: Record<string, string> = {};
+  for (const layer of layers) {
+    if (!layer) continue;
+    for (const [key, value] of Object.entries(layer)) {
+      const normalized = key.trim().toLowerCase();
+      if (normalized) merged[normalized] = value;
+    }
+  }
+  return merged;
+}
+
 async function sendBoundedHttpSessionDelete(
   fn: typeof fetch,
   url: string,
@@ -372,10 +399,7 @@ async function sendBoundedHttpSessionDelete(
   timeoutMs: number,
 ): Promise<void> {
   const teardownTimeoutMs = Math.min(timeoutMs, 3_000);
-  const teardownHeaders: Record<string, string> = {
-    ...(baseHeaders ?? {}),
-    'mcp-session-id': sessionId,
-  };
+  const teardownHeaders = mergeHttpHeaders(baseHeaders, { 'mcp-session-id': sessionId });
   try {
     const delRes = await fn(url, {
       method: 'DELETE',
@@ -420,11 +444,13 @@ async function invokeHttpMcp(
   if (signal?.aborted) return { ok: false, error: 'MCP HTTP request aborted.' };
   const fn = createProxyAwareServerFetch(fetchImpl);
   const timeoutMs = cfg.timeoutMs ?? DEFAULT_MCP_TIMEOUT_MS;
-  const baseHeaders: Record<string, string> = {
-    'content-type': 'application/json',
-    accept: 'application/json, text/event-stream',
-    ...(cfg.headers ?? {}),
-  };
+  const baseHeaders = mergeHttpHeaders(
+    {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    },
+    cfg.headers,
+  );
 
   const postRpc = async (
     payload: Record<string, unknown>,
@@ -433,7 +459,7 @@ async function invokeHttpMcp(
   ): Promise<{ ok: boolean; status?: number; msg?: Record<string, unknown>; sessionId?: string; error?: string }> => {
     const timeoutSig = AbortSignal.timeout(timeoutMs);
     const mergedSig = callSignal ? AbortSignal.any([callSignal, timeoutSig]) : timeoutSig;
-    const headers = sessionId ? { ...baseHeaders, 'mcp-session-id': sessionId } : baseHeaders;
+    const headers = sessionId ? mergeHttpHeaders(baseHeaders, { 'mcp-session-id': sessionId }) : baseHeaders;
     const res = await fn(cfg.url!, {
       method: 'POST',
       headers,
@@ -526,15 +552,23 @@ async function invokeHttpMcp(
 
   const pool = getHttpSessionPool(fetchImpl);
   const key = buildMcpServerSignature(cfg);
+  const startEpoch = pool.epoch;
+  const startSigVersion = getHttpSignatureVersion(pool, key);
+  const isCallInvalidated = (): boolean =>
+    pool.epoch !== startEpoch || getHttpSignatureVersion(pool, key) !== startSigVersion;
   const teardown = (sid: string) => {
     void sendBoundedHttpSessionDelete(fn, cfg.url!, cfg.headers, sid, timeoutMs);
   };
 
   // Single-flight HTTP initialization decoupled from any individual caller's AbortSignal.
   const initializeSession = (): Promise<{ ok: boolean; session?: CachedHttpSession; error?: string }> => {
+    if (isCallInvalidated()) {
+      return Promise.resolve({ ok: false, error: `MCP HTTP session invalidated for "${cfg.name}".` });
+    }
     const existing = pool.inFlightInit.get(key);
     if (existing) return existing;
-    const startEpoch = pool.epoch;
+    const initEpoch = pool.epoch;
+    const initSigVersion = getHttpSignatureVersion(pool, key);
     let task!: Promise<{ ok: boolean; session?: CachedHttpSession; error?: string }>;
     task = (async () => {
       let activeSessionId: string | undefined;
@@ -560,7 +594,11 @@ async function invokeHttpMcp(
           if (activeSessionId) teardown(activeSessionId);
           return { ok: false, error: initialized.error };
         }
-        if (pool.epoch !== startEpoch || pool.inFlightInit.get(key) !== task) {
+        if (
+          pool.epoch !== initEpoch ||
+          getHttpSignatureVersion(pool, key) !== initSigVersion ||
+          pool.inFlightInit.get(key) !== task
+        ) {
           if (activeSessionId) teardown(activeSessionId);
           return { ok: false, error: `MCP HTTP session invalidated during initialization for "${cfg.name}".` };
         }
@@ -599,9 +637,12 @@ async function invokeHttpMcp(
       if (pool.sessions.get(key) === session) {
         deleteHttpSessionEntry(pool.sessions, key, false);
       }
-      if (usedWarmSession) {
+      if (usedWarmSession && !isCallInvalidated()) {
         const reinit = await awaitWithCallerAbort(initializeSession(), signal);
         if (!reinit.ok || !reinit.session) return { ok: false, error: reinit.error };
+        if (isCallInvalidated()) {
+          return { ok: false, error: `MCP HTTP session invalidated for "${cfg.name}".` };
+        }
         session = reinit.session;
         call = await postRpc({ jsonrpc: '2.0', id: session.nextId++, method, params }, session.sessionId, signal);
         if (!call.ok && call.status === 404 && session.sessionId && pool.sessions.get(key) === session) {

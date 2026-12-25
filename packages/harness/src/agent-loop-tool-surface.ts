@@ -92,7 +92,23 @@ export function initializeLoopToolSurface(params: {
       toolSchemaMap.set(name, schema);
     };
     const leaf = resolveEffectiveLeafId(options.priorEntries, options.activeLeafId);
-    for (const entry of sessionBranch(options.priorEntries, leaf)) {
+    const branch = sessionBranch(options.priorEntries, leaf);
+    for (let i = 0; i < branch.length; i += 1) {
+      const entry = branch[i]!;
+      if (entry.kind === 'system_delta') {
+        const next = branch[i + 1];
+        if (next?.kind === 'tool_result' && next.toolName === 'tool_search' && !next.isError && next.content) {
+          try {
+            if (Array.isArray(JSON.parse(next.content)?.activated)) continue;
+          } catch { /* Fall back to system_delta.toolsAdded when tool_search result is truncated. */ }
+        }
+        if (Array.isArray(entry.systemDelta?.toolsAdded)) {
+          for (const toolName of entry.systemDelta.toolsAdded) {
+            if (typeof toolName === 'string') restore(toolName);
+          }
+        }
+        continue;
+      }
       if (entry.kind !== 'tool_result' || !entry.toolName || entry.toolStatus === 'blocked' || entry.toolStatus === 'failed') continue;
       if (entry.toolName !== 'tool_search') {
         restore(entry.toolName);
@@ -120,7 +136,7 @@ export function executeProgressiveToolSearch(params: {
   limit?: number;
 }): string {
   const { call, deferredToolPool, activeTools, toolSchemaMap, nextSections, appendEntry } = params;
-  const q = String(call.input.query ?? '').trim().toLowerCase();
+  const q = String(call.input.query ?? '').trim();
   const prevNames = activeTools.map((t) => t.name);
   const matched = rankDeferredTools(deferredToolPool, toolSchemaMap, q, params.limit);
   for (const schema of matched) {
@@ -132,7 +148,10 @@ export function executeProgressiveToolSearch(params: {
     appendEntry({
       kind: 'system_delta',
       title: `Activated Deferred Tools (${addedNames.join(', ')})`,
-      systemDelta: buildPiSystemDelta(nextSections, nextSections, prevNames, activeTools.map((t) => t.name)),
+      systemDelta: {
+        ...buildPiSystemDelta(nextSections, nextSections, prevNames, activeTools.map((t) => t.name)),
+        toolsAdded: addedNames,
+      },
       content: `Progressively activated tools: ${addedNames.join(', ')}`,
     });
   }

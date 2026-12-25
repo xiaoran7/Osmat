@@ -451,6 +451,10 @@ export class DesktopNativeBridge {
       const n = optNum(v);
       return n === undefined || n < 0 ? null : n;
     };
+    const optPosInt = (v: unknown): number | null => {
+      const n = optNum(v);
+      return n === undefined || n < 1 ? null : Math.round(n);
+    };
     const optBatteryPct = (v: unknown): number | null => {
       const n = optNum(v);
       return n !== undefined && n >= 0 && n <= 100 ? n : null;
@@ -480,7 +484,7 @@ export class DesktopNativeBridge {
       },
       cpu: {
         model: optStr(cpu.model) ?? 'Windows Processor',
-        logicalCores: Math.max(1, asNum(cpu.logicalCores, 1)),
+        logicalCores: optPosInt(cpu.logicalCores),
         usagePct: optPct(cpu.usagePct),
       },
       memory: {

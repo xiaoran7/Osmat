@@ -356,22 +356,29 @@ export function useRemotePromptQueue(
   current.current = scope;
   const activeRef = useRef(active);
   activeRef.current = active;
+  const endpointRef = useRef(endpoint);
+  endpointRef.current = endpoint;
   useEffect(() => {
     setFiles({});
     retry.current.clear();
     setSaved({ key: '', items: [] });
   }, [endpoint]);
-  const setAttachments = useCallback((action: SetStateAction<Attachments>) => {
-    if (!key) return;
+  const setAttachments = useCallback((action: SetStateAction<Attachments>, targetOverride?: Target) => {
+    if (endpointRef.current !== endpoint) return;
+    const targetKey = targetOverride
+      ? JSON.stringify([endpoint, remoteQueuePath(targetOverride)])
+      : key;
+    if (!targetKey) return;
     setFiles(previous => {
-      const items = typeof action === 'function' ? action(previous[key] ?? EMPTY_ATTACHMENTS) : action;
-      if (items.length) return { ...previous, [key]: items };
-      if (!previous[key]) return previous;
+      if (endpointRef.current !== endpoint) return previous;
+      const items = typeof action === 'function' ? action(previous[targetKey] ?? EMPTY_ATTACHMENTS) : action;
+      if (items.length) return { ...previous, [targetKey]: items };
+      if (!previous[targetKey]) return previous;
       const next = { ...previous };
-      delete next[key];
+      delete next[targetKey];
       return next;
     });
-  }, [key]);
+  }, [endpoint, key]);
   const migrateAttachments = useCallback((fromTarget: Target, toTarget: Target) => {
     setFiles(previous => migrateStagedAttachmentsMap(previous, endpoint, fromTarget, toTarget));
   }, [endpoint]);

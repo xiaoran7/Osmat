@@ -4,10 +4,21 @@
  * Author: Tanner
  */
 import { execFile, type ChildProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { win32 as win32Path } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
 const taskkill = promisify(execFile);
+
+export function resolveWindowsTaskkillPath(
+  env: NodeJS.ProcessEnv = process.env,
+  fileExists: (filePath: string) => boolean = existsSync,
+): string {
+  const systemRoot = env.SystemRoot?.trim() || env.SYSTEMROOT?.trim() || 'C:\\Windows';
+  const candidate = win32Path.join(systemRoot, 'System32', 'taskkill.exe');
+  return fileExists(candidate) ? candidate : 'taskkill.exe';
+}
 
 function signalProcess(target: number, signal: 0 | 'SIGKILL'): boolean {
   try {
@@ -26,7 +37,7 @@ export async function killProcessTreeSafe(pid: number | null, child?: ChildProce
   if (windows) {
     if (exited()) return;
     try {
-      await taskkill('taskkill.exe', ['/PID', String(target), '/T', '/F'], { windowsHide: true, timeout: 10_000 });
+      await taskkill(resolveWindowsTaskkillPath(), ['/PID', String(target), '/T', '/F'], { windowsHide: true, timeout: 10_000 });
     } catch (err) {
       if (signalProcess(target, 0)) throw err;
     }

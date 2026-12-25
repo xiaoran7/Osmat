@@ -7,7 +7,7 @@
  * Author: Tanner
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve } from 'node:path';
 import type { WireToolSchema } from '@osmat/protocol';
 import { CATASTROPHIC_SHELL_RE } from '@osmat/harness';
@@ -17,6 +17,23 @@ const MAX_CONCURRENT_TASKS = 6;
 const MAX_RETAINED_TASKS = 24;
 const MAX_LOG_BYTES = 256 * 1024;
 const FORBIDDEN_CWD_SEGMENTS = new Set(['.git', '.osmat', '.osmat-data', '.ssh']);
+// Lightweight POSIX group guardian: owns the detached PGID until the inner shell and all
+// descendants holding the inherited sentinel pipe (fd 5) exit, while reporting the inner
+// shell's exit code immediately over fd 3.
+const POSIX_GROUP_GUARDIAN_SCRIPT = [
+  'exec 4>&1',
+  '{ exec 5>&1; /bin/sh -c "$1" 1>&4 3>&- 4>&-; printf \'%d\\n\' "$?" >&3; exec 3>&- 4>&- 5>&- 1>&-; } | { exec 3>&- 4>&-; while IFS= read -r _; do :; done; }',
+].join('\n');
+
+export interface BackgroundProcessManagerOptions {
+  spawnProcess?: typeof spawn;
+}
+
+interface PosixProcessGroupHandle {
+  readonly pgid: number;
+  isActive(): boolean;
+  release(): void;
+}
 
 export interface BackgroundTaskSnapshot {
   taskId: string;
@@ -38,6 +55,8 @@ interface ManagedBackgroundTask {
   cwd: string;
   workspaceRoot: string;
   child: ChildProcess;
+  groupHandle: PosixProcessGroupHandle | null;
+  shellExited: boolean;
   status: 'running' | 'exited' | 'stopped' | 'error';
   exitCode: number | null;
   startedAt: string;
@@ -81,13 +100,40 @@ function normalizeWorkspaceRoot(workspaceRoot: string): string | null {
   }
 }
 
+function createPosixProcessGroupHandle(child: ChildProcess, isWin: boolean): PosixProcessGroupHandle | null {
+  if (isWin || typeof child.pid !== 'number' || child.pid <= 0) return null;
+  let active = true;
+  const release = () => {
+    active = false;
+  };
+  child.once('exit', release);
+  child.once('close', release);
+  child.once('error', release);
+  return {
+    pgid: child.pid,
+    isActive: () => active,
+    release,
+  };
+}
+
 function resolveConfinedCwd(realRoot: string, requestedCwd?: string): { cwd?: string; error?: string } {
   if (!requestedCwd || !requestedCwd.trim()) return { cwd: realRoot };
-  const candidate = isAbsolute(requestedCwd.trim())
-    ? resolve(requestedCwd.trim())
-    : resolve(realRoot, requestedCwd.trim());
-  if (!existsSync(candidate)) return { error: `Working directory does not exist: ${requestedCwd}` };
-  const realCand = realpathSync(candidate);
+  const trimmed = requestedCwd.trim();
+  const candidate = isAbsolute(trimmed) ? resolve(trimmed) : resolve(realRoot, trimmed);
+  let realCand: string;
+  try {
+    realCand = realpathSync.native(candidate);
+    if (!statSync(realCand).isDirectory()) {
+      return { error: `Working directory is not a directory: ${requestedCwd}` };
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return { error: `Working directory does not exist: ${requestedCwd}` };
+    if (code === 'ENOTDIR') return { error: `Working directory is not a directory: ${requestedCwd}` };
+    return {
+      error: `Working directory is not accessible: ${requestedCwd} (${err instanceof Error ? err.message : String(err)})`,
+    };
+  }
   const rel = relative(realRoot, realCand);
   if (rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel)) {
     return { error: `Working directory escapes workspace root: ${requestedCwd}` };
@@ -118,13 +164,19 @@ function toSnapshot(t: ManagedBackgroundTask): BackgroundTaskSnapshot {
 
 export class BackgroundProcessManager {
   private readonly tasks = new Map<string, ManagedBackgroundTask>();
+  private readonly spawnProcess: typeof spawn;
   private seq = 0;
+
+  constructor(options?: BackgroundProcessManagerOptions) {
+    this.spawnProcess = options?.spawnProcess ?? spawn;
+  }
 
   private pruneHistory(): void {
     if (this.tasks.size <= MAX_RETAINED_TASKS) return;
     for (const [id, t] of this.tasks) {
       if (this.tasks.size <= MAX_RETAINED_TASKS) break;
-      if (t.status !== 'running') this.tasks.delete(id);
+      if (t.status === 'running' || t.groupHandle?.isActive()) continue;
+      this.tasks.delete(id);
     }
   }
 
@@ -152,14 +204,19 @@ export class BackgroundProcessManager {
     const shellBin = isWin ? 'powershell.exe' : '/bin/sh';
     const shellArgs = isWin
       ? ['-NoProfile', '-NonInteractive', '-Command', `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ${command}`]
-      : ['-c', command];
-    const child = spawn(shellBin, shellArgs, {
-      cwd: cwdCheck.cwd,
-      windowsHide: true,
-      detached: !isWin,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, OSMAT_BG_TASK: '1' },
-    });
+      : ['-c', POSIX_GROUP_GUARDIAN_SCRIPT, 'osmat-bg-guardian', command];
+    let child: ChildProcess;
+    try {
+      child = this.spawnProcess(shellBin, shellArgs, {
+        cwd: cwdCheck.cwd,
+        windowsHide: true,
+        detached: !isWin,
+        stdio: isWin ? ['pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe', 'pipe'],
+        env: { ...process.env, OSMAT_BG_TASK: '1' },
+      });
+    } catch (err) {
+      return { ok: false, error: `Failed to start background process: ${err instanceof Error ? err.message : String(err)}` };
+    }
 
     this.seq += 1;
     const taskId = `bg_${Date.now().toString(36)}_${this.seq}`;
@@ -170,6 +227,8 @@ export class BackgroundProcessManager {
       cwd: cwdCheck.cwd,
       workspaceRoot,
       child,
+      groupHandle: createPosixProcessGroupHandle(child, isWin),
+      shellExited: false,
       status: 'running',
       exitCode: null,
       startedAt: new Date().toISOString(),
@@ -180,17 +239,39 @@ export class BackgroundProcessManager {
     child.stdin?.on('error', (err) => appendLogChunk(managed, Buffer.from(err.message)));
     child.stdout?.on('data', (chunk: Buffer) => appendLogChunk(managed, chunk));
     child.stderr?.on('data', (chunk: Buffer) => appendLogChunk(managed, chunk));
+    const statusStream = !isWin ? child.stdio?.[3] : null;
+    if (statusStream && 'on' in statusStream && typeof statusStream.on === 'function') {
+      let statusBuf = '';
+      statusStream.on('error', () => {
+        // Ignore pipe errors when the guardian exits or is terminated.
+      });
+      statusStream.on('data', (chunk: Buffer | string) => {
+        if (managed.shellExited) return;
+        statusBuf += String(chunk);
+        const nl = statusBuf.indexOf('\n');
+        if (nl === -1) return;
+        const parsed = Number.parseInt(statusBuf.slice(0, nl).trim(), 10);
+        managed.shellExited = true;
+        managed.exitCode = Number.isFinite(parsed) ? parsed : -1;
+        if (managed.status === 'running') managed.status = 'exited';
+        managed.endedAt = managed.endedAt ?? new Date().toISOString();
+      });
+    }
     child.once('error', (err) => {
       appendLogChunk(managed, Buffer.from(`\n[spawn error] ${err.message}\n`, 'utf8'));
       if (managed.status === 'running') {
         managed.status = 'error';
         managed.endedAt = new Date().toISOString();
       }
+      managed.groupHandle?.release();
     });
     child.once('close', (code) => {
-      managed.exitCode = typeof code === 'number' ? code : -1;
-      if (managed.status === 'running') managed.status = 'exited';
-      managed.endedAt = managed.endedAt ?? new Date().toISOString();
+      if (!managed.shellExited) {
+        managed.exitCode = typeof code === 'number' ? code : -1;
+        if (managed.status === 'running') managed.status = 'exited';
+        managed.endedAt = managed.endedAt ?? new Date().toISOString();
+      }
+      managed.groupHandle?.release();
     });
 
     this.tasks.set(taskId, managed);
@@ -242,14 +323,19 @@ export class BackgroundProcessManager {
   ): Promise<{ ok: true; task: BackgroundTaskSnapshot } | { ok: false; error: string }> {
     const task = this.getOwnedTask(taskId, workspaceRoot);
     if (!task) return { ok: false, error: `Unknown background taskId "${taskId}".` };
-    if (task.status === 'running') {
+    const shouldKill = task.groupHandle ? task.groupHandle.isActive() : task.status === 'running';
+    if (shouldKill) {
+      const wasRunning = task.status === 'running';
       try {
-        await killProcessTreeSafe(task.child.pid ?? null, task.child);
+        await killProcessTreeSafe(task.groupHandle?.pgid ?? task.child.pid ?? null, task.child);
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
-      task.status = 'stopped';
-      task.endedAt = new Date().toISOString();
+      task.groupHandle?.release();
+      if (wasRunning) {
+        task.status = 'stopped';
+        task.endedAt = new Date().toISOString();
+      }
     }
     return { ok: true, task: toSnapshot(task) };
   }
@@ -265,10 +351,10 @@ export class BackgroundProcessManager {
   }
 
   private async stopRunning(root?: string): Promise<void> {
-    const running = Array.from(this.tasks.values()).filter(
-      (task) => task.status === 'running' && (!root || task.workspaceRoot === root),
+    const targets = Array.from(this.tasks.values()).filter(
+      (task) => (task.status === 'running' || Boolean(task.groupHandle?.isActive())) && (!root || task.workspaceRoot === root),
     );
-    const results = await Promise.all(running.map((task) => this.stopTask(task.taskId)));
+    const results = await Promise.all(targets.map((task) => this.stopTask(task.taskId)));
     for (const result of results) if (!result.ok) throw new Error(result.error);
   }
 }

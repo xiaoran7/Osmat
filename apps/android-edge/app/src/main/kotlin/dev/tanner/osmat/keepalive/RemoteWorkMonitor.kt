@@ -58,14 +58,7 @@ internal data class RemoteWork(
 
     fun matchesTurn(otherTurn: String) = turnId.isBlank() || otherTurn.isBlank() || turnId == otherTurn
 
-    fun matchesSessionKey(sessionKey: String): Boolean {
-        val cleanKey = sessionKey.trim()
-        if (cleanKey.isEmpty() || hubSessionId.isBlank()) return false
-        if (key == cleanKey) return true
-        if (!cleanKey.startsWith("ah::")) return false
-        val targetHubSessionId = cleanKey.removePrefix("ah::").trim()
-        return targetHubSessionId.isNotEmpty() && hubSessionId == targetHubSessionId
-    }
+    fun matchesSessionKey(sessionKey: String): Boolean = matchesAgentHubSessionKey(key, sessionKey)
 }
 
 internal class RemoteWorkMonitor(

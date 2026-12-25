@@ -1,0 +1,404 @@
+/**
+ * Behavioral tests for desktop Tauri toast deep-link target handoff,
+ * remote question OS alerts, and Web Notification click navigation.
+ * Author: Tanner
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const harness = vi.hoisted(() => ({
+  effects: [] as Array<{ deps?: unknown[]; cleanup?: () => void }>,
+  refs: [] as Array<{ current: unknown }>,
+  refIdx: 0,
+  effIdx: 0,
+}));
+
+vi.mock('react', () => ({
+  createContext: (def: unknown) => ({ _def: def }),
+  useContext: (ctx: { _def?: unknown }) => ctx._def,
+  useRef: (init: unknown) => {
+    if (!harness.refs[harness.refIdx]) harness.refs[harness.refIdx] = { current: init };
+    return harness.refs[harness.refIdx++];
+  },
+  useMemo: (fn: () => unknown) => fn(),
+  useEffect: (fn: () => void | (() => void), deps?: unknown[]) => {
+    const idx = harness.effIdx++;
+    const prev = harness.effects[idx];
+    const changed =
+      !prev ||
+      !deps ||
+      !prev.deps ||
+      deps.length !== prev.deps.length ||
+      deps.some((d, i) => !Object.is(d, prev.deps![i]));
+    if (changed) {
+      prev?.cleanup?.();
+      const cleanup = fn();
+      harness.effects[idx] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined };
+    }
+  },
+}));
+
+import { dispatchOsmatNotification } from '../src/state/notificationsBridge';
+import { DEFAULT_UI_PREFS } from '../src/state/uiPreferences';
+import { useAppNotifications } from '../src/state/useAppNotifications';
+import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
+import type { OsmatProductStore } from '../src/types/product';
+import {
+  OSMAT_DESKTOP_NOTIFICATION_CLICK_EVENT,
+  subscribeDesktopNotificationClick,
+  takePendingDesktopNotificationTarget,
+  type DesktopNotificationTarget,
+} from '../src/utils/tauriNotificationBridge';
+
+function resetHookHarness() {
+  for (const eff of harness.effects) eff?.cleanup?.();
+  harness.effects = [];
+  harness.refs = [];
+  harness.refIdx = 0;
+  harness.effIdx = 0;
+}
+
+function renderHookPass(fn: () => void) {
+  harness.refIdx = 0;
+  harness.effIdx = 0;
+  fn();
+}
+
+function createFakeStore(overrides: Partial<OsmatProductStore> = {}): OsmatProductStore {
+  return {
+    connectionMode: 'browser-local',
+    pendingApproval: null,
+    streamingRun: null,
+    lastRunAborted: false,
+    sessions: [
+      {
+        sessionId: 'local-1',
+        title: 'Local Build Session',
+        createdAt: '2026-12-24T00:00:00Z',
+        updatedAt: '2026-12-24T00:00:00Z',
+        pinned: false,
+        workspacePath: '/workspace/demo',
+        messageCount: 2,
+      },
+    ],
+    ...overrides,
+  } as unknown as OsmatProductStore;
+}
+
+function createFakeAgentHub(overrides: Partial<AgentHubGlobalStore> = {}): AgentHubGlobalStore {
+  return {
+    configured: true,
+    fromCache: false,
+    sessions: [],
+    activeSession: null,
+    activeItems: [],
+    activePlanSteps: [],
+    runners: [],
+    activeRetry: null,
+    allPendingApprovals: [],
+    allPendingQuestions: [],
+    ...overrides,
+  } as unknown as AgentHubGlobalStore;
+}
+
+describe('Desktop toast deep-link bridge', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('forwards structured session targets to osmat_notify_desktop and omits empty targets', async () => {
+    const invoke = vi.fn(async () => true);
+    vi.stubGlobal('window', {
+      __TAURI_INTERNALS__: { invoke },
+      focus: vi.fn(),
+    });
+    vi.stubGlobal('document', { hidden: true, hasFocus: () => false });
+
+    const prefs = { ...DEFAULT_UI_PREFS.notifications, enabled: true, fcmEnabled: false, ntfyEnabled: false };
+
+    const resWithTarget = await dispatchOsmatNotification(
+      '等待回答 · 部署确认',
+      '是否继续发布到预发环境？',
+      prefs,
+      false,
+      undefined,
+      false,
+      {
+        type: 'approval',
+        sessionId: 'ah:r-win::hub-9',
+        runnerId: 'r-win',
+        hubSessionId: 'hub-9',
+        questionId: 'q-42',
+      },
+    );
+    expect(resWithTarget.localShown).toBe(true);
+    expect(invoke).toHaveBeenCalledWith('osmat_notify_desktop', {
+      title: '等待回答 · 部署确认',
+      body: '是否继续发布到预发环境？',
+      target: {
+        sessionId: 'ah:r-win::hub-9',
+        runnerId: 'r-win',
+        hubSessionId: 'hub-9',
+        questionId: 'q-42',
+      },
+    });
+
+    invoke.mockClear();
+    const resWithoutTarget = await dispatchOsmatNotification('纯通知', '无会话目标', prefs, false);
+    expect(resWithoutTarget.localShown).toBe(true);
+    expect(invoke).toHaveBeenCalledWith('osmat_notify_desktop', {
+      title: '纯通知',
+      body: '无会话目标',
+    });
+  });
+
+  it('consumes pending tray-recreated targets and drains the pending slot on live click events', async () => {
+    const listeners = new Map<string, Set<(ev: Event) => void>>();
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === 'osmat_take_pending_notification_target') {
+        return { runnerId: ' r-1 ', hubSessionId: ' hub-2 ', questionId: ' q-7 ' };
+      }
+      return null;
+    });
+    vi.stubGlobal('window', {
+      __TAURI_INTERNALS__: { invoke },
+      addEventListener: (type: string, fn: (ev: Event) => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: (ev: Event) => void) => {
+        listeners.get(type)?.delete(fn);
+      },
+    });
+
+    const pending = await takePendingDesktopNotificationTarget();
+    expect(pending).toEqual({ runnerId: 'r-1', hubSessionId: 'hub-2', questionId: 'q-7' });
+    expect(invoke).toHaveBeenCalledWith('osmat_take_pending_notification_target', {});
+
+    invoke.mockClear();
+    const received: DesktopNotificationTarget[] = [];
+    const unsubscribe = subscribeDesktopNotificationClick((target) => {
+      received.push(target);
+    });
+    const event = { detail: { sessionId: ' local-42 ' } } as unknown as Event;
+    for (const fn of listeners.get(OSMAT_DESKTOP_NOTIFICATION_CLICK_EVENT) ?? []) {
+      fn(event);
+    }
+    expect(received).toEqual([{ sessionId: 'local-42' }]);
+    expect(invoke).toHaveBeenCalledWith('osmat_take_pending_notification_target', {});
+
+    unsubscribe();
+    expect(listeners.get(OSMAT_DESKTOP_NOTIFICATION_CLICK_EVENT)?.size ?? 0).toBe(0);
+  });
+});
+
+describe('useAppNotifications remote question alerts and Web click navigation', () => {
+  afterEach(() => {
+    resetHookHarness();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('alerts on pending remote questions, deduplicates by questionKey, respects notifyApprovals, and navigates on click', async () => {
+    const focusSpy = vi.fn();
+    const createdNotifs: Array<{ title: string; body: string; onclick?: () => void; close: ReturnType<typeof vi.fn> }> = [];
+    class FakeNotification {
+      static permission = 'granted';
+      onclick?: () => void;
+      onclose?: () => void;
+      close = vi.fn();
+      constructor(public title: string, opts?: { body?: string }) {
+        createdNotifs.push({
+          title,
+          body: opts?.body ?? '',
+          close: this.close,
+          get onclick() {
+            return self.onclick;
+          },
+        });
+        const self = this;
+        createdNotifs[createdNotifs.length - 1] = self as unknown as typeof createdNotifs[number];
+      }
+    }
+    vi.stubGlobal('window', {
+      Notification: FakeNotification,
+      focus: focusSpy,
+      setTimeout: vi.fn(() => 1),
+      clearTimeout: vi.fn(),
+    });
+    vi.stubGlobal('document', { hidden: true, hasFocus: () => false });
+    vi.stubGlobal('Notification', FakeNotification);
+
+    const onOpenRemoteSession = vi.fn();
+    const onOpenLocalSession = vi.fn();
+    const prefs = { ...DEFAULT_UI_PREFS.notifications, enabled: true, notifyApprovals: true, fcmEnabled: false, ntfyEnabled: false };
+    const question = {
+      questionId: 'q-1',
+      hubSessionId: 'hub-7',
+      runnerId: 'runner-a',
+      hostGeneration: 'gen-1',
+      turnId: 'turn-1',
+      header: 'Deploy target',
+      prompt: 'Choose staging or production?',
+      options: [],
+      multiSelect: false,
+      sessionTitle: 'Release pipeline',
+    };
+
+    // Pass 1: notifyApprovals disabled -> no alert
+    renderHookPass(() => {
+      useAppNotifications({
+        store: createFakeStore(),
+        agentHub: createFakeAgentHub({ allPendingQuestions: [question] }),
+        locale: 'en',
+        notifications: { ...prefs, notifyApprovals: false },
+        showToolActivity: true,
+        onOpenRemoteSession,
+        onOpenLocalSession,
+      });
+    });
+    expect(createdNotifs).toHaveLength(0);
+
+    // Pass 2: notifyApprovals enabled -> dispatches one alert
+    renderHookPass(() => {
+      useAppNotifications({
+        store: createFakeStore(),
+        agentHub: createFakeAgentHub({ allPendingQuestions: [question] }),
+        locale: 'en',
+        notifications: prefs,
+        showToolActivity: true,
+        onOpenRemoteSession,
+        onOpenLocalSession,
+      });
+    });
+    expect(createdNotifs).toHaveLength(1);
+    expect(createdNotifs[0]!.title).toBe('Question · Deploy target');
+    createdNotifs[0]!.onclick?.();
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+    expect(onOpenRemoteSession).toHaveBeenCalledWith('runner-a', 'hub-7');
+
+    // Pass 3: same question still active -> deduplicated
+    renderHookPass(() => {
+      useAppNotifications({
+        store: createFakeStore(),
+        agentHub: createFakeAgentHub({ allPendingQuestions: [{ ...question }] }),
+        locale: 'en',
+        notifications: prefs,
+        showToolActivity: true,
+        onOpenRemoteSession,
+        onOpenLocalSession,
+      });
+    });
+    expect(createdNotifs).toHaveLength(1);
+
+    // Pass 4: resolved then re-asked -> alerts again
+    renderHookPass(() => {
+      useAppNotifications({
+        store: createFakeStore(),
+        agentHub: createFakeAgentHub({ allPendingQuestions: [] }),
+        locale: 'en',
+        notifications: prefs,
+        showToolActivity: true,
+        onOpenRemoteSession,
+        onOpenLocalSession,
+      });
+    });
+    renderHookPass(() => {
+      useAppNotifications({
+        store: createFakeStore(),
+        agentHub: createFakeAgentHub({ allPendingQuestions: [question] }),
+        locale: 'en',
+        notifications: prefs,
+        showToolActivity: true,
+        onOpenRemoteSession,
+        onOpenLocalSession,
+      });
+    });
+    expect(createdNotifs).toHaveLength(2);
+  });
+
+  it('wires Web Notification click handlers for local approvals and local replies', () => {
+    const focusSpy = vi.fn();
+    const createdNotifs: Array<{ title: string; onclick?: () => void; close: ReturnType<typeof vi.fn> }> = [];
+    class FakeNotification {
+      static permission = 'granted';
+      onclick?: () => void;
+      onclose?: () => void;
+      close = vi.fn();
+      constructor(public title: string) {
+        createdNotifs.push(this);
+      }
+    }
+    vi.stubGlobal('window', {
+      Notification: FakeNotification,
+      focus: focusSpy,
+      setTimeout: vi.fn(() => 1),
+      clearTimeout: vi.fn(),
+    });
+    vi.stubGlobal('document', { hidden: true, hasFocus: () => false });
+    vi.stubGlobal('Notification', FakeNotification);
+
+    const onOpenRemoteSession = vi.fn();
+    const onOpenLocalSession = vi.fn();
+    const prefs = {
+      ...DEFAULT_UI_PREFS.notifications,
+      enabled: true,
+      notifyApprovals: true,
+      notifyReplies: true,
+      fcmEnabled: false,
+      ntfyEnabled: false,
+    };
+
+    // Local pending approval + active streaming run
+    renderHookPass(() => {
+      useAppNotifications({
+        store: createFakeStore({
+          pendingApproval: {
+            id: 'ap-1',
+            approvalId: 'ap-1',
+            sessionId: 'local-1',
+            toolName: 'exec_shell',
+            title: 'Run tests',
+            detail: 'npm test',
+          } as unknown as OsmatProductStore['pendingApproval'],
+          streamingRun: { runId: 'run-1', sessionId: 'local-1' } as unknown as OsmatProductStore['streamingRun'],
+        }),
+        agentHub: createFakeAgentHub(),
+        locale: 'en',
+        notifications: prefs,
+        showToolActivity: true,
+        onOpenRemoteSession,
+        onOpenLocalSession,
+      });
+    });
+
+    expect(createdNotifs).toHaveLength(1);
+    expect(createdNotifs[0]!.title).toContain('Approval Needed');
+    createdNotifs[0]!.onclick?.();
+    expect(onOpenLocalSession).toHaveBeenCalledWith('local-1');
+
+    // Run completes -> reply notification with click handler
+    onOpenLocalSession.mockClear();
+    renderHookPass(() => {
+      useAppNotifications({
+        store: createFakeStore({
+          pendingApproval: null,
+          streamingRun: null,
+          lastRunAborted: false,
+        }),
+        agentHub: createFakeAgentHub(),
+        locale: 'en',
+        notifications: prefs,
+        showToolActivity: true,
+        onOpenRemoteSession,
+        onOpenLocalSession,
+      });
+    });
+
+    expect(createdNotifs).toHaveLength(2);
+    expect(createdNotifs[1]!.title).toContain('Local Build Session');
+    createdNotifs[1]!.onclick?.();
+    expect(focusSpy).toHaveBeenCalledTimes(2);
+    expect(onOpenLocalSession).toHaveBeenCalledWith('local-1');
+  });
+});

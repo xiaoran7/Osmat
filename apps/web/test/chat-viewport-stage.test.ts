@@ -279,8 +279,8 @@ describe('@osmat/web Chat Viewport Stage & Scroll Pacing', () => {
     const thinkingCard: MockNode = { tag: 'div', classes: ['cds-thinking', 'ah-thinking-accordion'] };
     const bgTasksBlock: MockNode = { tag: 'div', classes: ['remote-bg-tasks-block'] };
 
-    // Positive: disclosure controls and tool activity tabs (including nested child spans/SVGs) pause follow.
-    expect(DETAIL_CLICK_SELECTOR).toBe('summary, button[aria-expanded], .ah-activity-unified [role="tab"]');
+    // Positive: disclosure controls, tool activity tabs, and branch pagers (including nested child spans/SVGs) pause follow.
+    expect(DETAIL_CLICK_SELECTOR).toBe('summary, button[aria-expanded], .ah-activity-unified [role="tab"], .msg-branch-pager button');
     expect(shouldPauseFollowForClick(makeEl({ tag: 'summary' }))).toBe(true);
     expect(shouldPauseFollowForClick(makeEl({
       tag: 'span',

@@ -160,11 +160,7 @@ class MainActivity : FragmentActivity() {
         OsmatNotificationHelper.applyStartupKeepAlive(applicationContext, keepAliveService)
         OsmatPushManager.setOnTokenReadyListener { pushFcmTokenReadyToWebView() }
         OsmatPushManager.initAndSyncAsync(applicationContext)
-        bindService(
-            Intent(this, OsmatKeepAliveService::class.java),
-            serviceConnection,
-            Context.BIND_AUTO_CREATE,
-        )
+        bindKeepAliveService()
 
         val configuredWebView = createConfiguredWebView()
         webView = configuredWebView
@@ -284,7 +280,7 @@ class MainActivity : FragmentActivity() {
         dictation.onResume()
         backPressedCallback?.isEnabled = true
         if (!serviceBound) {
-            runCatching { bindService(Intent(this, OsmatKeepAliveService::class.java), serviceConnection, Context.BIND_AUTO_CREATE) }
+            bindKeepAliveService()
         }
         OsmatNotificationHelper.applyStartupKeepAlive(applicationContext, keepAliveService)
         val grantedNow = OsmatNotificationHelper.isNotificationPermissionGranted(this)
@@ -455,34 +451,21 @@ class MainActivity : FragmentActivity() {
                 val uri = request.url ?: return null
                 val scheme = uri.scheme?.lowercase().orEmpty()
                 val host = uri.host?.lowercase().orEmpty()
-                val loopbackPort = keepAliveService?.boundPort?.takeIf { it > 0 } ?: LoopbackControlServer.DEFAULT_PORT
+                val liveBoundPort = keepAliveService?.boundPort?.takeIf { it > 0 } ?: 0
                 if (WebViewSecurityPolicy.shouldBlockSubframeRequest(
-                        isForMainFrame = request.isForMainFrame,
-                        scheme = scheme,
-                        host = host,
-                        port = uri.port,
-                        path = uri.path,
-                        loopbackPort = loopbackPort,
-                        headers = request.requestHeaders,
+                        request.isForMainFrame, scheme, host, uri.port, uri.path, liveBoundPort, request.requestHeaders,
                     )
                 ) {
                     return WebResourceResponse(
-                        "text/plain",
-                        "utf-8",
-                        403,
-                        "Forbidden",
-                        mapOf("X-Frame-Options" to "DENY"),
-                        ByteArrayInputStream(ByteArray(0)),
+                        "text/plain", "utf-8", 403, "Forbidden",
+                        mapOf("X-Frame-Options" to "DENY"), ByteArrayInputStream(ByteArray(0)),
                     )
                 }
-                if (!request.method.equals("GET", ignoreCase = true)) return null
-                if (scheme != "http" || host != LoopbackControlServer.LOOPBACK_HOST || uri.port != loopbackPort) {
-                    return null
-                }
-                val rawPath = uri.path.orEmpty()
-                if (rawPath.startsWith("/v1/") || rawPath.startsWith("/v3/")) return null
-                val rel = rawPath.trimStart('/').ifEmpty { "index.html" }
-                if (rel.contains('\\') || rel.split('/').any { it == ".." || it == "." }) return null
+                if (!WebViewRecoveryHelper.shouldInterceptPackagedWebAsset(
+                        request.method, scheme, host, uri.port, uri.path, liveBoundPort,
+                    )
+                ) return null
+                val rel = uri.path.orEmpty().trimStart('/').ifEmpty { "index.html" }
                 val stream = runCatching { assets.open("web/$rel") }.getOrNull() ?: return null
                 val meta = WebViewSecurityPolicy.interceptedAssetMeta(rel)
                 return WebResourceResponse(meta.mimeType, meta.encoding, 200, "OK", meta.headers, stream)
@@ -535,7 +518,7 @@ class MainActivity : FragmentActivity() {
 
             override fun onRenderProcessGone(wv: WebView, detail: RenderProcessGoneDetail): Boolean {
                 if (wv !== webView) return true
-                recoverWebViewSurface(recreate = true)
+                recoverWebViewSurface(recreate = true, rendererGone = true)
                 return true
             }
 
@@ -574,21 +557,27 @@ class MainActivity : FragmentActivity() {
         return view
     }
 
-    private fun recoverWebViewSurface(recreate: Boolean) {
+    private fun bindKeepAliveService() {
+        runCatching { bindService(Intent(this, OsmatKeepAliveService::class.java), serviceConnection, Context.BIND_AUTO_CREATE) }
+    }
+
+    private fun recoverWebViewSurface(recreate: Boolean, rendererGone: Boolean = false) {
         if (isFinishing || isDestroyed) return
-        val now = System.currentTimeMillis()
-        if (!WebViewRecoveryHelper.shouldAttemptAutoRecovery(now, lastRecoveryAtMs, consecutiveRecoveries)) return
-        consecutiveRecoveries = WebViewRecoveryHelper.nextConsecutiveRecoveries(now, lastRecoveryAtMs, consecutiveRecoveries)
-        lastRecoveryAtMs = now
+        val plan = WebViewRecoveryHelper.planSurfaceRecovery(
+            System.currentTimeMillis(), lastRecoveryAtMs, consecutiveRecoveries, recreate, rendererGone,
+        )
+        if (plan.mode == WebViewRecoveryHelper.SurfaceRecoveryMode.SKIP) return
+        consecutiveRecoveries = plan.nextConsecutiveRecoveries
+        lastRecoveryAtMs = plan.nextLastRecoveryAtMs
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
-            val container = if (recreate) rootContainer ?: return@runOnUiThread else null
+            val container = if (plan.recreateWebView) rootContainer ?: return@runOnUiThread else null
             pendingDeepLinkSessionKey = WebViewRecoveryHelper.resolveRecoverySessionKey(
                 pendingDeepLinkSessionKey,
                 floatingSessionKey,
                 OsmatNotificationHelper.activeSessionKey,
             )
-            if (recreate && container != null) {
+            if (plan.recreateWebView && container != null) {
                 OsmatWorkOverlayManager.closeSessionWindow()
                 dictation.cancel()
                 webView?.apply {
@@ -602,7 +591,22 @@ class MainActivity : FragmentActivity() {
                 container.addView(fresh, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             }
             shouldClearHistoryOnNextFinish = true
-            loadWorkbenchSurface(keepAliveService?.boundPort ?: loadedLoopbackPort, keepAliveService?.loopbackToken)
+            if (plan.mode == WebViewRecoveryHelper.SurfaceRecoveryMode.FALLBACK_ONLY) {
+                webView?.let(::loadAssetFallback)
+            } else {
+                WebViewRecoveryHelper.executeLoopbackRecovery(
+                    serviceBound = serviceBound,
+                    service = keepAliveService,
+                    onLoadTarget = { loadWorkbenchSurface(it.port, it.token) },
+                    onRenderFallback = { webView?.let(::loadAssetFallback) },
+                    onBindService = ::bindKeepAliveService,
+                    onServerRestarted = { port ->
+                        if (port > 0) runOnUiThread {
+                            if (!isFinishing && !isDestroyed) loadWorkbenchSurface(port, keepAliveService?.loopbackToken)
+                        }
+                    },
+                )
+            }
             if (WebViewRecoveryHelper.shouldPauseRecoveredWebView(lifecycle.currentState, OsmatWorkOverlayManager.showingSession)) {
                 webView?.let { wv -> runCatching { wv.onPause(); wv.pauseTimers() } }
             }
@@ -612,10 +616,11 @@ class MainActivity : FragmentActivity() {
     private fun loadWorkbenchSurface(loopbackPort: Int, loopbackToken: String? = null) {
         val wv = webView ?: return
         initialPageLoaded = true
-        if (loopbackPort > 0) {
+        val target = WebViewRecoveryHelper.resolveLiveLoopbackTarget(loopbackPort, loopbackToken)
+        if (target != null) {
             if (loadedLoopbackPort == 0) shouldClearHistoryOnNextFinish = true
-            loadedLoopbackPort = loopbackPort
-            val bootUrl = WebViewSecurityPolicy.buildLoopbackBootUrl(boundPort = loopbackPort, loopbackToken = loopbackToken)
+            loadedLoopbackPort = target.port
+            val bootUrl = target.buildBootUrl()
             currentMainFrameUrl = bootUrl
             wv.loadUrl(bootUrl)
         } else {
@@ -660,7 +665,7 @@ class MainActivity : FragmentActivity() {
                 lastRecoveryAtMs = 0L
                 val portNow = resolvedPort.takeIf { it > 0 } ?: (keepAliveService?.boundPort ?: 0)
                 if (!serviceBound) {
-                    runCatching { bindService(Intent(this, OsmatKeepAliveService::class.java), serviceConnection, Context.BIND_AUTO_CREATE) }
+                    bindKeepAliveService()
                     if (portNow == 0) return@runOnUiThread
                 }
                 loadWorkbenchSurface(portNow, keepAliveService?.loopbackToken)
@@ -668,10 +673,7 @@ class MainActivity : FragmentActivity() {
         }
         if (boundPort == 0 && service != null) {
             if (Looper.myLooper() == Looper.getMainLooper()) {
-                Thread({ reloadOnUi(service.ensureLoopbackServerStarted()) }, "osmat-loopback-retry").apply {
-                    isDaemon = true
-                    start()
-                }
+                WebViewRecoveryHelper.restartLoopbackServerAsync(service, "osmat-loopback-retry", reloadOnUi)
             } else {
                 reloadOnUi(service.ensureLoopbackServerStarted())
             }

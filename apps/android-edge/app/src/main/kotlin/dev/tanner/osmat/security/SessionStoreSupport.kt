@@ -655,6 +655,7 @@ internal object SessionStoreSupport {
         limit: Int = 20,
         offset: Int = 0,
         includeArchived: Boolean = false,
+        activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
     ): List<SessionSearchSupport.SessionSearchHit> =
-        SessionSearchSupport.searchSessions(sessions, query, limit, offset, includeArchived)
+        SessionSearchSupport.searchSessions(sessions, query, limit, offset, includeArchived, activeAccount)
 }

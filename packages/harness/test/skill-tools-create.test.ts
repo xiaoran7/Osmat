@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { SkillsRegistry } from '../src/index.js';
+import { SkillsRegistry, buildExtendedDeviceAndStateSchemas, validateToolCallArguments } from '../src/index.js';
 import { dispatchSkillTool } from '../src/skill-tools.js';
 
-describe('@osmat/harness skill_manage create forwarding', () => {
+describe('@osmat/harness skill_manage create, list, and patch', () => {
   it('persists autoLoad, enabled, and requiresTools on action="create"', () => {
     const registry = new SkillsRegistry();
     const out = dispatchSkillTool({
@@ -60,5 +60,148 @@ describe('@osmat/harness skill_manage create forwarding', () => {
     expect(created?.autoLoad).toBe(false);
     expect(created?.enabled).toBe(true);
     expect(created?.requiresTools).toEqual(['grep_search']);
+  });
+
+  it('returns compact metadata summaries without content in action="list" and keeps disabled bodies gated by skill_view', () => {
+    const registry = new SkillsRegistry();
+    const secretMarker = 'SECRET_DISABLED_CONTENT_DO_NOT_LEAK';
+    registry.create({
+      id: 'disabled-secret-skill',
+      name: 'Disabled Secret Skill',
+      category: 'custom',
+      summary: 'Should not expose body in list.',
+      content: `# Secret Playbook\n${secretMarker}\n${'Line of detailed instructions.\n'.repeat(30)}`,
+      enabled: false,
+      requiresTools: ['local_mcp'],
+    });
+    registry.create({
+      id: 'enabled-active-skill',
+      name: 'Enabled Active Skill',
+      category: 'code',
+      summary: 'Active skill summary.',
+      content: '# Active Playbook\nFull body visible only through skill_view.',
+      enabled: true,
+    });
+
+    const rawPayloadBytes = Buffer.byteLength(
+      JSON.stringify({ ok: true, count: registry.list().length, skills: registry.list() }),
+      'utf8',
+    );
+    const listOut = dispatchSkillTool({
+      call: { id: 'tc-skill-list-1', name: 'skill_manage', input: { action: 'list' } },
+      skillsRegistry: registry,
+    });
+
+    expect(listOut?.toolStatus).toBe('completed');
+    expect(listOut?.isError).toBe(false);
+    expect(listOut?.content).not.toContain(secretMarker);
+    expect(listOut?.content).not.toContain('Full body visible only through skill_view.');
+
+    const compactPayloadBytes = Buffer.byteLength(listOut!.content, 'utf8');
+    expect(compactPayloadBytes).toBeLessThan(rawPayloadBytes);
+
+    const parsed = JSON.parse(listOut!.content) as {
+      ok: boolean;
+      count: number;
+      skills: Array<Record<string, unknown>>;
+    };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.count).toBe(registry.list().length);
+    for (const item of parsed.skills) {
+      expect(item).not.toHaveProperty('content');
+      expect(item).toHaveProperty('id');
+      expect(item).toHaveProperty('name');
+      expect(item).toHaveProperty('category');
+      expect(item).toHaveProperty('summary');
+      expect(item).toHaveProperty('autoLoad');
+      expect(item).toHaveProperty('enabled');
+      expect(item).toHaveProperty('builtin');
+      expect(item).toHaveProperty('requiresTools');
+      expect(item).toHaveProperty('scanStatus');
+      expect(item).toHaveProperty('updatedAt');
+    }
+    const disabledItem = parsed.skills.find((s) => s.id === 'disabled-secret-skill');
+    expect(disabledItem).toMatchObject({
+      id: 'disabled-secret-skill',
+      enabled: false,
+      source: 'global',
+      requiresTools: ['local_mcp'],
+    });
+
+    const disabledView = dispatchSkillTool({
+      call: { id: 'tc-skill-view-disabled', name: 'skill_view', input: { skillId: 'disabled-secret-skill' } },
+      skillsRegistry: registry,
+    });
+    expect(disabledView?.isError).toBe(true);
+    expect(disabledView?.content).toContain('is disabled');
+    expect(disabledView?.content).not.toContain(secretMarker);
+
+    const enabledView = dispatchSkillTool({
+      call: { id: 'tc-skill-view-enabled', name: 'skill_view', input: { skillId: 'enabled-active-skill' } },
+      skillsRegistry: registry,
+    });
+    expect(enabledView?.isError).toBe(false);
+    expect(enabledView?.content).toContain('Full body visible only through skill_view.');
+  });
+
+  it('forwards sanitized requiresTools (including empty array to clear) in action="patch" and exposes it in schema', () => {
+    const registry = new SkillsRegistry();
+    registry.create({
+      id: 'mcp-dependent',
+      name: 'MCP Dependent',
+      summary: 'Requires MCP.',
+      content: '# MCP Dependent\nUse MCP tools.',
+      requiresTools: ['read_file'],
+    });
+
+    const patchRes = dispatchSkillTool({
+      call: {
+        id: 'tc-skill-patch-1',
+        name: 'skill_manage',
+        input: {
+          action: 'patch',
+          id: 'mcp-dependent',
+          requiresTools: [' local_mcp ', '', '   ', 123, null, 'exec_shell'],
+        },
+      },
+      skillsRegistry: registry,
+    });
+    expect(patchRes?.isError).toBe(false);
+    expect(registry.view('mcp-dependent')?.requiresTools).toEqual(['local_mcp', 'exec_shell']);
+
+    // Omitting requiresTools preserves existing array
+    const keepRes = dispatchSkillTool({
+      call: {
+        id: 'tc-skill-patch-2',
+        name: 'skill_manage',
+        input: { action: 'patch', id: 'mcp-dependent', summary: 'Updated summary' },
+      },
+      skillsRegistry: registry,
+    });
+    expect(keepRes?.isError).toBe(false);
+    expect(registry.view('mcp-dependent')?.requiresTools).toEqual(['local_mcp', 'exec_shell']);
+
+    // Passing [] clears requiresTools
+    const clearRes = dispatchSkillTool({
+      call: {
+        id: 'tc-skill-patch-3',
+        name: 'skill_manage',
+        input: { action: 'patch', id: 'mcp-dependent', requiresTools: [] },
+      },
+      skillsRegistry: registry,
+    });
+    expect(clearRes?.isError).toBe(false);
+    expect(registry.view('mcp-dependent')?.requiresTools).toEqual([]);
+
+    const skillManageSchema = buildExtendedDeviceAndStateSchemas().find((s) => s.name === 'skill_manage');
+    expect(skillManageSchema).toBeDefined();
+    const props = skillManageSchema!.inputSchema.properties as Record<string, { type?: string; items?: { type?: string } }>;
+    expect(props.requiresTools).toMatchObject({ type: 'array', items: { type: 'string' } });
+    expect(
+      validateToolCallArguments(
+        { id: 'v-req', name: 'skill_manage', input: { action: 'patch', id: 'mcp-dependent', requiresTools: ['local_mcp'] } },
+        skillManageSchema,
+      ),
+    ).toBeNull();
   });
 });
