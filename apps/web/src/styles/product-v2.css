@@ -430,7 +430,8 @@ mark.chat-find-mark { background: rgba(246, 200, 95, 0.45); color: #3b2600; padd
 :root[data-theme="dark"] .search-hit-badge { color: #f6cb6b; }
 
 .product-toast-viewport {
-  position: fixed; right: calc(18px + var(--safe-right)); top: calc(58px + var(--safe-top)); z-index: 2200;
+  position: fixed; inset: auto; right: calc(18px + var(--safe-right)); top: calc(58px + var(--safe-top)); z-index: 2200;
+  margin: 0; padding: 0; border: 0; background: transparent; color: inherit; overflow: visible;
   display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
   max-width: min(360px, calc(100vw / var(--osmat-css-zoom, 1) - 28px)); pointer-events: none;
 }
