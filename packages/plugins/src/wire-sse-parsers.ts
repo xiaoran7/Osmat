@@ -458,12 +458,17 @@ export async function parseOpenAiResponsesSse(
     return '{}';
   };
 
-  const resolvePendingItem = (itemIdRaw: unknown, outputIdxRaw: unknown): PendingResponseToolItem | undefined => {
+  const resolvePendingItem = (
+    itemIdRaw: unknown,
+    outputIdxRaw: unknown,
+    allowSingleFallback = true,
+  ): PendingResponseToolItem | undefined => {
     const idKey = nonEmptyStr(itemIdRaw);
     if (idKey && pendingItems.has(idKey)) return pendingItems.get(idKey);
     if (typeof outputIdxRaw === 'number' && pendingItems.has(`idx_${outputIdxRaw}`)) {
       return pendingItems.get(`idx_${outputIdxRaw}`);
     }
+    if (!allowSingleFallback || idKey || typeof outputIdxRaw === 'number') return undefined;
     const uniquePending = new Set(pendingItems.values());
     return uniquePending.size === 1 ? uniquePending.values().next().value : undefined;
   };
@@ -532,10 +537,7 @@ export async function parseOpenAiResponsesSse(
           const item = asRecord(resp.output[outIdx]);
           if (item?.type === 'function_call') {
             const itemId = nonEmptyStr(item.id);
-            const pending = resolvePendingItem(item.id, outIdx);
-            if (pending) {
-              for (const k of pending.keys) pendingItems.delete(k);
-            }
+            const pending = resolvePendingItem(item.id, outIdx, false);
             const cid =
               nonEmptyStr(item.call_id) ||
               pending?.callId ||
@@ -543,6 +545,10 @@ export async function parseOpenAiResponsesSse(
               itemId ||
               fallbackCallIdByIdx.get(outIdx) ||
               `call_${outIdx}`;
+            if (emittedIds.has(cid)) continue;
+            if (pending) {
+              for (const k of pending.keys) pendingItems.delete(k);
+            }
             if (itemId) callIdByItemId.set(itemId, cid);
             fallbackCallIdByIdx.set(outIdx, cid);
             emitOnce(cid, nonEmptyStr(item.name) || pending?.name || 'unknown', resolveToolArgs(item.arguments, pending));

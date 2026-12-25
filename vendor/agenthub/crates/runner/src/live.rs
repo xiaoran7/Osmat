@@ -250,8 +250,9 @@ mod tests {
         let b = subscribe();
         let before = version();
         publish();
-        assert!(a.receiver.try_recv().unwrap() > before);
-        assert!(b.receiver.try_recv().unwrap() > before);
+        // Tests running in parallel publish on the same bus.
+        assert!(a.receiver.try_iter().any(|version| version > before));
+        assert!(b.receiver.try_iter().any(|version| version > before));
     }
 
     #[test]
