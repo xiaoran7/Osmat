@@ -626,7 +626,7 @@ describe('ACP redaction, disk memory reload, and worktree refresh hardening', ()
               id: 'tc-multi-chunk',
               name: 'exec_shell',
               input: {
-                command: `node -e "process.stdout.write('{\\"target\\":\\"memory.md\\",\\"entries\\":[\\"${secretA}'); setTimeout(() => { process.stdout.write('${secretB}\\"]}\\n'); }, 60);"`,
+                command: `node -e "process.stdout.write(Buffer.from('${Buffer.from(`{"target":"memory.md","entries":["${secretA}`).toString('base64')}','base64').toString()); setTimeout(() => { process.stdout.write(Buffer.from('${Buffer.from(`${secretB}"]}\n`).toString('base64')}','base64').toString()); }, 60);"`,
               },
             }],
           });

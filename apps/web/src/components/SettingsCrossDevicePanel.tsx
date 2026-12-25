@@ -7,7 +7,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
-import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
+import { buildDeviceDisplayLabelMap, buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
 import { DEFAULT_UI_PREFS, type OsmatCrossDevicePrefs, type OsmatUiPreferences } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
@@ -144,8 +144,8 @@ export function SettingsCrossDevicePanel({
     [agentHub?.runners],
   );
   const onlineRunnerLabels = useMemo(
-    () => buildDeviceDisplayLabelMap(onlineRunners.map((r) => ({ id: r.id, name: r.deviceName }))),
-    [onlineRunners],
+    () => buildRunnerDeviceLabelMap(onlineRunners, isEn, agentHub?.verifiedLocalRunnerId),
+    [onlineRunners, agentHub?.verifiedLocalRunnerId, isEn],
   );
   const onlinePhoneLabels = useMemo(
     () => buildDeviceDisplayLabelMap(onlinePhones.map((p) => ({ id: p.id, name: p.name }))),

@@ -361,8 +361,8 @@ describe('Desktop local-direct readback, receipt reconciliation, has_more, and A
     // 5. fetchLocalSessionDetailFallback populates commands from receipt buffer
     const detail = await client.fetchLocalSessionDetailFallback(runnerId, 'hub-rec');
     expect(detail.status).toBe(200);
-    const commands = detail.body.commands as Array<Record<string, unknown>>;
-    expect(commands.map((c) => [c.client_cmd_id, c.status])).toEqual([
+    const commands = detail.body.commands as Array<{ command: { client_cmd_id: string }; receipt: { status: string } }>;
+    expect(commands.map((c) => [c.command.client_cmd_id, c.receipt.status])).toEqual([
       ['cmd-acc', 'accepted'],
       ['cmd-rej', 'rejected'],
       ['cmd-indet', 'accepted'],
@@ -488,8 +488,8 @@ describe('Desktop local-direct readback, receipt reconciliation, has_more, and A
 
     // The mid-POST abort was recorded as indeterminate in the receipt buffer
     const detail = await localDirect.fetchLocalSessionDetailFallback(LOCAL_UNBOUND_RUNNER_ID, 'hub-hang');
-    const cmds = detail.body.commands as Array<Record<string, unknown>>;
-    expect(cmds.some((c) => c.client_cmd_id === abortedCmdId && c.status === 'indeterminate')).toBe(true);
+    const cmds = detail.body.commands as Array<{ command: { client_cmd_id: string }; receipt: { status: string } }>;
+    expect(cmds.some((c) => c.command.client_cmd_id === abortedCmdId && c.receipt.status === 'indeterminate')).toBe(true);
 
     // 4. fetchLocalEventsFallback honors pre-send and mid-flight AbortSignal promptly
     const evPreAc = new AbortController();

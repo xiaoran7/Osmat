@@ -107,15 +107,29 @@ async function controlCommand(
   return { binding, confirmedAt };
 }
 
+export type ConfirmedControlSession = RemoteSessionInfo & { confirmedAt: number };
+
 export async function releaseSessionControl(
-  session: RemoteSessionInfo, signal: AbortSignal, progress: (phase: ControlProgress) => void,
+  session: RemoteSessionInfo,
+  signal: AbortSignal,
+  progress: (phase: ControlProgress) => void,
+  onIntermediateBinding?: (binding: ConfirmedControlSession) => void,
 ) {
   const unknown = '尚未确认释放结果，请刷新会话查看控制权';
   const result = await controlCommand(session, { action: 'release_control' }, signal, progress);
   if (typeof result === 'string') throw Error(result === 'command_outcome_unknown' ? unknown : formatRemoteErrorCode(result));
   let { binding, confirmedAt } = result;
   // Codex clears control_connected on unsubscribe, before the thread actually closes.
-  if (binding.execution_state === 'releasing_control') progress('settling');
+  if (binding.execution_state === 'releasing_control') {
+    onIntermediateBinding?.({
+      ...session,
+      controlConnected: false,
+      executionState: 'releasing_control',
+      currentTurnId: binding.current_turn_id,
+      confirmedAt,
+    });
+    progress('settling');
+  }
   while (binding.execution_state === 'releasing_control') {
     await pause(1_500, signal);
     let detail;
