@@ -430,6 +430,7 @@ export interface ExtendedHostToolHandlers {
     query: string;
     subPath?: string;
     maxResults?: number;
+    signal?: AbortSignal;
   }) => Promise<{ ok: boolean; query: string; hits: SymbolSearchHit[]; truncated?: boolean; error?: string }>;
   execTermux?: (request: TerminalExecRequest) => Promise<TerminalExecResult>;
   phoneScreenLaunch?: (params: {

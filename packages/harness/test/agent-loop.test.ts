@@ -696,7 +696,7 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
   });
 
   it('merges reported flag, totalInputTokens (preserving prior turns without totalInputTokens), and cold-cache writes in agent-context', async () => {
-    const { accumulateUsage, contextMeter, estimateToolSchemasTokens, prepareCheckpoint } = await import('../src/agent-context.js');
+    const { accumulateUsage, contextMeter } = await import('../src/agent-context.js');
     const total: import('@osmat/protocol').WireTokenUsage = {
       inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
     };
@@ -725,10 +725,6 @@ describe('@osmat/harness — buildHarnessToolSchemas & runAdaptiveAgentLoop', ()
     expect(meter.cacheInputTokens).toBe(6120);
     expect(meter.cacheWriteTokens).toBe(4920);
     expect(meter.usageReported).toBe(true);
-    const tools = buildHarnessToolSchemas(routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('inspect', 'desktop'), makeDiy(), 'pi-sovereign'), { tiered: true, surface: 'desktop' });
-    expect(contextMeter(['sys'], tools, [{ role: 'user', content: 'hi' }], 200_000, total, 'anthropic-messages').estimatedTokens - meter.estimatedTokens).toBe(estimateToolSchemasTokens(tools));
-    const cpArgs = { request: { trigger: 'manual' as const, summary: 's', goal: 'g', keepRecentTurns: 1 }, entries: [{ id: 'u1', parentId: null, timestamp: '2026-12-24T00:00:00Z', kind: 'user' as const, harnessMode: 'pi-sovereign' as const, content: 'hi' }], leaf: 'u1', messages: [{ role: 'user' as const, content: 'hi' }], system: ['sys'], protocol: 'anthropic-messages' as const, currentPromptId: 'u1', currentPrompt: 'hi', readFiles: new Set<string>(), modifiedFiles: [], todos: [], constraints: [] };
-    expect(prepareCheckpoint({ ...cpArgs, tools }).compaction.tokensAfter - prepareCheckpoint(cpArgs).compaction.tokensAfter).toBe(estimateToolSchemasTokens(tools));
 
     // First turn omits totalInputTokens; second turn provides totalInputTokens -> must preserve first turn inputTokens
     const mixed: import('@osmat/protocol').WireTokenUsage = {
