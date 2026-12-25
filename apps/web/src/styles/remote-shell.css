@@ -156,13 +156,15 @@
 .remote-attention-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .remote-attention-title { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; color: var(--remote-secondary); }
 .remote-attention-count { font-size: 11.5px; font-weight: 600; color: var(--cds-clay-ink); font-variant-numeric: tabular-nums; }
-.remote-attention-item { display: flex; flex-direction: column; gap: 6px; padding: 8px 9px; border-radius: 10px; background: var(--cds-surface-1); border: 1px solid var(--remote-line); }
+.remote-attention-item { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 8px 9px; border-radius: 10px; background: var(--cds-surface-1); border: 1px solid var(--remote-line); }
+.remote-attention-item-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
 .remote-attention-item-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 600; color: var(--remote-ink); line-height: 1.35; }
 .remote-attention-item-desc {
   font-size: 11.5px; color: var(--remote-secondary); line-height: 1.45;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
-.remote-attention-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.remote-attention-item .ah-opt-failed { font-size: 11.5px; line-height: 1.4; overflow-wrap: anywhere; }
+.remote-attention-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px; }
 .remote-attention-approve, .remote-attention-decline {
   min-height: 30px; padding: 0 10px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer;
   transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;

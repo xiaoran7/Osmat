@@ -1,6 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { listNativeApprovals, type NativeApprovalMap } from '../src/state/nativeApprovalStore';
 import type { PersistentChatSession } from '@osmat/protocol';
 import { getStreamingDeltaSnapshot } from '../src/state/ephemeralStores';
 import { fetchProductBootstrap } from '../src/state/productApiClient';
@@ -80,7 +81,7 @@ function makeSession(sessionId: string): PersistentChatSession {
 
 function createHarness(connectionMode: ConnectionRuntimeMode, sessionId: string, queuedText?: string) {
   let sessionsState: PersistentChatSession[] = [makeSession(sessionId)];
-  let pendingApprovalState: PendingRuntimeApproval | null = null;
+  let approvalMap: NativeApprovalMap = {};
   let streamingRunState: ActiveStreamingRun | null = null;
   const queuedItem: QueuedFollowUpItem | null = queuedText
     ? { id: 'q-1', sessionId, text: queuedText, createdAt: '2026-12-23T00:01:00Z' }
@@ -109,9 +110,10 @@ function createHarness(connectionMode: ConnectionRuntimeMode, sessionId: string,
     imagesByScopeRef: { current: {} },
     clearQuotes: vi.fn(),
     clearImageAttachments: vi.fn(),
-    pendingApproval: pendingApprovalState,
-    setPendingApproval: (updater) => {
-      pendingApprovalState = typeof updater === 'function' ? updater(pendingApprovalState) : updater;
+    pendingApproval: null,
+    pendingApprovals: [],
+    setPendingApprovals: (updater) => {
+      approvalMap = typeof updater === 'function' ? updater(approvalMap) : updater;
     },
     setActivePageState: vi.fn(),
     setSessions: (updater) => {
@@ -158,7 +160,7 @@ function createHarness(connectionMode: ConnectionRuntimeMode, sessionId: string,
     pushToast,
     sendPromptMock,
     getSessions: () => sessionsState,
-    getPendingApproval: () => pendingApprovalState,
+    getPendingApproval: (): PendingRuntimeApproval | null => listNativeApprovals(approvalMap)[0] ?? null,
     getStreamingRun: () => streamingRunState,
     getQueued: () => queuedBySessionRef.current[sessionId] ?? [],
   };

@@ -653,6 +653,15 @@ class LoopbackControlServerTest {
                 assertEquals("sk-keep-via-http-9999", store.getGatewayConfig().apiKey)
                 assertEquals(200, rawSocketHttp(port, "POST", "/v1/config", body = """{"clearApiKey":true}""").first)
                 assertEquals("", store.getGatewayConfig().apiKey)
+
+                // 6. Combined save returns the new AgentHub state, and strips credentials embedded in profile URLs
+                val combined = rawSocketHttp(
+                    port, "POST", "/v1/config",
+                    body = """{"agentHubBaseUrl":"https://hub.example.com","agentHubToken":"hub-token-123456","modelProfiles":[{"id":"p1","baseUrl":"https://user:hunter2@api.example.com"}],"activeModelProfileId":"p1"}""",
+                )
+                assertEquals(200, combined.first)
+                assertTrue(combined.second.contains("https://hub.example.com"))
+                assertFalse(combined.second.contains("hunter2"))
             }
         } finally {
             tempRoot.deleteRecursively()
@@ -669,6 +678,40 @@ class LoopbackControlServerTest {
             val rawResp = sock.getInputStream().readBytes().toString(StandardCharsets.UTF_8)
             val code = rawResp.lineSequence().firstOrNull()?.split(' ')?.getOrNull(1)?.toIntOrNull() ?: 0
             return code to rawResp.substringAfter("\r\n\r\n", "")
+        }
+    }
+
+    @Test
+    fun configSave_keepsAgentHubLoginWhenModelSettingsAreTemporarilyUnreadable() {
+        val tempRoot = Files.createTempDirectory("osmat-config-outage").toFile()
+        try {
+            val key = SecureConfigStore.generateJvmTestKey()
+            val backingMap = LinkedHashMap<String, String>()
+            SecureConfigStore({ key }, null, backingMap, tempRoot).apply {
+                saveGatewayConfig(apiBaseUrl = "https://api.example.com", apiKey = "sk-existing")
+                saveAgentHubConfig(baseUrl = "https://hub.example.com", token = "hub-token-123456")
+            }
+            val outage = java.util.concurrent.atomic.AtomicBoolean(false)
+            val store = SecureConfigStore(
+                keyProvider = { if (outage.get()) throw java.security.ProviderException("keystore daemon down") else key },
+                keyResetter = null,
+                backingMap = backingMap,
+                storageDir = tempRoot,
+            )
+            LoopbackControlServer(
+                requestedPort = 0,
+                configStore = store,
+                posixShell = EmbeddedPosixShell(workspaceRoot = File(tempRoot, "ws")),
+            ).use { server ->
+                val port = server.start()
+                outage.set(true)
+                val (status, _) = rawSocketHttp(port, "POST", "/v1/config", body = """{"clearAgentHubAuth":true}""")
+                assertEquals(500, status)
+                outage.set(false)
+                assertEquals("hub-token-123456", store.getAgentHubConfig().token)
+            }
+        } finally {
+            tempRoot.deleteRecursively()
         }
     }
 

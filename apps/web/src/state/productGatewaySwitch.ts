@@ -11,7 +11,7 @@ import type {
   SkillDocument, WorkspaceDirectoryEntry,
 } from '@osmat/protocol';
 import type {
-  ActiveStreamingRun, OsmatHomeMetadata, PendingRuntimeApproval, ProductSettingsState,
+  ActiveStreamingRun, OsmatHomeMetadata, ProductSettingsState,
   QueuedFollowUpItem,
 } from '../types/product';
 import { clearBootstrapSwrSnapshot } from './productAndroidBridge';
@@ -35,7 +35,7 @@ export interface GatewaySwitchResetDeps {
   activeRunSettledRef: MutableRefObject<Promise<void> | null>;
   queuedBySessionRef: MutableRefObject<Record<string, QueuedFollowUpItem[]>>;
   setQueuedBySession: Dispatch<SetStateAction<Record<string, QueuedFollowUpItem[]>>>;
-  setPendingApproval: Dispatch<SetStateAction<PendingRuntimeApproval | null>>;
+  clearAllApprovals: () => void;
   selectSessionAbortRef: MutableRefObject<AbortController | null>;
   selectSessionSeqRef: MutableRefObject<number>;
   promptCompileSeqRef: MutableRefObject<number>;
@@ -88,7 +88,7 @@ export function resetStateForGatewaySwitch(deps: GatewaySwitchResetDeps, url: st
   // 2. Clear queued prompts, pending approvals, and per-session token usage caches.
   deps.queuedBySessionRef.current = {};
   deps.setQueuedBySession({});
-  deps.setPendingApproval(null);
+  deps.clearAllApprovals();
   lastUsageBySession.clear();
   lastTurnUsageBySession.clear();
 

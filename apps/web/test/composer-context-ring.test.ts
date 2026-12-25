@@ -369,7 +369,7 @@ describe('ComposerContextRing fold/compaction math and usage separation', () => 
       setLastRunAborted: () => {},
       setCheckpoints: () => {},
       setCompiledPrompt,
-      setPendingApproval: () => {},
+      setPendingApprovals: () => {},
       pushToast: () => {},
     };
 

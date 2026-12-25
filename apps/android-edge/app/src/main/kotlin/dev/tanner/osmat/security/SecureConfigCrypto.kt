@@ -66,8 +66,10 @@ internal object SecureConfigCrypto {
         val parts = envelope.split(':')
         require(parts.size == 3 && parts[0] == "v1") { "Malformed AES-GCM envelope" }
         val dec = Base64.getUrlDecoder()
+        val iv = dec.decode(parts[1])
+        require(iv.isNotEmpty()) { "Malformed AES-GCM envelope" }
         val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, dec.decode(parts[1])))
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
         cipher.updateAAD(aad.toByteArray(StandardCharsets.UTF_8))
         return String(cipher.doFinal(dec.decode(parts[2])), StandardCharsets.UTF_8)
     }

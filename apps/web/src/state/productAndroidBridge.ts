@@ -615,6 +615,8 @@ export function buildAndroidConfigUpdatePayload(
     defaultModel: nextLocal.defaultModelId,
     startInstruction: nextLocal.startInstruction,
     ...(typeof restPatch.agentHubBaseUrl === 'string' ? { agentHubBaseUrl: restPatch.agentHubBaseUrl } : {}),
+    ...(Array.isArray(restPatch.modelProfiles) ? { modelProfiles: restPatch.modelProfiles } : {}),
+    ...(typeof restPatch.activeModelProfileId === 'string' ? { activeModelProfileId: restPatch.activeModelProfileId } : {}),
   };
   if (clearUpstreamApiKey) {
     payload.clearApiKey = true;

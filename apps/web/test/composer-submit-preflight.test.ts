@@ -346,7 +346,7 @@ describe('Local Welcome sendPrompt transactional rollback & acceptance timing', 
       clearQuotes,
       clearImageAttachments,
       pendingApproval: null,
-      setPendingApproval: vi.fn(),
+      setPendingApprovals: vi.fn(),
       setActivePageState: vi.fn(),
       setSessions: (updater) => {
         sessionsState = typeof updater === 'function' ? updater(sessionsState) : updater;
