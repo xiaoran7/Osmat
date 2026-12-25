@@ -8,9 +8,12 @@
 
 const MEMORY_MANAGE_TOOL_RE = /^(?:extra__)?memory_manage(?:__[a-z0-9_-]+)?$/i;
 const TRUNCATED_MEMORY_MARKER_RE =
-  /(?:\\*"target\\*"\s*:\s*\\*"(?:MEMORY|USER)\.md\\*"|\\*"(?:memoryMd|userMd|memories|memoryName|memoryBody)\\*"\s*:)/;
+  /(?:\\*"target\\*"\s*:\s*\\*"(?:MEMORY|USER)\.md\\*"|\\*"(?:memoryMd|userMd|memories|memoryEntries|userEntries|memoryName|memoryBody)\\*"\s*:|\\*"redacted\\*"\s*:\s*true\b)/;
 const TRUNCATED_TARGET_RE = /\\*"target\\*"\s*:\s*\\*"(MEMORY\.md|USER\.md)\\*"/;
-const ALREADY_REDACTED_RAW_RE = /^\s*\{\s*"redacted"\s*:\s*true\b/;
+const ALLOWED_REDACTED_ENVELOPE_KEYS = new Set(['redacted', 'name', 'summary', 'view']);
+const SAFE_MEMORY_ACTION_RE = /^(?:read|add|patch|remove|list|search|update|delete|clear)$/i;
+const TRUSTED_REDACTED_SUMMARY_RE =
+  /^Private memory(?: (?:(?:read|add|patch|remove|list|search|update|delete|clear) )?\((?:(?:ok|failed)(?:, \d+ entries)?|\d+ (?:items|entries))(?:, body redacted)?\)| (?:(?:read|add|patch|remove|list|search|update|delete|clear) )?\(body redacted\)| (?:output|call) redacted by default)$/;
 const MAX_REDACTION_SCAN_DEPTH = 4;
 export const DEFAULT_MEMORY_VIEW_ENTRYPOINT = 'GET /v1/memory';
 
@@ -38,18 +41,68 @@ function tryParseJsonValue(raw: string | undefined): unknown {
   }
 }
 
-function isRedactedEnvelopeRecord(parsed: Record<string, unknown>): boolean {
+function resolveDefaultMemoryName(toolName: string | undefined): string {
+  const cleanTool = (toolName ?? '').trim();
+  return cleanTool && !MEMORY_MANAGE_TOOL_RE.test(cleanTool)
+    ? sanitizeShortLabel(cleanTool, 'MEMORY.md', 80)
+    : 'MEMORY.md';
+}
+
+function normalizeKnownMemoryTarget(raw: unknown): 'MEMORY.md' | 'USER.md' | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'memory.md' || lower === 'memory') return 'MEMORY.md';
+  if (lower === 'user.md' || lower === 'user') return 'USER.md';
+  return undefined;
+}
+
+function isTrustedEnvelopeName(raw: unknown, defaultName: string): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  return trimmed === 'MEMORY.md' || trimmed === 'USER.md' || trimmed === defaultName;
+}
+
+function isRedactedEnvelopeRecord(parsed: Record<string, unknown>, defaultName = 'MEMORY.md'): boolean {
+  const keys = Object.keys(parsed);
+  if (keys.length !== ALLOWED_REDACTED_ENVELOPE_KEYS.size) return false;
+  for (const key of keys) {
+    if (!ALLOWED_REDACTED_ENVELOPE_KEYS.has(key)) return false;
+  }
   return (
     parsed.redacted === true &&
-    typeof parsed.name === 'string' &&
-    typeof parsed.view === 'string'
+    isTrustedEnvelopeName(parsed.name, defaultName) &&
+    typeof parsed.summary === 'string' &&
+    TRUSTED_REDACTED_SUMMARY_RE.test(parsed.summary.trim()) &&
+    typeof parsed.view === 'string' &&
+    parsed.view.trim() === DEFAULT_MEMORY_VIEW_ENTRYPOINT
   );
 }
 
+function rebuildTrustedRedactedEnvelope(
+  parsed: Record<string, unknown>,
+  defaultName: string,
+): RedactedMemoryEnvelope {
+  const knownTarget = normalizeKnownMemoryTarget(parsed.name);
+  const name =
+    knownTarget ??
+    (typeof parsed.name === 'string' && parsed.name.trim() === defaultName ? defaultName : defaultName);
+  const summary =
+    typeof parsed.summary === 'string' && TRUSTED_REDACTED_SUMMARY_RE.test(parsed.summary.trim())
+      ? parsed.summary.trim()
+      : 'Private memory output redacted by default';
+  return {
+    redacted: true,
+    name,
+    summary,
+    view: DEFAULT_MEMORY_VIEW_ENTRYPOINT,
+  };
+}
+
 function hasDirectMemoryMarker(rec: Record<string, unknown>): boolean {
+  if (rec.redacted === true) return true;
   if (rec.target === 'MEMORY.md' || rec.target === 'USER.md') return true;
   if (typeof rec.memoryMd === 'string' || typeof rec.userMd === 'string') return true;
-  if (Array.isArray(rec.memories)) return true;
+  if (Array.isArray(rec.memories) || Array.isArray(rec.memoryEntries) || Array.isArray(rec.userEntries)) return true;
   if (typeof rec.memoryName === 'string' || typeof rec.memoryBody === 'string') return true;
   return false;
 }
@@ -57,7 +110,7 @@ function hasDirectMemoryMarker(rec: Record<string, unknown>): boolean {
 function hasTruncatedMemoryMarker(rawText: string | undefined): boolean {
   if (!rawText) return false;
   const trimmed = rawText.trim();
-  if (!trimmed || ALREADY_REDACTED_RAW_RE.test(trimmed)) return false;
+  if (!trimmed) return false;
   return TRUNCATED_MEMORY_MARKER_RE.test(trimmed);
 }
 
@@ -106,7 +159,7 @@ function scanMemoryBearingRecord(
     return null;
   }
   const rec = asRecord(val);
-  if (!rec || isRedactedEnvelopeRecord(rec)) return null;
+  if (!rec) return null;
   if (hasDirectMemoryMarker(rec)) return rec;
   const children = Object.values(rec);
   if (children.length === 0) return null;
@@ -121,7 +174,9 @@ function scanMemoryBearingRecord(
   return null;
 }
 
-function findMemoryBearingRecord(val: unknown): Record<string, unknown> | null {
+function findMemoryBearingRecord(val: unknown, defaultName = 'MEMORY.md'): Record<string, unknown> | null {
+  const topRec = asRecord(val);
+  if (topRec && isRedactedEnvelopeRecord(topRec, defaultName)) return null;
   const state = { depthExceeded: false };
   const found = scanMemoryBearingRecord(val, 0, state);
   if (found) return found;
@@ -136,13 +191,16 @@ function findMemoryBearingRecord(val: unknown): Record<string, unknown> | null {
   return null;
 }
 
-function findMemoryBearingRecordFromRaw(rawText: string | undefined): {
+function findMemoryBearingRecordFromRaw(
+  rawText: string | undefined,
+  defaultName = 'MEMORY.md',
+): {
   topRecord: Record<string, unknown> | null;
   memoryRecord: Record<string, unknown> | null;
 } {
   const parsedValue = tryParseJsonValue(rawText);
   const topRecord = asRecord(parsedValue);
-  if (topRecord && isRedactedEnvelopeRecord(topRecord)) {
+  if (topRecord && isRedactedEnvelopeRecord(topRecord, defaultName)) {
     return { topRecord, memoryRecord: null };
   }
   if (parsedValue !== null) {
@@ -181,32 +239,34 @@ export function buildRedactedMemoryEnvelope(
   toolName: string | undefined,
   rawTextOrRecord: string | Record<string, unknown> | undefined,
 ): RedactedMemoryEnvelope {
+  const defaultName = resolveDefaultMemoryName(toolName);
   const rawString = typeof rawTextOrRecord === 'string' ? rawTextOrRecord : undefined;
-  const fromRaw = rawString !== undefined ? findMemoryBearingRecordFromRaw(rawString) : null;
+  const fromRaw = rawString !== undefined ? findMemoryBearingRecordFromRaw(rawString, defaultName) : null;
+  if (fromRaw?.topRecord && isRedactedEnvelopeRecord(fromRaw.topRecord, defaultName)) {
+    return rebuildTrustedRedactedEnvelope(fromRaw.topRecord, defaultName);
+  }
+  const directRec = rawString === undefined ? asRecord(rawTextOrRecord) : null;
+  if (directRec && isRedactedEnvelopeRecord(directRec, defaultName)) {
+    return rebuildTrustedRedactedEnvelope(directRec, defaultName);
+  }
   const parsed = fromRaw
     ? (fromRaw.memoryRecord ?? fromRaw.topRecord)
-    : ((rawTextOrRecord !== undefined ? findMemoryBearingRecord(rawTextOrRecord) : null) ?? asRecord(rawTextOrRecord));
+    : ((rawTextOrRecord !== undefined ? findMemoryBearingRecord(rawTextOrRecord, defaultName) : null) ?? directRec);
 
-  const cleanTool = (toolName ?? '').trim();
-  const defaultName =
-    cleanTool && !MEMORY_MANAGE_TOOL_RE.test(cleanTool)
-      ? sanitizeShortLabel(cleanTool, 'MEMORY.md', 80)
-      : 'MEMORY.md';
-  const name = sanitizeShortLabel(
-    parsed?.target ?? parsed?.memoryName ?? parsed?.name ?? parsed?.title ?? extractTruncatedTarget(rawString),
-    defaultName,
-    80,
-  );
+  const name =
+    normalizeKnownMemoryTarget(parsed?.target) ??
+    normalizeKnownMemoryTarget(parsed?.name) ??
+    normalizeKnownMemoryTarget(extractTruncatedTarget(rawString)) ??
+    defaultName;
 
-  let summary = '';
-  if (typeof parsed?.summary === 'string' && parsed.summary.trim()) {
-    summary = sanitizeShortLabel(parsed.summary, 'Private memory redacted', 120);
-  } else if (Array.isArray(parsed?.memories)) {
+  let summary = 'Private memory output redacted by default';
+  if (Array.isArray(parsed?.memories)) {
     summary = `Private memory (${parsed.memories.length} items, body redacted)`;
   } else {
-    const action = typeof parsed?.action === 'string' ? parsed.action.trim() : '';
+    const rawAction = typeof parsed?.action === 'string' ? parsed.action.trim() : '';
+    const action = SAFE_MEMORY_ACTION_RE.test(rawAction) ? rawAction.toLowerCase() : '';
     const count =
-      typeof parsed?.count === 'number' && Number.isFinite(parsed.count)
+      typeof parsed?.count === 'number' && Number.isInteger(parsed.count) && parsed.count >= 0
         ? parsed.count
         : Array.isArray(parsed?.entries)
           ? parsed.entries.length
@@ -218,17 +278,10 @@ export function buildRedactedMemoryEnvelope(
       summary = `Private memory ${action} (${statusLabel}, body redacted)`;
     } else if (count !== undefined) {
       summary = `Private memory (${count} entries, body redacted)`;
-    } else {
-      summary = 'Private memory output redacted by default';
     }
   }
 
-  const view =
-    typeof parsed?.view === 'string' && parsed.view.trim()
-      ? sanitizeShortLabel(parsed.view, DEFAULT_MEMORY_VIEW_ENTRYPOINT, 160)
-      : DEFAULT_MEMORY_VIEW_ENTRYPOINT;
-
-  return { redacted: true, name, summary, view };
+  return { redacted: true, name, summary, view: DEFAULT_MEMORY_VIEW_ENTRYPOINT };
 }
 
 export function formatToolContentForAcp(
@@ -236,8 +289,11 @@ export function formatToolContentForAcp(
   rawText: string | undefined,
 ): string {
   const text = typeof rawText === 'string' ? rawText : '';
-  const { topRecord, memoryRecord } = findMemoryBearingRecordFromRaw(text);
-  if (topRecord && isRedactedEnvelopeRecord(topRecord)) return text;
+  const defaultName = resolveDefaultMemoryName(toolName);
+  const { topRecord, memoryRecord } = findMemoryBearingRecordFromRaw(text, defaultName);
+  if (topRecord && isRedactedEnvelopeRecord(topRecord, defaultName)) {
+    return JSON.stringify(rebuildTrustedRedactedEnvelope(topRecord, defaultName));
+  }
   if (!isMemoryToolName(toolName) && !memoryRecord) return text;
   return JSON.stringify(buildRedactedMemoryEnvelope(toolName, text));
 }
@@ -246,11 +302,16 @@ export function redactMemoryToolInput(
   toolName: string | undefined,
   input: unknown,
 ): unknown {
-  const memRec = findMemoryBearingRecord(input);
+  const defaultName = resolveDefaultMemoryName(toolName);
+  const topRec = asRecord(input);
+  if (topRec && isRedactedEnvelopeRecord(topRec, defaultName)) {
+    return rebuildTrustedRedactedEnvelope(topRec, defaultName);
+  }
+  const memRec = findMemoryBearingRecord(input, defaultName);
   if (!isMemoryToolName(toolName) && !memRec) {
     return input;
   }
-  return buildRedactedMemoryEnvelope(toolName, memRec ?? asRecord(input) ?? undefined);
+  return buildRedactedMemoryEnvelope(toolName, memRec ?? topRec ?? undefined);
 }
 
 /**
@@ -259,9 +320,11 @@ export function redactMemoryToolInput(
  */
 export function buildAcpBridgeRedactionSnippet(): string {
   return `const MEMORY_MANAGE_TOOL_RE = /^(?:extra__)?memory_manage(?:__[a-z0-9_-]+)?$/i;
-const TRUNCATED_MEMORY_MARKER_RE = /(?:\\\\*"target\\\\*"\\s*:\\s*\\\\*"(?:MEMORY|USER)\\.md\\\\*"|\\\\*"(?:memoryMd|userMd|memories|memoryName|memoryBody)\\\\*"\\s*:)/;
+const TRUNCATED_MEMORY_MARKER_RE = /(?:\\\\*"target\\\\*"\\s*:\\s*\\\\*"(?:MEMORY|USER)\\.md\\\\*"|\\\\*"(?:memoryMd|userMd|memories|memoryEntries|userEntries|memoryName|memoryBody)\\\\*"\\s*:|\\\\*"redacted\\\\*"\\s*:\\s*true\\b)/;
 const TRUNCATED_TARGET_RE = /\\\\*"target\\\\*"\\s*:\\s*\\\\*"(MEMORY\\.md|USER\\.md)\\\\*"/;
-const ALREADY_REDACTED_RAW_RE = /^\\s*\\{\\s*"redacted"\\s*:\\s*true\\b/;
+const ALLOWED_REDACTED_ENVELOPE_KEYS = new Set(['redacted', 'name', 'summary', 'view']);
+const SAFE_MEMORY_ACTION_RE = /^(?:read|add|patch|remove|list|search|update|delete|clear)$/i;
+const TRUSTED_REDACTED_SUMMARY_RE = /^Private memory(?: (?:(?:read|add|patch|remove|list|search|update|delete|clear) )?\\((?:(?:ok|failed)(?:, \\d+ entries)?|\\d+ (?:items|entries))(?:, body redacted)?\\)| (?:(?:read|add|patch|remove|list|search|update|delete|clear) )?\\(body redacted\\)| (?:output|call) redacted by default)$/;
 const MAX_REDACTION_SCAN_DEPTH = 4;
 const DEFAULT_MEMORY_VIEW = 'GET /v1/memory';
 
@@ -282,22 +345,60 @@ function tryParseJsonValue(raw) {
   }
 }
 
-function isRedactedEnvelope(obj) {
-  return Boolean(obj && typeof obj === 'object' && !Array.isArray(obj) && obj.redacted === true && typeof obj.name === 'string' && typeof obj.view === 'string');
+function normalizeKnownMemoryTarget(raw) {
+  if (typeof raw !== 'string') return undefined;
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'memory.md' || lower === 'memory') return 'MEMORY.md';
+  if (lower === 'user.md' || lower === 'user') return 'USER.md';
+  return undefined;
+}
+
+function isTrustedEnvelopeName(raw, defaultName) {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  return trimmed === 'MEMORY.md' || trimmed === 'USER.md' || trimmed === defaultName;
+}
+
+function isRedactedEnvelope(obj, defaultName = 'MEMORY.md') {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  const keys = Object.keys(obj);
+  if (keys.length !== ALLOWED_REDACTED_ENVELOPE_KEYS.size) return false;
+  for (const key of keys) {
+    if (!ALLOWED_REDACTED_ENVELOPE_KEYS.has(key)) return false;
+  }
+  return Boolean(
+    obj.redacted === true &&
+    isTrustedEnvelopeName(obj.name, defaultName) &&
+    typeof obj.summary === 'string' &&
+    TRUSTED_REDACTED_SUMMARY_RE.test(obj.summary.trim()) &&
+    typeof obj.view === 'string' &&
+    obj.view.trim() === DEFAULT_MEMORY_VIEW,
+  );
+}
+
+function rebuildTrustedRedactedEnvelope(obj, defaultName) {
+  const knownTarget = normalizeKnownMemoryTarget(obj.name);
+  const name = knownTarget || (typeof obj.name === 'string' && obj.name.trim() === defaultName ? defaultName : defaultName);
+  const summary = typeof obj.summary === 'string' && TRUSTED_REDACTED_SUMMARY_RE.test(obj.summary.trim())
+    ? obj.summary.trim()
+    : 'Private memory output redacted by default';
+  return { redacted: true, name, summary, view: DEFAULT_MEMORY_VIEW };
 }
 
 function hasDirectMemoryMarker(obj) {
   return Boolean(
+    obj.redacted === true ||
     obj.target === 'MEMORY.md' || obj.target === 'USER.md' ||
     typeof obj.memoryMd === 'string' || typeof obj.userMd === 'string' ||
-    Array.isArray(obj.memories) || typeof obj.memoryName === 'string' || typeof obj.memoryBody === 'string',
+    Array.isArray(obj.memories) || Array.isArray(obj.memoryEntries) || Array.isArray(obj.userEntries) ||
+    typeof obj.memoryName === 'string' || typeof obj.memoryBody === 'string',
   );
 }
 
 function hasTruncatedMemoryMarker(raw) {
   if (typeof raw !== 'string') return false;
   const trimmed = raw.trim();
-  if (!trimmed || ALREADY_REDACTED_RAW_RE.test(trimmed)) return false;
+  if (!trimmed) return false;
   return TRUNCATED_MEMORY_MARKER_RE.test(trimmed);
 }
 
@@ -341,7 +442,7 @@ function scanMemoryBearingRecord(val, depth = 0, state = { depthExceeded: false 
     }
     return null;
   }
-  if (typeof val !== 'object' || isRedactedEnvelope(val)) return null;
+  if (typeof val !== 'object') return null;
   if (hasDirectMemoryMarker(val)) return val;
   const children = Object.values(val);
   if (children.length === 0) return null;
@@ -358,27 +459,32 @@ function scanMemoryBearingRecord(val, depth = 0, state = { depthExceeded: false 
 
 function formatToolContentForAcp(toolName, rawText) {
   const text = typeof rawText === 'string' ? rawText : '';
-  const parsedVal = tryParseJsonValue(text);
-  const topObj = parsedVal && typeof parsedVal === 'object' && !Array.isArray(parsedVal) ? parsedVal : null;
-  if (isRedactedEnvelope(topObj)) return text;
   const cleanName = typeof toolName === 'string' ? toolName.trim() : '';
   const isMemTool = Boolean(cleanName && MEMORY_MANAGE_TOOL_RE.test(cleanName));
+  const defaultName = cleanName && !isMemTool ? sanitizeShortLabel(cleanName, 'MEMORY.md', 80) : 'MEMORY.md';
+  const parsedVal = tryParseJsonValue(text);
+  const topObj = parsedVal && typeof parsedVal === 'object' && !Array.isArray(parsedVal) ? parsedVal : null;
+  if (isRedactedEnvelope(topObj, defaultName)) {
+    return JSON.stringify(rebuildTrustedRedactedEnvelope(topObj, defaultName));
+  }
   const scanState = { depthExceeded: false };
   const memRec = parsedVal !== null
     ? (scanMemoryBearingRecord(parsedVal, 0, scanState) || (scanState.depthExceeded ? buildResidualMemoryMarkerRecord(text) : null))
     : buildResidualMemoryMarkerRecord(text);
   if (!isMemTool && !memRec) return text;
   const src = memRec || topObj;
-  const defaultName = cleanName && !isMemTool ? sanitizeShortLabel(cleanName, 'MEMORY.md', 80) : 'MEMORY.md';
-  const name = sanitizeShortLabel(src?.target ?? src?.memoryName ?? src?.name ?? src?.title ?? extractTruncatedTarget(text), defaultName, 80);
+  const name =
+    normalizeKnownMemoryTarget(src?.target) ||
+    normalizeKnownMemoryTarget(src?.name) ||
+    normalizeKnownMemoryTarget(extractTruncatedTarget(text)) ||
+    defaultName;
   let summary = 'Private memory output redacted by default';
-  if (typeof src?.summary === 'string' && src.summary.trim()) {
-    summary = sanitizeShortLabel(src.summary, 'Private memory redacted', 120);
-  } else if (Array.isArray(src?.memories)) {
+  if (Array.isArray(src?.memories)) {
     summary = 'Private memory (' + src.memories.length + ' items, body redacted)';
   } else {
-    const action = typeof src?.action === 'string' ? src.action.trim() : '';
-    const count = typeof src?.count === 'number' && Number.isFinite(src.count)
+    const rawAction = typeof src?.action === 'string' ? src.action.trim() : '';
+    const action = SAFE_MEMORY_ACTION_RE.test(rawAction) ? rawAction.toLowerCase() : '';
+    const count = typeof src?.count === 'number' && Number.isInteger(src.count) && src.count >= 0
       ? src.count
       : Array.isArray(src?.entries) ? src.entries.length : undefined;
     const statusLabel = src?.ok === false ? 'failed' : 'ok';
@@ -386,9 +492,6 @@ function formatToolContentForAcp(toolName, rawText) {
     else if (action) summary = 'Private memory ' + action + ' (' + statusLabel + ', body redacted)';
     else if (count !== undefined) summary = 'Private memory (' + count + ' entries, body redacted)';
   }
-  const view = typeof src?.view === 'string' && src.view.trim()
-    ? sanitizeShortLabel(src.view, DEFAULT_MEMORY_VIEW, 160)
-    : DEFAULT_MEMORY_VIEW;
-  return JSON.stringify({ redacted: true, name, summary, view });
+  return JSON.stringify({ redacted: true, name, summary, view: DEFAULT_MEMORY_VIEW });
 }`;
 }

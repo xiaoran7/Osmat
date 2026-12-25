@@ -5,17 +5,43 @@ import { getDesktopOsmatRunnerStatus, invokeTauriCommand, isTauriDesktopHost } f
 import { IconChevronDown, IconCopy, IconFileText } from './Icons';
 import { ModalDialog } from './Primitives';
 
+const LOCATION_SUFFIX_RE = /(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/i;
+const INVALID_PATH_CHARS_RE = /[\x00-\x1f\x7f<>:"|?*]/;
+const FILE_EXT_RE = /\.[a-z0-9]{1,8}$/i;
+
+function decodeValidPercentRuns(value: string): string {
+  return value.replace(/(?:%[0-9a-f]{2})+/gi, run => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      return run;
+    }
+  });
+}
+
+export function isInlineFilePath(text: string): boolean {
+  if (!text || text !== text.trim() || /[\x00-\x1f\x7f]/.test(text)) return false;
+  if (!text.includes('/') && !text.includes('\\')) return false;
+  const stripped = text.replace(LOCATION_SUFFIX_RE, '');
+  const hasDrive = /^[a-z]:[\\/]/i.test(stripped);
+  const rooted = hasDrive || stripped.startsWith('/') || stripped.startsWith('\\');
+  const body = hasDrive ? stripped.slice(3) : rooted ? stripped.slice(1) : stripped;
+  const parts = body.split(/[\\/]/);
+  if (parts.length < (hasDrive ? 1 : 2)) return false;
+  if (!rooted && /\s/.test(parts[0]!)) return false;
+  if (parts.some(part => !part || part !== part.trim() || INVALID_PATH_CHARS_RE.test(part))) return false;
+  const file = parts[parts.length - 1]!;
+  if (!FILE_EXT_RE.test(file)) return false;
+  const dot = file.lastIndexOf('.');
+  return dot > 0 && !/^\.+$/.test(file.slice(0, dot));
+}
+
 export function windowsFilePath(href: string): string | null {
   if (!/^\/?[a-z]:[\\/]/i.test(href)) return null;
-  const raw = href.replace(/^\//, '').replace(/(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/i, '');
-  let path: string;
-  try {
-    path = decodeURIComponent(raw).replaceAll('/', '\\');
-  } catch {
-    return null;
-  }
+  const raw = href.replace(/^\//, '').replace(LOCATION_SUFFIX_RE, '');
+  const path = decodeValidPercentRuns(raw).replaceAll('/', '\\');
   const parts = path.slice(3).split('\\');
-  if (parts.some(part => !part || /[\x00-\x1f<>:"|?*]|[. ]$/.test(part))) return null;
+  if (parts.some(part => !part || /[\x00-\x1f\x7f<>:"|?*]|[. ]$/.test(part))) return null;
   return path;
 }
 
@@ -35,7 +61,13 @@ export function MarkdownFileLink({ path, runnerId, copy, children }: {
   async function activate(menu: boolean) {
     setCopied(false);
     if (!desktop || (runnerId && (await getDesktopOsmatRunnerStatus())?.deviceId !== runnerId)) {
-      setDetail(runnerId ? (en ? 'File on the session computer' : '文件位于会话电脑上') : '');
+      setDetail(
+        runnerId
+          ? (en ? 'File on the session computer' : '文件位于会话电脑上')
+          : (en
+            ? 'Direct file opening requires the desktop app. Copy the path to open it locally.'
+            : '仅桌面端支持直接打开本地文件，可复制路径后在本地打开。'),
+      );
       return;
     }
     try {

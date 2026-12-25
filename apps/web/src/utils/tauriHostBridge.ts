@@ -9,6 +9,9 @@
 import { useEffect, useState } from 'react';
 import type { CssRect } from '@osmat/protocol';
 import { flushPreReleaseSync, runPreReleaseFlush } from './experienceContinuity';
+import { OSMAT_WINDOW_ZOOM_EVENT } from './desktopZoom';
+
+export { OSMAT_WINDOW_ZOOM_EVENT, getActiveCssZoom, syncDesktopWindowZoom } from './desktopZoom';
 
 interface TauriInternalsBridge {
   invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -433,50 +436,8 @@ export async function closeDesktopWindow(): Promise<boolean> {
   }
 }
 
-export function getActiveCssZoom(): number {
-  if (typeof document === 'undefined') return 1;
-  const raw = (document.documentElement.style as CSSStyleDeclaration & { zoom?: string }).zoom;
-  if (!raw) return 1;
-  const parsed = Number.parseFloat(raw);
-  if (!Number.isFinite(parsed) || parsed <= 0.1) return 1;
-  return parsed;
-}
-
-export async function syncDesktopWindowZoom(factor: number): Promise<void> {
-  const safe = Number.isFinite(factor) ? Math.min(1.35, Math.max(0.75, factor)) : 1;
-  if (isTauriDesktopHost()) {
-    try {
-      const ok = await invokeTauriCommand<boolean>('osmat_window_set_zoom', { factor: safe });
-      if (ok) {
-        if (typeof document !== 'undefined') {
-          const style = document.documentElement.style as CSSStyleDeclaration & { zoom?: string };
-          style.zoom = '';
-          style.removeProperty('--osmat-css-zoom');
-        }
-        return;
-      }
-    } catch {
-      // Fallback to CSS zoom below if command is unavailable
-    }
-  }
-  if (typeof document !== 'undefined') {
-    const style = document.documentElement.style as CSSStyleDeclaration & { zoom?: string };
-    const isReset = Math.abs(safe - 1) < 0.005;
-    style.zoom = isReset ? '' : String(safe);
-    if (isReset) {
-      style.removeProperty('--osmat-css-zoom');
-    } else {
-      style.setProperty('--osmat-css-zoom', String(safe));
-    }
-  }
-  if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
-    window.dispatchEvent(new CustomEvent(OSMAT_WINDOW_ZOOM_EVENT, { detail: { zoom: safe } }));
-  }
-}
-
 export const OSMAT_WINDOW_MAXIMIZED_EVENT = 'osmat-window-maximized';
 export const OSMAT_WINDOW_DPI_EVENT = 'osmat-window-dpi-changed';
-export const OSMAT_WINDOW_ZOOM_EVENT = 'osmat-window-zoom-changed';
 
 /* Shared singleton maximized-state subscriber so multiple headers never fire duplicate resize IPCs */
 let cachedMaximized = false;

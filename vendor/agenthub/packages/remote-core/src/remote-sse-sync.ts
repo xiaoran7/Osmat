@@ -36,6 +36,20 @@ function isRemoteBinding(value: unknown): value is RemoteBinding {
   );
 }
 
+function resolveFrameHubSessionId(
+  topLevel: unknown,
+  binding: unknown,
+): string | null {
+  if (typeof topLevel === "string" && topLevel.length > 0) return topLevel;
+  if (binding && typeof binding === "object") {
+    const bindingHub = (binding as { hub_session_id?: unknown }).hub_session_id;
+    if (typeof bindingHub === "string" && bindingHub.length > 0) {
+      return bindingHub;
+    }
+  }
+  return null;
+}
+
 function extractFrameCursor(
   rawCursor: unknown,
   frameId: string | undefined,
@@ -91,6 +105,7 @@ export function parseDirectSseBatch(
         runner_id?: unknown;
         payload?: {
           type?: unknown;
+          hub_session_id?: unknown;
           event?: {
             hub_session_id?: unknown;
             kind?: unknown;
@@ -119,10 +134,16 @@ export function parseDirectSseBatch(
       }
 
       if (payload.type === "event") {
-        const hub = payload.event?.hub_session_id;
-        if (typeof hub === "string" && hub !== hubSessionId) continue;
+        const hub = resolveFrameHubSessionId(
+          payload.event?.hub_session_id,
+          payload.event?.binding,
+        );
+        if (hub !== hubSessionId) continue;
         relevant = true;
-        if (isRemoteBinding(payload.event?.binding)) {
+        if (
+          isRemoteBinding(payload.event?.binding) &&
+          payload.event.binding.hub_session_id === hubSessionId
+        ) {
           latestBinding = payload.event.binding;
         }
         // Oversized history/snapshot frames are signaled compactly on SSE; reconcile via gzipped HTTP.
@@ -140,18 +161,27 @@ export function parseDirectSseBatch(
           runner_id: parsed.runner_id,
           payload: payload as RemoteEvent["payload"],
         });
-        if (payload.event?.kind === "turn/completed") {
+        if (
+          payload.event?.kind === "turn/completed" ||
+          payload.event?.kind === "session_detached"
+        ) {
           needsDetailReconcile = true;
         }
         continue;
       }
 
       if (payload.type === "receipt") {
-        const hub = payload.receipt?.hub_session_id;
-        if (typeof hub === "string" && hub !== hubSessionId) continue;
+        const hub = resolveFrameHubSessionId(
+          payload.receipt?.hub_session_id,
+          payload.receipt?.result?.binding,
+        );
+        if (hub !== hubSessionId) continue;
         relevant = true;
         needsDetailReconcile = true;
-        if (isRemoteBinding(payload.receipt?.result?.binding)) {
+        if (
+          isRemoteBinding(payload.receipt?.result?.binding) &&
+          payload.receipt.result.binding.hub_session_id === hubSessionId
+        ) {
           latestBinding = payload.receipt.result.binding;
         }
         const cursor = extractFrameCursor(parsed.cursor, frame.id);
@@ -162,6 +192,20 @@ export function parseDirectSseBatch(
             payload: payload as RemoteEvent["payload"],
           });
         }
+        continue;
+      }
+
+      if (payload.type === "session_detached") {
+        const hub = payload.hub_session_id;
+        if (
+          typeof hub !== "string" ||
+          hub.length === 0 ||
+          hub !== hubSessionId
+        ) {
+          continue;
+        }
+        relevant = true;
+        needsDetailReconcile = true;
         continue;
       }
 
@@ -492,6 +536,15 @@ export function upsertSnapshotSessions(
     return nextSessions;
   };
   for (const update of updates) {
+    const runnerRow = prev.runners.find((r) => r.runner_id === update.runnerId);
+    const activeGen = runnerRow?.hello?.host_generation;
+    if (
+      typeof activeGen === "string" &&
+      activeGen.length > 0 &&
+      update.binding.host_generation !== activeGen
+    ) {
+      continue;
+    }
     const list = nextSessions ?? prev.sessions;
     const idx = list.findIndex(
       (s) =>
@@ -499,9 +552,6 @@ export function upsertSnapshotSessions(
         s.binding.hub_session_id === update.binding.hub_session_id,
     );
     if (idx < 0) {
-      const runnerRow = prev.runners.find(
-        (r) => r.runner_id === update.runnerId,
-      );
       const inserted: RemoteSession = {
         runner_id: update.runnerId,
         binding: update.binding,
@@ -527,6 +577,7 @@ export function upsertSnapshotSessions(
         : update.binding;
     const nextTitle = incomingTitle || prevTitle;
     if (
+      prevBinding.host_generation !== nextBinding.host_generation ||
       prevBinding.provider_session_id !== nextBinding.provider_session_id ||
       prevBinding.control_connected !== nextBinding.control_connected ||
       prevBinding.execution_state !== nextBinding.execution_state ||
