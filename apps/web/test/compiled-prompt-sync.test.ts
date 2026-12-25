@@ -16,6 +16,7 @@ let effectIdx = 0;
 let pendingEffects: Array<() => void> = [];
 
 vi.mock('react', () => ({
+  createContext: <T,>(initial: T) => ({ Provider: () => null, _currentValue: initial }),
   useState: <T,>(initial: T | (() => T)) => {
     const idx = stateIdx++;
     if (!(idx in stateSlots)) {

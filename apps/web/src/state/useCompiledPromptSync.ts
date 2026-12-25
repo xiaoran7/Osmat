@@ -18,6 +18,7 @@ import type {
   SkillDocument,
 } from '@osmat/protocol';
 import { compileProductPrompt } from './productApiClient';
+import { tagCompiledPromptPreview } from './productRunStreamProcessor';
 
 export interface UseCompiledPromptSyncParams {
   bootstrapped: boolean;
@@ -97,7 +98,18 @@ export function useCompiledPromptSync(params: UseCompiledPromptSyncParams): UseC
         models,
         invalidate,
       });
-      if (seq === promptCompileSeqRef.current) setCompiledPrompt(compiled);
+      if (seq === promptCompileSeqRef.current) {
+        setCompiledPrompt(
+          tagCompiledPromptPreview(compiled, {
+            sessionId: activeSessionId,
+            modelId: selectedModelId,
+            strengthProfile,
+            harnessMode,
+            executionPlane,
+            workspacePath: selectedWorkspacePath || undefined,
+          }),
+        );
+      }
     },
     [
       activeSessionId,

@@ -62,9 +62,27 @@ function rewriteGatewayPlatformHtml(): Plugin {
   };
 }
 
+function resolveGatewayAppEntry(): Plugin {
+  const gatewayEntry = resolve(__dirname, 'src/AppEntryGateway.tsx');
+  return {
+    name: 'osmat-gateway-app-entry',
+    enforce: 'pre',
+    resolveId(source, importer) {
+      if (
+        isGatewayPlatformBuild &&
+        source === './AppEntry' &&
+        importer?.replace(/\\/g, '/').endsWith('/apps/web/src/main.tsx')
+      ) {
+        return gatewayEntry;
+      }
+      return null;
+    },
+  };
+}
+
 export default defineConfig({
   base: isGatewayPlatformBuild ? '/' : './',
-  plugins: [react(), pruneRedundantKatexFonts(), rewriteGatewayPlatformHtml()],
+  plugins: [resolveGatewayAppEntry(), react(), pruneRedundantKatexFonts(), rewriteGatewayPlatformHtml()],
   resolve: {
     alias: {
       '@osmat/protocol': resolve(__dirname, '../../packages/protocol/src/index.ts'),
@@ -93,6 +111,15 @@ export default defineConfig({
           }
           if (normalized.includes('/node_modules/katex/')) {
             return 'vendor-katex';
+          }
+          if (
+            normalized.includes('/vendor/agenthub/packages/remote-core/') ||
+            normalized.includes('/node_modules/@xiaoran7/agenthub-remote-core/')
+          ) {
+            return 'vendor-remote-core';
+          }
+          if (normalized.includes('/node_modules/lucide-react/')) {
+            return 'vendor-lucide';
           }
           if (normalized.includes('/packages/plugins/')) {
             return 'osmat-plugins';

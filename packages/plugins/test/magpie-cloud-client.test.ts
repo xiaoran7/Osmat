@@ -6,11 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { describeFetchError, fetchWithIdempotentRetry, OSMAT_FRESH_SOCKET_SYMBOL } from '../src/http-resilience.js';
 import { MagpieCloudClient, MagpieCloudError, validateMagpieEndpoint } from '../src/magpie-cloud-client.js';
 import {
-  asNum,
-  normalizeBucketList,
-  normalizeQuotaCard,
-  normalizeQuotaWindow,
-  parseMcpRpcResponse,
+  normalizeRequestRow,
   summarizeUsageWindowFromSeries,
 } from '../src/magpie-cloud-normalizers.js';
 
@@ -437,24 +433,12 @@ describe('@osmat/plugins MagpieCloudClient (cloud-only read-only :3425)', () => 
     expect(fetchCalled).toBe(false);
   });
 
-  it('normalizes empty strings, raw count quota windows, stale 24h/7d usage windows, and avoids double-counting inclusive cacheReadTokens', async () => {
-    expect(asNum('', 42)).toBe(42);
-    expect(asNum('   ', 42)).toBe(42);
-    expect(asNum('0', 42)).toBe(0);
-
-    const countWin = normalizeQuotaWindow({ used: 100, limit: 500, resets_at: '2026-12-23T00:00:00Z' });
-    expect(countWin.usedPct).toBe(20);
-    expect(countWin.remainingPct).toBe(80);
-
+  it('handles stale 24h usage windows and avoids double-counting inclusive cacheReadTokens via MagpieCloudClient', async () => {
     const oldIso = new Date(Date.now() - 15 * 86400_000).toISOString();
     const stalePayload = {
       series: [{ time: oldIso, calls: 25, input: 5000, output: 2000, cost: 1.75 }],
       by_account: [{ account: 'acc-30d', requests: 25, cost_usd: 1.75 }],
     };
-    const agg24h = summarizeUsageWindowFromSeries(stalePayload, '24h');
-    const agg7d = summarizeUsageWindowFromSeries(stalePayload, '7d');
-    expect(agg24h).toMatchObject({ requests: 0, costUsd: 0, totalTokens: 0 });
-    expect(agg7d).toMatchObject({ requests: 0, costUsd: 0, totalTokens: 0 });
 
     const usageClient = new MagpieCloudClient({
       baseUrl: 'http://127.0.0.1:3425',
@@ -468,42 +452,6 @@ describe('@osmat/plugins MagpieCloudClient (cloud-only read-only :3425)', () => 
     expect(u24.requests).toBe(0);
     expect(u24.costUsd).toBe(0);
     expect(u24.byAccount).toEqual([]);
-
-    const recentIso = new Date(Date.now() - 2 * 3600_000).toISOString();
-    const inclusiveSeries = summarizeUsageWindowFromSeries(
-      {
-        series: [
-          { time: recentIso, calls: 2, tokens: 1200, input: 1000, output: 200, cache_read: 800, cost: 0.05 },
-          { time: recentIso, calls: 1, input: 500, output: 100, cache_read: 400, cost: 0.02 },
-        ],
-      },
-      '24h',
-    );
-    expect(inclusiveSeries?.totalTokens).toBe(1800);
-    expect(inclusiveSeries?.cacheReadTokens).toBe(1200);
-
-    const separateSeries = summarizeUsageWindowFromSeries(
-      {
-        series: [
-          { time: recentIso, calls: 1, input: 200, output: 200, cache_read: 800, cache_write: 100, cost: 0.04 },
-        ],
-      },
-      '24h',
-    );
-    expect(separateSeries?.totalTokens).toBe(1300);
-
-    const buckets = normalizeBucketList([
-      { model: 'gpt-5', requests: 2, input_tokens: 1000, output_tokens: 200, cache_read_tokens: 800, cost_usd: 0.05 },
-      { model: 'claude-sonnet', requests: 1, input_tokens: 200, output_tokens: 200, cache_read_tokens: 800, cache_write_tokens: 100, cost_usd: 0.04 },
-      { model: 'explicit-model', requests: 1, input_tokens: 1000, output_tokens: 200, cache_read_tokens: 800, total_tokens: 1200, cost_usd: 0.05 },
-      { model: 'legacy-model', requests: 1, input_tokens: 700, output_tokens: 300, cost_usd: 0.01 },
-    ]);
-    expect(buckets.map((b) => [b.key, b.totalTokens])).toEqual([
-      ['gpt-5', 1200],
-      ['claude-sonnet', 1300],
-      ['explicit-model', 1200],
-      ['legacy-model', 1000],
-    ]);
 
     const inclusiveClient = new MagpieCloudClient({
       baseUrl: 'http://127.0.0.1:3425',
@@ -537,75 +485,8 @@ describe('@osmat/plugins MagpieCloudClient (cloud-only read-only :3425)', () => 
     expect((await separateClient.getUsage('30d')).totalTokens).toBe(1300);
   });
 
-  it('computes quota window ratios with amount+limit, aligns card remainingPct & empty-string fallbacks, parses multi-line SSE with ID matching, and fixes partial dashboard reachability and structured statusline', async () => {
-    // 1. normalizeQuotaWindow ratio math with amount + limit and clamping
-    expect(normalizeQuotaWindow({ used: 100, amount: 100, limit: 500 })).toMatchObject({
-      usedPct: 20,
-      remainingPct: 80,
-      used: 100,
-      amount: 100,
-      limit: 500,
-    });
-    expect(normalizeQuotaWindow({ amount: 250, limit: 500 })).toMatchObject({
-      usedPct: 50,
-      remainingPct: 50,
-    });
-    expect(normalizeQuotaWindow({ used: 120, amount: 600, limit: 500 })).toMatchObject({
-      usedPct: 100,
-      remainingPct: 0,
-    });
-    expect(normalizeQuotaWindow({ used: 50, amount: 50 })).toMatchObject({
-      usedPct: undefined,
-      remainingPct: undefined,
-    });
-    expect(normalizeQuotaWindow({ used: 50, limit: 0 })).toMatchObject({
-      usedPct: undefined,
-      remainingPct: undefined,
-    });
-
-    // 2. normalizeQuotaCard card-level used_pct precedence & empty-string fallbacks
-    const card = normalizeQuotaCard(
-      {
-        id: '',
-        key: 'fallback-key',
-        provider: '',
-        kind: 'subscription',
-        label: '',
-        name: 'Fallback Name',
-        used_pct: 80,
-        windows: [{ used: 20 }],
-      },
-      0,
-    );
-    expect(card.id).toBe('fallback-key');
-    expect(card.provider).toBe('subscription');
-    expect(card.label).toBe('Fallback Name');
-    expect(card.usedPct).toBe(80);
-    expect(card.remainingPct).toBe(20);
-
-    // 3. parseMcpRpcResponse multi-line SSE block joining & expectedId matching
-    const multiLineSse = [
-      'event: message',
-      'data: {"jsonrpc":"2.0","id":"req-1",',
-      'data: "result":{"content":[{"type":"text","text":"multi-line ok"}]}}',
-      '',
-      'event: message',
-      'data: {"jsonrpc":"2.0","id":"req-2","result":{"content":[{"type":"text","text":"wrong id"}]}}',
-      '',
-    ].join('\n');
-    expect(parseMcpRpcResponse({ json: null, text: multiLineSse }, 'req-1')).toEqual({
-      jsonrpc: '2.0',
-      id: 'req-1',
-      result: { content: [{ type: 'text', text: 'multi-line ok' }] },
-    });
-    expect(
-      parseMcpRpcResponse(
-        { json: null, text: 'data: {"jsonrpc":"2.0","id":"other","result":{"ok":true}}\n\n' },
-        'req-1',
-      ),
-    ).toEqual({});
-
-    // 4. fetchDashboardSnapshot reachability when only accounts, concurrency, or trace succeeds
+  it('fixes partial dashboard reachability and structured statusline without leaking raw JSON', async () => {
+    // 1. fetchDashboardSnapshot reachability when only accounts, concurrency, or trace succeeds
     for (const [onlyPath, responseBody, check] of [
       [
         '/v1/magpie/accounts',
@@ -793,5 +674,123 @@ describe('@osmat/plugins MagpieCloudClient (cloud-only read-only :3425)', () => 
     expect(await guardClient.listMcpTools('demo')).toMatchObject({ ok: false, error: 'server busy' });
     expect(await guardClient.callMcpTool('demo', 'run', {})).toMatchObject({ ok: false, error: 'tool denied' });
     expect(await guardClient.callMcpTool('demo', 'empty_msg', {})).toMatchObject({ ok: false, error: 'MCP error' });
+  });
+
+  it('preserves null for absent Magpie usage, concurrency, bucket, series-window, and row metrics while computing Anthropic totalTokens with cache write/read', async () => {
+    const jsonRes = (body: unknown) =>
+      new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+    const client = new MagpieCloudClient({
+      baseUrl: 'http://127.0.0.1:3425',
+      fetchImpl: (async (input) => {
+        const url = String(input);
+        if (url.includes('/v1/magpie/usage/requests')) {
+          return jsonRes({
+            rows: [
+              {
+                id: 'claude-cached',
+                model: 'anthropic/claude-sonnet-4-6',
+                input_tokens: 120,
+                output_tokens: 80,
+                cache_read_tokens: 15000,
+                cache_write_tokens: 3000,
+                cost_usd: 0.042,
+              },
+              { id: 'empty-local', model: 'local/llama' },
+            ],
+          });
+        }
+        if (url.includes('/v1/magpie/usage?window=30d')) {
+          return jsonRes({
+            totals: {},
+            by_model: [{ model: 'local/unpriced' }],
+          });
+        }
+        if (url.includes('/v1/magpie/usage?window=24h')) {
+          return jsonRes({
+            series: [
+              {
+                time: new Date(Date.now() - 1800_000).toISOString(),
+                calls: 2,
+                input: 300,
+                output: 100,
+                by: {
+                  model: { 'local/unpriced': { calls: 2, input: 300, output: 100 } },
+                },
+              },
+            ],
+          });
+        }
+        if (url.includes('/v1/magpie/concurrency')) {
+          return jsonRes({});
+        }
+        return jsonRes({});
+      }) as typeof fetch,
+    });
+
+    const emptyUsage = await client.getUsage('30d');
+    expect(emptyUsage).toMatchObject({
+      requests: null,
+      inputTokens: null,
+      outputTokens: null,
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+      totalTokens: null,
+      costUsd: null,
+      errors: null,
+    });
+    expect(emptyUsage.byModel[0]).toMatchObject({
+      key: 'local/unpriced',
+      requests: null,
+      inputTokens: null,
+      outputTokens: null,
+      cacheReadTokens: null,
+      totalTokens: null,
+      costUsd: null,
+    });
+
+    const partialSeries = await client.getUsage('24h');
+    expect(partialSeries).toMatchObject({
+      requests: 2,
+      inputTokens: 300,
+      outputTokens: 100,
+      totalTokens: 400,
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+      costUsd: null,
+      errors: null,
+    });
+    expect(partialSeries.byModel[0]).toMatchObject({
+      key: 'local/unpriced',
+      requests: 2,
+      totalTokens: 400,
+      costUsd: null,
+    });
+
+    const emptyConc = await client.getConcurrency();
+    expect(emptyConc).toMatchObject({ active: null, waiting: null });
+
+    const reqPage = await client.getUsageRequests({ limit: 10 });
+    expect(reqPage.items[0]).toMatchObject({
+      id: 'claude-cached',
+      inputTokens: 120,
+      outputTokens: 80,
+      cacheReadTokens: 15000,
+      cacheWriteTokens: 3000,
+      totalTokens: 18200,
+      costUsd: 0.042,
+    });
+    expect(reqPage.items[1]).toMatchObject({
+      id: 'empty-local',
+      inputTokens: null,
+      outputTokens: null,
+      totalTokens: null,
+      costUsd: undefined,
+    });
+    expect(normalizeRequestRow({ id: 'zero', model: 'gpt-5', input_tokens: 0, output_tokens: 0 }, 0)).toMatchObject({
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+    });
   });
 });

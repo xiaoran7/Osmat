@@ -79,6 +79,162 @@ internal object WebViewRecoveryHelper {
         return lastRecoveryAtMs <= 0L || (nowMs - lastRecoveryAtMs) >= RECOVERY_COOLDOWN_MS
     }
 
+    enum class SurfaceRecoveryMode {
+        SKIP,
+        AUTO_RECOVER,
+        FALLBACK_ONLY,
+    }
+
+    data class SurfaceRecoveryPlan(
+        val mode: SurfaceRecoveryMode,
+        val recreateWebView: Boolean,
+        val nextConsecutiveRecoveries: Int,
+        val nextLastRecoveryAtMs: Long,
+    )
+
+    data class LiveLoopbackTarget(
+        val port: Int,
+        val token: String,
+    ) {
+        fun buildBootUrl(loopbackHost: String = LoopbackControlServer.LOOPBACK_HOST): String =
+            WebViewSecurityPolicy.buildLoopbackBootUrl(
+                loopbackHost = loopbackHost,
+                boundPort = port,
+                loopbackToken = token,
+            )
+    }
+
+    enum class LoopbackRecoveryAction {
+        LOAD_LIVE_TARGET,
+        RENDER_FALLBACK_AND_BIND_SERVICE,
+        RENDER_FALLBACK_AND_RESTART_SERVER,
+        RENDER_FALLBACK_ONLY,
+    }
+
+    data class LoopbackRecoveryDecision(
+        val action: LoopbackRecoveryAction,
+        val target: LiveLoopbackTarget? = null,
+    )
+
+    fun planSurfaceRecovery(
+        nowMs: Long,
+        lastRecoveryAtMs: Long,
+        consecutiveRecoveries: Int,
+        recreateRequested: Boolean,
+        rendererGone: Boolean,
+    ): SurfaceRecoveryPlan {
+        if (shouldAttemptAutoRecovery(nowMs, lastRecoveryAtMs, consecutiveRecoveries)) {
+            return SurfaceRecoveryPlan(
+                mode = SurfaceRecoveryMode.AUTO_RECOVER,
+                recreateWebView = recreateRequested || rendererGone,
+                nextConsecutiveRecoveries = nextConsecutiveRecoveries(nowMs, lastRecoveryAtMs, consecutiveRecoveries),
+                nextLastRecoveryAtMs = nowMs,
+            )
+        }
+        if (rendererGone) {
+            return SurfaceRecoveryPlan(
+                mode = SurfaceRecoveryMode.FALLBACK_ONLY,
+                recreateWebView = true,
+                nextConsecutiveRecoveries = consecutiveRecoveries,
+                nextLastRecoveryAtMs = lastRecoveryAtMs,
+            )
+        }
+        return SurfaceRecoveryPlan(
+            mode = SurfaceRecoveryMode.SKIP,
+            recreateWebView = false,
+            nextConsecutiveRecoveries = consecutiveRecoveries,
+            nextLastRecoveryAtMs = lastRecoveryAtMs,
+        )
+    }
+
+    fun resolveLiveLoopbackTarget(
+        boundPort: Int?,
+        loopbackToken: String?,
+    ): LiveLoopbackTarget? {
+        val port = boundPort ?: return null
+        if (port <= 0) return null
+        val token = loopbackToken?.trim()?.takeIf(String::isNotEmpty) ?: return null
+        return LiveLoopbackTarget(port = port, token = token)
+    }
+
+    fun resolveLoopbackRecoveryDecision(
+        serviceBound: Boolean,
+        hasService: Boolean,
+        boundPort: Int?,
+        loopbackToken: String?,
+    ): LoopbackRecoveryDecision {
+        val liveTarget = resolveLiveLoopbackTarget(boundPort, loopbackToken)
+        if (liveTarget != null) {
+            return LoopbackRecoveryDecision(LoopbackRecoveryAction.LOAD_LIVE_TARGET, liveTarget)
+        }
+        return when {
+            !serviceBound -> LoopbackRecoveryDecision(LoopbackRecoveryAction.RENDER_FALLBACK_AND_BIND_SERVICE)
+            hasService && (boundPort ?: 0) <= 0 -> LoopbackRecoveryDecision(LoopbackRecoveryAction.RENDER_FALLBACK_AND_RESTART_SERVER)
+            else -> LoopbackRecoveryDecision(LoopbackRecoveryAction.RENDER_FALLBACK_ONLY)
+        }
+    }
+
+    fun shouldInterceptPackagedWebAsset(
+        method: String?,
+        scheme: String?,
+        host: String?,
+        port: Int,
+        rawPath: String?,
+        liveBoundPort: Int?,
+        loopbackHost: String = LoopbackControlServer.LOOPBACK_HOST,
+    ): Boolean {
+        val activePort = liveBoundPort?.takeIf { it > 0 } ?: return false
+        if (!method.equals("GET", ignoreCase = true)) return false
+        if (!scheme.equals("http", ignoreCase = true) || !host.equals(loopbackHost, ignoreCase = true) || port != activePort) {
+            return false
+        }
+        val path = rawPath.orEmpty()
+        if (path.startsWith("/v1/") || path.startsWith("/v3/")) return false
+        val rel = path.trimStart('/').ifEmpty { "index.html" }
+        return !rel.contains('\\') && rel.split('/').none { it == ".." || it == "." }
+    }
+
+    fun restartLoopbackServerAsync(
+        service: OsmatKeepAliveService,
+        threadName: String = "osmat-loopback-recover",
+        onStarted: (Int) -> Unit,
+    ) {
+        Thread({ onStarted(service.ensureLoopbackServerStarted()) }, threadName).apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun executeLoopbackRecovery(
+        serviceBound: Boolean,
+        service: OsmatKeepAliveService?,
+        onLoadTarget: (LiveLoopbackTarget) -> Unit,
+        onRenderFallback: () -> Unit,
+        onBindService: () -> Unit,
+        onServerRestarted: (Int) -> Unit,
+    ) {
+        val decision = resolveLoopbackRecoveryDecision(
+            serviceBound = serviceBound,
+            hasService = service != null,
+            boundPort = service?.boundPort,
+            loopbackToken = service?.loopbackToken,
+        )
+        when (decision.action) {
+            LoopbackRecoveryAction.LOAD_LIVE_TARGET -> decision.target?.let(onLoadTarget) ?: onRenderFallback()
+            LoopbackRecoveryAction.RENDER_FALLBACK_AND_BIND_SERVICE -> {
+                onRenderFallback()
+                onBindService()
+            }
+            LoopbackRecoveryAction.RENDER_FALLBACK_AND_RESTART_SERVER -> {
+                onRenderFallback()
+                if (service != null) {
+                    restartLoopbackServerAsync(service, onStarted = onServerRestarted)
+                }
+            }
+            LoopbackRecoveryAction.RENDER_FALLBACK_ONLY -> onRenderFallback()
+        }
+    }
+
     fun resolveRecoverySessionKey(
         pendingDeepLinkSessionKey: String?,
         floatingSessionKey: String?,
