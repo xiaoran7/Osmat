@@ -563,8 +563,9 @@ class LoopbackControlServer(
             }
             try {
                 output.write(headerText.toByteArray(StandardCharsets.UTF_8))
-                var lastSentSeq = afterSeq
-                for (missed in streamHub.eventsAfter(afterSeq)) {
+                val replay = streamHub.replayAfter(afterSeq)
+                var lastSentSeq = replay.effectiveAfterSeq
+                for (missed in replay.frames) {
                     output.write(missed.sseWireBytes)
                     if (missed.seq > lastSentSeq) lastSentSeq = missed.seq
                 }
@@ -757,7 +758,7 @@ class LoopbackControlServer(
         private const val LOG_TAG = "OsmatLoopback"
         const val LOOPBACK_HOST = "127.0.0.1"
         const val DEFAULT_PORT = 4391
-        const val SERVER_VERSION = "2.10.9"
+        const val SERVER_VERSION = "2.11.1"
         private const val MAX_STORED_RUNS = 200
         private const val MAX_KEEPALIVE_REQUESTS = 100
         private const val KEEPALIVE_IDLE_TIMEOUT_MS = 12_000

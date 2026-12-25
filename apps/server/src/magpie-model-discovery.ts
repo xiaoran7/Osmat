@@ -267,7 +267,8 @@ export async function discoverMagpieModelsReadOnly(
   const diyProfile = store.getDiyProfile();
   const explicitKey = (configuredApiKey ?? '').replace(/[\r\n]+/g, '').trim();
   const bearerKey = explicitKey || (cacheOptions?.omitDefaultPlaceholderKey ? '' : 'magpie-osmat');
-  const useCache = cacheOptions?.useCache !== false && (fetchImpl === undefined || fetchImpl === fetch);
+  const isDefaultFetch = fetchImpl === undefined || fetchImpl === fetch;
+  const useCache = cacheOptions?.useCache !== false && isDefaultFetch;
   const allowStale = Boolean(cacheOptions?.allowStale);
   const timeoutMs = cacheOptions?.timeoutMs ?? 3_500;
   const timeoutTier = timeoutMs <= 1_500 ? 'fast' : timeoutMs <= 5_000 ? 'normal' : 'slow';
@@ -405,27 +406,39 @@ export async function discoverMagpieModelsReadOnly(
     }
   };
 
+  const storeCacheResult = (
+    cacheState: MagpieDiscoveryCacheState,
+    result: MagpieDiscoveryOutcome,
+    capturedEpoch: number,
+    capturedGlobalEpoch: number,
+    evictOnFailure = false,
+  ): MagpieDiscoveryOutcome => {
+    if (capturedEpoch === cacheState.epoch && capturedGlobalEpoch === globalMagpieDiscoveryEpoch) {
+      if (result.connected) {
+        const now = Date.now();
+        cacheState.cache.set(cacheKey, {
+          result,
+          freshUntil: now + MAGPIE_DISCOVERY_TTL_MS,
+          staleUntil: now + MAGPIE_DISCOVERY_STALE_MS,
+        });
+        if (cacheState.cache.size > 16) {
+          const oldest = cacheState.cache.keys().next().value;
+          if (oldest !== undefined) cacheState.cache.delete(oldest);
+        }
+      } else if (evictOnFailure) {
+        cacheState.cache.delete(cacheKey);
+      }
+    }
+    return result;
+  };
+
   const launchCachedProbe = (cacheState: MagpieDiscoveryCacheState): Promise<MagpieDiscoveryOutcome> => {
     const existing = cacheState.inFlight.get(flightKey);
     if (existing) return existing;
     const capturedEpoch = cacheState.epoch;
     const capturedGlobalEpoch = globalMagpieDiscoveryEpoch;
     const promise = runProbe()
-      .then((result) => {
-        if (result.connected && capturedEpoch === cacheState.epoch && capturedGlobalEpoch === globalMagpieDiscoveryEpoch) {
-          const now = Date.now();
-          cacheState.cache.set(cacheKey, {
-            result,
-            freshUntil: now + MAGPIE_DISCOVERY_TTL_MS,
-            staleUntil: now + MAGPIE_DISCOVERY_STALE_MS,
-          });
-          if (cacheState.cache.size > 16) {
-            const oldest = cacheState.cache.keys().next().value;
-            if (oldest !== undefined) cacheState.cache.delete(oldest);
-          }
-        }
-        return result;
-      })
+      .then((result) => storeCacheResult(cacheState, result, capturedEpoch, capturedGlobalEpoch))
       .finally(() => {
         if (cacheState.inFlight.get(flightKey) === promise) {
           cacheState.inFlight.delete(flightKey);
@@ -445,6 +458,12 @@ export async function discoverMagpieModelsReadOnly(
       return cached.result;
     }
     return launchCachedProbe(cacheState);
+  }
+  if (isDefaultFetch && cacheOptions?.useCache === false) {
+    const cacheState = getMagpieDiscoveryCacheState(store);
+    const capturedEpoch = cacheState.epoch;
+    const capturedGlobalEpoch = globalMagpieDiscoveryEpoch;
+    return storeCacheResult(cacheState, await runProbe(), capturedEpoch, capturedGlobalEpoch, true);
   }
   return runProbe();
 }
@@ -513,6 +532,7 @@ export async function resolveModelDescriptor(params: {
   upstreamBaseUrl: string;
   upstreamApiKey: string;
   probeLiveMagpie: boolean;
+  extraHeaders?: Record<string, string>;
   fetchImpl?: typeof fetch;
 }): Promise<ModelDescriptor> {
   const diy = params.store.getDiyProfile();
@@ -524,6 +544,7 @@ export async function resolveModelDescriptor(params: {
       params.upstreamBaseUrl,
       params.upstreamApiKey,
       params.fetchImpl,
+      params.extraHeaders ? { extraHeaders: params.extraHeaders } : undefined,
     );
     const liveHit = discovered.models.find((m) => m.id === params.requestedModelId);
     if (liveHit) {
