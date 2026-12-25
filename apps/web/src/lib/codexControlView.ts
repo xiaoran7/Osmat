@@ -85,7 +85,7 @@ export function applyConfirmedControlToSessions(
   sessions: readonly RemoteSessionInfo[],
   runnerId: string,
   confirmed: ConfirmedControlBinding | RemoteSessionInfo,
-  requestStartedAt: number,
+  confirmedAt: number,
 ): RemoteSessionInfo[] {
   let matched = false;
   let changed = false;
@@ -94,11 +94,16 @@ export function applyConfirmedControlToSessions(
       return item;
     }
     matched = true;
+    const itemState = item.executionState?.trim().toLowerCase() ?? '';
+    const isIntermediateControlState = confirmed.controlConnected
+      ? itemState === 'connecting'
+      : itemState === 'releasing_control';
+    const existingBindingAtMs = resolveEffectiveBindingStateAtMs(item);
     if (
       item.hostGeneration !== confirmed.hostGeneration ||
       !sameProviderSessionId(item.providerSessionId, confirmed.providerSessionId) ||
       item.currentTurnId ||
-      resolveEffectiveBindingStateAtMs(item) > requestStartedAt ||
+      (!isIntermediateControlState && existingBindingAtMs > confirmedAt) ||
       (!confirmed.controlConnected && (Boolean(item.desktopActive) || isActiveSessionState(item)))
     ) {
       return item;
@@ -109,7 +114,7 @@ export function applyConfirmedControlToSessions(
       controlConnected: confirmed.controlConnected,
       executionState: confirmed.executionState,
       currentTurnId: confirmed.currentTurnId,
-      bindingStateAtMs: requestStartedAt,
+      bindingStateAtMs: Math.max(confirmedAt, existingBindingAtMs),
       ...(confirmed.controlConnected ? { desktopActive: false } : {}),
     };
   });
@@ -121,7 +126,7 @@ export function applyConfirmedControlToSessions(
     ...sessions,
     {
       ...confirmed,
-      bindingStateAtMs: requestStartedAt,
+      bindingStateAtMs: confirmedAt,
       ...(confirmed.controlConnected ? { desktopActive: false } : {}),
     },
   ];

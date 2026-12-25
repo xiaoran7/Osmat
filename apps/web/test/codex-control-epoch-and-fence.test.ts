@@ -15,6 +15,7 @@ import {
 import type { AgentHubControlPhase } from '../src/state/agentHubFsm';
 import { applyExplicitRemoteSelection } from '../src/state/agentHubNativeHandoff';
 import { createTimerBag } from '../src/state/ephemeralStores';
+import { reconcileSessionSnapshot } from '../src/state/sessionStateFence';
 import { useAgentHubActions, type ActiveRemoteTarget } from '../src/state/useAgentHubActions';
 import {
   createIdempotencyGuard,
@@ -174,6 +175,32 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+function idleCodexSnapshotResponse(binding: Record<string, unknown>) {
+  return Response.json({
+    runners: [{
+      runner_id: 'pc',
+      online: true,
+      hello: {
+        host_generation: 'gen-1',
+        discovery: {
+          candidates: [{
+            provider_session_id: THREAD_ID,
+            provider: 'codex',
+            desktop_active: false,
+            execution_state: 'idle',
+          }],
+        },
+      },
+    }],
+    sessions: [{
+      runner_id: 'pc',
+      provider: 'codex',
+      online: true,
+      binding: { ...binding, control_connected: false, execution_state: 'idle' },
+    }],
+  });
+}
+
 describe('Same-session navigationEpochRef guard & control merge fencing', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -231,31 +258,7 @@ describe('Same-session navigationEpochRef guard & control merge fencing', () => 
     // 1. Takeover + same-session re-click + mid-flight SYNC_HOST
     const acquireGate = deferred<void>();
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
-      if (url.endsWith('/sessions')) {
-        return Response.json({
-          runners: [{
-            runner_id: 'pc',
-            online: true,
-            hello: {
-              host_generation: 'gen-1',
-              discovery: {
-                candidates: [{
-                  provider_session_id: THREAD_ID,
-                  provider: 'codex',
-                  desktop_active: false,
-                  execution_state: 'idle',
-                }],
-              },
-            },
-          }],
-          sessions: [{
-            runner_id: 'pc',
-            provider: 'codex',
-            online: true,
-            binding: { ...binding, control_connected: false, execution_state: 'idle' },
-          }],
-        });
-      }
+      if (url.endsWith('/sessions')) return idleCodexSnapshotResponse(binding);
       const { client_cmd_id } = JSON.parse(String(init?.body ?? '{}'));
       await acquireGate.promise;
       return Response.json({
@@ -354,31 +357,7 @@ describe('Same-session navigationEpochRef guard & control merge fencing', () => 
       current_turn_id: null,
     };
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
-      if (url.endsWith('/sessions')) {
-        return Response.json({
-          runners: [{
-            runner_id: 'pc',
-            online: true,
-            hello: {
-              host_generation: 'gen-1',
-              discovery: {
-                candidates: [{
-                  provider_session_id: THREAD_ID,
-                  provider: 'codex',
-                  desktop_active: false,
-                  execution_state: 'idle',
-                }],
-              },
-            },
-          }],
-          sessions: [{
-            runner_id: 'pc',
-            provider: 'codex',
-            online: true,
-            binding: { ...binding, control_connected: false },
-          }],
-        });
-      }
+      if (url.endsWith('/sessions')) return idleCodexSnapshotResponse(binding);
       const { client_cmd_id } = JSON.parse(String(init?.body ?? '{}'));
       await gate.promise;
       return Response.json({ receipt: { client_cmd_id, status: 'accepted', result: { binding } } });
@@ -644,5 +623,157 @@ describe('Same-session navigationEpochRef guard & control merge fencing', () => 
       desktopActive: true,
     });
     expect(ctx.getControlPhase()).toBe('readonly');
+  });
+
+  it('allows confirmed release/takeover to advance past intermediate releasing_control/connecting states and stamps confirmedAt monotonically', () => {
+    const releasingIntermediate: RemoteSessionInfo[] = [{
+      ...baseSession,
+      controlConnected: false,
+      executionState: 'releasing_control',
+      bindingStateAtMs: 1_500,
+    }];
+    const confirmedRelease = {
+      hubSessionId: 'hub-1',
+      hostGeneration: 'gen-1',
+      providerSessionId: THREAD_ID,
+      controlConnected: false,
+      executionState: 'idle',
+      currentTurnId: null,
+    };
+    // Intermediate releasing_control with bindingStateAtMs > confirmedAt does not wedge final release confirmation.
+    const released = applyConfirmedControlToSessions(releasingIntermediate, 'pc', confirmedRelease, 1_400);
+    expect(released[0]).toMatchObject({
+      controlConnected: false,
+      executionState: 'idle',
+      bindingStateAtMs: 1_500,
+    });
+    // Mid-flight snapshot started before 1_500 cannot clobber confirmed idle back to releasing_control.
+    const staleMidFlight = reconcileSessionSnapshot(
+      released[0],
+      { ...baseSession, controlConnected: false, executionState: 'releasing_control' },
+      1_450,
+    );
+    expect(staleMidFlight).toBe(released[0]);
+
+    const connectingIntermediate: RemoteSessionInfo[] = [{
+      ...baseSession,
+      controlConnected: false,
+      executionState: 'connecting',
+      bindingStateAtMs: 2_500,
+    }];
+    const confirmedTakeover = {
+      ...confirmedRelease,
+      controlConnected: true,
+      executionState: 'idle',
+    };
+    // Intermediate connecting with bindingStateAtMs > confirmedAt does not split controlPhase from session list.
+    const acquired = applyConfirmedControlToSessions(connectingIntermediate, 'pc', confirmedTakeover, 2_400);
+    expect(acquired[0]).toMatchObject({
+      controlConnected: true,
+      executionState: 'idle',
+      desktopActive: false,
+      bindingStateAtMs: 2_500,
+    });
+  });
+
+  it('settles multi-step release polling and native_writer_busy takeover retries using final confirmedAt', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    const binding = {
+      hub_session_id: 'hub-1',
+      provider_session_id: THREAD_ID,
+      workspace_path: baseSession.workspacePath,
+      host_generation: 'gen-1',
+      execution_state: 'idle',
+      control_connected: false,
+      current_turn_id: null,
+    };
+
+    // 1. Multi-step release: POST returns releasing_control; SSE stamps releasing_control at T=10_500;
+    // final detail poll at T=11_500 confirms idle and must not be dropped or reverted by a T=10_800 snapshot.
+    let releasePolls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        const { client_cmd_id } = JSON.parse(String(init.body ?? '{}'));
+        return Response.json({
+          receipt: {
+            client_cmd_id,
+            status: 'accepted',
+            result: { binding: { ...binding, execution_state: 'releasing_control' } },
+          },
+        });
+      }
+      releasePolls += 1;
+      return Response.json({ binding: { ...binding, execution_state: 'idle' } });
+    }));
+    const releaseCtx = captureActions({
+      activeSession: { ...baseSession, controlConnected: true, bindingStateAtMs: 9_000 },
+      navigationEpochRef: { current: 1 },
+      initialPhase: 'controlled',
+    });
+    const releasePromise = releaseCtx.api.changeSessionControl('release', new AbortController().signal, vi.fn());
+    await vi.advanceTimersByTimeAsync(500);
+    // Runner SSE/background poll writes releasing_control with timestamp after initial POST.
+    releaseCtx.setLiveSessions([{
+      ...baseSession,
+      controlConnected: false,
+      executionState: 'releasing_control',
+      bindingStateAtMs: Date.now(),
+    }]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(releasePromise).resolves.toBe('hub-1');
+    expect(releasePolls).toBe(1);
+    expect(releaseCtx.getControlPhase()).toBe('readonly');
+    expect(releaseCtx.getSessions()[0]).toMatchObject({
+      controlConnected: false,
+      executionState: 'idle',
+      bindingStateAtMs: 11_500,
+    });
+    const afterOldSnapshot = reconcileSessionSnapshot(
+      releaseCtx.getSessions()[0],
+      { ...baseSession, controlConnected: false, executionState: 'releasing_control' },
+      10_800,
+    );
+    expect(afterOldSnapshot.executionState).toBe('idle');
+
+    // 2. Multi-step takeover: attempt 1 hits native_writer_busy; SSE stamps connecting at T=13_000;
+    // attempt 2 at T=16_500 confirms controlConnected=true and settles list + controlPhase consistently.
+    let takeoverPosts = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/sessions')) return idleCodexSnapshotResponse(binding);
+      takeoverPosts += 1;
+      const { client_cmd_id } = JSON.parse(String(init?.body ?? '{}'));
+      if (takeoverPosts === 1) return Response.json({ error: 'native_writer_busy' }, { status: 409 });
+      return Response.json({
+        receipt: {
+          client_cmd_id,
+          status: 'accepted',
+          result: { binding: { ...binding, control_connected: true, execution_state: 'idle' } },
+        },
+      });
+    }));
+    const acquireCtx = captureActions({
+      activeSession: { ...baseSession, controlConnected: false, bindingStateAtMs: 11_500 },
+      navigationEpochRef: { current: 1 },
+      initialPhase: 'readonly',
+    });
+    const acquirePromise = acquireCtx.api.changeSessionControl('acquire', new AbortController().signal, vi.fn());
+    await vi.advanceTimersByTimeAsync(1_500);
+    acquireCtx.setLiveSessions([{
+      ...baseSession,
+      controlConnected: false,
+      executionState: 'connecting',
+      bindingStateAtMs: Date.now(),
+    }]);
+    await vi.advanceTimersByTimeAsync(3_500);
+    await expect(acquirePromise).resolves.toBe('hub-1');
+    expect(takeoverPosts).toBe(2);
+    expect(acquireCtx.getControlPhase()).toBe('controlled');
+    expect(acquireCtx.getSessions()[0]).toMatchObject({
+      controlConnected: true,
+      executionState: 'idle',
+      desktopActive: false,
+      bindingStateAtMs: 16_500,
+    });
   });
 });

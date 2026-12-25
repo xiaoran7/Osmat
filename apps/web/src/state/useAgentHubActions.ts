@@ -396,15 +396,14 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     const { runnerId, hubSessionId } = activeSession;
     setControlPhase(p => transitionControlFsm(p, { type: mode === 'release' ? 'BEGIN_RELEASE' : 'BEGIN_ACQUIRE' }));
     try {
-      const requestStartedAt = Date.now();
-      const confirmed = mode === 'release'
+      const { confirmedAt, ...confirmed } = mode === 'release'
         ? await releaseSessionControl(activeSession, signal, progress)
         : await takeOverIdleCodex(activeSession, signal, progress, activeRunner.localDirect);
       signal.throwIfAborted();
       if (epoch !== navigationEpochRef.current) return;
       const ownerId = confirmed.hubSessionId;
-      sessionsRef.current = applyConfirmedControlToSessions(sessionsRef.current, runnerId, confirmed, requestStartedAt);
-      setSessions(prev => applyConfirmedControlToSessions(prev, runnerId, confirmed, requestStartedAt));
+      sessionsRef.current = applyConfirmedControlToSessions(sessionsRef.current, runnerId, confirmed, confirmedAt);
+      setSessions(prev => applyConfirmedControlToSessions(prev, runnerId, confirmed, confirmedAt));
       if (ownerId !== hubSessionId) {
         // An idle sibling can already own this native thread. Keep cached transcript, unsent messages, drafts, and attachments.
         migrateCachedRemoteSessionEvents(runnerId, hubSessionId, ownerId);
