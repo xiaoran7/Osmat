@@ -23,6 +23,7 @@ import { buildSessionDraftScopeKey } from '../state/useSharedDraft';
 import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import { groupVisibleIntoTurns } from '../utils/chatViewportStage';
 import { readHistoryStart } from '../utils/experienceContinuity';
+import { useInterventionFocusHandoff } from '../utils/interventionFocus';
 import { approvalAttemptKey, questionAttemptKey, type MergedRemoteTranscriptItem } from '../state/agentHubFsm';
 import { setQuestionDraft, useQuestionDrafts } from '../state/questionDraftStore';
 import { localPageUrl } from '../utils/externalLinks';
@@ -181,6 +182,20 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     [allTurns, hiddenEarlierCount],
   );
   const waiting = isLiveWaitingExecutionState(session.executionState) || activePendingApprovals.length > 0 || activePendingQuestions.length > 0;
+  const composerDockRef = useRef<HTMLDivElement | null>(null);
+  const interventionsRef = useRef<HTMLDivElement | null>(null);
+  const interventionKeys = useMemo(
+    () => [
+      ...activePendingApprovals.map((approval) => approvalAttemptKey(session.runnerId, approval)),
+      ...activePendingQuestions.map((question) => questionAttemptKey(session.runnerId, question)),
+    ],
+    [activePendingApprovals, activePendingQuestions, session.runnerId],
+  );
+  useInterventionFocusHandoff({
+    activeKeys: interventionKeys,
+    getContainer: () => interventionsRef.current,
+    getFallbackTarget: () => composerDockRef.current?.querySelector<HTMLTextAreaElement>('textarea') ?? null,
+  });
   const activeTurnKey = session.currentTurnId || '';
   const remoteTurnStartedAtMs = useMemo(
     () => resolveAnchoredRemoteTurnStart(sessionScopeKey, activeTurnKey, isRemoteRunning, session.lastActivityAtMs, undefined, { isWaiting: waiting }),
@@ -690,8 +705,8 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
         )}
       </div>
 
-      <div className="remote-composer-dock ah-composer-dock">
-        <div className="ah-interventions">
+      <div ref={composerDockRef} className="remote-composer-dock ah-composer-dock">
+        <div ref={interventionsRef} className="ah-interventions">
           {activePendingApprovals.map(approval => (
             <AgentHubApprovalCard key={approvalAttemptKey(session.runnerId, approval)}
               approval={approval} session={session} agentHub={agentHub} isEn={isEn} busy={interventionsBlocked} />

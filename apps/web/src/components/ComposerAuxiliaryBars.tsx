@@ -431,7 +431,15 @@ export function ComposerApprovalBanner({
           ? approval.input.action
           : '';
   return (
-    <section id="osmat-approval-banner" tabIndex={-1} className="composer-approval-bar" aria-label={t.awaitingConfirm} aria-busy={Boolean(approval.submitting)}>
+    <section
+      id="osmat-approval-banner"
+      tabIndex={-1}
+      data-osmat-intervention="native-approval"
+      data-intervention-key={approval.id}
+      className="composer-approval-bar"
+      aria-label={t.awaitingConfirm}
+      aria-busy={Boolean(approval.submitting)}
+    >
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 14, fontWeight: 600, color: 'var(--remote-ink)' }}>
           <IconShieldKey size={15} />
