@@ -8,8 +8,25 @@
 
 ### 2026-12-25 · 旧版 Runner 迁移按设备标识防护与二进制发现对齐
 
-- 服务端（`apps/server/src/osmat-home.ts`、`apps/server/src/agenthub-runner-sidecar.ts`）与 Windows Rust Runner（`apps/desktop-win/crates/osmat-runner/src/config.rs`）统一按 `device_id` 校验旧版 `~/.agenthub/` 的 `binding.json` 与 `device.json`：当 `~/.Osmat/runner/identity.json` 已有有效身份时，仅允许同设备（且不与旧版 `identity.json` 冲突）的文件参与迁移、新鲜度读取与 `legacyMigrationAvailable` 判定，避免跨设备旧配置覆盖绑定导致路由失效；首次空目录迁移与同设备刷新保持不变。
-- 对齐 Rust 侧 Runner 二进制发现优先级与 Node 侧一致：优先查找 `exe_dir` 与 `osmat_runner_dir` 中的 `osmat-runner.exe`，再回退旧版 `agenthub-runner.exe`；`PATH` 搜索先全量查找 `osmat-runner.exe` 再回退 `agenthub-runner.exe`，并补齐 `aarch64-pc-windows-msvc.exe` 三元组发现。
+- 服务端（`apps/server/src/osmat-runner-migration.ts`、`apps/server/src/agenthub-runner-sidecar.ts`）与 Windows Rust Runner（`apps/desktop-win/crates/osmat-runner/src/config.rs`）统一按 `device_id` 校验旧版 `~/.agenthub/` 的 `binding.json` 与 `device.json`：当 `~/.Osmat/runner/identity.json` 已有有效身份时，要求旧文件自身或完整旧版 `identity.json` 提供同设备匹配证明（且均不冲突）才允许参与迁移、新鲜度读取与 `legacyMigrationAvailable` 判定，无归属或跨设备旧文件原样保留并记入 `skippedFiles`；首次空目录迁移与同设备刷新保持不变。
+- 对齐 Rust 侧 Runner 二进制发现优先级与 Node 侧一致：优先查找 `exe_dir` 与 `osmat_runner_dir` 中的 `osmat-runner.exe`，再回退旧版 `agenthub-runner.exe`；三元组后缀按当前宿主架构选择（`x86_64-pc-windows-msvc.exe` 或 `aarch64-pc-windows-msvc.exe`），避免 x64 主机误选不可执行的 ARM64 文件；`PATH` 搜索先全量查找 `osmat-runner.exe` 再回退 `agenthub-runner.exe`。
+
+### 2026-12-25 · 工作区记忆与手机梦游
+
+- 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。
+- 独立 Android 端支持工作区记忆、自动梦游、手动总结与跨会话召回。手机的工作区摘要保存在应用私有目录。
+- 手机和 Hub 在摘要以外保留最多 12 条带主题词和同义词的细节，按命中词数和时间选取最多 3 条。支持单独关闭引用记忆，手动设为通用偏好，或在远端会话的附件菜单中预览并插入草稿。
+- 修正 Android 断线重连测试的 HTTP 日期精度。503 的 Retry-After 取整秒后仍留足一秒，保留原有 800 毫秒断言。
+
+- Osmat Hub 新增按工作区隔离的记忆摘要。可立即总结或开启空闲 2 分钟后的自动梦游，支持来源回看、编辑、清除和跨会话召回。只向已配置的模型发送筛选后的用户文字和已有摘要，默认关闭自动整理。
+- 视口回归在每个场景启动前清理上个场景保存的会话选择，确保欢迎页和已打开会话按顺序验收。
+
+### 2026-12-25 · 审查整合批次（Batch 10，共 4 项）
+
+- **切源凭据隔离与思考强度契约（`#475`）**：`applyOriginSafeSettingsPatch` 对历史凭据来源判定改为 fail-closed（切源/置空同步清理 `upstreamApiKey` 与全部 AgentHub 凭据，兼容无协议头 URL）；`GET /v1/product/bootstrap` 与 `resolveLiveOsmatModels` 接入 `hasSameUrlOrigin` 守卫；保留 `POST /v1/runs/stream` 显式 `effort: ""` 重置与回退模型 `supportedEfforts`。
+- **网关冷启动 401 清理与 Web Push 归属校验（`#492`）**：冷启动 401 时立即清理租户缓存并本地退订推送（跳过无鉴权服务端删除）；持久化推送归属 `user_id`/`endpoint`，校验 `applicationServerKey` 字节并在 VAPID 轮换或保存失败时自动轮换/回滚。
+- **本机直连边界契约修复（`#493`）**：较新本地绑定省略 `desktop_active` 时清除陈旧云端占用；映射 `command_timeout` -> HTTP 504（`indeterminate: true`）与派发前守护进程异常 -> HTTP 503（`not_delivered`）；阻断合成 `local-osmat-runner` 透传至云端网关。
+- **跨会话搜索跳转视口与命中标记（`#499`）**：仅页内查找时暂停 `useOsmatChatViewportStage`，新增一次性 `jumpToMessage` 定位移交与早期条目 `windowLimit` 展开，抽离共享 `SearchHitBadge` 并补齐浅/深色 `>= 4.5:1` 对比度样式。
 
 ### 2026-12-25 · 审查整合批次（Batch 9，共 65 项）
 

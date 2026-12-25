@@ -293,7 +293,7 @@ export function resolveRemoteAgentModelOptions(
   opts?: {
     isEn?: boolean;
     currentModelId?: string;
-    fallbackOsmatModels?: ReadonlyArray<{ id: string; displayName?: string }>;
+    fallbackOsmatModels?: ReadonlyArray<{ id: string; displayName?: string; supportedEfforts?: ReadonlyArray<string> }>;
   },
 ): RemoteAgentModelChoice[] {
   const defaultLabel = MESSAGES[opts?.isEn ? 'en' : 'zh'].defaultModel;
@@ -316,7 +316,14 @@ export function resolveRemoteAgentModelOptions(
   for (const item of entries ?? []) pushModel({ ...item, source: 'runner' });
 
   if (brand === 'osmat') {
-    for (const item of opts?.fallbackOsmatModels ?? []) pushModel({ id: item.id, displayName: item.displayName ?? item.id, source: 'osmat' });
+    for (const item of opts?.fallbackOsmatModels ?? []) {
+      pushModel({
+        id: item.id,
+        displayName: item.displayName ?? item.id,
+        source: 'osmat',
+        ...(item.supportedEfforts?.length ? { reasoningEfforts: [...item.supportedEfforts] } : {}),
+      });
+    }
   }
 
   for (const cand of runner?.candidates ?? []) {

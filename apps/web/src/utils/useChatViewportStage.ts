@@ -149,6 +149,7 @@ export function useOsmatChatViewportStage({
   useLayoutEffect(() => {
     if (!ready) return;
     if (submission !== undefined && submission !== previousSubmission.current) {
+      animation.current = null;
       remember(null);
       lastTop.current = getScrollHost()?.scrollTop ?? 0;
     }
@@ -157,13 +158,41 @@ export function useOsmatChatViewportStage({
   }, [contentVersion, getScrollHost, historyStart, notifyStreamingFrame, ready, remember, sessionScopeKey, submission]);
 
   // Capture the visible row before mounting earlier turns, including short conversations at the live edge.
-  const keepHistoryPosition = (start?: number) => {
+  const keepHistoryPosition = useCallback((start?: number) => {
     const host = getScrollHost();
     if (!host) return;
+    if (start !== undefined) firstBlock.current = start;
     lastTop.current = host.scrollTop;
     readingTop.current = host.scrollTop;
     saveScrollPosition(sessionScopeKey, host.scrollTop, start, visibleMessage(host));
-  };
+  }, [getScrollHost, sessionScopeKey]);
+
+  const jumpToMessage = useCallback((entryId: string, historyStart?: number): boolean => {
+    const host = getScrollHost();
+    if (!host || !host.clientHeight || !ready || !entryId) return false;
+    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(entryId)
+      : entryId.replace(/["\\]/g, '\\$&');
+    const targetEl = host.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`);
+    if (!targetEl) return false;
+    const hostRect = host.getBoundingClientRect();
+    const targetRect = targetEl.getBoundingClientRect();
+    const zoom = getActiveCssZoom();
+    const maxTop = Math.max(0, host.scrollHeight - host.clientHeight);
+    const targetTopInHost = host.scrollTop + (targetRect.top - hostRect.top) / zoom;
+    const centeredTop = targetTopInHost - Math.max(0, (host.clientHeight - targetRect.height / zoom) / 2);
+    const targetTop = Math.max(0, Math.min(Math.round(centeredTop), maxTop));
+    const scroll = scrollToAsync(host, { top: targetTop, behavior: prefersReducedMotion() ? 'instant' : 'smooth' });
+    animation.current = scroll;
+    void scroll.then(() => {
+      if (animation.current !== scroll) return;
+      animation.current = null;
+      keepHistoryPosition(historyStart);
+      const distFromBottom = Math.max(0, host.scrollHeight - host.clientHeight - host.scrollTop);
+      setShowScrollToBottom(wasAway => computeAwayFromBottomState({ distFromBottom, wasAway }));
+    });
+    return true;
+  }, [getScrollHost, keepHistoryPosition, ready]);
 
   const scrollToBottom = useCallback(() => {
     const host = getScrollHost();
@@ -180,5 +209,11 @@ export function useOsmatChatViewportStage({
     });
   }, [getScrollHost, notifyStreamingFrame, remember]);
 
-  return { showScrollToBottom: ready && showScrollToBottom, notifyStreamingFrame, scrollToBottom, keepHistoryPosition };
+  return {
+    showScrollToBottom: ready && showScrollToBottom,
+    notifyStreamingFrame,
+    scrollToBottom,
+    keepHistoryPosition,
+    jumpToMessage,
+  };
 }
