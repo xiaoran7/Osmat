@@ -12,6 +12,58 @@ import { intentPreloadHandlers, preloadSettingsPage } from '../utils/viewPreload
 import { BrandLogo } from './BrandLogo';
 import { IconChevronRight, IconShieldKey } from './Icons';
 
+export type WelcomeGatewayBannerState =
+  | { kind: 'none' }
+  | { kind: 'gateway-error'; error: string }
+  | { kind: 'workstations-offline'; pairedCount: number }
+  | { kind: 'no-workstation' };
+
+export function deriveWelcomeGatewayBannerState(
+  isPlatformGateway: boolean,
+  agentHub?: Pick<AgentHubGlobalStore, 'loading' | 'error' | 'runners' | 'onlineRunners'>,
+): WelcomeGatewayBannerState {
+  if (!isPlatformGateway || !agentHub || agentHub.loading) {
+    return { kind: 'none' };
+  }
+  const error = agentHub.error?.trim() ?? '';
+  if (error) {
+    return { kind: 'gateway-error', error };
+  }
+  if (agentHub.onlineRunners.length > 0) {
+    return { kind: 'none' };
+  }
+  if (agentHub.runners.length > 0) {
+    return { kind: 'workstations-offline', pairedCount: agentHub.runners.length };
+  }
+  return { kind: 'no-workstation' };
+}
+
+export function runWelcomeGatewayBannerAction(
+  gatewayBanner: WelcomeGatewayBannerState,
+  opts: {
+    refreshSnapshot?: AgentHubGlobalStore['refreshSnapshot'];
+    onOpenWorkstationSettings?: () => void;
+    onOpenModelSettings?: () => void;
+    openFallbackSettings: () => void;
+  },
+): void {
+  const openWorkstationSettings = () => {
+    if (opts.onOpenWorkstationSettings) opts.onOpenWorkstationSettings();
+    else opts.openFallbackSettings();
+  };
+  if (gatewayBanner.kind === 'gateway-error') {
+    if (opts.refreshSnapshot) void opts.refreshSnapshot();
+    else openWorkstationSettings();
+    return;
+  }
+  if (gatewayBanner.kind !== 'none') {
+    openWorkstationSettings();
+    return;
+  }
+  if (opts.onOpenModelSettings) opts.onOpenModelSettings();
+  else opts.openFallbackSettings();
+}
+
 export interface OsmatWelcomeProps {
   store: OsmatProductStore;
   agentHub?: AgentHubGlobalStore;
@@ -51,13 +103,38 @@ export const OsmatWelcome = memo(function OsmatWelcome({
       (store.connectionMode === 'server-hub' &&
         store.models.length === 0 &&
         !hasConfiguredUpstream));
-  const needsWorkstationSetup =
-    isPlatformGateway &&
-    Boolean(agentHub) &&
-    !agentHub!.loading &&
-    agentHub!.onlineRunners.length === 0;
+  const gatewayBanner = deriveWelcomeGatewayBannerState(isPlatformGateway, agentHub);
+
+  const bannerText =
+    gatewayBanner.kind === 'gateway-error'
+      ? (isEn ? 'Gateway connection failed · Click to retry' : '网关连接异常 · 点击重试同步')
+      : gatewayBanner.kind === 'workstations-offline'
+        ? (isEn
+          ? `${gatewayBanner.pairedCount} paired ${gatewayBanner.pairedCount === 1 ? 'workstation' : 'workstations'} offline · Open Settings to check`
+          : `已绑定 ${gatewayBanner.pairedCount} 台工作站均离线 · 前往设置查看`)
+        : gatewayBanner.kind === 'no-workstation'
+          ? (isEn ? 'No paired workstation yet · Open Settings to pair a computer' : '尚未绑定工作站 · 前往设置绑定电脑设备')
+          : t.setupGatewayBanner;
+
+  const handleBannerClick = () =>
+    runWelcomeGatewayBannerAction(gatewayBanner, {
+      refreshSnapshot: agentHub?.refreshSnapshot,
+      onOpenWorkstationSettings,
+      onOpenModelSettings,
+      openFallbackSettings: () => store.setSettingsOpen(true),
+    });
 
   const firstUrgentApproval = agentHub?.allPendingApprovals[0] ?? null;
+  const urgentToolName = firstUrgentApproval
+    ? firstUrgentApproval.toolName || (isEn ? 'Pending approval' : '远端待审批')
+    : '';
+  const urgentDetail = firstUrgentApproval
+    ? firstUrgentApproval.commandPreview ||
+      firstUrgentApproval.sessionTitle ||
+      agentHub?.runners.find((r) => r.id === firstUrgentApproval.runnerId)?.deviceName ||
+      firstUrgentApproval.runnerId
+    : '';
+  const urgentPreviewTitle = firstUrgentApproval ? `${urgentToolName} · ${urgentDetail}` : '';
 
   return (
     <div className="remote-welcome is-minimal-home">
@@ -72,26 +149,16 @@ export const OsmatWelcome = memo(function OsmatWelcome({
         )}
       </div>
 
-      {needsConnectionSetup || needsWorkstationSetup ? (
+      {needsConnectionSetup || gatewayBanner.kind !== 'none' ? (
         <button
           type="button"
           className="welcome-gateway-banner"
           {...intentPreloadHandlers(preloadSettingsPage)}
-          onClick={() =>
-            needsWorkstationSetup && onOpenWorkstationSettings
-              ? onOpenWorkstationSettings()
-              : onOpenModelSettings
-                ? onOpenModelSettings()
-                : store.setSettingsOpen(true)
-          }
+          onClick={handleBannerClick}
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
             <IconShieldKey size={16} />
-            <span>
-              {needsWorkstationSetup
-                ? (isEn ? 'No online workstation yet · Open Settings to pair a computer' : '暂无在线工作站 · 前往设置绑定电脑设备')
-                : t.setupGatewayBanner}
-            </span>
+            <span>{bannerText}</span>
           </span>
           <IconChevronRight size={16} />
         </button>
@@ -101,13 +168,10 @@ export const OsmatWelcome = memo(function OsmatWelcome({
         <div className="welcome-urgent-inline">
           <span className="welcome-urgent-inline-copy">
             <IconShieldKey size={14} />
-            <span>
-              <strong>{firstUrgentApproval.toolName || (isEn ? 'Pending approval' : '远端待审批')}</strong>
+            <span title={urgentPreviewTitle}>
+              <strong>{urgentToolName}</strong>
               {' · '}
-              {firstUrgentApproval.commandPreview ||
-                firstUrgentApproval.sessionTitle ||
-                agentHub?.runners.find((r) => r.id === firstUrgentApproval.runnerId)?.deviceName ||
-                firstUrgentApproval.runnerId}
+              {urgentDetail}
             </span>
           </span>
           <button
