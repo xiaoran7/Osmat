@@ -479,7 +479,8 @@ export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
   const isEn = locale === 'en';
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [scope, setScope] = useState<'session' | 'all'>('session');
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
+  const inFlightRollbackIdsRef = useRef<Set<string>>(new Set());
 
   useNativeModalDialog(dialogRef, store.checkpointsModalOpen, () => store.setCheckpointsModalOpen(false), {
     resetReturnValue: true,
@@ -494,8 +495,26 @@ export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
   const diffs = useCheckpointDiffs(effectiveList, scope === 'session' ? sessionId : '', store.checkpointsModalOpen);
 
   const handleRollback = async (checkpointId: string) => {
-    setBusyId(checkpointId);
-    try { await store.rollbackCheckpoint(checkpointId); } finally { setBusyId(null); }
+    if (inFlightRollbackIdsRef.current.has(checkpointId)) return;
+    inFlightRollbackIdsRef.current.add(checkpointId);
+    setBusyIds((prev) => {
+      const next = new Set(prev);
+      next.add(checkpointId);
+      return next;
+    });
+    try {
+      await store.rollbackCheckpoint(checkpointId);
+    } catch {
+      // Store handles user-facing error feedback; prevent unhandled rejection on click handler.
+    } finally {
+      inFlightRollbackIdsRef.current.delete(checkpointId);
+      setBusyIds((prev) => {
+        if (!prev.has(checkpointId)) return prev;
+        const next = new Set(prev);
+        next.delete(checkpointId);
+        return next;
+      });
+    }
   };
 
   return (
@@ -542,8 +561,8 @@ export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
                   </span>
                   {cp.rolledBack ? <span className="pill pill-muted">{t.checkpointsRolledBack}</span> : null}
                 </div>
-                <button type="button" className="btn btn-compact btn-primary" disabled={cp.rolledBack || busyId === cp.checkpointId} onClick={() => void handleRollback(cp.checkpointId)}>
-                  <span>{cp.rolledBack ? t.checkpointsRestored : busyId === cp.checkpointId ? t.checkpointsRollingBack : t.checkpointsRollbackBtn}</span>
+                <button type="button" className="btn btn-compact btn-primary" disabled={cp.rolledBack || busyIds.has(cp.checkpointId)} onClick={() => void handleRollback(cp.checkpointId)}>
+                  <span>{cp.rolledBack ? t.checkpointsRestored : busyIds.has(cp.checkpointId) ? t.checkpointsRollingBack : t.checkpointsRollbackBtn}</span>
                 </button>
               </div>
               {diffs.patch(cp) ? (
