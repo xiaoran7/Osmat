@@ -27,6 +27,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import dev.tanner.osmat.MainActivity
 import dev.tanner.osmat.R
+import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
 import dev.tanner.osmat.push.OsmatPushManager
 import kotlinx.serialization.json.JsonPrimitive
 import java.util.concurrent.atomic.AtomicInteger
@@ -736,7 +737,11 @@ internal object OsmatNotificationHelper {
                 }
             }
             .build()
-        nm.notify(nextLocalAlertNotifId(), notification)
+        val notifId = nextLocalAlertNotifId()
+        if (cleanSessionId?.startsWith("ah:") == true) {
+            AgentHubFcmPayloadHandler.trackActiveAgentHubNotification(notifId)
+        }
+        nm.notify(notifId, notification)
         playFallbackSoundIfChannelMuted(context, nm)
         true
     }.getOrDefault(false)

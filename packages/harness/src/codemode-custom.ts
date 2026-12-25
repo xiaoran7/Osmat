@@ -4,6 +4,7 @@ import type {
   CodemodePresetId,
   CodemodeToolSpec
 } from '@osmat/protocol';
+import { stableJson } from './agent-tools.js';
 import {
   type PriorJournalSeed,
   type ToolHandlerMap,
@@ -235,7 +236,7 @@ export function createAsyncGuardedToolsProxy(params: {
         const safeArgs = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
         const argsPreview = JSON.stringify(safeArgs);
         const cached = priorJournal?.get(seq);
-        if (cached && cached.toolName === prop) {
+        if (cached && cached.toolName === prop && (cached.argsKey === undefined || cached.argsKey === stableJson(safeArgs))) {
           journalOut.push({
             seq, toolName: prop, argsPreview, replayedFromJournal: true,
             replaySafety: spec.replaySafety, durationMs: 0.4, resultPreview: cached.resultPreview
@@ -392,13 +393,23 @@ export async function executeCustomCodemodeScript(
   if (options?.simulateCrashReplay) {
     const dryJournal: CodemodeJournalEntry[] = [];
     const seedResults = new Map<number, unknown>();
+    const seedArgsKeys = new Map<number, string>();
+    const specByName = new Map(specs.map((s) => [s.name, s]));
+    const dryBoundaryErr = new Error('Codemode dry pass stopped before unsafe tool.');
+    let dryStoppedBeforeUnsafe = false;
     let seedSeq = 0;
     let dryDisposed = false;
     const recordingHandlers: ToolHandlerMap = {};
     for (const [name, fn] of Object.entries(buildDefaultCodemodeHandlers())) {
+      const isUnsafe = specByName.get(name)?.replaySafety === 'unsafe';
       recordingHandlers[name] = (args) => {
+        if (dryStoppedBeforeUnsafe || isUnsafe) {
+          dryStoppedBeforeUnsafe = true;
+          throw dryBoundaryErr;
+        }
         seedSeq += 1;
         const out = fn(args);
+        seedArgsKeys.set(seedSeq, stableJson(args));
         seedResults.set(seedSeq, out.result);
         return out;
       };
@@ -410,15 +421,15 @@ export async function executeCustomCodemodeScript(
     try {
       await runLockedWithTimeout(dryProxy, silentConsole, () => { dryDisposed = true; });
     } catch {
-      // Dry pass may fail on intentional error scripts; replay whatever completed before checkpoint.
+      // Dry pass may stop at an unsafe boundary or fail on intentional error scripts; replay completed safe prefix.
     }
     if (dryJournal.length > 0) {
-      const checkpointLimit = Math.max(1, dryJournal.length - 1);
+      const checkpointLimit = dryStoppedBeforeUnsafe ? dryJournal.length : Math.max(1, dryJournal.length - 1);
       priorJournal = new Map<number, PriorJournalSeed>();
       for (const entry of dryJournal) {
         if (entry.seq <= checkpointLimit) {
           priorJournal.set(entry.seq, {
-            seq: entry.seq, toolName: entry.toolName,
+            seq: entry.seq, toolName: entry.toolName, argsKey: seedArgsKeys.get(entry.seq),
             result: seedResults.get(entry.seq), resultPreview: entry.resultPreview
           });
         }
