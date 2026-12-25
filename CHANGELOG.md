@@ -50,12 +50,13 @@
 
 - 加固 `BackgroundProcessManager`（`apps/server/src/bg-process-manager.ts`）的 POSIX 进程组清理与 `cwd` 目录校验：为 POSIX 任务引入轻量 `/bin/sh` 进程组守护句柄（`PosixProcessGroupHandle`），通过状态管道（fd 3）即时回报内层 Shell 退出码、通过继承哨兵管道（fd 5）持续持有该进程组直至全部后代自然收尾后释放所有权，使 `stopTask`、`stopTasksForWorkspace` 与 `stopAll` 在父 Shell 提前退出后仍能彻底回收孙进程且在后代自然退出与 PGID 复用后绝不误杀无关进程，并在 `pruneHistory` 中保留句柄仍活跃的任务；为 `resolveConfinedCwd` 补齐 `realpathSync.native`/`statSync().isDirectory()` 异常捕获与 `startTask` 同步 `spawn()` 容错，普通文件、悬空软链接与无效目录统一返回结构化 `{ ok: false, error }` 而不再抛出未处理 `ENOTDIR`，新增回归测试 `apps/server/test/bg-process-manager.test.ts`。
 
+- 修复 `context_checkpoint`（`action: "fold_outputs"`）在阶段内折叠旧工具输出时向 `msg[0]` 前置 `[Context Checkpoint Summary]` 并分离 `SessionPromptCache` 导致对话前缀偏移、出现连续前导 `user` 轮次及缓存失效的问题：在 `CompactionPayload` 新增可选 `foldOnly?: boolean`；`prepareCheckpoint` 在 `foldOnly` 路径跳过索引 0 摘要前置并保留已有非 `foldOnly` 检查点摘要，`canCommitStagedCompaction` 要求 `foldOnly` 至少存在一条 `context_edit`；`projectBranchEntries` 与 `messagesFromProjection` 跳过 `foldOnly` 边界与摘要提升以保证冷重载一致；`runAdaptiveAgentLoop` 在 `foldOnly` 提交后保持 `frozenMemory`/`frozenSkills` 冻结与 `SessionPromptCache` 命中（不触发 `detachForCompaction` 或额外 `prompt_compiled`），并新增回归测试 `packages/harness/test/fold-outputs-prefix-cache.test.ts`。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
 - **Web 状态、本地 MCP、快捷键与国际化（`#406`、`#414`、`#417`、`#421`）**：串行化技能变更 FIFO 队列并加固空工作区与 Android 独立模式旧快照防污染；设置页新增本地 MCP 实时状态、单服重连、隔离只读探测（`pooled: false`）与跨作用域慢保存锁；新增统一快捷键注册表与可搜索双语速查弹窗（支持搜索框与设置页内 `Ctrl/Cmd+/` 关闭）；拆分多面板双语词典并新增英文渲染守卫（修复插件按钮 `Enable`/`Disable` 动词词条）。
 - **长任务连续性与远程桌面推流（`#424`、`#431`、`#432`）**：借鉴 Alma 补齐宣布步骤续行、流中断自动续接与压缩结转清单（无 `node:*`/DOM 耦合）；打通桌面服务/Android 回环/Web 端 H.264 桌面画面推流与自动重连（含来源校验、慢消费者背压、首帧输入门控、配置串行合并与 `input_result` 回执防丢草稿，旧端自动优雅回退 JPEG）。
-
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 
 ### 2026-12-25 · 从 Git 仓库安装技能
