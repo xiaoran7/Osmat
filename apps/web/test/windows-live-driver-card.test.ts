@@ -48,6 +48,7 @@ vi.mock('react', async () => {
       return hookState.slots[idx] as { current: T };
     },
     useCallback: <T extends (...args: never[]) => unknown>(fn: T) => fn,
+    useContext: () => null,
     useEffect: (effect: () => void) => {
       hookState.effects.push(effect);
     },
