@@ -23,6 +23,7 @@ import {
 } from './productSessionTree';
 import { useSessionSearchJump } from './useSessionSearchJump';
 import { getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './productAndroidBridge';
+import { resetActiveConnectionInfo } from './productBootstrapConn';
 import {
   DEFAULT_BUILTIN_AGENTS, DEFAULT_HOST_CAPABILITIES, DEFAULT_PRODUCT_SETTINGS,
   fetchProductBootstrap, fetchProductSession, getActiveConnectionInfo,
@@ -105,7 +106,13 @@ export function useProductStore(options?: {
   const [sessions, setSessions] = useState<PersistentChatSession[]>(initialBoot?.sessions ?? []);
   // Until the first live list arrives, cached sessions are for display only.
   const [sessionsUnavailable, setSessionsUnavailable] = useState<boolean>();
-  const [history, setHistory] = useState<{ id: string; state: 'loading' | 'failed' } | null>(null);
+  const [history, setHistoryState] = useState<{ id: string; state: 'loading' | 'failed' } | null>(null);
+  const historyRef = useRef<{ id: string; state: 'loading' | 'failed' } | null>(null);
+  const setHistory = useCallback<Dispatch<SetStateAction<{ id: string; state: 'loading' | 'failed' } | null>>>((next) => {
+    const resolved = typeof next === 'function' ? next(historyRef.current) : next;
+    historyRef.current = resolved;
+    setHistoryState(resolved);
+  }, []);
   const initialLocalSessionId = options?.initialLocalSessionId?.trim() || null;
   const [activeSessionId, setActiveSessionIdState] = useState<string>('');
   const [pendingRestoreSessionId, setPendingRestoreSessionIdState] = useState<string | null>(initialLocalSessionId);
@@ -340,7 +347,16 @@ export function useProductStore(options?: {
         setSelectedWorkspacePathState((prev) => prev || defaultWs);
       }
     }
-    if ((firstBootstrap || pendingRestoreSessionIdRef.current) && !activeSessionIdRef.current) {
+    const currentActiveId = activeSessionIdRef.current;
+    if (
+      currentActiveId
+      && !deletedSessionIdsRef.current.has(currentActiveId)
+      && historyRef.current?.id === currentActiveId
+      && historyRef.current.state === 'failed'
+      && !boot.sessionsUnavailable
+    ) {
+      void loadHistory(currentActiveId);
+    } else if ((firstBootstrap || pendingRestoreSessionIdRef.current) && !currentActiveId) {
       try {
         const qSession = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('session')?.trim() : null;
         const resolved = resolveBootstrapLocalSession({
@@ -386,6 +402,7 @@ export function useProductStore(options?: {
     } catch (err) {
       if (!isCurrentBootstrap()) return;
       console.warn('[osmat] Failed to refresh bootstrap:', err);
+      resetActiveConnectionInfo();
       setConnectionMode('browser-local');
       setConnectionLabel('未连接本机服务');
       if (!bootstrappedOnceRef.current) {
@@ -597,6 +614,7 @@ export function useProductStore(options?: {
 
   useEffect(() => registerWakeFreshnessListeners({
     connectionMode,
+    bootstrapped,
     sessionsRef,
     activeSessionIdRef,
     streamingRunRef,
@@ -605,7 +623,7 @@ export function useProductStore(options?: {
     setSessions,
     reattachActiveSessionRun: (sid) => reattachActiveSessionRunRef.current(sid),
     loadHistory,
-  }), [connectionMode, loadHistory]);
+  }), [bootstrapped, connectionMode, loadHistory]);
 
   const {
     createNewSession,

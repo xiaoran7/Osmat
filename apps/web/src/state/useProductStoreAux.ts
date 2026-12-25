@@ -311,6 +311,7 @@ export function shouldReloadActiveSessionOnWake(
 
 export function registerWakeFreshnessListeners(params: {
   connectionMode: ConnectionRuntimeMode;
+  bootstrapped?: boolean;
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
   activeSessionIdRef: MutableRefObject<string>;
   streamingRunRef: MutableRefObject<unknown>;
@@ -320,7 +321,11 @@ export function registerWakeFreshnessListeners(params: {
   reattachActiveSessionRun: (sessionId: string) => Promise<boolean>;
   loadHistory: (sessionId: string) => Promise<unknown>;
 }): () => void {
-  if (typeof window === 'undefined' || (params.connectionMode !== 'server-hub' && params.connectionMode !== 'android-standalone')) {
+  if (
+    typeof window === 'undefined'
+    || params.bootstrapped === false
+    || (params.connectionMode !== 'server-hub' && params.connectionMode !== 'android-standalone')
+  ) {
     return () => {};
   }
   let refreshing = false;
