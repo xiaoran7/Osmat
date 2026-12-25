@@ -6,7 +6,11 @@
 
 ## [Unreleased]
 
-- 为 Windows 桌面端 Rust 工作区（`apps/desktop-win`）补齐全量 `rustfmt` 与 `clippy` 门禁：在 `.github/workflows/ci.yml` 的 `test-desktop-rust` 安装原生 `rustfmt`/`clippy` 组件并接入 `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings`；在 `apps/desktop-win/package.json` 新增 `fmt:rust`、`fmt:rust:check`、`lint:rust` 脚本，更新 `.githooks/pre-commit` 对暂存区 `apps/desktop-win/**/*.rs` 执行 `rustfmt --edition 2021 --check` 并同步更新 `AGENTS.md`；完成工作区全量基线格式化，将格式化后超过 800 行的 `actuation.rs` 与 `runner_runtime.rs` 分别拆出高内聚子模块 `actuation_keys.rs` 与 `runner_watchdog.rs`，并清零三 crate 全部 `clippy` 告警（不触碰 `vendor/agenthub`）。
+- 为 Windows 桌面端 Rust 工作区（`apps/desktop-win`）补齐全量 `rustfmt` 与 `clippy` 门禁：在 `.github/workflows/ci.yml` 的 `test-desktop-rust` 安装原生 `rustfmt`/`clippy` 组件并接入 `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings`；在 `apps/desktop-win/package.json` 新增 `fmt:rust`、`fmt:rust:check`、`lint:rust` 脚本，更新 `.githooks/pre-commit` 对暂存区 `apps/desktop-win/**/*.rs` 执行 `rustfmt --edition 2021 --check` 并同步更新 `AGENTS.md`；完成工作区全量基线格式化，将接近或超过 800 行的 `actuation.rs`、`runner_runtime.rs`、`config.rs` 与 `tests.rs` 分别拆出高内聚子模块（`actuation_keys.rs`、`runner_watchdog.rs`、`runner_discovery.rs`、`tests_http_probe.rs`），将测试夹具中的个人用户路径替换为 `C:\Users\example` 中性占位，并清零三 crate 全部 `clippy` 告警（不触碰 `vendor/agenthub`）。
+
+## [2.11.1] - 2026-12-25
+
+- 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。

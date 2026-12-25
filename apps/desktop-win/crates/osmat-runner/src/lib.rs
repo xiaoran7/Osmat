@@ -7,6 +7,7 @@ pub mod control_cli;
 pub mod discovery;
 pub mod process_probe;
 pub mod remote_control;
+mod runner_discovery;
 pub mod watchdog;
 
 pub use config::{
@@ -93,5 +94,7 @@ pub fn build_osmat_runner_doctor() -> OsmatRunnerDoctorReport {
 mod probe_watchdog_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_http_probe;
 #[cfg(test)]
 mod tests_migration;
