@@ -304,7 +304,7 @@ export function ContextHostTelemetryCard({
     const handleResume = () => {
       if (doc && doc.visibilityState !== 'visible') return;
       if (
-        (syncFreshness() || (!activeSnapshot && Boolean(errorMsg))) &&
+        (syncFreshness() || Boolean(errorMsg)) &&
         !loading &&
         (targetIsLocalHost || (Boolean(fetchRunnerId) && fetchOnline))
       ) {

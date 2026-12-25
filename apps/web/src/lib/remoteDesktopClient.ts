@@ -349,6 +349,19 @@ export function sanitizeDeviceSystemSnapshot(
     candidate.source === 'osmat-win-driver' || candidate.source === 'osmat-node' || candidate.source === 'agenthub-runner'
       ? candidate.source
       : defaultSource;
+  const rawPower =
+    candidate.power && typeof candidate.power === 'object' && !Array.isArray(candidate.power)
+      ? (candidate.power as Partial<DeviceSystemSnapshot['power']>)
+      : null;
+  const powerSource: DeviceSystemSnapshot['power']['source'] =
+    rawPower?.source === 'ac' || rawPower?.source === 'battery' || rawPower?.source === 'unknown'
+      ? rawPower.source
+      : 'unknown';
+  const power: DeviceSystemSnapshot['power'] = {
+    source: powerSource,
+    batteryPct: optPct(rawPower?.batteryPct),
+    charging: typeof rawPower?.charging === 'boolean' ? rawPower.charging : null,
+  };
   return {
     ...candidate,
     ok: true,
@@ -359,7 +372,7 @@ export function sanitizeDeviceSystemSnapshot(
     arch: typeof candidate.arch === 'string' ? candidate.arch : '',
     activityState: candidate.activityState === 'active' || candidate.activityState === 'idle' ? candidate.activityState : 'unknown',
     idleSeconds: optNonNeg(candidate.idleSeconds),
-    power: candidate.power ?? { source: 'unknown', batteryPct: null, charging: null },
+    power,
     cpu: {
       model: typeof candidate.cpu.model === 'string' ? candidate.cpu.model : '',
       logicalCores:
