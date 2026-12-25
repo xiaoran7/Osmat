@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固插件侧多协议 Wire 客户端脱敏、重试解析、DeepSeek 工具轮载荷与 SSE 缓存统计（`packages/plugins/src/http-resilience.ts`、`wire-client.ts`、`wire-protocol-helpers.ts`、`wire-sse-parsers.ts`、`wire-gemini.ts`）：`describeFetchError` 新增可选 `secretToRedact` 参数并在 180 字符截断前脱敏（`wire-client.ts` 传入 `request.apiKey`），`sanitizeUrlForError` 异常分支剥离不可解析 URL 中的 `userinfo@`，`redactUrlSecretsInMessage` 补齐 `access_token`/`apikey`/`x-goog-api-key` 查询参数脱敏；`wire-client.ts` 复用 RFC 9110 `parseRetryAfterMs` 使负数 `Retry-After` 回退退避延时并保留 `retry-after-ms` 优先与 `[100, 60000]` 夹紧；DeepSeek 推理模型/端点在空思考工具调用轮显式携带 `reasoning_content: ""`（严格 OpenAI/Azure/Gemini 保持省略）；`parseOpenAiCompletionsSse` 补齐 `cache_write_tokens` 解析，`parseGeminiGenerateContentSse` 在 `promptTokenCount` 未到达前不再写入 `cacheInputTokens: 0`，同步补充回归单测。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
