@@ -5,16 +5,11 @@
  * Uses native `<dialog closedby="any">` with click-outside fallback and Android back-stack support.
  * Author: Tanner
  */
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useId, useRef } from 'react';
 import '../styles/device-remote.css';
 import type { DeviceSystemSnapshot } from '@osmat/protocol';
-import {
-  fetchLocalDesktopSystemStatus,
-  fetchRemoteRunnerSystemStatus,
-  formatSampledAtLabel,
-  formatStorageBytes,
-  getTelemetryFreshness,
-} from '../lib/remoteDesktopClient';
+import { formatSampledAtLabel, formatStorageBytes } from '../lib/remoteDesktopClient';
+import { useHostTelemetry } from '../state/useHostTelemetry';
 import type { ActiveDeviceDetailTarget, RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import { useNativeModalDialog } from '../utils/useNativeModalDialog';
 import {
@@ -72,12 +67,6 @@ function formatPowerLabel(snap: DeviceSystemSnapshot | null, isEn: boolean): str
   return null;
 }
 
-interface KeyedTelemetrySnapshot {
-  deviceKey: string;
-  snapshot: DeviceSystemSnapshot;
-  receivedAtMs: number;
-}
-
 export function DeviceDetailSheet({
   target,
   remoteDesktop,
@@ -88,182 +77,35 @@ export function DeviceDetailSheet({
 }: DeviceDetailSheetProps) {
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const loadSeqRef = useRef(0);
-  const abortRef = useRef<AbortController | null>(null);
-  const prevTargetKeyRef = useRef('');
-  const [loading, setLoading] = useState(false);
-  const [snapshotEntry, setSnapshotEntry] = useState<KeyedTelemetrySnapshot | null>(null);
-  const [errorMsg, setErrorMsg] = useState('');
-  const [isStale, setIsStale] = useState(false);
-
-  const applySnapshot = useCallback(
-    (next: DeviceSystemSnapshot | null, atMs: number | null = null, deviceKey = '') => {
-      if (!next || !deviceKey) {
-        setSnapshotEntry(null);
-        return;
-      }
-      const receivedAtMs = typeof atMs === 'number' && Number.isFinite(atMs) ? atMs : Date.now();
-      setSnapshotEntry({ deviceKey, snapshot: next, receivedAtMs });
-    },
-    [],
-  );
-
   const hasTarget = Boolean(target);
-  const targetDeviceKey = target?.deviceKey ?? '';
-  const targetRunnerId = target?.runnerId ?? '';
-  const targetIsLocalHost = Boolean(target?.isLocalHost);
-  const targetOnline = Boolean(target?.online);
-  const activeEntry = snapshotEntry && snapshotEntry.deviceKey === targetDeviceKey ? snapshotEntry : null;
-  const activeSnapshot = activeEntry?.snapshot ?? null;
-  const activeReceivedAtMs = activeEntry?.receivedAtMs ?? null;
 
-  useEffect(() => {
-    return () => {
-      loadSeqRef.current += 1;
-      abortRef.current?.abort();
-      abortRef.current = null;
-    };
-  }, []);
-
-  const loadTelemetry = useCallback(
-    async (force: boolean) => {
-      abortRef.current?.abort();
-      abortRef.current = null;
-      if (!hasTarget) {
-        loadSeqRef.current += 1;
-        prevTargetKeyRef.current = '';
-        applySnapshot(null);
-        setLoading(false);
-        return;
-      }
-      if (prevTargetKeyRef.current !== targetDeviceKey) {
-        prevTargetKeyRef.current = targetDeviceKey;
-        applySnapshot(null);
-      }
-      if (!targetIsLocalHost && !targetRunnerId) {
-        loadSeqRef.current += 1;
-        setLoading(false);
-        applySnapshot(null);
-        setErrorMsg(
-          isEn
-            ? 'This workstation is not bound to osmat-runner yet. Sign in and start Osmat on that computer first.'
-            : '该工作站尚未绑定 osmat-runner，请先在电脑端登录并启动 Osmat。',
-        );
-        return;
-      }
-      if (!force && !targetIsLocalHost && !targetOnline) {
-        loadSeqRef.current += 1;
-        setLoading(false);
-        setErrorMsg(
-          isEn
-            ? 'Workstation is currently offline. Confirm Osmat is running on the computer, then retry.'
-            : '工作站当前离线，已暂停远端硬件探测，请确认电脑端 Osmat 已运行后重试。',
-        );
-        return;
-      }
-      const reqSeq = ++loadSeqRef.current;
-      const controller = new AbortController();
-      abortRef.current = controller;
-      const isStaleReq = () => loadSeqRef.current !== reqSeq || controller.signal.aborted;
-      setLoading(true);
-      setErrorMsg('');
-      try {
-        if (targetIsLocalHost) {
-          const localRes = await fetchLocalDesktopSystemStatus(force, controller.signal);
-          if (localRes.aborted || isStaleReq()) return;
-          if (localRes.ok && localRes.snapshot) {
-            applySnapshot(localRes.snapshot, localRes.receivedAtMs ?? Date.now(), targetDeviceKey);
-          } else {
-            setErrorMsg(
-              localRes.timedOut
-                ? (isEn ? 'Local telemetry timed out after 10s. Please retry.' : '读取本机硬件状态超时（10s），请重试。')
-                : (localRes.error || (isEn ? 'Unable to read local host status' : '无法读取本机状态')),
-            );
-          }
-          return;
-        }
-        if (targetRunnerId) {
-          const remoteRes = await fetchRemoteRunnerSystemStatus(targetRunnerId, force, controller.signal);
-          if (remoteRes.aborted || isStaleReq()) return;
-          if (remoteRes.ok && remoteRes.snapshot) {
-            applySnapshot(remoteRes.snapshot, remoteRes.receivedAtMs ?? Date.now(), targetDeviceKey);
-            return;
-          }
-          setErrorMsg(
-            remoteRes.timedOut
-              ? (isEn ? 'Workstation telemetry timed out after 10s. Check connection and retry.' : '读取工作站硬件状态超时（10s），请检查连接后重试。')
-              : (remoteRes.error ||
-                (!targetOnline
-                  ? (isEn
-                      ? 'Workstation is offline. Confirm Osmat is running on the remote PC, then retry.'
-                      : '该工作站当前离线，请确认远端电脑已运行 Osmat 后重试。')
-                  : (isEn ? 'Host telemetry unavailable' : '暂未获取到该工作站的硬件状态'))),
-          );
-        }
-      } finally {
-        if (abortRef.current === controller) abortRef.current = null;
-        if (!isStaleReq()) setLoading(false);
-      }
+  const {
+    snapshot: activeSnapshot,
+    loading,
+    errorMsg,
+    showStale,
+    refresh: loadTelemetry,
+  } = useHostTelemetry({
+    enabled: hasTarget,
+    deviceKey: target?.deviceKey ?? '',
+    runnerId: target?.runnerId ?? '',
+    isLocalHost: Boolean(target?.isLocalHost),
+    online: Boolean(target?.online),
+    isEn,
+    messages: {
+      runnerNotBound: isEn
+        ? 'This workstation is not bound to osmat-runner yet. Sign in and start Osmat on that computer first.'
+        : '该工作站尚未绑定 osmat-runner，请先在电脑端登录并启动 Osmat。',
+      offlinePaused: isEn
+        ? 'Workstation is currently offline. Confirm Osmat is running on the computer, then retry.'
+        : '工作站当前离线，已暂停远端硬件探测，请确认电脑端 Osmat 已运行后重试。',
+      localTimeout: isEn ? 'Local telemetry timed out after 10s. Please retry.' : '读取本机硬件状态超时（10s），请重试。',
+      localUnavailable: isEn ? 'Unable to read local host status' : '无法读取本机状态',
+      remoteUnavailable: isEn ? 'Host telemetry unavailable' : '暂未获取到该工作站的硬件状态',
     },
-    [applySnapshot, hasTarget, isEn, targetDeviceKey, targetIsLocalHost, targetOnline, targetRunnerId],
-  );
-
-  useEffect(() => {
-    if (!hasTarget) { setIsStale(false); return; }
-    let timer: number | undefined;
-    const syncFreshness = () => {
-      if (timer !== undefined) { window.clearTimeout(timer); timer = undefined; }
-      if (!activeSnapshot) { setIsStale(false); return false; }
-      const { ageMs, staleAfterMs, isStale: alreadyStale } = getTelemetryFreshness(activeSnapshot, Date.now(), activeReceivedAtMs);
-      if (alreadyStale) { setIsStale(true); return true; }
-      setIsStale(false);
-      if (ageMs !== null) {
-        timer = window.setTimeout(() => setIsStale(true), Math.max(50, staleAfterMs - ageMs));
-      }
-      return false;
-    };
-    syncFreshness();
-    const doc = typeof document !== 'undefined' ? document : null;
-    const win = typeof window !== 'undefined' ? window : null;
-    const handleResume = () => {
-      if (doc && doc.visibilityState !== 'visible') return;
-      if (
-        (syncFreshness() || (!activeSnapshot && Boolean(errorMsg))) &&
-        !loading &&
-        (targetIsLocalHost || (Boolean(targetRunnerId) && targetOnline))
-      ) {
-        void loadTelemetry(false);
-      }
-    };
-    doc?.addEventListener?.('visibilitychange', handleResume);
-    win?.addEventListener?.('online', handleResume);
-    return () => {
-      if (timer !== undefined) window.clearTimeout(timer);
-      doc?.removeEventListener?.('visibilitychange', handleResume);
-      win?.removeEventListener?.('online', handleResume);
-    };
-  }, [activeReceivedAtMs, activeSnapshot, errorMsg, hasTarget, loadTelemetry, loading, targetIsLocalHost, targetOnline, targetRunnerId]);
+  });
 
   useNativeModalDialog(dialogRef, hasTarget, onClose);
-
-  useEffect(() => {
-    if (!hasTarget) {
-      loadSeqRef.current += 1;
-      abortRef.current?.abort();
-      abortRef.current = null;
-      prevTargetKeyRef.current = '';
-      applySnapshot(null);
-      setErrorMsg('');
-      setLoading(false);
-      return;
-    }
-    void loadTelemetry(false);
-    return () => {
-      loadSeqRef.current += 1;
-      abortRef.current?.abort();
-      abortRef.current = null;
-    };
-  }, [applySnapshot, hasTarget, loadTelemetry]);
 
   if (!target) {
     return (
@@ -286,7 +128,6 @@ export function DeviceDetailSheet({
   const memPct = toNullablePct(activeSnapshot?.memory.usedPct);
   const diskPct = toNullablePct(activeSnapshot?.disk.usedPct);
   const sampledAtText = activeSnapshot ? formatSampledAtLabel(activeSnapshot.sampledAt) : '--';
-  const showStale = Boolean(activeSnapshot) && (isStale || Boolean(errorMsg) || (!targetIsLocalHost && !targetOnline));
   const unavailableText = isEn ? 'Unavailable' : '暂不可用';
   const canLaunchRemote = Boolean(target.runnerId && target.online);
   const canRetryProbe = Boolean(target.isLocalHost || target.runnerId);

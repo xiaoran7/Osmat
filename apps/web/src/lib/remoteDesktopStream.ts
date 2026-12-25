@@ -127,6 +127,24 @@ export interface DesktopStreamOptions {
   onWindowLost: () => void;
 }
 
+export type DesktopStreamCallbacks = Pick<
+  DesktopStreamOptions,
+  'onReady' | 'onReconnecting' | 'onStats' | 'onInputError' | 'onWindowLost'
+>;
+
+export function guardDesktopStreamCallbacks(
+  isActive: () => boolean,
+  callbacks: DesktopStreamCallbacks,
+): DesktopStreamCallbacks {
+  return {
+    onReady: () => { if (isActive()) callbacks.onReady(); },
+    onReconnecting: (reconnecting) => { if (isActive()) callbacks.onReconnecting(reconnecting); },
+    onStats: (stats) => { if (isActive()) callbacks.onStats(stats); },
+    onInputError: (code) => { if (isActive()) callbacks.onInputError(code); },
+    onWindowLost: () => { if (isActive()) callbacks.onWindowLost(); },
+  };
+}
+
 export type DesktopStreamOutcome =
   | { kind: 'aborted' }
   | { kind: 'unsupported'; reason?: string }
@@ -358,8 +376,7 @@ export class DesktopStream {
       if (this.incomingHwnd !== Number(meta.hwnd)) {
         this.incomingHwnd = Number(meta.hwnd);
         // A decoded picture of the previous window must not pass for the new one.
-        this.frame?.close();
-        this.frame = null;
+        this.clearPendingFrame();
       }
     } else if (meta.type === 'input_result') {
       const input = [...this.inputWaiters.keys()].find((sent) => sent.id === meta.id);
@@ -416,6 +433,10 @@ export class DesktopStream {
     this.awaitingKey = true;
   }
 
+  private isInactive(): boolean {
+    return this.opts.signal.aborted || !this.connection || this.connection.signal.aborted;
+  }
+
   private clearPendingFrame(): void {
     if (this.paintHandle) {
       cancelAnimationFrame(this.paintHandle);
@@ -426,6 +447,10 @@ export class DesktopStream {
   }
 
   private show(frame: VideoFrame): void {
+    if (this.isInactive()) {
+      frame.close();
+      return;
+    }
     this.frame?.close();
     this.frame = frame;
     this.decoderErrors = 0;
@@ -442,6 +467,10 @@ export class DesktopStream {
 
   private readonly paint = (): void => {
     this.paintHandle = 0;
+    if (this.isInactive()) {
+      this.clearPendingFrame();
+      return;
+    }
     if (!this.frame) return;
     const canvas = this.opts.getCanvas();
     if (!canvas) {
@@ -546,9 +575,9 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-function untilVisible(signal: AbortSignal): Promise<void> {
+export function untilVisible(signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
-    if (!document.hidden || signal.aborted) return resolve();
+    if (typeof document === 'undefined' || !document.hidden || signal.aborted) return resolve();
     const done = () => {
       if (document.hidden && !signal.aborted) return;
       document.removeEventListener('visibilitychange', done);

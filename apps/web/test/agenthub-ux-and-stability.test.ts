@@ -21,6 +21,7 @@ import { OsmatRemoteComposer } from '../src/components/OsmatRemoteComposer';
 import { OsmatRemoteSidebar } from '../src/components/OsmatRemoteSidebar';
 import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
 import { I18nProvider } from '../src/i18n/messages';
+import { assertRemoteTargetPickerWsSearchImeParity } from './ime-guard-test-helpers';
 import {
   mergeBootstrapSessionsPreservingEntries,
   upsertDeduplicatedToast,
@@ -789,5 +790,9 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('guards ComposerRemoteTargetPicker wsSearch input against IME composition Escape', () => {
+    assertRemoteTargetPickerWsSearchImeParity();
   });
 });
