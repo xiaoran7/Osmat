@@ -29,8 +29,11 @@ import {
 } from '@osmat/harness';
 import { tryLoadNodeSqlite, type SqliteDatabaseLike } from './product-sqlite-schema.js';
 import {
+  defaultIsPidAlive,
   ensureCollabSchema,
   normalizeWorkspacePath,
+  pruneCollabLiveness,
+  releaseInstanceOwnedRows,
   resolveCanonicalRepoIdentity,
   rowToDecision,
   rowToLease,
@@ -42,8 +45,15 @@ export { ArbiterWorkspaceOps, type ArbiterWorkspaceOpsOptions } from './arbiter-
 export { normalizeWorkspacePath, resolveCanonicalRepoIdentity, type RepoIdentity };
 
 const DEFAULT_LEASE_TTL_MS = 2 * 60 * 60 * 1000;
-const DEFAULT_RESOURCE_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_RESOURCE_TTL_MS = 3 * 60 * 1000;
 const MAX_LEDGER_PER_REPO = 1000;
+
+export interface RepoArbiterOptions {
+  ownerPid?: number;
+  ownerInstanceId?: string;
+  isRunActive?: (runId: string) => boolean;
+  isPidAlive?: (pid: number) => boolean;
+}
 
 export interface AcquireLeaseInput {
   runId: string;
@@ -58,6 +68,8 @@ export interface AcquireLeaseInput {
   writeScope?: WriteScopeSpec;
   ttlMs?: number;
   force?: boolean;
+  ownerPid?: number | null;
+  ownerInstanceId?: string | null;
 }
 
 export interface AcquireLeaseOutcome {
@@ -86,13 +98,21 @@ export interface RecordChangeInput {
 
 export class RepoArbiter {
   readonly dbPath: string;
+  readonly ownerPid: number;
+  readonly ownerInstanceId: string;
   private readonly db: SqliteDatabaseLike;
+  private readonly isRunActive?: (runId: string) => boolean;
+  private readonly isPidAlive: (pid: number) => boolean;
   private readonly pathLocks = new Map<string, Promise<void>>();
   private closed = false;
 
-  constructor(dataDir?: string | null) {
+  constructor(dataDir?: string | null, options?: RepoArbiterOptions) {
     const sqlite = tryLoadNodeSqlite();
     if (!sqlite) throw new Error('node:sqlite is unavailable in this Node.js runtime.');
+    this.ownerPid = options?.ownerPid ?? process.pid;
+    this.ownerInstanceId = options?.ownerInstanceId?.trim() || `arb_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    this.isRunActive = options?.isRunActive;
+    this.isPidAlive = options?.isPidAlive ?? defaultIsPidAlive;
     if (dataDir && dataDir.trim()) {
       mkdirSync(dataDir.trim(), { recursive: true, mode: 0o700 });
       this.dbPath = join(dataDir.trim(), 'osmat-collab.db');
@@ -104,6 +124,7 @@ export class RepoArbiter {
       try { chmodSync(this.dbPath, 0o600); } catch { /* Windows */ }
     }
     ensureCollabSchema(this.db);
+    this.pruneExpired();
   }
 
   close(): void {
@@ -142,8 +163,18 @@ export class RepoArbiter {
 
   pruneExpired(nowIso = new Date().toISOString()): void {
     if (this.closed) return;
-    this.db.prepare('DELETE FROM write_leases WHERE expires_at <= ?').run(nowIso);
-    this.db.prepare('DELETE FROM resource_locks WHERE expires_at <= ?').run(nowIso);
+    pruneCollabLiveness(this.db, {
+      nowIso,
+      ownerPid: this.ownerPid,
+      ownerInstanceId: this.ownerInstanceId,
+      isPidAlive: this.isPidAlive,
+      isRunActive: this.isRunActive,
+    });
+  }
+
+  releaseInstanceOwned(): { leases: number; resourceLocks: number } {
+    if (this.closed) return { leases: 0, resourceLocks: 0 };
+    return releaseInstanceOwnedRows(this.db, this.ownerInstanceId);
   }
 
   getLease(runId: string): CollabWriteLease | null {
@@ -195,18 +226,22 @@ export class RepoArbiter {
       }
     }
 
-    const existing = this.getLease(cleanRunId);
-    const leaseId = existing?.leaseId ?? `lease_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    const createdAt = existing?.createdAt ?? nowIso;
+    const existingRow = this.db.prepare('SELECT created_at FROM write_leases WHERE run_id = ?').get(cleanRunId);
+    const leaseId = `lease_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const createdAt = typeof existingRow?.created_at === 'string' ? existingRow.created_at : nowIso;
     const taskTitle = input.taskTitle.trim().slice(0, 140) || 'Osmat Task';
     const intentSummary = (input.intentSummary ?? taskTitle).trim().slice(0, 320);
+    const ownerPid = input.ownerPid !== undefined ? input.ownerPid : this.ownerPid;
+    const ownerInstanceId = input.ownerInstanceId !== undefined ? input.ownerInstanceId : null;
 
     this.db.prepare(`
       INSERT INTO write_leases (
         run_id, lease_id, session_id, repo_key, workspace_path, slot_id, mode,
-        agent_label, task_title, intent_summary, write_scope_json, created_at, updated_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        agent_label, task_title, intent_summary, write_scope_json, created_at, updated_at, expires_at,
+        owner_pid, owner_instance_id, heartbeat_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(run_id) DO UPDATE SET
+        lease_id = excluded.lease_id,
         session_id = excluded.session_id,
         repo_key = excluded.repo_key,
         workspace_path = excluded.workspace_path,
@@ -217,7 +252,10 @@ export class RepoArbiter {
         intent_summary = excluded.intent_summary,
         write_scope_json = excluded.write_scope_json,
         updated_at = excluded.updated_at,
-        expires_at = excluded.expires_at
+        expires_at = excluded.expires_at,
+        owner_pid = excluded.owner_pid,
+        owner_instance_id = excluded.owner_instance_id,
+        heartbeat_at = excluded.heartbeat_at
     `).run(
       cleanRunId,
       leaseId,
@@ -233,18 +271,47 @@ export class RepoArbiter {
       createdAt,
       nowIso,
       expiresAt,
+      ownerPid,
+      ownerInstanceId,
+      nowIso,
     );
 
-    const lease = this.getLease(cleanRunId)!;
-    return { ok: true, lease };
+    const row = this.db.prepare('SELECT * FROM write_leases WHERE run_id = ?').get(cleanRunId)!;
+    return { ok: true, lease: rowToLease(row) };
   }
 
-  releaseLease(runId: string): boolean {
+  renewLease(runId: string, expectedLeaseId?: string, ttlMs?: number): CollabWriteLease | null {
+    this.pruneExpired();
     const clean = runId.trim();
-    const res = this.db.prepare('DELETE FROM write_leases WHERE run_id = ?').run(clean);
-    this.db.prepare('DELETE FROM run_read_snapshots WHERE run_id = ?').run(clean);
-    this.db.prepare('DELETE FROM resource_locks WHERE holder_run_id = ?').run(clean);
-    return Number(res.changes ?? 0) > 0;
+    const cleanLeaseId = expectedLeaseId?.trim();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const effectiveTtl = Math.max(10_000, Math.min(ttlMs ?? DEFAULT_LEASE_TTL_MS, 24 * 60 * 60 * 1000));
+    const expiresAt = new Date(nowMs + effectiveTtl).toISOString();
+    const res = cleanLeaseId
+      ? this.db
+          .prepare('UPDATE write_leases SET updated_at = ?, heartbeat_at = ?, expires_at = ? WHERE run_id = ? AND lease_id = ?')
+          .run(nowIso, nowIso, expiresAt, clean, cleanLeaseId)
+      : this.db
+          .prepare('UPDATE write_leases SET updated_at = ?, heartbeat_at = ?, expires_at = ? WHERE run_id = ?')
+          .run(nowIso, nowIso, expiresAt, clean);
+    if (Number(res.changes ?? 0) === 0) return null;
+    const row = this.db.prepare('SELECT * FROM write_leases WHERE run_id = ?').get(clean);
+    return row ? rowToLease(row) : null;
+  }
+
+  releaseLease(runId: string, expectedLeaseId?: string): boolean {
+    const clean = runId.trim();
+    const cleanLeaseId = expectedLeaseId?.trim();
+    const res = cleanLeaseId
+      ? this.db.prepare('DELETE FROM write_leases WHERE run_id = ? AND lease_id = ?').run(clean, cleanLeaseId)
+      : this.db.prepare('DELETE FROM write_leases WHERE run_id = ?').run(clean);
+    const deleted = Number(res.changes ?? 0) > 0;
+    if (deleted) {
+      this.db.prepare('DELETE FROM run_read_snapshots WHERE run_id = ?').run(clean);
+      this.db.prepare('DELETE FROM resource_locks WHERE holder_run_id = ?').run(clean);
+    }
+    return deleted;
   }
 
   recordReadSnapshot(params: {
@@ -615,6 +682,8 @@ export class RepoArbiter {
     holderRunId: string;
     holderLabel?: string;
     ttlMs?: number;
+    ownerPid?: number | null;
+    ownerInstanceId?: string | null;
   }): { ok: boolean; lock?: ResourceLockLease; holder?: ResourceLockLease; code?: 'RESOURCE_LOCKED'; reason?: string } {
     this.pruneExpired();
     const resName = params.resourceName.trim().toLowerCase().replace(/[^a-z0-9._:-]+/g, '-').slice(0, 64);
@@ -639,19 +708,57 @@ export class RepoArbiter {
     const acquiredAt = new Date(nowMs).toISOString();
     const expiresAt = new Date(nowMs + ttlMs).toISOString();
     const holderLabel = params.holderLabel?.trim() || params.holderRunId;
+    const ownerPid = params.ownerPid !== undefined ? params.ownerPid : this.ownerPid;
+    let ownerInstanceId: string | null = params.ownerInstanceId ?? null;
+    if (params.ownerInstanceId === undefined) {
+      const holderLease = this.db
+        .prepare('SELECT owner_instance_id FROM write_leases WHERE run_id = ?')
+        .get(params.holderRunId);
+      ownerInstanceId = typeof holderLease?.owner_instance_id === 'string' && holderLease.owner_instance_id
+        ? holderLease.owner_instance_id
+        : null;
+    }
     this.db.prepare(`
-      INSERT INTO resource_locks (lock_key, repo_key, resource_name, holder_run_id, holder_label, acquired_at, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO resource_locks (
+        lock_key, repo_key, resource_name, holder_run_id, holder_label, acquired_at, expires_at,
+        owner_pid, owner_instance_id, heartbeat_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(lock_key) DO UPDATE SET
         holder_run_id = excluded.holder_run_id,
         holder_label = excluded.holder_label,
         acquired_at = excluded.acquired_at,
-        expires_at = excluded.expires_at
-    `).run(lockKey, params.repoKey, resName, params.holderRunId, holderLabel, acquiredAt, expiresAt);
+        expires_at = excluded.expires_at,
+        owner_pid = excluded.owner_pid,
+        owner_instance_id = excluded.owner_instance_id,
+        heartbeat_at = excluded.heartbeat_at
+    `).run(lockKey, params.repoKey, resName, params.holderRunId, holderLabel, acquiredAt, expiresAt, ownerPid, ownerInstanceId, acquiredAt);
     return {
       ok: true,
       lock: { lockKey, repoKey: params.repoKey, resourceName: resName, holderRunId: params.holderRunId, holderLabel, acquiredAt, expiresAt },
     };
+  }
+
+  renewResourceLock(params: {
+    repoKey: string;
+    resourceName: string;
+    holderRunId: string;
+    ttlMs?: number;
+  }): ResourceLockLease | null {
+    this.pruneExpired();
+    const resName = params.resourceName.trim().toLowerCase().replace(/[^a-z0-9._:-]+/g, '-').slice(0, 64);
+    if (!resName) return null;
+    const lockKey = `${params.repoKey}::${resName}`;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const ttlMs = Math.max(5_000, Math.min(params.ttlMs ?? DEFAULT_RESOURCE_TTL_MS, 60 * 60 * 1000));
+    const expiresAt = new Date(nowMs + ttlMs).toISOString();
+    const res = this.db
+      .prepare('UPDATE resource_locks SET heartbeat_at = ?, expires_at = ? WHERE lock_key = ? AND holder_run_id = ?')
+      .run(nowIso, expiresAt, lockKey, params.holderRunId);
+    if (Number(res.changes ?? 0) === 0) return null;
+    const row = this.db.prepare('SELECT * FROM resource_locks WHERE lock_key = ?').get(lockKey);
+    return row ? rowToResourceLock(row) : null;
   }
 
   releaseResourceLock(params: { repoKey: string; resourceName: string; holderRunId?: string }): boolean {

@@ -8,6 +8,7 @@ import '../styles/magpie-plugin.css';
 import { useI18n } from '../i18n/messages';
 import type { MagpieProbeOutcome } from '../lib/magpiePluginClient';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
+import { useAbortableProbe } from '../utils/useAbortableProbe';
 import { IconCheck, IconRefresh, IconShieldKey, IconSpark } from './Icons';
 import { BottomSheet, SettingsDivider, SettingsSwitchRow } from './Primitives';
 
@@ -45,20 +46,10 @@ export function MagpiePluginSheet({
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [clearApiKey, setClearApiKey] = useState(false);
   const [pinnedAccount, setPinnedAccount] = useState(config.pinnedAccount);
-  const [probing, setProbing] = useState(false);
-  const [probeResult, setProbeResult] = useState<MagpieProbeOutcome | null>(null);
+  const { running: probing, result: probeResult, run: runProbe, invalidate: invalidateProbe } =
+    useAbortableProbe<MagpieProbeOutcome>();
   const dirtyRef = useRef(false);
   const wasOpenRef = useRef(false);
-  const probeSeqRef = useRef(0);
-  const probeAbortRef = useRef<AbortController | null>(null);
-
-  const invalidateProbe = () => {
-    probeSeqRef.current += 1;
-    probeAbortRef.current?.abort();
-    probeAbortRef.current = null;
-    setProbing(false);
-    setProbeResult(null);
-  };
 
   useEffect(() => {
     const justOpened = open && !wasOpenRef.current;
@@ -66,10 +57,7 @@ export function MagpiePluginSheet({
     if (!open) {
       dirtyRef.current = false;
       setClearApiKey(false);
-      probeSeqRef.current += 1;
-      probeAbortRef.current?.abort();
-      probeAbortRef.current = null;
-      setProbing(false);
+      invalidateProbe();
       return;
     }
     if (!justOpened && dirtyRef.current) return;
@@ -79,14 +67,8 @@ export function MagpiePluginSheet({
     setApiKeyDraft('');
     setClearApiKey(false);
     setPinnedAccount(config.pinnedAccount);
-    if (justOpened) setProbeResult(null);
+    if (justOpened) invalidateProbe();
   }, [open, config]);
-
-  useEffect(() => () => {
-    probeSeqRef.current += 1;
-    probeAbortRef.current?.abort();
-    probeAbortRef.current = null;
-  }, []);
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
@@ -115,15 +97,8 @@ export function MagpiePluginSheet({
   };
 
   const handleProbe = async () => {
-    probeSeqRef.current += 1;
-    probeAbortRef.current?.abort();
-    const seq = probeSeqRef.current;
-    const controller = new AbortController();
-    probeAbortRef.current = controller;
-    setProbing(true);
-    setProbeResult(null);
-    try {
-      const res = await magpiePlugin.probeConnection(
+    const res = await runProbe((signal) =>
+      magpiePlugin.probeConnection(
         {
           reusePrimaryEndpoint: reusePrimary,
           ...(!reusePrimary ? { baseUrl: baseUrl.trim() } : {}),
@@ -133,16 +108,11 @@ export function MagpiePluginSheet({
               ? { apiKey: apiKeyDraft.trim() }
               : {}),
         },
-        { signal: controller.signal },
-      );
-      if (seq !== probeSeqRef.current || controller.signal.aborted) return;
-      setProbeResult(res);
-      onToast(res.ok ? m.mpProbeConnectedToast(res.modelsCount ?? 0) : (res.message ?? m.mpProbeFailedFallback));
-    } finally {
-      if (seq === probeSeqRef.current) {
-        setProbing(false);
-      }
-    }
+        { signal },
+      ),
+    );
+    if (!res) return;
+    onToast(res.ok ? m.mpProbeConnectedToast(res.modelsCount ?? 0) : (res.message ?? m.mpProbeFailedFallback));
   };
 
   const hasSavedCustomKey = !config.reusePrimaryEndpoint && config.hasApiKey && !clearApiKey;
