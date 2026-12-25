@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 对齐 Android 端 Magpie 用量窗口与 MCP SSE 归一化逻辑（`MagpiePayloadNormalizer.kt`、`MagpieCloudGatewayClient.kt`）：`summarizeUsageWindowFromSeries` 补齐 `parseableCount == 0` 回退 `totals`、`accumulateBucket` 全字段累计（含 `inputTokens`/`outputTokens`/`cacheReadTokens`/`resolveUsageTotalTokens`/`errors`/`label`）及按窗口聚合的 Top-20 `byAccount`（移除 `24h`/`7d` 未分窗 `by_account` 覆写）；`parseMcpRpcEnvelope` 与 `normalizeMcpToolsResult` 支持按 `\r?\n\r?\n` 拼接多行 SSE `data:` 帧（保留单行紧凑流回退）并按 `expectedId` 逆序校验 JSON-RPC `id`，`listMcpTools`/`callMcpTool` 透传请求 `id` 并补充 JVM 单元测试。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
