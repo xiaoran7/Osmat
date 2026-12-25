@@ -110,7 +110,7 @@ async function resolveOnlineRunnerTarget(params: {
   runnerId: string;
   signal?: AbortSignal;
 }): Promise<
-  | { ok: true; target: RunnerMeta; cursor: number }
+  | { ok: true; target: RunnerMeta; cursor: number; localCursor?: number }
   | { ok: false; result: CrossDeviceToolResult }
 > {
   const { agentHubClient, localRunnerDirect, runnerId, signal } = params;
@@ -158,7 +158,12 @@ async function resolveOnlineRunnerTarget(params: {
   }
   const rawCursor = sessionsProxy.ok ? Number(sessionsProxy.body.cursor ?? 0) : 0;
   const cursor = Number.isSafeInteger(rawCursor) && rawCursor >= 0 ? rawCursor : 0;
-  return { ok: true, target, cursor };
+  const rawLocalCursor = sessionsSnap.body.local_cursor;
+  const localCursor =
+    typeof rawLocalCursor === 'number' && Number.isSafeInteger(rawLocalCursor) && rawLocalCursor >= 0
+      ? rawLocalCursor
+      : undefined;
+  return { ok: true, target, cursor, ...(localCursor !== undefined ? { localCursor } : {}) };
 }
 
 async function submitRunnerCommand(params: {
@@ -169,13 +174,14 @@ async function submitRunnerCommand(params: {
   hostGeneration: string;
   clientCmdId: string;
   cursor: number;
+  localCursor?: number;
   command: Record<string, unknown>;
   workspaceId?: string;
   signal?: AbortSignal;
 }): Promise<CrossDeviceToolResult> {
   const {
     agentHubClient, localRunnerDirect, runnerId, hubSessionId,
-    hostGeneration, clientCmdId, cursor, command, workspaceId, signal,
+    hostGeneration, clientCmdId, cursor, localCursor, command, workspaceId, signal,
   } = params;
   const payload = {
     client_cmd_id: clientCmdId,
@@ -190,6 +196,7 @@ async function submitRunnerCommand(params: {
     cursor,
     commandId: clientCmdId,
   };
+  const localSession = localCursor !== undefined ? { ...session, cursor: localCursor } : session;
 
   if (localRunnerDirect) {
     const direct = await localRunnerDirect.executeCommandDirect(runnerId, payload, signal);
@@ -203,6 +210,15 @@ async function submitRunnerCommand(params: {
         };
       }
       if (direct.body.ok !== true) {
+        if (direct.status === 503 && direct.body.pre_delivery === true) {
+          return {
+            ok: false,
+            code: String(direct.body.error ?? 'command_rejected'),
+            status: direct.status,
+            data: { ...localSession, status: 'rejected', local: true },
+            message: String(direct.body.message ?? 'Local command rejected.'),
+          };
+        }
         if (
           isIndeterminateCommandStatus(direct.status) ||
           direct.body.error === 'command_outcome_unknown' ||
@@ -213,7 +229,7 @@ async function submitRunnerCommand(params: {
             ok: false,
             code: 'COMMAND_OUTCOME_UNKNOWN',
             ...(direct.status >= 400 ? { status: direct.status } : {}),
-            data: { ...session, status: 'indeterminate' },
+            data: { ...localSession, status: 'indeterminate' },
             message: 'Use read_session with this commandId before retrying.',
           };
         }
@@ -224,7 +240,7 @@ async function submitRunnerCommand(params: {
           message: String(direct.body.message ?? 'Local command rejected.'),
         };
       }
-      return { ok: true, data: { ...session, status: 'accepted', accepted: true, local: true } };
+      return { ok: true, data: { ...localSession, status: 'accepted', accepted: true, local: true } };
     }
   }
 
@@ -441,6 +457,7 @@ export async function executePcControlAction(params: {
       hostGeneration: resolved.target.hostGeneration,
       clientCmdId,
       cursor: resolved.cursor,
+      localCursor: resolved.localCursor,
       command: { action: 'interrupt' },
       signal,
     });
@@ -453,7 +470,7 @@ export async function executePcControlAction(params: {
     }
     const resolved = await resolveOnlineRunnerTarget({ agentHubClient, localRunnerDirect, runnerId, signal });
     if (!resolved.ok) return resolved.result;
-    const { target, cursor } = resolved;
+    const { target, cursor, localCursor } = resolved;
     const explicitSessionId = String(input.hubSessionId ?? input.hub_session_id ?? '').trim();
     const clientCmdId = `xdev-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const hubSessionId = explicitSessionId || `osmat-${clientCmdId}`;
@@ -467,6 +484,7 @@ export async function executePcControlAction(params: {
         hostGeneration: target.hostGeneration,
         clientCmdId,
         cursor,
+        localCursor,
         command: { action: 'send_prompt', text: prompt, acquire_control: true },
         signal,
       });
@@ -494,6 +512,7 @@ export async function executePcControlAction(params: {
       hostGeneration: target.hostGeneration,
       clientCmdId,
       cursor,
+      localCursor,
       workspaceId: resolvedWs,
       command: {
         action: 'connect',

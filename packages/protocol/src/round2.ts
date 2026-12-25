@@ -54,6 +54,8 @@ export interface CodemodeExecutionResult {
   journal: CodemodeJournalEntry[];
   finalOutput: string;
   errorHint?: string; // e.g. Levenshtein Proxy suggestion or stalled() deadlock diagnostic
+  memoryTainted?: boolean;
+  memoryTargets?: Array<'MEMORY.md' | 'USER.md'>;
   telemetry: {
     classicReactTurns: number;
     classicContextTokens: number;

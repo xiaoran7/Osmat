@@ -174,7 +174,7 @@ export class AgentHubGatewayClient {
     }
     return this.fetchImpl(url, {
       method,
-      headers: forceFreshSocket ? { ...headers, Connection: 'close' } : headers,
+      headers: forceFreshSocket && !isSse ? { ...headers, Connection: 'close' } : headers,
       ...(body !== undefined ? { body } : {}),
       redirect: 'manual',
       signal,
