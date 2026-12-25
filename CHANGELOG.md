@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `@osmat/harness` 压缩检查点继承中的三处静默上下文丢失（`packages/harness/src/agent-context.ts`、`packages/harness/src/compaction-carryover.ts`）：在 `prepareCheckpoint` 按 `entry.id` 索引原始 `branch` 条目，并在调用 `extractAgedCheckpointSignals` 与 `collectCompactionCarryover` 前将老化的已折叠条目还原为原始分支条目（同时保持 `kept` 窗口内条目折叠态与既有 Token 节省不变），确保 `fold_outputs` 后的全量压缩仍完整保留子代理角色/汇报/修改文件与 Shell 验证输出；移除 `evaluateContextCheckpointCall` 中 `goal` 对当前 `prompt` 的 `|| prompt` 回退（未提供时传空串，提供时去首尾空白），使短续写指令下省略 `goal` 的 `handoff_phase` 保留原始 `primaryGoal`；更新 `extractUserRules` 对所有行按句界切分并对以问句结尾且含规则线索的句子按中英文逗号进一步切分，保留 200 字以内短行中的前置常驻规则并丢弃尾部问句，并补充回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

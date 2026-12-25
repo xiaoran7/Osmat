@@ -23,16 +23,25 @@ const RULE_CUE_EN = /\b(?:never|always|must|do not|don't|only|make sure|avoid|no
 const QUESTION_END = /(?:[?？]|吗|呢)[\s。.!！]*$/;
 const CODE_FENCE = /```[\s\S]*?(?:```|$)/g;
 
+const hasRuleCue = (text: string): boolean => RULE_CUE_ZH.test(text) || RULE_CUE_EN.test(text);
+
 export function extractUserRules(text: string): string[] {
   const rules: string[] = [];
   for (const rawLine of text.replace(CODE_FENCE, '\n').split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('>')) continue;
-    const parts = line.length <= MAX_RULE_LENGTH ? [line] : line.split(/(?<=[。！？!?；;])|(?<=\.)\s+/);
-    for (const part of parts) {
+    for (const part of line.split(/(?<=[。！？!?；;])|(?<=\.)\s+/)) {
       const rule = part.replace(/^(?:[-*•]|\d+[.)、])\s*/, '').trim();
-      if (QUESTION_END.test(rule) || !(RULE_CUE_ZH.test(rule) || RULE_CUE_EN.test(rule))) continue;
-      rules.push(compactSingleLine(rule, MAX_RULE_LENGTH));
+      if (!rule || !hasRuleCue(rule)) continue;
+      if (!QUESTION_END.test(rule)) {
+        rules.push(compactSingleLine(rule, MAX_RULE_LENGTH));
+        continue;
+      }
+      for (const clause of rule.split(/[，,]/)) {
+        const clean = clause.trim();
+        if (!clean || QUESTION_END.test(clean) || !hasRuleCue(clean)) continue;
+        rules.push(compactSingleLine(clean, MAX_RULE_LENGTH));
+      }
     }
   }
   return rules;

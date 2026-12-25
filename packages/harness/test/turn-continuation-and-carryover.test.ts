@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ModelDescriptor, OsmatDiyProfile, SessionTreeEntry, WireStreamFn, WireTurnRequest, WireTurnResult, WorkspaceOperations } from '@osmat/protocol';
 import { analyzeTaskPrompt, routeTaskAndModel, runAdaptiveAgentLoop, seedPriorMessages } from '../src/index.js';
-import { prepareCheckpoint } from '../src/agent-context.js';
+import { evaluateContextCheckpointCall, prepareCheckpoint } from '../src/agent-context.js';
 import { collectCompactionCarryover, extractIdentifiers, extractUserRules } from '../src/compaction-carryover.js';
 import { announcesNextStep, describeMissingReport, resolveSubagentReport } from '../src/turn-continuation.js';
 
@@ -191,5 +191,102 @@ describe('compaction carryover', () => {
     const summary = seedPriorMessages(entries)[0]!.content;
     expect(summary).toContain('不允许合并只允许留comment');
     expect(summary).toContain('devin/123-fix');
+  });
+
+  it('resolves aged folded tool outputs from raw branch while keeping kept entries folded', () => {
+    const base = { timestamp: '2026-12-25T00:00:00Z', harnessMode: 'pi-sovereign' as const };
+    const pad = 'verbose trace detail '.repeat(35);
+    const subagentJson = JSON.stringify({
+      ok: true,
+      role: 'SecurityAuditor',
+      report: `Audited token verifier and closed replay window ${pad}`,
+      filesModified: ['packages/harness/src/token-guard.ts'],
+      verification: 'vitest token-guard 12/12 passed',
+    });
+    const shellOutput = `exitCode=0\nstdout:\nPASS packages/harness/test/token-guard.test.ts ${pad}`;
+    const entries: SessionTreeEntry[] = [
+      { ...base, id: 'u1', parentId: null, kind: 'user', content: 'Harden token verifier and verify tests' },
+      { ...base, id: 'a1', parentId: 'u1', kind: 'assistant', content: `Delegating audit ${pad}`, toolCalls: [call('tc_sub', 'delegate_subagent', { role: 'SecurityAuditor' }), call('tc_sh', 'exec_shell', { command: 'npx vitest run token-guard' })] },
+      { ...base, id: 'tr_sub', parentId: 'a1', kind: 'tool_result', toolCallId: 'tc_sub', toolName: 'delegate_subagent', content: subagentJson },
+      { ...base, id: 'tr_sh', parentId: 'tr_sub', kind: 'tool_result', toolCallId: 'tc_sh', toolName: 'exec_shell', content: shellOutput },
+      { ...base, id: 'ce_sub', parentId: 'tr_sh', kind: 'context_edit', contextEdit: { targetEntryId: 'tr_sub', action: 'fold', foldedSummary: '[Folded by context_checkpoint: folded subagent]', savedTokens: 240 } },
+      { ...base, id: 'ce_sh', parentId: 'ce_sub', kind: 'context_edit', contextEdit: { targetEntryId: 'tr_sh', action: 'fold', foldedSummary: '[Folded by context_checkpoint: folded shell]', savedTokens: 220 } },
+      { ...base, id: 'u2', parentId: 'ce_sh', kind: 'user', content: 'Check the recent log too' },
+      { ...base, id: 'a2', parentId: 'u2', kind: 'assistant', content: 'Reading recent log.', toolCalls: [call('tc_kept', 'read_file', { path: 'recent.log' })] },
+      { ...base, id: 'tr_kept', parentId: 'a2', kind: 'tool_result', toolCallId: 'tc_kept', toolName: 'read_file', content: `RAW_KEPT_LOG ${pad}` },
+      { ...base, id: 'ce_kept', parentId: 'tr_kept', kind: 'context_edit', contextEdit: { targetEntryId: 'tr_kept', action: 'fold', foldedSummary: '[Folded by context_checkpoint: folded recent log]', savedTokens: 200 } },
+    ];
+    const staged = prepareCheckpoint({
+      request: { trigger: 'manual', summary: '', goal: '', keepRecentTurns: 1 },
+      entries, leaf: 'ce_kept', messages: seedPriorMessages(entries, 'ce_kept'),
+      system: [], protocol: 'anthropic-messages', currentPromptId: 'u2', currentPrompt: 'Check the recent log too',
+      readFiles: new Set(['recent.log']), modifiedFiles: [], todos: [], constraints: [],
+    });
+    expect(staged.compaction.done.some((line) => line.includes('subagent(SecurityAuditor, ok)') && line.includes('Audited token verifier'))).toBe(true);
+    expect(staged.compaction.modifiedFiles).toContain('packages/harness/src/token-guard.ts');
+    expect(staged.compaction.done.some((line) => line.includes('verify(exec_shell, pass)') && line.includes('PASS packages/harness/test/token-guard.test.ts'))).toBe(true);
+    expect(staged.summary).toContain('SecurityAuditor');
+    expect(staged.summary).toContain('PASS packages/harness/test/token-guard.test.ts');
+    const keptToolMsg = staged.projected.find((m) => m.role === 'tool_result' && m.toolCallId === 'tc_kept');
+    expect(keptToolMsg?.content).toBe('[Folded by context_checkpoint: folded recent log]');
+  });
+
+  it('preserves primaryGoal when handoff_phase omits goal on a short continuation prompt', () => {
+    const base = { timestamp: '2026-12-25T00:00:00Z', harnessMode: 'pi-sovereign' as const };
+    const entries: SessionTreeEntry[] = [
+      { ...base, id: 'u1', parentId: null, kind: 'user', content: 'Refactor compaction carryover without changing protocol schemas' },
+      { ...base, id: 'a1', parentId: 'u1', kind: 'assistant', content: 'Phase 1 analysis complete.' },
+      { ...base, id: 'u2', parentId: 'a1', kind: 'user', content: '继续' },
+      { ...base, id: 'a2', parentId: 'u2', kind: 'assistant', content: 'Preparing phase handoff.' },
+    ];
+    const omitted = evaluateContextCheckpointCall({
+      input: { action: 'handoff_phase', summary: 'Phase 1 done' },
+      entries, leaf: 'a2', prompt: '继续', keepRecentTurns: 1, hasPending: false, meter: () => ({}),
+    });
+    expect(omitted.queuedCheckpoint?.goal).toBe('');
+    const stagedOmitted = prepareCheckpoint({
+      request: omitted.queuedCheckpoint!, entries, leaf: 'a2', messages: seedPriorMessages(entries, 'a2'),
+      system: [], protocol: 'anthropic-messages', currentPromptId: 'u2', currentPrompt: '继续',
+      readFiles: new Set(), modifiedFiles: [], todos: [], constraints: [],
+    });
+    expect(stagedOmitted.compaction.goal).toBe('Refactor compaction carryover without changing protocol schemas');
+    expect(stagedOmitted.summary).toContain('Goal: Refactor compaction carryover without changing protocol schemas');
+
+    const explicit = evaluateContextCheckpointCall({
+      input: { action: 'handoff_phase', summary: 'Phase 2', goal: '  Verify rollout readiness  ' },
+      entries, leaf: 'a2', prompt: '继续', keepRecentTurns: 1, hasPending: false, meter: () => ({}),
+    });
+    expect(explicit.queuedCheckpoint?.goal).toBe('Verify rollout readiness');
+    const stagedExplicit = prepareCheckpoint({
+      request: explicit.queuedCheckpoint!, entries, leaf: 'a2', messages: seedPriorMessages(entries, 'a2'),
+      system: [], protocol: 'anthropic-messages', currentPromptId: 'u2', currentPrompt: '继续',
+      readFiles: new Set(), modifiedFiles: [], todos: [], constraints: [],
+    });
+    expect(stagedExplicit.compaction.goal).toBe('Verify rollout readiness');
+  });
+
+  it('retains standing EN and ZH rules on short lines ending with a question', () => {
+    expect(extractUserRules('Never force-push to main. Can you check the diff?')).toEqual(['Never force-push to main.']);
+    expect(extractUserRules('不允许合并 PR，你能先看看日志吗？')).toEqual(['不允许合并 PR']);
+    expect(extractUserRules("Don't touch vendor/agenthub, can you check the tests?")).toEqual(["Don't touch vendor/agenthub"]);
+    expect(extractUserRules('不允许合并，只允许留 comment')).toEqual(['不允许合并，只允许留 comment']);
+    expect(extractUserRules('先看一下日志，能不能快一点？')).toEqual([]);
+
+    const base = { timestamp: '2026-12-25T00:00:00Z', harnessMode: 'pi-sovereign' as const };
+    const entries: SessionTreeEntry[] = [
+      { ...base, id: 'u1', parentId: null, kind: 'user', content: 'Never force-push to main. Can you check the diff?\n不允许合并 PR，你能先看看日志吗？' },
+      { ...base, id: 'a1', parentId: 'u1', kind: 'assistant', content: 'Checked.' },
+      { ...base, id: 'u2', parentId: 'a1', kind: 'user', content: '继续' },
+      { ...base, id: 'a2', parentId: 'u2', kind: 'assistant', content: 'Ok.' },
+    ];
+    const staged = prepareCheckpoint({
+      request: { trigger: 'manual', summary: '', goal: '', keepRecentTurns: 1 },
+      entries, leaf: 'a2', messages: seedPriorMessages(entries, 'a2'),
+      system: [], protocol: 'anthropic-messages', currentPromptId: 'u2', currentPrompt: '继续',
+      readFiles: new Set(), modifiedFiles: [], todos: [], constraints: [],
+    });
+    expect(staged.compaction.userRules).toEqual(['Never force-push to main.', '不允许合并 PR']);
+    expect(staged.summary).toContain('Never force-push to main.');
+    expect(staged.summary).toContain('不允许合并 PR');
   });
 });
