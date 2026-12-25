@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `context_checkpoint`（`action: "fold_outputs"`）在阶段内折叠旧工具输出时向 `msg[0]` 前置 `[Context Checkpoint Summary]` 并分离 `SessionPromptCache` 导致对话前缀偏移、出现连续前导 `user` 轮次及缓存失效的问题：在 `CompactionPayload` 新增可选 `foldOnly?: boolean`；`prepareCheckpoint` 在 `foldOnly` 路径跳过索引 0 摘要前置并保留已有非 `foldOnly` 检查点摘要，`canCommitStagedCompaction` 要求 `foldOnly` 至少存在一条 `context_edit`；`projectBranchEntries` 与 `messagesFromProjection` 跳过 `foldOnly` 边界与摘要提升以保证冷重载一致；`runAdaptiveAgentLoop` 在 `foldOnly` 提交后保持 `frozenMemory`/`frozenSkills` 冻结与 `SessionPromptCache` 命中（不触发 `detachForCompaction` 或额外 `prompt_compiled`），并新增回归测试 `packages/harness/test/fold-outputs-prefix-cache.test.ts`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

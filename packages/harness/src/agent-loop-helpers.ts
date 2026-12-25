@@ -216,7 +216,7 @@ export function messagesFromProjection(activeEntries: SessionTreeEntry[], ensure
   // kept recent turns follow cleanly and older checkpoints never split an assistant->tool_result pair.
   let latestCompactionIdx = -1;
   for (let i = activeEntries.length - 1; i >= 0; i -= 1) {
-    if (activeEntries[i]?.kind === 'compaction' && activeEntries[i]?.content) {
+    if (activeEntries[i]?.kind === 'compaction' && activeEntries[i]?.content && !activeEntries[i]?.compaction?.foldOnly) {
       latestCompactionIdx = i;
       break;
     }
@@ -249,9 +249,11 @@ export function messagesFromProjection(activeEntries: SessionTreeEntry[], ensure
       continue;
     }
 
-    if (entry.kind === 'compaction' && entry.content) {
-      flushDanglingToolCalls();
-      seeded.push({ role: 'user', content: `[Context Checkpoint Summary]\n${entry.content}` });
+    if (entry.kind === 'compaction') {
+      if (entry.content && !entry.compaction?.foldOnly) {
+        flushDanglingToolCalls();
+        seeded.push({ role: 'user', content: `[Context Checkpoint Summary]\n${entry.content}` });
+      }
       continue;
     }
 

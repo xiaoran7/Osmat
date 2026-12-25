@@ -223,6 +223,7 @@ export function prepareCheckpoint(params: {
   const branch = sessionBranch(entries, leaf);
   const { activeEntries } = projectBranchEntries(branch);
   const previous = activeEntries.findLast(entry => entry.kind === 'compaction');
+  const previousFull = activeEntries.findLast(entry => entry.kind === 'compaction' && !entry.compaction?.foldOnly);
   const history = activeEntries.filter(entry => entry.kind !== 'compaction' && !isManualCompactMetaEntry(entry));
   const firstKeptEntryId = request.foldOnly ? history[0]?.id ?? null
     : findFirstKeptEntryId(history, request.keepRecentTurns, params.keepRecentTokens);
@@ -300,10 +301,18 @@ export function prepareCheckpoint(params: {
     const current = kept.findIndex(entry => entry.id === params.currentPromptId);
     if (current >= 0) kept[current] = { ...kept[current]!, content: params.currentPrompt };
     const projected = messagesFromProjection(kept, false);
-    projected.unshift({ role: 'user', content: `[Context Checkpoint Summary]\n${summary}` });
+    if (request.foldOnly) {
+      if (previousFull?.content) {
+        projected.unshift({ role: 'user', content: `[Context Checkpoint Summary]\n${previousFull.content}` });
+      }
+    } else {
+      projected.unshift({ role: 'user', content: `[Context Checkpoint Summary]\n${summary}` });
+    }
     const tokensAfter = estimateTranscriptTokens(system, projected, protocol);
     const compaction: CompactionPayload = {
-      trigger: request.trigger, goal: effectiveGoal, constraints: params.constraints,
+      trigger: request.trigger,
+      ...(request.foldOnly ? { foldOnly: true } : {}),
+      goal: effectiveGoal, constraints: params.constraints,
       done, inProgress, keyDecisions, nextSteps,
       readFiles: [...params.readFiles], modifiedFiles: mergedModifiedFiles,
       tokensBefore, tokensAfter, firstKeptEntryId: cutEntryId,
@@ -361,7 +370,9 @@ export function evaluateContextCheckpointCall(params: {
 }
 
 export function canCommitStagedCompaction(staged: StagedCheckpoint, signal?: AbortSignal): boolean {
-  return !signal?.aborted && staged.compaction.tokensAfter < staged.compaction.tokensBefore;
+  if (signal?.aborted) return false;
+  if (staged.compaction.foldOnly && staged.edits.length === 0) return false;
+  return staged.compaction.tokensAfter < staged.compaction.tokensBefore;
 }
 
 export function commitStagedCompaction(params: {
@@ -371,7 +382,7 @@ export function commitStagedCompaction(params: {
   messages: WireConversationMessage[];
   appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
   onLoopEvent?: (event: RunStreamSseEvent) => void;
-  onCommitted: () => void;
+  onCommitted: (compaction: CompactionPayload) => void;
 }): CompactionPayload | undefined {
   if (!canCommitStagedCompaction(params.staged, params.signal)) return undefined;
   const { projected, edits, summary, compaction } = params.staged;
@@ -394,6 +405,6 @@ export function commitStagedCompaction(params: {
     compaction,
     edits,
   });
-  params.onCommitted();
+  params.onCommitted(compaction);
   return compaction;
 }

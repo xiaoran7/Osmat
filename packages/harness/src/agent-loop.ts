@@ -326,8 +326,9 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   const commitCompaction = (staged: StagedCheckpoint) =>
     commitStagedCompaction({
       staged, signal, sessionId, messages, appendEntry, onLoopEvent,
-      onCommitted: () => {
+      onCommitted: (compaction) => {
         compactionsTriggered++;
+        if (compaction.foldOnly) return;
         frozenMemory = memoryStore.getState();
         frozenSkills = skillsRegistry.list();
         skillsDirty = false;
