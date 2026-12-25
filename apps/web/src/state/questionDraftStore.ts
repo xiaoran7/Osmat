@@ -114,6 +114,7 @@ export function clearQuestionDraftsForResolved(
   questionId: string,
   hostGeneration?: string,
   turnId?: string,
+  requireConfirmedFences = false,
 ): void {
   const keys = new Set([...drafts.keys(), ...cmdMeta.keys()]);
   const matches: string[] = [];
@@ -122,8 +123,13 @@ export function clearQuestionDraftsForResolved(
     if (!parsed) continue;
     if (parsed.runnerId !== runnerId || parsed.questionId !== questionId) continue;
     if (hubSessionId && parsed.hubSessionId !== hubSessionId) continue;
-    if (hostGeneration && parsed.hostGeneration && parsed.hostGeneration !== hostGeneration) continue;
-    if (turnId && parsed.turnId && parsed.turnId !== turnId) continue;
+    if (requireConfirmedFences) {
+      if (parsed.hostGeneration && hostGeneration !== parsed.hostGeneration) continue;
+      if (parsed.turnId && turnId !== parsed.turnId) continue;
+    } else {
+      if (hostGeneration && parsed.hostGeneration && parsed.hostGeneration !== hostGeneration) continue;
+      if (turnId && parsed.turnId && parsed.turnId !== turnId) continue;
+    }
     matches.push(key);
   }
   // Mirror removeQuestion: when hubSessionId is missing, only clear an unambiguous match.

@@ -15,13 +15,13 @@ import type {
 import {
   clearSessionQueueInRecord, migrateScopedItemsInRecord, WELCOME_ATTACHMENT_SCOPE,
 } from './productSessionTree';
-import { getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './productAndroidBridge';
 import {
   createProductSession, deleteProductSession, exportProductSessionMarkdown,
-  getActiveConnectionInfo, getStoredGatewayBaseUrl, resolveHubApiUrl,
+  getActiveConnectionInfo, resolveHubApiUrl,
   sortSessionsList, updateProductSession,
 } from './productApiClient';
 import { runGuardedBranchFromEntry } from './productBranchSwitcher';
+import { captureGatewayScopeGuard } from './productGatewaySwitch';
 import { abortActiveProductRun } from './productSseClient';
 import type { SendPromptOptions } from './productRunActions';
 import { clearSessionRunUsage, setStreamingDeltaSnapshot } from './ephemeralStores';
@@ -85,6 +85,7 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     title?: string; workspacePath?: string; agentId?: string; strengthProfile?: ModelStrengthProfile;
     modelId?: string; harnessMode?: HarnessMode; executionPlane?: ExecutionPlane; initialPrompt?: string;
   }) => {
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const created = await createProductSession({
       title: opts?.title ?? (firstPromptTitle(opts?.initialPrompt ?? '') || '新建对话'),
       workspacePath: opts?.workspacePath ?? (selectedWorkspacePath || undefined),
@@ -95,6 +96,7 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
       harnessMode: opts?.harnessMode ?? harnessMode,
       executionPlane: opts?.executionPlane ?? executionPlane,
     });
+    if (!scopeGuard.isCurrent()) return '';
     deletedSessionIdsRef.current.delete(created.sessionId);
     if (!activeSessionIdRef.current) {
       if (quotesByScopeRef.current[WELCOME_ATTACHMENT_SCOPE]?.length) {
@@ -110,36 +112,42 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     return created.sessionId;
   }, [
     selectedWorkspacePath, selectedAgentId, strengthProfile, selectedModelId, effortLevel,
-    harnessMode, executionPlane, deletedSessionIdsRef, activeSessionIdRef, quotesByScopeRef,
-    imagesByScopeRef, setQuotesByScope, setImagesByScope, setSessions, setActiveSessionId,
-    setActivePageState, setDrawerOpen, sendPromptRef,
+    harnessMode, executionPlane, gatewayScopeSeqRef, deletedSessionIdsRef, activeSessionIdRef,
+    quotesByScopeRef, imagesByScopeRef, setQuotesByScope, setImagesByScope, setSessions,
+    setActiveSessionId, setActivePageState, setDrawerOpen, sendPromptRef,
   ]);
 
   const renameSession = useCallback(async (id: string, title: string) => {
     const clean = title.trim(); if (!clean) return;
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const prevTitle = sessionsRef.current.find((s) => s.sessionId === id)?.title;
     setSessions((prev) => prev.map((s) => (s.sessionId === id ? { ...s, title: clean } : s)));
     const updated = await updateProductSession(id, { title: clean }).catch(() => null);
+    if (!scopeGuard.isCurrent()) return;
     if (!updated) {
       if (prevTitle !== undefined) setSessions((prev) => prev.map((s) => (s.sessionId === id ? { ...s, title: prevTitle } : s)));
       pushToast('重命名对话失败，请检查服务连接');
     }
-  }, [sessionsRef, setSessions, pushToast]);
+  }, [gatewayScopeSeqRef, sessionsRef, setSessions, pushToast]);
 
   const togglePinSession = useCallback(async (id: string) => {
     const target = sessionsRef.current.find((s) => s.sessionId === id); if (!target) return;
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const prevPinned = Boolean(target.pinned);
     const pinned = !prevPinned;
     setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === id ? { ...s, pinned } : s))));
     const updated = await updateProductSession(id, { pinned }).catch(() => null);
+    if (!scopeGuard.isCurrent()) return;
     if (!updated) {
       setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === id ? { ...s, pinned: prevPinned } : s))));
       pushToast('更新置顶状态失败，请检查服务连接');
     }
-  }, [sessionsRef, setSessions, pushToast]);
+  }, [gatewayScopeSeqRef, sessionsRef, setSessions, pushToast]);
 
   const archiveSession = useCallback(async (id: string, archived = true, fromMirror = false) => {
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const updated = await updateProductSession(id, { archived }).catch(() => null);
+    if (!scopeGuard.isCurrent()) return false;
     if (!updated) {
       if (!fromMirror) pushToast(archived ? '归档对话失败，请检查服务连接' : '恢复对话失败，请检查服务连接');
       return false;
@@ -148,12 +156,19 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     if (fromMirror) return true;
     if (archived && activeSessionIdRef.current === id) setActiveSessionId('');
     else if (archived && pendingRestoreSessionIdRef.current === id) setPendingRestoreSessionId(null);
-    if (archived) pushToast('对话已移入归档', '撤销', () => { void archiveSession(id, false); });
-    else pushToast('已恢复对话');
+    if (archived) {
+      pushToast('对话已移入归档', '撤销', () => {
+        if (!scopeGuard.isCurrent()) return;
+        void archiveSession(id, false);
+      });
+    } else {
+      pushToast('已恢复对话');
+    }
     return true;
-  }, [activeSessionIdRef, pendingRestoreSessionIdRef, setSessions, pushToast, setActiveSessionId, setPendingRestoreSessionId]);
+  }, [gatewayScopeSeqRef, activeSessionIdRef, pendingRestoreSessionIdRef, setSessions, pushToast, setActiveSessionId, setPendingRestoreSessionId]);
 
   const deleteSession = useCallback(async (id: string) => {
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const snapshot = sessionsRef.current.find((s) => s.sessionId === id);
     const wasActive = activeSessionIdRef.current === id;
     deletedSessionIdsRef.current.add(id);
@@ -176,8 +191,10 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
       const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
       await abortActiveProductRun(base, connectionMode, cur.runId);
       if (settling) await settling;
+      if (!scopeGuard.isCurrent()) return;
     }
     const ok = await deleteProductSession(id).catch(() => false);
+    if (!scopeGuard.isCurrent()) return;
     if (!ok) {
       deletedSessionIdsRef.current.delete(id);
       if (snapshot) setSessions((prev) => sortSessionsList([snapshot, ...prev.filter((s) => s.sessionId !== id)]));
@@ -187,7 +204,7 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     }
     pushToast('已删除该对话');
   }, [
-    connectionMode, sessionsRef, activeSessionIdRef, pendingRestoreSessionIdRef,
+    connectionMode, gatewayScopeSeqRef, sessionsRef, activeSessionIdRef, pendingRestoreSessionIdRef,
     deletedSessionIdsRef, queuedBySessionRef, streamingRunRef, activeRunSettledRef,
     runEpochRef, manualAbortedRef, runAbortRef, setQueuedBySession, clearQuotes,
     clearImageAttachments, clearSessionApproval, setSessions, setActiveSessionId,
@@ -197,17 +214,14 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
   const branchFromEntry = useCallback(async (sessionId: string, entryId: string) => {
     await runGuardedBranchFromEntry({
       sessionId, entryId, sessionsRef, activeSessionIdRef, selectSessionSeqRef, gatewayScopeSeqRef,
-      captureGatewayScope: () => ({
-        scopeKey: resolveBootstrapSwrScopeKey(),
-        scopeEpoch: getBootstrapSwrScopeEpoch(),
-        gatewayBaseUrl: getStoredGatewayBaseUrl(),
-      }),
       setSessions, setActiveSessionId, setActivePageState, pushToast,
     });
   }, [sessionsRef, activeSessionIdRef, selectSessionSeqRef, gatewayScopeSeqRef, setSessions, setActiveSessionId, setActivePageState, pushToast]);
 
   const exportSessionMarkdown = useCallback(async (sessionId: string) => {
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const out = await exportProductSessionMarkdown(sessionId, sessionsRef.current.find((s) => s.sessionId === sessionId));
+    if (!scopeGuard.isCurrent()) return;
     if (!out) { pushToast('未找到可导出的对话'); return; }
     if (typeof document !== 'undefined') {
       const url = URL.createObjectURL(new Blob([out.markdown], { type: 'text/markdown;charset=utf-8' }));
@@ -215,7 +229,7 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
       document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
     }
     pushToast(`已导出 ${out.filename}`);
-  }, [sessionsRef, pushToast]);
+  }, [gatewayScopeSeqRef, sessionsRef, pushToast]);
 
   return {
     createNewSession,

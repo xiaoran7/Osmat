@@ -1,12 +1,18 @@
 /**
- * Dialogs for adding and deleting one local MCP server (`LocalMcpDialogs.tsx`).
+ * Dialogs for adding, importing, and deleting local MCP servers (`LocalMcpDialogs.tsx`).
  * Author: Tanner
  */
-import { useId, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { useI18n } from '../i18n/messages';
-import type { LocalMcpScope } from '../state/localMcpApi';
+import {
+  discoverLocalMcpConfigs,
+  type LocalMcpConflictAction,
+  type LocalMcpDiscoveredCandidate,
+  type LocalMcpImportSelection,
+  type LocalMcpScope,
+} from '../state/localMcpApi';
 import { buildLocalMcpEntry, type LocalMcpDraft } from '../state/localMcpEdit';
-import { IconAlertFence } from './Icons';
+import { IconAlertFence, IconRefresh } from './Icons';
 import { ModalDialog, SegmentedControl } from './Primitives';
 
 export function LocalMcpAddDialog({ canUseWorkspace, onClose, onAdd }: {
@@ -130,6 +136,245 @@ export function LocalMcpRemoveDialog({ name, scope, onClose, onRemove }: {
         <button type="button" className="btn btn-compact btn-subtle" onClick={onClose}>{isEn ? 'Cancel' : '取消'}</button>
         <button type="button" className="btn btn-compact btn-danger" onClick={() => { onClose(); onRemove(); }}>{isEn ? 'Delete' : '删除'}</button>
       </div>
+    </ModalDialog>
+  );
+}
+
+function candidateKey(c: Pick<LocalMcpDiscoveredCandidate, 'sourceId' | 'name'>): string {
+  return `${c.sourceId}\0${c.name}`;
+}
+
+export function LocalMcpImportDialog({
+  canUseWorkspace,
+  workspacePath,
+  initialScope = 'global',
+  onClose,
+  onImport,
+}: {
+  canUseWorkspace: boolean;
+  workspacePath?: string;
+  initialScope?: LocalMcpScope;
+  onClose: () => void;
+  /** Returns what went wrong, or an empty string once imported. */
+  onImport: (scope: LocalMcpScope, selections: LocalMcpImportSelection[]) => Promise<string>;
+}) {
+  const id = useId();
+  const isEn = useI18n().locale === 'en';
+  const [scope, setScope] = useState<LocalMcpScope>(canUseWorkspace ? initialScope : 'global');
+  const [scanning, setScanning] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [candidates, setCandidates] = useState<LocalMcpDiscoveredCandidate[]>([]);
+  const [selected, setSelected] = useState<Record<string, boolean>>({});
+  const [conflictActions, setConflictActions] = useState<Record<string, LocalMcpConflictAction>>({});
+
+  const mountedRef = useRef(true);
+  const scanSeqRef = useRef(0);
+  const scanAbortRef = useRef<AbortController | null>(null);
+  const scopeRef = useRef<LocalMcpScope>(scope);
+  scopeRef.current = scope;
+
+  const runScan = useCallback(async () => {
+    scanAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    scanAbortRef.current = ctrl;
+    const seq = ++scanSeqRef.current;
+    setScanning(true);
+    setError('');
+    try {
+      const res = await discoverLocalMcpConfigs(workspacePath || undefined, ctrl.signal);
+      if (!mountedRef.current || ctrl.signal.aborted || seq !== scanSeqRef.current) return;
+      if (res.ok) {
+        setCandidates(res.candidates);
+        const targetScope = scopeRef.current;
+        const nextSelected: Record<string, boolean> = {};
+        const nextActions: Record<string, LocalMcpConflictAction> = {};
+        for (const item of res.candidates) {
+          const key = candidateKey(item);
+          const hasConflict = item.conflict[targetScope];
+          nextSelected[key] = !hasConflict;
+          nextActions[key] = 'skip';
+        }
+        setSelected(nextSelected);
+        setConflictActions(nextActions);
+      } else {
+        setCandidates([]);
+        setError(
+          isEn
+            ? (res.message || 'Failed to scan local MCP configs.')
+            : (res.messageZh || res.message || '扫描本机 MCP 配置失败。'),
+        );
+      }
+    } finally {
+      if (mountedRef.current && seq === scanSeqRef.current && !ctrl.signal.aborted) {
+        setScanning(false);
+      }
+    }
+  }, [isEn, workspacePath]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    void runScan();
+    return () => {
+      mountedRef.current = false;
+      scanAbortRef.current?.abort();
+    };
+  }, [runScan]);
+
+  const selectedCandidates = candidates.filter((c) => selected[candidateKey(c)] === true);
+  const actionableCount = selectedCandidates.filter(
+    (c) => !c.conflict[scope] || (conflictActions[candidateKey(c)] ?? 'skip') === 'overwrite',
+  ).length;
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (busy || scanning || selectedCandidates.length === 0) return;
+    setBusy(true);
+    setError('');
+    try {
+      const selections: LocalMcpImportSelection[] = selectedCandidates.map((c) => {
+        const key = candidateKey(c);
+        return {
+          sourceId: c.sourceId,
+          serverName: c.name,
+          ...(c.conflict[scope] ? { conflictAction: conflictActions[key] ?? 'skip' } : {}),
+        };
+      });
+      const problem = await onImport(scope, selections);
+      if (!mountedRef.current) return;
+      if (problem) setError(problem);
+      else onClose();
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  return (
+    <ModalDialog open onClose={onClose} titleId={`${id}-title`} title={isEn ? 'Import local MCP servers' : '导入本机 MCP 服务'}>
+      <form className="local-mcp-form" onSubmit={(e) => void submit(e)}>
+        <div className="local-mcp-import-toolbar">
+          <SegmentedControl<LocalMcpScope>
+            ariaLabel={isEn ? 'Import to' : '导入到'}
+            compact
+            disabled={busy}
+            value={scope}
+            onChange={(next) => { setScope(next); setError(''); }}
+            options={[
+              { value: 'global', label: isEn ? 'Global' : '全局' },
+              ...(canUseWorkspace ? [{ value: 'workspace' as const, label: isEn ? 'This workspace' : '当前工作区' }] : []),
+            ]}
+          />
+          <button
+            type="button"
+            className="btn btn-compact btn-subtle"
+            disabled={scanning || busy}
+            onClick={() => void runScan()}
+          >
+            <IconRefresh size={13} />
+            <span>{scanning ? (isEn ? 'Scanning…' : '扫描中…') : (isEn ? 'Rescan' : '重新扫描')}</span>
+          </button>
+        </div>
+
+        {scanning ? (
+          <div className="osmat-skeleton-card" style={{ height: 112 }} />
+        ) : candidates.length === 0 ? (
+          <p className="muted-text">
+            {isEn
+              ? 'No external MCP servers were found in Claude, Cursor, Windsurf, VS Code, Gemini CLI, Codex, OpenCode, or Qwen Code configs.'
+              : '未在 Claude、Cursor、Windsurf、VS Code、Gemini CLI、Codex、OpenCode 或 Qwen Code 配置中发现可导入的 MCP 服务。'}
+          </p>
+        ) : (
+          <div className="local-mcp-import-list" data-testid="local-mcp-import-list">
+            {candidates.map((item) => {
+              const key = candidateKey(item);
+              const checked = selected[key] === true;
+              const isConflict = item.conflict[scope];
+              const action = conflictActions[key] ?? 'skip';
+              const targetSummary =
+                item.transport === 'http'
+                  ? (item.url ?? '')
+                  : [item.command ?? '', ...(item.args ?? [])].filter(Boolean).join(' ');
+              const secretCount = item.transport === 'http' ? item.headerKeys.length : item.envKeys.length;
+              const secretLabel =
+                secretCount > 0
+                  ? item.transport === 'http'
+                    ? (isEn ? `${secretCount} header${secretCount === 1 ? '' : 's'}` : `${secretCount} 个请求头`)
+                    : (isEn ? `${secretCount} env var${secretCount === 1 ? '' : 's'}` : `${secretCount} 个环境变量`)
+                  : '';
+
+              return (
+                <div key={key} className="local-mcp-import-item" data-import-candidate={`${item.sourceId}:${item.name}`}>
+                  <label className="local-mcp-import-check">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={busy}
+                      onChange={(e) => {
+                        setSelected((prev) => ({ ...prev, [key]: e.target.checked }));
+                        setError('');
+                      }}
+                    />
+                    <span className="local-mcp-import-main">
+                      <span className="local-mcp-server-meta">
+                        <code className="local-mcp-server-name">{item.name}</code>
+                        <span className="pill pill-muted">{item.sourceLabel}</span>
+                        <span className="pill pill-muted">{item.transport}</span>
+                        {secretLabel ? <span className="pill pill-muted tabular">{secretLabel}</span> : null}
+                        {isConflict ? (
+                          <span className="pill pill-warn">{isEn ? 'Exists' : '已存在'}</span>
+                        ) : null}
+                      </span>
+                      {targetSummary ? (
+                        <code className="local-mcp-import-target">{targetSummary}</code>
+                      ) : null}
+                    </span>
+                  </label>
+                  {isConflict && checked ? (
+                    <div className="local-mcp-import-conflict-row">
+                      <SegmentedControl<LocalMcpConflictAction>
+                        ariaLabel={isEn ? `Conflict action for ${item.name}` : `${item.name} 冲突处理`}
+                        compact
+                        disabled={busy}
+                        value={action}
+                        onChange={(next) => {
+                          setConflictActions((prev) => ({ ...prev, [key]: next }));
+                          setError('');
+                        }}
+                        options={[
+                          { value: 'skip', label: isEn ? 'Skip' : '跳过' },
+                          { value: 'overwrite', label: isEn ? 'Overwrite' : '覆盖' },
+                        ]}
+                      />
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {error ? (
+          <div className="local-mcp-error-box" role="alert">
+            <IconAlertFence size={14} style={{ flexShrink: 0 }} />
+            <span>{error}</span>
+          </div>
+        ) : null}
+
+        <div className="settings-inline-actions">
+          <button type="button" className="btn btn-compact btn-subtle" onClick={onClose}>
+            {isEn ? 'Cancel' : '取消'}
+          </button>
+          <button
+            type="submit"
+            className="btn btn-compact btn-primary"
+            disabled={busy || scanning || actionableCount === 0}
+          >
+            {busy
+              ? (isEn ? 'Importing…' : '导入中…')
+              : (isEn ? `Import (${actionableCount})` : `导入 (${actionableCount})`)}
+          </button>
+        </div>
+      </form>
     </ModalDialog>
   );
 }
