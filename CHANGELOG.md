@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复侧边栏 `SidebarAgentHubPanel` 在切换网关、账号、工作区或归档作用域后残留旧租户筛选与交互状态的问题：`OsmatRemoteSidebar` 为 `SidebarAgentHubPanel` 绑定 `key={agentHub.endpointKey ?? 'none'}` 实现切换端点时干净重挂；`SidebarAgentHubPanel` 的作用域重置 `useEffect` 扩展依赖 `[archiveStore.scope, agentHub.endpointKey]`，同步重置 `selectedRunnerId`、`selectedAgentId`、`renamingId`、`visibleCount`、`expandClicks`、`batchMode`、`batchSelectedKeys`、`expandedOverrides`、`undoStackRef` 与 `lastLocalRunnerIdRef`，消除跨租户残留旧工作站"离线"回退选项与空列表，同时保持 `resolveDeviceFilter` 同租户临时离线工作站筛选保留语义不变，补充回归测试 `apps/web/test/sidebar-endpoint-scope-reset.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

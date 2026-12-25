@@ -103,10 +103,19 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
 
   const archiveStore = useArchivedRemoteSessions();
   const undoStackRef = useRef<ArchiveUndoEntry[]>([]);
+  const lastLocalRunnerIdRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     undoStackRef.current.length = 0;
+    lastLocalRunnerIdRef.current = undefined;
+    setSelectedRunnerId('all');
+    setSelectedAgentId('all');
+    setRenamingId(null);
+    setVisibleCount(PAGE_SIZE);
+    setExpandClicks(0);
+    setBatchMode(false);
+    setBatchSelectedKeys(new Set());
     setExpandedOverrides(new Map());
-  }, [archiveStore.scope]);
+  }, [archiveStore.scope, agentHub.endpointKey]);
 
   const sortedRunners = useMemo(
     () =>
@@ -131,7 +140,6 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     [agentHub.pendingCountForSession, agentHub.sessions, isEn, sortedRunners],
   );
   const localRunner = sortedRunners.find(runner => runner.localDirect);
-  const lastLocalRunnerIdRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (localRunner?.id) lastLocalRunnerIdRef.current = localRunner.id;
   }, [localRunner?.id]);
