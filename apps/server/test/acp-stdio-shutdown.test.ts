@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import ts from 'typescript';
+import { build as esbuildBuild } from 'esbuild';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { OsmatAcpServer } from '../src/acp-server.js';
@@ -429,17 +429,23 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
     'keeps the event loop alive until shutdownTimeoutMs and exits with $expectedCode on real $signal when dispose() hangs',
     async ({ signal, expectedCode }) => {
       const root = makeTempDir('osmat-acp-real-signal-');
-      const srcDir = resolve(dirname(fileURLToPath(import.meta.url)), '../src');
+      const testDir = dirname(fileURLToPath(import.meta.url));
+      const repoRoot = resolve(testDir, '../../..');
+      const srcDir = resolve(testDir, '../src');
       writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
-      for (const file of ['acp-memory-redaction.ts', 'acp-session-helpers.ts']) {
-        const compiled = ts.transpileModule(readFileSync(join(srcDir, file), 'utf8'), {
-          compilerOptions: {
-            module: ts.ModuleKind.ESNext,
-            target: ts.ScriptTarget.ES2023,
-          },
-        });
-        writeFileSync(join(root, file.replace(/\.ts$/, '.js')), compiled.outputText, 'utf8');
-      }
+      await esbuildBuild({
+        entryPoints: [join(srcDir, 'acp-session-helpers.ts')],
+        bundle: true,
+        platform: 'node',
+        format: 'esm',
+        outfile: join(root, 'acp-session-helpers.js'),
+        alias: {
+          '@osmat/protocol': resolve(repoRoot, 'packages/protocol/src/index.ts'),
+          '@osmat/harness': resolve(repoRoot, 'packages/harness/src/index.ts'),
+          '@osmat/mobile-bridge': resolve(repoRoot, 'packages/mobile-bridge/src/index.ts'),
+          '@osmat/plugins': resolve(repoRoot, 'packages/plugins/src/index.ts'),
+        },
+      });
 
       const runnerScript = join(root, 'runner.mjs');
       writeFileSync(
