@@ -6,7 +6,7 @@
  * Author: Tanner
  */
 import { clearBootstrapSwrSnapshot, LS_PRODUCT_KEYS } from '../state/productAndroidBridge';
-import { resetScrollPositionMemory } from '../utils/experienceContinuity';
+import { invalidateSessionDraftMirror, resetScrollPositionMemory } from '../utils/experienceContinuity';
 import { PLATFORM_PUSH_OWNER_STORAGE_KEY } from './platformPush';
 
 const TENANT_LOCAL_STORAGE_KEYS: readonly string[] = [
@@ -72,6 +72,7 @@ function collectTenantDynamicKeys(storage: Storage | undefined): string[] {
 
 export function clearPlatformTenantCaches(): void {
   resetScrollPositionMemory();
+  invalidateSessionDraftMirror();
   clearBootstrapSwrSnapshot();
   if (typeof window === 'undefined') return;
   const local = (() => {
