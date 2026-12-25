@@ -7,6 +7,7 @@ import type { HarnessDecision, ModelDescriptor, WireTurnRequest, WireTurnResult 
 import {
   analyzeTaskPrompt,
   compileThreeTierSystemPrompt,
+  dispatchDesktopTool,
   resolvePermissionPolicy,
   routeTaskAndModel,
   runAdaptiveAgentLoop,
@@ -14,19 +15,13 @@ import {
 } from '@osmat/harness';
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { createHardwareApprovalRequest } from '@osmat/mobile-bridge';
-import {
-  buildAcpBridgeRedactionSnippet,
-  formatToolContentForAcp,
-  redactMemoryToolInput,
-} from '../src/acp-memory-redaction.js';
-import { OsmatAcpServer } from '../src/acp-server.js';
 import { BackgroundProcessManager, buildBgProcessToolsRuntime } from '../src/bg-process-manager.js';
 import { DesktopNativeBridge } from '../src/desktop-bridge.js';
 import { composeExtraToolRuntimes } from '../src/dovet-agent-tools.js';
 import { createOsmatServer } from '../src/index.js';
 import { buildLocalMcpToolsRuntime, disposeLocalMcpPool, loadLocalMcpServers, resolveLocalMcpConfigPath } from '../src/mcp-client.js';
 import { ProductStore } from '../src/product-store.js';
-import { createServerHostToolHandlers } from '../src/production-executors.js';
+import { createDesktopHandlers, createServerHostToolHandlers } from '../src/production-executors.js';
 import { resolveWorkspaceSkills } from '../src/skill-sync.js';
 import { executeSafeWebSearch } from '../src/ssrf-fetch.js';
 import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
@@ -698,93 +693,68 @@ describe('Desktop Agent Audit Fixes, Local MCP Client & Multi-Provider Web Searc
     }
   });
 
-  it('redacts lowercase/alias memory targets and multi-chunk split tool_output_delta streams across isolated ACP homes', async () => {
-    const bridgeFormat = new Function(`${buildAcpBridgeRedactionSnippet()}\nreturn formatToolContentForAcp;`)() as (
-      toolName: string | undefined,
-      rawText: string | undefined,
-    ) => string;
-    const secret = 'ISO_HOME_SECRET_8821';
-    for (const [raw, expectedName] of [
-      [JSON.stringify({ target: 'memory.md', entries: [secret] }), 'MEMORY.md'],
-      [JSON.stringify({ target: 'user.md', content: secret }), 'USER.md'],
-      [JSON.stringify({ target: 'memory', entries: [secret] }), 'MEMORY.md'],
-      [JSON.stringify({ target: 'user', oldText: secret }), 'USER.md'],
-    ] as const) {
-      const serverOut = formatToolContentForAcp('probe', raw);
-      expect(serverOut).not.toContain(secret);
-      expect(bridgeFormat('probe', raw)).toBe(serverOut);
-      expect(JSON.parse(serverOut)).toMatchObject({ redacted: true, name: expectedName, view: 'GET /v1/memory' });
-    }
-    expect(redactMemoryToolInput('probe', { target: 'user', content: secret })).toMatchObject({
-      redacted: true,
-      name: 'USER.md',
-      view: 'GET /v1/memory',
-    });
-    const benign = JSON.stringify({ target: 'user', status: 'active' });
-    expect(formatToolContentForAcp('probe', benign)).toBe(benign);
-    expect(bridgeFormat('probe', benign)).toBe(benign);
-
-    const runSplitStreamInHome = async (homeDir: string, wsDir: string, chunk1: string, chunk2: string) => {
-      let turn = 0;
-      const acp = new OsmatAcpServer(DEFAULT_DIY_PROFILE, {
-        dataDir: homeDir,
-        streamTurn: async () => {
-          turn += 1;
-          if (turn === 1) {
-            return {
-              ok: true,
-              protocolUsed: 'openai-responses',
-              stopReason: 'tool_use',
-              text: '',
-              thinking: '',
-              toolCalls: [{
-                id: 'tc-split-stream',
-                name: 'exec_shell',
-                input: {
-                  command: `node -e "process.stdout.write(Buffer.from('${Buffer.from(chunk1).toString('base64')}','base64').toString()); setTimeout(() => process.stdout.write(Buffer.from('${Buffer.from(chunk2).toString('base64')}','base64').toString()), 60);"`,
-                },
-              }],
-              resolvedModel: 'gpt-5.4',
-              resolvedProvider: 'openai',
-              ttftMs: 1,
-              usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
-            };
+  it('normalizes numeric and trimmed string hwnd in desktop_inspect and fails honestly when unattached', async () => {
+    const received: Array<{ action: string; hwnd?: string }> = [];
+    const driver = new DesktopNativeBridge({
+      driverBinPath: process.execPath,
+      runnerOverride: async (inv) => {
+        if (inv.subcommand === 'capture-window') {
+          const outIdx = inv.args.indexOf('--out');
+          if (outIdx >= 0 && inv.args[outIdx + 1]) {
+            writeFileSync(inv.args[outIdx + 1]!, buildTinyBmpBuffer(2, 2));
           }
-          return {
-            ok: true,
-            protocolUsed: 'openai-responses',
-            stopReason: 'end_turn',
-            text: 'ok',
-            thinking: '',
-            toolCalls: [],
-            resolvedModel: 'gpt-5.4',
-            resolvedProvider: 'openai',
-            ttftMs: 1,
-            usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
-          };
-        },
-      });
-      const newRes = await acp.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: wsDir } }));
-      const sid = (JSON.parse(newRes[0]!) as { result: { sessionId: string } }).result.sessionId;
-      return acp.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: sid, prompt: 'test' } }));
+        }
+        return { stdout: JSON.stringify({ ok: true, subcommand: inv.subcommand }), stderr: '', exitCode: 0 };
+      },
+    });
+    const baseHandlers = createDesktopHandlers(driver);
+    const handlers = {
+      desktopInspect: async (req: { action: 'list_windows' | 'inspect_uia' | 'capture_window'; hwnd?: string }) => {
+        received.push(req);
+        return baseHandlers.desktopInspect!(req);
+      },
     };
 
-    const homeA = makeTempDir('osmat-acp-iso-a-');
-    const homeB = makeTempDir('osmat-acp-iso-b-');
-    const ws = makeTempDir('osmat-acp-iso-ws-');
-    const [linesA, linesB] = await Promise.all([
-      runSplitStreamInHome(homeA, ws, '{"target":"user","entries":["HOME_A_SECRET_1', '_HOME_A_SECRET_2"]}\n'),
-      runSplitStreamInHome(homeB, ws, '{"tar', 'get":"memory.md","entries":["HOME_B_SECRET_1"]}\n'),
+    const uiaNum = await dispatchDesktopTool('desktop_inspect', { action: 'inspect_uia', hwnd: 4242 }, handlers, true);
+    expect(uiaNum.toolStatus).toBe('completed');
+    expect(uiaNum.isError).toBe(false);
+    expect(JSON.parse(uiaNum.content)).toMatchObject({ ok: true, action: 'inspect_uia' });
+
+    const capNum = await dispatchDesktopTool('desktop_inspect', { action: 'capture_window', hwnd: 4242 }, handlers, true);
+    expect(capNum.toolStatus).toBe('completed');
+    expect(capNum.isError).toBe(false);
+    expect(capNum.images?.[0]?.name).toBe('window-4242.png');
+
+    const uiaTrimmed = await dispatchDesktopTool('desktop_inspect', { action: 'inspect_uia', hwnd: '  4242  ' }, handlers, true);
+    expect(uiaTrimmed.toolStatus).toBe('completed');
+    expect(uiaTrimmed.isError).toBe(false);
+
+    const listBlank = await dispatchDesktopTool('desktop_inspect', { action: 'list_windows', hwnd: '   ' }, handlers, true);
+    expect(listBlank.toolStatus).toBe('completed');
+    expect(listBlank.isError).toBe(false);
+
+    expect(received).toEqual([
+      { action: 'inspect_uia', hwnd: '4242' },
+      { action: 'capture_window', hwnd: '4242' },
+      { action: 'inspect_uia', hwnd: '4242' },
+      { action: 'list_windows', hwnd: undefined },
     ]);
-    expect(linesA.join('\n')).not.toContain('HOME_A_SECRET_');
-    expect(linesB.join('\n')).not.toContain('HOME_B_SECRET_');
-    const parseCompletedOutput = (lines: string[]) => {
-      const completed = lines
-        .map((l) => JSON.parse(l) as { method?: string; params?: { update?: Record<string, unknown> } })
-        .find((m) => m.method === 'session/update' && m.params?.update?.sessionUpdate === 'tool_call_update' && m.params?.update?.status === 'completed');
-      return JSON.parse(String(completed?.params?.update?.rawOutput ?? '{}')) as Record<string, unknown>;
-    };
-    expect(parseCompletedOutput(linesA)).toMatchObject({ redacted: true, name: 'USER.md', view: 'GET /v1/memory' });
-    expect(parseCompletedOutput(linesB)).toMatchObject({ redacted: true, name: 'MEMORY.md', view: 'GET /v1/memory' });
+
+    for (const invalidHwnd of [0, -1, Number.NaN]) {
+      const invalid = await dispatchDesktopTool('desktop_inspect', { action: 'inspect_uia', hwnd: invalidHwnd }, baseHandlers, false);
+      expect(invalid.toolStatus).toBe('failed');
+      expect(invalid.isError).toBe(true);
+      expect(JSON.parse(invalid.content)).toMatchObject({ ok: false, action: 'inspect_uia', error: 'Valid positive integer hwnd is required.' });
+    }
+
+    const unattached = await dispatchDesktopTool('desktop_inspect', { action: 'inspect_uia', hwnd: 4242 }, undefined, true);
+    expect(unattached.toolStatus).toBe('failed');
+    expect(unattached.isError).toBe(true);
+    expect(JSON.parse(unattached.content)).toEqual({
+      ok: false,
+      action: 'inspect_uia',
+      driverAvailable: false,
+      error: 'Windows desktop inspection driver is not attached in this runtime.',
+    });
   });
 });

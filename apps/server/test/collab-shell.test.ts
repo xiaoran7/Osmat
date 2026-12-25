@@ -81,7 +81,11 @@ it.each([
     results.clear();
 
     const acp = new OsmatAcpServer({ ...DEFAULT_DIY_PROFILE, defaultExecutionPlane: 'phone-direct-api' }, { dataDir, streamTurn });
-    const created = await acp.handleRpcLine(JSON.stringify({ id: 1, method: 'session/new', params: { cwd: workspaceDir } }));
+    const created = await acp.handleRpcLine(JSON.stringify({
+      id: 1,
+      method: 'session/new',
+      params: { cwd: workspaceDir, harnessMode: 'pi-sovereign' },
+    }));
     const sessionId = JSON.parse(created[0]!).result.sessionId;
     await acp.handleRpcLine(JSON.stringify({ id: 2, method: 'session/prompt', params: { ...params, sessionId } }));
     for (const name of tools) expect(results.get(name), `ACP ${name}`).toContain(expectedCode);

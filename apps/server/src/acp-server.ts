@@ -620,16 +620,11 @@ export class OsmatAcpServer {
         hostHandlers,
         extraTools: acpExtras.extraTools,
         extraToolExecutor: acpExtras.extraToolExecutor,
-        // Non-interactive ACP safety fence: always block catastrophic commands and strict-mode approvals cleanly.
-        awaitToolApproval: async (approvalReq) => {
-          if (approvalReq.risk === 'critical' || approvalReq.code === 'STRICT_MODE_APPROVAL') {
-            return {
-              approved: false,
-              reason: `ACP non-interactive safety policy blocked "${approvalReq.toolName}" (${approvalReq.code}).`,
-            };
-          }
-          return { approved: true };
-        },
+        // Non-interactive ACP safety fence: fail closed on all tool approval requests.
+        awaitToolApproval: async (approvalReq) => ({
+          approved: false,
+          reason: `ACP non-interactive safety policy blocked "${approvalReq.toolName}" (${approvalReq.code}).`,
+        }),
         codemodeRunner: (code, cmOpts) =>
           executeQuickJsWasiCodemode(code, {
             ...cmOpts,

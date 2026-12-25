@@ -239,10 +239,6 @@ export function isMemoryBearingPayload(rawText: string | undefined): boolean {
   return findMemoryBearingRecordFromRaw(rawText).memoryRecord !== null;
 }
 
-export function isMemoryBearingToolOrPayload(toolName: string | undefined, rawText?: string): boolean {
-  return isMemoryToolName(toolName) || isMemoryBearingPayload(rawText);
-}
-
 function sanitizeShortLabel(raw: unknown, fallback: string, maxLen: number): string {
   if (typeof raw !== 'string') return fallback;
   const clean = raw.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();

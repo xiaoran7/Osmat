@@ -147,4 +147,120 @@ describe('WorktreeSlotManager Conflict Intents Persistence & Recovery', () => {
     activeClosables.push(mgr2);
     expect(mgr2.getSlot('slot_legacy')?.slotId).toBe('slot_legacy');
   });
+
+  it('reconciles interrupted merging slots on startup: restores existing worktrees and frees removed ports', async () => {
+    const repo = initRealGitRepo();
+    const dataDir = makeTempDir('osmat-wt-reconcile-data-');
+    const worktreesRoot = makeTempDir('osmat-wt-reconcile-root-');
+    const arbiter = new RepoArbiter(dataDir);
+    const mgr1 = new WorktreeSlotManager({ arbiter, dataDir, worktreesRoot });
+    activeClosables.push(arbiter, mgr1);
+
+    const existing = (await mgr1.createSlot({ repoPath: repo, taskTitle: 'Existing Merging Slot' })).slot!;
+    const missing = (await mgr1.createSlot({ repoPath: repo, taskTitle: 'Missing Merging Slot' })).slot!;
+    const missingDotGit = (await mgr1.createSlot({ repoPath: repo, taskTitle: 'Missing Git Entry Slot' })).slot!;
+    expect(existing.portOffset).toBe(10);
+    expect(missing.portOffset).toBe(20);
+    expect(missingDotGit.portOffset).toBe(30);
+    mgr1.close();
+
+    // Simulate crash during merge: persist status = 'merging' and delete one worktree dir + one .git entry
+    rmSync(missing.worktreePath, { recursive: true, force: true });
+    rmSync(join(missingDotGit.worktreePath, '.git'), { recursive: true, force: true });
+    const sqlite = tryLoadNodeSqlite()!;
+    const db = new sqlite.DatabaseSync(join(dataDir, 'osmat-worktrees.db'));
+    db.prepare("UPDATE worktree_slots SET status = 'merging', last_error = NULL WHERE slot_id IN (?, ?, ?)").run(
+      existing.slotId,
+      missing.slotId,
+      missingDotGit.slotId,
+    );
+    db.close();
+
+    // Restart WorktreeSlotManager: startup reconciliation runs synchronously
+    const mgr2 = new WorktreeSlotManager({ arbiter, dataDir, worktreesRoot });
+    activeClosables.push(mgr2);
+
+    const restored = mgr2.getSlot(existing.slotId);
+    expect(restored?.status).toBe('active');
+    expect(restored?.lastError).toMatch(/interrupted/i);
+    expect(mgr2.getActiveSlot(existing.slotId)?.slotId).toBe(existing.slotId);
+
+    expect(mgr2.getSlot(missing.slotId)?.status).toBe('removed');
+    expect(mgr2.getActiveSlot(missing.slotId)).toBeNull();
+    expect(mgr2.getSlot(missingDotGit.slotId)?.status).toBe('removed');
+    expect(mgr2.getActiveSlot(missingDotGit.slotId)).toBeNull();
+
+    // Freed portOffset 20 is reused by the next created slot
+    const replacement = await mgr2.createSlot({ repoPath: repo, taskTitle: 'Reuses Freed Port' });
+    expect(replacement.ok).toBe(true);
+    expect(replacement.slot?.portOffset).toBe(20);
+  });
+
+  it('resets stale merging status on MAIN_WORKING_TREE_DIRTY and MAIN_BRANCH_MISMATCH retries', async () => {
+    const repo = initRealGitRepo();
+    const dataDir = makeTempDir('osmat-wt-dirty-retry-data-');
+    const worktreesRoot = makeTempDir('osmat-wt-dirty-retry-root-');
+    const arbiter = new RepoArbiter(dataDir);
+    const mgr = new WorktreeSlotManager({ arbiter, dataDir, worktreesRoot });
+    activeClosables.push(arbiter, mgr);
+
+    const slot = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Dirty Main Retry' })).slot!;
+    const sqlite = tryLoadNodeSqlite()!;
+
+    // Force persisted status = 'merging' while main working tree is dirty
+    const db = new sqlite.DatabaseSync(join(dataDir, 'osmat-worktrees.db'));
+    db.prepare("UPDATE worktree_slots SET status = 'merging', last_error = NULL WHERE slot_id = ?").run(slot.slotId);
+    writeFileSync(join(repo, 'dirty.txt'), 'uncommitted change\n', 'utf8');
+
+    const dirtyRes = await mgr.mergeSlot(slot.slotId);
+    expect(dirtyRes.ok).toBe(false);
+    expect(dirtyRes.code).toBe('MAIN_WORKING_TREE_DIRTY');
+    expect(mgr.getSlot(slot.slotId)?.status).toBe('active');
+    expect(mgr.getSlot(slot.slotId)?.lastError).toContain('uncommitted file');
+    expect(mgr.getActiveSlot(slot.slotId)?.slotId).toBe(slot.slotId);
+
+    // Clean main working tree, switch branch, and force status = 'merging' again
+    rmSync(join(repo, 'dirty.txt'), { force: true });
+    execFileSync('git', ['checkout', '-b', 'other-branch'], { cwd: repo, windowsHide: true, stdio: 'pipe' });
+    db.prepare("UPDATE worktree_slots SET status = 'merging', last_error = NULL WHERE slot_id = ?").run(slot.slotId);
+    db.close();
+
+    const branchRes = await mgr.mergeSlot(slot.slotId);
+    expect(branchRes.ok).toBe(false);
+    expect(branchRes.code).toBe('MAIN_BRANCH_MISMATCH');
+    expect(mgr.getSlot(slot.slotId)?.status).toBe('active');
+    expect(mgr.getSlot(slot.slotId)?.lastError).toContain('other-branch');
+    expect(mgr.getActiveSlot(slot.slotId)?.slotId).toBe(slot.slotId);
+  });
+
+  it('prunes stale crash-orphaned git worktree registrations before createSlot', async () => {
+    const repo = initRealGitRepo();
+    const dataDir = makeTempDir('osmat-wt-prune-data-');
+    const worktreesRoot = makeTempDir('osmat-wt-prune-root-');
+    const arbiter = new RepoArbiter(dataDir);
+    const mgr = new WorktreeSlotManager({ arbiter, dataDir, worktreesRoot });
+    activeClosables.push(arbiter, mgr);
+
+    const stale = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Orphaned Slot' })).slot!;
+    // Simulate a crash leaving a registered worktree whose directory was deleted from disk
+    rmSync(stale.worktreePath, { recursive: true, force: true });
+    const beforeList = execFileSync('git', ['worktree', 'list', '--porcelain'], {
+      cwd: repo,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    expect(beforeList).toContain(stale.slotId);
+
+    const fresh = await mgr.createSlot({ repoPath: repo, taskTitle: 'Fresh Slot After Crash' });
+    expect(fresh.ok).toBe(true);
+    expect(fresh.slot).toBeDefined();
+
+    const afterList = execFileSync('git', ['worktree', 'list', '--porcelain'], {
+      cwd: repo,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    expect(afterList).not.toContain(stale.slotId);
+    expect(afterList).toContain(fresh.slot!.slotId);
+  });
 });

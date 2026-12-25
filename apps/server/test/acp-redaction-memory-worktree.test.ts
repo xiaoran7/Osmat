@@ -657,4 +657,54 @@ describe('ACP redaction, disk memory reload, and worktree refresh hardening', ()
       view: 'GET /v1/memory',
     });
   });
+
+  it('redacts concurrent multi-chunk split tool_output_delta streams across isolated ACP homes', async () => {
+    const runSplitStreamInHome = async (homeDir: string, wsDir: string, chunk1: string, chunk2: string) => {
+      let turn = 0;
+      const acp = new OsmatAcpServer(DEFAULT_DIY_PROFILE, {
+        dataDir: homeDir,
+        streamTurn: async () => {
+          turn += 1;
+          if (turn === 1) {
+            return makeWireResult({
+              stopReason: 'tool_use',
+              toolCalls: [{
+                id: 'tc-split-stream',
+                name: 'exec_shell',
+                input: {
+                  command: `node -e "process.stdout.write(Buffer.from('${Buffer.from(chunk1).toString('base64')}','base64').toString()); setTimeout(() => process.stdout.write(Buffer.from('${Buffer.from(chunk2).toString('base64')}','base64').toString()), 60);"`,
+                },
+              }],
+            });
+          }
+          return makeWireResult({ text: 'ok' });
+        },
+      });
+      const newRes = await acp.handleRpcLine(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: wsDir } }),
+      );
+      const sid = (JSON.parse(newRes[0]!) as { result: { sessionId: string } }).result.sessionId;
+      return acp.handleRpcLine(
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: sid, prompt: 'test' } }),
+      );
+    };
+
+    const homeA = makeTempDir('osmat-acp-iso-a-');
+    const homeB = makeTempDir('osmat-acp-iso-b-');
+    const ws = makeTempDir('osmat-acp-iso-ws-');
+    const [linesA, linesB] = await Promise.all([
+      runSplitStreamInHome(homeA, ws, '{"target":"user","entries":["HOME_A_SECRET_1', '_HOME_A_SECRET_2"]}\n'),
+      runSplitStreamInHome(homeB, ws, '{"tar', 'get":"memory.md","entries":["HOME_B_SECRET_1"]}\n'),
+    ]);
+    expect(linesA.join('\n')).not.toContain('HOME_A_SECRET_');
+    expect(linesB.join('\n')).not.toContain('HOME_B_SECRET_');
+    const parseCompletedOutput = (lines: string[]) => {
+      const completed = lines
+        .map((l) => JSON.parse(l) as { method?: string; params?: { update?: Record<string, unknown> } })
+        .find((m) => m.method === 'session/update' && m.params?.update?.sessionUpdate === 'tool_call_update' && m.params?.update?.status === 'completed');
+      return JSON.parse(String(completed?.params?.update?.rawOutput ?? '{}')) as Record<string, unknown>;
+    };
+    expect(parseCompletedOutput(linesA)).toMatchObject({ redacted: true, name: 'USER.md', view: 'GET /v1/memory' });
+    expect(parseCompletedOutput(linesB)).toMatchObject({ redacted: true, name: 'MEMORY.md', view: 'GET /v1/memory' });
+  });
 });

@@ -217,12 +217,23 @@ function buildSearchHaystack(entry: ShortcutEntry, group: ShortcutGroupMeta): st
   return `${entry.label.en} ${entry.label.zh} ${group.label.en} ${group.label.zh} ${entry.keywords} ${macBindings} ${otherBindings} ${rawTokens}`.toLowerCase();
 }
 
-export function filterShortcutGroups(query: string): FilteredShortcutGroup[] {
+export interface ShortcutFilterCapabilities {
+  dovetEnabled?: boolean;
+  hasLocalChat?: boolean;
+}
+
+export function filterShortcutGroups(
+  query: string,
+  capabilities: ShortcutFilterCapabilities = {},
+): FilteredShortcutGroup[] {
+  const { dovetEnabled = true, hasLocalChat = true } = capabilities;
   const q = query.trim().toLowerCase();
   const result: FilteredShortcutGroup[] = [];
   for (const group of SHORTCUT_GROUPS) {
     const entries = KEYBOARD_SHORTCUTS.filter((entry) => {
       if (entry.group !== group.id) return false;
+      if (!dovetEnabled && entry.id === 'nav-open-dovet') return false;
+      if (!hasLocalChat && entry.id === 'chat-find') return false;
       if (!q) return true;
       return buildSearchHaystack(entry, group).includes(q);
     });
