@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复远端会话 `currentTurnId` 归一化与历史重试加载态闪烁问题：`fetchRemoteSessionsSnapshot` 将缺失的 `binding.current_turn_id` 统一规范化为 `null`；`preserveFinishedCodexTurn` 与 `enrichSessionsWithRunners` 兼容 `undefined`/`null` 判定并保持活跃 `currentTurnId` 不被误抑制，`isTerminalExecutionState` 补齐去空白与大小写不敏感匹配；`resolveFailedHistoryRetry` 在无部分页展示的定时重试中返回 `outcome: 'loading'` 避免重试中途闪烁失败态（保留部分页 `'ready'` 与超限失败语义）；同步在 `useAgentHubStore` 的 `resetConnection` 中复位 `streamState`/`streamStateRef` 为 `'disconnected'`，并将 `activeTarget` 初始刷新后台门控对齐为 `hasLoadedHistory(initialEvents)`，新增回归测试 `apps/web/test/remote-status-and-retry.test.ts`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

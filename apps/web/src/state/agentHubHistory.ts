@@ -142,7 +142,8 @@ export function resolveFailedHistoryRetry(
 ): HistoryRetryDecision {
   if (!partialPageDisplayed && prev.key !== targetKey) return {};
   const retry = planHistoryRetry(prev, targetKey);
-  return retry ? { retry } : { outcome: 'failed' };
+  if (!retry) return { outcome: 'failed' };
+  return partialPageDisplayed ? { retry } : { retry, outcome: 'loading' };
 }
 
 export function resolveLoadedHistoryRetry(

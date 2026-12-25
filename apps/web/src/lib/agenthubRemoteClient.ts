@@ -266,10 +266,7 @@ export async function fetchRemoteSessionsSnapshot(
             ? s.provider_session_id
             : undefined,
       parentProviderSessionId: parseParentProviderSessionId(binding) ?? parseParentProviderSessionId(s),
-      currentTurnId:
-        typeof binding?.current_turn_id === 'string' || binding?.current_turn_id === null
-          ? (binding.current_turn_id as string | null)
-          : undefined,
+      currentTurnId: typeof binding?.current_turn_id === 'string' ? binding.current_turn_id : null,
       model: typeof s.model === 'string' ? s.model : undefined,
       totalTokens: typeof s.total_tokens === 'number' ? s.total_tokens : undefined,
       lastActivityAtMs: typeof s.last_activity_at_ms === 'number' ? s.last_activity_at_ms : undefined,
