@@ -64,27 +64,30 @@ internal object OnDevicePluginToolDispatch {
         }
     }
 
+    private fun compactField(raw: String?, maxLen: Int): String? {
+        val clean = raw?.replace('\r', ' ')?.replace('\n', ' ')?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return if (clean.length <= maxLen) clean else "${clean.take((maxLen - 1).coerceAtLeast(1))}…"
+    }
+
     fun formatPluginApprovalDetail(toolName: String, args: JsonObject): String? {
         val parts = when (toolName) {
-            "dovet_deliver" -> {
-                val room = args["room"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }?.let { "room=$it" }
-                val path = args["path"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }?.let { "path=$it" }
-                val text = args["text"].strOrNull()?.replace('\r', ' ')?.replace('\n', ' ')?.trim()
-                    ?.takeIf { it.isNotEmpty() }?.let { "text=${it.take(40)}" }
-                val allowSidecar = if (args["allowSidecar"].boolOrNull() == true) "allowSidecar=true" else null
-                listOfNotNull(room, path, text, allowSidecar)
-            }
+            "dovet_deliver" -> listOfNotNull(
+                compactField(args["room"].strOrNull(), 18)?.let { "room=$it" },
+                compactField(args["path"].strOrNull(), 32)?.let { "path=$it" },
+                compactField(args["text"].strOrNull(), 32)?.let { "text=$it" },
+                if (args["allowSidecar"].boolOrNull() == true) "allowSidecar=true" else null,
+            )
             "dovet_pull", "dovet_pull_file" -> listOfNotNull(
-                args["room"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }?.let { "room=$it" },
-                (args["messageId"].intOrNull()?.toString() ?: args["messageId"].strOrNull()?.trim())
-                    ?.takeIf { it.isNotEmpty() }?.let { "messageId=$it" },
-                (args["targetPath"].strOrNull() ?: args["destPath"].strOrNull())?.trim()
-                    ?.takeIf { it.isNotEmpty() }?.let { "path=$it" },
+                compactField(args["room"].strOrNull(), 20)?.let { "room=$it" },
+                compactField(args["messageId"].intOrNull()?.toString() ?: args["messageId"].strOrNull(), 16)
+                    ?.let { "messageId=$it" },
+                compactField(args["targetPath"].strOrNull() ?: args["destPath"].strOrNull(), 48)
+                    ?.let { "path=$it" },
             )
             "magpie_mcp" -> listOfNotNull(
-                args["server"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }?.let { "server=$it" },
-                args["tool"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }?.let { "tool=$it" }
-                    ?: args["action"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }?.let { "action=$it" },
+                compactField(args["server"].strOrNull(), 40)?.let { "server=$it" },
+                compactField(args["tool"].strOrNull(), 48)?.let { "tool=$it" }
+                    ?: compactField(args["action"].strOrNull(), 48)?.let { "action=$it" },
             )
             else -> emptyList()
         }

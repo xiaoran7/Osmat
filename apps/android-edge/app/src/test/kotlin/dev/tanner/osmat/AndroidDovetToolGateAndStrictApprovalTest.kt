@@ -324,4 +324,53 @@ class AndroidDovetToolGateAndStrictApprovalTest {
             ),
         )
     }
+
+    @Test
+    fun `formatPluginApprovalDetail preserves trailing fields when room, path, or server are overly long`() {
+        val longRoom = "room-" + "r".repeat(90)
+        val longPath = "nested/".repeat(20) + "harmless.txt"
+        val deliverReq = OnDeviceAgentHelpers.evaluateToolApproval(
+            toolName = "dovet_deliver",
+            args = buildJsonObject {
+                put("room", longRoom)
+                put("path", longPath)
+                put("text", "secret-token-value")
+                put("allowSidecar", true)
+            },
+            permissionPolicy = "strict",
+            sessionAllowedTools = emptySet(),
+        )
+        assertNotNull(deliverReq)
+        val banner = "dovet_deliver: ${deliverReq!!.reason}".take(180)
+        assertTrue(banner.contains("room=room-"))
+        assertTrue(banner.contains("path=nested/"))
+        assertTrue(banner.contains("text=secret-token-value"))
+        assertTrue(banner.contains("allowSidecar=true"))
+
+        val pullReq = OnDeviceAgentHelpers.evaluateToolApproval(
+            toolName = "dovet_pull",
+            args = buildJsonObject {
+                put("room", longRoom)
+                put("messageId", 9012)
+                put("targetPath", "downloads/archive.zip")
+            },
+            permissionPolicy = "strict",
+            sessionAllowedTools = emptySet(),
+        )
+        assertNotNull(pullReq)
+        assertTrue(pullReq!!.reason.contains("messageId=9012"))
+        assertTrue(pullReq.reason.contains("path=downloads/archive.zip"))
+
+        val magpieReq = OnDeviceAgentHelpers.evaluateToolApproval(
+            toolName = "magpie_mcp",
+            args = buildJsonObject {
+                put("server", "s".repeat(120))
+                put("tool", "query_notes")
+            },
+            permissionPolicy = "strict",
+            sessionAllowedTools = emptySet(),
+        )
+        assertNotNull(magpieReq)
+        assertTrue(magpieReq!!.reason.contains("tool=query_notes"))
+    }
 }
