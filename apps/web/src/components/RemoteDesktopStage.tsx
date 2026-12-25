@@ -14,7 +14,7 @@ import {
   fetchRunnerDesktopWindows,
   focusRunnerDesktopWindow,
   sendRunnerDesktopInput,
-  writeRunnerDesktopClipboard,
+  syncRunnerDesktopClipboard,
   describeDesktopError,
   type RunnerDesktopInputPayload,
   type RunnerDesktopWindow,
@@ -96,6 +96,8 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
   const windowSwitchAbortRef = useRef<AbortController | null>(null);
   const windowsRefreshSeqRef = useRef(0);
   const windowsRefreshAbortRef = useRef<AbortController | null>(null);
+  const clipboardSyncSeqRef = useRef(0);
+  const clipboardSyncAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
   const onToastRef = useRef(onToast);
   const idleStreakRef = useRef(0);
@@ -180,6 +182,9 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       windowsRefreshSeqRef.current += 1;
       windowsRefreshAbortRef.current?.abort();
       windowsRefreshAbortRef.current = null;
+      clipboardSyncSeqRef.current += 1;
+      clipboardSyncAbortRef.current?.abort();
+      clipboardSyncAbortRef.current = null;
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVisibility);
     };
@@ -535,6 +540,9 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       windowsRefreshSeqRef.current += 1;
       windowsRefreshAbortRef.current?.abort();
       windowsRefreshAbortRef.current = null;
+      clipboardSyncSeqRef.current += 1;
+      clipboardSyncAbortRef.current?.abort();
+      clipboardSyncAbortRef.current = null;
       ctrl.abort();
       streamRef.current = null;
       wakeCaptureLoop();
@@ -655,22 +663,18 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
 
   const handleSyncClipboard = useCallback(async () => {
     if (!runnerId) return;
+    const seq = ++clipboardSyncSeqRef.current;
+    clipboardSyncAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    clipboardSyncAbortRef.current = ctrl;
     try {
-      const text = await navigator.clipboard.readText();
-      if (!text) {
-        onToast(isEn ? 'Local clipboard is empty' : '当前剪贴板为空');
-        return;
-      }
-      const res = await writeRunnerDesktopClipboard(runnerId, text);
-      if (res.ok) {
-        onToast(isEn ? 'Clipboard sent to remote PC' : '已同步剪贴板至远端电脑');
-      } else {
-        onToast(res.error || (isEn ? 'Failed to send clipboard' : '同步剪贴板失败'));
-      }
-    } catch {
-      onToast(isEn ? 'Clipboard permission denied' : '浏览器未授予剪贴板读取权限');
+      const isCurrent = () => isLatestRequest(seq, clipboardSyncSeqRef.current, ctrl.signal, mountedRef.current);
+      const toast = await syncRunnerDesktopClipboard(runnerId, isEn, ctrl.signal, isCurrent);
+      if (toast && isCurrent()) onToastRef.current(toast);
+    } finally {
+      if (clipboardSyncAbortRef.current === ctrl) clipboardSyncAbortRef.current = null;
     }
-  }, [isEn, onToast, runnerId]);
+  }, [isEn, runnerId]);
 
   const activeWindow = activeHwnd ? windows.find((w) => w.hwnd === activeHwnd) : null;
   const activeTitle = activeWindow?.title || (isEn ? `${target.deviceName} · Full Desktop` : `${target.deviceName} · 整屏桌面`);
