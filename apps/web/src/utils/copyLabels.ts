@@ -1,6 +1,21 @@
 import type { TaskCategory } from '@osmat/protocol';
 import type { MessageCatalog, OsmatLocale } from '../i18n/messages';
+import type { AgentHubGatewayPhase } from '../state/agentHubFsm';
 import type { ConnectionRuntimeMode } from '../types/product';
+
+const GATEWAY_PHASE_LABELS: Record<AgentHubGatewayPhase, { zh: string; en: string }> = {
+  live: { zh: '云端网关已连接', en: 'Cloud gateway connected' },
+  offline_cached: { zh: '离线（已缓存）', en: 'Offline (cached)' },
+  connecting: { zh: '正在连接网关…', en: 'Connecting to gateway…' },
+  reconnecting: { zh: '网关重连中…', en: 'Reconnecting…' },
+  error: { zh: '网关连接异常', en: 'Gateway error' },
+  unconfigured: { zh: '未配置网关', en: 'Gateway not configured' },
+};
+
+export function formatGatewayPhaseLabel(phase: AgentHubGatewayPhase, locale: OsmatLocale): string {
+  const entry = GATEWAY_PHASE_LABELS[phase];
+  return locale === 'en' ? entry.en : entry.zh;
+}
 
 const DAG_STATUS_LABELS: Record<string, string> = {
   pending: '待命',

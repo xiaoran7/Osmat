@@ -1,8 +1,10 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type UIEvent } from 'react';
 import { useI18n } from '../i18n/messages';
 import { codexDisplayItem } from '../lib/codexTranscript';
+import { buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import { splitThinkingContent } from '../lib/agenthubRemoteFold';
+import { stabilizeLiveProgressItems } from '../lib/remoteFoldLineage';
 import { buildTurnRenderBlocks, type TurnRenderBlock } from '../lib/agenthubTurnBlocks';
 import { isLiveWaitingExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { AgentHubControlStrip, useSessionControl } from './AgentHubControlStrip';
@@ -121,10 +123,13 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const isControlled = session.controlConnected;
   const isRemoteRunning = isRemoteSessionRunning(session);
 
-  const liveProgressItems = useMemo(
-    () => (showToolActivity ? activeItems : activeItems.filter((it) => it.kind !== 'tool')),
-    [activeItems, showToolActivity],
-  );
+  const liveProgressItemsRef = useRef<readonly MergedRemoteTranscriptItem[] | null>(null);
+  const liveProgressItems = useMemo(() => {
+    const filtered = showToolActivity ? activeItems : activeItems.filter((it) => it.kind !== 'tool');
+    const stabilized = stabilizeLiveProgressItems(liveProgressItemsRef.current, filtered);
+    liveProgressItemsRef.current = stabilized;
+    return stabilized;
+  }, [activeItems, showToolActivity]);
 
   const allTurns = useMemo(
     () => {
@@ -224,7 +229,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   };
 
   const resolvedRunner =
-    agentHub.activeRunner ?? agentHub.runners.find((r) => r.id === session.runnerId) ?? null;
+    agentHub.activeRunner ?? agentHub.runners?.find((r) => r.id === session.runnerId) ?? null;
   const composerDraftHandoffRef = useRef<ComposerDraftHandoff | null>(null);
   const control = useSessionControl(agentHub, session, stageVisible, isEn, composerDraftHandoffRef);
   const cmdBusy = agentHub.cmdBusy || control.pending;
@@ -330,8 +335,12 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const handleDismissOptimistic = useCallback((optId: string) => {
     latestActionRef.current.agentHub.dismissOptimisticPrompt(optId);
   }, []);
+  const handleQuote = useCallback((label: string, text: string) => {
+    composerDraftHandoffRef.current?.addQuote?.(label, text);
+  }, []);
 
-  const runnerLabel = resolvedRunner?.deviceName || session.runnerId;
+  const runnerLabel = buildRunnerDeviceLabelMap([...(agentHub.runners ?? []), ...(resolvedRunner?.id === session.runnerId ? [resolvedRunner] : [])],
+    isEn, agentHub.verifiedLocalRunnerId).get(session.runnerId) || session.runnerId;
   const sameDevice = resolvedRunner?.id === session.runnerId && resolvedRunner.localDirect && typeof window !== 'undefined' &&
     localPageUrl(new URL(resolveHubApiUrl('/'), window.location.href).href);
   const remoteLinks = useMemo(() => sameDevice ? null : { runnerId: session.runnerId, showPage: setPageUrl },
@@ -581,6 +590,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                               showReasoning={showReasoning}
                               showToolActivity={showToolActivity}
                               isTurnActive={isLastTurn && isRemoteRunning && block === lastBlock}
+                              onQuote={handleQuote}
                             />
                           );
                         }
@@ -622,6 +632,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                             retryPayload={retry}
                             onRetryPrompt={retry ? handleRetryPrompt : undefined}
                             retryDisabled={meta?.optimisticStatus ? retryBlocked : !canDeliverNow}
+                            onQuote={handleQuote}
                           />
                         );
                       })}
@@ -692,6 +703,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
               <AgentHubQuestionCard
                 key={attemptKey}
                 question={question}
+                session={session}
                 busy={interventionsBlocked || resolvingIds.has(attemptKey)}
                 offline={!agentHub.browserOnline || !session.online}
                 isEn={isEn}

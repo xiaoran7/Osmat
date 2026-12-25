@@ -9,6 +9,7 @@ import {
   type RemoteArchivableRef,
 } from './archivedSessionsStore';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
+import { captureGatewayScopeGuard } from './productGatewaySwitch';
 
 export interface SidebarArchiveDeps {
   showArchived: boolean;
@@ -37,9 +38,14 @@ export function createSidebarArchiveController(
   getDeps: () => SidebarArchiveDeps,
 ): SidebarArchiveController {
   const undoLabel = () => (getDeps().isEn ? 'Undo' : '撤销');
+  const getScopedArchiveKey = (): string => {
+    const { scopeKey, scopeEpoch, gatewayBaseUrl } = captureGatewayScopeGuard().snapshot;
+    return `${getActiveArchiveScope()}|${scopeKey}|${scopeEpoch}|${gatewayBaseUrl}`;
+  };
 
   const runLatestUndo = async (): Promise<void> => {
-    const entry = popArchiveUndoForScope(undoStack, getActiveArchiveScope());
+    const currentScope = getScopedArchiveKey();
+    const entry = popArchiveUndoForScope(undoStack, currentScope);
     if (!entry) return;
     const deps = getDeps();
     if (entry.remoteRefs.length > 0) {
@@ -47,8 +53,10 @@ export function createSidebarArchiveController(
       else deps.unarchiveMany(entry.remoteRefs);
     }
     for (let i = entry.localSessionIds.length - 1; i >= 0; i -= 1) {
+      if (getScopedArchiveKey() !== currentScope) break;
       const id = entry.localSessionIds[i]!;
       const ok = await deps.archiveLocalSession(id, entry.targetArchived, true);
+      if (getScopedArchiveKey() !== currentScope) break;
       if (ok && entry.targetArchived && getDeps().activeSessionId === id) {
         getDeps().selectSession('');
       }
@@ -58,7 +66,7 @@ export function createSidebarArchiveController(
   const toggleRemoteArchive = (item: AgentHubSidebarItem): void => {
     const deps = getDeps();
     triggerTactileFeedback('tick');
-    const capturedScope = getActiveArchiveScope();
+    const capturedScope = getScopedArchiveKey();
     if (deps.showArchived) {
       if (!deps.unarchiveOne(item)) return;
       pushArchiveUndo(undoStack, {
@@ -92,11 +100,11 @@ export function createSidebarArchiveController(
     const deps = getDeps();
     if (fromMirror) return deps.archiveLocalSession(sessionId, archived, true);
     triggerTactileFeedback('tick');
-    const capturedScope = getActiveArchiveScope();
+    const capturedScope = getScopedArchiveKey();
     const ok = await deps.archiveLocalSession(sessionId, archived, true);
     if (!ok) {
       const latest = getDeps();
-      if (getActiveArchiveScope() === capturedScope) {
+      if (getScopedArchiveKey() === capturedScope) {
         latest.pushToast(
           archived
             ? (latest.isEn ? 'Failed to archive conversation' : '归档对话失败，请检查服务连接')
@@ -105,7 +113,7 @@ export function createSidebarArchiveController(
       }
       return false;
     }
-    if (getActiveArchiveScope() !== capturedScope) return true;
+    if (getScopedArchiveKey() !== capturedScope) return true;
     const latest = getDeps();
     if (archived && latest.activeSessionId === sessionId) {
       latest.selectSession('');
@@ -132,7 +140,7 @@ export function createSidebarArchiveController(
     if (picked.length === 0) return;
     triggerTactileFeedback('confirm');
     const deps = getDeps();
-    const capturedScope = getActiveArchiveScope();
+    const capturedScope = getScopedArchiveKey();
     const targetArchived = !deps.showArchived;
     const remoteItems = picked.filter((item): item is AgentHubSidebarItem => item.kind !== 'local');
     const appliedRemoteRefs = remoteItems.filter((ref) =>
@@ -144,7 +152,9 @@ export function createSidebarArchiveController(
     const appliedLocalIds: string[] = [];
     for (const item of picked) {
       if (item.kind === 'local') {
+        if (getScopedArchiveKey() !== capturedScope) break;
         const ok = await deps.archiveLocalSession(item.session.sessionId, targetArchived, true);
+        if (getScopedArchiveKey() !== capturedScope) break;
         if (ok) {
           appliedLocalIds.push(item.session.sessionId);
           if (targetArchived && getDeps().activeSessionId === item.session.sessionId) {
@@ -154,7 +164,7 @@ export function createSidebarArchiveController(
       }
     }
     const totalCount = remoteCount + appliedLocalIds.length;
-    if (totalCount === 0 || getActiveArchiveScope() !== capturedScope) return;
+    if (totalCount === 0 || getScopedArchiveKey() !== capturedScope) return;
     pushArchiveUndo(undoStack, {
       scope: capturedScope,
       targetArchived: !targetArchived,

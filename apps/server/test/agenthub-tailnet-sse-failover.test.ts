@@ -171,10 +171,12 @@ describe('AgentHub Tailnet SSE failover and cold single-flight probing', () => {
     let tailnetMode: 'drop' | 'hold' | 'ok' = 'drop';
     let tailnetHits = 0;
     let publicHits = 0;
+    const tailnetConnections: Array<string | undefined> = [];
 
     await withTwoGateways(
-      (_req, res, hold) => {
+      (req, res, hold) => {
         tailnetHits += 1;
+        tailnetConnections.push(typeof req.headers.connection === 'string' ? req.headers.connection.toLowerCase() : undefined);
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Transfer-Encoding': 'chunked' });
         res.write('id: 1\ndata: {"origin":"tailnet"}\n\n');
         if (tailnetMode === 'drop') { setTimeout(() => { res.socket?.destroy(); }, 15); return; }
@@ -192,6 +194,8 @@ describe('AgentHub Tailnet SSE failover and cold single-flight probing', () => {
         expect(dropped.status).toBe(200);
         expect(await dropped.text()).toContain('"origin":"tailnet"');
         expect([tailnetHits, publicHits]).toEqual([1, 0]);
+        expect(tailnetConnections).toHaveLength(1);
+        expect(tailnetConnections[0]).not.toBe('close');
 
         for (let i = 0; i < 2; i += 1) {
           const reconnect = await fetch(base + '/stream');
@@ -214,6 +218,10 @@ describe('AgentHub Tailnet SSE failover and cold single-flight probing', () => {
         const afterAbort = await fetch(base + '/stream');
         expect(await afterAbort.text()).toContain('"origin":"tailnet-ok"');
         expect([tailnetHits, publicHits]).toEqual([3, 2]);
+        expect(tailnetConnections).toHaveLength(3);
+        for (const conn of tailnetConnections) {
+          expect(conn).not.toBe('close');
+        }
       },
     );
   });
