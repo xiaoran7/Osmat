@@ -7,6 +7,10 @@
 ## [Unreleased]
 
 - 修复桌面端 `grep_search` 与 `code_outline` 静默吞错问题（`packages/harness/src/production-tools.ts`、`apps/server/src/production-executors.ts`）：桌面宿主 `grep_search` 保留 `truncated` 截断标记（兼容裸数组返回时默认为 `false`），并在 `isRegex: true` 时对非法正则表达式前置校验并快速失败；移除服务端 `grepSearch` 正则编译失败时的静默字面量回退，使桌面端与 QuickJS Codemode 均明确报错；`codeOutline` 对二进制文件与超过 8 MiB 的文件返回 `{ ok: false, path, symbols: [], error }`（保持空 UTF-8 文件正常返回 `ok: true` 及 `workspace.readFile` 检查点语义不变），并补充回归测试。
+
+## [2.11.1] - 2026-12-25
+
+- 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
