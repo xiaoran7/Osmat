@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复切换网关地址（`saveGatewayBaseUrl`）时在途异步会话、分支、检查点与设置变更回写到新网关的问题：在 `apps/web/src/state/productGatewaySwitch.ts` 新增共享 `captureGatewayScopeGuard` 守卫并统一接入 `productBranchSwitcher.ts`、`useProductStoreAux.ts`、`useProductSessionActions.ts` 与 `useProductStore.ts`，丢弃过期响应、失败回滚、初始提示词派发、陈旧归档撤销与导出下载，补充 `apps/web/test/gateway-switch-mutation-guards.test.ts` 回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
