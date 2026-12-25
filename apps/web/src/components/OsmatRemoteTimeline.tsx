@@ -108,6 +108,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   );
   const liveRun = session && store.streamingRun?.sessionId === session.sessionId ? store.streamingRun : null;
   const isStreamingSession = liveRun !== null;
+  const isAnySessionStreaming = store.streamingRun !== null;
   const activeTodos = liveRun && liveRun.todos.length > 0 ? liveRun.todos : (session?.todos ?? []);
 
   const magpieEnabled = Boolean(magpiePlugin?.config.enabled);
@@ -285,6 +286,15 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   }, []);
   const stableStartEditEntry = editUserEntryAndRerun ? handleStartEditEntry : undefined;
 
+  const submitInlineEdit = useCallback(async (entryId: string, rawDraft: string) => {
+    const nextText = rawDraft.trim();
+    if (!nextText) return;
+    const started = await editUserEntryAndRerun?.(entryId, nextText);
+    if (started !== false) {
+      setEditingEntryId((cur) => (cur === entryId ? null : cur));
+    }
+  }, [editUserEntryAndRerun]);
+
   const handleUserRetryEntry = useCallback(
     (entryId: string, content: string) => {
       void editUserEntryAndRerun?.(entryId, content);
@@ -370,11 +380,9 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
                       if (e.key === 'Escape') {
                         e.preventDefault();
                         setEditingEntryId(null);
-                      } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !isStreamingSession && editingDraft.trim()) {
+                      } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !isAnySessionStreaming && editingDraft.trim()) {
                         e.preventDefault();
-                        const nextText = editingDraft.trim();
-                        setEditingEntryId(null);
-                        void store.editUserEntryAndRerun?.(entry.id, nextText);
+                        void submitInlineEdit(entry.id, editingDraft);
                       }
                     }}
                     aria-label={locale === 'en' ? 'Edit message' : '编辑消息'}
@@ -386,11 +394,9 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
                     <button
                       type="button"
                       className="btn btn-compact btn-primary"
-                      disabled={isStreamingSession || !editingDraft.trim()}
+                      disabled={isAnySessionStreaming || !editingDraft.trim()}
                       onClick={() => {
-                        const nextText = editingDraft.trim();
-                        setEditingEntryId(null);
-                        if (nextText) void store.editUserEntryAndRerun?.(entry.id, nextText);
+                        void submitInlineEdit(entry.id, editingDraft);
                       }}
                     >
                       {locale === 'en' ? 'Save & Resend' : '保存并重发'}
@@ -415,7 +421,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
               align="end"
               compact={isMobile || siblingBranches.has(entry.id)}
               timestampLabel={formatEntryTime(entry.timestamp)}
-              retryDisabled={isStreamingSession}
+              retryDisabled={isAnySessionStreaming}
               branchSiblingInfo={siblingBranches.get(entry.id) ?? null}
               onSwitchBranch={stableSwitchBranch}
               onEditResend={stableStartEditEntry}
@@ -490,7 +496,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
                 entryId={entry.id}
                 timestampLabel={formatEntryTime(entry.timestamp)}
                 modelLabel={modelName}
-                retryDisabled={isStreamingSession}
+                retryDisabled={isAnySessionStreaming}
                 branchSiblingInfo={siblingBranches.get(entry.id) ?? null}
                 onSwitchBranch={stableSwitchBranch}
                 onBranchEntry={stableBranchEntry}
@@ -505,7 +511,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
                 compact
                 timestampLabel={formatEntryTime(entry.timestamp)}
                 modelLabel={modelName}
-                retryDisabled={isStreamingSession}
+                retryDisabled={isAnySessionStreaming}
                 branchSiblingInfo={siblingBranches.get(entry.id) ?? null}
                 onSwitchBranch={stableSwitchBranch}
               />

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复跨会话流式输出期间时间线编辑重发静默丢稿及异步分支劫持会话/跨网关串台问题：`OsmatRemoteTimeline` 保留单会话 `isStreamingSession` 用于历史块缓存与流式视图，同时派生全局运行态 `isAnySessionStreaming = store.streamingRun !== null` 统一控制保存重发、重试与重新生成按钮禁用态，并在内联编辑提交时等待 `editUserEntryAndRerun` 返回非 `false` 后再关闭编辑框；`productRunActions` 与 `types/product.ts` 将 `editUserEntryAndRerun`、`regenerateFromEntry` 与 `retryLastTurn` 返回契约升级为 `Promise<boolean>`，命中全局运行锁时弹出明确提示并返回 `false`；抽离 `evaluateBranchCompletion` / `runGuardedBranchFromEntry`（`productBranchSwitcher.ts`）与会话生命周期操作钩子 `useProductSessionActions`（`useProductSessionActions.ts`）接入 `useProductStore` 与 `saveGatewayBaseUrl` 网关作用域代次，在途分支跨网关响应静默丢弃、同网关切会话后仅合并入列表而不覆盖 `activeSessionId`，保持 `useProductStore.ts` 低于 800 行门禁，并补齐跨模块 Vitest 回归测试（`timeline-edit-branch-actions.test.ts`、`branch-navigation-gateway-guards.test.ts`）。
+
 ### 2026-12-25 · 文档归档与索引同步
 
 - 将 2026-12-23 全天增量变更无损归档至 [docs/CHANGELOG-2026-12-23.md](docs/CHANGELOG-2026-12-23.md)，为 `CHANGELOG.md` 留出 800 行门禁余量，保留全部版本号标题与历史链接。
