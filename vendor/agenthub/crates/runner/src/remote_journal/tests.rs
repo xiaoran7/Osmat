@@ -645,6 +645,18 @@ mod inbound_journal_tests {
             .finish_recovered_inbound_command(3, &conflict_receipt)
             .unwrap();
 
+        // The Gateway may ask for that rejection again after it was acknowledged.
+        let newest = journal.pending(0, 10).unwrap().last().unwrap().0;
+        journal.mark_sent_through(newest).unwrap();
+        journal.acknowledge(newest).unwrap();
+        journal.replay_inbound_receipt(3, &conflicting).unwrap();
+        let frames = journal.pending(newest, 10).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames[0].1["receipt"],
+            projected_remote_receipt(&conflict_receipt)
+        );
+
         // Original durable receipt remains intact on subsequent replay.
         let still_original = journal.begin_inbound_command(1, &gen1_cmd).unwrap();
         assert!(matches!(

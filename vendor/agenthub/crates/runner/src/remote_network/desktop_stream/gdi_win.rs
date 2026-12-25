@@ -10,10 +10,29 @@ use windows_sys::Win32::{
         HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
     },
     Storage::Xps::PrintWindow,
-    UI::WindowsAndMessaging::{GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN},
+    UI::WindowsAndMessaging::{
+        GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN, SMTO_ABORTIFHUNG,
+        SendMessageTimeoutW, WM_NULL,
+    },
 };
 
 const PW_RENDERFULLCONTENT: u32 = 2;
+const RESPONSE_TIMEOUT_MS: u32 = 100;
+
+/// `PrintWindow` waits for the window's own thread without a time limit.
+pub(super) fn responds(hwnd: usize) -> bool {
+    unsafe {
+        SendMessageTimeoutW(
+            hwnd as HWND,
+            WM_NULL,
+            0,
+            0,
+            SMTO_ABORTIFHUNG,
+            RESPONSE_TIMEOUT_MS,
+            null_mut(),
+        ) != 0
+    }
+}
 
 pub(super) struct GdiSurface {
     dc: HDC,
@@ -116,5 +135,48 @@ impl Drop for GdiSurface {
             DeleteObject(self.bitmap);
             DeleteDC(self.dc);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_POPUP, WS_VISIBLE,
+    };
+
+    #[test]
+    fn a_window_that_stops_responding_is_detected_without_waiting_for_it() {
+        let (opened, window) = std::sync::mpsc::channel();
+        let (close, closed) = std::sync::mpsc::channel::<()>();
+        // The owning thread never reads its messages.
+        let owner = std::thread::spawn(move || unsafe {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                64,
+                64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            opened.send(hwnd as usize).unwrap();
+            let _ = closed.recv();
+            DestroyWindow(hwnd);
+        });
+        let hwnd = window.recv().unwrap();
+        assert_ne!(hwnd, 0);
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(responds(hwnd)));
+        let answer = answer.recv_timeout(std::time::Duration::from_secs(5));
+        drop(close);
+        owner.join().unwrap();
+        assert_eq!(answer, Ok(false));
     }
 }

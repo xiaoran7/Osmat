@@ -693,4 +693,57 @@ mod tests {
         assert_eq!(inputs[6], release("right"));
         assert!(seen.0.lock().unwrap()[0].keyframe);
     }
+
+    struct StuckCapture(super::super::background::Background<()>);
+
+    impl Pipeline for StuckCapture {
+        fn set_window(&mut self, _hwnd: usize) -> Result<()> {
+            Ok(())
+        }
+        fn size(&self) -> (u32, u32) {
+            (0, 0)
+        }
+        fn poll(&mut self, timeout: Duration) -> Result<Option<Duration>> {
+            Ok(self.0.poll(timeout)?.map(|()| Duration::ZERO))
+        }
+        fn encode(&mut self, _spec: &EncodeSpec) -> Result<Vec<Vec<u8>>> {
+            unreachable!("nothing was captured")
+        }
+    }
+
+    #[test]
+    fn a_capture_that_never_returns_does_not_hold_up_input_or_cleanup() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/v3/remote/media", listener.local_addr().unwrap());
+        let (captures, capturing) = std::sync::mpsc::channel();
+        let (_hang, hung) = std::sync::mpsc::channel::<()>();
+        let (inputs, input) = std::sync::mpsc::channel();
+        let (ended, end) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let capture = super::super::background::Background::spawn(move || {
+                move || {
+                    captures.send(()).unwrap();
+                    let _ = hung.recv();
+                }
+            });
+            let config = StreamConfig::from_params(&json!({}));
+            let result = run(&url, "ticket", config, StuckCapture(capture), |input| {
+                inputs.send(input["kind"].clone()).unwrap();
+                Ok(())
+            });
+            ended.send(result.is_err()).unwrap();
+        });
+        let mut gateway = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+        gateway.read().unwrap();
+        let limit = Duration::from_secs(5);
+        let mut tell = |value: Value| gateway.send(Message::Text(value.to_string().into()));
+        tell(json!({ "start": true })).unwrap();
+        capturing.recv_timeout(limit).unwrap();
+
+        tell(json!({ "inputs": [{ "kind": "mousedown", "button": "left" }] })).unwrap();
+        assert_eq!(input.recv_timeout(limit).unwrap(), "mousedown");
+        drop(gateway);
+        assert_eq!(input.recv_timeout(limit).unwrap(), "release");
+        assert!(end.recv_timeout(limit).unwrap());
+    }
 }

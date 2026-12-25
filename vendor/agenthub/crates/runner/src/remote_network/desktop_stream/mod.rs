@@ -7,6 +7,8 @@
 
 #[cfg(any(windows, test))]
 mod annexb;
+#[cfg(any(windows, test))]
+mod background;
 #[cfg(windows)]
 mod capture_win;
 #[cfg(any(windows, test))]

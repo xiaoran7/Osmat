@@ -2,7 +2,12 @@
 //! and NV12 conversion; single windows and hosts without duplication (RDP,
 //! rotated or virtual displays) read pixels through GDI.
 
-use super::{super::*, convert::bgra_to_nv12, gdi_win::GdiSurface};
+use super::{
+    super::*,
+    background::Background,
+    convert::bgra_to_nv12,
+    gdi_win::{self, GdiSurface},
+};
 use windows::{
     Win32::{
         Foundation::HMODULE,
@@ -372,42 +377,102 @@ unsafe fn primary_output(factory: &IDXGIFactory1) -> Result<(IDXGIAdapter1, IDXG
     bail!("primary_output_missing")
 }
 
+struct Picture {
+    size: (u32, u32),
+    pixels: Arc<Vec<u8>>,
+    took: Duration,
+}
+
 /// Compares whole pictures, so a single changed glyph is never missed.
 struct GdiGrabber {
     hwnd: usize,
     surface: Option<GdiSurface>,
-    previous: Vec<u8>,
+    current: Arc<Vec<u8>>,
+    /// The picture before `current`, reused once the encoder has let go of it.
+    spare: Arc<Vec<u8>>,
 }
 
 impl GdiGrabber {
-    fn poll(&mut self) -> Result<bool> {
-        let error = |code: String| anyhow::anyhow!(code);
-        let size = GdiSurface::source_size(self.hwnd).map_err(error)?;
-        if self.surface.as_ref().is_none_or(|s| s.size() != size) {
-            self.surface = Some(GdiSurface::new(size).map_err(error)?);
-            self.previous.clear();
+    fn new(hwnd: usize) -> Self {
+        Self {
+            hwnd,
+            surface: None,
+            current: Default::default(),
+            spare: Default::default(),
         }
-        let surface = self.surface.as_mut().expect("surface was just built");
-        let pixels = surface.grab(self.hwnd).map_err(error)?;
-        if self.previous == pixels {
-            return Ok(false);
-        }
-        self.previous.clear();
-        self.previous.extend_from_slice(pixels);
-        Ok(true)
     }
 
-    fn size(&self) -> (u32, u32) {
-        self.surface
-            .as_ref()
-            .filter(|_| !self.previous.is_empty())
-            .map_or((0, 0), GdiSurface::size)
+    /// `None` when nothing changed.
+    fn grab(&mut self) -> Result<Option<Picture>, String> {
+        let begun = Instant::now();
+        let size = GdiSurface::source_size(self.hwnd)?;
+        // Leaves a stuck window alone, so its capture thread can still exit.
+        if self.hwnd != 0 && !gdi_win::responds(self.hwnd) {
+            return Ok(None);
+        }
+        let resized = self.surface.as_ref().is_none_or(|s| s.size() != size);
+        if resized {
+            self.surface = Some(GdiSurface::new(size)?);
+        }
+        let surface = self.surface.as_mut().expect("surface was just built");
+        let pixels = surface.grab(self.hwnd)?;
+        if !resized && *self.current == pixels {
+            return Ok(None);
+        }
+        std::mem::swap(&mut self.current, &mut self.spare);
+        match Arc::get_mut(&mut self.current) {
+            Some(buffer) => {
+                buffer.clear();
+                buffer.extend_from_slice(pixels);
+            }
+            None => self.current = Arc::new(pixels.to_vec()),
+        }
+        Ok(Some(Picture {
+            size,
+            pixels: Arc::clone(&self.current),
+            took: begun.elapsed(),
+        }))
+    }
+}
+
+/// Longer than a normal grab: giving up early looks like an unchanged picture,
+/// and the stream would resend the old one ahead of the new one.
+const GRAB_WAIT: Duration = Duration::from_millis(100);
+
+/// `PrintWindow` can wait on the captured window for as long as it hangs.
+struct GdiCapture {
+    grabber: Background<Result<Option<Picture>, String>>,
+    latest: Option<Picture>,
+}
+
+impl GdiCapture {
+    fn new(hwnd: usize) -> Self {
+        Self {
+            grabber: Background::spawn(move || {
+                let mut grabber = GdiGrabber::new(hwnd);
+                move || grabber.grab()
+            }),
+            latest: None,
+        }
+    }
+
+    fn poll(&mut self, timeout: Duration) -> Result<Option<Duration>> {
+        let Some(grabbed) = self.grabber.poll(GRAB_WAIT)? else {
+            return Ok(None);
+        };
+        let Some(picture) = grabbed.map_err(|code| anyhow::anyhow!(code))? else {
+            thread::sleep(timeout);
+            return Ok(None);
+        };
+        let took = picture.took;
+        self.latest = Some(picture);
+        Ok(Some(took))
     }
 }
 
 enum Source {
     Duplication(Box<Duplicator>),
-    Gdi(GdiGrabber),
+    Gdi(GdiCapture),
 }
 
 pub(super) struct DesktopCapture(Source);
@@ -424,40 +489,33 @@ impl DesktopCapture {
                 }
             }
         }
-        Self(Source::Gdi(GdiGrabber {
-            hwnd,
-            surface: None,
-            previous: Vec::new(),
-        }))
+        Self(Source::Gdi(GdiCapture::new(hwnd)))
     }
 
     pub(super) fn poll(&mut self, timeout: Duration) -> Result<Option<Duration>> {
         match &mut self.0 {
             Source::Duplication(duplicator) => duplicator.poll(timeout),
-            Source::Gdi(grabber) => {
-                let begun = Instant::now();
-                let changed = grabber.poll()?.then(|| begun.elapsed());
-                if changed.is_none() {
-                    thread::sleep(timeout);
-                }
-                Ok(changed)
-            }
+            Source::Gdi(gdi) => gdi.poll(timeout),
         }
     }
 
     pub(super) fn size(&self) -> (u32, u32) {
         match &self.0 {
             Source::Duplication(duplicator) => duplicator.size,
-            Source::Gdi(grabber) => grabber.size(),
+            Source::Gdi(gdi) => gdi.latest.as_ref().map_or((0, 0), |p| p.size),
         }
     }
 
     pub(super) fn read_nv12(&mut self, target: (u32, u32), out: &mut Vec<u8>) -> Result<()> {
         match &mut self.0 {
             Source::Duplication(duplicator) => duplicator.read_nv12(target, out),
-            Source::Gdi(grabber) => {
-                let size = grabber.size();
-                bgra_to_nv12(&grabber.previous, size.0 as usize * 4, size, target, out);
+            Source::Gdi(gdi) => {
+                let picture = gdi
+                    .latest
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("picture_missing"))?;
+                let size = picture.size;
+                bgra_to_nv12(&picture.pixels, size.0 as usize * 4, size, target, out);
                 Ok(())
             }
         }

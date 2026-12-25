@@ -127,16 +127,18 @@ impl RemoteJournal {
             let same_cmd =
                 stored == serialized || same_command_ignoring_generation(&stored, command)?;
             if !same_cmd {
-                if seq <= received {
-                    return Err(JournalError::InvalidAck);
-                }
-                BeginInboundCommand::CompleteExisting(CommandReceipt {
+                let conflict = CommandReceipt {
                     client_cmd_id: command.client_cmd_id.clone(),
                     hub_session_id: command.hub_session_id.clone(),
                     status: "rejected".into(),
                     code: Some("command_id_conflict".into()),
                     result: None,
-                })
+                };
+                if seq <= received {
+                    BeginInboundCommand::AlreadyCompleted(conflict)
+                } else {
+                    BeginInboundCommand::CompleteExisting(conflict)
+                }
             } else if let Some(receipt) = receipt {
                 let receipt = serde_json::from_str(&receipt)?;
                 if seq <= received {
