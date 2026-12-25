@@ -9,7 +9,7 @@
 import { execFile } from 'node:child_process';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
-import { deriveBranchPromptKey, isReasoningEffort, parseContextPolicy, resolveBranchTodos } from '@osmat/protocol';
+import { classifyRunError, deriveBranchPromptKey, isReasoningEffort, parseContextPolicy, resolveBranchTodos } from '@osmat/protocol';
 import type {
   ExecutionPlane, HarnessMode, ModelDescriptor, ModelStrengthProfile, PermissionPolicy, ProductHostCapabilities,
   TerminalEngineKind, WireToolSchema,
@@ -229,11 +229,12 @@ export async function handleProductRuntimeRoute(
       (candidateWs ? resolveStrictRegisteredWorkspace(candidateWs, options) : null)
       ?? workspace.rootDir;
 
+    const upstreamBaseUrl = settings.upstreamBaseUrl || options.magpieUrl || '';
     const model = await resolveModelDescriptor({
-      requestedModelId, store,
-      upstreamBaseUrl: settings.upstreamBaseUrl || options.magpieUrl || '',
+      requestedModelId, store, upstreamBaseUrl,
       upstreamApiKey: settings.upstreamApiKey,
-      probeLiveMagpie: Boolean(options.magpieUrl || settings.upstreamBaseUrl),
+      probeLiveMagpie: Boolean(upstreamBaseUrl),
+      extraHeaders: options.magpiePluginStore?.modelHeaders(resolveEffectiveUpstreamBase(upstreamBaseUrl)),
       fetchImpl: options.fetchImpl,
     });
     const diy = { ...store.getDiyProfile(), defaultExecutionPlane: executionPlane };
@@ -545,11 +546,12 @@ export async function handleProductRuntimeRoute(
         ? rawRunKey
         : ((allowStoredKey ? settings.upstreamApiKey : '') || 'magpie-osmat');
 
+      const magpieExtraHeaders = options.magpiePluginStore?.modelHeaders(endpointBase);
       const manual = parseManualCompactSlashCommand(effectivePrompt);
       let effectiveModelId = requestedModelId;
       let preDiscoveredModel: ModelDescriptor | undefined;
       if (!manual && !effectiveModelId) {
-        const discovered = await waitSetup(discoverMagpieModelsReadOnly(store, configuredBase, apiKey, options.fetchImpl));
+        const discovered = await waitSetup(discoverMagpieModelsReadOnly(store, configuredBase, apiKey, options.fetchImpl, { extraHeaders: magpieExtraHeaders }));
         preDiscoveredModel = discovered.models[0];
         effectiveModelId = preDiscoveredModel?.id ?? '';
       }
@@ -570,7 +572,7 @@ export async function handleProductRuntimeRoute(
           : resolveModelDescriptor({
               requestedModelId: effectiveModelId, store, upstreamBaseUrl: configuredBase ?? '', upstreamApiKey: apiKey,
               probeLiveMagpie: !manual && Boolean(options.magpieUrl || body.upstreamBaseUrl || settings.upstreamBaseUrl),
-              fetchImpl: options.fetchImpl,
+              extraHeaders: magpieExtraHeaders, fetchImpl: options.fetchImpl,
             }),
         probeHostCapabilities(options, effectiveWsRoot),
       ]));
@@ -600,7 +602,6 @@ export async function handleProductRuntimeRoute(
       });
 
       const baseStreamTurn = createMultiProtocolWireStreamer(options.streamTurnOverride, options.fetchImpl);
-      const magpieExtraHeaders = options.magpiePluginStore?.modelHeaders(endpointBase);
       let magpieExtraTools: WireToolSchema[] | undefined;
       let magpieExtraToolExecutor:
         | ((call: { name: string; input: Record<string, unknown> }) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>)
@@ -671,7 +672,7 @@ export async function handleProductRuntimeRoute(
         (effectivePermissionPolicy === 'strict' || effectivePermissionPolicy === 'auto' || body.enableApprovals === true);
       let availableModels: ModelDescriptor[] | undefined;
       if (!manual && decision.resolvedMode === 'omo-dag') {
-        const discovered = await waitSetup(discoverMagpieModelsReadOnly(store, configuredBase, apiKey, options.fetchImpl).catch(() => null));
+        const discovered = await waitSetup(discoverMagpieModelsReadOnly(store, configuredBase, apiKey, options.fetchImpl, { extraHeaders: magpieExtraHeaders }).catch(() => null));
         availableModels = discovered && discovered.models.length > 0 ? discovered.models : [model];
       }
       if (runSignal.aborted) {
@@ -771,7 +772,7 @@ export async function handleProductRuntimeRoute(
       }
       const aborted = runSignal.aborted || err instanceof PreLoopAbortError;
       const errMsg = aborted ? PRE_LOOP_ABORT_MESSAGE : err instanceof Error ? err.message : String(err);
-      writeSse({ type: 'run_error', sessionId: session.sessionId, turn: 0, message: errMsg, ...(aborted ? { aborted: true } : {}) });
+      writeSse({ type: 'run_error', sessionId: session.sessionId, turn: 0, message: errMsg, ...(aborted ? { aborted: true } : { code: classifyRunError({ message: errMsg }) }) });
       dispatchRunOutcomeFcmPush(options, {
         kind: 'error',
         aborted,

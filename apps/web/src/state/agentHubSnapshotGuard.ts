@@ -596,14 +596,33 @@ export function missingStreamContent(events: RemoteEventEnvelope[], snapshot: Re
     return ev?.kind === 'item/completed' && ev.raw?.params && extractEventTurnId(ev.raw.params) === lastTurn;
   })) return true;
   if (!lastTurn) {
-    const hasCompletedMessage = missing.some(frame => {
+    let hasCompletedMessage = false;
+    let hasCompletedAssistantMessage = false;
+    for (const frame of missing) {
       const event = toCoreRemoteEvent(frame).payload.event;
-      return event?.kind === 'item/completed' && isCompletedMessageItem(event.raw?.params?.item as Record<string, unknown> | undefined);
-    });
-    const beforeKeys = new Set(before.map(historyEntryKey));
-    const hasNewEntry = after.some(item =>
-      (!hasCompletedMessage || item.kind !== 'tool') && !beforeKeys.has(historyEntryKey(item)),
-    );
+      if (event?.kind !== 'item/completed') continue;
+      const item = event.raw?.params?.item as Record<string, unknown> | undefined;
+      if (isCompletedMessageItem(item)) hasCompletedMessage = true;
+      if (item?.type === 'agentMessage') hasCompletedAssistantMessage = true;
+    }
+    const beforeKeyCounts = new Map<string, number>();
+    for (const item of before) {
+      const key = historyEntryKey(item);
+      beforeKeyCounts.set(key, (beforeKeyCounts.get(key) ?? 0) + 1);
+    }
+    let hasNewEntry = false;
+    for (const item of after) {
+      const key = historyEntryKey(item);
+      const remaining = beforeKeyCounts.get(key) ?? 0;
+      if (remaining > 0) {
+        beforeKeyCounts.set(key, remaining - 1);
+        continue;
+      }
+      if (hasCompletedAssistantMessage ? item.kind !== 'tool' && item.role === 'assistant' : !hasCompletedMessage || item.kind !== 'tool') {
+        hasNewEntry = true;
+        break;
+      }
+    }
     if (!hasNewEntry) return true;
   }
   return false;
