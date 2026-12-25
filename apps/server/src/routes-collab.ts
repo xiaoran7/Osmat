@@ -34,6 +34,7 @@ export interface CollabRuntimeOptions {
   worktreesRoot?: string;
   workspace: NodeWorkspaceOperations;
   workspaceBrowser?: RegisteredWorkspaceBrowser;
+  isRunActive?: (runId: string) => boolean;
 }
 
 export interface PrepareRunWorkspaceInput {
@@ -96,7 +97,7 @@ export class CollabRuntime {
   constructor(options: CollabRuntimeOptions) {
     this.defaultWorkspace = options.workspace;
     this.workspaceBrowser = options.workspaceBrowser;
-    this.arbiter = new RepoArbiter(options.dataDir);
+    this.arbiter = new RepoArbiter(options.dataDir, { isRunActive: options.isRunActive });
     this.slots = new WorktreeSlotManager({
       dataDir: options.dataDir,
       worktreesRoot: options.worktreesRoot,
@@ -113,8 +114,12 @@ export class CollabRuntime {
   }
 
   close(): void {
-    this.slots.close();
-    this.arbiter.close();
+    try {
+      this.arbiter.releaseInstanceOwned();
+    } finally {
+      this.slots.close();
+      this.arbiter.close();
+    }
   }
 
   probeFile(workspace: string, path: string, hash: string) {
@@ -259,6 +264,7 @@ export class CollabRuntime {
       // Only enforce hard overlap rejection on lease acquisition when caller explicitly declared collabMode/writeScope;
       // otherwise allow run to proceed under Intent-CAS + destructive git protection so normal chats never brick unexpectedly.
       force: !(input.collabMode === 'scoped_shared' || hasExplicitScope),
+      ownerInstanceId: this.arbiter.ownerInstanceId,
     });
 
     if (!leaseOutcome.ok) {
@@ -287,6 +293,7 @@ export class CollabRuntime {
       intentSummary: input.intentSummary ?? input.taskTitle,
     });
 
+    const acquiredLeaseId = leaseOutcome.lease?.leaseId;
     return {
       ok: true,
       effectiveRoot,
@@ -297,7 +304,7 @@ export class CollabRuntime {
       mode,
       slotId: matchedSlot?.slotId,
       release: () => {
-        this.arbiter.releaseLease(input.runId);
+        this.arbiter.releaseLease(input.runId, acquiredLeaseId);
       },
     };
   }
@@ -443,6 +450,8 @@ export async function handleCollabRoute(
       writeScope: parseWriteScopeInput(body.writeScope),
       ttlMs: typeof body.ttlMs === 'number' ? body.ttlMs : undefined,
       force: body.force === true,
+      ownerPid: typeof body.ownerPid === 'number' && Number.isInteger(body.ownerPid) && body.ownerPid > 0 ? body.ownerPid : null,
+      ownerInstanceId: null,
     });
     sendJson(res, out.ok ? 200 : 409, out);
     return true;
@@ -503,6 +512,8 @@ export async function handleCollabRoute(
       holderRunId,
       holderLabel: typeof body.holderLabel === 'string' ? body.holderLabel : undefined,
       ttlMs: typeof body.ttlMs === 'number' ? body.ttlMs : undefined,
+      ownerPid: typeof body.ownerPid === 'number' && Number.isInteger(body.ownerPid) && body.ownerPid > 0 ? body.ownerPid : null,
+      ownerInstanceId: null,
     });
     sendJson(res, out.ok ? 200 : 409, out);
     return true;

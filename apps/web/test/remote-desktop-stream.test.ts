@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DesktopRecordReader, DesktopStream, enqueueDesktopInput } from '../src/lib/remoteDesktopStream';
+import { DesktopRecordReader, DesktopStream, enqueueDesktopInput, guardDesktopStreamCallbacks } from '../src/lib/remoteDesktopStream';
 import type { RunnerDesktopInputPayload } from '../src/lib/remoteDesktopClient';
 
 function wire(kind: number, seq: number, captureUs: number, data: number[]): Uint8Array {
@@ -311,5 +311,280 @@ describe('desktop stream control path', () => {
     expect(await live.stream.sendInput(click)).toBe(true);
     expect(live.windows).toEqual([8, 10]);
     await live.stop();
+  });
+
+  it('drops late VideoDecoder frames and suppresses callbacks/draws after abort', async () => {
+    const abort = new AbortController();
+    const pendingOutputs: Array<(frame: unknown) => void> = [];
+    const queuedRafs: Array<{ id: number; fn: () => void }> = [];
+    let nextRafId = 1;
+    const cancelledRafIds: number[] = [];
+    const drawn: unknown[] = [];
+    const ratioProps: Record<string, string> = {};
+    const callbacks = {
+      onReady: vi.fn(),
+      onReconnecting: vi.fn(),
+      onStats: vi.fn(),
+      onInputError: vi.fn(),
+      onWindowLost: vi.fn(),
+    };
+    const meta = (value: object) => wire(0, 0, 0, [...new TextEncoder().encode(JSON.stringify(value))]);
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+
+    stubBrowser((_method, init) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+          init.signal?.addEventListener('abort', () => controller.error(new Error('aborted')));
+        },
+      });
+      return new Response(body, { headers: { 'content-type': 'application/octet-stream' } });
+    });
+    vi.stubGlobal('requestAnimationFrame', (fn: () => void) => {
+      const id = nextRafId++;
+      queuedRafs.push({ id, fn });
+      return id;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      cancelledRafIds.push(id);
+    });
+    vi.stubGlobal('VideoDecoder', class {
+      state = 'configured';
+      decodeQueueSize = 0;
+      constructor(private readonly init: { output: (frame: unknown) => void }) {
+        pendingOutputs.push(init.output);
+      }
+      configure() {}
+      close() { this.state = 'closed'; }
+      decode() {}
+    });
+
+    const canvas = {
+      width: 0,
+      height: 0,
+      parentElement: { style: { setProperty: (k: string, v: string) => { ratioProps[k] = v; } } },
+      getContext: () => ({ drawImage: (frame: unknown) => { drawn.push(frame); } }),
+    } as unknown as HTMLCanvasElement;
+
+    const stream = new DesktopStream({
+      runnerId: 'runner-a',
+      signal: abort.signal,
+      config: { hwnd: 0, max_width: 1280, fps: 60 },
+      getCanvas: () => canvas,
+      ...callbacks,
+    });
+    const done = stream.run();
+
+    await vi.waitFor(() => expect(streamController).toBeDefined(), { timeout: 3_000 });
+    streamController!.enqueue(meta({ type: 'stream', stream_id: 'dst_a' }));
+    streamController!.enqueue(meta({ type: 'config', codec: 'avc1.4d402a', width: 1920, height: 1080, hwnd: 0 }));
+    streamController!.enqueue(wire(1, 1, 1_000, [1]));
+    await vi.waitFor(() => expect(pendingOutputs).toHaveLength(1), { timeout: 3_000 });
+
+    // Abort workstation A before the hardware decoder flushes its late frame.
+    abort.abort();
+    await done;
+
+    const lateFrame = { tag: 'STALE_FRAME_FROM_RUNNER_A', displayWidth: 1920, displayHeight: 1080, close: vi.fn() };
+    pendingOutputs[0]!(lateFrame);
+
+    expect(lateFrame.close).toHaveBeenCalledTimes(1);
+    expect(queuedRafs).toHaveLength(0);
+    expect(drawn).toHaveLength(0);
+    expect(canvas.width).toBe(0);
+    expect(canvas.height).toBe(0);
+    expect(ratioProps['--rd-ratio']).toBeUndefined();
+    expect(callbacks.onReady).not.toHaveBeenCalled();
+    expect(callbacks.onReconnecting).not.toHaveBeenCalled();
+    expect(callbacks.onStats).not.toHaveBeenCalled();
+    expect(cancelledRafIds).toHaveLength(0);
+  });
+
+  it('cancels pending rAF and closes queued VideoFrame when connectOnce disconnects', async () => {
+    const abort = new AbortController();
+    const pendingOutputs: Array<(frame: unknown) => void> = [];
+    const queuedRafs: Array<{ id: number; fn: () => void }> = [];
+    let nextRafId = 10;
+    const cancelledRafIds: number[] = [];
+    const drawn: unknown[] = [];
+    const ratioProps: Record<string, string> = {};
+    const onStats = vi.fn();
+    const connections: ReadableStreamDefaultController<Uint8Array>[] = [];
+    const meta = (value: object) => wire(0, 0, 0, [...new TextEncoder().encode(JSON.stringify(value))]);
+
+    stubBrowser((method, init) => {
+      if (method === 'POST') return new Response('{}');
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          connections.push(controller);
+          init.signal?.addEventListener('abort', () => controller.error(new Error('aborted')));
+        },
+      });
+      return new Response(body, { headers: { 'content-type': 'application/octet-stream' } });
+    });
+    vi.stubGlobal('requestAnimationFrame', (fn: () => void) => {
+      const id = nextRafId++;
+      queuedRafs.push({ id, fn });
+      return id;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      cancelledRafIds.push(id);
+    });
+    vi.stubGlobal('VideoDecoder', class {
+      state = 'configured';
+      decodeQueueSize = 0;
+      constructor(private readonly init: { output: (frame: unknown) => void }) {
+        pendingOutputs.push(init.output);
+      }
+      configure() {}
+      close() { this.state = 'closed'; }
+      decode() {}
+    });
+
+    const canvas = {
+      width: 0,
+      height: 0,
+      parentElement: { style: { setProperty: (k: string, v: string) => { ratioProps[k] = v; } } },
+      getContext: () => ({ drawImage: (frame: unknown) => { drawn.push(frame); } }),
+    } as unknown as HTMLCanvasElement;
+
+    const stream = new DesktopStream({
+      ...options(abort.signal),
+      getCanvas: () => canvas,
+      onStats,
+    });
+    const done = stream.run();
+
+    await vi.waitFor(() => expect(connections).toHaveLength(1), { timeout: 3_000 });
+    connections[0]!.enqueue(meta({ type: 'stream', stream_id: 'dst_conn1' }));
+    connections[0]!.enqueue(meta({ type: 'config', codec: 'avc1.4d402a', width: 1280, height: 720, hwnd: 7 }));
+    connections[0]!.enqueue(wire(1, 1, 1_000, [1]));
+    await vi.waitFor(() => expect(pendingOutputs).toHaveLength(1), { timeout: 3_000 });
+
+    const conn1Frame = { tag: 'DISCONNECTED_CONN1_FRAME', displayWidth: 1280, displayHeight: 720, close: vi.fn() };
+    pendingOutputs[0]!(conn1Frame);
+    expect(queuedRafs).toHaveLength(1);
+
+    // Disconnect connection 1 before its queued rAF fires.
+    connections[0]!.close();
+    await vi.waitFor(() => expect(cancelledRafIds).toContain(queuedRafs[0]!.id), { timeout: 3_000 });
+    expect(conn1Frame.close).toHaveBeenCalledTimes(1);
+
+    // Even if the stale rAF fires anyway, paint() must refuse to draw or update canvas/stats.
+    queuedRafs[0]!.fn();
+    expect(drawn).toHaveLength(0);
+    expect(canvas.width).toBe(0);
+    expect(ratioProps['--rd-ratio']).toBeUndefined();
+    expect(onStats).not.toHaveBeenCalled();
+
+    abort.abort();
+    await done;
+  });
+
+  it('aborts queued paint() cleanly before connectOnce unwinds when signal aborts mid-frame', async () => {
+    const abort = new AbortController();
+    const pendingOutputs: Array<(frame: unknown) => void> = [];
+    const queuedRafs: Array<() => void> = [];
+    const drawn: unknown[] = [];
+    const ratioProps: Record<string, string> = {};
+    const onStats = vi.fn();
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const meta = (value: object) => wire(0, 0, 0, [...new TextEncoder().encode(JSON.stringify(value))]);
+
+    stubBrowser((_method, init) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+          init.signal?.addEventListener('abort', () => controller.error(new Error('aborted')));
+        },
+      });
+      return new Response(body, { headers: { 'content-type': 'application/octet-stream' } });
+    });
+    vi.stubGlobal('requestAnimationFrame', (fn: () => void) => {
+      queuedRafs.push(fn);
+      return queuedRafs.length;
+    });
+    vi.stubGlobal('VideoDecoder', class {
+      state = 'configured';
+      decodeQueueSize = 0;
+      constructor(private readonly init: { output: (frame: unknown) => void }) {
+        pendingOutputs.push(init.output);
+      }
+      configure() {}
+      close() { this.state = 'closed'; }
+      decode() {}
+    });
+
+    const canvas = {
+      width: 0,
+      height: 0,
+      parentElement: { style: { setProperty: (k: string, v: string) => { ratioProps[k] = v; } } },
+      getContext: () => ({ drawImage: (frame: unknown) => { drawn.push(frame); } }),
+    } as unknown as HTMLCanvasElement;
+
+    const stream = new DesktopStream({
+      ...options(abort.signal),
+      getCanvas: () => canvas,
+      onStats,
+    });
+    const done = stream.run();
+
+    await vi.waitFor(() => expect(streamController).toBeDefined(), { timeout: 3_000 });
+    streamController!.enqueue(meta({ type: 'stream', stream_id: 'dst_mid' }));
+    streamController!.enqueue(meta({ type: 'config', codec: 'avc1.4d402a', width: 800, height: 600, hwnd: 7 }));
+    streamController!.enqueue(wire(1, 1, 1_000, [1]));
+    await vi.waitFor(() => expect(pendingOutputs).toHaveLength(1), { timeout: 3_000 });
+
+    const frame = { displayWidth: 800, displayHeight: 600, close: vi.fn() };
+    pendingOutputs[0]!(frame);
+    expect(queuedRafs).toHaveLength(1);
+
+    // Abort and immediately invoke paint() before connectOnce finally runs.
+    abort.abort();
+    queuedRafs[0]!();
+    expect(frame.close).toHaveBeenCalledTimes(1);
+    expect(drawn).toHaveLength(0);
+    expect(canvas.width).toBe(0);
+    expect(ratioProps['--rd-ratio']).toBeUndefined();
+    expect(onStats).not.toHaveBeenCalled();
+
+    await done;
+  });
+
+  it('suppresses all DesktopStream callbacks once guardDesktopStreamCallbacks becomes inactive', () => {
+    let active = true;
+    const raw = {
+      onReady: vi.fn(),
+      onReconnecting: vi.fn(),
+      onStats: vi.fn(),
+      onInputError: vi.fn(),
+      onWindowLost: vi.fn(),
+    };
+    const guarded = guardDesktopStreamCallbacks(() => active, raw);
+
+    guarded.onReady();
+    guarded.onReconnecting(true);
+    guarded.onStats({ fps: 30, rttMs: 18 });
+    guarded.onInputError('window_not_focused');
+    guarded.onWindowLost();
+
+    expect(raw.onReady).toHaveBeenCalledTimes(1);
+    expect(raw.onReconnecting).toHaveBeenCalledWith(true);
+    expect(raw.onStats).toHaveBeenCalledWith({ fps: 30, rttMs: 18 });
+    expect(raw.onInputError).toHaveBeenCalledWith('window_not_focused');
+    expect(raw.onWindowLost).toHaveBeenCalledTimes(1);
+
+    active = false;
+    guarded.onReady();
+    guarded.onReconnecting(false);
+    guarded.onStats({ fps: 60, rttMs: 12 });
+    guarded.onInputError('input_unconfirmed');
+    guarded.onWindowLost();
+
+    expect(raw.onReady).toHaveBeenCalledTimes(1);
+    expect(raw.onReconnecting).toHaveBeenCalledTimes(1);
+    expect(raw.onStats).toHaveBeenCalledTimes(1);
+    expect(raw.onInputError).toHaveBeenCalledTimes(1);
+    expect(raw.onWindowLost).toHaveBeenCalledTimes(1);
   });
 });
