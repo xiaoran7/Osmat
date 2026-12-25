@@ -17,6 +17,7 @@ import type { CrossDeviceBridge } from './cross-device-bridge.js';
 import { crossDeviceToolErrorStatus } from './cross-device-session-helpers.js';
 import { handleDesktopPresenceRoute, type DesktopActivityTracker } from './desktop-activity-tracker.js';
 import type { DesktopSystemTelemetryService } from './desktop-system-telemetry.js';
+import { rejectUntrustedOrigin } from './http-security.js';
 import { isRemoteWorkspaceId, type LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
 import { tryHandleLocalRunnerFsRoute } from './local-runner-fs.js';
 import { listOsmatSessionCandidates, withLocalClaudeEfforts } from './local-runner-merge.js';
@@ -534,6 +535,12 @@ export async function handleEmbeddedAgentHubRoute(
         error: 'INVALID_REMOTE_PATH',
         message: 'Path traversal outside /v3/remote/ is forbidden.',
       });
+      return true;
+    }
+
+    if (method === 'GET' && /^\/v3\/remote\/runners\/[^/]+\/desktop\/stream$/.test(safePath)) {
+      if (rejectUntrustedOrigin(req, res)) return true;
+      await agentHubClient.proxySseStream(req, res, forwardSearch, safePath);
       return true;
     }
 
