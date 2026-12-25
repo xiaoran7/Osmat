@@ -18,7 +18,7 @@ import type {
 } from '@osmat/protocol';
 import { getBuiltinSkills } from '@osmat/harness';
 import type { ProductSqliteEngine, SessionSearchHit, SessionSummaryRow } from './product-sqlite.js';
-import { extractRawSnippet, isCorruptSqliteError, quarantineCorruptSqliteFiles } from './product-sqlite-schema.js';
+import { beginCorruptSqliteQuarantine, extractRawSnippet, isCorruptSqliteError } from './product-sqlite-schema.js';
 
 export const DEFAULT_SIDEBAR_PAGES = ['chat', 'terminal', 'prompts', 'devices'] as const;
 export const VALID_MODES = new Set<HarnessMode>(['auto', 'pi-sovereign', 'omo-guarded', 'omo-dag']);
@@ -754,7 +754,7 @@ export function loadSqliteBootSnapshot(
         sqlite.close();
         throw err;
       }
-      const { backupPath } = quarantineCorruptSqliteFiles(sqlite.dbPath, () => {
+      const { backupPath } = beginCorruptSqliteQuarantine(sqlite.dbPath, () => {
         sqlite.close();
       });
       console.error(`[ProductStore] Quarantined corrupt SQLite database to "${backupPath}" during startup read; reopening clean database (skipping legacy JSON auto-import).`);

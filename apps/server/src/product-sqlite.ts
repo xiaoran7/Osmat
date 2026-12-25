@@ -12,8 +12,10 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { deriveBranchPreview, type FileCheckpointRecord, type PersistentChatSession, type SessionTreeEntry, type TodoChecklistItem } from '@osmat/protocol';
 import {
+  beginCorruptSqliteQuarantine,
   buildFtsMatchQuery,
   cleanupLegacySessionsFile,
+  clearSqliteRecoveryPendingIfConfirmed,
   decodeBlob,
   encodeActiveLeafId,
   encodeAllowedTools,
@@ -21,6 +23,7 @@ import {
   escapeLikePattern,
   extractEntryContent,
   extractRawSnippet,
+  hasPendingSqliteRecovery,
   initProductSqliteSchema,
   inspectLegacyJsonFiles,
   isCorruptSqliteError,
@@ -37,13 +40,7 @@ import {
   type SqliteStatementLike,
 } from './product-sqlite-schema.js';
 
-export {
-  isCorruptSqliteError,
-  quarantineCorruptSqliteFiles,
-  tryLoadNodeSqlite,
-  type SessionSearchHit,
-  type SessionSummaryRow,
-};
+export { isCorruptSqliteError, quarantineCorruptSqliteFiles, tryLoadNodeSqlite, type SessionSearchHit, type SessionSummaryRow };
 
 const SQLITE_BUSY_CODE = 5;
 const SQLITE_LOCKED_CODE = 6;
@@ -163,7 +160,8 @@ export class ProductSqliteEngine {
     this.dbPath = join(dataDir, 'osmat-product.db');
     this.debounceMs = Math.max(0, options?.debounceMs ?? 15);
     const maxCheckpoints = options?.maxCheckpoints ?? 100;
-    let skipLegacyMigration = options?.skipLegacyMigration === true;
+    let recoveryPending = hasPendingSqliteRecovery(this.dbPath);
+    let skipLegacyMigration = options?.skipLegacyMigration === true || recoveryPending;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       let db: SqliteDatabaseLike | null = null;
       try {
@@ -175,6 +173,7 @@ export class ProductSqliteEngine {
         this.initSchema();
         this.prepareStatements();
         this.migrateLegacyJsonIfNeeded(maxCheckpoints, skipLegacyMigration);
+        if (recoveryPending) clearSqliteRecoveryPendingIfConfirmed(this.dbPath, this.db, this.stGetKv);
         return;
       } catch (err) {
         const closeDb = () => {
@@ -183,10 +182,13 @@ export class ProductSqliteEngine {
           } catch { /* ignore */ }
         };
         if (attempt === 0 && isCorruptSqliteError(err)) {
-          const { backupPath } = quarantineCorruptSqliteFiles(this.dbPath, closeDb);
+          this.closed = true;
+          const { backupPath } = beginCorruptSqliteQuarantine(this.dbPath, closeDb);
+          this.closed = false;
           console.error(
             `[ProductSqliteEngine] Quarantined corrupt SQLite database to "${backupPath}" (${sanitizeErrorMessage(err)}); initializing clean database (skipping legacy JSON auto-import).`,
           );
+          recoveryPending = true;
           skipLegacyMigration = true;
           continue;
         }
@@ -310,7 +312,7 @@ export class ProductSqliteEngine {
   private migrateLegacyJsonIfNeeded(maxCheckpoints: number, skipLegacyMigration = false): void {
     const migrated = this.stGetKv.get('legacy_json_migrated');
     if (migrated) {
-      cleanupLegacySessionsFile(this.dataDir);
+      if (!skipLegacyMigration) cleanupLegacySessionsFile(this.dataDir);
       return;
     }
     if (skipLegacyMigration) {

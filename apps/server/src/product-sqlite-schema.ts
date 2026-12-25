@@ -3,7 +3,7 @@
  * Extracted from `product-sqlite.ts` to keep every module focused and comfortably below line limits.
  * Author: Tanner
  */
-import { existsSync, renameSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, openSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
@@ -540,6 +540,61 @@ export function quarantineCorruptSqliteFiles(
     rollbackMoved();
     throw err;
   }
+}
+
+export function getSqliteRecoveryMarkerPath(dbPath: string): string {
+  return `${dbPath}.recovery-pending`;
+}
+
+export function hasPendingSqliteRecovery(dbPath: string): boolean {
+  return existsSync(getSqliteRecoveryMarkerPath(dbPath));
+}
+
+export function markSqliteRecoveryPending(dbPath: string): void {
+  const markerPath = getSqliteRecoveryMarkerPath(dbPath);
+  const fd = openSync(markerPath, 'w', 0o600);
+  try {
+    writeSync(fd, `${new Date().toISOString()}\n`);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function clearSqliteRecoveryPending(dbPath: string): void {
+  rmSync(getSqliteRecoveryMarkerPath(dbPath), { force: true });
+}
+
+export function beginCorruptSqliteQuarantine(
+  dbPath: string,
+  onBeforeMainRename?: () => void,
+): { backupPath: string; quarantinedFiles: string[] } {
+  const alreadyPending = hasPendingSqliteRecovery(dbPath);
+  try {
+    if (!alreadyPending) markSqliteRecoveryPending(dbPath);
+    return quarantineCorruptSqliteFiles(dbPath, onBeforeMainRename);
+  } catch (err) {
+    onBeforeMainRename?.();
+    if (!alreadyPending) {
+      try { clearSqliteRecoveryPending(dbPath); } catch { /* preserve original error */ }
+    }
+    throw err;
+  }
+}
+
+export function clearSqliteRecoveryPendingIfConfirmed(
+  dbPath: string,
+  db: SqliteDatabaseLike,
+  stGetKv: SqliteStatementLike,
+): void {
+  const confirmed = stGetKv.get('legacy_json_migrated');
+  if (!confirmed || String(confirmed.v) !== '1') {
+    throw new Error('Failed to confirm legacy_json_migrated marker after SQLite recovery');
+  }
+  try {
+    db.exec('PRAGMA wal_checkpoint(PASSIVE);');
+  } catch { /* ignore */ }
+  clearSqliteRecoveryPending(dbPath);
 }
 
 function rebuildSessionFtsIndex(db: SqliteDatabaseLike): void {

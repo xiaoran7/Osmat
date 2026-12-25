@@ -33,6 +33,7 @@ import {
   tryLoadNodeSqlite,
 } from '../src/product-sqlite.js';
 import {
+  getSqliteRecoveryMarkerPath,
   initProductSqliteSchema,
   quarantineCorruptSqliteFiles,
   type QuarantineFsOps,
@@ -225,11 +226,12 @@ describe('SQLite corruption quarantine and server startup recovery', () => {
     expect(() => new ProductSqliteEngine(dataDir, { debounceMs: 0 })).toThrow(/EPERM: main db locked in stage 2/);
     expect(mainRenameAttempts).toBe(1);
 
-    // Original corrupt DB and both sidecars must remain in place with zero split .corrupt.* artifacts.
+    // Original corrupt DB and both sidecars must remain in place with zero split .corrupt.* artifacts or stray recovery markers.
     expect(readFileSync(dbPath)).toEqual(garbage);
     expect(readFileSync(walPath, 'utf8')).toBe('corrupt-wal-bytes');
     expect(existsSync(shmPath)).toBe(true);
     expect(readdirSync(dataDir).filter((f) => f.includes('.corrupt.'))).toHaveLength(0);
+    expect(existsSync(getSqliteRecoveryMarkerPath(dbPath))).toBe(false);
 
     // Next automatic restart (after lock clears): quarantines all three files under one matching backup suffix.
     fsHooks.renameSync = null;
@@ -455,6 +457,181 @@ describe('SQLite corruption quarantine and server startup recovery', () => {
     expect(recoveredStore.getSettings().startInstruction).not.toBe('stale-store-instruction');
     expect(readdirSync(dataDir).filter((f) => f.startsWith('osmat-product.db.corrupt.'))).toHaveLength(1);
     expect(existsSync(join(dataDir, 'sessions', 'sess_deleted_in_store.json'))).toBe(true);
+  });
+
+  it('persists recovery intent across interrupted initialization after quarantine and refuses stale legacy JSON import on restart', async () => {
+    const sqlite = tryLoadNodeSqlite();
+    if (!sqlite) return;
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-sqlite-interrupted-recovery-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const legacySession = {
+      sessionId: 'sess_interrupted_recovery',
+      title: 'Stale Interrupted Session',
+      pinned: false,
+      archived: false,
+      workspaceLabel: 'legacy-ws',
+      modelId: 'openai/gpt-5.4',
+      harnessMode: 'auto',
+      executionPlane: 'hybrid-auto',
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+      todos: [],
+      entries: [],
+    };
+    mkdirSync(join(dataDir, 'sessions'), { recursive: true });
+    writeFileSync(join(dataDir, 'product-sessions.json'), JSON.stringify([legacySession]), 'utf8');
+    writeFileSync(join(dataDir, 'sessions', 'sess_interrupted_recovery.json'), JSON.stringify(legacySession), 'utf8');
+    writeFileSync(
+      join(dataDir, 'product-settings.json'),
+      JSON.stringify({ startInstruction: 'stale-interrupted-instruction' }),
+      'utf8',
+    );
+    writeFileSync(
+      join(dataDir, 'product-skills.json'),
+      JSON.stringify([{ id: 'sk_interrupted', name: 'Stale Skill', description: 'legacy', content: 'old', builtin: false, source: 'global' }]),
+      'utf8',
+    );
+    writeFileSync(
+      join(dataDir, 'product-checkpoints.json'),
+      JSON.stringify([{ checkpointId: 'cp_interrupted', sessionId: 'sess_interrupted_recovery', filePath: 'c.txt', existedBefore: false, createdAt: '2026-01-01T00:00:00Z' }]),
+      'utf8',
+    );
+
+    // 1. Legitimate first migration, then delete session and update settings in SQLite.
+    const initial = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    initial.scheduleDeleteSession('sess_interrupted_recovery');
+    initial.setKvJson('settings', { startInstruction: 'live-instruction' });
+    initial.flushSync();
+    initial.close();
+
+    // 2. Corrupt osmat-product.db (64-byte truncation).
+    const dbPath = join(dataDir, 'osmat-product.db');
+    const markerPath = getSqliteRecoveryMarkerPath(dbPath);
+    writeFileSync(dbPath, readFileSync(dbPath).subarray(0, 64));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    // 3. First recovery quarantines the corrupt DB and creates a fresh DB, then fails with SQLITE_FULL
+    //    before legacy_json_migrated can be written.
+    const migrateSpy = vi
+      .spyOn(ProductSqliteEngine.prototype as unknown as { migrateLegacyJsonIfNeeded: () => void }, 'migrateLegacyJsonIfNeeded')
+      .mockImplementationOnce(() => {
+        throw Object.assign(new Error('database or disk is full'), { errcode: 13 });
+      });
+
+    expect(() => new ProductSqliteEngine(dataDir, { debounceMs: 0 })).toThrow(/database or disk is full/);
+    expect(migrateSpy).toHaveBeenCalledTimes(1);
+    expect(readdirSync(dataDir).filter((f) => f.startsWith('osmat-product.db.corrupt.'))).toHaveLength(1);
+    expect(existsSync(dbPath)).toBe(true);
+    expect(existsSync(markerPath)).toBe(true);
+
+    // Confirm the newly created DB is readable (will not re-enter corruption branch) and has no legacy_json_migrated row yet.
+    const rawCheck = new sqlite.DatabaseSync(dbPath);
+    const migratedBeforeRestart = rawCheck.prepare("SELECT v FROM kv_store WHERE k = 'legacy_json_migrated'").get();
+    rawCheck.close();
+    expect(migratedBeforeRestart).toBeUndefined();
+
+    // 4. Restart after disk space recovers: must detect pending recovery, skip stale legacy JSON,
+    //    persist legacy_json_migrated = '1', and clear the recovery-pending marker.
+    migrateSpy.mockRestore();
+    const recovered = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    expect(readdirSync(dataDir).filter((f) => f.startsWith('osmat-product.db.corrupt.'))).toHaveLength(1);
+    expect(existsSync(markerPath)).toBe(false);
+    expect(recovered.listSessionMeta(true)).toHaveLength(0);
+    expect(recovered.getKvJson('settings')).toBeNull();
+    expect(recovered.getKvJson('skills')).toBeNull();
+    expect(recovered.listCheckpointsMeta()).toHaveLength(0);
+    expect(existsSync(join(dataDir, 'sessions', 'sess_interrupted_recovery.json'))).toBe(true);
+    recovered.close();
+
+    // 5. Subsequent normal restart remains clean.
+    const restarted = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    cleanups.push(() => { restarted.close(); });
+    expect(restarted.listSessionMeta(true)).toHaveLength(0);
+    expect(restarted.getKvJson('settings')).toBeNull();
+  });
+
+  it('persists recovery intent when ProductStore B-tree quarantine succeeds but reopen fails before persisting migration marker', async () => {
+    const sqlite = tryLoadNodeSqlite();
+    if (!sqlite) return;
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-store-interrupted-recovery-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const legacySession = {
+      sessionId: 'sess_store_interrupted',
+      title: 'Stale Store Interrupted Session',
+      pinned: false,
+      archived: false,
+      workspaceLabel: 'legacy-ws',
+      modelId: 'openai/gpt-5.4',
+      harnessMode: 'auto',
+      executionPlane: 'hybrid-auto',
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+      todos: [],
+      entries: [],
+    };
+    mkdirSync(join(dataDir, 'sessions'), { recursive: true });
+    writeFileSync(join(dataDir, 'sessions', 'sess_store_interrupted.json'), JSON.stringify(legacySession), 'utf8');
+    writeFileSync(
+      join(dataDir, 'product-settings.json'),
+      JSON.stringify({ startInstruction: 'stale-store-interrupted' }),
+      'utf8',
+    );
+
+    const seedStore = new ProductStore({ dataDir });
+    seedStore.deleteSession('sess_store_interrupted');
+    seedStore.createSession({ title: 'Live leaf session' });
+    await seedStore.flush();
+    seedStore.close();
+
+    const dbPath = join(dataDir, 'osmat-product.db');
+    const markerPath = getSqliteRecoveryMarkerPath(dbPath);
+    const inspectDb = new sqlite.DatabaseSync(dbPath);
+    const pageSize = Number(inspectDb.prepare('PRAGMA page_size').get()?.page_size ?? 4096);
+    const sessionsRootPage = Number(
+      inspectDb.prepare("SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = 'sessions'").get()?.rootpage ?? 0,
+    );
+    inspectDb.close();
+
+    const fd = openSync(dbPath, 'r+');
+    try {
+      writeSync(fd, Buffer.alloc(pageSize, 0xff), 0, pageSize, (sessionsRootPage - 1) * pageSize);
+    } finally {
+      closeSync(fd);
+    }
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    // First ProductSqliteEngine open succeeds (kv_store intact); ProductStore hits B-tree corruption,
+    // quarantines DB, and reopen fails with SQLITE_FULL before legacy_json_migrated is written.
+    const realMigrate = (ProductSqliteEngine.prototype as unknown as {
+      migrateLegacyJsonIfNeeded: (maxCheckpoints: number, skip?: boolean) => void;
+    }).migrateLegacyJsonIfNeeded;
+    let migrateCalls = 0;
+    const migrateSpy = vi
+      .spyOn(ProductSqliteEngine.prototype as unknown as {
+        migrateLegacyJsonIfNeeded: (maxCheckpoints: number, skip?: boolean) => void;
+      }, 'migrateLegacyJsonIfNeeded')
+      .mockImplementation(function (this: ProductSqliteEngine, maxCheckpoints: number, skip?: boolean) {
+        migrateCalls += 1;
+        if (migrateCalls === 2) {
+          throw Object.assign(new Error('database or disk is full'), { errcode: 13 });
+        }
+        return realMigrate.call(this, maxCheckpoints, skip);
+      });
+
+    expect(() => new ProductStore({ dataDir })).toThrow(/database or disk is full/);
+    expect(readdirSync(dataDir).filter((f) => f.startsWith('osmat-product.db.corrupt.'))).toHaveLength(1);
+    expect(existsSync(markerPath)).toBe(true);
+
+    // Next startup must observe the recovery-pending marker and refuse stale legacy JSON import.
+    migrateSpy.mockRestore();
+    const recoveredStore = new ProductStore({ dataDir });
+    cleanups.push(() => { recoveredStore.close(); });
+    expect(existsSync(markerPath)).toBe(false);
+    expect(recoveredStore.listSessions()).toHaveLength(0);
+    expect(recoveredStore.getSettings().startInstruction).not.toBe('stale-store-interrupted');
+    expect(readdirSync(dataDir).filter((f) => f.startsWith('osmat-product.db.corrupt.'))).toHaveLength(1);
   });
 
   it('closes sqlite handle without quarantining when ProductStore startup read hits a non-corruption error', async () => {
