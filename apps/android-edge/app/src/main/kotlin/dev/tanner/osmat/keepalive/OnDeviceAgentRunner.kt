@@ -440,7 +440,8 @@ class OnDeviceAgentRunner(
                     lastCallSig = callSig
                     val repeatBlockThreshold = resolveRepeatCallBlockThreshold(call.name, call.arguments)
 
-                    val pcAccountBefore = if (call.name == "pc_control") activeAgentHubAccount() else null
+                    val isRemotePcCall = PcSessionContextSupport.isRemotePcToolName(call.name)
+                    val pcAccountBefore = if (isRemotePcCall) activeAgentHubAccount() else null
                     val (toolStatus, toolOk, toolOutputJson) = when {
                         resolvedMode != "pi-sovereign" && nextRepeats >= repeatBlockThreshold -> Triple("blocked", false, buildJsonObject {
                             put("ok", false); put("code", "REPEAT_CALL_CIRCUIT_BREAKER")
@@ -451,7 +452,13 @@ class OnDeviceAgentRunner(
                             put("error", "Malformed JSON arguments for tool '${call.name}': ${call.parseError}")
                         }.toString())
                         call.name == "context_checkpoint" || call.name == "tool_search" ->
-                            contextTools.execute(call, estimateTokens(), contextWindow, totalUsage()) {
+                            contextTools.execute(
+                                call,
+                                estimateTokens(),
+                                contextWindow,
+                                totalUsage(),
+                                activeAgentHubAccount = activeAgentHubAccount(),
+                            ) {
                                 configStore.getSession(params.sessionId)?.messages.orEmpty() + pendingPersist
                             }
                         else -> runGuardedToolCall(
@@ -471,29 +478,46 @@ class OnDeviceAgentRunner(
                     }
 
                     val dur = System.currentTimeMillis() - t0
+                    val pcAccountChanged = isRemotePcCall && pcAccountBefore != activeAgentHubAccount()
                     val sseOutput = if (isMemoryManageToolName(call.name)) {
                         buildRedactedMemoryEnvelope(call.arguments, toolOutputJson, toolOk).toString()
                     } else {
                         OnDeviceAgentHelpers.stripScreenshotBlobForSse(toolOutputJson)
                     }
-                    emitToolEnd(emit, params.runId, params.sessionId, turn, call, toolStatus, toolOk, dur, sseOutput)
+                    val emittedSseOutput = if (pcAccountChanged) {
+                        PcSessionContextSupport.redactedCrossAccountToolContent(call.name)
+                    } else {
+                        sseOutput
+                    }
+                    emitToolEnd(emit, params.runId, params.sessionId, turn, call, toolStatus, toolOk, dur, emittedSseOutput)
 
                     val (cleanedForModel, screenshotAttachment) = OnDeviceAgentHelpers.extractScreenshotAttachment(toolOutputJson, call.name)
-                    if (screenshotAttachment != null && !capturedScreen) {
-                        OnDeviceAgentHelpers.clearPriorToolImages(conversation)
-                        capturedScreen = true
+                    if (pcAccountChanged) {
+                        conversation.add(
+                            PhoneDirectWireClient.AgentMessage.ToolResult(
+                                toolCallId = call.id,
+                                content = PcSessionContextSupport.redactedCrossAccountToolContent(call.name),
+                                isError = true,
+                                toolName = call.name,
+                            ),
+                        )
+                    } else {
+                        if (screenshotAttachment != null && !capturedScreen) {
+                            OnDeviceAgentHelpers.clearPriorToolImages(conversation)
+                            capturedScreen = true
+                        }
+                        conversation.add(PhoneDirectWireClient.AgentMessage.ToolResult(
+                            toolCallId = call.id, content = cleanedForModel, isError = !toolOk, toolName = call.name,
+                            images = if (screenshotAttachment != null) listOf(screenshotAttachment) else emptyList(),
+                        ))
                     }
-                    conversation.add(PhoneDirectWireClient.AgentMessage.ToolResult(
-                        toolCallId = call.id, content = cleanedForModel, isError = !toolOk, toolName = call.name,
-                        images = if (screenshotAttachment != null) listOf(screenshotAttachment) else emptyList(),
-                    ))
-                    val persistedContent = if (call.name == "pc_control") {
-                        compactPcControlForPersistence(
+                    val persistedContent = when {
+                        call.name == "pc_control" -> compactPcControlForPersistence(
                             PcSessionContextSupport.tagPcControlOutputForAccount(sseOutput, pcAccountBefore),
                             16_000,
                         )
-                    } else {
-                        sseOutput.take(16_000)
+                        isRemotePcCall -> PcSessionContextSupport.tagPcControlOutputForAccount(sseOutput, pcAccountBefore).take(16_000)
+                        else -> sseOutput.take(16_000)
                     }
                     pendingPersist.add(SecureConfigStore.StoredSessionMessage(
                         role = "tool", content = persistedContent, timestampMs = System.currentTimeMillis(),

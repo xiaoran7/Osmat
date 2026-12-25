@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Android 端跨账号/登出后远端 PC 输出泄漏、AgentHub 配置并发读写撕裂与登录清理顺序缺陷：在 `PcSessionContextSupport` 新增 `isRemotePcToolName`/`isToolMessageVisibleForAccount`/`redactedCrossAccountToolContent`，覆盖未压缩历史重放（`OnDeviceAgentHelpers.rehydrateConversation` 原地脱敏并保持 OpenAI/Anthropic/Gemini 工具调用 1:1 配对）、`context_checkpoint` `recall`（`OnDeviceContextTools.execute`）、会话检索（`SessionStoreSupport.searchSessions` / `GET /v1/sessions/search`）及运行中切号（`OnDeviceAgentRunner` 对 `pc_control`/`pc_list_devices` 按 `pcAccountBefore` 落盘标记并在内存原地脱敏）；`SecureConfigStore` 对 `getAgentHubConfig`/`saveAgentHubConfig` 加 `configLock` 并先清旧凭据再写新 URL 与凭据；`AgentHubGatewayClient.login` 改经可注入 `openConnection` 并在校验通过后、写盘前触发 `beforeSave`（`LoopbackV2Routes` 先清理旧账号状态，登录失败不误清）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

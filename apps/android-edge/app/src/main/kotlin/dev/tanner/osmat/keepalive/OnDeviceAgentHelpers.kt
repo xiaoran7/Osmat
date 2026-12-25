@@ -178,7 +178,20 @@ internal object OnDeviceAgentHelpers {
                     val cid = m.toolCallId.trim()
                     if (cid.isNotEmpty() && pendingCalls.containsKey(cid)) {
                         val expectedName = pendingCalls.remove(cid).orEmpty()
-                        out.add(PhoneDirectWireClient.AgentMessage.ToolResult(cid, m.content, m.isError, m.toolName.ifBlank { expectedName }))
+                        val resolvedName = m.toolName.ifBlank { expectedName }
+                        val checkMsg = if (m.toolName.isBlank() && resolvedName.isNotBlank()) m.copy(toolName = resolvedName) else m
+                        if (PcSessionContextSupport.isToolMessageVisibleForAccount(checkMsg, activeAgentHubAccount)) {
+                            out.add(PhoneDirectWireClient.AgentMessage.ToolResult(cid, m.content, m.isError, resolvedName))
+                        } else {
+                            out.add(
+                                PhoneDirectWireClient.AgentMessage.ToolResult(
+                                    toolCallId = cid,
+                                    content = PcSessionContextSupport.redactedCrossAccountToolContent(resolvedName),
+                                    isError = true,
+                                    toolName = resolvedName,
+                                ),
+                            )
+                        }
                     }
                 }
                 role == "compaction" -> {

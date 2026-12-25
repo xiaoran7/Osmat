@@ -740,6 +740,7 @@ internal object SessionStoreSupport {
         query: String,
         limit: Int = 20,
         offset: Int = 0,
+        activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
     ): List<SessionSearchHit> {
         val clean = query.trim()
         if (clean.isEmpty()) return emptyList()
@@ -753,6 +754,7 @@ internal object SessionStoreSupport {
             var projectedByMsgIdx: Map<Int, String>? = null
             for (idx in record.messages.indices.reversed()) {
                 val msg = record.messages[idx]
+                if (!PcSessionContextSupport.isToolMessageVisibleForAccount(msg, activeAccount)) continue
                 val body = when {
                     msg.content.contains(clean, ignoreCase = true) -> msg.content
                     extractEffectiveThinking(msg).contains(clean, ignoreCase = true) -> extractEffectiveThinking(msg)

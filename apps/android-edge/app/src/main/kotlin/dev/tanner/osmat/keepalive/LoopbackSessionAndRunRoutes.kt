@@ -112,7 +112,10 @@ internal class LoopbackSessionAndRunRoutes(
                 val q = req.query["q"]?.trim().orEmpty()
                 val limit = req.query["limit"]?.toIntOrNull()?.coerceIn(1, 100) ?: 20
                 val offset = req.query["offset"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-                val hits = configStore.searchSessions(q, limit, offset)
+                val activeAccount = dev.tanner.osmat.security.PcSessionContextSupport.AgentHubAccountScope.fromConfig(
+                    configStore.getAgentHubConfig(),
+                )
+                val hits = configStore.searchSessions(q, limit, offset, activeAccount = activeAccount)
                 respond(
                     200,
                     buildJsonObject {

@@ -95,6 +95,7 @@ class AgentHubGatewayClient(
         password: String,
         cfClientId: String? = null,
         cfClientSecret: String? = null,
+        beforeSave: ((SecureConfigStore.AgentHubGatewayConfig) -> Unit)? = null,
     ): GatewayCallResult {
         val existing = configStore.getAgentHubConfig()
         val rawUrl = baseUrlOverride?.trim()?.takeIf { it.isNotEmpty() } ?: existing.baseUrl
@@ -136,7 +137,7 @@ class AgentHubGatewayClient(
         var conn: HttpURLConnection? = null
         var shouldDisconnect = false
         return try {
-            conn = (URI(loginUrl).toURL().openConnection() as HttpURLConnection).apply {
+            conn = openConnection(loginUrl).apply {
                 requestMethod = "POST"
                 instanceFollowRedirects = false
                 connectTimeout = CONNECT_TIMEOUT_MS
@@ -189,6 +190,14 @@ class AgentHubGatewayClient(
                 )
             }
 
+            val nextConfig = SecureConfigStore.AgentHubGatewayConfig(
+                baseUrl = validated.baseUrl,
+                token = if (cookie != null) "" else bodyToken.orEmpty(),
+                cookie = cookie.orEmpty(),
+                cfClientId = effCfId,
+                cfClientSecret = effCfSecret,
+            )
+            beforeSave?.invoke(nextConfig)
             configStore.saveAgentHubConfig(
                 baseUrl = validated.baseUrl,
                 token = if (cookie != null) null else bodyToken,

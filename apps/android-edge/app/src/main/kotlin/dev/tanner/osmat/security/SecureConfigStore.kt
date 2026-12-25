@@ -276,7 +276,11 @@ class SecureConfigStore private constructor(
         )
     }
 
-    fun getAgentHubConfig(): AgentHubGatewayConfig = AgentHubGatewayConfig(
+    fun getAgentHubConfig(): AgentHubGatewayConfig = synchronized(configLock) {
+        readAgentHubConfigUnlocked()
+    }
+
+    private fun readAgentHubConfigUnlocked(): AgentHubGatewayConfig = AgentHubGatewayConfig(
         baseUrl = getSecret(KEY_AGENTHUB_BASE_URL)?.trim().orEmpty(),
         token = getSecret(KEY_AGENTHUB_TOKEN)?.trim().orEmpty(),
         cookie = getSecret(KEY_AGENTHUB_COOKIE)?.trim().orEmpty(),
@@ -292,22 +296,29 @@ class SecureConfigStore private constructor(
         cfClientSecret: String? = null,
         clearAuth: Boolean = false,
         clearCfSecret: Boolean = false,
-    ): AgentHubGatewayConfig {
+    ): AgentHubGatewayConfig = synchronized(configLock) {
         val originChanged = hasOriginChanged(KEY_AGENTHUB_BASE_URL, baseUrl)
         val effToken = unmaskedSecret(token); val effCookie = unmaskedSecret(cookie); val effCf = unmaskedSecret(cfClientSecret)
-        baseUrl?.let { putSecret(KEY_AGENTHUB_BASE_URL, it.trim()) }
-        if (clearAuth || (originChanged && effToken.isNullOrBlank() && effCookie.isNullOrBlank())) {
+        val shouldClearAuth = clearAuth || (originChanged && effToken.isNullOrBlank() && effCookie.isNullOrBlank())
+        val shouldClearCf = clearCfSecret || (originChanged && effCf.isNullOrBlank())
+        if (shouldClearAuth) {
             removeSecret(KEY_AGENTHUB_TOKEN); removeSecret(KEY_AGENTHUB_COOKIE)
         } else if (!effToken.isNullOrBlank()) {
-            putSecret(KEY_AGENTHUB_TOKEN, effToken.trim())
             removeSecret(KEY_AGENTHUB_COOKIE)
+            if (originChanged) removeSecret(KEY_AGENTHUB_TOKEN)
         } else if (!effCookie.isNullOrBlank()) {
-            putSecret(KEY_AGENTHUB_COOKIE, effCookie.trim())
             removeSecret(KEY_AGENTHUB_TOKEN)
+            if (originChanged) removeSecret(KEY_AGENTHUB_COOKIE)
+        }
+        if (shouldClearCf || (originChanged && !effCf.isNullOrBlank())) removeSecret(KEY_AGENTHUB_CF_SECRET)
+        baseUrl?.let { putSecret(KEY_AGENTHUB_BASE_URL, it.trim()) }
+        if (!shouldClearAuth) {
+            if (!effToken.isNullOrBlank()) putSecret(KEY_AGENTHUB_TOKEN, effToken.trim())
+            else if (!effCookie.isNullOrBlank()) putSecret(KEY_AGENTHUB_COOKIE, effCookie.trim())
         }
         cfClientId?.let { putSecret(KEY_AGENTHUB_CF_ID, it.trim()) }
-        updateSecretField(KEY_AGENTHUB_CF_SECRET, effCf, clearCfSecret || (originChanged && effCf.isNullOrBlank()))
-        return getAgentHubConfig()
+        if (!shouldClearCf && !effCf.isNullOrBlank()) putSecret(KEY_AGENTHUB_CF_SECRET, effCf.trim())
+        readAgentHubConfigUnlocked()
     }
 
     fun getMagpiePluginConfig(): MagpiePluginConfig = synchronized(configLock) {
@@ -498,8 +509,13 @@ class SecureConfigStore private constructor(
 
     fun getSession(sessionId: String): StoredSessionRecord? = listSessions().firstOrNull { it.id == sessionId }
 
-    internal fun searchSessions(query: String, limit: Int = 20, offset: Int = 0): List<SessionStoreSupport.SessionSearchHit> =
-        SessionStoreSupport.searchSessions(listSessions(), query, limit, offset)
+    internal fun searchSessions(
+        query: String,
+        limit: Int = 20,
+        offset: Int = 0,
+        activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
+    ): List<SessionStoreSupport.SessionSearchHit> =
+        SessionStoreSupport.searchSessions(listSessions(), query, limit, offset, activeAccount)
 
     fun upsertSession(session: StoredSessionRecord): StoredSessionRecord = synchronized(sessionIoLock) {
         val previous = ensureSessionsLoaded()

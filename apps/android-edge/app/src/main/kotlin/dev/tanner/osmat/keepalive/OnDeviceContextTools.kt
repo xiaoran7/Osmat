@@ -193,6 +193,7 @@ internal class OnDeviceContextTools(
         estimatedTokens: Int,
         contextWindow: Int,
         usage: AgentTokenUsage,
+        activeAgentHubAccount: AgentHubAccountScope? = null,
         history: () -> List<StoredSessionMessage>,
     ): Triple<String, Boolean, String> {
         fun failure(reason: String) = Triple("failed", false, buildJsonObject { put("error", reason) }.toString())
@@ -222,6 +223,7 @@ internal class OnDeviceContextTools(
                         var matches = 0
                         for (entry in history().asReversed()) {
                             if (entry.role == "compaction" || entry.toolName == "context_checkpoint" || isMemoryManageToolName(entry.toolName)) continue
+                            if (!PcSessionContextSupport.isToolMessageVisibleForAccount(entry, activeAgentHubAccount)) continue
                             val at = entry.content.indexOf(query, ignoreCase = true)
                             if (at < 0) continue
                             add(buildJsonObject {

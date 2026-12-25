@@ -2,11 +2,13 @@ package dev.tanner.osmat.security
 
 import dev.tanner.osmat.keepalive.HttpOriginGuard
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.util.Locale
 
 /**
  * Pure `pc_control` session-state account filtering, merging, reset-cursor tracking,
@@ -23,6 +25,7 @@ internal object PcSessionContextSupport {
 
     private val json = Json { ignoreUnknownKeys = true }
     private val UNRESOLVED_COMMAND_STATUSES = setOf("queued", "indeterminate", "pending")
+    private val REMOTE_PC_TOOL_NAMES = setOf("pc_control", "pc_list_devices")
 
     data class AgentHubAccountScope(
         val origin: String,
@@ -56,6 +59,28 @@ internal object PcSessionContextSupport {
         val agentHubAuthFingerprint: String? = null,
     )
 
+    fun isRemotePcToolName(toolName: String?): Boolean =
+        toolName?.trim()?.lowercase(Locale.US) in REMOTE_PC_TOOL_NAMES
+
+    fun isToolMessageVisibleForAccount(
+        msg: SecureConfigStore.StoredSessionMessage,
+        activeAccount: AgentHubAccountScope?,
+    ): Boolean {
+        if (!SessionStoreSupport.isToolRole(msg.role) || !isRemotePcToolName(msg.toolName)) return true
+        if (activeAccount == null) return true
+        if (!activeAccount.isConfigured) return false
+        val obj = runCatching { json.parseToJsonElement(msg.content) as? JsonObject }.getOrNull() ?: return false
+        return pcSessionMatchesAccount(obj, activeAccount)
+    }
+
+    fun redactedCrossAccountToolContent(toolName: String): String = buildJsonObject {
+        put("ok", false)
+        put("redacted", true)
+        put("code", "CROSS_ACCOUNT_REDACTED")
+        put("tool", toolName.trim().ifEmpty { "pc_control" })
+        put("error", "Remote PC output hidden because the active AgentHub account changed or signed out.")
+    }.toString()
+
     fun pcSessionMatchesAccount(entry: JsonObject, activeAccount: AgentHubAccountScope): Boolean {
         if (!activeAccount.isConfigured) return false
         val savedOrigin = HttpOriginGuard.extractNormalizedOrigin(entry[PC_SESSION_ORIGIN_KEY].strOrNull())
@@ -75,12 +100,20 @@ internal object PcSessionContextSupport {
 
     fun tagPcControlOutputForAccount(rawJson: String, account: AgentHubAccountScope?): String {
         if (account == null || !account.isConfigured) return rawJson
-        val obj = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull() ?: return rawJson
-        return buildJsonObject {
-            for ((k, v) in obj) put(k, v)
-            put(PC_SESSION_ORIGIN_KEY, account.origin)
-            put(PC_SESSION_AUTH_FP_KEY, account.authFingerprint)
-        }.toString()
+        val parsed = runCatching { json.parseToJsonElement(rawJson) }.getOrNull() ?: return rawJson
+        return when (parsed) {
+            is JsonObject -> buildJsonObject {
+                for ((k, v) in parsed) put(k, v)
+                put(PC_SESSION_ORIGIN_KEY, account.origin)
+                put(PC_SESSION_AUTH_FP_KEY, account.authFingerprint)
+            }.toString()
+            is JsonArray -> buildJsonObject {
+                put("devices", parsed)
+                put(PC_SESSION_ORIGIN_KEY, account.origin)
+                put(PC_SESSION_AUTH_FP_KEY, account.authFingerprint)
+            }.toString()
+            else -> rawJson
+        }
     }
 
     private fun isUnresolvedCommandStatus(status: String?): Boolean =
