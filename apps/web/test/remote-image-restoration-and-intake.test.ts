@@ -258,20 +258,20 @@ describe('Clipboard path echo suppression & remote byte-unit quota accuracy', ()
     const clip = new File(['png'], 'clip.png', { type: 'image/png' });
     const clipSpace = new File(['png'], 'my clip.png', { type: 'image/png' });
 
-    expect(isClipboardFileNameEcho('C:\\Users\\tanner\\Pictures\\clip.png', [clip])).toBe(true);
-    expect(isClipboardFileNameEcho('"C:\\Users\\tanner\\Pictures\\clip.png"', [clip])).toBe(true);
+    expect(isClipboardFileNameEcho('C:\\Users\\example\\Pictures\\clip.png', [clip])).toBe(true);
+    expect(isClipboardFileNameEcho('"C:\\Users\\example\\Pictures\\clip.png"', [clip])).toBe(true);
     expect(isClipboardFileNameEcho('D:/Shots/clip.png', [clip])).toBe(true);
     expect(isClipboardFileNameEcho('\\\\fileserver\\share\\shots\\clip.png', [clip])).toBe(true);
     expect(isClipboardFileNameEcho('"\\\\fileserver\\share\\shots\\clip.png"', [clip])).toBe(true);
-    expect(isClipboardFileNameEcho('/Users/tanner/Desktop/clip.png', [clip])).toBe(true);
-    expect(isClipboardFileNameEcho("'/Users/tanner/My Shots/my clip.png'", [clipSpace])).toBe(true);
+    expect(isClipboardFileNameEcho('/Users/example/Desktop/clip.png', [clip])).toBe(true);
+    expect(isClipboardFileNameEcho("'/Users/example/My Shots/my clip.png'", [clipSpace])).toBe(true);
     expect(isClipboardFileNameEcho('file:///C:\\Users\\100%\\clip.png', [clip])).toBe(true);
-    expect(isClipboardFileNameEcho('"C:\\Users\\tanner\\clip.png"\r\n"/tmp/my clip.png"', [clip, clipSpace])).toBe(true);
+    expect(isClipboardFileNameEcho('"C:\\Users\\example\\clip.png"\r\n"/tmp/my clip.png"', [clip, clipSpace])).toBe(true);
 
     // Must NOT treat real user text mentioning paths or filenames as an echo
-    expect(isClipboardFileNameEcho('请看 C:\\Users\\tanner\\Pictures\\clip.png', [clip])).toBe(false);
-    expect(isClipboardFileNameEcho('Check /Users/tanner/Desktop/clip.png please', [clip])).toBe(false);
-    expect(isClipboardFileNameEcho('C:\\Users\\tanner\\Pictures\\other.png', [clip])).toBe(false);
+    expect(isClipboardFileNameEcho('请看 C:\\Users\\example\\Pictures\\clip.png', [clip])).toBe(false);
+    expect(isClipboardFileNameEcho('Check /Users/example/Desktop/clip.png please', [clip])).toBe(false);
+    expect(isClipboardFileNameEcho('C:\\Users\\example\\Pictures\\other.png', [clip])).toBe(false);
   });
 
   it('converts existingBytes to base64 byte scale when remote=true without remoteEnvelope', async () => {
