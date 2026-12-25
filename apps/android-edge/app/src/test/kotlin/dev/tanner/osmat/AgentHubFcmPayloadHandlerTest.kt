@@ -363,6 +363,107 @@ class AgentHubFcmPayloadHandlerTest {
     }
 
     @Test
+    fun `handleIncoming preserves approval dedup on silent foreground delivery while background failure rolls back`() {
+        val ctx = TestPrefsContext(TestInMemoryPrefs())
+        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = true, approvals = true)
+        val prevForeground = OsmatNotificationHelper.isForegroundVisible
+        val prevSession = OsmatNotificationHelper.activeSessionKey
+        val prevScreenInteractive = OsmatNotificationHelper.screenInteractiveProvider
+        var deliveredCount = 0
+        var soundCalls = 0
+
+        try {
+            OsmatNotificationHelper.isForegroundVisible = true
+            OsmatNotificationHelper.activeSessionKey = "ah:pc-1::hub-1"
+            OsmatNotificationHelper.screenInteractiveProvider = { true }
+
+            assertTrue(
+                AgentHubFcmPayloadHandler.handleIncoming(
+                    context = ctx,
+                    data = mapOf(
+                        "type" to "approval",
+                        "event_id" to "evt-ap-fg-silent-1",
+                        "runner_id" to "pc-1",
+                        "hub_session_id" to "hub-1",
+                        "approval_id" to "ap-fg-silent",
+                        "body" to "npm test",
+                    ),
+                    deliverNotification = { _, _, _, _, _, _, _ ->
+                        deliveredCount++
+                        true
+                    },
+                    playAlertSound = {
+                        soundCalls++
+                        false
+                    },
+                ),
+            )
+            assertEquals(1, soundCalls)
+            assertEquals(0, deliveredCount)
+            assertTrue(AgentHubFcmPayloadHandler.duplicateApproval("ap-fg-silent"))
+
+            // Switching to background must not emit a duplicate banner for the already handled approval
+            OsmatNotificationHelper.isForegroundVisible = false
+            assertFalse(
+                AgentHubFcmPayloadHandler.handleIncoming(
+                    context = ctx,
+                    data = mapOf(
+                        "type" to "approval",
+                        "event_id" to "evt-ap-fg-silent-2",
+                        "runner_id" to "pc-1",
+                        "hub_session_id" to "hub-1",
+                        "approval_id" to "ap-fg-silent",
+                        "body" to "npm test",
+                    ),
+                    deliverNotification = { _, _, _, _, _, _, _ ->
+                        deliveredCount++
+                        true
+                    },
+                ),
+            )
+            assertEquals(0, deliveredCount)
+
+            // Background delivery failure still rolls back dedup so retry can deliver once
+            assertFalse(
+                AgentHubFcmPayloadHandler.handleIncoming(
+                    context = ctx,
+                    data = mapOf(
+                        "type" to "approval",
+                        "event_id" to "evt-ap-bg-fail-1",
+                        "runner_id" to "pc-1",
+                        "hub_session_id" to "hub-1",
+                        "approval_id" to "ap-bg-fail",
+                        "body" to "npm test",
+                    ),
+                    deliverNotification = { _, _, _, _, _, _, _ -> false },
+                ),
+            )
+            assertTrue(
+                AgentHubFcmPayloadHandler.handleIncoming(
+                    context = ctx,
+                    data = mapOf(
+                        "type" to "approval",
+                        "event_id" to "evt-ap-bg-fail-2",
+                        "runner_id" to "pc-1",
+                        "hub_session_id" to "hub-1",
+                        "approval_id" to "ap-bg-fail",
+                        "body" to "npm test",
+                    ),
+                    deliverNotification = { _, _, _, _, _, _, _ ->
+                        deliveredCount++
+                        true
+                    },
+                ),
+            )
+            assertEquals(1, deliveredCount)
+        } finally {
+            OsmatNotificationHelper.isForegroundVisible = prevForeground
+            OsmatNotificationHelper.activeSessionKey = prevSession
+            OsmatNotificationHelper.screenInteractiveProvider = prevScreenInteractive
+        }
+    }
+
+    @Test
     fun `handleIncoming dispatches cancel_question with targetId, sessionKey, and turnId and records tombstone`() {
         val ctx = TestPrefsContext(TestInMemoryPrefs())
         val cancelled = mutableListOf<Triple<String, String?, String>>()

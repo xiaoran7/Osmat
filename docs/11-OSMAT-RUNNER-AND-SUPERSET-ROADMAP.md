@@ -7,7 +7,7 @@
 
 ## 1. 当前实现（基于源码）
 
-Windows 桌面与 Web/Server 共用仓内 `vendor/agenthub`（npm workspace + Rust Runner，由 `agenthub-compat.json` 锁定同提交版本与 SHA-256，当前 `2.8.79`）：
+Windows 桌面与 Web/Server 共用仓内 `vendor/agenthub`（npm workspace + Rust Runner，由 `agenthub-compat.json` 锁定同提交版本与 SHA-256，当前 `2.8.81`）：
 
 - **单包捆绑与随启托管**。Tauri 和 Windows ZIP 携带 Hub、控制服务、Node.js、QuickJS、Windows 驱动、Runner 和各自的许可文件。宿主通过独立的 Win32 `FloorJobCage` 托管 Hub 与 Runner，支持 `--headless-tray` 启动并在退出时整树清理。
 - **精确输入**。收到 Unicode 码点时，在 `browser` 的 `fill` 操作中传 `codePoints` 数组，例如 `["U+4E2D","U+6587"]`，省略 `text`。工具在本地构造字符串，填入后读取实际值并返回 `exactMatch`。提交前核对码点和读回结果。无效码点、空字符和矛盾的输入会在填写前被拒绝。

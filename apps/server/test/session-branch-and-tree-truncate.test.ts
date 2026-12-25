@@ -7,7 +7,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { truncateSessionTreeEntries, type PersistentChatSession } from '@osmat/protocol';
+import {
+  deriveBranchPreview,
+  projectActiveBranchEntries,
+  truncateSessionTreeEntries,
+  type PersistentChatSession,
+  type SessionTreeEntry,
+} from '@osmat/protocol';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 import { ProductStore } from '../src/product-store.js';
 
@@ -419,6 +425,189 @@ describe('Branch allowedTools/activeLeafId persistence & tree-aware truncation (
       expect(fromHistoricWrite?.todos).toEqual(historicTodos);
     } finally {
       store.close();
+    }
+  });
+
+  it('projects active branch entries and derives branch previews in @osmat/protocol', () => {
+    const now = '2026-12-24T00:00:00.000Z';
+    const mk = (
+      id: string,
+      parentId: string | null,
+      kind: SessionTreeEntry['kind'],
+      content: string,
+    ): SessionTreeEntry => ({
+      id,
+      parentId,
+      timestamp: now,
+      kind,
+      harnessMode: 'pi-sovereign',
+      content,
+    });
+
+    // Empty and explicit root (activeLeafId: null)
+    expect(projectActiveBranchEntries([], undefined)).toEqual([]);
+    expect(deriveBranchPreview([], undefined)).toBe('');
+    const legacyFlat = [
+      mk('f1', null, 'user', 'flat question'),
+      mk('f2', null, 'assistant', '  flat   answer\nwith   spaces  '),
+    ];
+    expect(projectActiveBranchEntries(legacyFlat, null)).toEqual([]);
+    expect(deriveBranchPreview(legacyFlat, null)).toBe('');
+
+    // Legacy flat session returns shallow copy and normalized preview
+    const projectedFlat = projectActiveBranchEntries(legacyFlat, undefined);
+    expect(projectedFlat).toEqual(legacyFlat);
+    expect(projectedFlat).not.toBe(legacyFlat);
+    expect(deriveBranchPreview(legacyFlat, undefined)).toBe('flat answer with spaces');
+
+    // Missing leaf returns empty
+    expect(projectActiveBranchEntries(legacyFlat, 'missing-id')).toEqual([]);
+    expect(deriveBranchPreview(legacyFlat, 'missing-id')).toBe('');
+
+    // Cycle protection terminates cleanly
+    const cyclic = [
+      mk('c1', 'c2', 'user', 'cycle one'),
+      mk('c2', 'c1', 'assistant', 'cycle two'),
+    ];
+    expect(projectActiveBranchEntries(cyclic, 'c2').map((e) => e.id)).toEqual(['c1', 'c2']);
+
+    // Leading flat legacy prefix preserved when continued by parent-linked turns
+    const mixedLegacy = [
+      mk('u1', null, 'user', 'legacy user'),
+      mk('a1', null, 'assistant', 'legacy assistant'),
+      mk('u2', 'a1', 'user', 'tree follow-up'),
+      mk('t1', 'u2', 'tool_result', 'tool output should not become preview'),
+    ];
+    expect(projectActiveBranchEntries(mixedLegacy, 't1').map((e) => e.id)).toEqual(['u1', 'a1', 'u2', 't1']);
+    expect(deriveBranchPreview(mixedLegacy, 't1')).toBe('tree follow-up');
+
+    // Preview truncates normalized text to 140 chars and skips whitespace-only entries
+    const longText = `  ${'a'.repeat(160)}  `;
+    const previewEntries = [
+      mk('p1', null, 'user', longText),
+      mk('p2', 'p1', 'assistant', '   \n\t  '),
+    ];
+    const preview = deriveBranchPreview(previewEntries, 'p2');
+    expect(preview).toHaveLength(140);
+    expect(preview).toBe('a'.repeat(140));
+  });
+
+  it('isolates Markdown exports and persists active-branch lastPreview across switches, root truncation, legacy flat sessions, and SQLite cold restarts', async () => {
+    const dataDir = makeTempDir('osmat-export-preview-data-');
+    const wsDir = makeTempDir('osmat-export-preview-ws-');
+    const now = '2026-12-24T00:00:00.000Z';
+
+    const store1 = new ProductStore({ dataDir, workspaceRoot: wsDir });
+    try {
+      // 1. Multi-branch session: Root -> Branch A (with todo_write), Branch B (with todo_write), Aborted Branch C (no todo_write)
+      store1.createSession({ sessionId: 'sess_multi_export', title: 'Multi Branch Export' });
+      store1.appendSessionEntries('sess_multi_export', [
+        { id: 'u0', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'Shared root prompt' },
+        {
+          id: 'a_todo', parentId: 'u0', timestamp: now, kind: 'tool_result', harnessMode: 'pi-sovereign',
+          toolName: 'todo_write', toolStatus: 'completed',
+          content: JSON.stringify({ ok: true, todos: [{ id: 'ta1', title: 'Branch A secret todo', status: 'in_progress' }] }),
+        },
+        { id: 'a1', parentId: 'a_todo', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Branch A final answer' },
+        {
+          id: 'b_todo', parentId: 'u0', timestamp: now, kind: 'tool_result', harnessMode: 'pi-sovereign',
+          toolName: 'todo_write', toolStatus: 'completed',
+          content: JSON.stringify({ ok: true, todos: [{ id: 'tb1', title: 'Branch B active todo', status: 'completed' }] }),
+        },
+        { id: 'b1', parentId: 'b_todo', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Branch B final answer' },
+        { id: 'c1', parentId: 'u0', timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'Branch C aborted prompt' },
+      ], [{ id: 'ta1', title: 'Branch A secret todo', status: 'in_progress' }]);
+
+      // Active leaf is c1 (Aborted Branch C): export must exclude Branch A/B messages and have no Checklist
+      expect(store1.listSessionSummaries().find((s) => s.sessionId === 'sess_multi_export')?.lastPreview).toBe('Branch C aborted prompt');
+      const exportC = store1.exportSessionMarkdown('sess_multi_export')!;
+      expect(exportC.markdown).toContain('Shared root prompt');
+      expect(exportC.markdown).toContain('Branch C aborted prompt');
+      expect(exportC.markdown).not.toContain('Branch A final answer');
+      expect(exportC.markdown).not.toContain('Branch B final answer');
+      expect(exportC.markdown).not.toContain('## Checklist');
+      expect(exportC.markdown).not.toContain('Branch A secret todo');
+      expect(exportC.markdown).not.toContain('Branch B active todo');
+
+      // Switch to Branch B (b1): export only Branch B messages & todos, preview updates immediately
+      store1.updateSession('sess_multi_export', { activeLeafId: 'b1' });
+      expect(store1.listSessionSummaries().find((s) => s.sessionId === 'sess_multi_export')?.lastPreview).toBe('Branch B final answer');
+      const exportB = store1.exportSessionMarkdown('sess_multi_export')!;
+      expect(exportB.markdown).toContain('Shared root prompt');
+      expect(exportB.markdown).toContain('Branch B final answer');
+      expect(exportB.markdown).toContain('## Checklist');
+      expect(exportB.markdown).toContain('- [x] Branch B active todo');
+      expect(exportB.markdown).not.toContain('Branch A final answer');
+      expect(exportB.markdown).not.toContain('Branch A secret todo');
+      expect(exportB.markdown).not.toContain('Branch C aborted prompt');
+
+      // Switch to Branch A (a1): preview updates immediately and persists across SQLite cold start
+      store1.updateSession('sess_multi_export', { activeLeafId: 'a1' });
+      expect(store1.listSessionSummaries().find((s) => s.sessionId === 'sess_multi_export')?.lastPreview).toBe('Branch A final answer');
+
+      // 2. Root-truncated session (activeLeafId: null) with sibling entries and legacy fallback todos
+      store1.createSession({
+        sessionId: 'sess_root_null',
+        title: 'Root Truncated',
+        entries: [
+          { id: 'r1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'Root prompt 1' },
+          { id: 'r2', parentId: 'r1', timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Branch reply 1' },
+          { id: 'r3', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'Root prompt 2' },
+        ],
+        todos: [{ id: 'legacy-root', title: 'Should not leak at root', status: 'pending' }],
+      });
+      store1.truncateSessionEntries('sess_root_null', { beforeEntryId: 'r1' });
+      expect(store1.listSessionSummaries().find((s) => s.sessionId === 'sess_root_null')?.lastPreview).toBe('');
+      const exportNull = store1.exportSessionMarkdown('sess_root_null')!;
+      expect(exportNull.markdown).not.toContain('## Checklist');
+      expect(exportNull.markdown).not.toContain('Should not leak at root');
+      expect(exportNull.markdown).not.toContain('Root prompt 1');
+      expect(exportNull.markdown).not.toContain('Root prompt 2');
+      expect(exportNull.markdown.trimEnd().endsWith('## Transcript')).toBe(true);
+
+      // 3. Legacy flat session (parentId: null, activeLeafId: undefined) keeps full transcript, todos, and preview
+      store1.createSession({
+        sessionId: 'sess_flat_export',
+        title: 'Legacy Flat Export',
+        entries: [
+          { id: 'lf1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'pi-sovereign', content: 'Flat user prompt' },
+          { id: 'lf2', parentId: null, timestamp: now, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Flat assistant reply' },
+        ],
+        todos: [{ id: 'lt1', title: 'Legacy fallback task', status: 'in_progress' }],
+      });
+      expect(store1.listSessionSummaries().find((s) => s.sessionId === 'sess_flat_export')?.lastPreview).toBe('Flat assistant reply');
+      const exportFlat = store1.exportSessionMarkdown('sess_flat_export')!;
+      expect(exportFlat.markdown).toContain('## Checklist');
+      expect(exportFlat.markdown).toContain('- [-] Legacy fallback task');
+      expect(exportFlat.markdown).toContain('Flat user prompt');
+      expect(exportFlat.markdown).toContain('Flat assistant reply');
+
+      await store1.flush();
+    } finally {
+      store1.close();
+    }
+
+    // Cold-start SQLite reload verification
+    const store2 = new ProductStore({ dataDir, workspaceRoot: wsDir });
+    try {
+      const summaries2 = store2.listSessionSummaries();
+      expect(summaries2.find((s) => s.sessionId === 'sess_multi_export')?.lastPreview).toBe('Branch A final answer');
+      expect(summaries2.find((s) => s.sessionId === 'sess_root_null')?.lastPreview).toBe('');
+      expect(summaries2.find((s) => s.sessionId === 'sess_flat_export')?.lastPreview).toBe('Flat assistant reply');
+
+      // Switching activeLeafId on a cold SQLite session also recomputes and persists lastPreview
+      store2.updateSession('sess_multi_export', { activeLeafId: 'b1' });
+      expect(store2.listSessionSummaries().find((s) => s.sessionId === 'sess_multi_export')?.lastPreview).toBe('Branch B final answer');
+      await store2.flush();
+    } finally {
+      store2.close();
+    }
+
+    const store3 = new ProductStore({ dataDir, workspaceRoot: wsDir });
+    try {
+      expect(store3.listSessionSummaries().find((s) => s.sessionId === 'sess_multi_export')?.lastPreview).toBe('Branch B final answer');
+    } finally {
+      store3.close();
     }
   });
 });

@@ -1,5 +1,7 @@
 package dev.tanner.osmat.keepalive
 
+import dev.tanner.osmat.agenthub.NativeAgentHubStreamPolicy
+
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -153,6 +155,7 @@ internal object LoopbackHttpCodec {
         411 -> "Length Required"
         413 -> "Payload Too Large"
         414 -> "URI Too Long"
+        429 -> "Too Many Requests"
         500 -> "Internal Server Error"
         501 -> "Not Implemented"
         502 -> "Bad Gateway"
@@ -169,15 +172,24 @@ internal object LoopbackHttpCodec {
         boundPort: Int,
         keepAlive: Boolean = false,
         omitBody: Boolean = false,
+        retryAfter: String? = null,
     ) {
         val reason = reasonPhrase(status)
         val payload = if (status == 204) ByteArray(0) else body.toByteArray(StandardCharsets.UTF_8)
+        val safeRetryAfter = if (status == 429 || status == 503) {
+            NativeAgentHubStreamPolicy.sanitizeRetryAfterHeader(retryAfter)
+        } else {
+            null
+        }
         val header = buildString {
             append("HTTP/1.1 ").append(status).append(' ').append(reason).append("\r\n")
             if (status != 204) {
                 append("Content-Type: application/json; charset=utf-8\r\n")
             }
             append("Content-Length: ").append(payload.size).append("\r\n")
+            if (safeRetryAfter != null) {
+                append("Retry-After: ").append(safeRetryAfter).append("\r\n")
+            }
             append("X-Content-Type-Options: nosniff\r\n")
             append("X-Frame-Options: DENY\r\n")
             append("X-Osmat-Auth-Mode: cookie-free-bearer\r\n")
