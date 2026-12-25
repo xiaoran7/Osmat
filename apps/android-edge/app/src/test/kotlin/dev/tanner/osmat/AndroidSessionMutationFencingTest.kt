@@ -203,7 +203,8 @@ class AndroidSessionMutationFencingTest {
                 assertEquals(200, truncCode)
                 assertEquals(true, json.parseToJsonElement(truncBody).jsonObject["ok"]?.jsonPrimitive?.booleanOrNull)
 
-                runFuture.get(5, TimeUnit.SECONDS)
+                val (_, runBody) = runFuture.get(5, TimeUnit.SECONDS)
+                assertTrue("Expected active run to be cancelled on valid truncate, got: $runBody", runBody.contains("Session truncated."))
 
                 val after = store.getSession("s-trunc")
                 assertNotNull(after)
@@ -215,6 +216,115 @@ class AndroidSessionMutationFencingTest {
                 assertEquals(listOf("u1", "a1"), reloaded!!.messages.map { it.entryId })
             }
         } finally {
+            upstream.stop(0)
+            exec.shutdownNow()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun staleTruncateDuringActiveRunReturns404WithoutCancellingOrMutating() {
+        val tempRoot = Files.createTempDirectory("osmat-fence-stale-trunc-").toFile()
+        val storageDir = File(tempRoot, "store")
+        val key = SecureConfigStore.generateJvmTestKey()
+        val store = SecureConfigStore(key, storageDir = storageDir)
+        store.appendStructuredMessages(
+            sessionId = "s-stale-trunc",
+            modelId = "test/m1",
+            newMessages = listOf(
+                SecureConfigStore.StoredSessionMessage("user", "u1-keep", 1_000L, entryId = "u1"),
+                SecureConfigStore.StoredSessionMessage("assistant", "a1-keep", 1_001L, entryId = "a1"),
+                SecureConfigStore.StoredSessionMessage("user", "u2-keep", 1_002L, entryId = "u2"),
+                SecureConfigStore.StoredSessionMessage("assistant", "a2-keep", 1_003L, entryId = "a2"),
+            ),
+            titleHint = "Stale Truncate Target",
+        )
+
+        val streamEntered = CountDownLatch(1)
+        val releaseReply = CountDownLatch(1)
+        val upstream = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0).apply {
+            createContext("/") { ex ->
+                ex.requestBody.readBytes()
+                ex.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+                ex.sendResponseHeaders(200, 0)
+                try {
+                    ex.responseBody.write(": keepalive\n\n".toByteArray(StandardCharsets.UTF_8))
+                    ex.responseBody.flush()
+                    streamEntered.countDown()
+                    assertTrue("Timed out waiting to release healthy reply", releaseReply.await(5, TimeUnit.SECONDS))
+                    val sse = buildChatSse("healthy-reply-after-404")
+                    ex.responseBody.write(sse.toByteArray(StandardCharsets.UTF_8))
+                    ex.responseBody.flush()
+                } finally {
+                    runCatching { ex.responseBody.close() }
+                }
+            }
+            executor = Executors.newCachedThreadPool()
+            start()
+        }
+
+        val exec = Executors.newFixedThreadPool(2)
+        try {
+            val upUrl = "http://127.0.0.1:${upstream.address.port}"
+            LoopbackControlServer(
+                requestedPort = 0,
+                configStore = store,
+                posixShell = EmbeddedPosixShell(workspaceRoot = File(tempRoot, "ws")),
+            ).use { server ->
+                val port = server.start()
+                val runFuture = exec.submit(Callable {
+                    rawHttp(
+                        port,
+                        "POST",
+                        "/v1/runs/stream",
+                        """{"runId":"run-stale-1","sessionId":"s-stale-trunc","prompt":"healthy-turn-3","apiBaseUrl":"$upUrl","modelId":"test/m1","wireProtocol":"chat_completions","disableApprovals":true}""",
+                    )
+                })
+                assertTrue("Expected upstream to receive request", streamEntered.await(5, TimeUnit.SECONDS))
+
+                val (before404Code, before404Body) = rawHttp(
+                    port,
+                    "POST",
+                    "/v1/sessions/s-stale-trunc/truncate",
+                    """{"beforeEntryId":"stale-missing-entry"}""",
+                )
+                assertEquals(404, before404Code)
+                assertEquals(false, json.parseToJsonElement(before404Body).jsonObject["ok"]?.jsonPrimitive?.booleanOrNull)
+
+                val (after404Code, _) = rawHttp(
+                    port,
+                    "POST",
+                    "/v1/sessions/s-stale-trunc/truncate",
+                    """{"afterEntryId":"stale-missing-entry"}""",
+                )
+                assertEquals(404, after404Code)
+
+                assertFalse("Stale truncate must not cancel the active run", runFuture.isDone)
+                val mid = store.getSession("s-stale-trunc")
+                assertNotNull(mid)
+                assertEquals(listOf("u1", "a1", "u2", "a2"), mid!!.messages.map { it.entryId })
+
+                releaseReply.countDown()
+                val (runCode, runBody) = runFuture.get(5, TimeUnit.SECONDS)
+                assertEquals(200, runCode)
+                assertTrue("Healthy run must complete with reply, got: $runBody", runBody.contains("healthy-reply-after-404"))
+                assertFalse("Healthy run must not report truncation abort", runBody.contains("Session truncated."))
+
+                val after = store.getSession("s-stale-trunc")
+                assertNotNull(after)
+                assertEquals(
+                    listOf("u1-keep", "a1-keep", "u2-keep", "a2-keep", "healthy-turn-3", "healthy-reply-after-404"),
+                    after!!.messages.map { it.content },
+                )
+                val reloaded = SecureConfigStore(key, storageDir = storageDir).getSession("s-stale-trunc")
+                assertNotNull(reloaded)
+                assertEquals(
+                    listOf("u1-keep", "a1-keep", "u2-keep", "a2-keep", "healthy-turn-3", "healthy-reply-after-404"),
+                    reloaded!!.messages.map { it.content },
+                )
+            }
+        } finally {
+            releaseReply.countDown()
             upstream.stop(0)
             exec.shutdownNow()
             tempRoot.deleteRecursively()
@@ -376,7 +486,7 @@ class AndroidSessionMutationFencingTest {
                         ex.responseBody.write(": keepalive\n\n".toByteArray(StandardCharsets.UTF_8))
                         ex.responseBody.flush()
                         victimStreamEntered.countDown()
-                        Thread.sleep(5_000L)
+                        Thread.sleep(1_500L)
                     } catch (_: Exception) {
                     } finally {
                         runCatching { ex.responseBody.close() }

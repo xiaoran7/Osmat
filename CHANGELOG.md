@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复 Android 本地会话并发删除/截断复活与分支 ID 静默覆写缺陷（`apps/android-edge`）：抽离 `SessionMutationFencing.kt` 提供内存态按会话单调代次（`SessionEpochTracker`）、`SessionAppendResult` 与 `BranchSessionResult`；`AndroidRunRegistry` 新增有界 `abortSessionRunAndAwait`（默认 1,500 ms）并在 `DELETE /v1/sessions/:id` 与 `POST /v1/sessions/:id/truncate` 写盘前等待活跃运行收尾；`SecureConfigStore` 在 `sessionIoLock` 内于删除与截断提交时递增会话代次并在 `appendStructuredMessages` 校验 `expectedEpoch`，使 `OnDeviceAgentRunner` 迟到 `finally` 刷盘被安全围栏而不复活已删会话或污染截断历史（单独调用 `POST /v1/runs/:id/abort` 仍正常刷盘）；`branchSessionInList` 改为拒绝重复显式 `newSessionId`、省略 ID 改用 UUID 生成，`POST /v1/sessions/:id/branch` 冲突时返回 HTTP 409 `SESSION_ALREADY_EXISTS`，并补充并发与围栏 JVM 回归测试（`AndroidSessionMutationFencingTest.kt`）。
+- 修复 Android 本地会话并发删除/截断复活与分支 ID 静默覆写缺陷（`apps/android-edge`）：抽离 `SessionMutationFencing.kt` 提供内存态按会话单调代次（`SessionEpochTracker`）、`SessionAppendResult` 与 `BranchSessionResult`；`AndroidRunRegistry` 新增有界 `abortSessionRunAndAwait`（默认 1,500 ms），`DELETE /v1/sessions/:id` 在写盘前等待活跃运行收尾，`POST /v1/sessions/:id/truncate` 先在锁内完成目标校验、截断提交与代次递增后再有界终止活跃运行（无效/过期 entry 返回 404 且不中断健康运行）；`SecureConfigStore` 在 `sessionIoLock` 内于删除与截断提交时递增会话代次并在 `appendStructuredMessages` 校验 `expectedEpoch`，使 `OnDeviceAgentRunner` 迟到 `finally` 刷盘被安全围栏而不复活已删会话或污染截断历史（单独调用 `POST /v1/runs/:id/abort` 仍正常刷盘）；`branchSessionInList` 改为拒绝重复显式 `newSessionId`、省略 ID 改用 UUID 生成，`POST /v1/sessions/:id/branch` 冲突时返回 HTTP 409 `SESSION_ALREADY_EXISTS`，并补充并发与围栏 JVM 回归测试（`AndroidSessionMutationFencingTest.kt`）。
 
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
