@@ -3,7 +3,7 @@
  * Author: Tanner
  */
 import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
-import { supportedReasoningEffort, truncateSessionTreeEntries } from '@osmat/protocol';
+import { hasTodoWriteEntries, resolveBranchTodos, supportedReasoningEffort, truncateSessionTreeEntries } from '@osmat/protocol';
 import { firstPromptTitle } from '../lib/codexTranscript';
 import { formatQuotedPrompt, shouldClearSubmittedDraft } from '../lib/composerSubmitPreflight';
 import { expandSlashCommandPrompt } from '@osmat/harness';
@@ -263,18 +263,26 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         return true;
       }
 
+      let truncatedSessionTodos: PersistentChatSession['todos'] | undefined;
       if (opts?.truncateBeforeEntryId) {
         const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
         if (connectionMode !== 'server-hub') {
           const truncated = await truncateProductSessionEntries(base, connectionMode, sid, { beforeEntryId: opts.truncateBeforeEntryId });
           if (runEpochRef.current !== entryEpoch) return false;
           backendAlreadyTruncated = connectionMode === 'android-standalone' && truncated !== null;
+          if (truncated) truncatedSessionTodos = truncated.todos;
         }
         setSessions((prev) =>
           prev.map((s) => {
             if (s.sessionId !== sid) return s;
             const pruned = truncateSessionTreeEntries(s.entries, { beforeEntryId: opts.truncateBeforeEntryId });
-            return pruned ? { ...s, entries: pruned.entries, activeLeafId: pruned.activeLeafId } : s;
+            if (!pruned) return s;
+            const nextTodos =
+              truncatedSessionTodos ??
+              (hasTodoWriteEntries(s.entries)
+                ? resolveBranchTodos(pruned.entries, pruned.activeLeafId, [])
+                : s.todos);
+            return { ...s, entries: pruned.entries, activeLeafId: pruned.activeLeafId, todos: nextTodos };
           }),
         );
       }
@@ -324,10 +332,20 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       setLastRunAborted(false);
       runSettledPromise = new Promise<void>((r) => { resolveRunSettled = r; });
       activeRunSettledRef.current = runSettledPromise;
+      const initialRunTodos = (() => {
+        if (!opts?.truncateBeforeEntryId) return curSession?.todos ?? [];
+        if (truncatedSessionTodos) return truncatedSessionTodos;
+        if (!curSession) return [];
+        const pruned = truncateSessionTreeEntries(baseEntries, { beforeEntryId: opts.truncateBeforeEntryId });
+        if (!pruned) return curSession.todos;
+        return hasTodoWriteEntries(baseEntries)
+          ? resolveBranchTodos(pruned.entries, pruned.activeLeafId, [])
+          : curSession.todos;
+      })();
       const initRun: ActiveStreamingRun = {
         runId, sessionId: sid, startedAtMs: Date.now(), thinkingText: '', assistantText: '',
         submittedEntryId: opts?.queuedId ? undefined : userEntry.id,
-        activeTools: [], todos: curSession?.todos ?? [],
+        activeTools: [], todos: initialRunTodos,
       };
       streamingRunRef.current = initRun;
       setStreamingDeltaSnapshot({ runId, sessionId: sid, thinkingText: '', assistantText: '' });

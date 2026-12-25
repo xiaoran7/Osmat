@@ -8,6 +8,7 @@ import {
   syncAndroidSessionOverlay,
 } from '../src/state/productAndroidBridge';
 import { branchProductSession, fetchProductBootstrap } from '../src/state/productApiClient';
+import { truncateProductSessionEntries } from '../src/state/productSseClient';
 
 const origWindow = (globalThis as { window?: unknown }).window;
 const origFetch = globalThis.fetch;
@@ -147,5 +148,89 @@ describe('Android allowedTools bridge mapping and browser-local branch todo scop
     };
     const legacyBranch = await branchProductSession('sess_legacy_local', 'lu1', legacySession);
     expect(legacyBranch?.todos).toEqual([{ id: 'leg1', title: 'Legacy item', status: 'pending' }]);
+  });
+
+  it('projects todos via resolveBranchTodos on browser-local truncateProductSessionEntries and preserves legacy fallback', async () => {
+    const storage = createMockStorage();
+    (globalThis as { window?: unknown }).window = {
+      location: { hostname: 'localhost', protocol: 'http:', port: '5173', pathname: '/', search: '', hash: '' },
+      history: { state: null, replaceState: vi.fn() },
+      localStorage: storage,
+    };
+
+    const now = '2026-12-25T00:00:00Z';
+    const sessionWithTodos: PersistentChatSession = {
+      sessionId: 'sess_trunc_local',
+      title: 'Truncate Todos',
+      agentId: 'osmat',
+      modelId: 'm1',
+      harnessMode: 'auto',
+      executionPlane: 'phone-direct-api',
+      createdAt: now,
+      updatedAt: now,
+      pinned: false,
+      archived: false,
+      workspaceLabel: '',
+      todos: [
+        { id: 't1', title: 'Step 1', status: 'completed' },
+        { id: 't2', title: 'Step 2', status: 'in_progress' },
+      ],
+      entries: [
+        { id: 'u1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'auto', content: 'turn 1' },
+        {
+          id: 'tr1',
+          parentId: 'u1',
+          timestamp: now,
+          kind: 'tool_result',
+          toolName: 'todo_write',
+          toolStatus: 'completed',
+          harnessMode: 'auto',
+          content: JSON.stringify({ ok: true, todos: [{ id: 't1', title: 'Step 1', status: 'in_progress' }] }),
+        },
+        { id: 'a1', parentId: 'tr1', timestamp: now, kind: 'assistant', harnessMode: 'auto', content: 'reply 1' },
+        { id: 'u2', parentId: 'a1', timestamp: now, kind: 'user', harnessMode: 'auto', content: 'turn 2' },
+        {
+          id: 'tr2',
+          parentId: 'u2',
+          timestamp: now,
+          kind: 'tool_result',
+          toolName: 'todo_write',
+          toolStatus: 'completed',
+          harnessMode: 'auto',
+          content: JSON.stringify({
+            ok: true,
+            todos: [
+              { id: 't1', title: 'Step 1', status: 'completed' },
+              { id: 't2', title: 'Step 2', status: 'in_progress' },
+            ],
+          }),
+        },
+        { id: 'a2', parentId: 'tr2', timestamp: now, kind: 'assistant', harnessMode: 'auto', content: 'reply 2' },
+      ],
+    };
+    const legacySession: PersistentChatSession = {
+      ...sessionWithTodos,
+      sessionId: 'sess_trunc_legacy',
+      todos: [{ id: 'leg1', title: 'Legacy item', status: 'pending' }],
+      entries: [
+        { id: 'lu1', parentId: null, timestamp: now, kind: 'user', harnessMode: 'auto', content: 'first' },
+        { id: 'la1', parentId: 'lu1', timestamp: now, kind: 'assistant', harnessMode: 'auto', content: 'ans' },
+        { id: 'lu2', parentId: 'la1', timestamp: now, kind: 'user', harnessMode: 'auto', content: 'second' },
+      ],
+    };
+    storage.setItem(LS_PRODUCT_KEYS.sessions, JSON.stringify([sessionWithTodos, legacySession]));
+
+    // Truncate before u2 (edit & resend turn 2) -> reverts checklist to tr1 snapshot
+    const midTrunc = await truncateProductSessionEntries('', 'browser-local', 'sess_trunc_local', { beforeEntryId: 'u2' });
+    expect(midTrunc?.todos).toEqual([{ id: 't1', title: 'Step 1', status: 'in_progress' }]);
+
+    // Truncate before u1 (edit & resend turn 1, empty prefix) -> clears checklist to []
+    const fullTrunc = await truncateProductSessionEntries('', 'browser-local', 'sess_trunc_local', { beforeEntryId: 'u1' });
+    expect(fullTrunc?.entries).toEqual([]);
+    expect(fullTrunc?.todos).toEqual([]);
+
+    // Legacy session with zero todo_write entries preserves fallback todos across truncation
+    const legacyTrunc = await truncateProductSessionEntries('', 'browser-local', 'sess_trunc_legacy', { beforeEntryId: 'lu2' });
+    expect(legacyTrunc?.todos).toEqual([{ id: 'leg1', title: 'Legacy item', status: 'pending' }]);
   });
 });

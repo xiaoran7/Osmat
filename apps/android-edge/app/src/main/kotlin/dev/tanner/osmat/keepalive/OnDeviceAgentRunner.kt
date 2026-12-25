@@ -18,6 +18,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -146,14 +147,14 @@ class OnDeviceAgentRunner(
         val compactFocus = OnDeviceFileAndSkillTools.parseManualCompactCommand(params.prompt)
         if (resolvedBaseUrl.isBlank() && compactFocus == null) {
             val msg = "Gateway apiBaseUrl is not configured. Configure /v1/config first."
-            OnDeviceRunnerSupport.emitRunError(emit, params.runId, params.sessionId, 0, "GATEWAY_UNCONFIGURED", msg)
+            OnDeviceAgentEventSupport.emitRunError(emit, params.runId, params.sessionId, 0, "GATEWAY_UNCONFIGURED", msg)
             return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, 0, "", JsonArray(emptyList()), msg)
         }
 
         val effectivePrompt = params.prompt.trim().ifEmpty { if (params.images.isNotEmpty()) "请分析附带的图片。" else "" }
         if (effectivePrompt.isEmpty()) {
             val msg = "Prompt or image attachment is required."
-            OnDeviceRunnerSupport.emitRunError(emit, params.runId, params.sessionId, 0, "PROMPT_REQUIRED", msg)
+            OnDeviceAgentEventSupport.emitRunError(emit, params.runId, params.sessionId, 0, "PROMPT_REQUIRED", msg)
             return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, 0, "", JsonArray(emptyList()), msg)
         }
 
@@ -252,7 +253,7 @@ class OnDeviceAgentRunner(
                     retainedTokens = (result.tokensAfter - systemPrompt.length / 4).coerceAtLeast(0),
                 ))
                 systemPrompt = buildPrompt()
-                OnDeviceRunnerSupport.emitCompaction(emit, params.runId, params.sessionId, trigger, result)
+                OnDeviceAgentEventSupport.emitCompaction(emit, params.runId, params.sessionId, trigger, result)
             }
             return result
         }
@@ -266,7 +267,7 @@ class OnDeviceAgentRunner(
             val compactFlushErr = flushPersistedMessages()
             if (compactFlushErr != null) {
                 val errMsg = compactFlushErr.message?.takeIf { it.isNotBlank() } ?: "Failed to persist session messages."
-                OnDeviceRunnerSupport.emitRunError(emit, params.runId, params.sessionId, 0, "SESSION_PERSIST_FAILED", errMsg)
+                OnDeviceAgentEventSupport.emitRunError(emit, params.runId, params.sessionId, 0, "SESSION_PERSIST_FAILED", errMsg)
                 return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, 0, reply, currentTodos, errMsg)
             }
             emit("run_done", buildJsonObject {
@@ -383,12 +384,12 @@ class OnDeviceAgentRunner(
                 totalCacheReadTokens = addOpt(totalCacheReadTokens, turnOutcome.usage.cacheReadTokens)
                 totalCacheWriteTokens = addOpt(totalCacheWriteTokens, turnOutcome.usage.cacheWriteTokens)
                 totalInputPromptTokens = addOpt(totalInputPromptTokens, turnOutcome.usage.totalInputTokens)
-                if (OnDeviceRunnerSupport.hasUsageMetrics(turnOutcome.usage)) lastTurnUsage = turnOutcome.usage
+                if (OnDeviceAgentEventSupport.hasUsageMetrics(turnOutcome.usage)) lastTurnUsage = turnOutcome.usage
 
                 if (!turnOutcome.ok) {
                     val errText = turnOutcome.errorMessage ?: "Model wire turn failed."
                     flushPersistedMessages()
-                    OnDeviceRunnerSupport.emitRunError(emit, params.runId, params.sessionId, turn, "WIRE_TURN_ERROR", errText)
+                    OnDeviceAgentEventSupport.emitRunError(emit, params.runId, params.sessionId, turn, "WIRE_TURN_ERROR", errText)
                     return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, completedTurns, fullAssistantReply.toString(), currentTodos, errText, totalUsage())
                 }
 
@@ -428,7 +429,7 @@ class OnDeviceAgentRunner(
                     reasoningContent = turnOutcome.reasoningContent,
                     toolCalls = normalizedCalls.map {
                         val persistedArgs = if (isMemoryManageToolName(it.name)) {
-                            OnDeviceRunnerSupport.buildRedactedMemoryEnvelope(it.arguments).toString()
+                            buildRedactedMemoryEnvelope(it.arguments).toString()
                         } else {
                             it.argumentsJson
                         }
@@ -457,8 +458,8 @@ class OnDeviceAgentRunner(
                     endedOnToolExecution = true
                     val rejectMsg = """{"ok":false,"code":"TRUNCATED_TOOL_CALL","error":"Model hit max_tokens while emitting tool arguments; tool execution rejected. Split the step and retry."}"""
                     for (call in normalizedCalls) {
-                        OnDeviceRunnerSupport.emitToolStart(emit, params.runId, params.sessionId, turn, call)
-                        OnDeviceRunnerSupport.emitToolEnd(emit, params.runId, params.sessionId, turn, call, "blocked", false, 0L, rejectMsg)
+                        OnDeviceAgentEventSupport.emitToolStart(emit, params.runId, params.sessionId, turn, call)
+                        OnDeviceAgentEventSupport.emitToolEnd(emit, params.runId, params.sessionId, turn, call, "blocked", false, 0L, rejectMsg)
                         conversation.add(PhoneDirectWireClient.AgentMessage.ToolResult(call.id, rejectMsg, isError = true, toolName = call.name))
                         pendingPersist.add(SecureConfigStore.StoredSessionMessage(role = "tool", content = rejectMsg, timestampMs = System.currentTimeMillis(), entryId = "${call.id}_res", toolCallId = call.id, toolName = call.name, isError = true))
                     }
@@ -470,7 +471,7 @@ class OnDeviceAgentRunner(
                 var capturedScreen = false
                 for (call in normalizedCalls) {
                     checkCancelled()
-                    OnDeviceRunnerSupport.emitToolStart(emit, params.runId, params.sessionId, turn, call)
+                    OnDeviceAgentEventSupport.emitToolStart(emit, params.runId, params.sessionId, turn, call)
                     val t0 = System.currentTimeMillis()
                     val callSig = OnDeviceAgentHelpers.buildStableArgsSignature(call.name, call.arguments)
                     val nextRepeats = if (callSig == lastCallSig) consecutiveRepeats + 1 else 1
@@ -520,7 +521,7 @@ class OnDeviceAgentRunner(
                     val activeAccountAfter = if (isRemotePcCall || isContextCheckpointCall) activeAgentHubAccount() else null
                     val pcAccountChanged = isRemotePcCall && pcAccountBefore != activeAccountAfter
                     val sseOutput = if (isMemoryManageToolName(call.name)) {
-                        OnDeviceRunnerSupport.buildRedactedMemoryEnvelope(call.arguments, toolOutputJson, toolOk).toString()
+                        buildRedactedMemoryEnvelope(call.arguments, toolOutputJson, toolOk).toString()
                     } else {
                         OnDeviceAgentHelpers.stripScreenshotBlobForSse(toolOutputJson)
                     }
@@ -534,7 +535,7 @@ class OnDeviceAgentRunner(
                         checkpointSanitizedAfter != null -> checkpointSanitizedAfter.content
                         else -> sseOutput
                     }
-                    OnDeviceRunnerSupport.emitToolEnd(emit, params.runId, params.sessionId, turn, call, toolStatus, toolOk, dur, emittedSseOutput)
+                    OnDeviceAgentEventSupport.emitToolEnd(emit, params.runId, params.sessionId, turn, call, toolStatus, toolOk, dur, emittedSseOutput)
 
                     val (cleanedForModel, screenshotAttachment) = OnDeviceAgentHelpers.extractScreenshotAttachment(toolOutputJson, call.name)
                     if (pcAccountChanged) {
@@ -595,14 +596,14 @@ class OnDeviceAgentRunner(
                 val limitMsg = "已达到单次最大执行步数（$completedTurns 步），任务尚未收尾；请发送“继续”接着执行。"
                 pendingPersist.add(SecureConfigStore.StoredSessionMessage(role = "assistant", content = limitMsg, timestampMs = System.currentTimeMillis(), entryId = "${params.runId}_limit"))
                 flushPersistedMessages()
-                OnDeviceRunnerSupport.emitRunError(emit, params.runId, params.sessionId, completedTurns, "MAX_TURNS_EXCEEDED", limitMsg)
+                OnDeviceAgentEventSupport.emitRunError(emit, params.runId, params.sessionId, completedTurns, "MAX_TURNS_EXCEEDED", limitMsg)
                 return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, completedTurns, fullAssistantReply.toString().ifBlank { limitMsg }, currentTodos, limitMsg, totalUsage())
             }
 
             val finalFlushErr = flushPersistedMessages()
             if (finalFlushErr != null) {
                 val errMsg = finalFlushErr.message?.takeIf { it.isNotBlank() } ?: "Failed to persist session messages."
-                OnDeviceRunnerSupport.emitRunError(emit, params.runId, params.sessionId, completedTurns, "SESSION_PERSIST_FAILED", errMsg)
+                OnDeviceAgentEventSupport.emitRunError(emit, params.runId, params.sessionId, completedTurns, "SESSION_PERSIST_FAILED", errMsg)
                 return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, completedTurns, fullAssistantReply.toString(), currentTodos, errMsg, totalUsage())
             }
             if (useDreams) dreams.schedule(resolvedModel)
@@ -612,9 +613,9 @@ class OnDeviceAgentRunner(
                 put("modelId", resolvedModel); put("resolvedModel", resolvedModel)
                 put("turns", completedTurns); put("turnsExecuted", completedTurns)
                 put("text", lastTurnText); put("todos", currentTodos)
-                put("usage", OnDeviceRunnerSupport.usageToJson(usageObj))
+                put("usage", OnDeviceAgentEventSupport.usageToJson(usageObj))
                 if (completedTurns > 0) {
-                    lastTurnUsage?.let { put("lastTurnUsage", OnDeviceRunnerSupport.usageToJson(it)) }
+                    lastTurnUsage?.let { put("lastTurnUsage", OnDeviceAgentEventSupport.usageToJson(it)) }
                 }
             })
             AgentRunSummary(true, params.runId, params.sessionId, resolvedModel, completedTurns, fullAssistantReply.toString(), currentTodos, usage = usageObj)
@@ -694,10 +695,46 @@ class OnDeviceAgentRunner(
 
     companion object {
         private const val LOG_TAG = "OsmatAgentRunner"
+        private const val DEFAULT_MEMORY_VIEW_ENTRYPOINT = "GET /v1/memory"
+        private val SAFE_MEMORY_ACTION_RE = Regex("^[a-zA-Z0-9_-]{1,24}$")
         const val DEFAULT_MAX_TURNS = 25
         private const val MAX_ALLOWED_TURNS = 48
         internal const val DEFAULT_REPEAT_CALL_BLOCK_THRESHOLD = 3
         internal const val READ_SESSION_POLL_REPEAT_BLOCK_THRESHOLD = 9
+
+        internal fun isRedactedMemoryEnvelopeJson(raw: String): Boolean {
+            val obj = Json.parseObjectOrNull(raw) ?: return false
+            return obj["redacted"].boolOrNull() == true &&
+                obj["name"].strOrNull()?.isNotBlank() == true &&
+                obj["view"].strOrNull()?.isNotBlank() == true
+        }
+
+        internal fun buildRedactedMemoryEnvelope(
+            arguments: JsonObject,
+            rawOutput: String? = null,
+            ok: Boolean? = null,
+        ): JsonObject {
+            val parsedOut = rawOutput?.let { Json.parseObjectOrNull(it) }
+            val rawTarget = parsedOut?.get("target").strOrNull() ?: arguments["target"].strOrNull()
+            val name = when (rawTarget?.trim()?.lowercase()) {
+                "user", "user.md" -> "USER.md"
+                else -> "MEMORY.md"
+            }
+            val rawAction = (arguments["operation"].strOrNull() ?: arguments["action"].strOrNull())?.trim().orEmpty()
+            val action = rawAction.takeIf { SAFE_MEMORY_ACTION_RE.matches(it) }?.lowercase().orEmpty()
+            val summary = when {
+                ok == null && action.isNotEmpty() -> "Private memory $action (body redacted)"
+                ok == null -> "Private memory call redacted by default"
+                action.isNotEmpty() -> "Private memory $action (${if (ok) "ok" else "failed"}, body redacted)"
+                else -> "Private memory output redacted by default"
+            }
+            return buildJsonObject {
+                put("redacted", true)
+                put("name", name)
+                put("summary", summary)
+                put("view", DEFAULT_MEMORY_VIEW_ENTRYPOINT)
+            }
+        }
 
         internal fun resolveRepeatCallBlockThreshold(toolName: String, arguments: JsonObject): Int {
             val action = (arguments["action"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()

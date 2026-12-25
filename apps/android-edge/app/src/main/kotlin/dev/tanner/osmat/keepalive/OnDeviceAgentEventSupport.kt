@@ -1,20 +1,16 @@
 package dev.tanner.osmat.keepalive
 
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /**
- * Pure SSE event emission, token usage serialization, and private memory redaction helpers
- * extracted from [OnDeviceAgentRunner] to keep each source file under the 800-line ceiling.
+ * SSE event emission and token-usage JSON formatting helpers for [OnDeviceAgentRunner].
+ * Keeps [OnDeviceAgentRunner] well within the 800-line file cap.
  *
  * Author: Tanner
  */
-internal object OnDeviceRunnerSupport {
-
-    private const val DEFAULT_MEMORY_VIEW_ENTRYPOINT = "GET /v1/memory"
-    private val SAFE_MEMORY_ACTION_RE = Regex("^[a-zA-Z0-9_-]{1,24}$")
+internal object OnDeviceAgentEventSupport {
 
     fun hasUsageMetrics(usage: PhoneDirectWireClient.AgentTokenUsage): Boolean =
         usage.inputTokens != null ||
@@ -68,7 +64,7 @@ internal object OnDeviceRunnerSupport {
         call: PhoneDirectWireClient.AgentToolCall,
     ) {
         val safeInput = if (isMemoryManageToolName(call.name)) {
-            buildRedactedMemoryEnvelope(call.arguments)
+            OnDeviceAgentRunner.buildRedactedMemoryEnvelope(call.arguments)
         } else {
             call.arguments
         }
@@ -89,8 +85,8 @@ internal object OnDeviceRunnerSupport {
         durationMs: Long,
         output: String,
     ) {
-        val safeOutput = if (isMemoryManageToolName(call.name) && !isRedactedMemoryEnvelopeJson(output)) {
-            buildRedactedMemoryEnvelope(call.arguments, output, ok).toString()
+        val safeOutput = if (isMemoryManageToolName(call.name) && !OnDeviceAgentRunner.isRedactedMemoryEnvelopeJson(output)) {
+            OnDeviceAgentRunner.buildRedactedMemoryEnvelope(call.arguments, output, ok).toString()
         } else {
             output
         }
@@ -100,39 +96,5 @@ internal object OnDeviceRunnerSupport {
             put("status", status); put("ok", ok); put("isError", !ok); put("durationMs", durationMs)
             put("output", safeOutput); put("outputPreview", safeOutput.take(600))
         })
-    }
-
-    fun isRedactedMemoryEnvelopeJson(raw: String): Boolean {
-        val obj = Json.parseObjectOrNull(raw) ?: return false
-        return obj["redacted"].boolOrNull() == true &&
-            obj["name"].strOrNull()?.isNotBlank() == true &&
-            obj["view"].strOrNull()?.isNotBlank() == true
-    }
-
-    fun buildRedactedMemoryEnvelope(
-        arguments: JsonObject,
-        rawOutput: String? = null,
-        ok: Boolean? = null,
-    ): JsonObject {
-        val parsedOut = rawOutput?.let { Json.parseObjectOrNull(it) }
-        val rawTarget = parsedOut?.get("target").strOrNull() ?: arguments["target"].strOrNull()
-        val name = when (rawTarget?.trim()?.lowercase()) {
-            "user", "user.md" -> "USER.md"
-            else -> "MEMORY.md"
-        }
-        val rawAction = (arguments["operation"].strOrNull() ?: arguments["action"].strOrNull())?.trim().orEmpty()
-        val action = rawAction.takeIf { SAFE_MEMORY_ACTION_RE.matches(it) }?.lowercase().orEmpty()
-        val summary = when {
-            ok == null && action.isNotEmpty() -> "Private memory $action (body redacted)"
-            ok == null -> "Private memory call redacted by default"
-            action.isNotEmpty() -> "Private memory $action (${if (ok) "ok" else "failed"}, body redacted)"
-            else -> "Private memory output redacted by default"
-        }
-        return buildJsonObject {
-            put("redacted", true)
-            put("name", name)
-            put("summary", summary)
-            put("view", DEFAULT_MEMORY_VIEW_ENTRYPOINT)
-        }
     }
 }
