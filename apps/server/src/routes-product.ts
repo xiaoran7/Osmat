@@ -17,9 +17,10 @@ import type { CollabRuntime } from './routes-collab.js';
 import type { CrossDeviceBridge } from './cross-device-bridge.js';
 import type { DesktopNativeBridge } from './desktop-bridge.js';
 import { JsonResponseCache } from './http-perf.js';
+import { handleAutomationRoute, type AutomationServices } from './routes-automation.js';
 import { SERVER_VERSION } from './index.js';
 import type { DovetPluginStore } from './dovet-plugin-store.js';
-import { OSMAT_FCM_CHANNEL_ID, type FcmPushService } from './fcm-push.js';
+import type { FcmPushService } from './fcm-push.js';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { invalidateMagpieDashboardCache } from './routes-magpie-plugin.js';
 import { maskSecretKey, type ProductSettings, type ProductStore } from './product-store.js';
@@ -27,6 +28,8 @@ import { handleProductSkillsRoute } from './routes-skills.js';
 import { openOsmatHomeInExplorer, resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { connectLocalIntegration, discoverLocalIntegrations } from './local-integrations.js';
 import { getOrCreateWorkspaceOps, handleProductRuntimeRoute, probeHostCapabilities } from './routes-product-runtime.js';
+import { handleLocalMcpRoute } from './routes-local-mcp.js';
+import { handleNotificationsRoute } from './routes-notifications.js';
 import {
   discoverMagpieModelsReadOnly,
   hasSameUrlOrigin,
@@ -39,7 +42,7 @@ import type { OsmatHubStore } from './store.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 import { NodeWorkspaceOperations } from './workspace-ops.js';
 
-export interface OsmatProductRouteOptions {
+export interface OsmatProductRouteOptions extends AutomationServices {
   productStore: ProductStore;
   workspace: NodeWorkspaceOperations;
   desktopBridge: DesktopNativeBridge;
@@ -247,77 +250,7 @@ export async function handleOsmatProductRoute(
     return true;
   }
 
-  if (method === 'GET' && pathname === '/v1/notifications/fcm/status') {
-    if (!options.fcmPush) {
-      sendJson(res, 200, { ok: true, configured: false, serviceAccountSource: 'none', deviceCount: 0, devices: [], channelId: OSMAT_FCM_CHANNEL_ID });
-      return true;
-    }
-    sendJson(res, 200, options.fcmPush.getPublicStatus());
-    return true;
-  }
-
-  if (method === 'POST' && pathname === '/v1/notifications/fcm/register') {
-    if (!options.fcmPush) {
-      sendJson(res, 503, { ok: false, error: 'fcm_unavailable', message: 'FCM push service is not initialized.' });
-      return true;
-    }
-    const body = await readJsonBody(req);
-    const token = typeof body.token === 'string' ? body.token : '';
-    const reg = options.fcmPush.registerDevice({
-      token,
-      deviceName: typeof body.deviceName === 'string' ? body.deviceName : undefined,
-      platform: typeof body.platform === 'string' ? body.platform : undefined,
-      appVersion: typeof body.appVersion === 'string' ? body.appVersion : undefined,
-    });
-    if (!reg.ok) {
-      sendJson(res, 400, { ok: false, error: reg.error ?? 'invalid_fcm_token', message: '无效的 Firebase 设备推送令牌。' });
-      return true;
-    }
-    sendJson(res, 200, { ok: true, device: reg.device, status: options.fcmPush.getPublicStatus() });
-    return true;
-  }
-
-  const fcmDevDeleteMatch = method === 'DELETE' ? /^\/v1\/notifications\/fcm\/devices\/([^/]+)$/.exec(pathname) : null;
-  if (fcmDevDeleteMatch) {
-    if (!options.fcmPush) {
-      sendJson(res, 503, { ok: false, error: 'fcm_unavailable', message: 'FCM push service is not initialized.' });
-      return true;
-    }
-    const deviceId = decodeURIComponent(fcmDevDeleteMatch[1]!);
-    const removed = options.fcmPush.removeDevice(deviceId);
-    sendJson(res, removed ? 200 : 404, { ok: removed, removed, status: options.fcmPush.getPublicStatus() });
-    return true;
-  }
-
-  if (method === 'POST' && (pathname === '/v1/notifications/fcm/test' || pathname === '/v1/notifications/fcm/send')) {
-    if (!options.fcmPush) {
-      sendJson(res, 503, { ok: false, error: 'fcm_unavailable', message: 'FCM push service is not initialized.' });
-      return true;
-    }
-    const body = await readJsonBody(req);
-    const isTest = pathname.endsWith('/test');
-    const title = typeof body.title === 'string' && body.title.trim()
-      ? body.title.trim()
-      : (isTest ? 'Osmat 推送测试' : 'Osmat');
-    const msgBody = typeof body.body === 'string' && body.body.trim()
-      ? body.body.trim()
-      : (isTest ? 'Firebase Cloud Messaging 推送通道已就绪（非驻留微信式提醒）。' : '');
-    const type = body.type === 'reply' || body.type === 'approval' || body.type === 'cancel_approval' || body.type === 'test' || body.type === 'alert'
-      ? body.type
-      : (isTest ? 'test' : 'alert');
-    const outcome = await options.fcmPush.sendNotification({
-      title,
-      body: msgBody,
-      type,
-      sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
-      runId: typeof body.runId === 'string' ? body.runId : undefined,
-      approvalId: typeof body.approvalId === 'string' ? body.approvalId : undefined,
-      deviceId: typeof body.deviceId === 'string' ? body.deviceId : undefined,
-      suppressWhenPcActive: !isTest && body.suppressWhenPcActive === true,
-    });
-    sendJson(res, outcome.ok ? 200 : 400, outcome);
-    return true;
-  }
+  if (await handleNotificationsRoute(req, res, pathname, method, options.fcmPush)) return true;
 
   if (method === 'POST' && pathname === '/v1/models/probe') {
     const body = await readJsonBody(req);
@@ -716,9 +649,9 @@ export async function handleOsmatProductRoute(
     return true;
   }
 
-  if (await handleProductSkillsRoute(req, res, reqUrl, options)) {
-    return true;
-  }
+  if (await handleAutomationRoute(req, res, pathname, method, options)) return true;
+  if (await handleLocalMcpRoute(req, res, reqUrl, options)) return true;
+  if (await handleProductSkillsRoute(req, res, reqUrl, options)) return true;
 
   return handleProductRuntimeRoute(req, res, pathname, method, store, options);
 }
