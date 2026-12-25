@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `server-hub` 与 `android-standalone` 模式下远端新建对话（`createProductSession`）及 Android 分支（`branchProductSession`）失败时静默回退写入浏览器 `localStorage` 产生幽灵会话的问题：远端 `POST` 失败改为快速返回 `null`，`createNewSession` 与 `sendPrompt` 展示连接失败提示并保留欢迎页草稿、引用与图片附件，纯 `browser-local` 模式保持不变。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

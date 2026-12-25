@@ -95,6 +95,10 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
       harnessMode: opts?.harnessMode ?? harnessMode,
       executionPlane: opts?.executionPlane ?? executionPlane,
     });
+    if (!created) {
+      pushToast('新建对话失败，请检查服务连接');
+      return null;
+    }
     deletedSessionIdsRef.current.delete(created.sessionId);
     if (!activeSessionIdRef.current) {
       if (quotesByScopeRef.current[WELCOME_ATTACHMENT_SCOPE]?.length) {
@@ -112,7 +116,7 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     selectedWorkspacePath, selectedAgentId, strengthProfile, selectedModelId, effortLevel,
     harnessMode, executionPlane, deletedSessionIdsRef, activeSessionIdRef, quotesByScopeRef,
     imagesByScopeRef, setQuotesByScope, setImagesByScope, setSessions, setActiveSessionId,
-    setActivePageState, setDrawerOpen, sendPromptRef,
+    setActivePageState, setDrawerOpen, sendPromptRef, pushToast,
   ]);
 
   const renameSession = useCallback(async (id: string, title: string) => {
