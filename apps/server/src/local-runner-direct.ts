@@ -565,6 +565,10 @@ export class LocalOsmatRunnerDirectClient {
     if (res.status === 499 || signal?.aborted) return clientAbortedHttpResult(false);
     if (!res.ok || !res.json) return { handled: false, status: res.status || 502, body: {} };
     const localId = status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID;
+    const unwrapped = unwrapDaemonResult(res.json);
+    if (Array.isArray(unwrapped?.events)) {
+      this.receiptBuffer.ingestRawEventReceipts(localId, unwrapped.events, hubSessionId);
+    }
     const translated = translateLocalEventsResponse(res.json, localId, afterCursor, clampedLimit, hubSessionId);
     if (translated.body.snapshot_required === true) {
       this.invalidateSnapshotCaches();
@@ -694,6 +698,21 @@ export class LocalOsmatRunnerDirectClient {
     if (!light) return { handled: false, status: 503, body: {} };
     const binding = light.sessions.find((s) => String(s.hub_session_id ?? '') === hubSessionId) ?? null;
     if (!binding) return { handled: false, status: 404, body: {} };
+    if (this.receiptBuffer.hasPendingIndeterminate(light.runnerId, hubSessionId)) {
+      const eventsRes = await this.requestLocalApi(
+        light.port,
+        'GET',
+        '/api/events?after=0&limit=200',
+        undefined,
+        3_000,
+      );
+      if (eventsRes.ok && eventsRes.json) {
+        const unwrapped = unwrapDaemonResult(eventsRes.json);
+        if (Array.isArray(unwrapped?.events)) {
+          this.receiptBuffer.ingestRawEventReceipts(light.runnerId, unwrapped.events, hubSessionId);
+        }
+      }
+    }
     return {
       handled: true,
       status: 200,

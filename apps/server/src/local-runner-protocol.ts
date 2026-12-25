@@ -26,6 +26,18 @@ export interface LocalFallbackEventFrame {
   payload: Record<string, unknown>;
 }
 
+export type LocalReceiptStatus = 'accepted' | 'rejected' | 'indeterminate';
+
+export interface ExtractedRawEventReceipt {
+  client_cmd_id: string;
+  hub_session_id: string;
+  status: LocalReceiptStatus;
+  code?: string;
+  message?: string;
+  error?: string;
+  receipt: Record<string, unknown>;
+}
+
 export const LOCAL_UNBOUND_RUNNER_ID = 'local-osmat-runner';
 
 const PRE_DELIVERY_LOCAL_ERROR_CODES = new Set([
@@ -50,6 +62,37 @@ export function syntheticRunnerUnavailableResult(): LocalDirectHttpResult {
 
 export function isHostGenerationMismatchCode(code: string | null | undefined): boolean {
   return code === 'host_generation_mismatch' || code === 'stale_host_generation';
+}
+
+function normalizeReceiptStatus(raw: unknown): LocalReceiptStatus | null {
+  if (raw === 'accepted' || raw === 'rejected' || raw === 'indeterminate') return raw;
+  return null;
+}
+
+function trimNonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+export function extractLocalRejectedError(rawJson: unknown): {
+  code: string;
+  message?: string;
+} {
+  const envelope = asObj(rawJson);
+  const unwrapped = unwrapDaemonResult(rawJson);
+  const nestedError = asObj(envelope?.error) ?? asObj(unwrapped?.error);
+  const code =
+    trimNonEmptyString(envelope?.code) ??
+    trimNonEmptyString(envelope?.error) ??
+    trimNonEmptyString(unwrapped?.code) ??
+    trimNonEmptyString(unwrapped?.error) ??
+    trimNonEmptyString(nestedError?.code) ??
+    trimNonEmptyString(nestedError?.error) ??
+    'local_runner_rejected';
+  const message =
+    trimNonEmptyString(envelope?.message) ??
+    trimNonEmptyString(unwrapped?.message) ??
+    trimNonEmptyString(nestedError?.message);
+  return { code, ...(message ? { message } : {}) };
 }
 
 export function translateLocalExecuteResponse(
@@ -131,12 +174,19 @@ export function translateLocalExecuteResponse(
       };
     }
     if (res.status >= 400 && res.status < 500) {
-      const mismatch = res.status === 409;
+      const { code, message } = extractLocalRejectedError(res.json);
+      const mismatch = res.status === 409 || isHostGenerationMismatchCode(code);
       return {
         result: {
           handled: true,
           status: res.status,
-          body: { ok: false, local_direct: true, error: 'local_runner_rejected' },
+          body: {
+            ok: false,
+            local_direct: true,
+            error: code,
+            ...(code !== 'local_runner_rejected' ? { code } : {}),
+            ...(message ? { message } : {}),
+          },
         },
         invalidateRunnerStatus: mismatch,
         invalidateSnapshots: mismatch,
@@ -348,4 +398,38 @@ export function mapLocalFallbackEventFrames(
     }
     return [];
   });
+}
+
+export function extractReceiptsFromRawEvents(
+  rawEvents: unknown[],
+  hubSessionId?: string,
+): ExtractedRawEventReceipt[] {
+  const cleanHub = hubSessionId?.trim() || '';
+  const out: ExtractedRawEventReceipt[] = [];
+  for (const raw of rawEvents) {
+    const item = asObj(raw);
+    const payload = asObj(item?.payload);
+    if (!payload || payload.type !== 'receipt') continue;
+    const receipt = asObj(payload.receipt);
+    if (!receipt) continue;
+    const clientCmdId = trimNonEmptyString(receipt.client_cmd_id);
+    if (!clientCmdId) continue;
+    const recHub = extractFrameHubSessionId(payload);
+    if (cleanHub && recHub && recHub !== cleanHub) continue;
+    const status = normalizeReceiptStatus(receipt.status);
+    if (!status) continue;
+    const code = trimNonEmptyString(receipt.code);
+    const message = trimNonEmptyString(receipt.message);
+    const error = trimNonEmptyString(receipt.error);
+    out.push({
+      client_cmd_id: clientCmdId,
+      hub_session_id: recHub || cleanHub,
+      status,
+      ...(code ? { code } : {}),
+      ...(message ? { message } : {}),
+      ...(error ? { error } : {}),
+      receipt,
+    });
+  }
+  return out;
 }
