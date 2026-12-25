@@ -269,7 +269,9 @@ export class TeamService {
         this.append(team, 'system', `${member.name} 运行失败：${result.error ?? '未知错误'}`, member.role === 'worker' ? [COORDINATOR] : [], 'error');
       } else if (this.stateOf(member) === 'running') {
         member.state = 'idle';
-        const reported = team.posts.some((post) => post.seq > before && post.from === member.name && post.to.length > 0);
+        // `to` also holds the coordinator for unaddressed notes, so an explicit mention of it is read from the text.
+        const reported = team.posts.some((post) => post.seq > before && post.from === member.name
+          && (post.kind === 'done' || post.to.some((name) => name !== COORDINATOR) || this.mentions(team, post.text).includes(COORDINATOR)));
         if (member.role === 'worker' && !reported) this.append(team, 'system', `${member.name}: ${(result.reply ?? '运行结束，没有留下回复。').slice(0, MAX_POST_CHARS)}`, [COORDINATOR], 'result');
       }
     }
