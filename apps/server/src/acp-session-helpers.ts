@@ -283,6 +283,95 @@ export function redactAcpHistoryItems(items: AcpHistoryItem[]): AcpHistoryItem[]
   return items.map(redactAcpHistoryItem);
 }
 
+export function isVisibleAcpMessageEntry(
+  entry: Pick<SessionTreeEntry, 'kind' | 'toolStatus'> & { role?: string },
+): boolean {
+  const role = (entry.kind as string) === 'message' ? entry.role : entry.kind;
+  if (role !== 'user' && role !== 'assistant') return false;
+  if (entry.toolStatus === 'blocked') return false;
+  if (role === 'assistant' && entry.toolStatus === 'failed') return false;
+  return true;
+}
+
+/**
+ * Generates the self-contained zero-dependency JS history visibility & projection helpers
+ * embedded into the standalone ACP plugin bridge (`index.mjs`), mirroring
+ * `isVisibleAcpMessageEntry` and `appendLoopEntriesToAcpHistory`.
+ */
+export function buildAcpBridgeHistoryFilterSnippet(): string {
+  return `function isVisibleAcpMessageEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  const role = entry.kind === 'message' ? entry.role : entry.kind;
+  if (role !== 'user' && role !== 'assistant') return false;
+  if (entry.toolStatus === 'blocked') return false;
+  if (role === 'assistant' && entry.toolStatus === 'failed') return false;
+  return true;
+}
+
+function normalizeHistoryStatus(status, isError) {
+  if (isError === true) return 'failed';
+  const s = typeof status === 'string' ? status.trim().toLowerCase() : '';
+  if (s === 'failed' || s === 'blocked' || s === 'error') return 'failed';
+  if (s === 'running' || s === 'in_progress' || s === 'pending') return 'running';
+  return 'completed';
+}
+
+function formatToolEntryContent(entry) {
+  const rawContent = typeof entry?.content === 'string' ? entry.content : '';
+  if (entry?.kind === 'tool_call' && !rawContent.trim() && entry?.toolInput !== undefined) {
+    const serialized = typeof entry.toolInput === 'string' ? entry.toolInput : JSON.stringify(entry.toolInput);
+    return formatToolContentForAcp(entry.toolName, serialized);
+  }
+  return formatToolContentForAcp(entry?.toolName, rawContent);
+}
+
+function projectEntriesToAcpHistory(entries) {
+  const items = [];
+  for (const entry of entries) {
+    if (!entry) continue;
+    const role = entry.kind === 'message' ? entry.role : entry.kind;
+    if (role === 'user' || role === 'assistant') {
+      if (!isVisibleAcpMessageEntry(entry)) continue;
+      if (role === 'assistant' && typeof entry.thinking === 'string' && entry.thinking) {
+        items.push({
+          ...(typeof entry.id === 'string' && entry.id ? { id: entry.id + '_th' } : {}),
+          role: 'assistant',
+          kind: 'thinking',
+          text: entry.thinking,
+          content: entry.thinking,
+          status: 'completed',
+        });
+      }
+      if (entry.content) {
+        items.push({
+          ...(typeof entry.id === 'string' && entry.id ? { id: entry.id } : {}),
+          role,
+          kind: 'message',
+          text: entry.content,
+          content: entry.content,
+          status: 'completed',
+        });
+      }
+    } else if (entry.kind === 'tool_call' || entry.kind === 'tool_result') {
+      const text = formatToolEntryContent(entry);
+      const toolLabel = entry.toolName || 'tool';
+      items.push({
+        ...(typeof entry.id === 'string' && entry.id ? { id: entry.id } : {}),
+        role: 'tool',
+        kind: 'tool',
+        label: toolLabel,
+        title: toolLabel,
+        toolName: entry.toolName,
+        text,
+        content: text,
+        status: normalizeHistoryStatus(entry.toolStatus, entry.isError),
+      });
+    }
+  }
+  return items;
+}`;
+}
+
 export function appendLoopEntriesToAcpHistory(params: {
   history: AcpHistoryItem[];
   entries: SessionTreeEntry[];
@@ -292,6 +381,7 @@ export function appendLoopEntriesToAcpHistory(params: {
   const { history, entries, resolvedMode, fallbackModelId } = params;
   for (const entry of entries) {
     if (entry.kind === 'assistant') {
+      if (!isVisibleAcpMessageEntry(entry)) continue;
       if (entry.thinking) {
         history.push({
           id: `${entry.id}_th`,
