@@ -24,8 +24,9 @@ use host_runtime::{
 };
 use single_instance::{
     load_or_create_instance_token, notify_single_instance_handoff_failed,
-    send_single_instance_command_with_ack_retry, should_notify_handoff_failure,
-    SingleInstanceServer, SINGLE_INSTANCE_PORT,
+    register_active_single_instance_server, send_single_instance_command_with_ack_retry,
+    should_notify_handoff_failure, shutdown_active_single_instance_server, SingleInstanceServer,
+    SINGLE_INSTANCE_PORT,
 };
 use runner_runtime::{
     ensure_osmat_runner_online_if_enabled, get_launch_at_login, get_osmat_runner_status,
@@ -33,18 +34,16 @@ use runner_runtime::{
     stop_managed_runner, stop_osmat_runner_interactive, takeover_legacy_runner,
     LegacyMigrationOutcome, OsmatRunnerStatus, RunnerActionOutcome,
 };
-use tray_and_selftest::{setup_tray_icon, spawn_self_test_runner};
+use tray_and_selftest::{parse_launch_options, setup_tray_icon, spawn_self_test_runner};
 use osmat_win_driver::{
     build_doctor_report, capture_window_printwindow, init_per_monitor_dpi_v2, inspect_window_uia,
     list_desktop_windows, DesktopHostDoctorReport, DesktopPrintWindowResult,
     DesktopUiaInspectionResult, FloorJobVerificationResult, LiveDesktopWindowInfo,
 };
-use std::env;
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -74,20 +73,13 @@ fn window_create_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-#[derive(Debug, Clone)]
-struct HostLaunchOptions {
-    headless_tray: bool,
-    quit_running: bool,
-    self_test_out: Option<PathBuf>,
-    self_test_stdout: bool,
-}
-
 pub(crate) fn mark_quit_requested() {
     QUIT_REQUESTED.store(true, Ordering::SeqCst);
 }
 
 pub(crate) fn request_app_quit(app: &AppHandle) {
     mark_quit_requested();
+    shutdown_active_single_instance_server();
     if QUIT_CLEANUP_STARTED
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -104,33 +96,6 @@ pub(crate) fn request_app_quit(app: &AppHandle) {
         QUIT_CLEANUP_DONE.store(true, Ordering::SeqCst);
         handle.exit(0);
     });
-}
-
-fn parse_launch_options() -> HostLaunchOptions {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let mut opts = HostLaunchOptions {
-        headless_tray: false,
-        quit_running: false,
-        self_test_out: None,
-        self_test_stdout: false,
-    };
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--headless-tray" => opts.headless_tray = true,
-            "--quit" => opts.quit_running = true,
-            "--self-test-json" => opts.self_test_stdout = true,
-            "--self-test-out" => {
-                i += 1;
-                if let Some(p) = args.get(i) {
-                    opts.self_test_out = Some(PathBuf::from(p));
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    opts
 }
 
 fn uncloak_and_reveal_main(app: &AppHandle, expected_gen: u64, activate_focus: bool) -> bool {
@@ -174,7 +139,13 @@ fn uncloak_and_reveal_main(app: &AppHandle, expected_gen: u64, activate_focus: b
 }
 
 pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Result<bool, String> {
+    if QUIT_REQUESTED.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
     let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if QUIT_REQUESTED.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
     let _ = init_theme_preference();
     if app.get_webview_window("main").is_some() {
         if let ExistingWindowAction::RevealNow {
@@ -268,8 +239,11 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(FALLBACK_UNCLOAK_TIMEOUT_MS));
         let _g = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(claim) = window_lifecycle::claim_initial_reveal(Some(gen)) {
-            let _ = uncloak_and_reveal_main(&fallback_handle, claim.generation, claim.activate_focus);
+        if !QUIT_REQUESTED.load(Ordering::SeqCst) {
+            if let Some(claim) = window_lifecycle::claim_initial_reveal(Some(gen)) {
+                let _ =
+                    uncloak_and_reveal_main(&fallback_handle, claim.generation, claim.activate_focus);
+            }
         }
     });
 
@@ -322,8 +296,10 @@ async fn osmat_first_frame_ready(
         let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
         let next = seq.unwrap_or_else(|| FIRST_FRAME_SEQ.fetch_add(1, Ordering::SeqCst) + 1);
         FIRST_FRAME_SEQ.store(next, Ordering::SeqCst);
-        if let Some(claim) = window_lifecycle::claim_initial_reveal(window_gen) {
-            let _ = uncloak_and_reveal_main(&app, claim.generation, claim.activate_focus);
+        if !QUIT_REQUESTED.load(Ordering::SeqCst) {
+            if let Some(claim) = window_lifecycle::claim_initial_reveal(window_gen) {
+                let _ = uncloak_and_reveal_main(&app, claim.generation, claim.activate_focus);
+            }
         }
         next
     })
@@ -580,7 +556,9 @@ pub fn run_desktop_host() {
         match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], SINGLE_INSTANCE_PORT))) {
             Ok(listener) => {
                 let token = load_or_create_instance_token();
-                Some(SingleInstanceServer::start(listener, token))
+                let server = Arc::new(SingleInstanceServer::start(listener, token));
+                register_active_single_instance_server(Arc::clone(&server));
+                Some(server)
             }
             Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
                 let handed_off = if opts.headless_tray {
@@ -763,16 +741,20 @@ pub fn run_desktop_host() {
             ) {
                 window_lifecycle::ExitRequestedAction::PreventExit => api.prevent_exit(),
                 window_lifecycle::ExitRequestedAction::RunCleanupAndAllowExit => {
+                    shutdown_active_single_instance_server();
                     power_wake::unregister_system_power_listener();
                     stop_managed_runner();
                     stop_managed_hub_child();
                     power_wake::notify_watchdog_wake();
                     QUIT_CLEANUP_DONE.store(true, Ordering::SeqCst);
                 }
-                window_lifecycle::ExitRequestedAction::AllowExit => {}
+                window_lifecycle::ExitRequestedAction::AllowExit => {
+                    shutdown_active_single_instance_server();
+                }
             }
         }
         RunEvent::Exit => {
+            shutdown_active_single_instance_server();
             power_wake::unregister_system_power_listener();
             if !QUIT_CLEANUP_STARTED.swap(true, Ordering::SeqCst) {
                 stop_managed_runner();

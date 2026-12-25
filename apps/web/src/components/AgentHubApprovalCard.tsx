@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { RemotePendingApproval, RemoteSessionInfo } from '../lib/agenthubRemoteClient';
-import { interventionKey } from '../state/agentHubFsm';
+import { approvalAttemptKey } from '../state/agentHubFsm';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { IconCheck, IconClose, IconShieldKey } from './Icons';
 import { ScrollableCodeRegion } from './ScrollableCodeRegion';
@@ -10,8 +10,15 @@ type FeedbackStatus = 'submitting' | 'pending' | 'confirmed' | 'already_resolved
 type ApprovalDecision = RemotePendingApproval['decision'];
 type Feedback = { choice: Choice; status: FeedbackStatus; baseDecision?: ApprovalDecision };
 
+function isSameApprovalDecision(a: ApprovalDecision, b: ApprovalDecision): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.approved !== b.approved || a.status !== b.status) return false;
+  return Boolean(a.clientCmdId && b.clientCmdId && a.clientCmdId === b.clientCmdId);
+}
+
 function resolveApprovalCardStatus(feedback: Feedback | null, decision: ApprovalDecision): FeedbackStatus | undefined {
-  if (feedback?.status === 'pending' && decision && decision !== feedback.baseDecision && decision.status === 'failed') {
+  if (feedback?.status === 'pending' && decision && !isSameApprovalDecision(decision, feedback.baseDecision) && decision.status === 'failed') {
     return 'failed';
   }
   return feedback?.status ?? decision?.status;
@@ -31,7 +38,7 @@ export function AgentHubApprovalCard({ approval, session, agentHub, isEn, busy: 
   const supersededFailure = feedback?.status === 'pending' && status === 'failed';
   const choice = (supersededFailure ? undefined : feedback?.choice) ?? (decision?.approved ? 'allow' : 'decline');
   const busy = externalBusy || status === 'submitting' || agentHub.cmdBusy ||
-    agentHub.resolvingIds.has(interventionKey(session.runnerId, approval.hubSessionId, approval.approvalId));
+    agentHub.resolvingIds.has(approvalAttemptKey(session.runnerId, approval));
   const offline = !agentHub.browserOnline || !session.online;
   const stale = Boolean((session.currentTurnId && approval.turnId && session.currentTurnId !== approval.turnId) ||
     (approval.hostGeneration && session.hostGeneration && approval.hostGeneration !== session.hostGeneration));

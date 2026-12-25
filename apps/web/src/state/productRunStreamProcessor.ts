@@ -159,6 +159,7 @@ export function mergeCompiledPromptEvent(
 }
 
 export interface StreamEventProcessorDeps {
+  activeSessionIdRef?: MutableRefObject<string>;
   liveEntriesRef: MutableRefObject<SessionTreeEntry[]>;
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
   streamingRunRef: MutableRefObject<ActiveStreamingRun | null>;
@@ -192,7 +193,7 @@ export function createRunStreamEventProcessor(
   ctx: StreamEventProcessorContext,
 ) {
   const {
-    liveEntriesRef, sessionsRef, streamingRunRef, runEpochRef, manualAbortedRef,
+    activeSessionIdRef, liveEntriesRef, sessionsRef, streamingRunRef, runEpochRef, manualAbortedRef,
     deletedSessionIdsRef, setSessions, setStreamingRun, setLastRunAborted,
     setCheckpoints, setCompiledPrompt, setPendingApproval, setPendingApprovals, pushToast, onOpenModelSettings, getLocale,
   } = deps;
@@ -302,13 +303,15 @@ export function createRunStreamEventProcessor(
     } else if (ev.type === 'turn_start') {
       if (ev.turn > 1) flushCompletedAssistantSegment();
     } else if (ev.type === 'prompt_compiled') {
-      setCompiledPrompt((prev) =>
-        mergeCompiledPromptEvent(prev, ev.prompt, {
-          sessionId: ctx.sid,
-          runId: effectiveRunId,
-          scopeKey: ctx.promptScopeKey,
-        }),
-      );
+      if (!activeSessionIdRef || ctx.sid === activeSessionIdRef.current) {
+        setCompiledPrompt((prev) =>
+          mergeCompiledPromptEvent(prev, ev.prompt, {
+            sessionId: ctx.sid,
+            runId: effectiveRunId,
+            scopeKey: ctx.promptScopeKey,
+          }),
+        );
+      }
     } else if (ev.type === 'thinking_delta') {
       accThinking += ev.delta;
       scheduleStreamDelta();

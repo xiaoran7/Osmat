@@ -37,6 +37,7 @@ import type { OsmatHubStore } from './store.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 
 const LOCAL_FALLBACK_CLOUD_TIMEOUT_MS = 2_500;
+const READ_ONLY_DESKTOP_ACTIONS = new Set(['capture', 'screen_info', 'list_windows', 'clipboard_get']);
 
 function sendSyntheticRunnerUnavailable(res: ServerResponse): true {
   const unavailable = syntheticRunnerUnavailableResult();
@@ -688,8 +689,24 @@ export async function handleEmbeddedAgentHubRoute(
     if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
       const queueRequest = method === 'POST' && /^\/v3\/remote\/sessions\/[^/]+\/[^/]+\/queue$/.test(safePath);
       const body = await readJsonBody(req, 30_000, queueRequest ? MAX_REMOTE_COMMAND_BYTES : undefined);
+      const extraHeaders = safePath.endsWith('/desktop') ? { 'x-osmat-no-compress': '1' } : undefined;
+      const isReadOnlyDesktopPost =
+        method === 'POST' &&
+        /^\/v3\/remote\/runners\/[^/]+\/desktop$/.test(safePath) &&
+        typeof body.action === 'string' &&
+        READ_ONLY_DESKTOP_ACTIONS.has(body.action);
+      if (isReadOnlyDesktopPost) {
+        return withClientAbort(res, async (signal) => {
+          if (signal.aborted) return true;
+          const proxied = await agentHubClient.proxyJson(method, `${safePath}${forwardSearch}`, body, { signal });
+          if (!res.writableEnded && !res.destroyed && !signal.aborted) {
+            sendJson(res, proxied.status, proxied.body, mergeProxyHeaders(proxied, extraHeaders));
+          }
+          return true;
+        });
+      }
       const proxied = await agentHubClient.proxyJson(method, `${safePath}${forwardSearch}`, body);
-      sendJson(res, proxied.status, proxied.body, mergeProxyHeaders(proxied, safePath.endsWith('/desktop') ? { 'x-osmat-no-compress': '1' } : undefined));
+      if (!res.writableEnded) sendJson(res, proxied.status, proxied.body, mergeProxyHeaders(proxied, extraHeaders));
       return true;
     }
     sendJson(res, 405, { ok: false, error: 'method_not_allowed' });

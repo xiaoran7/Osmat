@@ -52,7 +52,7 @@ import { rememberSentImages } from './remotePromptImages';
 import type { createIdempotencyGuard } from '../utils/experienceContinuity';
 import type { createTimerBag } from './ephemeralStores';
 import {
-  applyBindingUpdatesToSessions, interventionKey, questionAttemptKey, removeApprovalFromMap, removeQuestion, remoteUserKey,
+  applyBindingUpdatesToSessions, approvalAttemptKey, clearApprovalCommandAttempts, questionAttemptKey, rememberApprovalCommandAttempt, removeApproval, removeQuestion, remoteUserKey,
   transitionControlFsm,
   type AgentHubControlPhase,
   type GlobalRemoteApproval,
@@ -160,6 +160,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     retryingPromptIdsRef.current.clear();
     sendingPromptSessionsRef.current.clear();
     approvalCmdIdsRef.current.clear();
+    clearApprovalCommandAttempts();
     clearAllQuestionDrafts();
     if (candidateCmdIdsRef.current.size > 0) {
       sessionsRef.current = prunePendingCandidateSessions(sessionsRef.current, candidateCmdIdsRef.current);
@@ -668,11 +669,12 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         void refreshSnapshot({ silent: true, forceHello: true });
         return false;
       }
-      const key = interventionKey(rid, approval.hubSessionId, approval.approvalId);
+      const key = approvalAttemptKey(rid, approval);
       const guardKey = `approval:${key}`;
       if (!idempotencyRef.current.tryAcquire(guardKey)) return false;
 
       const clientCmdId = getOrCreateApprovalCmdId(approvalCmdIdsRef.current, key, approved, makeClientCmdId);
+      rememberApprovalCommandAttempt(clientCmdId, { runnerId: rid, hubSessionId: approval.hubSessionId, approvalId: approval.approvalId, hostGeneration: hostGen, turnId: approval.turnId });
       setResolvingIds((prev) => new Set(prev).add(key));
       const epoch = activeConnectionEpochRef.current;
       let succeeded = false;
@@ -691,7 +693,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         succeeded = settled.succeeded;
         triggerTactileFeedback(settled.tactile);
         if (settled.removeApproval) {
-          setGlobalApprovals((prev) => removeApprovalFromMap(prev, key, rid, approval.hubSessionId, approval.turnId));
+          setGlobalApprovals((prev) => removeApproval(prev, rid, approval.approvalId, (a) => approvalAttemptKey(rid, a) === key));
         }
         if (settled.toast) onToastRef.current(settled.toast);
         return settled.outcome;
