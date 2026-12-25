@@ -397,6 +397,13 @@ export function syncRemoteArchives(
   return flushArchiveChanges();
 }
 
+export function resetArchiveCapabilities(): void {
+  if (capabilityByScope.size === 0 && unsupportedNotifiedScopes.size === 0) return;
+  capabilityByScope.clear();
+  unsupportedNotifiedScopes.clear();
+  refreshCapabilitySnapshot(true);
+}
+
 export function disconnectArchiveSync(): void {
   const prevCapKey = activeCapabilityKey();
   if (prevCapKey) {

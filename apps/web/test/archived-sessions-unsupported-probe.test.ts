@@ -7,6 +7,7 @@
  * Author: Tanner
  */
 import { beforeEach, describe, expect, it } from 'vitest';
+import { clearPlatformTenantCaches } from '../src/lib/platformCacheReset';
 import {
   disconnectArchiveSync,
   flushArchiveChanges,
@@ -389,5 +390,57 @@ describe('archivedSessionsStore — unsupported gateway endpoint probing', () =>
     expect(gwBAttempt).toBe(2);
     expect([...readArchivedRemoteSessionKeys()]).toEqual(['h:runner-1:s1']);
     expect(JSON.parse(localStorage.getItem(`osmat.archivedRemoteSessions.v1.${scopeS}.pending`) || '{}')).toEqual({});
+  });
+
+  it('clears cached unsupported archive scopes for non-active accounts on clearPlatformTenantCaches()', async () => {
+    const origin = 'https://gw.example.com';
+    const runners = [{ id: 'r1' }];
+    const warnings: Array<ArchiveFailureKind | undefined> = [];
+    let legacyCalls = 0;
+    const sendUnsupported = async () => {
+      legacyCalls += 1;
+      throw Object.assign(new Error('HTTP_404'), { status: 404, code: 'HTTP_404' });
+    };
+    const syncedScopes: string[] = [];
+    const sendOk = async (sc: string, changes: Record<string, boolean>) => {
+      syncedScopes.push(sc);
+      return { scope: sc, revision: 1, keys: Object.keys(changes).filter((k) => changes[k]) };
+    };
+
+    // 1. Account A hits unsupported on origin, then user switches to Account B (making B the active scope).
+    await syncRemoteArchives({ scope: 'acct-alice', revision: 0, keys: [] }, runners, sendUnsupported, (k) => warnings.push(k), origin);
+    writeArchivedRemoteSessionKeys(new Set(['p:r1:a1']));
+    await Promise.resolve();
+    expect(getArchiveSyncCapability().status).toBe('unsupported');
+    expect(warnings).toEqual(['unsupported']);
+
+    await syncRemoteArchives({ scope: 'acct-bob', revision: 0, keys: [] }, runners, sendOk, undefined, origin);
+    writeArchivedRemoteSessionKeys(new Set(['p:r1:b1']));
+    await Promise.resolve();
+    expect(getArchiveSyncCapability().status).toBe('supported');
+
+    // 2. Full tenant reset clears non-active Account A's cached unsupported capability as well.
+    clearPlatformTenantCaches();
+
+    // 3. Re-login to Account A on an upgraded gateway probes and syncs on the first call.
+    await syncRemoteArchives({ scope: 'acct-alice', revision: 0, keys: [] }, runners, sendOk, undefined, origin);
+    expect(getArchiveSyncCapability().status).toBe('unknown');
+    expect(getArchiveSyncCapability().localOnly).toBe(false);
+    writeArchivedRemoteSessionKeys(new Set(['p:r1:a2']));
+    await Promise.resolve();
+    expect(getArchiveSyncCapability().status).toBe('supported');
+    expect(syncedScopes).toEqual(['acct-bob', 'acct-alice']);
+
+    // 4. After another tenant reset against a genuinely legacy gateway, it downgrades cleanly and notifies once without looping.
+    clearPlatformTenantCaches();
+    warnings.length = 0;
+    legacyCalls = 0;
+    await syncRemoteArchives({ scope: 'acct-alice', revision: 0, keys: [] }, runners, sendUnsupported, (k) => warnings.push(k), origin);
+    writeArchivedRemoteSessionKeys(new Set(['p:r1:a3']));
+    await Promise.resolve();
+    expect(await syncRemoteArchives({ scope: 'acct-alice', revision: 0, keys: [] }, runners, sendUnsupported, (k) => warnings.push(k), origin)).toBe('unsupported');
+    expect(legacyCalls).toBe(1);
+    expect(warnings).toEqual(['unsupported']);
+    expect(getArchiveSyncCapability()).toMatchObject({ status: 'unsupported', localOnly: true });
   });
 });

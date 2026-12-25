@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复平台租户缓存清理（`clearPlatformTenantCaches`）未重置草稿同步、远端 Composer 偏好同步与非活跃账号归档同步能力缓存的问题：在 `apps/web/src/state/archivedSessionsStore.ts` 新增 `resetArchiveCapabilities()` 清空全部作用域的 `capabilityByScope` 与 `unsupportedNotifiedScopes`，并在 `apps/web/src/lib/platformCacheReset.ts` 同步调用 `resetArchiveCapabilities()`、`resetDraftEndpointCapabilities()` 与 `resetRemoteComposerCapabilities()`，使登出、切换账号或重登已升级网关时无需刷新页面即可重新探测并恢复同步，补充回归测试（`apps/web/test/archived-sessions-unsupported-probe.test.ts`、`apps/web/test/remote-preferences-and-draft-sync.test.ts`）。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
