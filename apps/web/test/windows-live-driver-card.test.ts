@@ -19,7 +19,9 @@ import type {
 
 const hookState = vi.hoisted(() => ({
   slots: [] as unknown[],
+  refs: [] as Array<{ current: unknown }>,
   cursor: 0,
+  refCursor: 0,
   idCounter: 0,
   effects: [] as Array<() => void>,
 }));
@@ -39,6 +41,13 @@ vi.mock('react', async () => {
           : next;
       };
       return [hookState.slots[idx] as T, setState] as const;
+    },
+    useRef: <T,>(initial: T) => {
+      const idx = hookState.refCursor++;
+      if (!(idx in hookState.refs)) {
+        hookState.refs[idx] = { current: initial };
+      }
+      return hookState.refs[idx] as { current: T };
     },
     useCallback: <T extends (...args: never[]) => unknown>(fn: T) => fn,
     useEffect: (effect: () => void) => {
@@ -129,12 +138,15 @@ function findButtonByText(node: ReactNode, label: string): ReactElement<{ onClic
 
 function renderCard(): { tree: ReactElement; html: string } {
   hookState.cursor = 0;
+  hookState.refCursor = 0;
   hookState.idCounter = 0;
   hookState.effects = [];
   const tree = WindowsLiveDriverCard({ hostPlatform: 'win32' });
   const savedCursor = hookState.cursor;
+  const savedRefCursor = hookState.refCursor;
   const html = renderToStaticMarkup(tree);
   hookState.cursor = savedCursor;
+  hookState.refCursor = savedRefCursor;
   return { tree, html };
 }
 
@@ -151,7 +163,9 @@ async function clickButton(tree: ReactElement, label: string): Promise<void> {
 
 beforeEach(() => {
   hookState.slots = [];
+  hookState.refs = [];
   hookState.cursor = 0;
+  hookState.refCursor = 0;
   hookState.idCounter = 0;
   hookState.effects = [];
   (globalThis as { window?: unknown }).window = {
@@ -506,15 +520,19 @@ describe('WindowsLiveDriverCard receipt ok-gating and stale receipt clearing', (
     expect(view.html).not.toContain('后台截图 · notepad.exe');
     expect(view.html).toContain('检验失败');
 
-    // 9. Refresh when driverAvailable becomes false clears both window receipt and FloorJob receipt
+    // 9. Refresh when driverAvailable becomes false preserves cached windows, hostStatus, and FloorJob receipt with inline alert
     snapshotHost = makeHostStatus({ ok: false, driverAvailable: false });
     snapshotWindows = [];
     await clickButton(view.tree, '刷新窗口');
     view = renderCard();
-    expect(view.html).not.toContain('检验失败');
-    expect(view.html).not.toContain('Network unreachable');
+    expect(view.html).toContain('桌面组件未就绪');
+    expect(view.html).toContain('role="alert"');
+    expect(view.html).toContain('缓存采样');
+    expect(view.html).toContain('code.exe');
+    expect(view.html).toContain('检验失败');
+    expect(view.html).toContain('Network unreachable');
 
-    // 10. Reconnect, capture a receipt, then disconnect -> clears both receipts
+    // 10. Reconnect, capture a receipt, then disconnect -> preserves windows, receipts, and renders freshness/error banner
     snapshotHost = host;
     snapshotWindows = [notepad];
     await clickButton(view.tree, '刷新窗口');
@@ -526,7 +544,11 @@ describe('WindowsLiveDriverCard receipt ok-gating and stale receipt clearing', (
     disconnectSnapshot = true;
     await clickButton(view.tree, '刷新窗口');
     view = renderCard();
-    expect(view.html).not.toContain('窗口元素 · notepad.exe');
-    expect(view.html).not.toContain('检验失败');
+    expect(view.html).toContain('未连接桌面驱动');
+    expect(view.html).toContain('role="alert"');
+    expect(view.html).toContain('缓存采样');
+    expect(view.html).toContain('notepad.exe');
+    expect(view.html).toContain('窗口元素 · notepad.exe');
+    expect(view.html).toContain('检验失败');
   });
 });

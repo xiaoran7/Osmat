@@ -9,18 +9,23 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const hookHarness = vi.hoisted(() => {
   const states: unknown[] = [];
+  const refs: Array<{ current: unknown }> = [];
   let stateCursor = 0;
+  let refCursor = 0;
   let effectPrevDeps: unknown[] | undefined;
   let pendingEffect: (() => void) | null = null;
   return {
     reset() {
       states.length = 0;
+      refs.length = 0;
       stateCursor = 0;
+      refCursor = 0;
       effectPrevDeps = undefined;
       pendingEffect = null;
     },
     beginRender() {
       stateCursor = 0;
+      refCursor = 0;
       pendingEffect = null;
     },
     useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
@@ -32,6 +37,13 @@ const hookHarness = vi.hoisted(() => {
         states[idx] = typeof next === 'function' ? (next as (prev: T) => T)(states[idx] as T) : next;
       };
       return [states[idx] as T, setter];
+    },
+    useRef<T>(initial: T): { current: T } {
+      const idx = refCursor++;
+      if (!(idx in refs)) {
+        refs[idx] = { current: initial };
+      }
+      return refs[idx] as { current: T };
     },
     useCallback<T extends (...args: never[]) => unknown>(fn: T): T {
       return fn;
@@ -60,6 +72,7 @@ vi.mock('react', async () => {
   return {
     ...actual,
     useState: hookHarness.useState,
+    useRef: hookHarness.useRef,
     useCallback: hookHarness.useCallback,
     useEffect: hookHarness.useEffect,
   };

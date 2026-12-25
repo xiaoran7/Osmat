@@ -6,7 +6,7 @@
  * - Strictly adopts any already-running external legacy `agenthub-runner` read-only without port collisions.
  * Author: Tanner
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
 import type { OsmatProductStore } from '../types/product';
 import { WindowsControlPanel } from './WindowsControlPanel';
@@ -172,6 +172,14 @@ export async function executeAutoBindRunner(deps: AutoBindRunnerDeps): Promise<v
   );
 }
 
+const RUNNER_STATUS_TIMEOUT_MS = 8_000;
+
+function formatLocalClockTime(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 export function AgentHubRunnerSidecarCard({
   store,
   target,
@@ -184,8 +192,18 @@ export function AgentHubRunnerSidecarCard({
   const [loading, setLoading] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [status, setStatus] = useState<DesktopOsmatRunnerStatus | null>(null);
+  const [sampledAt, setSampledAt] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
   const inTauri = isTauriDesktopHost();
+
+  const applyFreshStatus = useCallback((next: DesktopOsmatRunnerStatus) => {
+    setStatus(next);
+    setSampledAt(Date.now());
+    setErrorMsg('');
+  }, []);
 
   const isAndroidStandalone =
     store.connectionMode === 'android-standalone' ||
@@ -193,29 +211,45 @@ export function AgentHubRunnerSidecarCard({
 
   const loadStatus = useCallback(async () => {
     if (isAndroidStandalone) return;
+    loadAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    loadAbortRef.current = ctrl;
+    const seq = ++loadSeqRef.current;
+    let timedOut = false;
+    const timer = globalThis.setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, RUNNER_STATUS_TIMEOUT_MS);
     setLoading(true);
-    setErrorMsg('');
     try {
       if (inTauri) {
         const nativeStatus = await getDesktopOsmatRunnerStatus();
+        if (!mountedRef.current || ctrl.signal.aborted || seq !== loadSeqRef.current) return;
         if (nativeStatus) {
-          setStatus(nativeStatus);
+          applyFreshStatus(nativeStatus);
           return;
         }
       }
       const url = resolveHubApiUrl('/v1/desktop/osmat-runner/status');
-      const res = await fetch(url, withAndroidLoopbackAuth(url));
+      const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: ctrl.signal }));
       const data = (await res.json().catch(() => null)) as {
         ok?: boolean;
         runner?: DesktopOsmatRunnerStatus;
         message?: string;
       } | null;
+      if (!mountedRef.current || ctrl.signal.aborted || seq !== loadSeqRef.current) return;
       if (res.ok && data?.runner) {
-        setStatus(data.runner);
+        applyFreshStatus(data.runner);
       } else {
         setErrorMsg(data?.message ?? `无法查询本机 osmat-runner 状态 (HTTP ${res.status})`);
       }
     } catch (err) {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+      if (ctrl.signal.aborted && !timedOut) return;
+      if (timedOut) {
+        setErrorMsg('查询本机 osmat-runner 状态超时，请确认本机控制面正常后重试');
+        return;
+      }
       const raw = err instanceof Error ? err.message : '';
       const isNetErr = /failed to fetch|networkerror|load failed/i.test(raw);
       setErrorMsg(
@@ -224,15 +258,23 @@ export function AgentHubRunnerSidecarCard({
           : raw || '无法连接本机桌面服务',
       );
     } finally {
-      setLoading(false);
+      globalThis.clearTimeout(timer);
+      if (mountedRef.current && seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [inTauri, isAndroidStandalone]);
+  }, [applyFreshStatus, inTauri, isAndroidStandalone]);
 
   const agentHubAuthFingerprint = store.settings.agentHubAuthFingerprint ?? '';
   const agentHubBaseUrl = store.settings.agentHubBaseUrl ?? '';
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadStatus();
+    return () => {
+      mountedRef.current = false;
+      loadAbortRef.current?.abort();
+    };
   }, [loadStatus, agentHubAuthFingerprint, agentHubBaseUrl]);
 
   const triggerAction = async (action: 'start' | 'stop') => {
@@ -244,7 +286,7 @@ export function AgentHubRunnerSidecarCard({
             ? await startDesktopOsmatRunner(store.selectedWorkspacePath || undefined)
             : await stopDesktopOsmatRunner();
         if (res) {
-          setStatus(res.status);
+          applyFreshStatus(res.status);
           store.pushToast(res.message);
           return;
         }
@@ -264,7 +306,7 @@ export function AgentHubRunnerSidecarCard({
         message?: string;
         error?: string;
       };
-      if (data.runner) setStatus(data.runner);
+      if (data.runner) applyFreshStatus(data.runner);
       store.pushToast(data.message ?? data.error ?? (res.ok ? '操作成功' : `操作失败 (HTTP ${res.status})`));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -288,7 +330,7 @@ export function AgentHubRunnerSidecarCard({
         forceRebind,
         startDesktopRunner: startDesktopOsmatRunner,
         requestAutoBind: requestAutoBindRunner,
-        setStatus,
+        setStatus: applyFreshStatus,
         loadStatus,
         pushToast: store.pushToast,
       });
@@ -306,7 +348,7 @@ export function AgentHubRunnerSidecarCard({
       if (inTauri) {
         const res = await migrateDesktopLegacyRunnerConfig();
         if (res) {
-          setStatus(res.status);
+          applyFreshStatus(res.status);
           store.pushToast(res.message);
           return;
         }
@@ -317,7 +359,7 @@ export function AgentHubRunnerSidecarCard({
         runner?: DesktopOsmatRunnerStatus;
         message?: string;
       };
-      if (data.runner) setStatus(data.runner);
+      if (data.runner) applyFreshStatus(data.runner);
       store.pushToast(data.message ?? (res.ok ? '已迁移配置至 ~/.Osmat/runner/' : '迁移失败'));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -333,7 +375,7 @@ export function AgentHubRunnerSidecarCard({
     try {
       const res = await setDesktopRunnerAutoStart(next);
       if (res.ok && res.status) {
-        setStatus(res.status);
+        applyFreshStatus(res.status);
         const applied = res.status.autoStartWithOsmat !== false;
         store.pushToast(applied ? '已开启：随 Osmat 启动自动拉起 osmat-runner' : '已关闭自动拉起，可随时手动启动');
       } else {
@@ -376,7 +418,7 @@ export function AgentHubRunnerSidecarCard({
     try {
       const res = await takeoverDesktopLegacyRunner(true);
       if (res) {
-        setStatus(res.status);
+        applyFreshStatus(res.status);
         store.pushToast(res.message);
       }
     } catch (err) {
@@ -438,16 +480,51 @@ export function AgentHubRunnerSidecarCard({
         </div>
 
         {errorMsg ? (
-          <div role="alert" style={{ display: 'flex', alignItems: 'flex-start', gap: 6, color: 'var(--danger-ink)', fontSize: 12.5, minWidth: 0 }}>
-            <IconAlertFence size={13} style={{ flexShrink: 0, marginTop: 2 }} />
-            <span style={{ minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{errorMsg}</span>
+          <div
+            role="alert"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: 8,
+              padding: '7px 10px',
+              borderRadius: 10,
+              border: '1px solid var(--danger-border)',
+              background: 'var(--danger-tint)',
+              color: 'var(--danger-ink)',
+              fontSize: 12.5,
+              minWidth: 0,
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'flex-start', gap: 6, minWidth: 0 }}>
+              <IconAlertFence size={13} style={{ flexShrink: 0, marginTop: 2 }} />
+              <span style={{ minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{errorMsg}</span>
+            </span>
+            {status && sampledAt !== null ? (
+              <span className="pill pill-warn tabular" style={{ flexShrink: 0 }}>
+                缓存采样 {formatLocalClockTime(sampledAt)}
+              </span>
+            ) : null}
           </div>
-        ) : status ? (
+        ) : sampledAt !== null ? (
+          <div className="muted-text tabular" style={{ fontSize: 11.5 }}>
+            最近采样 {formatLocalClockTime(sampledAt)}
+          </div>
+        ) : null}
+
+        {status ? (() => {
+          const cleanDeviceName = status.deviceName?.trim() || '';
+          const cleanDeviceId = status.deviceId?.trim() || '';
+          const nodeLabel = cleanDeviceName
+            ? (cleanDeviceId ? `${cleanDeviceName} (${cleanDeviceId.slice(-6)})` : cleanDeviceName)
+            : cleanDeviceId;
+          return (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12.5, minWidth: 0 }}>
-            {status.deviceName || status.deviceId ? (
+            {nodeLabel ? (
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
                 <span className="muted-text" style={{ flexShrink: 0 }}>本机节点</span>
-                <span className="mono" style={{ minWidth: 0, overflowWrap: 'anywhere', textAlign: 'right' }}>{status.deviceName ? `${status.deviceName} (${status.deviceId?.slice(-6) ?? ''})` : status.deviceId}</span>
+                <span className="mono" style={{ minWidth: 0, overflowWrap: 'anywhere', textAlign: 'right' }}>{nodeLabel}</span>
               </div>
             ) : null}
             {status.boundGateway ? (
@@ -488,7 +565,8 @@ export function AgentHubRunnerSidecarCard({
               <div style={{ color: 'var(--danger-ink)', fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{status.lastError}</div>
             ) : null}
           </div>
-        ) : null}
+          );
+        })() : null}
 
         {inTauri || store.hostCapabilities.platform === 'windows' ? (
           <WindowsControlPanel

@@ -38,8 +38,17 @@ interface NormalizedObserveView {
   fenceBlocked: boolean;
   fenceDetail?: string;
   screenshotDataUrl?: string;
+  screenshotStale: boolean;
+  screenshotSampledAt?: number;
+  observedAt?: number;
   statusMessage?: string;
   elements: NormalizedUiNode[];
+}
+
+function formatLocalClockTime(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 function normalizeObservePayload(raw: Record<string, unknown> | null): NormalizedObserveView | null {
@@ -110,6 +119,10 @@ function normalizeObservePayload(raw: Record<string, unknown> | null): Normalize
             ? raw.hint
             : undefined;
 
+  const screenshotStale = Boolean(raw._screenshotStale);
+  const screenshotSampledAt = typeof raw._screenshotSampledAt === 'number' ? raw._screenshotSampledAt : undefined;
+  const observedAt = typeof raw._observedAt === 'number' ? raw._observedAt : undefined;
+
   return {
     foregroundPackage: pkg || '未识别前台包名',
     displayId: Number.isFinite(displayId) ? displayId : 0,
@@ -117,6 +130,9 @@ function normalizeObservePayload(raw: Record<string, unknown> | null): Normalize
     fenceBlocked,
     ...(fenceDetail ? { fenceDetail } : {}),
     ...(screenshotDataUrl ? { screenshotDataUrl } : {}),
+    screenshotStale,
+    ...(screenshotSampledAt !== undefined ? { screenshotSampledAt } : {}),
+    ...(observedAt !== undefined ? { observedAt } : {}),
     ...(statusMessage ? { statusMessage } : {}),
     elements,
   };
@@ -148,28 +164,68 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
   const [apkDisclosureOpened, setApkDisclosureOpened] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [mediaReceipt, setMediaReceipt] = useState<string>('');
+  const [screenError, setScreenError] = useState<string>('');
+  const [mediaError, setMediaError] = useState<string>('');
+  const mountedRef = useRef<boolean>(true);
+  const screenSeqRef = useRef<number>(0);
+  const mediaSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const observed = useMemo(() => normalizeObservePayload(rawObserve), [rawObserve]);
 
   const runScreenOp = async (key: string, fn: () => Promise<Record<string, unknown>>) => {
+    const seq = ++screenSeqRef.current;
     setBusyAction(key);
+    setScreenError('');
     try {
       const res = await fn();
+      if (!mountedRef.current || seq !== screenSeqRef.current) return;
+      const now = Date.now();
       setRawObserve((prev) => {
         if (res.screen || Array.isArray(res.elements) || res.fenceBlocked || res.code === 'CASHIER_HARD_FENCE_BLOCKED') {
+          const hasNewShot = typeof res.screenshotBase64 === 'string' && res.screenshotBase64.trim().length > 0;
+          const hasPrevShot = typeof prev?.screenshotBase64 === 'string' && prev.screenshotBase64.trim().length > 0;
+          if (!hasNewShot && hasPrevShot) {
+            return {
+              ...res,
+              screenshotBase64: prev.screenshotBase64,
+              screenshotMime: prev.screenshotMime,
+              _screenshotStale: true,
+              _screenshotSampledAt: prev._screenshotSampledAt ?? prev._observedAt,
+              _observedAt: now,
+            };
+          }
           return {
-            ...(prev?.screenshotBase64 && !res.screenshotBase64 ? { screenshotBase64: prev.screenshotBase64, screenshotMime: prev.screenshotMime } : {}),
             ...res,
+            _screenshotStale: false,
+            _screenshotSampledAt: hasNewShot ? now : undefined,
+            _observedAt: now,
           };
         }
         return prev ? { ...prev, statusBanner: res.message ?? res.detail ?? res.hint ?? prev.statusBanner } : res;
       });
       if (res.ok === false) {
         const msg = String(res.detail ?? res.message ?? res.hint ?? res.error ?? '控屏指令未完成');
+        setScreenError(msg);
         store.pushToast(msg);
       }
+    } catch (err) {
+      if (!mountedRef.current || seq !== screenSeqRef.current) return;
+      const msg = err instanceof Error && err.message.trim()
+        ? err.message.trim()
+        : '手机屏幕指令执行失败，请确认 Shizuku 与设备连接正常';
+      setScreenError(msg);
+      store.pushToast(msg);
     } finally {
-      setBusyAction(null);
+      if (mountedRef.current && seq === screenSeqRef.current) {
+        setBusyAction(null);
+      }
     }
   };
 
@@ -179,7 +235,7 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
   const handleKeyNav = (keyCmd: 'key back' | 'key home', label: string) =>
     runScreenOp(keyCmd, async () => {
       const res = await store.invokeShizukuAction('act', { actions: [keyCmd], includeScreenshot: true });
-      if (res.ok) store.pushToast(`已发送${label}`);
+      if (mountedRef.current && res.ok) store.pushToast(`已发送${label}`);
       return res;
     });
 
@@ -189,20 +245,32 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
         actions: [`tap #${nodeId}`],
         includeScreenshot: true,
       });
-      if (res.ok) store.pushToast(`已触控节点 #${nodeId}`);
+      if (mountedRef.current && res.ok) store.pushToast(`已触控节点 #${nodeId}`);
       return res;
     });
 
   const handleMedia = async (action: 'previous' | 'play_pause' | 'next', label: string) => {
+    const seq = ++mediaSeqRef.current;
     setBusyAction(`media-${action}`);
+    setMediaError('');
     try {
       const res = await store.invokeMediaAction(action);
+      if (!mountedRef.current || seq !== mediaSeqRef.current) return;
       const ok = res.ok !== false;
       const detail = String(res.trackTitle ?? res.detail ?? res.message ?? (ok ? `已执行媒体控制：${label}` : '未检出活动播放会话'));
       setMediaReceipt(detail);
       store.pushToast(ok ? `媒体控制已执行：${label}` : detail);
+    } catch (err) {
+      if (!mountedRef.current || seq !== mediaSeqRef.current) return;
+      const msg = err instanceof Error && err.message.trim()
+        ? err.message.trim()
+        : `媒体控制失败：${label}`;
+      setMediaError(msg);
+      store.pushToast(msg);
     } finally {
-      setBusyAction(null);
+      if (mountedRef.current && seq === mediaSeqRef.current) {
+        setBusyAction(null);
+      }
     }
   };
 
@@ -277,6 +345,24 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
           </div>
         </div>
 
+        {mediaError ? (
+          <div className="gate-callout gate-callout-danger" role="alert" style={{ fontSize: 12.5 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 7, color: 'var(--danger-ink)' }}>
+              <IconAlertFence size={14} style={{ flexShrink: 0 }} />
+              <span style={{ overflowWrap: 'anywhere' }}>{mediaError}</span>
+            </div>
+          </div>
+        ) : null}
+
+        {screenError ? (
+          <div className="gate-callout gate-callout-danger" role="alert" style={{ fontSize: 12.5 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 7, color: 'var(--danger-ink)' }}>
+              <IconAlertFence size={14} style={{ flexShrink: 0 }} />
+              <span style={{ overflowWrap: 'anywhere' }}>{screenError}</span>
+            </div>
+          </div>
+        ) : null}
+
         {observed?.fenceBlocked ? (
           <div className="gate-callout gate-callout-danger" role="alert">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -303,9 +389,27 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
                   alt="手机屏幕实时快照"
                   style={{ width: '100%', maxHeight: 360, objectFit: 'contain', borderRadius: 12, border: '1px solid var(--remote-line)' }}
                 />
-                <span className="muted-text" style={{ fontSize: 12.5 }}>
-                  前台应用：{observed.foregroundPackage}
-                </span>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', flexWrap: 'wrap', gap: 8 }}>
+                  <span className="muted-text" style={{ fontSize: 12.5 }}>
+                    前台应用：{observed.foregroundPackage}
+                  </span>
+                  {observed.observedAt !== undefined ? (
+                    <span className="muted-text tabular" style={{ fontSize: 12 }}>
+                      观测 {formatLocalClockTime(observed.observedAt)}
+                    </span>
+                  ) : null}
+                  {observed.screenshotStale ? (
+                    <span className="pill pill-warn" role="status">
+                      <IconAlertFence size={12} />
+                      <span className="tabular">
+                        截图为旧画面
+                        {observed.screenshotSampledAt !== undefined
+                          ? `（${formatLocalClockTime(observed.screenshotSampledAt)}）`
+                          : ''}
+                      </span>
+                    </span>
+                  ) : null}
+                </div>
               </div>
             ) : null}
 

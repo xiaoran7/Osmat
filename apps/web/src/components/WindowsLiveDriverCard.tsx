@@ -2,7 +2,7 @@
  * Osmat v2.1.1 — Windows Desktop Window Collaboration & Live UIA Inspector Card (Zero Hardcoded Fallbacks).
  * Author: Tanner
  */
-import { useCallback, useEffect, useId, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type {
   DesktopHostDoctorReport,
   DesktopPrintWindowResult,
@@ -28,6 +28,12 @@ type ActiveReceipt =
   | { kind: 'uia'; hwnd: number; exeName: string; data: DesktopUiaInspectionResult }
   | { kind: 'capture'; hwnd: number; exeName: string; data: DesktopPrintWindowResult };
 
+function formatLocalClockTime(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string } = {}) {
   const isNonWindowsHost = Boolean(hostPlatform && hostPlatform !== 'win32' && hostPlatform !== 'windows' && hostPlatform !== 'browser');
   const captionId = useId().replace(/:/g, '');
@@ -35,65 +41,127 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
   const [hostStatus, setHostStatus] = useState<DesktopHostDoctorReport | null>(null);
   const [windows, setWindows] = useState<LiveDesktopWindowInfo[]>([]);
   const [loading, setLoading] = useState<boolean>(!isNonWindowsHost);
+  const [sampledAt, setSampledAt] = useState<number | null>(null);
+  const [refreshError, setRefreshError] = useState<string>('');
+  const [driverUnavailable, setDriverUnavailable] = useState<boolean>(false);
   const [floorBusy, setFloorBusy] = useState<boolean>(false);
   const [floorReceipt, setFloorReceipt] = useState<FloorJobVerificationResult | null>(null);
   const [busyHwnd, setBusyHwnd] = useState<number | null>(null);
   const [receipt, setReceipt] = useState<ActiveReceipt | null>(null);
+  const mountedRef = useRef<boolean>(true);
+  const reqSeqRef = useRef<number>(0);
+  const snapshotAbortRef = useRef<AbortController | null>(null);
+  const floorSeqRef = useRef<number>(0);
+  const floorAbortRef = useRef<AbortController | null>(null);
+  const windowActionSeqRef = useRef<number>(0);
+  const windowActionAbortRef = useRef<AbortController | null>(null);
 
   const refreshSnapshot = useCallback(async () => {
+    snapshotAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    snapshotAbortRef.current = ctrl;
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     try {
-      const bundle = await fetchDesktopSnapshot();
-      const disconnected = bundle.source === 'disconnected' || bundle.hostStatus?.driverAvailable === false;
+      const bundle = await fetchDesktopSnapshot(ctrl.signal);
+      if (!mountedRef.current || ctrl.signal.aborted || bundle.aborted || seq !== reqSeqRef.current) {
+        return;
+      }
+      const unavailable = bundle.hostStatus?.driverAvailable === false;
+      const disconnected = bundle.source === 'disconnected' || unavailable;
       setSource(bundle.source);
-      setHostStatus(bundle.hostStatus);
-      setWindows(bundle.windows);
-      setReceipt((prev) => {
-        if (!prev || disconnected) return null;
-        return bundle.windows.some((w) => w.hwnd === prev.hwnd) ? prev : null;
-      });
+      setDriverUnavailable(unavailable);
       if (disconnected) {
-        setFloorReceipt(null);
+        const reason = unavailable
+          ? (bundle.hostStatus?.error && !/crates\/win-driver|osmat-win-driver/i.test(bundle.hostStatus.error)
+              ? bundle.hostStatus.error
+              : '桌面协同组件暂未就绪，已保留上次读取的窗口与回执。')
+          : (bundle.error || '本机桌面驱动暂未连接，已保留上次读取的窗口与回执。');
+        setRefreshError(reason);
+        setHostStatus((prev) => prev ?? bundle.hostStatus);
+      } else {
+        setRefreshError('');
+        setSampledAt(Date.now());
+        setHostStatus(bundle.hostStatus);
+        setWindows(bundle.windows);
+        setReceipt((prev) => {
+          if (!prev) return null;
+          return bundle.windows.some((w) => w.hwnd === prev.hwnd) ? prev : null;
+        });
       }
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    if (isNonWindowsHost) return;
-    void refreshSnapshot();
+    mountedRef.current = true;
+    if (!isNonWindowsHost) {
+      void refreshSnapshot();
+    }
+    return () => {
+      mountedRef.current = false;
+      snapshotAbortRef.current?.abort();
+      floorAbortRef.current?.abort();
+      windowActionAbortRef.current?.abort();
+    };
   }, [isNonWindowsHost, refreshSnapshot]);
 
   const handleFloorJobVerify = async () => {
+    floorAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    floorAbortRef.current = ctrl;
+    const seq = ++floorSeqRef.current;
     setFloorBusy(true);
     try {
-      const outcome = await verifyDesktopFloorJob();
+      const outcome = await verifyDesktopFloorJob(ctrl.signal);
+      if (!mountedRef.current || ctrl.signal.aborted || seq !== floorSeqRef.current) return;
       setFloorReceipt(outcome.result);
     } finally {
-      setFloorBusy(false);
+      if (mountedRef.current && seq === floorSeqRef.current) {
+        setFloorBusy(false);
+      }
     }
   };
 
   const handleInspectUia = async (win: LiveDesktopWindowInfo) => {
+    windowActionAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    windowActionAbortRef.current = ctrl;
+    const seq = ++windowActionSeqRef.current;
     setBusyHwnd(win.hwnd);
     try {
-      const data = await inspectDesktopWindowUia(win);
+      const data = await inspectDesktopWindowUia(win, ctrl.signal);
+      if (!mountedRef.current || ctrl.signal.aborted || seq !== windowActionSeqRef.current) return;
       setReceipt({ kind: 'uia', hwnd: win.hwnd, exeName: win.exeName, data });
     } finally {
-      setBusyHwnd(null);
+      if (mountedRef.current && seq === windowActionSeqRef.current) {
+        setBusyHwnd(null);
+      }
     }
   };
 
   const handleCaptureWindow = async (win: LiveDesktopWindowInfo) => {
+    windowActionAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    windowActionAbortRef.current = ctrl;
+    const seq = ++windowActionSeqRef.current;
     setBusyHwnd(win.hwnd);
     try {
-      const data = await captureDesktopWindowPrint(win);
+      const data = await captureDesktopWindowPrint(win, ctrl.signal);
+      if (!mountedRef.current || ctrl.signal.aborted || seq !== windowActionSeqRef.current) return;
       setReceipt({ kind: 'capture', hwnd: win.hwnd, exeName: win.exeName, data });
     } finally {
-      setBusyHwnd(null);
+      if (mountedRef.current && seq === windowActionSeqRef.current) {
+        setBusyHwnd(null);
+      }
     }
   };
+
+  const isStatusError = source === 'disconnected' || driverUnavailable || hostStatus?.driverAvailable === false;
+  const hasCachedDiagnostics = sampledAt !== null || windows.length > 0 || receipt !== null || floorReceipt !== null;
 
   return (
     <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }} aria-label="Windows 桌面窗口协同">
@@ -107,10 +175,10 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
           />
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <span className={`pill ${source === 'disconnected' || hostStatus?.driverAvailable === false ? 'pill-danger' : 'pill-ok'}`}>
+          <span className={`pill ${isStatusError ? 'pill-danger' : 'pill-ok'}`}>
             <span className="pulse-dot" />
             <span>
-              {hostStatus?.driverAvailable === false
+              {driverUnavailable || hostStatus?.driverAvailable === false
                 ? '桌面组件未就绪'
                 : formatDesktopSourceLabel(source)}
             </span>
@@ -121,6 +189,39 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
           </button>
         </div>
       </div>
+
+      {refreshError && hasCachedDiagnostics ? (
+        <div
+          role="alert"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 8,
+            padding: '8px 10px',
+            borderRadius: 10,
+            border: '1px solid var(--danger-border)',
+            background: 'var(--danger-tint)',
+            color: 'var(--danger-ink)',
+            fontSize: '0.8rem',
+          }}
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, overflowWrap: 'anywhere' }}>
+            <IconAlertFence size={13} style={{ flexShrink: 0 }} />
+            <span>{refreshError}</span>
+          </span>
+          {sampledAt !== null ? (
+            <span className="pill pill-warn tabular" style={{ flexShrink: 0 }}>
+              缓存采样 {formatLocalClockTime(sampledAt)}
+            </span>
+          ) : null}
+        </div>
+      ) : sampledAt !== null ? (
+        <div className="muted-text tabular" style={{ fontSize: '0.75rem' }}>
+          最近采样 {formatLocalClockTime(sampledAt)}
+        </div>
+      ) : null}
 
       {windows.length === 0 ? (
         <div className="muted-text" style={{ fontSize: 13 }}>

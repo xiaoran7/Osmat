@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 加固四张诊断面板（`WindowsLiveDriverCard`、`DevicesAndNodesPage`、`AgentHubRunnerSidecarCard`、`PlatformDevicesPanel`）及对应桌面/平台请求封装（`desktopDriverClient.ts`、`platformGateway.ts`）：`fetchDesktopJson` 与桌面探测函数支持调用方 `AbortSignal` 并区分主动取消与超时；四张面板补齐单调请求序号守卫、`AbortController`/卸载清理与本地客户端 `sampledAt` 采样时间展示，瞬断或 HTTP 502 时保留上次已加载诊断与回执并展示行内错误横幅；`DevicesAndNodesPage` 为 Shizuku 控屏与 MediaSession 补齐 IPC 异常捕获、行内告警与旧截图延续标记；`AgentHubRunnerSidecarCard` 在缺失 `deviceId` 时省略空括号；`PlatformDevicesPanel` 撤销弹窗迁移至 `useNativeModalDialog` 并补齐 `aria-labelledby` 与卸载后静默抑制错误提示。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
