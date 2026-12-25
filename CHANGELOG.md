@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复侧边栏嵌套子代理与展开态问题：在 `nestSubagentSidebarItems` 中补齐嵌套子代理声明的多级（最深 8 层、防环去重）子孙节点合成与父会话实时状态上浮（按待审批 > 待输入 > 运行中优先级同步更新 `activeCount` 与置顶排序）；在 `deriveSubagentStatus` 中将等待态按 `runnerOnline` 门控（保留 `pendingCount > 0` 待审批）；将 `SidebarAgentHubPanel` / `SidebarSessionRow` 的展开覆写键切换为稳定的 `conversationSelectionKey(item)`，候选会话绑定后保持展开态不折叠。
+
 ### 2026-12-25 · 同步 AgentHub 2.8.81
 
 - `vendor/agenthub` 升级到上游 `65c675a6`（`2.8.81`）：随包 Runner 新增 Windows 桌面 H.264 推流（DXGI 截屏、码率与分辨率自适应、输入执行回执），配合新版网关后远程操控不再逐帧拉取 JPEG；同时带入上游 `2.8.80`、`2.8.81` 的会话与状态修复，以及单窗口截图卡住时无法松键或断开、重发冲突命令拒绝回执时断线的修复。Osmat 独有的 Codex 控制注入、命令输出合并和会话分段识别均保留。

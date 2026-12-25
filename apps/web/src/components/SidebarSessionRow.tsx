@@ -1,6 +1,6 @@
 import { memo } from 'react';
 import type { AgentHubSidebarItem, AgentHubSidebarSubItem } from '../lib/agenthubSessionTree';
-import type { Conversation } from '../lib/conversationList';
+import { conversationSelectionKey, type Conversation } from '../lib/conversationList';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
 import { IconArchive, IconCheck, IconChevronRight, IconRestore } from './Icons';
 import { LocalSessionActions, SessionRenameInput, type LocalSessionStoreActions } from './LocalSessionActions';
@@ -147,7 +147,7 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
                 title={isExpanded ? (isEn ? 'Collapse subagents' : '收起子代理') : (isEn ? 'Expand subagents' : '展开子代理')}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onToggleExpand(item.key, !isExpanded);
+                  onToggleExpand(conversationSelectionKey(item), !isExpanded);
                 }}
               >
                 <IconChevronRight size={12} className="ah-tree-sub-caret" />
