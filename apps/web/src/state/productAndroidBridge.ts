@@ -208,12 +208,12 @@ function scrubUrlLoopbackToken(): void {
   }
 }
 
-export function getAndroidLoopbackToken(): string {
+export function getAndroidLoopbackToken(forceRefresh = false): string {
   if (typeof window === 'undefined') return '';
   try {
     const bridge = (window as unknown as { OsmatAndroidBridge?: AndroidLoopbackBridge }).OsmatAndroidBridge;
     if (bridge && typeof bridge === 'object') {
-      if (bridge === cachedBridgeRef && cachedBridgeToken) {
+      if (!forceRefresh && bridge === cachedBridgeRef && cachedBridgeToken) {
         scrubUrlLoopbackToken();
         return cachedBridgeToken;
       }
@@ -227,9 +227,17 @@ export function getAndroidLoopbackToken(): string {
         tok = bridge.loopbackToken.trim();
       }
       if (tok) {
+        const changed = tok !== cachedBridgeToken;
         cachedBridgeRef = bridge;
         cachedBridgeToken = tok;
         scrubUrlLoopbackToken();
+        if (forceRefresh && changed && typeof window.dispatchEvent === 'function') {
+          try {
+            window.dispatchEvent(new CustomEvent('osmat:hub-token-ready'));
+          } catch {
+            /* ignore non-DOM environments */
+          }
+        }
         return tok;
       }
     }
@@ -337,12 +345,16 @@ export function resolveLoopbackStreamAuthHeaders(url: string): Record<string, st
   return {};
 }
 
-export function withAndroidLoopbackAuth(url: string, init: RequestInit = {}): RequestInit {
+export function withAndroidLoopbackAuth(
+  url: string,
+  init: RequestInit = {},
+  forceRefresh = false,
+): RequestInit {
   if (isAndroidLoopbackRequestUrl(url)) {
-    const token = getAndroidLoopbackToken();
+    const token = getAndroidLoopbackToken(forceRefresh);
     if (!token) return init;
     const headers = new Headers(init.headers);
-    if (!headers.has('X-Osmat-Token')) headers.set('X-Osmat-Token', token);
+    if (forceRefresh || !headers.has('X-Osmat-Token')) headers.set('X-Osmat-Token', token);
     return { ...init, headers };
   }
   if (!isAndroidLoopbackHostRuntime() && cachedDesktopHubToken && isDesktopLocalHubRequestUrl(url)) {

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 端长运行续接 HTTP 410 `replay_gap` 中断与保活服务重启后本地环回令牌过期（HTTP 401 `LOOPBACK_TOKEN_REQUIRED`）无重试问题：抽离 `apps/web/src/state/productSseRecovery.ts`（保持 `productSseClient.ts` 低于 800 行），为 `getAndroidLoopbackToken`/`withAndroidLoopbackAuth` 增加可选 `forceRefresh` 强制重读桥接令牌并在变更时派发 `osmat:hub-token-ready`；`fetchProductJson` 与 `attachActiveProductRunStream` 对 Android 环回 401 `LOOPBACK_TOKEN_REQUIRED` 执行单次刷新重试，并对 HTTP 410 `replay_gap` 触发会话历史同步后按 `Math.max(oldestRetainedSeq - 1, 0)` 或 `latestSeq` 续接（`finished: true` 时干净停止）；`reattachActiveSessionRun` 改用 `live.lastSeq` 初始化游标并传入 `onReplayGap` 回调刷新会话，补充回归测试 `apps/web/test/android-resume-recovery.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

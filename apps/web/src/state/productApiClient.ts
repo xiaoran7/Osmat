@@ -29,6 +29,11 @@ import {
   mutateStandaloneSkills, normalizeProductSettings, sanitizeSettingsForStorage,
   saveStandaloneSessionTurn, sliceEntriesForBranch,
 } from './productSseClient';
+import {
+  isAndroidLoopbackTokenRequiredError,
+  readLoopbackAuthTokenHeader,
+  tryBuildLoopbackTokenRetryInit,
+} from './productSseRecovery';
 import { getDesktopLocalHubToken, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import { isPlatformGatewayBuild } from '../lib/platformGateway';
 import { clientVersion } from '../lib/clientRelease';
@@ -122,7 +127,19 @@ export async function fetchProductJson(url: string, init: RequestInit = {}, time
     if (!(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
       return { ok: false, status: res.status, data: null as Record<string, unknown> | null };
     }
-    return { ok: res.ok, status: res.status, data: (await res.json()) as Record<string, unknown> };
+    const data = (await res.json()) as Record<string, unknown>;
+    if (isAndroidLoopbackTokenRequiredError(res.status, data, url)) {
+      const retryInit = tryBuildLoopbackTokenRetryInit(url, init, readLoopbackAuthTokenHeader(authedInit));
+      if (retryInit) {
+        const retrySignal = retryInit.signal ? AbortSignal.any([retryInit.signal, ctrl.signal]) : ctrl.signal;
+        const retryRes = await fetch(url, { ...retryInit, signal: retrySignal });
+        if (!(retryRes.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
+          return { ok: false, status: retryRes.status, data: null as Record<string, unknown> | null };
+        }
+        return { ok: retryRes.ok, status: retryRes.status, data: (await retryRes.json()) as Record<string, unknown> };
+      }
+    }
+    return { ok: res.ok, status: res.status, data };
   } catch {
     return { ok: false, status: 0, data: null as Record<string, unknown> | null };
   } finally {

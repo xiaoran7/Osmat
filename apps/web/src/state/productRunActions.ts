@@ -526,12 +526,28 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     });
     let sawTerminal = false;
     try {
-      const eventsUrl = `${base}/v1/runs/${encodeURIComponent(live.runId)}/events?after=0`;
+      const initialAfter =
+        typeof live.lastSeq === 'number' && Number.isSafeInteger(live.lastSeq) && live.lastSeq > 0
+          ? live.lastSeq
+          : 0;
+      const eventsUrl = `${base}/v1/runs/${encodeURIComponent(live.runId)}/events?after=${initialAfter}`;
       const reachedTerminal = await attachActiveProductRunStream({
         eventsUrl,
         sessionId: cleanId,
         modelId: curSession?.modelId || selectedModelId,
         signal: abortCtrl.signal,
+        initialLastSeq: initialAfter,
+        onReplayGap: async () => {
+          if (myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(cleanId)) return;
+          const canonical = await fetchProductSession(cleanId, abortCtrl.signal);
+          if (myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(cleanId)) return;
+          if (canonical && canonical.entries.length > 0) {
+            if (connectionMode === 'android-standalone') syncAndroidSessionOverlay(canonical);
+            setSessions((prev) => sortSessionsList(
+              prev.some((s) => s.sessionId === cleanId) ? prev.map((s) => (s.sessionId === cleanId ? canonical : s)) : [canonical, ...prev],
+            ));
+          }
+        },
         onEvent: (ev) => {
           if (ev.type === 'run_done' || ev.type === 'run_error') sawTerminal = true;
           processor.handleEvent(ev);
