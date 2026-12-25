@@ -298,18 +298,6 @@ export async function openRunnerLocalPage(runnerId: string, url: string, signal:
   return callRunnerDesktopRpc<{ opened: boolean }>(runnerId, { action: 'open_local_page', url }, signal);
 }
 
-export async function readRunnerDesktopClipboard(
-  runnerId: string,
-): Promise<RunnerDesktopRpcResult<{ text: string }>> {
-  const res = await callRunnerDesktopRpc<Record<string, unknown>>(runnerId, { action: 'clipboard_get' });
-  if (!res.ok) return { ...res, data: undefined };
-  return {
-    ok: true,
-    status: res.status,
-    data: { text: typeof res.data?.text === 'string' ? res.data.text : '' },
-  };
-}
-
 export async function writeRunnerDesktopClipboard(
   runnerId: string,
   text: string,

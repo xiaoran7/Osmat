@@ -19,14 +19,15 @@ export function dreamSummarizer(store: OsmatHubStore, options: OsmatProductRoute
     const endpointBase = resolveEffectiveUpstreamBase(settings.upstreamBaseUrl || options.magpieUrl);
     const requestedModelId = settings.defaultModelId || modelId;
     if (!endpointBase || !requestedModelId) throw new Error('missing_model');
+    const extraHeaders = options.magpiePluginStore?.modelHeaders(endpointBase);
     const model = await resolveModelDescriptor({
       requestedModelId, store, upstreamBaseUrl: endpointBase, upstreamApiKey: settings.upstreamApiKey,
-      probeLiveMagpie: false, fetchImpl: options.fetchImpl,
+      probeLiveMagpie: false, extraHeaders, fetchImpl: options.fetchImpl,
     });
     const stream = createMultiProtocolWireStreamer(options.streamTurnOverride, options.fetchImpl);
     const result = await stream({
       endpointBase, apiKey: settings.upstreamApiKey || 'magpie-osmat',
-      extraHeaders: options.magpiePluginStore?.modelHeaders(endpointBase),
+      extraHeaders,
       sessionId: 'dream-' + randomUUID(), model, signal, tools: [], maxOutputTokens: 2048,
       systemBlocks: [INSTRUCTIONS], messages: [{ role: 'user', content: input }],
     });
