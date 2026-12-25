@@ -8,7 +8,12 @@ import {
   archiveDeliverables,
   assertClientReleaseBaseConfigured,
   readConfiguredReleaseBase,
+  verifyReleaseChecksums,
 } from '../../../scripts/release-sync.mjs';
+import {
+  formatChecksumManifest,
+  parseChecksumManifest,
+} from '../../../scripts/release-checksums.mjs';
 import {
   bundleDesktopHub,
   resolveWinDriverPath,
@@ -140,13 +145,15 @@ describe('release-sync.mjs latest.json emission and freshness checks', () => {
       arm64Utf16: true,
     });
 
-    // Seed older installers that must be removed only after latest.json is written.
+    // Seed older installers and stale checksum manifest that must be removed only after verification.
     const oldZip = join(deliverablesDir, 'Osmat-v2.10.6-windows-x64.zip');
     const oldApk = join(deliverablesDir, 'Osmat-v2.10.6-android-arm64-release.apk');
+    const oldChecksums = join(deliverablesDir, 'Osmat-v2.10.6-SHA256.txt');
     writeFileSync(oldZip, 'old-zip');
     writeFileSync(oldApk, 'old-apk');
+    writeFileSync(oldChecksums, '0'.repeat(64) + '  Osmat-v2.10.6-windows-x64.zip\n');
 
-    const { latestPath, manifest } = archiveDeliverables({
+    const { latestPath, checksumPath, manifest } = archiveDeliverables({
       rootDir,
       deliverablesDir,
       windowsOnly: false,
@@ -154,13 +161,29 @@ describe('release-sync.mjs latest.json emission and freshness checks', () => {
     });
 
     expect(existsSync(latestPath)).toBe(true);
+    expect(existsSync(checksumPath)).toBe(true);
     expect(existsSync(oldZip)).toBe(false);
     expect(existsSync(oldApk)).toBe(false);
-    expect(readdirSync(deliverablesDir).filter((f) => f.startsWith('.latest.json'))).toEqual([]);
+    expect(existsSync(oldChecksums)).toBe(false);
+    expect(readdirSync(deliverablesDir).filter((f) => f.startsWith('.latest.json') || f.startsWith('.Osmat-'))).toEqual([]);
 
     const onDisk = JSON.parse(readFileSync(latestPath, 'utf8'));
     expect(onDisk).toEqual(manifest);
     expect(onDisk.version).toBe('v2.10.7');
+
+    const rawChecksums = readFileSync(checksumPath, 'utf8');
+    expect(rawChecksums.includes('\r')).toBe(false);
+    expect(rawChecksums.endsWith('\n')).toBe(true);
+    const parsedChecksums = parseChecksumManifest(rawChecksums);
+    expect(parsedChecksums.map((entry) => entry.file)).toEqual([
+      'Osmat-v2.10.7-android-arm64-release.apk',
+      'Osmat-v2.10.7-android-x86_64-release.apk',
+      'Osmat-v2.10.7-windows-x64.zip',
+    ]);
+    for (const entry of parsedChecksums) {
+      expect(entry.sha256).toBe(sha256Of(join(deliverablesDir, entry.file)));
+    }
+    expect(verifyReleaseChecksums({ rootDir, deliverablesDir }).entries).toEqual(parsedChecksums);
 
     for (const [target, file] of [
       ['windowsDesktop', 'Osmat-v2.10.7-windows-x64.zip'],
@@ -185,23 +208,50 @@ describe('release-sync.mjs latest.json emission and freshness checks', () => {
     vi.stubEnv('VITE_OSMAT_RELEASE_BASE', '');
     const { rootDir, deliverablesDir, createWindowsZip } = createReleaseWorkspace({ version: '2.10.7' });
 
-    // Initial full archive creates all 3 assets and latest.json for v2.10.7.
+    // Initial full archive creates all 3 assets, latest.json, and SHA256.txt for v2.10.7.
     archiveDeliverables({ rootDir, deliverablesDir, windowsOnly: false, createWindowsZip });
     const arm64Path = join(deliverablesDir, 'Osmat-v2.10.7-android-arm64-release.apk');
     const oldWinZip = join(deliverablesDir, 'Osmat-v2.10.6-windows-x64.zip');
+    const oldChecksums = join(deliverablesDir, 'Osmat-v2.10.6-SHA256.txt');
     writeFileSync(oldWinZip, 'old-win');
+    writeFileSync(oldChecksums, '0'.repeat(64) + '  Osmat-v2.10.6-windows-x64.zip\n');
 
-    // Re-archive --windows-only: Android entries preserved & old Windows zip cleaned.
-    const { manifest } = archiveDeliverables({
+    // Re-archive --windows-only: Android entries preserved in both latest.json and SHA256.txt; old Windows zip & old checksums cleaned.
+    const { manifest, checksumPath } = archiveDeliverables({
       rootDir,
       deliverablesDir,
       windowsOnly: true,
       createWindowsZip,
     });
     expect(existsSync(oldWinZip)).toBe(false);
+    expect(existsSync(oldChecksums)).toBe(false);
     expect(readRelease(manifest, 'windowsDesktop', '2.10.6').tag).toBe('v2.10.7');
     expect(readRelease(manifest, 'androidArm64', '2.10.6').sha256).toBe(sha256Of(arm64Path));
     expect(readRelease(manifest, 'androidX86_64', '2.10.6').tag).toBe('v2.10.7');
+    const preservedChecksums = parseChecksumManifest(readFileSync(checksumPath, 'utf8'));
+    expect(preservedChecksums.map((entry) => entry.file)).toEqual([
+      'Osmat-v2.10.7-android-arm64-release.apk',
+      'Osmat-v2.10.7-android-x86_64-release.apk',
+      'Osmat-v2.10.7-windows-x64.zip',
+    ]);
+    expect(verifyReleaseChecksums({ rootDir, deliverablesDir }).entries).toEqual(preservedChecksums);
+
+    // Tamper with a preserved Android APK on disk and ensure --windows-only fails before deleting prior deliverables/checksums.
+    const originalArm64 = readFileSync(arm64Path);
+    writeFileSync(arm64Path, createFakeApk('2.10.7', { utf16le: true, compress: false }));
+    writeFileSync(oldWinZip, 'must-remain-tampered');
+    writeFileSync(oldChecksums, 'must-remain-checksums');
+    expect(() =>
+      archiveDeliverables({
+        rootDir,
+        deliverablesDir,
+        windowsOnly: true,
+        createWindowsZip,
+      }),
+    ).toThrow(/does not match file on disk/);
+    expect(existsSync(oldWinZip)).toBe(true);
+    expect(existsSync(oldChecksums)).toBe(true);
+    writeFileSync(arm64Path, originalArm64);
 
     // Now delete one Android APK referenced by latest.json and ensure --windows-only fails before deleting prior installers.
     rmSync(arm64Path);
@@ -215,6 +265,7 @@ describe('release-sync.mjs latest.json emission and freshness checks', () => {
       }),
     ).toThrow(/references missing Android asset Osmat-v2\.10\.7-android-arm64-release\.apk/);
     expect(existsSync(oldWinZip)).toBe(true);
+    expect(existsSync(oldChecksums)).toBe(true);
   });
 
   it('fails before copying or deleting prior installers when hub/osmat-hub.mjs or an APK has a mismatched embedded version', () => {
@@ -279,6 +330,71 @@ describe('release-sync.mjs latest.json emission and freshness checks', () => {
     // Reject non-HTTPS URLs.
     writeFixtureFile(envPath, 'export VITE_OSMAT_RELEASE_BASE=http://updates.example.org/osmat # insecure\n');
     expect(() => assertClientReleaseBaseConfigured({ rootDir, env: {}, allowRelative: false })).toThrow(/must be https:\/\//);
+  });
+
+  it('verifies Osmat-v<X.Y.Z>-SHA256.txt against latest.json and disk and fails fast on missing, tampered, or malformed manifests', () => {
+    const { rootDir, deliverablesDir, createWindowsZip } = createReleaseWorkspace({ version: '2.10.7' });
+    const { checksumPath } = archiveDeliverables({
+      rootDir,
+      deliverablesDir,
+      windowsOnly: false,
+      createWindowsZip,
+    });
+
+    const originalManifest = readFileSync(checksumPath, 'utf8');
+    expect(verifyReleaseChecksums({ rootDir, deliverablesDir }).entries).toHaveLength(3);
+
+    // Tampered hash inside SHA256.txt fails fast against latest.json.
+    const flipped = `${originalManifest[0] === 'a' ? 'b' : 'a'}${originalManifest.slice(1)}`;
+    writeFileSync(checksumPath, flipped, 'utf8');
+    expect(() => verifyReleaseChecksums({ rootDir, deliverablesDir })).toThrow(/SHA-256 mismatch between Osmat-v2\.10\.7-SHA256\.txt and latest\.json/);
+
+    // Missing asset entry in SHA256.txt fails fast.
+    const lines = originalManifest.trimEnd().split('\n');
+    writeFileSync(checksumPath, `${lines.slice(0, 2).join('\n')}\n`, 'utf8');
+    expect(() => verifyReleaseChecksums({ rootDir, deliverablesDir })).toThrow(/missing asset listed in latest\.json/);
+
+    // Extra unexpected entry in SHA256.txt fails fast.
+    writeFileSync(checksumPath, `${originalManifest}${'f'.repeat(64)}  Osmat-v2.10.7-extra.bin\n`, 'utf8');
+    expect(() => verifyReleaseChecksums({ rootDir, deliverablesDir })).toThrow(/unexpected asset not listed in latest\.json/);
+
+    // CRLF line endings fail fast.
+    writeFileSync(checksumPath, originalManifest.replace(/\n/g, '\r\n'), 'utf8');
+    expect(() => verifyReleaseChecksums({ rootDir, deliverablesDir })).toThrow(/expected LF line endings/);
+
+    // Restore valid checksum manifest, then tamper with binary bytes on disk (same size) -> fails SHA-256 check.
+    writeFileSync(checksumPath, originalManifest, 'utf8');
+    const zipPath = join(deliverablesDir, 'Osmat-v2.10.7-windows-x64.zip');
+    const originalZip = readFileSync(zipPath);
+    const tamperedZip = Buffer.from(originalZip);
+    tamperedZip[tamperedZip.length - 1] ^= 0xff;
+    writeFileSync(zipPath, tamperedZip);
+    expect(() => verifyReleaseChecksums({ rootDir, deliverablesDir })).toThrow(/SHA-256 mismatch on disk for Osmat-v2\.10\.7-windows-x64\.zip/);
+    writeFileSync(zipPath, originalZip);
+
+    // Missing binary on disk fails fast.
+    rmSync(zipPath);
+    expect(() => verifyReleaseChecksums({ rootDir, deliverablesDir })).toThrow(/Missing release asset/);
+    writeFileSync(zipPath, originalZip);
+
+    // Missing SHA256.txt fails fast.
+    rmSync(checksumPath);
+    expect(() => verifyReleaseChecksums({ rootDir, deliverablesDir })).toThrow(/Missing checksum manifest/);
+
+    // Formatter enforces deterministic sorting and rejects duplicates.
+    const formatted = formatChecksumManifest([
+      { file: 'Osmat-v2.10.7-windows-x64.zip', sha256: 'b'.repeat(64) },
+      { file: 'Osmat-v2.10.7-android-arm64-release.apk', sha256: 'a'.repeat(64) },
+    ]);
+    expect(formatted).toBe(
+      `${'a'.repeat(64)}  Osmat-v2.10.7-android-arm64-release.apk\n${'b'.repeat(64)}  Osmat-v2.10.7-windows-x64.zip\n`,
+    );
+    expect(() =>
+      formatChecksumManifest([
+        { file: 'Osmat-v2.10.7-windows-x64.zip', sha256: 'a'.repeat(64) },
+        { file: 'Osmat-v2.10.7-windows-x64.zip', sha256: 'b'.repeat(64) },
+      ]),
+    ).toThrow(/Duplicate checksum asset filename/);
   });
 });
 

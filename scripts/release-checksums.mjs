@@ -1,0 +1,200 @@
+/**
+ * Osmat Release SHA-256 Checksum Helpers (`scripts/release-checksums.mjs`).
+ * Formats, parses, atomically writes, and verifies GNU coreutils SHA-256 manifests
+ * (`Osmat-v<X.Y.Z>-SHA256.txt`) alongside `latest.json`.
+ *
+ * Author: Tanner
+ */
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+
+export const SEMVER_CORE_RE = /^(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})$/;
+export const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+const SAFE_ASSET_NAME_RE = /^[A-Za-z0-9._-]+$/;
+const CHECKSUM_LINE_RE = /^([a-f0-9]{64})  ([A-Za-z0-9._-]+)$/;
+
+export function checksumManifestName(version) {
+  if (!SEMVER_CORE_RE.test(version)) {
+    throw new Error(`Invalid release version "${version}". Expected X.Y.Z.`);
+  }
+  return `Osmat-v${version}-SHA256.txt`;
+}
+
+export function computeFileIntegrity(filePath) {
+  if (!existsSync(filePath)) {
+    throw new Error(`Missing release asset: ${filePath}`);
+  }
+  const size = statSync(filePath).size;
+  if (!Number.isSafeInteger(size) || size <= 0) {
+    throw new Error(`Invalid release asset size (${size}): ${filePath}`);
+  }
+  const sha256 = createHash('sha256').update(readFileSync(filePath)).digest('hex');
+  return { size, sha256 };
+}
+
+export function formatChecksumManifest(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    throw new Error('Cannot format empty checksum manifest.');
+  }
+  const seen = new Set();
+  const normalized = entries.map((entry) => {
+    if (!entry || typeof entry !== 'object') {
+      throw new Error('Invalid checksum entry: expected object.');
+    }
+    const { file, sha256 } = entry;
+    if (typeof file !== 'string' || !SAFE_ASSET_NAME_RE.test(file) || file === '.' || file === '..') {
+      throw new Error(`Invalid checksum asset filename: "${file}".`);
+    }
+    if (typeof sha256 !== 'string' || !SHA256_HEX_RE.test(sha256)) {
+      throw new Error(`Invalid SHA-256 digest for "${file}": expected 64-char lowercase hex.`);
+    }
+    if (seen.has(file)) {
+      throw new Error(`Duplicate checksum asset filename: "${file}".`);
+    }
+    seen.add(file);
+    return { file, sha256 };
+  });
+
+  normalized.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+  return `${normalized.map(({ file, sha256 }) => `${sha256}  ${file}`).join('\n')}\n`;
+}
+
+export function parseChecksumManifest(content) {
+  if (typeof content !== 'string' || content.length === 0) {
+    throw new Error('Invalid checksum manifest: file is empty.');
+  }
+  if (content.includes('\r')) {
+    throw new Error('Invalid checksum manifest: expected LF line endings (CR found).');
+  }
+  const rawLines = content.endsWith('\n') ? content.slice(0, -1).split('\n') : content.split('\n');
+  if (rawLines.length === 0 || (rawLines.length === 1 && rawLines[0] === '')) {
+    throw new Error('Invalid checksum manifest: no checksum entries found.');
+  }
+
+  const seen = new Set();
+  const entries = [];
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const line = rawLines[i];
+    const match = CHECKSUM_LINE_RE.exec(line);
+    if (!match) {
+      throw new Error(`Invalid checksum manifest line ${i + 1}: "${line}".`);
+    }
+    const [, sha256, file] = match;
+    if (file === '.' || file === '..') {
+      throw new Error(`Invalid checksum asset filename on line ${i + 1}: "${file}".`);
+    }
+    if (seen.has(file)) {
+      throw new Error(`Duplicate checksum entry for "${file}" on line ${i + 1}.`);
+    }
+    seen.add(file);
+    entries.push({ file, sha256 });
+  }
+  return entries;
+}
+
+export function writeChecksumManifestAtomic(deliverablesDir, manifest, expectedVersion) {
+  const fileName = checksumManifestName(expectedVersion);
+  const checksumPath = join(deliverablesDir, fileName);
+  const content = formatChecksumManifest(Object.values(manifest.assets));
+  const tmpPath = join(deliverablesDir, `.${fileName}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    writeFileSync(tmpPath, content, 'utf8');
+    renameSync(tmpPath, checksumPath);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
+
+  const onDisk = readFileSync(checksumPath, 'utf8');
+  if (onDisk !== content) {
+    throw new Error(`Verified ${fileName} content mismatch after atomic write.`);
+  }
+  parseChecksumManifest(onDisk);
+  return checksumPath;
+}
+
+export function verifyReleaseChecksums(options = {}) {
+  const rootDir = options.rootDir ?? process.cwd();
+  const deliverablesDir = options.deliverablesDir ?? resolve(rootDir, '../../Deliverables/osmat');
+  const version = options.version ?? JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8').replace(/^\uFEFF/, '')).version;
+  if (!SEMVER_CORE_RE.test(version)) {
+    throw new Error(`Invalid release version "${version}". Expected X.Y.Z.`);
+  }
+
+  const expectedTag = `v${version}`;
+  const latestPath = join(deliverablesDir, 'latest.json');
+  if (!existsSync(latestPath)) {
+    throw new Error(`Missing latest.json: ${latestPath}`);
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(readFileSync(latestPath, 'utf8'));
+  } catch (err) {
+    throw new Error(`Invalid latest.json (${latestPath}): ${err.message}`);
+  }
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest) || manifest.version !== expectedTag) {
+    throw new Error(`latest.json version mismatch: expected "${expectedTag}", got "${manifest?.version}".`);
+  }
+  if (!manifest.assets || typeof manifest.assets !== 'object' || Array.isArray(manifest.assets)) {
+    throw new Error('Invalid latest.json: missing assets object.');
+  }
+  const manifestAssets = Object.values(manifest.assets);
+  if (manifestAssets.length === 0) {
+    throw new Error('Invalid latest.json: assets object is empty.');
+  }
+
+  const fileName = checksumManifestName(version);
+  const checksumPath = join(deliverablesDir, fileName);
+  if (!existsSync(checksumPath)) {
+    throw new Error(`Missing checksum manifest: ${checksumPath}`);
+  }
+  const parsedEntries = parseChecksumManifest(readFileSync(checksumPath, 'utf8'));
+
+  const manifestByFile = new Map();
+  for (const asset of manifestAssets) {
+    if (
+      !asset ||
+      typeof asset !== 'object' ||
+      typeof asset.file !== 'string' ||
+      !SAFE_ASSET_NAME_RE.test(asset.file) ||
+      typeof asset.size !== 'number' ||
+      !Number.isSafeInteger(asset.size) ||
+      asset.size <= 0 ||
+      typeof asset.sha256 !== 'string' ||
+      !SHA256_HEX_RE.test(asset.sha256)
+    ) {
+      throw new Error(`Invalid asset entry in latest.json for "${asset?.file ?? 'unknown'}".`);
+    }
+    manifestByFile.set(asset.file, asset);
+  }
+
+  const checksumByFile = new Map(parsedEntries.map((entry) => [entry.file, entry.sha256]));
+  for (const [file, asset] of manifestByFile) {
+    const manifestHash = checksumByFile.get(file);
+    if (!manifestHash) {
+      throw new Error(`${fileName} is missing asset listed in latest.json: ${file}`);
+    }
+    if (manifestHash !== asset.sha256) {
+      throw new Error(`SHA-256 mismatch between ${fileName} and latest.json for ${file}.`);
+    }
+  }
+  for (const file of checksumByFile.keys()) {
+    if (!manifestByFile.has(file)) {
+      throw new Error(`${fileName} contains unexpected asset not listed in latest.json: ${file}`);
+    }
+  }
+
+  for (const [file, asset] of manifestByFile) {
+    const assetPath = join(deliverablesDir, file);
+    const actual = computeFileIntegrity(assetPath);
+    if (actual.size !== asset.size) {
+      throw new Error(`Size mismatch on disk for ${file}: expected ${asset.size}, got ${actual.size}.`);
+    }
+    if (actual.sha256 !== asset.sha256) {
+      throw new Error(`SHA-256 mismatch on disk for ${file}: expected ${asset.sha256}, got ${actual.sha256}.`);
+    }
+  }
+
+  return { deliverablesDir, latestPath, checksumPath, version, entries: parsedEntries };
+}
