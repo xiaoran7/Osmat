@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- **SQLite 损坏隔离与服务端启动恢复加固**：在 `ProductSqliteEngine` 与 `ProductStore` 启动阶段对 `SQLITE_CORRUPT`（11）与 `SQLITE_NOTADB`（26）执行单次隔离，将受损 `osmat-product.db` 及现存 `-wal`/`-shm` 伴随文件重命名为带时间戳的 `.corrupt.<ts>` 备份并重建干净库；`initProductSqliteSchema` 明确拒绝高于支持版本的 `user_version` 且为 `ROLLBACK` 补齐异常保护以保留根因错误；`ProductStore` 启动读取失败时始终关闭 SQLite 句柄防泄漏；CLI 入口为 `hub.start()` 补齐 `.catch()`，在端口占用（`EADDRINUSE`）等绑定失败时记录错误、执行 `hub.shutdown()` 并以退出码 1 退出。
 - 优化开源项目入口：英文 README 默认展示使用场景、发布版下载、安装与权限边界；保留完整中文说明，新增 Android 与 Harness 英文使用指南，避免将开发分支功能误作已发布版本或宣称未经测量的性能收益。
 - 为 Dovet 新建频道弹窗（`DovetCreateChannelDialog`）的频道类型与标识色选择器补齐 `role="radiogroup"` / `aria-labelledby` / `role="radio"` / `aria-checked`、漫游 `tabIndex`、`ArrowLeft`/`ArrowRight`/`Home`/`End` 键盘焦点切换与中英文双语色标名称；为输入框 Dovet 收件箱选择器（`DovetComposerPicker`）的频道切换器补齐 `role="tablist"` / `role="tab"` / `aria-selected` / `aria-controls` / `role="tabpanel"` / `aria-labelledby` 与方向键导航，并新增无障碍回归测试 `apps/web/test/a11y-dovet-pickers.test.ts`。
 - 修复远程桌面只读 `POST /v3/remote/runners/:id/desktop` 代理未透传客户端中止信号的问题（`apps/server/src/routes-agenthub-v3.ts`）：抽离共享 `withClientAbort` 辅助函数并在 `GET` 代理路径与只读桌面 `POST` 操作（`capture`、`screen_info`、`list_windows`、`clipboard_get`）复用，客户端断连时立即取消上游 `agentHubClient.proxyJson` 请求并释放连接；保留变更类 `POST`/`PUT`/`PATCH`（如 `input`、`focus_window`、`/queue`）上游自然完成语义并为全部分支补齐 `!res.writableEnded` 写响应守卫，同步保持 `x-osmat-no-compress: 1` 与 `Retry-After` 透传，新增回归测试 `apps/server/test/remote-desktop-proxy-abort.test.ts`。
