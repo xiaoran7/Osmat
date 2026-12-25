@@ -70,6 +70,7 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
   const prevWorkspaceOwnerIdRef = useRef<string>(workspaceOwnerId);
 
   const initialTargetRef = useRef<RemoteDeepLinkTarget | null>(null);
+  const commitPendingTargetRef = useRef<RemoteDeepLinkTarget | null>(null);
   const [pending, setPending] = useState<PendingDeepLinkState | null>(() => {
     if (typeof window === 'undefined') return null;
     if (!isGateway && !isPlatformGatewayBuild()) return null;
@@ -110,6 +111,7 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
       const committed = parseRemoteDeepLinkSearch(window.location.search);
       if (committed && !sameRemoteDeepLinkTarget(committed, initialTargetRef.current)) {
         initialTargetRef.current = committed;
+        commitPendingTargetRef.current = committed;
         setPending((prev) =>
           prev && sameRemoteDeepLinkTarget(prev.target, committed)
             ? prev
@@ -124,6 +126,7 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
     const onMessage = (event: MessageEvent) => {
       const target = parseServiceWorkerDeepLinkMessage(event.data, window.location.origin);
       if (!target) return;
+      commitPendingTargetRef.current = null;
       const cur = latestRef.current;
       const hydrated = cur.configured && !cur.fromCache && cur.lastSyncedAt !== null;
       if (hydrated) {
@@ -160,9 +163,16 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
 
   useEffect(() => {
     if (!pending || pending.awaitingRefresh) return;
+    if (
+      commitPendingTargetRef.current &&
+      !sameRemoteDeepLinkTarget(pending.target, commitPendingTargetRef.current)
+    ) {
+      return;
+    }
     if (!configured || fromCache || lastSyncedAt === null) return;
     const resolved = resolveRemoteDeepLinkTarget(pending.target, sessions);
-    setPending(null);
+    commitPendingTargetRef.current = null;
+    setPending((prev) => (prev === pending ? null : prev));
     if (resolved) {
       latestRef.current.onCloseSettings();
       latestRef.current.onOpenRemoteSession(resolved.runnerId, resolved.hubSessionId);
@@ -175,7 +185,7 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
   }, [pending, configured, fromCache, lastSyncedAt, sessions, isGateway]);
 
   useEffect(() => {
-    if (!isGateway || pending) return;
+    if (!isGateway || pending || commitPendingTargetRef.current) return;
     const targetToSync = primaryStage === 'local' && activeTarget ? activeTarget : null;
     syncRemoteDeepLinkToWindow(targetToSync);
   }, [isGateway, pending, primaryStage, activeTarget]);
@@ -184,6 +194,7 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
     const prev = prevWorkspaceOwnerIdRef.current;
     prevWorkspaceOwnerIdRef.current = workspaceOwnerId;
     if (!prev || !workspaceOwnerId || prev === workspaceOwnerId) return;
+    commitPendingTargetRef.current = null;
     setPending(null);
     latestRef.current.onClearRemoteTarget();
     if (latestRef.current.isGateway) syncRemoteDeepLinkToWindow(null);

@@ -12,7 +12,9 @@ const harness = vi.hoisted(() => ({
   effects: [] as Array<{ deps?: unknown[]; cleanup?: () => void }>,
   effIdx: 0,
   deferEffects: false,
+  flushingEffects: false,
   queuedEffects: [] as Array<() => void>,
+  queuedUpdates: [] as Array<{ idx: number; next: unknown }>,
   rerender: () => {},
 }));
 
@@ -25,6 +27,10 @@ vi.mock('react', () => ({
       harness.states[idx] = typeof init === 'function' ? (init as () => unknown)() : init;
     }
     const setState = (next: unknown) => {
+      if (harness.flushingEffects) {
+        harness.queuedUpdates.push({ idx, next });
+        return;
+      }
       const prev = harness.states[idx];
       const val = typeof next === 'function' ? (next as (p: unknown) => unknown)(prev) : next;
       if (!Object.is(prev, val)) {
@@ -72,13 +78,35 @@ import { useWebPushDeepLink, type UseWebPushDeepLinkParams } from '../src/state/
 
 function flushEffects() {
   while (harness.queuedEffects.length > 0) {
-    const fn = harness.queuedEffects.shift()!;
-    fn();
+    const batch = harness.queuedEffects.splice(0, harness.queuedEffects.length);
+    harness.flushingEffects = true;
+    try {
+      for (const fn of batch) {
+        fn();
+      }
+    } finally {
+      harness.flushingEffects = false;
+    }
+    let changed = false;
+    while (harness.queuedUpdates.length > 0) {
+      const { idx, next } = harness.queuedUpdates.shift()!;
+      const prev = harness.states[idx];
+      const val = typeof next === 'function' ? (next as (p: unknown) => unknown)(prev) : next;
+      if (!Object.is(prev, val)) {
+        harness.states[idx] = val;
+        changed = true;
+      }
+    }
+    if (changed) {
+      harness.rerender();
+    }
   }
 }
 
 function resetHarness() {
   harness.queuedEffects.length = 0;
+  harness.queuedUpdates.length = 0;
+  harness.flushingEffects = false;
   harness.deferEffects = false;
   for (const eff of harness.effects) eff.cleanup?.();
   harness.effects.length = 0;
@@ -403,5 +431,73 @@ describe('useWebPushDeepLink review guards', () => {
     harness.rerender = render;
     render();
     expect(onOpenRemoteSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens replacement target B instead of stale initial target A when replaced between render and batched effect commit while hydrated', () => {
+    const location = {
+      origin: 'https://gateway.osmat.example',
+      pathname: '/',
+      search: '?runner=pc-1&session=hub-a',
+      hash: '',
+    };
+    const replaceState = vi.fn((_state: unknown, _title: string, url: string) => {
+      const parsed = new URL(url, location.origin);
+      location.pathname = parsed.pathname;
+      location.search = parsed.search;
+      location.hash = parsed.hash;
+    });
+    vi.stubGlobal('window', {
+      location,
+      history: { state: null, replaceState },
+    });
+    vi.stubGlobal('navigator', {
+      serviceWorker: {
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+
+    const onOpenRemoteSession = vi.fn();
+    const onClearRemoteTarget = vi.fn();
+    const onCloseSettings = vi.fn();
+    let currentParams: UseWebPushDeepLinkParams = {
+      connectionMode: 'platform-gateway',
+      primaryStage: 'local',
+      activeTarget: null,
+      configured: true,
+      fromCache: false,
+      lastSyncedAt: 1000,
+      sessions: [
+        { runnerId: 'pc-1', hubSessionId: 'hub-a' },
+        { runnerId: 'pc-1', hubSessionId: 'hub-b' },
+      ],
+      onOpenRemoteSession: (runnerId, hubSessionId) => {
+        onOpenRemoteSession(runnerId, hubSessionId);
+        currentParams = { ...currentParams, activeTarget: { runnerId, hubSessionId } };
+      },
+      onClearRemoteTarget,
+      onCloseSettings,
+    };
+    const render = () => {
+      harness.stateIdx = 0;
+      harness.refIdx = 0;
+      harness.effIdx = 0;
+      useWebPushDeepLink(currentParams);
+    };
+    harness.rerender = render;
+    harness.deferEffects = true;
+
+    // Initial render sees target A while already hydrated; target B arrives before commit
+    render();
+    location.search = '?runner=pc-1&session=hub-b';
+    flushEffects();
+    harness.deferEffects = false;
+
+    expect(onOpenRemoteSession).toHaveBeenCalledTimes(1);
+    expect(onOpenRemoteSession).toHaveBeenCalledWith('pc-1', 'hub-b');
+    expect(onClearRemoteTarget).not.toHaveBeenCalled();
+    expect(onCloseSettings).toHaveBeenCalledTimes(1);
+    expect(harness.states[0]).toBeNull();
+    expect(location.search).toBe('?runner=pc-1&session=hub-b');
   });
 });
