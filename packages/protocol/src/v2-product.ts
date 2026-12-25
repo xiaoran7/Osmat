@@ -51,9 +51,14 @@ export interface FrozenMemorySnapshot {
 }
 
 export interface FrozenRuntimeSnapshot {
+  platform?: ProductHostCapabilities['platform'];
   executionPlane: ExecutionPlane;
   enabledGuards: GuardrailId[];
   gitDirtyCount?: number;
+  shizuku?: NativeShizukuLiveStatus;
+  termux?: NativeTermuxLiveStatus;
+  desktopDriverAvailable?: boolean;
+  adbDevicesCount?: number;
 }
 
 export interface CompiledSystemPrompt {

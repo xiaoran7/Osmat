@@ -3,8 +3,15 @@
  * Extracted from `productApiClient.ts` to keep `productApiClient.ts` under the 800-line cap.
  * Author: Tanner
  */
-import type { SkillDocument } from '@osmat/protocol';
-import { getActiveConnectionInfo, resolveHubApiUrl, withAndroidLoopbackAuth } from './productApiClient';
+import type { SkillCategory, SkillDocument } from '@osmat/protocol';
+import {
+  fetchProductJson,
+  getActiveConnectionInfo,
+  jsonPost,
+  resolveHubApiUrl,
+  withAndroidLoopbackAuth,
+} from './productApiClient';
+import { mutateStandaloneSkills } from './productSseClient';
 
 export async function fetchProductSkills(
   workspacePath?: string,
@@ -31,3 +38,32 @@ export async function fetchProductSkills(
     clearTimeout(timer);
   }
 }
+
+export async function loadSkillForEdit(skill: SkillDocument, signal: AbortSignal): Promise<SkillDocument | null> {
+  if (skill.content?.trim()) return skill;
+  if (getActiveConnectionInfo().mode !== 'server-hub') return null;
+  const res = await fetchProductJson(resolveHubApiUrl('/v1/skills'), { signal }, 8_000);
+  if (!res.ok || signal.aborted || !Array.isArray(res.data?.skills)) return null;
+  return (res.data.skills as SkillDocument[]).find(item =>
+    item?.id === skill.id && !item.builtin && typeof item.content === 'string' && item.content.trim()) ?? null;
+}
+
+async function sendHubSkillMutation(path: string, init: RequestInit): Promise<{ ok: boolean; skills: SkillDocument[]; error?: string } | null> {
+  const mode = getActiveConnectionInfo().mode;
+  if (mode !== 'server-hub' && mode !== 'android-standalone') return null;
+  const res = await fetchProductJson(resolveHubApiUrl(path), init);
+  if (!res.data || !Array.isArray(res.data.skills)) {
+    if (mode !== 'server-hub') return null;
+    return { ok: false, error: '技能更新失败，请检查服务连接', skills: [] };
+  }
+  return { ok: res.ok && res.data.ok === true, skills: res.data.skills as SkillDocument[], ...(typeof res.data.error === 'string' ? { error: res.data.error } : {}) };
+}
+
+export const toggleProductSkill = async (id: string, enabled: boolean) =>
+  (await sendHubSkillMutation(`/v1/skills/${encodeURIComponent(id)}`, jsonPost('PATCH', { enabled }))) ?? (await mutateStandaloneSkills({ kind: 'toggle', id, enabled }));
+export const createProductSkill = async (input: { name: string; category: SkillCategory; summary: string; content: string; autoLoad?: boolean }) =>
+  (await sendHubSkillMutation('/v1/skills', jsonPost('POST', input))) ?? (await mutateStandaloneSkills({ kind: 'create', input }));
+export const patchProductSkill = async (id: string, patch: Partial<SkillDocument>) =>
+  (await sendHubSkillMutation(`/v1/skills/${encodeURIComponent(id)}`, jsonPost('PATCH', patch))) ?? (await mutateStandaloneSkills({ kind: 'patch', id, patch }));
+export const deleteProductSkill = async (id: string) =>
+  (await sendHubSkillMutation(`/v1/skills/${encodeURIComponent(id)}`, { method: 'DELETE' })) ?? (await mutateStandaloneSkills({ kind: 'delete', id }));

@@ -151,7 +151,7 @@ class AgentHubGatewayClient(
                 }
             }
             conn.outputStream.use { it.write(payload.toByteArray(StandardCharsets.UTF_8)) }
-            val code = LoopbackHttpSupport.readResponseCodeSafely(conn)
+            val code = readValidResponseCode(conn)
             if (code in 300..399) {
                 shouldDisconnect = true
                 return GatewayCallResult(
@@ -377,7 +377,7 @@ class AgentHubGatewayClient(
                 if (conn.doOutput && requestBody != null) {
                     conn.outputStream.use { it.write(requestBody.toByteArray(StandardCharsets.UTF_8)) }
                 }
-                val code = LoopbackHttpSupport.readResponseCodeSafely(conn)
+                val code = readValidResponseCode(conn)
                 if (code in 300..399) {
                     shouldDisconnect = true
                     return GatewayCallResult(
@@ -492,7 +492,7 @@ class AgentHubGatewayClient(
                 )
                 return
             }
-            val code = LoopbackHttpSupport.readResponseCodeSafely(conn)
+            val code = readValidResponseCode(conn)
             if (code in 300..399) {
                 headersWritten = true
                 writeRawJson(
@@ -595,6 +595,12 @@ class AgentHubGatewayClient(
         fallbackCode: String,
         contentType: String? = null,
     ): String = AgentHubResponseValidator.wrapJsonOrError(raw, ok, fallbackCode, contentType, json)
+
+    private fun readValidResponseCode(conn: HttpURLConnection): Int {
+        val code = LoopbackHttpSupport.readResponseCodeSafely(conn)
+        if (code < 100) throw IOException("Upstream closed before HTTP status (code=$code)")
+        return code
+    }
 
     private fun writeRawJson(
         output: OutputStream,

@@ -277,6 +277,231 @@ describe('AccountGateView /v1/auth/status failure and retry recovery', () => {
     // statusError state must remain null because component unmounted before rejection settled
     expect(harness.states[1]).toBeNull();
   });
+
+  it('switches setup form to sign-in on 409 admin_already_exists while preserving credentials and allowing explicit login', async () => {
+    const account = makeAccount('admin@example.com');
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ needs_setup: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'admin_already_exists' }), {
+          status: 409,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(account), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onAuthenticated = vi.fn();
+    const harness = createHookHarness();
+    const props = {
+      locale: 'en' as const,
+      onToggleLocale: () => {},
+      themeMode: 'light' as const,
+      onToggleTheme: () => {},
+      onAuthenticated,
+    };
+
+    renderWithHarness(AccountGateView, props, harness);
+    await flushMicrotasks();
+
+    let tree = renderWithHarness(AccountGateView, props, harness);
+    expect(findElements(tree, (el) => el.props.id === 'osmat-setup-name')).toHaveLength(1);
+    expect(findElements(tree, (el) => el.type === 'button' && el.props.className === 'osmat-auth-link-btn')).toHaveLength(0);
+
+    const nameInput = findElements(tree, (el) => el.props.id === 'osmat-setup-name')[0];
+    const emailInput = findElements(tree, (el) => el.props.id === 'osmat-login-email')[0];
+    const pwInput = findElements(tree, (el) => el.props.id === 'osmat-login-password')[0];
+    (nameInput.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: 'Tanner' } });
+    (emailInput.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: 'admin@example.com' } });
+    (pwInput.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: 'correct-horse-123' } });
+
+    tree = renderWithHarness(AccountGateView, props, harness);
+    const setupForm = findElements(tree, (el) => el.type === 'form')[0];
+    await (setupForm.props.onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({ preventDefault: () => {} });
+    await flushMicrotasks();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][0]).toBe('/v1/auth/setup');
+    expect(onAuthenticated).not.toHaveBeenCalled();
+
+    const signInTree = renderWithHarness(AccountGateView, props, harness);
+    expect(textContent(findElements(signInTree, (el) => el.props.id === 'osmat-auth-heading')[0])).toBe('Sign in to Osmat');
+    expect(findElements(signInTree, (el) => el.props.id === 'osmat-setup-name')).toHaveLength(0);
+    const forgotBtns = findElements(signInTree, (el) => el.type === 'button' && el.props.className === 'osmat-auth-link-btn');
+    expect(forgotBtns).toHaveLength(1);
+    expect(textContent(forgotBtns[0])).toBe('Forgot password?');
+    const submitBtn = findElements(signInTree, (el) => el.type === 'button' && el.props.className === 'osmat-auth-submit')[0];
+    expect(textContent(submitBtn)).toBe('Sign in');
+    expect(findElements(signInTree, (el) => el.props.id === 'osmat-login-email')[0].props.value).toBe('admin@example.com');
+    expect(findElements(signInTree, (el) => el.props.id === 'osmat-login-password')[0].props.value).toBe('correct-horse-123');
+    const alerts = findElements(signInTree, (el) => el.props.role === 'alert');
+    expect(alerts).toHaveLength(1);
+    expect(textContent(alerts[0])).toBe('Administrator account already exists. Please sign in.');
+
+    // Editing email clears the sign-in guidance alert
+    const signInEmail = findElements(signInTree, (el) => el.props.id === 'osmat-login-email')[0];
+    (signInEmail.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: 'admin@example.com' } });
+    const clearedTree = renderWithHarness(AccountGateView, props, harness);
+    expect(findElements(clearedTree, (el) => el.props.role === 'alert')).toHaveLength(0);
+
+    // Explicit submit now calls /v1/auth/login and authenticates
+    const loginForm = findElements(clearedTree, (el) => el.type === 'form')[0];
+    await (loginForm.props.onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({ preventDefault: () => {} });
+    await flushMicrotasks();
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[2][0]).toBe('/v1/auth/login');
+    expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toEqual({
+      email: 'admin@example.com',
+      password: 'correct-horse-123',
+    });
+    expect(onAuthenticated).toHaveBeenCalledWith(account);
+
+    unmountHarness(harness);
+  });
+
+  it('shows localized Chinese sign-in heading and alert when admin_already_exists occurs during setup', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ needs_setup: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'admin_already_exists' }), {
+          status: 409,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const harness = createHookHarness();
+    const props = {
+      locale: 'zh' as const,
+      onToggleLocale: () => {},
+      themeMode: 'dark' as const,
+      onToggleTheme: () => {},
+      onAuthenticated: vi.fn(),
+    };
+
+    renderWithHarness(AccountGateView, props, harness);
+    await flushMicrotasks();
+
+    let tree = renderWithHarness(AccountGateView, props, harness);
+    (findElements(tree, (el) => el.props.id === 'osmat-login-email')[0].props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: 'admin@example.com' },
+    });
+    (findElements(tree, (el) => el.props.id === 'osmat-login-password')[0].props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: 'correct-horse-123' },
+    });
+
+    tree = renderWithHarness(AccountGateView, props, harness);
+    await (findElements(tree, (el) => el.type === 'form')[0].props.onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({
+      preventDefault: () => {},
+    });
+    await flushMicrotasks();
+
+    const signInTree = renderWithHarness(AccountGateView, props, harness);
+    expect(textContent(findElements(signInTree, (el) => el.props.id === 'osmat-auth-heading')[0])).toBe('登录 Osmat');
+    expect(textContent(findElements(signInTree, (el) => el.props.role === 'alert')[0])).toBe('管理员账户已初始化，请直接登录');
+    expect(findElements(signInTree, (el) => el.props.id === 'osmat-setup-name')).toHaveLength(0);
+
+    // Editing password also clears the guidance alert
+    (findElements(signInTree, (el) => el.props.id === 'osmat-login-password')[0].props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: 'updated-pass-456' },
+    });
+    const afterEditTree = renderWithHarness(AccountGateView, props, harness);
+    expect(findElements(afterEditTree, (el) => el.props.role === 'alert')).toHaveLength(0);
+
+    unmountHarness(harness);
+  });
+
+  it('keeps setup mode active on unrelated setup errors and continues submitting to /v1/auth/setup', async () => {
+    const cases: Array<() => Promise<Response>> = [
+      () => Promise.resolve(new Response(JSON.stringify({ error: 'invalid_password' }), { status: 400, headers: { 'content-type': 'application/json' } })),
+      () => Promise.resolve(new Response(JSON.stringify({ error: 'invalid_display_name' }), { status: 400, headers: { 'content-type': 'application/json' } })),
+      () => Promise.resolve(new Response(JSON.stringify({ error: 'gateway_unreachable' }), { status: 502, headers: { 'content-type': 'application/json' } })),
+      () => Promise.reject(new DOMException('timed out', 'TimeoutError')),
+    ];
+
+    for (const makeFailure of cases) {
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ needs_setup: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        )
+        .mockImplementationOnce(makeFailure)
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify(makeAccount('admin@example.com')), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const onAuthenticated = vi.fn();
+      const harness = createHookHarness();
+      const props = {
+        locale: 'en' as const,
+        onToggleLocale: () => {},
+        themeMode: 'light' as const,
+        onToggleTheme: () => {},
+        onAuthenticated,
+      };
+
+      renderWithHarness(AccountGateView, props, harness);
+      await flushMicrotasks();
+
+      let tree = renderWithHarness(AccountGateView, props, harness);
+      (findElements(tree, (el) => el.props.id === 'osmat-login-email')[0].props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: 'admin@example.com' },
+      });
+      (findElements(tree, (el) => el.props.id === 'osmat-login-password')[0].props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: 'correct-horse-123' },
+      });
+
+      tree = renderWithHarness(AccountGateView, props, harness);
+      await (findElements(tree, (el) => el.type === 'form')[0].props.onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({
+        preventDefault: () => {},
+      });
+      await flushMicrotasks();
+
+      const failedTree = renderWithHarness(AccountGateView, props, harness);
+      expect(textContent(findElements(failedTree, (el) => el.props.id === 'osmat-auth-heading')[0])).toBe('Create administrator account');
+      expect(findElements(failedTree, (el) => el.props.id === 'osmat-setup-name')).toHaveLength(1);
+      expect(findElements(failedTree, (el) => el.type === 'button' && el.props.className === 'osmat-auth-link-btn')).toHaveLength(0);
+      expect(findElements(failedTree, (el) => el.props.role === 'alert')).toHaveLength(1);
+
+      // Retrying still posts to /v1/auth/setup
+      await (findElements(failedTree, (el) => el.type === 'form')[0].props.onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({
+        preventDefault: () => {},
+      });
+      await flushMicrotasks();
+
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(fetchMock.mock.calls[2][0]).toBe('/v1/auth/setup');
+      expect(onAuthenticated).toHaveBeenCalledTimes(1);
+
+      unmountHarness(harness);
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe('VerifyEmailView error classification and transient retry', () => {
