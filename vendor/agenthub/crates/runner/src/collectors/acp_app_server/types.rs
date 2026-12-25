@@ -1,5 +1,3 @@
-use std::sync::{Arc, Mutex};
-
 use super::*;
 
 pub struct AcpPermissionOption {
@@ -47,8 +45,7 @@ pub struct AcpAppServer {
     pub(crate) stdin: BufWriter<ChildStdin>,
     pub(crate) receiver: Receiver<ProtocolRead>,
     pub(crate) reader: Option<JoinHandle<()>>,
-    pub(crate) stderr_reader: Option<JoinHandle<()>>,
-    pub(crate) stderr_buf: Arc<Mutex<String>>,
+    pub(crate) stderr: StderrCapture,
     pub(crate) pending_messages: VecDeque<Value>,
     pub(crate) next_request_id: u64,
     pub(crate) response_timeout: Duration,
