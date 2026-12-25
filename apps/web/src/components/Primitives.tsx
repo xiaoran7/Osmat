@@ -549,6 +549,42 @@ export function ModalDialog({
   );
 }
 
+export function InlineErrorBanner({
+  message,
+  isEn,
+  retrying = false,
+  onRetry,
+}: {
+  message: string;
+  isEn: boolean;
+  retrying?: boolean;
+  onRetry: () => void;
+}) {
+  return (
+    <div
+      className="osmat-auth-alert is-error"
+      role="alert"
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '12px',
+        flexWrap: 'wrap',
+      }}
+    >
+      <span>{message}</span>
+      <button
+        type="button"
+        className="btn btn-compact btn-subtle"
+        disabled={retrying}
+        onClick={onRetry}
+      >
+        {retrying ? (isEn ? 'Retrying…' : '重试中…') : (isEn ? 'Retry' : '重试')}
+      </button>
+    </div>
+  );
+}
+
 export interface TabSpec<T extends string> {
   id: T;
   label: string;

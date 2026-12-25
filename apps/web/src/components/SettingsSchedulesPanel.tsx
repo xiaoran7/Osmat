@@ -2,13 +2,21 @@
  * Scheduled task management (`SettingsSchedulesPanel.tsx`).
  * Author: Tanner
  */
-import { useCallback, useEffect, useId, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import type { ScheduledTask, ScheduleKind, ScheduleRunRecord } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { fetchProductJson, jsonPost, resolveHubApiUrl } from '../state/productApiClient';
 import type { OsmatProductStore } from '../types/product';
 import { IconArrowLeft } from './Icons';
-import { SegmentedControl, SettingsDivider, SettingsFieldRow, SettingsSection, SettingsSwitchRow } from './Primitives';
+import {
+  InlineErrorBanner,
+  ModalDialog,
+  SegmentedControl,
+  SettingsDivider,
+  SettingsFieldRow,
+  SettingsSection,
+  SettingsSwitchRow,
+} from './Primitives';
 
 const DEFAULT_SCHEDULE: Record<ScheduleKind, string> = { cron: '0 9 * * *', every: '1h', at: '' };
 
@@ -33,9 +41,14 @@ export function SettingsSchedulesPanel({ store, onBack, onOpenSession }: {
   const baseId = useId();
   const [tasks, setTasks] = useState<ScheduledTask[] | null>(null);
   const [loadError, setLoadError] = useState('');
+  const [retryingLoad, setRetryingLoad] = useState(false);
   const [editing, setEditing] = useState<ScheduledTask | 'new' | null>(null);
+  const [deleting, setDeleting] = useState<ScheduledTask | null>(null);
   const [historyId, setHistoryId] = useState<string | null>(null);
-  const [runs, setRuns] = useState<ScheduleRunRecord[]>([]);
+  const [runs, setRuns] = useState<ScheduleRunRecord[] | null>(null);
+  const [runsLoading, setRunsLoading] = useState(false);
+  const [runsError, setRunsError] = useState('');
+  const runsReqSeqRef = useRef(0);
   const [busy, setBusy] = useState(false);
   const [name, setName] = useState('');
   const [prompt, setPrompt] = useState('');
@@ -45,6 +58,7 @@ export function SettingsSchedulesPanel({ store, onBack, onOpenSession }: {
   const [formError, setFormError] = useState('');
 
   const loadFailed = isEn ? 'Could not load scheduled tasks. Check the connection to the local service.' : '无法读取定时任务，请检查与本机服务的连接。';
+  const runsLoadFailed = isEn ? 'Could not load run history.' : '无法读取运行记录。';
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
     const res = await fetchProductJson(resolveHubApiUrl('/v1/schedules'), { signal });
@@ -54,10 +68,29 @@ export function SettingsSchedulesPanel({ store, onBack, onOpenSession }: {
     setTasks(res.data.tasks as ScheduledTask[]);
   }, [loadFailed]);
 
-  const refreshRuns = useCallback(async (id: string, signal?: AbortSignal) => {
+  const retryLoad = async () => {
+    if (retryingLoad) return;
+    setRetryingLoad(true);
+    try {
+      await refresh();
+    } finally {
+      setRetryingLoad(false);
+    }
+  };
+
+  const refreshRuns = useCallback(async (id: string, signal?: AbortSignal, options?: { showLoading?: boolean }) => {
+    const seq = ++runsReqSeqRef.current;
+    if (options?.showLoading) setRunsLoading(true);
     const res = await fetchProductJson(resolveHubApiUrl(`/v1/schedules/${encodeURIComponent(id)}/runs`), { signal });
-    if (!signal?.aborted && res.ok && Array.isArray(res.data?.runs)) setRuns(res.data.runs as ScheduleRunRecord[]);
-  }, []);
+    if (signal?.aborted || seq !== runsReqSeqRef.current) return;
+    setRunsLoading(false);
+    if (!res.ok || !Array.isArray(res.data?.runs)) {
+      setRunsError(runsLoadFailed);
+      return;
+    }
+    setRunsError('');
+    setRuns(res.data.runs as ScheduleRunRecord[]);
+  }, [runsLoadFailed]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -66,7 +99,7 @@ export function SettingsSchedulesPanel({ store, onBack, onOpenSession }: {
       if (historyId) void refreshRuns(historyId, ctrl.signal);
     };
     poll();
-    const timer = window.setInterval(poll, 5_000);
+    const timer = window.setInterval(() => { if (!document.hidden) poll(); }, 5_000);
     return () => { window.clearInterval(timer); ctrl.abort(); };
   }, [refresh, refreshRuns, historyId]);
 
@@ -83,6 +116,22 @@ export function SettingsSchedulesPanel({ store, onBack, onOpenSession }: {
     const error = await send(path, init);
     if (error ?? done) store.pushToast((error ?? done)!);
     return !error;
+  };
+
+  const confirmDelete = async () => {
+    if (!deleting || busy) return;
+    const target = deleting;
+    try {
+      const ok = await act(`/v1/schedules/${target.id}`, { method: 'DELETE' });
+      if (ok && historyId === target.id) {
+        setHistoryId(null);
+        setRuns(null);
+        setRunsError('');
+        setRunsLoading(false);
+      }
+    } finally {
+      setDeleting(null);
+    }
   };
 
   const openForm = (task: ScheduledTask | 'new') => {
@@ -178,7 +227,25 @@ export function SettingsSchedulesPanel({ store, onBack, onOpenSession }: {
         </form>
       ) : (
         <>
-          {loadError ? <p className="settings-form-error" role="alert">{loadError}</p> : null}
+          {loadError ? (
+            <InlineErrorBanner
+              message={loadError}
+              isEn={isEn}
+              retrying={retryingLoad}
+              onRetry={() => { void retryLoad(); }}
+            />
+          ) : null}
+          {tasks === null && !loadError ? (
+            <div
+              className="settings-pane-stack"
+              role="status"
+              aria-busy="true"
+              aria-label={isEn ? 'Loading scheduled tasks' : '正在加载定时任务'}
+            >
+              <div className="osmat-skeleton-card" style={{ height: 132 }} />
+              <div className="osmat-skeleton-card" style={{ height: 132 }} />
+            </div>
+          ) : null}
           {tasks?.map((task) => (
             <SettingsSection key={task.id} title={task.name}>
               <SettingsSwitchRow
@@ -193,17 +260,53 @@ export function SettingsSchedulesPanel({ store, onBack, onOpenSession }: {
               <SettingsDivider />
               <div className="ht-row settings-schedule-actions">
                 <button type="button" className="btn btn-compact btn-subtle" disabled={busy} onClick={() => {
-                  void act(`/v1/schedules/${task.id}/run`, { method: 'POST' }, isEn ? 'Task started' : '任务已开始').then((ok) => { if (ok) { setRuns([]); setHistoryId(task.id); void refreshRuns(task.id); } });
+                  void act(`/v1/schedules/${task.id}/run`, { method: 'POST' }, isEn ? 'Task started' : '任务已开始').then((ok) => {
+                    if (!ok) return;
+                    setRuns(null);
+                    setRunsError('');
+                    setRunsLoading(true);
+                    if (historyId === task.id) void refreshRuns(task.id, undefined, { showLoading: true });
+                    else setHistoryId(task.id);
+                  });
                 }}>{isEn ? 'Run now' : '立即运行'}</button>
-                <button type="button" className="btn btn-compact btn-subtle" aria-expanded={historyId === task.id} onClick={() => { setRuns([]); setHistoryId(historyId === task.id ? null : task.id); }}>{isEn ? 'History' : '运行记录'}</button>
+                <button type="button" className="btn btn-compact btn-subtle" aria-expanded={historyId === task.id} onClick={() => {
+                  if (historyId === task.id) {
+                    setHistoryId(null);
+                    setRuns(null);
+                    setRunsError('');
+                    setRunsLoading(false);
+                  } else {
+                    setRuns(null);
+                    setRunsError('');
+                    setRunsLoading(true);
+                    setHistoryId(task.id);
+                  }
+                }}>{isEn ? 'History' : '运行记录'}</button>
                 <button type="button" className="btn btn-compact btn-subtle" onClick={() => openForm(task)}>{isEn ? 'Edit' : '编辑'}</button>
-                <button type="button" className="btn btn-compact btn-danger" disabled={busy} onClick={() => {
-                  if (window.confirm(isEn ? `Delete "${task.name}"? A run in progress will stop.` : `删除"${task.name}"？正在进行的运行会停止。`)) void act(`/v1/schedules/${task.id}`, { method: 'DELETE' });
-                }}>{isEn ? 'Delete' : '删除'}</button>
+                <button type="button" className="btn btn-compact btn-danger" disabled={busy} onClick={() => setDeleting(task)}>{isEn ? 'Delete' : '删除'}</button>
               </div>
               {historyId === task.id ? (
                 <ul className="settings-schedule-runs">
-                  {runs.length === 0 ? <li>{isEn ? 'No runs yet' : '还没有运行记录'}</li> : runs.map((run) => (
+                  {runsError ? (
+                    <li>
+                      <InlineErrorBanner
+                        message={runsError}
+                        isEn={isEn}
+                        retrying={runsLoading}
+                        onRetry={() => { void refreshRuns(task.id, undefined, { showLoading: true }); }}
+                      />
+                    </li>
+                  ) : runs === null || runsLoading ? (
+                    <li
+                      role="status"
+                      aria-busy="true"
+                      aria-label={isEn ? 'Loading run history' : '正在加载运行记录'}
+                    >
+                      <div className="osmat-skeleton-card" style={{ height: 48 }} />
+                    </li>
+                  ) : runs.length === 0 ? (
+                    <li>{isEn ? 'No runs yet' : '还没有运行记录'}</li>
+                  ) : runs.map((run) => (
                     <li key={run.id}>
                       <span>{time(run.startedAt)} · {statusLabel[run.status]}</span>
                       {run.error || run.summary ? <p>{run.error ?? run.summary}</p> : null}
@@ -218,6 +321,29 @@ export function SettingsSchedulesPanel({ store, onBack, onOpenSession }: {
           <button type="button" className="btn btn-primary btn-compact" onClick={() => openForm('new')}>{isEn ? 'New task' : '新建任务'}</button>
         </>
       )}
+
+      {deleting ? (
+        <ModalDialog
+          open
+          onClose={() => { if (!busy) setDeleting(null); }}
+          titleId={`${baseId}-delete-title`}
+          title={isEn ? `Delete "${deleting.name}"?` : `删除 "${deleting.name}"？`}
+        >
+          <p className="muted-text" style={{ margin: 0 }}>
+            {isEn
+              ? 'Deleting this scheduled task stops any run currently in progress.'
+              : '删除此定时任务会停止正在进行的运行。'}
+          </p>
+          <div className="settings-inline-actions">
+            <button type="button" className="btn btn-compact btn-subtle" disabled={busy} onClick={() => setDeleting(null)}>
+              {isEn ? 'Cancel' : '取消'}
+            </button>
+            <button type="button" className="btn btn-compact btn-danger" disabled={busy} onClick={() => { void confirmDelete(); }}>
+              {busy ? (isEn ? 'Deleting…' : '删除中…') : (isEn ? 'Delete' : '删除')}
+            </button>
+          </div>
+        </ModalDialog>
+      ) : null}
     </div>
   );
 }
