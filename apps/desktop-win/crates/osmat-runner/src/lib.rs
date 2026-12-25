@@ -30,13 +30,14 @@ pub use process_probe::{
     backup_and_disable_legacy_startup_files, classify_runner_executable,
     default_windows_startup_dir, disable_legacy_startup_after_start, format_port_conflict_message,
     list_running_runner_processes, probe_local_runner_live, probe_runner_http_api_status,
-    scan_legacy_autostart_entries_in, terminate_verified_legacy_runner, DetectedRunnerProcess,
-    LocalRunnerLiveProbe, RunnerHttpStatusProbe,
+    probe_runner_http_api_status_with_tokens, scan_legacy_autostart_entries_in,
+    terminate_verified_legacy_runner, DetectedRunnerProcess, LocalRunnerLiveProbe,
+    RunnerHttpStatusProbe,
 };
 pub use remote_control::{collect_remote_control_status, OsmatRunnerRemoteControlStatus};
 pub use watchdog::{
     classify_runner_lifecycle_state, format_cooldown_last_error, resolve_runner_status_last_error,
-    should_reap_unresponsive_managed_pid, sleep_interruptible,
+    should_auto_ensure_runner_online, should_reap_unresponsive_managed_pid, sleep_interruptible,
     try_arm_watchdog_after_failed_boot, try_arm_watchdog_and_clear_stop,
     try_clear_stop_on_auto_start, try_disarm_watchdog_for_stop, RunnerWatchdogState,
     WatchdogRestartDecision, COOLDOWN_LAST_ERROR_MSG, COOLDOWN_RETRY_SECS, FAST_BACKOFFS_MS,
@@ -86,5 +87,7 @@ pub fn build_osmat_runner_doctor() -> OsmatRunnerDoctorReport {
     }
 }
 
+#[cfg(test)]
+mod probe_watchdog_tests;
 #[cfg(test)]
 mod tests;

@@ -43,6 +43,7 @@ pub fn classify_runner_lifecycle_state(
 pub fn resolve_runner_status_last_error(
     managed_pid: Option<u32>,
     http_reachable: bool,
+    http_starting: bool,
     port_conflict: bool,
     conflict_msg: &str,
     prev_error: Option<String>,
@@ -50,7 +51,7 @@ pub fn resolve_runner_status_last_error(
     if port_conflict {
         return (Some(conflict_msg.to_string()), false);
     }
-    if managed_pid.is_some() && !http_reachable {
+    if managed_pid.is_some() && !http_reachable && !http_starting {
         return (Some(MANAGED_UNRESPONSIVE_LAST_ERROR_MSG.to_string()), false);
     }
     if prev_error.as_deref() == Some(conflict_msg)
@@ -59,6 +60,21 @@ pub fn resolve_runner_status_last_error(
         return (None, true);
     }
     (prev_error, false)
+}
+
+/// Returns `true` only when wake/focus/boot auto-ensure is permitted to start or arm
+/// `osmat-runner`. Respects shutdown, explicit user stop requests, env override (`"0"`),
+/// and the persisted `auto_start_with_osmat` preference.
+pub fn should_auto_ensure_runner_online(
+    shutting_down: bool,
+    stop_requested: bool,
+    env_auto_start: Option<&str>,
+    auto_start_with_osmat: bool,
+) -> bool {
+    !shutting_down
+        && !stop_requested
+        && env_auto_start != Some("0")
+        && auto_start_with_osmat
 }
 
 /// Preserves the underlying failure root cause when entering cooldown without duplicating the prefix.
@@ -655,7 +671,7 @@ mod tests {
 
         // Status last_error surfaces unresponsive error for hung managed child and clears once healthy
         let (hung_err, clear_hung) =
-            resolve_runner_status_last_error(Some(100), false, false, "conflict", None);
+            resolve_runner_status_last_error(Some(100), false, false, false, "conflict", None);
         assert_eq!(
             hung_err.as_deref(),
             Some(MANAGED_UNRESPONSIVE_LAST_ERROR_MSG)
@@ -665,6 +681,7 @@ mod tests {
         let (healthy_err, clear_healthy) = resolve_runner_status_last_error(
             Some(100),
             true,
+            false,
             false,
             "conflict",
             Some(MANAGED_UNRESPONSIVE_LAST_ERROR_MSG.to_string()),
