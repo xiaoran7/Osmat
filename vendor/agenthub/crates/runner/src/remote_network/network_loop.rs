@@ -98,6 +98,22 @@ pub(crate) fn network_loop(
                 bail!("remote_version_mismatch");
             }
             let received = command_seq.load(Ordering::Acquire);
+            let mut capabilities = vec![
+                "plugins",
+                "plugins_v2",
+                "codex_session_control",
+                "codex_turn_steer",
+                "universal_preview",
+                "remote_fs",
+                "session_release",
+                "runner_insights",
+                "receipt_replay",
+                "connect_initial_prompt",
+                "host_rpc",
+            ];
+            if cfg!(windows) {
+                capabilities.push("desktop_stream");
+            }
             let signed = format!(
                 "agenthub.remote.v3\n{}\n{}\n{}\n{}",
                 identity.device_id(),
@@ -113,19 +129,7 @@ pub(crate) fn network_loop(
                     "host_generation": host_generation,
                     "received_command_seq": received,
                     "signature": hex::encode(identity.sign(signed.as_bytes()).to_bytes()),
-                    "capabilities": [
-                        "plugins",
-                        "plugins_v2",
-                        "codex_session_control",
-                        "codex_turn_steer",
-                        "universal_preview",
-                        "remote_fs",
-                        "session_release",
-                        "runner_insights",
-                        "receipt_replay",
-                        "connect_initial_prompt",
-                        "host_rpc"
-                    ],
+                    "capabilities": capabilities,
                 }),
             )?;
             let ack = receive_with_deadline(&mut socket, handshake_deadline, &control.stopped)?;
