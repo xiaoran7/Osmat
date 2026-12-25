@@ -19,6 +19,7 @@ import { intentPreloadHandlers, preloadContextPanel } from '../utils/viewPreload
 import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { useI18n } from '../i18n/messages';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
+import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
 import { buildCleanRunnerWorkspaces } from '../lib/agenthubWorkspaceFormat';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
@@ -275,6 +276,10 @@ export function ComposerWorkspaceMenu({
     null;
 
   const dirtyCount = resolvedActiveWs?.gitDirtyCount ?? store.hostCapabilities.gitDirtyCount ?? 0;
+  const onlineRunnerLabels = useMemo(
+    () => buildDeviceDisplayLabelMap((agentHub?.onlineRunners ?? []).map((r) => ({ id: r.id, name: r.deviceName }))),
+    [agentHub?.onlineRunners],
+  );
   const canPortal = typeof document !== 'undefined';
   const fallbackStyle: CSSProperties | undefined = canPortal
     ? { position: 'fixed', left: 12, right: 12, bottom: 92, visibility: 'hidden' }
@@ -392,7 +397,7 @@ export function ComposerWorkspaceMenu({
                   onClick={() => onDelegateToRunner(runner)}
                 >
                   <span className="composer-ws-item-main">
-                    <strong>{runner.deviceName || runner.id}</strong>
+                    <strong>{onlineRunnerLabels.get(runner.id) ?? (runner.deviceName || runner.id)}</strong>
                     <small>{firstCleanWs?.displayPath || (isEn ? 'Browse folders…' : '浏览工作目录…')}</small>
                   </span>
                   <IconChevronRight size={14} />
