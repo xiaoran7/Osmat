@@ -12,7 +12,6 @@ type LoaderMap = {
   settings: Promise<typeof import('../components/OsmatSettingsPage')> | null;
   commandPalette: Promise<typeof import('../components/CommandPaletteAndCheckpoints')> | null;
   keyboardShortcuts: Promise<typeof import('../components/KeyboardShortcutsModal')> | null;
-  magpieTelemetry: Promise<typeof import('../components/MagpieTelemetrySheet')> | null;
   magpieStage: Promise<typeof import('../components/MagpieStage')> | null;
   agentHubMain: Promise<typeof import('../components/AgentHubMainStage')> | null;
   dovetStage: Promise<typeof import('../components/DovetStage')> | null;
@@ -29,7 +28,6 @@ const cache: LoaderMap = {
   settings: null,
   commandPalette: null,
   keyboardShortcuts: null,
-  magpieTelemetry: null,
   magpieStage: null,
   agentHubMain: null,
   dovetStage: null,
@@ -43,7 +41,6 @@ const cache: LoaderMap = {
 };
 
 let settingsReady = false;
-const settingsReadyListeners = new Set<() => void>();
 
 export function isSettingsChunkReady(): boolean {
   return settingsReady;
@@ -53,10 +50,6 @@ export function preloadSettingsPage(): Promise<typeof import('../components/Osma
   if (!cache.settings) {
     cache.settings = import('../components/OsmatSettingsPage').then((mod) => {
       settingsReady = true;
-      for (const fn of settingsReadyListeners) {
-        try { fn(); } catch { /* ignore */ }
-      }
-      settingsReadyListeners.clear();
       return mod;
     }).catch((err) => {
       cache.settings = null;
@@ -64,15 +57,6 @@ export function preloadSettingsPage(): Promise<typeof import('../components/Osma
     });
   }
   return cache.settings;
-}
-
-export function onSettingsChunkReady(cb: () => void): () => void {
-  if (settingsReady) {
-    cb();
-    return () => {};
-  }
-  settingsReadyListeners.add(cb);
-  return () => { settingsReadyListeners.delete(cb); };
 }
 
 export function preloadCommandPalette(): Promise<typeof import('../components/CommandPaletteAndCheckpoints')> {
@@ -93,16 +77,6 @@ export function preloadKeyboardShortcuts(): Promise<typeof import('../components
     });
   }
   return cache.keyboardShortcuts;
-}
-
-export function preloadMagpieTelemetry(): Promise<typeof import('../components/MagpieTelemetrySheet')> {
-  if (!cache.magpieTelemetry) {
-    cache.magpieTelemetry = import('../components/MagpieTelemetrySheet').catch((err) => {
-      cache.magpieTelemetry = null;
-      throw err;
-    });
-  }
-  return cache.magpieTelemetry;
 }
 
 export function preloadMagpieStage(): Promise<typeof import('../components/MagpieStage')> {
@@ -350,7 +324,6 @@ export function resetViewPreloaderForTest(): void {
   cache.settings = null;
   cache.commandPalette = null;
   cache.keyboardShortcuts = null;
-  cache.magpieTelemetry = null;
   cache.magpieStage = null;
   cache.agentHubMain = null;
   cache.contextSidebar = null;
@@ -361,7 +334,6 @@ export function resetViewPreloaderForTest(): void {
   cache.devices = null;
   cache.dovetStage = null;
   settingsReady = false;
-  settingsReadyListeners.clear();
 }
 
 export function preloadDovetStage(): Promise<typeof import('../components/DovetStage')> {

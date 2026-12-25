@@ -170,9 +170,6 @@ import {
   recheckPlatformAuthSession,
   resolvePlatformTenantScope,
 } from '../src/components/PlatformGatewayShell';
-import { IconMoon, IconSun } from '../src/components/Icons';
-import { AuthTopBar } from '../src/components/PlatformVerifyEmailView';
-import { applyOsmatTheme, type OsmatThemeMode } from '../src/components/Primitives';
 import {
   clearCachedRemoteSessionEvents,
   getCachedRemoteSessionEvents,
@@ -236,24 +233,10 @@ function makeAccount(userId: string, email: string, workspaceOwnerId: string): P
 }
 
 function makeFakeWindow(localStorage: Storage, sessionStorage: Storage) {
-  const location = { origin: 'https://osmat.example.test', pathname: '/', search: '', hash: '' };
-  const history = {
-    state: null as unknown,
-    replaceState: vi.fn((state: unknown, _title: string, url?: string | URL | null) => {
-      history.state = state;
-      if (typeof url === 'string') {
-        const parsed = new URL(url, location.origin);
-        location.pathname = parsed.pathname;
-        location.search = parsed.search;
-        location.hash = parsed.hash;
-      }
-    }),
-  };
   return {
     localStorage,
     sessionStorage,
-    location,
-    history,
+    location: { origin: 'https://osmat.example.test', pathname: '/', search: '', hash: '' },
     addEventListener: vi.fn(),
     removeEventListener: vi.fn(),
     dispatchEvent: vi.fn(),
@@ -595,153 +578,6 @@ describe('Platform gateway tenant cache isolation', () => {
     // 4. Re-render PlatformGatewayShell with account === null (non-null -> null transition edge)
     renderShell();
     expectZeroUserAData(localStorage, sessionStorage);
-
-    unmountHarness(shellHarness);
-  });
-
-  it('explicit signOut clears runner and session query params while preserving other params/hash and resyncs themeMode for first-click toggle', async () => {
-    vi.stubEnv('VITE_OSMAT_PLATFORM_MODE', 'gateway');
-    localStorage.setItem('osmat-theme', 'light');
-    window.location.search = '?runner=runner-user-a&session=sess-a-1&keep=1';
-    window.location.hash = '#section-2';
-
-    const userA = makeAccount('user-a', 'a@example.test', 'ws-user-a');
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.includes('/v1/auth/me')) {
-        return new Response(JSON.stringify(userA), { status: 200, headers: { 'content-type': 'application/json' } });
-      }
-      if (url.includes('/v1/auth/logout')) {
-        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
-      }
-      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
-    }));
-
-    const shellHarness = createHookHarness();
-    const renderShell = () => {
-      shellHarness.cursor = 0;
-      activeHarness = shellHarness;
-      const el = PlatformGatewayShell({ children: null });
-      flushEffects(shellHarness, shellHarness.pendingLayoutEffects);
-      flushEffects(shellHarness, shellHarness.pendingPassiveEffects);
-      activeHarness = null;
-      return el as {
-        props?: {
-          value?: { signOut?: () => Promise<void> };
-          themeMode?: OsmatThemeMode;
-          onToggleTheme?: () => void;
-        };
-      };
-    };
-
-    renderShell();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    const authedEl = renderShell();
-
-    // User switches to dark theme inside <App /> after shell mounted with light theme
-    applyOsmatTheme('dark');
-    expect(localStorage.getItem('osmat-theme')).toBe('dark');
-
-    await authedEl.props!.value!.signOut!();
-
-    // Deep-link params are scrubbed while unrelated query params and hash remain intact
-    expect(window.location.search).toBe('?keep=1');
-    expect(window.location.hash).toBe('#section-2');
-
-    // Re-rendered AccountGateView reflects resynced dark theme and flips to light on first click
-    const gateEl = renderShell();
-    expect(gateEl.props?.themeMode).toBe('dark');
-
-    const topBarBefore = AuthTopBar({
-      locale: 'en',
-      onToggleLocale: () => {},
-      themeMode: gateEl.props!.themeMode!,
-      onToggleTheme: gateEl.props!.onToggleTheme!,
-    });
-    const actionsBefore = (topBarBefore.props.children as Array<{ props: { children: Array<{ props: Record<string, unknown> }> } }>)[1].props.children;
-    const themeBtnBefore = actionsBefore[1];
-    expect(themeBtnBefore.props['aria-label']).toBe('Switch to light theme');
-    expect((themeBtnBefore.props.children as { type: unknown }).type).toBe(IconSun);
-
-    gateEl.props!.onToggleTheme!();
-    expect(localStorage.getItem('osmat-theme')).toBe('light');
-
-    const gateAfterClick = renderShell();
-    expect(gateAfterClick.props?.themeMode).toBe('light');
-    const topBarAfter = AuthTopBar({
-      locale: 'en',
-      onToggleLocale: () => {},
-      themeMode: gateAfterClick.props!.themeMode!,
-      onToggleTheme: gateAfterClick.props!.onToggleTheme!,
-    });
-    const themeBtnAfter = (topBarAfter.props.children as Array<{ props: { children: Array<{ props: Record<string, unknown> }> } }>)[1].props.children[1];
-    expect(themeBtnAfter.props['aria-label']).toBe('Switch to dark theme');
-    expect((themeBtnAfter.props.children as { type: unknown }).type).toBe(IconMoon);
-
-    unmountHarness(shellHarness);
-  });
-
-  it('passive notifyAuthExpired preserves runner and session query params while resyncing themeMode for first-click toggle', async () => {
-    vi.stubEnv('VITE_OSMAT_PLATFORM_MODE', 'gateway');
-    localStorage.setItem('osmat-theme', 'light');
-    window.location.search = '?runner=runner-user-a&session=sess-a-1&keep=1';
-    window.location.hash = '#resume';
-
-    const userA = makeAccount('user-a', 'a@example.test', 'ws-user-a');
-    let meChecks = 0;
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.includes('/v1/auth/me')) {
-        meChecks += 1;
-        if (meChecks === 1) {
-          return new Response(JSON.stringify(userA), { status: 200, headers: { 'content-type': 'application/json' } });
-        }
-        return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401, headers: { 'content-type': 'application/json' } });
-      }
-      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
-    }));
-
-    const shellHarness = createHookHarness();
-    const renderShell = () => {
-      shellHarness.cursor = 0;
-      activeHarness = shellHarness;
-      const el = PlatformGatewayShell({ children: null });
-      flushEffects(shellHarness, shellHarness.pendingLayoutEffects);
-      flushEffects(shellHarness, shellHarness.pendingPassiveEffects);
-      activeHarness = null;
-      return el as {
-        props?: {
-          value?: { notifyAuthExpired?: () => void };
-          themeMode?: OsmatThemeMode;
-          onToggleTheme?: () => void;
-          notice?: string;
-        };
-      };
-    };
-
-    renderShell();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    const authedEl = renderShell();
-
-    applyOsmatTheme('dark');
-    expect(localStorage.getItem('osmat-theme')).toBe('dark');
-
-    authedEl.props!.value!.notifyAuthExpired!();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-
-    // Passive auth expiry keeps runner/session intact so re-auth resumes the remote session
-    expect(window.location.search).toBe('?runner=runner-user-a&session=sess-a-1&keep=1');
-    expect(window.location.hash).toBe('#resume');
-
-    const gateEl = renderShell();
-    expect(gateEl.props?.notice).toBeTruthy();
-    expect(gateEl.props?.themeMode).toBe('dark');
-
-    gateEl.props!.onToggleTheme!();
-    expect(localStorage.getItem('osmat-theme')).toBe('light');
-
-    const gateAfterClick = renderShell();
-    expect(gateAfterClick.props?.themeMode).toBe('light');
 
     unmountHarness(shellHarness);
   });

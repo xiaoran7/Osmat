@@ -308,7 +308,17 @@
   .remote-text-shimmer {
     animation: none;
     background: none;
+    background-image: none;
+    -webkit-background-clip: border-box;
+    background-clip: border-box;
     color: var(--remote-secondary);
+  }
+  :root[data-backdrop-kind="default"]:not([data-theme="dark"]) .remote-live-progress .remote-text-shimmer {
+    background: none;
+    background-image: none;
+    -webkit-background-clip: border-box;
+    background-clip: border-box;
+    color: rgba(232, 240, 236, 0.84);
   }
   .remote-plan-dots i {
     animation: none;
