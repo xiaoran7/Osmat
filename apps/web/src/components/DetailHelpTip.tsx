@@ -65,6 +65,57 @@ export function DetailHelpToggletip({
     };
   }, [toggleTip, open]);
 
+  useEffect(() => {
+    const pop = popRef.current;
+    const clearFallbackPos = () => {
+      const el = popRef.current;
+      if (!el) return;
+      el.removeAttribute('data-fallback-pos');
+      el.style.left = '';
+      el.style.top = '';
+    };
+    if (!open) {
+      clearFallbackPos();
+      return;
+    }
+    if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('position-area: block-start')) {
+      return;
+    }
+    if (!pop || typeof window === 'undefined') return;
+
+    const margin = 14;
+    const gap = 6;
+    const positionFallback = () => {
+      const btn = btnRef.current;
+      const target = popRef.current;
+      if (!btn || !target) return;
+      const btnRect = btn.getBoundingClientRect();
+      const popRect = target.getBoundingClientRect();
+      if (btnRect.width <= 0 || btnRect.height <= 0 || popRect.width <= 0 || popRect.height <= 0) {
+        clearFallbackPos();
+        return;
+      }
+      const maxLeft = Math.max(margin, window.innerWidth - popRect.width - margin);
+      const left = Math.min(Math.max(btnRect.left, margin), maxLeft);
+      const aboveTop = btnRect.top - popRect.height - gap;
+      const rawTop = aboveTop >= margin ? aboveTop : btnRect.bottom + gap;
+      const maxTop = Math.max(margin, window.innerHeight - popRect.height - margin);
+      const top = Math.min(Math.max(rawTop, margin), maxTop);
+      target.setAttribute('data-fallback-pos', 'anchored');
+      target.style.left = `${Math.round(left)}px`;
+      target.style.top = `${Math.round(top)}px`;
+    };
+
+    positionFallback();
+    window.addEventListener('resize', positionFallback);
+    window.addEventListener('scroll', positionFallback, true);
+    return () => {
+      window.removeEventListener('resize', positionFallback);
+      window.removeEventListener('scroll', positionFallback, true);
+      clearFallbackPos();
+    };
+  }, [open]);
+
   const resolvedEn =
     isEn ?? (typeof document !== 'undefined' && document.documentElement.lang.toLowerCase().startsWith('en'));
   const ariaLabel = resolvedEn ? `More details about ${title}` : `查看“${title}”完整说明`;

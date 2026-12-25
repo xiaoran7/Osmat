@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `DetailHelpToggletip` 在支持 Popover API 但不支持 CSS `position-area` 的浏览器（Firefox、旧版 WebView）中受 UA `[popover]` 默认 `inset: 0; margin: auto` 影响被居中到视口中央的问题：在 `apps/web/src/styles/remote-modals.css` 补齐 `@supports not (position-area: block-start)` 回退规则（默认重置 `inset: auto; margin: 0` 并底边居中兜底，`[data-fallback-pos="anchored"]` 清除 `bottom`/`transform`），在 `apps/web/src/components/DetailHelpTip.tsx` 中对不支持 `position-area: block-start` 的环境按触发器与浮层尺寸计算带 14px 视口边距钳制的上优先/下翻转坐标（支持 `resize` 与捕获阶段 `scroll` 重算，关闭或零尺寸时清理回退坐标；原生支持 `position-area` 的浏览器保持零开销无操作），并补充行为回归测试 `apps/web/test/detail-help-tip-fallback.test.ts`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
