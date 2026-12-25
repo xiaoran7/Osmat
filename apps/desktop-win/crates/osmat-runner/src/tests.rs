@@ -640,7 +640,8 @@ fn rejects_corrupt_legacy_json_preserves_valid_identity_and_honors_osmat_runner_
         r#"{"device_id":"dev-canonical-1"}"#
     );
 
-    // Newer valid legacy device.json still refreshes atomically without leaving temp files
+    // Same-device newer valid legacy device.json still refreshes atomically without leaving temp files
+    write_newer(&legacy_dir.join("identity.json"), r#"{"device_id":"dev-canonical-1"}"#);
     write_newer(&legacy_dir.join("device.json"), r#"{"device_name":"Updated-PC"}"#);
     let (migrated_dev, _) = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
     assert_eq!(migrated_dev, vec!["device.json".to_string()]);
@@ -714,6 +715,79 @@ fn legacy_startup_stays_intact_on_failed_start_and_surfaces_backup_errors() {
     assert_eq!(moved.len(), 1);
     assert!(!launcher.exists());
     assert!(backup_dir.join("AgentHub Runner.vbs").is_file());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn guards_cross_device_migration_and_aligns_runner_binary_discovery() {
+    let base = env::temp_dir().join(format!("osmat-runner-guard-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let osmat_dir = base.join(".Osmat").join("runner");
+    let legacy_dir = base.join(".agenthub");
+    let exe_dir = base.join("exe");
+    let path_a = base.join("path-a");
+    let path_b = base.join("path-b");
+    for d in [&osmat_dir, &legacy_dir, &exe_dir, &path_a, &path_b] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    fs::write(osmat_dir.join("identity.json"), r#"{"device_id":"dev-osmat"}"#).unwrap();
+    fs::write(osmat_dir.join("device.json"), r#"{"device_name":"Osmat-PC"}"#).unwrap();
+    fs::write(osmat_dir.join("binding.json"), r#"{"device_id":"dev-osmat","gateway":"https://osmat.test"}"#).unwrap();
+
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+    let write_newer = |p: &Path, c: &str| {
+        fs::write(p, c).unwrap();
+        fs::File::options().write(true).open(p).unwrap().set_modified(future).unwrap();
+    };
+    write_newer(&legacy_dir.join("identity.json"), r#"{"device_id":"dev-legacy"}"#);
+    write_newer(&legacy_dir.join("device.json"), r#"{"device_name":"Legacy-PC"}"#);
+    write_newer(&legacy_dir.join("binding.json"), r#"{"device_id":"dev-legacy","gateway":"https://legacy.test"}"#);
+
+    let meta = inspect_runner_meta(&osmat_dir, &legacy_dir);
+    assert_eq!(meta.device_name.as_deref(), Some("Osmat-PC"));
+    assert_eq!(meta.bound_gateway.as_deref(), Some("https://osmat.test"));
+    assert!(!meta.legacy_migration_available);
+    let (migrated, skipped) = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
+    assert!(migrated.is_empty());
+    assert_eq!(skipped.len(), 3);
+
+    // osmat-runner.exe in osmat_runner_dir must precede legacy agenthub-runner.exe in exe_dir
+    let exe_legacy = exe_dir.join("agenthub-runner.exe");
+    let osmat_bin = osmat_dir.join("osmat-runner.exe");
+    fs::write(&exe_legacy, b"legacy").unwrap();
+    fs::write(&osmat_bin, b"osmat").unwrap();
+    assert_eq!(
+        discover_osmat_runner_binary_in(Some(&exe_dir), &osmat_dir, &legacy_dir).as_deref(),
+        Some(osmat_bin.as_path())
+    );
+
+    // arm64 triple in exe_dir/binaries is discovered ahead of osmat_runner_dir
+    let bins_dir = exe_dir.join("binaries");
+    fs::create_dir_all(&bins_dir).unwrap();
+    let arm64_bin = bins_dir.join("osmat-runner-aarch64-pc-windows-msvc.exe");
+    fs::write(&arm64_bin, b"arm64").unwrap();
+    assert_eq!(
+        discover_osmat_runner_binary_in(Some(&exe_dir), &osmat_dir, &legacy_dir).as_deref(),
+        Some(arm64_bin.as_path())
+    );
+
+    // PATH search prefers osmat-runner.exe in later PATH dir over agenthub-runner.exe in earlier PATH dir
+    fs::write(path_a.join("agenthub-runner.exe"), b"legacy-path").unwrap();
+    let path_osmat = path_b.join("osmat-runner.exe");
+    fs::write(&path_osmat, b"osmat-path").unwrap();
+    let prev_path = env::var_os("PATH");
+    let joined = env::join_paths([&path_a, &path_b]).unwrap();
+    env::set_var("PATH", &joined);
+    let empty = base.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let found = discover_osmat_runner_binary_full(None, &empty, &empty);
+    match prev_path {
+        Some(v) => env::set_var("PATH", v),
+        None => env::remove_var("PATH"),
+    }
+    assert_eq!(found.as_deref(), Some(path_osmat.as_path()));
 
     let _ = fs::remove_dir_all(&base);
 }

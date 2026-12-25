@@ -319,6 +319,28 @@ export function readValidRunnerJson(
   }
 }
 
+export function extractRunnerDeviceId(data: Record<string, unknown> | null | undefined): string | null {
+  if (!data) return null;
+  for (const key of ['device_id', 'deviceId']) {
+    const val = data[key];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return null;
+}
+
+export function isLegacyRunnerFileCompatible(
+  osmatDir: string,
+  legacyDir: string,
+  legacyData: Record<string, unknown>,
+): boolean {
+  const osmatId = extractRunnerDeviceId(readValidRunnerJson(join(osmatDir, 'identity.json'), true)?.data);
+  if (!osmatId) return true;
+  const fileId = extractRunnerDeviceId(legacyData);
+  if (fileId && fileId !== osmatId) return false;
+  const legacyId = extractRunnerDeviceId(readValidRunnerJson(join(legacyDir, 'identity.json'), true)?.data);
+  return !legacyId || legacyId === osmatId;
+}
+
 export function migrateLegacyRunnerConfigToDir(
   runnerDir: string,
   legacyAgentHubDir = join(homedir(), '.agenthub'),
@@ -344,6 +366,10 @@ export function migrateLegacyRunnerConfigToDir(
     }
     const validDst = readValidRunnerJson(dst, isIdentity);
     if (isIdentity && validDst) {
+      skippedFiles.push(name);
+      continue;
+    }
+    if (!isIdentity && !isLegacyRunnerFileCompatible(targetDir, legacyDir, validSrc.data)) {
       skippedFiles.push(name);
       continue;
     }

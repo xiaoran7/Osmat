@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-25 · 旧版 Runner 迁移按设备标识防护与二进制发现对齐
+
+- 服务端（`apps/server/src/osmat-home.ts`、`apps/server/src/agenthub-runner-sidecar.ts`）与 Windows Rust Runner（`apps/desktop-win/crates/osmat-runner/src/config.rs`）统一按 `device_id` 校验旧版 `~/.agenthub/` 的 `binding.json` 与 `device.json`：当 `~/.Osmat/runner/identity.json` 已有有效身份时，仅允许同设备（且不与旧版 `identity.json` 冲突）的文件参与迁移、新鲜度读取与 `legacyMigrationAvailable` 判定，避免跨设备旧配置覆盖绑定导致路由失效；首次空目录迁移与同设备刷新保持不变。
+- 对齐 Rust 侧 Runner 二进制发现优先级与 Node 侧一致：优先查找 `exe_dir` 与 `osmat_runner_dir` 中的 `osmat-runner.exe`，再回退旧版 `agenthub-runner.exe`；`PATH` 搜索先全量查找 `osmat-runner.exe` 再回退 `agenthub-runner.exe`，并补齐 `aarch64-pc-windows-msvc.exe` 三元组发现。
+
 ### 2026-12-25 · 同步 AgentHub 2.8.81
 
 - `vendor/agenthub` 升级到上游 `65c675a6`（`2.8.81`）：随包 Runner 新增 Windows 桌面 H.264 推流（DXGI 截屏、码率与分辨率自适应、输入执行回执），配合新版网关后远程操控不再逐帧拉取 JPEG；同时带入上游 `2.8.80`、`2.8.81` 的会话与状态修复，以及单窗口截图卡住时无法松键或断开、重发冲突命令拒绝回执时断线的修复。Osmat 独有的 Codex 控制注入、命令输出合并和会话分段识别均保留。

@@ -214,6 +214,29 @@ fn is_file_strictly_newer(candidate: &Path, baseline: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn is_legacy_runner_file_compatible(
+    osmat_dir: &Path,
+    legacy_dir: &Path,
+    legacy_obj: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    let osmat_identity = read_valid_runner_json(&osmat_dir.join("identity.json"), true);
+    let Some(osmat_id) = read_non_empty_str(osmat_identity.as_ref(), &["device_id", "deviceId"]) else {
+        return true;
+    };
+    if let Some(file_id) = read_non_empty_str(Some(legacy_obj), &["device_id", "deviceId"]) {
+        if file_id != osmat_id {
+            return false;
+        }
+    }
+    let legacy_identity = read_valid_runner_json(&legacy_dir.join("identity.json"), true);
+    if let Some(legacy_id) = read_non_empty_str(legacy_identity.as_ref(), &["device_id", "deviceId"]) {
+        if legacy_id != osmat_id {
+            return false;
+        }
+    }
+    true
+}
+
 fn read_freshest_json(
     osmat_dir: &Path,
     legacy_dir: &Path,
@@ -225,18 +248,13 @@ fn read_freshest_json(
         return read_valid_runner_json(&osmat_path, true)
             .or_else(|| read_valid_runner_json(&legacy_path, true));
     }
-    let osmat_exists = osmat_path.is_file();
-    let legacy_exists = legacy_path.is_file();
-    if osmat_exists && legacy_exists && is_file_strictly_newer(&legacy_path, &osmat_path) {
-        return read_json_object(&legacy_path).or_else(|| read_json_object(&osmat_path));
+    let osmat_obj = read_json_object(&osmat_path);
+    let legacy_obj = read_json_object(&legacy_path)
+        .filter(|obj| is_legacy_runner_file_compatible(osmat_dir, legacy_dir, obj));
+    if osmat_obj.is_some() && legacy_obj.is_some() && is_file_strictly_newer(&legacy_path, &osmat_path) {
+        return legacy_obj;
     }
-    if osmat_exists {
-        return read_json_object(&osmat_path).or_else(|| read_json_object(&legacy_path));
-    }
-    if legacy_exists {
-        return read_json_object(&legacy_path);
-    }
-    None
+    osmat_obj.or(legacy_obj)
 }
 
 /// Returns distinct local loopback auth tokens (`local-web.token`) ordered freshest-first
@@ -281,12 +299,15 @@ pub fn inspect_runner_meta(osmat_dir: &Path, legacy_dir: &Path) -> RunnerPublicM
         let legacy_path = legacy_dir.join(f);
         let osmat_path = osmat_dir.join(f);
         let is_identity = *f == "identity.json";
-        if read_valid_runner_json(&legacy_path, is_identity).is_none() {
+        let Some(legacy_obj) = read_valid_runner_json(&legacy_path, is_identity) else {
             return false;
-        }
+        };
         let osmat_valid = read_valid_runner_json(&osmat_path, is_identity).is_some();
         if is_identity {
             return !osmat_valid;
+        }
+        if !is_legacy_runner_file_compatible(osmat_dir, legacy_dir, &legacy_obj) {
+            return false;
         }
         !osmat_valid || is_file_strictly_newer(&legacy_path, &osmat_path)
     });
@@ -339,12 +360,16 @@ pub fn migrate_legacy_config_between(osmat_dir: &Path, legacy_dir: &Path) -> (Ve
             continue;
         }
         let is_identity = file == "identity.json";
-        if read_valid_runner_json(&src, is_identity).is_none() {
+        let Some(src_obj) = read_valid_runner_json(&src, is_identity) else {
+            skipped.push(file.to_string());
+            continue;
+        };
+        let dst_valid = read_valid_runner_json(&dst, is_identity).is_some();
+        if is_identity && dst_valid {
             skipped.push(file.to_string());
             continue;
         }
-        let dst_valid = read_valid_runner_json(&dst, is_identity).is_some();
-        if is_identity && dst_valid {
+        if !is_identity && !is_legacy_runner_file_compatible(osmat_dir, legacy_dir, &src_obj) {
             skipped.push(file.to_string());
             continue;
         }
@@ -576,18 +601,32 @@ pub fn build_unified_runner_launch_spec(
     }
 }
 
+const WINDOWS_TRIPLE_SUFFIXES: [&str; 2] = if cfg!(target_arch = "aarch64") {
+    ["aarch64-pc-windows-msvc.exe", "x86_64-pc-windows-msvc.exe"]
+} else {
+    ["x86_64-pc-windows-msvc.exe", "aarch64-pc-windows-msvc.exe"]
+};
+
+fn join_parts(base: &Path, parts: &[&str]) -> PathBuf {
+    parts.iter().fold(base.to_path_buf(), |acc, part| acc.join(part))
+}
+
 fn find_dev_staged_runner(start: &Path) -> Option<PathBuf> {
     let mut cur = Some(start);
     for _ in 0..8 {
         let dir = cur?;
-        for rel in [
-            "apps\\desktop-win\\src-tauri\\resources\\runner\\osmat-runner.exe",
-            "apps\\desktop-win\\src-tauri\\binaries\\osmat-runner-x86_64-pc-windows-msvc.exe",
-            "apps\\desktop-win\\src-tauri\\binaries\\agenthub-runner-x86_64-pc-windows-msvc.exe",
-            "src-tauri\\resources\\runner\\osmat-runner.exe",
-            "src-tauri\\binaries\\agenthub-runner-x86_64-pc-windows-msvc.exe",
-        ] {
-            let candidate = dir.join(rel);
+        let mut candidates = vec![
+            join_parts(dir, &["apps", "desktop-win", "src-tauri", "resources", "runner", "osmat-runner.exe"]),
+            join_parts(dir, &["src-tauri", "resources", "runner", "osmat-runner.exe"]),
+        ];
+        for prefix in ["osmat-runner", "agenthub-runner"] {
+            for triple in WINDOWS_TRIPLE_SUFFIXES {
+                let bin = format!("{prefix}-{triple}");
+                candidates.push(join_parts(dir, &["apps", "desktop-win", "src-tauri", "binaries", &bin]));
+                candidates.push(join_parts(dir, &["src-tauri", "binaries", &bin]));
+            }
+        }
+        for candidate in candidates {
             if candidate.is_file() {
                 return Some(candidate);
             }
@@ -602,30 +641,37 @@ pub fn discover_osmat_runner_binary_in(
     osmat_runner_dir: &Path,
     legacy_dir: &Path,
 ) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
     if let Some(dir) = exe_dir {
-        for rel in [
-            "runner\\osmat-runner.exe",
-            "resources\\runner\\osmat-runner.exe",
-            "osmat-runner.exe",
-            "binaries\\osmat-runner.exe",
-            "binaries\\osmat-runner-x86_64-pc-windows-msvc.exe",
-            "osmat-runner-x86_64-pc-windows-msvc.exe",
-            "agenthub-runner.exe",
-            "binaries\\agenthub-runner.exe",
-            "binaries\\agenthub-runner-x86_64-pc-windows-msvc.exe",
-            "agenthub-runner-x86_64-pc-windows-msvc.exe",
-        ] {
-            let candidate = dir.join(rel);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+        candidates.push(join_parts(dir, &["runner", "osmat-runner.exe"]));
+        candidates.push(join_parts(dir, &["resources", "runner", "osmat-runner.exe"]));
+        candidates.push(dir.join("osmat-runner.exe"));
+        candidates.push(join_parts(dir, &["binaries", "osmat-runner.exe"]));
+        for triple in WINDOWS_TRIPLE_SUFFIXES {
+            let bin = format!("osmat-runner-{triple}");
+            candidates.push(join_parts(dir, &["binaries", &bin]));
+            candidates.push(dir.join(&bin));
         }
+    }
+    candidates.push(osmat_runner_dir.join("osmat-runner.exe"));
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("agenthub-runner.exe"));
+        candidates.push(join_parts(dir, &["binaries", "agenthub-runner.exe"]));
+        for triple in WINDOWS_TRIPLE_SUFFIXES {
+            let bin = format!("agenthub-runner-{triple}");
+            candidates.push(join_parts(dir, &["binaries", &bin]));
+            candidates.push(dir.join(&bin));
+        }
+    }
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    if let Some(dir) = exe_dir {
         if let Some(dev_bin) = find_dev_staged_runner(dir) {
             return Some(dev_bin);
         }
     }
     for candidate in [
-        osmat_runner_dir.join("osmat-runner.exe"),
         osmat_runner_dir.join("agenthub-runner.exe"),
         legacy_dir.join("agenthub-runner.exe"),
     ] {
@@ -658,8 +704,8 @@ pub fn discover_osmat_runner_binary_full(
         }
     }
     if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
-            for name in ["osmat-runner.exe", "agenthub-runner.exe"] {
+        for name in ["osmat-runner.exe", "agenthub-runner.exe"] {
+            for dir in env::split_paths(&path_var) {
                 let candidate = dir.join(name);
                 if candidate.is_file() {
                     return Some(candidate);
