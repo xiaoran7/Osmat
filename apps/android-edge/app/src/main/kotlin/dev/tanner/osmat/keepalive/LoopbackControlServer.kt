@@ -154,6 +154,7 @@ class LoopbackControlServer(
         context = context, wireClient = wireClient, configStore = configStore, posixShell = posixShell,
         shizukuExecutor = shizukuExecutor, nowPlayingController = nowPlayingController,
         streamHub = streamHub, magpieClient = magpieClient, dovetClient = dovetClient, crossDeviceBridge = crossDeviceBridge,
+        runsActive = { runRegistry.listActiveRuns().isNotEmpty() },
     )
     private val sessionAndRunRoutes = LoopbackSessionAndRunRoutes(
         json = json, configStore = configStore, agentRunner = agentRunner,
@@ -247,6 +248,7 @@ class LoopbackControlServer(
     }
 
     override fun close() {
+        agentRunner.dreams.close()
         runRegistry.close()
         crossDeviceBridge.close()
         nativeAgentHubStream.close()
@@ -459,6 +461,12 @@ class LoopbackControlServer(
                 sock.soTimeout = 0
                 handleSseStream(req, safeHeaders, output)
                 return false
+            }
+
+            req.path == "/v1/memory/dream" && (req.method == "GET" || req.method == "POST") -> {
+                val (status, body) = agentRunner.dreams.handle(req)
+                respondJson(output, status, body, canKeepAlive, false)
+                return canKeepAlive
             }
 
             magpieRoutes.tryHandle(req, output, LOOPBACK_HOST, port, canKeepAlive) -> return canKeepAlive
