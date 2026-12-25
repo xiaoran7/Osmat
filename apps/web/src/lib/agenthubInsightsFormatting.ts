@@ -131,7 +131,7 @@ function computeWeightedBreakdownRate(
   let sumRead = 0;
   let sumWrite = 0;
   let totalPrompt = 0;
-  let hasClassified = false;
+  let hasAmbiguousRow = false;
   for (const row of rows) {
     const safeIn = asFiniteNonNegative(row.input);
     const safeRead = asFiniteNonNegative(row.cache_read);
@@ -143,9 +143,17 @@ function computeWeightedBreakdownRate(
     sumRead += safeRead;
     sumWrite += safeWrite;
     const mode = classifyInsightsCacheAccounting(row.id, row.name, row.agent);
-    if (mode !== null) hasClassified = true;
-    const effectiveMode: CacheAccountingMode = mode ?? 'exclusive';
-    totalPrompt += computeRowPromptTokens(safeIn, safeRead, safeWrite, effectiveMode);
+    if (mode !== null) {
+      totalPrompt += computeRowPromptTokens(safeIn, safeRead, safeWrite, mode);
+      continue;
+    }
+    const incPrompt = computeRowPromptTokens(safeIn, safeRead, safeWrite, 'inclusive');
+    const excPrompt = computeRowPromptTokens(safeIn, safeRead, safeWrite, 'exclusive');
+    if (incPrompt === excPrompt) {
+      totalPrompt += incPrompt;
+    } else {
+      hasAmbiguousRow = true;
+    }
   }
   if (
     !totalsMatch(sumInput, expectedInput) ||
@@ -154,7 +162,7 @@ function computeWeightedBreakdownRate(
   ) {
     return { kind: 'incomplete' };
   }
-  if (!hasClassified) return { kind: 'unclassified' };
+  if (hasAmbiguousRow) return { kind: 'unclassified' };
   return { kind: 'complete', cacheRead: sumRead, prompt: totalPrompt };
 }
 
@@ -169,15 +177,15 @@ export function formatInsightsCacheHitRate(
   if (safeIn === null || safeRead === null) return '--';
   const safeWrite = asFiniteNonNegative(cacheWrite) ?? 0;
 
-  let hasIncompleteBreakdown = false;
+  let hasUnresolvedBreakdown = false;
   if (options?.digest?.by) {
     const byProv = computeWeightedBreakdownRate(options.digest.by.provider, safeIn, safeRead, safeWrite);
     if (byProv.kind === 'complete') return formatRatioPercent(byProv.cacheRead, byProv.prompt);
-    if (byProv.kind === 'incomplete') hasIncompleteBreakdown = true;
+    if (byProv.kind === 'incomplete' || byProv.kind === 'unclassified') hasUnresolvedBreakdown = true;
 
     const byMod = computeWeightedBreakdownRate(options.digest.by.model, safeIn, safeRead, safeWrite);
     if (byMod.kind === 'complete') return formatRatioPercent(byMod.cacheRead, byMod.prompt);
-    if (byMod.kind === 'incomplete') hasIncompleteBreakdown = true;
+    if (byMod.kind === 'incomplete' || byMod.kind === 'unclassified') hasUnresolvedBreakdown = true;
   }
 
   const explicitMode =
@@ -186,7 +194,7 @@ export function formatInsightsCacheHitRate(
   if (explicitMode) {
     return formatRatioPercent(safeRead, computeRowPromptTokens(safeIn, safeRead, safeWrite, explicitMode));
   }
-  if (hasIncompleteBreakdown) {
+  if (hasUnresolvedBreakdown) {
     return safeRead === 0 && safeIn > 0 ? '0%' : '--';
   }
   return formatRatioPercent(safeRead, computeRowPromptTokens(safeIn, safeRead, safeWrite, 'exclusive'));
