@@ -494,15 +494,28 @@ function hasSameTurnProgression(
   return false;
 }
 
+function findLastTurnIndex(items: readonly HistoryItem[]): number {
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i]?.turn_id) return i;
+  }
+  return -1;
+}
+
 function hasAdvancedToNewerTurn(
   before: HistoryItem[] | null,
   after: HistoryItem[],
   streamTurns: ReadonlySet<string>,
 ): boolean {
-  if (!before) return false;
-  const beforeTurns = new Set(before.map(item => item.turn_id).filter((id): id is string => Boolean(id)));
-  const lastAfterTurn = after.findLast(item => item.turn_id)?.turn_id;
-  return Boolean(lastAfterTurn && !beforeTurns.has(lastAfterTurn) && !streamTurns.has(lastAfterTurn));
+  if (!before || streamTurns.size === 0) return false;
+  const lastAfterTurnIndex = findLastTurnIndex(after);
+  if (lastAfterTurnIndex <= 0) return false;
+  const lastAfterTurn = after[lastAfterTurnIndex]!.turn_id!;
+  if (streamTurns.has(lastAfterTurn) || before.some(item => item.turn_id === lastAfterTurn)) return false;
+  for (let i = 0; i < lastAfterTurnIndex; i++) {
+    const turnId = after[i]?.turn_id;
+    if (turnId && streamTurns.has(turnId)) return true;
+  }
+  return false;
 }
 
 function snapshotConfirmsStreamingTail(
@@ -589,13 +602,29 @@ export function missingStreamContent(events: RemoteEventEnvelope[], snapshot: Re
   const completed = missing.some(frame => toCoreRemoteEvent(frame).payload.event?.kind === 'item/completed');
   if (!completed) return !snapshotConfirmsStreamingTail(before, after, missing);
   if (!before) return true;
-  const lastTurn = after.findLast(item => item.turn_id)?.turn_id;
+  const lastTurnIndex = findLastTurnIndex(after);
+  const lastTurn = lastTurnIndex >= 0 ? after[lastTurnIndex]!.turn_id : undefined;
   if (lastTurn && before.some(item => item.turn_id === lastTurn)) return true;
-  if (lastTurn && missing.some(frame => {
-    const ev = toCoreRemoteEvent(frame).payload.event;
-    return ev?.kind === 'item/completed' && ev.raw?.params && extractEventTurnId(ev.raw.params) === lastTurn;
-  })) return true;
-  if (!lastTurn) {
+  if (lastTurn) {
+    const completedTurns = new Set<string>();
+    for (const frame of missing) {
+      const ev = toCoreRemoteEvent(frame).payload.event;
+      if (ev?.kind !== 'item/completed' || !ev.raw?.params) continue;
+      const turnId = extractEventTurnId(ev.raw.params);
+      if (turnId) completedTurns.add(turnId);
+    }
+    if (completedTurns.has(lastTurn)) return true;
+    if (completedTurns.size > 0) {
+      const priorAfterTurns = new Set<string>();
+      for (let i = 0; i < lastTurnIndex; i++) {
+        const turnId = after[i]?.turn_id;
+        if (turnId) priorAfterTurns.add(turnId);
+      }
+      for (const turnId of completedTurns) {
+        if (!priorAfterTurns.has(turnId)) return true;
+      }
+    }
+  } else {
     const hasCompletedMessage = missing.some(frame => {
       const event = toCoreRemoteEvent(frame).payload.event;
       return event?.kind === 'item/completed' && isCompletedMessageItem(event.raw?.params?.item as Record<string, unknown> | undefined);

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复快照守卫将陈旧中间轮次快照误判为更新轮次而覆盖最新实时消息的问题（`apps/web/src/state/agentHubSnapshotGuard.ts`）：收紧 `hasAdvancedToNewerTurn` 与 `missingStreamContent`，仅在快照确认实时轮次条目或在更晚轮次之前包含该实时轮次时放行前进，保留 `truncatedReset` 与 `replayEpoch` 强制替换语义，补充回归测试 `apps/web/test/snapshot-guard-intermediate-turn.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
