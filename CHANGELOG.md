@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复自托管 Web 网关模式登出、会话过期或切换账号/工作区时 `clearPlatformTenantCaches` 仅清理浏览器存储而遗留四个模块级内存缓存导致跨账号串台的问题：扩展 `clearPlatformTenantCaches`（`apps/web/src/lib/platformCacheReset.ts`）同步调用 `clearAgentHubInsightsCache`、`clearCachedRemoteSessionEvents`、`clearAllQuestionDrafts` 与 `disconnectArchiveSync`（并补齐 `archivedSessionsStore` 遗留作用域内存缓存清理，同时保留 `osmat.v24.ui-prefs`/`osmat-theme`/侧栏布局偏好）；在 `PlatformGatewayShell` 追踪租户作用域切换并在 `account` 由非空转为 `null` 的卸载后 `useEffect` 边沿兜底清理缓存，新增回归测试 `apps/web/test/platform-tenant-isolation.test.ts`。
+
 - 新增模型服务商预设目录、多配置档案持久化与一键测试连接能力：新增 `apps/web/src/constants/modelProviderPresets.ts`（内置 OpenAI、Anthropic、Gemini、DeepSeek、OpenRouter、Ollama、LM Studio 与自定义 OpenAI 兼容接口的默认地址、密钥可选标记与中英提示）、`apps/server/src/model-provider-profiles.ts` 与 `apps/web/src/state/modelProviderProfiles.ts`（支持多配置档案保存、新建/编辑/复制/切换/删除，自动将既有单端点配置平滑迁移为初始激活配置且切换时互不覆盖凭据，服务端与本地持久化均对 API Key 掩码脱敏并保留同源保护）；新增 `apps/web/src/state/modelConnectionTest.ts` 与 `apps/web/src/components/ModelProviderProfileBar.tsx` 接入 `SettingsModelConfigSubView.tsx`，支持一键测试连通性与鉴权并展示毫秒级延迟与中英可操作诊断。
 
 - **多会话原生审批跟踪与中止推送修复**：将前端原生工具审批状态抽离至按 `sessionId` 索引的独立模块（`apps/web/src/state/nativeApprovalStore.ts`），并在其他会话流式输出时仍通过 `/v1/runs/active` 同步目标会话待审批项而不抢占现有 SSE 流；侧边栏审批卡片补齐多审批同时展示、`aria-busy`、提交中状态文案、失败行内告警（`role="alert"`）及按目标 `approvalId` 审批，并同步更新顶栏角标、会话等待态与输入框审批条；服务端 `ProductRunRegistry` 在 `abortRun` 与 `terminateRunWithError` 中改为先 `abort()` 再 `cancelPendingApproval()`，确保中止/替换/删除会话时可靠触发 `cancel_approval` 推送撤回移动端陈旧通知。

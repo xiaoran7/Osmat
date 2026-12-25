@@ -5,7 +5,11 @@
  * (`osmat.v24.ui-prefs`, `osmat-theme`, sidebar layout keys).
  * Author: Tanner
  */
+import { clearAgentHubInsightsCache } from './agenthubInsightsCache';
+import { clearCachedRemoteSessionEvents } from '../state/agentHubPreload';
+import { disconnectArchiveSync } from '../state/archivedSessionsStore';
 import { clearBootstrapSwrSnapshot, LS_PRODUCT_KEYS } from '../state/productAndroidBridge';
+import { clearAllQuestionDrafts } from '../state/questionDraftStore';
 import { invalidateSessionDraftMirror, resetScrollPositionMemory } from '../utils/experienceContinuity';
 import { PLATFORM_PUSH_OWNER_STORAGE_KEY } from './platformPush';
 
@@ -25,6 +29,7 @@ const TENANT_SESSION_STORAGE_KEYS: readonly string[] = [
 const COMPOSER_KEY_PREFIX = 'osmat.composer.';
 const DRAFT_SYNC_KEY_PREFIX = 'osmat.draft-sync:';
 const ARCHIVED_REMOTE_KEY_PREFIX = 'osmat.archivedRemoteSessions.v1';
+const ARCHIVED_REMOTE_SCOPE_KEY = `${ARCHIVED_REMOTE_KEY_PREFIX}.scope`;
 const REMOTE_LAUNCH_AGENT_KEY_PREFIX = 'osmat.v26.remote-launch-agent.';
 const REMOTE_COMPOSER_SCOPES = new Set(['target', 'pending', 'session', 'remote', 'permission']);
 
@@ -74,7 +79,13 @@ export function clearPlatformTenantCaches(): void {
   resetScrollPositionMemory();
   invalidateSessionDraftMirror();
   clearBootstrapSwrSnapshot();
-  if (typeof window === 'undefined') return;
+  clearAgentHubInsightsCache();
+  clearCachedRemoteSessionEvents();
+  clearAllQuestionDrafts();
+  if (typeof window === 'undefined') {
+    disconnectArchiveSync();
+    return;
+  }
   const local = (() => {
     try { return window.localStorage; } catch { return undefined; }
   })();
@@ -85,4 +96,6 @@ export function clearPlatformTenantCaches(): void {
   safeRemoveStorageKeys(local, collectTenantDynamicKeys(local));
   safeRemoveStorageKeys(session, TENANT_SESSION_STORAGE_KEYS);
   safeRemoveStorageKeys(session, collectTenantDynamicKeys(session));
+  disconnectArchiveSync();
+  safeRemoveStorageKeys(local, [ARCHIVED_REMOTE_SCOPE_KEY]);
 }
