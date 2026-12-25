@@ -8,7 +8,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
 import type {
-  EmbeddedAgentDescriptor, ExecutionPlane, HarnessMode, MemoryTargetFile, ModelStrengthProfile, WireStreamFn,
+  EmbeddedAgentDescriptor, ExecutionPlane, HarnessMode, MemoryTargetFile, ModelStrengthProfile,
+  WireStreamFn, WorkspaceDirectoryEntry,
 } from '@osmat/protocol';
 import { sessionBranch } from '@osmat/harness';
 import { estimateTextTokens, isReasoningEffort } from '@osmat/protocol';
@@ -108,6 +109,32 @@ function getBuiltinOsmatAgent(): EmbeddedAgentDescriptor {
   };
 }
 
+function buildBootstrapDynamicHash(
+  discovery: { errorCode?: string; endpoint?: string; models: ReadonlyArray<{ id: string }> },
+  hostCapabilities: { gitBranch?: string },
+  workspaces: ReadonlyArray<WorkspaceDirectoryEntry>,
+): string {
+  const modelSig = discovery.models.map((m) => m.id).join('\x1f');
+  const wsSig = workspaces
+    .map((w) => [
+      w.id,
+      w.path,
+      w.label,
+      w.exists ? '1' : '0',
+      w.isGitRepo === undefined ? '' : w.isGitRepo ? '1' : '0',
+      w.gitBranch ?? '',
+      w.gitDirtyCount ?? '',
+      w.gitAhead ?? '',
+      w.gitBehind ?? '',
+      w.gitLastCommitHash ?? '',
+    ].join('\x1f'))
+    .join('\x1e');
+  return createHash('sha256')
+    .update(`${discovery.errorCode ?? ''}\0${discovery.endpoint ?? ''}\0${hostCapabilities.gitBranch ?? ''}\0${modelSig}\0${wsSig}`)
+    .digest('hex')
+    .slice(0, 16);
+}
+
 export async function handleOsmatProductRoute(
   req: IncomingMessage,
   res: ServerResponse,
@@ -137,14 +164,10 @@ export async function handleOsmatProductRoute(
         timeoutMs: fastMode ? 800 : 3_500,
       }),
       probeHostCapabilities(fastMode ? { ...options, skipAdbProbe: true } : options),
-      options.workspaceBrowser ? options.workspaceBrowser.listWorkspaces() : Promise.resolve([]),
+      options.workspaceBrowser ? options.workspaceBrowser.listWorkspaces(forceRefresh) : Promise.resolve([]),
       productStore.syncDiskSkillsIfStaleAsync(forceRefresh),
     ]);
-    const wsSig = workspaces.map((w) => w.path).join('|');
-    const dynHash = createHash('sha256')
-      .update(`${discovery.errorCode ?? ''}\0${discovery.endpoint ?? ''}\0${hostCapabilities.gitBranch ?? ''}\0${wsSig}`)
-      .digest('hex')
-      .slice(0, 16);
+    const dynHash = buildBootstrapDynamicHash(discovery, hostCapabilities, workspaces);
     const { cache, bootNonce } = getProductResponseCache(productStore);
     const etag = `W/"b-${bootNonce}-${productStore.getRevision()}-${store.getRevision()}-${summaryMode ? 1 : 0}-${includeArchived ? 1 : 0}-${fastMode ? 1 : 0}-${discovery.connected ? 1 : 0}-${discovery.discoveredCount}-${hostCapabilities.gitDirtyCount ?? 0}-${hostCapabilities.adbDevicesCount ?? 0}-${hostCapabilities.desktopDriverAvailable ? 1 : 0}-${dynHash}"`;
     const cacheKey = `bootstrap:${productStore.dataDir ?? 'mem'}:${includeArchived ? 1 : 0}:${summaryMode ? 1 : 0}:${fastMode ? 1 : 0}`;

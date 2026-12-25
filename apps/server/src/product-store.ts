@@ -288,6 +288,7 @@ export class ProductStore {
   }
 
   persistMemoryFiles(target?: MemoryTargetFile): void {
+    this.bumpRevision();
     if (!this.dataDir) return;
     const mirrorLegacyRoot = basename(this.dataDir).toLowerCase() !== '.osmat';
     if (!target || target === 'MEMORY.md') {
@@ -300,7 +301,6 @@ export class ProductStore {
       if (this.osmatHome) writeAtomicUtf8Sync(this.osmatHome.userMemoryFile, serialized, true);
       if (mirrorLegacyRoot) writeAtomicUtf8Sync(join(this.dataDir, 'USER.md'), serialized, true);
     }
-    this.bumpRevision();
   }
 
   persistSkills(): void {

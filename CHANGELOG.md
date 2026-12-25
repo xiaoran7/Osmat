@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `GET /v1/product/bootstrap` 在等数量模型替换、副工作区 Git 状态变更及纯内存 `POST /v1/memory` 写入时 ETag 未失效导致返回陈旧 `304` 或缓存 `200` 的问题（`apps/server/src/routes-product.ts`、`apps/server/src/product-store.ts`）：将 `forceRefresh` 透传给 `workspaceBrowser.listWorkspaces(forceRefresh)`，在 `dynHash` 中纳入已发现模型 ID 与工作区元数据（`id`、`path`、`label`、`exists`、`isGitRepo`、`gitBranch`、`gitDirtyCount`、`gitAhead`、`gitBehind`、`gitLastCommitHash`），并使 `ProductStore.persistMemoryFiles` 在未配置 `dataDir` 的纯内存模式下同样递增修订号（保持写盘受 `dataDir` 门控与写盘失败快速抛错），新增回归测试 `apps/server/test/bootstrap-etag.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
