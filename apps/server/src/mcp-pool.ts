@@ -88,9 +88,9 @@ function setChildRefState(child: ChildProcess, active: boolean): void {
   }
 }
 
-export function terminateMcpChildTree(child: ChildProcess): void {
+export function terminateMcpChildTree(child: ChildProcess): Promise<void> {
   try { child.stdin?.end(); } catch { /* ignore */ }
-  void killProcessTreeSafe(child.pid ?? null, child).catch(() => undefined);
+  return killProcessTreeSafe(child.pid ?? null, child).catch(() => undefined);
 }
 
 export class PooledStdioConnection {
@@ -106,6 +106,7 @@ export class PooledStdioConnection {
   private closed = false;
   private initialized = false;
   private initPromise: Promise<void>;
+  private disposePromise: Promise<void> | null = null;
   private readonly onEvict: (conn: PooledStdioConnection) => void;
 
   constructor(key: string, cfg: McpPoolServerConfig, onEvict: (conn: PooledStdioConnection) => void) {
@@ -330,8 +331,8 @@ export class PooledStdioConnection {
     });
   }
 
-  failAndEvict(reason: string): void {
-    if (this.closed) return;
+  failAndEvict(reason: string): Promise<void> {
+    if (this.closed) return this.disposePromise ?? Promise.resolve();
     this.closed = true;
     this.clearIdleTimer();
     this.onEvict(this);
@@ -339,11 +340,12 @@ export class PooledStdioConnection {
     const waiters = [...this.pending.values()];
     this.pending.clear();
     for (const w of waiters) w.reject(err);
-    terminateMcpChildTree(this.child);
+    this.disposePromise = terminateMcpChildTree(this.child);
+    return this.disposePromise;
   }
 
-  dispose(): void {
-    this.failAndEvict(`MCP stdio server "${this.serverName}" closed.`);
+  dispose(): Promise<void> {
+    return this.failAndEvict(`MCP stdio server "${this.serverName}" closed.`);
   }
 }
 
@@ -530,9 +532,10 @@ export function reconcileMcpPoolScope(scopeKey: string, activeSignatures: Iterab
   }
 }
 
-export function disposeLocalMcpPool(): void {
+export function disposeLocalMcpPool(): Promise<void> {
   scopeSignatures.clear();
-  for (const conn of [...stdioPool.values()]) conn.dispose();
+  const disposals: Promise<void>[] = [];
+  for (const conn of [...stdioPool.values()]) disposals.push(conn.dispose());
   stdioPool.clear();
   clearHttpPool(defaultHttpSessionPool);
   for (const ref of [...activeCustomPoolRefs]) {
@@ -541,6 +544,7 @@ export function disposeLocalMcpPool(): void {
   }
   activeCustomPoolRefs.clear();
   customHttpSessionPools = new WeakMap<typeof fetch, HttpSessionPool>();
+  return Promise.allSettled(disposals).then(() => undefined);
 }
 
 export function configureLocalMcpPool(options?: {
