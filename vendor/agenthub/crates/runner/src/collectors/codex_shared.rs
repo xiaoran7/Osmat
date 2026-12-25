@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, OnceLock, RwLock, mpsc},
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -16,7 +16,7 @@ use tungstenite::{Message, protocol::WebSocketConfig};
 
 use super::{
     ChildJob, CollectorError, MAX_PROTOCOL_LINE_BYTES, ProtocolRead, configure_process_group,
-    home_dir, read_bounded_json_de, read_protocol,
+    home_dir, read_bounded_json_de,
 };
 
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -556,12 +556,4 @@ pub(crate) fn connect_or_spawn_managed_hub(
             }
         }
     }
-}
-
-pub(crate) fn spawn_stdio_reader(
-    stdout: impl Read + Send + 'static,
-) -> (mpsc::Receiver<ProtocolRead>, JoinHandle<()>) {
-    let (sender, receiver) = mpsc::channel();
-    let handle = thread::spawn(move || read_protocol(stdout, sender));
-    (receiver, handle)
 }
