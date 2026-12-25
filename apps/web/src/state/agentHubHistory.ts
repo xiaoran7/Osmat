@@ -4,7 +4,7 @@ import {
 } from '../lib/agenthubRemoteClient';
 import { isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { extractEventTurnId, latestContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
-import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
+import { resolveIncrementalContextUsage, toCoreRemoteEvent } from '../lib/remoteFoldLineage';
 import { interruptedTurnIds } from '../lib/remoteFollowUps';
 import {
   extractSnapshotItemsArray, finalAnswerTurn, hasTranscriptContent, historyFetchWindow, resolveAutoPreviewPlan,
@@ -84,8 +84,14 @@ export function resolveActiveContextUsage(
 ) {
   if (!activeSession) return null;
   const candidate = activeRunner?.candidates.find(item => item.providerSessionId === activeSession.providerSessionId);
-  const events = activeTarget && historyVisible ? activeEvents.map(toCoreRemoteEvent) : [];
-  return latestContextUsage(events, candidate ? {
+  if (activeTarget && historyVisible) {
+    return resolveIncrementalContextUsage(
+      `${activeTarget.runnerId}::${activeTarget.hubSessionId}`,
+      activeEvents,
+      candidate,
+    );
+  }
+  return latestContextUsage([], candidate ? {
     provider_session_id: candidate.providerSessionId, workspace_path: candidate.workspacePath,
     title: candidate.title, context_used_tokens: candidate.contextUsed, context_window_tokens: candidate.contextWindow,
   } : null);

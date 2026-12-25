@@ -19,7 +19,7 @@ import { intentPreloadHandlers, preloadContextPanel } from '../utils/viewPreload
 import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { useI18n } from '../i18n/messages';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
-import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
+import { buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';
 import { buildCleanRunnerWorkspaces } from '../lib/agenthubWorkspaceFormat';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
@@ -292,8 +292,8 @@ export function ComposerWorkspaceMenu({
 
   const dirtyCount = resolvedActiveWs?.gitDirtyCount ?? store.hostCapabilities.gitDirtyCount ?? 0;
   const onlineRunnerLabels = useMemo(
-    () => buildDeviceDisplayLabelMap((agentHub?.onlineRunners ?? []).map((r) => ({ id: r.id, name: r.deviceName }))),
-    [agentHub?.onlineRunners],
+    () => buildRunnerDeviceLabelMap(agentHub?.onlineRunners ?? [], isEn, agentHub?.verifiedLocalRunnerId),
+    [agentHub?.onlineRunners, agentHub?.verifiedLocalRunnerId, isEn],
   );
   const canPortal = typeof document !== 'undefined';
   const fallbackStyle: CSSProperties | undefined = canPortal

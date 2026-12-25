@@ -3,7 +3,7 @@ import type { MergedRemoteTranscriptItem } from '../state/agentHubFsm';
 
 const citationFooter = /^<oai-mem-citation>\s*<citation_entries>[\s\S]*?<\/citation_entries>\s*<rollout_ids>[\s\S]*?<\/rollout_ids>\s*<\/oai-mem-citation>\s*$/;
 const imageWrapper = /^(?:<image name=\[Image #\d+\] path="[^"\r\n]+">\s*<\/image>\s*)+$/;
-const remoteImage = /^\[附件 ([^\r\n]+?): image\/[\w.+-]+ \(已保存至本地临时路径: [^\r\n]+\)\](?:\r?\n|$)/;
+const remoteImage = /^\[附件 ([^\r\n]+?): image\/(?:png|jpe?g|webp|gif) \(已保存至本地临时路径: [^\r\n]+\)\](?:\r?\n|$)/i;
 const attachmentLabel = /^\[附件: ([^\r\n\]]+)\](?= \[附件: |\r?\n|$)/;
 const imageName = /\.(?:png|jpe?g|webp|gif|bmp|avif)$/i;
 const remoteText = /^\[附件 ([^\r\n]+?) \((?:\[local_path_redacted\]|[^\r\n]*[\\/]attachments[\\/][^\r\n]+)\)\]:\r?\n```\r?\n[\s\S]*?\r?\n```(?:\r?\n\r?\n|$)/;

@@ -209,4 +209,167 @@ describe('AgentHubQuestionCard feedback, polling, and store-backed drafts', () =
     expect(findElements(remountedTree, el => el.type === 'input' && el.props.type === 'text')[0]?.props.value).toBe('canary 10%');
     unmountHarness(remountHarness);
   });
+
+  it('breaks the 15s pending timer immediately on projected rejected/failed answerState, preserves draft, and keeps retry pending across identical refreshes', async () => {
+    vi.useFakeTimers();
+    const attemptKey = questionAttemptKey('runner-1', sampleQuestion);
+    setQuestionDraft(attemptKey, { picked: [], custom: 'canary 25%', preferCustom: true });
+    const onAnswer = vi
+      .fn<() => Promise<QuestionAnswerOutcome>>()
+      .mockResolvedValueOnce('pending')
+      .mockResolvedValueOnce('pending');
+    const harness = createHookHarness();
+    let currentQuestion: RemotePendingQuestion = { ...sampleQuestion };
+
+    const renderCard = () => {
+      activeHarness = harness;
+      harness.cursor = 0;
+      const tree = AgentHubQuestionCard({
+        question: currentQuestion,
+        busy: false,
+        offline: false,
+        isEn: true,
+        draft: getQuestionDraft(attemptKey),
+        onDraftChange: next => setQuestionDraft(attemptKey, next),
+        onAnswer,
+      });
+      flushEffects(harness);
+      activeHarness = null;
+      return tree;
+    };
+
+    // Submit -> enters local pending.
+    const form = findElements(renderCard(), el => el.type === 'form')[0]!;
+    (form.props.onSubmit as (ev: { preventDefault: () => void }) => void)({ preventDefault: () => {} });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(findElements(renderCard(), el => el.props.role === 'status')).toHaveLength(1);
+
+    // Terminal rejected projection arrives after 1s -> unlocks immediately without waiting 15s and preserves draft.
+    vi.advanceTimersByTime(1000);
+    currentQuestion = {
+      ...sampleQuestion,
+      answerState: { status: 'rejected', clientCmdId: 'cmd-1', error: 'Runner rejected answer' },
+    };
+    const rejectedTree = renderCard();
+    const alerts = findElements(rejectedTree, el => el.props.role === 'alert');
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]?.props.children).toBe('Runner rejected answer');
+    expect(findElements(rejectedTree, el => el.props.role === 'status')).toHaveLength(0);
+    expect(findElements(rejectedTree, el => el.type === 'input' && el.props.type === 'text')[0]?.props.value).toBe('canary 25%');
+    expect(findElements(rejectedTree, el => el.type === 'button' && el.props.type === 'submit')[0]?.props.disabled).toBe(false);
+
+    // Retry submit -> stays pending across repeated snapshot refreshes projecting the same failed clientCmdId.
+    const retryForm = findElements(rejectedTree, el => el.type === 'form')[0]!;
+    (retryForm.props.onSubmit as (ev: { preventDefault: () => void }) => void)({ preventDefault: () => {} });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(findElements(renderCard(), el => el.props.role === 'status')).toHaveLength(1);
+
+    currentQuestion = {
+      ...sampleQuestion,
+      answerState: { status: 'rejected', clientCmdId: 'cmd-1', error: 'Runner rejected answer' },
+    };
+    expect(findElements(renderCard(), el => el.props.role === 'status')).toHaveLength(1);
+    expect(findElements(renderCard(), el => el.props.role === 'alert')).toHaveLength(0);
+
+    // A genuinely new failed command ID immediately unlocks again.
+    currentQuestion = {
+      ...sampleQuestion,
+      answerState: { status: 'failed', clientCmdId: 'cmd-2', error: 'Delivery failed' },
+    };
+    const failedAgainTree = renderCard();
+    expect(findElements(failedAgainTree, el => el.props.role === 'alert')[0]?.props.children).toBe('Delivery failed');
+    expect(findElements(failedAgainTree, el => el.props.role === 'status')).toHaveLength(0);
+    unmountHarness(harness);
+  });
+
+  it('keeps controls locked on remount when answerState is pending and hides on confirmed, already_resolved, or stale session', async () => {
+    const attemptKey = questionAttemptKey('runner-1', sampleQuestion);
+    setQuestionDraft(attemptKey, { picked: ['Canary'], custom: '', preferCustom: false });
+
+    // Remount with projected pending state -> controls remain locked in Syncing answer…
+    const pendingHarness = createHookHarness();
+    activeHarness = pendingHarness;
+    pendingHarness.cursor = 0;
+    const pendingTree = AgentHubQuestionCard({
+      question: { ...sampleQuestion, answerState: { status: 'pending', clientCmdId: 'cmd-pending' } },
+      busy: false,
+      offline: false,
+      isEn: true,
+      draft: getQuestionDraft(attemptKey),
+      onDraftChange: next => setQuestionDraft(attemptKey, next),
+      onAnswer: async () => 'confirmed',
+    });
+    flushEffects(pendingHarness);
+    activeHarness = null;
+    expect(findElements(pendingTree, el => el.props.role === 'status')).toHaveLength(1);
+    expect(findElements(pendingTree, el => el.type === 'button' && el.props.type === 'submit')[0]?.props.disabled).toBe(true);
+    expect(findElements(pendingTree, el => el.type === 'input' && el.props.type === 'text')[0]?.props.disabled).toBe(true);
+    unmountHarness(pendingHarness);
+
+    // Stale turnId or hostGeneration returns null.
+    const baseSession = {
+      runnerId: 'runner-1',
+      hubSessionId: 'hub-1',
+      title: 'Session',
+      agent: 'codex' as const,
+      workspacePath: '/work',
+      executionState: 'awaiting_question' as const,
+      controlConnected: true,
+      hostGeneration: 'gen-1',
+      currentTurnId: 'turn-2',
+      online: true,
+    };
+    const staleTurnHarness = createHookHarness();
+    activeHarness = staleTurnHarness;
+    staleTurnHarness.cursor = 0;
+    expect(AgentHubQuestionCard({
+      question: sampleQuestion,
+      session: baseSession,
+      busy: false,
+      isEn: true,
+      onAnswer: async () => 'confirmed',
+    })).toBeNull();
+    activeHarness = null;
+    unmountHarness(staleTurnHarness);
+
+    const staleGenHarness = createHookHarness();
+    activeHarness = staleGenHarness;
+    staleGenHarness.cursor = 0;
+    expect(AgentHubQuestionCard({
+      question: sampleQuestion,
+      session: { ...baseSession, currentTurnId: 'turn-1', hostGeneration: 'gen-2' },
+      busy: false,
+      isEn: true,
+      onAnswer: async () => 'confirmed',
+    })).toBeNull();
+    activeHarness = null;
+    unmountHarness(staleGenHarness);
+
+    // Confirmed and already_resolved outcomes hide the card immediately.
+    for (const outcome of ['confirmed', 'already_resolved'] as const) {
+      const h = createHookHarness();
+      const renderWith = () => {
+        activeHarness = h;
+        h.cursor = 0;
+        const tree = AgentHubQuestionCard({
+          question: sampleQuestion,
+          busy: false,
+          isEn: true,
+          draft: { picked: ['Canary'], custom: '', preferCustom: false },
+          onAnswer: async () => outcome,
+        });
+        flushEffects(h);
+        activeHarness = null;
+        return tree;
+      };
+      const form = findElements(renderWith(), el => el.type === 'form')[0]!;
+      (form.props.onSubmit as (ev: { preventDefault: () => void }) => void)({ preventDefault: () => {} });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(renderWith()).toBeNull();
+      unmountHarness(h);
+    }
+  });
 });

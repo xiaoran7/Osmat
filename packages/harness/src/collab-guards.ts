@@ -19,7 +19,7 @@ import type {
   WorkspaceDecisionRecord,
   WriteScopeSpec,
 } from '@osmat/protocol';
-import { detectShellMutationGuard } from './collab-shell-guard.js';
+import { detectGitPolicyGuard, detectShellMutationGuard } from './collab-shell-guard.js';
 
 export const DEFAULT_PROTECTED_HOTSPOTS: readonly string[] = [
   'package.json',
@@ -191,75 +191,6 @@ export function evaluateWriteScope(
   return { allowed: true };
 }
 
-const READONLY_GIT_MUTATION_RE =
-  /\bgit\b(?:\s+-[cC]\s+\S+)*\s+(?:add|commit|push|reset|checkout|switch|restore|clean|stash|merge|rebase|cherry-pick|revert|rm|mv|apply|am|pull|tag|branch\s+-[dDmM])\b/i;
-
-const SHARED_DESTRUCTIVE_GIT_RULES: ReadonlyArray<{ id: string; re: RegExp; reason: string }> = [
-  {
-    id: 'git_reset',
-    re: /\bgit\b(?:\s+-[cC]\s+\S+)*\s+reset\b/i,
-    reason: 'git reset is forbidden in shared working-tree mode because it rewinds or discards sibling agents\' edits.',
-  },
-  {
-    id: 'git_checkout_discard_or_switch',
-    re: /\bgit\b(?:\s+-[cC]\s+\S+)*\s+checkout\b(?!\s+--help\b)/i,
-    reason: 'git checkout is forbidden in shared working-tree mode because it overwrites files or switches branches under active agents.',
-  },
-  {
-    id: 'git_switch',
-    re: /\bgit\b(?:\s+-[cC]\s+\S+)*\s+switch\b/i,
-    reason: 'git switch is forbidden in shared working-tree mode; use an isolated worktree slot instead.',
-  },
-  {
-    id: 'git_restore',
-    re: /\bgit\b(?:\s+-[cC]\s+\S+)*\s+restore\b/i,
-    reason: 'git restore is forbidden in shared working-tree mode because it can revert sibling agents\' uncommitted changes.',
-  },
-  {
-    id: 'git_stash',
-    re: /\bgit\b(?:\s+-[cC]\s+\S+)*\s+stash\b(?!\s+(?:list|show)\b)/i,
-    reason: 'git stash mutates the entire working tree and would wipe other parallel agents\' changes.',
-  },
-  {
-    id: 'git_clean',
-    re: /\bgit\b(?:\s+-[cC]\s+\S+)*\s+clean\b/i,
-    reason: 'git clean deletes untracked files created by concurrent agents.',
-  },
-  {
-    id: 'git_add_all',
-    re: /\bgit\b(?:\s+-[cC]\s+\S+)*\s+add\b(?:[^;&|\n]*?)\s+(?:-A(?=\s|$|[;&|])|--all(?=\s|$|[;&|])|\.(?=\s|$|[;&|]))/i,
-    reason: 'git add -A / git add . stages unrelated edits from other agents; stage only your own modified file paths.',
-  },
-  {
-    id: 'git_commit_all',
-    re: /\bgit\b(?:\s+-[cC]\s+\S+)*\s+commit\b(?:[^;&|\n]*?)\s+(?:-[a-zA-Z]*a[a-zA-Z]*(?=\s|$|[;&|'"])|--all(?=\s|$|[;&|]))/i,
-    reason: 'git commit -a/--all commits sibling agents\' uncommitted changes; stage only owned paths.',
-  },
-  {
-    id: 'git_history_rewrite',
-    re: /\bgit\b(?:\s+-[cC]\s+\S+)*\s+(?:rebase|merge|pull|cherry-pick)\b/i,
-    reason: 'git rebase/merge/pull is forbidden while multiple agents share one working tree; use Osmat Merge Queue.',
-  },
-];
-
-const WORKTREE_MAIN_MUTATION_RULES: ReadonlyArray<{ id: string; re: RegExp; reason: string }> = [
-  {
-    id: 'git_push_from_slot',
-    re: /\bgit\b(?:\s+-[cC]\s+\S+)*\s+push\b/i,
-    reason: 'Worktree slot workers may not push directly; finish changes and submit via Osmat sequential Merge Queue.',
-  },
-  {
-    id: 'git_switch_main_from_slot',
-    re: /\bgit\b(?:\s+-[cC]\s+\S+)*\s+(?:checkout|switch)\s+(?:main|master)\b/i,
-    reason: 'Worktree slot workers must remain on their isolated slot branch instead of switching to main/master.',
-  },
-  {
-    id: 'git_delete_main_branch',
-    re: /\bgit\b(?:\s+-[cC]\s+\S+)*\s+branch\s+-[dD]\s+(?:main|master)\b/i,
-    reason: 'Deleting main/master from a worktree slot is forbidden.',
-  },
-];
-
 export function detectDestructiveGitCommand(
   command: string,
   mode: CollabDispatchMode,
@@ -269,38 +200,11 @@ export function detectDestructiveGitCommand(
   const clean = (command ?? '').trim();
   if (!clean) return { blocked: false };
 
-  const hasGit = /\bgit\b/i.test(clean);
+  const gitCheck = detectGitPolicyGuard(clean, mode);
+  if (gitCheck.blocked) return gitCheck;
 
-  if (mode === 'readonly') {
-    if (hasGit && READONLY_GIT_MUTATION_RE.test(clean)) {
-      return {
-        blocked: true,
-        code: 'DESTRUCTIVE_GIT_BLOCKED',
-        matchedRule: 'readonly_git_mutation',
-        reason: 'This agent is running in readonly mode; mutating git commands are blocked.',
-      };
-    }
-    return detectShellMutationGuard(clean, mode, writeScope, evaluateWriteScope, 0, cwd);
-  }
-
-  if (mode === 'scoped_shared') {
-    if (hasGit) {
-      for (const rule of SHARED_DESTRUCTIVE_GIT_RULES) {
-        if (rule.re.test(clean)) {
-          return { blocked: true, code: 'DESTRUCTIVE_GIT_BLOCKED', matchedRule: rule.id, reason: rule.reason };
-        }
-      }
-    }
-    return detectShellMutationGuard(clean, mode, writeScope, evaluateWriteScope, 0, cwd);
-  }
-
-  if (!hasGit) return { blocked: false };
-  for (const rule of WORKTREE_MAIN_MUTATION_RULES) {
-    if (rule.re.test(clean)) {
-      return { blocked: true, code: 'DESTRUCTIVE_GIT_BLOCKED', matchedRule: rule.id, reason: rule.reason };
-    }
-  }
-  return { blocked: false };
+  if (mode === 'isolated_worktree') return { blocked: false };
+  return detectShellMutationGuard(clean, mode, writeScope, evaluateWriteScope, 0, cwd);
 }
 
 export function formatStaleConflictFeedback(

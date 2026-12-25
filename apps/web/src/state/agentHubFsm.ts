@@ -33,6 +33,7 @@ export {
   applyGlobalStreamFrameToInterventions,
   approvalAttemptKey,
   clearApprovalCommandAttempts,
+  clearQuestionCommandAttempts,
   extractInitialGlobalInterventions,
   interventionKey,
   isRemoteFrameForSession,
@@ -45,11 +46,13 @@ export {
   questionKey,
   reconcileSnapshotInterventions,
   rememberApprovalCommandAttempt,
+  rememberQuestionCommandAttempt,
   removeApproval,
   removeQuestion,
   type ApprovalCommandAttempt,
   type GlobalRemoteApproval,
   type GlobalRemoteQuestion,
+  type QuestionCommandAttempt,
 } from './agentHubInterventions';
 
 export type AgentHubGatewayPhase =
