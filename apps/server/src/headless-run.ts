@@ -45,6 +45,7 @@ export async function executeHeadlessRun(
   const { productStore } = options;
   const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), { headers: { 'content-type': 'application/json' }, method: 'POST' }) as unknown as IncomingMessage;
   const res = new DiscardedResponse();
+  const earlier = new Set(productStore.getSession(body.sessionId)?.entries.map((entry) => entry.id));
   try {
     await handleProductRuntimeRoute(req, res as unknown as ServerResponse, '/v1/runs/stream', 'POST', store, options);
   } finally {
@@ -56,6 +57,6 @@ export async function executeHeadlessRun(
   if (last?.type !== 'run_done') {
     return { ok: false, error: last?.type === 'run_error' ? last.message : '运行结束时没有返回结果。' };
   }
-  const reply = productStore.getSession(body.sessionId)?.entries.findLast((entry) => entry.kind === 'assistant' && entry.content?.trim());
+  const reply = productStore.getSession(body.sessionId)?.entries.findLast((entry) => !earlier.has(entry.id) && entry.kind === 'assistant' && entry.content?.trim());
   return { ok: true, summary: reply?.content?.replace(/\s+/g, ' ').trim().slice(0, 300) };
 }

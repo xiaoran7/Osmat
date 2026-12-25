@@ -30,6 +30,9 @@ export function createScheduleService(store: OsmatHubStore, options: OsmatProduc
   }, dataDir);
 }
 
+/** What the agent may set. A conversation, workspace or model it passes anyway is ignored: those come from the conversation it runs in. */
+const TOOL_FIELDS = ['name', 'prompt', 'kind', 'schedule', 'timezone', 'target', 'timeoutMinutes', 'enabled'];
+
 export async function handleScheduleRoute(
   req: IncomingMessage, res: ServerResponse, pathname: string, method: string, service: ScheduleService,
 ): Promise<boolean> {
@@ -78,7 +81,8 @@ export function buildScheduleToolsRuntime(service: ScheduleService | undefined, 
     }],
     execute: async (call) => {
       if (call.name !== 'schedule_manage') return null;
-      const { action, id: rawId, ...fields } = call.input;
+      const { action, id: rawId } = call.input;
+      const fields: Record<string, unknown> = Object.fromEntries(Object.entries(call.input).filter(([key]) => TOOL_FIELDS.includes(key)));
       const id = typeof rawId === 'string' ? rawId : '';
       try {
         if (action !== 'list' && action !== 'history' && service.isScheduledSession(sessionId)) {

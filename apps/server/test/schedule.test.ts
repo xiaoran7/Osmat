@@ -204,6 +204,30 @@ describe('ScheduleService', () => {
     service.dispose();
   });
 
+  it('ignores a conversation, workspace or model passed by the agent', async () => {
+    const service = harness({ sessionExists: () => true, resolveWorkspace: (path) => path }).open();
+    const tool = buildScheduleToolsRuntime(service, 'chat', { workspacePath: '/mine', modelId: 'm' })!;
+    const call = async (input: Record<string, unknown>) => JSON.parse((await tool.execute({ name: 'schedule_manage', input }))!.content).task;
+    const foreign = { sessionId: 'other', workspacePath: '/other', modelId: 'x' };
+    const base = { action: 'create', prompt: 'x', kind: 'every', schedule: '1h' };
+    expect(await call({ ...base, ...foreign })).toMatchObject({ target: 'isolated', workspacePath: '/mine', modelId: 'm' });
+    const bound = await call({ ...base, ...foreign, target: 'session' });
+    expect(bound).toMatchObject({ sessionId: 'chat', workspacePath: '/mine' });
+    expect(await call({ ...foreign, action: 'update', id: bound.id, name: 'n' })).toMatchObject({ name: 'n', sessionId: 'chat', workspacePath: '/mine' });
+    service.dispose();
+  });
+
+  it('finishes shutting down when the file cannot be written', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const service = harness().open();
+    service.runNow(service.create({ prompt: 'x', kind: 'every', schedule: '1h' }).id);
+    await rm(dir, { recursive: true, force: true });
+    await writeFile(dir, '');
+    expect(() => service.dispose()).not.toThrow();
+    expect(log).toHaveBeenCalled();
+    log.mockRestore();
+  });
+
   it('refuses scheduling from inside a scheduled run', async () => {
     const { open } = harness();
     const service = open();
