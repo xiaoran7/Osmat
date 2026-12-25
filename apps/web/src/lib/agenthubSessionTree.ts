@@ -383,13 +383,6 @@ export function formatShortModelLabel(model: string | undefined): string {
     .slice(0, 22);
 }
 
-export function formatSessionTokens(totalTokens: number | undefined): string {
-  if (!totalTokens || !Number.isFinite(totalTokens) || totalTokens <= 0) return '';
-  if (totalTokens >= 1_000_000) return `${(totalTokens / 1_000_000).toFixed(1)}M`;
-  if (totalTokens >= 1_000) return `${(totalTokens / 1_000).toFixed(totalTokens >= 100_000 ? 0 : 1)}k`;
-  return String(Math.round(totalTokens));
-}
-
 export function deriveAgentHubSessionStatus(params: {
   executionState?: string;
   controlConnected?: boolean;

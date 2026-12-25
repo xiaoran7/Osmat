@@ -28,6 +28,26 @@ export function resolveLocalNotificationPrefs(
     : notifications;
 }
 
+export interface WebViewAlertOwnership {
+  localAlreadyHandled: boolean;
+  agentHubRemoteAlreadyHandled: boolean;
+}
+
+export function resolveWebViewAlertOwnership(params: {
+  connectionMode: ConnectionRuntimeMode;
+  notifications: Pick<OsmatNotificationPrefs, 'fcmEnabled' | 'agentHubFcmEnabled'>;
+  hasAndroidBridge: boolean;
+  hasNativeTaskAlerts?: boolean;
+}): WebViewAlertOwnership {
+  const { connectionMode, notifications, hasAndroidBridge, hasNativeTaskAlerts = hasAndroidBridge } = params;
+  const standaloneNative = connectionMode === 'android-standalone' && hasNativeTaskAlerts;
+  const serverHubFcm = connectionMode === 'server-hub' && hasAndroidBridge && notifications.fcmEnabled !== false;
+  return {
+    localAlreadyHandled: standaloneNative || serverHubFcm,
+    agentHubRemoteAlreadyHandled: hasAndroidBridge && Boolean(notifications.agentHubFcmEnabled),
+  };
+}
+
 export function remoteWorkState(session: RemoteSessionInfo): string {
   if (!session.online) return 'workstation_offline';
   if (isRemoteSessionRunning(session)) return 'running';
@@ -175,7 +195,19 @@ export function useAppNotifications(params: {
   onOpenLocalSession?: (sessionId: string) => void;
 }): void {
   const { store, agentHub, locale, notifications, showToolActivity, onOpenRemoteSession, onOpenLocalSession } = params;
-  const nativeTaskAlerts = store.connectionMode === 'android-standalone' && !!androidWorkBridge()?.setTaskAlerts;
+  const bridge = androidWorkBridge();
+  const hasAndroidBridge = Boolean(bridge?.postAlertNotification || bridge?.setTaskAlerts);
+  const hasNativeTaskAlerts = Boolean(bridge?.setTaskAlerts);
+  const { localAlreadyHandled, agentHubRemoteAlreadyHandled } = useMemo(
+    () =>
+      resolveWebViewAlertOwnership({
+        connectionMode: store.connectionMode,
+        notifications,
+        hasAndroidBridge,
+        hasNativeTaskAlerts,
+      }),
+    [store.connectionMode, notifications.fcmEnabled, notifications.agentHubFcmEnabled, hasAndroidBridge, hasNativeTaskAlerts],
+  );
   const localNotifPrefs = useMemo(
     () => resolveLocalNotificationPrefs(store.connectionMode, notifications),
     [store.connectionMode, notifications],
@@ -211,11 +243,11 @@ export function useAppNotifications(params: {
         localNotifPrefs,
         false,
         approval.sessionId && onOpenLocalSession ? () => onOpenLocalSession(approval.sessionId) : undefined,
-        nativeTaskAlerts,
+        localAlreadyHandled,
         { type: 'approval', sessionId: approval.sessionId, approvalId: approval.approvalId || approval.id },
       );
     }
-  }, [store.pendingApprovals, locale, notifications.notifyApprovals, localNotifPrefs, nativeTaskAlerts, onOpenLocalSession]);
+  }, [store.pendingApprovals, locale, notifications.notifyApprovals, localNotifPrefs, localAlreadyHandled, onOpenLocalSession]);
 
   // Global AgentHub Remote Approval OS Notifications
   const seenRemoteApprovalsRef = useRef<Set<string>>(new Set());
@@ -238,7 +270,7 @@ export function useAppNotifications(params: {
         notifications.agentHubFcmEnabled ? { ...notifications, fcmEnabled: false } : notifications,
         false,
         () => onOpenRemoteSession(app.runnerId, app.hubSessionId),
-        nativeTaskAlerts && notifications.agentHubFcmEnabled,
+        agentHubRemoteAlreadyHandled,
         {
           type: 'approval',
           sessionId: `ah:${app.runnerId}::${app.hubSessionId}`,
@@ -248,7 +280,7 @@ export function useAppNotifications(params: {
         },
       );
     }
-  }, [agentHub.allPendingApprovals, onOpenRemoteSession, locale, notifications, nativeTaskAlerts]);
+  }, [agentHub.allPendingApprovals, onOpenRemoteSession, locale, notifications, agentHubRemoteAlreadyHandled]);
 
   // Global AgentHub Remote Question OS Notifications
   const seenRemoteQuestionsRef = useRef<Set<string>>(new Set());
@@ -271,7 +303,7 @@ export function useAppNotifications(params: {
         notifications.agentHubFcmEnabled ? { ...notifications, fcmEnabled: false } : notifications,
         false,
         () => onOpenRemoteSession(q.runnerId, q.hubSessionId),
-        nativeTaskAlerts && notifications.agentHubFcmEnabled,
+        agentHubRemoteAlreadyHandled,
         {
           type: 'approval',
           sessionId: `ah:${q.runnerId}::${q.hubSessionId}`,
@@ -281,7 +313,7 @@ export function useAppNotifications(params: {
         },
       );
     }
-  }, [agentHub.allPendingQuestions, onOpenRemoteSession, locale, notifications, nativeTaskAlerts]);
+  }, [agentHub.allPendingQuestions, onOpenRemoteSession, locale, notifications, agentHubRemoteAlreadyHandled]);
 
   // Reply Completion Notification
   const prevRunRef = useRef<{ runId: string; sessionId: string } | null>(null);
@@ -300,7 +332,7 @@ export function useAppNotifications(params: {
             localNotifPrefs,
             false,
             onOpenLocalSession ? () => onOpenLocalSession(targetSessionId) : undefined,
-            nativeTaskAlerts,
+            localAlreadyHandled,
             { type: 'reply', sessionId: targetSessionId },
           );
         }
@@ -311,5 +343,5 @@ export function useAppNotifications(params: {
     if (curRun) {
       prevRunRef.current = { runId: curRun.runId, sessionId: curRun.sessionId };
     }
-  }, [store.streamingRun, store.lastRunAborted, store.sessions, nativeTaskAlerts, locale, notifications.notifyReplies, localNotifPrefs, onOpenLocalSession]);
+  }, [store.streamingRun, store.lastRunAborted, store.sessions, localAlreadyHandled, locale, notifications.notifyReplies, localNotifPrefs, onOpenLocalSession]);
 }

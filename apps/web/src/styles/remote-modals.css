@@ -5,7 +5,7 @@
    ========================================================================== */
 
 .remote-modal-card, dialog.osmat-dialog {
-  width: min(640px, calc(100vw - 32px)); max-height: 86dvh; margin: 6dvh auto auto; padding: 0; border-radius: 20px;
+  width: min(640px, calc(100vw / var(--osmat-css-zoom, 1) - 32px)); max-height: calc(86dvh / var(--osmat-css-zoom, 1)); margin: calc(6dvh / var(--osmat-css-zoom, 1)) auto auto; padding: 0; border-radius: 20px;
   border: 1px solid var(--remote-line); background: var(--cds-surface-popover); color: var(--remote-ink);
   box-shadow: var(--remote-modal-shadow); display: flex; flex-direction: column; overflow: hidden;
   overscroll-behavior: contain;
@@ -99,7 +99,7 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
 .remote-modal-actions { flex-shrink: 0; display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 14px 20px; border-top: 1px solid var(--remote-line); background: var(--cds-surface-1); }
 
 /* Zero-Shift Tab Container */
-.runner-insights-modal, .remote-insights-modal { width: min(1040px, calc(100vw - 28px)); max-height: 88dvh; }
+.runner-insights-modal, .remote-insights-modal { width: min(1040px, calc(100vw / var(--osmat-css-zoom, 1) - 28px)); max-height: calc(88dvh / var(--osmat-css-zoom, 1)); }
 .runner-insights-body, .ri-body { min-height: 500px; flex: 1 1 auto; overflow-y: auto; scrollbar-gutter: stable; padding: 18px 22px 26px; display: flex; flex-direction: column; gap: 16px; }
 .tabpanel-locked { min-height: 460px; display: flex; flex-direction: column; gap: 14px; padding-top: 14px; }
 
@@ -166,7 +166,7 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
   overscroll-behavior: contain; animation: ht-fade-in 0.18s ease both;
 }
 .ht-sheet-panel {
-  width: min(500px, 100%); max-height: 86dvh; display: flex; flex-direction: column; overflow: hidden;
+  width: min(500px, 100%); max-height: calc(86dvh / var(--osmat-css-zoom, 1)); display: flex; flex-direction: column; overflow: hidden;
   border-radius: 20px; border: 1px solid var(--remote-line); background: var(--cds-surface-popover);
   color: var(--remote-ink); box-shadow: var(--remote-modal-shadow); animation: ht-fade-in 0.12s ease-out both;
 }
@@ -175,12 +175,12 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
 }
 /* Locked Fixed-Height Multi-Tab Sheets (`ui-design` Rule 10: Zero Layout Shift across Tabs) */
 .ht-sheet-panel.is-fixed-sheet {
-  height: min(630px, 84dvh);
-  max-height: 84dvh;
+  height: min(630px, calc(84dvh / var(--osmat-css-zoom, 1)));
+  max-height: calc(84dvh / var(--osmat-css-zoom, 1));
 }
 .ht-sheet-panel.is-conn-sheet {
-  height: min(540px, 80dvh);
-  max-height: 80dvh;
+  height: min(540px, calc(80dvh / var(--osmat-css-zoom, 1)));
+  max-height: calc(80dvh / var(--osmat-css-zoom, 1));
 }
 .ht-sheet-drag-zone { display: none; width: 100%; padding: 10px 0 4px; justify-content: center; touch-action: none; }
 .ht-sheet-handle { width: 36px; height: 4px; border-radius: 999px; background: var(--remote-line-strong); }
@@ -323,7 +323,7 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
   border-color: var(--cds-clay); color: var(--cds-clay-ink); background: var(--cds-clay-soft);
 }
 .ht-detail-help-popover {
-  width: max-content; max-width: min(300px, calc(100vw - 28px));
+  width: max-content; max-width: min(300px, calc(100vw / var(--osmat-css-zoom, 1) - 28px));
   padding: 10px 13px; border-radius: 12px;
   border: 1px solid var(--remote-line-strong);
   background: var(--cds-surface-popover, var(--remote-surface));
@@ -393,7 +393,7 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
 .helptip-trigger:hover { border-color: var(--cds-clay); color: var(--cds-clay-ink); }
 .helptip-popover {
   position: absolute; top: calc(100% + 7px); left: 50%; transform: translateX(-50%); z-index: 120;
-  width: max-content; max-width: min(296px, 76vw); padding: 11px 14px; border-radius: 12px;
+  width: max-content; max-width: min(296px, calc(76vw / var(--osmat-css-zoom, 1))); padding: 11px 14px; border-radius: 12px;
   border: 1px solid var(--remote-line-strong); background: var(--cds-surface-popover); color: var(--remote-ink);
   box-shadow: var(--cds-shadow-popover); font-size: 13px; font-weight: 400; line-height: 1.58; white-space: normal;
   animation: ht-fade-in 0.1s ease-out backwards;
@@ -411,9 +411,9 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
 
 @media (max-width: 700px) {
   .ht-sheet-backdrop { align-items: flex-end; padding: 0; }
-  .remote-modal-card, dialog.osmat-dialog { width: 100%; max-width: 100%; max-height: 90dvh; margin: auto 0 0; border-radius: 22px 22px 0 0; }
+  .remote-modal-card, dialog.osmat-dialog { width: 100%; max-width: 100%; max-height: calc(90dvh / var(--osmat-css-zoom, 1)); margin: auto 0 0; border-radius: 22px 22px 0 0; }
   .ht-sheet-panel {
-    width: 100%; max-width: 100%; max-height: 86dvh; border-radius: 22px 22px 0 0; border-bottom: 0;
+    width: 100%; max-width: 100%; max-height: calc(86dvh / var(--osmat-css-zoom, 1)); border-radius: 22px 22px 0 0; border-bottom: 0;
     animation: ht-fade-in 0.12s ease-out backwards;
   }
   @media (prefers-reduced-motion: no-preference) {
@@ -423,12 +423,12 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
     @starting-style { :where(dialog.osmat-dialog, .dev-detail-dialog)[open] { translate: 0 28px; } }
   }
   .ht-sheet-panel.is-fixed-sheet {
-    height: min(610px, 80dvh);
-    max-height: 80dvh;
+    height: min(610px, calc(80dvh / var(--osmat-css-zoom, 1)));
+    max-height: calc(80dvh / var(--osmat-css-zoom, 1));
   }
   .ht-sheet-panel.is-conn-sheet {
-    height: min(520px, 76dvh);
-    max-height: 76dvh;
+    height: min(520px, calc(76dvh / var(--osmat-css-zoom, 1)));
+    max-height: calc(76dvh / var(--osmat-css-zoom, 1));
   }
   .ht-sheet-panel.is-dragging { animation: none; transition: none; }
   .ht-sheet-drag-zone { display: flex; }

@@ -2,6 +2,7 @@ import {
   memo, useEffect, useLayoutEffect, useMemo, useRef, useState,
   type FormEvent, type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
+import { expandSlashCommandPrompt } from '@osmat/harness';
 import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES, supportedReasoningEffort, type ModelStrengthProfile } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { localComposerPermission } from '../lib/composerPermissions';
@@ -332,7 +333,8 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
 
   const dispatchMidRunPrompt = (rawText: string, alternate = false) => {
     imeGuard.reset();
-    const text = rawText.trim();
+    const trimmed = rawText.trim();
+    const text = trimmed ? expandSlashCommandPrompt(trimmed, store.commands ?? []).text : '';
     if (!canSendIdle || !checkLocalImages()) return;
     const activeSid = store.activeSession?.sessionId;
     const fullText = formatQuotedPrompt(text, store.quotes);
