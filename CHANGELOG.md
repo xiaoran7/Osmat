@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `@osmat/harness` CodeMode 崩溃重放（`packages/harness/src/codemode.ts`、`packages/harness/src/codemode-custom.ts`）在 `simulateCrashReplay` 干跑阶段执行 `replaySafety: "unsafe"` 工具导致尾部副作用重复执行以及回放缓存未校验参数导致参数漂移返回陈旧结果的问题：`PriorJournalSeed` 新增可选规范化参数键 `argsKey?: string`（基于 `stableJson(args)`，兼容省略 `argsKey` 的既有调用方），`createGuardedToolsProxy` 与 `createAsyncGuardedToolsProxy` 命中缓存前校验 `argsKey`；`executeCodemodePreset` 与 `executeCustomCodemodeScript` 干跑遇到首个 `unsafe` 工具前即中止并仅回放已完成的安全前缀，同步更新与补充 `packages/harness/test/codemode-durable.test.ts` 回归测试。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
