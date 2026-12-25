@@ -455,7 +455,7 @@ export function ComposerRemoteAgentPopover({
     onEscape: onClose,
   });
   const devices = uniqueRunnerDevices(runners, verifiedLocalRunnerId).sort((left, right) =>
-    Number(Boolean(right.localDirect)) - Number(Boolean(left.localDirect)) || Number(right.online) - Number(left.online));
+    Number(right.id === verifiedLocalRunnerId) - Number(left.id === verifiedLocalRunnerId) || Number(right.online) - Number(left.online));
   const runnerLabelById = useMemo(
     () => buildRunnerDeviceLabelMap(devices, isEn, verifiedLocalRunnerId),
     [devices, isEn, verifiedLocalRunnerId],
@@ -526,11 +526,9 @@ export function ComposerRemoteAgentPopover({
       ) : null}
       {emptyRunners.map(({ runner, offline }) => (
         <div key={`empty-${runner.id}`} className="composer-tier-list">
-          {!(hasLocalOptions && runner.id === localRunner?.id) ? (
-            <div className="composer-tier-section-label">
-              {runnerLabelById.get(runner.id) ?? (runner.deviceName || runner.id)}
-            </div>
-          ) : null}
+          <div className="composer-tier-section-label">
+            {runnerLabelById.get(runner.id) ?? (runner.deviceName || runner.id)}
+          </div>
           <div className="composer-ctx-empty">{offline ?? (isEn ? 'No agents reported' : '尚未获取到 Agent 列表')}</div>
         </div>
       ))}

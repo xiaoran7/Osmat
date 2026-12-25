@@ -414,7 +414,8 @@ describe('Routing & Settings surfaces disambiguation', () => {
 
   it('uses a verified local heading in the agent picker even without native agent options', () => {
     const runners = [
-      makeRunner({ id: 'local-id', deviceName: 'Fixture PC', localDirect: true }),
+      makeRunner({ id: 'local-id', deviceName: 'Fixture PC', localDirect: true,
+        availableAgents: [{ id: 'codex', label: 'Codex', available: true, launchable: true }] }),
       makeRunner({ id: 'remote-id', deviceName: 'Fixture PC', online: false }),
     ];
     const tree = renderWithHarness(createHarness(), () => ComposerRemoteAgentPopover({
@@ -428,6 +429,51 @@ describe('Routing & Settings surfaces disambiguation', () => {
     });
     expect(labels).toContain('Fixture PC（本机）');
     expect(labels).toContain('Fixture PC');
+  });
+
+
+  it('keeps the exact verified Agent group adjacent to native options despite stale localDirect flags', () => {
+    const runners = [
+      makeRunner({ id: 'old-id', deviceName: 'Old device', localDirect: true, online: true,
+        availableAgents: [{ id: 'codex', label: 'Codex', available: true, launchable: true }] }),
+      makeRunner({ id: 'verified-id', deviceName: 'Current PC', localDirect: true, online: true,
+        availableAgents: [{ id: 'codex', label: 'Codex', available: true, launchable: true }] }),
+    ];
+    const tree = renderWithHarness(createHarness(), () => ComposerRemoteAgentPopover({
+      runners, verifiedLocalRunnerId: 'verified-id',
+      localAgents: [{ id: 'osmat', label: 'Osmat', available: true }] as OsmatProductStore['agents'],
+      currentAgentId: 'codex', desktop: true, isEn: true, isMobile: false, anchorRef: { current: null },
+      onSelectRemote: vi.fn(), onSelectLocal: vi.fn(),
+    }));
+    const groups: Array<{ label: unknown; text: string }> = [];
+    walkElements(tree, el => {
+      if (el.props.role === 'group') groups.push({ label: el.props['aria-label'], text: collectText(el) });
+    });
+    expect(groups).toHaveLength(3);
+    expect(groups[0]?.text).toContain('Current PC (This device)');
+    expect(groups[1]?.label).toBe('Current PC (This device)');
+    expect(groups[1]?.text).not.toContain('Old device');
+    expect(groups[2]?.text).toContain('Old device');
+  });
+
+
+  it('labels an empty verified device section even if native options and another populated runner exist', () => {
+    const runners = [
+      makeRunner({ id: 'verified-id', deviceName: 'Current PC', online: true, availableAgents: [] }),
+      makeRunner({ id: 'other-id', deviceName: 'Other PC', online: true,
+        availableAgents: [{ id: 'codex', label: 'Codex', available: true, launchable: true }] }),
+    ];
+    const tree = renderWithHarness(createHarness(), () => ComposerRemoteAgentPopover({
+      runners, verifiedLocalRunnerId: 'verified-id',
+      localAgents: [{ id: 'osmat', label: 'Osmat', available: true }] as OsmatProductStore['agents'],
+      currentAgentId: 'codex', desktop: true, isEn: true, isMobile: false, anchorRef: { current: null },
+      onSelectRemote: vi.fn(), onSelectLocal: vi.fn(),
+    }));
+    const sections: string[] = [];
+    walkElements(tree, el => {
+      if (el.props.className === 'composer-tier-section-label') sections.push(collectText(el));
+    });
+    expect(sections).toEqual(['Current PC (This device)', 'Other PC', 'Current PC (This device)']);
   });
 
   it('disambiguates SidebarAgentHubPanel device filter options', () => {
