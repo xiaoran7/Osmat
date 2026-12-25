@@ -588,6 +588,8 @@ function mapCoreConversationItem(item: ConversationItem): RemoteTranscriptItem {
   };
 }
 
+type HistoryEntry = { id: string; role?: string; kind?: string; status?: string; duration_ms?: number; turn_id?: string; phase?: string };
+
 const normalizeUserCompareText = (raw: string) => raw.trim().replace(/\s+/g, ' ');
 
 export function dedupeAdjacentReplayUserItems(
@@ -666,7 +668,8 @@ export function foldRemoteEvents(
   const interruptedTurns = new Set<string>();
   let rawNativeCommands: unknown;
   let planTurnId: string | undefined;
-  let history: Array<Record<string, unknown> & { role?: string; kind?: string; id?: string; status?: string; duration_ms?: number; turn_id?: string; phase?: string }> = [];
+  const historyIds = new Set<string>();
+  const notices = new Map<string, 'completed' | 'failed'>();
   const messageMeta = new Map<string, Pick<RemoteTranscriptItem, 'turnId' | 'phase' | 'timestamp'>>();
   const lastAnswer = new Map<string, string>();
   const durations = new Map<string, number>();
@@ -684,10 +687,26 @@ export function foldRemoteEvents(
       const turnId = params && extractEventTurnId(params);
       if (native.kind === 'turn/plan/updated') planTurnId = turnId;
       if (native.kind === 'history/snapshot' && Array.isArray(entries) && entries.length) {
-        history = entries;
+        historyIds.clear();
+        notices.clear();
         messageMeta.clear();
         durations.clear();
         lastAnswer.clear();
+        for (const entry of entries as HistoryEntry[]) {
+          const { id } = entry;
+          historyIds.add(id);
+          const timestamp = readRemoteTimestamp(entry);
+          const turnId = entry.turn_id || (id.startsWith('user:') ? id.slice(5) : undefined);
+          if (entry.kind === 'message' && (turnId || entry.phase || timestamp !== undefined)) {
+            const phase = entry.phase === 'commentary' || entry.phase === 'final_answer' ? entry.phase : undefined;
+            messageMeta.set(id, { turnId, phase, timestamp });
+          }
+          if (entry.role === 'system' && entry.kind === 'status') {
+            notices.set(id, entry.status === 'failed' ? 'failed' : 'completed');
+          } else if (entry.role === 'assistant' && typeof entry.duration_ms === 'number' && entry.duration_ms >= 0) {
+            durations.set(id, entry.duration_ms);
+          }
+        }
       } else if (native.kind === 'item/started' || native.kind === 'item/completed') {
         const item = params?.item as { type?: string; id?: string; phase?: string } | undefined;
         if (item?.id && (item.type === 'userMessage' || item.type === 'agentMessage')) {
@@ -717,27 +736,14 @@ export function foldRemoteEvents(
 
   const runnerScope = coreEvents.find((e) => e.runner_id)?.runner_id ?? 'remote';
   const scope = `${runnerScope}::${hubSessionId}::`;
-  const notices = new Map<string, 'completed' | 'failed'>();
-  history.forEach((entry, index) => {
-    const id = scope + (entry.id || `history-${index}`);
-    const timestamp = readRemoteTimestamp(entry);
-    if (entry.kind === 'message' && (entry.turn_id || entry.phase || timestamp !== undefined || entry.id?.startsWith('user:'))) {
-      const phase = entry.phase === 'commentary' || entry.phase === 'final_answer' ? entry.phase : undefined;
-      messageMeta.set(id, { turnId: entry.turn_id || (entry.id?.startsWith('user:') ? entry.id.slice(5) : undefined), phase, timestamp });
-    }
-    if (entry.role === 'system' && entry.kind === 'status') {
-      notices.set(id, entry.status === 'failed' ? 'failed' : 'completed');
-    } else if (entry.role === 'assistant' && typeof entry.duration_ms === 'number' && entry.duration_ms >= 0) {
-      durations.set(id, entry.duration_ms);
-    }
-  });
   const transcriptCommands = commandsForTranscript(coreEvents, commands);
   const rawItems = settledConversationItems(conversationItems(coreEvents, transcriptCommands, scope, activeTurnId),
     coreEvents, transcriptCommands, activeTurnId);
   const items: RemoteTranscriptItem[] = dedupeAdjacentReplayUserItems(
     rawItems.map(item => {
-      if (notices.has(item.id)) return { id: item.id, kind: 'system', status: notices.get(item.id), text: item.text };
-      const mapped = mapCoreConversationItem(item);
+      const id = historyIds.has(item.id) ? scope + item.id : item.id;
+      if (notices.has(item.id)) return { id, kind: 'system', status: notices.get(item.id), text: item.text };
+      const mapped = { ...mapCoreConversationItem(item), id };
       const meta = messageMeta.get(item.id);
       if (meta?.turnId) mapped.turnId = meta.turnId;
       if (meta?.phase) mapped.phase = meta.phase;

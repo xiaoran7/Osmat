@@ -262,6 +262,14 @@ describe('Modular i18n catalog parity', () => {
     expect(MESSAGES.en.ahInsightsEnableAction).toBe('Enable');
     expect(MESSAGES.en.ahInsightsDisableAction).toBe('Disable');
   });
+
+  it('provides English translations without CJK for WindowsLiveDriverCard lock and scan error states', () => {
+    for (const key of ['winDesktopLocked', 'winDesktopDisconnected', 'winScanBlocked', 'winListFailedFallback'] as const) {
+      expect(MESSAGES.en[key].length).toBeGreaterThan(0);
+      assertNoUnexpectedCjk(MESSAGES.en[key], `MESSAGES.en.${key}`);
+      expect(MESSAGES.zh[key]).toMatch(CJK_RE);
+    }
+  });
 });
 
 describe('Secondary panels English render guard (locale="en")', () => {
