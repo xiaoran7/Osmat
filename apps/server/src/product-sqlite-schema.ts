@@ -18,6 +18,33 @@ import {
   validateJsonArray, validatePlainJsonObject,
   type PersistedCheckpointRecord,
 } from './product-store-io.js';
+import {
+  buildFtsMatchQuery,
+  buildSessionSearchPlan,
+  escapeLikePattern,
+  extractEntryContent,
+  extractRawSnippet,
+  requiresLikeFallback,
+  rowToFtsSearchHit,
+  rowToLikeSearchHit,
+  tokenizeForFts,
+  type SessionSearchHit,
+  type SessionSearchPlan,
+} from './product-sqlite-search.js';
+
+export {
+  buildFtsMatchQuery,
+  buildSessionSearchPlan,
+  escapeLikePattern,
+  extractEntryContent,
+  extractRawSnippet,
+  requiresLikeFallback,
+  rowToFtsSearchHit,
+  rowToLikeSearchHit,
+  tokenizeForFts,
+  type SessionSearchHit,
+  type SessionSearchPlan,
+};
 
 export interface SqliteStatementLike {
   run: (...params: unknown[]) => { changes?: number | bigint; lastInsertRowid?: number | bigint };
@@ -59,14 +86,6 @@ export interface SessionSummaryRow {
   lastPreview: string;
 }
 
-export interface SessionSearchHit {
-  sessionId: string;
-  title: string;
-  updatedAt: string;
-  entryId?: string;
-  snippet: string;
-}
-
 const BLOB_COMPRESS_THRESHOLD = 4096;
 const _require = createRequire(import.meta.url);
 let cachedSqliteMod: NodeSqliteModule | null | undefined;
@@ -80,111 +99,6 @@ export function tryLoadNodeSqlite(): NodeSqliteModule | null {
     cachedSqliteMod = null;
   }
   return cachedSqliteMod;
-}
-
-export function tokenizeForFts(raw: string): string {
-  // Insert spaces around CJK unified ideographs so SQLite unicode61 indexes CJK fast without heavy trigram write amplification
-  return /[\u3400-\u9fff\uf900-\ufaff]/.test(raw)
-    ? raw.replace(/([\u3400-\u9fff\uf900-\ufaff])/g, ' $1 ')
-    : raw;
-}
-
-export function buildFtsMatchQuery(raw: string): string {
-  const segments = raw.trim().split(/\s+/).filter(Boolean);
-  if (segments.length === 0) return '';
-  const phrases: string[] = [];
-  for (const segment of segments) {
-    if (!/[\p{L}\p{N}]/u.test(segment)) continue;
-    const tokenized = tokenizeForFts(segment).replace(/\s+/g, ' ').trim();
-    if (!tokenized) continue;
-    phrases.push(`"${tokenized.replace(/"/g, '""')}"`);
-  }
-  return phrases.join(' ');
-}
-
-export function escapeLikePattern(raw: string): string {
-  return raw.replace(/[\\%_]/g, '\\$&');
-}
-
-export function requiresLikeFallback(raw: string): boolean {
-  if (!/[\p{L}\p{N}]/u.test(raw)) return true;
-  return /[%_]|[\p{Extended_Pictographic}]/u.test(raw);
-}
-
-export function extractEntryContent(payloadJson: unknown): string {
-  if (typeof payloadJson !== 'string' || !payloadJson) return '';
-  try {
-    const parsed = JSON.parse(payloadJson) as { content?: unknown };
-    return typeof parsed?.content === 'string' ? parsed.content : '';
-  } catch {
-    return '';
-  }
-}
-
-function adjustSurrogateBounds(text: string, start: number, end: number): [number, number] {
-  let s = start;
-  let e = end;
-  if (s > 0 && s < text.length) {
-    const code = text.charCodeAt(s);
-    if (code >= 0xdc00 && code <= 0xdfff) s += 1;
-  }
-  if (e > s && e < text.length) {
-    const code = text.charCodeAt(e - 1);
-    if (code >= 0xd800 && code <= 0xdbff) e -= 1;
-  }
-  return [s, e];
-}
-
-export function extractRawSnippet(rawText: string, query: string, maxLen = 180): string {
-  const cleanText = rawText.replace(/\s+/g, ' ').trim();
-  if (!cleanText || maxLen <= 0) return '';
-  if (cleanText.length <= maxLen) return cleanText;
-
-  const lowerText = cleanText.toLowerCase();
-  const cleanQuery = query.replace(/\s+/g, ' ').trim().toLowerCase();
-  let matchIdx = cleanQuery ? lowerText.indexOf(cleanQuery) : -1;
-  let matchLen = matchIdx >= 0 ? cleanQuery.length : 0;
-
-  if (matchIdx < 0 && cleanQuery) {
-    const terms = cleanQuery.split(/\s+/).filter(Boolean).sort((a, b) => b.length - a.length);
-    for (const term of terms) {
-      const idx = lowerText.indexOf(term);
-      if (idx >= 0) {
-        matchIdx = idx;
-        matchLen = term.length;
-        break;
-      }
-    }
-  }
-
-  if (matchIdx < 0) {
-    const budget = Math.max(1, maxLen - 1);
-    const [, end] = adjustSurrogateBounds(cleanText, 0, Math.min(cleanText.length, budget));
-    return `${cleanText.slice(0, end)}…`;
-  }
-
-  let start = Math.max(0, matchIdx - Math.floor(Math.max(0, maxLen - matchLen) / 2));
-  let end = Math.min(cleanText.length, start + maxLen);
-  if (end - start < maxLen) {
-    start = Math.max(0, end - maxLen);
-  }
-
-  const hasPrefix = start > 0;
-  const hasSuffix = end < cleanText.length;
-  const ellipsisCount = (hasPrefix ? 1 : 0) + (hasSuffix ? 1 : 0);
-  if (ellipsisCount > 0 && end - start > maxLen - ellipsisCount) {
-    const trim = end - start - (maxLen - ellipsisCount);
-    const trimLeft = hasPrefix ? Math.ceil(trim / 2) : 0;
-    const trimRight = trim - trimLeft;
-    start = Math.min(matchIdx, start + trimLeft);
-    end = Math.max(matchIdx + Math.min(matchLen, maxLen - ellipsisCount), end - trimRight);
-    if (end - start > maxLen - ellipsisCount) {
-      end = start + (maxLen - ellipsisCount);
-    }
-  }
-
-  const [safeStart, safeEnd] = adjustSurrogateBounds(cleanText, start, end);
-  return `${hasPrefix ? '…' : ''}${cleanText.slice(safeStart, safeEnd)}${hasSuffix ? '…' : ''}`;
 }
 
 export function encodeBlob(raw: string): { data: Uint8Array | string; compressed: number } {

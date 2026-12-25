@@ -440,6 +440,80 @@ internal object SessionStoreSupport {
             }
         }
 
+    private fun hasEffectiveThinking(msg: SecureConfigStore.StoredSessionMessage): Boolean =
+        msg.thinking.isNotBlank() ||
+            msg.reasoningContent.isNotBlank() ||
+            msg.thinkingBlocks.any { it.thinking.isNotBlank() }
+
+    internal fun resolveSearchEntryId(
+        record: SecureConfigStore.StoredSessionRecord,
+        targetMessageIndex: Int,
+    ): String? {
+        if (targetMessageIndex !in record.messages.indices) return null
+        val usedEntryIds = HashSet<String>((targetMessageIndex + 1) * 2 + 4)
+        var toolCallEntryIdByCallId: HashMap<String, String>? = null
+
+        for (idx in 0..targetMessageIndex) {
+            val msg = record.messages[idx]
+            val fallbackMsgId = "${record.id}_msg_$idx"
+            val baseId = msg.entryId.ifBlank { fallbackMsgId }
+
+            when {
+                msg.role == "user" -> {
+                    val eid = claimUniqueId(baseId, fallbackMsgId, usedEntryIds)
+                    if (idx == targetMessageIndex) return eid
+                }
+
+                msg.role == "assistant" -> {
+                    val hasAssistantEntry = msg.content.isNotEmpty() ||
+                        msg.toolCalls.isEmpty() ||
+                        hasEffectiveThinking(msg)
+                    if (hasAssistantEntry) {
+                        val eid = claimUniqueId(baseId, fallbackMsgId, usedEntryIds)
+                        if (idx == targetMessageIndex) return eid
+                    }
+                    if (msg.toolCalls.isNotEmpty()) {
+                        var tcMap = toolCallEntryIdByCallId
+                        if (tcMap == null && idx < targetMessageIndex) {
+                            tcMap = HashMap()
+                            toolCallEntryIdByCallId = tcMap
+                        }
+                        msg.toolCalls.forEachIndexed { tcIdx, tc ->
+                            val rawTcId = tc.id.trim()
+                            val tcEntryId = if (rawTcId.isNotEmpty() && usedEntryIds.add(rawTcId)) {
+                                rawTcId
+                            } else {
+                                claimUniqueId("${baseId}_tc_$tcIdx", "${baseId}_tc_${idx}_$tcIdx", usedEntryIds)
+                            }
+                            if (idx == targetMessageIndex) return tcEntryId
+                            if (rawTcId.isNotEmpty()) {
+                                tcMap?.put(rawTcId, tcEntryId)
+                            }
+                        }
+                    }
+                }
+
+                isToolRole(msg.role) -> {
+                    val rawCallId = msg.toolCallId.trim()
+                    val pairedTcId = rawCallId.takeIf { it.isNotEmpty() }?.let { toolCallEntryIdByCallId?.get(it) }
+                    val trEntryId = if (pairedTcId != null) {
+                        claimUniqueId("${pairedTcId}_res", "${baseId}_res", usedEntryIds)
+                    } else {
+                        claimUniqueId(baseId, fallbackMsgId, usedEntryIds)
+                    }
+                    if (idx == targetMessageIndex) return trEntryId
+                }
+
+                msg.role == "compaction" -> {
+                    val eid = claimUniqueId(baseId, fallbackMsgId, usedEntryIds)
+                    if (idx == targetMessageIndex) return eid
+                }
+            }
+        }
+        val targetMsg = record.messages[targetMessageIndex]
+        return targetMsg.entryId.ifBlank { "${record.id}_msg_$targetMessageIndex" }
+    }
+
     private fun parseJsonObjectOrEmpty(raw: String): JsonObject =
         runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: buildJsonObject {}
 

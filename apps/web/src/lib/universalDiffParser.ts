@@ -716,28 +716,42 @@ export function extractAllToolDiffs(item: DiffableToolItem): ExtractedToolDiffRe
   return result;
 }
 
+interface AggregatedDiffAccumulator {
+  stat: ParsedDiffStats;
+  patchParts: string[];
+}
+
 /**
- * Aggregates multiple diff entries per normalized file path cleanly.
+ * Aggregates multiple diff entries per normalized file path cleanly in linear O(K) time.
  */
 export function aggregateFileDiffs(diffs: ReadonlyArray<ParsedDiffStats>): ParsedDiffStats[] {
-  const byKey = new Map<string, ParsedDiffStats>();
+  const byKey = new Map<string, AggregatedDiffAccumulator>();
   for (const d of diffs) {
     const key = normalizePathKey(d.filePath);
     const existing = byKey.get(key);
     if (!existing) {
-      byKey.set(key, { ...d, lines: [...d.lines] });
+      byKey.set(key, { stat: { ...d, lines: [...d.lines] }, patchParts: [d.patch] });
       continue;
     }
-    existing.added += d.added;
-    existing.removed += d.removed;
-    if (d.status === 'deleted') existing.status = 'deleted';
-    else if (existing.status === 'added' && d.status === 'modified') existing.status = 'added';
+    const { stat, patchParts } = existing;
+    stat.added += d.added;
+    stat.removed += d.removed;
+    if (d.status === 'deleted') stat.status = 'deleted';
+    else if (stat.status === 'added' && d.status === 'modified') stat.status = 'added';
     // Append only hunk/content lines (avoid repeating duplicate --- / +++ headers on the same file)
-    const bodyLines = d.lines.filter((ln) => ln.kind !== 'meta' || (!ln.text.startsWith('--- ') && !ln.text.startsWith('+++ ')));
-    existing.lines = [...existing.lines, ...bodyLines];
-    existing.patch = `${existing.patch}\n${d.patch}`;
+    for (const ln of d.lines) {
+      if (ln.kind !== 'meta' || (!ln.text.startsWith('--- ') && !ln.text.startsWith('+++ '))) {
+        stat.lines.push(ln);
+      }
+    }
+    patchParts.push(d.patch);
   }
-  return Array.from(byKey.values());
+  const result: ParsedDiffStats[] = [];
+  for (const { stat, patchParts } of byKey.values()) {
+    if (patchParts.length > 1) stat.patch = patchParts.join('\n');
+    result.push(stat);
+  }
+  return result;
 }
 
 /**
