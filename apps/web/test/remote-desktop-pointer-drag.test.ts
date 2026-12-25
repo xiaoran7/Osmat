@@ -431,4 +431,266 @@ describe('RemoteDesktopCanvasSurface desktop pointer capture and trailing drag f
       harness.unmount();
     }
   });
+
+  it('tracks chorded left+right releases in both orders, suppresses duplicate pointerdown, and keeps pointer capture until all buttons release', async () => {
+    vi.useFakeTimers();
+    let nowMs = 5000;
+    vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+
+    const sent: RunnerDesktopInputPayload[] = [];
+    const harness = await mountDesktopPointerHarness({
+      onSendInput: (input) => sent.push(input),
+    });
+
+    try {
+      const props = harness.getCanvasProps();
+
+      // Order 1: down(left) -> duplicate down(left) -> down(right) -> up(right) -> up(left)
+      props.onPointerDown!({
+        pointerType: 'mouse',
+        pointerId: 41,
+        button: 0,
+        clientX: 196,
+        clientY: 104,
+        currentTarget: harness.fakeCanvas,
+      });
+      // Duplicate pointerdown for already-held left button must not emit a second mousedown
+      props.onPointerDown!({
+        pointerType: 'mouse',
+        pointerId: 41,
+        button: 0,
+        clientX: 196,
+        clientY: 104,
+        currentTarget: harness.fakeCanvas,
+      });
+      props.onPointerDown!({
+        pointerType: 'mouse',
+        pointerId: 41,
+        button: 2,
+        clientX: 292,
+        clientY: 158,
+        currentTarget: harness.fakeCanvas,
+      });
+      expect(sent).toEqual([
+        { kind: 'mousedown', x: 0.1, y: 0.1, button: 'left' },
+        { kind: 'mousedown', x: 0.2, y: 0.2, button: 'right' },
+      ]);
+      expect(harness.capturedIds.has(41)).toBe(true);
+
+      // Releasing right button must keep pointer capture and 45ms drag throttling while left is still held
+      props.onPointerUp!({
+        pointerType: 'mouse',
+        pointerId: 41,
+        button: 2,
+        clientX: 388,
+        clientY: 212,
+        currentTarget: harness.fakeCanvas,
+      });
+      expect(harness.capturedIds.has(41)).toBe(true);
+      expect(harness.releasePointerCapture).not.toHaveBeenCalled();
+      expect(sent[sent.length - 1]).toEqual({ kind: 'mouseup', x: 0.3, y: 0.3, button: 'right' });
+
+      // Bubbled window mouseup for already-released right button must not disturb held left button or capture
+      harness.triggerWindowMouseUp({ button: 2, clientX: 388, clientY: 212 });
+      expect(harness.capturedIds.has(41)).toBe(true);
+      expect(sent).toHaveLength(3);
+
+      // Drag move while left is still held uses 45ms throttle (not 110ms hover throttle)
+      props.onPointerMove!({ pointerType: 'mouse', pointerId: 41, clientX: 484, clientY: 266 });
+      nowMs = 5010;
+      props.onPointerMove!({ pointerType: 'mouse', pointerId: 41, clientX: 580, clientY: 320 });
+      expect(sent).toHaveLength(4);
+      nowMs = 5045;
+      vi.advanceTimersByTime(35);
+      expect(sent[sent.length - 1]).toEqual({ kind: 'move', x: 0.5, y: 0.5 });
+
+      // Releasing last held button (left) emits mouseup and releases pointer capture
+      props.onPointerUp!({
+        pointerType: 'mouse',
+        pointerId: 41,
+        button: 0,
+        clientX: 676,
+        clientY: 374,
+        currentTarget: harness.fakeCanvas,
+      });
+      expect(harness.releasePointerCapture).toHaveBeenCalledWith(41);
+      expect(harness.capturedIds.has(41)).toBe(false);
+      expect(sent[sent.length - 1]).toEqual({ kind: 'mouseup', x: 0.6, y: 0.6, button: 'left' });
+
+      // Order 2: down(left) -> down(right) -> up(left) -> up(right)
+      sent.length = 0;
+      harness.releasePointerCapture.mockClear();
+      props.onPointerDown!({
+        pointerType: 'mouse',
+        pointerId: 42,
+        button: 0,
+        clientX: 196,
+        clientY: 104,
+        currentTarget: harness.fakeCanvas,
+      });
+      props.onPointerDown!({
+        pointerType: 'mouse',
+        pointerId: 42,
+        button: 2,
+        clientX: 292,
+        clientY: 158,
+        currentTarget: harness.fakeCanvas,
+      });
+      props.onPointerUp!({
+        pointerType: 'mouse',
+        pointerId: 42,
+        button: 0,
+        clientX: 388,
+        clientY: 212,
+        currentTarget: harness.fakeCanvas,
+      });
+      expect(harness.capturedIds.has(42)).toBe(true);
+      expect(harness.releasePointerCapture).not.toHaveBeenCalled();
+
+      props.onPointerUp!({
+        pointerType: 'mouse',
+        pointerId: 42,
+        button: 2,
+        clientX: 484,
+        clientY: 266,
+        currentTarget: harness.fakeCanvas,
+      });
+      expect(harness.releasePointerCapture).toHaveBeenCalledWith(42);
+      expect(harness.capturedIds.has(42)).toBe(false);
+      expect(sent).toEqual([
+        { kind: 'mousedown', x: 0.1, y: 0.1, button: 'left' },
+        { kind: 'mousedown', x: 0.2, y: 0.2, button: 'right' },
+        { kind: 'mouseup', x: 0.3, y: 0.3, button: 'left' },
+        { kind: 'mouseup', x: 0.4, y: 0.4, button: 'right' },
+      ]);
+    } finally {
+      harness.unmount();
+    }
+  });
+
+  it('releases all held chorded buttons on window blur, visibilitychange, window mouseup, and unmount without duplicates on re-entry', async () => {
+    const sent: RunnerDesktopInputPayload[] = [];
+    let reenterOnFirstMouseUp = false;
+    let harnessRef: Awaited<ReturnType<typeof mountDesktopPointerHarness>> | null = null;
+    const harness = await mountDesktopPointerHarness({
+      onSendInput: (input) => {
+        sent.push(input);
+        if (reenterOnFirstMouseUp && input.kind === 'mouseup') {
+          reenterOnFirstMouseUp = false;
+          harnessRef?.triggerBlur();
+        }
+      },
+    });
+    harnessRef = harness;
+
+    try {
+      const props = harness.getCanvasProps();
+
+      // 1. Window blur releases every held button (and re-entrant blur during onSendInput does not duplicate)
+      props.onPointerDown!({
+        pointerType: 'mouse',
+        pointerId: 51,
+        button: 0,
+        clientX: 196,
+        clientY: 104,
+        currentTarget: harness.fakeCanvas,
+      });
+      props.onPointerDown!({
+        pointerType: 'mouse',
+        pointerId: 51,
+        button: 2,
+        clientX: 580,
+        clientY: 320,
+        currentTarget: harness.fakeCanvas,
+      });
+      sent.length = 0;
+      reenterOnFirstMouseUp = true;
+      harness.triggerBlur();
+      expect(harness.capturedIds.has(51)).toBe(false);
+      expect(sent).toEqual([
+        { kind: 'mouseup', x: 0.5, y: 0.5, button: 'left' },
+        { kind: 'mouseup', x: 0.5, y: 0.5, button: 'right' },
+      ]);
+
+      // 2. Document visibilitychange (hidden) releases every held button
+      sent.length = 0;
+      props.onPointerDown!({
+        pointerType: 'mouse',
+        pointerId: 52,
+        button: 0,
+        clientX: 196,
+        clientY: 104,
+        currentTarget: harness.fakeCanvas,
+      });
+      props.onPointerDown!({
+        pointerType: 'mouse',
+        pointerId: 52,
+        button: 1,
+        clientX: 388,
+        clientY: 212,
+        currentTarget: harness.fakeCanvas,
+      });
+      sent.length = 0;
+      harness.triggerVisibilityHidden();
+      expect(harness.capturedIds.has(52)).toBe(false);
+      expect(sent).toEqual([
+        { kind: 'mouseup', x: 0.3, y: 0.3, button: 'left' },
+        { kind: 'mouseup', x: 0.3, y: 0.3, button: 'middle' },
+      ]);
+
+      // 3. Outside-canvas window mouseup with button releases only that button; synthetic mouseup without button releases all remaining
+      sent.length = 0;
+      props.onPointerDown!({
+        pointerType: 'mouse',
+        pointerId: 53,
+        button: 0,
+        clientX: 196,
+        clientY: 104,
+        currentTarget: harness.fakeCanvas,
+      });
+      props.onPointerDown!({
+        pointerType: 'mouse',
+        pointerId: 53,
+        button: 2,
+        clientX: 292,
+        clientY: 158,
+        currentTarget: harness.fakeCanvas,
+      });
+      sent.length = 0;
+      harness.triggerWindowMouseUp({ button: 2, clientX: 1500, clientY: 900 });
+      expect(harness.capturedIds.has(53)).toBe(true);
+      expect(sent).toEqual([{ kind: 'mouseup', x: 1, y: 1, button: 'right' }]);
+
+      sent.length = 0;
+      harness.triggerWindowMouseUp({ clientX: 580, clientY: 320 });
+      expect(harness.capturedIds.has(53)).toBe(false);
+      expect(sent).toEqual([{ kind: 'mouseup', x: 0.5, y: 0.5, button: 'left' }]);
+
+      // 4. Unmount releases every held button
+      props.onPointerDown!({
+        pointerType: 'mouse',
+        pointerId: 54,
+        button: 0,
+        clientX: 196,
+        clientY: 104,
+        currentTarget: harness.fakeCanvas,
+      });
+      props.onPointerDown!({
+        pointerType: 'mouse',
+        pointerId: 54,
+        button: 2,
+        clientX: 580,
+        clientY: 320,
+        currentTarget: harness.fakeCanvas,
+      });
+      sent.length = 0;
+      harness.unmount();
+      expect(sent).toEqual([
+        { kind: 'mouseup', x: 0.5, y: 0.5, button: 'left' },
+        { kind: 'mouseup', x: 0.5, y: 0.5, button: 'right' },
+      ]);
+    } finally {
+      harness.unmount();
+    }
+  });
 });

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复远程桌面画布多键并按（如按住左键时再按右键）或失焦时漏发 `mouseup` 导致远端鼠标按键卡死的问题（`apps/web/src/components/RemoteDesktopCanvasSurface.tsx`）：以 `pressedButtonsRef`（`Set<RunnerMouseButton>`）替代单键 `draggingRef`/`dragButtonRef`，在 `pointerup`、`window` `mouseup`、`blur`、`visibilitychange` 与卸载路径逐键释放并保持指针捕获直至全部按键松开，补充回归测试 `apps/web/test/remote-desktop-pointer-drag.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
