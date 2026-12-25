@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复快照守卫将陈旧中间轮次快照误判为更新轮次而覆盖最新实时消息的问题（`apps/web/src/state/agentHubSnapshotGuard.ts`）：收紧 `hasAdvancedToNewerTurn` 与 `missingStreamContent`，仅在快照确认实时轮次条目或在更晚轮次之前包含该实时轮次时放行前进，保留 `truncatedReset` 与 `replayEpoch` 强制替换语义，补充回归测试 `apps/web/test/snapshot-guard-intermediate-turn.test.ts`。
+- 修复快照守卫将陈旧中间轮次快照误判为更新轮次而覆盖最新实时消息的问题（`apps/web/src/state/agentHubSnapshotGuard.ts`）：收紧 `hasAdvancedToNewerTurn`、`hasSameTurnProgression`、`snapshotConfirmsStreamingTail` 与 `missingStreamContent`，要求全部未确认实时轮次（含多轮流式及完成+流式混合尾部）均在快照内得到确认或严格出现在更晚轮次之前才放行前进，保留无 `turn_id` 快照兜底及 `truncatedReset`/`replayEpoch` 强制替换语义，补充回归测试 `apps/web/test/snapshot-guard-intermediate-turn.test.ts`。
 
 ## [2.11.1] - 2026-12-25
 

@@ -468,30 +468,40 @@ function hasNonEmptyBody(entry: HistoryItem): boolean {
   return hasText || hasOutput;
 }
 
+function hasTurnProgression(
+  before: HistoryItem[] | null,
+  after: HistoryItem[],
+  turnId: string,
+): boolean {
+  const afterTurnAssistants = after.filter(item => item.turn_id === turnId && item.role === 'assistant' && item.text?.trim());
+  if (afterTurnAssistants.length) {
+    const beforeTurnAssistants = before?.filter(item => item.turn_id === turnId && item.role === 'assistant' && item.text?.trim()) ?? [];
+    if (afterTurnAssistants.length > beforeTurnAssistants.length) return true;
+    const lastAfter = afterTurnAssistants.at(-1);
+    const lastBefore = beforeTurnAssistants.at(-1);
+    if (lastAfter && lastBefore && !sameEventValue(lastAfter, lastBefore)) return true;
+  }
+  const afterTurnTools = after.filter(item => item.turn_id === turnId && item.kind === 'tool');
+  if (afterTurnTools.length) {
+    const beforeTurnTools = before?.filter(item => item.turn_id === turnId && item.kind === 'tool') ?? [];
+    const lastAfterTool = afterTurnTools.at(-1)!;
+    const lastBeforeTool = beforeTurnTools.at(-1);
+    if (afterTurnTools.length > beforeTurnTools.length && hasNonEmptyBody(lastAfterTool)) return true;
+    if (lastBeforeTool && !sameEventValue(lastAfterTool, lastBeforeTool)) return true;
+  }
+  return false;
+}
+
 function hasSameTurnProgression(
   before: HistoryItem[] | null,
   after: HistoryItem[],
   streamTurns: ReadonlySet<string>,
 ): boolean {
+  if (streamTurns.size === 0) return false;
   for (const turnId of streamTurns) {
-    const afterTurnAssistants = after.filter(item => item.turn_id === turnId && item.role === 'assistant' && item.text?.trim());
-    if (afterTurnAssistants.length) {
-      const beforeTurnAssistants = before?.filter(item => item.turn_id === turnId && item.role === 'assistant' && item.text?.trim()) ?? [];
-      if (afterTurnAssistants.length > beforeTurnAssistants.length) return true;
-      const lastAfter = afterTurnAssistants.at(-1);
-      const lastBefore = beforeTurnAssistants.at(-1);
-      if (lastAfter && lastBefore && !sameEventValue(lastAfter, lastBefore)) return true;
-    }
-    const afterTurnTools = after.filter(item => item.turn_id === turnId && item.kind === 'tool');
-    if (afterTurnTools.length) {
-      const beforeTurnTools = before?.filter(item => item.turn_id === turnId && item.kind === 'tool') ?? [];
-      const lastAfterTool = afterTurnTools.at(-1)!;
-      const lastBeforeTool = beforeTurnTools.at(-1);
-      if (afterTurnTools.length > beforeTurnTools.length && hasNonEmptyBody(lastAfterTool)) return true;
-      if (lastBeforeTool && !sameEventValue(lastAfterTool, lastBeforeTool)) return true;
-    }
+    if (!hasTurnProgression(before, after, turnId)) return false;
   }
-  return false;
+  return true;
 }
 
 function findLastTurnIndex(items: readonly HistoryItem[]): number {
@@ -499,6 +509,23 @@ function findLastTurnIndex(items: readonly HistoryItem[]): number {
     if (items[i]?.turn_id) return i;
   }
   return -1;
+}
+
+function allTurnsAppearBeforeIndex(
+  items: readonly HistoryItem[],
+  turns: ReadonlySet<string>,
+  endIndex: number,
+): boolean {
+  if (turns.size === 0 || endIndex <= 0) return false;
+  const priorTurns = new Set<string>();
+  for (let i = 0; i < endIndex; i++) {
+    const turnId = items[i]?.turn_id;
+    if (turnId) priorTurns.add(turnId);
+  }
+  for (const turnId of turns) {
+    if (!priorTurns.has(turnId)) return false;
+  }
+  return true;
 }
 
 function hasAdvancedToNewerTurn(
@@ -511,11 +538,7 @@ function hasAdvancedToNewerTurn(
   if (lastAfterTurnIndex <= 0) return false;
   const lastAfterTurn = after[lastAfterTurnIndex]!.turn_id!;
   if (streamTurns.has(lastAfterTurn) || before.some(item => item.turn_id === lastAfterTurn)) return false;
-  for (let i = 0; i < lastAfterTurnIndex; i++) {
-    const turnId = after[i]?.turn_id;
-    if (turnId && streamTurns.has(turnId)) return true;
-  }
-  return false;
+  return allTurnsAppearBeforeIndex(after, streamTurns, lastAfterTurnIndex);
 }
 
 function snapshotConfirmsStreamingTail(
@@ -524,14 +547,19 @@ function snapshotConfirmsStreamingTail(
   missing: RemoteEventEnvelope[],
 ): boolean {
   const streamTurns = new Set<string>();
+  const itemlessStreamTurns = new Set<string>();
   const streamItemIds = new Set<string>();
   let streamDeltaText = '';
   for (const frame of missing) {
+    if (!hasTranscriptContent([frame])) continue;
     const params = toCoreRemoteEvent(frame).payload.event?.raw?.params;
     if (!params) continue;
     const turnId = extractEventTurnId(params);
-    if (turnId) streamTurns.add(turnId);
     const itemId = extractFrameItemId(params);
+    if (turnId) {
+      streamTurns.add(turnId);
+      if (!itemId) itemlessStreamTurns.add(turnId);
+    }
     if (itemId) streamItemIds.add(itemId);
     if (typeof params.delta === 'string') streamDeltaText += params.delta;
   }
@@ -554,7 +582,11 @@ function snapshotConfirmsStreamingTail(
         if (!isTrimmedTool) allUnconfirmedAreTrimmedTools = false;
       }
     }
-    if (allConfirmed) return true;
+    if (allConfirmed) {
+      if (itemlessStreamTurns.size === 0) return true;
+      return hasSameTurnProgression(before, after, itemlessStreamTurns) ||
+        hasAdvancedToNewerTurn(before, after, itemlessStreamTurns);
+    }
     if (streamTurns.size > 0 && hasAdvancedToNewerTurn(before, after, streamTurns)) return true;
     // Gateway-trimmed tools keep output: "" across snapshots. Allow same-turn progression
     // only when every unconfirmed streamItemId is already present as a trimmed tool.
@@ -599,35 +631,33 @@ export function missingStreamContent(events: RemoteEventEnvelope[], snapshot: Re
   const missing = unconfirmedTailEvents(tail, after, before);
   if (!hasTranscriptContent(missing)) return false;
   if (before && sameEventValue(before, after)) return true;
-  const completed = missing.some(frame => toCoreRemoteEvent(frame).payload.event?.kind === 'item/completed');
-  if (!completed) return !snapshotConfirmsStreamingTail(before, after, missing);
+  const completedFrames: RemoteEventEnvelope[] = [];
+  const streamingMissing: RemoteEventEnvelope[] = [];
+  for (const frame of missing) {
+    if (!hasTranscriptContent([frame])) continue;
+    const ev = toCoreRemoteEvent(frame).payload.event;
+    if (ev?.kind === 'item/completed') completedFrames.push(frame);
+    else streamingMissing.push(frame);
+  }
+  if (!completedFrames.length) return !snapshotConfirmsStreamingTail(before, after, streamingMissing);
   if (!before) return true;
   const lastTurnIndex = findLastTurnIndex(after);
   const lastTurn = lastTurnIndex >= 0 ? after[lastTurnIndex]!.turn_id : undefined;
   if (lastTurn && before.some(item => item.turn_id === lastTurn)) return true;
   if (lastTurn) {
     const completedTurns = new Set<string>();
-    for (const frame of missing) {
-      const ev = toCoreRemoteEvent(frame).payload.event;
-      if (ev?.kind !== 'item/completed' || !ev.raw?.params) continue;
-      const turnId = extractEventTurnId(ev.raw.params);
+    for (const frame of completedFrames) {
+      const params = toCoreRemoteEvent(frame).payload.event?.raw?.params;
+      const turnId = params ? extractEventTurnId(params) : undefined;
       if (turnId) completedTurns.add(turnId);
     }
     if (completedTurns.has(lastTurn)) return true;
-    if (completedTurns.size > 0) {
-      const priorAfterTurns = new Set<string>();
-      for (let i = 0; i < lastTurnIndex; i++) {
-        const turnId = after[i]?.turn_id;
-        if (turnId) priorAfterTurns.add(turnId);
-      }
-      for (const turnId of completedTurns) {
-        if (!priorAfterTurns.has(turnId)) return true;
-      }
-    }
+    if (completedTurns.size > 0 && !allTurnsAppearBeforeIndex(after, completedTurns, lastTurnIndex)) return true;
+    if (streamingMissing.length > 0 && !snapshotConfirmsStreamingTail(before, after, streamingMissing)) return true;
   } else {
-    const hasCompletedMessage = missing.some(frame => {
+    const hasCompletedMessage = completedFrames.some(frame => {
       const event = toCoreRemoteEvent(frame).payload.event;
-      return event?.kind === 'item/completed' && isCompletedMessageItem(event.raw?.params?.item as Record<string, unknown> | undefined);
+      return isCompletedMessageItem(event?.raw?.params?.item as Record<string, unknown> | undefined);
     });
     const beforeKeys = new Set(before.map(historyEntryKey));
     const hasNewEntry = after.some(item =>

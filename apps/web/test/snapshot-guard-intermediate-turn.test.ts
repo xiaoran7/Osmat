@@ -192,6 +192,116 @@ describe('Snapshot guard intermediate-turn protection', () => {
     expect(mergeStreamFrames(cached, liveStreaming, [forwardWithT3AndT4]).at(-1)).toEqual(forwardWithT3AndT4);
   });
 
+  it('rejects a delayed t3->t4 snapshot when live SSE holds multi-turn streaming tails (t3 + t5)', () => {
+    const base = makeSnapshot(50, BASE_T1_ITEMS);
+    const cached = makeCached([base], 50);
+    const delayedT3ToT4 = makeSnapshot(54, [
+      ...BASE_T1_ITEMS,
+      { kind: 'message', role: 'user', id: 'u3', turn_id: 't3', text: 'Turn 3 prompt' },
+      { kind: 'message', role: 'assistant', id: 'a3', turn_id: 't3', text: 'Turn 3 answer', phase: 'final_answer' },
+      { kind: 'message', role: 'user', id: 'u4', turn_id: 't4', text: 'Turn 4 prompt' },
+      { kind: 'message', role: 'assistant', id: 'a4', turn_id: 't4', text: 'Turn 4 answer', phase: 'final_answer' },
+    ]);
+
+    // Case 1: both t3 and t5 carry itemIds (a3 confirmed, a5 missing)
+    const multiStreamingWithIds = mergeStreamFrames(cached, cached.events, [
+      makeEvent(51, 'item/agentMessage/delta', { turnId: 't3', itemId: 'a3', delta: 'Turn 3 partial' }),
+      makeEvent(52, 'item/agentMessage/delta', { turnId: 't5', itemId: 'a5', delta: 'Turn 5 streaming' }),
+    ]);
+    expect(missingStreamContent(multiStreamingWithIds, delayedT3ToT4)).toBe(true);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([delayedT3ToT4], 54), cached, multiStreamingWithIds)).toBeNull();
+    expect(mergeStreamFrames(cached, multiStreamingWithIds, [delayedT3ToT4])).toEqual(multiStreamingWithIds);
+
+    // Case 2: turn-only deltas without itemIds (t3 progressed in snapshot, t5 missing)
+    const multiStreamingTurnOnly = mergeStreamFrames(cached, cached.events, [
+      makeEvent(51, 'item/agentMessage/delta', { turnId: 't3', delta: 'Turn 3 partial' }),
+      makeEvent(52, 'item/agentMessage/delta', { turnId: 't5', delta: 'Turn 5 streaming' }),
+    ]);
+    expect(missingStreamContent(multiStreamingTurnOnly, delayedT3ToT4)).toBe(true);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([delayedT3ToT4], 54), cached, multiStreamingTurnOnly)).toBeNull();
+    expect(mergeStreamFrames(cached, multiStreamingTurnOnly, [delayedT3ToT4])).toEqual(multiStreamingTurnOnly);
+
+    // Case 3: t3 carries itemId (confirmed) while t5 is turn-only (missing)
+    const mixedItemIdStreaming = mergeStreamFrames(cached, cached.events, [
+      makeEvent(51, 'item/agentMessage/delta', { turnId: 't3', itemId: 'a3', delta: 'Turn 3 partial' }),
+      makeEvent(52, 'item/agentMessage/delta', { turnId: 't5', delta: 'Turn 5 streaming' }),
+    ]);
+    expect(missingStreamContent(mixedItemIdStreaming, delayedT3ToT4)).toBe(true);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([delayedT3ToT4], 54), cached, mixedItemIdStreaming)).toBeNull();
+
+    // Forward snapshot containing both t3 and t5 strictly before t6 advances cleanly
+    const forwardWithT3T5T6 = makeSnapshot(56, [
+      ...BASE_T1_ITEMS,
+      { kind: 'message', role: 'assistant', id: 'a3-compacted', turn_id: 't3', text: 'Turn 3 compacted' },
+      { kind: 'message', role: 'assistant', id: 'a5-compacted', turn_id: 't5', text: 'Turn 5 compacted' },
+      { kind: 'message', role: 'assistant', id: 'a6', turn_id: 't6', text: 'Turn 6 answer', phase: 'final_answer' },
+    ]);
+    expect(missingStreamContent(multiStreamingWithIds, forwardWithT3T5T6)).toBe(false);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([forwardWithT3T5T6], 56), cached, multiStreamingWithIds)).toEqual([
+      forwardWithT3T5T6,
+    ]);
+    expect(missingStreamContent(multiStreamingTurnOnly, forwardWithT3T5T6)).toBe(false);
+    expect(missingStreamContent(mixedItemIdStreaming, forwardWithT3T5T6)).toBe(false);
+  });
+
+  it('rejects a delayed t3->t4 snapshot when live SSE holds mixed completed t3 + streaming t5 tail', () => {
+    const base = makeSnapshot(60, BASE_T1_ITEMS);
+    const cached = makeCached([base], 60);
+    const liveMixed = mergeStreamFrames(cached, cached.events, [
+      makeEvent(61, 'item/completed', {
+        turnId: 't3',
+        item: { type: 'agentMessage', id: 'a3-wire', text: 'Turn 3 completed answer', phase: 'final_answer' },
+      }),
+      makeEvent(62, 'item/agentMessage/delta', {
+        turnId: 't5',
+        itemId: 'a5',
+        delta: 'Turn 5 streaming delta',
+      }),
+    ]);
+
+    // Delayed snapshot advances t3 -> t4 (compacting t3 so t3 completed stays in missing) without t5
+    const delayedT3ToT4 = makeSnapshot(64, [
+      ...BASE_T1_ITEMS,
+      { kind: 'message', role: 'assistant', id: 'a3-snap', turn_id: 't3', text: 'Turn 3 compacted', phase: 'final_answer' },
+      { kind: 'message', role: 'assistant', id: 'a4', turn_id: 't4', text: 'Turn 4 answer', phase: 'final_answer' },
+    ]);
+    expect(missingStreamContent(liveMixed, delayedT3ToT4)).toBe(true);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([delayedT3ToT4], 64), cached, liveMixed)).toBeNull();
+    expect(mergeStreamFrames(cached, liveMixed, [delayedT3ToT4])).toEqual(liveMixed);
+
+    // Snapshot ending in t5 without confirming a5 is also rejected
+    const incompleteT5Snap = makeSnapshot(65, [
+      ...BASE_T1_ITEMS,
+      { kind: 'message', role: 'assistant', id: 'a3-snap', turn_id: 't3', text: 'Turn 3 compacted', phase: 'final_answer' },
+      { kind: 'message', role: 'user', id: 'u5', turn_id: 't5', text: 'Turn 5 prompt' },
+    ]);
+    expect(missingStreamContent(liveMixed, incompleteT5Snap)).toBe(true);
+
+    // Snapshot confirming t5 (with t3 before t5) accepts cleanly
+    const confirmedT5Snap = makeSnapshot(66, [
+      ...BASE_T1_ITEMS,
+      { kind: 'message', role: 'assistant', id: 'a3-snap', turn_id: 't3', text: 'Turn 3 compacted', phase: 'final_answer' },
+      { kind: 'message', role: 'assistant', id: 'a5', turn_id: 't5', text: 'Turn 5 full answer', phase: 'final_answer' },
+    ]);
+    expect(missingStreamContent(liveMixed, confirmedT5Snap)).toBe(false);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([confirmedT5Snap], 66), cached, liveMixed)).toEqual([
+      confirmedT5Snap,
+    ]);
+    expect(mergeStreamFrames(cached, liveMixed, [confirmedT5Snap]).at(-1)).toEqual(confirmedT5Snap);
+
+    // Snapshot containing both t3 and t5 strictly before t6 accepts cleanly
+    const forwardT6Snap = makeSnapshot(67, [
+      ...BASE_T1_ITEMS,
+      { kind: 'message', role: 'assistant', id: 'a3-snap', turn_id: 't3', text: 'Turn 3 compacted' },
+      { kind: 'message', role: 'assistant', id: 'a5-snap', turn_id: 't5', text: 'Turn 5 compacted' },
+      { kind: 'message', role: 'assistant', id: 'a6', turn_id: 't6', text: 'Turn 6 answer', phase: 'final_answer' },
+    ]);
+    expect(missingStreamContent(liveMixed, forwardT6Snap)).toBe(false);
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([forwardT6Snap], 67), cached, liveMixed)).toEqual([
+      forwardT6Snap,
+    ]);
+  });
+
   it('preserves truncatedReset and replayEpoch overrides cleanly', () => {
     const base = makeSnapshot(40, BASE_T1_ITEMS);
     const liveCompletedT3 = makeEvent(41, 'item/completed', {
