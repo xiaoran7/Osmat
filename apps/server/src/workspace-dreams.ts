@@ -1,8 +1,9 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { normalizeDeclarativeEntry } from '@osmat/harness';
+import { isGuardNudgeEntry, isManualCompactUserEntry, normalizeDeclarativeEntry } from '@osmat/harness';
+import type { SessionTreeEntry } from '@osmat/protocol';
 import type { ProductStore } from './product-store.js';
-import { writeAtomicUtf8Sync } from './product-store-io.js';
+import { quarantineCorruptJsonFile, writeAtomicUtf8Sync } from './product-store-io.js';
 
 interface Topic {
   fact: string;
@@ -40,6 +41,27 @@ function clean(text: string) {
   return entry.warnings.length ? '' : entry.normalized;
 }
 
+const STRUCTURED_SECRET_RE =
+  /(?:["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|authorization)["']?\s*[:=]\s*["']?)(?!\[REDACTED\])(?!\*\*\*\*)[^\s"',;]{8,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:sk|ghp|gho|ghs|xoxb|xoxp)[-_][A-Za-z0-9_-]{12,}|\bAKIA[0-9A-Z]{16}\b/i;
+
+export function isRealUserTurnEntry(entry: Pick<SessionTreeEntry, 'kind' | 'toolStatus' | 'content' | 'title'>): boolean {
+  if (entry.kind !== 'user' || entry.toolStatus === 'blocked') return false;
+  if (isGuardNudgeEntry(entry as SessionTreeEntry) || isManualCompactUserEntry(entry as SessionTreeEntry)) return false;
+  return entry.title !== 'Live Steer Instruction' && entry.title !== 'Owner Approval Note' && entry.title !== 'Announced Step Gate';
+}
+
+function isValidSummary(value: unknown): value is Summary {
+  if (!value || typeof value !== 'object') return false;
+  const s = value as Partial<Summary>;
+  return typeof s.text === 'string' && typeof s.updatedAt === 'string' && typeof s.revision === 'number'
+    && Array.isArray(s.sources) && s.sources.every(id => typeof id === 'string');
+}
+
+function parseModelJson(output: string): { summary?: unknown; topics?: unknown } {
+  const trimmed = output.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  return JSON.parse(trimmed);
+}
+
 function activeTopics(state: Summary) {
   return (state.topics ?? []).filter(topic => Date.now() - topic.since < TOPIC_LIFETIME);
 }
@@ -75,8 +97,16 @@ export class WorkspaceDreams {
   constructor(private readonly store: ProductStore, private readonly defaultRoot: string) {
     this.file = store.dataDir && join(store.dataDir, 'workspace-summaries.json');
     if (this.file && existsSync(this.file)) {
-      const saved: Record<string, Summary> = JSON.parse(readFileSync(this.file, 'utf8'));
-      for (const [key, summary] of Object.entries(saved)) this.summaries.set(key, summary);
+      try {
+        const saved: unknown = JSON.parse(readFileSync(this.file, 'utf8'));
+        if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+          for (const [key, summary] of Object.entries(saved)) {
+            if (isValidSummary(summary)) this.summaries.set(key, summary);
+          }
+        }
+      } catch {
+        quarantineCorruptJsonFile(this.file, 'invalid workspace-summaries.json', 'workspace-summaries');
+      }
     }
   }
 
@@ -138,10 +168,11 @@ export class WorkspaceDreams {
     for (const s of this.sessions(key).filter(s => s.updatedAt > after).slice(0, 8)) {
       const entries = this.store.getSessionPage(s.sessionId, { activeBranchOnly: true })?.session.entries ?? [];
       const recent = entries.filter(e =>
-        e.kind === 'user' && e.timestamp > after && e.content
+        isRealUserTurnEntry(e) && e.timestamp > after && e.content
         && (e.memoryWorkspace === undefined || (e.memoryWorkspace && scopeKey(e.memoryWorkspace) === key)),
       ).slice(-6);
       for (const entry of recent) {
+        if (STRUCTURED_SECRET_RE.test(entry.content!)) continue;
         const text = clean(entry.content!);
         if (text) rows.push({ sessionId: s.sessionId, at: entry.timestamp, text: text.slice(0, 800) });
       }
@@ -153,6 +184,12 @@ export class WorkspaceDreams {
     const key = scopeKey(root);
     const state = this.summaries.get(key) ?? EMPTY;
     if (this.running.has(key) || this.store.listActiveRuns().length) return 'busy';
+    const sourceSnapshot = this.sessions(key).map(s => [s.sessionId, this.store.getSession(s.sessionId)?.activeLeafId ?? null] as const);
+    const isSourceUnchanged = () => {
+      const current = this.sessions(key);
+      return current.length === sourceSnapshot.length
+        && sourceSnapshot.every(([id, leaf]) => current.some(s => s.sessionId === id) && (this.store.getSession(id)?.activeLeafId ?? null) === leaf);
+    };
     const rows = this.evidence(key, state.updatedAt);
     if (!rows.length) return 'no_new_turns';
     const startedAt = new Date().toISOString();
@@ -166,7 +203,8 @@ export class WorkspaceDreams {
       const output = await summarize(input, signal);
       if (controller.signal.aborted) return 'conflict';
       signal.throwIfAborted();
-      const result = JSON.parse(output);
+      if (!isSourceUnchanged()) return 'conflict';
+      const result = parseModelJson(output);
       if (result?.summary === null) {
         this.save(key, { ...state, updatedAt: startedAt });
         return 'unchanged';

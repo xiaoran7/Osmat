@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -143,6 +143,70 @@ describe('Workspace memory', () => {
       expect(store.dreams.view(root)).toMatchObject({ text: 'Corrected', automatic: true, sources: [] });
     } finally {
       vi.useRealTimers();
+      store.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('drops secret config snippets and synthetic guard turns before calling the model', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'osmat-dream-secret-'));
+    const store = new ProductStore({ workspaceRoot: root });
+    try {
+      const session = store.createSession({ title: 'Secrets' });
+      const ts = new Date().toISOString();
+      store.appendSessionEntries(session.sessionId, [
+        { id: 'u1', parentId: null, timestamp: ts, kind: 'user', harnessMode: 'pi-sovereign', content: 'Keep headings concise' },
+        { id: 'u2', parentId: 'u1', timestamp: ts, kind: 'user', harnessMode: 'pi-sovereign', content: '{"api_key": "cfg-live-1234567890abcdef", "password": "hunter2hunter2"}' },
+        { id: 'u3', parentId: 'u2', timestamp: ts, kind: 'user', toolStatus: 'blocked', title: 'Announced Step Gate', harnessMode: 'pi-sovereign', content: 'Continue with the next announced step now without pausing.' },
+        { id: 'u4', parentId: 'u3', timestamp: ts, kind: 'user', toolStatus: 'blocked', title: 'Todo Continuation Gate', harnessMode: 'pi-sovereign', content: '[GUARD:boulder-todo-continuation] Unfinished checklist items remain.' },
+      ]);
+      const summarize = vi.fn(async () => '```json\n{"summary":"Concise headings"}\n```');
+      expect(await store.dreams.run(root, summarize)).toBeUndefined();
+      expect(store.dreams.view(root).text).toBe('Concise headings');
+      expect(summarize).toHaveBeenCalledTimes(1);
+      const input = summarize.mock.calls[0]![0];
+      expect(input).toContain('Keep headings concise');
+      expect(input).not.toMatch(/cfg-live-1234567890abcdef|hunter2hunter2|GUARD:|announced step/i);
+
+      const guardRoot = mkdtempSync(join(tmpdir(), 'osmat-dream-guard-'));
+      const guardSession = store.createSession({ title: 'Guard workspace', workspacePath: guardRoot });
+      store.appendSessionEntries(guardSession.sessionId, [
+        { id: 'g2', parentId: null, timestamp: ts, kind: 'user', toolStatus: 'blocked', memoryWorkspace: guardRoot, harnessMode: 'pi-sovereign', content: 'Continue with the next step', title: 'Announced Step Gate' },
+      ]);
+      const guardFn = vi.fn(async () => '{"summary":"Should not run"}');
+      expect(await store.dreams.run(guardRoot, guardFn)).toBe('no_new_turns');
+      expect(guardFn).not.toHaveBeenCalled();
+      rmSync(guardRoot, { recursive: true, force: true });
+    } finally {
+      store.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('discards in-flight summaries when the source session is deleted and survives corrupt JSON on startup', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'osmat-dream-inflight-'));
+    const root = join(dataDir, 'work');
+    let store = new ProductStore({ dataDir, workspaceRoot: root });
+    try {
+      store.createSession({ sessionId: 'src', workspacePath: root });
+      store.appendSessionEntries('src', [{
+        id: 'm1', parentId: null, timestamp: new Date().toISOString(),
+        kind: 'user', harnessMode: 'pi-sovereign', content: 'Remember blue theme', memoryWorkspace: root,
+      }]);
+      let release!: (value: string) => void;
+      const pending = store.dreams.run(root, () => new Promise<string>(resolve => { release = resolve; }));
+      store.deleteSession('src');
+      release('{"summary":"Leaked from deleted session"}');
+      expect(await pending).toBe('conflict');
+      expect(store.dreams.view(root).text).toBe('');
+      await store.flush();
+      store.close();
+
+      writeFileSync(join(dataDir, 'workspace-summaries.json'), '{"a":');
+      store = new ProductStore({ dataDir, workspaceRoot: root });
+      expect(store.dreams.view(root).text).toBe('');
+      expect(readdirSync(dataDir).some(name => name.startsWith('workspace-summaries.json.corrupt.'))).toBe(true);
+    } finally {
       store.close();
       rmSync(dataDir, { recursive: true, force: true });
     }
