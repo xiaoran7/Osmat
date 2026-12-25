@@ -131,6 +131,35 @@ export function applyConfirmedControlToSessions(
   ];
 }
 
+export function isAlreadyConvergedControl(
+  sessions: readonly RemoteSessionInfo[],
+  runnerId: string,
+  confirmed: ConfirmedControlBinding | RemoteSessionInfo,
+): boolean {
+  const item = sessions.find(
+    (entry) => entry.runnerId === runnerId && entry.hubSessionId === confirmed.hubSessionId,
+  );
+  if (
+    !item ||
+    item.hostGeneration !== confirmed.hostGeneration ||
+    !sameProviderSessionId(item.providerSessionId, confirmed.providerSessionId) ||
+    item.controlConnected !== confirmed.controlConnected ||
+    Boolean(item.currentTurnId?.trim())
+  ) {
+    return false;
+  }
+  if (confirmed.controlConnected) {
+    return isIdleState(item.executionState) && !item.desktopActive;
+  }
+  const itemState = item.executionState?.trim().toLowerCase() ?? '';
+  return (
+    itemState !== 'releasing_control' &&
+    itemState !== 'connecting' &&
+    !item.desktopActive &&
+    !isActiveSessionState(item)
+  );
+}
+
 export interface ConfirmedControlApplication {
   sessions: RemoteSessionInfo[];
   accepted: boolean;
@@ -143,7 +172,10 @@ export function applyConfirmedControlWithOutcome(
   confirmedAt: number,
 ): ConfirmedControlApplication {
   const next = applyConfirmedControlToSessions(sessions, runnerId, confirmed, confirmedAt);
-  return { sessions: next, accepted: next !== sessions };
+  return {
+    sessions: next,
+    accepted: next !== sessions || isAlreadyConvergedControl(sessions, runnerId, confirmed),
+  };
 }
 
 export function commitConfirmedControl(
@@ -153,8 +185,10 @@ export function commitConfirmedControl(
   { confirmedAt, ...binding }: (ConfirmedControlBinding | RemoteSessionInfo) & { confirmedAt: number },
 ): boolean {
   const applied = applyConfirmedControlWithOutcome(sessionsRef.current, runnerId, binding, confirmedAt);
-  sessionsRef.current = applied.sessions;
-  if (applied.accepted) setSessions((prev) => applyConfirmedControlToSessions(prev, runnerId, binding, confirmedAt));
+  if (applied.sessions !== sessionsRef.current) {
+    sessionsRef.current = applied.sessions;
+    setSessions((prev) => applyConfirmedControlToSessions(prev, runnerId, binding, confirmedAt));
+  }
   return applied.accepted;
 }
 
@@ -385,7 +419,7 @@ export function resolveCodexControlView(input: CodexControlViewInput): CodexCont
     !hasQueued &&
     !hasPendingOptimisticPrompt &&
     !(pendingCountForSession?.(session.runnerId, session.hubSessionId) ?? 0) &&
-    (session.agent !== 'codex' || isIdleState(session.executionState));
+    isIdleState(session.executionState);
 
   const canTakeoverIdleCodex =
     !isControlled &&

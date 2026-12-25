@@ -299,7 +299,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       } finally {
         if (connEpoch === activeConnectionEpochRef.current) {
           idempotencyRef.current.release(guardKey, succeeded);
-          setLaunchingKey(null);
+          setLaunchingKey((prev) => (prev === runner.id ? null : prev));
         }
       }
     },
