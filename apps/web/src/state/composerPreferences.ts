@@ -13,7 +13,6 @@ export function rememberLocalModel(agent: string, model: string, effort: Product
 }
 
 export function rememberLocalMode(agent: string, workspace: string, mode: HarnessMode, profile: ModelStrengthProfile) {
-  if (!workspace) return;
   safeSetStorage('local', composerKey('mode', agent, workspace), mode);
   safeSetStorage('local', composerKey('profile', agent, workspace), profile);
 }

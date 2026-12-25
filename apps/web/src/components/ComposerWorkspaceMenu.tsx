@@ -24,7 +24,7 @@ import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { DovetComposerPicker } from './DovetComposerPicker';
-import { computeWorkspacePopoverLayout, useComposerReflow } from './ComposerModelPopover';
+import { computeWorkspacePopoverLayout, useComposerPopoverFocus, useComposerReflow } from './ComposerModelPopover';
 import { ComposerRemoteTargetPicker, type RemoteLaunchTarget } from './ComposerRemoteTargetPicker';
 import { ComposerWorkspaceGitCard } from './ComposerWorkspaceGitCard';
 import {
@@ -88,6 +88,7 @@ export function ComposerWorkspaceMenu({
   const [customPathError, setCustomPathError] = useState<string>('');
   const [boxStyle, setBoxStyle] = useState<CSSProperties | null>(null);
   const [isMobileSheet, setIsMobileSheet] = useState<boolean>(isMobile);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const imeGuard = useImeCompositionGuard({ scopeKey: dirMode });
   const submission = useRef<AbortController | null>(null);
@@ -175,6 +176,20 @@ export function ComposerWorkspaceMenu({
   }, [anchorRef, composerCardRef, dirMode, isMobile]);
 
   useComposerReflow(true, anchorRef, composerCardRef, measure);
+  useComposerPopoverFocus({
+    open: true,
+    ready: Boolean(boxStyle),
+    containerRef: popoverRef,
+    triggerRef: anchorRef,
+    focusKey: dirMode,
+    onEscape: () => {
+      if (dirMode !== initialMode) {
+        setDirMode(dirMode === 'browse' ? 'workspaces' : dirMode === 'runners' ? runnerParent : 'menu');
+      } else {
+        onClose();
+      }
+    },
+  });
 
   const loadBrowseDir = (targetPath?: string) => {
     customPathDirtyRef.current = false;
@@ -284,6 +299,9 @@ export function ComposerWorkspaceMenu({
 
   const panel = (
     <div
+      ref={popoverRef}
+      tabIndex={-1}
+      role="dialog"
       data-composer-popover="workspace"
       className={`remote-attach-popover composer-ws-popover${canPortal ? ' is-portaled' : ''}${isMobileSheet ? ' is-mobile-sheet' : ''}`}
       style={boxStyle ?? fallbackStyle}
