@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- **多会话原生审批跟踪与中止推送修复**：将前端原生工具审批状态抽离至按 `sessionId` 索引的独立模块（`apps/web/src/state/nativeApprovalStore.ts`），并在其他会话流式输出时仍通过 `/v1/runs/active` 同步目标会话待审批项而不抢占现有 SSE 流；侧边栏审批卡片补齐多审批同时展示、`aria-busy`、提交中状态文案、失败行内告警（`role="alert"`）及按目标 `approvalId` 审批，并同步更新顶栏角标、会话等待态与输入框审批条；服务端 `ProductRunRegistry` 在 `abortRun` 与 `terminateRunWithError` 中改为先 `abort()` 再 `cancelPendingApproval()`，确保中止/替换/删除会话时可靠触发 `cancel_approval` 推送撤回移动端陈旧通知。
+
 ### 2026-12-25 · 同步 AgentHub 2.8.81
 
 - `vendor/agenthub` 升级到上游 `65c675a6`（`2.8.81`）：随包 Runner 新增 Windows 桌面 H.264 推流（DXGI 截屏、码率与分辨率自适应、输入执行回执），配合新版网关后远程操控不再逐帧拉取 JPEG；同时带入上游 `2.8.80`、`2.8.81` 的会话与状态修复，以及单窗口截图卡住时无法松键或断开、重发冲突命令拒绝回执时断线的修复。Osmat 独有的 Codex 控制注入、命令输出合并和会话分段识别均保留。

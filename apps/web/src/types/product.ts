@@ -271,7 +271,8 @@ export interface OsmatProductStore {
   promoteQueuedPromptToSteer?: (itemId: string) => Promise<void>;
   abortRun: () => Promise<void>;
   pendingApproval: PendingRuntimeApproval | null;
-  resolvePendingApproval: (approved: boolean, allowInSession?: boolean) => Promise<void>;
+  pendingApprovals?: PendingRuntimeApproval[];
+  resolvePendingApproval: (approved: boolean, allowInSession?: boolean, targetApprovalId?: string) => Promise<void>;
   retryLastTurn?: () => Promise<void>;
   regenerateFromEntry?: (assistantEntryId: string) => Promise<void>;
   editUserEntryAndRerun?: (userEntryId: string, nextText: string) => Promise<void>;

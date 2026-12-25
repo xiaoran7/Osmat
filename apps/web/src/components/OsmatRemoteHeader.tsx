@@ -10,6 +10,7 @@ import { getAgentBrandMeta, isRemoteSessionRunning } from '../lib/agenthubSessio
 import { humanizeToolStatusLabel } from '../lib/liveTurnProgress';
 import { reconnectLabel } from '../lib/remoteTurnRetry';
 import { bindHeaderScrolledHost } from '../state/ephemeralStores';
+import { getNativeApprovalsList, selectPrimaryNativeApproval } from '../state/nativeApprovalStore';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
@@ -86,9 +87,11 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
     ? store.checkpoints.filter((c) => c.sessionId === activeSession.sessionId).length
     : 0;
   const resolvedTheme = resolveOsmatTheme(themeMode);
+  const nativeApprovals = getNativeApprovalsList(store);
+  const primaryNativeApproval = selectPrimaryNativeApproval(nativeApprovals, store.activeSession?.sessionId);
   const remotePendingCount = (agentHub?.allPendingApprovals.length ?? 0) + (agentHub?.allPendingQuestions.length ?? 0);
-  const totalBadgeCount = (store.pendingApproval ? 1 : 0) + remotePendingCount;
-  const bannerRemoteApproval = !store.pendingApproval
+  const totalBadgeCount = nativeApprovals.length + remotePendingCount;
+  const bannerRemoteApproval = !primaryNativeApproval
     ? agentHub?.allPendingApprovals.find(
         (a) =>
           !remoteSession ||
@@ -415,17 +418,17 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
         </div>
       </header>
 
-      {showInAppBanner && isMobile && !store.drawerOpen && store.pendingApproval ? (
+      {showInAppBanner && isMobile && !store.drawerOpen && primaryNativeApproval ? (
         <div className="remote-mobile-attention-banner" role="region" aria-label={t.awaitingConfirm} inert={inert || undefined}>
           <span className="remote-mobile-attention-dot" aria-hidden="true" />
           <span className="remote-mobile-attention-text">
-            {t.confirmPromptPrefix}{store.pendingApproval.title}
+            {t.confirmPromptPrefix}{primaryNativeApproval.title}
           </span>
           <button
             type="button"
             className="remote-mobile-attention-btn"
             onClick={() => {
-              const targetSid = store.pendingApproval?.sessionId;
+              const targetSid = primaryNativeApproval.sessionId;
               const needsSwitch =
                 primaryStage !== 'local' ||
                 Boolean(remoteSession) ||

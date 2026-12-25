@@ -37,13 +37,15 @@ function priority(item: Conversation) {
 
 export function combineConversations(
   sessions: readonly PersistentChatSession[], remote: readonly AgentHubSidebarItem[],
-  localRunner: RemoteRunnerInfo | undefined, runningId: string | undefined, approvalId: string | undefined,
+  localRunner: RemoteRunnerInfo | undefined, runningId: string | undefined, approvalIds: string | ReadonlySet<string> | undefined,
   isEn: boolean,
 ): Conversation[] {
   const local = new Map<string, LocalConversation>();
   for (const session of sessions) {
     const agent = session.agentId || 'osmat';
-    const pendingCount = Number(approvalId === session.sessionId);
+    const pendingCount = Number(
+      typeof approvalIds === 'string' ? approvalIds === session.sessionId : Boolean(approvalIds?.has(session.sessionId)),
+    );
     const executionState = runningId === session.sessionId ? 'running' : 'idle';
     local.set(session.sessionId, {
       kind: 'local', session, key: `local:${session.sessionId}`, title: session.title,

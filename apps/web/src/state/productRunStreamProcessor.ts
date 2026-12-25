@@ -16,6 +16,10 @@ import {
   buildLiveCompactionEntries, recordSessionRunUsage, setStreamingDeltaSnapshot,
 } from './ephemeralStores';
 import { appendLiveEntry } from './productSessionTree';
+import {
+  matchesApprovalResolvedEvent, removeNativeApprovalByResolvedEvent, upsertNativeApproval,
+  type NativeApprovalMap,
+} from './nativeApprovalStore';
 import type { NormalizedRunStreamEvent } from './productSseClient';
 import { summarizeToolArgs } from './useProductStoreAux';
 
@@ -69,7 +73,8 @@ export interface StreamEventProcessorDeps {
   setLastRunAborted: Dispatch<SetStateAction<boolean>>;
   setCheckpoints: Dispatch<SetStateAction<FileCheckpointRecord[]>>;
   setCompiledPrompt: Dispatch<SetStateAction<CompiledSystemPrompt | null>>;
-  setPendingApproval: Dispatch<SetStateAction<PendingRuntimeApproval | null>>;
+  setPendingApproval?: Dispatch<SetStateAction<PendingRuntimeApproval | null>>;
+  setPendingApprovals?: Dispatch<SetStateAction<NativeApprovalMap>>;
   pushToast: (message: string, actionLabel?: string, onAction?: () => void) => void;
   onOpenModelSettings?: () => void;
   getLocale?: () => OsmatLocale;
@@ -91,7 +96,7 @@ export function createRunStreamEventProcessor(
   const {
     liveEntriesRef, sessionsRef, streamingRunRef, runEpochRef, manualAbortedRef,
     deletedSessionIdsRef, setSessions, setStreamingRun, setLastRunAborted,
-    setCheckpoints, setCompiledPrompt, setPendingApproval, pushToast, onOpenModelSettings, getLocale,
+    setCheckpoints, setCompiledPrompt, setPendingApproval, setPendingApprovals, pushToast, onOpenModelSettings, getLocale,
   } = deps;
 
   let effectiveRunId = ctx.initialRunId;
@@ -273,7 +278,7 @@ export function createRunStreamEventProcessor(
       pushToast('已保存上下文检查点');
     } else if (ev.type === 'approval_needed') {
       flushStreamDelta();
-      setPendingApproval({
+      const nextApproval: PendingRuntimeApproval = {
         id: ev.approvalId || ev.toolCallId,
         approvalId: ev.approvalId,
         runId: effectiveRunId,
@@ -284,17 +289,18 @@ export function createRunStreamEventProcessor(
         risk: ev.risk || ev.code,
         code: ev.code,
         ...(ev.input ? { input: ev.input } : {}),
-      });
+      };
+      if (setPendingApprovals) setPendingApprovals((prev) => upsertNativeApproval(prev, nextApproval));
+      else setPendingApproval?.(nextApproval);
     } else if (ev.type === 'approval_resolved') {
       const hasApprovalId = typeof ev.approvalId === 'string' && ev.approvalId.length > 0;
       const hasToolCallId = typeof ev.toolCallId === 'string' && ev.toolCallId.length > 0;
       if (!hasApprovalId && !hasToolCallId) return;
-      setPendingApproval((prev) => {
-        if (!prev) return prev;
-        const matchesApprovalId = hasApprovalId && (prev.id === ev.approvalId || prev.approvalId === ev.approvalId);
-        const matchesToolCallId = hasToolCallId && prev.id === ev.toolCallId;
-        return matchesApprovalId || matchesToolCallId ? null : prev;
-      });
+      if (setPendingApprovals) {
+        setPendingApprovals((prev) => removeNativeApprovalByResolvedEvent(prev, ev));
+      } else {
+        setPendingApproval?.((prev) => (prev && matchesApprovalResolvedEvent(prev, ev) ? null : prev));
+      }
     } else if (ev.type === 'steer_applied') {
       pushToast('已按你的补充要求调整方向');
     } else if (ev.type === 'dag_update') {

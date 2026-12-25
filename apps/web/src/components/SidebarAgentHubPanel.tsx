@@ -27,6 +27,7 @@ import {
   createSidebarArchiveController,
   type SidebarArchiveDeps,
 } from '../state/sidebarArchiveController';
+import { getNativeApprovalsList } from '../state/nativeApprovalStore';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
@@ -124,9 +125,16 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   useEffect(() => {
     if (localRunner?.id) lastLocalRunnerIdRef.current = localRunner.id;
   }, [localRunner?.id]);
+  const nativeApprovalSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const item of getNativeApprovalsList(store)) {
+      if (item.sessionId) ids.add(item.sessionId);
+    }
+    return ids;
+  }, [store.pendingApprovals, store.pendingApproval]);
   const conversations = useMemo(() => combineConversations(store.sessions ?? [], remote.items, localRunner,
-    store.streamingRun?.sessionId, store.pendingApproval?.sessionId, isEn),
-  [store.sessions, remote.items, localRunner, store.streamingRun?.sessionId, store.pendingApproval?.sessionId, isEn]);
+    store.streamingRun?.sessionId, nativeApprovalSessionIds, isEn),
+  [store.sessions, remote.items, localRunner, store.streamingRun?.sessionId, nativeApprovalSessionIds, isEn]);
   useEffect(() => {
     if (store.sessionsUnavailable !== false) return;
     syncMirroredArchives(conversations, archiveStore.archivedKeys, store.archiveSession);

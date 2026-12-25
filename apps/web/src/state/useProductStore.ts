@@ -14,7 +14,7 @@ import type {
 } from '@osmat/protocol';
 import type {
   ActiveStreamingRun, ComposerImageAttachment, ConnectionRuntimeMode, MainPageId, OsmatHomeMetadata, OsmatProductStore,
-  PendingRuntimeApproval, ProductEffortLevel, ProductSettingsPatch, ProductSettingsState,
+  ProductEffortLevel, ProductSettingsPatch, ProductSettingsState,
   QueuedFollowUpItem, QuotedSnippet, ScopedQueuedPrompt, SessionFilterKind,
 } from '../types/product';
 import {
@@ -44,7 +44,7 @@ import {
   registerWakeFreshnessListeners, resolveActiveQueuedPrompt, resolveBootstrapLocalSession,
   useDesktopLocalHubWakeup, useProductLayoutState, useProductStoreAux, useProductToasts,
 } from './useProductStoreAux';
-import { useVisibleApprovals } from './useVisibleApprovals';
+import { useNativeApprovalState } from './nativeApprovalStore';
 
 export { resolveActiveQueuedPrompt };
 
@@ -128,8 +128,7 @@ export function useProductStore(options?: {
   const [streamingRun, setStreamingRun] = useState<ActiveStreamingRun | null>(null);
   const [lastRunAborted, setLastRunAborted] = useState<boolean>(false);
   const [queuedBySession, setQueuedBySession] = useState<Record<string, QueuedFollowUpItem[]>>({});
-  const [requestedApproval, setPendingApproval] = useState<PendingRuntimeApproval | null>(null);
-  const pendingApproval = useVisibleApprovals(requestedApproval ? [requestedApproval] : [])[0] ?? null;
+  const { pendingApprovals, pendingApproval, setPendingApprovals, clearAllApprovals, clearSessionApproval } = useNativeApprovalState(activeSessionId);
   const [checkpoints, setCheckpoints] = useState<FileCheckpointRecord[]>([]);
   const [compiledPrompt, setCompiledPrompt] = useState<CompiledSystemPrompt | null>(null);
   const [bootstrapSeq, setBootstrapSeq] = useState<number>(0);
@@ -414,7 +413,7 @@ export function useProductStore(options?: {
   }, [refreshCompiledPrompt, rightSidebarOpen, rightSidebarTab, modals.settings]);
 
   const saveGatewayBaseUrl = useCallback(async (url: string) => {
-    setPendingApproval(null);
+    clearAllApprovals();
     selectSessionAbortRef.current?.abort();
     selectSessionAbortRef.current = null;
     selectSessionSeqRef.current += 1;
@@ -567,7 +566,7 @@ export function useProductStore(options?: {
     connectionMode, settings, hostCapabilities, models, selectedWorkspacePath, selectedAgentId,
     strengthProfile, selectedModelId, harnessMode, executionPlane, effortLevel,
     quotesByScopeRef, imagesByScopeRef, clearQuotes, clearImageAttachments,
-    pendingApproval, setPendingApproval, setActivePageState,
+    pendingApproval, pendingApprovals, setPendingApprovals, setActivePageState,
     setSessions, setStreamingRun, setLastRunAborted, setQueuedBySession, setCheckpoints,
     setCompiledPrompt, setActiveSessionId, enqueuePrompt, removeQueuedPrompt, pushToast, refreshAgentHub,
     onOpenModelSettings: openModelSettings,
@@ -684,7 +683,7 @@ export function useProductStore(options?: {
     setQueuedBySession(nextQ);
     clearQuotes(id);
     clearImageAttachments(id);
-    setPendingApproval((prev) => (prev?.sessionId === id ? null : prev));
+    clearSessionApproval(id);
     setSessions((prev) => prev.filter((s) => s.sessionId !== id));
     if (wasActive) setActiveSessionId('');
     else if (pendingRestoreSessionIdRef.current === id) setPendingRestoreSessionId(null);
@@ -767,7 +766,7 @@ export function useProductStore(options?: {
     quotes, addQuote, removeQuote, clearQuotes,
     attachedImages, addImageAttachments, removeImageAttachment, clearImageAttachments,
     streamingRun, lastRunAborted, queuedPrompt, queuedPromptEntry, queuedPrompts, sendPrompt, steerActiveRun,
-    enqueuePrompt, removeQueuedPrompt, promoteQueuedPromptToSteer, abortRun, pendingApproval,
+    enqueuePrompt, removeQueuedPrompt, promoteQueuedPromptToSteer, abortRun, pendingApproval, pendingApprovals,
     resolvePendingApproval, retryLastTurn, regenerateFromEntry, editUserEntryAndRerun, checkpoints, rollbackCheckpoint, settings, updateSettings, compiledPrompt,
     refreshCompiledPrompt, memory, mutateMemory, skills, toggleSkill, createSkill, patchSkill, deleteSkill,
     terminalEngine, setTerminalEngine, terminalCwd, terminalBusy, terminalHistory, commandHistoryRing,
@@ -788,7 +787,7 @@ export function useProductStore(options?: {
     setStrengthProfile, harnessMode, setHarnessMode, executionPlane, setExecutionPlane, effortLevel,
     quotes, addQuote, removeQuote, clearQuotes, attachedImages, addImageAttachments, removeImageAttachment, clearImageAttachments,
     streamingRun, lastRunAborted, queuedPrompt, queuedPromptEntry, queuedPrompts,
-    sendPrompt, steerActiveRun, enqueuePrompt, removeQueuedPrompt, promoteQueuedPromptToSteer, abortRun, pendingApproval, resolvePendingApproval,
+    sendPrompt, steerActiveRun, enqueuePrompt, removeQueuedPrompt, promoteQueuedPromptToSteer, abortRun, pendingApproval, pendingApprovals, resolvePendingApproval,
     retryLastTurn, regenerateFromEntry, editUserEntryAndRerun, checkpoints,
     rollbackCheckpoint, settings, updateSettings, compiledPrompt, refreshCompiledPrompt, memory, mutateMemory, skills,
     toggleSkill, createSkill, patchSkill, deleteSkill, terminalEngine, terminalCwd, terminalBusy, terminalHistory,

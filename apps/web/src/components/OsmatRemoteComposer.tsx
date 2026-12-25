@@ -20,6 +20,7 @@ import {
 } from '../lib/agenthubWorkspaceFormat';
 import { useRemoteComposerPreferences, useRemoteLaunchTarget } from '../state/useRemoteComposerPreferences';
 import { useComposerText } from '../state/ephemeralStores';
+import { getNativeApprovalsList, selectSessionNativeApproval } from '../state/nativeApprovalStore';
 import { triggerOsmatHaptic, type RunningSendMode } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
@@ -292,11 +293,11 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     el.style.overflowY = rawH > 168 ? 'auto' : 'hidden';
   }, [composerText]);
 
-  const visibleApproval =
-    store.pendingApproval &&
-    (!store.pendingApproval.sessionId || store.pendingApproval.sessionId === store.activeSession?.sessionId)
-      ? store.pendingApproval
-      : null;
+  const visibleApproval = selectSessionNativeApproval(
+    getNativeApprovalsList(store),
+    store.activeSession?.sessionId,
+    store.pendingApproval,
+  );
 
   const {
     acMatch, acIndex, setAcIndex, dismissAutocomplete, syncCursorFromTextarea, applyAutocompleteItem,
@@ -316,7 +317,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   if (collapsed) {
     return (
       <>
-        <ComposerApprovalBanner approval={visibleApproval} onResolve={(ok, allow) => void store.resolvePendingApproval(ok, allow)} />
+        <ComposerApprovalBanner approval={visibleApproval} onResolve={(ok, allow) => void store.resolvePendingApproval(ok, allow, visibleApproval?.id)} />
         <div className="composer-folded-row">
           <ComposerFoldedPill
             onExpand={() => {
@@ -448,7 +449,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
 
   return (
     <>
-      <ComposerApprovalBanner approval={visibleApproval} onResolve={(ok, allow) => void store.resolvePendingApproval(ok, allow)} />
+      <ComposerApprovalBanner approval={visibleApproval} onResolve={(ok, allow) => void store.resolvePendingApproval(ok, allow, visibleApproval?.id)} />
       <ComposerQuotesTray quotes={store.quotes} onRemove={store.removeQuote} />
       <ComposerQueuedBar
         queuedPrompt={store.queuedPrompt}
