@@ -7,6 +7,9 @@
 ## [Unreleased]
 
 - 修复 `ProductStore.truncateSessionEntries`（`apps/server/src/product-store.ts`）在校验会话存在性与 `beforeEntryId`/`afterEntryId` 边界之前就递增会话代次并中止在途运行的问题：将 `bumpSessionEpoch` 与 `runRegistry.abortSessionRun` 移至 `if (!pruned) return undefined` 之后，避免无效截断请求（HTTP 404）误杀活跃运行或产生孤儿代次键，同时保持有效截断的中止与代次围栏语义，并在 `apps/server/test/session-branch-and-tree-truncate.test.ts` 补充回归测试。
+- 修复 `TeamService.execute`（`apps/server/src/team-service.ts`）在团队成员已发布 `[done]` 或已向团队看板发送进度留言后被并发事件取代（`result.superseded`）仍无条件触发 `redeliver()` 导致丢失 `done` 状态或重复派活的问题：已完成的成员保持 `done` 状态并跳过重投，已发非 `[done]` 看板留言的成员收敛为 `idle` 并跳过重投，未发看板留言的被取代运行仍保留原有重投与 `runsLeft` 退回语义，同时保持协调者通过新 `@name` 留言继续唤醒 `done` 成员；补充 `apps/server/test/team.test.ts` 回归测试。
+- 修复 Dovet 实时 SSE 桥接（`apps/server/src/routes-dovet-plugin.ts`）中已替换旧 WebSocket 干扰活跃连接的问题：`scheduleReconnect` 先校验 `closed || authFailed || activeWs !== ws` 再清理 `connectTimer`，`open` 监听遇到陈旧连接时关闭旧套接字并直接返回，`message` 监听补齐 `authFailed || activeWs !== ws` 守卫，防止迟到事件取消新连接超时定时器、重复推送或误置鉴权失败状态，并在 `apps/server/test/dovet-plugin-routes.test.ts` 补充回归测试。
+- 修复 GitHub bug report 模板无法直接附加截图的问题：将日志与截图字段分离，扩充凭据与本地信息脱敏提醒（#592）。
 - **集成 62 个已审查 PR（2026-12-25）**：
   - **Harness / 安全与工具执行（#598、#599、#600、#608、#610、#644、#669）**：工作区越狱路径与 `ELOOP`/`ENOTDIR` 脱敏及 POSIX 权限保留；Windows 桌面操作 `hwnd` 校验与未附着显式报错；动作超时引入 `ACTION_RECEIPT_INDETERMINATE` 防重放；ACP `awaitToolApproval` 失败闭合与 `HIGH_RISK_SHELL_RE` 修正；`grep_search` 正则与 `code_outline` 二进制/8MiB 上限快速失败；CodeMode 崩溃回放安全前缀与稳定参数键；移动端桥接 `Bearer`/`Basic`/`Token` 行内脱敏。
   - **服务端 / 协作 / MCP / 插件与命令（#596、#601、#603、#604、#605、#606、#613、#615、#616、#618、#649、#651、#655、#656、#671）**：`osmat-home` 配置诊断与 `:3430` 阻断；清理 13 个死导出；MCP 响应归一化收拢至 `mcp-pool.ts` 并修复 HTTP MCP 404 并发重建竞态；Worktree 探测隔离、异常合并对账、`RD`/`D+??` 复合状态与 RepoArbiter 租约活性清理；技能仓库 SSRF 校验与禁重定向；Magpie 发现链路 CF Access 头透传、强刷写穿与同源键修复，以及 `@osmat/plugins` 脱敏/中止/`30d`/`all` 归一化；抽离 `cross-device-local-phone-adapter.ts` 与 `server-shutdown.ts`；活跃分支条目投影；新增 `.Osmat/commands/*.md` 文件驱动斜杠命令。
