@@ -96,6 +96,8 @@
 
 - 修复远端 AgentHub 回合计时锚点（`resolveAnchoredRemoteTurnStart`）在超过 5 秒审批/输入等待暂停、后台切换回访新回合以及短时 `turnKey` 为空抖动时归零 `0s` 的问题：`AgentHubMainStage` 透传 `isWaiting` 状态保留等待前起始锚点，空闲态记录同机 `lastIdleActivityMs` 以便回访时采信更新的 `lastActivityAtMs`（不跨端时钟比较），并为双空 `turnKey` 增加 1.5 秒短抖动宽限，真实完成与新回合仍即时收敛。
 
+- 修复 `ContextReviewPanel` 对远端 AgentHub Runner（`localDirect` 未置 `true`）及非 `server-hub` 连接模式放行本地 Git 工作区检查（`/v1/workspaces/diff`）的越界问题；新增共享模块 `apps/web/src/lib/reviewPanelHelpers.ts`，按 `toolCallId`/`parentId`/`${id}_res` 配对原生会话 `tool_call` 与 `tool_result`、过滤 `isError`/`failed`/`blocked`/`running` 状态、统一 `./` 路径去重并复用 `WeakMap` 缓存，同时对齐 `OsmatContextSidebar` 审查计数徽章与审查面板数量。
+
 ### 2026-12-25 · 审查整合批次（Batch 9，共 65 项）
 
 - **服务端、隔离浏览器与 ACP 加固（`#402`、`#436`、`#440`、`#441`、`#445`、`#448`、`#451`、`#452`、`#454`、`#455`、`#456`、`#457`、`#459`、`#477`、`#478`、`#490`、`#498`、`#501`、`#517`、`#534`、`#537`）**：新增隔离浏览器等待/下拉/前进后退/弹窗/路径守卫上传；设置页补齐本地 MCP 服务直接增删启停；修复工作树锁文件 CRLF/LF 归一化、Dovet 凭据源站持久化与本地令牌鉴权、损坏 `state.json` 保留与去重备份、FTS5 中文短语分词、ACP 私有记忆白名单重建与图片附件转发、活跃分支导出投影、多协议工具调用回放、编辑后 TS 语法检查与长任务提示词缓存冻结。

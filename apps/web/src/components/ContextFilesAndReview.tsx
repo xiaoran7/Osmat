@@ -8,14 +8,11 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
-import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import {
-  isOpaqueWorkspaceId,
-  normalizeReadableWorkspacePath,
-} from '../lib/agenthubWorkspaceFormat';
+  extractNativeFallbackToolDiffs,
+  resolveReviewGitTarget,
+} from '../lib/reviewPanelHelpers';
 import {
-  aggregateFileDiffs,
-  extractAllToolDiffs,
   extractSessionDiffsFromItems,
   parseAllUnifiedDiffs,
   type ParsedDiffStats,
@@ -27,8 +24,6 @@ import {
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import {
-  IconChevronRight,
-  IconFileText,
   IconLayers,
   IconRefresh,
 } from './Icons';
@@ -73,30 +68,36 @@ export function ContextReviewPanel({
       ? (agentHub.activeRunner ?? agentHub.runners.find((r) => r.id === activeRemote.runnerId) ?? null)
       : null;
 
-  const targetWorkspacePath = useMemo(() => {
-    if (activeRemote) {
-      if (activeRunner && activeRunner.localDirect === false) return '';
-      const mapped = activeRunner?.workspaceLabels?.[activeRemote.workspacePath] || activeRemote.workspacePath || '';
-      const norm = normalizeReadableWorkspacePath(mapped);
-      return norm && !isOpaqueWorkspaceId(norm) && norm !== '.' ? norm : '';
-    }
-    return (
-      store.selectedWorkspacePath ||
-      store.activeSession?.workspacePath ||
-      store.hostCapabilities.workspaceRoot ||
-      ''
-    ).trim();
-  }, [activeRemote, activeRunner, store.activeSession?.workspacePath, store.hostCapabilities.workspaceRoot, store.selectedWorkspacePath]);
+  const targetWorkspacePath = useMemo(
+    () =>
+      resolveReviewGitTarget({
+        connectionMode: store.connectionMode,
+        activeRemote,
+        activeRunner,
+        selectedWorkspacePath: store.selectedWorkspacePath,
+        activeSessionWorkspacePath: store.activeSession?.workspacePath,
+        workspaceRoot: store.hostCapabilities.workspaceRoot,
+      }),
+    [
+      activeRemote,
+      activeRunner,
+      store.activeSession?.workspacePath,
+      store.connectionMode,
+      store.hostCapabilities.workspaceRoot,
+      store.selectedWorkspacePath,
+    ],
+  );
 
   const activeSessionKey = activeRemote
     ? `rem:${activeRemote.runnerId}:${activeRemote.hubSessionId}`
     : `loc:${store.activeSession?.sessionId ?? ''}`;
-  const canInspectGit = Boolean(targetWorkspacePath && store.connectionMode !== 'android-standalone');
+  const canInspectGit = Boolean(targetWorkspacePath && store.connectionMode === 'server-hub');
+  const effectiveSourceTab = canInspectGit ? sourceTab : 'session';
 
   const loadGitDiff = useCallback(async () => {
     gitAbortRef.current?.abort();
     const seq = ++gitReqSeqRef.current;
-    if (!targetWorkspacePath || store.connectionMode === 'android-standalone') {
+    if (!targetWorkspacePath || store.connectionMode !== 'server-hub') {
       gitAbortRef.current = null;
       setGitDiff(null);
       setGitError(null);
@@ -171,24 +172,7 @@ export function ContextReviewPanel({
 
   const osmatFallbackToolDiffs = useMemo<ParsedDiffStats[]>(() => {
     if (activeRemote || !store.activeSession) return [];
-    const checkpointPaths = new Set(osmatCheckpoints.map((c) => c.filePath.replace(/\\/g, '/').toLowerCase()));
-    const extra: ParsedDiffStats[] = [];
-    for (const entry of store.activeSession.entries) {
-      if (entry.kind !== 'tool_call' && entry.kind !== 'tool_result') continue;
-      const res = extractAllToolDiffs({
-        title: entry.toolName ?? entry.title,
-        rawInput: entry.toolInput,
-        output: entry.content,
-        diffStat: entry.diffStat,
-      });
-      if (!res) continue;
-      for (const d of res.diffs) {
-        if (!checkpointPaths.has(d.filePath.replace(/\\/g, '/').toLowerCase())) {
-          extra.push(d);
-        }
-      }
-    }
-    return aggregateFileDiffs(extra);
+    return extractNativeFallbackToolDiffs(store.activeSession.entries, osmatCheckpoints);
   }, [activeRemote, osmatCheckpoints, store.activeSession]);
 
   const sessionCount = activeRemote
@@ -220,8 +204,8 @@ export function ContextReviewPanel({
           <button
             type="button"
             role="tab"
-            aria-selected={sourceTab === 'session'}
-            className={`ctx-review-tab${sourceTab === 'session' ? ' active' : ''}`}
+            aria-selected={effectiveSourceTab === 'session'}
+            className={`ctx-review-tab${effectiveSourceTab === 'session' ? ' active' : ''}`}
             onClick={() => setSourceTab('session')}
           >
             <span>{isEn ? 'Session' : '会话变更'}</span>
@@ -231,8 +215,8 @@ export function ContextReviewPanel({
             <button
               type="button"
               role="tab"
-              aria-selected={sourceTab === 'git'}
-              className={`ctx-review-tab${sourceTab === 'git' ? ' active' : ''}`}
+              aria-selected={effectiveSourceTab === 'git'}
+              className={`ctx-review-tab${effectiveSourceTab === 'git' ? ' active' : ''}`}
               onClick={() => setSourceTab('git')}
             >
               <span>{isEn ? 'Git Tree' : 'Git 工作区'}</span>
@@ -242,7 +226,7 @@ export function ContextReviewPanel({
             </button>
           ) : null}
         </div>
-        {sourceTab === 'git' && canInspectGit ? (
+        {effectiveSourceTab === 'git' && canInspectGit ? (
           <button
             type="button"
             className="ctx-host-refresh-btn"
@@ -255,7 +239,7 @@ export function ContextReviewPanel({
         ) : null}
       </div>
 
-      {sourceTab === 'git' ? (
+      {effectiveSourceTab === 'git' ? (
         gitError ? (
           <div className="ctx-empty-box" role="alert">
             <strong>{isEn ? 'Failed to load Git diff' : '无法读取 Git 变更'}</strong>
