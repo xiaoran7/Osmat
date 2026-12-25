@@ -117,15 +117,12 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   );
   const clearSharedDraft = sharedDraft.clear;
   useDraftPersistence(sessionScopeKey, promptDraft, draftRef);
-  const migratedRef = useRef(false);
   useEffect(() => {
-    migratedRef.current = false;
     if (!draftHandoffRef) return;
     draftHandoffRef.current = {
       flush: () => writeSessionDraft(sessionScopeKey, draftRef.current),
       markMigrated: () => {
         if (!readSessionDraft(sessionScopeKey)) {
-          migratedRef.current = true;
           draftRef.current = '';
         }
       },
@@ -141,9 +138,6 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     };
     return () => { draftHandoffRef.current = null; };
   }, [activeDraftScopeKey, clearSharedDraft, draftHandoffRef, sessionScopeKey]);
-  useEffect(() => () => {
-    if (!migratedRef.current) writeSessionDraft(sessionScopeKey, draftRef.current);
-  }, [sessionScopeKey]);
 
   const handleComposerSubmit = useCallback(
     async (payload: AgentHubComposerSubmitPayload, queue = true) => {
