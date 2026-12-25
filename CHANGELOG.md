@@ -7,6 +7,10 @@
 ## [Unreleased]
 
 - 修复服务端终端输出按原始字节分片解码导致中文与 4 字节 Emoji 出现 `U+FFFD` 乱码的问题（`apps/server/src/utf8-output.ts`、`workspace-ops.ts`、`production-executors.ts`、`bg-process-manager.ts`）：抽离共享 `decodeUtf8Tail` 与 `Utf8TailRing` 跳过截断头部最多 3 个 UTF-8 续字节，为 `NodeWorkspaceOperations.execShell` 的 `stdout`/`stderr` 流式增量接入独立 `StringDecoder('utf8')` 并在退出/超时/中止时单次刷空，对齐 `tailSliceString`、`executeInteractiveTerminal` 256 KB 尾缓冲与 `bg-process-manager` 环形日志解码边界，新增回归测试 `apps/server/test/terminal-utf8-output.test.ts`。
+
+## [2.11.1] - 2026-12-25
+
+- 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
