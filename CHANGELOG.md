@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 统一工作区沙箱禁用路径守卫、脱敏文件系统探测错误并保留原子写入文件权限（`apps/server/src/workspace-jail.ts`、`apps/server/src/workspace-ops.ts`）：`hasForbiddenSegment` 复用 `workspace-path-guard.ts` 的 `hasForbiddenPathSegment` 同步拦截 `.aws`、`.kube`、`.gnupg`、`.docker`、`.azure`、`.agenthub` 与 `.config/gcloud`；`resolveJailedWorkspacePath` 捕获 `ELOOP`/`ENOTDIR` 等文件系统异常并抛出仅含调用方入参路径与错误码的 `WorkspaceBoundaryError`（不再暴露宿主机绝对路径，同时保留断链拒绝语义）；`NodeWorkspaceOperations.atomicWrite` 在非 Windows 平台写后改名前通过 `chmod` 保留既有文件 POSIX 权限位（如 `0o755`），并补充 `apps/server/test/workspace-ops-guards.test.ts` 回归测试。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
