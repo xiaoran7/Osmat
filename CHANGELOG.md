@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Windows 桌面端文件链接"另存为"（`apps/desktop-win/src-tauri/src/file_links.rs`）四字符及以上扩展名被 Win32 截断、大小写变体自覆盖及主线程同步文件 I/O 问题：为 `OPENFILENAMEW` 构造双 NUL 结尾 `lpstrFilter`（`*.<ext>\0*.<ext>\0\0`、`nFilterIndex = 1`；无扩展名源文件保持 `lpstrFilter`/`lpstrDefExt` 为空并拒绝追加扩展名），新增纯扩展名校验/补全与 `OFN_OVERWRITEPROMPT`/防静默覆写保护，按规范化路径在 Windows 上大小写不敏感判定同文件跳过复制，并将 `osmat_file_link` 转为 `async` 命令（Win32 菜单/对话框经 `run_on_main_thread` 执行，磁盘检查/复制/文本读取下沉至 `tauri::async_runtime::spawn_blocking`）。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
