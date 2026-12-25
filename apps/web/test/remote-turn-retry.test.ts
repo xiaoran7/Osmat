@@ -394,7 +394,8 @@ describe('Remote v3 command status check before retry', () => {
     });
     expect(outcome).toBe('reconciled');
     expect(detailUrls).toHaveLength(1);
-    expect(detailUrls[0]).toContain('/v3/remote/sessions/pc/hub?osmat_gateway=1');
+    expect(detailUrls[0]).toContain('/v3/remote/sessions/pc/hub');
+    expect(detailUrls[0]).not.toContain('osmat_gateway=1');
     expect(postBodies).toHaveLength(0);
     expect(prompts[0]).toMatchObject({ status: 'sent', turnId: 'turn_42', errorCode: undefined, retryCommand: undefined });
     expect(refreshed).toHaveBeenCalledWith(true);
