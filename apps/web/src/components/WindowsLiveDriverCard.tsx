@@ -2,7 +2,8 @@
  * Osmat v2.1.1 — Windows Desktop Window Collaboration & Live UIA Inspector Card (Zero Hardcoded Fallbacks).
  * Author: Tanner
  */
-import { useCallback, useEffect, useId, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useI18n } from '../i18n/messages';
 import type {
   DesktopHostDoctorReport,
   DesktopPrintWindowResult,
@@ -29,34 +30,54 @@ type ActiveReceipt =
   | { kind: 'capture'; hwnd: number; exeName: string; data: DesktopPrintWindowResult };
 
 export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string } = {}) {
+  const { locale, m } = useI18n();
   const isNonWindowsHost = Boolean(hostPlatform && hostPlatform !== 'win32' && hostPlatform !== 'windows' && hostPlatform !== 'browser');
   const captionId = useId().replace(/:/g, '');
   const [source, setSource] = useState<DesktopTelemetrySource>('disconnected');
   const [hostStatus, setHostStatus] = useState<DesktopHostDoctorReport | null>(null);
   const [windows, setWindows] = useState<LiveDesktopWindowInfo[]>([]);
+  const [windowsError, setWindowsError] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(!isNonWindowsHost);
   const [floorBusy, setFloorBusy] = useState<boolean>(false);
   const [floorReceipt, setFloorReceipt] = useState<FloorJobVerificationResult | null>(null);
   const [busyHwnd, setBusyHwnd] = useState<number | null>(null);
   const [receipt, setReceipt] = useState<ActiveReceipt | null>(null);
+  const refreshEpochRef = useRef(0);
+  const receiptEpochRef = useRef(0);
+  const activeHwndsRef = useRef<Set<number>>(new Set());
 
   const refreshSnapshot = useCallback(async () => {
+    const reqEpoch = ++refreshEpochRef.current;
     setLoading(true);
     try {
       const bundle = await fetchDesktopSnapshot();
+      if (refreshEpochRef.current !== reqEpoch) return;
       const disconnected = bundle.source === 'disconnected' || bundle.hostStatus?.driverAvailable === false;
+      const listFailed = bundle.windowsOk === false;
+      const nextWindows = disconnected || listFailed ? [] : bundle.windows;
+      const nextHwnds = new Set(nextWindows.map((w) => w.hwnd));
+      activeHwndsRef.current = nextHwnds;
+      if (disconnected || listFailed) {
+        receiptEpochRef.current += 1;
+        setBusyHwnd(null);
+      } else {
+        setBusyHwnd((prev) => (prev !== null && nextHwnds.has(prev) ? prev : null));
+      }
       setSource(bundle.source);
       setHostStatus(bundle.hostStatus);
-      setWindows(bundle.windows);
+      setWindows(nextWindows);
+      setWindowsError(!disconnected && listFailed ? (bundle.windowsError?.trim() ?? '') : null);
       setReceipt((prev) => {
-        if (!prev || disconnected) return null;
-        return bundle.windows.some((w) => w.hwnd === prev.hwnd) ? prev : null;
+        if (!prev || disconnected || listFailed) return null;
+        return nextHwnds.has(prev.hwnd) ? prev : null;
       });
       if (disconnected) {
         setFloorReceipt(null);
       }
     } finally {
-      setLoading(false);
+      if (refreshEpochRef.current === reqEpoch) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -76,64 +97,114 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
   };
 
   const handleInspectUia = async (win: LiveDesktopWindowInfo) => {
+    const reqEpoch = ++receiptEpochRef.current;
     setBusyHwnd(win.hwnd);
     try {
       const data = await inspectDesktopWindowUia(win);
-      setReceipt({ kind: 'uia', hwnd: win.hwnd, exeName: win.exeName, data });
+      if (receiptEpochRef.current === reqEpoch && activeHwndsRef.current.has(win.hwnd)) {
+        setReceipt({ kind: 'uia', hwnd: win.hwnd, exeName: win.exeName, data });
+      }
     } finally {
-      setBusyHwnd(null);
+      if (receiptEpochRef.current === reqEpoch) {
+        setBusyHwnd(null);
+      }
     }
   };
 
   const handleCaptureWindow = async (win: LiveDesktopWindowInfo) => {
+    const reqEpoch = ++receiptEpochRef.current;
     setBusyHwnd(win.hwnd);
     try {
       const data = await captureDesktopWindowPrint(win);
-      setReceipt({ kind: 'capture', hwnd: win.hwnd, exeName: win.exeName, data });
+      if (receiptEpochRef.current === reqEpoch && activeHwndsRef.current.has(win.hwnd)) {
+        setReceipt({ kind: 'capture', hwnd: win.hwnd, exeName: win.exeName, data });
+      }
     } finally {
-      setBusyHwnd(null);
+      if (receiptEpochRef.current === reqEpoch) {
+        setBusyHwnd(null);
+      }
     }
   };
 
+  const windowsErrorText = windowsError === null ? null : (windowsError || m.winListFailedFallback);
+
+  const activeReceipt =
+    receipt &&
+    !windowsErrorText &&
+    source !== 'disconnected' &&
+    hostStatus?.driverAvailable !== false &&
+    windows.some((w) => w.hwnd === receipt.hwnd)
+      ? receipt
+      : null;
+
   return (
-    <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }} aria-label="Windows 桌面窗口协同">
+    <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }} aria-label={m.winCardAria}>
       <div className="card-header-row" style={{ marginBottom: 0 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <IconMonitor size={17} />
-          <h2 className="section-title">桌面窗口协同</h2>
+          <h2 className="section-title">{m.winCardTitle}</h2>
           <HelpTip
-            label="免打扰桌面协同说明"
-            content="后台读取可见窗口的控件结构与截图，不抢占鼠标键盘焦点；密码管理软件与自身终端自动跳过保护。"
+            label={m.winHelpLabel}
+            content={m.winHelpContent}
           />
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <span className={`pill ${source === 'disconnected' || hostStatus?.driverAvailable === false ? 'pill-danger' : 'pill-ok'}`}>
+          <span className={`pill ${source === 'disconnected' || hostStatus?.driverAvailable === false || windowsErrorText ? 'pill-danger' : 'pill-ok'}`}>
             <span className="pulse-dot" />
             <span>
               {hostStatus?.driverAvailable === false
-                ? '桌面组件未就绪'
-                : formatDesktopSourceLabel(source)}
+                ? m.winDriverNotReady
+                : windowsErrorText
+                  ? (windowsErrorText.includes('DESKTOP_LOCKED')
+                      ? m.winDesktopLocked
+                      : windowsErrorText.includes('DESKTOP_DISCONNECTED')
+                        ? m.winDesktopDisconnected
+                        : m.winScanBlocked)
+                  : formatDesktopSourceLabel(source, locale)}
             </span>
           </span>
           <button type="button" className="btn btn-compact btn-subtle" disabled={loading} onClick={() => void refreshSnapshot()}>
             <IconRefresh size={14} />
-            <span>{loading ? '扫描中…' : '刷新窗口'}</span>
+            <span>{loading ? m.winScanning : m.winRefreshWindows}</span>
           </button>
         </div>
       </div>
 
       {windows.length === 0 ? (
-        <div className="muted-text" style={{ fontSize: 13 }}>
-          {hostStatus && !hostStatus.driverAvailable
-            ? (hostStatus.error && !/crates\/win-driver|osmat-win-driver/i.test(hostStatus.error)
-                ? hostStatus.error
-                : '桌面协同组件尚未就绪，请使用完整版 Windows 桌面客户端或重启应用后再试。')
-            : isNonWindowsHost
-              ? `当前服务端运行在 ${hostPlatform} 平台，桌面 UIA 窗口巡检仅在 Windows 桌面宿主上可用。`
-              : source === 'disconnected'
-                ? '当前未连接本机桌面驱动，启动桌面端或本机服务后即可枚举实时桌面窗口。'
-                : '当前未检出可协同的可见桌面窗口。'}
-        </div>
+        hostStatus && !hostStatus.driverAvailable ? (
+          <div className="muted-text" style={{ fontSize: 13 }}>
+            {hostStatus.error && !/crates\/win-driver|osmat-win-driver/i.test(hostStatus.error)
+              ? hostStatus.error
+              : m.winDriverNotReadyDetail}
+          </div>
+        ) : isNonWindowsHost ? (
+          <div className="muted-text" style={{ fontSize: 13 }}>
+            {m.winNonWindowsDetail(hostPlatform ?? '')}
+          </div>
+        ) : source === 'disconnected' ? (
+          <div className="muted-text" style={{ fontSize: 13 }}>
+            {m.winDisconnectedDetail}
+          </div>
+        ) : windowsErrorText ? (
+          <div
+            role="alert"
+            style={{
+              display: 'flex',
+              alignItems: 'flex-start',
+              gap: 6,
+              fontSize: 13,
+              color: 'var(--danger-ink)',
+              overflowWrap: 'anywhere',
+            }}
+          >
+            <IconAlertFence size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+            <span>{windowsErrorText}</span>
+          </div>
+        ) : (
+          <div className="muted-text" style={{ fontSize: 13 }}>
+            {m.winNoWindowsDetail}
+          </div>
+        )
       ) : (
         <div
           tabIndex={0}
@@ -144,19 +215,19 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
         >
           <table className="clean-table win-driver-table">
             <caption id={captionId} style={{ padding: '8px 12px', textAlign: 'left', fontSize: '0.775rem', color: 'var(--remote-muted)' }}>
-              实时顶层窗口（{windows.length} 个）
+              {m.winTableCaption(windows.length)}
             </caption>
             <thead>
               <tr>
-                <th scope="col">应用</th>
-                <th scope="col">窗口标题</th>
-                <th scope="col">状态</th>
-                <th scope="col">操作</th>
+                <th scope="col">{m.winColApp}</th>
+                <th scope="col">{m.winColTitle}</th>
+                <th scope="col">{m.winColStatus}</th>
+                <th scope="col">{m.winColAction}</th>
               </tr>
             </thead>
             <tbody>
               {windows.map((win) => {
-                const gate = describeWindowGateBadge(win);
+                const gate = describeWindowGateBadge(win, locale);
                 const rowBusy = busyHwnd === win.hwnd;
                 return (
                   <tr key={win.hwnd}>
@@ -175,15 +246,15 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                           <button type="button" className="btn btn-compact btn-subtle" disabled={rowBusy} onClick={() => void handleInspectUia(win)}>
                             <IconLayers size={13} />
-                            <span>读取元素</span>
+                            <span>{m.winInspectBtn}</span>
                           </button>
                           <button type="button" className="btn btn-compact btn-subtle" disabled={rowBusy} onClick={() => void handleCaptureWindow(win)}>
                             <IconMonitor size={13} />
-                            <span>截图</span>
+                            <span>{m.winCaptureBtn}</span>
                           </button>
                         </div>
                       ) : (
-                        <span className="muted-text" style={{ fontSize: '0.75rem' }}>受保护</span>
+                        <span className="muted-text" style={{ fontSize: '0.75rem' }}>{m.winProtectedLabel}</span>
                       )}
                     </td>
                   </tr>
@@ -194,26 +265,28 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
         </div>
       )}
 
-      {receipt ? (
+      {activeReceipt ? (
         <div className="stat-tile" style={{ gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <span style={{ fontWeight: 600, fontSize: '0.85rem' }}>
-              {receipt.kind === 'uia' ? `窗口元素 · ${receipt.exeName}` : `后台截图 · ${receipt.exeName}`}
+              {activeReceipt.kind === 'uia'
+                ? m.winReceiptUiaTitle(activeReceipt.exeName)
+                : m.winReceiptCaptureTitle(activeReceipt.exeName)}
             </span>
-            {receipt.data.ok === true ? (
-              <span className={`pill ${receipt.data.foregroundUnchanged ? 'pill-ok' : 'pill-danger'}`}>
-                {receipt.data.foregroundUnchanged ? <IconCheck size={12} /> : <IconAlertFence size={12} />}
-                <span>{receipt.data.foregroundUnchanged ? '未打断当前焦点' : '焦点已变更'}</span>
+            {activeReceipt.data.ok === true ? (
+              <span className={`pill ${activeReceipt.data.foregroundUnchanged ? 'pill-ok' : 'pill-danger'}`}>
+                {activeReceipt.data.foregroundUnchanged ? <IconCheck size={12} /> : <IconAlertFence size={12} />}
+                <span>{activeReceipt.data.foregroundUnchanged ? m.winFocusUnchanged : m.winFocusChanged}</span>
               </span>
             ) : (
               <span className="pill pill-danger">
                 <IconAlertFence size={12} />
-                <span>{receipt.kind === 'uia' ? '读取失败' : '截图失败'}</span>
+                <span>{activeReceipt.kind === 'uia' ? m.winUiaFailed : m.winCaptureFailed}</span>
               </span>
             )}
           </div>
 
-          {receipt.data.ok !== true ? (
+          {activeReceipt.data.ok !== true ? (
             <div
               role="alert"
               className="mono"
@@ -225,23 +298,23 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
                 overflowWrap: 'anywhere',
               }}
             >
-              {receipt.data.error || (receipt.kind === 'uia' ? '窗口元素读取失败' : '后台截图失败')}
+              {activeReceipt.data.error || (activeReceipt.kind === 'uia' ? m.winUiaErrorFallback : m.winCaptureErrorFallback)}
             </div>
-          ) : receipt.kind === 'uia' ? (
+          ) : activeReceipt.kind === 'uia' ? (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-              {receipt.data.nodes.map((node, idx) => (
+              {activeReceipt.data.nodes.map((node, idx) => (
                 <div key={node.refId} className="uia-node-chip">
                   <code className="pill pill-indigo">{node.refId.startsWith('@e') ? node.refId : `@e${idx + 1}`}</code>
                   <span style={{ fontWeight: 500 }}>{node.name || node.automationId || node.controlType}</span>
-                  {node.isPassword ? <span className="pill pill-gold">密码已掩码</span> : null}
+                  {node.isPassword ? <span className="pill pill-gold">{m.winPasswordMasked}</span> : null}
                 </div>
               ))}
             </div>
           ) : (
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, fontSize: '0.8125rem' }}>
-              <span className="pill pill-indigo tabular mono">{receipt.data.width} × {receipt.data.height} px</span>
-              <span className="pill tabular mono">{(receipt.data.bytesWritten / 1024).toFixed(1)} KB</span>
-              <code className="single-line-cell muted-text">{receipt.data.outputPath}</code>
+              <span className="pill pill-indigo tabular mono">{activeReceipt.data.width} × {activeReceipt.data.height} px</span>
+              <span className="pill tabular mono">{(activeReceipt.data.bytesWritten / 1024).toFixed(1)} KB</span>
+              <code className="single-line-cell muted-text">{activeReceipt.data.outputPath}</code>
             </div>
           )}
         </div>
@@ -252,31 +325,31 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
           <summary className="workspace-summary" style={{ fontSize: '0.84rem', fontWeight: 500, color: 'var(--remote-secondary)' }}>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
               <IconShieldKey size={14} />
-              <span>桌面进程清理自检</span>
+              <span>{m.winFloorSelfCheckTitle}</span>
             </span>
-            <span className="pill tabular">权限：{hostStatus.integrityLevel}</span>
+            <span className="pill tabular">{m.winIntegrityPrefix}{hostStatus.integrityLevel}</span>
           </summary>
           <div className="workspace-body">
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                 <span className="pill pill-ok">{hostStatus.dpiAwareness}</span>
-                <span className="pill tabular">自身进程：{hostStatus.selfSetPids.length} 项</span>
+                <span className="pill tabular">{m.winSelfSetPids(hostStatus.selfSetPids.length)}</span>
                 {floorReceipt ? (
                   floorReceipt.ok === true ? (
                     <span className={`pill tabular ${floorReceipt.survivingProcessesAfterClose === 0 ? 'pill-ok' : 'pill-danger'}`}>
-                      残留子进程：{floorReceipt.survivingProcessesAfterClose}
+                      {m.winSurvivingProcs(floorReceipt.survivingProcessesAfterClose)}
                     </span>
                   ) : (
                     <span className="pill pill-danger">
                       <IconAlertFence size={12} />
-                      <span>检验失败</span>
+                      <span>{m.winVerifyFailed}</span>
                     </span>
                   )
                 ) : null}
               </div>
               <button type="button" className="btn btn-compact btn-subtle" disabled={floorBusy} onClick={() => void handleFloorJobVerify()}>
                 <IconPlay size={13} />
-                <span>{floorBusy ? '正在检验…' : '检验零残留'}</span>
+                <span>{floorBusy ? m.winVerifying : m.winVerifyZeroOrphan}</span>
               </button>
             </div>
             {floorReceipt && floorReceipt.ok !== true ? (
@@ -285,7 +358,7 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
                 className="mono"
                 style={{ fontSize: '0.8rem', color: 'var(--danger-ink)', overflowWrap: 'anywhere' }}
               >
-                {floorReceipt.detail || '桌面进程清理自检失败'}
+                {floorReceipt.detail || m.winFloorCheckFailedFallback}
               </div>
             ) : null}
           </div>

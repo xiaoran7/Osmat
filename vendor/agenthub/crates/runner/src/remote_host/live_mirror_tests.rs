@@ -600,5 +600,82 @@ fn snapshot_cooldown_throttles_rapid_fs_bursts_and_flushes_after_cooldown() {
     assert_eq!(ev3.len(), 1);
     assert_eq!(ev3[0].kind, "history/snapshot");
     let items = ev3[0].raw["params"]["items"].as_array().unwrap();
-    assert_eq!(items.last().unwrap()["text"], json!("second chunk during cooldown"));
+    assert_eq!(
+        items.last().unwrap()["text"],
+        json!("second chunk during cooldown")
+    );
+}
+
+#[test]
+fn unchanged_fingerprint_poll_transitions_quiet_mirrored_session_out_of_running() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let codex_sessions = home.path().join(".codex").join("sessions");
+    std::fs::create_dir_all(&codex_sessions).unwrap();
+
+    let thread_id = "dddddddd-eeee-ffff-0000-111111111111";
+    let transcript = codex_sessions.join(format!("rollout-2026-12-23-{thread_id}.jsonl"));
+    let line1 = json!({"type": "session_meta", "payload": {"id": thread_id}});
+    let line2 = json!({
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "finish quietly"}]
+        }
+    });
+    let line3 = json!({
+        "type": "event_msg",
+        "payload": {"type": "task_complete"}
+    });
+    std::fs::write(&transcript, format!("{line1}\n{line2}\n{line3}\n")).unwrap();
+
+    let initial_items = crate::conversation::load_session_conversation_with_workspace(
+        home.path(),
+        AgentType::Codex,
+        thread_id,
+        Some(workspace.path()),
+    );
+    let mut sessions = HashMap::new();
+    sessions.insert(
+        "hub-quiet".to_owned(),
+        SessionBinding {
+            hub_session_id: "hub-quiet".to_owned(),
+            provider_session_id: thread_id.to_owned(),
+            workspace_path: workspace.path().to_path_buf(),
+            control_connected: false,
+            execution_state: ExecutionState::Idle,
+            current_turn_id: None,
+            host_generation: "gen-1".into(),
+        },
+    );
+
+    let mut mirror = LiveTranscriptMirror::default();
+    let t0 = Instant::now();
+    mirror.seed_from_items("hub-quiet", &initial_items, None, t0);
+
+    // First poll populates cached file_fingerprints while file is unchanged.
+    let t1 = t0 + MIRROR_CALM_INTERVAL + Duration::from_millis(10);
+    assert!(
+        mirror
+            .poll_sessions(home.path(), "gen-1", &sessions, t1)
+            .is_empty()
+    );
+    assert!(!mirror.entries["hub-quiet"].file_fingerprints.is_empty());
+
+    // Simulate a mirrored session still marked Running whose file stops changing.
+    sessions.get_mut("hub-quiet").unwrap().execution_state = ExecutionState::Running;
+    mirror.entries.get_mut("hub-quiet").unwrap().last_running = Some(true);
+
+    // Next poll hits the unchanged-fingerprint fast path and must still emit Idle.
+    let t2 = t1 + MIRROR_CALM_INTERVAL + Duration::from_millis(10);
+    let events = mirror.poll_sessions(home.path(), "gen-1", &sessions, t2);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, "thread/status/changed");
+    assert_eq!(
+        events[0].binding.as_ref().map(|b| b.execution_state),
+        Some(ExecutionState::Idle)
+    );
+    assert_eq!(events[0].raw["params"]["status"]["type"], json!("idle"));
+    assert_eq!(mirror.entries["hub-quiet"].last_running, Some(false));
 }

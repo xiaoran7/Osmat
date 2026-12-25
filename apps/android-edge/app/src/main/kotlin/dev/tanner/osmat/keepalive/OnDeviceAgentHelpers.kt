@@ -46,7 +46,7 @@ internal object OnDeviceAgentHelpers {
     )
 
     private val HIGH_RISK_SHELL_RE = Regex(
-        """(?:\brm\s+-[a-z]*(?:r[a-z]*f|f[a-z]*r)\b|\bdd\s+[^\n]*\bof=|\bdd\s+|\bmkfs(?:\.[a-z0-9]+)?\b|\breboot\b|\bpoweroff\b|\bshutdown\b|\bpm\s+uninstall\b|\bam\s+force-stop\b|\bchmod\s+-R\s+777\b|\bgit\s+(?:push\s+--force|reset\s+--hard|clean\s+-[a-z]*f)\b|(?:curl|wget)[^\n|]*\|\s*(?:sh|bash|ash|zsh)\b)""",
+        """(?:\brm\s+-[a-z]*(?:r[a-z]*f|f[a-z]*r)\b|\bdd\s+[^\n]*\bof=|\bdd\s+|\bmkfs(?:\.[a-z0-9]+)?\b|\breboot\b|\bpoweroff\b|\bshutdown\b|\bpm\s+uninstall\b|\bam\s+force-stop\b|\bchmod\s+-R\s+777\b|\bgit\s+(?:push\s+--force|reset\s+--hard|clean\s+-[a-z]*f)\b|(?:curl|wget)[^\n|]*\|\s*(?:sh|bash|ash|zsh)\b|\bsettings\s+(?:-\S+\s+\S+\s+)*(?:put|delete|reset)\b|\bdevice_config\s+(?:put|delete|reset)\b|\bcmd\s+(?!package\s+(?:resolve-activity|list|path|dump)(?:\s|$))\S+)""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -305,15 +305,17 @@ internal object OnDeviceAgentHelpers {
         val userCut = users.getOrNull(users.size - preserveRecentTurns)
         val requestedCut = when {
             !aggressive -> 0
-            userCut != null && (userCut > 0 || users.size > 1) -> userCut
+            userCut != null && userCut > 0 -> userCut
             assistants.size > preserveRecentTurns -> protectedStart
             else -> 0
         }
         // A steer can follow tool results that have not reached the model yet.
         val cut = if (latest != null && latest < requestedCut && !lastBatch?.toolCalls.isNullOrEmpty()) {
-            users.lastOrNull { it < latest } ?: 0
+            minOf(protectedStart, latest)
         } else requestedCut
-        val summary = if (replay) focus else buildString {
+        val summary = if (replay) {
+            focus.ifBlank { if (cut > 0) "Earlier turns compacted." else "" }
+        } else buildString {
             previous?.takeLast(1200)?.let { appendLine(it) }
             history.take(cut).mapNotNull {
                 when (it) {
@@ -358,7 +360,12 @@ internal object OnDeviceAgentHelpers {
         val policy = permissionPolicy.trim().lowercase(Locale.US).ifEmpty { "auto" }
         if (policy == "full" || policy == "bypass") return null
         val cmd = if (toolName == "exec_shell" || toolName == "termux_exec") args["command"].strOrNull().orEmpty() else ""
-        if (cmd.isNotBlank() && HIGH_RISK_SHELL_RE.containsMatchIn(cmd)) {
+        val isShizukuShell = toolName == "exec_shell" &&
+            args["engine"].strOrNull()?.trim()?.lowercase(Locale.US) == EmbeddedPosixShell.ENGINE_SHIZUKU_SHELL
+        val mutatingShizuku = isShizukuShell && cmd.isNotBlank() && runCatching {
+            !EmbeddedPosixShell.isReadOnlyShizukuTokens(EmbeddedPosixShell.tokenizeAllowlistedShizukuCommand(cmd))
+        }.getOrDefault(false)
+        if (cmd.isNotBlank() && (HIGH_RISK_SHELL_RE.containsMatchIn(cmd) || mutatingShizuku)) {
             return ToolApprovalRequirement("HIGH_RISK_SHELL_APPROVAL", "high", "高危终端命令需手动确认：${cmd.trim().take(140)}")
         }
         if (toolName in sessionAllowedTools) return null
@@ -566,8 +573,8 @@ internal object OnDeviceAgentHelpers {
         dovetEnabled: Boolean = false,
     ): List<PhoneDirectWireClient.AgentToolSpec> {
         val base = mutableListOf(
-            toolSpec("tool_search", "Activate installed tools by keyword or * for all.",
-                mapOf("query" to ("string" to "Tool name or capability")), listOf("query")),
+            toolSpec("tool_search", "Activate installed tools by keywords, select:name1,name2, or * for all.",
+                mapOf("query" to ("string" to "Tool name, capability keywords, select:name1,name2, or *")), listOf("query")),
             toolSpec("context_checkpoint", "Inspect context and cache, recall original messages, or compact after this batch.",
                 mapOf("action" to ("string" to "inspect | recall | fold_outputs | handoff_phase"),
                     "query" to ("string" to "Keyword for recall"), "summary" to ("string" to "Facts to keep when compacting"),

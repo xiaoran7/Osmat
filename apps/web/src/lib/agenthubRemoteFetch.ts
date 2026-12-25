@@ -30,39 +30,59 @@ function formatNetworkErrorMessage(err: unknown): string {
   return detail ? `网络连接失败（${detail}）` : '网络连接失败，请检查网关连通性后重试';
 }
 
+function classifyAbortOrTimeout<T>(
+  err: unknown,
+  init: RequestInit,
+  callerSignal: AbortSignal | undefined,
+  internalTimeout: AbortSignal,
+  retryAfterMs?: number,
+): RemoteJsonResult<T> | null {
+  const timedOut =
+    internalTimeout.aborted ||
+    isErrorNamed(err, 'TimeoutError') ||
+    isErrorNamed(callerSignal?.reason, 'TimeoutError');
+  if (timedOut) {
+    const method = (init.method ?? 'GET').toUpperCase();
+    const isReadOnlyRequest = method === 'GET' || method === 'HEAD';
+    return {
+      ok: false,
+      status: isReadOnlyRequest ? 408 : 0,
+      data: null,
+      errorCode: 'REQUEST_TIMEOUT',
+      errorMessage: internalTimeout.aborted
+        ? '请求超时（30s），请检查网络连接或网关状态后重试'
+        : '请求超时，请检查网络连接或网关状态后重试',
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    };
+  }
+  if (callerSignal && (callerSignal.aborted || isErrorNamed(err, 'AbortError'))) {
+    throw err;
+  }
+  return null;
+}
+
 export async function fetchRemoteJson<T>(
   path: string,
   init: RequestInit = {},
 ): Promise<RemoteJsonResult<T>> {
   const url = resolveHubApiUrl(path);
   const callerSignal = init.signal ?? undefined;
-  const internalTimeout = callerSignal ? undefined : AbortSignal.timeout(DEFAULT_REMOTE_TIMEOUT_MS);
+  const internalTimeout = AbortSignal.timeout(DEFAULT_REMOTE_TIMEOUT_MS);
+  const requestSignal = callerSignal
+    ? AbortSignal.any([callerSignal, internalTimeout])
+    : internalTimeout;
   const reqInit: RequestInit = {
+    ...init,
     credentials: init.credentials ?? 'same-origin',
-    ...(callerSignal ? init : { ...init, signal: internalTimeout }),
+    signal: requestSignal,
   };
 
   let res: Response;
   try {
     res = await fetch(url, withAndroidLoopbackAuth(url, reqInit));
   } catch (err) {
-    if (callerSignal && (callerSignal.aborted || isErrorNamed(err, 'AbortError'))) {
-      throw err;
-    }
-    const timedOut = Boolean(internalTimeout?.aborted) || isErrorNamed(err, 'TimeoutError');
-    if (timedOut) {
-      const method = (init.method ?? 'GET').toUpperCase();
-      const isReadOnlyRequest = method === 'GET' || method === 'HEAD';
-      return {
-        ok: false,
-        status: isReadOnlyRequest ? 408 : 0,
-        data: null,
-        errorCode: 'REQUEST_TIMEOUT',
-        errorMessage: internalTimeout
-          ? '请求超时（30s），请检查网络连接或网关状态后重试'
-          : '请求超时，请检查网络连接或网关状态后重试',
-      };
-    }
+    const classified = classifyAbortOrTimeout<T>(err, init, callerSignal, internalTimeout);
+    if (classified) return classified;
     return {
       ok: false,
       status: 0,
@@ -84,7 +104,14 @@ export async function fetchRemoteJson<T>(
       ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     };
   }
-  const raw = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  let raw: Record<string, unknown> | null;
+  try {
+    raw = (await res.json()) as Record<string, unknown> | null;
+  } catch (err) {
+    const classified = classifyAbortOrTimeout<T>(err, init, callerSignal, internalTimeout, retryAfterMs);
+    if (classified) return classified;
+    raw = null;
+  }
   if (!raw) {
     return {
       ok: false,

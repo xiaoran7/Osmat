@@ -161,9 +161,9 @@ export class OsmatHubStore {
 
   constructor(private readonly persistence?: OsmatDiskPersistence) {
     if (this.persistence) {
-      this.persistence.bindSnapshotProvider(() => this.toSnapshot());
       const restored = this.persistence.loadSnapshot();
       if (restored) this.applySnapshot(restored);
+      this.persistence.bindSnapshotProvider(() => this.toSnapshot());
     }
   }
 

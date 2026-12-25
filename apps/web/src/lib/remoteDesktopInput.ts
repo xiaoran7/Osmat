@@ -12,9 +12,40 @@ export type TouchGestureMode = 'scroll' | 'direct' | 'trackpad';
 export type RemoteQualityPreset = 'smooth' | 'hd';
 
 const BARE_MODIFIER_KEYS = new Set(['Control', 'Shift', 'Alt', 'Meta']);
+const IGNORED_COMPOSITION_KEYS = new Set(['Unidentified', 'Process', 'Dead', 'AltGraph']);
+const RUNNER_SUPPORTED_KEYS = new Set([
+  'Enter',
+  'Backspace',
+  'Tab',
+  'Escape',
+  'Esc',
+  'Delete',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+  'Space',
+  ' ',
+]);
+const RUNNER_FKEY_RE = /^F(?:[1-9]|1[0-2])$/;
+const RUNNER_CODE_KEY_RE = /^Key[A-Z]$/;
+const RUNNER_CODE_DIGIT_RE = /^Digit[0-9]$/;
+const RUNNER_ASCII_ALNUM_RE = /^[A-Za-z0-9]$/;
 
 export function isBareModifierKey(key: string): boolean {
   return BARE_MODIFIER_KEYS.has(key);
+}
+
+function isRunnerSupportedKey(key: string, code: string): boolean {
+  if (RUNNER_SUPPORTED_KEYS.has(key)) return true;
+  const trimmedCode = code.trim();
+  if (RUNNER_FKEY_RE.test(key) || RUNNER_FKEY_RE.test(trimmedCode)) return true;
+  if (RUNNER_CODE_KEY_RE.test(trimmedCode) || RUNNER_CODE_DIGIT_RE.test(trimmedCode)) return true;
+  return RUNNER_ASCII_ALNUM_RE.test(key);
 }
 
 export interface CanvasKeyEventLike {
@@ -25,6 +56,7 @@ export interface CanvasKeyEventLike {
   shiftKey: boolean;
   metaKey: boolean;
   isComposing?: boolean;
+  keyCode?: number;
 }
 
 export function isCanvasFocusReleaseShortcut(event: CanvasKeyEventLike): boolean {
@@ -34,17 +66,27 @@ export function isCanvasFocusReleaseShortcut(event: CanvasKeyEventLike): boolean
     event.altKey &&
     !event.shiftKey &&
     !event.metaKey &&
-    !event.isComposing
+    !event.isComposing &&
+    event.keyCode !== 229
   );
 }
 
 export function buildCanvasKeyInputPayload(event: CanvasKeyEventLike): RunnerDesktopInputPayload | null {
-  if (!event.key || event.key === 'Unidentified' || event.isComposing || isBareModifierKey(event.key)) {
+  if (
+    !event.key ||
+    event.isComposing ||
+    event.keyCode === 229 ||
+    IGNORED_COMPOSITION_KEYS.has(event.key) ||
+    isBareModifierKey(event.key)
+  ) {
     return null;
   }
   const isPrintable = event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey;
   if (isPrintable) {
     return { kind: 'text', text: event.key };
+  }
+  if (!isRunnerSupportedKey(event.key, event.code)) {
+    return null;
   }
   return {
     kind: 'key',

@@ -10,7 +10,7 @@ import {
   extractSnapshotItemsArray, finalAnswerTurn, hasTranscriptContent, historyFetchWindow, resolveAutoPreviewPlan,
   resolveEffectiveBindingStateAtMs, shouldRejectRegressiveBackgroundSnapshot, type AutoPreviewPlan, type HistoryItem,
 } from './agentHubDiff';
-import { isToolItemPayload } from './agentHubSnapshotGuard';
+import { hasLoadedSnapshot, isToolItemPayload } from './agentHubSnapshotGuard';
 import { sameEventValue } from './agentHubEventCompare';
 import { cachePreparedTranscript, peekRemoteSession, type CachedRemoteSessionEntry } from './agentHubPreload';
 import type { ActiveRemoteTarget } from './useAgentHubActions';
@@ -142,7 +142,8 @@ export function resolveFailedHistoryRetry(
 ): HistoryRetryDecision {
   if (!partialPageDisplayed && prev.key !== targetKey) return {};
   const retry = planHistoryRetry(prev, targetKey);
-  return retry ? { retry } : { outcome: 'failed' };
+  if (!retry) return { outcome: 'failed' };
+  return partialPageDisplayed ? { retry } : { retry, outcome: 'loading' };
 }
 
 export function resolveLoadedHistoryRetry(
@@ -698,7 +699,7 @@ export function mergeHistoryWithLiveEvents(
   const merged = mergeTranscriptEvents(history, live, cursorMeta.cursor);
   if (!truncatedReset && merged.length === 0 && hasTranscriptContent(live)) return null;
   const lastSnapshotIndex = merged.findLastIndex(event => extractSnapshotItemsArray(event));
-  if (lastSnapshotIndex < 0) return merged;
+  if (lastSnapshotIndex < 0) return !truncatedReset && hasLoadedSnapshot(live) ? null : merged;
   const lastSnapshot = merged[lastSnapshotIndex]!;
   const liveForCheck = lastSnapshotIndex === merged.length - 1
     ? live

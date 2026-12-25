@@ -565,6 +565,25 @@
   font-weight: 600;
 }
 
+.platform-confirm-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin: 0 0 12px;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--remote-muted);
+}
+
+.platform-confirm-id {
+  max-width: 100%;
+  color: var(--remote-ink);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
 .platform-confirm-dialog p {
   margin: 0 0 18px;
   font-size: 0.875rem;

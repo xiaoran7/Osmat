@@ -1,6 +1,6 @@
 #![cfg(windows)]
 //! Pure `windows-sys` Host System Telemetry & Runner-Tunneled Remote Desktop Control.
-//! Zero `windows` crate / WebView2 / tray dependencies so `--no-default-features` headless
+//! Zero WebView2 / tray dependencies so `--no-default-features` headless
 //! builds compile cleanly with full hardware telemetry, screen/window capture, and SendInput control.
 
 use base64::Engine as _;
@@ -10,7 +10,6 @@ use std::mem::size_of;
 use std::ptr::null_mut;
 use std::thread;
 use std::time::Duration;
-use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{FILETIME, HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
@@ -41,11 +40,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    IsIconic, IsWindow, IsWindowVisible, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SetForegroundWindow,
-    ShowWindow,
+    EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
+    SetForegroundWindow, ShowWindow,
 };
+use windows_sys::core::BOOL;
 
 const CF_UNICODETEXT_FMT: u32 = 13;
 const PW_RENDERFULLCONTENT: u32 = 2;
@@ -135,20 +135,40 @@ pub(crate) fn collect_windows_system_status() -> Value {
         "ProcessorNameString",
     )
     .unwrap_or_else(|| "Windows Processor".to_string());
-    let logical_cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let logical_cores = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
 
     let cpu_pct = unsafe {
         let (mut i1, mut k1, mut u1) = (
-            FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
-            FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
-            FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
+            FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            },
+            FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            },
+            FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            },
         );
         if GetSystemTimes(&mut i1, &mut k1, &mut u1) != 0 {
             thread::sleep(Duration::from_millis(160));
             let (mut i2, mut k2, mut u2) = (
-                FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
-                FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
-                FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
+                FILETIME {
+                    dwLowDateTime: 0,
+                    dwHighDateTime: 0,
+                },
+                FILETIME {
+                    dwLowDateTime: 0,
+                    dwHighDateTime: 0,
+                },
+                FILETIME {
+                    dwLowDateTime: 0,
+                    dwHighDateTime: 0,
+                },
             );
             if GetSystemTimes(&mut i2, &mut k2, &mut u2) != 0 {
                 let di = filetime_u64(i2).saturating_sub(filetime_u64(i1));
@@ -157,7 +177,10 @@ pub(crate) fn collect_windows_system_status() -> Value {
                 let total = dk.saturating_add(du);
                 if total > 0 {
                     let busy = total.saturating_sub(di);
-                    ((busy as f64 / total as f64) * 1000.0).clamp(0.0, 1000.0).round() / 10.0
+                    ((busy as f64 / total as f64) * 1000.0)
+                        .clamp(0.0, 1000.0)
+                        .round()
+                        / 10.0
                 } else {
                     0.0
                 }
@@ -388,7 +411,9 @@ fn list_visible_windows() -> Vec<Value> {
             if copied <= 0 {
                 return 1;
             }
-            let title = String::from_utf16_lossy(&buf[..copied as usize]).trim().to_string();
+            let title = String::from_utf16_lossy(&buf[..copied as usize])
+                .trim()
+                .to_string();
             if title.is_empty() || title == "Program Manager" {
                 return 1;
             }
@@ -504,7 +529,8 @@ fn capture_frame_jpeg(
             w_bmi.bmiHeader.biBitCount = 32;
             w_bmi.bmiHeader.biCompression = BI_RGB;
             let mut w_bits: *mut c_void = null_mut();
-            let w_dib = CreateDIBSection(win_dc, &w_bmi, DIB_RGB_COLORS, &mut w_bits, null_mut(), 0);
+            let w_dib =
+                CreateDIBSection(win_dc, &w_bmi, DIB_RGB_COLORS, &mut w_bits, null_mut(), 0);
             if !win_dc.is_null() && !w_dib.is_null() {
                 let w_old = SelectObject(win_dc, w_dib);
                 let mut printed = PrintWindow(hwnd, win_dc, PW_RENDERFULLCONTENT) != 0;
@@ -513,17 +539,35 @@ fn capture_frame_jpeg(
                 }
                 SetStretchBltMode(dst_dc, HALFTONE);
                 let res = if printed {
-                    StretchBlt(dst_dc, 0, 0, dst_w, dst_h, win_dc, 0, 0, src_w, src_h, SRCCOPY) != 0
+                    StretchBlt(
+                        dst_dc, 0, 0, dst_w, dst_h, win_dc, 0, 0, src_w, src_h, SRCCOPY,
+                    ) != 0
                 } else {
-                    StretchBlt(dst_dc, 0, 0, dst_w, dst_h, screen_dc, src_x, src_y, src_w, src_h, SRCCOPY | CAPTUREBLT) != 0
+                    StretchBlt(
+                        dst_dc,
+                        0,
+                        0,
+                        dst_w,
+                        dst_h,
+                        screen_dc,
+                        src_x,
+                        src_y,
+                        src_w,
+                        src_h,
+                        SRCCOPY | CAPTUREBLT,
+                    ) != 0
                 };
                 SelectObject(win_dc, w_old);
                 DeleteObject(w_dib);
                 DeleteDC(win_dc);
                 res
             } else {
-                if !w_dib.is_null() { DeleteObject(w_dib); }
-                if !win_dc.is_null() { DeleteDC(win_dc); }
+                if !w_dib.is_null() {
+                    DeleteObject(w_dib);
+                }
+                if !win_dc.is_null() {
+                    DeleteDC(win_dc);
+                }
                 false
             }
         } else {
@@ -571,7 +615,12 @@ fn capture_frame_jpeg(
             let mut jpeg_buf: Vec<u8> = Vec::with_capacity(65_536);
             let encoder = jpeg_encoder::Encoder::new(&mut jpeg_buf, quality);
             encoder
-                .encode(&rgb, dst_w as u16, dst_h as u16, jpeg_encoder::ColorType::Rgb)
+                .encode(
+                    &rgb,
+                    dst_w as u16,
+                    dst_h as u16,
+                    jpeg_encoder::ColorType::Rgb,
+                )
                 .map_err(|e| format!("jpeg_encode_failed:{e}"))?;
             let data_b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_buf);
             Ok(json!({
@@ -599,6 +648,7 @@ fn capture_frame_jpeg(
 
 #[path = "host_desktop_input.rs"]
 mod input;
+pub(super) use input::{check_window, release_button};
 
 fn mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: u32) -> INPUT {
     INPUT {

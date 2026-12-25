@@ -24,7 +24,7 @@ import {
   splitSymbolQueryTokens,
 } from './code-outline.js';
 import { checkNoSleepPollingCommand } from './omo-guards.js';
-import { globToRegExp } from './production-tool-schemas.js';
+import { globToRegExp, normalizeSearchSubPath } from './production-tool-schemas.js';
 import { dispatchSkillTool } from './skill-tools.js';
 
 export {
@@ -34,6 +34,7 @@ export {
   buildToolSearchSchema,
   buildUnifiedDiffPatch,
   globToRegExp,
+  normalizeSearchSubPath,
 } from './production-tool-schemas.js';
 
 /**
@@ -318,6 +319,10 @@ export async function dispatchDesktopTool(
   return { toolStatus: 'failed', isError: true, content: JSON.stringify({ ok: false, action: rawAct, driverAvailable: false, error: 'Windows desktop actuation driver is not attached in this runtime.' }) };
 }
 
+function abortedToolOutcome(toolName: string): ToolDispatchOutcome {
+  return { toolStatus: 'failed', isError: true, content: JSON.stringify({ ok: false, aborted: true, error: `${toolName} aborted.` }) };
+}
+
 export async function dispatchExtendedProductionTool(params: {
   call: WireToolCall;
   decision: HarnessDecision;
@@ -333,15 +338,18 @@ export async function dispatchExtendedProductionTool(params: {
 
   if (call.name === 'glob_files') {
     const pattern = String(input.pattern ?? '**/*').trim() || '**/*';
-    const subPath = typeof input.subPath === 'string' && input.subPath.trim() ? input.subPath.trim() : undefined;
+    const cleanSub = typeof input.subPath === 'string' ? normalizeSearchSubPath(input.subPath) : '';
+    const subPath = cleanSub || undefined;
     if (hostHandlers?.globFiles) {
       const hostRes = await hostHandlers.globFiles({ pattern, subPath, signal });
       const files = Array.isArray(hostRes) ? hostRes : hostRes.files;
       return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: true, pattern, count: files.length, files }) };
     }
+    if (signal?.aborted) return abortedToolOutcome('glob_files');
     const entries = await workspace.listFiles(subPath);
+    if (signal?.aborted) return abortedToolOutcome('glob_files');
     const re = globToRegExp(pattern);
-    const subPrefix = subPath ? `${subPath}/` : '';
+    const subPrefix = cleanSub ? `${cleanSub}/` : '';
     const matched: string[] = [];
     for (let i = 0; i < entries.length; i += 1) {
       const raw = entries[i]!.path;
@@ -359,7 +367,7 @@ export async function dispatchExtendedProductionTool(params: {
     const query = String(input.query ?? '');
     if (!query) return { toolStatus: 'failed', isError: true, content: 'grep_search requires a non-empty "query".' };
     const isRegex = Boolean(input.isRegex);
-    const subPath = typeof input.subPath === 'string' && input.subPath.trim() ? input.subPath.trim() : undefined;
+    const subPath = typeof input.subPath === 'string' ? normalizeSearchSubPath(input.subPath) || undefined : undefined;
     const maxResults = Math.max(1, Math.min(500, typeof input.maxResults === 'number' ? input.maxResults : 50));
 
     if (hostHandlers?.grepSearch) {
@@ -382,12 +390,15 @@ export async function dispatchExtendedProductionTool(params: {
       return { toolStatus: 'failed', isError: true, content: `Invalid regex "${query}": ${err instanceof Error ? err.message : String(err)}` };
     }
 
+    if (signal?.aborted) return abortedToolOutcome('grep_search');
     const files = await workspace.listFiles(subPath);
+    if (signal?.aborted) return abortedToolOutcome('grep_search');
     const matches: GrepSearchMatch[] = [];
     let truncated = false;
     const BATCH_SIZE = 16;
 
     for (let base = 0; base < files.length; base += BATCH_SIZE) {
+      if (signal?.aborted) return abortedToolOutcome('grep_search');
       if (matches.length >= maxResults) {
         truncated = true;
         break;
@@ -398,6 +409,7 @@ export async function dispatchExtendedProductionTool(params: {
           workspace.readFile({ path: file.path, offsetLine: 1, limitLines: 5000 }).then((readRes) => ({ file, readRes })),
         ),
       );
+      if (signal?.aborted) return abortedToolOutcome('grep_search');
       for (let r = 0; r < reads.length; r += 1) {
         if (matches.length >= maxResults) {
           truncated = true;
@@ -459,20 +471,24 @@ export async function dispatchExtendedProductionTool(params: {
   if (call.name === 'symbol_search') {
     const query = String(input.query ?? '').trim();
     if (!query) return { toolStatus: 'failed', isError: true, content: 'symbol_search requires a non-empty "query".' };
-    const subPath = typeof input.subPath === 'string' && input.subPath.trim() ? input.subPath.trim() : undefined;
+    const subPath = typeof input.subPath === 'string' ? normalizeSearchSubPath(input.subPath) || undefined : undefined;
     const maxResults = Math.max(1, Math.min(200, typeof input.maxResults === 'number' ? input.maxResults : 40));
     if (hostHandlers?.symbolSearch) {
-      const res = await hostHandlers.symbolSearch({ query, subPath, maxResults });
+      const res = await hostHandlers.symbolSearch({ query, subPath, maxResults, signal });
       return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(res) };
     }
+    if (signal?.aborted) return abortedToolOutcome('symbol_search');
     const lowerQ = query.toLowerCase();
     const queryTokens = splitSymbolQueryTokens(query);
     const files = await workspace.listFiles(subPath);
+    if (signal?.aborted) return abortedToolOutcome('symbol_search');
     const hits: SymbolSearchHit[] = [];
     let truncated = false;
     for (const f of files) {
+      if (signal?.aborted) return abortedToolOutcome('symbol_search');
       if (!isCodeOutlinePath(f.path)) continue;
       const readRes = await workspace.readFile({ path: f.path, offsetLine: 1, limitLines: 2500, withHashlines: false });
+      if (signal?.aborted) return abortedToolOutcome('symbol_search');
       if (!readRes.ok) continue;
       if (!matchesSymbolQueryPrefilter(readRes.content, queryTokens)) continue;
       for (const sym of extractRegexCodeOutline(f.path, readRes.content).symbols) {
@@ -693,7 +709,7 @@ export async function dispatchExtendedProductionTool(params: {
       content: typeof input.content === 'string' ? input.content : undefined,
       oldText: typeof input.oldText === 'string' ? input.oldText : undefined,
     });
-    if (res.ok && action !== 'read') hostHandlers?.onMemoryMutated?.(res.state);
+    if (res.ok && action !== 'read') hostHandlers?.onMemoryMutated?.(res.state, res.target);
     const { state, entries, ...receipt } = res;
     const query = String(input.query ?? '').toLowerCase().trim();
     const result = action === 'read'
