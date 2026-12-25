@@ -6,9 +6,23 @@
  * Author: Tanner
  */
 import type { AgentHubSidebarSubItem, SessionLiveStatus } from './agenthubSessionTree';
+import type { RemoteRunnerInfo } from './agenthubRemoteClient';
+import { uniqueRunnerDevices } from './agenthubRunnerLabels';
 import { canonicalSubagentLookupKeys, subItemMatchesQuery } from './agenthubSubagentTree';
 import { conversationSelectionKey, type Conversation } from './conversationList';
 import type { ActiveRemoteTarget } from '../state/useAgentHubActions';
+
+export function sortSidebarRunners(
+  runners: readonly RemoteRunnerInfo[],
+  verifiedLocalRunnerId: string | null | undefined,
+): RemoteRunnerInfo[] {
+  return uniqueRunnerDevices(runners, verifiedLocalRunnerId)
+    .map((runner) => (runner.localDirect && runner.id !== verifiedLocalRunnerId ? { ...runner, localDirect: false } : runner))
+    .sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return (a.deviceName || a.id).localeCompare(b.deviceName || b.id);
+    });
+}
 
 function isStatusEqual(a: SessionLiveStatus, b: SessionLiveStatus): boolean {
   return a.dotClass === b.dotClass && a.badgeKind === b.badgeKind && a.badgeLabel === b.badgeLabel;
@@ -138,6 +152,38 @@ export interface SidebarRowRenderContext {
   batchSelectedKeys: ReadonlySet<string>;
   expandedOverrides: ReadonlyMap<string, boolean>;
   renamingId: string | null;
+}
+
+export function buildSidebarRowRenderContext(params: {
+  activeTarget: ActiveRemoteTarget | null;
+  activeSessionId: string;
+  activeSessionProviderId?: string;
+  activeSessionAgent?: string;
+  searchQuery: string;
+  hasActiveRetry: boolean;
+  batchMode: boolean;
+  batchSelectedKeys: ReadonlySet<string>;
+  expandedOverrides: ReadonlyMap<string, boolean>;
+  renamingId: string | null;
+}): SidebarRowRenderContext {
+  return {
+    activeTarget: params.activeTarget,
+    activeSessionId: params.activeSessionId,
+    activeProviderKey: params.activeSessionProviderId?.toLowerCase(),
+    activeCanonicalKeys: params.activeTarget && params.activeSessionProviderId
+      ? new Set(canonicalSubagentLookupKeys(
+          params.activeTarget.runnerId,
+          params.activeSessionProviderId,
+          params.activeSessionAgent,
+        ))
+      : null,
+    searchLower: params.searchQuery.trim().toLowerCase(),
+    hasActiveRetry: params.hasActiveRetry,
+    batchMode: params.batchMode,
+    batchSelectedKeys: params.batchSelectedKeys,
+    expandedOverrides: params.expandedOverrides,
+    renamingId: params.renamingId,
+  };
 }
 
 export function resolveSidebarRowRenderState(

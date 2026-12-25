@@ -28,6 +28,7 @@ export interface SidebarProductSlice {
   activeSessionId: string;
   sessionFilter: SessionFilterKind;
   sessionSearchQuery: string;
+  gatewayBaseUrl?: string;
   connectionMode: ConnectionRuntimeMode;
   streamingSessionId?: string;
   pendingApproval: PendingRuntimeApproval | null;
@@ -74,6 +75,7 @@ export function extractSidebarProductSlice(store: OsmatProductStore): SidebarPro
     activeSessionId: store.activeSessionId ?? '',
     sessionFilter: store.sessionFilter ?? 'all',
     sessionSearchQuery: store.sessionSearchQuery ?? '',
+    gatewayBaseUrl: store.gatewayBaseUrl,
     connectionMode: store.connectionMode ?? 'browser-local',
     streamingSessionId: store.streamingRun?.sessionId,
     pendingApproval: store.pendingApproval ?? null,
@@ -173,6 +175,7 @@ export function useSidebarStoreSlice(
   const activeSessionId = store.activeSessionId ?? '';
   const sessionFilter = store.sessionFilter ?? 'all';
   const sessionSearchQuery = store.sessionSearchQuery ?? '';
+  const gatewayBaseUrl = store.gatewayBaseUrl;
   const connectionMode = store.connectionMode ?? 'browser-local';
   const streamingSessionId = store.streamingRun?.sessionId;
   const pendingApproval = store.pendingApproval ?? null;
@@ -187,6 +190,7 @@ export function useSidebarStoreSlice(
       activeSessionId,
       sessionFilter,
       sessionSearchQuery,
+      gatewayBaseUrl,
       connectionMode,
       streamingSessionId,
       pendingApproval,
@@ -201,6 +205,7 @@ export function useSidebarStoreSlice(
       activeSessionId,
       sessionFilter,
       sessionSearchQuery,
+      gatewayBaseUrl,
       connectionMode,
       streamingSessionId,
       pendingApproval,

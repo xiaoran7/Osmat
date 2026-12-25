@@ -62,6 +62,7 @@ import {
 import { getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './bootstrapSwrCache';
 import { fetchProductSkills } from './productSkillsApi';
 import { createBranchSwitcher, type BranchSwitcherHooks } from './productBranchSwitcher';
+import { captureGatewayScopeGuard } from './productGatewaySwitch';
 import { createProductSkillMutations } from './productSkillMutations';
 import { useProductCommandsState } from './productCommandsApi';
 import { pruneCachedSessionEntries, recordHydratedSession } from './productSessionTree';
@@ -389,6 +390,7 @@ export function useProductStoreAux(params: {
   workspaceExplicitlyClearedRef?: MutableRefObject<boolean>;
   setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
   activeSessionIdRef: MutableRefObject<string>;
+  gatewayScopeSeqRef?: MutableRefObject<number>;
   setCompiledPrompt?: Dispatch<SetStateAction<CompiledSystemPrompt | null>>;
   refreshCompiledPromptRef?: MutableRefObject<(invalidate?: boolean, overrideLeafId?: string | null) => Promise<void>>;
   setHostCapabilities: Dispatch<SetStateAction<ProductHostCapabilities>>;
@@ -397,7 +399,7 @@ export function useProductStoreAux(params: {
 }) {
   const {
     connectionMode, bootstrapSeq = 0, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
-    setSessions, activeSessionIdRef, setCompiledPrompt, refreshCompiledPromptRef,
+    setSessions, activeSessionIdRef, gatewayScopeSeqRef, setCompiledPrompt, refreshCompiledPromptRef,
     setHostCapabilities, addQuote, pushToast,
   } = params;
 
@@ -408,8 +410,9 @@ export function useProductStoreAux(params: {
         activeSessionIdRef,
         setCompiledPrompt,
         refreshCompiledPrompt: (invalidate, overrideLeafId) => refreshCompiledPromptRef?.current(invalidate, overrideLeafId),
+        captureGatewayScopeGuard: () => captureGatewayScopeGuard(gatewayScopeSeqRef),
       }),
-    [setSessions, pushToast, activeSessionIdRef, setCompiledPrompt, refreshCompiledPromptRef],
+    [setSessions, pushToast, activeSessionIdRef, setCompiledPrompt, refreshCompiledPromptRef, gatewayScopeSeqRef],
   );
   const [workspaces, setWorkspaces] = useState<WorkspaceDirectoryEntry[]>([]);
   const [memory, setMemory] = useState<DeclarativeMemoryState>(EMPTY_DECLARATIVE_MEMORY);

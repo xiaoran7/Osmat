@@ -236,6 +236,7 @@ function makeBaseStores(sessions: RemoteSessionInfo[], runners: RemoteRunnerInfo
     loading: false,
     hydratingRunnerIds: new Set<string>(),
     error: '',
+    gatewayPhase: 'live',
     streamState: 'connected',
     runners,
     onlineRunners: runners,
