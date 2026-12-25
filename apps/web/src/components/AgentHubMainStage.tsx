@@ -328,6 +328,9 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const handleDismissOptimistic = useCallback((optId: string) => {
     latestActionRef.current.agentHub.dismissOptimisticPrompt(optId);
   }, []);
+  const handleQuote = useCallback((label: string, text: string) => {
+    composerDraftHandoffRef.current?.addQuote?.(label, text);
+  }, []);
 
   const runnerLabel = resolvedRunner?.deviceName || session.runnerId;
   const sameDevice = resolvedRunner?.id === session.runnerId && resolvedRunner.localDirect && typeof window !== 'undefined' &&
@@ -579,6 +582,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                               showReasoning={showReasoning}
                               showToolActivity={showToolActivity}
                               isTurnActive={isLastTurn && isRemoteRunning && block === lastBlock}
+                              onQuote={handleQuote}
                             />
                           );
                         }
@@ -619,6 +623,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                             retryPayload={retry}
                             onRetryPrompt={retry ? handleRetryPrompt : undefined}
                             retryDisabled={meta?.optimisticStatus ? retryBlocked : !canDeliverNow}
+                            onQuote={handleQuote}
                           />
                         );
                       })}

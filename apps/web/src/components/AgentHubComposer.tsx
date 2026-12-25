@@ -121,6 +121,7 @@ export interface AgentHubComposerProps {
   queuedPrompt: string;
   queuedAttachmentCount?: number;
   attachments: RemoteAttachmentPayload[];
+  hasQuotes?: boolean;
   setAttachments: Dispatch<SetStateAction<RemoteAttachmentPayload[]>>;
   onPromptDraftChange: (next: string) => void;
   onSubmitPrompt: (payload: AgentHubComposerSubmitPayload, queue?: boolean) => Promise<void>;
@@ -285,6 +286,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   queuedPrompt,
   queuedAttachmentCount = 0,
   attachments = [],
+  hasQuotes = false,
   setAttachments,
   onPromptDraftChange,
   onSubmitPrompt,
@@ -508,12 +510,12 @@ export const AgentHubComposer = memo(function AgentHubComposer({
       return;
     }
     const text = promptDraft.trim();
-    if (!text && attachments.length === 0) return;
+    if (!text && attachments.length === 0 && !hasQuotes) return;
     if (isGoalDraft && attachments.length) {
       onToast?.(isEn ? 'Send images in a separate message.' : '图片请单独发送');
       return;
     }
-    const prompt = text || (isEn ? 'Inspect the attached file(s).' : '请查看附件内容。');
+    const prompt = text || (hasQuotes ? '' : (isEn ? 'Inspect the attached file(s).' : '请查看附件内容。'));
     const resolvedModel = selectedModel || (session.agent === 'codex' ? session.model : undefined);
     const resolvedEffort = effectiveEffort || undefined;
     const wireAttachments = attachments.length > 0 ? attachments : undefined;
@@ -568,7 +570,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
     }
   };
 
-  const canSend = Boolean(promptDraft.trim() || attachments.length > 0);
+  const canSend = Boolean(promptDraft.trim() || attachments.length > 0 || hasQuotes);
   const canInterruptTurn =
     !controlPending &&
     session.executionState !== 'releasing_control' &&

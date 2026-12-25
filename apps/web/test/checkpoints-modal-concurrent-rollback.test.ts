@@ -137,6 +137,7 @@ vi.mock('../src/i18n/messages', async (importOriginal) => {
   };
 });
 
+import { CheckpointRollbackButton, type CheckpointRollbackButtonProps } from '../src/components/CheckpointRollbackControl';
 import { CheckpointsModal } from '../src/components/CommandPaletteAndCheckpoints';
 import type { OsmatProductStore } from '../src/types/product';
 
@@ -183,27 +184,39 @@ function extractText(node: ReactNode): string {
   return '';
 }
 
-function findRollbackButton(tree: ReactElement, checkpointId: string): {
-  disabled: boolean;
-  label: string;
-  onClick: () => void;
+function findRollbackControl(tree: ReactElement, checkpointId: string): {
+  props: CheckpointRollbackButtonProps;
+  buttons: Array<{ disabled: boolean; label: string; onClick: () => void }>;
 } {
   const sections = collectElements(tree).filter(
     (el) => el.type === 'section' && el.key === checkpointId,
   );
   expect(sections).toHaveLength(1);
-  const buttons = collectElements(sections[0]).filter((el) => el.type === 'button');
+  const controls = collectElements(sections[0]).filter((el) => el.type === CheckpointRollbackButton);
+  expect(controls).toHaveLength(1);
+  const props = controls[0].props as CheckpointRollbackButtonProps;
+  const rendered = CheckpointRollbackButton(props);
+  const buttons = collectElements(rendered)
+    .filter((el) => el.type === 'button')
+    .map((btn) => {
+      const bp = btn.props as { disabled?: boolean; onClick?: () => void; children?: ReactNode };
+      return {
+        disabled: Boolean(bp.disabled),
+        label: extractText(bp.children),
+        onClick: bp.onClick ?? (() => {}),
+      };
+    });
+  return { props, buttons };
+}
+
+function findRollbackButton(tree: ReactElement, checkpointId: string): {
+  disabled: boolean;
+  label: string;
+  onClick: () => void;
+} {
+  const { buttons } = findRollbackControl(tree, checkpointId);
   expect(buttons).toHaveLength(1);
-  const props = buttons[0].props as {
-    disabled?: boolean;
-    onClick?: () => void;
-    children?: ReactNode;
-  };
-  return {
-    disabled: Boolean(props.disabled),
-    label: extractText(props.children),
-    onClick: props.onClick!,
-  };
+  return buttons[0]!;
 }
 
 function makeCheckpoint(checkpointId: string, filePath: string): FileCheckpointRecord {
@@ -275,14 +288,31 @@ describe('CheckpointsModal concurrent rollback busy state', () => {
     expect(initialA.disabled).toBe(false);
     expect(initialB.disabled).toBe(false);
 
-    // Click cp-A twice rapidly before React re-renders; ref guard must block the duplicate.
+    // First click enters inline confirmation without invoking rollbackCheckpoint.
     initialA.onClick();
-    initialA.onClick();
+    expect(rollbackSpy).toHaveBeenCalledTimes(0);
+
+    const confirmATree = render();
+    const confirmAButtons = findRollbackControl(confirmATree, 'cp-A').buttons;
+    expect(confirmAButtons.map((b) => b.label)).toEqual(['Confirm', 'Cancel']);
+
+    // Cancel exits confirmation cleanly without invoking rollbackCheckpoint.
+    confirmAButtons[1]!.onClick();
+    const canceledTree = render();
+    expect(findRollbackButton(canceledTree, 'cp-A').label).toBe(t.checkpointsRollbackBtn);
+    expect(rollbackSpy).toHaveBeenCalledTimes(0);
+
+    // Re-enter confirmation for cp-A and click Confirm twice rapidly; ref guard must block duplicate.
+    findRollbackButton(canceledTree, 'cp-A').onClick();
+    const confirmA2 = findRollbackControl(render(), 'cp-A').buttons[0]!;
+    confirmA2.onClick();
+    confirmA2.onClick();
     expect(rollbackSpy).toHaveBeenCalledTimes(1);
     expect(rollbackSpy).toHaveBeenCalledWith('cp-A');
 
-    // Start cp-B concurrently while cp-A is still in flight.
-    initialB.onClick();
+    // Start cp-B concurrently via two-step confirmation while cp-A is still in flight.
+    findRollbackButton(render(), 'cp-B').onClick();
+    findRollbackControl(render(), 'cp-B').buttons[0]!.onClick();
     expect(rollbackSpy).toHaveBeenCalledTimes(2);
     expect(rollbackSpy).toHaveBeenNthCalledWith(2, 'cp-B');
 
@@ -298,8 +328,8 @@ describe('CheckpointsModal concurrent rollback busy state', () => {
     expect(idleC.disabled).toBe(false);
     expect(idleC.label).toBe(t.checkpointsRollbackBtn);
 
-    // Invoking cp-B's handler again while active must still be ignored.
-    busyB.onClick();
+    // Invoking cp-B's confirm handler again while active must still be ignored.
+    findRollbackControl(concurrentTree, 'cp-B').props.onConfirmRollback('cp-B');
     expect(rollbackSpy).toHaveBeenCalledTimes(2);
 
     // Resolve cp-A first: only cp-A re-enables; cp-B stays disabled until its own promise settles.
@@ -352,7 +382,9 @@ describe('CheckpointsModal concurrent rollback busy state', () => {
 
     const initialTree = render();
     findRollbackButton(initialTree, 'cp-A').onClick();
-    findRollbackButton(initialTree, 'cp-B').onClick();
+    findRollbackControl(render(), 'cp-A').buttons[0]!.onClick();
+    findRollbackButton(render(), 'cp-B').onClick();
+    findRollbackControl(render(), 'cp-B').buttons[0]!.onClick();
 
     const bothBusyTree = render();
     expect(findRollbackButton(bothBusyTree, 'cp-A').disabled).toBe(true);
@@ -370,8 +402,9 @@ describe('CheckpointsModal concurrent rollback busy state', () => {
     expect(pendingB.disabled).toBe(true);
     expect(pendingB.label).toBe(t.checkpointsRollingBack);
 
-    // Retry cp-A while cp-B is still pending.
+    // Retry cp-A via two-step confirmation while cp-B is still pending.
     retryableA.onClick();
+    findRollbackControl(render(), 'cp-A').buttons[0]!.onClick();
     expect(rollbackSpy).toHaveBeenCalledTimes(3);
 
     const retryTree = render();

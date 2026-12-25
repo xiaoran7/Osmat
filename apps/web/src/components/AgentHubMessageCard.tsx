@@ -13,7 +13,7 @@ import { getAgentBrandMeta } from '../lib/agenthubSessionTree';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
 import type { AgentHubComposerSubmitPayload } from './AgentHubComposer';
 import { AgentHubThinkingAccordion } from './AgentHubThinkingAccordion';
-import { IconCheck, IconCopy } from './Icons';
+import { IconCheck, IconCopy, IconQuote } from './Icons';
 import { MessageMoreMenu } from './TimelineMessageActions';
 import { copyTextUniversal, MarkdownView } from './MarkdownView';
 import { TurnDuration } from './LiveTurnProgress';
@@ -79,6 +79,7 @@ export interface AgentHubMessageCardProps {
   retryPayload?: AgentHubComposerSubmitPayload;
   onRetryPrompt?: (payload?: AgentHubComposerSubmitPayload) => void;
   retryDisabled?: boolean;
+  onQuote?: (label: string, text: string) => void;
 }
 
 export const AgentHubMessageCard = memo(function AgentHubMessageCard({
@@ -108,6 +109,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
   retryPayload,
   onRetryPrompt,
   retryDisabled = false,
+  onQuote,
 }: AgentHubMessageCardProps) {
   const [copied, setCopied] = useState(false);
   const copyCtrlRef = useRef<ReturnType<typeof createCopyFeedbackController> | null>(null);
@@ -209,6 +211,17 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
           onClick={handleCopy}
         >
           {copied ? <IconCheck size={15} /> : <IconCopy size={15} />}
+        </button>
+      ) : null}
+      {parsed.cleanText.trim() && onQuote ? (
+        <button
+          type="button"
+          className="ah-msg-copy-btn"
+          aria-label={isEn ? 'Quote reply' : '引用回复'}
+          title={isEn ? 'Quote' : '引用'}
+          onClick={() => onQuote(brand.label, parsed.cleanText.trim())}
+        >
+          <IconQuote size={15} />
         </button>
       ) : null}
       {onRetryPrompt ? (
