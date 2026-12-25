@@ -4,6 +4,8 @@ import java.io.File
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.Locale
 
 /**
@@ -16,6 +18,9 @@ internal object DovetGuards {
     const val STREAM_CHUNK_BYTES = 64 * 1024
 
     class DovetUrlException(val code: String, override val message: String) : IllegalArgumentException(message)
+
+    data class PullJailViolation(val status: Int, val code: String, val message: String)
+    data class SafePullTarget(val rootDir: File, val destFile: File)
 
     val ROOM_RE = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
     val SENDER_RE = Regex("^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
@@ -47,6 +52,7 @@ internal object DovetGuards {
         Regex("^(?:\\.npmrc|\\.pypirc|\\.netrc|_netrc|\\.git-credentials|kubeconfig)$", RegexOption.IGNORE_CASE),
         Regex("\\.(?:pem|key|p12|pfx|jks|keystore|kdbx|ppk|tfstate)$", RegexOption.IGNORE_CASE),
     )
+    private val FORBIDDEN_PULL_SEGMENTS = setOf(".git", ".ssh", ".osmat-data")
     private val SENSITIVE_SEGMENTS = setOf(
         ".git", ".ssh", ".osmat-data", "node_modules",
         ".aws", ".kube", ".gnupg", ".docker", ".codex", ".claude", ".gemini",
@@ -190,6 +196,101 @@ internal object DovetGuards {
 
     fun isWithinDir(root: File, target: File): Boolean =
         target == root || target.path.startsWith(root.path + File.separator)
+
+    fun isStrictlyWithinDir(root: File, target: File): Boolean =
+        target != root && target.path.startsWith(root.path + File.separator)
+
+    fun validatePullRelativePath(rawPath: String): PullJailViolation? {
+        if ('\u0000' in rawPath) {
+            return PullJailViolation(400, "DOVET_INVALID_DEST_PATH", "目标路径包含非法空字节。")
+        }
+        val cleanRel = rawPath.trim().replace('\\', '/').trimStart('/')
+        if (cleanRel.isEmpty()) {
+            return PullJailViolation(400, "DOVET_INVALID_DEST_PATH", "目标保存路径非法。")
+        }
+        val rawParts = cleanRel.split('/').filter { it.isNotEmpty() }
+        if (rawParts.isEmpty()) {
+            return PullJailViolation(400, "DOVET_INVALID_DEST_PATH", "目标保存路径非法。")
+        }
+        for (seg in rawParts) {
+            if (seg == ".." || seg == ".") {
+                return PullJailViolation(400, "DOVET_INVALID_DEST_PATH", "目标保存路径不允许包含相对目录段。")
+            }
+            if (':' in seg) {
+                return PullJailViolation(403, "DOVET_FORBIDDEN_PATH", "保存目标路径包含非法备用数据流标识符 (\":\") \"$seg\"。")
+            }
+            if (SHORT_83_SEGMENT_RE.containsMatchIn(seg)) {
+                return PullJailViolation(403, "DOVET_FORBIDDEN_PATH", "保存目标路径包含疑似 Windows 8.3 短文件名 \"$seg\"。")
+            }
+            val canon = seg.trim().trimEnd('.', ' ')
+            if (canon.isEmpty() || canon == "." || canon == "..") {
+                return PullJailViolation(400, "DOVET_INVALID_DEST_PATH", "目标保存路径包含非法尾随句点段。")
+            }
+            if (canon.lowercase(Locale.US) in FORBIDDEN_PULL_SEGMENTS) {
+                return PullJailViolation(403, "DOVET_FORBIDDEN_PATH", "禁止写入受保护目录 \"$canon\"。")
+            }
+        }
+        return null
+    }
+
+    fun resolveSafePullDestination(
+        workspaceRoot: File,
+        destPath: String?,
+        safeFileName: String,
+    ): Pair<SafePullTarget?, PullJailViolation?> {
+        val rawDest = if (destPath != null && destPath.trim().isNotEmpty()) {
+            destPath
+        } else {
+            ".dovet-inbox/$safeFileName"
+        }
+        validatePullRelativePath(rawDest)?.let { return null to it }
+        val cleanRel = rawDest.trim().replace('\\', '/').trimStart('/')
+
+        val rootPath = if (Files.exists(workspaceRoot.toPath())) {
+            workspaceRoot.toPath().toRealPath()
+        } else {
+            workspaceRoot.canonicalFile.toPath().normalize()
+        }
+        val destPathObj = rootPath.resolve(cleanRel).normalize()
+        val rootDir = rootPath.toFile()
+        val destFile = destPathObj.toFile()
+        if (!isStrictlyWithinDir(rootDir, destFile) || !destPathObj.startsWith(rootPath) || destPathObj == rootPath) {
+            return null to PullJailViolation(403, "DOVET_PATH_OUTSIDE_WORKSPACE", "保存路径超出工作区目录边界。")
+        }
+        val relNormalized = rootPath.relativize(destPathObj).toString().replace('\\', '/')
+        validatePullRelativePath(relNormalized)?.let { return null to it }
+
+        if (Files.isSymbolicLink(destPathObj)) {
+            return null to PullJailViolation(403, "DOVET_SYMLINK_ESCAPE", "目标路径为符号链接，已拒绝覆盖写入。")
+        }
+        if (Files.isDirectory(destPathObj, LinkOption.NOFOLLOW_LINKS)) {
+            return null to PullJailViolation(400, "DOVET_INVALID_DEST_PATH", "目标保存路径是目录而非文件。")
+        }
+
+        // Walk ancestors from dest parent up to rootPath before mkdirs() to block dangling or escaping symlink parents.
+        var probe = destPathObj.parent
+        var closestExisting: java.nio.file.Path? = null
+        while (probe != null && probe != rootPath) {
+            if (Files.isSymbolicLink(probe)) {
+                return null to PullJailViolation(403, "DOVET_SYMLINK_ESCAPE", "目标父目录包含符号链接，已拦截。")
+            }
+            if (closestExisting == null && Files.exists(probe, LinkOption.NOFOLLOW_LINKS)) {
+                closestExisting = probe
+            }
+            probe = probe.parent
+        }
+        if (closestExisting != null) {
+            val realAncestor = closestExisting.toRealPath()
+            if (!realAncestor.startsWith(rootPath)) {
+                return null to PullJailViolation(403, "DOVET_SYMLINK_ESCAPE", "目标父目录符号链接指向工作区外部，已拦截。")
+            }
+            if (realAncestor != rootPath) {
+                val relAncestor = rootPath.relativize(realAncestor).toString().replace('\\', '/')
+                validatePullRelativePath(relAncestor)?.let { return null to it }
+            }
+        }
+        return SafePullTarget(rootDir = rootDir, destFile = destFile) to null
+    }
 
     fun decodeHtmlText(raw: String): String = raw
         .replace("\r\n", "\n")

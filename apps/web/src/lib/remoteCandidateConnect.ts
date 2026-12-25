@@ -22,6 +22,9 @@ import {
   UNKNOWN_OUTCOME_MESSAGE,
   type RemoteCommandRetryDecision,
 } from './remoteCommandRetry';
+import { migrateCachedRemoteSessionEvents } from '../state/agentHubPreload';
+import { buildSessionDraftScopeKey, type DraftScopeIdentity } from '../state/useSharedDraft';
+import { migrateSessionDraft } from '../utils/experienceContinuity';
 
 export function createOptimisticCandidateSession(
   runner: RemoteRunnerInfo,
@@ -93,6 +96,10 @@ export function buildResolvedCandidateSession(params: {
     (typeof receiptBinding?.hub_session_id === 'string' && receiptBinding.hub_session_id) ||
     (typeof responseHubSessionId === 'string' && responseHubSessionId) ||
     targetHubId;
+  const currentTurnId =
+    receiptBinding && (typeof receiptBinding.current_turn_id === 'string' || receiptBinding.current_turn_id === null)
+      ? receiptBinding.current_turn_id
+      : initial.currentTurnId;
   return {
     authoritativeHubId,
     resolvedSession: {
@@ -101,8 +108,34 @@ export function buildResolvedCandidateSession(params: {
       workspacePath: resolveWireWorkspaceId(receiptBinding?.workspace_path || cand.workspacePath, runner),
       executionState: receiptBinding?.execution_state || cand.executionState || 'idle',
       controlConnected: Boolean(receiptBinding?.control_connected),
+      ...(currentTurnId !== undefined ? { currentTurnId } : {}),
     },
   };
+}
+
+export function migrateRemoteHubIdentityState(params: {
+  runnerId: string;
+  fromHubSessionId: string;
+  toHubSessionId: string;
+  draftScope?: DraftScopeIdentity;
+  flushDraft?: () => void;
+  migrateAttachments?: (
+    fromTarget: { runnerId: string; hubSessionId: string },
+    toTarget: { runnerId: string; hubSessionId: string },
+  ) => void;
+}): boolean {
+  const { runnerId, fromHubSessionId, toHubSessionId, draftScope, flushDraft, migrateAttachments } = params;
+  if (!fromHubSessionId || !toHubSessionId || fromHubSessionId === toHubSessionId) return false;
+  migrateCachedRemoteSessionEvents(runnerId, fromHubSessionId, toHubSessionId);
+  flushDraft?.();
+  const draftKey = (id: string) =>
+    draftScope ? buildSessionDraftScopeKey({ runnerId, hubSessionId: id }, draftScope) : `ah:${runnerId}::${id}`;
+  migrateSessionDraft(draftKey(fromHubSessionId), draftKey(toHubSessionId));
+  migrateAttachments?.(
+    { runnerId, hubSessionId: fromHubSessionId },
+    { runnerId, hubSessionId: toHubSessionId },
+  );
+  return true;
 }
 
 export async function reconcileUnknownCandidateConnect(params: {

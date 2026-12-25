@@ -36,7 +36,7 @@ export function computeAgentHubAccountIdentity(
   }
   const authIdentity = settings.agentHubAuthFingerprint || settings.agentHubTokenMasked || '';
   const parts: unknown[] = [
-    settings.agentHubBaseUrl?.trim().replace(/\/+$/, ''),
+    normalizeDraftEndpoint(settings.agentHubBaseUrl),
     !!settings.hasAgentHubAuth,
     authIdentity,
   ];
@@ -50,7 +50,8 @@ export function computeAgentHubEndpoint(
   settings: AgentHubEndpointSettings,
   tenant?: AgentHubTenantScope,
 ): Endpoint {
-  const hub = computeDeterministicPrefixHash((settings.gatewayBaseUrl ?? getStoredGatewayBaseUrl()).trim());
+  const rawGateway = settings.gatewayBaseUrl?.trim() || getStoredGatewayBaseUrl();
+  const hub = computeDeterministicPrefixHash(normalizeDraftEndpoint(rawGateway));
   const account = computeAgentHubAccountIdentity(settings, tenant);
   return { hub, account };
 }

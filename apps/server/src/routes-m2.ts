@@ -13,7 +13,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isAbsolute, relative, resolve } from 'node:path';
 import type { WorkspaceOperations } from '@osmat/protocol';
 import type { DesktopNativeBridge } from './desktop-bridge.js';
-import { probeControl } from './control-entry.js';
+import { probeControl, type ControlProbeResult } from './control-entry.js';
 import type { LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
 import type { OsmatHubStore } from './store.js';
@@ -22,6 +22,7 @@ export interface OsmatM2RouteOptions {
   desktopBridge: DesktopNativeBridge;
   workspace: WorkspaceOperations;
   localRunnerDirect: Pick<LocalOsmatRunnerDirectClient, 'codexControlStatus'>;
+  probeControl?: () => Promise<ControlProbeResult>;
 }
 
 function parsePositiveHwnd(raw: unknown): number | null {
@@ -74,8 +75,9 @@ export async function handleOsmatM2Route(
   const { desktopBridge, workspace } = options;
 
   if (req.method === 'POST' && pathname === '/v1/desktop/control-status') {
+    const runProbeControl = options.probeControl ?? probeControl;
     const [components, session] = await Promise.all([
-      probeControl().catch(() => ({ ok: false, error: '本机控制组件自检失败，请重试。' })),
+      runProbeControl().catch(() => ({ ok: false, error: '本机控制组件自检失败，请重试。' })),
       options.localRunnerDirect.codexControlStatus(
         reqUrl.searchParams.get('runnerId'), reqUrl.searchParams.get('hubSessionId'),
       ).catch(() => ({ state: 'unavailable' })),

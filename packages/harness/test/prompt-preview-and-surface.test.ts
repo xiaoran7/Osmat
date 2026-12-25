@@ -105,12 +105,18 @@ describe('@osmat/harness — Branch Tool Surface & Read-Only Prompt Cache Previe
     expect(peekHit.fromCache).toBe(true);
     expect(peekHit.prompt?.configurationHash).toBe(live.prompt.configurationHash);
 
-    // gitDirtyCount remains part of unified configurationHash
+    // gitDirtyCount is epoch-frozen and excluded from configurationHash; gitBranch still changes the hash
     const dirtyPeek = peekSessionPromptCache(cache, 'sess-ro', {
       ...baseParams,
       capabilities: { ...baseParams.capabilities, gitDirtyCount: 5 },
     });
-    expect(dirtyPeek.fromCache).toBe(false);
+    expect(dirtyPeek.fromCache).toBe(true);
+    expect(dirtyPeek.prompt?.configurationHash).toBe(live.prompt.configurationHash);
+    const branchPeek = peekSessionPromptCache(cache, 'sess-ro', {
+      ...baseParams,
+      capabilities: { ...baseParams.capabilities, gitBranch: 'feature/cache-check' },
+    });
+    expect(branchPeek.fromCache).toBe(false);
 
     const overrideDecision = routeTaskAndModel(CLAUDE_MODEL, analyzeTaskPrompt('Inspect workspace'), DIY, 'omo-guarded');
     const overridePreview = previewSessionPrompt(cache, 'sess-ro', {
