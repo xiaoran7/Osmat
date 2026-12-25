@@ -10,7 +10,24 @@
 
 - **退出清理门控**：`apps/desktop-win/src-tauri/src/lib.rs` 新增 `QUIT_CLEANUP_DONE` 原子门控并与 `window_lifecycle::decide_exit_requested` 协同，确保 `release_main_webview` 触发 `win.destroy()` 后 `RunEvent::ExitRequested` 持续拦截提前退出，直到注销电源监听、停止 `osmat-runner` 与本地 Hub 优雅停机完成后再退出进程。
 - **开机自启注册表校验**：`apps/desktop-win/src-tauri/src/desktop_actions.rs` 的 `get_launch_at_login` 改为读取并解码 `REG_SZ` UTF-16 命令、校验格式与可执行文件在磁盘上真实存在；`set_launch_at_login` 启用时改用 `RegCreateKeyExW` 自动创建缺失的 `HKCU\...\Run` 子键，关闭时仅对成功或 `ERROR_FILE_NOT_FOUND` 返回 `Ok(false)`，其余注册表错误如实上抛。
-- **控制 CLI 路径大小写与孤儿目录清理**：`apps/desktop-win/crates/osmat-runner/src/control_cli.rs` 在 Windows 上按大小写不敏感与分隔符归一化匹配 `root`/`dir`/`command`/`args[0]`，避免误将 Osmat 自管 MCP 项判为 `External`；`apply` 改为清扫除当前活跃目录外的所有孤儿 `cli-*` 运行目录，并在 `node.exe` 已缺失（`NotFound`）时继续回收目录，同时保留被运行中进程锁定的 `node.exe` 目录与只读 `status` 零清扫边界。
+- **控制 CLI 路径大小写与旧运行目录清理**：`apps/desktop-win/crates/osmat-runner/src/control_cli.rs` 在 Windows 上按大小写不敏感与分隔符归一化匹配 `root`/`dir`/`command`/`args[0]`，避免误将 Osmat 自管 MCP 项判为 `External`；`apply` 仅清理当前 `config.toml` 明确替换或移除的 `previous` 自管 `cli-*` 目录（保护共用 `control` 根目录的其他 `CODEX_HOME` profile），并在 `node.exe` 已缺失（`NotFound`）或 `osmat-version` 缺失时继续回收旧目录，同时保留被运行中进程锁定的 `node.exe` 目录与只读 `status` 零清扫边界。
+
+### 2026-12-25 · 工作区记忆与手机梦游
+
+- 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。
+- 独立 Android 端支持工作区记忆、自动梦游、手动总结与跨会话召回。手机的工作区摘要保存在应用私有目录。
+- 手机和 Hub 在摘要以外保留最多 12 条带主题词和同义词的细节，按命中词数和时间选取最多 3 条。支持单独关闭引用记忆，手动设为通用偏好，或在远端会话的附件菜单中预览并插入草稿。
+- 修正 Android 断线重连测试的 HTTP 日期精度。503 的 Retry-After 取整秒后仍留足一秒，保留原有 800 毫秒断言。
+
+- Osmat Hub 新增按工作区隔离的记忆摘要。可立即总结或开启空闲 2 分钟后的自动梦游，支持来源回看、编辑、清除和跨会话召回。只向已配置的模型发送筛选后的用户文字和已有摘要，默认关闭自动整理。
+- 视口回归在每个场景启动前清理上个场景保存的会话选择，确保欢迎页和已打开会话按顺序验收。
+
+### 2026-12-25 · 审查整合批次（Batch 10，共 4 项）
+
+- **切源凭据隔离与思考强度契约（`#475`）**：`applyOriginSafeSettingsPatch` 对历史凭据来源判定改为 fail-closed（切源/置空同步清理 `upstreamApiKey` 与全部 AgentHub 凭据，兼容无协议头 URL）；`GET /v1/product/bootstrap` 与 `resolveLiveOsmatModels` 接入 `hasSameUrlOrigin` 守卫；保留 `POST /v1/runs/stream` 显式 `effort: ""` 重置与回退模型 `supportedEfforts`。
+- **网关冷启动 401 清理与 Web Push 归属校验（`#492`）**：冷启动 401 时立即清理租户缓存并本地退订推送（跳过无鉴权服务端删除）；持久化推送归属 `user_id`/`endpoint`，校验 `applicationServerKey` 字节并在 VAPID 轮换或保存失败时自动轮换/回滚。
+- **本机直连边界契约修复（`#493`）**：较新本地绑定省略 `desktop_active` 时清除陈旧云端占用；映射 `command_timeout` -> HTTP 504（`indeterminate: true`）与派发前守护进程异常 -> HTTP 503（`not_delivered`）；阻断合成 `local-osmat-runner` 透传至云端网关。
+- **跨会话搜索跳转视口与命中标记（`#499`）**：仅页内查找时暂停 `useOsmatChatViewportStage`，新增一次性 `jumpToMessage` 定位移交与早期条目 `windowLimit` 展开，抽离共享 `SearchHitBadge` 并补齐浅/深色 `>= 4.5:1` 对比度样式。
 
 ### 2026-12-25 · 审查整合批次（Batch 9，共 65 项）
 
