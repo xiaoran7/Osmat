@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 AgentHub 远端会话离线收敛与精简发现（slim snapshot）三处状态缺陷：`reconcileSessionSnapshot`（`apps/web/src/state/sessionStateFence.ts`）对显式 `online -> offline` 切换绕过 `bindingStateAtMs > snapshotStartedAt` 陈旧围栏拦截、将 `online` 变化纳入 `changed` 并将 `bindingStateAtMs` 单调夹紧至 `Math.max(snapshotStartedAt, oldAtMs)`；`retainMissingSessions`（`apps/web/src/state/agentHubGatewayFeedback.ts`）在 `unavailable` 离线保留分支无条件清空 `currentTurnId: null`（覆盖 `connecting`/`unknown` 并保留 `completed` 等终态）；`mergeSlimRunnersWithoutFlash`（`apps/web/src/state/agentHubDiff.ts`）移除 `hasFullDiscovery` 计算中的 `!r.candidates.length` 门控，避免同代次在线工作站收到含活跃候选的部分精简快照时清空 `hasFullDiscovery` 并绕过 `HELLO_TTL_MS` 反复触发 `/hello` 水合（离线与 `hostGeneration` 变更仍重置为 `false`）。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
