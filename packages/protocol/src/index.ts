@@ -14,3 +14,6 @@ export * from './device-telemetry.js';
 export * from './collaboration.js';
 export * from './session-tree.js';
 
+export * from './schedule.js';
+export * from './team.js';
+export * from './board.js';

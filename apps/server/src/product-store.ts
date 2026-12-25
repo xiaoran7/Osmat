@@ -374,6 +374,11 @@ export class ProductStore {
     return this.sessionMeta.get(id.trim())?.workspacePath;
   }
 
+  /** Undefined for an unknown conversation; never loads its entries. */
+  getSessionEntryCount(id: string): number | undefined {
+    return this.sessionMeta.get(id.trim())?.entryCount;
+  }
+
   /** Zero-copy existence check used on error recovery paths. */
   hasSessionUserPrompt(id: string, prompt: string): boolean {
     const found = this.getOrLoadSessionRef(id.trim());
