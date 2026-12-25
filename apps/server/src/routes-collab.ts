@@ -49,6 +49,20 @@ export interface PrepareRunWorkspaceInput {
   slotId?: string;
 }
 
+export interface CollabToolRestriction {
+  mode: CollabDispatchMode;
+  slotId?: string;
+}
+
+export function formatCollabIsolationError(
+  toolName: 'board' | 'schedule_manage' | 'team',
+  action: string,
+  restriction: CollabToolRestriction,
+): string {
+  const scope = restriction.slotId ? `${restriction.mode}, slot ${restriction.slotId}` : restriction.mode;
+  return `BLOCKED (COLLAB_ISOLATION): Cannot run ${toolName}(action="${action}") under restricted collaboration mode (${scope}). Only read-only inspection is allowed.`;
+}
+
 export interface PrepareRunWorkspaceResult {
   ok: boolean;
   error?: string;
@@ -61,6 +75,7 @@ export interface PrepareRunWorkspaceResult {
   coordinationContext: string;
   repoKey: string;
   mode: CollabDispatchMode;
+  restricted: boolean;
   slotId?: string;
   shellError?: (command: string, cwd?: string) => string | undefined;
   release: () => void;
@@ -225,6 +240,7 @@ export class CollabRuntime {
         coordinationContext: '',
         repoKey: resolveCanonicalRepoIdentity(input.workspaceRoot).repoKey,
         mode: input.collabMode ?? 'isolated_worktree',
+        restricted: true,
         release: () => {},
       };
     }
@@ -235,7 +251,12 @@ export class CollabRuntime {
       ? 'isolated_worktree'
       : input.collabMode ?? 'scoped_shared';
 
-    const hasExplicitScope = Boolean(input.writeScope && input.writeScope.allowGlobs.length > 0);
+    const hasExplicitScope = Boolean(Array.isArray(input.writeScope?.allowGlobs) && input.writeScope.allowGlobs.length > 0);
+    const restricted =
+      mode === 'readonly' ||
+      mode === 'isolated_worktree' ||
+      input.collabMode === 'scoped_shared' ||
+      hasExplicitScope;
     const effectiveScope: WriteScopeSpec =
       mode === 'readonly'
         ? { allowGlobs: [] }
@@ -271,6 +292,7 @@ export class CollabRuntime {
         coordinationContext: '',
         repoKey: identity.repoKey,
         mode,
+        restricted,
         release: () => {},
       };
     }
@@ -295,6 +317,7 @@ export class CollabRuntime {
       coordinationContext,
       repoKey: identity.repoKey,
       mode,
+      restricted,
       slotId: matchedSlot?.slotId,
       release: () => {
         this.arbiter.releaseLease(input.runId);

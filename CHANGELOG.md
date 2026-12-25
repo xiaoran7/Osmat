@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复受限协作租约（`readonly`、显式 `scoped_shared`/非空 `writeScope`、`isolated_worktree`）下的原生 Agent 可通过 `board`、`schedule_manage`、`team` 自动化工具绕过隔离并向主仓写入的问题（`apps/server/src/routes-collab.ts`、`apps/server/src/session-tool-runtimes.ts`、`apps/server/src/routes-product-runtime.ts`、`apps/server/src/routes-board.ts`、`apps/server/src/routes-schedules.ts`、`apps/server/src/routes-teams.ts`）：在 `PrepareRunWorkspaceResult` 显式暴露 `restricted` 标志，抽离 `sessionToolRuntimes` 并将活跃工作区根目录与受限租约上下文透传给三个自动化工具运行时；受限模式下仅允许只读检查（`board` 仅 `list`、`schedule_manage` 仅 `list`/`history`、`team` 仅 `read`/`transcript`），对其余变更与拉起后台运行操作统一返回 `BLOCKED (COLLAB_ISOLATION)` 错误，同时保持普通非受限会话与 `leadOnly` 团队协调者原有行为，并补充 `apps/server/test/collab-automation-isolation.test.ts` 单元与 `pi-sovereign` 端到端回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
