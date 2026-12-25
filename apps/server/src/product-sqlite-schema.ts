@@ -90,10 +90,16 @@ export function tokenizeForFts(raw: string): string {
 }
 
 export function buildFtsMatchQuery(raw: string): string {
-  const tokenized = tokenizeForFts(raw).trim();
-  const terms = tokenized.split(/\s+/).filter(Boolean);
-  if (terms.length === 0) return '';
-  return terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(' ');
+  const segments = raw.trim().split(/\s+/).filter(Boolean);
+  if (segments.length === 0) return '';
+  const phrases: string[] = [];
+  for (const segment of segments) {
+    if (!/[\p{L}\p{N}]/u.test(segment)) continue;
+    const tokenized = tokenizeForFts(segment).replace(/\s+/g, ' ').trim();
+    if (!tokenized) continue;
+    phrases.push(`"${tokenized.replace(/"/g, '""')}"`);
+  }
+  return phrases.join(' ');
 }
 
 export function escapeLikePattern(raw: string): string {

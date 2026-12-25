@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `buildFtsMatchQuery`（`apps/server/src/product-sqlite-schema.ts`）先分词再按空白拆分导致中文 FTS5 搜索退化为无序单字袋（如 `"数据库"` 生成 `'"数" "据" "库"'`）并召回散字误命中会话的问题：改为先按空白切分用户词段、跳过不含字母或数字的独立标点段、对各词段调用 `tokenizeForFts` 并双引号包裹为相邻 FTS5 短语（如 `'"数 据 库"'`、`'"数 据 库" "迁 移"'`），保持 `user_version = 8` 索引结构、文件路径检索、`%`/`_`/Emoji 的 LIKE 回退与排序逻辑不变，并在 `apps/server/test/product-sqlite-fts-migration.test.ts` 补充回归测试。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
