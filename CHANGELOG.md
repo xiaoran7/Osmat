@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 端运行写盘遇到会话代次围栏（`SessionAppendResult.Fenced`）时静默丢消息并误报 `run_done` 成功以及 `POST /v1/sessions/:id/truncate` 先截断后中止活跃运行的问题（`OnDeviceAgentRunner.kt`、`OnDeviceAgentEventSupport.kt`、`SecureConfigStore.kt`、`LoopbackSessionAndRunRoutes.kt`）：`flushPersistedMessages` 显式匹配 `SessionAppendResult` 并在围栏命中时清空待写缓冲、默认抛出 `CancellationException` 立即中止后续轮次与手动 `/compact`（`finally` 传入 `abortOnFenced = false` 避免覆盖先前取消或失败原因），抽离 SSE/用量格式化辅助对象使 `OnDeviceAgentRunner.kt` 保持在 800 行红线以内；`SecureConfigStore` 新增只读 `canTruncateSession` 校验，`POST /v1/sessions/:id/truncate` 先校验目标有效性（无效立即返回 404 不中止健康运行），再调用 `abortSessionRunAndAwait` 等待活跃运行退出后再提交截断，并补充 JVM 回归测试 `AndroidFencedPersistAndTruncateOrderTest.kt`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

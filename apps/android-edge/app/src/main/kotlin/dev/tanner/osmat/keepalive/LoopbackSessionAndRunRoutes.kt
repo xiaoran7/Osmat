@@ -281,16 +281,29 @@ internal class LoopbackSessionAndRunRoutes(
                     respond(400, """{"ok":false,"error":"invalid_json"}""")
                     return true
                 }
+                val keepCount = body["keepCount"].intOrNull()
+                val beforeEntryId = body["beforeEntryId"].strOrNull()
+                val afterEntryId = body["afterEntryId"].strOrNull()
+                if (!configStore.canTruncateSession(
+                        sessionId = sessionId,
+                        keepCount = keepCount,
+                        beforeEntryId = beforeEntryId,
+                        afterEntryId = afterEntryId,
+                    )
+                ) {
+                    respond(404, """{"ok":false,"error":"not_found","message":"Session or entry not found."}""")
+                    return true
+                }
+                runRegistry.abortSessionRunAndAwait(sessionId, "Session truncated.")
                 val updated = configStore.truncateSession(
                     sessionId = sessionId,
-                    keepCount = body["keepCount"].intOrNull(),
-                    beforeEntryId = body["beforeEntryId"].strOrNull(),
-                    afterEntryId = body["afterEntryId"].strOrNull(),
+                    keepCount = keepCount,
+                    beforeEntryId = beforeEntryId,
+                    afterEntryId = afterEntryId,
                 )
                 if (updated == null) {
                     respond(404, """{"ok":false,"error":"not_found","message":"Session or entry not found."}""")
                 } else {
-                    runRegistry.abortSessionRunAndAwait(sessionId, "Session truncated.")
                     respond(200, buildJsonObject { put("ok", true); put("session", updated.toJson()) }.toString())
                 }
                 true

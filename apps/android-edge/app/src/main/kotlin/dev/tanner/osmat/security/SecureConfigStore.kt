@@ -531,6 +531,17 @@ class SecureConfigStore private constructor(
         }
     }
 
+    fun canTruncateSession(
+        sessionId: String,
+        keepCount: Int? = null,
+        beforeEntryId: String? = null,
+        afterEntryId: String? = null,
+    ): Boolean = synchronized(sessionIoLock) {
+        val current = ensureSessionsLoaded().firstOrNull { it.id == sessionId }
+            ?: return@synchronized false
+        SessionStoreSupport.resolveTruncatedMessages(current, keepCount, beforeEntryId, afterEntryId) != null
+    }
+
     fun truncateSession(
         sessionId: String,
         keepCount: Int? = null,
