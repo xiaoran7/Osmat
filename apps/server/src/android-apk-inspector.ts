@@ -91,6 +91,7 @@ export interface AndroidApkInspectorOptions {
   skipAdbProbe?: boolean;
   adbBinPath?: string;
   adbRunner?: AdbCommandRunner;
+  signal?: AbortSignal;
 }
 
 function formatSizeMb(sizeBytes: number): number {
@@ -570,7 +571,7 @@ export async function listConnectedAdbDevicesFast(
   const listed = await execReadOnlyAdb(adbCmd, ['devices'], options.adbRunner, options.signal);
   if (listed.aborted || options.signal?.aborted) return [];
   const parsed = listed.exitCode === 0 && listed.stdout.trim() ? parseAdbDevicesOutput(listed.stdout) : [];
-  if (!options.adbRunner && !listed.timedOut) {
+  if (!options.adbRunner && !listed.timedOut && listed.exitCode === 0) {
     fastAdbDevicesCache.set(adbCmd, { at: Date.now(), devices: parsed });
   }
   return parsed.map((d) => ({ ...d }));
@@ -582,23 +583,24 @@ export function redactAdbSerial(rawSerial: string): string {
 }
 
 export async function probeConnectedAdbDevices(
-  options: Pick<AndroidApkInspectorOptions, 'skipAdbProbe' | 'adbBinPath' | 'adbRunner'> = {},
+  options: Pick<AndroidApkInspectorOptions, 'skipAdbProbe' | 'adbBinPath' | 'adbRunner' | 'signal'> = {},
 ): Promise<ConnectedAdbDeviceInfo[]> {
-  if (options.skipAdbProbe) return [];
+  if (options.skipAdbProbe || options.signal?.aborted) return [];
   const adbCmd = resolveAdbBinary(options.adbBinPath);
-  const listed = await execReadOnlyAdb(adbCmd, ['devices'], options.adbRunner);
-  if (listed.exitCode !== 0 || !listed.stdout.trim()) return [];
+  const listed = await execReadOnlyAdb(adbCmd, ['devices'], options.adbRunner, options.signal);
+  if (listed.aborted || options.signal?.aborted || listed.exitCode !== 0 || !listed.stdout.trim()) return [];
 
   const parsed = parseAdbDevicesOutput(listed.stdout);
 
   await Promise.all(parsed.map(async (dev) => {
-    if (dev.state !== 'device') return;
+    if (dev.state !== 'device' || options.signal?.aborted) return;
     const rawSerial = dev.serial;
     const [modelRes, relRes, pkgRes] = await Promise.all([
-      execReadOnlyAdb(adbCmd, ['-s', rawSerial, 'shell', 'getprop', 'ro.product.model'], options.adbRunner),
-      execReadOnlyAdb(adbCmd, ['-s', rawSerial, 'shell', 'getprop', 'ro.build.version.release'], options.adbRunner),
-      execReadOnlyAdb(adbCmd, ['-s', rawSerial, 'shell', 'pm', 'list', 'packages', 'dev.tanner'], options.adbRunner),
+      execReadOnlyAdb(adbCmd, ['-s', rawSerial, 'shell', 'getprop', 'ro.product.model'], options.adbRunner, options.signal),
+      execReadOnlyAdb(adbCmd, ['-s', rawSerial, 'shell', 'getprop', 'ro.build.version.release'], options.adbRunner, options.signal),
+      execReadOnlyAdb(adbCmd, ['-s', rawSerial, 'shell', 'pm', 'list', 'packages', 'dev.tanner'], options.adbRunner, options.signal),
     ]);
+    if (options.signal?.aborted) return;
     const model = modelRes.exitCode === 0 ? modelRes.stdout.trim() : '';
     const androidRelease = relRes.exitCode === 0 ? relRes.stdout.trim() : '';
     if (model) dev.model = model;
@@ -610,6 +612,7 @@ export async function probeConnectedAdbDevices(
     }
   }));
 
+  if (options.signal?.aborted) return [];
   return parsed.map((dev) => ({ ...dev, serial: redactAdbSerial(dev.serial) }));
 }
 

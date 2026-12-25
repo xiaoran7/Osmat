@@ -137,10 +137,12 @@ function createHarness(connectionMode: ConnectionRuntimeMode, sessionId: string)
     sendPromptRef: { current: vi.fn(async () => true) },
   };
 
+  let sendPrompt!: (overrideText?: string, targetSessionId?: string) => Promise<boolean>;
   let reattach!: (sid: string) => Promise<boolean>;
   let resolvePendingApproval!: (approved: boolean, allowInSession?: boolean, targetApprovalId?: string) => Promise<void>;
   function Harness() {
     const actions = useProductRunActions(deps);
+    sendPrompt = actions.sendPrompt;
     reattach = actions.reattachActiveSessionRun;
     resolvePendingApproval = actions.resolvePendingApproval;
     return null;
@@ -148,6 +150,7 @@ function createHarness(connectionMode: ConnectionRuntimeMode, sessionId: string)
   renderToStaticMarkup(createElement(Harness));
 
   return {
+    sendPrompt,
     reattach,
     resolvePendingApproval,
     deps,
@@ -232,5 +235,67 @@ describe('reattachActiveSessionRun disconnect probe approval snapshot fence', ()
     expect(activeCalls).toBe(4);
     expect(seenAppr2).toMatchObject({ approvalId: 'appr-fence-2', runId: 'run-fence-1' });
     expect(h.getPendingApproval()).toBeNull();
+  });
+
+  it('fences stale disconnect confirmation probe after sendPrompt non-terminal disconnect', async () => {
+    installMockWindow('4390');
+    let releaseProbe!: (res: Response) => void;
+    let resolveProbeStarted!: () => void;
+    const probeStarted = new Promise<void>((r) => { resolveProbeStarted = r; });
+    const appr = { approvalId: 'appr-send-1', toolCallId: 'tc-s1', toolName: 'exec_shell', code: 'shell', reason: 'Run command', risk: 'high' };
+    let streamRunId = 'run-send-1';
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/v1/product/bootstrap')) return Response.json({ ok: true, sessions: [], memory: {}, skills: [], settings: {} });
+      if (url.includes('/v1/approvals/')) return Response.json({ ok: true });
+      if (url.includes('/v1/runs/stream')) {
+        const body = init?.body ? JSON.parse(String(init.body)) as { runId?: string } : {};
+        streamRunId = body.runId ?? streamRunId;
+        const approvalFrame = `event: message\ndata: ${JSON.stringify({
+          type: 'approval_needed',
+          runId: streamRunId,
+          sessionId: 'sess-send-1',
+          approvalId: appr.approvalId,
+          toolCallId: appr.toolCallId,
+          toolName: appr.toolName,
+          code: appr.code,
+          reason: appr.reason,
+          risk: appr.risk,
+        })}\n\n`;
+        return makeSseResponse([approvalFrame], streamRunId);
+      }
+      if (url.includes('/v1/runs/active')) {
+        resolveProbeStarted();
+        return new Promise<Response>((resolve) => { releaseProbe = resolve; });
+      }
+      return Response.json({ ok: false }, { status: 404 });
+    }));
+    expect((await fetchProductBootstrap()).connectionMode).toBe('server-hub');
+
+    const h = createHarness('server-hub', 'sess-send-1');
+    const sendPromise = h.sendPrompt('run shell', 'sess-send-1');
+    await probeStarted;
+    expect(h.getPendingApproval()).toMatchObject({ approvalId: 'appr-send-1', runId: streamRunId });
+
+    await h.resolvePendingApproval(true, false, 'appr-send-1');
+    expect(h.getPendingApproval()).toBeNull();
+
+    releaseProbe(Response.json({
+      ok: true,
+      runs: [{
+        runId: streamRunId,
+        sessionId: 'sess-send-1',
+        startedAt: '2026-12-23T00:00:10Z',
+        finished: false,
+        lastSeq: 1,
+        pendingApproval: appr,
+      }],
+    }));
+    expect(await sendPromise).toBe(true);
+    expect(h.getPendingApproval()).toBeNull();
+    expect(h.deps.streamingRunRef.current).toBeNull();
+    expect(h.getStreamingRun()).toBeNull();
+    expect(h.pushToast).toHaveBeenCalledTimes(1);
   });
 });

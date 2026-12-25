@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OsmatRemoteComposer } from '../src/components/OsmatRemoteComposer';
 import { canFinishDictation, visibilityDictationAction } from '../src/components/ComposerToolbar';
-import { I18nProvider } from '../src/i18n/messages';
+import { I18nProvider, MESSAGES } from '../src/i18n/messages';
 import type { OsmatProductStore } from '../src/types/product';
 import { dictationLanguage, insertDictation, startDictation } from '../src/utils/dictation';
 
@@ -453,5 +453,12 @@ describe('composer dictation', () => {
     expect(canFinishDictation('processing', '')).toBe(false);
     expect(canFinishDictation('processing', '   ')).toBe(false);
     expect(canFinishDictation('processing', '已捕获预览')).toBe(true);
+  });
+
+  it('guides users to allow microphone access without misleading system speech recognition copy on denial', () => {
+    expect(MESSAGES.zh.dictation.denied).toContain('麦克风');
+    expect(MESSAGES.zh.dictation.denied).not.toContain('系统语音识别');
+    expect(MESSAGES.en.dictation.denied.toLowerCase()).toContain('microphone');
+    expect(MESSAGES.en.dictation.denied.toLowerCase()).not.toContain('speech recognition');
   });
 });

@@ -508,4 +508,70 @@ describe('@osmat/server v0.6.0 M3 Android APK byte inspector & coexistence route
       clearInterval(timer);
     }
   });
+
+  it('propagates client abort through GET /v1/mobile/apk-status and probeConnectedAdbDevices', async () => {
+    // Pre-aborted probeConnectedAdbDevices executes zero ADB commands
+    let preAbortCalls = 0;
+    const preAc = new AbortController();
+    preAc.abort();
+    expect(
+      await probeConnectedAdbDevices({
+        adbBinPath: 'adb',
+        adbRunner: async () => {
+          preAbortCalls += 1;
+          return { exitCode: 0, stdout: 'List of devices attached\nSER1\tdevice\n', stderr: '' };
+        },
+        signal: preAc.signal,
+      }),
+    ).toEqual([]);
+    expect(preAbortCalls).toBe(0);
+
+    // Mid-flight HTTP disconnect on GET /v1/mobile/apk-status aborts the ADB probe signal promptly
+    const emptyDir = await makeTempDir('osmat-m3-abort-empty-');
+    const wsDir = await makeTempDir('osmat-m3-abort-ws-');
+    let observedSignal: AbortSignal | undefined;
+    let runnerCalls = 0;
+    let resolveAborted!: () => void;
+    const abortedSeen = new Promise<void>((r) => { resolveAborted = r; });
+
+    const srv = createOsmatServer({
+      port: 0,
+      workspaceDir: wsDir,
+      apkSearchDir: emptyDir,
+      skipAdbProbe: false,
+      adbBinPath: 'adb',
+      adbRunner: async (inv) => {
+        runnerCalls += 1;
+        observedSignal = inv.signal;
+        return new Promise((resolve) => {
+          const onAbort = () => {
+            resolveAborted();
+            resolve({ exitCode: 130, stdout: '', stderr: 'Command aborted', aborted: true, timedOut: false });
+          };
+          if (inv.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          inv.signal?.addEventListener('abort', onAbort, { once: true });
+          const timer = setTimeout(() => {
+            inv.signal?.removeEventListener('abort', onAbort);
+            resolve({ exitCode: 0, stdout: 'List of devices attached\nSER1\tdevice\n', stderr: '' });
+          }, 2_000);
+          inv.signal?.addEventListener('abort', () => clearTimeout(timer), { once: true });
+        });
+      },
+    });
+    activeServers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    const reqAc = new AbortController();
+    const timer = setTimeout(() => reqAc.abort(), 80);
+    await expect(fetch(`${url}/v1/mobile/apk-status`, { signal: reqAc.signal })).rejects.toThrow();
+    clearTimeout(timer);
+
+    await abortedSeen;
+    expect(observedSignal?.aborted).toBe(true);
+    // Must not proceed to per-device getprop/pm calls after devices probe aborted
+    expect(runnerCalls).toBe(1);
+  });
 });

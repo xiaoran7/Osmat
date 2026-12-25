@@ -8,14 +8,27 @@
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 
-import { canonicalizeSegment, isPathInsideRoot, isRelativeEscape } from './workspace-path-guard.js';
+import { hasForbiddenPathSegment, isPathInsideRoot, isRelativeEscape } from './workspace-path-guard.js';
 
 export const MAX_READ_FILE_BYTES = 16 * 1024 * 1024;
-const FORBIDDEN_SEGMENTS = new Set(['.git', '.osmat', '.osmat-data', '.ssh']);
 
 export function hasForbiddenSegment(relOrPath: string): boolean {
   if (!relOrPath) return false;
-  return relOrPath.split(/[/\\]+/).some((part) => FORBIDDEN_SEGMENTS.has(canonicalizeSegment(part)));
+  return hasForbiddenPathSegment(relOrPath);
+}
+
+function throwSanitizedFsError(rawPath: string, err: unknown): never {
+  const code = typeof err === 'object' && err !== null && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+    ? (err as { code: string }).code
+    : undefined;
+  if (code === 'ELOOP') {
+    throw new Error(`WorkspaceBoundaryError: symlink loop detected in "${rawPath}" (ELOOP).`);
+  }
+  if (code === 'ENOTDIR') {
+    throw new Error(`WorkspaceBoundaryError: path "${rawPath}" traverses a non-directory (ENOTDIR).`);
+  }
+  const suffix = code ? ` (${code})` : '';
+  throw new Error(`WorkspaceBoundaryError: unable to resolve path "${rawPath}"${suffix}.`);
 }
 
 function resolveRealPathOrAncestor(targetPath: string): string {
@@ -100,17 +113,36 @@ export function resolveJailedWorkspacePath(
 
   let probe = candidate;
   while (!existsSync(probe)) {
-    if (lstatSync(probe, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    let lst: ReturnType<typeof lstatSync>;
+    try {
+      lst = lstatSync(probe, { throwIfNoEntry: false });
+    } catch (err) {
+      throwSanitizedFsError(rawPath, err);
+    }
+    if (lst?.isSymbolicLink()) {
       throw new Error(`WorkspaceBoundaryError: broken symlink "${rawPath}" rejected.`);
     }
     const parent = dirname(probe);
     if (parent === probe) break;
     probe = parent;
   }
-  if (probe !== candidate && !statSync(probe).isDirectory()) {
-    throw new Error(`WorkspaceBoundaryError: path "${rawPath}" traverses a non-directory.`);
+  if (probe !== candidate) {
+    let st: ReturnType<typeof statSync>;
+    try {
+      st = statSync(probe);
+    } catch (err) {
+      throwSanitizedFsError(rawPath, err);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`WorkspaceBoundaryError: path "${rawPath}" traverses a non-directory.`);
+    }
   }
-  const probeReal = realpathSync.native(probe);
+  let probeReal: string;
+  try {
+    probeReal = realpathSync.native(probe);
+  } catch (err) {
+    throwSanitizedFsError(rawPath, err);
+  }
   const relReal = relative(realRoot, probeReal);
   if (isRelativeEscape(relReal)) {
     throw new Error(`WorkspaceBoundaryError: symlink target for "${rawPath}" escapes workspace root.`);
