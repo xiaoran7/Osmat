@@ -50,13 +50,11 @@ internal class LoopbackMagpieRoutes(
             val body = parseBody(req.body)
                 ?: return reply(400, """{"ok":false,"connected":false,"models":[],"data":[],"error":"invalid_json","message":"请求格式无效。"}""")
             val res = magpieClient.probeModelsWithMetadata(
-                baseUrlOverride = body["baseUrl"].strOrNull()
-                    ?: body["apiBaseUrl"].strOrNull(),
-                apiKeyOverride = body["apiKey"].strOrNull()
-                    ?: body["upstreamApiKey"].strOrNull(),
-                clearApiKey = body["clearApiKey"].boolOrNull() == true ||
-                    body["clearUpstreamApiKey"].boolOrNull() == true,
+                baseUrlOverride = body["baseUrl"].strOrNull() ?: body["apiBaseUrl"].strOrNull(),
+                apiKeyOverride = body["apiKey"].strOrNull() ?: body["upstreamApiKey"].strOrNull(),
+                clearApiKey = body["clearApiKey"].boolOrNull() == true || body["clearUpstreamApiKey"].boolOrNull() == true,
                 explicitProbe = true,
+                profileId = body["profileId"].strOrNull(),
             )
             return reply(res.status, res.bodyJson)
         }

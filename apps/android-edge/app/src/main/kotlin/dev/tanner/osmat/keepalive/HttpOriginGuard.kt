@@ -22,20 +22,19 @@ class HttpOriginGuard {
     companion object {
         private val SAFE_READ_METHODS = setOf("GET", "HEAD", "OPTIONS")
         private val ALLOWED_FETCH_SITES = setOf("same-origin", "none")
-        private val EMBEDDED_URL_CREDS_REGEX = Regex("^([a-zA-Z][a-zA-Z0-9+.-]*://)[^@\\s/]+@")
+        private val HTTP_AUTHORITY_REGEX = Regex("^(https?):[/\\\\]*([^/\\\\?#]*)([^?#]*)(.*)$", RegexOption.IGNORE_CASE)
 
+        /**
+         * Splits the authority the way lenient URL parsers do, so `https:/user:pass@host` is covered as well.
+         * Text that is not an http(s) URL but may hold credentials becomes empty.
+         */
         fun stripEmbeddedUrlCredentials(rawUrl: String): String {
-            val clean = rawUrl.replace("\r", "").replace("\n", "").trim()
-            if (clean.isEmpty()) return ""
-            val uri = runCatching { URI(clean) }.getOrNull()
-            if (uri != null && !uri.rawUserInfo.isNullOrEmpty() && !uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) {
-                val portPart = if (uri.port > 0) ":${uri.port}" else ""
-                val pathPart = uri.rawPath.orEmpty().trimEnd('/')
-                val queryPart = uri.rawQuery?.let { "?$it" }.orEmpty()
-                val fragPart = uri.rawFragment?.let { "#$it" }.orEmpty()
-                return "${uri.scheme}://${uri.host}$portPart$pathPart$queryPart$fragPart"
-            }
-            return EMBEDDED_URL_CREDS_REGEX.replaceFirst(clean, "$1")
+            val clean = rawUrl.replace(Regex("[\\t\\r\\n]"), "").trim { it <= ' ' }
+            val match = HTTP_AUTHORITY_REGEX.find(clean) ?: return if ('@' in clean) "" else clean
+            val (scheme, authority, path, suffix) = match.destructured
+            if ('@' !in authority) return clean
+            val host = authority.substringAfterLast('@')
+            return if (host.isEmpty()) "" else "${scheme.lowercase(Locale.US)}://$host${path.trimEnd('/')}$suffix"
         }
 
         fun isHostAllowed(hostHeader: String?, boundPort: Int): Boolean {

@@ -297,8 +297,8 @@ export async function switchPlatformWorkspace(workspaceOwnerId: string): Promise
   return Array.isArray(res.workspaces) ? res.workspaces : [];
 }
 
-export async function fetchPlatformDevices(): Promise<PlatformDeviceRecord[]> {
-  const res = await platformFetch('/v1/devices');
+export async function fetchPlatformDevices(signal?: AbortSignal): Promise<PlatformDeviceRecord[]> {
+  const res = await platformFetch('/v1/devices', signal ? { signal } : undefined);
   if (!res.ok) throw await toError(res);
   const body = (await res.json()) as { devices: PlatformDeviceRecord[] };
   return Array.isArray(body.devices) ? body.devices : [];
