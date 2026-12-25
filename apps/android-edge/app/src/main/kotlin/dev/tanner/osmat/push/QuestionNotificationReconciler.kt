@@ -27,6 +27,7 @@ internal object QuestionNotificationReconciler {
     internal data class CancelResolution(
         val cancelIds: List<Int> = emptyList(),
         val matchedSessionKey: String? = null,
+        val matchedTurnId: String? = null,
         val ambiguousEntries: List<AgentHubFcmPayloadHandler.ActiveNotificationEntry> = emptyList(),
     )
 
@@ -52,20 +53,36 @@ internal object QuestionNotificationReconciler {
             }
         }
         if (matched.isEmpty()) return CancelResolution()
+        val resolvedTurn = resolveUniqueTurnId(cleanTurn, matched)
         if (cleanSession.isNotEmpty()) {
+            if (resolvedTurn == null) {
+                return CancelResolution(ambiguousEntries = matched)
+            }
             return CancelResolution(
                 cancelIds = matched.map { it.id }.distinct(),
                 matchedSessionKey = cleanSession,
+                matchedTurnId = resolvedTurn,
             )
         }
-        if (isSingleSessionScope(matched)) {
+        if (isSingleSessionScope(matched) && resolvedTurn != null) {
             val resolvedSession = matched.mapNotNull { it.sessionId?.trim()?.takeIf(String::isNotEmpty) }.firstOrNull()
             return CancelResolution(
                 cancelIds = matched.map { it.id }.distinct(),
                 matchedSessionKey = resolvedSession,
+                matchedTurnId = resolvedTurn,
             )
         }
         return CancelResolution(ambiguousEntries = matched)
+    }
+
+    private fun resolveUniqueTurnId(
+        requestedTurnId: String,
+        entries: List<AgentHubFcmPayloadHandler.ActiveNotificationEntry>,
+    ): String? {
+        if (requestedTurnId.isNotEmpty()) return requestedTurnId
+        val turns = entries.map { it.turnId?.trim().orEmpty() }
+        if (turns.any { it.isEmpty() }) return null
+        return turns.distinct().singleOrNull()
     }
 
     internal fun isSingleSessionScope(entries: List<AgentHubFcmPayloadHandler.ActiveNotificationEntry>): Boolean {
@@ -162,12 +179,15 @@ internal object QuestionNotificationReconciler {
                     gateway.proxyJson("GET", path, null, timeoutMs).takeIf { it.ok }?.bodyJson
                 }
                 for (entry in resolved) {
-                    AgentHubFcmPayloadHandler.recordCancelTombstone(
-                        kind = "question",
-                        targetId = questionId,
-                        sessionKey = entry.sessionId,
-                        turnId = entry.turnId,
-                    )
+                    val entryTurn = entry.turnId?.trim().orEmpty()
+                    if (entryTurn.isNotEmpty()) {
+                        AgentHubFcmPayloadHandler.recordCancelTombstone(
+                            kind = "question",
+                            targetId = questionId,
+                            sessionKey = entry.sessionId,
+                            turnId = entryTurn,
+                        )
+                    }
                     AgentHubFcmPayloadHandler.untrackActiveInterventionNotification(entry.id)
                     AgentHubFcmPayloadHandler.untrackActiveAgentHubNotification(entry.id)
                     cancelNotification(appCtx, entry.id)

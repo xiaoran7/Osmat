@@ -621,6 +621,7 @@ internal object AgentHubFcmPayloadHandler {
             is ParsedAction.Cancel -> {
                 val cancelIds = linkedSetOf(action.notifId)
                 var tombstoneSessionKey = action.sessionKey
+                var tombstoneTurnId = turnId
                 var ambiguousQuestionEntries: List<ActiveNotificationEntry> = emptyList()
                 if (action.kind == "question") {
                     val resolution = QuestionNotificationReconciler.resolveCancelTargets(
@@ -636,12 +637,17 @@ internal object AgentHubFcmPayloadHandler {
                     cancelIds.add(questionNotificationId(action.targetId))
                     if (resolution.ambiguousEntries.isNotEmpty()) {
                         ambiguousQuestionEntries = resolution.ambiguousEntries
-                    } else if (tombstoneSessionKey.isNullOrBlank() && !resolution.matchedSessionKey.isNullOrBlank()) {
-                        tombstoneSessionKey = resolution.matchedSessionKey
+                    } else {
+                        if (tombstoneSessionKey.isNullOrBlank() && !resolution.matchedSessionKey.isNullOrBlank()) {
+                            tombstoneSessionKey = resolution.matchedSessionKey
+                        }
+                        if (tombstoneTurnId.isEmpty() && !resolution.matchedTurnId.isNullOrBlank()) {
+                            tombstoneTurnId = resolution.matchedTurnId
+                        }
                     }
                 }
                 if (ambiguousQuestionEntries.isEmpty()) {
-                    recordCancelTombstone(action.kind, action.targetId, sessionKey = tombstoneSessionKey, turnId = turnId)
+                    recordCancelTombstone(action.kind, action.targetId, sessionKey = tombstoneSessionKey, turnId = tombstoneTurnId)
                 }
                 cancelIds.forEach { id ->
                     untrackActiveInterventionNotification(id)
