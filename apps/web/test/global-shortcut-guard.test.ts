@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   ANY_OPEN_DIALOG_SELECTOR,
   NATIVE_OPEN_DIALOG_SELECTOR,
+  OTHER_NON_SHORTCUTS_DIALOG_SELECTOR,
   OTHER_OPEN_DIALOG_SELECTOR,
   evaluateModalShortcutGate,
   handleGlobalEscapePrecheck,
@@ -171,6 +172,7 @@ describe('Global shortcut modal dialog guard', () => {
     const ctx = makeContext();
 
     expect(OTHER_OPEN_DIALOG_SELECTOR).toContain('.rd-overlay');
+    expect(OTHER_NON_SHORTCUTS_DIALOG_SELECTOR).toContain('.rd-overlay');
     expect(ANY_OPEN_DIALOG_SELECTOR).toContain('.rd-overlay');
     expect(NATIVE_OPEN_DIALOG_SELECTOR).toBe('dialog[open]');
     expect(evaluateModalShortcutGate(ctx, rdOverlayDoc)).toEqual({
@@ -180,6 +182,7 @@ describe('Global shortcut modal dialog guard', () => {
 
     const remoteShortcuts = [
       { key: 'k', code: 'KeyK', ctrlKey: true },
+      { key: '/', code: 'Slash', ctrlKey: true },
       { key: 'b', code: 'KeyB', ctrlKey: true },
       { key: 'i', code: 'KeyI', ctrlKey: true },
       { key: 'f', code: 'KeyF', ctrlKey: true },
@@ -227,6 +230,7 @@ describe('Global shortcut modal dialog guard', () => {
     const ctx = makeContext();
 
     expect(OTHER_OPEN_DIALOG_SELECTOR).toContain('.ht-sheet-backdrop');
+    expect(OTHER_NON_SHORTCUTS_DIALOG_SELECTOR).toContain('.ht-sheet-backdrop');
     expect(ANY_OPEN_DIALOG_SELECTOR).toContain('.ht-sheet-backdrop');
     expect(evaluateModalShortcutGate(ctx, sheetBackdropDoc)).toEqual({
       canToggleCommandPalette: false,
@@ -235,6 +239,8 @@ describe('Global shortcut modal dialog guard', () => {
 
     expect(resolveGlobalShortcutAction(makeKeyEvent({ key: 'k', ctrlKey: true }), ctx, sheetBackdropDoc)).toBeNull();
     expect(resolveGlobalShortcutAction(makeKeyEvent({ key: 'k', metaKey: true }), ctx, sheetBackdropDoc)).toBeNull();
+    expect(resolveGlobalShortcutAction(makeKeyEvent({ key: '/', code: 'Slash', ctrlKey: true }), ctx, sheetBackdropDoc)).toBeNull();
+    expect(resolveGlobalShortcutAction(makeKeyEvent({ key: '/', code: 'Slash', metaKey: true }), ctx, sheetBackdropDoc)).toBeNull();
     for (const { event } of SHELL_SHORTCUTS) {
       expect(resolveGlobalShortcutAction(event, ctx, sheetBackdropDoc)).toBeNull();
     }
@@ -253,6 +259,13 @@ describe('Global shortcut modal dialog guard', () => {
     expect(
       resolveGlobalShortcutAction(
         makeKeyEvent({ key: 'k', ctrlKey: true, defaultPrevented: true }),
+        ctx,
+        doc,
+      ),
+    ).toBeNull();
+    expect(
+      resolveGlobalShortcutAction(
+        makeKeyEvent({ key: '/', code: 'Slash', ctrlKey: true, defaultPrevented: true }),
         ctx,
         doc,
       ),

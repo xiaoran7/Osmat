@@ -41,11 +41,14 @@ export interface RemoteDesktopCanvasSurfaceProps {
   surfaceControlRef: RefObject<RemoteDesktopSurfaceHandle | null>;
   gestureMode: TouchGestureMode;
   isEn: boolean;
+  /** Input is batched on the video channel, so the pointer can track the display rate. */
+  streaming?: boolean;
   onSendInput: (input: RunnerDesktopInputPayload) => void;
   onReleaseFocus?: () => void;
 }
 
 const TOUCH_THROTTLE_MS = 55;
+const STREAM_MOVE_THROTTLE_MS = 16;
 const DESKTOP_DRAG_MOVE_THROTTLE_MS = 45;
 const DESKTOP_HOVER_MOVE_THROTTLE_MS = 110;
 
@@ -54,10 +57,12 @@ export function RemoteDesktopCanvasSurface({
   surfaceControlRef,
   gestureMode,
   isEn,
+  streaming = false,
   onSendInput,
   onReleaseFocus,
 }: RemoteDesktopCanvasSurfaceProps) {
   const focusHintId = useId();
+  const touchGapMs = streaming ? STREAM_MOVE_THROTTLE_MS : TOUCH_THROTTLE_MS;
   const multiTouchRef = useRef(false);
   const draggingRef = useRef(false);
   const dragButtonRef = useRef<RunnerMouseButton>('left');
@@ -410,10 +415,10 @@ export function RemoteDesktopCanvasSurface({
       dispatchTouchActions(immediateActions);
     }
     if (hasPendingTouchDispatch(pendingTouchRef.current)) {
-      if (elapsed >= TOUCH_THROTTLE_MS) {
+      if (elapsed >= touchGapMs) {
         flushPendingTouchActions();
       } else {
-        scheduleTrailingTouchFlush(TOUCH_THROTTLE_MS - elapsed);
+        scheduleTrailingTouchFlush(touchGapMs - elapsed);
       }
     }
   };
@@ -492,7 +497,7 @@ export function RemoteDesktopCanvasSurface({
           const pt = mapClientToNorm(e.clientX, e.clientY);
           if (!pt) return;
           const now = performance.now();
-          const minGap = draggingRef.current ? DESKTOP_DRAG_MOVE_THROTTLE_MS : DESKTOP_HOVER_MOVE_THROTTLE_MS;
+          const minGap = streaming ? STREAM_MOVE_THROTTLE_MS : draggingRef.current ? DESKTOP_DRAG_MOVE_THROTTLE_MS : DESKTOP_HOVER_MOVE_THROTTLE_MS;
           const elapsed = now - lastMoveSentAtRef.current;
           if (elapsed < minGap) {
             pendingDesktopMoveRef.current = pt;
@@ -533,10 +538,10 @@ export function RemoteDesktopCanvasSurface({
             deltaY,
           );
           const elapsed = performance.now() - lastDesktopWheelSentAtRef.current;
-          if (elapsed >= TOUCH_THROTTLE_MS) {
+          if (elapsed >= touchGapMs) {
             flushPendingDesktopWheel();
           } else {
-            scheduleDesktopWheelFlush(TOUCH_THROTTLE_MS - elapsed);
+            scheduleDesktopWheelFlush(touchGapMs - elapsed);
           }
         }}
         onKeyDown={(e) => {
