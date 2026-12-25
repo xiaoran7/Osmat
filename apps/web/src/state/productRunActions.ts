@@ -96,6 +96,35 @@ export interface ProductRunActionsDeps {
   >;
 }
 
+function dispatchPromptAndWaitForAcceptance(
+  sendPromptFn: ProductRunActionsDeps['sendPromptRef']['current'],
+  text: string,
+  sid: string,
+  opts: Omit<SendPromptOptions, 'onAccepted'>,
+): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (accepted: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve(accepted);
+    };
+    try {
+      Promise.resolve(
+        sendPromptFn(text, sid, {
+          ...opts,
+          onAccepted: () => finish(true),
+        }),
+      ).then(
+        (result) => finish(result === true),
+        () => finish(false),
+      );
+    } catch {
+      finish(false);
+    }
+  });
+}
+
 function toPendingRuntimeApproval(
   runId: string,
   sessionId: string,
@@ -621,49 +650,61 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     }
   }, [pendingApproval, setPendingApproval]);
 
-  const regenerateFromEntry = useCallback(async (assistantEntryId: string) => {
+  const regenerateFromEntry = useCallback(async (assistantEntryId: string): Promise<boolean> => {
     const sid = activeSessionIdRef.current;
-    if (!sid || streamingRunRef.current) return;
+    if (!sid) return false;
+    if (streamingRunRef.current || startingRunRef.current) {
+      pushToast('当前已有对话正在运行，请稍候或先中止');
+      return false;
+    }
     const sess = sessionsRef.current.find((s) => s.sessionId === sid);
-    if (!sess) return;
+    if (!sess) return false;
     const branch = getSessionActiveBranchEntries(sess.entries, sess.activeLeafId);
     const idx = branch.findIndex((e) => e.id === assistantEntryId);
-    if (idx === -1) return;
+    if (idx === -1) return false;
     let userEntry: SessionTreeEntry | null = null;
     for (let i = idx; i >= 0; i -= 1) {
       if (branch[i]?.kind === 'user') { userEntry = branch[i]!; break; }
     }
-    if (!userEntry) return;
+    if (!userEntry) return false;
     const branchOpts = connectionMode === 'server-hub'
       ? { branchParentId: userEntry.parentId ?? null }
       : { truncateBeforeEntryId: userEntry.id };
-    await sendPromptRef.current(userEntry.content ?? '', sid, {
+    return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, userEntry.content ?? '', sid, {
       ...(userEntry.images && userEntry.images.length > 0 ? { images: userEntry.images } : {}),
       ...branchOpts,
     });
-  }, [activeSessionIdRef, connectionMode, sendPromptRef, sessionsRef, streamingRunRef]);
+  }, [activeSessionIdRef, connectionMode, pushToast, sendPromptRef, sessionsRef, startingRunRef, streamingRunRef]);
 
-  const editUserEntryAndRerun = useCallback(async (userEntryId: string, nextText: string) => {
+  const editUserEntryAndRerun = useCallback(async (userEntryId: string, nextText: string): Promise<boolean> => {
     const clean = nextText.trim();
     const sid = activeSessionIdRef.current;
-    if (!clean || !sid || streamingRunRef.current) return;
+    if (!clean || !sid) return false;
+    if (streamingRunRef.current || startingRunRef.current) {
+      pushToast('当前已有对话正在运行，请稍候或先中止');
+      return false;
+    }
     const sess = sessionsRef.current.find((s) => s.sessionId === sid);
     const target = sess?.entries.find((e) => e.id === userEntryId && e.kind === 'user');
-    if (!target) return;
+    if (!target) return false;
     const branchOpts = connectionMode === 'server-hub'
       ? { branchParentId: target.parentId ?? null }
       : { truncateBeforeEntryId: target.id };
-    await sendPromptRef.current(clean, sid, {
+    return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, clean, sid, {
       ...(target.images && target.images.length > 0 ? { images: target.images } : {}),
       ...branchOpts,
     });
-  }, [activeSessionIdRef, connectionMode, sendPromptRef, sessionsRef, streamingRunRef]);
+  }, [activeSessionIdRef, connectionMode, pushToast, sendPromptRef, sessionsRef, startingRunRef, streamingRunRef]);
 
-  const retryLastTurn = useCallback(async () => {
+  const retryLastTurn = useCallback(async (): Promise<boolean> => {
     const sid = activeSessionIdRef.current;
-    if (!sid || streamingRunRef.current) return;
+    if (!sid) return false;
+    if (streamingRunRef.current || startingRunRef.current) {
+      pushToast('当前已有对话正在运行，请稍候或先中止');
+      return false;
+    }
     const sess = sessionsRef.current.find((s) => s.sessionId === sid);
-    if (!sess) return;
+    if (!sess) return false;
     const branch = getSessionActiveBranchEntries(sess.entries, sess.activeLeafId);
     for (let i = branch.length - 1; i >= 0; i -= 1) {
       const e = branch[i];
@@ -671,14 +712,14 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         const branchOpts = connectionMode === 'server-hub'
           ? { branchParentId: e.parentId ?? null }
           : { truncateBeforeEntryId: e.id };
-        await sendPromptRef.current(e.content ?? '', sid, {
+        return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, e.content ?? '', sid, {
           ...(e.images && e.images.length > 0 ? { images: e.images } : {}),
           ...branchOpts,
         });
-        return;
       }
     }
-  }, [activeSessionIdRef, connectionMode, sendPromptRef, sessionsRef, streamingRunRef]);
+    return false;
+  }, [activeSessionIdRef, connectionMode, pushToast, sendPromptRef, sessionsRef, startingRunRef, streamingRunRef]);
 
   return {
     liveEntriesRef,
