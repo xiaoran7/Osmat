@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 加固 Windows 与 Android 端 URL 清洗及 CPU 核心数可空对齐：`win-driver` 的 `sanitize_openuu_endpoint_url` 拒绝 ASCII 控制字符与内部空白并阻断控制字符绕过公共中继黑名单，`DeviceCpuTelemetry.logical_cores` 改为 `Option<usize>`（失败时序列化为 `null` 而非回退 `1`）；`osmat-runner` 新增共享端点脱敏辅助 `redact_diagnostic_endpoint_url` 统一剥离 `bound_gateway`、`preferred_gateways` 与 `remote_endpoint` 的内嵌凭据、查询参数与 `#fragment`；Android 端 `LoopbackHttpSupport.sanitizeUrlForError` 在 `URI.host` 为空或解析异常回退路径同样剥离凭据、查询与片段，`CrossDeviceUrlSanitizer` 取消 `*.local` 明文放行并显式拒绝 `:0` 端口，补充 Rust 与 Kotlin 单元测试。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
