@@ -14,6 +14,7 @@ import type {
   LocalIntegrationsDiscoveryResult,
   ModelDescriptor,
 } from '@osmat/protocol';
+import { cleanBaseUrl } from './modelProviderProfiles';
 import {
   getActiveConnectionInfo,
   resolveHubApiUrl,
@@ -23,10 +24,10 @@ import {
 import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBridge';
 
 export function normalizeModelEndpointBase(rawUrl: string): string {
-  return rawUrl
-    .trim()
+  return cleanBaseUrl(rawUrl)
     .replace(/\/+$/, '')
-    .replace(/\/v1(?:\/(?:models|chat\/completions|responses|messages))?$/i, '')
+    .replace(/\/v1\/(?:models|chat\/completions|responses|messages)$/i, '/v1')
+    .replace(/(?<!\/openai)\/v1$/i, '')
     .replace(/\/+$/, '');
 }
 

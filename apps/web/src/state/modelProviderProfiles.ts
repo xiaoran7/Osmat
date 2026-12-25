@@ -37,7 +37,7 @@ export interface ModelProviderProfilePatch {
 export const MIGRATED_PROFILE_ID = 'profile_migrated_default';
 
 /** Drops `user:pass@` from an endpoint: profile URLs are returned and cached in clear text. */
-function cleanBaseUrl(value: string | undefined): string {
+export function cleanBaseUrl(value: string | undefined): string {
   return (value ?? '').trim().replace(/^(https?:\/\/)[^/?#\\]*@/i, '$1');
 }
 
