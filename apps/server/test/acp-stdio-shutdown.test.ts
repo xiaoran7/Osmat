@@ -431,6 +431,23 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
       const root = makeTempDir('osmat-acp-real-signal-');
       const srcDir = resolve(dirname(fileURLToPath(import.meta.url)), '../src');
       writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
+      const protocolDir = join(root, 'node_modules', '@osmat', 'protocol');
+      mkdirSync(protocolDir, { recursive: true });
+      writeFileSync(
+        join(protocolDir, 'package.json'),
+        JSON.stringify({ name: '@osmat/protocol', type: 'module', exports: './index.js' }),
+        'utf8',
+      );
+      writeFileSync(
+        join(protocolDir, 'index.js'),
+        'export const MAX_IMAGE_FILE_BYTES = 0;\nexport const MAX_IMAGE_TOTAL_BYTES = 0;\n',
+        'utf8',
+      );
+      writeFileSync(
+        join(root, 'product-run-stream.js'),
+        'export const sanitizeIncomingImages = () => [];\n',
+        'utf8',
+      );
       for (const file of ['acp-memory-redaction.ts', 'acp-session-helpers.ts']) {
         const compiled = ts.transpileModule(readFileSync(join(srcDir, file), 'utf8'), {
           compilerOptions: {
