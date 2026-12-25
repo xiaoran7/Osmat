@@ -134,8 +134,9 @@ describe('@osmat/web desktop agent UI parity', () => {
     const result = await readImageFilesAsAttachments(photos, local - 96);
     expect(result.images.map(image => image.name)).toEqual(photos.map(file => file.name));
     expect((await readImageFilesAsAttachments(photos, local - 95)).rejected).toHaveLength(1);
-    expect((await readImageFilesAsAttachments(photos, remote - 192, true)).images).toHaveLength(24);
-    expect((await readImageFilesAsAttachments(photos, remote - 191, true)).rejected).toHaveLength(1);
+    const remoteRawBudget = Math.floor(((remote - 192) * 3) / 4);
+    expect((await readImageFilesAsAttachments(photos, remoteRawBudget, true)).images).toHaveLength(24);
+    expect((await readImageFilesAsAttachments(photos, remoteRawBudget + 1, true)).rejected).toHaveLength(1);
     const addImageAttachments = vi.fn();
     const pushToast = vi.fn();
     const huge = new File([new Uint8Array(5 * 1024 * 1024 + 1)], 'big.png', { type: 'image/png' });

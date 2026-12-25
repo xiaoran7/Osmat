@@ -235,13 +235,11 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     store.activeSession && store.streamingRun?.sessionId === store.activeSession.sessionId,
   );
   const attachedImages = store.attachedImages ?? [];
-  const {
-    dragHover, setDragHover, handleFileInputChange, handleDragOver, handleDrop, handleTextareaPaste,
-  } = useOsmatComposerAttachmentIntake({
-    store, isEn, attachedImages, draftScopeKey, draftScopeKeyRef, composerTextRef, textareaRef,
-    activeRemoteLaunch, activeRemoteRunner, activeRemoteAgentId, remoteModelId,
-    effectiveRemoteEffort, remotePermissionMode,
-  });
+  const intakeScopeKey = activeRemoteLaunch
+    ? `${draftScopeKey}|remote:${activeRemoteLaunch.runnerId}|${activeRemoteLaunch.workspacePath}|${activeRemoteLaunch.agentType}`
+    : `${draftScopeKey}|local`;
+  const intakeScopeKeyRef = useRef<string>(intakeScopeKey);
+  intakeScopeKeyRef.current = intakeScopeKey;
   const canSendIdle = Boolean(composerText.trim() || store.quotes.length || attachedImages.length);
   const imeGuard = useImeCompositionGuard({ scopeKey: stageVisible ? draftScopeKey : null });
   const voice = useComposerVoice(
@@ -293,13 +291,22 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   );
 
   const {
-    acMatch, acIndex, setAcIndex, dismissAutocomplete, syncCursorFromTextarea, applyAutocompleteItem,
+    acMatch, acIndex, setAcIndex, setCursorIndex, dismissAutocomplete, syncCursorFromTextarea, applyAutocompleteItem,
   } = useComposerAutocompleteController({
     composerText, composerTextRef, textareaRef, draftScopeKey, currentWsPath,
     disabled: collapsed || voice.active, agentId: activeRemoteLaunch ? activeRemoteAgentId : 'osmat',
     codexGoal: activeRemoteAgentId === 'codex' && activeRemoteRunner?.codexGoal,
     disableFileMention: Boolean(activeRemoteLaunch), isCurrentSessionRunning, store, isEn,
     writeDraft: writeSessionDraft,
+  });
+  const {
+    dragHover, setDragHover, handleFileInputChange, handleDragOver, handleDrop, handleTextareaPaste,
+  } = useOsmatComposerAttachmentIntake({
+    store, isEn, attachedImages, draftScopeKey, draftScopeKeyRef, intakeScopeKey, intakeScopeKeyRef,
+    composerTextRef, textareaRef,
+    onPasteCursorChange: (nextCursor) => { setAcIndex(0); setCursorIndex(nextCursor); },
+    activeRemoteLaunch, activeRemoteRunner, activeRemoteAgentId, remoteModelId,
+    effectiveRemoteEffort, remotePermissionMode,
   });
   const acCombobox = useComboboxAria({
     open: Boolean(acMatch && acMatch.items.length > 0),

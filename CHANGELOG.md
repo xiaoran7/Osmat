@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复远端会话图片恢复与输入框附件接入缺陷（`remotePromptImages.ts`、`codexTranscript.ts`、`composerAttachmentIntake.ts`、`ComposerAuxiliaryBars.tsx`、`OsmatRemoteComposer.tsx`、`ComposerSlashAndFileMenu.tsx`、`productRunActions.ts`）：`restorePromptImages` 保留无 `receipt.result.turn.id` 的已受理远端插话/无 turn 指令，改用按 `client_cmd_id`、归一化文本与光栅图名的一对一认领并在缺失 `turnId` 时以稳定回退键缓存（保持多图顺序与 `MAX_CACHED_CHARS` 淘汰策略）；`codexTranscript.ts` 将 `remoteImage` 头部正则收窄至光栅 MIME（`png`/`jpeg`/`jpg`/`webp`/`gif`），让 SVG/HEIC 等非光栅图片头统一落入 `remoteFile` 以对齐多图预览与乐观对账；扩展 `isClipboardFileNameEcho` 识别 Windows 盘符路径、UNC 路径、Unix 绝对路径、外层引号及 `file://` 解码异常分支中的反斜杠路径，避免粘贴图片时将本机路径写入草稿；修复 `readImageFilesAsAttachments` 在 `remote = true` 且未传 `remoteEnvelope` 时按 Base64 字节换算 `existingBytes`；为 `useOsmatComposerAttachmentIntake` 引入包含 Welcome 远端目标身份的复合作用域键并透传粘贴后的 `nextCursor` 同步补全光标；在 `acceptSubmittedInputs` 中向 `clearQuotes` 与 `clearImageAttachments` 传入 `onlyIds`，保护会话创建期间新附加的引用与图片不被误清，并补充回归测试 `apps/web/test/remote-image-restoration-and-intake.test.ts`。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
