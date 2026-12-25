@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复并发 Streamable HTTP MCP 调用遇到 HTTP 404 会话过期恢复时无条件重初始化导致误发 `HTTP DELETE` 终止同池活跃替代会话的问题（`apps/server/src/mcp-client.ts`）：在 `invokeHttpMcp` 的 404 恢复分支中，当 `pool.sessions` 已被并发调用方写入新的活跃替代会话时直接复用该会话完成单次重试（仅在尚无替代会话时调用 `initializeSession()`），同时保持单次重试上限、非幂等错误不重试与 `isCallInvalidated()` 失效中止语义；在 `apps/server/test/mcp-pool-prune-and-headers.test.ts` 补充本地 HTTP MCP 服务端并发 404 回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
