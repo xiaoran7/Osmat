@@ -8,6 +8,16 @@
 
 - 统一工具 Schema Token 估算与会话级提示词同步：在 `@osmat/harness` 新增并导出同构 `estimateToolSchemasTokens` 供 `contextMeter`、`prepareCheckpoint` 与 `compileThreeTierSystemPrompt` 共用，在 `@osmat/protocol` 的 `CompiledSystemPrompt` 新增可选 `toolSchemaTokens` 字段（保持 `totalTokens` 仅计三层文本向后兼容），在 `agent-loop.ts`、`routes-product-runtime.ts` 与 `productSseClient.ts` 传入 `toolSchemas: activeTools`（`stageCompaction` 同步传入 `tools: activeTools`）；Web 端 `ComposerContextRing` 将 `toolSchemaTokens` 纳入 `System & Tools` 与压缩后基线计算，抽离 `useCompiledPromptSync` 在切换会话与重置网关地址时立即清空旧提示词并按序作废在途编译，在 `bootstrapped` 后无需打开提示词侧栏即可防抖水合活跃会话，并在 `productRunStreamProcessor` 为 `prompt_compiled` 增加 `ctx.sid === activeSessionIdRef.current` 守卫防止后台会话串台。
 
+### 2026-12-25 · 工作区记忆与手机梦游
+
+- 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。
+- 独立 Android 端支持工作区记忆、自动梦游、手动总结与跨会话召回。手机的工作区摘要保存在应用私有目录。
+- 手机和 Hub 在摘要以外保留最多 12 条带主题词和同义词的细节，按命中词数和时间选取最多 3 条。支持单独关闭引用记忆，手动设为通用偏好，或在远端会话的附件菜单中预览并插入草稿。
+- 修正 Android 断线重连测试的 HTTP 日期精度。503 的 Retry-After 取整秒后仍留足一秒，保留原有 800 毫秒断言。
+
+- Osmat Hub 新增按工作区隔离的记忆摘要。可立即总结或开启空闲 2 分钟后的自动梦游，支持来源回看、编辑、清除和跨会话召回。只向已配置的模型发送筛选后的用户文字和已有摘要，默认关闭自动整理。
+- 视口回归在每个场景启动前清理上个场景保存的会话选择，确保欢迎页和已打开会话按顺序验收。
+
 ### 2026-12-25 · 审查整合批次（Batch 10，共 4 项）
 
 - **切源凭据隔离与思考强度契约（`#475`）**：`applyOriginSafeSettingsPatch` 对历史凭据来源判定改为 fail-closed（切源/置空同步清理 `upstreamApiKey` 与全部 AgentHub 凭据，兼容无协议头 URL）；`GET /v1/product/bootstrap` 与 `resolveLiveOsmatModels` 接入 `hasSameUrlOrigin` 守卫；保留 `POST /v1/runs/stream` 显式 `effort: ""` 重置与回退模型 `supportedEfforts`。
