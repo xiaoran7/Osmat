@@ -238,7 +238,7 @@ export function useAgentHubStore(params: {
           runnersRef.current = nextRunners;
           setRunners(nextRunners);
           pruneQuestionDraftsForRunners(nextRunners);
-          writeCache({
+          if (!localOnly && !fromCacheRef.current) writeCache({
             cachedAt: Date.now(),
             configured: true,
             cursor: globalCursorRef.current,
@@ -319,14 +319,15 @@ export function useAgentHubStore(params: {
         (r) => (r.pendingQuestions ?? []).map((q) => [questionKey(r.id, q), { ...q, runnerId: r.id }]))));
 
       const now = Date.now();
-      if (runnersChanged || sessionsChanged || errorRef.current !== '' || fromCacheRef.current || lastSyncedAtRef.current === null) {
+      const completeLiveSnapshot = !snap.gateway && !snap.error;
+      if (completeLiveSnapshot && (runnersChanged || sessionsChanged || errorRef.current !== '' || fromCacheRef.current || lastSyncedAtRef.current === null)) {
         lastSyncedAtRef.current = now;
         setLastSyncedAt(now);
         if (fromCacheRef.current) setFromCache(false);
       }
       globalCursorRef.current = feedback.nextGlobalCursor;
       snapshotCursorRef.current = feedback.nextSnapshotCursor;
-      if (runnersChanged || sessionsChanged || fromCacheRef.current) {
+      if (completeLiveSnapshot && (runnersChanged || sessionsChanged || fromCacheRef.current)) {
         writeCache({
           cachedAt: now, configured: snap.configured, cursor: feedback.cacheCursor,
           runners: nextRunners, sessions: committedSessions,

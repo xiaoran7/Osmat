@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复 `useAgentHubStore` 在冷启动 SSE 建连（`onStatus("connected")`）早于首个 `/v3/remote/sessions` 实时快照返回时提前将 `fromCache` 置为 `false` 导致未变化快照跳过 `writeCache` 刷新 `cachedAt`、后续冷启动游标归零重放及运行态徽章被剥离的问题：移除 SSE `connected` 回调中提前清除 `fromCache` 的语句，仅由 `refreshSnapshot` 在实时快照提交后将 `fromCache` 转为 `false` 并刷新 `cachedAt`（同时避免基于未校验缓存提前触发标题与历史预热，且 `deriveGatewayPhase` 仍按 `streamState === "connected"` 即时展示 `live`），补充回归测试 `apps/web/test/cold-cache-refresh-on-sse-connect.test.ts`。
+- 修复 `useAgentHubStore` 在冷启动 SSE 建连（`onStatus("connected")`）早于首个 `/v3/remote/sessions` 实时快照返回时提前将 `fromCache` 置为 `false` 导致未变化快照跳过 `writeCache` 刷新 `cachedAt`、后续冷启动游标归零重放及运行态徽章被剥离的问题：移除 SSE `connected` 回调中提前清除 `fromCache` 的语句，并限定仅在完整成功实时快照（`!snap.gateway && !snap.error`）提交后才清除 `fromCache`、更新 `lastSyncedAt` 并刷新全局缓存 `cachedAt`（离线/局部本机/截断快照继续渲染 UI 但不把未校验旧游标标为最新，`localOnly`/未校验缓存下的 `/hello` 也不覆写全局缓存，且 `deriveGatewayPhase` 仍按 `streamState === "connected"` 即时展示 `live`），补充回归测试 `apps/web/test/cold-cache-refresh-on-sse-connect.test.ts`。
 
 ## [2.11.1] - 2026-12-25
 

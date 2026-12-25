@@ -457,9 +457,10 @@ describe('useAgentHubStore cold-cache refresh when SSE connects before live snap
 
   it('converges fromCache and clears error via SSE onResync after a transient initial snapshot failure', async () => {
     let now = 1_760_000_000_000;
+    const staleCachedAt = now - 20_000;
     vi.spyOn(Date, 'now').mockImplementation(() => now);
     setupBrowserGlobals();
-    seedColdCache(now - 20_000, 500);
+    seedColdCache(staleCachedAt, 500);
 
     let snapshotAttempt = 0;
     vi.stubGlobal('fetch', vi.fn((input: string | URL) => {
@@ -485,6 +486,21 @@ describe('useAgentHubStore cold-cache refresh when SSE connects before live snap
       expect(mounted.get().error).not.toBe('');
     });
 
+    // Failed initial snapshot retains cached rows as offline for UI,
+    // but MUST NOT clear fromCache or refresh cachedAt / lastSyncedAt.
+    expect(mounted.get().fromCache).toBe(true);
+    expect(mounted.get().snapshotPartial).toBe(true);
+    expect(mounted.get().lastSyncedAt).toBe(staleCachedAt);
+    expect(mounted.get().sessions[0]?.online).toBe(false);
+    expect(mounted.get().sessions[0]?.executionState).toBe('idle');
+    expect(preloaderSpy.update).not.toHaveBeenCalled();
+
+    const persistedAfterFailure = readCachedAgentHubSnapshot();
+    expect(persistedAfterFailure?.cachedAt).toBe(staleCachedAt);
+    expect(persistedAfterFailure?.cursor).toBe(500);
+    // 15s later (35s after staleCachedAt), cursor must expire rather than getting fake freshness.
+    expect(resolveInitialStreamAfterCursor(persistedAfterFailure!.cachedAt, persistedAfterFailure!.cursor, now + 15_000)).toBe(0);
+
     now += 5_000;
     streamSpy.onResync?.();
     await vi.waitFor(() => {
@@ -494,6 +510,128 @@ describe('useAgentHubStore cold-cache refresh when SSE connects before live snap
     });
 
     expect(mounted.get().gatewayPhase).toBe('live');
+    expect(mounted.get().snapshotPartial).toBe(false);
     expect(mounted.get().lastSyncedAt).toBe(now);
+    const persistedAfterRecovery = readCachedAgentHubSnapshot();
+    expect(persistedAfterRecovery?.cachedAt).toBe(now);
+    expect(persistedAfterRecovery?.cursor).toBe(500);
+  });
+
+  it('keeps local-direct and offline UI visible on gateway_unavailable without clearing fromCache or refreshing global cache', async () => {
+    const t0 = 1_760_000_000_000;
+    const staleCachedAt = t0 - 20_000;
+    vi.spyOn(Date, 'now').mockReturnValue(t0);
+    setupBrowserGlobals();
+    seedColdCache(staleCachedAt, 500);
+
+    vi.stubGlobal('fetch', vi.fn((input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/v3/remote/sessions')) {
+        return Promise.resolve(Response.json({
+          configured: true,
+          cursor: 0,
+          gateway_unavailable: true,
+          gateway_status: 503,
+          gateway_error: 'upstream_down',
+          runners: [{
+            id: 'local-pc',
+            device_name: 'Local PC',
+            online: true,
+            local_direct: true,
+            host_generation: 'gen-local',
+            workspaces: ['ws-local'],
+            workspace_labels: { 'ws-local': 'Local' },
+            candidates: [],
+          }],
+          sessions: [{
+            runner_id: 'local-pc',
+            title: 'Local Session',
+            agent: 'codex',
+            binding: {
+              hub_session_id: 'local-1',
+              workspace_path: 'ws-local',
+              host_generation: 'gen-local',
+              execution_state: 'idle',
+              control_connected: true,
+            },
+          }],
+        }));
+      }
+      if (url.includes('/v3/remote/runners/local-pc/hello')) {
+        return Promise.resolve(Response.json({
+          ok: true,
+          runner: {
+            id: 'local-pc',
+            device_name: 'Local PC',
+            online: true,
+            local_direct: true,
+            host_generation: 'gen-local',
+            workspaces: ['ws-local'],
+            workspace_labels: { 'ws-local': 'Local' },
+            candidates: [],
+            models: [{ id: 'gpt-5', label: 'GPT-5', provider: 'codex' }],
+          },
+        }));
+      }
+      return Promise.resolve(Response.json({ ok: true }));
+    }));
+
+    const mounted = reactHarness.mount(() => useAgentHubStore({
+      ...BASE_SETTINGS,
+      onToast: vi.fn(),
+    }));
+
+    await vi.waitFor(() => {
+      expect(mounted.get().error).toContain('503');
+      expect(mounted.get().sessions.some((s) => s.hubSessionId === 'local-1' && s.online)).toBe(true);
+    });
+
+    // Local-direct session is online and retained remote session is marked offline in UI.
+    const remoteSession = mounted.get().sessions.find((s) => s.hubSessionId === 'hub-1');
+    expect(remoteSession?.online).toBe(false);
+    expect(remoteSession?.executionState).toBe('idle');
+
+    // Global cache freshness and fromCache remain unverified until a complete live snapshot succeeds.
+    expect(mounted.get().fromCache).toBe(true);
+    expect(mounted.get().snapshotPartial).toBe(true);
+    expect(mounted.get().lastSyncedAt).toBe(staleCachedAt);
+    expect(preloaderSpy.update).not.toHaveBeenCalled();
+
+    const persisted = readCachedAgentHubSnapshot();
+    expect(persisted?.cachedAt).toBe(staleCachedAt);
+    expect(persisted?.cursor).toBe(500);
+  });
+
+  it('does not clear fromCache or refresh cachedAt on partial/truncated snapshots', async () => {
+    const t0 = 1_760_000_000_000;
+    const staleCachedAt = t0 - 20_000;
+    vi.spyOn(Date, 'now').mockReturnValue(t0);
+    setupBrowserGlobals();
+    seedColdCache(staleCachedAt, 500);
+
+    vi.stubGlobal('fetch', vi.fn((input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/v3/remote/sessions')) {
+        return Promise.resolve(Response.json({
+          ...makeUnchangedSnapshotPayload(500),
+          has_more: true,
+        }));
+      }
+      return Promise.resolve(Response.json({ ok: true }));
+    }));
+
+    const mounted = reactHarness.mount(() => useAgentHubStore({
+      ...BASE_SETTINGS,
+      onToast: vi.fn(),
+    }));
+
+    await vi.waitFor(() => {
+      expect(mounted.get().loading).toBe(false);
+      expect(mounted.get().snapshotPartial).toBe(true);
+    });
+
+    expect(mounted.get().fromCache).toBe(true);
+    expect(mounted.get().lastSyncedAt).toBe(staleCachedAt);
+    expect(readCachedAgentHubSnapshot()?.cachedAt).toBe(staleCachedAt);
   });
 });
