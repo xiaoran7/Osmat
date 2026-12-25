@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复冷启动从 SWR 引导缓存（`osmat.v25.bootstrap-swr`）同步渲染远端会话期间因 `activeConn` 仍停留在 `browser-local` 导致点击/新建/编辑/删除误落本地存储或加载永久失败的问题：在 SWR 快照持久化可选 `hubOrigin`/`androidOrigin`（兼容缺少该字段的历史快照），抽离 `apps/web/src/state/productBootstrapConn.ts` 在 `readCachedProductBootstrap` 恢复非本地快照时立即预热 `activeConn`、在 `setStoredGatewayBaseUrl` 切网关或降级 `browser-local` 时安全重置，并确保远端建会话失败时不静默写入 `LS_PRODUCT_KEYS.sessions`；门控 `registerWakeFreshnessListeners` 直至 `bootstrapped` 为真，并在 `refreshBootstrap` 完成后对处于 `failed` 态的当前活跃会话自动重试 `loadHistory`，补充回归测试（`bootstrap-cache-isolation.test.ts`、`product-history-and-bootstrap.test.ts`）。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
