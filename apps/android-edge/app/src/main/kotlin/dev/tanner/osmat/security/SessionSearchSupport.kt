@@ -72,15 +72,16 @@ internal object SessionSearchSupport {
             start = (end - maxLen).coerceAtLeast(0)
         }
 
-        val hasPrefix = start > 0
-        val hasSuffix = end < cleaned.length
-        val ellipsisCount = (if (hasPrefix) 1 else 0) + (if (hasSuffix) 1 else 0)
-        val contentBudget = (maxLen - ellipsisCount).coerceAtLeast(0)
-        if (contentBudget == 0) {
-            return if (hasPrefix || hasSuffix) "…" else ""
-        }
+        while (true) {
+            val hasPrefix = start > 0
+            val hasSuffix = end < cleaned.length
+            val ellipsisCount = (if (hasPrefix) 1 else 0) + (if (hasSuffix) 1 else 0)
+            val contentBudget = (maxLen - ellipsisCount).coerceAtLeast(0)
+            if (contentBudget == 0) {
+                return if (hasPrefix || hasSuffix) "…" else ""
+            }
+            if (end - start <= contentBudget) break
 
-        if (end - start > contentBudget) {
             val trim = (end - start) - contentBudget
             val trimLeft = if (hasPrefix) (trim + 1) / 2 else 0
             val trimRight = trim - trimLeft
@@ -92,15 +93,19 @@ internal object SessionSearchSupport {
             }
         }
 
-        val safeStart = if (hasPrefix) adjustStartBoundary(cleaned, start, end) else 0
-        val safeEnd = if (hasSuffix) adjustEndBoundary(cleaned, safeStart, end) else cleaned.length
+        val safeStart = if (start > 0) adjustStartBoundary(cleaned, start, end) else 0
+        val safeEnd = if (end < cleaned.length) adjustEndBoundary(cleaned, safeStart, end) else cleaned.length
         if (safeStart >= safeEnd) {
-            return if (hasPrefix || hasSuffix) "…" else ""
+            return if (start > 0 || end < cleaned.length) "…" else ""
         }
 
+        val body = cleaned.substring(safeStart, safeEnd).trim()
+        if (body.isEmpty()) {
+            return if (safeStart > 0 || safeEnd < cleaned.length) "…" else ""
+        }
         val prefix = if (safeStart > 0) "…" else ""
         val suffix = if (safeEnd < cleaned.length) "…" else ""
-        return prefix + cleaned.substring(safeStart, safeEnd).trim() + suffix
+        return prefix + body + suffix
     }
 
     fun searchSessions(

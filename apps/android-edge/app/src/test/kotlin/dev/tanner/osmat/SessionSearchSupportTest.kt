@@ -221,6 +221,53 @@ class SessionSearchSupportTest {
         assertNoUnpairedSurrogates(centered)
     }
 
+    @Test
+    fun extractSearchSnippetRespectsBudgetForLongKeywordsAtEndAndSmallMaxLen() {
+        // Reviewer regression case: long keyword at exact end with length == maxLen
+        val q180 = "Q".repeat(180)
+        val tailLong = SessionSearchSupport.extractSearchSnippet("prefix$q180", q180, maxLen = 180)
+        assertEquals(180, tailLong.length)
+        assertTrue(tailLong.startsWith("…"))
+        assertTrue(tailLong.endsWith("…"))
+        assertEquals("…" + "Q".repeat(178) + "…", tailLong)
+
+        // Keyword at end that fits with only leading ellipsis (179 + 1 == 180)
+        val q179 = "Q".repeat(179)
+        val tailExact = SessionSearchSupport.extractSearchSnippet("prefix$q179", q179, maxLen = 180)
+        assertEquals(180, tailExact.length)
+        assertEquals("…$q179", tailExact)
+
+        // Keyword at start that requires only trailing ellipsis
+        val headLong = SessionSearchSupport.extractSearchSnippet("${q180}suffix", q180, maxLen = 180)
+        assertEquals(180, headLong.length)
+        assertEquals("Q".repeat(179) + "…", headLong)
+
+        // Small maxLen boundaries across start, middle, end, and emoji-heavy inputs
+        val family = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66"
+        val edgeCases = listOf(
+            "prefixQQ" to "QQ",
+            "QQsuffix" to "QQ",
+            "aQ" to "Q",
+            "prefixQQsuffix" to "QQ",
+            "prefix" + "Q".repeat(20) to "Q".repeat(20),
+            "prefix$family" to family,
+            "${family}suffix" to family,
+            "prefix${family}suffix" to "missing",
+        )
+        for ((raw, query) in edgeCases) {
+            for (maxLen in 0..6) {
+                val snippet = SessionSearchSupport.extractSearchSnippet(raw, query, maxLen)
+                assertTrue(
+                    "Snippet length ${snippet.length} exceeded maxLen=$maxLen for raw='$raw', query='$query': '$snippet'",
+                    snippet.length <= maxLen,
+                )
+                assertFalse("Snippet must not be double ellipsis: '$snippet'", snippet == "……")
+                assertNoUnpairedSurrogates(snippet)
+                assertNoBrokenEmojiBoundaries(snippet)
+            }
+        }
+    }
+
     private fun assertNoUnpairedSurrogates(text: String) {
         var i = 0
         while (i < text.length) {
