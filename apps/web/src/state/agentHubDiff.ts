@@ -304,7 +304,7 @@ export function mergeSlimRunnersWithoutFlash(
         ? (r.hasFullDiscovery ? r.pendingQuestions : (r.pendingQuestions?.length ? r.pendingQuestions : (sameOnlineGen ? prev.pendingQuestions : undefined)))
         : undefined,
       discoveryPending: r.hasFullDiscovery ? false : r.discoveryPending && prev.discoveryPending && !prev.candidates.length,
-      hasFullDiscovery: r.online && (r.hasFullDiscovery || Boolean(!r.candidates.length && prev.hasFullDiscovery && sameOnlineGen)),
+      hasFullDiscovery: r.online && (r.hasFullDiscovery || Boolean(prev.hasFullDiscovery && sameOnlineGen)),
     };
   });
 }
