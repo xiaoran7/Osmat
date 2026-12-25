@@ -58,6 +58,8 @@ export function useDesktopActivityReporter(connectionMode: ConnectionRuntimeMode
     const clientId = `desktop-${Math.random().toString(36).slice(2, 10)}`;
     let lastActiveSentAt = 0;
     let reportedActive = false;
+    let activeGen = 0;
+    let inFlightInactive: Promise<boolean> | null = null;
 
     const isFocusedVisible = (): boolean => !document.hidden && document.hasFocus();
 
@@ -66,20 +68,36 @@ export function useDesktopActivityReporter(connectionMode: ConnectionRuntimeMode
       const now = Date.now();
       if (!force && reportedActive && now - lastActiveSentAt < ACTIVE_REPORT_THROTTLE_MS) return;
       lastActiveSentAt = now;
+      activeGen += 1;
       reportedActive = true;
+      inFlightInactive = null;
       void reportDesktopActivitySignal({ active: true, clientId, focused: true, visible: true });
     };
 
     const sendInactive = async (keepalive = false): Promise<void> => {
+      if (inFlightInactive) {
+        const ok = await inFlightInactive;
+        if (ok || !keepalive) return;
+        if (inFlightInactive) {
+          await inFlightInactive;
+          return;
+        }
+      }
       if (!reportedActive) return;
-      reportedActive = false;
-      await reportDesktopActivitySignal({
+      const reqGen = activeGen;
+      const req = reportDesktopActivitySignal({
         active: false,
         clientId,
         focused: false,
         visible: !document.hidden,
         keepalive,
+      }).then((ok) => {
+        if (inFlightInactive === req) inFlightInactive = null;
+        if (ok && activeGen === reqGen) reportedActive = false;
+        return ok;
       });
+      inFlightInactive = req;
+      await req;
     };
 
     const onFocus = (): void => sendActive(true);

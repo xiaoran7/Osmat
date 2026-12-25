@@ -465,14 +465,15 @@ describe('@osmat/web desktop agent UI parity', () => {
     };
 
     const requests: Array<{ url: string; init?: RequestInit; body: Record<string, unknown> }> = [];
-    let releaseInactiveFetch: (() => void) | null = null;
+    const pendingInactiveResolvers: Array<(status?: number) => void> = [];
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       requests.push({ url: String(input), init, body });
       if (body.active === false) {
-        await new Promise<void>((resolve) => {
-          releaseInactiveFetch = resolve;
+        const status = await new Promise<number>((resolve) => {
+          pendingInactiveResolvers.push((code = 200) => resolve(code));
         });
+        return new Response(JSON.stringify({ ok: status >= 200 && status < 300, accepted: status < 300 }), { status });
       }
       return new Response(JSON.stringify({ ok: true, accepted: true }), { status: 200 });
     }) as unknown as typeof fetch;
@@ -516,11 +517,11 @@ describe('@osmat/web desktop agent UI parity', () => {
     unmountFirst();
     expect(requests).toHaveLength(2);
 
-    releaseInactiveFetch!();
+    pendingInactiveResolvers.shift()!(200);
     await flushPromise;
     expect(flushResolved).toBe(true);
 
-    // 3. Prior blur before pre-release flush sends only one inactive request and unmount unregisters handler
+    // 3. Prior blur still in-flight: runPreReleaseFlush awaits the same in-flight inactive POST without resolving early or duplicating
     const unmountSecond = mountReporter('server-hub');
     expect(requests).toHaveLength(3);
     expect(requests[2]!.body.active).toBe(true);
@@ -528,9 +529,22 @@ describe('@osmat/web desktop agent UI parity', () => {
     expect(requests).toHaveLength(4);
     expect(requests[3]!.body.active).toBe(false);
     expect(requests[3]!.init?.keepalive).toBeUndefined();
-    releaseInactiveFetch!();
-    await Promise.resolve();
 
+    let secondFlushResolved = false;
+    const secondFlushPromise = runPreReleaseFlush(180).then(() => {
+      secondFlushResolved = true;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(secondFlushResolved).toBe(false);
+    expect(requests).toHaveLength(4);
+
+    pendingInactiveResolvers.shift()!(200);
+    await secondFlushPromise;
+    expect(secondFlushResolved).toBe(true);
+    expect(requests).toHaveLength(4);
+
+    // Already-succeeded blur does not send a duplicate request on subsequent flush
     await runPreReleaseFlush(180);
     expect(requests).toHaveLength(4);
 
@@ -543,5 +557,34 @@ describe('@osmat/web desktop agent UI parity', () => {
     expect(winListeners.get('blur')?.size ?? 0).toBe(0);
     expect(winListeners.get('pagehide')?.size ?? 0).toBe(0);
     expect(docListeners.get('visibilitychange')?.size ?? 0).toBe(0);
+
+    // 4. Prior blur in-flight fails: runPreReleaseFlush retries once with keepalive: true and awaits retry completion
+    const unmountThird = mountReporter('server-hub');
+    expect(requests).toHaveLength(5);
+    expect(requests[4]!.body.active).toBe(true);
+    dispatchWin('blur');
+    expect(requests).toHaveLength(6);
+    expect(requests[5]!.body.active).toBe(false);
+    expect(requests[5]!.init?.keepalive).toBeUndefined();
+
+    let thirdFlushResolved = false;
+    const thirdFlushPromise = runPreReleaseFlush(180).then(() => {
+      thirdFlushResolved = true;
+    });
+    await Promise.resolve();
+    expect(thirdFlushResolved).toBe(false);
+
+    pendingInactiveResolvers.shift()!(500);
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    expect(thirdFlushResolved).toBe(false);
+    expect(requests).toHaveLength(7);
+    expect(requests[6]!.body.active).toBe(false);
+    expect(requests[6]!.init?.keepalive).toBe(true);
+
+    pendingInactiveResolvers.shift()!(200);
+    await thirdFlushPromise;
+    expect(thirdFlushResolved).toBe(true);
+    unmountThird();
+    expect(requests).toHaveLength(7);
   });
 });
