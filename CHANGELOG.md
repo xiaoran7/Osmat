@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 活跃会话处于前台且设备为静音/振动/零音量/勿扰或 1500 ms 提示音防抖态时，审批提醒将 `playAlertSound` 返回 `false` 误判为投递失败并清空审批去重导致轮询持续 `RETRY`、切后台后补发重复横幅的问题：`OsmatWorkOverlayManager.handlePolledApproval` 与 `AgentHubFcmPayloadHandler.handleIncoming` 在前台会话命中时继续尽力调用提示音并将该次审批视为已处理（`delivered = true`），保留后台通知投递失败时的去重回滚与重试路径，并补充 JVM 回归测试。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
