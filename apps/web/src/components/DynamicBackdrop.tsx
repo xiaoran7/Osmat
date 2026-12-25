@@ -13,6 +13,7 @@ import {
   type DynamicPresetId,
   type OsmatUiPreferences,
 } from '../state/uiPreferences';
+import { setRuntimeBackdropMediaUnavailable } from '../state/uiPrefsAppearance';
 
 export const DYNAMIC_PRESET_COLORS: Record<DynamicPresetId, [string, string, string]> = {
   aurora: ['#267861', '#0ea5e9', '#64b596'],
@@ -94,14 +95,24 @@ export const DynamicBackdrop = memo(function DynamicBackdrop({
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
+  const mediaFailed = Boolean(mediaSrc && failedMediaSrc === mediaSrc);
+  const mediaUnavailable = background.mode === 'media' && (!mediaSrc || mediaFailed);
+
+  useEffect(() => {
+    setRuntimeBackdropMediaUnavailable(mediaUnavailable, prefs);
+  }, [mediaUnavailable, prefs]);
+
+  useEffect(() => () => {
+    setRuntimeBackdropMediaUnavailable(false);
+  }, []);
+
   if (background.mode === 'none') {
     return null;
   }
 
   const effectiveSpeed = pageHidden || prefersReducedMotion ? 'paused' : background.motionSpeed;
-  const mediaFailed = Boolean(mediaSrc && failedMediaSrc === mediaSrc);
 
-  if (background.mode === 'media' && (!mediaSrc || mediaFailed)) return null;
+  if (mediaUnavailable) return null;
   const isVideoMedia =
     background.mode === 'media' &&
     Boolean(mediaSrc) &&

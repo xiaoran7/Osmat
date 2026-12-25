@@ -34,7 +34,8 @@ export function computeAgentHubAccountIdentity(
   settings: AgentHubEndpointSettings,
   tenant?: AgentHubTenantScope,
 ): string | undefined {
-  if (settings.agentHubBaseUrl === undefined && settings.hasAgentHubAuth === undefined) {
+  const hasTenantIdentity = Boolean(tenant?.enabled && (tenant.userId?.trim() || tenant.workspaceOwnerId?.trim()));
+  if (settings.agentHubBaseUrl === undefined && settings.hasAgentHubAuth === undefined && !hasTenantIdentity) {
     return undefined;
   }
   const authIdentity = settings.agentHubAuthFingerprint || settings.agentHubTokenMasked || '';

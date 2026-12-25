@@ -290,4 +290,81 @@ describe('Global shortcut modal dialog guard', () => {
       }),
     ).toBe(true);
   });
+
+  it('ignores Alt+1/2/3 and Option+1/2/3 when focused inside editable targets or during IME composition', () => {
+    const ctx = makeContext();
+    const doc = makeDoc([]);
+    const editableTargets = [
+      { tagName: 'INPUT' },
+      { tagName: 'TEXTAREA' },
+      { tagName: 'SELECT' },
+      { tagName: 'DIV', isContentEditable: true },
+      { tagName: 'DIV', getAttribute: (name: string) => (name === 'contenteditable' ? 'true' : null) },
+    ];
+    const altCombos = [
+      { key: '1', code: 'Digit1', altKey: true },
+      { key: '2', code: 'Digit2', altKey: true },
+      { key: '3', code: 'Digit3', altKey: true },
+      { key: '¡', code: 'Digit1', altKey: true },
+      { key: '™', code: 'Digit2', altKey: true },
+      { key: '£', code: 'Digit3', altKey: true },
+    ];
+
+    for (const target of editableTargets) {
+      for (const combo of altCombos) {
+        expect(
+          resolveGlobalShortcutAction(
+            makeKeyEvent({ ...combo, target: target as unknown as EventTarget }),
+            ctx,
+            doc,
+          ),
+        ).toBeNull();
+      }
+    }
+
+    for (const combo of altCombos) {
+      expect(
+        resolveGlobalShortcutAction(
+          makeKeyEvent({ ...combo, isComposing: true }),
+          ctx,
+          doc,
+        ),
+      ).toBeNull();
+    }
+  });
+
+  it('matches macOS Option+1/2/3 via event.code outside editable targets and respects dovetEnabled', () => {
+    const ctx = makeContext({ dovetEnabled: true });
+    const doc = makeDoc([]);
+    const nonEditableTarget = { tagName: 'BUTTON' } as unknown as EventTarget;
+
+    expect(
+      resolveGlobalShortcutAction(
+        makeKeyEvent({ key: '¡', code: 'Digit1', altKey: true, target: nonEditableTarget }),
+        ctx,
+        doc,
+      ),
+    ).toBe('focus-sidebar-search');
+    expect(
+      resolveGlobalShortcutAction(
+        makeKeyEvent({ key: '™', code: 'Digit2', altKey: true, target: nonEditableTarget }),
+        ctx,
+        doc,
+      ),
+    ).toBe('focus-sidebar-search');
+    expect(
+      resolveGlobalShortcutAction(
+        makeKeyEvent({ key: '£', code: 'Digit3', altKey: true, target: nonEditableTarget }),
+        ctx,
+        doc,
+      ),
+    ).toBe('open-dovet');
+    expect(
+      resolveGlobalShortcutAction(
+        makeKeyEvent({ key: '£', code: 'Digit3', altKey: true, target: nonEditableTarget }),
+        makeContext({ dovetEnabled: false }),
+        doc,
+      ),
+    ).toBeNull();
+  });
 });

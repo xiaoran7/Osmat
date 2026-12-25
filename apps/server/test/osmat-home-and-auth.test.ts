@@ -627,4 +627,90 @@ describe('.Osmat agent home, un-hardcoded model probe, and AgentHub auth hardeni
     cleanups.push(() => boot2.close());
     expect(readSpy).toHaveBeenCalledTimes(0);
   });
+
+  it('rejects port 3430, flags unknown top-level keys without leaking values, and exposes configDiagnostics on API routes', async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'osmat-config-diag-'));
+    cleanups.push(() => rmSync(tmpRoot, { recursive: true, force: true }));
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    cleanups.push(() => warnSpy.mockRestore());
+
+    // 1. Direct unit check: :3430 rejected on both URL fields, unknown keys warned without value leakage, valid siblings kept
+    const unitDir = join(tmpRoot, 'unit');
+    mkdirSync(unitDir, { recursive: true });
+    writeFileSync(join(unitDir, 'config.json'), JSON.stringify({
+      defaultModelId: 'openai/gpt-5.4',
+      upstreamBaseUrl: 'http://127.0.0.1:3430',
+      agentHubBaseUrl: 'http://localhost:3430/v1',
+      upstremBaseUrl: 'https://secret-typo-value-never-leak.example.com',
+      smartPcActiveMute: true,
+    }), 'utf8');
+    const unitLayout = buildOsmatHomeLayout(unitDir);
+    const overrides = readOsmatConfigOverrides(unitLayout);
+    expect(overrides).toEqual({ defaultModelId: 'openai/gpt-5.4', smartPcActiveMute: true });
+    expect(unitLayout.configDiagnostics).toEqual([
+      expect.objectContaining({ code: 'UNKNOWN_CONFIG_KEY', field: 'upstremBaseUrl' }),
+      expect.objectContaining({ code: 'FORBIDDEN_CONTROL_PLANE_PORT', field: 'upstreamBaseUrl' }),
+      expect.objectContaining({ code: 'FORBIDDEN_CONTROL_PLANE_PORT', field: 'agentHubBaseUrl' }),
+    ]);
+    const serializedDiag = JSON.stringify(unitLayout.configDiagnostics);
+    expect(serializedDiag).not.toContain('secret-typo-value-never-leak');
+    expect(String(warnSpy.mock.calls[0]?.[0] ?? '')).not.toContain('secret-typo-value-never-leak');
+
+    // 2. Malformed JSON preserves user file and populates CONFIG_INVALID_JSON on layout
+    const badJsonDir = join(tmpRoot, 'bad-json');
+    mkdirSync(badJsonDir, { recursive: true });
+    const rawBad = '{ "defaultModelId": "broken"';
+    writeFileSync(join(badJsonDir, 'config.json'), rawBad, 'utf8');
+    const badLayout = buildOsmatHomeLayout(badJsonDir);
+    expect(readOsmatConfigOverrides(badLayout)).toBeNull();
+    expect(readFileSync(join(badJsonDir, 'config.json'), 'utf8')).toBe(rawBad);
+    expect(badLayout.configDiagnostics).toEqual([
+      expect.objectContaining({ code: 'CONFIG_INVALID_JSON' }),
+    ]);
+
+    // 3. HTTP /v1/osmat-home and /v1/product/bootstrap expose startup configDiagnostics and clear them after valid settings save
+    const dotOsmat = join(tmpRoot, 'srv-home');
+    const wsDir = join(tmpRoot, 'srv-ws');
+    mkdirSync(dotOsmat, { recursive: true });
+    writeFileSync(join(dotOsmat, 'config.json'), JSON.stringify({
+      defaultModelId: 'openai/gpt-5.4',
+      upstreamBaseUrl: 'http://127.0.0.1:3430',
+      upstremBaseUrl: 'sk-do-not-expose-secret-value',
+    }), 'utf8');
+    const srv = createOsmatServer({ port: 0, dataDir: dotOsmat, workspaceDir: wsDir, skipAdbProbe: true });
+    cleanups.push(() => srv.shutdown());
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    type HomePayload = { osmatHome: { configDiagnostics: Array<{ code: string; field?: string; message: string }> } };
+    const homeBefore = (await (await fetch(`${url}/v1/osmat-home`)).json()) as HomePayload;
+    const bootBefore = (await (await fetch(`${url}/v1/product/bootstrap`)).json()) as HomePayload;
+    for (const payload of [homeBefore, bootBefore]) {
+      expect(payload.osmatHome.configDiagnostics).toEqual([
+        expect.objectContaining({ code: 'UNKNOWN_CONFIG_KEY', field: 'upstremBaseUrl' }),
+        expect.objectContaining({ code: 'FORBIDDEN_CONTROL_PLANE_PORT', field: 'upstreamBaseUrl' }),
+      ]);
+      expect(JSON.stringify(payload.osmatHome.configDiagnostics)).not.toContain('sk-do-not-expose-secret-value');
+    }
+
+    const saveRes = await fetch(`${url}/v1/product/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ upstreamBaseUrl: 'https://api.example.com' }),
+    });
+    expect(saveRes.status).toBe(200);
+
+    const homeAfter = (await (await fetch(`${url}/v1/osmat-home`)).json()) as HomePayload;
+    const bootAfter = (await (await fetch(`${url}/v1/product/bootstrap`)).json()) as HomePayload;
+    expect(homeAfter.osmatHome.configDiagnostics).toEqual([]);
+    expect(bootAfter.osmatHome.configDiagnostics).toEqual([]);
+
+    // 4. In-memory server (osmatHome === null) defaults configDiagnostics to []
+    const memSrv = createOsmatServer({ port: 0, workspaceDir: wsDir, skipAdbProbe: true });
+    cleanups.push(() => memSrv.shutdown());
+    const { url: memUrl } = await memSrv.start(0, '127.0.0.1');
+    const memHome = (await (await fetch(`${memUrl}/v1/osmat-home`)).json()) as HomePayload;
+    const memBoot = (await (await fetch(`${memUrl}/v1/product/bootstrap`)).json()) as HomePayload;
+    expect(memHome.osmatHome.configDiagnostics).toEqual([]);
+    expect(memBoot.osmatHome.configDiagnostics).toEqual([]);
+  });
 });

@@ -8,7 +8,7 @@ import { resolveRunnerRemoteAgents, resolveEffectiveRemoteAgent } from '../src/l
 import { dedupeAdjacentReplayUserItems, foldRemoteEvents, type RemoteRunnerInfo, type RemoteSessionInfo } from '../src/lib/agenthubRemoteFold';
 import { mergeGlobalPendingApprovals, mergeOptimisticTranscript, pruneReconciledOptimisticPrompts, type OptimisticRemotePrompt } from '../src/state/agentHubFsm';
 import { hasTranscriptContent, includePendingLaunches, stabilizeCommands, stabilizeTranscriptItems } from '../src/state/agentHubDiff';
-import { createRemoteFsDir, dispatchRemoteCommand, fetchSessionFiles } from '../src/lib/agenthubRemoteClient';
+import { createRemoteFsDir, dispatchRemoteCommand, fetchSessionFiles, type RemoteCommandRecord } from '../src/lib/agenthubRemoteClient';
 import { codexDisplayItem } from '../src/lib/codexTranscript';
 import { readFileAsRemoteAttachment } from '../src/components/AgentHubComposer';
 import { buildTurnRenderBlocks } from '../src/lib/agenthubTurnBlocks';
@@ -412,9 +412,9 @@ describe('Remote session recovery', () => {
     const approval = { ...target, hostGeneration: 'gen', approvalId: 'id', turnId: 'turn' };
     const actions = (status: string | null, hub = 'hub') => mergeGlobalPendingApprovals(
       { id: approval }, target, [approval], new Map(), [{
-        command: { hub_session_id: hub, host_generation: 'gen', client_cmd_id: 'cmd',
-          command: { action: 'resolve_approval', approval_id: 'id', approved: false } },
-        receipt: status ? { status, ...(status === 'accepted' ? { result: { turn: { id: 'turn' } } } : {}) } : null,
+        command: { hub_session_id: hub, host_generation: 'gen', client_cmd_id: 'cmd', turn_id: 'turn',
+          command: { action: 'resolve_approval', approval_id: 'id', approved: false } } as RemoteCommandRecord['command'],
+        receipt: status ? { status } : null,
       }],
     );
     expect(actions(null)[0]?.decision).toEqual({ approved: false, status: 'pending', clientCmdId: 'cmd' });
