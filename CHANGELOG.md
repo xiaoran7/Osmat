@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 加固四张诊断面板（`WindowsLiveDriverCard`、`DevicesAndNodesPage`、`AgentHubRunnerSidecarCard`、`PlatformDevicesPanel`）及对应桌面/平台请求封装（`desktopDriverClient.ts`、`platformGateway.ts`）：`fetchDesktopJson` 与桌面探测函数支持调用方 `AbortSignal` 并区分主动取消与超时；四张面板补齐单调请求序号守卫、`AbortController`/卸载清理与本地客户端 `sampledAt` 采样时间展示，瞬断或 HTTP 502 时保留上次已加载诊断与回执并展示行内错误横幅；`DevicesAndNodesPage` 为 Shizuku 控屏与 MediaSession 补齐 IPC 异常捕获、行内告警与旧截图延续标记；`AgentHubRunnerSidecarCard` 在缺失 `deviceId` 时省略空括号；`PlatformDevicesPanel` 撤销弹窗迁移至 `useNativeModalDialog` 并补齐 `aria-labelledby` 与卸载后静默抑制错误提示。
 - 修复 Android `SecureConfigStore` 在系统 Keystore 主密钥（`osmat.aes256.config.v1`）失效或损坏时无恢复路径导致启动状态读取、配置读取与设置保存持续崩溃的问题：将主密钥加载、删除、AES-256-GCM 生成与并发一致的密文存储抽离至 `AndroidMasterKeySupport`，在 `putSecret()` 捕获可恢复 Keystore 异常时于共享锁内合并并发恢复、原子完成主密钥重建/加密偏好清理与新密文写入（重建或重试失败立即快速抛错）；同步在 `getSecret()` 遇到 `AEADBadTagException` 或畸形密文包时仅当底层密文仍等于失败快照才驱逐，`getGatewayConfig()`/`getAgentHubConfig()`/`saveAgentHubConfig()` 接入 `configLock`，并补充含可控屏障交错并发回归的隔离 JVM 单元测试（`SecureConfigStoreKeystoreRecoveryTest`）。
 - **SQLite 损坏隔离与服务端启动恢复加固**：在 `ProductSqliteEngine` 与 `ProductStore` 启动阶段对 `SQLITE_CORRUPT`（11）与 `SQLITE_NOTADB`（26）执行单次隔离，将受损 `osmat-product.db` 及现存 `-wal`/`-shm` 伴随文件重命名为带时间戳的 `.corrupt.<ts>` 备份并重建干净库；`initProductSqliteSchema` 明确拒绝高于支持版本的 `user_version` 且为 `ROLLBACK` 补齐异常保护以保留根因错误；`ProductStore` 启动读取失败时始终关闭 SQLite 句柄防泄漏；CLI 入口为 `hub.start()` 补齐 `.catch()`，在端口占用（`EADDRINUSE`）等绑定失败时记录错误、执行 `hub.shutdown()` 并以退出码 1 退出。
 - 优化开源项目入口：英文 README 默认展示使用场景、发布版下载、安装与权限边界；保留完整中文说明，新增 Android 与 Harness 英文使用指南，避免将开发分支功能误作已发布版本或宣称未经测量的性能收益。
@@ -126,7 +127,6 @@
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
 - **Web 状态、本地 MCP、快捷键与国际化（`#406`、`#414`、`#417`、`#421`）**：串行化技能变更 FIFO 队列并加固空工作区与 Android 独立模式旧快照防污染；设置页新增本地 MCP 实时状态、单服重连、隔离只读探测（`pooled: false`）与跨作用域慢保存锁；新增统一快捷键注册表与可搜索双语速查弹窗（支持搜索框与设置页内 `Ctrl/Cmd+/` 关闭）；拆分多面板双语词典并新增英文渲染守卫（修复插件按钮 `Enable`/`Disable` 动词词条）。
 - **长任务连续性与远程桌面推流（`#424`、`#431`、`#432`）**：借鉴 Alma 补齐宣布步骤续行、流中断自动续接与压缩结转清单（无 `node:*`/DOM 耦合）；打通桌面服务/Android 回环/Web 端 H.264 桌面画面推流与自动重连（含来源校验、慢消费者背压、首帧输入门控、配置串行合并与 `input_result` 回执防丢草稿，旧端自动优雅回退 JPEG）。
-
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 
 ### 2026-12-25 · 从 Git 仓库安装技能
