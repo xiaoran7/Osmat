@@ -2,9 +2,10 @@
 // Osmat v2.6.5 — Safety-Gated Windows Desktop Actuation (UIA Invoke/Value, Focus, Click, SendInput)
 
 use crate::safety_gate::get_self_pid_and_integrity_cached;
-use crate::uia_and_capture::{check_hwnd_safety_gate_with_snapshot, with_thread_uia};
+use crate::uia_and_capture::check_hwnd_safety_gate_with_snapshot;
 use crate::uia_pid_gate::UiaPidGate;
 use crate::uia_selector::{matches_uia_selector, verify_value_readback_utf16};
+use crate::uia_session::with_thread_uia;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -586,6 +587,13 @@ pub fn send_window_keys(hwnd_val: usize, keys: &str, mode: &str) -> DesktopActua
             format!("INPUT_TOO_LONG: send_keys payload exceeds {MAX_SEND_KEYS_CHARS} character safety cap."),
         );
     }
+    if mode == "text" && keys.contains('\t') {
+        return fail_act(
+            "send_keys",
+            hwnd_val,
+            "BLOCKED_TAB_IN_TEXT_MODE: Tab ('\\t') is forbidden in text mode because it can shift focus into a password field mid-batch. Send hotkey \"Tab\" separately.",
+        );
+    }
     let focus_res = focus_desktop_window(hwnd_val);
     if !focus_res.ok {
         return fail_act(
@@ -624,10 +632,9 @@ pub fn send_window_keys(hwnd_val: usize, keys: &str, mode: &str) -> DesktopActua
             if ch == '\r' {
                 continue;
             }
-            if ch == '\n' || ch == '\t' {
-                let vk = if ch == '\n' { VK_RETURN } else { VK_TAB };
-                inputs.push(INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: KEYBD_EVENT_FLAGS(0), time: 0, dwExtraInfo: 0 } } });
-                inputs.push(INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 } } });
+            if ch == '\n' {
+                inputs.push(INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_RETURN, wScan: 0, dwFlags: KEYBD_EVENT_FLAGS(0), time: 0, dwExtraInfo: 0 } } });
+                inputs.push(INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_RETURN, wScan: 0, dwFlags: KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 } } });
                 continue;
             }
             let mut u16_buf = [0u16; 2];
@@ -712,6 +719,11 @@ mod tests {
         let keys_res = send_window_keys(0, &oversized, "text");
         assert!(!keys_res.ok);
         assert!(keys_res.error.unwrap_or_default().contains("INPUT_TOO_LONG"));
+        for tab_payload in ["alice\tSecret123\n", "\tSecret123"] {
+            let tab_res = send_window_keys(0, tab_payload, "text");
+            assert!(!tab_res.ok);
+            assert!(tab_res.error.unwrap_or_default().contains("BLOCKED_TAB_IN_TEXT_MODE"));
+        }
         let rect = RECT { left: 10, top: 20, right: 110, bottom: 220 };
         assert!(is_point_in_exclusive_rect(10, 20, &rect));
         assert!(is_point_in_exclusive_rect(109, 219, &rect));

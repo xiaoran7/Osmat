@@ -6,31 +6,23 @@ use crate::safety_gate::{
     extract_exe_basename_lower, get_process_integrity, get_self_pid_and_integrity_cached,
 };
 use crate::uia_pid_gate::UiaPidGate;
+use crate::uia_session::with_thread_uia;
 pub use crate::window_capture::{
     capture_window_printwindow, two_hop_barrier_probe, DesktopPrintWindowResult,
 };
 use serde::Serialize;
-use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use windows::core::{Interface, BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{
-    CloseHandle, HWND, LPARAM, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
-};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-    IUIAutomationTreeWalker, IUIAutomationValuePattern, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_E_ELEMENTNOTAVAILABLE,
-    UIA_InvokePatternId, UIA_IsPasswordPropertyId, UIA_NamePropertyId, UIA_ProcessIdPropertyId,
-    UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
+    IUIAutomationElement, IUIAutomationValuePattern, UIA_E_ELEMENTNOTAVAILABLE,
+    UIA_InvokePatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindowRect,
@@ -488,118 +480,6 @@ fn uia_control_type_label(id: i32) -> String {
     .to_string()
 }
 
-struct ComInitRollback(bool);
-
-impl Drop for ComInitRollback {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe {
-                CoUninitialize();
-            }
-        }
-    }
-}
-
-pub(crate) struct CachedUiaSession {
-    uia: Option<IUIAutomation>,
-    walker: Option<IUIAutomationTreeWalker>,
-    cache_req: Option<IUIAutomationCacheRequest>,
-    needs_co_uninit: bool,
-}
-
-impl CachedUiaSession {
-    pub(crate) fn refs(&self) -> (&IUIAutomation, &IUIAutomationTreeWalker, &IUIAutomationCacheRequest) {
-        (
-            self.uia.as_ref().expect("uia present"),
-            self.walker.as_ref().expect("walker present"),
-            self.cache_req.as_ref().expect("cache_req present"),
-        )
-    }
-}
-
-impl Drop for CachedUiaSession {
-    fn drop(&mut self) {
-        // Release COM interfaces strictly BEFORE balancing CoUninitialize on thread teardown.
-        drop(self.cache_req.take());
-        drop(self.walker.take());
-        drop(self.uia.take());
-        if self.needs_co_uninit {
-            unsafe {
-                CoUninitialize();
-            }
-            self.needs_co_uninit = false;
-        }
-    }
-}
-
-thread_local! {
-    static THREAD_UIA: RefCell<Option<CachedUiaSession>> = const { RefCell::new(None) };
-}
-
-unsafe fn create_uia_session(needs_co_uninit: bool) -> Result<CachedUiaSession, String> {
-    let mut rollback = ComInitRollback(needs_co_uninit);
-    let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-        .map_err(|e| format!("CoCreateInstance(CUIAutomation) failed: {e}"))?;
-    let walker = uia
-        .ControlViewWalker()
-        .map_err(|e| format!("ControlViewWalker failed: {e}"))?;
-    let cache_req = uia
-        .CreateCacheRequest()
-        .map_err(|e| format!("CreateCacheRequest failed: {e}"))?;
-    for prop in [
-        UIA_ProcessIdPropertyId,
-        UIA_IsPasswordPropertyId,
-        UIA_NamePropertyId,
-        UIA_ControlTypePropertyId,
-        UIA_AutomationIdPropertyId,
-        UIA_BoundingRectanglePropertyId,
-        UIA_ValueValuePropertyId,
-    ] {
-        cache_req
-            .AddProperty(prop)
-            .map_err(|e| format!("CacheRequest::AddProperty failed: {e}"))?;
-    }
-    for pat in [UIA_InvokePatternId, UIA_TogglePatternId, UIA_SelectionItemPatternId, UIA_ValuePatternId] {
-        cache_req
-            .AddPattern(pat)
-            .map_err(|e| format!("CacheRequest::AddPattern failed: {e}"))?;
-    }
-    rollback.0 = false;
-    Ok(CachedUiaSession {
-        uia: Some(uia),
-        walker: Some(walker),
-        cache_req: Some(cache_req),
-        needs_co_uninit,
-    })
-}
-
-pub(crate) fn with_thread_uia<R, F>(f: F) -> Result<R, String>
-where
-    F: FnOnce(&CachedUiaSession) -> Result<R, String>,
-{
-    THREAD_UIA.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if let Some(ref cached) = *slot {
-            return f(cached);
-        }
-        unsafe {
-            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            if hr == RPC_E_CHANGED_MODE {
-                // Foreign STA thread owns CoUninitialize(); release COM interfaces immediately instead of TLS caching.
-                let transient = create_uia_session(false)?;
-                let out = f(&transient);
-                drop(transient);
-                return out;
-            }
-            if hr != S_OK && hr != S_FALSE {
-                return Err(format!("CoInitializeEx failed: {hr:?}"));
-            }
-            *slot = Some(create_uia_session(true)?);
-        }
-        f(slot.as_ref().expect("CachedUiaSession initialized"))
-    })
-}
-
 pub fn inspect_window_uia(hwnd_val: usize, max_nodes: usize) -> DesktopUiaInspectionResult {
     let hwnd = HWND(hwnd_val as *mut c_void);
     let epoch = UIA_EPOCH_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -746,32 +626,6 @@ pub fn inspect_window_uia(hwnd_val: usize, max_nodes: usize) -> DesktopUiaInspec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread;
-    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
-
-    #[test]
-    fn uia_session_handles_mta_and_sta_rpc_changed_mode_cleanly() {
-        // 1. Fresh MTA thread initializes COM (S_OK) and balances CoUninitialize on thread exit.
-        let mta = thread::spawn(|| with_thread_uia(|_| Ok(())))
-            .join()
-            .expect("mta join");
-        assert!(mta.is_ok(), "MTA UIA init failed: {mta:?}");
-
-        // 2. Pre-initialized STA thread triggers RPC_E_CHANGED_MODE without TLS caching or double-uninit.
-        let sta = thread::spawn(|| unsafe {
-            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            assert!(hr == S_OK || hr == S_FALSE);
-            let res = with_thread_uia(|_| Ok(()));
-            THREAD_UIA.with(|cell| {
-                assert!(cell.borrow().is_none(), "Foreign STA session must not be cached in TLS");
-            });
-            CoUninitialize();
-            res
-        })
-        .join()
-        .expect("sta join");
-        assert!(sta.is_ok(), "STA RPC_E_CHANGED_MODE UIA init failed: {sta:?}");
-    }
 
     #[test]
     fn inspect_uia_rejects_null_hwnd_fail_closed() {

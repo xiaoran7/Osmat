@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 加固 Windows `osmat-win-driver` L2 键盘与坐标输入安全围栏：抽离私有模块 `apps/desktop-win/crates/win-driver/src/l2_safety_gate.rs`；`send_window_keys` 在 `SendInput` 前经 `GetGUIThreadInfo` 校验异于目标窗口的 `hwndFocus` 安全性，并通过 `with_thread_uia` 调用 `IUIAutomation::GetFocusedElementBuildCache` 校验聚焦控件的 `CachedProcessId`（经 `UiaPidGate`）与 `CachedIsPassword`（为真或 COM 读取失败均 fail-closed 返回 `BLOCKED_PASSWORD_FIELD`）；`verify_safe_point_in_window` 在 `under_pt != root_under_pt` 时复用同一份进程快照同步校验跨进程子窗口 `under_pt`（覆盖 `click_window_point`、`scroll_window_point` 与 `drag_window_point`），并补充基于注入探针闭包的单元测试。
+- 加固 Windows `osmat-win-driver` L2 键盘与坐标输入安全围栏：抽离私有模块 `apps/desktop-win/crates/win-driver/src/l2_safety_gate.rs` 与 `apps/desktop-win/crates/win-driver/src/uia_session.rs`（为聚焦安全探针提供仅缓存 `ProcessId`/`IsPassword`/`NativeWindowHandle` 的轻量 `focus_cache_req`，并将 `uia_and_capture.rs` 压降至 800 行红线以下）；`send_window_keys` 在 `text` 模式下拒绝含 `\t` 的合批载荷（`BLOCKED_TAB_IN_TEXT_MODE`，防同批 `VK_TAB` 切入密码框），在 `SendInput` 前经 `GetGUIThreadInfo` 校验 `hwndFocus` 归属目标窗口及子窗口安全性，经轻量 `GetFocusedElementBuildCache` 校验聚焦控件 `CachedProcessId`、`CachedNativeWindowHandle` 与 `CachedIsPassword`（区分 `BLOCKED_PASSWORD_FIELD` 与 `UIA_FOCUSED_ELEMENT_UNAVAILABLE`/`UIA_PASSWORD_STATE_UNAVAILABLE` fail-closed 错误码），并在 UIA RPC 后二次复验前台与 `hwndFocus` 防 TOCTOU；`verify_safe_point_in_window` 在 `under_pt != root_under_pt` 时复用同一份进程快照同步校验跨进程子窗口 `under_pt`（覆盖 `click_window_point`、`scroll_window_point` 与 `drag_window_point`），并补充基于注入探针闭包的单元测试。
 - **整合并修复 7 个遗留 PR（#541、#555、#496、#503、#561、#420、#483）**：
   - 数据库损坏恢复后，未导入过的旧会话文件 `product-sessions.json` 不再在后续启动时被删除（`product-sqlite.ts` 以 `skipped` 标记区分"跳过"与"已迁移"）。
   - Android 仅在主密钥永久失效或损坏时重建密钥并清空密文；密钥库临时故障保留已存凭据。
