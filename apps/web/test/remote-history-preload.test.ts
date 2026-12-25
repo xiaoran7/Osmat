@@ -246,6 +246,7 @@ describe('Remote session history on slow connections', () => {
     expect(mergeStreamFrames(cached, live, [confirmed]).at(-1)).toEqual(confirmed);
     const advanced = {
       ...base, cursor: 16, payload: { ...base.payload, event: { ...base.payload.event, raw: { params: { items: [
+        { kind: 'message', role: 'user', id: 'u2', turn_id: 't2', text: 'Prompt 2' },
         { kind: 'message', role: 'user', id: 'u3', turn_id: 't3', text: 'Next prompt' },
         { kind: 'message', role: 'assistant', id: 'a3', turn_id: 't3', text: 'Next reply' },
       ] } } } },
