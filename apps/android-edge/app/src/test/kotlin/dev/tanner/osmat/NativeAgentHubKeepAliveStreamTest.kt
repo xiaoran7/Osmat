@@ -582,8 +582,9 @@ class NativeAgentHubKeepAliveStreamTest {
                         out.flush()
                     }
                     3 -> {
+                        // The format drops milliseconds, so up to a second of the delay is lost.
                         val rfcDate = DateTimeFormatter.RFC_1123_DATE_TIME.format(
-                            Instant.ofEpochMilli(System.currentTimeMillis() + 1_500L).atZone(ZoneOffset.UTC),
+                            Instant.ofEpochMilli(System.currentTimeMillis() + 2_000L).atZone(ZoneOffset.UTC),
                         )
                         out.write("HTTP/1.1 503 Service Unavailable\r\nRetry-After: $rfcDate\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".toByteArray(StandardCharsets.UTF_8))
                         out.flush()

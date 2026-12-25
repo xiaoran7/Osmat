@@ -55,7 +55,7 @@ export function MagpieStage({
   onBackToChat,
   onScroll,
 }: MagpieStageProps) {
-  const { locale } = useI18n();
+  const { locale, m } = useI18n();
   const isEn = locale === 'en';
   const tabsId = useId().replace(/:/g, '');
   const [activeTab, setActiveTab] = useState<MagpieStageTabId>(() =>
@@ -118,14 +118,14 @@ export function MagpieStage({
           loadedModelsKeyRef.current = reqKey;
         } else {
           setModels([]);
-          setModelsError(res.error || '拉取网关模型目录失败');
+          setModelsError(res.error || m.mpModelsLoadFailed);
         }
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoadingModels(false);
       });
     return () => { controller.abort(); };
-  }, [visible, activeTab, config.enabled, config.effectiveBaseUrl, modelsRefreshSeq]);
+  }, [visible, activeTab, config.enabled, config.effectiveBaseUrl, modelsRefreshSeq, m.mpModelsLoadFailed]);
 
   const { unreadCards, activeQuotaCards, issueCards } = partitionMagpieQuotaCards(dashboard?.quotas?.cards ?? []);
   const degradedSet = useMemo(() => new Set(dashboard?.degradedEndpoints ?? []), [dashboard?.degradedEndpoints]);
@@ -202,7 +202,7 @@ export function MagpieStage({
     try {
       const res = await magpiePlugin.listMcpTools(serverName, { signal: controller.signal });
       if (seq !== mcpProbeSeqRef.current || controller.signal.aborted) return;
-      setMcpTestOutput(formatMagpieMcpTestOutput(serverName, res));
+      setMcpTestOutput(formatMagpieMcpTestOutput(serverName, res, locale));
     } finally {
       if (seq === mcpProbeSeqRef.current) {
         if (mcpProbeAbortRef.current === controller) mcpProbeAbortRef.current = null;
@@ -351,7 +351,7 @@ export function MagpieStage({
           {dashboard?.heldKeyMode ? (
             <div className="mp-notice is-info" role="status">
               <IconAlertFence size={14} />
-              <span>当前凭证为受限调用 Key，已自动切换为个人额度与账本只读视图。</span>
+              <span>{m.mpHeldStageNotice}</span>
             </div>
           ) : null}
 
@@ -402,15 +402,15 @@ export function MagpieStage({
             <div className="mp-pane">
               <div className="mp-kpi-row">
                 <div className="mp-kpi-tile">
-                  <span className="mp-kpi-label">当前并发</span>
+                  <span className="mp-kpi-label">{m.mpKpiCurrentConcurrency}</span>
                   <strong className="mp-kpi-val tabular">{formatMagpieOptionalCount(concurrencyHealthy ? concurrency?.active : null)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
-                  <span className="mp-kpi-label">排队等待</span>
+                  <span className="mp-kpi-label">{m.mpKpiWaiting}</span>
                   <strong className="mp-kpi-val tabular">{formatMagpieOptionalCount(concurrencyHealthy ? concurrency?.waiting : null)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
-                  <span className="mp-kpi-label">上游账号池</span>
+                  <span className="mp-kpi-label">{m.mpKpiUpstreamPool}</span>
                   <strong className="mp-kpi-val tabular">{accountsHealthy ? accounts.length : '--'}</strong>
                 </div>
               </div>
@@ -418,7 +418,7 @@ export function MagpieStage({
               {concurrency?.requests && concurrency.requests.length > 0 ? (
                 <div className="mp-card">
                   <div className="mp-card-head">
-                    <strong>正在进行中的请求 ({concurrency.requests.length})</strong>
+                    <strong>{m.mpActiveRequestsTitle(concurrency.requests.length)}</strong>
                   </div>
                   <div className="mp-ledger-list">
                     {concurrency.requests.slice(0, 12).map((req, idx) => {
@@ -435,7 +435,7 @@ export function MagpieStage({
                               {elapsedMs !== undefined ? ` · ${(elapsedMs / 1000).toFixed(1)}s` : ''}
                             </span>
                           </div>
-                          <span className="pill pill-ok">进行中</span>
+                          <span className="pill pill-ok">{m.mpInProgressPill}</span>
                         </div>
                       );
                     })}
@@ -446,14 +446,14 @@ export function MagpieStage({
               {accounts.length > 0 ? (
                 <div className="mp-card">
                   <div className="mp-card-head">
-                    <strong>上游账号池状态</strong>
+                    <strong>{m.mpUpstreamPoolTitle}</strong>
                   </div>
                   <div className="mp-account-chips">
                     {accounts.map((a) => (
                       <span key={a.id} className={`pill ${a.active ? 'pill-ok' : 'pill-warn'}`}>
                         <span className={`remote-status-dot ${a.active ? 'online' : ''}`} />
                         <span>{a.label} ({a.provider})</span>
-                        {a.cooldownUntil ? <span>· 冷却中</span> : null}
+                        {a.cooldownUntil ? <span>{m.mpCooldownBadge}</span> : null}
                       </span>
                     ))}
                   </div>
@@ -462,10 +462,10 @@ export function MagpieStage({
 
               <div className="mp-card">
                 <div className="mp-card-head">
-                  <strong>实时路由追踪 ({traces.length})</strong>
+                  <strong>{m.mpLiveRouteTraceTitle(traces.length)}</strong>
                 </div>
                 {traces.length === 0 ? (
-                  <div className="mp-empty">暂无最近路由追踪记录</div>
+                  <div className="mp-empty">{m.mpNoTraces}</div>
                 ) : (
                   <div className="mp-ledger-list">
                     {traces.slice(0, 30).map((tr) => {
@@ -495,7 +495,7 @@ export function MagpieStage({
             <div className="mp-pane">
               <div className="mp-card">
                 <div className="mp-card-head">
-                  <strong>网关可用模型 ({displayModels.length})</strong>
+                  <strong>{m.mpAvailableModelsTitle(displayModels.length)}</strong>
                   <div className="mp-model-search">
                     <IconSearch size={13} />
                     <input
@@ -540,12 +540,12 @@ export function MagpieStage({
                   </div>
                 ) : displayModels.length > 0 ? (
                   <div className="mp-models-grid">
-                    {displayModels.slice(0, 48).map((m) => (
-                      <div key={m.id} className="mp-model-chip">
-                        <ModelVendorIcon modelId={m.id} provider={m.provider} size={16} />
+                    {displayModels.slice(0, 48).map((item) => (
+                      <div key={item.id} className="mp-model-chip">
+                        <ModelVendorIcon modelId={item.id} provider={item.provider} size={16} />
                         <div className="mp-model-chip-copy">
-                          <strong className="mono" title={m.id}>{m.id}</strong>
-                          {m.provider ? <small>{m.provider}</small> : null}
+                          <strong className="mono" title={item.id}>{item.id}</strong>
+                          {item.provider ? <small>{item.provider}</small> : null}
                         </div>
                       </div>
                     ))}
@@ -555,10 +555,10 @@ export function MagpieStage({
 
               <div className="mp-card">
                 <div className="mp-card-head">
-                  <strong>云端 MCP 服务器 ({mcpServers.length})</strong>
+                  <strong>{m.mpCloudMcpServersTitle(mcpServers.length)}</strong>
                 </div>
                 {mcpServers.length === 0 ? (
-                  <div className="mp-empty">当前网关未暴露云端 MCP 服务</div>
+                  <div className="mp-empty">{m.mpNoMcpServers}</div>
                 ) : (
                   <div className="mp-ledger-list">
                     {mcpServers.map((srv) => {
@@ -577,7 +577,7 @@ export function MagpieStage({
                                 disabled={testingServer === srv.name}
                                 onClick={() => void handleTestMcp(srv.name)}
                               >
-                                {testingServer === srv.name ? '探测中…' : '列出工具'}
+                                {testingServer === srv.name ? m.mpProbing : m.mpListToolsBtn}
                               </button>
                             ) : null}
                             <button
@@ -586,7 +586,7 @@ export function MagpieStage({
                               disabled={savingConfig}
                               onClick={() => void magpiePlugin.toggleMcpServer(srv.name)}
                             >
-                              {enabled ? <><IconCheck size={12} /><span>已启用</span></> : <span>启用</span>}
+                              {enabled ? <><IconCheck size={12} /><span>{m.mpEnabledBadge}</span></> : <span>{m.mpEnableBtn}</span>}
                             </button>
                           </div>
                         </div>
