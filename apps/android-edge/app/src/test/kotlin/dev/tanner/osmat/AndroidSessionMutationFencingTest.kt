@@ -204,7 +204,10 @@ class AndroidSessionMutationFencingTest {
                 assertEquals(true, json.parseToJsonElement(truncBody).jsonObject["ok"]?.jsonPrimitive?.booleanOrNull)
 
                 val (_, runBody) = runFuture.get(5, TimeUnit.SECONDS)
-                assertTrue("Expected active run to be cancelled on valid truncate, got: $runBody", runBody.contains("Session truncated."))
+                assertTrue(
+                    "Expected active run to be cancelled on valid truncate, got: $runBody",
+                    runBody.contains("\"code\":\"RUN_ABORTED\""),
+                )
 
                 val after = store.getSession("s-trunc")
                 assertNotNull(after)

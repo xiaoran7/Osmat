@@ -16,16 +16,10 @@ import kotlinx.serialization.json.put
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
-import java.security.InvalidAlgorithmParameterException
 import java.security.KeyStore
-import java.security.MessageDigest
-import java.security.SecureRandom
-import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
-import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 
 /**
  * AES-256-GCM authenticated configuration store + bounded structured local file store (`sessions/`,
@@ -704,64 +698,27 @@ class SecureConfigStore private constructor(
         private const val KEY_MAGPIE_CREDENTIAL_ORIGIN = "magpie_plugin_credential_origin"
 
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-        private const val TRANSFORMATION = "AES/GCM/NoPadding"
-        private const val GCM_IV_BYTES = 12
-        private const val GCM_TAG_BITS = 128
-        private val secureRandom = SecureRandom()
 
-        private fun maskApiKey(key: String): String {
-            val t = key.trim()
-            return when { t.isEmpty() -> ""; t.length <= 8 -> "••••"; else -> "${t.take(4)}••••${t.takeLast(4)}" }
-        }
+        private fun maskApiKey(key: String): String = SecureConfigCrypto.maskApiKey(key)
 
         @JvmStatic
-        fun computeAgentHubAuthFingerprint(token: String, cookie: String): String {
-            val cleanToken = token.replace("\r", "").replace("\n", "").trim()
-            val cleanCookie = cookie.replace("\r", "").replace("\n", "").trim()
-            if (cleanToken.isEmpty() && cleanCookie.isEmpty()) return ""
-            val digest = MessageDigest.getInstance("SHA-256")
-                .digest("$cleanToken\u0000$cleanCookie".toByteArray(StandardCharsets.UTF_8))
-            return digest.take(8).joinToString("") { "%02x".format(it) }
-        }
+        fun computeAgentHubAuthFingerprint(token: String, cookie: String): String =
+            SecureConfigCrypto.computeAgentHubAuthFingerprint(token, cookie)
 
         @JvmStatic
         fun shouldSuppressDuplicatePush(hermesInstalled: Boolean, handoffCompleted: Boolean): Boolean =
             NotificationOwnerHandoff.shouldSuppressDuplicatePush(hermesInstalled, handoffCompleted)
 
         @JvmStatic
-        fun generateJvmTestKey(): SecretKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        fun generateJvmTestKey(): SecretKey = SecureConfigCrypto.generateJvmTestKey()
 
         @JvmStatic
-        fun encryptValue(plaintext: String, key: SecretKey, aad: String = OSMAT_PACKAGE): String {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            fun initFallbackIv(): ByteArray = ByteArray(GCM_IV_BYTES).also {
-                secureRandom.nextBytes(it)
-                cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, it))
-            }
-            val iv = try {
-                cipher.init(Cipher.ENCRYPT_MODE, key)
-                cipher.iv?.takeIf { it.isNotEmpty() } ?: initFallbackIv()
-            } catch (_: InvalidAlgorithmParameterException) {
-                initFallbackIv()
-            } catch (_: UnsupportedOperationException) {
-                initFallbackIv()
-            }
-            cipher.updateAAD(aad.toByteArray(StandardCharsets.UTF_8))
-            val ciphertext = cipher.doFinal(plaintext.toByteArray(StandardCharsets.UTF_8))
-            val enc = Base64.getUrlEncoder().withoutPadding()
-            return "v1:${enc.encodeToString(iv)}:${enc.encodeToString(ciphertext)}"
-        }
+        fun encryptValue(plaintext: String, key: SecretKey, aad: String = OSMAT_PACKAGE): String =
+            SecureConfigCrypto.encryptValue(plaintext, key, aad)
 
         @JvmStatic
-        fun decryptValue(envelope: String, key: SecretKey, aad: String = OSMAT_PACKAGE): String {
-            val parts = envelope.split(':')
-            require(parts.size == 3 && parts[0] == "v1") { "Malformed AES-GCM envelope" }
-            val dec = Base64.getUrlDecoder()
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, dec.decode(parts[1])))
-            cipher.updateAAD(aad.toByteArray(StandardCharsets.UTF_8))
-            return String(cipher.doFinal(dec.decode(parts[2])), StandardCharsets.UTF_8)
-        }
+        fun decryptValue(envelope: String, key: SecretKey, aad: String = OSMAT_PACKAGE): String =
+            SecureConfigCrypto.decryptValue(envelope, key, aad)
 
         private val singletonLock = Any()
         @Volatile private var sharedInstance: SecureConfigStore? = null
