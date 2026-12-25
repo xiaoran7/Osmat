@@ -182,7 +182,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     return (el.closest('.remote-scroll-area') as HTMLElement | null) ?? el.parentElement ?? el;
   }, []);
 
-  const contentVersion = entries.length * 1000 + activeTodos.length * 10 + (isStreamingSession ? 1 : 0);
+  const contentVersion = `${entries.length}:${activeTodos.length}:${isStreamingSession ? 1 : 0}:${session?.activeLeafId ?? ''}`;
 
   const viewportStage = useOsmatChatViewportStage({
     getScrollHost: getScrollContainer,
@@ -249,11 +249,25 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     setEditingDraft('');
   }, [sessionId]);
 
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
+  const keepAnchorPosition = viewportStage.keepAnchorPosition;
   const handleSwitchBranch = useCallback(
-    (leafId: string) => {
-      if (sessionId) void switchSessionBranchLeaf?.(sessionId, leafId);
+    (leafId: string, forkEntryId?: string, targetEntryId?: string) => {
+      if (!sessionId) return;
+      const forkEntry = forkEntryId ? entriesRef.current.find((e) => e.id === forkEntryId) : undefined;
+      const resolvedTargetId = targetEntryId
+        ?? (forkEntryId
+          ? prevSiblingBranchesRef.current.get(forkEntryId)?.siblings.find((s) => s.leafId === leafId)?.entryId
+          : undefined);
+      keepAnchorPosition({
+        preferredId: forkEntry?.parentId ?? null,
+        sourceId: forkEntryId ?? null,
+        targetId: resolvedTargetId ?? null,
+      });
+      void switchSessionBranchLeaf?.(sessionId, leafId);
     },
-    [sessionId, switchSessionBranchLeaf],
+    [keepAnchorPosition, sessionId, switchSessionBranchLeaf],
   );
   const stableSwitchBranch = switchSessionBranchLeaf ? handleSwitchBranch : undefined;
 

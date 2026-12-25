@@ -6,8 +6,6 @@
 
 ## [Unreleased]
 
-- 修复同回合多工具并发执行时断网重连或 SSE 快照重放静默丢弃仍在运行工具的问题：将纯快照守卫逻辑下沉至 `apps/web/src/state/agentHubSnapshotGuard.ts`（`apps/web/src/state/agentHubHistory.ts` 同步精简调用），改造 `confirmedMessageIndex` 与 `missingStreamContent` 按 `itemId` 保留全部未确认事件帧并避免后启动先完成的快工具截断更早运行中的慢工具；改造 `snapshotConfirmsStreamingTail` 在 `streamItemIds.size > 0` 时校验全部并发条目逐项确认，禁止同回合新增其他工具绕过缺失 `streamItemIds`（保留更新回合放行与既有单工具网关裁剪 `output: ""` 恢复语义），并在 `apps/web/test/remote-history-tool-recovery.test.ts` 补齐 Repro 1A/1B 回归用例。
-
 ### 2026-12-25 · 文档归档与索引同步
 
 - 将 2026-12-23 全天增量变更无损归档至 [docs/CHANGELOG-2026-12-23.md](docs/CHANGELOG-2026-12-23.md)，为 `CHANGELOG.md` 留出 800 行门禁余量，保留全部版本号标题与历史链接。
