@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复行内 LaTeX 数学解析误伤中文货币与行内双美元公式残留外层 `$` 的问题（`apps/web/src/components/MarkdownMath.tsx`、`apps/web/src/components/MarkdownCodeAndBlocks.tsx`）：在 `INLINE_MATH_RE` 中以纯非捕获组优先匹配行内 `$$...$$` 并扩展中文零空格/标点/单位/区间货币负向前瞻，抽离共享 `extractInlineMathBody` 供 `splitInlineMathSegments` 与 `renderInlineMarkdown` 复用（保留 `$2x + 1$`、`$10^3$`、`$0.5\alpha$` 等数字开头公式、ASCII 货币、转义 `\$` 及流式缓存语义，不偏移 `INLINE_TOKEN_SOURCE` 捕获组位置），并在 `apps/web/test/markdown-cr-and-bracket-math.test.ts` 补充回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
