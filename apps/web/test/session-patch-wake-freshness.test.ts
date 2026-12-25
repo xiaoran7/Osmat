@@ -462,7 +462,7 @@ describe('Wake freshness summary merge keeps active entries visible until loadHi
         { ...localAfterPatch, updatedAt: '2026-12-25T00:09:00Z', activeLeafId: 'e2', entries: [] },
         { ...inactiveOther, updatedAt: '2026-12-25T00:09:00Z', activeLeafId: 'e2', entries: [] },
       ],
-      'sess_1',
+      { preserveEntriesSessionId: 'sess_1' },
     );
     expect(merged[0]?.entries).toEqual([e1]);
     expect(merged[0]?.updatedAt).toBe('2026-12-25T00:09:00Z');

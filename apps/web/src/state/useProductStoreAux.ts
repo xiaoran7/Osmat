@@ -228,12 +228,17 @@ export function upsertDeduplicatedToast(
   };
 }
 
+export interface MergeBootstrapSessionsOptions {
+  preserveEntriesSessionId?: string;
+}
+
 export function mergeBootstrapSessionsPreservingEntries(
   prev: PersistentChatSession[],
   incoming: PersistentChatSession[],
-  preserveEntriesSessionId?: string,
+  options?: MergeBootstrapSessionsOptions,
 ): PersistentChatSession[] {
   if (prev.length === 0) return incoming;
+  const preserveEntriesSessionId = options?.preserveEntriesSessionId;
   const prevById = new Map(prev.map((s) => [s.sessionId, s]));
   let anyChanged = prev.length !== incoming.length;
   const merged = incoming.map((item, idx) => {
@@ -345,7 +350,7 @@ export function registerWakeFreshnessListeners(params: {
         if (disposed) return;
         if (rows) {
           params.setSessions((prev) => (prev === before && !params.streamingRunRef.current
-            ? mergeBootstrapSessionsPreservingEntries(prev, rows, sid)
+            ? mergeBootstrapSessionsPreservingEntries(prev, rows, { preserveEntriesSessionId: sid })
             : prev));
         }
         const attached = await reattachPromise;
