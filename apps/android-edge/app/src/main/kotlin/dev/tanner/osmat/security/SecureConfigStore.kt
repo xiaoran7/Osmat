@@ -2,8 +2,6 @@ package dev.tanner.osmat.security
 
 import android.content.Context
 import android.content.SharedPreferences
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import dev.tanner.osmat.keepalive.HttpOriginGuard
 import dev.tanner.osmat.keepalive.LoopbackHttpSupport
 import kotlinx.serialization.Serializable
@@ -18,9 +16,6 @@ import java.io.FileDescriptor
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
-import java.security.KeyStore
-import java.util.concurrent.ConcurrentHashMap
-import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 
 /**
@@ -34,14 +29,18 @@ class SecureConfigStore private constructor(
     private val reader: (String) -> String?,
     private val writer: (String, String?) -> Unit,
     val storageDir: File,
+    private val keyResetter: (() -> SecretKey)? = null,
+    private val clearStore: () -> Unit = {},
     sessionDiskStoreFactory: (File, Json) -> SessionDiskStore = { dir, j -> SessionDiskStore(dir, j) },
     private val syncFd: (FileDescriptor) -> Unit = { it.sync() },
 ) {
     private constructor(appContext: Context, prefs: SharedPreferences) : this(
-        keyProvider = { getOrCreateAndroidMasterKey() },
+        keyProvider = AndroidMasterKeySupport::getOrCreateMasterKey,
         reader = { k -> prefs.getString(k, null) },
         writer = { k, v -> prefs.edit().apply { if (v == null) remove(k) else putString(k, v) }.apply() },
         storageDir = File(appContext.filesDir, "osmat-store"),
+        keyResetter = AndroidMasterKeySupport::resetAndRegenerateMasterKey,
+        clearStore = { prefs.edit().clear().apply() },
     )
 
     constructor(context: Context) : this(
@@ -73,6 +72,20 @@ class SecureConfigStore private constructor(
         storageDir = storageDir,
         sessionDiskStoreFactory = sessionDiskStoreFactory,
         syncFd = syncFd,
+    )
+
+    internal constructor(
+        keyProvider: () -> SecretKey,
+        keyResetter: (() -> SecretKey)?,
+        backingMap: MutableMap<String, String> = LinkedHashMap(),
+        storageDir: File = Files.createTempDirectory("osmat-jvm-store").toFile(),
+    ) : this(
+        keyProvider = keyProvider,
+        reader = { k -> backingMap[k] },
+        writer = { k, v -> if (v == null) backingMap.remove(k) else backingMap[k] = v },
+        storageDir = storageDir,
+        keyResetter = keyResetter,
+        clearStore = { backingMap.clear() },
     )
 
     data class StandaloneGatewayConfig(
@@ -206,8 +219,15 @@ class SecureConfigStore private constructor(
     private val configLock = Any()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val sessionDiskStore = sessionDiskStoreFactory(storageDir, json)
-    // Maps secret key -> (raw AES-GCM ciphertext envelope, decrypted plaintext) for zero-IPC cache hits.
-    private val secretCache = ConcurrentHashMap<String, Pair<String, String>>(16)
+    private val secrets = AndroidMasterKeySupport.SecretStorage(
+        keyProvider = keyProvider,
+        keyResetter = keyResetter,
+        reader = reader,
+        writer = writer,
+        clearStore = clearStore,
+        encrypt = { k, plain, key -> encryptValue(plain, key, aad = "$OSMAT_PACKAGE:$k") },
+        decrypt = { k, raw, key -> decryptValue(raw, key, aad = "$OSMAT_PACKAGE:$k") },
+    )
     private var cachedMemoryMd: String? = null
     private var cachedMemoryStamp: Long = Long.MIN_VALUE
     private var cachedUserMd: String? = null
@@ -218,24 +238,11 @@ class SecureConfigStore private constructor(
         runCatching { storageDir.mkdirs() }
     }
 
-    fun putSecret(key: String, plaintext: String) {
-        val sealed = encryptValue(plaintext, keyProvider(), aad = "$OSMAT_PACKAGE:$key")
-        writer(key, sealed)
-        secretCache[key] = sealed to plaintext
-    }
+    fun putSecret(key: String, plaintext: String) = secrets.put(key, plaintext)
 
-    fun getSecret(key: String): String? {
-        val raw = reader(key) ?: run { secretCache.remove(key); return null }
-        secretCache[key]?.takeIf { it.first == raw }?.let { return it.second }
-        val decrypted = runCatching { decryptValue(raw, keyProvider(), aad = "$OSMAT_PACKAGE:$key") }.getOrNull()
-        if (decrypted != null) secretCache[key] = raw to decrypted
-        return decrypted
-    }
+    fun getSecret(key: String): String? = secrets.get(key)
 
-    fun removeSecret(key: String) {
-        secretCache.remove(key)
-        writer(key, null)
-    }
+    fun removeSecret(key: String) = secrets.remove(key)
 
     fun isHandoffCompleted(): Boolean = getSecret(KEY_HANDOFF_COMPLETED) == "true"
 
@@ -252,7 +259,7 @@ class SecureConfigStore private constructor(
         if (forceClear) removeSecret(key) else if (!candidate.isNullOrBlank()) putSecret(key, candidate.trim())
     }
 
-    fun getGatewayConfig(): StandaloneGatewayConfig {
+    fun getGatewayConfig(): StandaloneGatewayConfig = synchronized(configLock) {
         var rawUrl = getSecret(KEY_API_BASE_URL)?.trim().orEmpty()
         val rawKey = getSecret(KEY_API_KEY).orEmpty()
         var rawModel = getSecret(KEY_DEFAULT_MODEL)?.trim().orEmpty()
@@ -266,7 +273,7 @@ class SecureConfigStore private constructor(
             putSecret(KEY_LEGACY_DEFAULT_CLEANED, "true")
         }
         val hub = getAgentHubConfig()
-        return StandaloneGatewayConfig(
+        StandaloneGatewayConfig(
             apiBaseUrl = rawUrl.ifEmpty { DEFAULT_API_BASE_URL },
             apiKey = rawKey,
             wireProtocol = getSecret(KEY_WIRE_PROTOCOL)?.trim()?.ifEmpty { DEFAULT_WIRE_PROTOCOL } ?: DEFAULT_WIRE_PROTOCOL,
@@ -710,8 +717,6 @@ class SecureConfigStore private constructor(
         private const val KEY_MAGPIE_MCP_SERVERS = "magpie_plugin_mcp_servers"
         private const val KEY_MAGPIE_CREDENTIAL_ORIGIN = "magpie_plugin_credential_origin"
 
-        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-
         private fun maskApiKey(key: String): String = SecureConfigCrypto.maskApiKey(key)
 
         @JvmStatic
@@ -740,28 +745,6 @@ class SecureConfigStore private constructor(
         fun getInstance(context: Context): SecureConfigStore =
             sharedInstance ?: synchronized(singletonLock) {
                 sharedInstance ?: SecureConfigStore(context.applicationContext).also { sharedInstance = it }
-            }
-
-        private val masterKeyLock = Any()
-        @Volatile private var cachedAndroidMasterKey: SecretKey? = null
-
-        private fun getOrCreateAndroidMasterKey(): SecretKey =
-            cachedAndroidMasterKey ?: synchronized(masterKeyLock) {
-                cachedAndroidMasterKey ?: run {
-                    val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-                    val existing = (ks.getEntry(MASTER_KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
-                    val key = existing ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE).apply {
-                        init(
-                            KeyGenParameterSpec.Builder(MASTER_KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                                .setKeySize(256)
-                                .build(),
-                        )
-                    }.generateKey()
-                    cachedAndroidMasterKey = key
-                    key
-                }
             }
     }
 }

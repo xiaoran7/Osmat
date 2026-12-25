@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Android `SecureConfigStore` 在系统 Keystore 主密钥（`osmat.aes256.config.v1`）失效或损坏时无恢复路径导致启动状态读取、配置读取与设置保存持续崩溃的问题：将主密钥加载、删除、AES-256-GCM 生成与并发一致的密文存储抽离至 `AndroidMasterKeySupport`，在 `putSecret()` 捕获可恢复 Keystore 异常时于共享锁内合并并发恢复、原子完成主密钥重建/加密偏好清理与新密文写入（重建或重试失败立即快速抛错）；同步在 `getSecret()` 遇到 `AEADBadTagException` 或畸形密文包时仅当底层密文仍等于失败快照才驱逐，`getGatewayConfig()`/`getAgentHubConfig()`/`saveAgentHubConfig()` 接入 `configLock`，并补充含可控屏障交错并发回归的隔离 JVM 单元测试（`SecureConfigStoreKeystoreRecoveryTest`）。
 - **SQLite 损坏隔离与服务端启动恢复加固**：在 `ProductSqliteEngine` 与 `ProductStore` 启动阶段对 `SQLITE_CORRUPT`（11）与 `SQLITE_NOTADB`（26）执行单次隔离，将受损 `osmat-product.db` 及现存 `-wal`/`-shm` 伴随文件重命名为带时间戳的 `.corrupt.<ts>` 备份并重建干净库；`initProductSqliteSchema` 明确拒绝高于支持版本的 `user_version` 且为 `ROLLBACK` 补齐异常保护以保留根因错误；`ProductStore` 启动读取失败时始终关闭 SQLite 句柄防泄漏；CLI 入口为 `hub.start()` 补齐 `.catch()`，在端口占用（`EADDRINUSE`）等绑定失败时记录错误、执行 `hub.shutdown()` 并以退出码 1 退出。
 - 优化开源项目入口：英文 README 默认展示使用场景、发布版下载、安装与权限边界；保留完整中文说明，新增 Android 与 Harness 英文使用指南，避免将开发分支功能误作已发布版本或宣称未经测量的性能收益。
 - 为 Dovet 新建频道弹窗（`DovetCreateChannelDialog`）的频道类型与标识色选择器补齐 `role="radiogroup"` / `aria-labelledby` / `role="radio"` / `aria-checked`、漫游 `tabIndex`、`ArrowLeft`/`ArrowRight`/`Home`/`End` 键盘焦点切换与中英文双语色标名称；为输入框 Dovet 收件箱选择器（`DovetComposerPicker`）的频道切换器补齐 `role="tablist"` / `role="tab"` / `aria-selected` / `aria-controls` / `role="tabpanel"` / `aria-labelledby` 与方向键导航，并新增无障碍回归测试 `apps/web/test/a11y-dovet-pickers.test.ts`。
