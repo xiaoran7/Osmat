@@ -30,7 +30,7 @@ export const CATASTROPHIC_SHELL_RE =
   /(?:\b(?:format-volume|diskpart|mkfs(?:\.[a-z0-9]+)?|shutdown\s+(?:\/[sr]|-[hr])|reboot|poweroff|reg\s+delete\s+hklm|bcdedit|cipher\s+\/w)\b|\bformat\s+[a-z]:|\brm\s+(?:-[a-z]*[rf][a-z]*\s+-[a-z]*[rf][a-z]*|-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*|--recursive\s+--force|--force\s+--recursive)\s+(?:\/(?:\s|$|\*)|\*|[a-z]:\\?(?:\s|$))|\bdel\s+(?:\/[fsq]\s+){2,}[a-z]:\\|\bremove-item\b[^\n]*(?:-recurse[^\n]*[a-z]:\\|[a-z]:\\[^\n]*-recurse))/i;
 
 const HIGH_RISK_SHELL_RE =
-  /(?:\b(?:rm\s+-[a-z]*r|remove-item\b[^\n]*-recurse|del\s+\/s|rmdir\s+\/s|git\s+push\b|git\s+reset\s+--hard\b|git\s+clean\s+-[a-z]*f|reg\s+(?:add|delete)|sc(?:\.exe)?\s+(?:stop|delete|config)|stop-process\b|taskkill\b|netsh\b|icacls\b|takeown\b|schtasks\b|curl\b[^\n]*(?:-X\s*(?:POST|PUT|DELETE|PATCH)|--data|-d\s)|invoke-webrequest\b[^\n]*-method\s+(?:post|put|delete|patch))\b)/i;
+  /(?:\b(?:rm\s+-[a-z]*r[a-z]*|remove-item\b[^\n]*-recurse|del\s+\/s|rmdir\s+\/s|git\s+push\b|git\s+reset\s+--hard\b|git\s+clean\s+-[a-z]*f[a-z]*|reg\s+(?:add|delete)|sc(?:\.exe)?\s+(?:stop|delete|config)|stop-process\b|taskkill\b|netsh\b|icacls\b|takeown\b|schtasks\b|curl\b[^\n]*(?:-X\s*(?:POST|PUT|DELETE|PATCH)|--data|-d\s)|invoke-webrequest\b[^\n]*-method\s+(?:post|put|delete|patch))\b)/i;
 
 const CONTEXT_OVERFLOW_RE =
   /(?:context_length_exceeded|prompt is too long|maximum context length|too many tokens|exceeds.*context window|input.*too long|request_too_large|max_tokens.*exceeded)/i;

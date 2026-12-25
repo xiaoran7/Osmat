@@ -185,7 +185,7 @@ internal object SessionStoreSupport {
     fun patchMetadataInList(
         existing: List<SecureConfigStore.StoredSessionRecord>,
         sessionId: String,
-        defaultModelId: String,
+        defaultModelId: String = "",
         title: String? = null,
         pinned: Boolean? = null,
         archived: Boolean? = null,
@@ -196,21 +196,17 @@ internal object SessionStoreSupport {
         todos: List<SecureConfigStore.StoredTodoItem>? = null,
         effort: String? = null,
         allowedTools: List<String>? = null,
-    ): Pair<SecureConfigStore.StoredSessionRecord, List<SecureConfigStore.StoredSessionRecord>> {
+    ): Pair<SecureConfigStore.StoredSessionRecord, List<SecureConfigStore.StoredSessionRecord>>? {
+        val idx = existing.indexOfFirst { it.id == sessionId }
+        if (idx < 0) return null
         val now = System.currentTimeMillis()
         val mutable = existing.toMutableList()
-        val idx = mutable.indexOfFirst { it.id == sessionId }
-        val current = if (idx >= 0) mutable[idx] else null
+        val base = mutable[idx]
         val cleanTitle = title?.trim()?.takeIf { it.isNotEmpty() }
-        val base = current ?: SecureConfigStore.StoredSessionRecord(
-            id = sessionId, title = cleanTitle ?: "New Session",
-            modelId = modelId?.trim()?.ifEmpty { defaultModelId } ?: defaultModelId,
-            createdAt = now, updatedAt = now,
-        )
         val nextUpdatedAt = if (archived == true) base.updatedAt else maxOf(now, base.updatedAt)
         val updated = base.copy(
             title = cleanTitle ?: base.title,
-            modelId = modelId?.trim()?.takeIf { current != null || it.isNotEmpty() } ?: base.modelId,
+            modelId = modelId?.trim() ?: base.modelId,
             updatedAt = nextUpdatedAt,
             pinned = pinned ?: base.pinned,
             archived = archived ?: base.archived,
@@ -221,7 +217,7 @@ internal object SessionStoreSupport {
             todos = todos ?: base.todos,
             allowedTools = allowedTools?.let(::normalizeAllowedTools) ?: base.allowedTools,
         )
-        if (idx >= 0) mutable[idx] = updated else mutable.add(0, updated)
+        mutable[idx] = updated
         val sorted = retainSessions(mutable)
         return updated to sorted
     }

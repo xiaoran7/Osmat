@@ -412,4 +412,120 @@ describe('MCP pool base-layer pruning and case-insensitive HTTP header merging',
     expect(toolCalls).toBe(2);
     expect(getLocalMcpPoolStats(mockFetch)).toEqual({ stdioCount: 0, httpCount: 0 });
   });
+
+  it('adopts an already-cached replacement HTTP session on concurrent 404 recovery without deleting the live sibling session', async () => {
+    const activeSessions = new Set<string>();
+    const deletedSessions: string[] = [];
+    let initCount = 0;
+
+    let notifyCallBHeld!: () => void;
+    const callBHeld = new Promise<void>((r) => { notifyCallBHeld = r; });
+    let releaseCallB404!: () => void;
+    const callB404Gate = new Promise<void>((r) => { releaseCallB404 = r; });
+
+    let notifyCallARetryInFlight!: () => void;
+    const callARetryInFlight = new Promise<void>((r) => { notifyCallARetryInFlight = r; });
+    let releaseCallARetry!: () => void;
+    const callARetryGate = new Promise<void>((r) => { releaseCallARetry = r; });
+
+    const srv = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const sid = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'] : undefined;
+      if (req.method === 'DELETE') {
+        if (sid) {
+          activeSessions.delete(sid);
+          deletedSessions.push(sid);
+        }
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        void (async () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+            id?: number;
+            method?: string;
+            params?: { arguments?: { tag?: string } };
+          };
+          if (body.method === 'initialize') {
+            const nextSid = `sid-${++initCount}`;
+            activeSessions.add(nextSid);
+            res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': nextSid });
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } } }));
+            return;
+          }
+          if (body.method === 'notifications/initialized') {
+            res.writeHead(202);
+            res.end();
+            return;
+          }
+          const tag = body.params?.arguments?.tag ?? '';
+          if (!sid || !activeSessions.has(sid)) {
+            if (tag === 'B' && sid === 'sid-1') {
+              notifyCallBHeld();
+              await callB404Gate;
+            }
+            res.writeHead(404, { 'content-type': 'text/plain' });
+            res.end('session expired');
+            return;
+          }
+          if (tag === 'A' && sid === 'sid-2') {
+            notifyCallARetryInFlight();
+            await callARetryGate;
+            if (!activeSessions.has(sid)) {
+              res.writeHead(404, { 'content-type': 'text/plain' });
+              res.end('session deleted mid-flight');
+              return;
+            }
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { content: [{ type: 'text', text: JSON.stringify({ sid, tag }) }] },
+          }));
+        })();
+      });
+    });
+
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    const addr = srv.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const cfg = { name: 'raceHttp', transport: 'http' as const, url: `http://127.0.0.1:${port}/mcp` };
+
+    try {
+      // 1. Warm up sid-1.
+      const warm = await invokeLocalMcpServer(cfg, 'tools/call', { name: 'ping', arguments: { tag: 'warm' } });
+      expect(warm.ok).toBe(true);
+      expect(initCount).toBe(1);
+
+      // 2. Expire sid-1 and dispatch two concurrent calls on the warm session.
+      activeSessions.delete('sid-1');
+      const callA = invokeLocalMcpServer(cfg, 'tools/call', { name: 'ping', arguments: { tag: 'A' } });
+      const callB = invokeLocalMcpServer(cfg, 'tools/call', { name: 'ping', arguments: { tag: 'B' } });
+
+      // Wait until Call A has re-initialized sid-2 and its retry on sid-2 is in-flight, and Call B is holding on sid-1.
+      await Promise.all([callARetryInFlight, callBHeld]);
+
+      // 3. Release Call B's 404 on sid-1 while Call A is in-flight on sid-2.
+      releaseCallB404();
+      const resB = await callB;
+
+      // 4. Release Call A's retry on sid-2.
+      releaseCallARetry();
+      const resA = await callA;
+
+      expect(initCount).toBe(2);
+      expect(deletedSessions).toEqual([]);
+      expect(resA.ok).toBe(true);
+      expect(resB.ok).toBe(true);
+      expect(JSON.parse((resA.result as { content: Array<{ text: string }> }).content[0]!.text)).toEqual({ sid: 'sid-2', tag: 'A' });
+      expect(JSON.parse((resB.result as { content: Array<{ text: string }> }).content[0]!.text)).toEqual({ sid: 'sid-2', tag: 'B' });
+      expect(getLocalMcpPoolStats()).toEqual({ stdioCount: 0, httpCount: 1 });
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
 });

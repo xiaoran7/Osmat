@@ -542,17 +542,17 @@ class SecureConfigStore private constructor(
         todos: List<StoredTodoItem>? = null,
         effort: String? = null,
         allowedTools: List<String>? = null,
-    ): StoredSessionRecord {
-        val defaultModel = getGatewayConfig().defaultModel
-        return synchronized(sessionIoLock) {
-            val previous = ensureSessionsLoaded()
-            val (updated, all) = SessionStoreSupport.patchMetadataInList(
-                previous, sessionId, defaultModel,
-                title, pinned, archived, modelId, harnessMode, executionPlane, strengthProfile, todos, effort, allowedTools,
-            )
-            commitSessionUpdate(updated, previous, all)
-            updated
-        }
+    ): StoredSessionRecord? = synchronized(sessionIoLock) {
+        val previous = ensureSessionsLoaded()
+        val (updated, all) = SessionStoreSupport.patchMetadataInList(
+            previous, sessionId,
+            title = title, pinned = pinned, archived = archived, modelId = modelId,
+            harnessMode = harnessMode, executionPlane = executionPlane,
+            strengthProfile = strengthProfile, todos = todos, effort = effort,
+            allowedTools = allowedTools,
+        ) ?: return@synchronized null
+        commitSessionUpdate(updated, previous, all)
+        updated
     }
 
     fun truncateSession(
