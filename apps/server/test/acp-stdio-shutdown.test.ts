@@ -3,8 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { fileURLToPath } from 'node:url';
-import ts from 'typescript';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { OsmatAcpServer } from '../src/acp-server.js';
@@ -428,41 +427,14 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
   ])(
     'keeps the event loop alive until shutdownTimeoutMs and exits with $expectedCode on real $signal when dispose() hangs',
     async ({ signal, expectedCode }) => {
+      const serverDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+      const moduleUrl = pathToFileURL(join(serverDir, 'dist/acp-session-helpers.js')).href;
       const root = makeTempDir('osmat-acp-real-signal-');
-      const srcDir = resolve(dirname(fileURLToPath(import.meta.url)), '../src');
-      writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
-      const protocolStubDir = join(root, 'node_modules', '@osmat', 'protocol');
-      mkdirSync(protocolStubDir, { recursive: true });
-      writeFileSync(
-        join(protocolStubDir, 'package.json'),
-        JSON.stringify({ name: '@osmat/protocol', type: 'module', exports: './index.js' }),
-        'utf8',
-      );
-      writeFileSync(
-        join(protocolStubDir, 'index.js'),
-        'export const MAX_IMAGE_FILE_BYTES = 5 * 1024 * 1024;\nexport const MAX_IMAGE_TOTAL_BYTES = 20 * 1024 * 1024;\n',
-        'utf8',
-      );
-      writeFileSync(
-        join(root, 'product-run-stream.js'),
-        'export function sanitizeIncomingImages(images) { return images ?? []; }\n',
-        'utf8',
-      );
-      for (const file of ['acp-memory-redaction.ts', 'acp-session-helpers.ts']) {
-        const compiled = ts.transpileModule(readFileSync(join(srcDir, file), 'utf8'), {
-          compilerOptions: {
-            module: ts.ModuleKind.ESNext,
-            target: ts.ScriptTarget.ES2023,
-          },
-        });
-        writeFileSync(join(root, file.replace(/\.ts$/, '.js')), compiled.outputText, 'utf8');
-      }
-
       const runnerScript = join(root, 'runner.mjs');
       writeFileSync(
         runnerScript,
         [
-          "import { attachAcpStdioServer } from './acp-session-helpers.js';",
+          `import { attachAcpStdioServer } from ${JSON.stringify(moduleUrl)};`,
           'attachAcpStdioServer(',
           '  {',
           '    handleRpcLine: async () => [],',
@@ -479,6 +451,7 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
       );
 
       const child = spawn(process.execPath, [runnerScript], {
+        cwd: serverDir,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       if (child.pid) spawnedPids.add(child.pid);
