@@ -37,6 +37,29 @@ function createBlackholeFetch(opts?: { rejectWithAbortError?: boolean }) {
   return { mock, getCalls: () => calls };
 }
 
+function createDelayedBodyFetch() {
+  return vi.fn<typeof fetch>((_input, init) => {
+    const signal = init?.signal;
+    const response = {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      json: () =>
+        new Promise<unknown>((_resolve, reject) => {
+          const fail = () => {
+            reject(signal?.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+          };
+          if (signal?.aborted) {
+            fail();
+            return;
+          }
+          signal?.addEventListener('abort', fail, { once: true });
+        }),
+    } as unknown as Response;
+    return Promise.resolve(response);
+  });
+}
+
 function installFakeAbortSignalTimeout() {
   vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
     const controller = new AbortController();
@@ -218,6 +241,99 @@ describe('agenthubRemoteFetch timeout composition and REQUEST_TIMEOUT classifica
       errorCode: 'command_outcome_unknown',
       outcome: 'indeterminate',
       clientCmdId: 'cmd-timeout-1',
+    });
+  });
+
+  it('classifies delayed response body timeouts as REQUEST_TIMEOUT for GET (408) and POST (0) instead of INVALID_JSON', async () => {
+    vi.useFakeTimers();
+    installFakeAbortSignalTimeout();
+    vi.stubGlobal('fetch', createDelayedBodyFetch());
+
+    // 1) Shorter caller timeout while body stalls after headers arrive
+    const shortGet = fetchRemoteJson('/v3/remote/sessions', {
+      method: 'GET',
+      signal: AbortSignal.timeout(5_000),
+    });
+    const shortPost = fetchRemoteJson('/v3/remote/commands', {
+      method: 'POST',
+      signal: AbortSignal.timeout(5_000),
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await shortGet).toMatchObject({
+      ok: false,
+      status: 408,
+      data: null,
+      errorCode: 'REQUEST_TIMEOUT',
+    });
+    expect(await shortPost).toMatchObject({
+      ok: false,
+      status: 0,
+      data: null,
+      errorCode: 'REQUEST_TIMEOUT',
+    });
+
+    // 2) Internal 30s timeout while body stalls after headers arrive
+    const defaultGet = fetchRemoteJson('/v3/remote/sessions', { method: 'GET', signal: new AbortController().signal });
+    const defaultPost = fetchRemoteJson('/v3/remote/commands', { method: 'POST', signal: new AbortController().signal });
+    await vi.advanceTimersByTimeAsync(30_000);
+    const defaultGetRes = await defaultGet;
+    const defaultPostRes = await defaultPost;
+    expect(defaultGetRes).toMatchObject({
+      ok: false,
+      status: 408,
+      data: null,
+      errorCode: 'REQUEST_TIMEOUT',
+    });
+    expect(defaultGetRes.errorMessage).toContain('30s');
+    expect(defaultPostRes).toMatchObject({
+      ok: false,
+      status: 0,
+      data: null,
+      errorCode: 'REQUEST_TIMEOUT',
+    });
+    expect(defaultPostRes.errorMessage).toContain('30s');
+  });
+
+  it('rethrows genuine caller cancellation during delayed response body reading instead of returning INVALID_JSON', async () => {
+    vi.useFakeTimers();
+    installFakeAbortSignalTimeout();
+    vi.stubGlobal('fetch', createDelayedBodyFetch());
+
+    const ac = new AbortController();
+    const pending = fetchRemoteJson('/v3/remote/sessions', { method: 'GET', signal: ac.signal });
+    const rejection = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.advanceTimersByTimeAsync(500);
+    ac.abort();
+    await rejection;
+
+    const composedAc = new AbortController();
+    const composedPending = fetchRemoteJson('/v3/remote/commands', {
+      method: 'POST',
+      signal: AbortSignal.any([composedAc.signal, AbortSignal.timeout(15_000)]),
+    });
+    const composedRejection = expect(composedPending).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.advanceTimersByTimeAsync(500);
+    composedAc.abort();
+    await composedRejection;
+  });
+
+  it('still returns INVALID_JSON for non-aborted malformed JSON body parse errors', async () => {
+    const malformedFetch = vi.fn<typeof fetch>(() =>
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: () => Promise.reject(new SyntaxError('Unexpected end of JSON input')),
+      } as unknown as Response),
+    );
+    vi.stubGlobal('fetch', malformedFetch);
+
+    const res = await fetchRemoteJson('/v3/remote/sessions', { method: 'GET' });
+    expect(res).toMatchObject({
+      ok: false,
+      status: 200,
+      data: null,
+      errorCode: 'INVALID_JSON',
     });
   });
 });

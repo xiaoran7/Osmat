@@ -30,6 +30,35 @@ function formatNetworkErrorMessage(err: unknown): string {
   return detail ? `网络连接失败（${detail}）` : '网络连接失败，请检查网关连通性后重试';
 }
 
+function classifyAbortOrTimeout<T>(
+  err: unknown,
+  init: RequestInit,
+  callerSignal: AbortSignal | undefined,
+  internalTimeout: AbortSignal,
+): RemoteJsonResult<T> | null {
+  const timedOut =
+    internalTimeout.aborted ||
+    isErrorNamed(err, 'TimeoutError') ||
+    isErrorNamed(callerSignal?.reason, 'TimeoutError');
+  if (timedOut) {
+    const method = (init.method ?? 'GET').toUpperCase();
+    const isReadOnlyRequest = method === 'GET' || method === 'HEAD';
+    return {
+      ok: false,
+      status: isReadOnlyRequest ? 408 : 0,
+      data: null,
+      errorCode: 'REQUEST_TIMEOUT',
+      errorMessage: internalTimeout.aborted
+        ? '请求超时（30s），请检查网络连接或网关状态后重试'
+        : '请求超时，请检查网络连接或网关状态后重试',
+    };
+  }
+  if (callerSignal && (callerSignal.aborted || isErrorNamed(err, 'AbortError'))) {
+    throw err;
+  }
+  return null;
+}
+
 export async function fetchRemoteJson<T>(
   path: string,
   init: RequestInit = {},
@@ -50,26 +79,8 @@ export async function fetchRemoteJson<T>(
   try {
     res = await fetch(url, withAndroidLoopbackAuth(url, reqInit));
   } catch (err) {
-    const timedOut =
-      internalTimeout.aborted ||
-      isErrorNamed(err, 'TimeoutError') ||
-      isErrorNamed(callerSignal?.reason, 'TimeoutError');
-    if (timedOut) {
-      const method = (init.method ?? 'GET').toUpperCase();
-      const isReadOnlyRequest = method === 'GET' || method === 'HEAD';
-      return {
-        ok: false,
-        status: isReadOnlyRequest ? 408 : 0,
-        data: null,
-        errorCode: 'REQUEST_TIMEOUT',
-        errorMessage: internalTimeout.aborted
-          ? '请求超时（30s），请检查网络连接或网关状态后重试'
-          : '请求超时，请检查网络连接或网关状态后重试',
-      };
-    }
-    if (callerSignal && (callerSignal.aborted || isErrorNamed(err, 'AbortError'))) {
-      throw err;
-    }
+    const classified = classifyAbortOrTimeout<T>(err, init, callerSignal, internalTimeout);
+    if (classified) return classified;
     return {
       ok: false,
       status: 0,
@@ -91,7 +102,14 @@ export async function fetchRemoteJson<T>(
       ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     };
   }
-  const raw = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  let raw: Record<string, unknown> | null;
+  try {
+    raw = (await res.json()) as Record<string, unknown> | null;
+  } catch (err) {
+    const classified = classifyAbortOrTimeout<T>(err, init, callerSignal, internalTimeout);
+    if (classified) return classified;
+    raw = null;
+  }
   if (!raw) {
     return {
       ok: false,
