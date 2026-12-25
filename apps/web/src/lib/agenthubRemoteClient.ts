@@ -20,7 +20,6 @@ import {
   fetchSessionEventsSince,
   followContentStream,
   mergeMonotonicEvents,
-  parseDirectSseBatch,
   reviveContentStreams,
   type DirectSseBatchResult,
   type RemoteEventsBatchResponse,
@@ -53,7 +52,7 @@ import {
 import { sanitizeSessionTitle } from './agenthubSessionTree';
 import { parseParentProviderSessionId } from './agenthubSubagentTree';
 import { classifyRemoteCommandResult, isBrowserOffline } from './remoteCommandRetry';
-import { createGuardedStreamFetch } from './remoteStreamGuard';
+import { createGuardedStreamFetch, parseDirectSseBatch } from './remoteStreamGuard';
 import { dispatchPlatformAuthExpired, isPlatformGatewayBuild } from './platformGateway';
 import {
   parseSnapshotGateway,
