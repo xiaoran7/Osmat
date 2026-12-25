@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- **工作区文件列举与 Git Diff 边界加固**：`listWorkspaceFiles` 对越界 `subPath`（含词法 `..` 与逃逸软链）返回 `forbidden_path`（HTTP 403），仅对工作区内不存在或非目录路径保留 HTTP 200 空列表；软链条目保留逻辑路径并校验目标安全边界，递归列举严格限定在 `subPath` 目录内且防自指/父指循环。`workspace-git-diff` 对无提交（unborn HEAD）仓库改用 Git 空树 `4b825dc642cb6eb9a060e54bf8d69288fbee4904` 对比并支持非 SHA-1 无覆写回退及溢出强制逐文件回退，修复含 `" and "` 的二进制文件名被误拆产生幽灵条目的问题，并补齐超 320 行未跟踪文件的 `truncated: true` 标记。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
