@@ -429,9 +429,9 @@ export function resolveRemoteCommandRetryStatus(
     return { action: 'resend', reason: 'detail_unavailable' };
   }
   const match = detail.commands.find(
-    ({ command }) =>
-      command.client_cmd_id === clientCmdId &&
-      (!hubSessionId || !command.hub_session_id || command.hub_session_id === hubSessionId),
+    (record) =>
+      record?.command?.client_cmd_id === clientCmdId &&
+      (!hubSessionId || !record.command.hub_session_id || record.command.hub_session_id === hubSessionId),
   );
   if (!match) {
     return { action: 'resend', reason: 'not_found' };
@@ -439,7 +439,7 @@ export function resolveRemoteCommandRetryStatus(
   if (!match.receipt) {
     return { action: 'reconcile', reason: 'in_flight', status: 'running' };
   }
-  const status = match.receipt.status.trim().toLowerCase();
+  const status = typeof match.receipt.status === 'string' ? match.receipt.status.trim().toLowerCase() : '';
   const turnId = match.receipt.result?.turn?.id;
   if (status === 'accepted' || status === 'running' || status === 'succeeded' || Boolean(turnId)) {
     return { action: 'reconcile', reason: 'committed', status, ...(turnId ? { turnId } : {}) };
@@ -535,7 +535,7 @@ export async function executeUnknownOutcomeRetry(
   );
 
   try {
-    const detail = await fetchDetail(prompt.runnerId, prompt.hubSessionId, undefined, true).catch(() => ({
+    const detail = await fetchDetail(prompt.runnerId, prompt.hubSessionId, undefined, false).catch(() => ({
       ok: false as const,
       status: 0,
       data: null,

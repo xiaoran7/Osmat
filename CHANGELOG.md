@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复本地直连会话详情（`LocalCommandReceiptBuffer.listForSession`）返回扁平回执导致前端转录折叠与未知结果重试抛 `TypeError`，以及未知候选连接/重试对账硬编码 `osmat_gateway=1` 导致 `local-osmat-runner` 会话返回 `503 runner_offline` 的问题：`executeCommandDirect` 将 `host_generation` 与内层 `command` 载荷透传至 `finalizeLocalExecuteResult`/`recordTranslatedLocalExecuteReceipt` 并由 `listForSession` 输出标准 `RemoteCommandRecord` 信封（保持 `LocalCommandReceiptBuffer.get` 兼容与 `readLocalSessionDirect` 回执合并保留原指令元数据）；在 `remoteFollowUps.ts`、`remoteCommandRetry.ts` 与 `agenthubRemoteFold.ts` 补齐空值安全守卫；将 `reconcileUnknownCandidateConnect` 与 `executeUnknownOutcomeRetry` 默认改为本地优先详情读取（`gateway = false`，同时保留服务端 `osmat_gateway=1` 严格网关语义），并补充服务端与前端回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

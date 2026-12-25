@@ -317,6 +317,8 @@ export class LocalOsmatRunnerDirectClient {
       localId,
       hubSessionId: cmdPayload.hub_session_id,
       clientCmdId: cmdPayload.client_cmd_id,
+      hostGeneration: cmdPayload.host_generation,
+      command: cmdPayload.command,
       buffer: this.receiptBuffer,
     });
     if (translated.invalidateRunnerStatus) {

@@ -599,7 +599,7 @@ export function dedupeAdjacentReplayUserItems(
   const commandIds = new Map<string, Set<string>>();
   const commandTurns = new Map<string, string>();
   for (const cmd of commands) {
-    if (cmd.receipt?.status === 'rejected' || cmd.receipt?.status === 'failed') continue;
+    if (!cmd?.command?.client_cmd_id || cmd.receipt?.status === 'rejected' || cmd.receipt?.status === 'failed') continue;
     const turn = cmd.receipt?.result?.turn?.id;
     if (turn) commandTurns.set(cmd.command.client_cmd_id, turn);
     const norm = normalizeUserCompareText(commandPrompt(cmd)?.text ?? '');
@@ -769,7 +769,7 @@ export function foldRemoteEvents(
   }
 
   const latest = commands.at(-1);
-  if (latest?.command.hub_session_id === hubSessionId && latest.command.command.action === 'interrupt' &&
+  if (latest?.command?.hub_session_id === hubSessionId && latest.command.command?.action === 'interrupt' &&
       latest.receipt?.code === 'codex_command_stop_unconfirmed') {
     items.push({ id: `stop:${latest.command.client_cmd_id}`, kind: 'system', text: formatRemoteErrorCode(latest.receipt.code) });
   }
