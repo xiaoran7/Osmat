@@ -164,10 +164,8 @@ export class ProductSqliteEngine {
     let recoveryPending = hasPendingSqliteRecovery(this.dbPath);
     let skipLegacyMigration = options?.skipLegacyMigration === true || recoveryPending;
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      let db: SqliteDatabaseLike | null = null;
       try {
-        db = new sqlite.DatabaseSync(this.dbPath);
-        this.db = db;
+        this.db = new sqlite.DatabaseSync(this.dbPath);
         try {
           chmodSync(this.dbPath, 0o600);
         } catch { /* ignore on platforms without POSIX chmod */ }
@@ -177,14 +175,8 @@ export class ProductSqliteEngine {
         if (recoveryPending) clearSqliteRecoveryPendingIfConfirmed(this.dbPath, this.db, this.stGetKv);
         return;
       } catch (err) {
-        const closeDb = () => {
-          try {
-            db?.close();
-          } catch { /* ignore */ }
-        };
         if (attempt === 0 && isCorruptSqliteError(err)) {
-          this.closed = true;
-          const { backupPath } = beginCorruptSqliteQuarantine(this.dbPath, closeDb);
+          const { backupPath } = beginCorruptSqliteQuarantine(this.dbPath, () => this.closeWithoutCheckpoint());
           this.closed = false;
           console.error(
             `[ProductSqliteEngine] Quarantined corrupt SQLite database to "${backupPath}" (${sanitizeErrorMessage(err)}); initializing clean database (skipping legacy JSON auto-import).`,
@@ -193,8 +185,7 @@ export class ProductSqliteEngine {
           skipLegacyMigration = true;
           continue;
         }
-        closeDb();
-        this.closed = true;
+        this.closeWithoutCheckpoint();
         throw err;
       }
     }
@@ -788,6 +779,14 @@ export class ProductSqliteEngine {
     try {
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
     } catch { /* ignore */ }
+    try {
+      this.db.close();
+    } catch { /* ignore */ }
+  }
+
+  /** Releases the handle without flushing or checkpointing, so a quarantined WAL keeps its original bytes. */
+  closeWithoutCheckpoint(): void {
+    this.closed = true;
     try {
       this.db.close();
     } catch { /* ignore */ }

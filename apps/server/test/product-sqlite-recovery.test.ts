@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, closeSync, writeSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, closeSync, writeSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -300,6 +300,21 @@ describe('SQLite corruption quarantine and server startup recovery', () => {
     const created = recoveredStore.createSession({ title: 'Fresh after quarantine' });
     await recoveredStore.flush();
     expect(recoveredStore.getSession(created.sessionId)?.title).toBe('Fresh after quarantine');
+  });
+
+  it('releases a quarantined database without checkpointing its WAL', async () => {
+    const sqlite = tryLoadNodeSqlite();
+    if (!sqlite) return;
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-quarantine-wal-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+    const engine = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    // Same order as the POSIX quarantine: the WAL is archived first, then the still-open handle is released.
+    const archivedWal = `${engine.dbPath}-wal.corrupt.1`;
+    renameSync(`${engine.dbPath}-wal`, archivedWal);
+    const before = readFileSync(archivedWal);
+    expect(before.length).toBeGreaterThan(0);
+    engine.closeWithoutCheckpoint();
+    expect(readFileSync(archivedWal).equals(before)).toBe(true);
   });
 
   it('skips stale legacy JSON auto-import after engine-level corruption recovery on a previously migrated DB', async () => {
