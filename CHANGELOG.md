@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复网络恢复与远端工具审批并发场景下的两处状态缺陷：在 `useAgentHubStore.ts` 的 `hydrateRunnerHello` 发起 `/hello` 前记录 `globalCursorRef.current`，并在 `agentHubDiff.ts` 的 `reconcileRunnerInterventions` 中新增 `stale` 与 `prevGenById` 围栏选项，当在途 `/hello` 返回时全局游标已由 SSE/快照推进则保留既有实时待审批与待提问（仅补齐缺失项，且在 `hostGeneration` 变更时仍清理旧代次过期条目）；在 `agentHubInterventions.ts` 的 `mergeGlobalPendingApprovals` 中对 `resolve_approval` 指令统一前置 `isFenceConfirmed(cmdGen, app.hostGeneration) && isFenceConfirmed(cmdTurn, app.turnId)` 校验，阻断上一轮缺少 `turn_id` 的 `indeterminate`/`rejected` 指令污染新一轮同 `approval_id` 审批 `decision` 与通知派发（`useAppNotifications.ts`），新增回归测试 `apps/web/test/hello-cursor-fence-and-approval-merge.test.ts`。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
