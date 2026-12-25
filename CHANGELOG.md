@@ -7,6 +7,8 @@
 ## [Unreleased]
 
 - 优化 `WorkspaceDreams.run`（`apps/server/src/workspace-dreams.ts`）的源会话快照与冲突检测路径：直接从 `this.sessions(key)` 返回的内存 `PersistentChatSessionSummary` 读取 `activeLeafId`，并以 `Map<string, string | null>` 替代元组数组和 O(S^2) `current.some(...)` 扫描，消除快照与 `isSourceUnchanged` 阶段对 `store.getSession` 的全量同步 SQLite 读取与 `hotSessions` LRU 驱逐（保留 `evidence` 的 8 会话增量分页及会话增删、切工作区与 `activeLeafId` 分支切换冲突语义），补充回归测试 `apps/server/test/workspace-dreams.test.ts`。
+- 优化 SQLite 会话检索中含下划线（`snake_case`）、`%` 及混合 Emoji 查询的性能（`apps/server/src/product-sqlite.ts`、`apps/server/src/product-sqlite-search.ts`）：抽离 `buildFtsLikePrefilterQuery`、`buildSessionSearchPlan` 与 `rowToLikeSearchHit`，仅对具备确定 `unicode61` 分词边界锚点（分隔符后长度 >= 2 的 ASCII 词元前缀/精确词或 CJK 词组）的符号查询经 `stSearchFtsLike` 预过滤候选条目再做精确 `LIKE ... ESCAPE '\'` 校验，保证候选集严格为 `LIKE` 超集（历史消息中嵌于较长词元内的子串如 `prefix_abc` 搜 `fix_abc` 不漏检且保留 `entryId`）；无安全边界锚点（如 `100%`、`abc_`）、纯符号/纯 Emoji、禁用 FTS 或 FTS 异常时继续回退完整 `stSearchLike`，不升级 `PRODUCT_SQLITE_SCHEMA_VERSION`，并补充回归测试（`apps/server/test/product-sqlite-fts-migration.test.ts`）。
+
 - **整合并修复 7 个遗留 PR（#541、#555、#496、#503、#561、#420、#483）**：
   - 数据库损坏恢复后，未导入过的旧会话文件 `product-sessions.json` 不再在后续启动时被删除（`product-sqlite.ts` 以 `skipped` 标记区分"跳过"与"已迁移"）。
   - Android 仅在主密钥永久失效或损坏时重建密钥并清空密文；密钥库临时故障保留已存凭据。

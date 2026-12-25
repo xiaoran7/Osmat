@@ -13,16 +13,12 @@ import { join } from 'node:path';
 import { deriveBranchPreview, type FileCheckpointRecord, type PersistentChatSession, type SessionTreeEntry, type TodoChecklistItem } from '@osmat/protocol';
 import {
   beginCorruptSqliteQuarantine,
-  buildFtsMatchQuery,
   cleanupLegacySessionsFile,
   clearSqliteRecoveryPendingIfConfirmed,
   decodeBlob,
   encodeActiveLeafId,
   encodeAllowedTools,
   encodeBlob,
-  escapeLikePattern,
-  extractEntryContent,
-  extractRawSnippet,
   hasPendingSqliteRecovery,
   initProductSqliteSchema,
   inspectLegacyJsonFiles,
@@ -30,16 +26,23 @@ import {
   LEGACY_JSON_SKIPPED,
   loadLegacyJsonMigrationData,
   quarantineCorruptSqliteFiles,
-  requiresLikeFallback,
   rowToCheckpointMeta,
   rowToSessionMeta,
-  tokenizeForFts,
   tryLoadNodeSqlite,
-  type SessionSearchHit,
   type SessionSummaryRow,
   type SqliteDatabaseLike,
   type SqliteStatementLike,
 } from './product-sqlite-schema.js';
+import {
+  buildSessionSearchPlan,
+  rowToFtsSearchHit,
+  rowToLikeSearchHit,
+  SQL_SEARCH_SESSIONS_FTS,
+  SQL_SEARCH_SESSIONS_FTS_LIKE,
+  SQL_SEARCH_SESSIONS_LIKE,
+  tokenizeForFts,
+  type SessionSearchHit,
+} from './product-sqlite-search.js';
 
 export { isCorruptSqliteError, quarantineCorruptSqliteFiles, tryLoadNodeSqlite, type SessionSearchHit, type SessionSummaryRow };
 
@@ -136,6 +139,7 @@ export class ProductSqliteEngine {
   private stDeleteFtsTitleMap!: SqliteStatementLike;
   private stAllocFtsTitleSeq!: SqliteStatementLike;
   private stSearchFts!: SqliteStatementLike;
+  private stSearchFtsLike!: SqliteStatementLike;
   private stSearchLike!: SqliteStatementLike;
   private stInsertCheckpoint!: SqliteStatementLike;
   private stUpsertCheckpointBlob!: SqliteStatementLike;
@@ -240,41 +244,10 @@ export class ProductSqliteEngine {
       this.stSelectFtsTitleByRowId = this.db.prepare(`SELECT 1 FROM session_title_fts_map WHERE fts_rowid = ?`);
       this.stDeleteFtsTitleMap = this.db.prepare(`DELETE FROM session_title_fts_map WHERE session_id = ?`);
       this.stAllocFtsTitleSeq = this.db.prepare(`INSERT INTO session_title_fts_seq DEFAULT VALUES`);
-      this.stSearchFts = this.db.prepare(`
-        SELECT f.session_id, f.entry_id, s.title, s.updated_at, e.payload_json
-        FROM session_fts f
-        JOIN sessions s ON s.session_id = f.session_id
-        LEFT JOIN session_entries e ON f.entry_id != '__title__' AND e.row_id = f.rowid
-        WHERE session_fts MATCH ?
-        GROUP BY f.session_id
-        ORDER BY s.pinned DESC, s.updated_at DESC, s.session_id ASC
-        LIMIT ? OFFSET ?
-      `);
+      this.stSearchFts = this.db.prepare(SQL_SEARCH_SESSIONS_FTS);
+      this.stSearchFtsLike = this.db.prepare(SQL_SEARCH_SESSIONS_FTS_LIKE);
     }
-    this.stSearchLike = this.db.prepare(`
-      SELECT
-        s.session_id,
-        s.title,
-        s.updated_at,
-        s.last_preview,
-        m.entry_id AS matched_entry_id,
-        m.matched_content
-      FROM sessions s
-      LEFT JOIN (
-        SELECT
-          e.session_id,
-          e.entry_id,
-          json_extract(e.payload_json, '$.content') AS matched_content,
-          ROW_NUMBER() OVER (PARTITION BY e.session_id ORDER BY e.seq DESC) AS rn
-        FROM session_entries e
-        WHERE lower(coalesce(json_extract(e.payload_json, '$.content'), '')) LIKE ? ESCAPE '\\'
-      ) m ON m.session_id = s.session_id AND m.rn = 1
-      WHERE lower(s.title) LIKE ? ESCAPE '\\'
-         OR lower(s.last_preview) LIKE ? ESCAPE '\\'
-         OR m.session_id IS NOT NULL
-      ORDER BY s.pinned DESC, s.updated_at DESC, s.session_id ASC
-      LIMIT ? OFFSET ?
-    `);
+    this.stSearchLike = this.db.prepare(SQL_SEARCH_SESSIONS_LIKE);
 
     this.stInsertCheckpoint = this.db.prepare(`
       INSERT OR REPLACE INTO checkpoints (
@@ -683,47 +656,29 @@ export class ProductSqliteEngine {
     const capped = Math.max(1, Math.min(100, Math.trunc(Number.isFinite(limit) ? limit : 20)));
     const safeOffset = Math.max(0, Math.trunc(Number.isFinite(offset) ? offset : 0));
 
-    if (this.ftsMode !== 'none' && !requiresLikeFallback(clean)) {
-      const ftsQuery = buildFtsMatchQuery(clean);
-      if (ftsQuery) {
-        try {
-          const rows = this.stSearchFts.all(ftsQuery, capped, safeOffset);
-          return rows.map((r) => {
-            const title = String(r.title ?? '');
-            const isTitleHit = typeof r.entry_id !== 'string' || !r.entry_id || r.entry_id === '__title__';
-            const rawText = isTitleHit ? title : extractEntryContent(r.payload_json) || title;
-            return {
-              sessionId: String(r.session_id),
-              title,
-              updatedAt: String(r.updated_at ?? ''),
-              ...(!isTitleHit ? { entryId: String(r.entry_id) } : {}),
-              snippet: extractRawSnippet(rawText, clean, 180),
-            };
-          });
-        } catch { /* fallback to LIKE */ }
-      }
+    const plan = buildSessionSearchPlan(clean, this.ftsMode !== 'none');
+
+    if (plan.mode === 'fts') {
+      try {
+        return this.stSearchFts.all(plan.ftsQuery, capped, safeOffset).map((r) => rowToFtsSearchHit(r, clean));
+      } catch { /* fallback to LIKE */ }
+    } else if (plan.mode === 'fts-like') {
+      try {
+        const rows = this.stSearchFtsLike.all(
+          plan.ftsQuery,
+          plan.likePattern,
+          plan.likePattern,
+          plan.likePattern,
+          capped,
+          safeOffset,
+        );
+        return rows.map((r) => rowToLikeSearchHit(r, clean));
+      } catch { /* fallback to LIKE */ }
     }
 
-    const likePattern = `%${escapeLikePattern(clean.toLowerCase())}%`;
-    const lowerClean = clean.toLowerCase();
-    return this.stSearchLike.all(likePattern, likePattern, likePattern, capped, safeOffset).map((r) => {
-      const title = String(r.title ?? '');
-      const preview = String(r.last_preview ?? '');
-      const matchedEntryId = typeof r.matched_entry_id === 'string' && r.matched_entry_id ? r.matched_entry_id : undefined;
-      const matchedContent = typeof r.matched_content === 'string' ? r.matched_content : '';
-      const rawText = matchedEntryId && matchedContent
-        ? matchedContent
-        : title.toLowerCase().includes(lowerClean)
-          ? title
-          : preview || title;
-      return {
-        sessionId: String(r.session_id),
-        title,
-        updatedAt: String(r.updated_at ?? ''),
-        ...(matchedEntryId ? { entryId: matchedEntryId } : {}),
-        snippet: extractRawSnippet(rawText, clean, 180),
-      };
-    });
+    return this.stSearchLike
+      .all(plan.likePattern, plan.likePattern, plan.likePattern, capped, safeOffset)
+      .map((r) => rowToLikeSearchHit(r, clean));
   }
 
   scheduleAddCheckpoint(cp: FileCheckpointRecord, maxCheckpoints: number): void {
