@@ -440,6 +440,10 @@ export function buildBgProcessToolsRuntime(options: {
       return { ok: res.ok, isError: !res.ok, content: JSON.stringify(res) };
     }
     if (action === 'stop') {
+      if (options.readonly) {
+        const error = 'BLOCKED (READONLY_MODE): Cannot stop background processes in readonly mode.';
+        return { ok: false, isError: true, content: JSON.stringify({ ok: false, error }) };
+      }
       const res = await manager.stopTask(String(call.input.taskId ?? ''), options.workspaceRoot);
       return { ok: res.ok, isError: !res.ok, content: JSON.stringify(res) };
     }

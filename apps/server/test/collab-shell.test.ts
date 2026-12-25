@@ -117,6 +117,9 @@ it('isolates two workers by real root, including stdin, deleted directories and 
     }
     const reader = buildBgProcessToolsRuntime({ workspaceRoot: alias, manager, readonly: true });
     expect((await call(reader, 'write_stdin', first.taskId)).error).toContain('READONLY_MODE');
+    expect((await call(reader, 'stop', first.taskId)).error).toContain('READONLY_MODE');
+    expect((await call(reader, 'stop', 'bg_nonexistent')).error).toContain('READONLY_MODE');
+    expect((await call(a, 'logs', first.taskId)).task.status).toBe('running');
     expect((await call(a, 'write_stdin', first.taskId)).ok).toBe(true);
     await expect.poll(async () => (await call(reader, 'logs', first.taskId)).logs, { timeout: 10000 })
       .toContain('echo:text about git reset --hard HEAD');
@@ -250,4 +253,69 @@ it('propagates subdirectory cwd through RepoArbiter, /v1/arbiter/shell, exec_she
   } finally {
     await runServer.shutdown();
   }
+});
+
+it('blocks bg_process stop in readonly mode over HTTP and ACP without terminating live tasks', async () => {
+  const workspaceDir = tempDir();
+  const dataDir = tempDir();
+  const started = manager.startTask({
+    workspaceRoot: workspaceDir,
+    command: `node -e "setTimeout(() => process.exit(), 30000)"`,
+    label: 'writer-live-task',
+  });
+  expect(started.ok).toBe(true);
+  if (!started.ok) return;
+  const { taskId } = started.task;
+
+  const results = new Map<string, string>();
+  const streamTurn: WireStreamFn = async (req) => {
+    for (const message of req.messages) {
+      if (message.role === 'tool_result') results.set(message.toolCallId, message.content);
+    }
+    const done = results.size > 0;
+    const input = { action: 'stop', taskId };
+    return {
+      ok: true, protocolUsed: 'anthropic-messages', stopReason: done ? 'end_turn' : 'tool_use',
+      thinking: '', text: done ? 'done' : '', resolvedModel: req.model.id, resolvedProvider: 'anthropic',
+      ttftMs: 1, usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      toolCalls: done ? [] : [{ name: 'bg_process', id: 'stop_live', input, inputJson: JSON.stringify(input) }],
+    };
+  };
+
+  const server = createOsmatServer({
+    port: 0, workspaceDir, dataDir, autoStartRunner: false, skipAdbProbe: true, streamTurnOverride: streamTurn,
+  });
+  const { url } = await server.start(0, '127.0.0.1');
+  try {
+    const response = await fetch(`${url}/v1/runs/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: 'Stop background process',
+        collabMode: 'readonly',
+        modelId: 'anthropic/claude-opus-4-6',
+        executionPlane: 'phone-direct-api',
+        disableApprovals: true,
+        tieredTools: false,
+      }),
+    });
+    await response.text();
+    expect(results.get('stop_live'), 'HTTP readonly bg_process stop').toContain('READONLY_MODE');
+    expect(manager.getLogs(taskId, 200, workspaceDir)).toMatchObject({ ok: true, task: { status: 'running' } });
+    results.clear();
+
+    const acp = new OsmatAcpServer({ ...DEFAULT_DIY_PROFILE, defaultExecutionPlane: 'phone-direct-api' }, { dataDir, streamTurn });
+    const created = await acp.handleRpcLine(JSON.stringify({ id: 1, method: 'session/new', params: { cwd: workspaceDir } }));
+    const sessionId = JSON.parse(created[0]!).result.sessionId;
+    await acp.handleRpcLine(JSON.stringify({
+      id: 2,
+      method: 'session/prompt',
+      params: { prompt: 'Stop background process', collabMode: 'readonly', sessionId },
+    }));
+    expect(results.get('stop_live'), 'ACP readonly bg_process stop').toContain('READONLY_MODE');
+    expect(manager.getLogs(taskId, 200, workspaceDir)).toMatchObject({ ok: true, task: { status: 'running' } });
+  } finally {
+    await server.shutdown();
+  }
+  expect(manager.getLogs(taskId, 200, workspaceDir)).toMatchObject({ ok: true, task: { status: 'stopped' } });
 });
