@@ -1,0 +1,372 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
+import {
+  buildLocalMcpSourceDescriptors,
+  discoverLocalMcpConfigs,
+  importDiscoveredLocalMcpServers,
+} from '../src/local-mcp-discovery.js';
+import { disposeLocalMcpPool } from '../src/mcp-client.js';
+
+const tempDirs: string[] = [];
+const runningServers: OsmatServerHandle[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeJson(filePath: string, data: unknown): void {
+  mkdirSync(join(filePath, '..'), { recursive: true });
+  writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+}
+
+afterEach(async () => {
+  disposeLocalMcpPool();
+  while (runningServers.length > 0) {
+    const srv = runningServers.pop()!;
+    await srv.shutdown();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+});
+
+describe('buildLocalMcpSourceDescriptors', () => {
+  it('resolves all 10 config paths across macOS, Windows, and Linux', () => {
+    const darwin = buildLocalMcpSourceDescriptors({
+      homeDir: '/Users/tanner',
+      env: {},
+      platform: 'darwin',
+    });
+    expect(darwin).toHaveLength(10);
+    const darwinById = new Map(darwin.map((d) => [d.id, d.path]));
+    expect(darwinById.get('claude-desktop')).toBe('/Users/tanner/Library/Application Support/Claude/claude_desktop_config.json');
+    expect(darwinById.get('vscode')).toBe('/Users/tanner/Library/Application Support/Code/User/mcp.json');
+    expect(darwinById.get('claude-code-user')).toBe('/Users/tanner/.claude.json');
+    expect(darwinById.get('claude-code-mcp')).toBe('/Users/tanner/.claude/mcp.json');
+    expect(darwinById.get('cursor')).toBe('/Users/tanner/.cursor/mcp.json');
+    expect(darwinById.get('windsurf')).toBe('/Users/tanner/.codeium/windsurf/mcp_config.json');
+    expect(darwinById.get('gemini-cli')).toBe('/Users/tanner/.gemini/settings.json');
+    expect(darwinById.get('codex')).toBe('/Users/tanner/.codex/config.toml');
+    expect(darwinById.get('opencode')).toBe('/Users/tanner/.config/opencode/opencode.json');
+    expect(darwinById.get('qwen-code')).toBe('/Users/tanner/.qwen/settings.json');
+
+    const win = buildLocalMcpSourceDescriptors({
+      homeDir: 'C:\\Users\\tanner',
+      env: { APPDATA: 'C:\\Users\\tanner\\AppData\\Roaming' },
+      platform: 'win32',
+    });
+    const winById = new Map(win.map((d) => [d.id, d.path]));
+    expect(winById.get('claude-desktop')).toContain('AppData');
+    expect(winById.get('claude-desktop')).toContain('claude_desktop_config.json');
+    expect(winById.get('vscode')).toContain('Code');
+    expect(winById.get('vscode')).toContain('mcp.json');
+
+    const linux = buildLocalMcpSourceDescriptors({
+      homeDir: '/home/tanner',
+      env: { XDG_CONFIG_HOME: '/home/tanner/.xdg', CODEX_HOME: '/home/tanner/.custom-codex' },
+      platform: 'linux',
+    });
+    const linuxById = new Map(linux.map((d) => [d.id, d.path]));
+    expect(linuxById.get('claude-desktop')).toBe('/home/tanner/.xdg/Claude/claude_desktop_config.json');
+    expect(linuxById.get('vscode')).toBe('/home/tanner/.xdg/Code/User/mcp.json');
+    expect(linuxById.get('opencode')).toBe('/home/tanner/.xdg/opencode/opencode.json');
+    expect(linuxById.get('codex')).toBe('/home/tanner/.custom-codex/config.toml');
+  });
+});
+
+describe('discoverLocalMcpConfigs', () => {
+  it('scans external configs, deduplicates by fingerprint, masks secrets, and skips malformed files', () => {
+    const home = makeTempDir('osmat-disc-home-');
+    const osmatHome = makeTempDir('osmat-disc-osmat-');
+    const env = { XDG_CONFIG_HOME: join(home, '.config') };
+
+    // Existing Osmat global config for conflict detection
+    writeJson(join(osmatHome, 'mcp.json'), {
+      mcpServers: {
+        github: { command: 'npx', args: ['-y', '@old/github'] },
+      },
+    });
+
+    // Claude Desktop (stdio with secret env)
+    writeJson(join(home, '.config', 'Claude', 'claude_desktop_config.json'), {
+      mcpServers: {
+        filesystem: {
+          command: 'npx',
+          args: ['-y', '@modelcontextprotocol/server-filesystem', '/tmp'],
+          env: { FS_TOKEN: 'super-secret-fs-value', MODE: 'ro' },
+        },
+        github: {
+          command: 'npx',
+          args: ['-y', '@modelcontextprotocol/server-github'],
+          env: { GITHUB_PERSONAL_ACCESS_TOKEN: 'ghp_very_secret_123' },
+        },
+      },
+    });
+
+    // Cursor has an identical fingerprint to Claude Desktop's filesystem (should deduplicate)
+    // plus an HTTP server with secret Authorization header
+    writeJson(join(home, '.cursor', 'mcp.json'), {
+      mcpServers: {
+        'fs-dup': {
+          command: 'npx',
+          args: ['-y', '@modelcontextprotocol/server-filesystem', '/tmp'],
+          env: { FS_TOKEN: 'different-value-same-cmd' },
+        },
+        docs: {
+          url: 'https://mcp.example.com/v1',
+          headers: { Authorization: 'Bearer sk-top-secret-header', 'X-Org': 'osmat' },
+        },
+      },
+    });
+
+    // VS Code uses "servers" key
+    writeJson(join(home, '.config', 'Code', 'User', 'mcp.json'), {
+      servers: {
+        'vscode-sql': { command: 'node', args: ['sql-mcp.mjs'] },
+      },
+    });
+
+    // OpenCode uses "mcp" key with command array and environment map
+    writeJson(join(home, '.config', 'opencode', 'opencode.json'), {
+      mcp: {
+        'oc-local': {
+          type: 'local',
+          command: ['uvx', 'mcp-server-git'],
+          environment: { GIT_SECRET: 'oc-secret-val' },
+        },
+      },
+    });
+
+    // Codex uses TOML [mcp_servers.<name>]
+    mkdirSync(join(home, '.codex'), { recursive: true });
+    writeFileSync(
+      join(home, '.codex', 'config.toml'),
+      [
+        '[mcp_servers.codex_docs]',
+        'url = "https://codex-mcp.example.com/mcp"',
+        '[mcp_servers.codex_docs.http_headers]',
+        'Authorization = "Bearer codex-secret-token"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // Malformed Windsurf JSON should be skipped without failing the scan
+    mkdirSync(join(home, '.codeium', 'windsurf'), { recursive: true });
+    writeFileSync(join(home, '.codeium', 'windsurf', 'mcp_config.json'), '{ broken json', 'utf8');
+
+    const prevEnvMcp = process.env.OSMAT_MCP_CONFIG;
+    delete process.env.OSMAT_MCP_CONFIG;
+    try {
+      const result = discoverLocalMcpConfigs({
+        homeDir: home,
+        env,
+        platform: 'linux',
+        osmatHomeDir: osmatHome,
+      });
+
+      const serialized = JSON.stringify(result);
+      expect(serialized).not.toContain('super-secret-fs-value');
+      expect(serialized).not.toContain('ghp_very_secret_123');
+      expect(serialized).not.toContain('sk-top-secret-header');
+      expect(serialized).not.toContain('oc-secret-val');
+      expect(serialized).not.toContain('codex-secret-token');
+
+      const windsurfSummary = result.sources.find((s) => s.sourceId === 'windsurf');
+      expect(windsurfSummary?.found).toBe(true);
+      expect(windsurfSummary?.skippedMalformed).toBe(true);
+
+      const byName = new Map(result.candidates.map((c) => [c.name, c]));
+      expect(byName.has('fs-dup')).toBe(false); // Deduplicated against filesystem
+      expect(byName.get('filesystem')?.envKeys).toEqual(['FS_TOKEN', 'MODE']);
+      expect(byName.get('filesystem')?.conflict.global).toBe(false);
+      expect(byName.get('github')?.conflict.global).toBe(true);
+      expect(byName.get('docs')?.headerKeys).toEqual(['Authorization', 'X-Org']);
+      expect(byName.get('docs')?.transport).toBe('http');
+      expect(byName.get('vscode-sql')?.sourceId).toBe('vscode');
+      expect(byName.get('oc-local')?.command).toBe('uvx');
+      expect(byName.get('oc-local')?.args).toEqual(['mcp-server-git']);
+      expect(byName.get('oc-local')?.envKeys).toEqual(['GIT_SECRET']);
+      expect(byName.get('codex_docs')?.url).toBe('https://codex-mcp.example.com/mcp');
+      expect(byName.get('codex_docs')?.headerKeys).toEqual(['Authorization']);
+    } finally {
+      if (prevEnvMcp !== undefined) process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
+    }
+  });
+});
+
+describe('importDiscoveredLocalMcpServers', () => {
+  it('supports skip and overwrite conflict resolution, preserves secrets on disk, and rejects unknown sources or invalid entries', async () => {
+    const home = makeTempDir('osmat-imp-home-');
+    const osmatHome = makeTempDir('osmat-imp-osmat-');
+    const env = { XDG_CONFIG_HOME: join(home, '.config') };
+
+    writeJson(join(osmatHome, 'mcp.json'), {
+      mcpServers: {
+        existing: { command: 'node', args: ['old.mjs'], disabled: true },
+      },
+    });
+
+    writeJson(join(home, '.cursor', 'mcp.json'), {
+      mcpServers: {
+        existing: { command: 'node', args: ['new.mjs'], env: { API_KEY: 'real-secret-value' }, disabled: true },
+        fresh: { url: 'https://mcp.example.com/sse', headers: { Authorization: 'Bearer real-token' }, disabled: true },
+        invalid: { command: 'node', url: 'https://ambiguous.example.com' },
+      },
+    });
+
+    const prevEnvMcp = process.env.OSMAT_MCP_CONFIG;
+    delete process.env.OSMAT_MCP_CONFIG;
+    try {
+      // 1. Unknown sourceId must be rejected
+      const badSource = await importDiscoveredLocalMcpServers(
+        { scope: 'global', selections: [{ sourceId: '/etc/passwd', serverName: 'x' }] },
+        { homeDir: home, env, platform: 'linux', osmatHomeDir: osmatHome },
+      );
+      expect(badSource.ok).toBe(false);
+      if (!badSource.ok) {
+        expect(badSource.code).toBe('unknown_source');
+        expect(badSource.messageZh).toContain('不支持的 MCP 配置来源');
+      }
+
+      // 2. Invalid ambiguous entry must be rejected
+      const badEntry = await importDiscoveredLocalMcpServers(
+        { scope: 'global', selections: [{ sourceId: 'cursor', serverName: 'invalid' }] },
+        { homeDir: home, env, platform: 'linux', osmatHomeDir: osmatHome },
+      );
+      expect(badEntry.ok).toBe(false);
+      if (!badEntry.ok) expect(badEntry.code).toBe('server_not_found');
+
+      // 3. Import fresh + skip existing
+      const firstImport = await importDiscoveredLocalMcpServers(
+        {
+          scope: 'global',
+          selections: [
+            { sourceId: 'cursor', serverName: 'existing', conflictAction: 'skip' },
+            { sourceId: 'cursor', serverName: 'fresh' },
+          ],
+        },
+        { homeDir: home, env, platform: 'linux', osmatHomeDir: osmatHome },
+      );
+      expect(firstImport.ok).toBe(true);
+      if (firstImport.ok) {
+        expect(firstImport.saved).toBe(true);
+        expect(firstImport.imported).toEqual(['fresh']);
+        expect(firstImport.skipped).toEqual(['existing']);
+        expect(firstImport.overwritten).toEqual([]);
+      }
+      const savedAfterFirst = JSON.parse(readFileSync(join(osmatHome, 'mcp.json'), 'utf8')) as {
+        mcpServers: Record<string, Record<string, unknown>>;
+      };
+      expect(savedAfterFirst.mcpServers.existing?.args).toEqual(['old.mjs']);
+      expect(savedAfterFirst.mcpServers.fresh?.headers).toEqual({ Authorization: 'Bearer real-token' });
+
+      // 4. Overwrite existing
+      const overwriteImport = await importDiscoveredLocalMcpServers(
+        {
+          scope: 'global',
+          selections: [{ sourceId: 'cursor', serverName: 'existing', conflictAction: 'overwrite' }],
+        },
+        { homeDir: home, env, platform: 'linux', osmatHomeDir: osmatHome },
+      );
+      expect(overwriteImport.ok).toBe(true);
+      if (overwriteImport.ok) {
+        expect(overwriteImport.overwritten).toEqual(['existing']);
+      }
+      const savedAfterOverwrite = JSON.parse(readFileSync(join(osmatHome, 'mcp.json'), 'utf8')) as {
+        mcpServers: Record<string, Record<string, unknown>>;
+      };
+      expect(savedAfterOverwrite.mcpServers.existing?.args).toEqual(['new.mjs']);
+      expect(savedAfterOverwrite.mcpServers.existing?.env).toEqual({ API_KEY: 'real-secret-value' });
+    } finally {
+      if (prevEnvMcp !== undefined) process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
+    }
+  });
+});
+
+describe('Local MCP Discovery & Import HTTP Routes', () => {
+  it('serves GET /v1/mcp/local/discover and POST /v1/mcp/local/import with workspace enforcement', async () => {
+    const fakeHome = makeTempDir('osmat-http-home-');
+    const dataDir = makeTempDir('osmat-http-data-');
+    const wsDir = makeTempDir('osmat-http-ws-');
+
+    writeJson(join(fakeHome, '.cursor', 'mcp.json'), {
+      mcpServers: {
+        'cursor-http': {
+          url: 'https://mcp.example.com/http',
+          headers: { Authorization: 'Bearer http-route-secret' },
+          disabled: true,
+        },
+      },
+    });
+
+    const prevHome = process.env.HOME;
+    const prevXdg = process.env.XDG_CONFIG_HOME;
+    const prevEnvMcp = process.env.OSMAT_MCP_CONFIG;
+    process.env.HOME = fakeHome;
+    process.env.XDG_CONFIG_HOME = join(fakeHome, '.config');
+    delete process.env.OSMAT_MCP_CONFIG;
+
+    try {
+      const server = createOsmatServer({
+        dataDir,
+        workspaceDir: wsDir,
+        skipAdbProbe: true,
+      });
+      runningServers.push(server);
+      const { url } = await server.start(0, '127.0.0.1');
+
+      // Unregistered workspace is rejected
+      const forbidden = await fetch(`${url}/v1/mcp/local/discover?workspacePath=${encodeURIComponent('/unregistered/ws')}`);
+      expect(forbidden.status).toBe(403);
+
+      // Discover returns masked candidate
+      const discRes = await fetch(`${url}/v1/mcp/local/discover`);
+      expect(discRes.status).toBe(200);
+      const discText = await discRes.text();
+      expect(discText).not.toContain('http-route-secret');
+      const discJson = JSON.parse(discText) as {
+        ok: boolean;
+        candidates: Array<{ sourceId: string; name: string; headerKeys: string[] }>;
+      };
+      expect(discJson.ok).toBe(true);
+      expect(discJson.candidates.some((c) => c.sourceId === 'cursor' && c.name === 'cursor-http' && c.headerKeys.includes('Authorization'))).toBe(true);
+
+      // Unknown sourceId returns 400 with bilingual message
+      const badRes = await fetch(`${url}/v1/mcp/local/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'global', selections: [{ sourceId: 'unknown', serverName: 'cursor-http' }] }),
+      });
+      expect(badRes.status).toBe(400);
+      const badJson = await badRes.json() as { ok: boolean; error: string; messageZh: string };
+      expect(badJson.ok).toBe(false);
+      expect(badJson.error).toBe('unknown_source');
+      expect(badJson.messageZh).toBeTruthy();
+
+      // Valid import writes global mcp.json and returns refreshed status
+      const impRes = await fetch(`${url}/v1/mcp/local/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'global', selections: [{ sourceId: 'cursor', serverName: 'cursor-http' }] }),
+      });
+      expect(impRes.status).toBe(200);
+      const impJson = await impRes.json() as { ok: boolean; imported: string[]; servers: Array<{ name: string; status: string }> };
+      expect(impJson.ok).toBe(true);
+      expect(impJson.imported).toEqual(['cursor-http']);
+      expect(impJson.servers.some((s) => s.name === 'cursor-http' && s.status === 'disabled')).toBe(true);
+    } finally {
+      if (prevHome !== undefined) process.env.HOME = prevHome;
+      else delete process.env.HOME;
+      if (prevXdg !== undefined) process.env.XDG_CONFIG_HOME = prevXdg;
+      else delete process.env.XDG_CONFIG_HOME;
+      if (prevEnvMcp !== undefined) process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
+    }
+  });
+});
