@@ -7,6 +7,31 @@
 ## [Unreleased]
 
 - 加固 Windows `osmat-win-driver` L2 键盘与坐标输入安全围栏：抽离私有模块 `apps/desktop-win/crates/win-driver/src/l2_safety_gate.rs`；`send_window_keys` 在 `SendInput` 前经 `GetGUIThreadInfo` 校验异于目标窗口的 `hwndFocus` 安全性，并通过 `with_thread_uia` 调用 `IUIAutomation::GetFocusedElementBuildCache` 校验聚焦控件的 `CachedProcessId`（经 `UiaPidGate`）与 `CachedIsPassword`（为真或 COM 读取失败均 fail-closed 返回 `BLOCKED_PASSWORD_FIELD`）；`verify_safe_point_in_window` 在 `under_pt != root_under_pt` 时复用同一份进程快照同步校验跨进程子窗口 `under_pt`（覆盖 `click_window_point`、`scroll_window_point` 与 `drag_window_point`），并补充基于注入探针闭包的单元测试。
+- **整合并修复 7 个遗留 PR（#541、#555、#496、#503、#561、#420、#483）**：
+  - 数据库损坏恢复后，未导入过的旧会话文件 `product-sessions.json` 不再在后续启动时被删除（`product-sqlite.ts` 以 `skipped` 标记区分"跳过"与"已迁移"）。
+  - Android 仅在主密钥永久失效或损坏时重建密钥并清空密文；密钥库临时故障保留已存凭据。
+  - Windows 驱动卡片断线提示改用双语词典文案，英文界面不再出现中文超时错误。
+  - 其他标签页保存别的会话草稿时，不再丢弃当前会话尚未保存的输入。
+  - 原生审批只保留按会话索引的一套状态；后台会话的审批每 4 秒核对一次，在别处处理后自动移除；迟到的旧查询结果不再让已处理的审批重新出现。
+  - 删除模型服务商配置前需确认，并提示已存密钥会一并删除及将切换到的配置。
+  - Android 保存模型配置时，若已存配置因密钥库临时故障读不出来，则中止保存，不再覆盖掉已存密钥。
+  - Gemini 预设的模型列表改为请求 `/v1beta/openai/models`，`/openai` 与 `/openai/v1` 地址在测试连接、AgentHub 与对话中各按原路径请求；测试连接与保存一样先去除地址中的账号密码；模型配置超过 32 个时返回明确错误，不再静默丢弃新配置。
+  - 多个会话同时等待审批时，每条审批只通知一次；后台会话的新审批不再漏报，切换会话也不再重复响铃。
+  - 隔离损坏的数据库时不再执行 checkpoint，保留 `-wal` 原始内容。
+  - 模型配置地址中内嵌的账号密码（`https://user:pass@host`）在服务端、Web 和 Android 三端统一去除，不再随模型配置保存，也不再下发或写入浏览器存储；`https:/user:pass@host` 等等价写法同样处理，无法识别且含 `@` 的地址不保留原值，地址中的查询参数保持不变。
+  - Android 保存配置时先保存模型设置：保存失败时不再改动 AgentHub 登录状态。
+  - 平台账号切换与缓存清理逻辑抽到 `apps/web/src/lib/platformAccountScope.ts`，`PlatformGatewayShell.tsx` 保持在 800 行以内。
+
+- 修复自托管 Web 网关模式登出、会话过期或切换账号/工作区时 `clearPlatformTenantCaches` 仅清理浏览器存储而遗留四个模块级内存缓存导致跨账号串台的问题：扩展 `clearPlatformTenantCaches`（`apps/web/src/lib/platformCacheReset.ts`）同步调用 `clearAgentHubInsightsCache`、`clearCachedRemoteSessionEvents`、`clearAllQuestionDrafts` 与 `disconnectArchiveSync`（并补齐 `archivedSessionsStore` 遗留作用域内存缓存清理，同时保留 `osmat.v24.ui-prefs`/`osmat-theme`/侧栏布局偏好）；在 `PlatformGatewayShell` 追踪租户作用域切换并在 `account` 由非空转为 `null` 的卸载后 `useEffect` 边沿兜底清理缓存，新增回归测试 `apps/web/test/platform-tenant-isolation.test.ts`。
+
+- 新增模型服务商预设目录、多配置档案持久化与一键测试连接能力：新增 `apps/web/src/constants/modelProviderPresets.ts`（内置 OpenAI、Anthropic、Gemini、DeepSeek、OpenRouter、Ollama、LM Studio 与自定义 OpenAI 兼容接口的默认地址、密钥可选标记与中英提示）、`apps/server/src/model-provider-profiles.ts` 与 `apps/web/src/state/modelProviderProfiles.ts`（支持多配置档案保存、新建/编辑/复制/切换/删除，自动将既有单端点配置平滑迁移为初始激活配置且切换时互不覆盖凭据，服务端与本地持久化均对 API Key 掩码脱敏并保留同源保护）；新增 `apps/web/src/state/modelConnectionTest.ts` 与 `apps/web/src/components/ModelProviderProfileBar.tsx` 接入 `SettingsModelConfigSubView.tsx`，支持一键测试连通性与鉴权并展示毫秒级延迟与中英可操作诊断。
+
+- **多会话原生审批跟踪与中止推送修复**：将前端原生工具审批状态抽离至按 `sessionId` 索引的独立模块（`apps/web/src/state/nativeApprovalStore.ts`），并在其他会话流式输出时仍通过 `/v1/runs/active` 同步目标会话待审批项而不抢占现有 SSE 流；侧边栏审批卡片补齐多审批同时展示、`aria-busy`、提交中状态文案、失败行内告警（`role="alert"`）及按目标 `approvalId` 审批，并同步更新顶栏角标、会话等待态与输入框审批条；服务端 `ProductRunRegistry` 在 `abortRun` 与 `terminateRunWithError` 中改为先 `abort()` 再 `cancelPendingApproval()`，确保中止/替换/删除会话时可靠触发 `cancel_approval` 推送撤回移动端陈旧通知。
+- 修复草稿持久化外部写入与卸载未刷盘导致的草稿复活、重输丢失及切页丢字问题（`apps/web/src/utils/experienceContinuity.ts`、`apps/web/src/components/AgentHubComposerDock.tsx`、`apps/web/src/lib/platformCacheReset.ts`）：在 `experienceContinuity.ts` 维护模块级 `persistedDraftMirror` 与作用域修订号，在 `readSessionDraft`、`writeSessionDraft` 与 `migrateSessionDraft` 每次调用时同步镜像，监听跨标签页 `storage` 事件即时同步或失效镜像，并在登出/切工作区缓存清理时同步失效内存镜像；更新 `useDraftPersistence` 改为对比共享镜像（保持 180 ms 防抖且键入期零同步 `localStorage` 读），并在所有刷盘入口（卸载、切作用域、`pagehide`、`visibilitychange`、pre-release 与在途防抖）统一校验外部修订号与本地新编辑，移除 `AgentHubComposerDock` 中冗余的手工卸载 `useEffect`（保留 `draftHandoffRef.markMigrated` 安全交接），并补充行为回归测试 `apps/web/test/draft-persistence-cache-sync.test.ts`。
+
+- 加固四张诊断面板（`WindowsLiveDriverCard`、`DevicesAndNodesPage`、`AgentHubRunnerSidecarCard`、`PlatformDevicesPanel`）及对应桌面/平台请求封装（`desktopDriverClient.ts`、`platformGateway.ts`）：`fetchDesktopJson` 与桌面探测函数支持调用方 `AbortSignal` 并区分主动取消与超时；四张面板补齐单调请求序号守卫、`AbortController`/卸载清理与本地客户端 `sampledAt` 采样时间展示，瞬断或 HTTP 502 时保留上次已加载诊断与回执并展示行内错误横幅；`DevicesAndNodesPage` 为 Shizuku 控屏与 MediaSession 补齐 IPC 异常捕获、行内告警与旧截图延续标记；`AgentHubRunnerSidecarCard` 在缺失 `deviceId` 时省略空括号；`PlatformDevicesPanel` 撤销弹窗迁移至 `useNativeModalDialog` 并补齐 `aria-labelledby` 与卸载后静默抑制错误提示。
+- 修复 Android `SecureConfigStore` 在系统 Keystore 主密钥（`osmat.aes256.config.v1`）失效或损坏时无恢复路径导致启动状态读取、配置读取与设置保存持续崩溃的问题：将主密钥加载、删除、AES-256-GCM 生成与并发一致的密文存储抽离至 `AndroidMasterKeySupport`，在 `putSecret()` 捕获可恢复 Keystore 异常时于共享锁内合并并发恢复、原子完成主密钥重建/加密偏好清理与新密文写入（重建或重试失败立即快速抛错）；同步在 `getSecret()` 遇到 `AEADBadTagException` 或畸形密文包时仅当底层密文仍等于失败快照才驱逐，`getGatewayConfig()`/`getAgentHubConfig()`/`saveAgentHubConfig()` 接入 `configLock`，并补充含可控屏障交错并发回归的隔离 JVM 单元测试（`SecureConfigStoreKeystoreRecoveryTest`）。
+- **SQLite 损坏隔离与服务端启动恢复加固**：在 `ProductSqliteEngine` 与 `ProductStore` 启动阶段对 `SQLITE_CORRUPT`（11）与 `SQLITE_NOTADB`（26）执行单次隔离，将受损 `osmat-product.db` 及现存 `-wal`/`-shm` 伴随文件重命名为带时间戳的 `.corrupt.<ts>` 备份并重建干净库；`initProductSqliteSchema` 明确拒绝高于支持版本的 `user_version` 且为 `ROLLBACK` 补齐异常保护以保留根因错误；`ProductStore` 启动读取失败时始终关闭 SQLite 句柄防泄漏；CLI 入口为 `hub.start()` 补齐 `.catch()`，在端口占用（`EADDRINUSE`）等绑定失败时记录错误、执行 `hub.shutdown()` 并以退出码 1 退出。
 - 优化开源项目入口：英文 README 默认展示使用场景、发布版下载、安装与权限边界；保留完整中文说明，新增 Android 与 Harness 英文使用指南，避免将开发分支功能误作已发布版本或宣称未经测量的性能收益。
 - 为 Dovet 新建频道弹窗（`DovetCreateChannelDialog`）的频道类型与标识色选择器补齐 `role="radiogroup"` / `aria-labelledby` / `role="radio"` / `aria-checked`、漫游 `tabIndex`、`ArrowLeft`/`ArrowRight`/`Home`/`End` 键盘焦点切换与中英文双语色标名称；为输入框 Dovet 收件箱选择器（`DovetComposerPicker`）的频道切换器补齐 `role="tablist"` / `role="tab"` / `aria-selected` / `aria-controls` / `role="tabpanel"` / `aria-labelledby` 与方向键导航，并新增无障碍回归测试 `apps/web/test/a11y-dovet-pickers.test.ts`。
 - 修复远程桌面只读 `POST /v3/remote/runners/:id/desktop` 代理未透传客户端中止信号的问题（`apps/server/src/routes-agenthub-v3.ts`）：抽离共享 `withClientAbort` 辅助函数并在 `GET` 代理路径与只读桌面 `POST` 操作（`capture`、`screen_info`、`list_windows`、`clipboard_get`）复用，客户端断连时立即取消上游 `agentHubClient.proxyJson` 请求并释放连接；保留变更类 `POST`/`PUT`/`PATCH`（如 `input`、`focus_window`、`/queue`）上游自然完成语义并为全部分支补齐 `!res.writableEnded` 写响应守卫，同步保持 `x-osmat-no-compress: 1` 与 `Retry-After` 透传，新增回归测试 `apps/server/test/remote-desktop-proxy-abort.test.ts`。
@@ -125,7 +150,6 @@
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
 - **Web 状态、本地 MCP、快捷键与国际化（`#406`、`#414`、`#417`、`#421`）**：串行化技能变更 FIFO 队列并加固空工作区与 Android 独立模式旧快照防污染；设置页新增本地 MCP 实时状态、单服重连、隔离只读探测（`pooled: false`）与跨作用域慢保存锁；新增统一快捷键注册表与可搜索双语速查弹窗（支持搜索框与设置页内 `Ctrl/Cmd+/` 关闭）；拆分多面板双语词典并新增英文渲染守卫（修复插件按钮 `Enable`/`Disable` 动词词条）。
 - **长任务连续性与远程桌面推流（`#424`、`#431`、`#432`）**：借鉴 Alma 补齐宣布步骤续行、流中断自动续接与压缩结转清单（无 `node:*`/DOM 耦合）；打通桌面服务/Android 回环/Web 端 H.264 桌面画面推流与自动重连（含来源校验、慢消费者背压、首帧输入门控、配置串行合并与 `input_result` 回执防丢草稿，旧端自动优雅回退 JPEG）。
-
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 
 ### 2026-12-25 · 从 Git 仓库安装技能
@@ -168,7 +192,6 @@
 
 - 新增本机定时任务：支持一次性、固定间隔和带时区的 5 字段 cron，可新建会话运行或续写指定会话，提供暂停、立即运行、超时停止和每个任务最近 20 次运行记录。任务保存在数据目录的 `schedules.json`；服务停止期间错过的多次触发合并为一次补跑，运行中断记为"已中断"。一次性任务会拒绝不存在的日期（如 2 月 30 日）。
 - 新增 `/v1/schedules` 接口、`schedule_manage` 工具和设置页"定时任务"面板。工具新建、修改、删除和立即运行任务前需用户确认（完全访问模式除外），定时运行使用 `auto` 权限策略（`omo-guarded` 会话使用 `strict`），且不能再新建或修改定时任务。工具只能把任务放在当前会话或当前工作区，传入其他会话、工作区或模型会被忽略。
-
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
 - 同步 `Osmat v2.10.9` 各端版本号（`#422`）：对齐工作区 `package.json`/`package-lock.json`、Tauri/Cargo、Android `versionCode`/`versionName` 与 `docs/00-INDEX.md`。

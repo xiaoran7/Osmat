@@ -1,6 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { listNativeApprovals, type NativeApprovalMap } from '../src/state/nativeApprovalStore';
 import type { PersistentChatSession } from '@osmat/protocol';
 import { ComposerWorkspaceMenu } from '../src/components/ComposerWorkspaceMenu';
 import { PromptSkillsMemoryPage } from '../src/components/PromptSkillsMemoryPage';
@@ -395,7 +396,8 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
     await fetchProductBootstrap();
 
     const refreshBootstrap = vi.fn(async () => {});
-    const setPendingApproval = vi.fn();
+    let approvalMap: NativeApprovalMap = {};
+    const seenApprovals: unknown[] = [];
     let toolParent: string | null | undefined;
     let sessionsState: PersistentChatSession[] = [{
       sessionId: 'sess_re_1', title: 'Old', agentId: 'osmat', modelId: 'cloud/group/codex-business-fast',
@@ -410,7 +412,12 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
       models: [], selectedWorkspacePath: '/ws', selectedAgentId: 'osmat', strengthProfile: 'strong-pi',
       selectedModelId: 'cloud/group/codex-business-fast', harnessMode: 'auto', executionPlane: 'phone-direct-api', effortLevel: 'medium',
       quotesByScopeRef: { current: {} }, imagesByScopeRef: { current: {} }, clearQuotes: vi.fn(), clearImageAttachments: vi.fn(),
-      pendingApproval: null, setPendingApproval, setActivePageState: vi.fn(),
+      pendingApproval: null, pendingApprovals: [],
+      setPendingApprovals: (updater) => {
+        approvalMap = typeof updater === 'function' ? updater(approvalMap) : updater;
+        seenApprovals.push(...listNativeApprovals(approvalMap));
+      },
+      setActivePageState: vi.fn(),
       setSessions: (updater) => {
         sessionsState = typeof updater === 'function' ? updater(sessionsState) : updater;
         toolParent ??= sessionsState[0]?.entries.find(e => e.id === 'tc_m')?.parentId;
@@ -436,7 +443,7 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
 
     await capturedReattach!('sess_re_1');
     expect(toolParent).toBe('u1');
-    expect(setPendingApproval).toHaveBeenCalledWith(expect.objectContaining({ approvalId: 'appr_live_1', toolName: 'exec_shell' }));
+    expect(seenApprovals).toContainEqual(expect.objectContaining({ approvalId: 'appr_live_1', toolName: 'exec_shell' }));
     expect(refreshBootstrap).toHaveBeenCalledTimes(1);
     expect(sessionsState[0]?.entries.some((e) => e.content === 'Saved!')).toBe(true);
   });
@@ -571,7 +578,7 @@ describe('@osmat/web android-standalone Agent v2.6.5 parity', () => {
       models: [], selectedWorkspacePath: '/ws', selectedAgentId: 'osmat', strengthProfile: 'strong-pi',
       selectedModelId: 'cloud/group/codex-business-fast', harnessMode: 'auto', executionPlane: 'phone-direct-api', effortLevel: 'medium',
       quotesByScopeRef: { current: {} }, imagesByScopeRef: { current: {} }, clearQuotes: vi.fn(), clearImageAttachments: vi.fn(),
-      pendingApproval: null, setPendingApproval: vi.fn(), setActivePageState: vi.fn(),
+      pendingApproval: null, pendingApprovals: [], setPendingApprovals: vi.fn(), setActivePageState: vi.fn(),
       setSessions: (updater) => {
         sessionsState = typeof updater === 'function' ? updater(sessionsState) : updater;
         const cur = sessionsState[0];

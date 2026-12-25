@@ -47,6 +47,8 @@ export interface DesktopSnapshotBundle {
   windows: LiveDesktopWindowInfo[];
   windowsOk: boolean;
   windowsError?: string;
+  aborted?: boolean;
+  error?: string;
 }
 
 interface ControlProbe {
@@ -133,6 +135,7 @@ interface DesktopJsonResponse {
   ok: boolean;
   status: number;
   data: Record<string, unknown> | unknown[] | null;
+  aborted?: boolean;
   error?: string;
 }
 
@@ -160,24 +163,69 @@ function extractDesktopError(data: unknown, fallback: string): string {
   return fallback;
 }
 
+function raceBodyWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 async function fetchDesktopJson(
   path: string,
   init?: RequestInit,
   timeoutMs = 2_400,
 ): Promise<DesktopJsonResponse> {
+  const callerSignal = init?.signal ?? undefined;
+  if (callerSignal?.aborted) {
+    return { ok: false, status: 0, data: null, aborted: true, error: '请求已取消' };
+  }
   const url = resolveHubApiUrl(path);
   const ctrl = new AbortController();
-  const timer = globalThis.setTimeout(() => ctrl.abort(), timeoutMs);
+  let timedOut = false;
+  let callerAborted = false;
+  const onCallerAbort = () => {
+    callerAborted = true;
+    ctrl.abort();
+  };
+  if (callerSignal) {
+    callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+  const timer = globalThis.setTimeout(() => {
+    timedOut = true;
+    ctrl.abort();
+  }, timeoutMs);
   try {
     const res = await fetch(url, withAndroidLoopbackAuth(url, { ...init, signal: ctrl.signal }));
     const ctype = (res.headers.get('content-type') ?? '').toLowerCase();
     let data: Record<string, unknown> | unknown[] | null = null;
     if (ctype.includes('application/json')) {
       try {
-        data = (await res.json()) as Record<string, unknown> | unknown[];
-      } catch {
+        data = (await raceBodyWithSignal(res.json(), ctrl.signal)) as Record<string, unknown> | unknown[];
+      } catch (jsonErr) {
+        if (callerAborted || callerSignal?.aborted || timedOut || ctrl.signal.aborted) {
+          throw jsonErr;
+        }
         return { ok: false, status: res.status, data: null, error: res.ok ? '响应 JSON 解析失败' : `HTTP ${res.status}` };
       }
+    }
+    if (callerAborted || callerSignal?.aborted || timedOut || ctrl.signal.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
     }
     if (res.ok && data !== null) {
       return { ok: true, status: res.status, data };
@@ -189,13 +237,19 @@ async function fetchDesktopJson(
       error: !res.ok ? `HTTP ${res.status}` : '响应格式无效（非 JSON）',
     };
   } catch (err) {
-    const isAbort = ctrl.signal.aborted || (err instanceof Error && err.name === 'AbortError');
-    const error = isAbort
+    if (callerAborted || callerSignal?.aborted) {
+      return { ok: false, status: 0, data: null, aborted: true, error: '请求已取消' };
+    }
+    const isTimeoutAbort = timedOut || ctrl.signal.aborted || (err instanceof Error && err.name === 'AbortError');
+    const error = isTimeoutAbort
       ? '请求超时，请确认本机桌面服务正在运行。'
       : (err instanceof Error && err.message ? err.message : '无法连接本机桌面服务。');
     return { ok: false, status: 0, data: null, error };
   } finally {
     globalThis.clearTimeout(timer);
+    if (callerSignal) {
+      callerSignal.removeEventListener('abort', onCallerAbort);
+    }
   }
 }
 
@@ -255,21 +309,29 @@ function unwrapWindowsResult(
   return null;
 }
 
-export async function fetchDesktopSnapshot(): Promise<DesktopSnapshotBundle> {
+export async function fetchDesktopSnapshot(signal?: AbortSignal): Promise<DesktopSnapshotBundle> {
+  if (signal?.aborted) {
+    return { source: 'disconnected', hostStatus: null, windows: [], windowsOk: false, aborted: true, error: '请求已取消' };
+  }
   const ipcHost = unwrapHostStatus(
     await tryTauriCandidates(['osmat_desktop_host_status', 'osmat_host_doctor']),
   );
+  if (signal?.aborted) {
+    return { source: 'disconnected', hostStatus: null, windows: [], windowsOk: false, aborted: true, error: '请求已取消' };
+  }
   const ipcWinsOutcome = await tryTauriCandidatesDetailed<unknown>([
     'osmat_desktop_windows',
     'osmat_list_windows',
   ]);
+  if (signal?.aborted) {
+    return { source: 'disconnected', hostStatus: null, windows: [], windowsOk: false, aborted: true, error: '请求已取消' };
+  }
   const ipcWins: ParsedWindowsResult | null =
     ipcWinsOutcome.kind === 'ok'
       ? unwrapWindowsResult(ipcWinsOutcome.value, true)
       : ipcWinsOutcome.kind === 'error'
         ? { ok: false, windows: [], error: ipcWinsOutcome.error }
         : null;
-
   if (ipcHost && ipcWins) {
     return {
       source: 'tauri-ipc',
@@ -280,10 +342,14 @@ export async function fetchDesktopSnapshot(): Promise<DesktopSnapshotBundle> {
     };
   }
 
+  const reqInit = signal ? { signal } : undefined;
   const [httpHostRes, httpWinsRes] = await Promise.all([
-    ipcHost ? Promise.resolve(null) : fetchDesktopJson('/v1/desktop/host-status'),
-    ipcWins ? Promise.resolve(null) : fetchDesktopJson('/v1/desktop/windows'),
+    ipcHost ? Promise.resolve(null) : fetchDesktopJson('/v1/desktop/host-status', reqInit),
+    ipcWins ? Promise.resolve(null) : fetchDesktopJson('/v1/desktop/windows', reqInit),
   ]);
+  if (signal?.aborted || httpHostRes?.aborted || httpWinsRes?.aborted) {
+    return { source: 'disconnected', hostStatus: null, windows: [], windowsOk: false, aborted: true, error: '请求已取消' };
+  }
   const httpHost = httpHostRes ? unwrapHostStatus(httpHostRes.data) : null;
   const httpWins = httpWinsRes
     ? unwrapWindowsResult(httpWinsRes.data, httpWinsRes.ok, httpWinsRes.error)
@@ -311,24 +377,27 @@ export async function fetchDesktopSnapshot(): Promise<DesktopSnapshotBundle> {
     windows: [],
     windowsOk: false,
     ...(httpWinsRes?.error ? { windowsError: httpWinsRes.error } : {}),
+    ...(httpHostRes?.error || httpWinsRes?.error ? { error: httpHostRes?.error ?? httpWinsRes?.error } : {}),
   };
 }
 
-export async function verifyDesktopFloorJob(): Promise<{
+export async function verifyDesktopFloorJob(signal?: AbortSignal): Promise<{
   source: DesktopTelemetrySource;
   result: FloorJobVerificationResult;
 }> {
-  const ipc = await tryTauriCandidates<FloorJobVerificationResult>([
-    'osmat_verify_floor_job',
-    'osmat_floor_job_verify',
-  ]);
-  if (ipc && typeof ipc.survivingProcessesAfterClose === 'number') {
-    return { source: 'tauri-ipc', result: ipc };
+  if (!signal?.aborted) {
+    const ipc = await tryTauriCandidates<FloorJobVerificationResult>([
+      'osmat_verify_floor_job',
+      'osmat_floor_job_verify',
+    ]);
+    if (ipc && typeof ipc.survivingProcessesAfterClose === 'number') {
+      return { source: 'tauri-ipc', result: ipc };
+    }
   }
 
   const res = await fetchDesktopJson(
     '/v1/desktop/floor-job-verify',
-    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', ...(signal ? { signal } : {}) },
     4_000,
   );
   const source: DesktopTelemetrySource = res.status > 0
@@ -370,17 +439,21 @@ export async function verifyDesktopFloorJob(): Promise<{
 
 export async function inspectDesktopWindowUia(
   win: LiveDesktopWindowInfo,
+  signal?: AbortSignal,
 ): Promise<DesktopUiaInspectionResult> {
-  const ipc = await tryTauriCandidates<DesktopUiaInspectionResult>(
-    ['osmat_inspect_uia', 'osmat_desktop_inspect_uia'],
-    { hwnd: win.hwnd, maxNodes: 12 },
-  );
-  if (ipc && Array.isArray(ipc.nodes)) return ipc;
+  if (!signal?.aborted) {
+    const ipc = await tryTauriCandidates<DesktopUiaInspectionResult>(
+      ['osmat_inspect_uia', 'osmat_desktop_inspect_uia'],
+      { hwnd: win.hwnd, maxNodes: 12 },
+    );
+    if (ipc && Array.isArray(ipc.nodes)) return ipc;
+  }
 
   const res = await fetchDesktopJson('/v1/desktop/inspect-uia', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ hwnd: win.hwnd, maxNodes: 12 }),
+    ...(signal ? { signal } : {}),
   });
   const fallbackError = res.error ?? '无法连接本机桌面服务。';
 
@@ -411,17 +484,21 @@ export async function inspectDesktopWindowUia(
 
 export async function captureDesktopWindowPrint(
   win: LiveDesktopWindowInfo,
+  signal?: AbortSignal,
 ): Promise<DesktopPrintWindowResult> {
-  const ipc = await tryTauriCandidates<DesktopPrintWindowResult>(
-    ['osmat_capture_window', 'osmat_print_window'],
-    { hwnd: win.hwnd },
-  );
-  if (ipc && typeof ipc.width === 'number') return ipc;
+  if (!signal?.aborted) {
+    const ipc = await tryTauriCandidates<DesktopPrintWindowResult>(
+      ['osmat_capture_window', 'osmat_print_window'],
+      { hwnd: win.hwnd },
+    );
+    if (ipc && typeof ipc.width === 'number') return ipc;
+  }
 
   const res = await fetchDesktopJson('/v1/desktop/capture-window', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ hwnd: win.hwnd }),
+    ...(signal ? { signal } : {}),
   });
   const fallbackError = res.error ?? '无法连接本机桌面服务。';
 
