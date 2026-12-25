@@ -181,10 +181,10 @@ fn probe_hub_readiness_on_port(
     if !is_local_hub_healthy_on_port(port, health_timeout_ms) {
         return HubProbeState::Unhealthy;
     }
-    if crate::hub_auth::verify_local_hub_token_accepted(port, hub_token, token_timeout_ms) {
-        HubProbeState::Ready
-    } else {
-        HubProbeState::TokenMismatch
+    match crate::hub_auth::probe_local_hub_token(port, hub_token, token_timeout_ms) {
+        crate::hub_auth::HubTokenProbeOutcome::Accepted => HubProbeState::Ready,
+        crate::hub_auth::HubTokenProbeOutcome::Rejected => HubProbeState::TokenMismatch,
+        crate::hub_auth::HubTokenProbeOutcome::TransientError => HubProbeState::Unhealthy,
     }
 }
 
@@ -378,7 +378,7 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
     if existing_alive {
         let wait_until = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < wait_until && !HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
-            match probe_hub_readiness_on_port(LOCAL_HUB_PORT, &hub_token, 400, 400) {
+            match probe_hub_readiness_on_port(LOCAL_HUB_PORT, &hub_token, 400, 600) {
                 HubProbeState::Ready => {
                     crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
                     return LocalHubBootStatus {
@@ -525,7 +525,7 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
         let mut probe_state = HubProbeState::Unhealthy;
         let mut poll_ms = 25u64;
         while Instant::now() < deadline && !HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
-            match probe_hub_readiness_on_port(LOCAL_HUB_PORT, &hub_token, 350, 400) {
+            match probe_hub_readiness_on_port(LOCAL_HUB_PORT, &hub_token, 350, 800) {
                 HubProbeState::Ready => {
                     probe_state = HubProbeState::Ready;
                     break;
@@ -653,33 +653,60 @@ mod tests {
     }
 
     #[test]
-    fn hub_readiness_probe_rejects_200_health_with_401_token_and_accepts_matching_token() {
+    fn hub_readiness_probe_distinguishes_auth_rejection_from_transient_errors() {
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let srv = thread::spawn(move || {
-            for _ in 0..4 {
+            for _ in 0..10 {
                 let Ok((mut conn, _)) = listener.accept() else {
                     break;
                 };
                 let mut req_buf = [0u8; 1024];
                 let n = conn.read(&mut req_buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&req_buf[..n]);
-                let resp = if req.starts_with("GET /v1/health ") {
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"service\":\"osmat-hub\"}"
-                } else if req.contains("X-Osmat-Token: expected-tok") {
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"sessions\":[]}"
+                if req.starts_with("GET /v1/health ") {
+                    let _ = conn.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"service\":\"osmat-hub\"}",
+                    );
+                    continue;
+                }
+                assert!(
+                    req.starts_with("GET /v1/sessions?summary=1 "),
+                    "expected lightweight summary probe, got: {req}"
+                );
+                if req.contains("X-Osmat-Token: expected-tok") {
+                    let _ = conn.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"sessions\":[]}",
+                    );
+                } else if req.contains("X-Osmat-Token: forbidden-tok") {
+                    let _ = conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                } else if req.contains("X-Osmat-Token: transient-503") {
+                    let _ = conn.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+                } else if req.contains("X-Osmat-Token: transient-timeout") {
+                    thread::sleep(Duration::from_millis(180));
                 } else {
-                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
-                };
-                let _ = conn.write_all(resp.as_bytes());
+                    let _ = conn.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+                }
             }
         });
 
         assert_eq!(
             probe_hub_readiness_on_port(port, "wrong-tok", 500, 500),
             HubProbeState::TokenMismatch
+        );
+        assert_eq!(
+            probe_hub_readiness_on_port(port, "forbidden-tok", 500, 500),
+            HubProbeState::TokenMismatch
+        );
+        assert_eq!(
+            probe_hub_readiness_on_port(port, "transient-503", 500, 500),
+            HubProbeState::Unhealthy
+        );
+        assert_eq!(
+            probe_hub_readiness_on_port(port, "transient-timeout", 500, 80),
+            HubProbeState::Unhealthy
         );
         assert_eq!(
             probe_hub_readiness_on_port(port, "expected-tok", 500, 500),
