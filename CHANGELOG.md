@@ -7,6 +7,10 @@
 ## [Unreleased]
 
 - 修复独立 ACP 服务 `OsmatAcpServer` 在非交互会话下仅拦截 `critical` 与 `STRICT_MODE_APPROVAL` 而对高风险审批请求返回自动放行的问题（`apps/server/src/acp-server.ts`、`packages/harness/src/agent-loop-helpers.ts`）：`awaitToolApproval` 改为对所有触发的工具审批请求统一失败闭合（返回 `approved: false` 并携带工具名与审批码，与 `osmat-acp-plugin-bridge.ts` 保持一致），同时修复 `HIGH_RISK_SHELL_RE` 中 `rm -r` / `git clean -f` 后置 `\b` 导致 `rm -rf` 与 `git clean -fd` 漏检的问题；默认 `auto` 模式下的常规低风险工具与 `pi-sovereign` 策略语义保持不变，并在独立测试文件 `apps/server/test/acp-server-approvals.test.ts` 补齐回归测试。
+
+## [2.11.1] - 2026-12-25
+
+- 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
