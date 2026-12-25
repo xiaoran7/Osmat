@@ -150,7 +150,7 @@ function resolveEnvelopePermission(
 ): { permission_mode: string; sandbox: string; approval_policy: string } {
   if (permissionMode) return remotePermissionSettings(permissionMode);
   const raw = commandExtra?.permission_mode;
-  if (raw === 'auto' || raw === 'bypassPermissions') return remotePermissionSettings(raw);
+  if (raw === 'strict' || raw === 'auto' || raw === 'bypassPermissions') return remotePermissionSettings(raw);
   if (typeof raw === 'string' && raw) {
     return { ...remotePermissionSettings(DEFAULT_PERMISSION), permission_mode: raw };
   }

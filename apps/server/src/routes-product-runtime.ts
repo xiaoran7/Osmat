@@ -691,7 +691,7 @@ export async function handleProductRuntimeRoute(
       const loopRes = await runAdaptiveAgentLoop({
         prompt: effectivePrompt, images: attachedImages, sessionId: session.sessionId, runId: runCtrl.runId, model, decision, diy: effectiveDiy,
         strengthProfile, tieredTools: useTieredTools, contextPolicy: parseContextPolicy(body.contextPolicy),
-        permissionPolicy: effectivePermissionPolicy,
+        permissionPolicy: effectivePermissionPolicy, autoApprove: settings.autoApprove,
         sessionAllowedTools: session.allowedTools,
         onAllowToolInSession: (toolName) => { productStore.allowToolInSession(session!.sessionId, toolName); },
         ...(availableModels ? { availableModels } : {}),

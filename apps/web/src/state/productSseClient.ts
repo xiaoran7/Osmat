@@ -4,7 +4,7 @@
  */
 import { DEFAULT_DIY_PROFILE, classifyMagpieModel } from '@osmat/plugins';
 import { readStoredUiPrefs } from './uiPreferences';
-import { isHarnessMode, parseContextPolicy, truncateSessionTreeEntries } from '@osmat/protocol';
+import { DEFAULT_AUTO_APPROVE_SETTINGS, isHarnessMode, normalizeAutoApproveSettings, parseContextPolicy, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry,
 } from '@osmat/harness';
@@ -65,9 +65,8 @@ export const DEFAULT_PRODUCT_SETTINGS: ProductSettingsState = {
   defaultExecutionPlane: 'hybrid-auto', upstreamBaseUrl: '', upstreamApiKey: '',
   hasUpstreamApiKey: false, upstreamApiKeyMasked: '', modelProfiles: [], activeModelProfileId: '',
   sidebarPages: ['chat', 'terminal', 'prompts', 'devices'],
-  smartPcActiveMute: true,
-  fcmEnabled: true,
-  notificationsEnabled: true,
+  smartPcActiveMute: true, fcmEnabled: true, notificationsEnabled: true,
+  autoApprove: { ...DEFAULT_AUTO_APPROVE_SETTINGS },
 };
 
 export type NormalizedRunStreamEvent = RunStreamSseEvent & { runId?: string; finalText?: string };
@@ -231,6 +230,7 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
     smartPcActiveMute: typeof src.smartPcActiveMute === 'boolean' ? src.smartPcActiveMute : (typeof saved.smartPcActiveMute === 'boolean' ? saved.smartPcActiveMute : true),
     fcmEnabled: typeof src.fcmEnabled === 'boolean' ? src.fcmEnabled : (typeof saved.fcmEnabled === 'boolean' ? saved.fcmEnabled : true),
     notificationsEnabled: typeof src.notificationsEnabled === 'boolean' ? src.notificationsEnabled : (typeof saved.notificationsEnabled === 'boolean' ? saved.notificationsEnabled : true),
+    autoApprove: normalizeAutoApproveSettings(src.autoApprove, normalizeAutoApproveSettings(saved.autoApprove)),
   };
 }
 

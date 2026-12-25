@@ -163,14 +163,20 @@ export {
 
 export {
   CATASTROPHIC_SHELL_RE,
+  HIGH_RISK_SHELL_RE,
+  STRICT_APPROVAL_TOOLS,
+  classifyToolApprovalCategory,
   evaluateToolApprovalRequirement,
+  resolvePermissionPolicy,
+} from './tool-approval-policy.js';
+
+export {
   findFirstKeptEntryId,
   isContextOverflowError,
   isManualCompactUserEntry,
   isGuardNudgeEntry,
   rehydratePriorReadState,
   resolveEffectiveLeafId,
-  resolvePermissionPolicy,
   seedPriorMessages,
   validateToolCallArguments,
 } from './agent-loop-helpers.js';

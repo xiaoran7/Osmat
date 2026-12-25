@@ -7,10 +7,10 @@ import type {
   WireToolSchema,
 } from '@osmat/protocol';
 import {
-  evaluateToolApprovalRequirement,
   resolveEffectiveLeafId,
   validateToolCallArguments,
 } from './agent-loop-helpers.js';
+import { evaluateToolApprovalRequirement } from './tool-approval-policy.js';
 import { buildHarnessToolSchemas } from './agent-tools.js';
 import { buildPiSystemDelta, sessionBranch } from './pi-sovereign.js';
 import { buildToolSearchSchema } from './production-tool-schemas.js';
@@ -207,6 +207,7 @@ export async function enforcePreToolApprovalGate(params: {
   const approvalReq = evaluateToolApprovalRequirement({
     call: params.call,
     policy: params.permissionPolicy,
+    autoApprove: params.options.autoApprove,
     sessionAllowedTools: params.sessionAllowedTools,
   });
   if (!approvalReq) return 'proceed';

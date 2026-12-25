@@ -19,6 +19,7 @@ import {
   IconAlertFence,
   IconArrowLeft,
   IconChevronRight,
+  IconClose,
   IconCodeLab,
   IconFileText,
   IconPlus,
@@ -661,11 +662,39 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                   </div>
                 </div>
                 {store.activeSession?.allowedTools && store.activeSession.allowedTools.length > 0 ? (
-                  <div className="stat-tile" style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                    <span className="muted-text" style={{ fontSize: '0.78125rem' }}>
-                      {isEn ? 'Session pre-approved tools: ' : '本会话已免确认工具：'}
-                      <code style={{ color: 'var(--cds-clay-ink)' }}>{store.activeSession.allowedTools.join(', ')}</code>
-                    </span>
+                  <div className="stat-tile session-allowed-tools-bar" data-session-allowed-tools="true">
+                    <div className="session-allowed-tools-content">
+                      <span className="muted-text" style={{ fontSize: '0.78125rem' }}>
+                        {isEn ? 'Session pre-approved tools:' : '本会话已免确认工具：'}
+                      </span>
+                      <div className="session-allowed-tools-chips">
+                        {store.activeSession.allowedTools.map((toolName) => (
+                          <span key={toolName} className="session-allowed-tool-chip" data-allowed-tool={toolName}>
+                            <code>{toolName}</code>
+                            <button
+                              type="button"
+                              className="session-allowed-tool-remove"
+                              aria-label={isEn ? `Revoke ${toolName}` : `撤销 ${toolName} 免确认`}
+                              title={isEn ? `Revoke ${toolName}` : `撤销 ${toolName} 免确认`}
+                              onClick={() => {
+                                const sid = store.activeSession?.sessionId;
+                                const current = store.activeSession?.allowedTools ?? [];
+                                if (!sid) return;
+                                const nextAllowed = current.filter((item) => item !== toolName);
+                                void updateProductSession(sid, { allowedTools: nextAllowed }).then(() => {
+                                  store.pushToast(
+                                    isEn ? `Revoked session approval for ${toolName}` : `已撤销 ${toolName} 的本会话免确认`,
+                                  );
+                                  void store.refreshBootstrap();
+                                });
+                              }}
+                            >
+                              <IconClose size={11} />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
                     <button
                       type="button"
                       className="btn btn-compact btn-subtle"

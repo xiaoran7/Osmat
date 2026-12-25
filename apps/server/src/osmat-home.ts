@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync,
 import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import type { ExecutionPlane, HarnessMode, SkillCategory, SkillDocument } from '@osmat/protocol';
+import { normalizeAutoApproveSettings, type AutoApproveSettings, type ExecutionPlane, type HarnessMode, type SkillCategory, type SkillDocument } from '@osmat/protocol';
 import { scanSkillContent } from '@osmat/harness';
 import {
   VALID_MODES,
@@ -57,6 +57,7 @@ export interface OsmatConfigFileSchema {
   smartPcActiveMute?: boolean;
   fcmEnabled?: boolean;
   notificationsEnabled?: boolean;
+  autoApprove?: AutoApproveSettings;
   memoryPrivacy: 'file-only';
   paths: {
     memoryDir: string;
@@ -208,6 +209,13 @@ export function readOsmatConfigOverrides(layout: OsmatHomeLayout): Partial<Produ
       warnings.push('notificationsEnabled (INVALID_BOOLEAN): must be a boolean');
     }
   }
+  if (raw.autoApprove !== undefined) {
+    if (raw.autoApprove && typeof raw.autoApprove === 'object' && !Array.isArray(raw.autoApprove)) {
+      out.autoApprove = normalizeAutoApproveSettings(raw.autoApprove);
+    } else {
+      warnings.push('autoApprove (INVALID_OBJECT): must be an object of boolean flags');
+    }
+  }
 
   if (warnings.length > 0) {
     console.warn(`[osmat-home] config.json validation warning (${layout.configFile}): ${warnings.join('; ')}`);
@@ -227,6 +235,7 @@ export function syncOsmatConfigFile(layout: OsmatHomeLayout, settings: ProductSe
     smartPcActiveMute: settings.smartPcActiveMute,
     fcmEnabled: settings.fcmEnabled,
     notificationsEnabled: settings.notificationsEnabled,
+    autoApprove: normalizeAutoApproveSettings(settings.autoApprove),
     memoryPrivacy: 'file-only',
     paths: {
       memoryDir: 'memory',

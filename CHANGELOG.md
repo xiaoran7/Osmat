@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 新增输入框权限浮层严格模式（`Strict Mode` / `omo-guarded`）与五项分类自动审批矩阵（只读文件、工作区编辑、安全命令、联网访问、MCP 工具）：在 `@osmat/protocol` 新增可选 `AutoApproveSettings` 契约，在 `@osmat/harness` 抽离同构模块 `tool-approval-policy.ts`（保持 `CATASTROPHIC_SHELL_RE` 与高风险命令不可绕过，并同步约束只读工具并发预取），在服务端 `ProductSettings`/`.Osmat/config.json` 持久化并透传至 `runAdaptiveAgentLoop`，在前端输入框按钮展示启用分类计数、对齐 AgentHub 远端权限映射，并在 `PromptSkillsMemoryPage` 支持逐项撤销本会话免确认工具。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。

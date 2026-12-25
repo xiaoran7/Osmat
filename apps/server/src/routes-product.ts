@@ -333,6 +333,9 @@ export async function handleOsmatProductRoute(
       ...(typeof body.smartPcActiveMute === 'boolean' ? { smartPcActiveMute: body.smartPcActiveMute } : {}),
       ...(typeof body.fcmEnabled === 'boolean' ? { fcmEnabled: body.fcmEnabled } : {}),
       ...(typeof body.notificationsEnabled === 'boolean' ? { notificationsEnabled: body.notificationsEnabled } : {}),
+      ...(body.autoApprove && typeof body.autoApprove === 'object' && !Array.isArray(body.autoApprove)
+        ? { autoApprove: body.autoApprove as ProductSettings['autoApprove'] }
+        : {}),
     };
     productStore.updateSettings(patch);
     const updated = productStore.getSettings();

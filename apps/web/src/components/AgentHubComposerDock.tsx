@@ -230,7 +230,14 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
       ...(target.command.model ? { model: target.command.model } : {}),
       ...(target.command.effort ? { effort: target.command.effort } : {}),
       ...(target.command.permission_mode
-        ? { permissionMode: target.command.permission_mode === 'bypassPermissions' ? 'bypassPermissions' : 'auto' }
+        ? {
+            permissionMode:
+              target.command.permission_mode === 'bypassPermissions'
+                ? 'bypassPermissions'
+                : target.command.permission_mode === 'default'
+                  ? 'strict'
+                  : 'auto',
+          }
         : {}),
     };
     const goal = canSendGoalNow && isCodexGoalCommand(payload.prompt);

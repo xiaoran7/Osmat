@@ -1,4 +1,5 @@
 import type {
+  AutoApproveSettings,
   DeclarativeMemoryStorePort,
   ExtendedHostToolHandlers,
   HarnessDecision,
@@ -16,10 +17,10 @@ import type {
 import { accumulateUsage } from './agent-context.js';
 import type { PrefetchedSubagentMap } from './agent-loop-subagents.js';
 import {
-  evaluateToolApprovalRequirement,
   resolveEffectiveLeafId,
   validateToolCallArguments,
 } from './agent-loop-helpers.js';
+import { evaluateToolApprovalRequirement } from './tool-approval-policy.js';
 import { resolveToolSchemaForCall } from './agent-loop-tool-surface.js';
 import { dispatchWorkspaceOrCodemodeTool, stableJson } from './agent-tools.js';
 import { verifyClaimReceipt } from './omo-guards.js';
@@ -64,6 +65,7 @@ export interface PrefetchGuardParams {
   consecutiveRepeats: number;
   decision: HarnessDecision;
   permissionPolicy: PermissionPolicy;
+  autoApprove?: AutoApproveSettings;
   sessionAllowedTools: Set<string>;
 }
 
@@ -73,7 +75,7 @@ export function readonlySegmentEnd(
   eligible: (call: WireToolCall) => boolean,
   limit = params.toolCalls.length,
 ): number {
-  const { callIdx, toolCalls, toolSchemaMap, permissionPolicy, sessionAllowedTools } = params;
+  const { callIdx, toolCalls, toolSchemaMap, permissionPolicy, autoApprove, sessionAllowedTools } = params;
   const deferredToolPool = params.deferredToolPool ?? [];
   if (callIdx + 1 >= toolCalls.length || !eligible(toolCalls[callIdx]!)) return callIdx;
   let simLastName = params.lastCallName;
@@ -88,7 +90,7 @@ export function readonlySegmentEnd(
       !candSchema ||
       !eligible(cand) ||
       validateToolCallArguments(cand, candSchema) ||
-      evaluateToolApprovalRequirement({ call: cand, policy: permissionPolicy, sessionAllowedTools })
+      evaluateToolApprovalRequirement({ call: cand, policy: permissionPolicy, autoApprove, sessionAllowedTools })
     ) {
       break;
     }

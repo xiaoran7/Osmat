@@ -315,7 +315,7 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
     expect(osmatOpts.map((o) => o.id)).toEqual(['', 'anthropic/claude-opus-4-6']);
     expect(formatRemoteModelTriggerLabel('gpt-5.4', codexOpts)).toBe('GPT-5.4');
     expect(formatRemoteModelTriggerLabel('', codexOpts, 'o3')).toBe('o3');
-    expect(COMPOSER_PERMISSIONS.map((option) => option.id)).toEqual(['auto', 'bypassPermissions']);
+    expect(COMPOSER_PERMISSIONS.map((option) => option.id)).toEqual(['strict', 'auto', 'bypassPermissions']);
   });
 
   it('keeps model, effort and permission in accessible names even when their spans collapse', () => {
