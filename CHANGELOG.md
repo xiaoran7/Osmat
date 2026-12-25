@@ -8,6 +8,11 @@
 
 - 修复 Android 端内联审批通知未附加 `EXTRA_SESSION_ID` 导致打开目标会话后通知栏残留，以及关闭常驻保活（`DEFAULT_PERSISTENT_KEEPALIVE = false`）时 `OsmatKeepAliveService.start` 与快捷磁贴直接拉起前台服务闪烁常驻通知的问题：`postInlineApprovalNotification` 改为对非空 `sessionId` 经 `buildInlineApprovalExtrasMap` 附加 `EXTRA_SESSION_ID`（空值省略），`OsmatKeepAliveService.start` 前置校验 `isPersistentKeepAliveEnabled`（保留 `onStartCommand` 防御性 FGS 兜底），`OsmatQuickTileService.onClick` 改为调用 `OsmatNotificationHelper.syncPersistentKeepAlive` 同步开关状态并补充回归测试（`ApprovalNotificationIsolationTest.kt`）。
 
+### 2026-12-25 · 同步 AgentHub 2.8.81
+
+- `vendor/agenthub` 升级到上游 `65c675a6`（`2.8.81`）：随包 Runner 新增 Windows 桌面 H.264 推流（DXGI 截屏、码率与分辨率自适应、输入执行回执），配合新版网关后远程操控不再逐帧拉取 JPEG；同时带入上游 `2.8.80`、`2.8.81` 的会话与状态修复，以及单窗口截图卡住时无法松键或断开、重发冲突命令拒绝回执时断线的修复。Osmat 独有的 Codex 控制注入、命令输出合并和会话分段识别均保留。
+- 适配新版共享核心：历史消息按原始 ID 与实时更新合并，界面 ID 仍带会话前缀，时间与耗时不受影响，重复 ID 的消息各自显示正确时间（`apps/web/src/lib/agenthubRemoteFold.ts`、`remoteHistoryIds.ts`）；会话 ID 缺失或为空的回执或回合结束事件仍会触发历史核对（`apps/web/src/lib/remoteStreamGuard.ts`、`apps/web/src/state/agentHubPreload.ts`）。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
