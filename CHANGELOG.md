@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复旧网关快照携带 `composer: null` 且 `POST /composer` 返回 `404`/`405`/`501` 时，定时轮询与本地编辑将 `unsupported` 能力状态误覆写回 `supported` 并遗留同作用域其他会话待同步队列反复报错的问题；新增 `resetRemoteComposerCapabilities()` 并在 `useAgentHubStore.resetConnection()` 中重置缓存，仅在收到非空 `SharedComposer` 或 `POST /composer` 成功回执时提升为 `supported`（业务 404 仍不拉黑网关）。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。

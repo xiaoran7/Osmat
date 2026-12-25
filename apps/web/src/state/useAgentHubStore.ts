@@ -19,7 +19,7 @@ import {
 import { createIdempotencyGuard, useNetworkStatus } from '../utils/experienceContinuity';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { syncRemoteArchives, disconnectArchiveSync, formatArchiveSyncFailureToast } from './archivedSessionsStore';
-import { syncPendingChoices } from './remoteSessionPreferences';
+import { resetRemoteComposerCapabilities, syncPendingChoices } from './remoteSessionPreferences';
 import {
   applyBindingUpdatesToSessions, applyGlobalStreamFrameToInterventions, applyPromptReceipt,
   isRemoteFrameForSession, interventionKey, questionKey,
@@ -169,6 +169,7 @@ export function useAgentHubStore(params: {
 
   const resetConnection = useCallback(() => {
     disconnectArchiveSync();
+    resetRemoteComposerCapabilities();
     connectionEpochRef.current += 1;
     navigationEpochRef.current += 1;
     helloEpochRef.current += 1;
