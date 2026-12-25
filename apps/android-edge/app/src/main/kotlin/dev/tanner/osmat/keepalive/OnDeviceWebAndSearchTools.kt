@@ -333,6 +333,9 @@ internal object OnDeviceWebAndSearchTools {
                                     return Triple(-1, "", CANCELLED_ERROR)
                                 }
                                 if (n <= 0) break
+                                if (config.nowMs() >= deadlineMs) {
+                                    throw SocketTimeoutException("Timed out reading from ${validated.host}.")
+                                }
                                 baos.write(buf, 0, n)
                                 total += n
                             }
