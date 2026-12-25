@@ -52,6 +52,8 @@
 
 - 修复服务端 Node 磁盘回退与 Linux 电源遥测失真（`apps/server/src/desktop-system-telemetry.ts`）：`sampleNodeDisk` 改用空值合并（`st.bavail ?? st.bfree ?? 0`），使满盘（`bavail === 0`）准确回报 `0` 可用字节与 `100%` 已用并保留 `null`/`undefined` 回退；导出 `sampleLinuxPower(baseDir)` 并在 `SystemTelemetryProbes` 新增可选 `powerSupplyDir`，跳过 `/sys/class/power_supply` 中 `scope=Device` 外设电池（缺失 `scope` 仍视为宿主电源），多个 `Mains` 电源改用逻辑或聚合在线状态，并补充回归单测。
 
+- 修复 Android 端跨账号/登出后远端 PC 输出泄漏、AgentHub 配置并发读写撕裂与登录清理顺序缺陷：在 `PcSessionContextSupport` 新增 `isRemotePcToolName`/`isToolMessageVisibleForAccount`/`redactedCrossAccountToolContent`，覆盖未压缩历史重放（`OnDeviceAgentHelpers.rehydrateConversation` 原地脱敏并保持 OpenAI/Anthropic/Gemini 工具调用 1:1 配对）、`context_checkpoint` `recall`（`OnDeviceContextTools.execute`）、会话检索（`SessionSearchSupport.searchSessions` / `SessionStoreSupport.searchSessions` / `GET /v1/sessions/search`）及运行中切号（`OnDeviceAgentRunner` 对 `pc_control`/`pc_list_devices` 按 `pcAccountBefore` 落盘标记并在内存原地脱敏）；`SecureConfigStore` 对 `getAgentHubConfig`/`saveAgentHubConfig` 加 `configLock` 并先清旧凭据再写新 URL 与凭据；`AgentHubGatewayClient.login` 改经可注入 `openConnection` 并在校验通过后、写盘前触发 `beforeSave`（`LoopbackV2Routes` 先清理旧账号状态，登录失败不误清）。
+
 ### 2026-12-25 · 审查整合批次（Batch 10，共 4 项）
 
 - **切源凭据隔离与思考强度契约（`#475`）**：`applyOriginSafeSettingsPatch` 对历史凭据来源判定改为 fail-closed（切源/置空同步清理 `upstreamApiKey` 与全部 AgentHub 凭据，兼容无协议头 URL）；`GET /v1/product/bootstrap` 与 `resolveLiveOsmatModels` 接入 `hasSameUrlOrigin` 守卫；保留 `POST /v1/runs/stream` 显式 `effort: ""` 重置与回退模型 `supportedEfforts`。
