@@ -3,7 +3,7 @@
  * Extracted from `product-sqlite.ts` to keep every module focused and comfortably below line limits.
  * Author: Tanner
  */
-import { existsSync, renameSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, openSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
@@ -18,6 +18,33 @@ import {
   validateJsonArray, validatePlainJsonObject,
   type PersistedCheckpointRecord,
 } from './product-store-io.js';
+import {
+  buildFtsMatchQuery,
+  buildSessionSearchPlan,
+  escapeLikePattern,
+  extractEntryContent,
+  extractRawSnippet,
+  requiresLikeFallback,
+  rowToFtsSearchHit,
+  rowToLikeSearchHit,
+  tokenizeForFts,
+  type SessionSearchHit,
+  type SessionSearchPlan,
+} from './product-sqlite-search.js';
+
+export {
+  buildFtsMatchQuery,
+  buildSessionSearchPlan,
+  escapeLikePattern,
+  extractEntryContent,
+  extractRawSnippet,
+  requiresLikeFallback,
+  rowToFtsSearchHit,
+  rowToLikeSearchHit,
+  tokenizeForFts,
+  type SessionSearchHit,
+  type SessionSearchPlan,
+};
 
 export interface SqliteStatementLike {
   run: (...params: unknown[]) => { changes?: number | bigint; lastInsertRowid?: number | bigint };
@@ -59,14 +86,6 @@ export interface SessionSummaryRow {
   lastPreview: string;
 }
 
-export interface SessionSearchHit {
-  sessionId: string;
-  title: string;
-  updatedAt: string;
-  entryId?: string;
-  snippet: string;
-}
-
 const BLOB_COMPRESS_THRESHOLD = 4096;
 const _require = createRequire(import.meta.url);
 let cachedSqliteMod: NodeSqliteModule | null | undefined;
@@ -80,150 +99,6 @@ export function tryLoadNodeSqlite(): NodeSqliteModule | null {
     cachedSqliteMod = null;
   }
   return cachedSqliteMod;
-}
-
-export function tokenizeForFts(raw: string): string {
-  // Insert spaces around CJK unified ideographs so SQLite unicode61 indexes CJK fast without heavy trigram write amplification
-  return /[\u3400-\u9fff\uf900-\ufaff]/.test(raw)
-    ? raw.replace(/([\u3400-\u9fff\uf900-\ufaff])/g, ' $1 ')
-    : raw;
-}
-
-export function buildFtsMatchQuery(raw: string): string {
-  const segments = raw.trim().split(/\s+/).filter(Boolean);
-  if (segments.length === 0) return '';
-  const phrases: string[] = [];
-  for (const segment of segments) {
-    if (!/[\p{L}\p{N}]/u.test(segment)) continue;
-    const tokenized = tokenizeForFts(segment).replace(/\s+/g, ' ').trim();
-    if (!tokenized) continue;
-    phrases.push(`"${tokenized.replace(/"/g, '""')}"`);
-  }
-  return phrases.join(' ');
-}
-
-export function escapeLikePattern(raw: string): string {
-  return raw.replace(/[\\%_]/g, '\\$&');
-}
-
-export function requiresLikeFallback(raw: string): boolean {
-  if (!/[\p{L}\p{N}]/u.test(raw)) return true;
-  return /[%_]|[\p{Extended_Pictographic}]/u.test(raw);
-}
-
-export interface SessionSearchPlan {
-  mode: 'fts' | 'fts-like' | 'like';
-  ftsQuery: string;
-  likePattern: string;
-}
-
-export function buildSessionSearchPlan(cleanQuery: string, ftsEnabled: boolean): SessionSearchPlan {
-  const likePattern = `%${escapeLikePattern(cleanQuery.toLowerCase())}%`;
-  if (!ftsEnabled) return { mode: 'like', ftsQuery: '', likePattern };
-  const ftsQuery = buildFtsMatchQuery(cleanQuery);
-  if (!ftsQuery) return { mode: 'like', ftsQuery: '', likePattern };
-  return {
-    mode: requiresLikeFallback(cleanQuery) ? 'fts-like' : 'fts',
-    ftsQuery,
-    likePattern,
-  };
-}
-
-export function rowToLikeSearchHit(row: Record<string, unknown>, cleanQuery: string): SessionSearchHit {
-  const title = String(row.title ?? '');
-  const preview = String(row.last_preview ?? '');
-  const matchedEntryId = typeof row.matched_entry_id === 'string' && row.matched_entry_id
-    ? row.matched_entry_id
-    : undefined;
-  const matchedContent = typeof row.matched_content === 'string' ? row.matched_content : '';
-  const rawText = matchedEntryId && matchedContent
-    ? matchedContent
-    : title.toLowerCase().includes(cleanQuery.toLowerCase())
-      ? title
-      : preview || title;
-  return {
-    sessionId: String(row.session_id),
-    title,
-    updatedAt: String(row.updated_at ?? ''),
-    ...(matchedEntryId ? { entryId: matchedEntryId } : {}),
-    snippet: extractRawSnippet(rawText, cleanQuery, 180),
-  };
-}
-
-export function extractEntryContent(payloadJson: unknown): string {
-  if (typeof payloadJson !== 'string' || !payloadJson) return '';
-  try {
-    const parsed = JSON.parse(payloadJson) as { content?: unknown };
-    return typeof parsed?.content === 'string' ? parsed.content : '';
-  } catch {
-    return '';
-  }
-}
-
-function adjustSurrogateBounds(text: string, start: number, end: number): [number, number] {
-  let s = start;
-  let e = end;
-  if (s > 0 && s < text.length) {
-    const code = text.charCodeAt(s);
-    if (code >= 0xdc00 && code <= 0xdfff) s += 1;
-  }
-  if (e > s && e < text.length) {
-    const code = text.charCodeAt(e - 1);
-    if (code >= 0xd800 && code <= 0xdbff) e -= 1;
-  }
-  return [s, e];
-}
-
-export function extractRawSnippet(rawText: string, query: string, maxLen = 180): string {
-  const cleanText = rawText.replace(/\s+/g, ' ').trim();
-  if (!cleanText || maxLen <= 0) return '';
-  if (cleanText.length <= maxLen) return cleanText;
-
-  const lowerText = cleanText.toLowerCase();
-  const cleanQuery = query.replace(/\s+/g, ' ').trim().toLowerCase();
-  let matchIdx = cleanQuery ? lowerText.indexOf(cleanQuery) : -1;
-  let matchLen = matchIdx >= 0 ? cleanQuery.length : 0;
-
-  if (matchIdx < 0 && cleanQuery) {
-    const terms = cleanQuery.split(/\s+/).filter(Boolean).sort((a, b) => b.length - a.length);
-    for (const term of terms) {
-      const idx = lowerText.indexOf(term);
-      if (idx >= 0) {
-        matchIdx = idx;
-        matchLen = term.length;
-        break;
-      }
-    }
-  }
-
-  if (matchIdx < 0) {
-    const budget = Math.max(1, maxLen - 1);
-    const [, end] = adjustSurrogateBounds(cleanText, 0, Math.min(cleanText.length, budget));
-    return `${cleanText.slice(0, end)}…`;
-  }
-
-  let start = Math.max(0, matchIdx - Math.floor(Math.max(0, maxLen - matchLen) / 2));
-  let end = Math.min(cleanText.length, start + maxLen);
-  if (end - start < maxLen) {
-    start = Math.max(0, end - maxLen);
-  }
-
-  const hasPrefix = start > 0;
-  const hasSuffix = end < cleanText.length;
-  const ellipsisCount = (hasPrefix ? 1 : 0) + (hasSuffix ? 1 : 0);
-  if (ellipsisCount > 0 && end - start > maxLen - ellipsisCount) {
-    const trim = end - start - (maxLen - ellipsisCount);
-    const trimLeft = hasPrefix ? Math.ceil(trim / 2) : 0;
-    const trimRight = trim - trimLeft;
-    start = Math.min(matchIdx, start + trimLeft);
-    end = Math.max(matchIdx + Math.min(matchLen, maxLen - ellipsisCount), end - trimRight);
-    if (end - start > maxLen - ellipsisCount) {
-      end = start + (maxLen - ellipsisCount);
-    }
-  }
-
-  const [safeStart, safeEnd] = adjustSurrogateBounds(cleanText, start, end);
-  return `${hasPrefix ? '…' : ''}${cleanText.slice(safeStart, safeEnd)}${hasSuffix ? '…' : ''}`;
 }
 
 export function encodeBlob(raw: string): { data: Uint8Array | string; compressed: number } {
@@ -426,7 +301,12 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
   db.exec(PRODUCT_SQLITE_PRAGMAS_SQL);
   const verRow = db.prepare('PRAGMA user_version').get();
   const userVer = Number(verRow?.user_version ?? 0);
-  if (userVer >= PRODUCT_SQLITE_SCHEMA_VERSION) {
+  if (userVer > PRODUCT_SQLITE_SCHEMA_VERSION) {
+    throw new Error(
+      `Incompatible Osmat SQLite schema version ${userVer} (supported <= ${PRODUCT_SQLITE_SCHEMA_VERSION}); upgrade Osmat before opening this database.`,
+    );
+  }
+  if (userVer === PRODUCT_SQLITE_SCHEMA_VERSION) {
     return probeFtsTableAvailable(db) ? 'unicode61' : 'none';
   }
 
@@ -479,9 +359,158 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
     db.exec('COMMIT');
     return ftsMode;
   } catch (err) {
-    db.exec('ROLLBACK');
+    try {
+      db.exec('ROLLBACK');
+    } catch { /* SQLite may have already auto-aborted the transaction */ }
     throw err;
   }
+}
+
+const SQLITE_CORRUPT_BASE_CODES = new Set([11, 26]); // SQLITE_CORRUPT, SQLITE_NOTADB
+const CORRUPT_SQLITE_RE = /SQLITE_CORRUPT|SQLITE_NOTADB|database disk image is malformed|file is not a database|malformed database schema/i;
+
+export function isCorruptSqliteError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return typeof err === 'string' && CORRUPT_SQLITE_RE.test(err);
+  }
+  const e = err as { errcode?: unknown; errstr?: unknown; code?: unknown; message?: unknown };
+  if (typeof e.errcode === 'number' && SQLITE_CORRUPT_BASE_CODES.has(e.errcode & 0xff)) {
+    return true;
+  }
+  return (
+    (typeof e.errstr === 'string' && CORRUPT_SQLITE_RE.test(e.errstr)) ||
+    (typeof e.code === 'string' && CORRUPT_SQLITE_RE.test(e.code)) ||
+    (typeof e.message === 'string' && CORRUPT_SQLITE_RE.test(e.message))
+  );
+}
+
+export interface QuarantineFsOps {
+  existsSync: (path: string) => boolean;
+  renameSync: (oldPath: string, newPath: string) => void;
+}
+
+export function quarantineCorruptSqliteFiles(
+  dbPath: string,
+  onBeforeMainRename?: () => void,
+  fsOps: QuarantineFsOps = { existsSync, renameSync },
+): { backupPath: string; quarantinedFiles: string[] } {
+  const baseTs = Date.now();
+  let suffix = String(baseTs);
+  let seq = 0;
+  const hasSuffixCollision = (candidate: string): boolean =>
+    fsOps.existsSync(`${dbPath}.corrupt.${candidate}`) ||
+    fsOps.existsSync(`${dbPath}-wal.corrupt.${candidate}`) ||
+    fsOps.existsSync(`${dbPath}-shm.corrupt.${candidate}`);
+  while (hasSuffixCollision(suffix)) {
+    seq += 1;
+    suffix = `${baseTs}-${seq}`;
+  }
+  const backupPath = `${dbPath}.corrupt.${suffix}`;
+  const moved: Array<{ from: string; to: string }> = [];
+  const movedSources = new Set<string>();
+  const rollbackMoved = (): void => {
+    for (let i = moved.length - 1; i >= 0; i -= 1) {
+      const { from, to } = moved[i]!;
+      try {
+        if (fsOps.existsSync(to) && !fsOps.existsSync(from)) {
+          fsOps.renameSync(to, from);
+        }
+      } catch { /* best-effort rollback; preserve original error */ }
+    }
+  };
+  const moveSidecars = (ignoreBusy: boolean): void => {
+    for (const ext of ['-wal', '-shm']) {
+      const sidecarPath = `${dbPath}${ext}`;
+      if (movedSources.has(sidecarPath) || !fsOps.existsSync(sidecarPath)) continue;
+      const targetPath = `${sidecarPath}.corrupt.${suffix}`;
+      try {
+        fsOps.renameSync(sidecarPath, targetPath);
+        moved.push({ from: sidecarPath, to: targetPath });
+        movedSources.add(sidecarPath);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT' || (ignoreBusy && (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES'))) continue;
+        throw err;
+      }
+    }
+  };
+  try {
+    if (onBeforeMainRename) {
+      try {
+        moveSidecars(true);
+      } finally {
+        onBeforeMainRename();
+      }
+    }
+    // Move all remaining sidecars before renaming the main DB file so a stage-2
+    // sidecar failure never leaves dbPath missing or splits the recovery group.
+    moveSidecars(false);
+    if (fsOps.existsSync(dbPath)) {
+      fsOps.renameSync(dbPath, backupPath);
+      moved.push({ from: dbPath, to: backupPath });
+    }
+    return { backupPath, quarantinedFiles: moved.map((item) => item.to) };
+  } catch (err) {
+    rollbackMoved();
+    throw err;
+  }
+}
+
+export const LEGACY_JSON_SKIPPED = 'skipped';
+
+export function getSqliteRecoveryMarkerPath(dbPath: string): string {
+  return `${dbPath}.recovery-pending`;
+}
+
+export function hasPendingSqliteRecovery(dbPath: string): boolean {
+  return existsSync(getSqliteRecoveryMarkerPath(dbPath));
+}
+
+export function markSqliteRecoveryPending(dbPath: string): void {
+  const markerPath = getSqliteRecoveryMarkerPath(dbPath);
+  const fd = openSync(markerPath, 'w', 0o600);
+  try {
+    writeSync(fd, `${new Date().toISOString()}\n`);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function clearSqliteRecoveryPending(dbPath: string): void {
+  rmSync(getSqliteRecoveryMarkerPath(dbPath), { force: true });
+}
+
+export function beginCorruptSqliteQuarantine(
+  dbPath: string,
+  onBeforeMainRename?: () => void,
+): { backupPath: string; quarantinedFiles: string[] } {
+  const alreadyPending = hasPendingSqliteRecovery(dbPath);
+  try {
+    if (!alreadyPending) markSqliteRecoveryPending(dbPath);
+    return quarantineCorruptSqliteFiles(dbPath, onBeforeMainRename);
+  } catch (err) {
+    onBeforeMainRename?.();
+    if (!alreadyPending) {
+      try { clearSqliteRecoveryPending(dbPath); } catch { /* preserve original error */ }
+    }
+    throw err;
+  }
+}
+
+export function clearSqliteRecoveryPendingIfConfirmed(
+  dbPath: string,
+  db: SqliteDatabaseLike,
+  stGetKv: SqliteStatementLike,
+): void {
+  const confirmed = stGetKv.get('legacy_json_migrated');
+  if (!confirmed) {
+    throw new Error('Failed to confirm legacy_json_migrated marker after SQLite recovery');
+  }
+  try {
+    db.exec('PRAGMA wal_checkpoint(PASSIVE);');
+  } catch { /* ignore */ }
+  clearSqliteRecoveryPending(dbPath);
 }
 
 function rebuildSessionFtsIndex(db: SqliteDatabaseLike): void {

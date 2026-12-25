@@ -77,6 +77,16 @@ export function resolveWireEndpointUrl(endpointBase: string, protocol: WireProto
   }
 }
 
+/** Takes the URL as configured: a bare `/openai` base serves `/models`, while `/openai/v1` keeps its version. */
+export function resolveModelListUrl(endpointBase: string): string {
+  const base = endpointBase
+    .trim()
+    .replace(/[?#].*$/, '')
+    .replace(/\/+$/, '')
+    .replace(/\/v1\/(?:models|chat\/completions|responses|messages)$/i, '/v1');
+  return /[^/]\/openai$/i.test(base) ? `${base}/models` : `${base.replace(/\/v1$/i, '')}/v1/models`;
+}
+
 export function buildWireRequestHeaders(params: {
   apiKey: string;
   sessionId: string;

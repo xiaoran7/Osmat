@@ -2,7 +2,7 @@
  * Osmat Cloud Platform Devices, Web Push Notifications & Audit Panels (`PlatformDevicesAndAuditPanels.tsx`).
  * Author: Tanner
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
 import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
 import { clientVersion } from '../lib/clientRelease';
@@ -27,6 +27,7 @@ import type { OsmatUiPreferences } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import type { OsmatProductStore } from '../types/product';
+import { useNativeModalDialog } from '../utils/useNativeModalDialog';
 import { ContextHostTelemetryCard } from './ContextHostTelemetryCard';
 import { DetailHelpToggletip } from './DetailHelpTip';
 import {
@@ -63,6 +64,12 @@ export function evaluateBindingExpiry(expiresAt: string, nowMs = Date.now()): Bi
   return { expired: remainingMs <= 0, remainingMs };
 }
 
+function formatLocalClockTime(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 export function PlatformDevicesPanel({
   store,
   agentHub,
@@ -74,7 +81,9 @@ export function PlatformDevicesPanel({
 }) {
   const { locale } = useI18n();
   const isEn = locale === 'en';
+  const revokeTitleId = useId().replace(/:/g, '');
   const [devices, setDevices] = useState<PlatformDeviceRecord[] | null>(null);
+  const [sampledAt, setSampledAt] = useState<number | null>(null);
   const [devicesError, setDevicesError] = useState('');
   const [devicesLoading, setDevicesLoading] = useState(false);
   const [binding, setBinding] = useState<{ binding_code: string; expires_at: string } | null>(null);
@@ -85,6 +94,9 @@ export function PlatformDevicesPanel({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const storeRef = useRef(store);
   storeRef.current = store;
+  const mountedRef = useRef(true);
+  const reqSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const bindingExpiry = binding ? evaluateBindingExpiry(binding.expires_at, nowMs) : null;
   const bindingExpired = bindingExpiry?.expired ?? false;
@@ -97,21 +109,36 @@ export function PlatformDevicesPanel({
     : '';
 
   const loadDevices = useCallback(async () => {
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    const reqSeq = ++reqSeqRef.current;
     setDevicesLoading(true);
     try {
-      setDevices(await fetchPlatformDevices());
+      const nextDevices = await fetchPlatformDevices(ctrl.signal);
+      if (!mountedRef.current || ctrl.signal.aborted || reqSeq !== reqSeqRef.current) return;
+      setDevices(nextDevices);
+      setSampledAt(Date.now());
       setDevicesError('');
     } catch (err) {
+      if (!mountedRef.current || ctrl.signal.aborted || reqSeq !== reqSeqRef.current) return;
       const message = platformAccountErrorMessage(err, isEn);
       setDevicesError(message);
       storeRef.current.pushToast(message);
     } finally {
-      setDevicesLoading(false);
+      if (mountedRef.current && reqSeq === reqSeqRef.current) {
+        setDevicesLoading(false);
+      }
     }
   }, [isEn]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadDevices();
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+    };
   }, [loadDevices]);
 
   useEffect(() => {
@@ -123,12 +150,8 @@ export function PlatformDevicesPanel({
     return () => window.clearTimeout(timer);
   }, [binding, nowMs]);
 
-  useEffect(() => {
-    const el = dialogRef.current;
-    if (!el) return;
-    if (pendingRevoke && !el.open) el.showModal();
-    else if (!pendingRevoke && el.open) el.close();
-  }, [pendingRevoke]);
+  const closeRevokeDialog = useCallback(() => setPendingRevoke(null), []);
+  useNativeModalDialog(dialogRef, pendingRevoke !== null, closeRevokeDialog);
 
   const handleGenerateBinding = async () => {
     setBusy('bind');
@@ -259,6 +282,16 @@ export function PlatformDevicesPanel({
           </div>
         ) : null}
 
+        {sampledAt !== null ? (
+          <div className="platform-list-row" style={{ paddingTop: 0, paddingBottom: 6 }}>
+            <span className="platform-list-sub tabular">
+              {isEn
+                ? `Last updated ${formatLocalClockTime(sampledAt)}`
+                : `最近采样 ${formatLocalClockTime(sampledAt)}`}
+            </span>
+          </div>
+        ) : null}
+
         {devicesError ? (
           <>
             <SettingsDivider />
@@ -324,8 +357,13 @@ export function PlatformDevicesPanel({
 
       <ContextHostTelemetryCard store={store} agentHub={agentHub} remoteDesktop={remoteDesktop} variant="spacious" />
 
-      <dialog ref={dialogRef} className="platform-confirm-dialog" onClose={() => setPendingRevoke(null)}>
-        <h3>{isEn ? `Revoke "${pendingRevokeLabel}"?` : `撤销设备 "${pendingRevokeLabel}"？`}</h3>
+      <dialog
+        ref={dialogRef}
+        className="platform-confirm-dialog"
+        aria-labelledby={revokeTitleId}
+        {...({ closedby: 'any' } as Record<string, string>)}
+      >
+        <h3 id={revokeTitleId}>{isEn ? `Revoke "${pendingRevokeLabel}"?` : `撤销设备 "${pendingRevokeLabel}"？`}</h3>
         {pendingRevoke ? (
           <div className="platform-confirm-meta">
             <span className="platform-confirm-id mono">{pendingRevoke.device_id}</span>
@@ -335,7 +373,7 @@ export function PlatformDevicesPanel({
         ) : null}
         <p>{isEn ? 'Existing session history is preserved. You can pair the workstation again later with a new binding code.' : '历史对话记录将完整保留。撤销后可随时使用新的绑定码重新配对。'}</p>
         <div className="platform-confirm-actions">
-          <button type="button" className="btn btn-compact btn-subtle" onClick={() => setPendingRevoke(null)}>
+          <button type="button" className="btn btn-compact btn-subtle" onClick={closeRevokeDialog}>
             {isEn ? 'Cancel' : '保留'}
           </button>
           <button type="button" className="btn btn-compact btn-primary" onClick={() => void handleConfirmRevoke()}>

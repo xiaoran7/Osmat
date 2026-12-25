@@ -15,7 +15,6 @@ import {
   fetchPlatformAuthStatus,
   isPlatformGatewayBuild,
   loginPlatformAccount,
-  logoutPlatformAccount,
   platformAccountErrorMessage,
   readUrlHashToken,
   requestPlatformPasswordReset,
@@ -28,8 +27,13 @@ import {
   parseServiceWorkerDeepLinkMessage,
   syncRemoteDeepLinkTargetToWindow,
 } from '../lib/remoteDeepLink';
-import { setBootstrapSwrTenantScope } from '../state/productAndroidBridge';
-import { disablePlatformWebPush } from '../lib/platformPush';
+import {
+  applyFetchedPlatformAccount,
+  performPlatformSignOut,
+  recheckPlatformAuthSession,
+  resolvePlatformTenantScope,
+  usePlatformTenantScope,
+} from '../lib/platformAccountScope';
 import { readStoredOsmatTheme, applyOsmatTheme, resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
 import { BrandLogo } from './BrandLogo';
 import { IconExternalLink, IconEye, IconEyeOff, IconRefresh } from './Icons';
@@ -42,38 +46,9 @@ import {
   useDocumentMetadata,
 } from '../utils/useDocumentMetadata';
 
-export { VerifyEmailView };
-
-function syncBootstrapTenantScope(account: PlatformAccountView | null | undefined): void {
-  setBootstrapSwrTenantScope(
-    account ? `${account.user.user_id}:${account.workspace?.workspace_owner_id ?? ''}` : '',
-  );
-}
-
-export async function performPlatformSignOut(): Promise<void> {
-  await disablePlatformWebPush().catch(() => {});
-  await logoutPlatformAccount().catch(() => {});
-  setBootstrapSwrTenantScope('');
-  clearPlatformTenantCaches();
-}
-
-export async function recheckPlatformAuthSession(): Promise<boolean> {
-  const acc = await fetchPlatformAccount();
-  if (acc) return false;
-  await disablePlatformWebPush({ skipServerDelete: true }).catch(() => {});
-  setBootstrapSwrTenantScope('');
-  clearPlatformTenantCaches();
-  return true;
-}
-
-export function applyFetchedPlatformAccount(next: PlatformAccountView | null): PlatformAccountView | null {
-  syncBootstrapTenantScope(next);
-  if (!next) {
-    clearPlatformTenantCaches();
-    void disablePlatformWebPush({ skipServerDelete: true }).catch(() => {});
-  }
-  return next;
-}
+export {
+  VerifyEmailView, applyFetchedPlatformAccount, performPlatformSignOut, recheckPlatformAuthSession, resolvePlatformTenantScope,
+};
 
 const BASIC_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -576,6 +551,7 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
   const [bootError, setBootError] = useState<unknown>(null);
   const [authNoticeKey, setAuthNoticeKey] = useState<'' | 'expired'>('');
   const recheckingRef = useRef(false);
+  const { applyAccountScope, forgetAccountScope } = usePlatformTenantScope();
 
   const toggleLocale = useCallback(() => {
     setLocaleState((prev) => {
@@ -631,11 +607,13 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
   });
 
   const refreshAccount = useCallback(async (): Promise<PlatformAccountView | null> => {
-    const next = applyFetchedPlatformAccount(await fetchPlatformAccount());
+    const next = await fetchPlatformAccount();
+    applyAccountScope(next);
+    applyFetchedPlatformAccount(next);
     setBootError(null);
     setAccount(next);
     return next;
-  }, []);
+  }, [applyAccountScope]);
 
   const loadBootAccount = useCallback(async (): Promise<void> => {
     setBootError(null);
@@ -660,12 +638,19 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('online', onOnline);
   }, [isGatewayErrorView, loadBootAccount]);
 
+  const prevAccountRef = useRef<PlatformAccountView | null | undefined>(account);
   useEffect(() => {
-    syncBootstrapTenantScope(account);
-  }, [account]);
+    const prevAccount = prevAccountRef.current;
+    prevAccountRef.current = account;
+    applyAccountScope(account);
+    if (enabled && prevAccount && account === null) {
+      clearPlatformTenantCaches();
+    }
+  }, [account, applyAccountScope, enabled]);
 
   const signOut = useCallback(async () => {
     await performPlatformSignOut();
+    forgetAccountScope();
     setLocaleState(readStoredLocale());
     setAuthNoticeKey('');
     setBootError(null);
@@ -678,6 +663,7 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
     void recheckPlatformAuthSession()
       .then((expired) => {
         if (expired) {
+          forgetAccountScope();
           setLocaleState(readStoredLocale());
           setAuthNoticeKey('expired');
           setBootError(null);
@@ -700,14 +686,14 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
       enabled,
       account: account ?? null,
       setAccount: (next: PlatformAccountView | null) => {
-        syncBootstrapTenantScope(next);
+        applyAccountScope(next);
         setAccount(next);
       },
       refreshAccount,
       signOut,
       notifyAuthExpired,
     }),
-    [account, enabled, notifyAuthExpired, refreshAccount, signOut],
+    [account, applyAccountScope, enabled, notifyAuthExpired, refreshAccount, signOut],
   );
 
   if (!enabled) return <>{children}</>;
@@ -772,7 +758,8 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
         onToggleTheme={toggleTheme}
         notice={authNotice}
         onAuthenticated={(signedIn) => {
-          syncBootstrapTenantScope(signedIn);
+          clearPlatformTenantCaches();
+          applyAccountScope(signedIn);
           setAuthNoticeKey('');
           setBootError(null);
           setAccount(signedIn);

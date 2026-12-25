@@ -12,29 +12,39 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { deriveBranchPreview, type FileCheckpointRecord, type PersistentChatSession, type SessionTreeEntry, type TodoChecklistItem } from '@osmat/protocol';
 import {
-  buildSessionSearchPlan,
+  beginCorruptSqliteQuarantine,
   cleanupLegacySessionsFile,
+  clearSqliteRecoveryPendingIfConfirmed,
   decodeBlob,
   encodeActiveLeafId,
   encodeAllowedTools,
   encodeBlob,
-  extractEntryContent,
-  extractRawSnippet,
+  hasPendingSqliteRecovery,
   initProductSqliteSchema,
   inspectLegacyJsonFiles,
+  isCorruptSqliteError,
+  LEGACY_JSON_SKIPPED,
   loadLegacyJsonMigrationData,
+  quarantineCorruptSqliteFiles,
   rowToCheckpointMeta,
-  rowToLikeSearchHit,
   rowToSessionMeta,
-  tokenizeForFts,
   tryLoadNodeSqlite,
-  type SessionSearchHit,
   type SessionSummaryRow,
   type SqliteDatabaseLike,
   type SqliteStatementLike,
 } from './product-sqlite-schema.js';
+import {
+  buildSessionSearchPlan,
+  rowToFtsSearchHit,
+  rowToLikeSearchHit,
+  SQL_SEARCH_SESSIONS_FTS,
+  SQL_SEARCH_SESSIONS_FTS_LIKE,
+  SQL_SEARCH_SESSIONS_LIKE,
+  tokenizeForFts,
+  type SessionSearchHit,
+} from './product-sqlite-search.js';
 
-export { tryLoadNodeSqlite, type SessionSearchHit, type SessionSummaryRow };
+export { isCorruptSqliteError, quarantineCorruptSqliteFiles, tryLoadNodeSqlite, type SessionSearchHit, type SessionSummaryRow };
 
 const SQLITE_BUSY_CODE = 5;
 const SQLITE_LOCKED_CODE = 6;
@@ -102,7 +112,7 @@ function sanitizeErrorMessage(err: unknown): string {
 
 export class ProductSqliteEngine {
   readonly dbPath: string;
-  private db: SqliteDatabaseLike;
+  private db!: SqliteDatabaseLike;
   private closed = false;
   private ftsMode: 'trigram' | 'unicode61' | 'none' = 'none';
 
@@ -148,26 +158,40 @@ export class ProductSqliteEngine {
   private readonly debounceMs: number;
   private transientRetryCount = 0;
 
-  constructor(readonly dataDir: string, options?: { debounceMs?: number; maxCheckpoints?: number }) {
+  constructor(readonly dataDir: string, options?: { debounceMs?: number; maxCheckpoints?: number; skipLegacyMigration?: boolean }) {
     const sqlite = tryLoadNodeSqlite();
     if (!sqlite) throw new Error('node:sqlite is unavailable in this Node.js runtime');
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     this.dbPath = join(dataDir, 'osmat-product.db');
     this.debounceMs = Math.max(0, options?.debounceMs ?? 15);
-    this.db = new sqlite.DatabaseSync(this.dbPath);
-    try {
-      chmodSync(this.dbPath, 0o600);
-    } catch { /* ignore on platforms without POSIX chmod */ }
-    try {
-      this.initSchema();
-      this.prepareStatements();
-      this.migrateLegacyJsonIfNeeded(options?.maxCheckpoints ?? 100);
-    } catch (err) {
-      this.closed = true;
+    const maxCheckpoints = options?.maxCheckpoints ?? 100;
+    let recoveryPending = hasPendingSqliteRecovery(this.dbPath);
+    let skipLegacyMigration = options?.skipLegacyMigration === true || recoveryPending;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        this.db.close();
-      } catch { /* ignore */ }
-      throw err;
+        this.db = new sqlite.DatabaseSync(this.dbPath);
+        try {
+          chmodSync(this.dbPath, 0o600);
+        } catch { /* ignore on platforms without POSIX chmod */ }
+        this.initSchema();
+        this.prepareStatements();
+        this.migrateLegacyJsonIfNeeded(maxCheckpoints, skipLegacyMigration);
+        if (recoveryPending) clearSqliteRecoveryPendingIfConfirmed(this.dbPath, this.db, this.stGetKv);
+        return;
+      } catch (err) {
+        if (attempt === 0 && isCorruptSqliteError(err)) {
+          const { backupPath } = beginCorruptSqliteQuarantine(this.dbPath, () => this.closeWithoutCheckpoint());
+          this.closed = false;
+          console.error(
+            `[ProductSqliteEngine] Quarantined corrupt SQLite database to "${backupPath}" (${sanitizeErrorMessage(err)}); initializing clean database (skipping legacy JSON auto-import).`,
+          );
+          recoveryPending = true;
+          skipLegacyMigration = true;
+          continue;
+        }
+        this.closeWithoutCheckpoint();
+        throw err;
+      }
     }
   }
 
@@ -220,67 +244,10 @@ export class ProductSqliteEngine {
       this.stSelectFtsTitleByRowId = this.db.prepare(`SELECT 1 FROM session_title_fts_map WHERE fts_rowid = ?`);
       this.stDeleteFtsTitleMap = this.db.prepare(`DELETE FROM session_title_fts_map WHERE session_id = ?`);
       this.stAllocFtsTitleSeq = this.db.prepare(`INSERT INTO session_title_fts_seq DEFAULT VALUES`);
-      this.stSearchFts = this.db.prepare(`
-        SELECT f.session_id, f.entry_id, s.title, s.updated_at, e.payload_json
-        FROM session_fts f
-        JOIN sessions s ON s.session_id = f.session_id
-        LEFT JOIN session_entries e ON f.entry_id != '__title__' AND e.row_id = f.rowid
-        WHERE session_fts MATCH ?
-        GROUP BY f.session_id
-        ORDER BY s.pinned DESC, s.updated_at DESC, s.session_id ASC
-        LIMIT ? OFFSET ?
-      `);
-      this.stSearchFtsLike = this.db.prepare(`
-        SELECT
-          s.session_id,
-          s.title,
-          s.updated_at,
-          s.last_preview,
-          m.entry_id AS matched_entry_id,
-          m.matched_content
-        FROM sessions s
-        LEFT JOIN (
-          SELECT
-            e.session_id,
-            e.entry_id,
-            json_extract(e.payload_json, '$.content') AS matched_content,
-            ROW_NUMBER() OVER (PARTITION BY e.session_id ORDER BY e.seq DESC) AS rn
-          FROM session_fts f
-          JOIN session_entries e ON f.entry_id != '__title__' AND e.row_id = f.rowid
-          WHERE session_fts MATCH ?
-            AND lower(coalesce(json_extract(e.payload_json, '$.content'), '')) LIKE ? ESCAPE '\\'
-        ) m ON m.session_id = s.session_id AND m.rn = 1
-        WHERE lower(s.title) LIKE ? ESCAPE '\\'
-           OR lower(s.last_preview) LIKE ? ESCAPE '\\'
-           OR m.session_id IS NOT NULL
-        ORDER BY s.pinned DESC, s.updated_at DESC, s.session_id ASC
-        LIMIT ? OFFSET ?
-      `);
+      this.stSearchFts = this.db.prepare(SQL_SEARCH_SESSIONS_FTS);
+      this.stSearchFtsLike = this.db.prepare(SQL_SEARCH_SESSIONS_FTS_LIKE);
     }
-    this.stSearchLike = this.db.prepare(`
-      SELECT
-        s.session_id,
-        s.title,
-        s.updated_at,
-        s.last_preview,
-        m.entry_id AS matched_entry_id,
-        m.matched_content
-      FROM sessions s
-      LEFT JOIN (
-        SELECT
-          e.session_id,
-          e.entry_id,
-          json_extract(e.payload_json, '$.content') AS matched_content,
-          ROW_NUMBER() OVER (PARTITION BY e.session_id ORDER BY e.seq DESC) AS rn
-        FROM session_entries e
-        WHERE lower(coalesce(json_extract(e.payload_json, '$.content'), '')) LIKE ? ESCAPE '\\'
-      ) m ON m.session_id = s.session_id AND m.rn = 1
-      WHERE lower(s.title) LIKE ? ESCAPE '\\'
-         OR lower(s.last_preview) LIKE ? ESCAPE '\\'
-         OR m.session_id IS NOT NULL
-      ORDER BY s.pinned DESC, s.updated_at DESC, s.session_id ASC
-      LIMIT ? OFFSET ?
-    `);
+    this.stSearchLike = this.db.prepare(SQL_SEARCH_SESSIONS_LIKE);
 
     this.stInsertCheckpoint = this.db.prepare(`
       INSERT OR REPLACE INTO checkpoints (
@@ -307,10 +274,15 @@ export class ProductSqliteEngine {
     this.stSetKv = this.db.prepare(`INSERT OR REPLACE INTO kv_store (k, v) VALUES (?, ?)`);
   }
 
-  private migrateLegacyJsonIfNeeded(maxCheckpoints: number): void {
+  private migrateLegacyJsonIfNeeded(maxCheckpoints: number, skipLegacyMigration = false): void {
     const migrated = this.stGetKv.get('legacy_json_migrated');
     if (migrated) {
-      cleanupLegacySessionsFile(this.dataDir);
+      if (migrated.v !== LEGACY_JSON_SKIPPED) cleanupLegacySessionsFile(this.dataDir);
+      return;
+    }
+    if (skipLegacyMigration) {
+      // The legacy files may never have been imported, so later boots must not delete them.
+      this.stSetKv.run('legacy_json_migrated', LEGACY_JSON_SKIPPED);
       return;
     }
     const { hasAnyLegacy } = inspectLegacyJsonFiles(this.dataDir);
@@ -688,19 +660,7 @@ export class ProductSqliteEngine {
 
     if (plan.mode === 'fts') {
       try {
-        const rows = this.stSearchFts.all(plan.ftsQuery, capped, safeOffset);
-        return rows.map((r) => {
-          const title = String(r.title ?? '');
-          const isTitleHit = typeof r.entry_id !== 'string' || !r.entry_id || r.entry_id === '__title__';
-          const rawText = isTitleHit ? title : extractEntryContent(r.payload_json) || title;
-          return {
-            sessionId: String(r.session_id),
-            title,
-            updatedAt: String(r.updated_at ?? ''),
-            ...(!isTitleHit ? { entryId: String(r.entry_id) } : {}),
-            snippet: extractRawSnippet(rawText, clean, 180),
-          };
-        });
+        return this.stSearchFts.all(plan.ftsQuery, capped, safeOffset).map((r) => rowToFtsSearchHit(r, clean));
       } catch { /* fallback to LIKE */ }
     } else if (plan.mode === 'fts-like') {
       try {
@@ -774,6 +734,14 @@ export class ProductSqliteEngine {
     try {
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
     } catch { /* ignore */ }
+    try {
+      this.db.close();
+    } catch { /* ignore */ }
+  }
+
+  /** Releases the handle without flushing or checkpointing, so a quarantined WAL keeps its original bytes. */
+  closeWithoutCheckpoint(): void {
+    this.closed = true;
     try {
       this.db.close();
     } catch { /* ignore */ }
