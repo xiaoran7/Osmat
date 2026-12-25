@@ -106,7 +106,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   useEffect(() => {
     undoStackRef.current.length = 0;
     setExpandedOverrides(new Map());
-  }, [archiveStore.scope]);
+  }, [archiveStore.scope, store.gatewayBaseUrl]);
 
   const sortedRunners = useMemo(
     () =>
