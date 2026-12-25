@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复服务端活跃分支读取对旧版扁平会话（所有条目 `parentId: null` 且 `activeLeafId` 未设置）仅返回最后一条记录的问题（`apps/server/src/product-store.ts`、`apps/server/src/routes-product.ts`）：`ProductStore.getSessionPage` 与未分页 `GET /v1/sessions/:id?branch=active` 统一改用 `@osmat/protocol` 的 `projectActiveBranchEntries`，与 Markdown 导出及侧栏摘要保持一致，保留树状分支、`branch=all`、显式 `activeLeafId: null`、前导扁平前缀、环保护及 ETag 行为，并新增回归测试 `apps/server/test/legacy-flat-branch-active.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
