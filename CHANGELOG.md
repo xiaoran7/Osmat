@@ -6,9 +6,13 @@
 
 ## [Unreleased]
 
-- 加固 Android `shizuku-shell` 命令白名单与默认策略审批门控：`ShizukuShellUserService.validateAllowedArgv` 与 `EmbeddedPosixShell.tokenizeAllowlistedShizukuCommand` 将 `cmd` 失败关闭收紧至 `cmd package` 下的只读查询操作（保留 `resolve-activity`/`list`/`path`/`dump`），并共用严格 `extractDumpsysService`（覆盖 `-t`/`-T`/`--timeout`/`--priority` 并失败关闭拒绝 `--skip`、未知 `-*` 标志与非法服务名）在双层边界同步拒绝隐私敏感 `dumpsys` 目标（`notification`/`clipboard`/`autofill`/`account`/`credential`/`trust`/`sms`/`isms`/`telecom`/`iphonesubinfo` 与全量裸 `dumpsys`）；`EmbeddedPosixShell.isReadOnlyDumpsysTokens` 改为显式诊断服务白名单（`activity`/`battery`/`display`/`gfxinfo`/`meminfo`/`cpuinfo`/`power`/`thermalservice`/`wifi`/`connectivity`/`package`/`diskstats`）叠加变更参数校验；`OnDeviceAgentHelpers` 扩展 `HIGH_RISK_SHELL_RE` 与 `evaluateToolApproval`，在默认 `"auto"` 策略下对 `settings`/`device_config` 写操作、非只读 `cmd` 及变更型 `shizuku-shell` 命令（如变更 `wm` 与非只读 `dumpsys`）强制触发 `HIGH_RISK_SHELL_APPROVAL` 人工确认。
-- 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
+### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
+- **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
+- **Web 状态、本地 MCP、快捷键与国际化（`#406`、`#414`、`#417`、`#421`）**：串行化技能变更 FIFO 队列并加固空工作区与 Android 独立模式旧快照防污染；设置页新增本地 MCP 实时状态、单服重连、隔离只读探测（`pooled: false`）与跨作用域慢保存锁；新增统一快捷键注册表与可搜索双语速查弹窗（支持搜索框与设置页内 `Ctrl/Cmd+/` 关闭）；拆分多面板双语词典并新增英文渲染守卫（修复插件按钮 `Enable`/`Disable` 动词词条）。
+- **长任务连续性与远程桌面推流（`#424`、`#431`、`#432`）**：借鉴 Alma 补齐宣布步骤续行、流中断自动续接与压缩结转清单（无 `node:*`/DOM 耦合）；打通桌面服务/Android 回环/Web 端 H.264 桌面画面推流与自动重连（含来源校验、慢消费者背压、首帧输入门控、配置串行合并与 `input_result` 回执防丢草稿，旧端自动优雅回退 JPEG）。
+
+- 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
 - 同步 `Osmat v2.10.9` 各端版本号（`#422`）：对齐工作区 `package.json`/`package-lock.json`、Tauri/Cargo、Android `versionCode`/`versionName` 与 `docs/00-INDEX.md`。
@@ -16,12 +20,6 @@
 - Web 会话、恢复与清理（`#379`、`#381`、`#400`、`#403`、`#407`、`#409`、`#411`、`#413`、`#416`）：活跃会话缓存固定防驱逐与直连重试去重；活跃回合尾部思考流光精确门控；抽离 `useNativeModalDialog` 与 `LazyStageSlot` 并完整整合 `#408` 错误边界双语与凭据脱敏诊断复制；补齐 `DovetStage`/工作区文件行内错误恢复、SSE 续接终态审批核对与时间线行内编辑/分支；清理不可达终端页与孤立 `AgentHubTurnDiffRollup`/`copyLabels`。
 - Android 端加固与清理（`#396`、`#412`、`#418`）：`WorkspacePathGuard` 改用 `Path.toRealPath()` 统一防软链接与悬空软链接逃逸并去重目录循环；Android 回环 SSE 队列溢出快速断连与序号跳号守卫；移除未使用 `SignedMigrationImporter` 与过时路线图引用。
 - Windows 桌面与门禁（`#398`、`#401`、`#404`）：`check:lines` 升级 CRLF 为硬失败并新增 `check:css`（`!important <= 90`）与 `.githooks/pre-commit`；临时启动失败武装 Hub Watchdog；`win-driver` 抽离共享 `UiaPidGate` 安全门控模块。
-
-### 2026-12-25 · 远程桌面推流
-
-- 远程操控网页端新增持续推流（`apps/web/src/lib/remoteDesktopStream.ts`）：H.264 画面由 WebCodecs 解码，每次只绘制最新一帧；解码跟不上时跳到下一个关键帧，断线后保留最后画面并自动重连。鼠标键盘改走独立的有序队列，相邻移动与滚轮合并，移动采样间隔由 45/110ms 降到 16ms。发送的文字要等 runner 回报执行成功才清空输入框，被拒绝或断线未确认时保留草稿并提示，不自动重发。旧版 runner 或不支持 WebCodecs 的浏览器继续使用逐帧 JPEG。
-- 桌面服务（`apps/server/src/agenthub-client.ts`）与 Android 回环服务（`AgentHubGatewayClient.kt`）支持转发 AgentHub 桌面画面流 `GET /v3/remote/runners/:id/desktop/stream`：二进制数据边收边转，观看端断开即关闭上游；保留网关错误码，非视频响应返回 `desktop_stream_unsupported`，供前端改用逐帧 JPEG。开流有副作用，桌面服务会先拒绝不可信的浏览器来源，再连接网关。
-- 修复 `apps/server/src/outbound-http.ts` 直连或经代理读取响应时没有背压：读取方变慢时暂停接收，数据不再无上限堆积在内存中。
 
 ### 2026-12-24 · Stitch Batch 6 审查整合
 
