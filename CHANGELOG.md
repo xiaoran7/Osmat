@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复本地直连 PC 委派的游标作用域、跨页流式重复、投递前 503 误判与压缩状态丢失问题（`local-runner-direct.ts`、`cross-device-pc-actions.ts`、`local-runner-reply-assembler.ts`、`local-runner-readback.ts`、`local-runner-protocol.ts`、`packages/harness/src/agent-context.ts`）：在 `enrichRemoteSessionsResponse()` 透传 `local_cursor: live.cursor` 并在 `resolveOnlineRunnerTarget()`/`submitRunnerCommand()` 中为本地直连派发与中断返回 `localCursor`（远端网关仍保留云端游标）；将回复收集逻辑抽离至 `local-runner-reply-assembler.ts` 并按 `(runnerId, hubSessionId, itemId)` 维护有界 LRU 前缀缓存，使跨页 `item/completed` 仅输出未发送后缀（完整重复则省略，并在 `reset: true`、`turn/completed`、驱逐与切账号时清理）；将 `PRE_DELIVERY_LOCAL_ERROR_CODES` 扩展至 `daemon_starting`、`host_queue_timeout`、`host_not_running`、`runner_not_running`、`local_runner_unavailable` 并标记 `pre_delivery: true`，使投递前 503 明确记录并返回 `status: "rejected"`（保留投递后 502/504/`command_timeout` 为 `indeterminate`）；更新 `pcSessionNotes()` 保留 `local: true` 未决 `commandId` 与 `has_more: true`（纳入高优先保留），并补充回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
