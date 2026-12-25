@@ -97,7 +97,7 @@ describe('TeamService', () => {
     service.dispose();
   });
 
-  it('wakes the coordinator for a note without a mention and still delivers the final reply', async () => {
+  it('wakes the coordinator for a note without a mention and skips a duplicate result post', async () => {
     const h = harness();
     const service = h.open();
     const team = service.create('lead', { title: 'x' });
@@ -107,7 +107,9 @@ describe('TeamService', () => {
     service.tick();
     expect(h.started.at(-1)).toMatchObject({ sessionId: 'lead' });
     await h.finish('s-a', { ok: true, reply: '查完了' });
-    expect(service.get(team.id).posts.at(-1)).toMatchObject({ kind: 'result', to: ['coordinator'], text: 'a: 查完了' });
+    const posts = service.get(team.id).posts;
+    expect(posts.filter((post) => post.from === 'a' && post.to.includes('coordinator'))).toHaveLength(1);
+    expect(posts.filter((post) => post.kind === 'result')).toHaveLength(0);
     service.dispose();
   });
 
@@ -260,6 +262,44 @@ describe('TeamService', () => {
     expect(h.started).toHaveLength(60);
     service.resume(team.id);
     expect(h.started).toHaveLength(61);
+    service.dispose();
+  });
+
+  it('refunds runsLeft across superseded wakes, clamps after resume, and keeps paused teams paused', async () => {
+    const h = harness();
+    const service = h.open();
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: 'ta' });
+    for (let i = 0; i < 3; i += 1) await h.finish('s-a', { ok: false, superseded: true });
+    await h.finish('s-a', { ok: true, reply: '好了' });
+    await h.finish('lead', { ok: true, reply: '收到' });
+    expect(service.get(team.id).runsLeft).toBe(58);
+
+    // Exhaust budget while worker `b` is still in-flight so the team pauses.
+    service.spawn(team.id, { name: 'b', task: 'tb' });
+    for (let round = 0; round < 60 && service.get(team.id).status === 'active'; round += 1) {
+      const id = [...h.running.keys()].find((key) => key !== 's-b');
+      if (!id) {
+        service.post(team.id, 'coordinator', '@a 再来');
+        continue;
+      }
+      if (id === 'lead') service.post(team.id, 'coordinator', '@a 再来');
+      await h.finish(id);
+    }
+    expect(service.get(team.id).status).toBe('paused');
+    expect(service.get(team.id).runsLeft).toBe(0);
+    await h.finish('s-b', { ok: false, superseded: true });
+    expect(service.get(team.id).status).toBe('paused');
+    expect(service.get(team.id).runsLeft).toBe(1);
+
+    // Resume resets runsLeft to 60; a superseded run settling afterward stays capped at 60.
+    service.resume(team.id);
+    expect(h.running.has('s-b')).toBe(true);
+    service.resume(team.id);
+    h.busy.add('s-b');
+    await h.finish('s-b', { ok: false, superseded: true });
+    expect(service.get(team.id).runsLeft).toBe(60);
+    h.busy.delete('s-b');
     service.dispose();
   });
 

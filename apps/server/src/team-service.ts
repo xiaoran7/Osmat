@@ -237,6 +237,7 @@ export class TeamService {
     void this.execute(team, member, run.runId, this.wakePrompt(team, member, unread, firstRun), () => {
       member.seenSeq = seenBefore;
       if (firstRun) member.briefed = false;
+      team.runsLeft = Math.min(RUN_BUDGET, team.runsLeft + 1);
     });
   }
 
@@ -262,7 +263,7 @@ export class TeamService {
         this.append(team, 'system', `${member.name} 运行失败：${result.error ?? '未知错误'}`, member.role === 'worker' ? [COORDINATOR] : [], 'error');
       } else if (this.stateOf(member) === 'running') {
         member.state = 'idle';
-        const reported = team.posts.some((post) => post.seq > before && post.from === member.name && this.mentions(team, post.text).length > 0);
+        const reported = team.posts.some((post) => post.seq > before && post.from === member.name && post.to.length > 0);
         if (member.role === 'worker' && !reported) this.append(team, 'system', `${member.name}: ${(result.reply ?? '运行结束，没有留下回复。').slice(0, MAX_POST_CHARS)}`, [COORDINATOR], 'result');
       }
     }
