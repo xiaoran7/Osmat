@@ -33,7 +33,7 @@ import {
 } from './product-sqlite.js';
 import {
   applyOriginSafeSettingsPatch, applySessionMetaPatch, buildBranchedSessionInput, buildDefaultProductSettings, buildNewSessionRecord,
-  cloneEntry, cloneSession, formatSessionExportMarkdown,
+  cloneEntry, cloneSession, formatSessionExportMarkdown, loadSqliteBootSnapshot,
   maskSecretKey, mergeSeedSkills, normalizeProductSettings, searchHotSessionsInMemory, sessionToSummaryRow,
   stripCheckpointBlobs, summaryRowToSession, toPublicProductSettings,
   type ActiveRunController, type ActiveRunSummary, type CreateSessionInput, type PendingRunApprovalState, type SessionRunSettings,
@@ -69,7 +69,7 @@ export class ProductStore {
   private readonly workspaceLabel: string;
   private readonly defaultUpstreamBaseUrl: string;
   private readonly defaultAgentHubBaseUrl: string;
-  private readonly sqlite: ProductSqliteEngine | null = null;
+  private sqlite: ProductSqliteEngine | null = null;
   private readonly sessionMeta = new Map<string, SessionSummaryRow>();
   private readonly hotSessions = new Map<string, PersistentChatSession>();
   private readonly sessionEntryIndex = new Map<string, Map<string, number>>();
@@ -104,14 +104,15 @@ export class ProductStore {
     let loadedSkills: SkillDocument[] | null = null;
 
     if (this.sqlite) {
-      loadedSettings = this.sqlite.getKvJson<Partial<ProductSettings>>('settings');
-      loadedSkills = this.sqlite.getKvJson<SkillDocument[]>('skills');
-      const metas = this.sqlite.listSessionMeta(true);
-      for (const meta of metas) this.sessionMeta.set(meta.sessionId, meta);
-      // Load checkpoint metadata ONLY (zero large blobs loaded into RAM at boot!)
-      const cps = this.sqlite.listCheckpointsMeta();
-      for (let i = cps.length - 1; i >= 0; i -= 1) {
-        const rec = cps[i]!;
+      const boot = loadSqliteBootSnapshot(
+        this.sqlite,
+        this.dataDir ? () => new ProductSqliteEngine(this.dataDir!, { maxCheckpoints: MAX_CHECKPOINTS, skipLegacyMigration: true }) : null,
+      );
+      this.sqlite = boot.sqlite;
+      loadedSettings = boot.settings;
+      loadedSkills = boot.skills;
+      for (const meta of boot.sessionMetas) this.sessionMeta.set(meta.sessionId, meta);
+      for (const rec of boot.checkpointsMeta) {
         this.checkpointsMeta.push(rec);
         this.checkpointsMetaById.set(rec.checkpointId, rec);
       }

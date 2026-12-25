@@ -23,7 +23,9 @@ import {
   extractRawSnippet,
   initProductSqliteSchema,
   inspectLegacyJsonFiles,
+  isCorruptSqliteError,
   loadLegacyJsonMigrationData,
+  quarantineCorruptSqliteFiles,
   requiresLikeFallback,
   rowToCheckpointMeta,
   rowToSessionMeta,
@@ -35,7 +37,13 @@ import {
   type SqliteStatementLike,
 } from './product-sqlite-schema.js';
 
-export { tryLoadNodeSqlite, type SessionSearchHit, type SessionSummaryRow };
+export {
+  isCorruptSqliteError,
+  quarantineCorruptSqliteFiles,
+  tryLoadNodeSqlite,
+  type SessionSearchHit,
+  type SessionSummaryRow,
+};
 
 const SQLITE_BUSY_CODE = 5;
 const SQLITE_LOCKED_CODE = 6;
@@ -103,7 +111,7 @@ function sanitizeErrorMessage(err: unknown): string {
 
 export class ProductSqliteEngine {
   readonly dbPath: string;
-  private db: SqliteDatabaseLike;
+  private db!: SqliteDatabaseLike;
   private closed = false;
   private ftsMode: 'trigram' | 'unicode61' | 'none' = 'none';
 
@@ -148,26 +156,44 @@ export class ProductSqliteEngine {
   private readonly debounceMs: number;
   private transientRetryCount = 0;
 
-  constructor(readonly dataDir: string, options?: { debounceMs?: number; maxCheckpoints?: number }) {
+  constructor(readonly dataDir: string, options?: { debounceMs?: number; maxCheckpoints?: number; skipLegacyMigration?: boolean }) {
     const sqlite = tryLoadNodeSqlite();
     if (!sqlite) throw new Error('node:sqlite is unavailable in this Node.js runtime');
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     this.dbPath = join(dataDir, 'osmat-product.db');
     this.debounceMs = Math.max(0, options?.debounceMs ?? 15);
-    this.db = new sqlite.DatabaseSync(this.dbPath);
-    try {
-      chmodSync(this.dbPath, 0o600);
-    } catch { /* ignore on platforms without POSIX chmod */ }
-    try {
-      this.initSchema();
-      this.prepareStatements();
-      this.migrateLegacyJsonIfNeeded(options?.maxCheckpoints ?? 100);
-    } catch (err) {
-      this.closed = true;
+    const maxCheckpoints = options?.maxCheckpoints ?? 100;
+    let skipLegacyMigration = options?.skipLegacyMigration === true;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let db: SqliteDatabaseLike | null = null;
       try {
-        this.db.close();
-      } catch { /* ignore */ }
-      throw err;
+        db = new sqlite.DatabaseSync(this.dbPath);
+        this.db = db;
+        try {
+          chmodSync(this.dbPath, 0o600);
+        } catch { /* ignore on platforms without POSIX chmod */ }
+        this.initSchema();
+        this.prepareStatements();
+        this.migrateLegacyJsonIfNeeded(maxCheckpoints, skipLegacyMigration);
+        return;
+      } catch (err) {
+        const closeDb = () => {
+          try {
+            db?.close();
+          } catch { /* ignore */ }
+        };
+        if (attempt === 0 && isCorruptSqliteError(err)) {
+          const { backupPath } = quarantineCorruptSqliteFiles(this.dbPath, closeDb);
+          console.error(
+            `[ProductSqliteEngine] Quarantined corrupt SQLite database to "${backupPath}" (${sanitizeErrorMessage(err)}); initializing clean database (skipping legacy JSON auto-import).`,
+          );
+          skipLegacyMigration = true;
+          continue;
+        }
+        closeDb();
+        this.closed = true;
+        throw err;
+      }
     }
   }
 
@@ -281,10 +307,14 @@ export class ProductSqliteEngine {
     this.stSetKv = this.db.prepare(`INSERT OR REPLACE INTO kv_store (k, v) VALUES (?, ?)`);
   }
 
-  private migrateLegacyJsonIfNeeded(maxCheckpoints: number): void {
+  private migrateLegacyJsonIfNeeded(maxCheckpoints: number, skipLegacyMigration = false): void {
     const migrated = this.stGetKv.get('legacy_json_migrated');
     if (migrated) {
       cleanupLegacySessionsFile(this.dataDir);
+      return;
+    }
+    if (skipLegacyMigration) {
+      this.stSetKv.run('legacy_json_migrated', '1');
       return;
     }
     const { hasAnyLegacy } = inspectLegacyJsonFiles(this.dataDir);

@@ -17,8 +17,8 @@ import type {
   PersistentChatSession, RunStreamSseEvent, SessionTreeEntry, SkillDocument, ToolApprovalDecision, WireUserMessage,
 } from '@osmat/protocol';
 import { getBuiltinSkills } from '@osmat/harness';
-import type { SessionSearchHit, SessionSummaryRow } from './product-sqlite.js';
-import { extractRawSnippet } from './product-sqlite-schema.js';
+import type { ProductSqliteEngine, SessionSearchHit, SessionSummaryRow } from './product-sqlite.js';
+import { extractRawSnippet, isCorruptSqliteError, quarantineCorruptSqliteFiles } from './product-sqlite-schema.js';
 
 export const DEFAULT_SIDEBAR_PAGES = ['chat', 'terminal', 'prompts', 'devices'] as const;
 export const VALID_MODES = new Set<HarnessMode>(['auto', 'pi-sovereign', 'omo-guarded', 'omo-dag']);
@@ -726,4 +726,40 @@ export function formatSessionExportMarkdown(session: PersistentChatSession): { m
   }
   const slug = session.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'session';
   return { markdown: `${lines.join('\n').trimEnd()}\n`, filename: `osmat-${slug}-${session.sessionId.slice(-6)}.md` };
+}
+
+export interface SqliteBootSnapshot {
+  sqlite: ProductSqliteEngine;
+  settings: Partial<ProductSettings> | null;
+  skills: SkillDocument[] | null;
+  sessionMetas: SessionSummaryRow[];
+  checkpointsMeta: FileCheckpointRecord[];
+}
+
+export function loadSqliteBootSnapshot(
+  initialSqlite: ProductSqliteEngine,
+  reopenSqlite: (() => ProductSqliteEngine) | null,
+): SqliteBootSnapshot {
+  let sqlite = initialSqlite;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const settings = sqlite.getKvJson<Partial<ProductSettings>>('settings');
+      const skills = sqlite.getKvJson<SkillDocument[]>('skills');
+      const sessionMetas = sqlite.listSessionMeta(true);
+      // Load checkpoint metadata ONLY (zero large blobs loaded into RAM at boot!)
+      const checkpointsMeta = sqlite.listCheckpointsMeta().reverse();
+      return { sqlite, settings, skills, sessionMetas, checkpointsMeta };
+    } catch (err) {
+      if (attempt > 0 || !reopenSqlite || !isCorruptSqliteError(err)) {
+        sqlite.close();
+        throw err;
+      }
+      const { backupPath } = quarantineCorruptSqliteFiles(sqlite.dbPath, () => {
+        sqlite.close();
+      });
+      console.error(`[ProductStore] Quarantined corrupt SQLite database to "${backupPath}" during startup read; reopening clean database (skipping legacy JSON auto-import).`);
+      sqlite = reopenSqlite();
+    }
+  }
+  throw new Error('SQLite startup read failed unexpectedly');
 }

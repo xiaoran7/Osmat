@@ -8,6 +8,8 @@
 
 - 修复同回合多工具并发执行时断网重连或 SSE 快照重放静默丢弃仍在运行工具的问题：将纯快照守卫逻辑下沉至 `apps/web/src/state/agentHubSnapshotGuard.ts`（`apps/web/src/state/agentHubHistory.ts` 同步精简调用），改造 `confirmedMessageIndex` 与 `missingStreamContent` 按 `itemId` 保留全部未确认事件帧并避免后启动先完成的快工具截断更早运行中的慢工具；改造 `snapshotConfirmsStreamingTail` 在 `streamItemIds.size > 0` 时校验全部并发条目逐项确认，禁止同回合新增其他工具绕过缺失 `streamItemIds`（保留更新回合放行与既有单工具网关裁剪 `output: ""` 恢复语义），并在 `apps/web/test/remote-history-tool-recovery.test.ts` 补齐 Repro 1A/1B 回归用例。
 
+- **SQLite 损坏隔离与服务端启动恢复加固**：在 `ProductSqliteEngine` 与 `ProductStore` 启动阶段对 `SQLITE_CORRUPT`（11）与 `SQLITE_NOTADB`（26）执行单次隔离，将受损 `osmat-product.db` 及现存 `-wal`/`-shm` 伴随文件重命名为带时间戳的 `.corrupt.<ts>` 备份并重建干净库；`initProductSqliteSchema` 明确拒绝高于支持版本的 `user_version` 且为 `ROLLBACK` 补齐异常保护以保留根因错误；`ProductStore` 启动读取失败时始终关闭 SQLite 句柄防泄漏；CLI 入口为 `hub.start()` 补齐 `.catch()`，在端口占用（`EADDRINUSE`）等绑定失败时记录错误、执行 `hub.shutdown()` 并以退出码 1 退出。
+
 ### 2026-12-25 · 文档归档与索引同步
 
 - 将 2026-12-23 全天增量变更无损归档至 [docs/CHANGELOG-2026-12-23.md](docs/CHANGELOG-2026-12-23.md)，为 `CHANGELOG.md` 留出 800 行门禁余量，保留全部版本号标题与历史链接。

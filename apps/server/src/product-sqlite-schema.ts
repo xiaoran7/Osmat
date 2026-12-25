@@ -387,7 +387,12 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
   db.exec(PRODUCT_SQLITE_PRAGMAS_SQL);
   const verRow = db.prepare('PRAGMA user_version').get();
   const userVer = Number(verRow?.user_version ?? 0);
-  if (userVer >= PRODUCT_SQLITE_SCHEMA_VERSION) {
+  if (userVer > PRODUCT_SQLITE_SCHEMA_VERSION) {
+    throw new Error(
+      `Incompatible Osmat SQLite schema version ${userVer} (supported <= ${PRODUCT_SQLITE_SCHEMA_VERSION}); upgrade Osmat before opening this database.`,
+    );
+  }
+  if (userVer === PRODUCT_SQLITE_SCHEMA_VERSION) {
     return probeFtsTableAvailable(db) ? 'unicode61' : 'none';
   }
 
@@ -440,7 +445,99 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
     db.exec('COMMIT');
     return ftsMode;
   } catch (err) {
-    db.exec('ROLLBACK');
+    try {
+      db.exec('ROLLBACK');
+    } catch { /* SQLite may have already auto-aborted the transaction */ }
+    throw err;
+  }
+}
+
+const SQLITE_CORRUPT_BASE_CODES = new Set([11, 26]); // SQLITE_CORRUPT, SQLITE_NOTADB
+const CORRUPT_SQLITE_RE = /SQLITE_CORRUPT|SQLITE_NOTADB|database disk image is malformed|file is not a database|malformed database schema/i;
+
+export function isCorruptSqliteError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return typeof err === 'string' && CORRUPT_SQLITE_RE.test(err);
+  }
+  const e = err as { errcode?: unknown; errstr?: unknown; code?: unknown; message?: unknown };
+  if (typeof e.errcode === 'number' && SQLITE_CORRUPT_BASE_CODES.has(e.errcode & 0xff)) {
+    return true;
+  }
+  return (
+    (typeof e.errstr === 'string' && CORRUPT_SQLITE_RE.test(e.errstr)) ||
+    (typeof e.code === 'string' && CORRUPT_SQLITE_RE.test(e.code)) ||
+    (typeof e.message === 'string' && CORRUPT_SQLITE_RE.test(e.message))
+  );
+}
+
+export interface QuarantineFsOps {
+  existsSync: (path: string) => boolean;
+  renameSync: (oldPath: string, newPath: string) => void;
+}
+
+export function quarantineCorruptSqliteFiles(
+  dbPath: string,
+  onBeforeMainRename?: () => void,
+  fsOps: QuarantineFsOps = { existsSync, renameSync },
+): { backupPath: string; quarantinedFiles: string[] } {
+  const baseTs = Date.now();
+  let suffix = String(baseTs);
+  let seq = 0;
+  const hasSuffixCollision = (candidate: string): boolean =>
+    fsOps.existsSync(`${dbPath}.corrupt.${candidate}`) ||
+    fsOps.existsSync(`${dbPath}-wal.corrupt.${candidate}`) ||
+    fsOps.existsSync(`${dbPath}-shm.corrupt.${candidate}`);
+  while (hasSuffixCollision(suffix)) {
+    seq += 1;
+    suffix = `${baseTs}-${seq}`;
+  }
+  const backupPath = `${dbPath}.corrupt.${suffix}`;
+  const moved: Array<{ from: string; to: string }> = [];
+  const movedSources = new Set<string>();
+  const rollbackMoved = (): void => {
+    for (let i = moved.length - 1; i >= 0; i -= 1) {
+      const { from, to } = moved[i]!;
+      try {
+        if (fsOps.existsSync(to) && !fsOps.existsSync(from)) {
+          fsOps.renameSync(to, from);
+        }
+      } catch { /* best-effort rollback; preserve original error */ }
+    }
+  };
+  const moveSidecars = (ignoreBusy: boolean): void => {
+    for (const ext of ['-wal', '-shm']) {
+      const sidecarPath = `${dbPath}${ext}`;
+      if (movedSources.has(sidecarPath) || !fsOps.existsSync(sidecarPath)) continue;
+      const targetPath = `${sidecarPath}.corrupt.${suffix}`;
+      try {
+        fsOps.renameSync(sidecarPath, targetPath);
+        moved.push({ from: sidecarPath, to: targetPath });
+        movedSources.add(sidecarPath);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT' || (ignoreBusy && (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES'))) continue;
+        throw err;
+      }
+    }
+  };
+  try {
+    if (onBeforeMainRename) {
+      try {
+        moveSidecars(true);
+      } finally {
+        onBeforeMainRename();
+      }
+    }
+    // Move all remaining sidecars before renaming the main DB file so a stage-2
+    // sidecar failure never leaves dbPath missing or splits the recovery group.
+    moveSidecars(false);
+    if (fsOps.existsSync(dbPath)) {
+      fsOps.renameSync(dbPath, backupPath);
+      moved.push({ from: dbPath, to: backupPath });
+    }
+    return { backupPath, quarantinedFiles: moved.map((item) => item.to) };
+  } catch (err) {
+    rollbackMoved();
     throw err;
   }
 }
