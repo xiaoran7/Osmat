@@ -8,12 +8,13 @@ import java.security.KeyStore
 import java.security.KeyStoreException
 import java.security.ProviderException
 import java.security.UnrecoverableKeyException
+import javax.crypto.AEADBadTagException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 
 /**
- * Android Keystore AES-256-GCM master key lifecycle and single-retry recovery helper for
- * [SecureConfigStore].
+ * Android Keystore AES-256-GCM master key lifecycle, concurrency-safe secret storage, and
+ * single-retry coalesced recovery helper for [SecureConfigStore].
  *
  * Author: Tanner
  */
@@ -40,6 +41,103 @@ internal object AndroidMasterKeySupport {
         }
     }
 
+    internal class SecretStorage(
+        private val keyProvider: () -> SecretKey,
+        private val keyResetter: (() -> SecretKey)?,
+        private val reader: (String) -> String?,
+        private val writer: (String, String?) -> Unit,
+        private val clearStore: () -> Unit,
+        private val encrypt: (String, String, SecretKey) -> String,
+        private val decrypt: (String, String, SecretKey) -> String,
+    ) {
+        private val lock = Any()
+        // Maps secret key -> (raw AES-GCM ciphertext envelope, decrypted plaintext) for zero-IPC cache hits.
+        private val cache = HashMap<String, Pair<String, String>>(16)
+        private var recoveryEpoch: Long = 0L
+
+        fun put(key: String, plaintext: String) {
+            val attemptEpoch = synchronized(lock) { recoveryEpoch }
+            val firstSealed = try {
+                encrypt(key, plaintext, keyProvider())
+            } catch (error: Throwable) {
+                if (keyResetter == null || !isRecoverableKeystoreException(error)) throw error
+                recoverAndWrite(key, plaintext, attemptEpoch)
+                return
+            }
+            synchronized(lock) {
+                val sealed = if (recoveryEpoch == attemptEpoch) {
+                    firstSealed
+                } else {
+                    encrypt(key, plaintext, keyProvider())
+                }
+                writer(key, sealed)
+                cache[key] = sealed to plaintext
+            }
+        }
+
+        fun get(key: String): String? {
+            val raw = synchronized(lock) {
+                val stored = reader(key)
+                if (stored == null) {
+                    cache.remove(key)
+                    return null
+                }
+                cache[key]?.takeIf { it.first == stored }?.let { return it.second }
+                stored
+            }
+            val decrypted = try {
+                decrypt(key, raw, keyProvider())
+            } catch (_: AEADBadTagException) {
+                evictIfUnchanged(key, raw)
+                return null
+            } catch (_: IllegalArgumentException) {
+                evictIfUnchanged(key, raw)
+                return null
+            } catch (_: Exception) {
+                return null
+            }
+            synchronized(lock) {
+                if (reader(key) == raw) {
+                    cache[key] = raw to decrypted
+                }
+            }
+            return decrypted
+        }
+
+        fun remove(key: String) {
+            synchronized(lock) {
+                cache.remove(key)
+                writer(key, null)
+            }
+        }
+
+        private fun evictIfUnchanged(key: String, failedRaw: String) {
+            synchronized(lock) {
+                if (reader(key) == failedRaw) {
+                    cache.remove(key)
+                    writer(key, null)
+                }
+            }
+        }
+
+        private fun recoverAndWrite(key: String, plaintext: String, failedEpoch: Long) {
+            synchronized(lock) {
+                val activeKey = if (recoveryEpoch == failedEpoch) {
+                    val freshKey = keyResetter!!.invoke()
+                    cache.clear()
+                    clearStore()
+                    recoveryEpoch += 1
+                    freshKey
+                } else {
+                    keyProvider()
+                }
+                val sealed = encrypt(key, plaintext, activeKey)
+                writer(key, sealed)
+                cache[key] = sealed to plaintext
+            }
+        }
+    }
+
     private val androidKeyCache = MasterKeyCache(
         loadExisting = ::loadExistingAndroidMasterKey,
         deleteEntry = ::deleteAndroidMasterKey,
@@ -56,22 +154,6 @@ internal object AndroidMasterKeySupport {
             error is InvalidKeyException ||
             error is KeyStoreException ||
             error is ProviderException
-
-    inline fun <T> runWithRecovery(
-        keyProvider: () -> SecretKey,
-        noinline recoverKey: (() -> SecretKey)?,
-        onReset: () -> Unit,
-        block: (SecretKey) -> T,
-    ): T {
-        return try {
-            block(keyProvider())
-        } catch (error: Throwable) {
-            if (recoverKey == null || !isRecoverableKeystoreException(error)) throw error
-            val freshKey = recoverKey()
-            onReset()
-            block(freshKey)
-        }
-    }
 
     private fun loadExistingAndroidMasterKey(): SecretKey? {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }

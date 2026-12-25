@@ -16,8 +16,6 @@ import java.io.FileDescriptor
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
-import java.util.concurrent.ConcurrentHashMap
-import javax.crypto.AEADBadTagException
 import javax.crypto.SecretKey
 
 /**
@@ -221,8 +219,15 @@ class SecureConfigStore private constructor(
     private val configLock = Any()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val sessionDiskStore = sessionDiskStoreFactory(storageDir, json)
-    // Maps secret key -> (raw AES-GCM ciphertext envelope, decrypted plaintext) for zero-IPC cache hits.
-    private val secretCache = ConcurrentHashMap<String, Pair<String, String>>(16)
+    private val secrets = AndroidMasterKeySupport.SecretStorage(
+        keyProvider = keyProvider,
+        keyResetter = keyResetter,
+        reader = reader,
+        writer = writer,
+        clearStore = clearStore,
+        encrypt = { k, plain, key -> encryptValue(plain, key, aad = "$OSMAT_PACKAGE:$k") },
+        decrypt = { k, raw, key -> decryptValue(raw, key, aad = "$OSMAT_PACKAGE:$k") },
+    )
     private var cachedMemoryMd: String? = null
     private var cachedMemoryStamp: Long = Long.MIN_VALUE
     private var cachedUserMd: String? = null
@@ -233,45 +238,11 @@ class SecureConfigStore private constructor(
         runCatching { storageDir.mkdirs() }
     }
 
-    private fun clearEncryptedPreferences() {
-        secretCache.clear()
-        clearStore()
-    }
+    fun putSecret(key: String, plaintext: String) = secrets.put(key, plaintext)
 
-    fun putSecret(key: String, plaintext: String) {
-        val sealed = AndroidMasterKeySupport.runWithRecovery(
-            keyProvider = keyProvider,
-            recoverKey = keyResetter,
-            onReset = ::clearEncryptedPreferences,
-        ) { secretKey ->
-            encryptValue(plaintext, secretKey, aad = "$OSMAT_PACKAGE:$key")
-        }
-        writer(key, sealed)
-        secretCache[key] = sealed to plaintext
-    }
+    fun getSecret(key: String): String? = secrets.get(key)
 
-    fun getSecret(key: String): String? {
-        val raw = reader(key) ?: run { secretCache.remove(key); return null }
-        secretCache[key]?.takeIf { it.first == raw }?.let { return it.second }
-        val decrypted = try {
-            decryptValue(raw, keyProvider(), aad = "$OSMAT_PACKAGE:$key")
-        } catch (_: AEADBadTagException) {
-            removeSecret(key)
-            return null
-        } catch (_: IllegalArgumentException) {
-            removeSecret(key)
-            return null
-        } catch (_: Exception) {
-            return null
-        }
-        secretCache[key] = raw to decrypted
-        return decrypted
-    }
-
-    fun removeSecret(key: String) {
-        secretCache.remove(key)
-        writer(key, null)
-    }
+    fun removeSecret(key: String) = secrets.remove(key)
 
     fun isHandoffCompleted(): Boolean = getSecret(KEY_HANDOFF_COMPLETED) == "true"
 
@@ -288,7 +259,7 @@ class SecureConfigStore private constructor(
         if (forceClear) removeSecret(key) else if (!candidate.isNullOrBlank()) putSecret(key, candidate.trim())
     }
 
-    fun getGatewayConfig(): StandaloneGatewayConfig {
+    fun getGatewayConfig(): StandaloneGatewayConfig = synchronized(configLock) {
         var rawUrl = getSecret(KEY_API_BASE_URL)?.trim().orEmpty()
         val rawKey = getSecret(KEY_API_KEY).orEmpty()
         var rawModel = getSecret(KEY_DEFAULT_MODEL)?.trim().orEmpty()
@@ -302,7 +273,7 @@ class SecureConfigStore private constructor(
             putSecret(KEY_LEGACY_DEFAULT_CLEANED, "true")
         }
         val hub = getAgentHubConfig()
-        return StandaloneGatewayConfig(
+        StandaloneGatewayConfig(
             apiBaseUrl = rawUrl.ifEmpty { DEFAULT_API_BASE_URL },
             apiKey = rawKey,
             wireProtocol = getSecret(KEY_WIRE_PROTOCOL)?.trim()?.ifEmpty { DEFAULT_WIRE_PROTOCOL } ?: DEFAULT_WIRE_PROTOCOL,
@@ -315,13 +286,15 @@ class SecureConfigStore private constructor(
         )
     }
 
-    fun getAgentHubConfig(): AgentHubGatewayConfig = AgentHubGatewayConfig(
-        baseUrl = getSecret(KEY_AGENTHUB_BASE_URL)?.trim().orEmpty(),
-        token = getSecret(KEY_AGENTHUB_TOKEN)?.trim().orEmpty(),
-        cookie = getSecret(KEY_AGENTHUB_COOKIE)?.trim().orEmpty(),
-        cfClientId = getSecret(KEY_AGENTHUB_CF_ID)?.trim().orEmpty(),
-        cfClientSecret = getSecret(KEY_AGENTHUB_CF_SECRET)?.trim().orEmpty(),
-    )
+    fun getAgentHubConfig(): AgentHubGatewayConfig = synchronized(configLock) {
+        AgentHubGatewayConfig(
+            baseUrl = getSecret(KEY_AGENTHUB_BASE_URL)?.trim().orEmpty(),
+            token = getSecret(KEY_AGENTHUB_TOKEN)?.trim().orEmpty(),
+            cookie = getSecret(KEY_AGENTHUB_COOKIE)?.trim().orEmpty(),
+            cfClientId = getSecret(KEY_AGENTHUB_CF_ID)?.trim().orEmpty(),
+            cfClientSecret = getSecret(KEY_AGENTHUB_CF_SECRET)?.trim().orEmpty(),
+        )
+    }
 
     fun saveAgentHubConfig(
         baseUrl: String? = null,
@@ -331,7 +304,7 @@ class SecureConfigStore private constructor(
         cfClientSecret: String? = null,
         clearAuth: Boolean = false,
         clearCfSecret: Boolean = false,
-    ): AgentHubGatewayConfig {
+    ): AgentHubGatewayConfig = synchronized(configLock) {
         val originChanged = hasOriginChanged(KEY_AGENTHUB_BASE_URL, baseUrl)
         val effToken = unmaskedSecret(token); val effCookie = unmaskedSecret(cookie); val effCf = unmaskedSecret(cfClientSecret)
         baseUrl?.let { putSecret(KEY_AGENTHUB_BASE_URL, it.trim()) }
@@ -346,7 +319,7 @@ class SecureConfigStore private constructor(
         }
         cfClientId?.let { putSecret(KEY_AGENTHUB_CF_ID, it.trim()) }
         updateSecretField(KEY_AGENTHUB_CF_SECRET, effCf, clearCfSecret || (originChanged && effCf.isNullOrBlank()))
-        return getAgentHubConfig()
+        getAgentHubConfig()
     }
 
     fun getMagpiePluginConfig(): MagpiePluginConfig = synchronized(configLock) {

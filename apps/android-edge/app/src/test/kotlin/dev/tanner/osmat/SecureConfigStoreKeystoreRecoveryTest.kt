@@ -16,7 +16,12 @@ import java.security.InvalidKeyException
 import java.security.KeyStoreException
 import java.security.ProviderException
 import java.security.UnrecoverableKeyException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.SecretKey
 import javax.crypto.spec.SecretKeySpec
 
@@ -157,66 +162,259 @@ class SecureConfigStoreKeystoreRecoveryTest {
     }
 
     @Test
-    fun runWithRecovery_handlesKeyPermanentlyInvalidatedAndFailsFastWhenRetryOrResetFails() {
+    fun secretStorage_handlesKeyPermanentlyInvalidatedAndFailsFastWhenRetryOrResetFails() {
         val freshKey = SecureConfigStore.generateJvmTestKey()
         val attempts = AtomicInteger(0)
         val resets = AtomicInteger(0)
+        val map = LinkedHashMap<String, String>()
 
-        val result = AndroidMasterKeySupport.runWithRecovery(
+        val storage = AndroidMasterKeySupport.SecretStorage(
             keyProvider = { SecureConfigStore.generateJvmTestKey() },
-            recoverKey = {
+            keyResetter = {
                 resets.incrementAndGet()
                 freshKey
             },
-            onReset = {},
-        ) { key ->
-            if (attempts.incrementAndGet() == 1) {
-                throw KeyPermanentlyInvalidatedException()
-            }
-            assertSame(freshKey, key)
-            "ok"
-        }
-        assertEquals("ok", result)
+            reader = { map[it] },
+            writer = { k, v -> if (v == null) map.remove(k) else map[k] = v },
+            clearStore = { map.clear() },
+            encrypt = { k, plain, key ->
+                if (attempts.incrementAndGet() == 1) {
+                    throw KeyPermanentlyInvalidatedException()
+                }
+                assertSame(freshKey, key)
+                SecureConfigStore.encryptValue(plain, key, aad = "${SecureConfigStore.OSMAT_PACKAGE}:$k")
+            },
+            decrypt = { k, raw, key ->
+                SecureConfigStore.decryptValue(raw, key, aad = "${SecureConfigStore.OSMAT_PACKAGE}:$k")
+            },
+        )
+        storage.put("k", "ok")
+        assertEquals("ok", storage.get("k"))
         assertEquals(2, attempts.get())
         assertEquals(1, resets.get())
 
-        // Fail fast when regeneration itself throws
+        // Fail fast when regeneration itself throws (must not clear store)
         val failedRegenAttempts = AtomicInteger(0)
-        try {
-            AndroidMasterKeySupport.runWithRecovery(
-                keyProvider = { throw KeyStoreException("keystore corrupted") },
-                recoverKey = { throw ProviderException("hardware keystore unavailable") },
-                onReset = { fail("onReset must not run when regeneration fails") },
-            ) {
+        val cleared = AtomicInteger(0)
+        val failingRegen = AndroidMasterKeySupport.SecretStorage(
+            keyProvider = { throw KeyStoreException("keystore corrupted") },
+            keyResetter = { throw ProviderException("hardware keystore unavailable") },
+            reader = { null },
+            writer = { _, _ -> },
+            clearStore = { cleared.incrementAndGet() },
+            encrypt = { _, _, _ ->
                 failedRegenAttempts.incrementAndGet()
-            }
+                ""
+            },
+            decrypt = { _, _, _ -> "" },
+        )
+        try {
+            failingRegen.put("k", "v")
             fail("Expected ProviderException from failed regeneration")
         } catch (expected: ProviderException) {
             assertEquals("hardware keystore unavailable", expected.message)
         }
         assertEquals(0, failedRegenAttempts.get())
+        assertEquals(0, cleared.get())
 
         // Fail fast when the single retry throws (never loop)
         val retryAttempts = AtomicInteger(0)
         val retryResets = AtomicInteger(0)
-        try {
-            AndroidMasterKeySupport.runWithRecovery(
-                keyProvider = { freshKey },
-                recoverKey = {
-                    retryResets.incrementAndGet()
-                    freshKey
-                },
-                onReset = {},
-            ) {
+        val failingRetry = AndroidMasterKeySupport.SecretStorage(
+            keyProvider = { freshKey },
+            keyResetter = {
+                retryResets.incrementAndGet()
+                freshKey
+            },
+            reader = { null },
+            writer = { _, _ -> },
+            clearStore = {},
+            encrypt = { _, _, _ ->
                 retryAttempts.incrementAndGet()
                 throw InvalidKeyException("still invalid")
-            }
+            },
+            decrypt = { _, _, _ -> "" },
+        )
+        try {
+            failingRetry.put("k", "v")
             fail("Expected InvalidKeyException when single retry fails")
         } catch (expected: InvalidKeyException) {
             assertEquals("still invalid", expected.message)
         }
         assertEquals("Must attempt initial call plus exactly one retry", 2, retryAttempts.get())
         assertEquals("Must reset key at most once", 1, retryResets.get())
+    }
+
+    @Test
+    fun staleCorruptReadInterleavedWithConcurrentSave_preservesValidNewSecret() {
+        val currentKey = SecureConfigStore.generateJvmTestKey()
+        val wrongKey = SecureConfigStore.generateJvmTestKey()
+        val backingMap = LinkedHashMap<String, String>()
+        val storageDir = Files.createTempDirectory("osmat-stale-read-race").toFile()
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val readerThreadRef = AtomicReference<Thread?>(null)
+            var readEnteredDecrypt = CountDownLatch(1)
+            var allowDecryptToProceed = CountDownLatch(1)
+
+            val store = SecureConfigStore(
+                keyProvider = {
+                    if (Thread.currentThread() === readerThreadRef.get()) {
+                        readEnteredDecrypt.countDown()
+                        assertTrue("Timed out waiting for concurrent write", allowDecryptToProceed.await(5, TimeUnit.SECONDS))
+                    }
+                    currentKey
+                },
+                keyResetter = null,
+                backingMap = backingMap,
+                storageDir = storageDir,
+            )
+
+            // Case 1: Stale AEADBadTagException read interleaved with saveGatewayConfig()
+            backingMap["gateway_api_key"] = SecureConfigStore.encryptValue(
+                plaintext = "stale-secret",
+                key = wrongKey,
+                aad = "${SecureConfigStore.OSMAT_PACKAGE}:gateway_api_key",
+            )
+            val aeadReadFuture = executor.submit<String?> {
+                readerThreadRef.set(Thread.currentThread())
+                store.getSecret("gateway_api_key")
+            }
+            assertTrue("Reader must reach decrypt barrier", readEnteredDecrypt.await(5, TimeUnit.SECONDS))
+            val saved = store.saveGatewayConfig(apiKey = "sk-fresh-concurrent-123456")
+            assertEquals("sk-fresh-concurrent-123456", saved.apiKey)
+            allowDecryptToProceed.countDown()
+
+            assertNull("Stale corrupt read returns null", aeadReadFuture.get(5, TimeUnit.SECONDS))
+            assertEquals("Concurrent valid save must not be evicted by stale AEAD failure", "sk-fresh-concurrent-123456", store.getSecret("gateway_api_key"))
+            assertEquals("sk-fresh-concurrent-123456", store.getGatewayConfig().apiKey)
+
+            // Case 2: Stale IllegalArgumentException (malformed envelope) read interleaved with putSecret()
+            readEnteredDecrypt = CountDownLatch(1)
+            allowDecryptToProceed = CountDownLatch(1)
+            backingMap["malformed_race_key"] = "v1::malformed"
+            val malformedReadFuture = executor.submit<String?> {
+                readerThreadRef.set(Thread.currentThread())
+                store.getSecret("malformed_race_key")
+            }
+            assertTrue("Reader must reach decrypt barrier for malformed case", readEnteredDecrypt.await(5, TimeUnit.SECONDS))
+            store.putSecret("malformed_race_key", "fresh-after-malformed")
+            allowDecryptToProceed.countDown()
+
+            assertNull("Stale malformed read returns null", malformedReadFuture.get(5, TimeUnit.SECONDS))
+            assertEquals("Concurrent valid save must not be evicted by stale malformed read", "fresh-after-malformed", store.getSecret("malformed_race_key"))
+        } finally {
+            executor.shutdownNow()
+            storageDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun concurrentPutSecret_duringMasterKeyInvalidation_coalescesRecoveryAndPreservesBothWrites() {
+        val brokenKey: SecretKey = SecretKeySpec(byteArrayOf(1, 2, 3), "AES")
+        val freshKey = SecureConfigStore.generateJvmTestKey()
+        val backingMap = linkedMapOf("stale_key" to "v1:stale:data")
+        val storageDir = Files.createTempDirectory("osmat-concurrent-recovery").toFile()
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val activeKey = AtomicReference<SecretKey>(brokenKey)
+            val resetCount = AtomicInteger(0)
+            val bothSawBrokenKey = CyclicBarrier(2)
+
+            val store = SecureConfigStore(
+                keyProvider = {
+                    val key = activeKey.get()
+                    if (key === brokenKey) {
+                        bothSawBrokenKey.await(5, TimeUnit.SECONDS)
+                    }
+                    key
+                },
+                keyResetter = {
+                    resetCount.incrementAndGet()
+                    activeKey.set(freshKey)
+                    freshKey
+                },
+                backingMap = backingMap,
+                storageDir = storageDir,
+            )
+
+            val f1 = executor.submit { store.putSecret("key_a", "val_a") }
+            val f2 = executor.submit { store.putSecret("key_b", "val_b") }
+            f1.get(5, TimeUnit.SECONDS)
+            f2.get(5, TimeUnit.SECONDS)
+
+            assertEquals("Concurrent recoveries must coalesce into a single reset", 1, resetCount.get())
+            assertFalse("Stale pre-recovery entry must be cleared", backingMap.containsKey("stale_key"))
+            assertEquals("val_a", store.getSecret("key_a"))
+            assertEquals("val_b", store.getSecret("key_b"))
+        } finally {
+            executor.shutdownNow()
+            storageDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun inFlightPutWithStaleKey_racingConcurrentRecovery_reencryptsUnderFreshKeyAndPreservesBoth() {
+        val oldKey = SecureConfigStore.generateJvmTestKey()
+        val freshKey = SecureConfigStore.generateJvmTestKey()
+        val backingMap = LinkedHashMap<String, String>()
+        val storageDir = Files.createTempDirectory("osmat-inflight-stale-put").toFile()
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val threadARef = AtomicReference<Thread?>(null)
+            val threadAInKeyProvider = CountDownLatch(1)
+            val recoveryCompleted = CountDownLatch(1)
+            val resetCount = AtomicInteger(0)
+            val recovered = AtomicReference<SecretKey?>(null)
+
+            val store = SecureConfigStore(
+                keyProvider = {
+                    val current = recovered.get()
+                    if (current != null) return@SecureConfigStore current
+                    if (Thread.currentThread() === threadARef.get()) {
+                        threadAInKeyProvider.countDown()
+                        assertTrue("Timed out waiting for concurrent recovery", recoveryCompleted.await(5, TimeUnit.SECONDS))
+                        oldKey
+                    } else {
+                        throw UnrecoverableKeyException("master key lost")
+                    }
+                },
+                keyResetter = {
+                    resetCount.incrementAndGet()
+                    recovered.set(freshKey)
+                    freshKey
+                },
+                backingMap = backingMap,
+                storageDir = storageDir,
+            )
+
+            val f1 = executor.submit {
+                threadARef.set(Thread.currentThread())
+                store.putSecret("key_a", "val_a")
+            }
+            assertTrue("Thread A must capture pre-recovery epoch", threadAInKeyProvider.await(5, TimeUnit.SECONDS))
+
+            val f2 = executor.submit {
+                store.putSecret("key_b", "val_b")
+                recoveryCompleted.countDown()
+            }
+            f2.get(5, TimeUnit.SECONDS)
+            f1.get(5, TimeUnit.SECONDS)
+
+            assertEquals(1, resetCount.get())
+            assertEquals("val_b", store.getSecret("key_b"))
+            assertEquals("val_a", store.getSecret("key_a"))
+            // Verify key_a ciphertext in backingMap is actually encrypted with freshKey, not oldKey
+            val rawA = backingMap["key_a"]
+            assertNotNull(rawA)
+            assertEquals(
+                "val_a",
+                SecureConfigStore.decryptValue(rawA!!, freshKey, aad = "${SecureConfigStore.OSMAT_PACKAGE}:key_a"),
+            )
+        } finally {
+            executor.shutdownNow()
+            storageDir.deleteRecursively()
+        }
     }
 
     @Test

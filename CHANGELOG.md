@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复 Android `SecureConfigStore` 在系统 Keystore 主密钥（`osmat.aes256.config.v1`）失效或损坏时无恢复路径导致启动状态读取、配置读取与设置保存持续崩溃的问题：将主密钥加载、删除与 AES-256-GCM 生成抽离至 `AndroidMasterKeySupport`，在 `putSecret()` 捕获可恢复 Keystore 异常时清空缓存与加密偏好、删除并重建主密钥后单次重试（重建或重试失败立即快速抛错）；同步在 `getSecret()` 遇到 `AEADBadTagException` 或畸形密文包时即时驱逐损坏条目，并补充隔离 JVM 单元测试（`SecureConfigStoreKeystoreRecoveryTest`）。
+- 修复 Android `SecureConfigStore` 在系统 Keystore 主密钥（`osmat.aes256.config.v1`）失效或损坏时无恢复路径导致启动状态读取、配置读取与设置保存持续崩溃的问题：将主密钥加载、删除、AES-256-GCM 生成与并发一致的密文存储抽离至 `AndroidMasterKeySupport`，在 `putSecret()` 捕获可恢复 Keystore 异常时于共享锁内合并并发恢复、原子完成主密钥重建/加密偏好清理与新密文写入（重建或重试失败立即快速抛错）；同步在 `getSecret()` 遇到 `AEADBadTagException` 或畸形密文包时仅当底层密文仍等于失败快照才驱逐，`getGatewayConfig()`/`getAgentHubConfig()`/`saveAgentHubConfig()` 接入 `configLock`，并补充含可控屏障交错并发回归的隔离 JVM 单元测试（`SecureConfigStoreKeystoreRecoveryTest`）。
 
 ### 2026-12-25 · 工作区记忆与手机梦游
 
