@@ -305,6 +305,148 @@ class WorkOverlayGesturesAndDockTest {
     }
 
     @Test
+    fun `visible zero-inset IME clears stale bottom padding without dropping lifted window`() {
+        val visibleZeroInset = OsmatWorkOverlayView.resolveImeInsetAction(
+            panelTop = 800,
+            panelHeight = 1200,
+            safeTop = 100,
+            safeBottom = 2280,
+            windowY = 300,
+            windowHeight = 1200,
+            imeBottomInset = 0,
+            imeVisible = true,
+        )
+        assertEquals(300, visibleZeroInset.targetY)
+        assertEquals(0, visibleZeroInset.bottomPadding)
+
+        // When IME actually dismisses (imeVisible = false, imeBottomInset = 0), resting panelTop restores
+        val hiddenIme = OsmatWorkOverlayView.resolveImeInsetAction(
+            panelTop = 800,
+            panelHeight = 1200,
+            safeTop = 100,
+            safeBottom = 2280,
+            windowY = 300,
+            windowHeight = 1200,
+            imeBottomInset = 0,
+            imeVisible = false,
+        )
+        assertEquals(800, hiddenIme.targetY)
+        assertEquals(0, hiddenIme.bottomPadding)
+
+        // Active IME overlap still delegates to computeImeAdjustment
+        val landscapeOverlap = OsmatWorkOverlayView.resolveImeInsetAction(
+            panelTop = 200,
+            panelHeight = 800,
+            safeTop = 80,
+            safeBottom = 1000,
+            windowY = 200,
+            windowHeight = 800,
+            imeBottomInset = 300,
+            imeVisible = true,
+        )
+        assertEquals(80, landscapeOverlap.targetY)
+        assertEquals(180, landscapeOverlap.bottomPadding)
+    }
+
+    @Test
+    fun `rotation and drag release only request insets when expanded and attached`() {
+        assertTrue(OsmatWorkOverlayView.shouldRequestInsetsForDock(Dock.NONE, attachedToWindow = true))
+        assertFalse(OsmatWorkOverlayView.shouldRequestInsetsForDock(Dock.NONE, attachedToWindow = false))
+        assertFalse(OsmatWorkOverlayView.shouldRequestInsetsForDock(Dock.LEFT, attachedToWindow = true))
+        assertFalse(OsmatWorkOverlayView.shouldRequestInsetsForDock(Dock.RIGHT, attachedToWindow = true))
+    }
+
+    @Test
+    fun `horizontal drag while IME-lifted preserves resting panel top and vertical drag updates both within safe bounds`() {
+        // Horizontal drag with slight vertical tremor within slop while lifted (windowY = 300, resting panelTop = 800)
+        val horizontalWhileLifted = OsmatWorkOverlayView.resolveDragCoordinates(
+            startWindowX = 150,
+            startWindowY = 300,
+            startPanelTop = 800,
+            dx = 120,
+            dy = 10,
+            slop = 16,
+            panelWidth = 780,
+            panelHeight = 1200,
+            safeLeft = 0,
+            safeTop = 100,
+            safeRight = 1080,
+            safeBottom = 2280,
+        )
+        assertEquals(270, horizontalWhileLifted.panelLeft)
+        assertEquals(800, horizontalWhileLifted.panelTop)
+        assertEquals(300, horizontalWhileLifted.windowY)
+
+        // Intentional vertical drag while lifted updates both coordinates cleanly within safeBounds
+        val verticalWhileLifted = OsmatWorkOverlayView.resolveDragCoordinates(
+            startWindowX = 150,
+            startWindowY = 300,
+            startPanelTop = 800,
+            dx = 40,
+            dy = -120,
+            slop = 16,
+            panelWidth = 780,
+            panelHeight = 1200,
+            safeLeft = 0,
+            safeTop = 100,
+            safeRight = 1080,
+            safeBottom = 2280,
+        )
+        assertEquals(190, verticalWhileLifted.panelLeft)
+        assertEquals(180, verticalWhileLifted.panelTop)
+        assertEquals(180, verticalWhileLifted.windowY)
+
+        // Vertical drag past top/bottom bounds clamps cleanly inside safeBounds
+        val clampedTopDrag = OsmatWorkOverlayView.resolveDragCoordinates(
+            startWindowX = 150,
+            startWindowY = 300,
+            startPanelTop = 800,
+            dx = -500,
+            dy = -500,
+            slop = 16,
+            panelWidth = 780,
+            panelHeight = 1200,
+            safeLeft = 0,
+            safeTop = 100,
+            safeRight = 1080,
+            safeBottom = 2280,
+        )
+        assertEquals(0, clampedTopDrag.panelLeft)
+        assertEquals(100, clampedTopDrag.panelTop)
+        assertEquals(100, clampedTopDrag.windowY)
+
+        // Non-lifted drag updates both coordinates together including small vertical offsets
+        val restingDrag = OsmatWorkOverlayView.resolveDragCoordinates(
+            startWindowX = 150,
+            startWindowY = 800,
+            startPanelTop = 800,
+            dx = 60,
+            dy = 12,
+            slop = 16,
+            panelWidth = 780,
+            panelHeight = 1200,
+            safeLeft = 0,
+            safeTop = 100,
+            safeRight = 1080,
+            safeBottom = 2280,
+        )
+        assertEquals(210, restingDrag.panelLeft)
+        assertEquals(812, restingDrag.panelTop)
+        assertEquals(812, restingDrag.windowY)
+    }
+
+    @Test
+    fun `keyboard dismissal helper clears focus, hides IME, and resets bottom padding in order`() {
+        val steps = mutableListOf<String>()
+        OsmatWorkOverlayView.runDismissImeAndResetPadding(
+            clearFocus = { steps.add("clearFocus") },
+            hideSoftInput = { steps.add("hideSoftInput") },
+            resetPadding = { steps.add("resetPadding") },
+        )
+        assertEquals(listOf("clearFocus", "hideSoftInput", "resetPadding"), steps)
+    }
+
+    @Test
     fun `file chooser hidden blocks reopening overlay while preserving dock edge normalization`() {
         OsmatWorkOverlayManager.setFileChooserHidden(false)
         assertFalse(OsmatWorkOverlayManager.isOverlayHiddenNow())
