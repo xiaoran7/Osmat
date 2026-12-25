@@ -124,7 +124,7 @@ export function buildSignedGoogleJwtAssertion(sa: {
   return `${signingInput}.${signature}`;
 }
 
-type FcmPushType = 'reply' | 'approval' | 'cancel_approval' | 'test' | 'alert';
+type FcmPushType = 'reply' | 'approval' | 'cancel_approval' | 'error' | 'test' | 'alert';
 
 function buildDeterministicEventId(params: {
   type: Exclude<FcmPushType, 'test'>;

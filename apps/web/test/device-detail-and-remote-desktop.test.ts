@@ -80,6 +80,7 @@ describe('Zero-Config Runner-Tunneled Remote Control & Device Detail Sheet', () 
       closeDeviceDetail: () => {},
       openRemoteDesktop: () => {},
       closeRemoteDesktop: () => {},
+      dismissAllOverlays: () => {},
     };
 
     const html = renderToStaticMarkup(
@@ -362,7 +363,7 @@ describe('Zero-Config Runner-Tunneled Remote Control & Device Detail Sheet', () 
 
     const stubStore: RemoteDesktopStore = {
       detailTarget: null, activeDesktopTarget: null,
-      openDeviceDetail: () => {}, closeDeviceDetail: () => {}, openRemoteDesktop: () => {}, closeRemoteDesktop: () => {},
+      openDeviceDetail: () => {}, closeDeviceDetail: () => {}, openRemoteDesktop: () => {}, closeRemoteDesktop: () => {}, dismissAllOverlays: () => {},
     };
     const offlineHtml = renderToStaticMarkup(createElement(DeviceDetailSheet, {
       target: { deviceKey: 'runner-remote-99', deviceName: 'Demo-Workstation', disambiguator: 'ote-99', runnerId: 'runner-remote-99', online: false, runningTaskCount: 0 },

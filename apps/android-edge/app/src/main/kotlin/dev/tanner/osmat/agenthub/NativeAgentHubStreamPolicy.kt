@@ -166,6 +166,7 @@ object NativeAgentHubStreamPolicy {
         statusCode: Int,
         retryAfterHeader: String?,
         nowEpochMs: Long = System.currentTimeMillis(),
+        maxRetryAfterMs: Long = MAX_BACKGROUND_RETRY_AFTER_MS,
     ): UpstreamHttpDirective = when {
         statusCode == 401 || statusCode == 403 -> {
             UpstreamHttpDirective.PauseAuth
@@ -181,7 +182,7 @@ object NativeAgentHubStreamPolicy {
                 parseRetryAfterMs(
                     retryAfterHeader = retryAfterHeader,
                     minMs = MIN_RETRY_AFTER_MS,
-                    maxMs = MAX_BACKGROUND_RETRY_AFTER_MS,
+                    maxMs = maxRetryAfterMs,
                     nowEpochMs = nowEpochMs,
                 )
             } else {

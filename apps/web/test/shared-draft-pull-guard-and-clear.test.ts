@@ -455,11 +455,15 @@ describe('Shared draft pull guard & clear cleanup regressions', () => {
     });
     expect(isInputActiveRef.current()).toBe(false);
 
-    // Non-empty text selection
-    textareaRef.current = { selectionStart: 0, selectionEnd: 5 };
+    // Focused textarea with collapsed caret is active; blurred textarea with retained selection is not
+    const prevDocument = (globalThis as { document?: unknown }).document;
+    const focusedEl = { selectionStart: 5, selectionEnd: 5 };
+    textareaRef.current = focusedEl;
+    (globalThis as { document?: unknown }).document = { activeElement: focusedEl };
     expect(isInputActiveRef.current()).toBe(true);
-    textareaRef.current = { selectionStart: 5, selectionEnd: 5 };
+    textareaRef.current = { selectionStart: 0, selectionEnd: 5 };
     expect(isInputActiveRef.current()).toBe(false);
+    (globalThis as { document?: unknown }).document = prevDocument;
 
     // Unmount resets predicate safely
     unmountHarness(harness);

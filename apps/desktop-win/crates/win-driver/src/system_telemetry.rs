@@ -37,7 +37,7 @@ pub struct DevicePowerTelemetry {
 #[serde(rename_all = "camelCase")]
 pub struct DeviceCpuTelemetry {
     pub model: String,
-    pub logical_cores: usize,
+    pub logical_cores: Option<usize>,
     pub usage_pct: Option<f64>,
 }
 
@@ -402,8 +402,15 @@ const BLOCKED_PUBLIC_RELAY_SUFFIXES: &[&str] = &[
 ];
 
 pub fn sanitize_openuu_endpoint_url(raw: Option<&str>) -> Option<String> {
-    let trimmed = raw?.trim();
-    if trimmed.is_empty() || trimmed.len() > 256 {
+    let raw = raw?;
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.chars().any(char::is_whitespace)
+    {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -555,9 +562,7 @@ pub fn collect_system_snapshot() -> DeviceSystemSnapshot {
         "ProcessorNameString",
     )
     .unwrap_or_else(|| "Windows Processor".to_string());
-    let logical_cores = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    let logical_cores = thread::available_parallelism().ok().map(|n| n.get());
     let usage_pct = sample_cpu_usage_pct();
     let memory = sample_memory();
     let disk = sample_disk();
@@ -602,7 +607,7 @@ mod tests {
         assert!(snap.ok);
         assert_eq!(snap.os_name, "Windows");
         assert!(!snap.hostname.is_empty());
-        assert!(snap.cpu.logical_cores >= 1);
+        assert!(snap.cpu.logical_cores.is_some_and(|n| n >= 1));
         if let Some(pct) = snap.cpu.usage_pct {
             assert!((0.0..=100.0).contains(&pct));
         }
@@ -612,12 +617,13 @@ mod tests {
 
     #[test]
     fn nullable_metrics_serialize_as_json_null() {
-        let cpu = DeviceCpuTelemetry { model: "Test CPU".to_string(), logical_cores: 4, usage_pct: None };
+        let cpu = DeviceCpuTelemetry { model: "Test CPU".to_string(), logical_cores: None, usage_pct: None };
         let mem = DeviceMemoryTelemetry { total_bytes: None, available_bytes: None, used_bytes: None, used_pct: None };
         let disk = DeviceDiskTelemetry { mount: "C:\\".to_string(), total_bytes: None, free_bytes: None, used_bytes: None, used_pct: None };
         let cpu_json: serde_json::Value = serde_json::to_value(&cpu).unwrap();
         let mem_json: serde_json::Value = serde_json::to_value(&mem).unwrap();
         let disk_json: serde_json::Value = serde_json::to_value(&disk).unwrap();
+        assert!(cpu_json.get("logicalCores").is_some_and(|v| v.is_null()));
         assert!(cpu_json.get("usagePct").is_some_and(|v| v.is_null()));
         assert!(mem_json.get("totalBytes").is_some_and(|v| v.is_null()));
         assert!(mem_json.get("usedPct").is_some_and(|v| v.is_null()));
@@ -685,6 +691,12 @@ mod tests {
             "http://token@100.64.0.42:3340",
             "file:///C:/Windows/System32",
             "http://[::1",
+            "https://relay.1kb.ren\t/api",
+            "https://1kb.\tren/",
+            "https://openuu.org\r\n/coord",
+            "https://coord.example.com/a b",
+            "https://coord.example.com/\x00",
+            "https://coord.example.com/\x7f",
         ] {
             assert_eq!(sanitize_openuu_endpoint_url(Some(blocked)), None, "should reject {blocked}");
         }
