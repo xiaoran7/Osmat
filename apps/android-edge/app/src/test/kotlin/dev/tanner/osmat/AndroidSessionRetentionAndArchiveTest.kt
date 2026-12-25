@@ -13,6 +13,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedReader
@@ -124,8 +125,9 @@ class AndroidSessionRetentionAndArchiveTest {
             )
             assertPinnedSurvive("appendStructuredMessages")
 
-            // 3. patchSessionMetadata creating a new session past 50
-            store.patchSessionMetadata(sessionId = "new-patch", title = "Patched New")
+            // 3. patchSessionMetadata on an existing session at cap
+            val patched = store.patchSessionMetadata(sessionId = "act-46", title = "Patched Existing")
+            assertNotNull(patched)
             assertPinnedSurvive("patchSessionMetadata")
 
             // 4. truncateSession on an existing active session at cap
@@ -152,7 +154,7 @@ class AndroidSessionRetentionAndArchiveTest {
             store.upsertSession(record("old-chat", updatedAt = oldTs))
             store.upsertSession(record("newer-chat", updatedAt = newerTs))
 
-            val archived = store.patchSessionMetadata("old-chat", archived = true)
+            val archived = requireNotNull(store.patchSessionMetadata("old-chat", archived = true))
             assertTrue(archived.archived)
             assertEquals(oldTs, archived.updatedAt)
 
@@ -161,12 +163,12 @@ class AndroidSessionRetentionAndArchiveTest {
             assertEquals(listOf("newer-chat", "old-chat"), listAfterArchive.map { it.id })
 
             // Unarchiving refreshes updatedAt
-            val unarchived = store.patchSessionMetadata("old-chat", archived = false)
+            val unarchived = requireNotNull(store.patchSessionMetadata("old-chat", archived = false))
             assertFalse(unarchived.archived)
             assertTrue(unarchived.updatedAt > newerTs)
 
             // Non-archive metadata patch refreshes updatedAt
-            val renamed = store.patchSessionMetadata("newer-chat", title = "Renamed")
+            val renamed = requireNotNull(store.patchSessionMetadata("newer-chat", title = "Renamed"))
             assertEquals("Renamed", renamed.title)
             assertTrue(renamed.updatedAt >= unarchived.updatedAt)
         } finally {
@@ -280,6 +282,90 @@ class AndroidSessionRetentionAndArchiveTest {
             }
         } finally {
             tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun patchMissingOrDeletedSessionReturnsNullAndLoopbackReturns404WithoutResurrection() {
+        val tempRoot = Files.createTempDirectory("osmat-patch-404-").toFile()
+        val key = SecureConfigStore.generateJvmTestKey()
+        val storeDir = File(tempRoot, "store")
+        val store = SecureConfigStore(key, storageDir = storeDir)
+        try {
+            val active = record("sess-keep", updatedAt = 1_000L)
+            val doomed = record("sess-delete", updatedAt = 2_000L)
+            store.upsertSession(active)
+            store.upsertSession(doomed)
+
+            // Pure helper returns null for unknown ID
+            assertNull(SessionStoreSupport.patchMetadataInList(listOf(active), "unknown-id", title = "Ghost"))
+
+            // Store patch returns null for unknown ID and writes nothing
+            assertNull(store.patchSessionMetadata("unknown-id", title = "Ghost", effort = "high"))
+            assertNull(store.getSession("unknown-id"))
+
+            // Delete session then attempt late store patch
+            assertTrue(store.deleteSession("sess-delete"))
+            assertNull(store.patchSessionMetadata("sess-delete", modelId = "gpt-5.4", effort = "high"))
+            assertNull(store.getSession("sess-delete"))
+
+            LoopbackControlServer(
+                requestedPort = 0,
+                assetLoader = { null },
+                configStore = store,
+                posixShell = EmbeddedPosixShell(workspaceRoot = File(tempRoot, "ws")),
+                authToken = "tok-patch",
+            ).use { server ->
+                val port = server.start()
+
+                // Late PATCH on deleted session returns 404 session_not_found
+                val (deletedCode, deletedBody) = rawPatch(port, "/v1/sessions/sess-delete", "tok-patch", """{"title":"Resurrected","effort":"high"}""")
+                assertEquals(404, deletedCode)
+                assertEquals("""{"ok":false,"error":"session_not_found"}""", deletedBody)
+
+                // PATCH on unknown session also returns 404 session_not_found
+                val (unknownCode, unknownBody) = rawPatch(port, "/v1/sessions/no-such-session", "tok-patch", """{"modelId":"gpt-5.4"}""")
+                assertEquals(404, unknownCode)
+                assertEquals("""{"ok":false,"error":"session_not_found"}""", unknownBody)
+
+                // PATCH on existing session succeeds with 200
+                val (okCode, okBody) = rawPatch(port, "/v1/sessions/sess-keep", "tok-patch", """{"title":"Still Alive"}""")
+                assertEquals(200, okCode)
+                val patchedObj = json.parseToJsonElement(okBody).jsonObject["session"]!!.jsonObject
+                assertEquals("Still Alive", patchedObj["title"]?.jsonPrimitive?.content)
+            }
+
+            // Reopen from disk to confirm no phantom session was persisted
+            val reopened = SecureConfigStore(key, storageDir = storeDir)
+            assertEquals(listOf("sess-keep"), reopened.listSessions().map { it.id })
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    private fun rawPatch(port: Int, path: String, token: String, jsonBody: String): Pair<Int, String> {
+        Socket("127.0.0.1", port).use { sock ->
+            sock.soTimeout = 5_000
+            val bytes = jsonBody.toByteArray(StandardCharsets.UTF_8)
+            val req = "PATCH $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Osmat-Token: $token\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+            sock.getOutputStream().write(req.toByteArray(StandardCharsets.UTF_8))
+            sock.getOutputStream().write(bytes)
+            sock.getOutputStream().flush()
+            val reader = BufferedReader(InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8))
+            val statusLine = reader.readLine() ?: return 0 to ""
+            val code = statusLine.split(" ").getOrNull(1)?.toIntOrNull() ?: 0
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+            }
+            val sb = StringBuilder()
+            val buf = CharArray(2048)
+            while (true) {
+                val n = reader.read(buf)
+                if (n < 0) break
+                sb.append(buf, 0, n)
+            }
+            return code to sb.toString()
         }
     }
 

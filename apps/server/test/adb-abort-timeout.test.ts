@@ -5,9 +5,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   execAdbFile,
   listConnectedAdbDevicesFast,
+  redactAdbSerial,
   type AdbCommandRunner,
   type AdbExecInvocation,
 } from '../src/android-apk-inspector.js';
+import { createLocalPhoneExecutorAdapter } from '../src/cross-device-local-phone-adapter.js';
 import {
   createAdbPhoneHandlers,
   resolveOnlineAdbSerial,
@@ -336,5 +338,83 @@ if (!existsSync(marker)) {
     expect(await resolveOnlineAdbSerial({ adbRunner: legacyRunner, signal: ac.signal })).toBeNull();
     const directRes = await runAdbCommand(['devices'], { adbRunner: legacyRunner, signal: ac.signal });
     expect(directRes).toMatchObject({ exitCode: 130, aborted: true, timedOut: false, stderr: 'Command aborted' });
+  });
+
+  it('does not cache empty device lists when adb devices exits non-zero', async () => {
+    if (process.platform === 'win32') return;
+    const dir = makeTmpDir('osmat-adb-nonzero-');
+    const markerFile = join(dir, 'failed-once.txt');
+    const jsPath = join(dir, 'fake-adb-nonzero.mjs');
+    writeFileSync(
+      jsPath,
+      `import { existsSync, writeFileSync } from 'node:fs';
+const marker = ${JSON.stringify(markerFile)};
+if (!existsSync(marker)) {
+  writeFileSync(marker, '1');
+  console.error('adb server offline');
+  process.exit(1);
+}
+console.log('List of devices attached\\nRECOVERED-SERIAL\\tdevice');
+process.exit(0);
+`,
+      'utf8',
+    );
+    const shPath = join(dir, 'fake-adb-nonzero.sh');
+    writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${jsPath}" "$@"\n`, 'utf8');
+    chmodSync(shPath, 0o755);
+
+    const first = await listConnectedAdbDevicesFast({ adbBinPath: shPath });
+    expect(first).toEqual([]);
+
+    const second = await listConnectedAdbDevicesFast({ adbBinPath: shPath });
+    expect(second).toEqual([{ serial: 'RECOVERED-SERIAL', state: 'device' }]);
+  });
+
+  it('redacts raw USB serial in statusBanner and media detail and forwards per-request AbortSignal from LocalPhoneExecutorAdapter', async () => {
+    const rawSerial = 'RAW_USB_SERIAL_987654';
+    const expectedRedacted = redactAdbSerial(rawSerial);
+    const seenSignals: Array<AbortSignal | undefined> = [];
+
+    const adbRunner: AdbCommandRunner = async (inv) => {
+      seenSignals.push(inv.signal);
+      const joined = inv.args.join(' ');
+      if (joined === 'devices') {
+        return { exitCode: 0, stdout: `List of devices attached\n${rawSerial}\tdevice\n`, stderr: '' };
+      }
+      if (joined.includes('uiautomator dump')) {
+        return {
+          exitCode: 0,
+          stdout: '<hierarchy><node text="Home" class="android.widget.Button" package="com.demo" clickable="true" enabled="true" bounds="[0,0][100,100]" /></hierarchy>',
+          stderr: '',
+        };
+      }
+      return { exitCode: 0, stdout: 'state=PlaybackState {state=3}', stderr: '' };
+    };
+
+    const adapter = createLocalPhoneExecutorAdapter({ adbRunner });
+    const liveAc = new AbortController();
+    expect(await adapter.isAvailable({ signal: liveAc.signal })).toBe(true);
+
+    const obs = await adapter.invoke('observe', {}, { signal: liveAc.signal });
+    expect(obs.ok).toBe(true);
+    const obsData = obs.data as { statusBanner?: string };
+    expect(obsData.statusBanner).toContain(expectedRedacted);
+    expect(obsData.statusBanner).not.toContain(rawSerial);
+
+    const media = await adapter.invoke('media', { mediaAction: 'status' }, { signal: liveAc.signal });
+    expect(media.ok).toBe(true);
+    const mediaData = media.data as { detail?: string };
+    expect(mediaData.detail).toContain(expectedRedacted);
+    expect(mediaData.detail).not.toContain(rawSerial);
+    expect(seenSignals.every((s) => s === liveAc.signal)).toBe(true);
+
+    // Pre-aborted call executes zero additional ADB commands
+    const callsBeforeAbort = seenSignals.length;
+    const abortedAc = new AbortController();
+    abortedAc.abort();
+    expect(await adapter.isAvailable({ signal: abortedAc.signal })).toBe(false);
+    const abortedInvoke = await adapter.invoke('observe', {}, { signal: abortedAc.signal });
+    expect(abortedInvoke).toMatchObject({ ok: false, code: 'CLIENT_ABORTED', status: 499 });
+    expect(seenSignals).toHaveLength(callsBeforeAbort);
   });
 });

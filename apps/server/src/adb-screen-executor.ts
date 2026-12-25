@@ -18,6 +18,7 @@ import type {
 import {
   execAdbFile,
   listConnectedAdbDevicesFast,
+  redactAdbSerial,
   type AdbCommandRunner,
   type AdbExecResult,
 } from './android-apk-inspector.js';
@@ -238,24 +239,32 @@ export function createAdbPhoneHandlers(opts: AdbExecutorOptions = {}) {
     ...extra,
   });
 
+  const withCallSignal = (signal?: AbortSignal): AdbExecutorOptions => {
+    if (!signal) return opts;
+    if (!opts.signal) return { ...opts, signal };
+    return { ...opts, signal: AbortSignal.any([opts.signal, signal]) };
+  };
+
   return {
     async phoneScreenLaunch(params: {
       packageName: string;
       displayMode?: 'main_screen' | 'virtual_display';
+      signal?: AbortSignal;
     }): Promise<PhoneScreenLaunchResult | Record<string, unknown>> {
+      const callOpts = withCallSignal(params.signal);
       const displayMode = params.displayMode === 'main_screen' ? 'main_screen' : 'virtual_display';
-      if (opts.signal?.aborted) return abortedResult({ packageName: params.packageName, displayMode, status: 'aborted' });
-      const serial = await resolveOnlineAdbSerial(opts);
-      if (opts.signal?.aborted) return abortedResult({ packageName: params.packageName, displayMode, status: 'aborted' });
+      if (callOpts.signal?.aborted) return abortedResult({ packageName: params.packageName, displayMode, status: 'aborted' });
+      const serial = await resolveOnlineAdbSerial(callOpts);
+      if (callOpts.signal?.aborted) return abortedResult({ packageName: params.packageName, displayMode, status: 'aborted' });
       if (!serial) return noDevice({ packageName: params.packageName, displayMode });
       if (!PKG_NAME_RE.test(params.packageName)) {
         return { ok: false, packageName: params.packageName, displayMode, status: 'invalid_package', hint: 'Invalid Android package name.' };
       }
       const res = await runAdbCommand(
         ['-s', serial, 'shell', 'monkey', '-p', params.packageName, '-c', 'android.intent.category.LAUNCHER', '1'],
-        opts,
+        callOpts,
       );
-      if (res.aborted || opts.signal?.aborted) {
+      if (res.aborted || callOpts.signal?.aborted) {
         return abortedResult({ packageName: params.packageName, displayMode: 'main_screen', displayId: 0, status: 'aborted' });
       }
       return {
@@ -271,17 +280,19 @@ export function createAdbPhoneHandlers(opts: AdbExecutorOptions = {}) {
     async phoneScreenObserve(params: {
       displayId?: number;
       includeScreenshot?: boolean;
+      signal?: AbortSignal;
     }): Promise<PhoneScreenObserveResult | Record<string, unknown>> {
-      if (opts.signal?.aborted) return abortedResult({ displayId: params.displayId ?? 0 });
-      const serial = await resolveOnlineAdbSerial(opts);
-      if (opts.signal?.aborted) return abortedResult({ displayId: params.displayId ?? 0 });
+      const callOpts = withCallSignal(params.signal);
+      if (callOpts.signal?.aborted) return abortedResult({ displayId: params.displayId ?? 0 });
+      const serial = await resolveOnlineAdbSerial(callOpts);
+      if (callOpts.signal?.aborted) return abortedResult({ displayId: params.displayId ?? 0 });
       if (!serial) return noDevice({ displayId: params.displayId ?? 0 });
 
       const dump = await runAdbCommand(
         ['-s', serial, 'shell', 'rm -f /data/local/tmp/osmat_ui.xml && uiautomator dump /data/local/tmp/osmat_ui.xml >/dev/null 2>&1 && cat /data/local/tmp/osmat_ui.xml'],
-        opts,
+        callOpts,
       );
-      if (dump.aborted || opts.signal?.aborted) return abortedResult({ displayId: params.displayId ?? 0 });
+      if (dump.aborted || callOpts.signal?.aborted) return abortedResult({ displayId: params.displayId ?? 0 });
       if (dump.exitCode !== 0 || !dump.stdout.includes('<hierarchy')) {
         return {
           ok: false,
@@ -302,11 +313,12 @@ export function createAdbPhoneHandlers(opts: AdbExecutorOptions = {}) {
         foregroundPackage: parsed.foregroundPackage,
         elements,
         cashierDetected: parsed.cashierDetected,
-        statusBanner: `Observed ${elements.length} UI element(s) on ${serial}`,
+        statusBanner: `Observed ${elements.length} UI element(s) on ${redactAdbSerial(serial)}`,
       };
     },
 
-    async phoneScreenAct(params: { actions: string[]; displayId?: number }): Promise<PhoneScreenActResult> {
+    async phoneScreenAct(params: { actions: string[]; displayId?: number; signal?: AbortSignal }): Promise<PhoneScreenActResult> {
+      const callOpts = withCallSignal(params.signal);
       if (params.actions.some((a) => CASHIER_RE.test(a)) || lastCashierDetected) {
         return {
           ok: false,
@@ -316,14 +328,14 @@ export function createAdbPhoneHandlers(opts: AdbExecutorOptions = {}) {
           hint: 'CashierHardFence triggered: payment/checkout screen blocked and handed off to physical main screen.',
         };
       }
-      if (opts.signal?.aborted) return abortedResult({ executedActions: [] });
-      const serial = await resolveOnlineAdbSerial(opts);
-      if (opts.signal?.aborted) return abortedResult({ executedActions: [] });
+      if (callOpts.signal?.aborted) return abortedResult({ executedActions: [] });
+      const serial = await resolveOnlineAdbSerial(callOpts);
+      if (callOpts.signal?.aborted) return abortedResult({ executedActions: [] });
       if (!serial) return noDevice({ executedActions: [] });
 
       const executed: string[] = [];
       for (const rawAct of params.actions) {
-        if (opts.signal?.aborted) return abortedResult({ executedActions: executed });
+        if (callOpts.signal?.aborted) return abortedResult({ executedActions: executed });
         const cleanAct = rawAct.replace(/[\r\n\0]+/g, ' ').trim();
         if (!cleanAct) continue;
 
@@ -365,7 +377,7 @@ export function createAdbPhoneHandlers(opts: AdbExecutorOptions = {}) {
           return { ok: false, recoverable: true, code: 'EXECUTION_FAILED', executedActions: executed, hint: `Unsupported action syntax: "${cleanAct}".` };
         }
 
-        const stepRes = await runAdbCommand(['-s', serial, 'shell', ...shellArgs], opts);
+        const stepRes = await runAdbCommand(['-s', serial, 'shell', ...shellArgs], callOpts);
         if (stepRes.aborted) {
           return abortedResult({ executedActions: executed });
         }
@@ -380,15 +392,17 @@ export function createAdbPhoneHandlers(opts: AdbExecutorOptions = {}) {
 
     async androidMediaControl(params: {
       action: AndroidMediaControlAction;
+      signal?: AbortSignal;
     }): Promise<AndroidMediaControlResult | Record<string, unknown>> {
-      if (opts.signal?.aborted) return abortedResult({ action: params.action, detail: 'Command aborted' });
-      const serial = await resolveOnlineAdbSerial(opts);
-      if (opts.signal?.aborted) return abortedResult({ action: params.action, detail: 'Command aborted' });
+      const callOpts = withCallSignal(params.signal);
+      if (callOpts.signal?.aborted) return abortedResult({ action: params.action, detail: 'Command aborted' });
+      const serial = await resolveOnlineAdbSerial(callOpts);
+      if (callOpts.signal?.aborted) return abortedResult({ action: params.action, detail: 'Command aborted' });
       if (!serial) return noDevice({ action: params.action });
 
       if (params.action === 'status') {
-        const res = await runAdbCommand(['-s', serial, 'shell', 'dumpsys', 'media_session'], opts);
-        if (res.aborted || opts.signal?.aborted) {
+        const res = await runAdbCommand(['-s', serial, 'shell', 'dumpsys', 'media_session'], callOpts);
+        if (res.aborted || callOpts.signal?.aborted) {
           return abortedResult({ action: 'status', detail: 'Command aborted' });
         }
         const playing = /state=PlaybackState\s*\{state=3\b/.test(res.stdout);
@@ -398,7 +412,7 @@ export function createAdbPhoneHandlers(opts: AdbExecutorOptions = {}) {
           action: 'status',
           playing,
           ...(descMatch ? { trackTitle: descMatch[1]!.trim().slice(0, 120) } : {}),
-          detail: `Queried media_session over ADB (${serial})`,
+          detail: `Queried media_session over ADB (${redactAdbSerial(serial)})`,
         };
       }
 
@@ -413,14 +427,14 @@ export function createAdbPhoneHandlers(opts: AdbExecutorOptions = {}) {
                 ? ['input', 'keyevent', '24']
                 : ['input', 'keyevent', '25'];
 
-      const res = await runAdbCommand(['-s', serial, 'shell', ...cmdArgs], opts);
-      if (res.aborted || opts.signal?.aborted) {
+      const res = await runAdbCommand(['-s', serial, 'shell', ...cmdArgs], callOpts);
+      if (res.aborted || callOpts.signal?.aborted) {
         return abortedResult({ action: params.action, detail: 'Command aborted' });
       }
       return {
         ok: res.exitCode === 0,
         action: params.action,
-        detail: res.exitCode === 0 ? `Dispatched ${params.action} on ${serial}` : res.stderr.trim(),
+        detail: res.exitCode === 0 ? `Dispatched ${params.action} on ${redactAdbSerial(serial)}` : res.stderr.trim(),
       };
     },
   };
