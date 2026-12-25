@@ -216,6 +216,23 @@ function defaultPhoneActHint(code: string): string {
   }
 }
 
+function normalizeMobileToolOutcome(
+  res: { ok?: unknown; recoverable?: unknown },
+  extra?: { guardTriggered?: string; images?: WireImageAttachment[] },
+): ToolDispatchOutcome {
+  const meta = {
+    ...(extra?.guardTriggered ? { guardTriggered: extra.guardTriggered } : {}),
+    ...(extra?.images ? { images: extra.images } : {}),
+  };
+  const content = JSON.stringify(res);
+  if (res.ok === false) {
+    return res.recoverable === true
+      ? { toolStatus: 'completed', isError: false, recoverable: true, ...meta, content }
+      : { toolStatus: 'failed', isError: true, ...meta, content };
+  }
+  return { toolStatus: 'completed', isError: false, ...meta, content };
+}
+
 function stripHtmlToReadableText(rawHtml: string): string {
   return rawHtml
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
@@ -548,9 +565,7 @@ export async function dispatchExtendedProductionTool(params: {
     const packageName = String(input.packageName ?? '').trim();
     const displayMode = input.displayMode === 'main_screen' ? 'main_screen' : 'virtual_display';
     if (hostHandlers?.phoneScreenLaunch) {
-      const res = await hostHandlers.phoneScreenLaunch({ packageName, displayMode });
-      const ok = res.ok !== false;
-      return { toolStatus: ok ? 'completed' : 'failed', isError: !ok, content: JSON.stringify(res) };
+      return normalizeMobileToolOutcome(await hostHandlers.phoneScreenLaunch({ packageName, displayMode }));
     }
     return {
       toolStatus: 'completed',
@@ -587,13 +602,7 @@ export async function dispatchExtendedProductionTool(params: {
           images = [{ mediaType, dataBase64: b64, name: `phone-screen.${screenshotExtForMime(mediaType)}` }];
         }
       }
-      return {
-        toolStatus: 'completed',
-        isError: false,
-        ...(guardTriggered ? { guardTriggered } : {}),
-        ...(images ? { images } : {}),
-        content: JSON.stringify(rawRes),
-      };
+      return normalizeMobileToolOutcome(rawRes, { guardTriggered, images });
     }
     return {
       toolStatus: 'completed',
@@ -626,7 +635,7 @@ export async function dispatchExtendedProductionTool(params: {
 
     if (hostHandlers?.phoneScreenAct) {
       const res = await hostHandlers.phoneScreenAct({ actions, displayId });
-      const code = String(res.code ?? (res.ok ? 'OK' : 'EXECUTION_FAILED'));
+      const code = String(res.code ?? (res.ok !== false ? 'OK' : 'EXECUTION_FAILED'));
 
       if (code === 'CASHIER_HARD_FENCE_BLOCKED' || res.cashierBlocked === true) {
         const reason =
@@ -642,16 +651,11 @@ export async function dispatchExtendedProductionTool(params: {
         };
       }
 
-      if (!res.ok && (res.recoverable === true || RECOVERABLE_PHONE_ACT_CODES.has(code))) {
-        return {
-          toolStatus: 'completed',
-          isError: false,
-          recoverable: true,
-          content: JSON.stringify({ ...res, ok: false, recoverable: true, code, hint: res.hint ?? defaultPhoneActHint(code) }),
-        };
-      }
-
-      return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(res) };
+      const payload =
+        res.ok === false && (res.recoverable === true || RECOVERABLE_PHONE_ACT_CODES.has(code))
+          ? { ...res, ok: false, recoverable: true, code, hint: res.hint ?? defaultPhoneActHint(code) }
+          : res;
+      return normalizeMobileToolOutcome(payload);
     }
 
     return {

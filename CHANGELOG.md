@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 统一 `@osmat/harness` 移动端工具结果映射（`packages/harness/src/production-tools.ts`）：新增同构辅助函数 `normalizeMobileToolOutcome`，将 `phone_screen_observe`、`phone_screen_launch` 与 `phone_screen_act` 的宿主返回统一规范为 `ToolDispatchOutcome`——硬失败（`ok: false` 且非 `recoverable: true`）返回 `toolStatus: "failed"` 与 `isError: true` 并纳入压缩错误摘要 `extractVerificationOrErrorDigest`，可恢复失败（如 `NO_ADB_DEVICE`、`UI_DUMP_FAILED`、`ABORTED`）透传 `recoverable: true` 避免连续重试触发 `repeat-call-circuit-breaker`，同时保留截图 MIME 识别、`multimodal-context-firewall` 剥离、`CashierHardFence` 阻断与 `phone_screen_act` 默认提示，补充回归测试 `packages/harness/test/mobile-tool-outcomes.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
