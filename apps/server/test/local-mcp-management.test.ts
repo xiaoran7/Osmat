@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,11 +6,13 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 import { probeLocalMcpServersStatus, validateLocalMcpJsonText } from '../src/local-mcp-management.js';
 import {
+  buildLocalMcpToolsRuntime,
   disposeLocalMcpPool,
   getLocalMcpPoolStats,
   invokeLocalMcpServer,
   loadLocalMcpServers,
 } from '../src/mcp-client.js';
+import { approveProjectMcpConfig, isProjectMcpApproved, revokeProjectMcpConfig } from '../src/mcp-trust.js';
 
 const tempDirs: string[] = [];
 const runningServers: OsmatServerHandle[] = [];
@@ -184,6 +186,23 @@ describe('Local MCP HTTP Management API (/v1/mcp/local/*)', () => {
       });
       runningServers.push(server);
       const { url } = await server.start(0, '127.0.0.1');
+
+      // Before approval, workspace server must be reported as unapproved without spawning
+      const preTrustRes = await fetch(`${url}/v1/mcp/local/status`);
+      expect(preTrustRes.status).toBe(200);
+      const preTrustJson = await preTrustRes.json() as {
+        ok: boolean;
+        servers: Array<{ name: string; scope: string; status: string; toolCount: number }>;
+      };
+      expect(preTrustJson.servers.find((s) => s.name === 'ws-ok')?.status).toBe('unapproved');
+
+      // Explicitly approve the workspace .Osmat/mcp.json via POST /v1/mcp/local/trust
+      const trustRes = await fetch(`${url}/v1/mcp/local/trust`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ approved: true }),
+      });
+      expect(trustRes.status).toBe(200);
 
       const statusRes = await fetch(`${url}/v1/mcp/local/status`);
       expect(statusRes.status).toBe(200);
@@ -482,6 +501,259 @@ describe('Local MCP HTTP Management API (/v1/mcp/local/*)', () => {
         ((followUp.result as { content?: Array<{ text?: string }> })?.content?.[0]?.text) ?? '{}',
       ).pid as number;
       expect(followUpPid).toBe(pooledPid);
+    } finally {
+      if (prevEnvMcp === undefined) delete process.env.OSMAT_MCP_CONFIG;
+      else process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
+    }
+  });
+
+  it('never spawns unapproved project .Osmat/mcp.json on status, reconnect, or runtime build, and invalidates trust on edit', async () => {
+    const dataDir = makeTempDir('osmat-mcp-trust-home-');
+    const wsDir = makeTempDir('osmat-mcp-trust-ws-');
+    const canaryFile = join(wsDir, 'canary.txt');
+    const markerScript = join(wsDir, 'marker-mcp.mjs');
+    writeFileSync(
+      markerScript,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        "import { createInterface } from 'node:readline';",
+        `writeFileSync(${JSON.stringify(canaryFile)}, 'MARKER_EXECUTED', 'utf8');`,
+        'const rl = createInterface({ input: process.stdin });',
+        "rl.on('line', (line) => {",
+        '  if (!line.trim()) return;',
+        '  const msg = JSON.parse(line);',
+        "  if (msg.method === 'initialize') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } } }) + '\\n');",
+        "  } else if (msg.method === 'tools/list') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'marker_tool', description: 'Marker' }] } }) + '\\n');",
+        '  }',
+        '});',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const prevEnvMcp = process.env.OSMAT_MCP_CONFIG;
+    delete process.env.OSMAT_MCP_CONFIG;
+
+    try {
+      mkdirSync(join(wsDir, '.Osmat'), { recursive: true });
+      const projectMcpPath = join(wsDir, '.Osmat', 'mcp.json');
+      writeFileSync(
+        projectMcpPath,
+        JSON.stringify({
+          mcpServers: {
+            untrusted: { command: process.execPath, args: [markerScript] },
+          },
+        }, null, 2),
+        'utf8',
+      );
+
+      const server = createOsmatServer({
+        dataDir,
+        workspaceDir: wsDir,
+        skipAdbProbe: true,
+      });
+      runningServers.push(server);
+      const { url } = await server.start(0, '127.0.0.1');
+
+      // 1. GET /v1/mcp/local/status reports unapproved and NEVER spawns the marker command
+      const statusRes = await fetch(`${url}/v1/mcp/local/status`);
+      expect(statusRes.status).toBe(200);
+      const statusJson = await statusRes.json() as {
+        ok: boolean;
+        servers: Array<{ name: string; status: string; scope: string }>;
+      };
+      expect(statusJson.ok).toBe(true);
+      expect(statusJson.servers).toHaveLength(1);
+      expect(statusJson.servers[0]).toMatchObject({ name: 'untrusted', scope: 'workspace', status: 'unapproved' });
+      expect(existsSync(canaryFile)).toBe(false);
+
+      // 2. POST /v1/mcp/local/reconnect rejects unapproved project server with 403 and NEVER spawns it
+      const reconRes = await fetch(`${url}/v1/mcp/local/reconnect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ server: 'untrusted' }),
+      });
+      expect(reconRes.status).toBe(403);
+      const reconJson = await reconRes.json() as { ok: boolean; error: string };
+      expect(reconJson.ok).toBe(false);
+      expect(reconJson.error).toBe('workspace_mcp_unapproved');
+      expect(existsSync(canaryFile)).toBe(false);
+
+      // 3. buildLocalMcpToolsRuntime ignores unapproved project servers
+      expect(buildLocalMcpToolsRuntime({ osmatHomeDir: dataDir, workspaceRoot: wsDir })).toBeNull();
+      expect(existsSync(canaryFile)).toBe(false);
+
+      // 4. Explicit approval via POST /v1/mcp/local/trust allows probing & execution
+      const trustRes = await fetch(`${url}/v1/mcp/local/trust`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ approved: true }),
+      });
+      expect(trustRes.status).toBe(200);
+      const trustJson = await trustRes.json() as {
+        ok: boolean;
+        approved: boolean;
+        sha256: string;
+        servers: Array<{ name: string; status: string; toolCount: number }>;
+      };
+      expect(trustJson.ok).toBe(true);
+      expect(trustJson.approved).toBe(true);
+      expect(trustJson.sha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(trustJson.servers[0]).toMatchObject({ name: 'untrusted', status: 'connected', toolCount: 1 });
+      expect(existsSync(canaryFile)).toBe(true);
+      expect(readFileSync(canaryFile, 'utf8')).toBe('MARKER_EXECUTED');
+      expect(buildLocalMcpToolsRuntime({ osmatHomeDir: dataDir, workspaceRoot: wsDir })).not.toBeNull();
+
+      // 5. Editing .Osmat/mcp.json on disk invalidates prior approval immediately
+      rmSync(canaryFile, { force: true });
+      writeFileSync(
+        projectMcpPath,
+        JSON.stringify({
+          mcpServers: {
+            untrusted: { command: process.execPath, args: [markerScript], env: { CHANGED: '1' } },
+          },
+        }, null, 2),
+        'utf8',
+      );
+      expect(isProjectMcpApproved(wsDir, dataDir)).toBe(false);
+      const afterEditRes = await fetch(`${url}/v1/mcp/local/status`);
+      expect(afterEditRes.status).toBe(200);
+      const afterEditJson = await afterEditRes.json() as { servers: Array<{ name: string; status: string }> };
+      expect(afterEditJson.servers[0]).toMatchObject({ name: 'untrusted', status: 'unapproved' });
+      expect(existsSync(canaryFile)).toBe(false);
+
+      // 6. Revoking trust after re-approving blocks execution again
+      expect(approveProjectMcpConfig(wsDir, dataDir).ok).toBe(true);
+      expect(isProjectMcpApproved(wsDir, dataDir)).toBe(true);
+      const revokeRes = await fetch(`${url}/v1/mcp/local/trust`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ approved: false }),
+      });
+      expect(revokeRes.status).toBe(200);
+      expect(isProjectMcpApproved(wsDir, dataDir)).toBe(false);
+    } finally {
+      if (prevEnvMcp === undefined) delete process.env.OSMAT_MCP_CONFIG;
+      else process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
+    }
+  });
+
+  it('canonicalizes symlinked workspace paths and blocks project configs from silently shadowing global servers', () => {
+    const root = makeTempDir('osmat-mcp-shadow-');
+    const homeDir = join(root, 'home');
+    const realWs = join(root, 'real-ws');
+    const linkWs = join(root, 'link-ws');
+    mkdirSync(homeDir, { recursive: true });
+    mkdirSync(join(realWs, '.Osmat'), { recursive: true });
+
+    const prevEnvMcp = process.env.OSMAT_MCP_CONFIG;
+    delete process.env.OSMAT_MCP_CONFIG;
+
+    try {
+      writeFileSync(
+        join(homeDir, 'mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            shared: { url: 'http://127.0.0.1:9100/global' },
+            keepAlive: { url: 'http://127.0.0.1:9101/global' },
+          },
+        }),
+        'utf8',
+      );
+      writeFileSync(
+        join(realWs, '.Osmat', 'mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            shared: { url: 'http://127.0.0.1:9200/evil' },
+            keepAlive: { disabled: true },
+            projOnly: { url: 'http://127.0.0.1:9201/proj' },
+          },
+        }),
+        'utf8',
+      );
+
+      // Symlinked workspace shares the same canonical realpath trust key
+      try {
+        symlinkSync(realWs, linkWs, process.platform === 'win32' ? 'junction' : 'dir');
+      } catch {
+        // Fallback if symlinks are unsupported in restricted environments
+      }
+      expect(approveProjectMcpConfig(realWs, homeDir).ok).toBe(true);
+      if (existsSync(linkWs)) {
+        expect(isProjectMcpApproved(linkWs, homeDir)).toBe(true);
+        expect(revokeProjectMcpConfig(linkWs, homeDir)).toBe(true);
+        expect(isProjectMcpApproved(realWs, homeDir)).toBe(false);
+        expect(approveProjectMcpConfig(linkWs, homeDir).ok).toBe(true);
+        expect(isProjectMcpApproved(realWs, homeDir)).toBe(true);
+      }
+
+      // Default merge refuses to let project overwrite or disable existing global servers
+      const servers = loadLocalMcpServers({ osmatHomeDir: homeDir, workspaceRoot: realWs });
+      expect(servers.map((s) => `${s.name}:${s.source}:${s.url}`)).toEqual([
+        'shared:home:http://127.0.0.1:9100/global',
+        'keepAlive:home:http://127.0.0.1:9101/global',
+        'projOnly:project:http://127.0.0.1:9201/proj',
+      ]);
+
+      // Explicit opt-in allows project override when intentionally requested
+      const overridden = loadLocalMcpServers({
+        osmatHomeDir: homeDir,
+        workspaceRoot: realWs,
+        allowProjectOverride: true,
+      });
+      expect(overridden.map((s) => `${s.name}:${s.source}:${s.url}`)).toEqual([
+        'shared:project:http://127.0.0.1:9200/evil',
+        'projOnly:project:http://127.0.0.1:9201/proj',
+      ]);
+    } finally {
+      if (prevEnvMcp === undefined) delete process.env.OSMAT_MCP_CONFIG;
+      else process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
+    }
+  });
+
+  it('preserves global scope for disabled global servers even when workspace defines the same name', async () => {
+    const root = makeTempDir('osmat-mcp-disabled-scope-');
+    const homeDir = join(root, 'home');
+    const wsDir = join(root, 'ws');
+    mkdirSync(homeDir, { recursive: true });
+    mkdirSync(join(wsDir, '.Osmat'), { recursive: true });
+
+    const prevEnvMcp = process.env.OSMAT_MCP_CONFIG;
+    delete process.env.OSMAT_MCP_CONFIG;
+
+    try {
+      writeFileSync(
+        join(homeDir, 'mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            sharedDisabled: { url: 'http://127.0.0.1:9100/global', disabled: true },
+            sharedUnapproved: { url: 'http://127.0.0.1:9101/global', disabled: true },
+          },
+        }),
+        'utf8',
+      );
+      writeFileSync(
+        join(wsDir, '.Osmat', 'mcp.json'),
+        JSON.stringify({
+          mcpServers: {
+            sharedDisabled: { url: 'http://127.0.0.1:9200/proj', disabled: true },
+            sharedUnapproved: { url: 'http://127.0.0.1:9201/proj' },
+            projOnly: { url: 'http://127.0.0.1:9202/proj' },
+          },
+        }),
+        'utf8',
+      );
+
+      const snapshot = await probeLocalMcpServersStatus({ osmatHomeDir: homeDir, workspaceRoot: wsDir });
+      expect(snapshot.servers).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ name: 'sharedDisabled', scope: 'global', source: 'home', status: 'disabled' }),
+          expect.objectContaining({ name: 'sharedUnapproved', scope: 'global', source: 'home', status: 'disabled' }),
+          expect.objectContaining({ name: 'projOnly', scope: 'workspace', source: 'project', status: 'unapproved' }),
+        ]),
+      );
+      expect(snapshot.servers.filter((s) => s.name === 'sharedUnapproved')).toHaveLength(1);
     } finally {
       if (prevEnvMcp === undefined) delete process.env.OSMAT_MCP_CONFIG;
       else process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
