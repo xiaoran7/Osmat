@@ -115,6 +115,7 @@ export {
   desktopActError,
   dispatchExtendedProductionTool,
   globToRegExp,
+  normalizeSearchSubPath,
 } from './production-tools.js';
 export type { ToolDispatchOutcome } from './production-tools.js';
 export type { UnifiedDiffOptions, UnifiedDiffResult } from './unified-diff.js';
