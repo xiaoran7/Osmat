@@ -274,11 +274,30 @@ describe('composite approval attempt fencing and value-based retry guard', () =>
       receipt: { status: 'accepted', result: { approval_id: 'ap-1', response_sent: true } },
     } as unknown as RemoteCommandRecord;
 
-    // 1. Without any local attempt record (e.g. reload or other client), fail closed and defer to snapshot.
+    // 1. Without any local attempt record (e.g. reload or other client), both merge and SSE receipt fail closed and defer to snapshot.
     const withoutLocal = mergeGlobalPendingApprovals({ [mapKey]: turn2 }, target, [turn2], new Map(), [realTurn1AcceptedCmd]);
     expect(withoutLocal).toHaveLength(1);
     expect(withoutLocal[0]?.turnId).toBe('t2');
     expect(withoutLocal[0]?.decision).toBeUndefined();
+
+    let sseWithoutLocal: Record<string, GlobalRemoteApproval> = { [mapKey]: turn2 };
+    applyGlobalStreamFrameToInterventions(
+      {
+        runner_id: 'r1',
+        payload: {
+          receipt: {
+            client_cmd_id: 'cmd-t1-other-client',
+            status: 'accepted',
+            hub_session_id: 'hub-1',
+            host_generation: 'g1',
+            result: { approval_id: 'ap-1', response_sent: true },
+          },
+        },
+      },
+      (u) => { sseWithoutLocal = u(sseWithoutLocal); }, () => {}, () => {},
+    );
+    expect(Object.keys(sseWithoutLocal)).toHaveLength(1);
+    expect(sseWithoutLocal[mapKey]?.turnId).toBe('t2');
 
     // 2. With local attempt metadata recorded for turn 1, both merge and SSE receipt frames fence turn 2.
     rememberApprovalCommandAttempt('cmd-t1-real', {
@@ -338,6 +357,23 @@ describe('composite approval attempt fencing and value-based retry guard', () =>
       receipt: { status: 'accepted', result: { approval_id: 'ap-1', response_sent: true } },
     } as unknown as RemoteCommandRecord;
     expect(mergeGlobalPendingApprovals({ [mapKey]: turn2 }, target, [turn2], new Map(), [realTurn2AcceptedCmd])).toHaveLength(0);
+
+    let sseWithLocalTurn2: Record<string, GlobalRemoteApproval> = { [mapKey]: turn2 };
+    applyGlobalStreamFrameToInterventions(
+      {
+        runner_id: 'r1',
+        payload: {
+          receipt: {
+            client_cmd_id: 'cmd-t2-real',
+            status: 'accepted',
+            hub_session_id: 'hub-1',
+            result: { approval_id: 'ap-1', response_sent: true },
+          },
+        },
+      },
+      (u) => { sseWithLocalTurn2 = u(sseWithLocalTurn2); }, () => {}, () => {},
+    );
+    expect(Object.keys(sseWithLocalTurn2)).toHaveLength(0);
   });
 
   it('prevents stale gen-1 or turn-1 approval_resolved events and receipts from deleting a live gen-2/turn-2 approval', () => {
@@ -532,7 +568,7 @@ describe('composite approval attempt fencing and value-based retry guard', () =>
     const keyB = interventionKey('r1', 'hub-B', 'ap-legacy');
     let approvals: Record<string, GlobalRemoteApproval> = {
       [keyA]: makeApproval({ hubSessionId: 'hub-A', approvalId: 'ap-legacy', hostGeneration: 'g1', turnId: 't1' }),
-      [keyB]: makeApproval({ hubSessionId: 'hub-B', approvalId: 'ap-legacy', hostGeneration: 'g1', turnId: 't1' }),
+      [keyB]: makeApproval({ hubSessionId: 'hub-B', approvalId: 'ap-legacy', hostGeneration: undefined, turnId: undefined }),
     };
     const setApprovals = (updater: (prev: Record<string, GlobalRemoteApproval>) => Record<string, GlobalRemoteApproval>) => {
       approvals = updater(approvals);
@@ -545,14 +581,21 @@ describe('composite approval attempt fencing and value-based retry guard', () =>
     );
     expect(Object.keys(approvals)).toHaveLength(2);
 
-    // Legacy frame with hub_session_id but omitting turn_id and host_generation resolves hub-A cleanly.
+    // Receipt omitting host_generation/turn_id must NOT delete hub-A because hub-A has known generation/turn.
+    applyGlobalStreamFrameToInterventions(
+      { runner_id: 'r1', payload: { receipt: { status: 'accepted', hub_session_id: 'hub-A', result: { approval_id: 'ap-legacy' } } } },
+      setApprovals, () => {}, () => {},
+    );
+    expect(approvals[keyA]?.turnId).toBe('t1');
+
+    // Legacy approval_resolved event with hub_session_id resolves hub-A cleanly.
     applyGlobalStreamFrameToInterventions(
       { runner_id: 'r1', payload: { event: { kind: 'approval_resolved', hub_session_id: 'hub-A', approval_id: 'ap-legacy' } } },
       setApprovals, () => {}, () => {},
     );
     expect(Object.keys(approvals)).toEqual([keyB]);
 
-    // Now hub-B is the sole unambiguous match for r1 + ap-legacy -> legacy receipt without hub_session_id resolves it.
+    // Now hub-B (legacy approval without hostGeneration/turnId) is the sole unambiguous match -> legacy receipt resolves it.
     applyGlobalStreamFrameToInterventions(
       { runner_id: 'r1', payload: { receipt: { status: 'accepted', result: { approval_id: 'ap-legacy' } } } },
       setApprovals, () => {}, () => {},

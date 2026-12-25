@@ -103,6 +103,10 @@ function sameOptionalFence(expected: unknown, actual: string | undefined): boole
   return typeof expected !== 'string' || !expected || !actual || expected === actual;
 }
 
+function isFenceConfirmed(candidate: unknown, current: string | undefined): boolean {
+  return !current || (typeof candidate === 'string' && candidate === current);
+}
+
 export function removeApproval(
   prev: Record<string, GlobalRemoteApproval>,
   runnerId: string,
@@ -330,8 +334,8 @@ export function applyGlobalStreamFrameToInterventions(
       const turn = recorded?.turnId ?? resObj.turn_id ?? (resObj.turn as { id?: string } | undefined)?.id ?? receipt.turn_id ?? receiptBinding?.current_turn_id;
       setApprovals((prev) => removeApproval(prev, frameRunner, id, (a) =>
         (!receiptHubSid || a.hubSessionId === receiptHubSid) &&
-        sameOptionalFence(generation, a.hostGeneration) &&
-        sameOptionalFence(turn, a.turnId)));
+        isFenceConfirmed(generation, a.hostGeneration) &&
+        isFenceConfirmed(turn, a.turnId)));
     }
     const id = deliveredQuestionId(receipt.status, resObj);
     if (id && frameRunner) {
@@ -483,9 +487,7 @@ export function mergeGlobalPendingApprovals(
       if (receipt?.status === 'accepted' && !(receipt.result && 'response_sent' in receipt.result && receipt.result.response_sent === false)) {
         // Real Runner `resolve_approval` receipts (`session_host_exec.rs`) omit `turn_id`.
         // Defer to the authoritative snapshot when turn or generation cannot be confirmed.
-        const genConfirmed = !app.hostGeneration || Boolean(cmdGen && cmdGen === app.hostGeneration);
-        const turnConfirmed = !app.turnId || Boolean(cmdTurn && cmdTurn === app.turnId);
-        if (genConfirmed && turnConfirmed) {
+        if (isFenceConfirmed(cmdGen, app.hostGeneration) && isFenceConfirmed(cmdTurn, app.turnId)) {
           merged.delete(key);
         }
       } else {
