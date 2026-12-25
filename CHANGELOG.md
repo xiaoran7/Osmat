@@ -28,6 +28,8 @@
 
 - 统一工具 Schema Token 估算与会话级提示词同步：在 `@osmat/harness` 新增并导出同构 `estimateToolSchemasTokens` 供 `contextMeter`、`prepareCheckpoint` 与 `compileThreeTierSystemPrompt` 共用，在 `@osmat/protocol` 的 `CompiledSystemPrompt` 新增可选 `toolSchemaTokens` 字段（保持 `totalTokens` 仅计三层文本向后兼容），在 `agent-loop.ts`、`routes-product-runtime.ts` 与 `productSseClient.ts` 传入 `toolSchemas: activeTools`（`stageCompaction` 同步传入 `tools: activeTools`）；Web 端 `ComposerContextRing` 将 `toolSchemaTokens` 纳入 `System & Tools` 与压缩后基线计算，抽离 `useCompiledPromptSync` 在切换会话与重置网关地址时立即清空旧提示词并按序作废在途编译，在 `bootstrapped` 后无需打开提示词侧栏即可防抖水合活跃会话，并在 `productRunStreamProcessor` 为 `prompt_compiled` 增加 `ctx.sid === activeSessionIdRef.current` 守卫防止后台会话串台。
 
+- 修复切换会话兄弟分支（不等长或等长分支、行内及折叠菜单分页器）时视口自动滚底导致分叉消息与 `.msg-branch-pager` 跳出可视区的问题：将 `.msg-branch-pager button` 纳入 `DETAIL_CLICK_SELECTOR`（保持非展开类按钮不暂停跟随）；在 `useOsmatChatViewportStage` 将 `contentVersion` 放宽为 `number | string` 并新增 `keepAnchorPosition`，切换分支前优先锚定已挂载的共享 `parentId` 或将当前分叉行偏移映射至目标兄弟 `entryId`；`OsmatRemoteTimeline` 将 `session.activeLeafId` 纳入 `contentVersion` 并在 `handleSwitchBranch` 中先锚定再切叶节点（`MessageActionRow` 同步透传分叉与目标 `entryId`），同时保持 `showScrollToBottom` 滞回与单会话单条滚动位置存储。
+
 ### 2026-12-25 · 工作区记忆与手机梦游
 
 - 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。
