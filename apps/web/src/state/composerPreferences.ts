@@ -29,9 +29,12 @@ export function resolveSelectedModelEffort(
   models: readonly ModelDescriptor[],
   modelId: string,
   effortLevel: ProductEffortLevel,
+  options?: { preserveOnEmptyCatalog?: boolean },
 ): ProductEffortLevel {
+  const validEffort: ProductEffortLevel = isReasoningEffort(effortLevel) ? effortLevel : '';
+  if (options?.preserveOnEmptyCatalog && models.length === 0) return validEffort;
   return supportedReasoningEffort(
-    isReasoningEffort(effortLevel) ? effortLevel : '',
+    validEffort,
     models.find((item) => item.id === modelId)?.supportedEfforts,
   );
 }
@@ -101,7 +104,12 @@ export function applyBootstrapModelReconciliation(params: {
 
 type LocalCatalog = Pick<OsmatProductStore, 'models' | 'agents' | 'settings' | 'workspaces' | 'hostCapabilities'>;
 
-export function localComposerDefaults(catalog: LocalCatalog, preferredAgent?: string, workspace?: string) {
+export function localComposerDefaults(
+  catalog: LocalCatalog,
+  preferredAgent?: string,
+  workspace?: string,
+  options?: { preserveOnEmptyCatalog?: boolean },
+) {
   const { models, agents, settings, workspaces, hostCapabilities } = catalog;
   const savedWorkspace = workspace ?? safeGetStorage('local', composerKey('workspace'));
   const workspacePath = savedWorkspace === '' || savedWorkspace === hostCapabilities.workspaceRoot
@@ -116,6 +124,7 @@ export function localComposerDefaults(catalog: LocalCatalog, preferredAgent?: st
     selectedModelId: savedModel,
     effortLevel: isReasoningEffort(savedEffort) ? savedEffort : '',
     fallbackModelId: settings.defaultModelId,
+    preserveOnEmptyCatalog: options?.preserveOnEmptyCatalog,
   });
   return {
     agentId, workspacePath, modelId, effort,
