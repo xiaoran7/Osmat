@@ -15,15 +15,15 @@ import {
   getUnconnectedAgentHubFleet, parseAndPruneDiyJsonc, simulateMagpieRoute,
 } from '@osmat/plugins';
 import {
-  inspectAndroidEdgeBuild, inspectApkZipBuffer, inspectApkZipFile, probeConnectedAdbDevices,
-  PURIFIED_ANDROID_EDGE_MODULES, type AdbCommandRunner, type AdbExecInvocation, type AndroidApkInspectorOptions,
+  inspectAndroidEdgeBuild, inspectApkZipBuffer, inspectApkZipFile, listConnectedAdbDevicesFast,
+  probeConnectedAdbDevices, PURIFIED_ANDROID_EDGE_MODULES,
+  type AdbCommandRunner, type AdbExecInvocation, type AndroidApkInspectorOptions,
 } from './android-apk-inspector.js';
 import { createAdbPhoneHandlers, parseUiAutomatorXml } from './adb-screen-executor.js';
 import { stopAllBackgroundProcesses } from './bg-process-manager.js';
 import { AgentHubGatewayClient } from './agenthub-client.js';
 import { AgentHubRunnerSidecarManager } from './agenthub-runner-sidecar.js';
 import { CrossDeviceBridge } from './cross-device-bridge.js';
-import { listConnectedAdbDevicesFast } from './android-apk-inspector.js';
 import { DesktopActivityTracker, createDesktopPcActivityProvider } from './desktop-activity-tracker.js';
 import { DesktopNativeBridge, type DesktopNativeBridgeOptions, type DriverExecInvocation } from './desktop-bridge.js';
 import { DesktopSystemTelemetryService, probeOpenUuConfigMetadata } from './desktop-system-telemetry.js';
@@ -756,9 +756,9 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
   });
 }
 
-function shutdownAndExit(shutdown: () => Promise<void>): void {
+function shutdownAndExit(shutdown: () => Promise<void>, exitCode = 0): void {
   void shutdown().then(() => {
-    if (isMainModule) process.exit(0);
+    if (isMainModule) process.exit(exitCode);
   }, (err) => {
     console.error('[osmat-hub] Shutdown failed', err);
     if (isMainModule) process.exit(1);
@@ -786,6 +786,9 @@ if (isMainModule) {
   const hub = createOsmatServer({ dataDir, magpieUrl, staticDir, apiToken });
   hub.start(hub.configuredPort, host).then(({ url }) => {
     process.stdout.write(`[osmat-hub] Self-hosted hub listening on ${url} (dataDir=${dataDir}, auth=${apiToken ? 'token' : 'origin-only'})\n`);
+  }).catch((err) => {
+    console.error('[osmat-hub] Failed to start server', err);
+    shutdownAndExit(hub.shutdown, 1);
   });
   const stop = (): void => {
     shutdownAndExit(hub.shutdown);

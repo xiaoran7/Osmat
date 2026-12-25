@@ -88,7 +88,7 @@ function createTestDeps(sessionId: string) {
     clearQuotes: vi.fn(),
     clearImageAttachments: vi.fn(),
     pendingApproval: null,
-    setPendingApproval: vi.fn(),
+    setPendingApprovals: vi.fn(),
     setActivePageState: vi.fn(),
     setSessions: vi.fn(),
     setStreamingRun,
