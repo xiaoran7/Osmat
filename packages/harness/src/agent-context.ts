@@ -262,6 +262,7 @@ export function prepareCheckpoint(params: {
 }) {
   const { request, entries, leaf, messages, system, protocol } = params;
   const branch = sessionBranch(entries, leaf);
+  const rawBranchById = new Map(branch.map((entry) => [entry.id, entry]));
   const { activeEntries } = projectBranchEntries(branch);
   const previous = activeEntries.findLast(entry => entry.kind === 'compaction');
   const previousFull = activeEntries.findLast(entry => entry.kind === 'compaction' && !entry.compaction?.foldOnly);
@@ -288,7 +289,7 @@ export function prepareCheckpoint(params: {
   const stageForCut = (cutEntryId: string | null, foldAllKeptToolResults = false) => {
     const cut = Math.max(0, history.findIndex(entry => entry.id === cutEntryId));
     const kept = history.slice(cut);
-    const old = history.slice(0, cut);
+    const old = history.slice(0, cut).map((entry) => rawBranchById.get(entry.id) ?? entry);
     const aged = extractAgedCheckpointSignals({ oldEntries: old, branch, firstUserId: first?.id });
     const done = selectBoundedDoneItems({
       priorDone,
@@ -407,7 +408,7 @@ export function evaluateContextCheckpointCall(params: {
   hasPending: boolean;
   meter: () => unknown;
 }): { content: string; queuedCheckpoint?: CheckpointRequest } {
-  const { input, entries, leaf, prompt, keepRecentTurns, hasPending, meter } = params;
+  const { input, entries, leaf, keepRecentTurns, hasPending, meter } = params;
   const { action, query, summary, goal, nextSteps, keyDecisions } = input;
   if (action === 'inspect') return { content: JSON.stringify(meter()) };
   if (action === 'recall') return { content: JSON.stringify(recallSession(entries, leaf, String(query))) };
@@ -420,7 +421,7 @@ export function evaluateContextCheckpointCall(params: {
     queuedCheckpoint: {
       trigger: 'model-self-checkpoint',
       summary: String(summary).trim(),
-      goal: String(goal || prompt),
+      goal: typeof goal === 'string' ? goal.trim() : '',
       foldOnly: action === 'fold_outputs',
       keepRecentTurns: Number(input.keepRecentTurns ?? (action === 'fold_outputs' ? 1 : keepRecentTurns)),
       nextSteps: Array.isArray(nextSteps) ? nextSteps.map(String) : [],
