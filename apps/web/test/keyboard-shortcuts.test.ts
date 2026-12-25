@@ -624,4 +624,91 @@ describe('KeyboardShortcutsModal & CommandPaletteModal behavior', () => {
       harness.cleanup();
     }
   });
+  it.each([
+    { locale: 'zh' as const, expectedAria: MESSAGES.zh.shortcutsListAria },
+    { locale: 'en' as const, expectedAria: MESSAGES.en.shortcutsListAria },
+  ])(
+    'exposes .shortcuts-body as a keyboard-focusable named region ($locale) and manages dialog lifecycle via useNativeModalDialog',
+    async ({ locale, expectedAria }) => {
+      const harness = await createReactMockHarness(locale);
+      try {
+        const { KeyboardShortcutsModal } = await import('../src/components/KeyboardShortcutsModal');
+        const { consumeTopOverlayBack, registerOverlayBackHandler } = await import('../src/components/Primitives');
+
+        const underlyingClose = vi.fn();
+        const unregisterUnderlying = registerOverlayBackHandler(underlyingClose);
+
+        const onClose = vi.fn();
+        const listeners = new Map<string, Set<EventListener>>();
+        const triggerFocus = vi.fn();
+        const fakeDialog = {
+          open: false,
+          returnValue: 'stale',
+          showModal: vi.fn(function (this: { open: boolean }) {
+            this.open = true;
+          }),
+          close: vi.fn(function (this: { open: boolean }) {
+            this.open = false;
+            for (const fn of listeners.get('close') ?? []) fn(new Event('close'));
+            // Native <dialog> returns focus to the trigger control when closed
+            triggerFocus();
+          }),
+          addEventListener: vi.fn((type: string, fn: EventListener) => {
+            if (!listeners.has(type)) listeners.set(type, new Set());
+            listeners.get(type)!.add(fn);
+          }),
+          removeEventListener: vi.fn((type: string, fn: EventListener) => {
+            listeners.get(type)?.delete(fn);
+          }),
+        };
+
+        const renderModal = () => {
+          harness.resetIndices();
+          const tree = KeyboardShortcutsModal({ open: true, onClose, platform: 'other' });
+          if (harness.refs[0]) harness.refs[0].current = fakeDialog;
+          harness.flushEffects();
+          return tree;
+        };
+
+        const tree = renderModal();
+        expect(fakeDialog.showModal).toHaveBeenCalledTimes(1);
+
+        const body = collectElements(tree).find(
+          (el) => el.type === 'div' && el.props.className === 'shortcuts-body',
+        );
+        expect(body).toBeDefined();
+        expect(body!.props.tabIndex).toBe(0);
+        expect(body!.props.role).toBe('region');
+        expect(body!.props['aria-label']).toBe(expectedAria);
+
+        // Empty search still keeps the scrollable region accessible with status message
+        const searchInput = collectElements(tree).find((el) => el.type === 'input' && el.props.type === 'search');
+        expect(searchInput).toBeDefined();
+        expect(searchInput!.props.autoFocus).toBe(true);
+        (searchInput!.props.onChange as (e: { target: { value: string } }) => void)({
+          target: { value: 'no-such-shortcut-zzz' },
+        });
+        const emptyTree = renderModal();
+        const emptyBody = collectElements(emptyTree).find(
+          (el) => el.type === 'div' && el.props.className === 'shortcuts-body',
+        );
+        expect(emptyBody?.props.tabIndex).toBe(0);
+        expect(emptyBody?.props.role).toBe('region');
+        expect(collectElements(emptyTree).some((el) => el.props.role === 'status')).toBe(true);
+
+        // Escape / overlay back-stack dismisses shortcuts modal before underlying panels,
+        // resets dialog.returnValue via useNativeModalDialog, invokes onClose, and restores focus
+        expect(consumeTopOverlayBack()).toBe(true);
+        expect(fakeDialog.close).toHaveBeenCalledTimes(1);
+        expect(fakeDialog.returnValue).toBe('');
+        expect(onClose).toHaveBeenCalledTimes(1);
+        expect(triggerFocus).toHaveBeenCalledTimes(1);
+        expect(underlyingClose).not.toHaveBeenCalled();
+
+        unregisterUnderlying();
+      } finally {
+        harness.cleanup();
+      }
+    },
+  );
 });
