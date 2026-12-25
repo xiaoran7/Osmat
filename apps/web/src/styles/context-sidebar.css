@@ -344,6 +344,7 @@
   display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
   font-size: 11px; color: var(--remote-secondary); min-height: 20px;
 }
+.ctx-host-freshness-left { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; }
 .ctx-host-freshness-meta { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
 .ctx-host-fresh-pill {
   display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; border: 0;

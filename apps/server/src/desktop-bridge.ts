@@ -440,6 +440,10 @@ export class DesktopNativeBridge {
       const n = optNum(v);
       return n === undefined || n < 0 ? null : n;
     };
+    const optPosInt = (v: unknown): number | null => {
+      const n = optNum(v);
+      return n === undefined || n < 1 ? null : Math.round(n);
+    };
     const memTotal = optNonNeg(mem.totalBytes);
     const hasMemTotal = memTotal !== null && memTotal > 0;
     const diskTotal = optNonNeg(disk.totalBytes);
@@ -465,7 +469,7 @@ export class DesktopNativeBridge {
       },
       cpu: {
         model: optStr(cpu.model) ?? 'Windows Processor',
-        logicalCores: Math.max(1, asNum(cpu.logicalCores, 1)),
+        logicalCores: optPosInt(cpu.logicalCores),
         usagePct: optPct(cpu.usagePct),
       },
       memory: {
