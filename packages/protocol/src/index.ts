@@ -19,3 +19,4 @@ export * from './schedule.js';
 export * from './team.js';
 export * from './board.js';
 export * from './bot.js';
+export * from './run-error.js';
