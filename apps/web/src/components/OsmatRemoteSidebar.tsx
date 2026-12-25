@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, useEffect, useRef } from 'react';
 import { useI18n } from '../i18n/messages';
 import { getNativeApprovalsList } from '../state/nativeApprovalStore';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
@@ -28,8 +28,35 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
 }: OsmatRemoteSidebarProps) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
+  const sidebarRef = useRef<HTMLElement>(null);
+  const wasMobileDrawerOpenRef = useRef(false);
+  const mobileDrawerOpen = isMobile && store.drawerOpen;
   const hidden = isMobile ? !store.drawerOpen : store.sidebarCollapsed;
   const width = hidden ? 0 : clampWidth(store.sidebarWidth);
+
+  useEffect(() => {
+    if (mobileDrawerOpen) {
+      wasMobileDrawerOpenRef.current = true;
+      const aside = sidebarRef.current;
+      if (!aside || typeof document === 'undefined') return;
+      const active = document.activeElement;
+      if (active && aside.contains(active)) return;
+      const firstFocusable = aside.querySelector<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      );
+      (firstFocusable ?? aside).focus({ preventScroll: true });
+      return;
+    }
+    if (!wasMobileDrawerOpenRef.current) return;
+    wasMobileDrawerOpenRef.current = false;
+    if (!isMobile || store.settingsOpen || store.commandPaletteOpen || typeof document === 'undefined') return;
+    const active = document.activeElement;
+    if (active && active !== document.body && !sidebarRef.current?.contains(active)) return;
+    const menuBtn = document.querySelector<HTMLElement>('.mobile-menu-btn');
+    if (menuBtn && !menuBtn.hasAttribute('disabled') && !menuBtn.closest?.('[inert]')) {
+      menuBtn.focus({ preventScroll: true });
+    }
+  }, [mobileDrawerOpen, isMobile, store.settingsOpen, store.commandPaletteOpen]);
   const isPlatformGateway = store.connectionMode === 'platform-gateway';
   const isGatewayLive = isPlatformGateway && agentHub.gatewayPhase === 'live';
   const online = isPlatformGateway
@@ -64,7 +91,8 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
         <div className={`remote-drawer-backdrop ${store.drawerOpen ? 'open' : ''}`} aria-hidden="true"
           onClick={() => store.setDrawerOpen(false)} />
       ) : null}
-      <aside id="osmat-remote-sidebar" aria-label={t.defaultChatGroup}
+      <aside ref={sidebarRef} id="osmat-remote-sidebar" aria-label={t.defaultChatGroup}
+        tabIndex={isMobile ? -1 : undefined}
         className={`remote-sidebar${isMobile ? ` is-drawer${hidden ? '' : ' drawer-open'}` : hidden ? ' collapsed' : ''}`}
         aria-hidden={hidden || undefined} inert={hidden || undefined}
         style={isMobile ? undefined : { width }}>
