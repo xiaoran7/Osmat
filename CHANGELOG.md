@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复自定义技能落盘冲突覆盖、删除误删/中止、空白正文丢数据及受阻技能切换泄漏正文的问题：`apps/server/src/osmat-home.ts` 在 `resolveExistingSkillFilePath` 与 `removeCustomSkillFromOsmatHome` 中统一校验 frontmatter `id`（含 `.osmat-origin.json` 捆绑目录），冲突时分配不冲突文件名（`<slug>-2.md` 等）并对逐条 `readFileSync`/`rmSync` 隔离异常；`SkillsRegistry.create`/`patch`（`packages/harness/src/memory-and-skills.ts`）与 `PATCH /v1/skills/:id`（`apps/server/src/routes-skills.ts`）拒绝仅含空白字符的技能正文；`dispatchSkillTool`（`packages/harness/src/skill-tools.ts`）在禁用 `scanStatus === 'blocked'` 技能时保留 `ok: true` 并省略 `skill.content`，同步补充回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
