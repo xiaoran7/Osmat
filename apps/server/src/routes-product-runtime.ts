@@ -231,7 +231,7 @@ export async function handleProductRuntimeRoute(
 
     const model = await resolveModelDescriptor({
       requestedModelId, store,
-      upstreamBaseUrl: resolveEffectiveUpstreamBase(settings.upstreamBaseUrl || options.magpieUrl),
+      upstreamBaseUrl: settings.upstreamBaseUrl || options.magpieUrl || '',
       upstreamApiKey: settings.upstreamApiKey,
       probeLiveMagpie: Boolean(options.magpieUrl || settings.upstreamBaseUrl),
       fetchImpl: options.fetchImpl,
@@ -528,7 +528,8 @@ export async function handleProductRuntimeRoute(
           ? body.apiBaseUrl.trim()
           : undefined;
       const configuredStoredBase = settings.upstreamBaseUrl || options.magpieUrl;
-      const endpointBase = resolveEffectiveUpstreamBase(requestedBaseOverride || configuredStoredBase);
+      const configuredBase = requestedBaseOverride || configuredStoredBase;
+      const endpointBase = resolveEffectiveUpstreamBase(configuredBase);
       const allowStoredKey =
         !requestedBaseOverride ||
         hasSameUrlOrigin(endpointBase, configuredStoredBase ? resolveEffectiveUpstreamBase(configuredStoredBase) : undefined);
@@ -548,7 +549,7 @@ export async function handleProductRuntimeRoute(
       let effectiveModelId = requestedModelId;
       let preDiscoveredModel: ModelDescriptor | undefined;
       if (!manual && !effectiveModelId) {
-        const discovered = await waitSetup(discoverMagpieModelsReadOnly(store, endpointBase, apiKey, options.fetchImpl));
+        const discovered = await waitSetup(discoverMagpieModelsReadOnly(store, configuredBase, apiKey, options.fetchImpl));
         preDiscoveredModel = discovered.models[0];
         effectiveModelId = preDiscoveredModel?.id ?? '';
       }
@@ -567,7 +568,7 @@ export async function handleProductRuntimeRoute(
         preDiscoveredModel
           ? Promise.resolve(preDiscoveredModel)
           : resolveModelDescriptor({
-              requestedModelId: effectiveModelId, store, upstreamBaseUrl: endpointBase, upstreamApiKey: apiKey,
+              requestedModelId: effectiveModelId, store, upstreamBaseUrl: configuredBase ?? '', upstreamApiKey: apiKey,
               probeLiveMagpie: !manual && Boolean(options.magpieUrl || body.upstreamBaseUrl || settings.upstreamBaseUrl),
               fetchImpl: options.fetchImpl,
             }),
@@ -670,7 +671,7 @@ export async function handleProductRuntimeRoute(
         (effectivePermissionPolicy === 'strict' || effectivePermissionPolicy === 'auto' || body.enableApprovals === true);
       let availableModels: ModelDescriptor[] | undefined;
       if (!manual && decision.resolvedMode === 'omo-dag') {
-        const discovered = await waitSetup(discoverMagpieModelsReadOnly(store, endpointBase, apiKey, options.fetchImpl).catch(() => null));
+        const discovered = await waitSetup(discoverMagpieModelsReadOnly(store, configuredBase, apiKey, options.fetchImpl).catch(() => null));
         availableModels = discovered && discovered.models.length > 0 ? discovered.models : getBuiltinModelCatalog(effectiveDiy.tierOverrides);
       }
       if (runSignal.aborted) {
