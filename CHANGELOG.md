@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 加固 Magpie 云端插件凭据脱敏、看板取消传播与遥测归一化（`packages/plugins/src/http-resilience.ts`、`packages/plugins/src/magpie-cloud-client.ts`、`packages/plugins/src/magpie-cloud-normalizers.ts`）：新增 `redactSecretsInErrorText` 并在 `MagpieCloudClient` 的网络不可达、非 2xx HTTP、MCP `tools/list` / `tools/call`（JSON-RPC 错误与 `isError` 内容）及看板聚合失败摘要路径统一脱敏 `apiKey`、`cfClientSecret`、`Bearer` 令牌与 URL 凭据；`fetchDashboardSnapshot` 对已中止或途经中止的 `AbortSignal` 立即拒绝并透传 `MAGPIE_REQUEST_ABORTED`，避免局部快照进入缓存；`summarizeUsageWindowFromSeries` 与 `normalizeUsageSummary` 支持 `30d`/`all` 纯 `series` 载荷聚合与明细汇总（同时保留显式顶层 `totals`/`summary` 兼容）；`normalizeQuotaWindow` 与 `normalizeQuotaCard` 在仅提供 `remaining_pct` 或卡片级 `remaining_pct` 覆写时一致推导并钳位 `usedPct`，补充回归测试 `packages/plugins/test/magpie-cloud-client-resilience.test.ts` 与 `packages/plugins/test/magpie-cloud-normalizers.test.ts`。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
