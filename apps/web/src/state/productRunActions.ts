@@ -6,6 +6,7 @@ import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStat
 import { supportedReasoningEffort, truncateSessionTreeEntries } from '@osmat/protocol';
 import { firstPromptTitle } from '../lib/codexTranscript';
 import { formatQuotedPrompt, shouldClearSubmittedDraft } from '../lib/composerSubmitPreflight';
+import { expandSlashCommandPrompt } from '@osmat/harness';
 import type {
   CompiledSystemPrompt, ExecutionPlane, FileCheckpointRecord, HarnessMode, ModelDescriptor,
   ModelStrengthProfile, PersistentChatSession, ProductHostCapabilities,
@@ -107,6 +108,7 @@ export interface ProductRunActionsDeps {
   sendPromptRef: MutableRefObject<
     (overrideText?: string, targetSessionId?: string, opts?: SendPromptOptions) => Promise<boolean>
   >;
+  commandsRef?: MutableRefObject<ReadonlyArray<{ id: string; body: string }>>;
 }
 
 function dispatchPromptAndWaitForAcceptance(
@@ -149,7 +151,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     setCompiledPrompt, setActiveSessionId, enqueuePrompt, removeQueuedPrompt, pushToast, onOpenModelSettings, refreshAgentHub,
     refreshBootstrap, activeSessionIdRef, promptCompileSeqRef, sessionsRef, streamingRunRef, queuedBySessionRef,
     runAbortRef, manualAbortedRef, startingRunRef, runEpochRef, activeRunSettledRef,
-    deletedSessionIdsRef, sendPromptRef,
+    deletedSessionIdsRef, sendPromptRef, commandsRef,
   } = deps;
 
   const upsertApproval = useCallback((approval: PendingRuntimeApproval) => {
@@ -200,7 +202,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       ? opts.images
       : scopedImages.map((img) => ({ mediaType: img.mediaType, dataBase64: img.dataBase64, name: img.name }));
     const submittedDraft = overrideText === undefined ? getComposerText() : '';
-    const rawBody = (overrideText ?? submittedDraft).trim();
+    const trimmedInput = (overrideText ?? submittedDraft).trim();
+    const rawBody = trimmedInput ? expandSlashCommandPrompt(trimmedInput, commandsRef?.current ?? []).text : '';
     if (!rawBody && scopedQuotes.length === 0 && useImages.length === 0) return false;
     const fullPrompt = formatQuotedPrompt(rawBody, scopedQuotes) || (useImages.length > 0 ? '请分析附带的图片。' : '');
     if (!fullPrompt || startingRunRef.current) return false;

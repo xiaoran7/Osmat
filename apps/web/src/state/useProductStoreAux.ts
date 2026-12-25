@@ -63,6 +63,7 @@ import { getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './bootst
 import { fetchProductSkills } from './productSkillsApi';
 import { createBranchSwitcher, type BranchSwitcherHooks } from './productBranchSwitcher';
 import { createProductSkillMutations } from './productSkillMutations';
+import { useProductCommandsState } from './productCommandsApi';
 import { pruneCachedSessionEntries, recordHydratedSession } from './productSessionTree';
 
 export { createBranchSwitcher, pruneCachedSessionEntries, recordHydratedSession, type BranchSwitcherHooks };
@@ -547,6 +548,9 @@ export function useProductStoreAux(params: {
     [pushToast],
   );
   const { toggleSkill, createSkill, patchSkill, deleteSkill, reconcileSkills } = skillMutations;
+  const { commands, refreshCommands, createCommand, patchCommand, deleteCommand } = useProductCommandsState({
+    connectionMode, selectedWorkspacePath, bootstrapSeq, pushToast,
+  });
 
   useEffect(() => {
     skillMutations.syncScope();
@@ -669,6 +673,7 @@ export function useProductStoreAux(params: {
     agents, setAgents, workspaces, setWorkspaces, switchSessionBranchLeaf,
     refreshAgentHub, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
     memory, setMemory, mutateMemory, skills, setSkills, skillsSyncSeqRef, connectionModeRef, reconcileSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
+    commands, refreshCommands, createCommand, patchCommand, deleteCommand,
     terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
     commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat,
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,

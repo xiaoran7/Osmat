@@ -27,6 +27,7 @@ import { MAX_PROFILES, parseModelProfilesPatchFromBody } from './model-provider-
 import { handleModelProbeRoute } from './routes-product-models.js';
 import { handleWorkspaceDreams } from './routes-workspace-dreams.js';
 import { handleProductSkillsRoute } from './routes-skills.js';
+import { handleProductCommandsRoute } from './routes-commands.js';
 import { openOsmatHomeInExplorer, resolveDefaultOsmatHomeDir, serializeOsmatHomeMetadata } from './osmat-home.js';
 import { connectLocalIntegration, discoverLocalIntegrations } from './local-integrations.js';
 import { getOrCreateWorkspaceOps, handleProductRuntimeRoute, probeHostCapabilities } from './routes-product-runtime.js';
@@ -572,6 +573,7 @@ export async function handleOsmatProductRoute(
   if (await handleLocalMcpRoute(req, res, reqUrl, options)) return true;
   if (await handleSkillSourcesRoute(req, res, reqUrl, productStore)) return true;
   if (await handleProductSkillsRoute(req, res, reqUrl, options)) return true;
+  if (await handleProductCommandsRoute(req, res, reqUrl, options)) return true;
 
   return handleProductRuntimeRoute(req, res, pathname, method, store, options);
 }

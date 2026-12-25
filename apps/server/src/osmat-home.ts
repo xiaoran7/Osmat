@@ -32,6 +32,7 @@ export interface OsmatHomeLayout {
   memoryFile: string;
   userMemoryFile: string;
   skillsDir: string;
+  commandsDir: string;
   runnerDir: string;
   memoryPrivacy: 'file-only';
   initialized: boolean;
@@ -90,6 +91,7 @@ export function buildOsmatHomeLayout(rootDir: string): OsmatHomeLayout {
   const absRoot = resolve(rootDir);
   const memoryDir = join(absRoot, 'memory');
   const skillsDir = join(absRoot, 'skills');
+  const commandsDir = join(absRoot, 'commands');
   const runnerDir = join(absRoot, 'runner');
   return {
     rootDir: absRoot,
@@ -98,6 +100,7 @@ export function buildOsmatHomeLayout(rootDir: string): OsmatHomeLayout {
     memoryFile: join(memoryDir, 'MEMORY.md'),
     userMemoryFile: join(memoryDir, 'USER.md'),
     skillsDir,
+    commandsDir,
     runnerDir,
     memoryPrivacy: 'file-only',
     initialized: true,
@@ -331,6 +334,7 @@ export function ensureOsmatHomeLayout(
   mkdirSync(layout.rootDir, { recursive: true });
   mkdirSync(layout.memoryDir, { recursive: true });
   mkdirSync(layout.skillsDir, { recursive: true });
+  mkdirSync(layout.commandsDir, { recursive: true });
   mkdirSync(layout.runnerDir, { recursive: true });
 
   // Migrate legacy root MEMORY.md / USER.md into memory/ if present
