@@ -34,7 +34,7 @@ import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { getSessionActiveBranchEntries } from '../state/productSessionTree';
 import { readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
 import { AgentHubRemoteFolderModal } from './AgentHubRemoteFolderModal';
-import { IconClose, IconPlus, IconShieldKey } from './Icons';
+import { IconClose, IconPlus, IconQuote, IconShieldKey } from './Icons';
 import { RemoteMessageImages } from './RemoteMessageImages';
 
 const TEXT_ATTACHMENT_EXT_RE =
@@ -487,6 +487,7 @@ export function ComposerQuotesTray({
     <div className="composer-quote-tray" aria-label="Quoted snippets">
       {quotes.map((q) => (
         <span key={q.id} className="composer-quote-chip">
+          <IconQuote size={12} aria-hidden="true" style={{ flexShrink: 0, color: 'var(--cds-clay-ink)' }} />
           <strong style={{ color: 'var(--cds-clay-ink)', flexShrink: 0 }}>{q.label}</strong>
           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {q.text.replace(/\s+/g, ' ').slice(0, 48)}
