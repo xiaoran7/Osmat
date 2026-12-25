@@ -690,7 +690,27 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       }
       const modifiedPaths: string[] = [];
       const diffStat = { additions: 0, deletions: 0 };
+      const memoryTargets: Array<'MEMORY.md' | 'USER.md'> = [];
+      let memoryTainted = cmRes.memoryTainted === true;
+      if (Array.isArray(cmRes.memoryTargets)) {
+        for (const t of cmRes.memoryTargets) {
+          if ((t === 'MEMORY.md' || t === 'USER.md') && !memoryTargets.includes(t)) {
+            memoryTargets.push(t);
+          }
+        }
+      }
       for (const j of cmRes.journal) {
+        if (j.toolName === 'memory_read') {
+          memoryTainted = true;
+          try {
+            const parsedArgs = JSON.parse(j.argsPreview) as { target?: unknown };
+            const target: 'MEMORY.md' | 'USER.md' = parsedArgs.target === 'USER.md' ? 'USER.md' : 'MEMORY.md';
+            if (!memoryTargets.includes(target)) memoryTargets.push(target);
+          } catch {
+            if (!memoryTargets.includes('MEMORY.md')) memoryTargets.push('MEMORY.md');
+          }
+          continue;
+        }
         if (
           (j.toolName === 'write_file' ||
             j.toolName === 'edit_file' ||
@@ -715,6 +735,7 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       const summary = {
         ok: cmRes.ok,
         engine: cmRes.engine ?? 'preview-async-fn',
+        ...(memoryTainted ? { memoryTainted: true, ...(memoryTargets.length > 0 ? { memoryTargets } : {}) } : {}),
         finalOutput: cmRes.finalOutput,
         consoleLogs: cmRes.consoleLogs ?? [],
         journalCount: cmRes.journal.length,

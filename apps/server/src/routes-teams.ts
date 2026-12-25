@@ -7,6 +7,7 @@ import { LEAD_TOOLS, resolveEffectiveLeafId, sessionBranch } from '@osmat/harnes
 import type { SessionTreeEntry } from '@osmat/protocol';
 import type { ExtraToolRuntime } from './dovet-agent-tools.js';
 import { executeHeadlessRun, unattendedPolicy } from './headless-run.js';
+import { formatCollabIsolationError, type CollabToolRestriction } from './routes-collab.js';
 import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
 import type { OsmatHubStore } from './store.js';
@@ -100,7 +101,9 @@ export async function handleTeamRoute(
 }
 
 export function buildTeamToolsRuntime(
-  service: TeamService | undefined, sessionId: string, defaults: { workspacePath?: string } = {},
+  service: TeamService | undefined,
+  sessionId: string,
+  defaults: { workspacePath?: string; collabRestriction?: CollabToolRestriction } = {},
 ): ExtraToolRuntime | null {
   if (!service) return null;
   const joined = service.membership(sessionId);
@@ -139,6 +142,9 @@ export function buildTeamToolsRuntime(
         return own.team.id;
       };
       try {
+        if (input.action !== 'read' && input.action !== 'transcript' && defaults.collabRestriction) {
+          throw new TeamError(formatCollabIsolationError('team', String(input.action), defaults.collabRestriction));
+        }
         let result: Record<string, unknown>;
         switch (input.action) {
           case 'start': result = { teamId: service.create(sessionId, { title: text('title'), workspacePath: defaults.workspacePath, leadOnly: input.lead === true }).id }; break;
