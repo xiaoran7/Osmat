@@ -418,6 +418,41 @@ export function ensureSlotsSchema(db: SqliteDatabaseLike): void {
   }
 }
 
+const INTERRUPTED_MERGE_NOTICE =
+  'Previous merge was interrupted before completion. Check repository Git status before retrying.';
+
+export function reconcileInterruptedMerges(db: SqliteDatabaseLike): void {
+  const rows = db
+    .prepare("SELECT slot_id, worktree_path FROM worktree_slots WHERE status = 'merging'")
+    .all();
+  if (rows.length === 0) return;
+
+  const nowIso = new Date().toISOString();
+  const markActiveStmt = db.prepare(
+    "UPDATE worktree_slots SET status = 'active', last_error = ?, updated_at = ? WHERE slot_id = ? AND status = 'merging'",
+  );
+  const markRemovedStmt = db.prepare(
+    "UPDATE worktree_slots SET status = 'removed', updated_at = ? WHERE slot_id = ? AND status = 'merging'",
+  );
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const row of rows) {
+      const slotId = String(row.slot_id ?? '');
+      const worktreePath = typeof row.worktree_path === 'string' ? row.worktree_path.trim() : '';
+      if (worktreePath && existsSync(worktreePath) && existsSync(join(worktreePath, '.git'))) {
+        markActiveStmt.run(INTERRUPTED_MERGE_NOTICE, nowIso, slotId);
+      } else {
+        markRemovedStmt.run(nowIso, slotId);
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
 export interface ConflictIntentSource {
   listRecentChanges(repoKey: string, relPath?: string, limit?: number): FileChangeLedgerEntry[];
   listDecisions(repoKey: string, limit?: number): WorkspaceDecisionRecord[];

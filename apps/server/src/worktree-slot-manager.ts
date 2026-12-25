@@ -29,6 +29,7 @@ import {
   mapWithConcurrency,
   parsePorcelainPaths,
   probeSlotChanges,
+  reconcileInterruptedMerges,
   removeWorktreeDirectory,
   rowToSlot,
   safeUnlinkJunctionOrSymlink,
@@ -97,6 +98,7 @@ export class WorktreeSlotManager {
       try { chmodSync(this.dbPath, 0o600); } catch { /* Windows */ }
     }
     ensureSlotsSchema(this.db);
+    reconcileInterruptedMerges(this.db);
   }
 
   close(): void {
@@ -237,6 +239,7 @@ export class WorktreeSlotManager {
     mkdirSync(repoWorktreeContainer, { recursive: true });
     const worktreePath = join(repoWorktreeContainer, slotId);
 
+    await execGit(identity.repoRoot, ['worktree', 'prune']);
     const addRes = await execGit(identity.repoRoot, ['worktree', 'add', '-b', branchName, worktreePath, baseBranch]);
     if (!addRes.ok) {
       return {
@@ -494,14 +497,24 @@ export class WorktreeSlotManager {
       }
     }
     if (!result.ok) {
+      const current = this.getSlot(slotId);
       if (result.code !== 'MAIN_BRANCH_MISMATCH' && result.code !== 'MAIN_WORKING_TREE_DIRTY') {
-        const conflict = result.code === 'REBASE_CONFLICT' || result.code === 'MERGE_FAILED';
+        if (current) {
+          const conflict = result.code === 'REBASE_CONFLICT' || result.code === 'MERGE_FAILED';
+          this.saveSlot({
+            ...current,
+            status: result.code === 'SLOT_DIRTY' ? 'active' : conflict ? 'conflict' : 'error',
+            linkedNodeModules: slot.linkedNodeModules,
+            conflictFiles: result.conflictFiles,
+            conflictIntents: result.conflictIntents,
+            lastError: result.error,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      } else if (current?.status === 'merging') {
         this.saveSlot({
-          ...this.getSlot(slotId)!,
-          status: result.code === 'SLOT_DIRTY' ? 'active' : conflict ? 'conflict' : 'error',
-          linkedNodeModules: slot.linkedNodeModules,
-          conflictFiles: result.conflictFiles,
-          conflictIntents: result.conflictIntents,
+          ...current,
+          status: 'active',
           lastError: result.error,
           updatedAt: new Date().toISOString(),
         });
