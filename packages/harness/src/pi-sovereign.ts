@@ -123,7 +123,7 @@ export function projectBranchEntries(branch: SessionTreeEntry[]) {
   let latestCompactionIdx = -1;
   for (let i = branch.length - 1; i >= 0; i -= 1) {
     const candidate = branch[i];
-    if (candidate?.kind === 'compaction' && candidate.compaction) {
+    if (candidate?.kind === 'compaction' && candidate.compaction && !candidate.compaction.foldOnly) {
       latestCompactionIdx = i;
       break;
     }
