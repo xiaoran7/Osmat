@@ -25,6 +25,7 @@ class GatewayModelProfilesUrlSecurityTest {
 
         assertTrue(HttpOriginGuard.hasEmbeddedUrlCredentials(activeCredUrl))
         assertFalse(HttpOriginGuard.hasEmbeddedUrlCredentials("https://api.example.test/v1/user@domain"))
+        assertFalse(HttpOriginGuard.hasEmbeddedUrlCredentials("https://api.example.test?email=user@domain"))
         assertFalse(GatewayModelProfiles.hasValidOrigin(activeCredUrl))
 
         val rawLegacy = listOf(
@@ -59,21 +60,20 @@ class GatewayModelProfilesUrlSecurityTest {
             fallbackApiKey = "synth-k1",
             fallbackModel = "m1",
         )
-        assertEquals("https://active.example.test/v1", unified.apiBaseUrl)
         assertEquals("", unified.apiKey)
-        assertEquals("https://active.example.test/v1", unified.profiles[0].baseUrl)
         assertEquals("", unified.profiles[0].apiKey)
-        assertEquals("https://inactive.example.test/v1", unified.profiles[1].baseUrl)
         assertEquals("", unified.profiles[1].apiKey)
 
         val gatewayPublic = SecureConfigStore.StandaloneGatewayConfig(
-            apiBaseUrl = activeCredUrl,
-            apiKey = "",
-            modelProfiles = rawLegacy,
-            activeModelProfileId = "prof_active",
+            apiBaseUrl = unified.apiBaseUrl,
+            apiKey = unified.apiKey,
+            modelProfiles = unified.profiles,
+            activeModelProfileId = unified.activeId,
         ).toPublicJson().toString()
         assertFalse(gatewayPublic.contains(activeSecret))
         assertFalse(gatewayPublic.contains(inactiveSecret))
+        assertTrue(gatewayPublic.contains("https://active.example.test/v1"))
+        assertTrue(gatewayPublic.contains("https://inactive.example.test/v1"))
     }
 
     @Test

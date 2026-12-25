@@ -35,8 +35,8 @@ export interface ModelProviderProfilePatch {
 }
 
 export const MIGRATED_PROFILE_ID = 'profile_migrated_default';
-const EMBEDDED_URL_CREDS_RE = /^([a-z][a-z0-9+.-]*:\/\/)[^@\s/]+@/i;
-const SCHEMELESS_USERINFO_RE = /^[^@\s/]+@/;
+const EMBEDDED_URL_CREDS_RE = /^([a-z][a-z0-9+.-]*:\/\/)[^@\s/?#]+@/i;
+const SCHEMELESS_USERINFO_RE = /^[^@\s/?#]+@/;
 
 export function hasEmbeddedUrlCredentials(rawUrl: string | undefined): boolean {
   const trimmed = typeof rawUrl === 'string' ? rawUrl.replace(/[\r\n]+/g, '').trim() : '';
@@ -44,7 +44,7 @@ export function hasEmbeddedUrlCredentials(rawUrl: string | undefined): boolean {
   const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   try {
     const parsed = new URL(candidate);
-    if (parsed.username !== '' || parsed.password !== '') return true;
+    return parsed.username !== '' || parsed.password !== '';
   } catch {
     // Fall through to regex check for malformed URLs
   }

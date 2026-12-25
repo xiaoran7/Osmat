@@ -22,16 +22,16 @@ class HttpOriginGuard {
     companion object {
         private val SAFE_READ_METHODS = setOf("GET", "HEAD", "OPTIONS")
         private val ALLOWED_FETCH_SITES = setOf("same-origin", "none")
-        private val EMBEDDED_URL_CREDS_REGEX = Regex("^([a-zA-Z][a-zA-Z0-9+.-]*://)[^@\\s/]+@")
-        private val SCHEMELESS_USERINFO_REGEX = Regex("^[^@\\s/]+@")
+        private val EMBEDDED_URL_CREDS_REGEX = Regex("^([a-zA-Z][a-zA-Z0-9+.-]*://)[^@\\s/?#]+@")
+        private val SCHEMELESS_USERINFO_REGEX = Regex("^[^@\\s/?#]+@")
 
         fun hasEmbeddedUrlCredentials(rawUrl: String?): Boolean {
             val clean = rawUrl?.replace("\r", "")?.replace("\n", "")?.trim().orEmpty()
             if (clean.isEmpty()) return false
             val candidate = if (Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://").containsMatchIn(clean)) clean else "https://$clean"
             val uri = runCatching { URI(candidate) }.getOrNull()
-            if (uri != null && (!uri.userInfo.isNullOrEmpty() || !uri.rawUserInfo.isNullOrEmpty())) {
-                return true
+            if (uri != null && !uri.host.isNullOrBlank()) {
+                return !uri.userInfo.isNullOrEmpty() || !uri.rawUserInfo.isNullOrEmpty()
             }
             return EMBEDDED_URL_CREDS_REGEX.containsMatchIn(clean) || SCHEMELESS_USERINFO_REGEX.containsMatchIn(clean)
         }

@@ -52,8 +52,8 @@ const VALID_PRESETS = new Set([
 
 const MIGRATED_PROFILE_ID = 'profile_migrated_default';
 const MAX_PROFILES = 32;
-const EMBEDDED_URL_CREDS_RE = /^([a-z][a-z0-9+.-]*:\/\/)[^@\s/]+@/i;
-const SCHEMELESS_USERINFO_RE = /^[^@\s/]+@/;
+const EMBEDDED_URL_CREDS_RE = /^([a-z][a-z0-9+.-]*:\/\/)[^@\s/?#]+@/i;
+const SCHEMELESS_USERINFO_RE = /^[^@\s/?#]+@/;
 
 function cleanLine(value: unknown): string {
   return typeof value === 'string' ? value.replace(/[\r\n]+/g, '').trim() : '';
@@ -65,7 +65,7 @@ export function hasEmbeddedUrlCredentials(rawUrl: string | undefined): boolean {
   const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   try {
     const parsed = new URL(candidate);
-    if (parsed.username !== '' || parsed.password !== '') return true;
+    return parsed.username !== '' || parsed.password !== '';
   } catch {
     // Fall through to regex check for malformed URLs
   }
@@ -189,9 +189,9 @@ export function normalizeStoredProfiles(
       if (!id || seen.has(id)) continue;
       seen.add(id);
       const rawBaseUrl = cleanLine(rec.baseUrl);
-      const baseUrl = rawBaseUrl;
-      const presetId = normalizePresetId(rec.presetId, baseUrl);
-      const name = cleanLine(rec.name) || defaultProfileName(presetId, baseUrl);
+      const displayBase = stripEmbeddedUrlCredentials(rawBaseUrl);
+      const presetId = normalizePresetId(rec.presetId, displayBase);
+      const name = cleanLine(rec.name) || defaultProfileName(presetId, displayBase);
       const apiKey = extractValidProfileOrigin(rawBaseUrl) ? cleanLine(rec.apiKey) : '';
       const defaultModelId = cleanLine(rec.defaultModelId);
       const updatedAt = cleanLine(rec.updatedAt) || undefined;
@@ -199,7 +199,7 @@ export function normalizeStoredProfiles(
         id,
         name,
         presetId,
-        baseUrl,
+        baseUrl: rawBaseUrl,
         apiKey,
         defaultModelId,
         ...(updatedAt ? { updatedAt } : {}),
@@ -210,16 +210,16 @@ export function normalizeStoredProfiles(
 
   // Backward-compatible migration: preserve existing single-endpoint config as initial active profile
   const rawFallbackBaseUrl = cleanLine(fallback.upstreamBaseUrl);
-  const fallbackBaseUrl = rawFallbackBaseUrl;
+  const displayFallbackBase = stripEmbeddedUrlCredentials(rawFallbackBaseUrl);
   const fallbackApiKey = extractValidProfileOrigin(rawFallbackBaseUrl) ? cleanLine(fallback.upstreamApiKey) : '';
   const fallbackDefaultModel = cleanLine(fallback.defaultModelId);
-  if (list.length === 0 && (fallbackBaseUrl || fallbackApiKey || fallbackDefaultModel)) {
-    const presetId = inferServerPresetId(fallbackBaseUrl);
+  if (list.length === 0 && (rawFallbackBaseUrl || fallbackApiKey || fallbackDefaultModel)) {
+    const presetId = inferServerPresetId(displayFallbackBase);
     list.push({
       id: MIGRATED_PROFILE_ID,
-      name: defaultProfileName(presetId, fallbackBaseUrl),
+      name: defaultProfileName(presetId, displayFallbackBase),
       presetId,
-      baseUrl: fallbackBaseUrl,
+      baseUrl: rawFallbackBaseUrl,
       apiKey: fallbackApiKey,
       defaultModelId: fallbackDefaultModel,
     });
