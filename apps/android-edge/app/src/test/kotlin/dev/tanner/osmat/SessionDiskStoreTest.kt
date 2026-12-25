@@ -529,4 +529,152 @@ class SessionDiskStoreTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun corruptPerSessionFileIsQuarantinedAndPreservedAcrossSubsequentWrites() {
+        val dir = newTempDir()
+        try {
+            val key = SecureConfigStore.generateJvmTestKey()
+            val sessionsDir = File(dir, SessionDiskStore.SESSIONS_DIR_NAME).apply { mkdirs() }
+            val healthy = sampleSession("healthy_1", 2_000L, "healthy-msg")
+            File(sessionsDir, SessionDiskStore.sessionFileName(healthy.id))
+                .writeText(json.encodeToString(healthy), StandardCharsets.UTF_8)
+
+            val corruptName = SessionDiskStore.sessionFileName("corrupt_1")
+            val corruptPayload = "{truncated-session-payload"
+            File(sessionsDir, corruptName).writeText(corruptPayload, StandardCharsets.UTF_8)
+
+            val store = newStore(dir, key)
+            assertEquals(listOf("healthy_1"), store.listSessions().map { it.id })
+            assertNull(store.getSession("corrupt_1"))
+            assertFalse("Corrupt .json file should be moved out of active path", File(sessionsDir, corruptName).exists())
+
+            val backups = sessionsDir.listFiles { f ->
+                f.isFile && f.name.startsWith("$corruptName.corrupt.") && f.name.endsWith(".bak")
+            }.orEmpty()
+            assertEquals("Expected exactly one quarantine backup for corrupt session", 1, backups.size)
+            assertEquals(corruptPayload, backups.single().readText(StandardCharsets.UTF_8))
+
+            // Writing a new session with the same sessionId must preserve the .bak backup
+            store.upsertSession(sampleSession("corrupt_1", 3_000L, "recreated-msg"))
+            assertEquals("recreated-msg", store.getSession("corrupt_1")?.messages?.single()?.content)
+            assertTrue(backups.single().isFile)
+            assertEquals(corruptPayload, backups.single().readText(StandardCharsets.UTF_8))
+
+            // Restart must load both healthy and recreated sessions and never re-parse the .bak file
+            val restarted = newStore(dir, key)
+            assertEquals(listOf("corrupt_1", "healthy_1"), restarted.listSessions().map { it.id })
+            val backupsAfterRestart = sessionsDir.listFiles { f ->
+                f.isFile && f.name.startsWith("$corruptName.corrupt.") && f.name.endsWith(".bak")
+            }.orEmpty()
+            assertEquals(1, backupsAfterRestart.size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun corruptPendingEvictionsAndLegacySessionsFilesAreQuarantinedOnce() {
+        val dir = newTempDir()
+        try {
+            val key = SecureConfigStore.generateJvmTestKey()
+            val sessionsDir = File(dir, SessionDiskStore.SESSIONS_DIR_NAME).apply { mkdirs() }
+            val healthy = sampleSession("ok_1", 1_000L, "still-valid")
+            File(sessionsDir, SessionDiskStore.sessionFileName(healthy.id))
+                .writeText(json.encodeToString(healthy), StandardCharsets.UTF_8)
+
+            val corruptPending = File(dir, SessionDiskStore.PENDING_EVICTIONS_FILE)
+            corruptPending.writeText("not-a-json-array", StandardCharsets.UTF_8)
+            val corruptLegacy = File(dir, SessionDiskStore.LEGACY_SESSIONS_FILE)
+            corruptLegacy.writeText("{corrupt-legacy", StandardCharsets.UTF_8)
+
+            val store = newStore(dir, key)
+            assertEquals(listOf("ok_1"), store.listSessions().map { it.id })
+            assertFalse(corruptPending.exists())
+            assertFalse(corruptLegacy.exists())
+
+            val pendingBackups = dir.listFiles { f ->
+                f.isFile && f.name.startsWith("${SessionDiskStore.PENDING_EVICTIONS_FILE}.corrupt.") && f.name.endsWith(".bak")
+            }.orEmpty()
+            val legacyBackups = dir.listFiles { f ->
+                f.isFile && f.name.startsWith("${SessionDiskStore.LEGACY_SESSIONS_FILE}.corrupt.") && f.name.endsWith(".bak")
+            }.orEmpty()
+            assertEquals(1, pendingBackups.size)
+            assertEquals("not-a-json-array", pendingBackups.single().readText(StandardCharsets.UTF_8))
+            assertEquals(1, legacyBackups.size)
+            assertEquals("{corrupt-legacy", legacyBackups.single().readText(StandardCharsets.UTF_8))
+
+            // Second cold start must not create additional quarantine backups
+            val restarted = newStore(dir, key)
+            assertEquals(listOf("ok_1"), restarted.listSessions().map { it.id })
+            assertEquals(
+                1,
+                dir.listFiles { f ->
+                    f.isFile && f.name.startsWith("${SessionDiskStore.PENDING_EVICTIONS_FILE}.corrupt.") && f.name.endsWith(".bak")
+                }.orEmpty().size,
+            )
+            assertEquals(
+                1,
+                dir.listFiles { f ->
+                    f.isFile && f.name.startsWith("${SessionDiskStore.LEGACY_SESSIONS_FILE}.corrupt.") && f.name.endsWith(".bak")
+                }.orEmpty().size,
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun directWriteSessionQuarantinesUnloadedCorruptFileBeforeOverwrite() {
+        val dir = newTempDir()
+        try {
+            val diskStore = SessionDiskStore(dir, json)
+            val sessionsDir = diskStore.sessionsDir.apply { mkdirs() }
+            val corruptName = SessionDiskStore.sessionFileName("direct_1")
+            val corruptFile = File(sessionsDir, corruptName)
+            corruptFile.writeText("{broken-before-write", StandardCharsets.UTF_8)
+
+            // Write directly without calling loadAll() first
+            diskStore.writeSession(sampleSession("direct_1", 5_000L, "fresh-data"))
+
+            val backups = sessionsDir.listFiles { f ->
+                f.isFile && f.name.startsWith("$corruptName.corrupt.") && f.name.endsWith(".bak")
+            }.orEmpty()
+            assertEquals("Corrupt file should be quarantined before overwrite", 1, backups.size)
+            assertEquals("{broken-before-write", backups.single().readText(StandardCharsets.UTF_8))
+
+            val reloaded = SessionDiskStore(dir, json).loadAll()
+            assertEquals(listOf("direct_1"), reloaded.map { it.id })
+            assertEquals("fresh-data", reloaded.single().messages.single().content)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun quarantineFailureOnReadOnlyDirectoryLeavesOriginalCorruptFileIntact() {
+        val dir = newTempDir()
+        val sessionsDir = File(dir, SessionDiskStore.SESSIONS_DIR_NAME).apply { mkdirs() }
+        try {
+            val corruptName = SessionDiskStore.sessionFileName("ro_1")
+            val corruptFile = File(sessionsDir, corruptName)
+            corruptFile.writeText("{readonly-corrupt", StandardCharsets.UTF_8)
+
+            if (sessionsDir.setWritable(false) && !sessionsDir.canWrite()) {
+                try {
+                    val loaded = SessionDiskStore(dir, json).loadAll()
+                    assertTrue(loaded.isEmpty())
+                    assertTrue("Original corrupt file must remain intact when quarantine fails", corruptFile.isFile)
+                    assertEquals("{readonly-corrupt", corruptFile.readText(StandardCharsets.UTF_8))
+                    val backups = sessionsDir.listFiles { f -> f.name.endsWith(".bak") }.orEmpty()
+                    assertTrue("No partial backup should remain when quarantine fails", backups.isEmpty())
+                } finally {
+                    sessionsDir.setWritable(true)
+                }
+            }
+        } finally {
+            sessionsDir.setWritable(true)
+            dir.deleteRecursively()
+        }
+    }
 }

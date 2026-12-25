@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固 Android `SessionDiskStore` 损坏会话文件隔离与告警（`AtomicFileSupport.kt`、`SessionDiskStore.kt`）：新增 `quarantineCorruptFile`，在读取损坏的单会话 JSON、`sessions-pending-evictions.json`、旧版 `sessions.json` 或写入覆盖未干净加载的损坏会话文件前，将原文件重命名为带时间戳的 `.corrupt.<timestamp>.bak` 备份（重命名失败时回退复制加删除；只读存储失败时记录告警并保留原文件）并输出 `Log.w` 告警，避免冷启动重复失败与原位静默覆盖，补充 JVM 单元测试（`SessionDiskStoreTest.kt`）。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
