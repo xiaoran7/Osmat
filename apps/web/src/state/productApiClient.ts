@@ -511,13 +511,14 @@ export async function createProductSession(opts?: {
   const strengthProfile = opts?.strengthProfile ?? 'auto';
   const effort = opts?.effort ?? '';
 
-  if (activeConn.mode === 'server-hub') {
+  const mode = getActiveConnectionInfo().mode;
+  if (mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl('/v1/sessions'), jsonPost('POST', {
       sessionId, title, workspacePath, agentId, strengthProfile, modelId, effort, harnessMode, executionPlane,
     }));
     return res.ok && res.data?.session ? (res.data.session as PersistentChatSession) : null;
   }
-  if (activeConn.mode === 'android-standalone') {
+  if (mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl('/v1/sessions'), jsonPost('POST', {
       id: sessionId, title, modelId, effort, harnessMode, executionPlane, strengthProfile,
     }));
@@ -584,11 +585,12 @@ export async function deleteProductSession(sessionId: string): Promise<boolean> 
 }
 
 export async function branchProductSession(sessionId: string, entryId: string, fallbackSource?: PersistentChatSession | null): Promise<PersistentChatSession | null> {
-  if (activeConn.mode === 'server-hub') {
+  const mode = getActiveConnectionInfo().mode;
+  if (mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}/branch`), jsonPost('POST', { entryId }));
     return res.ok && res.data?.session ? (res.data.session as PersistentChatSession) : null;
   }
-  if (activeConn.mode === 'android-standalone') {
+  if (mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}/branch`), jsonPost('POST', { entryId }));
     if (!res.ok || !res.data?.session) return null;
     const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, readLocalJson(LS_PRODUCT_KEYS.androidOverlay, {}));
