@@ -23,7 +23,7 @@ import type {
   WireStreamFn,
   WorkspaceOperations,
 } from '@osmat/protocol';
-import { globToRegExp } from '@osmat/harness';
+import { globToRegExp, normalizeSearchSubPath } from '@osmat/harness';
 import { streamWireModelTurn } from '@osmat/plugins';
 import type { AdbCommandRunner } from './android-apk-inspector.js';
 import {
@@ -546,9 +546,9 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
     async globFiles({ pattern, subPath, signal }) {
       const effectiveSignal = combineAbortSignals(options.signal, signal);
       effectiveSignal?.throwIfAborted();
-      const relPaths = await options.workspace.listFilePaths(subPath);
+      const cleanSub = normalizeSearchSubPath(subPath);
+      const relPaths = await options.workspace.listFilePaths(cleanSub || undefined);
       effectiveSignal?.throwIfAborted();
-      const cleanSub = subPath?.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') ?? '';
       const subPrefix = cleanSub ? `${cleanSub}/` : '';
       const re = globToRegExp(pattern || '**/*');
       const files: string[] = [];
@@ -577,7 +577,8 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
         preFilter = matcher;
       }
 
-      const relPaths = await options.workspace.listFilePaths(subPath);
+      const cleanSub = normalizeSearchSubPath(subPath);
+      const relPaths = await options.workspace.listFilePaths(cleanSub || undefined);
       const matches: GrepSearchMatch[] = [];
       let truncated = false;
       const BATCH_SIZE = 32;
@@ -677,15 +678,20 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
       return { ok: true, path: readRes.path, language: outlined.language, totalLines: outlined.totalLines, symbols: outlined.symbols };
     },
 
-    async symbolSearch({ query, subPath, maxResults }) {
-      const relPaths = await options.workspace.listFilePaths(subPath);
+    async symbolSearch({ query, subPath, maxResults, signal }) {
+      const effectiveSignal = combineAbortSignals(options.signal, signal);
+      effectiveSignal?.throwIfAborted();
+      const cleanSub = normalizeSearchSubPath(subPath);
+      const relPaths = await options.workspace.listFilePaths(cleanSub || undefined);
+      effectiveSignal?.throwIfAborted();
       const { hits, truncated } = await searchWorkspaceSymbols({
         rootDir: options.workspace.rootDir,
         relPaths,
         query,
         maxResults,
-        signal: options.signal,
+        signal: effectiveSignal,
       });
+      effectiveSignal?.throwIfAborted();
       return { ok: true, query, hits, truncated };
     },
 

@@ -32,6 +32,7 @@ import {
   type RemoteUsageSummaryRunnerItem,
   type UsagePeriod,
 } from '../lib/agenthubRemoteClient';
+import { getMessages, useI18n, type OsmatLocale } from '../i18n/messages';
 import { IconAlertFence, IconCheck, IconRefresh } from './Icons';
 import { InsightsActivityHeatmap, InsightsTrendChart } from './AgentHubInsightsCharts';
 import { SegmentedControl } from './Primitives';
@@ -57,22 +58,26 @@ export function formatInsightsCacheHitRate(
   return formatCacheHitRate(safeIn, safeRead, safeWrite);
 }
 
-export function resolveInsightsOutputSpeed(digest: RemoteUsageDigest): InsightsOutputSpeedSummary {
+export function resolveInsightsOutputSpeed(
+  digest: RemoteUsageDigest,
+  locale: OsmatLocale = 'zh',
+): InsightsOutputSpeedSummary {
+  const m = getMessages(locale);
   const speed = formatOutputSpeed(digest);
-  const cacheSub = `缓存读 ${formatCompactTokens(digest.cache_read)}`;
+  const cacheSub = m.ahInsightsCacheRead(formatCompactTokens(digest.cache_read));
   if (speed.measured) {
     const ttftN = Number(digest.ttft_n) || 0;
     const ttftMs = Number(digest.ttft_ms) || 0;
-    const ttftText = ttftN > 0 && ttftMs > 0 ? `平均首字 ${(ttftMs / ttftN / 1000).toFixed(1)}s · ` : '';
+    const ttftText = ttftN > 0 && ttftMs > 0 ? m.ahInsightsAvgTtft((ttftMs / ttftN / 1000).toFixed(1)) : '';
     return {
-      label: '实测输出速度',
+      label: m.ahInsightsMeasuredSpeed,
       value: speed.value,
       sub: `${ttftText}${cacheSub}`,
       measured: true,
     };
   }
   return {
-    label: speed.label === '吞吐下限' ? '输出吞吐下界' : speed.label,
+    label: speed.label === '吞吐下限' ? m.ahInsightsThroughputFloor : (locale === 'en' ? m.ahInsightsOutputSpeed : speed.label),
     value: speed.value,
     sub: cacheSub,
     measured: false,
@@ -107,6 +112,7 @@ export function formatInsightsFetchedAt(fetchedAt: number | null): string | null
 }
 
 export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPanelProps) {
+  const { locale, m } = useI18n();
   const [subTab, setSubTab] = useState<InsightsSubTab>('usage');
   const [period, setPeriod] = useState<UsagePeriod>('7d');
   const [scopeRunnerId, setScopeRunnerId] = useState<string>('all');
@@ -206,20 +212,20 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
       if (subTab === 'usage' && scopeRunnerId === 'all') {
         const res = await fetchCachedUsageSummary(period, force);
         if (seq !== loadSeqRef.current) return;
-        if (!res.ok || !res.data) return handleFailure('无法拉取用量汇总', res);
+        if (!res.ok || !res.data) return handleFailure(m.ahInsightsFetchSummaryErr, res);
         setUsageDigest(res.data.aggregate);
         setSummaryRunners(Array.isArray(res.data.runners) ? res.data.runners : []);
         markLoaded(res);
       } else if (subTab === 'usage') {
         const res = await fetchCachedRunnerUsage(scopeRunnerId, period, force);
         if (seq !== loadSeqRef.current) return;
-        if (!res.ok || !res.data) return handleFailure('无法拉取该工作站用量', res);
+        if (!res.ok || !res.data) return handleFailure(m.ahInsightsFetchRunnerUsageErr, res);
         setUsageDigest(res.data.usage);
         setSummaryRunners([]);
         markLoaded(res);
       } else if (subTab === 'capabilities') {
         if (!selectedCapRunner) {
-          setErrorMsg('暂无可用的远端工作站节点');
+          setErrorMsg(m.ahInsightsNoRunnerNode);
           setCaps(null);
           setLastFetchedAt(null);
           setIsStale(false);
@@ -227,24 +233,24 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
         }
         const res = await fetchCachedRunnerCapabilities(selectedCapRunner, force);
         if (seq !== loadSeqRef.current) return;
-        if (!res.ok || !res.data) return handleFailure('无法拉取工作站 MCP/Skills/Hooks', res);
+        if (!res.ok || !res.data) return handleFailure(m.ahInsightsFetchCapsErr, res);
         setCaps(res.data);
         markLoaded(res);
       } else {
         const res = await fetchCachedRemotePlugins(scopeRunnerId === 'all' ? undefined : scopeRunnerId, force);
         if (seq !== loadSeqRef.current) return;
-        if (!res.ok || !res.data) return handleFailure('无法拉取远端插件清单', res);
+        if (!res.ok || !res.data) return handleFailure(m.ahInsightsFetchPluginsErr, res);
         setPlugins(flattenRemotePlugins(res.data));
         markLoaded(res);
       }
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
-      const message = err instanceof Error && err.message.trim() ? err.message.trim() : '拉取洞察数据失败，请稍后重试';
-      handleFailure('拉取洞察数据失败', { errorMessage: message });
+      const message = err instanceof Error && err.message.trim() ? err.message.trim() : m.ahInsightsFetchGenericErr;
+      handleFailure(m.ahInsightsFetchFailedShort, { errorMessage: message });
     } finally {
       if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, [subTab, period, scopeRunnerId, scopeRunnerExists, selectedCapRunner]);
+  }, [subTab, period, scopeRunnerId, scopeRunnerExists, selectedCapRunner, m]);
 
   useEffect(() => {
     void loadData(false);
@@ -297,13 +303,13 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
       const nextEnabled = plugin.enabled === false;
       const res = await toggleRemotePlugin(plugin.id, nextEnabled);
       if (res.ok) {
-        onToast(`${plugin.label || plugin.name || plugin.id} 已${nextEnabled ? '启用' : '停用'}`);
+        onToast(m.ahInsightsPluginToggled(plugin.label || plugin.name || plugin.id, nextEnabled));
         await loadData(true);
       } else {
-        onToast(res.errorMessage ?? '切换插件状态失败');
+        onToast(res.errorMessage ?? m.ahInsightsPluginToggleErr);
       }
     } catch (err) {
-      const message = err instanceof Error && err.message.trim() ? err.message.trim() : '切换插件状态失败';
+      const message = err instanceof Error && err.message.trim() ? err.message.trim() : m.ahInsightsPluginToggleErr;
       onToast(message);
     } finally {
       setPluginBusyId(null);
@@ -316,13 +322,13 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
     try {
       const res = await runRemotePluginAction(selectedCapRunner, { action: 'refresh' });
       if (res.ok) {
-        onToast('已触发工作站插件列表同步');
+        onToast(m.ahInsightsPluginSynced);
         await loadData(true);
       } else {
-        onToast(res.errorMessage ?? '同步插件失败');
+        onToast(res.errorMessage ?? m.ahInsightsPluginSyncErr);
       }
     } catch (err) {
-      const message = err instanceof Error && err.message.trim() ? err.message.trim() : '同步插件失败';
+      const message = err instanceof Error && err.message.trim() ? err.message.trim() : m.ahInsightsPluginSyncErr;
       onToast(message);
     } finally {
       setPluginBusyId(null);
@@ -356,8 +362,8 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
   );
 
   const usageSpeed = useMemo(
-    () => (usageDigest ? resolveInsightsOutputSpeed(usageDigest) : null),
-    [usageDigest],
+    () => (usageDigest ? resolveInsightsOutputSpeed(usageDigest, locale) : null),
+    [usageDigest, locale],
   );
   const duplicateRunnerNames = useMemo(
     () => collectDuplicateRunnerNames(runners.map((r) => (r.deviceName ?? '').trim() || r.id)),
@@ -386,36 +392,36 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
         <SegmentedControl<InsightsSubTab>
-          ariaLabel="洞察视图切换"
+          ariaLabel={m.ahInsightsSubTabsAria}
           compact
           value={subTab}
           onChange={setSubTab}
           options={[
-            { value: 'usage', label: '用量统计' },
+            { value: 'usage', label: m.ahInsightsSubTabUsage },
             { value: 'capabilities', label: 'MCP / Skills' },
-            { value: 'plugins', label: '远端插件' },
+            { value: 'plugins', label: m.ahInsightsSubTabPlugins },
           ]}
         />
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
           {runners.length > 0 ? (
             <select
-              aria-label="选择统计范围"
+              aria-label={m.ahInsightsScopeAria}
               className="field-input"
               style={{ height: 32, padding: '0 10px', fontSize: 12.5, width: 'auto' }}
               value={scopeRunnerId}
               onChange={(e) => setScopeRunnerId(e.target.value)}
             >
-              <option value="all">全部工作站聚合</option>
+              <option value="all">{m.ahInsightsScopeAll}</option>
               {runners.map((r) => (
                 <option key={r.id} value={r.id}>
-                  {formatRunnerDisplayLabel(r.deviceName, r.id, duplicateRunnerNames) + (r.online ? ' (在线)' : ' (离线)')}
+                  {formatRunnerDisplayLabel(r.deviceName, r.id, duplicateRunnerNames) + (r.online ? m.ahInsightsRunnerOnline : m.ahInsightsRunnerOffline)}
                 </option>
               ))}
             </select>
           ) : null}
           <button type="button" className="btn btn-compact btn-subtle" disabled={loading} onClick={() => void loadData(true)}>
             <IconRefresh size={13} />
-            <span>{loading ? '同步中…' : '强制刷新'}</span>
+            <span>{loading ? m.ahSyncing : m.ahInsightsForceRefresh}</span>
           </button>
         </div>
       </div>
@@ -424,28 +430,28 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
           <div style={{ flex: '1 1 220px', minWidth: 0 }}>
             <SegmentedControl<UsagePeriod>
-              ariaLabel="统计时间窗口"
+              ariaLabel={m.ahInsightsPeriodAria}
               compact
               value={period}
               onChange={setPeriod}
               options={[
-                { value: 'today', label: '今日' },
-                { value: '7d', label: '近 7 天' },
-                { value: '30d', label: '近 30 天' },
-                { value: 'all', label: '全部' },
+                { value: 'today', label: m.ahInsightsPeriodToday },
+                { value: '7d', label: m.ahInsightsPeriod7d },
+                { value: '30d', label: m.ahInsightsPeriod30d },
+                { value: 'all', label: m.ahInsightsPeriodAll },
               ]}
             />
           </div>
           <div style={{ flex: '0 1 210px', minWidth: 168 }}>
             <SegmentedControl<'cost' | 'tokens' | 'calls'>
-              ariaLabel="排行与趋势指标"
+              ariaLabel={m.ahInsightsMetricAria}
               compact
               value={metric}
               onChange={setMetric}
               options={[
-                { value: 'cost', label: '费用' },
+                { value: 'cost', label: m.ahInsightsMetricCost },
                 { value: 'tokens', label: 'Tokens' },
-                { value: 'calls', label: '调用' },
+                { value: 'calls', label: m.ahInsightsMetricCalls },
               ]}
             />
           </div>
@@ -458,12 +464,12 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
           style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 6, minHeight: 20, fontSize: 12 }}
         >
           <span className="muted-text" style={{ minWidth: 0 }}>
-            {capFallbackLabel ? `默认工作站：${capFallbackLabel}` : ''}
+            {capFallbackLabel ? m.ahInsightsDefaultWorkstation(capFallbackLabel) : ''}
           </span>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            {fetchedAtText ? <span className="muted-text tabular mono">更新于 {fetchedAtText}</span> : null}
-            {showStaleBadge ? <span className="pill pill-warn" style={{ fontWeight: 500 }}>缓存已过期</span> : null}
-            {loading && hasActiveData ? <span className="muted-text">刷新中…</span> : null}
+            {fetchedAtText ? <span className="muted-text tabular mono">{m.ahInsightsUpdatedAt(fetchedAtText)}</span> : null}
+            {showStaleBadge ? <span className="pill pill-warn" style={{ fontWeight: 500 }}>{m.ahInsightsCacheStale}</span> : null}
+            {loading && hasActiveData ? <span className="muted-text">{m.ahInsightsRefreshing}</span> : null}
           </span>
         </div>
       ) : null}
@@ -475,14 +481,14 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
           style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, minWidth: 0, borderColor: 'var(--danger-border)' }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: '1 1 200px', flexWrap: 'wrap' }}>
-            <span className="pill pill-danger"><IconAlertFence size={12} /><span>刷新失败</span></span>
+            <span className="pill pill-danger"><IconAlertFence size={12} /><span>{m.ahInsightsRefreshFailed}</span></span>
             <span className="muted-text mono" style={{ fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
-              {errorMsg}（继续展示缓存数据）
+              {m.ahInsightsShowingCached(errorMsg)}
             </span>
           </div>
           <button type="button" className="btn btn-compact btn-subtle" disabled={loading} onClick={() => void loadData(true)}>
             <IconRefresh size={12} />
-            <span>重试</span>
+            <span>{m.ahRetry}</span>
           </button>
         </div>
       ) : null}
@@ -490,10 +496,10 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
       {errorMsg && !hasActiveData ? (
         <div className="stat-tile" role="alert" style={{ gap: 8, minWidth: 0, overflow: 'hidden' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-            <span className="pill pill-danger"><IconAlertFence size={12} /><span>拉取失败</span></span>
+            <span className="pill pill-danger"><IconAlertFence size={12} /><span>{m.ahInsightsLoadFailed}</span></span>
             <button type="button" className="btn btn-compact btn-subtle" disabled={loading} onClick={() => void loadData(true)}>
               <IconRefresh size={12} />
-              <span>重试</span>
+              <span>{m.ahRetry}</span>
             </button>
           </div>
           <span className="muted-text mono" style={{ fontSize: 12, overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{errorMsg}</span>
@@ -504,33 +510,33 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
             {/* 4-Card KPI Matrix */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(136px, 1fr))', gap: 8 }}>
               <div className="stat-tile" style={{ gap: 4 }}>
-                <span className="muted-text" style={{ fontSize: 11.5 }}>总 Token 消耗</span>
+                <span className="muted-text" style={{ fontSize: 11.5 }}>{m.ahInsightsKpiTotalTokens}</span>
                 <strong className="tabular mono" style={{ fontSize: 18 }}>{formatCompactTokens(usageDigest.tokens)}</strong>
                 <span className="muted-text tabular" style={{ fontSize: 11 }}>
-                  入 {formatCompactTokens(usageDigest.input)} · 出 {formatCompactTokens(usageDigest.output)}
+                  {m.ahInsightsKpiInOut(formatCompactTokens(usageDigest.input), formatCompactTokens(usageDigest.output))}
                 </span>
               </div>
               <div className="stat-tile" style={{ gap: 4 }}>
-                <span className="muted-text" style={{ fontSize: 11.5 }}>预估费用</span>
+                <span className="muted-text" style={{ fontSize: 11.5 }}>{m.ahInsightsKpiEstCost}</span>
                 <strong className="tabular mono" style={{ fontSize: 18 }}>{formatUsd(usageDigest.cost)}</strong>
                 <span className="muted-text tabular" style={{ fontSize: 11 }}>
-                  错误 {usageDigest.errors} 次
+                  {m.ahInsightsKpiErrors(usageDigest.errors)}
                 </span>
               </div>
               <div className="stat-tile" style={{ gap: 4 }}>
-                <span className="muted-text" style={{ fontSize: 11.5 }}>调用 / 会话</span>
+                <span className="muted-text" style={{ fontSize: 11.5 }}>{m.ahInsightsKpiCallsSessions}</span>
                 <strong className="tabular mono" style={{ fontSize: 18 }}>{usageDigest.calls} / {usageDigest.sessions}</strong>
                 <span className="muted-text tabular" style={{ fontSize: 11 }}>
-                  缓存命中 {formatInsightsCacheHitRate(usageDigest.input, usageDigest.cache_read, usageDigest.cache_write)}
+                  {m.ahInsightsKpiCacheHit(formatInsightsCacheHitRate(usageDigest.input, usageDigest.cache_read, usageDigest.cache_write))}
                 </span>
               </div>
               <div className="stat-tile" style={{ gap: 4 }}>
-                <span className="muted-text" style={{ fontSize: 11.5 }}>{usageSpeed?.label ?? '输出速度'}</span>
+                <span className="muted-text" style={{ fontSize: 11.5 }}>{usageSpeed?.label ?? m.ahInsightsOutputSpeed}</span>
                 <strong className="tabular mono" style={{ fontSize: 18 }}>
                   {usageSpeed?.value ?? '--'}
                 </strong>
                 <span className="muted-text tabular" style={{ fontSize: 11 }}>
-                  {usageSpeed?.sub ?? `缓存读 ${formatCompactTokens(usageDigest.cache_read)}`}
+                  {usageSpeed?.sub ?? m.ahInsightsCacheRead(formatCompactTokens(usageDigest.cache_read))}
                 </span>
               </div>
             </div>
@@ -553,34 +559,35 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
             {/* Breakdown Ranking */}
             <div className="stat-tile" style={{ gap: 8 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                <span style={{ fontSize: 12.5, fontWeight: 600 }}>消费分布排行</span>
+                <span style={{ fontSize: 12.5, fontWeight: 600 }}>{m.ahInsightsRankTitle}</span>
                 <SegmentedControl<'model' | 'agent' | 'provider'>
-                  ariaLabel="分布维度"
+                  ariaLabel={m.ahInsightsRankAria}
                   compact
                   value={rankBy}
                   onChange={setRankBy}
                   options={[
-                    { value: 'model', label: '按模型' },
-                    { value: 'agent', label: '按 Agent' },
-                    { value: 'provider', label: '按来源' },
+                    { value: 'model', label: m.ahInsightsRankByModel },
+                    { value: 'agent', label: m.ahInsightsRankByAgent },
+                    { value: 'provider', label: m.ahInsightsRankByProvider },
                   ]}
                 />
               </div>
               {rankRows.length === 0 ? (
-                <span className="muted-text" style={{ fontSize: 12.5 }}>该时间段暂无用量记录。</span>
+                <span className="muted-text" style={{ fontSize: 12.5 }}>{m.ahInsightsNoUsageRecords}</span>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   {rankRows.slice(0, 8).map((row) => {
                     const val = metricValue(row);
                     const pct = val > 0 ? Math.max(1.5, Math.min(100, (val / rankMaxVal) * 100)) : 0;
+                    const callsStr = m.ahInsightsCallsCount(row.calls);
                     const primary =
                       metric === 'cost' ? formatUsd(row.cost)
-                      : metric === 'calls' ? `${row.calls} 次`
+                      : metric === 'calls' ? callsStr
                       : formatCompactTokens(row.tokens);
                     const secondary =
-                      metric === 'cost' ? `${formatCompactTokens(row.tokens)} · ${row.calls} 次`
+                      metric === 'cost' ? `${formatCompactTokens(row.tokens)} · ${callsStr}`
                       : metric === 'calls' ? `${formatUsd(row.cost)} · ${formatCompactTokens(row.tokens)}`
-                      : `${formatUsd(row.cost)} · ${row.calls} 次`;
+                      : `${formatUsd(row.cost)} · ${callsStr}`;
                     return (
                       <div key={`${row.id}-${row.name}`} style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12.5 }}>
@@ -605,7 +612,7 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
             {/* Per-Runner Summary when viewing All */}
             {scopeRunnerId === 'all' && summaryRunners.length > 0 ? (
               <div className="stat-tile" style={{ gap: 6 }}>
-                <span style={{ fontSize: 12.5, fontWeight: 600 }}>各工作站贡献</span>
+                <span style={{ fontSize: 12.5, fontWeight: 600 }}>{m.ahInsightsPerRunnerTitle}</span>
                 {summaryRunners.map((r) => (
                   <div key={r.runner} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12.5 }}>
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -613,7 +620,7 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
                       <span>{formatRunnerDisplayLabel(r.device_name, r.runner, duplicateSummaryRunnerNames)}</span>
                     </span>
                     <span className="muted-text tabular mono">
-                      {r.usage ? `${formatCompactTokens(r.usage.tokens)} · ${formatUsd(r.usage.cost)}` : r.stale_reason || '无缓存'}
+                      {r.usage ? `${formatCompactTokens(r.usage.tokens)} · ${formatUsd(r.usage.cost)}` : r.stale_reason || m.ahInsightsNoCache}
                     </span>
                   </div>
                 ))}
@@ -621,53 +628,53 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
             ) : null}
           </div>
         ) : (
-          <div className="muted-text" style={{ fontSize: 13 }}>{loading ? '正在拉取真实用量统计…' : '暂无统计数据。'}</div>
+          <div className="muted-text" style={{ fontSize: 13 }}>{loading ? m.ahInsightsLoadingUsage : m.ahInsightsNoUsageData}</div>
         )
       ) : subTab === 'capabilities' ? (
         caps ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-              <span className="pill pill-ok">MCP 服务 {caps.capabilities.total_mcp_servers}</span>
+              <span className="pill pill-ok">{m.ahInsightsMcpServersPill(caps.capabilities.total_mcp_servers)}</span>
               <span className="pill pill-ok">Skills {caps.capabilities.total_skills}</span>
               <span className="pill pill-muted">Hooks {caps.capabilities.total_hooks}</span>
-              <span className="pill pill-muted">已检出 Agent {caps.agents.filter((a) => a.available).length}/{caps.agents.length}</span>
+              <span className="pill pill-muted">{m.ahInsightsAgentsPill(caps.agents.filter((a) => a.available).length, caps.agents.length)}</span>
             </div>
             {caps.capabilities.mcp_servers.length > 0 ? (
               <div className="stat-tile" style={{ gap: 6 }}>
-                <strong style={{ fontSize: 12.5 }}>MCP 服务器（凭据已脱敏）</strong>
-                {caps.capabilities.mcp_servers.slice(0, 10).map((m) => (
-                  <div key={m.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12 }}>
-                    <span className="mono">{m.name}</span>
-                    <span className="muted-text mono">{m.transport} · {m.agents.join('/')}</span>
+                <strong style={{ fontSize: 12.5 }}>{m.ahInsightsMcpServersTitle}</strong>
+                {caps.capabilities.mcp_servers.slice(0, 10).map((srv) => (
+                  <div key={srv.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12 }}>
+                    <span className="mono">{srv.name}</span>
+                    <span className="muted-text mono">{srv.transport} · {srv.agents.join('/')}</span>
                   </div>
                 ))}
               </div>
             ) : null}
             {caps.capabilities.skills.length > 0 ? (
               <div className="stat-tile" style={{ gap: 6 }}>
-                <strong style={{ fontSize: 12.5 }}>工作站 Skills</strong>
+                <strong style={{ fontSize: 12.5 }}>{m.ahInsightsWorkstationSkills}</strong>
                 {caps.capabilities.skills.slice(0, 10).map((s) => (
                   <div key={s.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12 }}>
                     <span>{s.name}</span>
-                    <span className={`pill ${s.enabled ? 'pill-ok' : 'pill-muted'}`}>{s.enabled ? '启用' : '停用'}</span>
+                    <span className={`pill ${s.enabled ? 'pill-ok' : 'pill-muted'}`}>{s.enabled ? m.ahInsightsEnabled : m.ahInsightsDisabled}</span>
                   </div>
                 ))}
               </div>
             ) : null}
             {caps.capabilities.hooks.length > 0 ? (
               <div className="stat-tile" style={{ gap: 6 }}>
-                <strong style={{ fontSize: 12.5 }}>工作站 Hooks</strong>
+                <strong style={{ fontSize: 12.5 }}>{m.ahInsightsWorkstationHooks}</strong>
                 {caps.capabilities.hooks.slice(0, 8).map((h) => (
                   <div key={h.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12 }}>
                     <span>{h.name} · {h.event_display || h.event}</span>
-                    <span className={`pill ${h.enabled ? 'pill-ok' : 'pill-muted'}`}>{h.enabled ? '启用' : '停用'}</span>
+                    <span className={`pill ${h.enabled ? 'pill-ok' : 'pill-muted'}`}>{h.enabled ? m.ahInsightsEnabled : m.ahInsightsDisabled}</span>
                   </div>
                 ))}
               </div>
             ) : null}
           </div>
         ) : (
-          <div className="muted-text" style={{ fontSize: 13 }}>{loading ? '正在拉取工作站能力快照…' : '暂无能力数据。'}</div>
+          <div className="muted-text" style={{ fontSize: 13 }}>{loading ? m.ahInsightsLoadingCaps : m.ahInsightsNoCapsData}</div>
         )
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -679,11 +686,11 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
               onClick={() => void handleRefreshRunnerPlugins()}
             >
               <IconRefresh size={13} />
-              <span>同步工作站插件</span>
+              <span>{m.ahInsightsSyncPluginsBtn}</span>
             </button>
           </div>
           {plugins.length === 0 ? (
-            <div className="muted-text" style={{ fontSize: 13 }}>当前网关下暂无已安装的第三方 ACP/Agent 插件。</div>
+            <div className="muted-text" style={{ fontSize: 13 }}>{m.ahInsightsNoPlugins}</div>
           ) : (
             plugins.map((p) => (
               <div key={`${p.runner_id ?? 'hub'}-${p.id}`} className="stat-tile" style={{ gap: 6 }}>
@@ -699,7 +706,7 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
                     onClick={() => void handleTogglePlugin(p)}
                   >
                     {p.enabled !== false ? <IconCheck size={12} /> : null}
-                    <span>{pluginBusyId === p.id ? '处理中…' : p.enabled === false ? '启用' : '停用'}</span>
+                    <span>{pluginBusyId === p.id ? m.ahInsightsWorking : p.enabled === false ? m.ahInsightsEnableAction : m.ahInsightsDisableAction}</span>
                   </button>
                 </div>
                 {p.description ? <span className="muted-text" style={{ fontSize: 12 }}>{p.description}</span> : null}
