@@ -14,6 +14,12 @@
 
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 
+### 2026-12-25 · 隔离浏览器补齐常用操作
+
+- `browser` 工具新增 `select`（按值或文字选下拉项）、`wait`（等文字出现或消失，最长 30 秒）、`back` 和 `forward`。
+- 网页弹窗仍默认取消，现在会在结果的 `dialogs` 里列出类型和内容；`click`、`press`、`select` 可用 `onDialog=accept` 确认，`promptText` 填写输入框弹窗。
+- 新增独立工具 `browser_upload`，把本机文件交给网页的文件框，便于客户端单独审批。只接受绝对路径的普通文件，拒绝密钥与凭据（如 `.env`、`*.pem`、`.ssh`、`.aws`、`.codex`）、系统目录和 Osmat 数据目录，指向它们的链接也一样。
+
 ### 2026-12-25 · 常驻助手
 
 - 设置里的"执行器、跨端与插件"新增"常驻助手"：每个助手有自己的设定、对话和 `MEMORY.md`，`USER.md` 与其他会话共用。模型和工作区以它的对话为准。

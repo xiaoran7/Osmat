@@ -181,7 +181,7 @@ export class LocalOsmatRunnerDirectClient {
     return {
       state: report.state, shared: report.shared === true,
       tools: Array.isArray(report.tools) ? report.tools.filter(name =>
-        ['control_status', 'browser', 'desktop_act', 'desktop_inspect'].includes(name)) : [],
+        ['control_status', 'browser', 'browser_upload', 'desktop_act', 'desktop_inspect'].includes(name)) : [],
     };
   }
 
