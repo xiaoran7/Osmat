@@ -8,6 +8,7 @@
  * - Enforces single-supervisor ownership when Tauri manages `osmat-runner` under `FloorJobCage`.
  * Author: Tanner
  */
+import { existsSync, readFileSync } from 'node:fs';
 
 export type DesktopRunnerState = 'external_running' | 'managed_running' | 'stopped' | 'binary_missing';
 
@@ -203,6 +204,39 @@ export function buildExternalRunnerReusedResult(status: DesktopRunnerStatus): Ru
   };
 }
 
+export function buildExternalRunnerProtectedResult(status: DesktopRunnerStatus): RunnerActionResult {
+  return {
+    ok: false,
+    statusCode: 409,
+    status,
+    error: 'EXTERNAL_RUNNER_PROTECTED',
+    message: '当前运行的 Runner 由外部独立启动，Osmat 不会强行终止非自身托管进程。',
+  };
+}
+
+export function buildManagedRunnerRunningResult(status: DesktopRunnerStatus): RunnerActionResult {
+  return {
+    ok: true,
+    statusCode: 200,
+    status,
+    message: 'Osmat 托管的 osmat-runner 已在运行',
+  };
+}
+
+export function readPlainJsonFile(filePath: string): Record<string, unknown> | null {
+  try {
+    if (!existsSync(filePath)) return null;
+    const raw = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
+    return isPlainObject(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isValidRunnerIdentityFile(filePath: string): boolean {
+  return readPlainJsonFile(filePath) !== null;
+}
+
 export function buildRunnerStartFailedResult(
   status: DesktopRunnerStatus,
   message: string,
@@ -223,16 +257,28 @@ export async function waitForStartingRunner(options: {
   isCancelled: () => boolean;
   onCancelled: () => Promise<RunnerActionResult>;
   onLastError: (message: string | null) => void;
+  onTimeout?: () => Promise<unknown> | unknown;
   pollIntervalMs?: number;
 }): Promise<RunnerActionResult> {
-  const { timeoutMs, probe, refreshStatus, isCancelled, onCancelled, onLastError, pollIntervalMs = 120 } = options;
+  const {
+    timeoutMs,
+    probe,
+    refreshStatus,
+    isCancelled,
+    onCancelled,
+    onLastError,
+    onTimeout,
+    pollIntervalMs = 120,
+  } = options;
   const deadline = Date.now() + Math.max(0, timeoutMs);
   const handleOutcome = async (next: LocalStatusProbe): Promise<RunnerActionResult | null> => {
     if (isCancelled()) return onCancelled();
     if (next.reachable) {
       const status = await refreshStatus();
       if (isCancelled()) return onCancelled();
-      return buildExternalRunnerReusedResult(status);
+      return status.state === 'managed_running' || status.managedByOsmat
+        ? buildManagedRunnerRunningResult(status)
+        : buildExternalRunnerReusedResult(status);
     }
     if (next.portOccupiedByOther) {
       const status = await refreshStatus();
@@ -258,6 +304,10 @@ export async function waitForStartingRunner(options: {
   if (isCancelled()) return onCancelled();
   const finalDone = await handleOutcome(await probe(600));
   if (finalDone) return finalDone;
+  if (onTimeout) {
+    await onTimeout();
+    if (isCancelled()) return onCancelled();
+  }
   const finalStatus = await refreshStatus();
   const errMsg = 'agenthub-runner 启动后未在预期时间内就绪';
   onLastError(errMsg);

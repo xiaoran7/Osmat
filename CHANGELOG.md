@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固本机 `osmat-runner` Sidecar 生命周期安全（`apps/server/src/runner-status-probe.ts`、`apps/server/src/agenthub-runner-sidecar.ts`）：在 `stop()` 中按是否实际回收托管子进程判定外部保护，避免并发 `startInFlight` 绕过 `409 EXTERNAL_RUNNER_PROTECTED`（若并发启动已拉起托管子进程仍正常回收并返回 `200`）；新增 `setLastError` 同步失效 `cachedStatus` 使 `GET /v1/desktop/osmat-runner/status` 即刻暴露启动失败；`waitForStartingRunner` 正确返回托管运行态并在超时时通过 `onTimeout` 回收滞留托管子进程；`doStart()` 改用 `isValidRunnerIdentityFile` 校验 JSON 对象，启动前自动清理损坏 `identity.json` 并仅在校验有效时导出 `AGENT_PLATFORM_IDENTITY`。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。
