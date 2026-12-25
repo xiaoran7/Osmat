@@ -8,6 +8,7 @@ import type { CompiledSystemPrompt, PersistentChatSession } from '@osmat/protoco
 import type { MainPageId } from '../types/product';
 import { clearSessionRunUsage } from './ephemeralStores';
 import { branchProductSession, sortSessionsList, updateProductSession } from './productApiClient';
+import { applyConfirmedSessionPatch } from './sessionPatchMerge';
 
 export interface BranchGatewayScopeSnapshot {
   gatewaySeq: number;
@@ -104,13 +105,7 @@ export function createBranchSwitcher(
         return;
       }
       clearSessionRunUsage(sid);
-      setSessions((prev) =>
-        prev.map((s) =>
-          s.sessionId === sid
-            ? { ...s, activeLeafId: leaf, ...(Array.isArray(updated.todos) ? { todos: updated.todos } : {}) }
-            : s,
-        ),
-      );
+      setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated, { fields: { activeLeafId: leaf } }));
       if (!hooks?.activeSessionIdRef || hooks.activeSessionIdRef.current === sid) {
         hooks?.setCompiledPrompt?.(null);
         void hooks?.refreshCompiledPrompt?.(false, leaf);

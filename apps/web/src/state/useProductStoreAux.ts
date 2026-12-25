@@ -64,6 +64,7 @@ import { fetchProductSkills } from './productSkillsApi';
 import { createBranchSwitcher, type BranchSwitcherHooks } from './productBranchSwitcher';
 import { createProductSkillMutations } from './productSkillMutations';
 import { pruneCachedSessionEntries, recordHydratedSession } from './productSessionTree';
+import { applyConfirmedSessionPatch, createSessionPatchSequence, type SessionPatchSequence } from './sessionPatchMerge';
 
 export { createBranchSwitcher, pruneCachedSessionEntries, recordHydratedSession, type BranchSwitcherHooks };
 
@@ -230,19 +231,22 @@ export function upsertDeduplicatedToast(
 export function mergeBootstrapSessionsPreservingEntries(
   prev: PersistentChatSession[],
   incoming: PersistentChatSession[],
+  preserveEntriesSessionId?: string,
 ): PersistentChatSession[] {
   if (prev.length === 0) return incoming;
   const prevById = new Map(prev.map((s) => [s.sessionId, s]));
   let anyChanged = prev.length !== incoming.length;
   const merged = incoming.map((item, idx) => {
     const existing = prevById.get(item.sessionId);
+    const keepActiveEntries = Boolean(preserveEntriesSessionId) && item.sessionId === preserveEntriesSessionId;
     const canPreserveEntries =
       item.entries.length === 0 &&
       Boolean(existing) &&
       existing!.entries.length > 0 &&
-      existing!.updatedAt === item.updatedAt &&
-      existing!.activeLeafId === item.activeLeafId &&
-      (!item.activeLeafId || existing!.entries.some((e) => e.id === item.activeLeafId));
+      (keepActiveEntries ||
+        (existing!.updatedAt === item.updatedAt &&
+          existing!.activeLeafId === item.activeLeafId &&
+          (!item.activeLeafId || existing!.entries.some((e) => e.id === item.activeLeafId))));
     const nextItem = canPreserveEntries ? { ...item, entries: existing!.entries } : item;
     if (
       existing &&
@@ -341,7 +345,7 @@ export function registerWakeFreshnessListeners(params: {
         if (disposed) return;
         if (rows) {
           params.setSessions((prev) => (prev === before && !params.streamingRunRef.current
-            ? mergeBootstrapSessionsPreservingEntries(prev, rows)
+            ? mergeBootstrapSessionsPreservingEntries(prev, rows, sid)
             : prev));
         }
         const attached = await reattachPromise;
@@ -376,6 +380,7 @@ export function useProductStoreAux(params: {
   workspaceExplicitlyClearedRef?: MutableRefObject<boolean>;
   setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
   activeSessionIdRef: MutableRefObject<string>;
+  sessionPatchSeqRef?: MutableRefObject<SessionPatchSequence>;
   setCompiledPrompt?: Dispatch<SetStateAction<CompiledSystemPrompt | null>>;
   refreshCompiledPromptRef?: MutableRefObject<(invalidate?: boolean, overrideLeafId?: string | null) => Promise<void>>;
   setHostCapabilities: Dispatch<SetStateAction<ProductHostCapabilities>>;
@@ -384,9 +389,11 @@ export function useProductStoreAux(params: {
 }) {
   const {
     connectionMode, bootstrapSeq = 0, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
-    setSessions, activeSessionIdRef, setCompiledPrompt, refreshCompiledPromptRef,
+    setSessions, activeSessionIdRef, sessionPatchSeqRef: externalPatchSeqRef, setCompiledPrompt, refreshCompiledPromptRef,
     setHostCapabilities, addQuote, pushToast,
   } = params;
+  const localPatchSeqRef = useRef<SessionPatchSequence>(createSessionPatchSequence());
+  const patchSeqRef = externalPatchSeqRef ?? localPatchSeqRef;
 
   const [agents, setAgents] = useState<EmbeddedAgentDescriptor[]>([]);
   const switchSessionBranchLeaf = useMemo(
@@ -435,8 +442,14 @@ export function useProductStoreAux(params: {
       setTerminalCwd('');
       safeSetStorage('local', composerKey('workspace'), '');
       if (sid) {
+        const token = patchSeqRef.current.next(sid);
         setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, workspacePath: '', workspaceLabel: '' } : s)));
-        void updateProductSession(sid, { workspacePath: '', workspaceLabel: '' });
+        void updateProductSession(sid, { workspacePath: '', workspaceLabel: '' })
+          .then((updated) => {
+            if (!updated || !patchSeqRef.current.isCurrent(sid, token)) return;
+            setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated));
+          })
+          .catch(() => {});
       }
       pushToast('已切换为不使用工作区');
       return { ok: true };
@@ -455,8 +468,14 @@ export function useProductStoreAux(params: {
     setTerminalCwd(res.workspace.path);
     if (res.workspaces) setWorkspaces(res.workspaces);
     if (sid) {
+      const token = patchSeqRef.current.next(sid);
       setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, workspacePath: res.workspace!.path, workspaceLabel: res.workspace!.label } : s)));
-      void updateProductSession(sid, { workspacePath: res.workspace.path, workspaceLabel: res.workspace.label });
+      void updateProductSession(sid, { workspacePath: res.workspace.path, workspaceLabel: res.workspace.label })
+        .then((updated) => {
+          if (!updated || !patchSeqRef.current.isCurrent(sid, token)) return;
+          setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated));
+        })
+        .catch(() => {});
     }
     const gitSuffix = res.workspace.gitBranch ? ` (${res.workspace.gitBranch})` : '';
     pushToast(
