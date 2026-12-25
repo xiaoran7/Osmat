@@ -249,6 +249,7 @@ export interface IdempotentFetchParams {
   externalSignal?: AbortSignal;
   maxRetries?: number;
   retryBaseDelayMs?: number;
+  clearTimeoutOnHeaders?: boolean;
 }
 
 export async function fetchWithIdempotentRetry(params: IdempotentFetchParams): Promise<Response> {
@@ -273,7 +274,20 @@ export async function fetchWithIdempotentRetry(params: IdempotentFetchParams): P
         : new DOMException('Request aborted', 'AbortError');
     }
 
-    const timeoutSig = AbortSignal.timeout(params.timeoutMs);
+    let headerTimer: ReturnType<typeof setTimeout> | undefined;
+    let timeoutSig: AbortSignal;
+    if (params.clearTimeoutOnHeaders) {
+      const headerCtrl = new AbortController();
+      timeoutSig = headerCtrl.signal;
+      headerTimer = setTimeout(() => {
+        headerCtrl.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+      }, params.timeoutMs);
+      if (typeof (headerTimer as { unref?: () => void }).unref === 'function') {
+        (headerTimer as { unref: () => void }).unref();
+      }
+    } else {
+      timeoutSig = AbortSignal.timeout(params.timeoutMs);
+    }
     const mergedSig = params.externalSignal
       ? AbortSignal.any([params.externalSignal, timeoutSig])
       : timeoutSig;
@@ -289,6 +303,10 @@ export async function fetchWithIdempotentRetry(params: IdempotentFetchParams): P
 
     try {
       const res = await params.fetchImpl(params.url, attemptInit);
+      if (headerTimer !== undefined) {
+        clearTimeout(headerTimer);
+        headerTimer = undefined;
+      }
       if (isIdempotentRead && RETRYABLE_TRANSIENT_HTTP_STATUSES.has(res.status) && attempt < maxRetries) {
         const retryAfter = res.headers.get('retry-after');
         await res.body?.cancel().catch(() => undefined);
@@ -298,6 +316,10 @@ export async function fetchWithIdempotentRetry(params: IdempotentFetchParams): P
       }
       return res;
     } catch (err) {
+      if (headerTimer !== undefined) {
+        clearTimeout(headerTimer);
+        headerTimer = undefined;
+      }
       lastErr = err;
       if (params.externalSignal?.aborted) throw err;
       const info = describeFetchError(err, params.timeoutMs);

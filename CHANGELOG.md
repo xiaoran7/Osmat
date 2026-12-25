@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Dovet 文件传输三项可靠性与内存缺陷（`packages/plugins/src/dovet-client.ts`、`packages/plugins/src/http-resilience.ts`、`apps/server/src/routes-dovet-plugin.ts`、`apps/android-edge/app/src/main/kotlin/dev/tanner/osmat/dovet/DovetGatewayClient.kt`、`DovetHttpTransport.kt`）：`DovetRelayClient.uploadFileBytes` 对每个 `POST /upload/chunk/:uuid` 响应调用 `readJsonEnvelope` 校验 JSON 业务信封，遇到非 JSON 或 `code >= 400` 立即中止并跳过 `/upload/finish`；新增纯 Web API 的 `DovetRelayClient.openFileStream`（响应头到达后清除连接/响应头超时、流式读取实施空闲超时、调用方中止透传与声明/累计 `256 MiB` 上限，并由 `downloadFileBytes` 复用），Node 文件代理 `GET /v1/plugins/dovet/file/:cache/:name` 改为上游 200 即刻冲刷安全响应头并经 `Readable.fromWeb` + `pipeline` 直通流式转发，消除 3 倍全量内存缓冲与固定 60 秒总时限；Android `DovetGatewayClient.streamProxyFile` 改为在 `openHttpSink` 成功返回后再置位 `sinkOpened`，新增 `maxBytes` 与 `suppressPostOpenErrors` 参数，`downloadFileBytes` 传入 `32 MiB` 上限与 `suppressPostOpenErrors = false` 使声明超限、chunked（`-1`）超限返回 HTTP 413 `DOVET_FILE_TOO_LARGE`、流中 I/O 中断返回 HTTP 502（保持 `LoopbackDovetRoutes` 256 MiB 流式转发），补充三端回归单测。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
