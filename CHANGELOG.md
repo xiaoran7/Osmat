@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复命令面板（`CommandPaletteModal`）在查询词未变但候选列表收缩时未将 `activeIdx` 钳制到当前结果长度导致 `aria-activedescendant` 与视觉高亮、滚动定位、方向键步进及 `Enter` 执行目标失步的问题：引入与 `buildComboboxAriaProps` 一致的 `safeActiveIdx` 钳制（空列表返回 `-1` 并跳过 DOM 滚动查询，越界归 `0`），在结果收缩越界时重置 `activeIdx` 防止后续列表回涨时跳回陈旧索引，保留 CJK IME 组合与 50ms 结束守卫，并补充回归测试（`apps/web/test/a11y-combobox-and-popover.test.ts`）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
