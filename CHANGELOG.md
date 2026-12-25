@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 增强自建网关安全审计记录面板（`PlatformSystemAuditPanel`、`platformAuditFormat.ts`）：在每条审计动作下方行内展示操作者（`actor_user_id`）、工作区范围内不同的工作区所有者（`workspace_owner_id`）及目标上下文（`target_type` / `target_id`），并为含结构化 `metadata` 的事件提供可访问展开控件（`aria-expanded`），按字典序展示脱敏后的元数据（敏感键统一脱敏为 `[redacted]`）与 `event_id`，切换审计范围时自动重置展开态，并补充双语与脱敏回归测试（`apps/web/test/platform-audit-panel.test.ts`）。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

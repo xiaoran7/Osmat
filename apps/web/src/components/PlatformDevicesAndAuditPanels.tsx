@@ -7,6 +7,10 @@ import { useI18n } from '../i18n/messages';
 import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
 import { clientVersion } from '../lib/clientRelease';
 import {
+  buildPlatformAuditContextItems,
+  formatPlatformAuditMetadata,
+} from '../lib/platformAuditFormat';
+import {
   createPlatformDeviceBinding,
   fetchPlatformAudit,
   fetchPlatformDevices,
@@ -32,6 +36,8 @@ import { ContextHostTelemetryCard } from './ContextHostTelemetryCard';
 import { DetailHelpToggletip } from './DetailHelpTip';
 import {
   IconBell,
+  IconChevronDown,
+  IconChevronRight,
   IconCopy,
   IconExternalLink,
   IconHistory,
@@ -485,6 +491,84 @@ export function PlatformNotificationsPanel({
   );
 }
 
+export function PlatformAuditEventRow({
+  ev,
+  activeScope,
+  isEn,
+  expanded,
+  detailId,
+  onToggle,
+}: {
+  ev: PlatformAuditEvent;
+  activeScope: PlatformAuditScope;
+  isEn: boolean;
+  expanded: boolean;
+  detailId: string;
+  onToggle: () => void;
+}) {
+  const contextItems = buildPlatformAuditContextItems(ev, activeScope, isEn);
+  const metadataEntries = formatPlatformAuditMetadata(ev.metadata);
+  const hasDetails = metadataEntries.length > 0;
+  const hasEventId = typeof ev.event_id === 'string' && ev.event_id.trim().length > 0;
+
+  return (
+    <div className="platform-audit-row">
+      <div className="platform-audit-head">
+        <span className="mono">{ev.action}</span>
+        <span className="platform-audit-time">{formatPlatformShortTime(ev.created_at, isEn)}</span>
+      </div>
+      {contextItems.length > 0 || hasDetails ? (
+        <div className="platform-audit-meta">
+          {contextItems.length > 0 ? (
+            <div className="platform-audit-context">
+              {contextItems.map((item) => (
+                <span key={item.kind} className="platform-audit-context-item">
+                  <span className="platform-audit-context-label">{item.label}</span>
+                  <span className="platform-audit-context-value mono">{item.value}</span>
+                </span>
+              ))}
+            </div>
+          ) : null}
+          {hasDetails ? (
+            <button
+              type="button"
+              className="platform-audit-toggle"
+              aria-expanded={expanded}
+              aria-controls={expanded ? detailId : undefined}
+              onClick={onToggle}
+            >
+              {expanded ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
+              <span>
+                {isEn
+                  ? (expanded ? 'Hide details' : `Details (${metadataEntries.length})`)
+                  : (expanded ? '收起详情' : `详情 (${metadataEntries.length})`)}
+              </span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      {hasDetails && expanded ? (
+        <dl id={detailId} className="platform-audit-details">
+          {hasEventId ? (
+            <div className="platform-audit-detail-row">
+              <dt className="platform-audit-detail-key mono">event_id</dt>
+              <dd className="platform-audit-detail-val mono">{ev.event_id}</dd>
+            </div>
+          ) : null}
+          {metadataEntries.map((entry) => (
+            <div key={entry.key} className="platform-audit-detail-row">
+              <dt className="platform-audit-detail-key mono">{entry.key}</dt>
+              <dd className={`platform-audit-detail-val mono${entry.redacted ? ' is-redacted' : ''}`}>
+                {entry.value}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      ) : null}
+    </div>
+  );
+}
+
 export function PlatformSystemAuditPanel({
   store,
   resetAppearance,
@@ -494,12 +578,14 @@ export function PlatformSystemAuditPanel({
 }) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
+  const detailIdPrefix = useId().replace(/:/g, '');
   const [scope, setScope] = useState<PlatformAuditScope>('account');
   const [events, setEvents] = useState<PlatformAuditEvent[]>([]);
   const [nextBefore, setNextBefore] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(true);
   const [auditError, setAuditError] = useState('');
   const [failedBefore, setFailedBefore] = useState<string | undefined>(undefined);
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const reqIdRef = useRef(0);
 
   const loadAudit = useCallback(async (targetScope: PlatformAuditScope, before?: string) => {
@@ -531,6 +617,11 @@ export function PlatformSystemAuditPanel({
     setNextBefore(undefined);
     setAuditError('');
     setFailedBefore(undefined);
+    setExpandedIds({});
+  };
+
+  const toggleExpanded = (eventId: string) => {
+    setExpandedIds((prev) => ({ ...prev, [eventId]: !prev[eventId] }));
   };
 
   useEffect(() => {
@@ -585,13 +676,17 @@ export function PlatformSystemAuditPanel({
             </>
           )
         ) : (
-          events.map((ev) => (
+          events.map((ev, index) => (
             <div key={ev.event_id}>
               <SettingsDivider />
-              <div className="platform-audit-row">
-                <span className="mono">{ev.action}</span>
-                <span className="platform-audit-time">{formatPlatformShortTime(ev.created_at, isEn)}</span>
-              </div>
+              <PlatformAuditEventRow
+                ev={ev}
+                activeScope={scope}
+                isEn={isEn}
+                expanded={Boolean(expandedIds[ev.event_id])}
+                detailId={`${detailIdPrefix}-audit-${index}`}
+                onToggle={() => toggleExpanded(ev.event_id)}
+              />
             </div>
           ))
         )}
