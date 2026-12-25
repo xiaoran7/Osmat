@@ -82,11 +82,14 @@ export function extractInlineMathBody(raw: string): string | null {
  * Inline `$$...$$` / `$...$` matcher rejecting currency literals like `$10`, `$50.00`,
  * CJK prices (`$10元`, `$10，`, `$10-$20`, `$10/月`), or escaped `\$` even when followed
  * later on the same line by real math `$f^*(x)$` or `$$E=mc^2$$`.
+ * Consumes unmatched `$$+` runs in a trailing branch (rejected by `extractInlineMathBody`)
+ * so unclosed `$$` cannot open a false `$...$` match while adjacent formulas (`$x$$y$`,
+ * `$$x$$$$y$$`, `$$x$$$y$`) remain supported.
  * IMPORTANT: Must contain NO capturing groups so `INLINE_TOKEN_SOURCE` positional groups
  * in `MarkdownCodeAndBlocks.tsx` do not shift.
  */
 const INLINE_MATH_RE =
-  /(?:(?<!\\)(?<!\$)\$\$(?!\$)(?:\\.|[^$\\\n])+?(?<!\\)(?<!\$)\$\$(?!\$)|(?<!\\)(?<!\$)\$(?!\$)(?!\s)(?!\d[\d,.]*(?:(?:\s*[-–—~～/]\s*\$)|(?:[-–~～]\d[\d,.]*)?(?:\/[\u3400-\u9fff]|(?:[kKmMbB]|USD|usd|\/[a-zA-Z]{2,})?[,.;:!?)}\]]?(?:\s*[\u3000-\u303f\u3400-\u9fff\uff00-\uffef\u2013\u2014\u2018\u2019\u201c\u201d\u2026]|\s+[a-zA-Z]|\s*$))))(?:\\.|[^$\\\n])+?(?<!\s)(?<!\\)\$(?!\d))/g;
+  /(?:(?<!\\)\$\$(?!\$)(?:\\.|[^$\\\n])+?(?<!\\)\$\$|(?<!\\)\$(?!\$)(?!\s)(?!\d[\d,.]*(?:(?:\s*[-–—~～/]\s*\$)|(?:[-–~～]\d[\d,.]*)?(?:\/[\u3400-\u9fff]|(?:[kKmMbB]|USD|usd|\/[a-zA-Z]{2,})?[,.;:!?)}\]]?(?:\s*[\u3000-\u303f\u3400-\u9fff\uff00-\uffef\u2013\u2014\u2018\u2019\u201c\u201d\u2026]|\s+[a-zA-Z]|\s*$))))(?:\\.|[^$\\\n])+?(?<!\s)(?<!\\)\$(?!\d)|(?<!\\)\${2,})/g;
 export const INLINE_MATH_TOKEN_SOURCE = INLINE_MATH_RE.source;
 
 export function splitInlineMathSegments(

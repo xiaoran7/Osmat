@@ -265,6 +265,7 @@ describe('CJK currency lookahead & inline double-dollar math', () => {
       expect(segments?.filter((s) => s.type === 'math').map((s) => s.value)).toEqual(tc.expected);
     }
 
+    expect(extractInlineMathBody('$$')).toBeNull();
     expect(extractInlineMathBody('$$$$')).toBeNull();
     expect(extractInlineMathBody('$$   $$')).toBeNull();
     expect(extractInlineMathBody('$$100$$')).toBeNull();
@@ -278,8 +279,43 @@ describe('CJK currency lookahead & inline double-dollar math', () => {
     expect(splitInlineMathSegments('空分隔 $$$$ 和 $$   $$')).toBeNull();
     expect(splitInlineMathSegments('转义 \\$10 和 \\$x\\$')).toBeNull();
 
-    const unclosed = splitInlineMathSegments('未闭合 $$abc 和 $x + 1$ 后面');
+    const unclosedInput = '未闭合 $$abc 和 $x + 1$ 后面';
+    const unclosed = splitInlineMathSegments(unclosedInput);
     expect(unclosed?.filter((s) => s.type === 'math').map((s) => s.value)).toEqual(['x + 1']);
+    const unclosedHtml = renderToStaticMarkup(
+      createElement(MarkdownView, { content: unclosedInput, isStreaming: false }),
+    );
+    expect(unclosedHtml).toContain('未闭合 $$abc 和 ');
+    expect(unclosedHtml).toContain('<code class="md-math-inline md-math-fallback">x + 1</code>');
+    expect(unclosedHtml).not.toContain('abc 和 </code>');
+
+    const unclosedTriple = splitInlineMathSegments('未闭合 $$$abc 和 $x + 1$ 后面');
+    expect(unclosedTriple?.filter((s) => s.type === 'math').map((s) => s.value)).toEqual(['x + 1']);
+  });
+
+  it('preserves adjacent inline formulas across both splitInlineMathSegments and MarkdownView', () => {
+    const cases: Array<{ input: string; expectedMath: string[] }> = [
+      { input: '$x$$y$', expectedMath: ['x', 'y'] },
+      { input: '$x$$1+y$', expectedMath: ['x', '1+y'] },
+      { input: '$x$$y$$z$', expectedMath: ['x', 'y', 'z'] },
+      { input: '公式 $$x$$$$y$$ 结束', expectedMath: ['x', 'y'] },
+      { input: '$$x$$$y$', expectedMath: ['x', 'y'] },
+      { input: '$x$$$y$$', expectedMath: ['x', 'y'] },
+    ];
+
+    for (const tc of cases) {
+      const segments = splitInlineMathSegments(tc.input);
+      expect(segments?.filter((s) => s.type === 'math').map((s) => s.value)).toEqual(tc.expectedMath);
+
+      const html = renderToStaticMarkup(
+        createElement(MarkdownView, { content: tc.input, isStreaming: false }),
+      );
+      for (const math of tc.expectedMath) {
+        expect(html).toContain(`<code class="md-math-inline md-math-fallback">${math}</code>`);
+      }
+      expect(html).not.toContain('$<code class="md-math-inline');
+      expect(html).not.toContain('</code>$');
+    }
   });
 
   it('keeps INLINE_MATH_TOKEN_SOURCE capturing-group-free and streaming cache monotonic', () => {
