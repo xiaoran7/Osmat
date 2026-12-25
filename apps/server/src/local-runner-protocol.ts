@@ -42,8 +42,116 @@ export function syntheticRunnerUnavailableResult(): LocalDirectHttpResult {
   };
 }
 
+export interface CommandReceiptNormalizationOptions {
+  runnerId: string;
+  fallbackHubSessionId?: unknown;
+  fallbackCommandId?: unknown;
+  localDirect?: boolean;
+}
+
+export interface NormalizedCommandReceiptResponse {
+  status: number;
+  body: Record<string, unknown>;
+  invalidateRunnerStatus: boolean;
+  invalidateSnapshots: boolean;
+}
+
 export function isHostGenerationMismatchCode(code: string | null | undefined): boolean {
   return code === 'host_generation_mismatch' || code === 'stale_host_generation';
+}
+
+export function normalizeCommandReceiptResponse(
+  baseStatus: number,
+  rawBody: Record<string, unknown>,
+  options: CommandReceiptNormalizationOptions,
+): NormalizedCommandReceiptResponse {
+  const receipt = asObj(rawBody.receipt);
+  if (!receipt || typeof receipt.status !== 'string') {
+    return {
+      status: baseStatus,
+      body: rawBody,
+      invalidateRunnerStatus: false,
+      invalidateSnapshots: false,
+    };
+  }
+
+  if (receipt.status === 'accepted' || receipt.status === 'running' || receipt.status === 'succeeded') {
+    return {
+      status: baseStatus,
+      body: rawBody,
+      invalidateRunnerStatus: false,
+      invalidateSnapshots: true,
+    };
+  }
+
+  if (receipt.status === 'indeterminate') {
+    const runnerId =
+      typeof rawBody.runner_id === 'string' && rawBody.runner_id.trim()
+        ? rawBody.runner_id.trim()
+        : options.runnerId;
+    const hubSessionId =
+      typeof receipt.hub_session_id === 'string' && receipt.hub_session_id.trim()
+        ? receipt.hub_session_id.trim()
+        : typeof rawBody.hub_session_id === 'string' && rawBody.hub_session_id.trim()
+          ? rawBody.hub_session_id.trim()
+          : options.fallbackHubSessionId;
+    const commandId =
+      typeof receipt.client_cmd_id === 'string' && receipt.client_cmd_id.trim()
+        ? receipt.client_cmd_id.trim()
+        : typeof options.fallbackCommandId === 'string' && options.fallbackCommandId.trim()
+          ? options.fallbackCommandId.trim()
+          : undefined;
+    return {
+      status: 200,
+      body: {
+        ok: false,
+        ...(options.localDirect ? { local_direct: true } : {}),
+        error: 'indeterminate',
+        message: '工作站回执结果未确认，正在核对会话',
+        indeterminate: true,
+        runner_id: runnerId,
+        ...(hubSessionId !== undefined ? { hub_session_id: hubSessionId } : {}),
+        ...(commandId ? { commandId } : {}),
+        receipt,
+      },
+      invalidateRunnerStatus: false,
+      invalidateSnapshots: true,
+    };
+  }
+
+  if (receipt.status === 'rejected' || receipt.status === 'failed' || options.localDirect) {
+    const rawCode =
+      typeof receipt.code === 'string' && receipt.code.trim()
+        ? receipt.code.trim()
+        : typeof receipt.error === 'string' && receipt.error.trim()
+          ? receipt.error.trim()
+          : '';
+    const code = rawCode || (receipt.status === 'failed' ? 'command_failed' : 'command_rejected');
+    const message =
+      typeof receipt.message === 'string' && receipt.message.trim()
+        ? receipt.message.trim()
+        : code;
+    const mismatch = isHostGenerationMismatchCode(code);
+    return {
+      status: mismatch ? 409 : 400,
+      body: {
+        ok: false,
+        ...(options.localDirect ? { local_direct: true } : {}),
+        error: code,
+        message,
+        receipt,
+      },
+      invalidateRunnerStatus: mismatch,
+      invalidateSnapshots: mismatch,
+    };
+  }
+
+  return {
+    status: baseStatus,
+    body: rawBody,
+    invalidateRunnerStatus: false,
+    invalidateSnapshots: false,
+  };
 }
 
 export function translateLocalExecuteResponse(
@@ -155,69 +263,30 @@ export function translateLocalExecuteResponse(
   }
 
   const hubSessionId = typeof receipt.hub_session_id === 'string' ? receipt.hub_session_id : fallbackHubSessionId;
-
-  if (receipt.status === 'accepted') {
-    return {
-      result: {
-        handled: true,
-        status: 200,
-        body: {
-          ok: true,
-          local_direct: true,
-          runner_id: localId,
-          hub_session_id: hubSessionId,
-          receipt,
-        },
-      },
-      invalidateRunnerStatus: false,
-      invalidateSnapshots: true,
-    };
-  }
-
-  if (receipt.status === 'indeterminate') {
-    const commandId =
-      typeof receipt.client_cmd_id === 'string' && receipt.client_cmd_id.trim()
-        ? receipt.client_cmd_id.trim()
-        : typeof fallbackCommandId === 'string' && fallbackCommandId.trim()
-          ? fallbackCommandId.trim()
-          : undefined;
-    return {
-      result: {
-        handled: true,
-        status: 200,
-        body: {
-          ok: false,
-          local_direct: true,
-          error: 'indeterminate',
-          message: '工作站回执结果未确认，正在核对会话',
-          indeterminate: true,
-          runner_id: localId,
-          hub_session_id: hubSessionId,
-          ...(commandId ? { commandId } : {}),
-          receipt,
-        },
-      },
-      invalidateRunnerStatus: false,
-      invalidateSnapshots: true,
-    };
-  }
-
-  const code = typeof receipt.code === 'string' ? receipt.code : 'command_rejected';
-  const mismatch = isHostGenerationMismatchCode(code);
+  const normalized = normalizeCommandReceiptResponse(
+    200,
+    {
+      ok: true,
+      local_direct: true,
+      runner_id: localId,
+      hub_session_id: hubSessionId,
+      receipt,
+    },
+    {
+      runnerId: localId,
+      fallbackHubSessionId,
+      fallbackCommandId,
+      localDirect: true,
+    },
+  );
   return {
     result: {
       handled: true,
-      status: mismatch ? 409 : 400,
-      body: {
-        ok: false,
-        local_direct: true,
-        error: code,
-        message: code,
-        receipt,
-      },
+      status: normalized.status,
+      body: normalized.body,
     },
-    invalidateRunnerStatus: mismatch,
-    invalidateSnapshots: mismatch,
+    invalidateRunnerStatus: normalized.invalidateRunnerStatus,
+    invalidateSnapshots: normalized.invalidateSnapshots,
   };
 }
 

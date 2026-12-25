@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复云端 `POST /v3/remote/runners/:id/commands` 代理路由将 HTTP 2xx 中的 `indeterminate`、`rejected` 与 `failed` 回执误包装为 `HTTP 200` + `ok: true` 的问题：在 `apps/server/src/local-runner-protocol.ts` 抽离共享纯函数 `normalizeCommandReceiptResponse` 并接入 `apps/server/src/routes-agenthub-v3.ts`，统一将 `indeterminate` 映射为 `HTTP 200` + `ok: false` + `error: "indeterminate"` + `indeterminate: true`（缺失或空白时回退请求中的 `client_cmd_id` 与 `hub_session_id`），将 `rejected`/`failed` 按 `isHostGenerationMismatchCode` 映射为 `HTTP 409`/`400` + `ok: false`，保持 `accepted`/`running`/`succeeded`、无回执体及非 2xx 上游响应原样透传，并新增回归测试 `apps/server/test/cloud-command-proxy-receipts.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
