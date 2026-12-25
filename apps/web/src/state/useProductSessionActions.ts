@@ -10,7 +10,7 @@ import type {
 } from '@osmat/protocol';
 import type {
   ActiveStreamingRun, ComposerImageAttachment, ConnectionRuntimeMode, MainPageId,
-  PendingRuntimeApproval, ProductEffortLevel, QueuedFollowUpItem, QuotedSnippet,
+  ProductEffortLevel, QueuedFollowUpItem, QuotedSnippet,
 } from '../types/product';
 import {
   clearSessionQueueInRecord, migrateScopedItemsInRecord, WELCOME_ATTACHMENT_SCOPE,
@@ -60,7 +60,7 @@ export interface UseProductSessionActionsParams {
   setQuotesByScope: Dispatch<SetStateAction<Record<string, QuotedSnippet[]>>>;
   setImagesByScope: Dispatch<SetStateAction<Record<string, ComposerImageAttachment[]>>>;
   setQueuedBySession: Dispatch<SetStateAction<Record<string, QueuedFollowUpItem[]>>>;
-  setPendingApproval: Dispatch<SetStateAction<PendingRuntimeApproval | null>>;
+  clearSessionApproval: (sessionId: string) => void;
   setLastRunAborted: Dispatch<SetStateAction<boolean>>;
   setStreamingRun: Dispatch<SetStateAction<ActiveStreamingRun | null>>;
   clearQuotes: (scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => void;
@@ -77,7 +77,7 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     queuedBySessionRef, streamingRunRef, runAbortRef, manualAbortedRef, runEpochRef,
     activeRunSettledRef, sendPromptRef, setSessions, setActiveSessionId,
     setPendingRestoreSessionId, setActivePageState, setDrawerOpen, setQuotesByScope,
-    setImagesByScope, setQueuedBySession, setPendingApproval, setLastRunAborted,
+    setImagesByScope, setQueuedBySession, clearSessionApproval, setLastRunAborted,
     setStreamingRun, clearQuotes, clearImageAttachments, pushToast,
   } = params;
 
@@ -163,7 +163,7 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     setQueuedBySession(nextQ);
     clearQuotes(id);
     clearImageAttachments(id);
-    setPendingApproval((prev) => (prev?.sessionId === id ? null : prev));
+    clearSessionApproval(id);
     setSessions((prev) => prev.filter((s) => s.sessionId !== id));
     if (wasActive) setActiveSessionId('');
     else if (pendingRestoreSessionIdRef.current === id) setPendingRestoreSessionId(null);
@@ -190,7 +190,7 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     connectionMode, sessionsRef, activeSessionIdRef, pendingRestoreSessionIdRef,
     deletedSessionIdsRef, queuedBySessionRef, streamingRunRef, activeRunSettledRef,
     runEpochRef, manualAbortedRef, runAbortRef, setQueuedBySession, clearQuotes,
-    clearImageAttachments, setPendingApproval, setSessions, setActiveSessionId,
+    clearImageAttachments, clearSessionApproval, setSessions, setActiveSessionId,
     setPendingRestoreSessionId, setLastRunAborted, setStreamingRun, pushToast,
   ]);
 

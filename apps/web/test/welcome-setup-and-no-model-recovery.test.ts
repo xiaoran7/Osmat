@@ -88,7 +88,7 @@ describe('Welcome setup banner and no_model error recovery', () => {
           setLastRunAborted: vi.fn(),
           setCheckpoints: vi.fn(),
           setCompiledPrompt: vi.fn(),
-          setPendingApproval: vi.fn(),
+          setPendingApprovals: vi.fn(),
           pushToast,
           onOpenModelSettings,
           getLocale: () => locale,

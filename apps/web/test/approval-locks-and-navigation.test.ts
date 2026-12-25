@@ -8,6 +8,7 @@ import { useProductRunActions, type ProductRunActionsDeps } from '../src/state/p
 import { createRunStreamEventProcessor } from '../src/state/productRunStreamProcessor';
 import { useProductStore } from '../src/state/useProductStore';
 import { fetchProductBootstrap, resolveProductApprovalDetailed } from '../src/state/productApiClient';
+import { listNativeApprovals, upsertNativeApproval, type NativeApprovalMap } from '../src/state/nativeApprovalStore';
 import type { OsmatProductStore, PendingRuntimeApproval } from '../src/types/product';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 
@@ -61,6 +62,9 @@ function findReactElements(node: ReactNode, predicate: (el: ReactElement<Record<
   visit(node);
   return out;
 }
+
+const toMap = (approval: PendingRuntimeApproval | null): NativeApprovalMap =>
+  approval ? upsertNativeApproval({}, approval) : {};
 
 describe('Web native approval locks, 404/409 clearing, gateway switch cleanup, and mobile Review navigation', () => {
   it('passes sessionId and runId in resolveProductApprovalDetailed and returns HTTP status', async () => {
@@ -122,11 +126,10 @@ describe('Web native approval locks, 404/409 clearing, gateway switch cleanup, a
     });
 
     let currentApproval: PendingRuntimeApproval | null = makePending();
-    const setPendingApproval = vi.fn(
-      (updater: PendingRuntimeApproval | null | ((prev: PendingRuntimeApproval | null) => PendingRuntimeApproval | null)) => {
-        currentApproval = typeof updater === 'function' ? updater(currentApproval) : updater;
-      },
-    );
+    const setPendingApprovals: ProductRunActionsDeps['setPendingApprovals'] = (updater) => {
+      const map = toMap(currentApproval);
+      currentApproval = listNativeApprovals(typeof updater === 'function' ? updater(map) : updater)[0] ?? null;
+    };
 
     const captureActions = (approval: PendingRuntimeApproval | null) => {
       let api: ReturnType<typeof useProductRunActions> | null = null;
@@ -148,7 +151,8 @@ describe('Web native approval locks, 404/409 clearing, gateway switch cleanup, a
           clearQuotes: () => {},
           clearImageAttachments: () => {},
           pendingApproval: approval,
-          setPendingApproval,
+          pendingApprovals: approval ? [approval] : [],
+          setPendingApprovals,
           setActivePageState: () => {},
           setSessions: () => {},
           setStreamingRun: () => {},
@@ -372,8 +376,9 @@ describe('productRunStreamProcessor approval_resolved identifier guards', () => 
         setLastRunAborted: () => {},
         setCheckpoints: () => {},
         setCompiledPrompt: () => {},
-        setPendingApproval: (updater) => {
-          currentApproval = typeof updater === 'function' ? updater(currentApproval) : updater;
+        setPendingApprovals: (updater) => {
+          const map = toMap(currentApproval);
+          currentApproval = listNativeApprovals(typeof updater === 'function' ? updater(map) : updater)[0] ?? null;
         },
         pushToast: () => {},
       },

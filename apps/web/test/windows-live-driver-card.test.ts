@@ -559,15 +559,19 @@ describe('WindowsLiveDriverCard receipt ok-gating and stale receipt clearing', (
     expect(view.html).not.toContain('后台截图 · notepad.exe');
     expect(view.html).toContain('检验失败');
 
-    // 9. Refresh when driverAvailable becomes false clears both window receipt and FloorJob receipt
+    // 9. Refresh when driverAvailable becomes false preserves cached windows, hostStatus, and FloorJob receipt with inline alert
     snapshotHost = makeHostStatus({ ok: false, driverAvailable: false });
     snapshotWindows = [];
     await clickButton(view.tree, '刷新窗口');
     view = renderCard();
-    expect(view.html).not.toContain('检验失败');
-    expect(view.html).not.toContain('Network unreachable');
+    expect(view.html).toContain('桌面组件未就绪');
+    expect(view.html).toContain('role="alert"');
+    expect(view.html).toContain('缓存采样');
+    expect(view.html).toContain('code.exe');
+    expect(view.html).toContain('检验失败');
+    expect(view.html).toContain('Network unreachable');
 
-    // 10. Reconnect, capture a receipt, then disconnect -> clears both receipts
+    // 10. Reconnect, capture a receipt, then disconnect -> preserves windows, receipts, and renders freshness/error banner
     snapshotHost = host;
     snapshotWindows = [notepad];
     await clickButton(view.tree, '刷新窗口');
@@ -579,8 +583,12 @@ describe('WindowsLiveDriverCard receipt ok-gating and stale receipt clearing', (
     disconnectSnapshot = true;
     await clickButton(view.tree, '刷新窗口');
     view = renderCard();
-    expect(view.html).not.toContain('窗口元素 · notepad.exe');
-    expect(view.html).not.toContain('检验失败');
+    expect(view.html).toContain('未连接桌面驱动');
+    expect(view.html).toContain('role="alert"');
+    expect(view.html).toContain('缓存采样');
+    expect(view.html).toContain('notepad.exe');
+    expect(view.html).toContain('窗口元素 · notepad.exe');
+    expect(view.html).toContain('检验失败');
   });
 
   it('renders unlock alert instead of empty-window copy on HTTP 200 and Tauri IPC DESKTOP_LOCKED receipts', async () => {

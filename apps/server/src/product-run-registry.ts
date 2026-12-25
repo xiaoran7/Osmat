@@ -79,8 +79,8 @@ export class ProductRunRegistry {
   }
 
   private terminateRunWithError(ctrl: ActiveRunController, reason: string): void {
-    this.cancelPendingApproval(ctrl, reason);
     ctrl.abortController.abort();
+    this.cancelPendingApproval(ctrl, reason);
     const errEv: RunStreamSseEvent = {
       type: 'run_error',
       sessionId: ctrl.sessionId,
@@ -298,8 +298,8 @@ export class ProductRunRegistry {
   abortRun(runId: string): { ok: boolean; sessionId?: string } {
     const ctrl = this.getActiveRun(runId);
     if (!ctrl) return { ok: false };
-    this.cancelPendingApproval(ctrl, 'Run aborted by user.');
     ctrl.abortController.abort();
+    this.cancelPendingApproval(ctrl, 'Run aborted by user.');
     return { ok: true, sessionId: ctrl.sessionId };
   }
 
