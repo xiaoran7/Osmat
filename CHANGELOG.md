@@ -16,6 +16,13 @@
 - Osmat Hub 新增按工作区隔离的记忆摘要。可立即总结或开启空闲 2 分钟后的自动梦游，支持来源回看、编辑、清除和跨会话召回。只向已配置的模型发送筛选后的用户文字和已有摘要，默认关闭自动整理。
 - 视口回归在每个场景启动前清理上个场景保存的会话选择，确保欢迎页和已打开会话按顺序验收。
 
+### 2026-12-25 · 审查整合批次（Batch 10，共 4 项）
+
+- **切源凭据隔离与思考强度契约（`#475`）**：`applyOriginSafeSettingsPatch` 对历史凭据来源判定改为 fail-closed（切源/置空同步清理 `upstreamApiKey` 与全部 AgentHub 凭据，兼容无协议头 URL）；`GET /v1/product/bootstrap` 与 `resolveLiveOsmatModels` 接入 `hasSameUrlOrigin` 守卫；保留 `POST /v1/runs/stream` 显式 `effort: ""` 重置与回退模型 `supportedEfforts`。
+- **网关冷启动 401 清理与 Web Push 归属校验（`#492`）**：冷启动 401 时立即清理租户缓存并本地退订推送（跳过无鉴权服务端删除）；持久化推送归属 `user_id`/`endpoint`，校验 `applicationServerKey` 字节并在 VAPID 轮换或保存失败时自动轮换/回滚。
+- **本机直连边界契约修复（`#493`）**：较新本地绑定省略 `desktop_active` 时清除陈旧云端占用；映射 `command_timeout` -> HTTP 504（`indeterminate: true`）与派发前守护进程异常 -> HTTP 503（`not_delivered`）；阻断合成 `local-osmat-runner` 透传至云端网关。
+- **跨会话搜索跳转视口与命中标记（`#499`）**：仅页内查找时暂停 `useOsmatChatViewportStage`，新增一次性 `jumpToMessage` 定位移交与早期条目 `windowLimit` 展开，抽离共享 `SearchHitBadge` 并补齐浅/深色 `>= 4.5:1` 对比度样式。
+
 ### 2026-12-25 · 审查整合批次（Batch 9，共 65 项）
 
 - **服务端、隔离浏览器与 ACP 加固（`#402`、`#436`、`#440`、`#441`、`#445`、`#448`、`#451`、`#452`、`#454`、`#455`、`#456`、`#457`、`#459`、`#477`、`#478`、`#490`、`#498`、`#501`、`#517`、`#534`、`#537`）**：新增隔离浏览器等待/下拉/前进后退/弹窗/路径守卫上传；设置页补齐本地 MCP 服务直接增删启停；修复工作树锁文件 CRLF/LF 归一化、Dovet 凭据源站持久化与本地令牌鉴权、损坏 `state.json` 保留与去重备份、FTS5 中文短语分词、ACP 私有记忆白名单重建与图片附件转发、活跃分支导出投影、多协议工具调用回放、编辑后 TS 语法检查与长任务提示词缓存冻结。
