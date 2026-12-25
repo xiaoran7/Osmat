@@ -55,6 +55,15 @@ export function shouldOfferExpandAllOnly(expandClicks: number, remaining: number
   return remaining > 0 && (expandClicks >= EXPAND_ALL_AFTER_CLICKS || remaining <= pageSize);
 }
 
+export function resolveParentExpanded(
+  item: Conversation,
+  expandedOverrides: ReadonlyMap<string, boolean>,
+  autoExpand: boolean,
+): boolean {
+  const manualExpand = expandedOverrides.get(conversationSelectionKey(item));
+  return manualExpand !== undefined ? manualExpand : autoExpand;
+}
+
 export interface SidebarAgentHubPanelProps {
   store: OsmatProductStore;
   agentHub: AgentHubGlobalStore;
@@ -660,10 +669,11 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                 const hasSearchMatchChild = Boolean(
                   searchLower && item.kind !== 'local' && item.childItems?.some((sub) => subItemMatchesQuery(sub, searchLower)),
                 );
-                const manualExpand = expandedOverrides.get(item.key);
-                const isExpanded = manualExpand !== undefined
-                  ? manualExpand
-                  : Boolean(selectedChild || hasSearchMatchChild);
+                const isExpanded = resolveParentExpanded(
+                  item,
+                  expandedOverrides,
+                  Boolean(selectedChild || hasSearchMatchChild),
+                );
                 const isChecked = batchMode && batchSelectedKeys.has(selectionKey);
                 const reconnecting = isSelected && item.status.dotClass === 'running' && hasActiveRetry;
                 const isRenaming = item.kind === 'local' && renamingId === item.session.sessionId;

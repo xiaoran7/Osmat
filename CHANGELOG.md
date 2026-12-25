@@ -25,6 +25,8 @@
 
 - **桌面端通知直达与远端提问提醒**：Windows Tauri 系统通知支持透传会话深链目标（`sessionId`/`runnerId`/`hubSessionId`/`questionId`），点击通知时唤醒工作台（含托盘释放后重建 WebView 的待消费槽位）、关闭设置页并直达对应本地或远端会话；新增 AgentHub 远端待回复提问的桌面/Web 通知与顶栏未聚焦会话横幅，并补齐本地审批与回复 Web 通知的点击跳转。
 
+- 修复侧边栏嵌套子代理与展开态问题：在 `nestSubagentSidebarItems` 中补齐嵌套子代理声明的多级（最深 8 层、防环去重）子孙节点合成与父会话实时状态上浮（按待审批 > 待输入 > 运行中优先级同步更新 `activeCount` 与置顶排序）；在 `deriveSubagentStatus` 中将等待态按 `runnerOnline` 门控（保留 `pendingCount > 0` 待审批）；将 `SidebarAgentHubPanel` / `SidebarSessionRow` 的展开覆写键切换为稳定的 `conversationSelectionKey(item)`，候选会话绑定后保持展开态不折叠。
+
 ### 2026-12-25 · 补齐 Windows 浏览器上传防护
 
 - 用 `OSMAT_HOME` 或 `OSMAT_DATA_DIR` 自定义数据目录并经 Codex 启动时，隔离浏览器现在能收到这两个变量，拒绝上传该目录里的文件。已启用的 CLI 配置在 Osmat 升级后首次启动时补上，保留用户自己加的变量。
