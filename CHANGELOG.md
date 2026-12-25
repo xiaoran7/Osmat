@@ -13,6 +13,12 @@
 - **长任务连续性与远程桌面推流（`#424`、`#431`、`#432`）**：借鉴 Alma 补齐宣布步骤续行、流中断自动续接与压缩结转清单（无 `node:*`/DOM 耦合）；打通桌面服务/Android 回环/Web 端 H.264 桌面画面推流与自动重连（含来源校验、慢消费者背压、首帧输入门控、配置串行合并与 `input_result` 回执防丢草稿，旧端自动优雅回退 JPEG）。
 
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
+
+### 2026-12-25 · 定时任务
+
+- 新增本机定时任务：支持一次性、固定间隔和带时区的 5 字段 cron，可新建会话运行或续写指定会话，提供暂停、立即运行、超时停止和每个任务最近 20 次运行记录。任务保存在数据目录的 `schedules.json`；服务停止期间错过的多次触发合并为一次补跑，运行中断记为"已中断"。一次性任务会拒绝不存在的日期（如 2 月 30 日）。
+- 新增 `/v1/schedules` 接口、`schedule_manage` 工具和设置页"定时任务"面板。工具新建、修改、删除和立即运行任务前需用户确认（完全访问模式除外），定时运行使用 `auto` 权限策略（`omo-guarded` 会话使用 `strict`），且不能再新建或修改定时任务。工具只能把任务放在当前会话或当前工作区，传入其他会话、工作区或模型会被忽略。
+
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
 - 同步 `Osmat v2.10.9` 各端版本号（`#422`）：对齐工作区 `package.json`/`package-lock.json`、Tauri/Cargo、Android `versionCode`/`versionName` 与 `docs/00-INDEX.md`。
