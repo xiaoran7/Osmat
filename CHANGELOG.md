@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复远端会话空闲时排队队首失败消息（`queued[0]`）因 `resolveCodexControlView` 在 `hasQueued` 为真时将 `canDeliverNow` 置为 `false` 而无法点击重试的死锁问题：`AgentHubMainStage` 将 `!retryBlocked` 作为独立属性 `canRetryQueueHeadNow` 透传至 `AgentHubComposerDock`（保持新消息提交的 `canDeliverNow` 入队语义不变），允许空闲且就绪时对队首直接单次派发重试（1 条与多条队列均生效），同时继续按 FIFO 阻断非队首项（`selectedIndex > 0`）及运行中/待审批/离线/桌面占用状态下的重试，并在 `apps/web/test/remote-queue-banner.test.ts` 补齐接入真实 `resolveCodexControlView` 的集成回归测试。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

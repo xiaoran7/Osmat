@@ -717,6 +717,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
           browserOnline={agentHub.browserOnline}
           desktopOccupied={desktopOccupied}
           canDeliverNow={canDeliverNow}
+          canRetryQueueHeadNow={!retryBlocked}
           canEnqueuePrompt={canEnqueuePrompt}
           writeBlockedReason={writeBlockedReason}
           canSteer={canSteer}
