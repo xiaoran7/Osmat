@@ -438,6 +438,8 @@ function transcriptItemEqual(a: MergedRemoteTranscriptItem, b: MergedRemoteTrans
     a.optimisticErrorCode === b.optimisticErrorCode &&
     a.optimisticId === b.optimisticId &&
     a.optimisticError === b.optimisticError &&
+    a.optimisticRawText === b.optimisticRawText &&
+    a.optimisticAttachments === b.optimisticAttachments &&
     sameTranscriptImages(a.images, b.images)
   );
 }

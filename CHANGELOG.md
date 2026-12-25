@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复远程草稿作用域解析、同步防覆盖与存储配额边界问题（`useAgentHubEndpoint.ts`、`AgentHubMainStage.tsx`、`AgentHubComposer.tsx`、`AgentHubComposerDock.tsx`、`useSharedDraft.ts`、`experienceContinuity.ts`、`agentHubFsm.ts`、`agentHubDiff.ts`、`platformCacheReset.ts`）：`computeAgentHubAccountIdentity` 在平台网关模式下无直连 AgentHub 配置时亦按 `tenant.userId`/`tenant.workspaceOwnerId` 生成稳定账号哈希；`AgentHubComposerDock` 的 React `key` 纳入 `draftScopeKey` 使匿名转登录态安全重挂载并回填已存草稿而不中断既有流；`AgentHubComposer` 的 `isInputActiveRef` 改为基于 `document.activeElement === el` 判断输入活跃态（聚焦插入点延后拉取、失焦残留选区立即拉取）；新增 `markSharedDraftDirty` 并在后台队列恢复草稿时标记 `osmat.draft-sync:*` 为脏，同时为 `osmat.draft-sync:*` 增加 64 条有界 LRU 淘汰并保持旧键向后兼容读取；乐观重试受理后 `clearIfMatches` 同步清理已发送文本与匹配的暂存附件；`safeSetStorage` 改为返回布尔结果，写入失败（如 `QuotaExceededError`）时不再污染 `persistedDraftMirror` 并从实际存储重同步，且在 `useDraftPersistence` 注册并清理 `beforeunload` 刷盘监听；补充行为回归测试。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
