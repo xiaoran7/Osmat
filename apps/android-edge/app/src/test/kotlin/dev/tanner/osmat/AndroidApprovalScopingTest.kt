@@ -191,6 +191,55 @@ class AndroidApprovalScopingTest {
     }
 
     @Test
+    fun `evaluateToolApproval requires confirmation under auto policy for mutating privileged shell commands`() {
+        val privilegedMutating = listOf(
+            buildJsonObject { put("command", "settings put global stay_on_while_plugged_in 0") },
+            buildJsonObject { put("command", "settings delete secure mock_location") },
+            buildJsonObject { put("command", "settings reset global untrusted_defaults") },
+            buildJsonObject { put("command", "device_config put privacy camera_toggle_enabled false") },
+            buildJsonObject { put("command", "device_config delete privacy camera_toggle_enabled") },
+            buildJsonObject { put("command", "device_config reset trusted_defaults") },
+            buildJsonObject { put("command", "cmd input tap 100 200") },
+            buildJsonObject { put("command", "cmd activity start -n a/.B") },
+            buildJsonObject { put("command", "cmd package uninstall com.example.app") },
+            buildJsonObject { put("command", "wm size 720x1280"); put("engine", "shizuku-shell") },
+            buildJsonObject { put("command", "dumpsys battery unplug"); put("engine", "shizuku-shell") },
+            buildJsonObject { put("command", "dumpsys deviceidle"); put("engine", "shizuku-shell") },
+        )
+        for (args in privilegedMutating) {
+            val req = OnDeviceAgentHelpers.evaluateToolApproval(
+                toolName = "exec_shell",
+                args = args,
+                permissionPolicy = "auto",
+                sessionAllowedTools = setOf("exec_shell"),
+            )
+            assertNotNull("Expected HIGH_RISK_SHELL_APPROVAL for $args under auto policy", req)
+            assertEquals("HIGH_RISK_SHELL_APPROVAL", req!!.code)
+            assertEquals("high", req.risk)
+        }
+
+        // Read-only package queries and safe shizuku diagnostics do not prompt under auto policy
+        val safeReadOnly = listOf(
+            buildJsonObject { put("command", "cmd package resolve-activity --brief dev.tanner.osmat"); put("engine", "shizuku-shell") },
+            buildJsonObject { put("command", "cmd package list packages") },
+            buildJsonObject { put("command", "dumpsys activity activities"); put("engine", "shizuku-shell") },
+            buildJsonObject { put("command", "wm size"); put("engine", "shizuku-shell") },
+            buildJsonObject { put("command", "settings get global stay_on_while_plugged_in"); put("engine", "shizuku-shell") },
+        )
+        for (args in safeReadOnly) {
+            assertNull(
+                "Expected no approval prompt for safe read-only $args under auto policy",
+                OnDeviceAgentHelpers.evaluateToolApproval(
+                    toolName = "exec_shell",
+                    args = args,
+                    permissionPolicy = "auto",
+                    sessionAllowedTools = emptySet(),
+                ),
+            )
+        }
+    }
+
+    @Test
     fun `runGuardedToolCall executes high-risk shell approved with allowInSession without allowlisting later calls`() = runBlocking {
         val tempRoot = Files.createTempDirectory("osmat-high-risk-allowlist-").toFile()
         try {

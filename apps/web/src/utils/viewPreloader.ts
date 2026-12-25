@@ -11,12 +11,15 @@ import { isPlatformGatewayBuild } from '../lib/platformGateway';
 type LoaderMap = {
   settings: Promise<typeof import('../components/OsmatSettingsPage')> | null;
   commandPalette: Promise<typeof import('../components/CommandPaletteAndCheckpoints')> | null;
+  keyboardShortcuts: Promise<typeof import('../components/KeyboardShortcutsModal')> | null;
   magpieTelemetry: Promise<typeof import('../components/MagpieTelemetrySheet')> | null;
   magpieStage: Promise<typeof import('../components/MagpieStage')> | null;
   agentHubMain: Promise<typeof import('../components/AgentHubMainStage')> | null;
   dovetStage: Promise<typeof import('../components/DovetStage')> | null;
   contextSidebar: Promise<typeof import('../components/OsmatContextSidebar')> | null;
   collab: Promise<typeof import('../components/ContextCollabPanel')> | null;
+  team: Promise<typeof import('../components/ContextTeamPanel')> | null;
+  board: Promise<typeof import('../components/ContextBoardPanel')> | null;
   filesReview: Promise<typeof import('../components/ContextFilesAndReview')> | null;
   prompts: Promise<typeof import('../components/PromptSkillsMemoryPage')> | null;
   devices: Promise<typeof import('../components/DevicesAndNodesPage')> | null;
@@ -25,12 +28,15 @@ type LoaderMap = {
 const cache: LoaderMap = {
   settings: null,
   commandPalette: null,
+  keyboardShortcuts: null,
   magpieTelemetry: null,
   magpieStage: null,
   agentHubMain: null,
   dovetStage: null,
   contextSidebar: null,
   collab: null,
+  team: null,
+  board: null,
   filesReview: null,
   prompts: null,
   devices: null,
@@ -77,6 +83,16 @@ export function preloadCommandPalette(): Promise<typeof import('../components/Co
     });
   }
   return cache.commandPalette;
+}
+
+export function preloadKeyboardShortcuts(): Promise<typeof import('../components/KeyboardShortcutsModal')> {
+  if (!cache.keyboardShortcuts) {
+    cache.keyboardShortcuts = import('../components/KeyboardShortcutsModal').catch((err) => {
+      cache.keyboardShortcuts = null;
+      throw err;
+    });
+  }
+  return cache.keyboardShortcuts;
 }
 
 export function preloadMagpieTelemetry(): Promise<typeof import('../components/MagpieTelemetrySheet')> {
@@ -128,6 +144,24 @@ export function preloadContextPanel(tab: RightSidebarTabId): Promise<unknown> | 
       });
     }
     return cache.collab;
+  }
+  if (tab === 'team') {
+    if (!cache.team) {
+      cache.team = import('../components/ContextTeamPanel').catch((err) => {
+        cache.team = null;
+        throw err;
+      });
+    }
+    return cache.team;
+  }
+  if (tab === 'board') {
+    if (!cache.board) {
+      cache.board = import('../components/ContextBoardPanel').catch((err) => {
+        cache.board = null;
+        throw err;
+      });
+    }
+    return cache.board;
   }
   if (tab === 'files' || tab === 'review') {
     if (!cache.filesReview) {
@@ -315,11 +349,13 @@ export function intentPreloadHandlers(loader: () => unknown) {
 export function resetViewPreloaderForTest(): void {
   cache.settings = null;
   cache.commandPalette = null;
+  cache.keyboardShortcuts = null;
   cache.magpieTelemetry = null;
   cache.magpieStage = null;
   cache.agentHubMain = null;
   cache.contextSidebar = null;
   cache.collab = null;
+  cache.team = null;
   cache.filesReview = null;
   cache.prompts = null;
   cache.devices = null;

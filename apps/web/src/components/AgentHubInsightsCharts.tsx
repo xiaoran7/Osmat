@@ -6,6 +6,7 @@
  * Author: Tanner
  */
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { getMessages, useI18n, type OsmatLocale } from '../i18n/messages';
 import {
   formatCompactTokens,
   formatUsd,
@@ -17,11 +18,13 @@ export type InsightsChartMetric = 'cost' | 'tokens' | 'calls';
 
 const MAX_TREND_BUCKETS = 28;
 const MAX_HEATMAP_DAYS = 90;
-const METRIC_LABELS: Readonly<Record<InsightsChartMetric, string>> = {
-  cost: '费用',
-  tokens: 'Tokens',
-  calls: '调用',
-};
+
+function getMetricLabel(metric: InsightsChartMetric, locale: OsmatLocale): string {
+  const m = getMessages(locale);
+  if (metric === 'cost') return m.ahInsightsMetricCost;
+  if (metric === 'calls') return m.ahInsightsMetricCalls;
+  return 'Tokens';
+}
 
 function safeNonNegative(value: number | undefined | null): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
@@ -33,9 +36,13 @@ function seriesMetricValue(pt: RemoteUsageSeriesPoint, metric: InsightsChartMetr
   return safeNonNegative(pt.tokens);
 }
 
-function formatMetricPrimary(pt: RemoteUsageSeriesPoint, metric: InsightsChartMetric): string {
+function formatMetricPrimary(
+  pt: RemoteUsageSeriesPoint,
+  metric: InsightsChartMetric,
+  locale: OsmatLocale = 'zh',
+): string {
   if (metric === 'cost') return formatUsd(safeNonNegative(pt.cost));
-  if (metric === 'calls') return `${safeNonNegative(pt.calls)} 次调用`;
+  if (metric === 'calls') return getMessages(locale).ahInsightsChartCallsUnit(safeNonNegative(pt.calls));
   return `${formatCompactTokens(safeNonNegative(pt.tokens))} tok`;
 }
 
@@ -49,21 +56,28 @@ export function formatTrendBucketTime(t: number | undefined | null, idx: number)
   return `#${idx + 1}`;
 }
 
-export function formatTrendBucketLabel(pt: RemoteUsageSeriesPoint, idx: number): string {
+export function formatTrendBucketLabel(
+  pt: RemoteUsageSeriesPoint,
+  idx: number,
+  locale: OsmatLocale = 'zh',
+): string {
+  const m = getMessages(locale);
   const timeLabel = formatTrendBucketTime(pt.t, idx);
   const calls = safeNonNegative(pt.calls);
   const tokens = safeNonNegative(pt.tokens);
   const cost = safeNonNegative(pt.cost);
   const errors = safeNonNegative(pt.errors);
-  const base = `${timeLabel}: ${calls} 次调用 · ${formatCompactTokens(tokens)} tok · ${formatUsd(cost)}`;
-  return errors > 0 ? `${base} · 错误 ${errors} 次` : base;
+  const base = `${timeLabel}: ${m.ahInsightsChartCallsUnit(calls)} · ${formatCompactTokens(tokens)} tok · ${formatUsd(cost)}`;
+  return errors > 0 ? `${base} · ${m.ahInsightsKpiErrors(errors)}` : base;
 }
 
 export function summarizeTrendSeries(
   points: ReadonlyArray<RemoteUsageSeriesPoint>,
   metric: InsightsChartMetric,
+  locale: OsmatLocale = 'zh',
 ): string {
-  if (points.length === 0) return '暂无时间桶用量趋势数据。';
+  const m = getMessages(locale);
+  if (points.length === 0) return m.ahInsightsTrendSummaryEmpty;
   let peakIdx = 0;
   let peakVal = -1;
   let errorBuckets = 0;
@@ -81,26 +95,36 @@ export function summarizeTrendSeries(
       totalErrors += errs;
     }
   }
-  const errorText = errorBuckets > 0 ? `含 ${errorBuckets} 个错误时段（共 ${totalErrors} 次错误）` : '无错误';
+  const errorText =
+    errorBuckets > 0 ? m.ahInsightsTrendErrorBuckets(errorBuckets, totalErrors) : m.ahInsightsTrendNoErrors;
   const peakText =
     peakVal > 0
-      ? `峰值 ${formatTrendBucketTime(points[peakIdx]!.t, peakIdx)}（${formatMetricPrimary(points[peakIdx]!, metric)}）`
-      : '当前时间段无用量';
-  return `共 ${points.length} 个时间桶，按${METRIC_LABELS[metric]}展示；${peakText}，${errorText}。使用左右方向键、Home 或 End 切换查看各时段。`;
+      ? m.ahInsightsTrendPeak(formatTrendBucketTime(points[peakIdx]!.t, peakIdx), formatMetricPrimary(points[peakIdx]!, metric, locale))
+      : m.ahInsightsTrendNoUsage;
+  return m.ahInsightsTrendSummary(points.length, getMetricLabel(metric, locale), peakText, errorText);
 }
 
-export function formatHeatmapDayLabel(day: RemoteUsageDayPoint, idx: number): string {
-  const dateLabel = typeof day.date === 'string' && day.date.trim() ? day.date.trim() : `第 ${idx + 1} 天`;
+export function formatHeatmapDayLabel(
+  day: RemoteUsageDayPoint,
+  idx: number,
+  locale: OsmatLocale = 'zh',
+): string {
+  const m = getMessages(locale);
+  const dateLabel = typeof day.date === 'string' && day.date.trim() ? day.date.trim() : m.ahInsightsHeatmapDayFallback(idx + 1);
   const calls = safeNonNegative(day.calls);
   const tokens = safeNonNegative(day.tokens);
   const cost = safeNonNegative(day.cost);
   const errors = safeNonNegative(day.errors);
-  const base = `${dateLabel}: ${calls} 次调用 · ${formatCompactTokens(tokens)} tok · ${formatUsd(cost)}`;
-  return errors > 0 ? `${base} · 错误 ${errors} 次` : base;
+  const base = `${dateLabel}: ${m.ahInsightsChartCallsUnit(calls)} · ${formatCompactTokens(tokens)} tok · ${formatUsd(cost)}`;
+  return errors > 0 ? `${base} · ${m.ahInsightsKpiErrors(errors)}` : base;
 }
 
-export function summarizeHeatmapDays(days: ReadonlyArray<RemoteUsageDayPoint>): string {
-  if (days.length === 0) return '暂无活跃热力图数据。';
+export function summarizeHeatmapDays(
+  days: ReadonlyArray<RemoteUsageDayPoint>,
+  locale: OsmatLocale = 'zh',
+): string {
+  const m = getMessages(locale);
+  if (days.length === 0) return m.ahInsightsHeatmapSummaryEmpty;
   let activeDays = 0;
   let peakIdx = -1;
   let peakTokens = 0;
@@ -116,9 +140,9 @@ export function summarizeHeatmapDays(days: ReadonlyArray<RemoteUsageDayPoint>): 
   }
   const peakText =
     peakIdx >= 0
-      ? `峰值 ${formatHeatmapDayLabel(days[peakIdx]!, peakIdx).split(':')[0]}（${formatCompactTokens(peakTokens)} tok）`
-      : '暂无活跃记录';
-  return `共 ${days.length} 天，活跃 ${activeDays} 天；${peakText}。使用方向键、Home 或 End 切换查看每日明细。`;
+      ? m.ahInsightsHeatmapPeak(formatHeatmapDayLabel(days[peakIdx]!, peakIdx, locale).split(':')[0]!, formatCompactTokens(peakTokens))
+      : m.ahInsightsHeatmapNoActivity;
+  return m.ahInsightsHeatmapSummary(days.length, activeDays, peakText);
 }
 
 export function computeRovingIndex(
@@ -173,6 +197,7 @@ export function InsightsTrendChart({
   seriesMaxVal,
   resetKey = '',
 }: InsightsTrendChartProps) {
+  const { locale, m } = useI18n();
   const headingId = useId();
   const summaryId = useId();
   const points = useMemo(() => series.slice(-MAX_TREND_BUCKETS), [series]);
@@ -185,7 +210,7 @@ export function InsightsTrendChart({
     setInspectedIndex(null);
   }, [resetKey]);
 
-  const summaryText = useMemo(() => summarizeTrendSeries(points, metric), [points, metric]);
+  const summaryText = useMemo(() => summarizeTrendSeries(points, metric, locale), [points, metric, locale]);
   const hasAnyError = useMemo(() => points.some((pt) => safeNonNegative(pt.errors) > 0), [points]);
 
   if (points.length === 0) return null;
@@ -195,7 +220,7 @@ export function InsightsTrendChart({
   const safeInspectedIndex =
     inspectedIndex !== null && inspectedIndex >= 0 && inspectedIndex < points.length ? inspectedIndex : null;
   const readoutText =
-    safeInspectedIndex !== null ? formatTrendBucketLabel(points[safeInspectedIndex]!, safeInspectedIndex) : '';
+    safeInspectedIndex !== null ? formatTrendBucketLabel(points[safeInspectedIndex]!, safeInspectedIndex, locale) : '';
 
   const handleKeyDown = (idx: number, e: KeyboardEvent<HTMLButtonElement>) => {
     if (isImeComposing(e)) return;
@@ -214,22 +239,22 @@ export function InsightsTrendChart({
       aria-describedby={summaryId}
     >
       <div className="ah-insights-chart-head">
-        <h4 id={headingId} className="ah-insights-chart-title">用量趋势（按时间桶）</h4>
+        <h4 id={headingId} className="ah-insights-chart-title">{m.ahInsightsTrendTitle}</h4>
         {hasAnyError ? (
           <span className="ah-insights-error-legend" aria-hidden="true">
             <span className="ah-insights-error-swatch" />
-            <span>含错误时段</span>
+            <span>{m.ahInsightsTrendErrorLegend}</span>
           </span>
         ) : null}
       </div>
       <p id={summaryId} className="visually-hidden">{summaryText}</p>
-      <div className="ah-trend-bars" role="group" aria-label="用量趋势柱状图">
+      <div className="ah-trend-bars" role="group" aria-label={m.ahInsightsTrendAria}>
         {points.map((pt, idx) => {
           const val = seriesMetricValue(pt, metric);
           const hPct = Math.max(6, Math.min(100, Math.round((val / safeMax) * 100)));
           const hasError = safeNonNegative(pt.errors) > 0;
           const isEmpty = safeNonNegative(pt.tokens) <= 0;
-          const label = formatTrendBucketLabel(pt, idx);
+          const label = formatTrendBucketLabel(pt, idx, locale);
           const isActive = idx === safeInspectedIndex;
           return (
             <button
@@ -264,14 +289,14 @@ export function InsightsTrendChart({
         {readoutText}
       </div>
       <table className="visually-hidden">
-        <caption>用量趋势明细（按时间桶）</caption>
+        <caption>{m.ahInsightsTrendTableCaption}</caption>
         <thead>
           <tr>
-            <th scope="col">时间</th>
-            <th scope="col">调用</th>
+            <th scope="col">{m.ahInsightsColTime}</th>
+            <th scope="col">{m.ahInsightsMetricCalls}</th>
             <th scope="col">Tokens</th>
-            <th scope="col">费用</th>
-            <th scope="col">错误</th>
+            <th scope="col">{m.ahInsightsMetricCost}</th>
+            <th scope="col">{m.ahInsightsColErrors}</th>
           </tr>
         </thead>
         <tbody>
@@ -301,6 +326,7 @@ export function InsightsActivityHeatmap({
   heatMaxTokens,
   resetKey = '',
 }: InsightsActivityHeatmapProps) {
+  const { locale, m } = useI18n();
   const headingId = useId();
   const summaryId = useId();
   const days = useMemo(() => heat.slice(-MAX_HEATMAP_DAYS), [heat]);
@@ -314,7 +340,7 @@ export function InsightsActivityHeatmap({
     setInspectedIndex(null);
   }, [resetKey]);
 
-  const summaryText = useMemo(() => summarizeHeatmapDays(days), [days]);
+  const summaryText = useMemo(() => summarizeHeatmapDays(days, locale), [days, locale]);
 
   if (days.length === 0) return null;
 
@@ -323,7 +349,7 @@ export function InsightsActivityHeatmap({
   const safeInspectedIndex =
     inspectedIndex !== null && inspectedIndex >= 0 && inspectedIndex < days.length ? inspectedIndex : null;
   const readoutText =
-    safeInspectedIndex !== null ? formatHeatmapDayLabel(days[safeInspectedIndex]!, safeInspectedIndex) : '';
+    safeInspectedIndex !== null ? formatHeatmapDayLabel(days[safeInspectedIndex]!, safeInspectedIndex, locale) : '';
 
   const handleKeyDown = (idx: number, e: KeyboardEvent<HTMLButtonElement>) => {
     if (isImeComposing(e)) return;
@@ -343,15 +369,15 @@ export function InsightsActivityHeatmap({
       aria-describedby={summaryId}
     >
       <div className="ah-insights-chart-head">
-        <h4 id={headingId} className="ah-insights-chart-title">活跃热力图（近 {heat.length} 天）</h4>
+        <h4 id={headingId} className="ah-insights-chart-title">{m.ahInsightsHeatmapTitle(heat.length)}</h4>
       </div>
       <p id={summaryId} className="visually-hidden">{summaryText}</p>
-      <div ref={gridRef} className="ah-heatmap-grid" role="group" aria-label="活跃热力图网格">
+      <div ref={gridRef} className="ah-heatmap-grid" role="group" aria-label={m.ahInsightsHeatmapGridAria}>
         {days.map((day, idx) => {
           const tokens = safeNonNegative(day.tokens);
           const ratio = tokens / safeMax;
           const alpha = tokens <= 0 ? 0.08 : ratio > 0.65 ? 0.92 : ratio > 0.3 ? 0.62 : 0.34;
-          const label = formatHeatmapDayLabel(day, idx);
+          const label = formatHeatmapDayLabel(day, idx, locale);
           const isActive = idx === safeInspectedIndex;
           return (
             <button
@@ -383,19 +409,19 @@ export function InsightsActivityHeatmap({
         {readoutText}
       </div>
       <table className="visually-hidden">
-        <caption>活跃热力图每日明细</caption>
+        <caption>{m.ahInsightsHeatmapTableCaption}</caption>
         <thead>
           <tr>
-            <th scope="col">日期</th>
-            <th scope="col">调用</th>
+            <th scope="col">{m.ahInsightsColDate}</th>
+            <th scope="col">{m.ahInsightsMetricCalls}</th>
             <th scope="col">Tokens</th>
-            <th scope="col">费用</th>
+            <th scope="col">{m.ahInsightsMetricCost}</th>
           </tr>
         </thead>
         <tbody>
           {days.map((day, idx) => (
             <tr key={`${day.date || 'day-row'}-${idx}`}>
-              <td>{(day.date ?? '').trim() || `第 ${idx + 1} 天`}</td>
+              <td>{(day.date ?? '').trim() || m.ahInsightsHeatmapDayFallback(idx + 1)}</td>
               <td>{safeNonNegative(day.calls)}</td>
               <td>{formatCompactTokens(safeNonNegative(day.tokens))}</td>
               <td>{formatUsd(safeNonNegative(day.cost))}</td>
