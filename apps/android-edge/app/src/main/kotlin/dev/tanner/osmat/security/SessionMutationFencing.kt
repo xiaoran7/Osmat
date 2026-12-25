@@ -32,6 +32,12 @@ internal sealed interface SessionAppendResult {
     data class Fenced(val expectedEpoch: Long, val currentEpoch: Long) : SessionAppendResult
 }
 
+internal sealed interface SessionTruncateResult {
+    data class Truncated(val session: SecureConfigStore.StoredSessionRecord, val newEpoch: Long) : SessionTruncateResult
+    data class NotFound(val currentEpoch: Long) : SessionTruncateResult
+    data class Fenced(val expectedEpoch: Long, val currentEpoch: Long) : SessionTruncateResult
+}
+
 /**
  * Typed outcome of [SecureConfigStore.branchSessionWithResult] / [SessionStoreSupport.branchSessionInList].
  *

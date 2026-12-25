@@ -11,6 +11,7 @@ import dev.tanner.osmat.privilege.ShizukuStepExecutor
 import dev.tanner.osmat.security.PcSessionContextSupport
 import dev.tanner.osmat.security.PcSessionContextSupport.AgentHubAccountScope
 import dev.tanner.osmat.security.SecureConfigStore
+import dev.tanner.osmat.security.SessionTruncateResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -64,6 +65,7 @@ class OnDeviceAgentRunner(
         val enableApprovals: Boolean = true,
         val thresholdPct: Int = 78,
         val keepRecentTurns: Int = 2,
+        val initialSessionEpoch: Long? = null,
     )
 
     class AgentRunControl(
@@ -103,6 +105,12 @@ class OnDeviceAgentRunner(
         runControl: AgentRunControl? = null,
         onSseEvent: (event: String, dataJson: String) -> Unit,
     ): AgentRunSummary = withContext(Dispatchers.IO) {
+        var sessionEpoch = params.initialSessionEpoch ?: configStore.getSessionEpoch(params.sessionId)
+        val checkCancelled: suspend () -> Unit = {
+            if (runControl?.isCancelled?.invoke() == true) throw CancellationException("Run aborted by user.")
+            currentCoroutineContext().ensureActive()
+        }
+        checkCancelled()
         val storedCfg = configStore.getGatewayConfig()
         val explicitBaseUrl = params.apiBaseUrl?.trim()?.takeIf { it.isNotEmpty() }
         val resolvedBaseUrl = explicitBaseUrl ?: storedCfg.apiBaseUrl
@@ -147,10 +155,24 @@ class OnDeviceAgentRunner(
             return@withContext AgentRunSummary(false, params.runId, params.sessionId, resolvedModel, 0, "", JsonArray(emptyList()), msg)
         }
 
-        if (!params.truncateBeforeEntryId.isNullOrBlank()) {
-            runCatching { configStore.truncateSession(params.sessionId, beforeEntryId = params.truncateBeforeEntryId) }
+        checkCancelled()
+        if (configStore.getSessionEpoch(params.sessionId) != sessionEpoch) {
+            throw CancellationException("Session mutated before run started.")
         }
-        val sessionEpoch = configStore.getSessionEpoch(params.sessionId)
+        if (!params.truncateBeforeEntryId.isNullOrBlank()) {
+            val trunc = runCatching {
+                configStore.truncateSessionWithEpoch(
+                    sessionId = params.sessionId,
+                    beforeEntryId = params.truncateBeforeEntryId,
+                    expectedEpoch = sessionEpoch,
+                )
+            }.getOrNull()
+            when (trunc) {
+                is SessionTruncateResult.Truncated -> sessionEpoch = trunc.newEpoch
+                is SessionTruncateResult.Fenced -> throw CancellationException("Session mutated before run started.")
+                is SessionTruncateResult.NotFound, null -> Unit
+            }
+        }
 
         val existingSession = configStore.getSession(params.sessionId)
         fun activeAgentHubAccount(): AgentHubAccountScope? =
@@ -297,11 +319,6 @@ class OnDeviceAgentRunner(
             if (msgs.isEmpty()) return false
             applySteerMessages(turn, msgs)
             return true
-        }
-
-        val checkCancelled: suspend () -> Unit = {
-            if (runControl?.isCancelled?.invoke() == true) throw CancellationException("Run aborted by user.")
-            currentCoroutineContext().ensureActive()
         }
 
         try {

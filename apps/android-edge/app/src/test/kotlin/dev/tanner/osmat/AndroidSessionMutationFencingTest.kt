@@ -161,6 +161,80 @@ class AndroidSessionMutationFencingTest {
     }
 
     @Test
+    fun deleteTimeoutWhileBlockedInRunStartPreventsStartupMutationAndResurrection() = runBlocking {
+        val tempRoot = Files.createTempDirectory("osmat-fence-runstart-").toFile()
+        val storageDir = File(tempRoot, "store")
+        val key = SecureConfigStore.generateJvmTestKey()
+        val store = SecureConfigStore(key, storageDir = storageDir)
+        store.saveGatewayConfig(apiBaseUrl = "http://127.0.0.1:9", defaultModel = "test/m1")
+        store.appendStructuredMessages(
+            sessionId = "s-runstart-del",
+            modelId = "test/m1",
+            newMessages = listOf(
+                SecureConfigStore.StoredSessionMessage("user", "seed-u1", 1_000L, entryId = "seed_u1"),
+                SecureConfigStore.StoredSessionMessage("assistant", "seed-a1", 1_001L, entryId = "seed_a1"),
+            ),
+            titleHint = "RunStart Delete Target",
+        )
+        val posix = EmbeddedPosixShell(workspaceRoot = File(tempRoot, "ws"))
+
+        val runStartEntered = CountDownLatch(1)
+        val allowRunStartReturn = CountDownLatch(1)
+        val wireInvoked = AtomicBoolean(false)
+        val wire = object : PhoneDirectWireClient() {
+            override fun streamAgentTurn(
+                request: AgentWireRequest,
+                onThinkingDelta: (String) -> Unit,
+                onTextDelta: (String) -> Unit,
+            ): AgentWireOutcome {
+                wireInvoked.set(true)
+                return AgentWireOutcome(ok = false, statusCode = 0, protocol = request.protocol, errorMessage = "should-not-run")
+            }
+        }
+        val runner = OnDeviceAgentRunner(null, wire, store, posix, null, null)
+        val registry = AndroidRunRegistry()
+        try {
+            val initialEpoch = store.getSessionEpoch("s-runstart-del")
+            registry.startDetachedRun("run-start-block", "s-runstart-del") { handle ->
+                val control = OnDeviceAgentRunner.AgentRunControl(isCancelled = { handle.isCancelled() })
+                runner.runStreaming(
+                    OnDeviceAgentRunner.AgentRunParams(
+                        runId = "run-start-block",
+                        sessionId = "s-runstart-del",
+                        prompt = "must-not-resurrect-after-run-start",
+                        truncateBeforeEntryId = "seed_a1",
+                        enableApprovals = false,
+                        initialSessionEpoch = initialEpoch,
+                    ),
+                    control,
+                ) { event, data ->
+                    if (event == "run_start") {
+                        runStartEntered.countDown()
+                        allowRunStartReturn.await(5, TimeUnit.SECONDS)
+                    }
+                    handle.publishEvent(event, data)
+                }
+            }
+            assertTrue("Expected synchronous run_start callback to be entered", runStartEntered.await(5, TimeUnit.SECONDS))
+            assertTrue(registry.abortSessionRunAndAwait("s-runstart-del", "Session deleted.", timeoutMs = 40L))
+            assertTrue(store.deleteSession("s-runstart-del"))
+            allowRunStartReturn.countDown()
+            waitUntil(3_000L) { registry.listActiveRuns("s-runstart-del").isEmpty() }
+
+            assertFalse("Wire turn must not execute after delete during run_start", wireInvoked.get())
+            assertNull("Deleted session must not be resurrected in memory", store.getSession("s-runstart-del"))
+            assertNull(
+                "Deleted session must not be resurrected on disk",
+                SecureConfigStore(key, storageDir = storageDir).getSession("s-runstart-del"),
+            )
+        } finally {
+            allowRunStartReturn.countDown()
+            registry.close()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
     fun truncateDuringActiveRunCancelsAndBlocksStaleRunnerAppends() {
         val tempRoot = Files.createTempDirectory("osmat-fence-trunc-").toFile()
         val storageDir = File(tempRoot, "store")

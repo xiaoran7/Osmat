@@ -587,19 +587,30 @@ class SecureConfigStore private constructor(
         keepCount: Int? = null,
         beforeEntryId: String? = null,
         afterEntryId: String? = null,
-    ): StoredSessionRecord? = synchronized(sessionIoLock) {
+    ): StoredSessionRecord? = (truncateSessionWithEpoch(sessionId, keepCount, beforeEntryId, afterEntryId) as? SessionTruncateResult.Truncated)?.session
+
+    internal fun truncateSessionWithEpoch(
+        sessionId: String,
+        keepCount: Int? = null,
+        beforeEntryId: String? = null,
+        afterEntryId: String? = null,
+        expectedEpoch: Long? = null,
+    ): SessionTruncateResult = synchronized(sessionIoLock) {
+        if (expectedEpoch != null && !sessionEpochs.matches(sessionId, expectedEpoch)) {
+            return@synchronized SessionTruncateResult.Fenced(expectedEpoch, sessionEpochs.current(sessionId))
+        }
         val previous = ensureSessionsLoaded()
         val existing = previous.toMutableList()
         val idx = existing.indexOfFirst { it.id == sessionId }
-        if (idx < 0) return@synchronized null
+        if (idx < 0) return@synchronized SessionTruncateResult.NotFound(sessionEpochs.current(sessionId))
         val current = existing[idx]
-        val sliced = SessionStoreSupport.resolveTruncatedMessages(current, keepCount, beforeEntryId, afterEntryId) ?: return@synchronized null
+        val sliced = SessionStoreSupport.resolveTruncatedMessages(current, keepCount, beforeEntryId, afterEntryId)
+            ?: return@synchronized SessionTruncateResult.NotFound(sessionEpochs.current(sessionId))
         val updated = current.copy(messages = sliced, updatedAt = maxOf(System.currentTimeMillis(), current.updatedAt))
         existing[idx] = updated
         val next = SessionStoreSupport.retainSessions(existing)
         commitSessionUpdate(updated, previous, next)
-        sessionEpochs.bump(sessionId)
-        updated
+        SessionTruncateResult.Truncated(updated, sessionEpochs.bump(sessionId))
     }
 
     fun branchSession(sourceSessionId: String, entryId: String, newSessionId: String? = null, newTitle: String? = null): StoredSessionRecord? =

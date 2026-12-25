@@ -480,6 +480,7 @@ internal class LoopbackSessionAndRunRoutes(
         val wireProtocol = body["wireProtocol"].strOrNull()
         val policy = body["contextPolicy"].objOrNull()
 
+        val initialSessionEpoch = configStore.getSessionEpoch(sessionId)
         val params = OnDeviceAgentRunner.AgentRunParams(
             runId = requestedRunId,
             sessionId = sessionId,
@@ -497,6 +498,7 @@ internal class LoopbackSessionAndRunRoutes(
             effort = effort,
             truncateBeforeEntryId = truncateBeforeEntryId,
             enableApprovals = enableApprovals,
+            initialSessionEpoch = initialSessionEpoch,
         )
 
         val runId = runRegistry.startDetachedRun(
