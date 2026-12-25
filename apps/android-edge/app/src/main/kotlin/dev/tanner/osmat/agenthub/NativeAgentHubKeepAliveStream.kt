@@ -32,6 +32,7 @@ class NativeAgentHubKeepAliveStream(
     private val maxRingBytes: Int = DEFAULT_MAX_RING_BYTES,
     private val maxSingleFrameBytes: Int = DEFAULT_MAX_SINGLE_FRAME_BYTES,
     private val clientQueueCapacity: Int = maxRingCapacity.coerceAtLeast(16) + 8,
+    private val backoffPolicy: NativeAgentHubScreenBackoffPolicy = NativeAgentHubScreenBackoffPolicy(),
 ) : AutoCloseable {
 
     class BufferedSseEvent(
@@ -83,6 +84,8 @@ class NativeAgentHubKeepAliveStream(
     private val authPaused = AtomicBoolean(false)
     private val redirectPaused = AtomicBoolean(false)
     private val networkAvailable = AtomicBoolean(true)
+    private val screenInteractive = AtomicBoolean(true)
+    private val backoffResetRequested = AtomicBoolean(false)
     private val reconnectCount = AtomicInteger(0)
     private val nextLocalSeq = AtomicLong(1L)
     private val sessionGeneration = AtomicLong(1L)
@@ -216,6 +219,16 @@ class NativeAgentHubKeepAliveStream(
         }
     }
 
+    /** Updates screen interactivity from `ACTION_SCREEN_ON` / `ACTION_SCREEN_OFF`. */
+    fun setScreenInteractive(interactive: Boolean) {
+        val prev = screenInteractive.getAndSet(interactive)
+        if (interactive && !prev) {
+            backoffResetRequested.set(true)
+            signalWake()
+            if (upstreamConnected.get()) subscribers.forEach { it.onHeartbeat() }
+        }
+    }
+
     private fun currentWakeSeq(): Long = wakeLock.withLock { wakeSeq }
 
     private fun signalWake() {
@@ -267,7 +280,7 @@ class NativeAgentHubKeepAliveStream(
     }
 
     private fun computeClientPollTimeoutMs(): Long {
-        if (upstreamConnected.get()) return HEARTBEAT_INTERVAL_MS
+        if (upstreamConnected.get()) return backoffPolicy.heartbeatIntervalMs(screenInteractive.get())
         val elapsedMs = elapsedTransientDisconnectMs() ?: return MIN_GRACE_POLL_MS
         return NativeAgentHubStreamPolicy.remainingTransientGraceMs(elapsedMs).coerceAtLeast(MIN_GRACE_POLL_MS)
     }
@@ -515,14 +528,14 @@ class NativeAgentHubKeepAliveStream(
     }
 
     private fun runUpstreamLoop() {
-        var backoffMs = INITIAL_BACKOFF_MS
+        var backoffMs = backoffPolicy.initialBackoffMs
         var transientFailedRetries = 0
         while (running.get()) {
             val seqBefore = currentWakeSeq()
             if (!networkAvailable.get() || isPaused()) {
                 transientFailedRetries = 0
                 parkUpstreamLoop(0L, seqBefore)
-                backoffMs = INITIAL_BACKOFF_MS
+                backoffMs = backoffPolicy.initialBackoffMs
                 continue
             }
 
@@ -531,8 +544,8 @@ class NativeAgentHubKeepAliveStream(
             val hasAuth = cfg.token.isNotBlank() || cfg.cookie.isNotBlank()
             if (validated == null || !hasAuth) {
                 transientFailedRetries = 0
-                parkUpstreamLoop(UNCONFIGURED_IDLE_MS, seqBefore)
-                backoffMs = INITIAL_BACKOFF_MS
+                parkUpstreamLoop(backoffPolicy.unconfiguredIdleMs(screenInteractive.get()), seqBefore)
+                backoffMs = backoffPolicy.initialBackoffMs
                 continue
             }
 
@@ -564,14 +577,10 @@ class NativeAgentHubKeepAliveStream(
                 }
                 if (code !in 200..299) {
                     val retryAfterHeader = runCatching { conn.getHeaderField("Retry-After") }.getOrNull()
-                    upstreamConnected.set(false)
-                    upstreamConnecting.set(false)
-                    initialConnectPending.set(false)
-                    runCatching { conn.disconnect() }
-                    activeConnection = null
-                    transientDisconnectedSinceNanos = null
+                    resetFailedConnectState(conn)
                     transientFailedRetries = 0
-                    when (val directive = NativeAgentHubStreamPolicy.classifyNon2xx(code, retryAfterHeader)) {
+                    val maxRetryAfterMs = backoffPolicy.maxBackoffMs(screenInteractive.get())
+                    when (val directive = NativeAgentHubStreamPolicy.classifyNon2xx(code, retryAfterHeader, maxRetryAfterMs = maxRetryAfterMs)) {
                         UpstreamHttpDirective.PauseAuth -> {
                             authPaused.set(true)
                             bumpGenerationAndDisconnectClients()
@@ -588,26 +597,26 @@ class NativeAgentHubKeepAliveStream(
                             synchronized(ringLock) { clearRingAndCursorsLocked() }
                             bumpGenerationAndDisconnectClients()
                             signalConnectWaiters()
+                            if (!running.get()) break
                             if (hadCursorOrEpoch) {
-                                backoffMs = INITIAL_BACKOFF_MS
+                                reconnectCount.incrementAndGet()
+                                backoffMs = backoffPolicy.initialBackoffMs
                                 continue
                             }
-                            waitInterruptibly(jitteredDelay(backoffMs), seqBefore)
-                            backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
+                            backoffMs = recordAndWaitBackoff(backoffMs, null, seqBefore)
                             continue
                         }
                         is UpstreamHttpDirective.DisconnectAndBackoff -> {
                             bumpGenerationAndDisconnectClients()
                             signalConnectWaiters()
-                            val delayMs = directive.retryAfterMs ?: jitteredDelay(backoffMs)
-                            waitInterruptibly(delayMs, seqBefore)
-                            backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
+                            if (!running.get()) break
+                            backoffMs = recordAndWaitBackoff(backoffMs, directive.retryAfterMs, seqBefore)
                             continue
                         }
                         UpstreamHttpDirective.BackoffOnly -> {
                             signalConnectWaiters()
-                            waitInterruptibly(jitteredDelay(backoffMs), seqBefore)
-                            backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
+                            if (!running.get()) break
+                            backoffMs = recordAndWaitBackoff(backoffMs, null, seqBefore)
                             continue
                         }
                     }
@@ -615,17 +624,12 @@ class NativeAgentHubKeepAliveStream(
 
                 val invalidSseErr = AgentHubResponseValidator.validateSseContentTypeErrorJson(conn.contentType)
                 if (invalidSseErr != null) {
-                    upstreamConnected.set(false)
-                    upstreamConnecting.set(false)
-                    initialConnectPending.set(false)
-                    runCatching { conn.disconnect() }
-                    activeConnection = null
-                    transientDisconnectedSinceNanos = null
+                    resetFailedConnectState(conn)
                     transientFailedRetries = 0
                     bumpGenerationAndDisconnectClients()
                     signalConnectWaiters()
-                    waitInterruptibly(jitteredDelay(backoffMs), seqBefore)
-                    backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
+                    if (!running.get()) break
+                    backoffMs = recordAndWaitBackoff(backoffMs, null, seqBefore)
                     continue
                 }
 
@@ -730,13 +734,15 @@ class NativeAgentHubKeepAliveStream(
                     }
                 }
             }
-            val baseDelay = if (receivedAnyFrame || (connectedAtMs > 0L && System.currentTimeMillis() - connectedAtMs >= 10_000L)) {
-                backoffMs = INITIAL_BACKOFF_MS
-                INITIAL_BACKOFF_MS
+            val resetNow = backoffResetRequested.getAndSet(false)
+            val baseDelay = if (resetNow || receivedAnyFrame || (connectedAtMs > 0L && System.currentTimeMillis() - connectedAtMs >= 10_000L)) {
+                backoffMs = backoffPolicy.initialBackoffMs
+                backoffPolicy.initialBackoffMs
             } else {
                 backoffMs
             }
-            waitInterruptibly(jitteredDelay(baseDelay), seqBefore)
+            val delayMs = backoffPolicy.retryDelayMs(baseDelay, null, screenInteractive.get())
+            waitInterruptibly(delayMs, seqBefore)
             val sinceAfterWait = transientDisconnectedSinceNanos
             if (sinceAfterWait != null) {
                 val elapsedAfterWaitMs = TimeUnit.NANOSECONDS.toMillis((System.nanoTime() - sinceAfterWait).coerceAtLeast(0L))
@@ -745,11 +751,26 @@ class NativeAgentHubKeepAliveStream(
                     bumpGenerationAndDisconnectClients()
                 }
             }
-            backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
+            backoffMs = backoffPolicy.advanceBackoffMs(backoffMs, screenInteractive.get(), backoffResetRequested.getAndSet(false))
         }
     }
 
-    private fun jitteredDelay(baseMs: Long): Long = NativeAgentHubStreamPolicy.jitteredDelayMs(baseMs)
+    private fun resetFailedConnectState(conn: HttpURLConnection) {
+        upstreamConnected.set(false)
+        upstreamConnecting.set(false)
+        initialConnectPending.set(false)
+        runCatching { conn.disconnect() }
+        activeConnection = null
+        transientDisconnectedSinceNanos = null
+    }
+
+    private fun recordAndWaitBackoff(currentBackoffMs: Long, retryAfterMs: Long?, seqBefore: Long): Long {
+        reconnectCount.incrementAndGet()
+        val active = if (backoffResetRequested.getAndSet(false)) backoffPolicy.initialBackoffMs else currentBackoffMs
+        val delayMs = backoffPolicy.retryDelayMs(active, retryAfterMs, screenInteractive.get())
+        waitInterruptibly(delayMs, seqBefore)
+        return backoffPolicy.advanceBackoffMs(active, screenInteractive.get(), backoffResetRequested.getAndSet(false))
+    }
 
     private fun waitInterruptibly(delayMs: Long, expectedWakeSeq: Long) {
         wakeLock.withLock {
@@ -768,10 +789,6 @@ class NativeAgentHubKeepAliveStream(
         const val DEFAULT_MAX_SINGLE_FRAME_BYTES = 512 * 1024
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val INITIAL_CONNECT_WAIT_MS = 1_500L
-        private const val INITIAL_BACKOFF_MS = 1_000L
-        private const val MAX_BACKOFF_MS = 15_000L
-        private const val UNCONFIGURED_IDLE_MS = 10_000L
-        private const val HEARTBEAT_INTERVAL_MS = 10_000L
         private const val MIN_GRACE_POLL_MS = 50L
         private val HEARTBEAT_COMMENT_BYTES = ": keepalive\n\n".toByteArray(StandardCharsets.UTF_8)
 
