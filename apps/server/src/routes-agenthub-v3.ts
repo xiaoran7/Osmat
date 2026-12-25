@@ -525,11 +525,21 @@ export async function handleEmbeddedAgentHubRoute(
       return withClientAbort(res, async (signal) => {
         if (signal.aborted) return true;
         localDirect.prefetchLightSnapshot();
-        const proxied = await agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`, undefined, { signal });
+        const hasLocalFallback = Boolean(await localDirect.resolveLocalRunnerId());
+        if (signal.aborted) return true;
+        const proxyOpts = hasLocalFallback
+          ? { timeoutMs: LOCAL_FALLBACK_CLOUD_TIMEOUT_MS, maxRetries: 0, signal }
+          : { signal };
+        const proxied = await agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`, undefined, proxyOpts);
         if (signal.aborted) return true;
         const enriched = await localDirect.enrichRemoteSessionsResponse(proxied.status, proxied.body, false, proxied.retryAfterMs);
         if (!res.writableEnded && !res.destroyed && !signal.aborted) {
-          sendJson(res, enriched.status, enriched.body, enriched.status === 429 ? mergeProxyHeaders(proxied) : undefined);
+          sendJson(
+            res,
+            enriched.status,
+            enriched.body,
+            enriched.status === 429 || proxied.status === 429 ? mergeProxyHeaders(proxied) : undefined,
+          );
         }
         return true;
       });
@@ -700,10 +710,7 @@ export async function handleEmbeddedAgentHubRoute(
 
     if (method === 'GET' || method === 'DELETE') {
       const extraHeaders = safePath.endsWith('/desktop') ? { 'x-osmat-no-compress': '1' } : undefined;
-      const isCoalescedGet =
-        method === 'GET' &&
-        (safePath === '/v3/remote/sessions' || /^\/v3\/remote\/runners\/[^/]+\/hello$/i.test(safePath));
-      if (method === 'GET' && !isCoalescedGet) {
+      if (method === 'GET') {
         return withClientAbort(res, async (signal) => {
           if (signal.aborted) return true;
           const proxied = await agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`, undefined, { signal });
