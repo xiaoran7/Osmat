@@ -338,41 +338,14 @@ class AndroidAccountScopeLeakRegressionTest {
                 SecureConfigStore.AgentHubGatewayConfig(baseUrl = "https://hub-a.example.com", token = "tok-acct-b"),
             )
 
-            store.upsertSession(
-                SecureConfigStore.StoredSessionRecord(
-                    id = "sess-search-1",
-                    title = "Daily Work",
-                    modelId = "gpt-5",
-                    updatedAt = 1_700_000_000_000L,
-                    messages = listOf(
-                        SecureConfigStore.StoredSessionMessage("user", "normal note $kw", entryId = "e_user"),
-                        SecureConfigStore.StoredSessionMessage(
-                            "tool",
-                            PcSessionContextSupport.tagPcControlOutputForAccount("""{"ok":true,"msg":"acct-a-pc $kw"}""", scopeA),
-                            entryId = "e_pc_a",
-                            toolName = "pc_control",
-                        ),
-                        SecureConfigStore.StoredSessionMessage(
-                            "tool",
-                            PcSessionContextSupport.tagPcControlOutputForAccount("""{"ok":true,"devices":["acct-a-dev $kw"]}""", scopeA),
-                            entryId = "e_list_a",
-                            toolName = "pc_list_devices",
-                        ),
-                        SecureConfigStore.StoredSessionMessage(
-                            "tool",
-                            """{"ok":true,"msg":"untagged-pc $kw"}""",
-                            entryId = "e_untagged",
-                            toolName = "pc_control",
-                        ),
-                        SecureConfigStore.StoredSessionMessage(
-                            "tool",
-                            PcSessionContextSupport.tagPcControlOutputForAccount("""{"ok":true,"msg":"acct-b-pc $kw"}""", scopeB),
-                            entryId = "e_pc_b",
-                            toolName = "pc_control",
-                        ),
-                    ),
-                ),
-            )
+            fun singleMsgSession(id: String, updatedAt: Long, msg: SecureConfigStore.StoredSessionMessage) =
+                SecureConfigStore.StoredSessionRecord(id = id, title = "Daily Work", modelId = "gpt-5", updatedAt = updatedAt, messages = listOf(msg))
+
+            store.upsertSession(singleMsgSession("sess-search-user", 1_700_000_000_001L, SecureConfigStore.StoredSessionMessage("user", "normal note $kw", entryId = "e_user")))
+            store.upsertSession(singleMsgSession("sess-search-pc-a", 1_700_000_000_002L, SecureConfigStore.StoredSessionMessage("tool", PcSessionContextSupport.tagPcControlOutputForAccount("""{"ok":true,"msg":"acct-a-pc $kw"}""", scopeA), entryId = "e_pc_a", toolName = "pc_control")))
+            store.upsertSession(singleMsgSession("sess-search-list-a", 1_700_000_000_003L, SecureConfigStore.StoredSessionMessage("tool", PcSessionContextSupport.tagPcControlOutputForAccount("""{"ok":true,"devices":["acct-a-dev $kw"]}""", scopeA), entryId = "e_list_a", toolName = "pc_list_devices")))
+            store.upsertSession(singleMsgSession("sess-search-untagged", 1_700_000_000_004L, SecureConfigStore.StoredSessionMessage("tool", """{"ok":true,"msg":"untagged-pc $kw"}""", entryId = "e_untagged", toolName = "pc_control")))
+            store.upsertSession(singleMsgSession("sess-search-pc-b", 1_700_000_000_005L, SecureConfigStore.StoredSessionMessage("tool", PcSessionContextSupport.tagPcControlOutputForAccount("""{"ok":true,"msg":"acct-b-pc $kw"}""", scopeB), entryId = "e_pc_b", toolName = "pc_control")))
 
             // Direct SessionStoreSupport check
             val directB = SessionStoreSupport.searchSessions(store.listSessions(), kw, activeAccount = scopeB)

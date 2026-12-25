@@ -2,6 +2,7 @@ package dev.tanner.osmat.keepalive
 
 import dev.tanner.osmat.agenthub.FailFastSseQueue
 import dev.tanner.osmat.agenthub.NativeAgentHubStreamPolicy
+import dev.tanner.osmat.security.BranchSessionResult
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
@@ -112,10 +113,18 @@ internal class LoopbackSessionAndRunRoutes(
                 val q = req.query["q"]?.trim().orEmpty()
                 val limit = req.query["limit"]?.toIntOrNull()?.coerceIn(1, 100) ?: 20
                 val offset = req.query["offset"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                val includeArchived = req.query["includeArchived"] == "1" ||
+                    req.query["includeArchived"].equals("true", ignoreCase = true)
                 val activeAccount = dev.tanner.osmat.security.PcSessionContextSupport.AgentHubAccountScope.fromConfig(
                     configStore.getAgentHubConfig(),
                 )
-                val hits = configStore.searchSessions(q, limit, offset, activeAccount = activeAccount)
+                val hits = configStore.searchSessions(
+                    q,
+                    limit,
+                    offset,
+                    includeArchived = includeArchived,
+                    activeAccount = activeAccount,
+                )
                 respond(
                     200,
                     buildJsonObject {
@@ -255,7 +264,7 @@ internal class LoopbackSessionAndRunRoutes(
                     return true
                 }
                 "DELETE" -> {
-                    runRegistry.abortSessionRun(sessionId)
+                    runRegistry.abortSessionRunAndAwait(sessionId, "Session deleted.")
                     val deleted = configStore.deleteSession(sessionId)
                     respond(200, buildJsonObject { put("ok", true); put("deleted", deleted) }.toString())
                     return true
@@ -281,6 +290,7 @@ internal class LoopbackSessionAndRunRoutes(
                 if (updated == null) {
                     respond(404, """{"ok":false,"error":"not_found","message":"Session or entry not found."}""")
                 } else {
+                    runRegistry.abortSessionRunAndAwait(sessionId, "Session truncated.")
                     respond(200, buildJsonObject { put("ok", true); put("session", updated.toJson()) }.toString())
                 }
                 true
@@ -294,11 +304,24 @@ internal class LoopbackSessionAndRunRoutes(
                 val entryId = body["entryId"].strOrNull().orEmpty()
                 val newSessionId = body["newSessionId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
                 val newTitle = body["newTitle"].strOrNull() ?: body["title"].strOrNull()
-                val branched = configStore.branchSession(sessionId, entryId, newSessionId, newTitle)
-                if (branched == null) {
-                    respond(404, """{"ok":false,"error":"not_found","message":"Session or entry not found."}""")
-                } else {
-                    respond(200, buildJsonObject { put("ok", true); put("session", branched.toJson()) }.toString())
+                when (val result = configStore.branchSessionWithResult(sessionId, entryId, newSessionId, newTitle)) {
+                    is BranchSessionResult.NotFound -> {
+                        respond(404, """{"ok":false,"error":"not_found","message":"Session or entry not found."}""")
+                    }
+                    is BranchSessionResult.AlreadyExists -> {
+                        respond(
+                            409,
+                            buildJsonObject {
+                                put("ok", false)
+                                put("code", "SESSION_ALREADY_EXISTS")
+                                put("error", "SESSION_ALREADY_EXISTS")
+                                put("message", "Session \"${result.sessionId}\" already exists.")
+                            }.toString(),
+                        )
+                    }
+                    is BranchSessionResult.Success -> {
+                        respond(200, buildJsonObject { put("ok", true); put("session", result.session.toJson()) }.toString())
+                    }
                 }
                 true
             }
@@ -468,6 +491,7 @@ internal class LoopbackSessionAndRunRoutes(
         val wireProtocol = body["wireProtocol"].strOrNull()
         val policy = body["contextPolicy"].objOrNull()
 
+        val initialSessionEpoch = configStore.getSessionEpoch(sessionId)
         val params = OnDeviceAgentRunner.AgentRunParams(
             runId = requestedRunId,
             sessionId = sessionId,
@@ -485,6 +509,7 @@ internal class LoopbackSessionAndRunRoutes(
             effort = effort,
             truncateBeforeEntryId = truncateBeforeEntryId,
             enableApprovals = enableApprovals,
+            initialSessionEpoch = initialSessionEpoch,
         )
 
         val runId = runRegistry.startDetachedRun(

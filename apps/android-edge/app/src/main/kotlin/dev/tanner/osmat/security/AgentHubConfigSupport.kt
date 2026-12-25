@@ -2,11 +2,9 @@ package dev.tanner.osmat.security
 
 import dev.tanner.osmat.keepalive.HttpOriginGuard
 import dev.tanner.osmat.keepalive.LoopbackHttpSupport
-import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
 
 /**
- * Cohesive AgentHub gateway configuration persistence and auth-fingerprint helper.
+ * Cohesive AgentHub gateway configuration persistence helper.
  *
  * Callers must invoke [read] and [save] under [SecureConfigStore]'s `configLock` so concurrent
  * readers never observe cross-origin or dual-credential (token + cookie) torn snapshots.
@@ -74,14 +72,5 @@ internal object AgentHubConfigSupport {
             putSecret(KEY_CF_SECRET, effCf.trim())
         }
         return read(getSecret)
-    }
-
-    fun computeAuthFingerprint(token: String, cookie: String): String {
-        val cleanToken = token.replace("\r", "").replace("\n", "").trim()
-        val cleanCookie = cookie.replace("\r", "").replace("\n", "").trim()
-        if (cleanToken.isEmpty() && cleanCookie.isEmpty()) return ""
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest("$cleanToken\u0000$cleanCookie".toByteArray(StandardCharsets.UTF_8))
-        return digest.take(8).joinToString("") { "%02x".format(it) }
     }
 }

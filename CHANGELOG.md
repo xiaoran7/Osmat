@@ -6,7 +6,25 @@
 
 ## [Unreleased]
 
-- 修复 Android 端跨账号/登出后远端 PC 输出泄漏、AgentHub 配置并发读写撕裂与登录清理顺序缺陷：在 `PcSessionContextSupport` 新增 `isRemotePcToolName`/`isToolMessageVisibleForAccount`/`redactedCrossAccountToolContent`，覆盖未压缩历史重放（`OnDeviceAgentHelpers.rehydrateConversation` 原地脱敏并保持 OpenAI/Anthropic/Gemini 工具调用 1:1 配对）、`context_checkpoint` `recall`（`OnDeviceContextTools.execute`）、会话检索（`SessionStoreSupport.searchSessions` / `GET /v1/sessions/search`）及运行中切号（`OnDeviceAgentRunner` 对 `pc_control`/`pc_list_devices` 按 `pcAccountBefore` 落盘标记并在内存原地脱敏）；`SecureConfigStore` 对 `getAgentHubConfig`/`saveAgentHubConfig` 加 `configLock` 并先清旧凭据再写新 URL 与凭据；`AgentHubGatewayClient.login` 改经可注入 `openConnection` 并在校验通过后、写盘前触发 `beforeSave`（`LoopbackV2Routes` 先清理旧账号状态，登录失败不误清）。
+- 修复 Android 端跨账号/登出后远端 PC 输出泄漏、AgentHub 配置并发读写撕裂与登录清理顺序缺陷：在 `PcSessionContextSupport` 新增 `isRemotePcToolName`/`isToolMessageVisibleForAccount`/`redactedCrossAccountToolContent`，覆盖未压缩历史重放（`OnDeviceAgentHelpers.rehydrateConversation` 原地脱敏并保持 OpenAI/Anthropic/Gemini 工具调用 1:1 配对）、`context_checkpoint` `recall`（`OnDeviceContextTools.execute`）、会话检索（`SessionSearchSupport.searchSessions` / `SessionStoreSupport.searchSessions` / `GET /v1/sessions/search`）及运行中切号（`OnDeviceAgentRunner` 对 `pc_control`/`pc_list_devices` 按 `pcAccountBefore` 落盘标记并在内存原地脱敏）；`SecureConfigStore` 对 `getAgentHubConfig`/`saveAgentHubConfig` 加 `configLock` 并先清旧凭据再写新 URL 与凭据；`AgentHubGatewayClient.login` 改经可注入 `openConnection` 并在校验通过后、写盘前触发 `beforeSave`（`LoopbackV2Routes` 先清理旧账号状态，登录失败不误清）。
+
+### 2026-12-25 · 审查整合批次（Batch 10，共 4 项）
+
+- **切源凭据隔离与思考强度契约（`#475`）**：`applyOriginSafeSettingsPatch` 对历史凭据来源判定改为 fail-closed（切源/置空同步清理 `upstreamApiKey` 与全部 AgentHub 凭据，兼容无协议头 URL）；`GET /v1/product/bootstrap` 与 `resolveLiveOsmatModels` 接入 `hasSameUrlOrigin` 守卫；保留 `POST /v1/runs/stream` 显式 `effort: ""` 重置与回退模型 `supportedEfforts`。
+- **网关冷启动 401 清理与 Web Push 归属校验（`#492`）**：冷启动 401 时立即清理租户缓存并本地退订推送（跳过无鉴权服务端删除）；持久化推送归属 `user_id`/`endpoint`，校验 `applicationServerKey` 字节并在 VAPID 轮换或保存失败时自动轮换/回滚。
+- **本机直连边界契约修复（`#493`）**：较新本地绑定省略 `desktop_active` 时清除陈旧云端占用；映射 `command_timeout` -> HTTP 504（`indeterminate: true`）与派发前守护进程异常 -> HTTP 503（`not_delivered`）；阻断合成 `local-osmat-runner` 透传至云端网关。
+- **跨会话搜索跳转视口与命中标记（`#499`）**：仅页内查找时暂停 `useOsmatChatViewportStage`，新增一次性 `jumpToMessage` 定位移交与早期条目 `windowLimit` 展开，抽离共享 `SearchHitBadge` 并补齐浅/深色 `>= 4.5:1` 对比度样式。
+
+### 2026-12-25 · 审查整合批次（Batch 9，共 65 项）
+
+- **服务端、隔离浏览器与 ACP 加固（`#402`、`#436`、`#440`、`#441`、`#445`、`#448`、`#451`、`#452`、`#454`、`#455`、`#456`、`#457`、`#459`、`#477`、`#478`、`#490`、`#498`、`#501`、`#517`、`#534`、`#537`）**：新增隔离浏览器等待/下拉/前进后退/弹窗/路径守卫上传；设置页补齐本地 MCP 服务直接增删启停；修复工作树锁文件 CRLF/LF 归一化、Dovet 凭据源站持久化与本地令牌鉴权、损坏 `state.json` 保留与去重备份、FTS5 中文短语分词、ACP 私有记忆白名单重建与图片附件转发、活跃分支导出投影、多协议工具调用回放、编辑后 TS 语法检查与长任务提示词缓存冻结。
+- **Web 状态、稳定性、远程与交互体验（`#439`、`#443`、`#444`、`#446`、`#447`、`#450`、`#458`、`#461`、`#462`、`#465`、`#467`、`#468`、`#470`、`#473`、`#476`、`#479`、`#481`、`#484`、`#491`、`#504`、`#506`、`#512`、`#515`、`#519`、`#521`、`#526`、`#536`）**：加固网关切换/错误边界/断流 rAF/429 冷却/超时组合/发送去重锁/暂停队列出队/快照退化守卫与离线收敛围栏；优化活动块引用对账、差异块行预算渐进展开、内联文件路径解析、设备防碰撞消歧标签、首帧主题防闪烁、StrictMode URL 令牌清理与 Android WebView 前台提醒委派。
+- **Windows 桌面与 Android 端加固（`#438`、`#500`、`#502`、`#510`、`#511`、`#513`、`#514`、`#520`、`#522`、`#523`、`#527`、`#528`、`#530`、`#531`、`#532`、`#533`、`#535`）**：Windows 侧加固 UIA 合取选择器、UTF-16 读回、锁屏门控、桌面缩放缓存同步与另存为句柄同文件检测；Android 侧统一 Dovet 路由门控与拉取越狱防护、原子写盘与回环 IO 隔离、单调会话代次与 409 冲突校验、网关 429/网络切换恢复、悬浮窗 IME/旋转/拖拽修复、历史裁剪与压缩边界保护、会话搜索摘要与前台静默审批处理。
+
+### 2026-12-25 · 同步 AgentHub 2.8.81
+
+- `vendor/agenthub` 升级到上游 `65c675a6`（`2.8.81`）：随包 Runner 新增 Windows 桌面 H.264 推流（DXGI 截屏、码率与分辨率自适应、输入执行回执），配合新版网关后远程操控不再逐帧拉取 JPEG；同时带入上游 `2.8.80`、`2.8.81` 的会话与状态修复，以及单窗口截图卡住时无法松键或断开、重发冲突命令拒绝回执时断线的修复。Osmat 独有的 Codex 控制注入、命令输出合并和会话分段识别均保留。
+- 适配新版共享核心：历史消息按原始 ID 与实时更新合并，界面 ID 仍带会话前缀，时间与耗时不受影响，重复 ID 的消息各自显示正确时间（`apps/web/src/lib/agenthubRemoteFold.ts`、`remoteHistoryIds.ts`）；会话 ID 缺失或为空的回执或回合结束事件仍会触发历史核对（`apps/web/src/lib/remoteStreamGuard.ts`、`apps/web/src/state/agentHubPreload.ts`）。
 
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
@@ -14,6 +32,15 @@
 - **Web 状态、本地 MCP、快捷键与国际化（`#406`、`#414`、`#417`、`#421`）**：串行化技能变更 FIFO 队列并加固空工作区与 Android 独立模式旧快照防污染；设置页新增本地 MCP 实时状态、单服重连、隔离只读探测（`pooled: false`）与跨作用域慢保存锁；新增统一快捷键注册表与可搜索双语速查弹窗（支持搜索框与设置页内 `Ctrl/Cmd+/` 关闭）；拆分多面板双语词典并新增英文渲染守卫（修复插件按钮 `Enable`/`Disable` 动词词条）。
 - **长任务连续性与远程桌面推流（`#424`、`#431`、`#432`）**：借鉴 Alma 补齐宣布步骤续行、流中断自动续接与压缩结转清单（无 `node:*`/DOM 耦合）；打通桌面服务/Android 回环/Web 端 H.264 桌面画面推流与自动重连（含来源校验、慢消费者背压、首帧输入门控、配置串行合并与 `input_result` 回执防丢草稿，旧端自动优雅回退 JPEG）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
+
+### 2026-12-25 · 从 Git 仓库安装技能
+
+- 设置里的"技能"页可从公开 Git 仓库安装技能：填写 `作者/仓库` 或 https 地址，查看仓库里的 `SKILL.md` 与扫描结果，勾选后安装；附带的脚本和参考文件一并复制到 `<dataDir>/skills/<id>/`。
+- 可检查更新并重新安装；本地改过的技能会先提示改动将丢失。更新保留启用状态，仓库不能自行开启"每次对话自动加载"。
+- 安装前扫描技能的全部文本文件，发现危险命令、与内置或已有技能同名、超过 300 个文件或 10 MB 时拒绝。只允许 https，不运行仓库钩子，也不使用本机 Git 配置里的内容过滤器（含 Git LFS）、模板和子模块设置，各系统都不安装符号链接；包含 Git LFS 文件的技能会提示暂不支持。
+- Hub 镜像带上 Git；缺少 Git 时会明确提示。
+- 新增 `/v1/skill-sources` 接口；`skill_view` 返回技能所在目录，文件夹改名后随之更新；`SKILL.md` 支持多行 `description`，嵌套字段不再覆盖顶层字段。
+- 流程借鉴 [Alma](https://github.com/yetone/alma)（MIT），代码按 Osmat 结构独立实现。
 
 ### 2026-12-25 · 常驻助手
 

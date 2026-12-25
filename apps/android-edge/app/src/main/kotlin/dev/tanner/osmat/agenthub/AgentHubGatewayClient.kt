@@ -28,7 +28,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLKeyException
 import javax.net.ssl.SSLPeerUnverifiedException
-import kotlin.math.roundToLong
 
 /**
  * Direct Remote v3 HTTP + SSE Gateway Client for existing AgentHub (`xiaoran7/agenthub` v2.8.12+, MIT).
@@ -51,6 +50,7 @@ class AgentHubGatewayClient(
         val ok: Boolean,
         val status: Int,
         val bodyJson: String,
+        val retryAfter: String? = null,
     )
 
     data class ValidatedEndpoint(
@@ -169,6 +169,7 @@ class AgentHubGatewayClient(
                     ok = false,
                     status = code,
                     bodyJson = wrapJsonOrError(bodyText, false, "HTTP_$code"),
+                    retryAfter = RetryAfterHeaderCodec.extractSanitized(conn, code),
                 )
             }
 
@@ -249,7 +250,7 @@ class AgentHubGatewayClient(
         isCancelled: (() -> Boolean)? = null,
         onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     ): GatewayCallResult {
-        if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled)) return AgentHubHttpCancelSupport.clientAbortedResult()
+        if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled)) return AgentHubHttpCancelSupport.clientAbortedResult(preSend = true)
         val cfg = configStore.getAgentHubConfig()
         val validated = validateBaseUrl(cfg.baseUrl)
             ?: return GatewayCallResult(
@@ -345,10 +346,10 @@ class AgentHubGatewayClient(
         var nextRetryDelayMs = 0L
 
         for (attempt in 0 until maxAttempts) {
-            if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled)) return AgentHubHttpCancelSupport.clientAbortedResult()
+            if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled)) return AgentHubHttpCancelSupport.clientAbortedResult(preSend = true)
             if (attempt > 0 && nextRetryDelayMs > 0L) {
                 if (!AgentHubHttpCancelSupport.sleepWithCancel(nextRetryDelayMs, isCancelled)) {
-                    return AgentHubHttpCancelSupport.clientAbortedResult()
+                    return AgentHubHttpCancelSupport.clientAbortedResult(preSend = true)
                 }
                 nextRetryDelayMs = 0L
             }
@@ -371,7 +372,7 @@ class AgentHubGatewayClient(
                 }
                 if (!AgentHubHttpCancelSupport.registerAbortableConnection(conn, isCancelled, onAbortableConnection, abortedByHook)) {
                     shouldDisconnect = true
-                    return AgentHubHttpCancelSupport.clientAbortedResult()
+                    return AgentHubHttpCancelSupport.clientAbortedResult(preSend = true)
                 }
                 if (conn.doOutput && requestBody != null) {
                     conn.outputStream.use { it.write(requestBody.toByteArray(StandardCharsets.UTF_8)) }
@@ -388,7 +389,11 @@ class AgentHubGatewayClient(
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                 val bodyText = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
                 val contentType = conn.contentType
-                val res = AgentHubResponseValidator.validateJsonResponse(code, bodyText, contentType, json)
+                val rawRetryAfter = RetryAfterHeaderCodec.readRawHeader(conn, code)
+                val safeRetryAfter = RetryAfterHeaderCodec.sanitize(rawRetryAfter)
+                val res = AgentHubResponseValidator.validateJsonResponse(code, bodyText, contentType, json).let {
+                    if (safeRetryAfter != null && (it.status == 429 || it.status == 503)) it.copy(retryAfter = safeRetryAfter) else it
+                }
                 if (!res.ok) {
                     shouldDisconnect = true
                 } else if (upperMethod == "POST") {
@@ -399,7 +404,7 @@ class AgentHubGatewayClient(
                     }
                 }
                 if (allowRetry && code in RETRYABLE_HTTP_STATUS && attempt + 1 < maxAttempts) {
-                    nextRetryDelayMs = computeRetryDelayMs(attempt, conn.getHeaderField("Retry-After"))
+                    nextRetryDelayMs = computeRetryDelayMs(attempt, rawRetryAfter)
                     lastResult = res
                     continue
                 }
@@ -500,9 +505,10 @@ class AgentHubGatewayClient(
                 return
             }
             if (code !in 200..299) {
+                val retryAfter = RetryAfterHeaderCodec.extractSanitized(conn, code)
                 val errBody = conn.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
                 headersWritten = true
-                writeRawJson(clientOutput, code, wrapJsonOrError(errBody, false, "HTTP_$code"), loopbackHost, boundPort)
+                writeRawJson(clientOutput, code, wrapJsonOrError(errBody, false, "HTTP_$code"), loopbackHost, boundPort, retryAfter)
                 return
             }
             val invalidSseErr = if (desktopPath == null) {
@@ -590,15 +596,14 @@ class AgentHubGatewayClient(
         contentType: String? = null,
     ): String = AgentHubResponseValidator.wrapJsonOrError(raw, ok, fallbackCode, contentType, json)
 
-    private fun writeRawJson(output: OutputStream, status: Int, body: String, host: String, port: Int) {
-        val reason = LoopbackHttpCodec.reasonPhrase(status)
-        val bytes = body.toByteArray(StandardCharsets.UTF_8)
-        val hdr = "HTTP/1.1 $status $reason\r\nContent-Type: application/json; charset=utf-8\r\n" +
-            "Content-Length: ${bytes.size}\r\nAccess-Control-Allow-Origin: http://$host:$port\r\nConnection: close\r\n\r\n"
-        output.write(hdr.toByteArray(StandardCharsets.UTF_8))
-        output.write(bytes)
-        output.flush()
-    }
+    private fun writeRawJson(
+        output: OutputStream,
+        status: Int,
+        body: String,
+        host: String,
+        port: Int,
+        retryAfter: String? = null,
+    ) = RetryAfterHeaderCodec.writeRawJson(output, status, body, host, port, retryAfter)
 
     companion object {
         private const val DESKTOP_STREAM_CONTENT_TYPE = "application/octet-stream"
@@ -613,10 +618,8 @@ class AgentHubGatewayClient(
         private const val LARGE_READ_TIMEOUT_MS = 30_000
         internal const val SSE_READ_TIMEOUT_MS = 65_000
         private const val MAX_IDEMPOTENT_GET_ATTEMPTS = 3
-        private const val MIN_RETRY_AFTER_MS = 50L
-        internal const val MAX_RETRY_AFTER_MS = 2_000L
-        private val RETRY_BACKOFF_MS = longArrayOf(200L, 450L)
-        internal val RETRYABLE_HTTP_STATUS = setOf(408, 429, 502, 503, 504, 520, 522, 524, 529)
+        internal const val MAX_RETRY_AFTER_MS = RetryAfterHeaderCodec.MAX_RETRY_AFTER_MS
+        internal val RETRYABLE_HTTP_STATUS = setOf(408, 502, 503, 504, 520, 522, 524, 529)
         private const val HEX_CHARS = "0123456789abcdef"
         private val TRAILING_API_SUFFIX_RE = Regex("/(?:v1(?:/auth/login)?|v3/remote)$", RegexOption.IGNORE_CASE)
         private const val SSE_STREAM_INVALIDATED_JSON =
@@ -627,17 +630,7 @@ class AgentHubGatewayClient(
             retryAfterHeader: String? = null,
             randomUnit: Double = ThreadLocalRandom.current().nextDouble(),
             nowEpochMs: Long = System.currentTimeMillis(),
-        ): Long {
-            NativeAgentHubStreamPolicy.parseRetryAfterMs(
-                retryAfterHeader = retryAfterHeader,
-                minMs = MIN_RETRY_AFTER_MS,
-                maxMs = MAX_RETRY_AFTER_MS,
-                nowEpochMs = nowEpochMs,
-            )?.let { return it }
-            val base = RETRY_BACKOFF_MS[attempt.coerceIn(0, RETRY_BACKOFF_MS.lastIndex)]
-            val unit = randomUnit.coerceIn(0.0, 1.0)
-            return (base * (0.5 + unit * 0.5)).roundToLong()
-        }
+        ): Long = RetryAfterHeaderCodec.computeRetryDelayMs(attempt, retryAfterHeader, randomUnit, nowEpochMs)
 
         internal fun buildFlightKey(targetUrl: String, cfg: SecureConfigStore.AgentHubGatewayConfig): String {
             val digest = MessageDigest.getInstance("SHA-256")

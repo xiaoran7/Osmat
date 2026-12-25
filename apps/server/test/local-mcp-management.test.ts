@@ -96,6 +96,9 @@ describe('validateLocalMcpJsonText', () => {
     expect(missingTransport.ok).toBe(false);
     if (!missingTransport.ok) expect(missingTransport.code).toBe('missing_transport');
 
+    expect(validateLocalMcpJsonText(JSON.stringify({ mcpServers: { demo: { disabled: true } } })).ok).toBe(true);
+    expect(validateLocalMcpJsonText(JSON.stringify({ mcpServers: { demo: { disabled: false } } })).ok).toBe(false);
+
     const ambiguous = validateLocalMcpJsonText(JSON.stringify({
       mcpServers: { demo: { command: 'node', url: 'http://127.0.0.1:8080/mcp' } },
     }));

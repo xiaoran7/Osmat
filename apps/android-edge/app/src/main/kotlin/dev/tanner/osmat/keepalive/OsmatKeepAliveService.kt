@@ -12,6 +12,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Binder
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
@@ -305,7 +306,8 @@ class OsmatKeepAliveService : Service() {
         sessionId: String? = null,
     ) {
         if (!OsmatNotificationHelper.shouldNotifyTask(this, approval = true)) return
-        if (OsmatNotificationHelper.isSessionInForeground(sessionId)) {
+        val cleanSessionId = sessionId?.trim()?.takeIf { it.isNotEmpty() }
+        if (OsmatNotificationHelper.isSessionInForeground(cleanSessionId)) {
             OsmatNotificationHelper.playAlertSound(this)
             return
         }
@@ -325,11 +327,12 @@ class OsmatKeepAliveService : Service() {
         val contentPi = PendingIntent.getActivity(
             this,
             inlineApprovalContentRequestCode(approvalId),
-            buildInlineApprovalContentIntent(this, sessionId),
+            buildInlineApprovalContentIntent(this, cleanSessionId),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
         val nm = OsmatNotificationHelper.ensureAlertChannel(this) ?: return
+        val inlineExtras = buildInlineApprovalExtrasMap(cleanSessionId)
         val notification = OsmatNotificationHelper.applyOsmaBrand(
             this,
             NotificationCompat.Builder(this, OsmatNotificationHelper.ALERT_CHANNEL_ID),
@@ -352,6 +355,15 @@ class OsmatKeepAliveService : Service() {
             .setOngoing(false)
             .setAutoCancel(true)
             .setContentIntent(contentPi)
+            .apply {
+                if (inlineExtras.isNotEmpty()) {
+                    addExtras(
+                        Bundle().apply {
+                            inlineExtras.forEach { (key, value) -> putString(key, value) }
+                        },
+                    )
+                }
+            }
             .addAction(buildInlineApproveAction(getString(R.string.approval_action_approve), approvePi))
             .addAction(buildInlineDenyAction(getString(R.string.approval_action_deny), denyPi))
             .build()
@@ -473,6 +485,15 @@ class OsmatKeepAliveService : Service() {
                 .setAuthenticationRequired(false)
                 .build()
 
+        internal fun buildInlineApprovalExtrasMap(sessionId: String?): Map<String, String> {
+            val cleanSession = sessionId?.trim().orEmpty()
+            return if (cleanSession.isNotEmpty()) {
+                mapOf(OsmatNotificationHelper.EXTRA_SESSION_ID to cleanSession)
+            } else {
+                emptyMap()
+            }
+        }
+
         internal fun buildInlineApprovalContentIntent(context: Context, sessionId: String?): Intent =
             Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -530,6 +551,10 @@ class OsmatKeepAliveService : Service() {
         }
 
         fun start(context: Context): Boolean {
+            val appCtx = context.applicationContext ?: context
+            if (!OsmatNotificationHelper.isPersistentKeepAliveEnabled(appCtx)) {
+                return false
+            }
             if (!stateLatch.requestStart()) {
                 return true
             }

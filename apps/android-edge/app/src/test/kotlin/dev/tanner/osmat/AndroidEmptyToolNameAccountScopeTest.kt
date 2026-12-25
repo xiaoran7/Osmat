@@ -159,10 +159,11 @@ class AndroidEmptyToolNameAccountScopeTest {
                 assertEquals("Only local read_file should match under $scope", 1, hits.size)
                 assertTrue(hits[0].snippet.contains(localFileSecret))
                 assertTrue(hits.none { it.snippet.contains(secretCtrlA) || it.snippet.contains(untaggedUnnamedSecret) || it.snippet.contains(taggedOtherSecret) })
+                assertTrue("Direct query for call_ctrl_a must return empty under $scope", store.searchSessions(secretCtrlA, activeAccount = scope).isEmpty())
             }
-            val hitsA = store.searchSessions(sharedKw, activeAccount = scopeA)
+            val hitsA = store.searchSessions(secretCtrlA, activeAccount = scopeA)
             assertTrue("Account A search should still match its own call_ctrl_a", hitsA.any { it.snippet.contains(secretCtrlA) })
-            assertTrue("Account A search must still exclude untagged unnamed tool", hitsA.none { it.snippet.contains(untaggedUnnamedSecret) })
+            assertTrue("Account A search must still exclude untagged unnamed tool", store.searchSessions(untaggedUnnamedSecret, activeAccount = scopeA).isEmpty())
 
             // 4) Direct OnDeviceContextTools recall under Account B / Logged Out / Account A
             val ctxTools = OnDeviceContextTools(catalog = emptyList(), minimal = false, keepRecentTurns = 2)
