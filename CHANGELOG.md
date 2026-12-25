@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 加固 Web 远端请求超时组合、端点规范化哈希与 HTTP 429 冷却规则（不改动 `useAgentHubStore.ts`）：`fetchRemoteJson` 改为统一通过 `AbortSignal.any([callerSignal, AbortSignal.timeout(30_000)])` 强制 30s 上限并在 `catch` 中优先识别超时为结构化 `REQUEST_TIMEOUT`（`GET`/`HEAD` 为 `408`、写操作为 `0`，保留调用方真实取消抛错，修复 `fetchRemoteEvents` 误报 `502 REMOTE_EVENTS_FAILED` 与带信号请求无限挂起）；`computeAgentHubEndpoint`/`computeAgentHubAccountIdentity` 统一经 `normalizeDraftEndpoint` 规范化 `gatewayBaseUrl`（含空串回退 `getStoredGatewayBaseUrl()`）与 `agentHubBaseUrl`，消除等价 URL 触发的误重置；`rateLimitCooldown.ts` 在 `record` 中单调保留更长截止时间（`Math.max(existingUntil, newUntil)`），`syncRateLimitFromFeedback` 仅在 `!feedback.pending && !feedback.offline` 时清冷却，`resolveRateLimitedPollDelayMs` 以 `Math.max(baseDelayMs, remainingMs)` 防止短 `Retry-After` 放大轮询。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

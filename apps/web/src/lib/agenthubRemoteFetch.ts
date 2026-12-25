@@ -36,20 +36,24 @@ export async function fetchRemoteJson<T>(
 ): Promise<RemoteJsonResult<T>> {
   const url = resolveHubApiUrl(path);
   const callerSignal = init.signal ?? undefined;
-  const internalTimeout = callerSignal ? undefined : AbortSignal.timeout(DEFAULT_REMOTE_TIMEOUT_MS);
+  const internalTimeout = AbortSignal.timeout(DEFAULT_REMOTE_TIMEOUT_MS);
+  const requestSignal = callerSignal
+    ? AbortSignal.any([callerSignal, internalTimeout])
+    : internalTimeout;
   const reqInit: RequestInit = {
+    ...init,
     credentials: init.credentials ?? 'same-origin',
-    ...(callerSignal ? init : { ...init, signal: internalTimeout }),
+    signal: requestSignal,
   };
 
   let res: Response;
   try {
     res = await fetch(url, withAndroidLoopbackAuth(url, reqInit));
   } catch (err) {
-    if (callerSignal && (callerSignal.aborted || isErrorNamed(err, 'AbortError'))) {
-      throw err;
-    }
-    const timedOut = Boolean(internalTimeout?.aborted) || isErrorNamed(err, 'TimeoutError');
+    const timedOut =
+      internalTimeout.aborted ||
+      isErrorNamed(err, 'TimeoutError') ||
+      isErrorNamed(callerSignal?.reason, 'TimeoutError');
     if (timedOut) {
       const method = (init.method ?? 'GET').toUpperCase();
       const isReadOnlyRequest = method === 'GET' || method === 'HEAD';
@@ -58,10 +62,13 @@ export async function fetchRemoteJson<T>(
         status: isReadOnlyRequest ? 408 : 0,
         data: null,
         errorCode: 'REQUEST_TIMEOUT',
-        errorMessage: internalTimeout
+        errorMessage: internalTimeout.aborted
           ? '请求超时（30s），请检查网络连接或网关状态后重试'
           : '请求超时，请检查网络连接或网关状态后重试',
       };
+    }
+    if (callerSignal && (callerSignal.aborted || isErrorNamed(err, 'AbortError'))) {
+      throw err;
     }
     return {
       ok: false,
