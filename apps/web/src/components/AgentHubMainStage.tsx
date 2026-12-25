@@ -21,7 +21,7 @@ import { buildSessionDraftScopeKey } from '../state/useSharedDraft';
 import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import { groupVisibleIntoTurns } from '../utils/chatViewportStage';
 import { readHistoryStart } from '../utils/experienceContinuity';
-import { interventionKey, questionAttemptKey, type MergedRemoteTranscriptItem } from '../state/agentHubFsm';
+import { approvalAttemptKey, questionAttemptKey, type MergedRemoteTranscriptItem } from '../state/agentHubFsm';
 import { setQuestionDraft, useQuestionDrafts } from '../state/questionDraftStore';
 import { localPageUrl } from '../utils/externalLinks';
 import { resolveHubApiUrl } from '../state/productApiClient';
@@ -673,7 +673,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
       <div className="remote-composer-dock ah-composer-dock">
         <div className="ah-interventions">
           {activePendingApprovals.map(approval => (
-            <AgentHubApprovalCard key={interventionKey(session.runnerId, approval.hubSessionId, approval.approvalId)}
+            <AgentHubApprovalCard key={approvalAttemptKey(session.runnerId, approval)}
               approval={approval} session={session} agentHub={agentHub} isEn={isEn} busy={interventionsBlocked} />
           ))}
 

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 AgentHub 远端审批在跨轮次/工作站重启复用 `approvalId` 及重试失败后的状态错乱问题：新增复合尝试键 `approvalAttemptKey`（含 `runnerId`、`hubSessionId`、`approvalId`、`hostGeneration`、`turnId`）与带代次/轮次围栏的 `removeApproval`，同步接入流帧回执/事件清理、`mergeGlobalPendingApprovals` 指令合并、`useVisibleApprovals`、`useAgentHubActions`（幂等锁、指令 ID 与移除）及 `AgentHubMainStage`/`AgentHubApprovalCard`（兼容省略 `turn_id`/`host_generation` 的旧版 Runner 帧，无 `hub_session_id` 时仅清理唯一匹配）；为审批 `decision` 附带 `clientCmdId` 并改用值与指令 ID 比较，消除快照刷新将重试等待态误重置回失败态的问题，补充 `apps/web/test/approval-attempt-fencing.test.ts` 回归测试。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。

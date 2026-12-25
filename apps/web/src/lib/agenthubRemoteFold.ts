@@ -240,7 +240,7 @@ export interface RemotePendingApproval {
   diff?: string;
   description?: string;
   riskLevel?: 'low' | 'medium' | 'high';
-  decision?: { approved: boolean; status: 'pending' | 'failed' };
+  decision?: { approved: boolean; status: 'pending' | 'failed'; clientCmdId?: string };
 }
 
 export interface RemoteQuestionOption {

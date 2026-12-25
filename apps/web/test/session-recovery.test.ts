@@ -417,8 +417,8 @@ describe('Remote session recovery', () => {
         receipt: status ? { status } : null,
       }],
     );
-    expect(actions(null)[0]?.decision).toEqual({ approved: false, status: 'pending' });
-    expect(actions('indeterminate')[0]?.decision).toEqual({ approved: false, status: 'pending' });
+    expect(actions(null)[0]?.decision).toEqual({ approved: false, status: 'pending', clientCmdId: 'cmd' });
+    expect(actions('indeterminate')[0]?.decision).toEqual({ approved: false, status: 'pending', clientCmdId: 'cmd' });
     expect(actions('rejected')[0]?.decision?.status).toBe('failed');
     expect(actions('accepted')).toHaveLength(0);
     expect(actions('accepted', 'other')).toHaveLength(1);

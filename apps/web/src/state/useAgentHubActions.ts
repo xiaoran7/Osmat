@@ -50,7 +50,7 @@ import { rememberSentImages } from './remotePromptImages';
 import { migrateSessionDraft, type createIdempotencyGuard } from '../utils/experienceContinuity';
 import type { createTimerBag } from './ephemeralStores';
 import {
-  interventionKey, questionAttemptKey, removeApprovalFromMap, removeQuestion, remoteUserKey,
+  approvalAttemptKey, questionAttemptKey, removeApproval, removeQuestion, remoteUserKey,
   transitionControlFsm,
   type AgentHubControlPhase,
   type GlobalRemoteApproval,
@@ -669,7 +669,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         void refreshSnapshot({ silent: true, forceHello: true });
         return false;
       }
-      const key = interventionKey(rid, approval.hubSessionId, approval.approvalId);
+      const key = approvalAttemptKey(rid, approval);
       const guardKey = `approval:${key}`;
       if (!idempotencyRef.current.tryAcquire(guardKey)) return false;
 
@@ -692,7 +692,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         succeeded = settled.succeeded;
         triggerTactileFeedback(settled.tactile);
         if (settled.removeApproval) {
-          setGlobalApprovals((prev) => removeApprovalFromMap(prev, key, rid, approval.hubSessionId, approval.turnId));
+          setGlobalApprovals((prev) => removeApproval(prev, rid, approval.approvalId, (a) => approvalAttemptKey(rid, a) === key));
         }
         if (settled.toast) onToastRef.current(settled.toast);
         return settled.outcome;

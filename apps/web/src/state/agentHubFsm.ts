@@ -22,7 +22,7 @@ import type {
 } from '../lib/agenthubRemoteClient';
 export {
   applyGlobalStreamFrameToInterventions,
-  deleteScopedIntervention,
+  approvalAttemptKey,
   extractInitialGlobalInterventions,
   interventionKey,
   isRemoteFrameForSession,
@@ -34,7 +34,7 @@ export {
   questionAttemptKey,
   questionKey,
   reconcileSnapshotInterventions,
-  removeApprovalFromMap,
+  removeApproval,
   removeQuestion,
   type GlobalRemoteApproval,
   type GlobalRemoteQuestion,
