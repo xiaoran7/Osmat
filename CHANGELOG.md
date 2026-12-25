@@ -32,6 +32,8 @@
 
 - 修复 Remote v3 回放 SSE 回执覆写活跃回合与未知结果重试对账复活已完成回合的两项状态围栏缺陷：`useAgentHubStore` 的 SSE `onEvent` 保持按 `client_cmd_id` 在游标围栏前调用 `applyPromptReceipt` 清理匹配乐观提示，但将 `receipt.result.binding` 的 `applyBindings` 与 `refreshActiveHistory` 移至 `frame.cursor > 0 && frame.cursor <= snapshotCursorRef.current` 游标围栏之后；在 `remoteCommandRetry.ts` 抽离 `createUnknownOutcomeRetryCallbacks` 并由 `useAgentHubActions.retryOptimisticPrompt` 将 `onReconciled` 与 `onResentAccepted` 分离，对账命中 `detail.data.binding` 时直接通过 `applyBindingUpdatesToSessions` 落盘服务端权威绑定并同步 `controlPhase`（跨会话切换时不污染新会话 `controlPhase`），仅在缺失 `binding` 且指令仍在途（非 `succeeded`）时回退 `applyAcceptedTurnStartToSessions`，补充回归测试。
 
+- 修复队列消息编辑或重试回滚期间切换会话/卸载组件导致附件丢失的问题：`useRemotePromptQueue.ts` 为 `setAttachments` 新增可选 `targetOverride` 与 `endpointRef` 跨端点写回阻断；`AgentHubComposerDock.tsx` 在 `handleEditQueued` 与 `handleRetryQueued` 捕获原会话目标，并在 `appendQueuedToDraft` 的 `!isSameActiveScope` 分支以追加方式将队列附件恢复至原会话暂存区（零跨会话/跨账号串台），补充跨模块 Vitest 回归测试（`apps/web/test/remote-prompt-queue-reconcile.test.ts`）。
+
 ### 2026-12-25 · 工作区记忆与手机梦游
 
 - 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。
