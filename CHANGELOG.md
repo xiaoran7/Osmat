@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `@osmat/harness` 多轮对话中最新一轮超大工具输出触发上下文溢出时未折叠最新批次导致运行中止的问题（`packages/harness/src/agent-context.ts`、`packages/harness/src/agent-loop.ts`）：在 `CheckpointRequest` 新增 `forceFoldAllToolResults` 升级选项并抽离同构两阶段溢出恢复辅助函数 `recoverContextOverflow`；阶段一保持温和裁剪以保护普通溢出场景下未读的最新工具输出，若阶段一重试仍报上下文溢出且恢复预算未耗尽，则校验严格缩减（`stage2.compaction.tokensAfter < stage1.compaction.tokensAfter`）与可提交守卫后升级至最紧合法助手批次边界并折叠全部保留工具输出（含失败与带图结果），仅在重试成功后原子提交胜出阶段，失败零提交，保留签名助手边界、`seedPriorMessages` 重放一致性与 `recallSession` 原文召回，补充 `packages/harness/test/compaction-assistant-fallback.test.ts` 回归测试。
 - **集成第二批 45 个已审查 PR（2026-12-26）**：
   - **Harness / 协作与安全（#585、#688、#693、#702、#712、#732、#750、#751）**：补齐 Shell 护栏动态命令/`/dev/stdin`/`trap`/`xargs -I`/`busybox` 拦截；修复压缩检查点折叠信号与短规则误提取；受限协作租约阻断 `board`/`schedule_manage`/`team` 变更并抽离 `session-tool-runtimes.ts`；结合服务商上报用量与轮次后增量判定自动压缩阈值；冻结宿主能力快照并同步冷预览缓存失效；ACP 有状态流式脱敏与 CodeMode 污点传播；统一移动端工具结果归一化与孤立子代理拒绝清理。
   - **服务端 / 本地直连 / MCP / 桌面端与网关配置（#611、#638、#665、#687、#692、#700、#701、#728、#746、#748、#757）**：服务端终端 UTF-8 字符边界解码与 Windows PowerShell 5.1 适配；本地 MCP 配置发现导入与项目级工作区显式信任门控；Nginx 远程桌面流嵌套无缓冲配置；本地直连快照信封归一化、指令信封与本地优先对账、游标作用域与去重修复、以及完整目录失效后保留已验证轻量快照（#757）；`fetchImpl` SSE 不注入 `Connection: close`；Windows 窗口主题代次守卫与 SAPI 听写停止/重启交接锁安全。
