@@ -101,6 +101,7 @@ export class LocalOsmatRunnerDirectClient {
     this.forceStatusRefresh = true;
     (this.runnerSidecar as { invalidateStatusCache?: () => void }).invalidateStatusCache?.();
     this.invalidateSnapshotCaches();
+    this.replyDeltaCache.clear();
   }
 
   private rememberCloudWorkspaceLabels(labels?: Record<string, string> | null): void {

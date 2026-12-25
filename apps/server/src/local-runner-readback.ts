@@ -289,9 +289,6 @@ export async function readSessionDirect(params: {
   const isSnapshotReset =
     eventsTranslated?.body.snapshot_required === true ||
     eventsTranslated?.body.truncated === true;
-  if (isSnapshotReset) {
-    replyDeltaCache?.clearSession(runnerId, cleanHub);
-  }
   const frames = Array.isArray(eventsTranslated?.body.events)
     ? (eventsTranslated.body.events as Array<{ cursor: number; payload: Record<string, unknown> }>)
     : [];
@@ -299,6 +296,7 @@ export async function readSessionDirect(params: {
     runnerId,
     hubSessionId: cleanHub,
     deltaCache: replyDeltaCache,
+    after,
   });
 
   let receiptMatch: { status: LocalReceiptStatus; code?: string } | null = null;

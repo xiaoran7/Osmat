@@ -1,9 +1,10 @@
 /**
- * Local-Direct Reply Assembler & Bounded Cross-Page Delta Cache (`local-runner-reply-assembler.ts`).
+ * Local-Direct Reply Assembler & Bounded Cursor-Indexed Delta Cache (`local-runner-reply-assembler.ts`).
  * - Extracted from `local-runner-readback.ts` to keep every file strictly `<= 800` lines.
- * - Tracks emitted streaming delta text per `(runnerId, hubSessionId, itemId)` in a bounded LRU
- *   cache so cross-page `item/completed` frames emit only the unemitted suffix (or omit exact
- *   duplicates) while preserving backward compatibility for callers concatenating `replies[].text`.
+ * - Tracks observed streaming delta segments per `(runnerId, hubSessionId, itemId)` indexed by
+ *   event `cursor` in a bounded LRU cache so cross-page `item/completed` frames emit only the
+ *   unemitted suffix after the request's `after` cursor while remaining idempotent and replayable
+ *   under retries, lost responses, and concurrent readers.
  * Author: Tanner
  */
 import { asObj } from './local-runner-merge.js';
@@ -11,10 +12,7 @@ import { asObj } from './local-runner-merge.js';
 const DEFAULT_DELTA_CACHE_CAPACITY = 256;
 
 interface DeltaCacheEntry {
-  runnerId: string;
-  hubSessionId: string;
-  itemId: string;
-  text: string;
+  segments: Map<number, string>;
 }
 
 function deltaCacheKey(runnerId: string, hubSessionId: string, itemId: string): string {
@@ -29,39 +27,54 @@ export class LocalReplyDeltaCache {
     this.maxEntries = Math.max(1, Math.trunc(maxEntries));
   }
 
-  public get(runnerId: string, hubSessionId: string, itemId: string): string | undefined {
+  public recordDelta(
+    runnerId: string,
+    hubSessionId: string,
+    itemId: string,
+    cursor: number,
+    delta: string,
+  ): void {
+    if (!Number.isSafeInteger(cursor) || cursor < 0 || !delta) return;
     const key = deltaCacheKey(runnerId, hubSessionId, itemId);
     const existing = this.entries.get(key);
-    if (!existing) return undefined;
-    this.entries.delete(key);
-    this.entries.set(key, existing);
-    return existing.text;
-  }
-
-  public append(runnerId: string, hubSessionId: string, itemId: string, delta: string): string {
-    const key = deltaCacheKey(runnerId, hubSessionId, itemId);
-    const existing = this.entries.get(key);
-    const text = `${existing?.text ?? ''}${delta}`;
+    const entry: DeltaCacheEntry = existing ?? { segments: new Map<number, string>() };
+    if (!entry.segments.has(cursor)) {
+      entry.segments.set(cursor, delta);
+    }
     if (existing) this.entries.delete(key);
-    this.entries.set(key, { runnerId, hubSessionId, itemId, text });
+    this.entries.set(key, entry);
     while (this.entries.size > this.maxEntries) {
       const oldestKey = this.entries.keys().next().value;
       if (oldestKey === undefined) break;
       this.entries.delete(oldestKey);
     }
-    return text;
   }
 
-  public delete(runnerId: string, hubSessionId: string, itemId: string): void {
-    this.entries.delete(deltaCacheKey(runnerId, hubSessionId, itemId));
-  }
-
-  public clearSession(runnerId: string, hubSessionId: string): void {
-    for (const [key, entry] of this.entries) {
-      if (entry.runnerId === runnerId && entry.hubSessionId === hubSessionId) {
-        this.entries.delete(key);
+  public getPrefixAtOrBefore(
+    runnerId: string,
+    hubSessionId: string,
+    itemId: string,
+    maxCursor: number,
+  ): string {
+    if (!Number.isSafeInteger(maxCursor) || maxCursor <= 0) return '';
+    const key = deltaCacheKey(runnerId, hubSessionId, itemId);
+    const existing = this.entries.get(key);
+    if (!existing) return '';
+    this.entries.delete(key);
+    this.entries.set(key, existing);
+    const matching: Array<[number, string]> = [];
+    for (const [cursor, text] of existing.segments) {
+      if (cursor <= maxCursor) {
+        matching.push([cursor, text]);
       }
     }
+    if (matching.length === 0) return '';
+    matching.sort((a, b) => a[0] - b[0]);
+    let prefix = '';
+    for (const [, text] of matching) {
+      prefix += text;
+    }
+    return prefix;
   }
 
   public clear(): void {
@@ -132,6 +145,7 @@ export interface CollectRepliesOptions {
   runnerId?: string;
   hubSessionId?: string;
   deltaCache?: LocalReplyDeltaCache;
+  after?: number;
 }
 
 export function collectRepliesAndLatestState(
@@ -140,10 +154,14 @@ export function collectRepliesAndLatestState(
 ): { replies: Array<Record<string, unknown>>; inferredState: string | null } {
   const replies: Array<Record<string, unknown>> = [];
   const deltaByItemId = new Map<string, number>();
-  const priorPrefixByItemId = new Map<string, string>();
+  const firstCursorByItemId = new Map<string, number>();
   const runnerId = options?.runnerId ?? '';
   const hubSessionId = options?.hubSessionId ?? '';
   const deltaCache = options?.deltaCache && runnerId && hubSessionId ? options.deltaCache : undefined;
+  const explicitAfter =
+    typeof options?.after === 'number' && Number.isFinite(options.after)
+      ? Math.max(0, Math.trunc(options.after))
+      : null;
   let inferredState: string | null = null;
 
   for (const frame of frames) {
@@ -152,21 +170,18 @@ export function collectRepliesAndLatestState(
     if (!event) continue;
     const kind = typeof event.kind === 'string' ? event.kind.trim() : '';
     if (kind === 'turn/started') inferredState = 'running';
-    else if (kind === 'turn/completed') {
-      inferredState = 'idle';
-      deltaCache?.clearSession(runnerId, hubSessionId);
-      priorPrefixByItemId.clear();
-    } else if (kind === 'turn/failed' || kind === 'error') inferredState = 'error';
+    else if (kind === 'turn/completed') inferredState = 'idle';
+    else if (kind === 'turn/failed' || kind === 'error') inferredState = 'error';
     else if (kind === 'approval/requested') inferredState = 'waiting_approval';
     else if (kind === 'question/requested') inferredState = 'waiting_question';
 
     const extracted = extractReplyFromEventFrame(frame.cursor, event);
     if (!extracted) continue;
+    if (extracted.itemId && !firstCursorByItemId.has(extracted.itemId)) {
+      firstCursorByItemId.set(extracted.itemId, extracted.cursor);
+    }
     if (extracted.isDelta && extracted.itemId) {
-      if (deltaCache && !priorPrefixByItemId.has(extracted.itemId)) {
-        priorPrefixByItemId.set(extracted.itemId, deltaCache.get(runnerId, hubSessionId, extracted.itemId) ?? '');
-      }
-      deltaCache?.append(runnerId, hubSessionId, extracted.itemId, extracted.text);
+      deltaCache?.recordDelta(runnerId, hubSessionId, extracted.itemId, extracted.cursor, extracted.text);
       const existingIdx = deltaByItemId.get(extracted.itemId);
       if (existingIdx !== undefined) {
         const prev = replies[existingIdx]!;
@@ -179,11 +194,13 @@ export function collectRepliesAndLatestState(
       continue;
     }
     if (!extracted.isDelta && extracted.itemId) {
-      const priorPrefix = priorPrefixByItemId.has(extracted.itemId)
-        ? priorPrefixByItemId.get(extracted.itemId)!
-        : (deltaCache?.get(runnerId, hubSessionId, extracted.itemId) ?? '');
-      priorPrefixByItemId.delete(extracted.itemId);
-      deltaCache?.delete(runnerId, hubSessionId, extracted.itemId);
+      const firstItemCursor = firstCursorByItemId.get(extracted.itemId) ?? extracted.cursor;
+      const beforeFirstCursor = Math.max(0, firstItemCursor - 1);
+      const boundaryCursor =
+        explicitAfter !== null ? Math.min(explicitAfter, beforeFirstCursor) : beforeFirstCursor;
+      const priorPrefix = deltaCache
+        ? deltaCache.getPrefixAtOrBefore(runnerId, hubSessionId, extracted.itemId, boundaryCursor)
+        : '';
       const pageText = priorPrefix && extracted.text.startsWith(priorPrefix)
         ? extracted.text.slice(priorPrefix.length)
         : extracted.text;

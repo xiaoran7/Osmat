@@ -222,67 +222,185 @@ describe('local-direct delegation fixes (cursor scoping, suffix dedup, pre-deliv
     expect(remoteRes.data).toMatchObject({ runnerId: remoteRunnerId, cursor: 9000, status: 'queued' });
   });
 
-  it('deduplicates cross-page delta and item/completed suffixes and clears cache on reset, turn/completed, and LRU eviction', () => {
-    const cache = new LocalReplyDeltaCache(2);
-    const opts = { runnerId: 'r1', hubSessionId: 'h1', deltaCache: cache };
+  it('deduplicates cross-page delta and item/completed suffixes idempotently across retries and LRU eviction', () => {
+    const cache = new LocalReplyDeltaCache(4);
+    const baseOpts = { runnerId: 'r1', hubSessionId: 'h1', deltaCache: cache };
 
-    // Case 1: Page 1 delta -> Page 2 item/completed emits only unemitted suffix
-    const p1 = collectRepliesAndLatestState(
-      [{ cursor: 1, payload: { type: 'event', event: { kind: 'item/agentMessage/delta', raw: { params: { itemId: 'i1', delta: 'Hello ' } } } } }],
-      opts,
-    );
-    const p2 = collectRepliesAndLatestState(
-      [{ cursor: 2, payload: { type: 'event', event: { kind: 'item/completed', raw: { params: { itemId: 'i1', item: { id: 'i1', type: 'agentMessage', text: 'Hello world' } } } } } }],
-      opts,
-    );
+    // Case 1: Page 1 delta -> reread Page 1 -> Page 2 item/completed + turn/completed -> reread Page 2
+    const deltaFrame = { cursor: 1, payload: { type: 'event', event: { kind: 'item/agentMessage/delta', raw: { params: { itemId: 'i1', delta: 'Hello ' } } } } };
+    const completedFrames = [
+      { cursor: 2, payload: { type: 'event', event: { kind: 'item/completed', raw: { params: { itemId: 'i1', item: { id: 'i1', type: 'agentMessage', text: 'Hello world' } } } } } },
+      { cursor: 3, payload: { type: 'event', event: { kind: 'turn/completed' } } },
+    ];
+    const p1 = collectRepliesAndLatestState([deltaFrame], { ...baseOpts, after: 0 });
+    const p1Retry = collectRepliesAndLatestState([deltaFrame], { ...baseOpts, after: 0 });
+    const p2 = collectRepliesAndLatestState(completedFrames, { ...baseOpts, after: 1 });
+    const p2Retry = collectRepliesAndLatestState(completedFrames, { ...baseOpts, after: 1 });
+    const fullReplay = collectRepliesAndLatestState([deltaFrame, ...completedFrames], { ...baseOpts, after: 0 });
     expect(p1.replies).toEqual([{ cursor: 1, text: 'Hello ', itemId: 'i1' }]);
+    expect(p1Retry.replies).toEqual(p1.replies);
     expect(p2.replies).toEqual([{ cursor: 2, text: 'world', itemId: 'i1' }]);
+    expect(p2Retry.replies).toEqual(p2.replies);
+    expect(fullReplay.replies).toEqual([{ cursor: 2, text: 'Hello world', itemId: 'i1' }]);
     expect([...p1.replies, ...p2.replies].map((r) => r.text).join('')).toBe('Hello world');
 
-    // Case 2: Exact duplicate omitted completely on Page 2
+    // Case 2: Exact duplicate omitted completely on Page 2 and on retry
     const dup1 = collectRepliesAndLatestState(
-      [{ cursor: 3, payload: { type: 'event', event: { kind: 'item/agentMessage/delta', raw: { params: { itemId: 'i2', delta: 'Exact' } } } } }],
-      opts,
+      [{ cursor: 4, payload: { type: 'event', event: { kind: 'item/agentMessage/delta', raw: { params: { itemId: 'i2', delta: 'Exact' } } } } }],
+      { ...baseOpts, after: 3 },
     );
-    const dup2 = collectRepliesAndLatestState(
-      [{ cursor: 4, payload: { type: 'event', event: { kind: 'item/completed', raw: { params: { itemId: 'i2', item: { id: 'i2', type: 'agentMessage', text: 'Exact' } } } } } }],
-      opts,
-    );
-    expect(dup1.replies).toEqual([{ cursor: 3, text: 'Exact', itemId: 'i2' }]);
+    const dup2Frame = [{ cursor: 5, payload: { type: 'event', event: { kind: 'item/completed', raw: { params: { itemId: 'i2', item: { id: 'i2', type: 'agentMessage', text: 'Exact' } } } } } }];
+    const dup2 = collectRepliesAndLatestState(dup2Frame, { ...baseOpts, after: 4 });
+    const dup2Retry = collectRepliesAndLatestState(dup2Frame, { ...baseOpts, after: 4 });
+    expect(dup1.replies).toEqual([{ cursor: 4, text: 'Exact', itemId: 'i2' }]);
     expect(dup2.replies).toEqual([]);
+    expect(dup2Retry.replies).toEqual([]);
 
-    // Case 3: Hybrid Page 2 containing both extra delta and item/completed
+    // Case 3: Hybrid Page 2 containing both extra delta and item/completed, replayable at after=6 and after=7
     const hyb1 = collectRepliesAndLatestState(
-      [{ cursor: 5, payload: { type: 'event', event: { kind: 'item/agentMessage/delta', raw: { params: { itemId: 'i3', delta: 'Alpha ' } } } } }],
-      opts,
+      [{ cursor: 6, payload: { type: 'event', event: { kind: 'item/agentMessage/delta', raw: { params: { itemId: 'i3', delta: 'Alpha ' } } } } }],
+      { ...baseOpts, after: 5 },
     );
-    const hyb2 = collectRepliesAndLatestState(
-      [
-        { cursor: 6, payload: { type: 'event', event: { kind: 'item/agentMessage/delta', raw: { params: { itemId: 'i3', delta: 'Be' } } } } },
-        { cursor: 7, payload: { type: 'event', event: { kind: 'item/completed', raw: { params: { itemId: 'i3', item: { id: 'i3', type: 'agentMessage', text: 'Alpha Beta' } } } } } },
-      ],
-      opts,
-    );
+    const hyb2Frames = [
+      { cursor: 7, payload: { type: 'event', event: { kind: 'item/agentMessage/delta', raw: { params: { itemId: 'i3', delta: 'Be' } } } } },
+      { cursor: 8, payload: { type: 'event', event: { kind: 'item/completed', raw: { params: { itemId: 'i3', item: { id: 'i3', type: 'agentMessage', text: 'Alpha Beta' } } } } } },
+    ];
+    const hyb2 = collectRepliesAndLatestState(hyb2Frames, { ...baseOpts, after: 6 });
+    const hyb2Retry = collectRepliesAndLatestState(hyb2Frames, { ...baseOpts, after: 6 });
+    const hybTail = collectRepliesAndLatestState([hyb2Frames[1]!], { ...baseOpts, after: 7 });
+    expect(hyb2.replies).toEqual([{ cursor: 8, text: 'Beta', itemId: 'i3' }]);
+    expect(hyb2Retry.replies).toEqual(hyb2.replies);
+    expect(hybTail.replies).toEqual([{ cursor: 8, text: 'ta', itemId: 'i3' }]);
     expect([...hyb1.replies, ...hyb2.replies].map((r) => r.text).join('')).toBe('Alpha Beta');
 
-    // Case 4: turn/completed clears session cache entries
-    collectRepliesAndLatestState(
-      [
-        { cursor: 8, payload: { type: 'event', event: { kind: 'item/agentMessage/delta', raw: { params: { itemId: 'i4', delta: 'Stale' } } } } },
-        { cursor: 9, payload: { type: 'event', event: { kind: 'turn/completed' } } },
-      ],
-      opts,
-    );
-    expect(cache.size).toBe(0);
+    // Case 4: Bounded LRU eviction (capacity = 2) and out-of-order cursor assembly
+    const smallCache = new LocalReplyDeltaCache(2);
+    smallCache.recordDelta('r1', 'h1', 'k1', 2, 'B');
+    smallCache.recordDelta('r1', 'h1', 'k1', 1, 'A');
+    expect(smallCache.getPrefixAtOrBefore('r1', 'h1', 'k1', 1)).toBe('A');
+    expect(smallCache.getPrefixAtOrBefore('r1', 'h1', 'k1', 2)).toBe('AB');
+    smallCache.recordDelta('r1', 'h1', 'k2', 3, 'two');
+    smallCache.recordDelta('r1', 'h1', 'k3', 4, 'three');
+    expect(smallCache.size).toBe(2);
+    expect(smallCache.getPrefixAtOrBefore('r1', 'h1', 'k1', 2)).toBe('');
+    expect(smallCache.getPrefixAtOrBefore('r1', 'h1', 'k2', 3)).toBe('two');
+    expect(smallCache.getPrefixAtOrBefore('r1', 'h1', 'k3', 4)).toBe('three');
+  });
 
-    // Case 5: Bounded LRU eviction (capacity = 2)
-    cache.append('r1', 'h1', 'k1', 'one');
-    cache.append('r1', 'h1', 'k2', 'two');
-    cache.append('r1', 'h1', 'k3', 'three');
-    expect(cache.size).toBe(2);
-    expect(cache.get('r1', 'h1', 'k1')).toBeUndefined();
-    expect(cache.get('r1', 'h1', 'k2')).toBe('two');
-    expect(cache.get('r1', 'h1', 'k3')).toBe('three');
+  it('replays identical replies on repeated and concurrent readSessionDirect calls across delta and completion pages', async () => {
+    const runnerId = 'runner-replay-1';
+    const hubSessionId = 'hub-replay';
+    const journal = [
+      {
+        cursor: 1,
+        payload: {
+          type: 'event',
+          event: { kind: 'item/agentMessage/delta', hub_session_id: hubSessionId, raw: { params: { itemId: 'item-r', delta: 'hello ' } } },
+        },
+      },
+      {
+        cursor: 2,
+        payload: {
+          type: 'event',
+          event: { kind: 'item/agentMessage/delta', hub_session_id: hubSessionId, raw: { params: { itemId: 'item-r', delta: 'wo' } } },
+        },
+      },
+      {
+        cursor: 3,
+        payload: {
+          type: 'event',
+          event: { kind: 'item/completed', hub_session_id: hubSessionId, raw: { params: { itemId: 'item-r', item: { id: 'item-r', type: 'agentMessage', text: 'hello world' } } } },
+        },
+      },
+      {
+        cursor: 4,
+        payload: {
+          type: 'event',
+          event: { kind: 'turn/completed', hub_session_id: hubSessionId },
+        },
+      },
+    ];
+    let visibleCursor = 1;
+
+    const port = await startMockRunner((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/api/snapshot') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({
+          type: 'snapshot',
+          result: { cursor: visibleCursor, sessions: [{ hub_session_id: hubSessionId, agent: 'codex', execution_state: 'idle' }], pending_approvals: [], pending_questions: [] },
+        }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/events') {
+        const after = Number(url.searchParams.get('after') ?? '0');
+        if (after > visibleCursor) {
+          res.writeHead(200, JSON_HEADERS);
+          res.end(JSON.stringify({
+            type: 'events',
+            result: { status: 'snapshot_required', snapshot: { cursor: visibleCursor, sessions: [] } },
+          }));
+          return;
+        }
+        const slice = journal.filter((e) => e.cursor > after && e.cursor <= visibleCursor);
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({
+          type: 'events',
+          result: { status: 'events', cursor: visibleCursor, has_more: false, events: slice },
+        }));
+        return;
+      }
+      res.writeHead(404, JSON_HEADERS);
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+
+    const localClient = makeLocalClient(port, runnerId);
+
+    // 1. Concurrent & repeated reads of delta page 1 (cursor 1: 'hello ') must not double-append
+    const [p1a, p1b] = await Promise.all([
+      localClient.readSessionDirect(runnerId, hubSessionId, 0),
+      localClient.readSessionDirect(runnerId, hubSessionId, 0),
+    ]);
+    const p1c = await localClient.readSessionDirect(runnerId, hubSessionId, 0);
+    for (const res of [p1a, p1b, p1c]) {
+      expect(res.status).toBe(200);
+      expect(res.body.replies).toEqual([{ cursor: 1, text: 'hello ', itemId: 'item-r' }]);
+    }
+
+    // 2. Advance journal to cursor 2 ('wo') and read concurrently
+    visibleCursor = 2;
+    const [p2a, p2b] = await Promise.all([
+      localClient.readSessionDirect(runnerId, hubSessionId, 1),
+      localClient.readSessionDirect(runnerId, hubSessionId, 1),
+    ]);
+    for (const res of [p2a, p2b]) {
+      expect(res.status).toBe(200);
+      expect(res.body.replies).toEqual([{ cursor: 2, text: 'wo', itemId: 'item-r' }]);
+    }
+
+    // 3. Advance journal to completion (cursor 3: 'hello world', cursor 4: turn/completed)
+    //    Concurrent reads at after=1, after=2, after=0, plus a stale after=9999 reset must not interfere
+    visibleCursor = 4;
+    const [tail1a, tail1b, tail2a, tail2b, full0, staleReset] = await Promise.all([
+      localClient.readSessionDirect(runnerId, hubSessionId, 1),
+      localClient.readSessionDirect(runnerId, hubSessionId, 1),
+      localClient.readSessionDirect(runnerId, hubSessionId, 2),
+      localClient.readSessionDirect(runnerId, hubSessionId, 2),
+      localClient.readSessionDirect(runnerId, hubSessionId, 0),
+      localClient.readSessionDirect(runnerId, hubSessionId, 9999),
+    ]);
+    expect(tail1a.body.replies).toEqual([{ cursor: 3, text: 'world', itemId: 'item-r' }]);
+    expect(tail1b.body.replies).toEqual([{ cursor: 3, text: 'world', itemId: 'item-r' }]);
+    expect(tail2a.body.replies).toEqual([{ cursor: 3, text: 'rld', itemId: 'item-r' }]);
+    expect(tail2b.body.replies).toEqual([{ cursor: 3, text: 'rld', itemId: 'item-r' }]);
+    expect(full0.body.replies).toEqual([{ cursor: 3, text: 'hello world', itemId: 'item-r' }]);
+    expect(staleReset.body.reset).toBe(true);
+
+    // 4. Subsequent retry of completion page after turn/completed and stale reset still replays identically
+    const tail1Retry = await localClient.readSessionDirect(runnerId, hubSessionId, 1);
+    const tail2Retry = await localClient.readSessionDirect(runnerId, hubSessionId, 2);
+    expect(tail1Retry.body.replies).toEqual([{ cursor: 3, text: 'world', itemId: 'item-r' }]);
+    expect(tail2Retry.body.replies).toEqual([{ cursor: 3, text: 'rld', itemId: 'item-r' }]);
   });
 
   it('maps pre-delivery 503 errors to definite rejected status while keeping post-send 502/504/command_timeout as indeterminate', async () => {
