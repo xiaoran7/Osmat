@@ -239,7 +239,7 @@ class LoopbackControlServer(
             agentHubClient.disconnectActiveSseStreams()
         }
         nativeAgentHubStream.setNetworkAvailable(available, forceRefresh = networkChanged)
-        crossDeviceBridge.setNetworkAvailable(available)
+        crossDeviceBridge.setNetworkAvailable(available, networkChanged = networkChanged)
     }
 
     fun notifyNetworkChanged() {

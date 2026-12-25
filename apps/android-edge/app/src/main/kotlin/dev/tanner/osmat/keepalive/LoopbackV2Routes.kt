@@ -76,8 +76,17 @@ internal class LoopbackV2Routes(
         boundPort: Int,
         keepAlive: Boolean = false,
     ): Boolean {
-        fun respond(status: Int, body: String) {
-            LoopbackHttpCodec.writeJsonResponse(output, status, body, loopbackHost, boundPort, keepAlive, omitBody = req.method == "HEAD")
+        fun respond(status: Int, body: String, retryAfter: String? = null) {
+            LoopbackHttpCodec.writeJsonResponse(
+                output,
+                status,
+                body,
+                loopbackHost,
+                boundPort,
+                keepAlive,
+                omitBody = req.method == "HEAD",
+                retryAfter = retryAfter,
+            )
         }
         fun parseBody(): JsonObject? =
             if (req.body.isBlank()) buildJsonObject {} else json.parseObjectOrNull(req.body)
@@ -570,7 +579,7 @@ internal class LoopbackV2Routes(
                 val pathWithQuery = if (forwardQuery.isNotEmpty()) "$normalizedPath?$forwardQuery" else normalizedPath
                 val reqBody = if (method == "POST" || method == "PUT" || method == "PATCH") req.body else null
                 val res = agentHubClient.proxyJson(method, pathWithQuery, reqBody)
-                respond(res.status, res.bodyJson)
+                respond(res.status, res.bodyJson, retryAfter = res.retryAfter)
                 return true
             }
 
