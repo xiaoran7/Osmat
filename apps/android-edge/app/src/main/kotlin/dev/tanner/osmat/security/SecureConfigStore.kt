@@ -177,6 +177,7 @@ class SecureConfigStore private constructor(
         val isError: Boolean = false,
         val durationMs: Long = 0L,
         val imageCount: Int = 0,
+        val dreamEligible: Boolean = true,
         val keepRecentTurns: Int = 2,
         val foldOnly: Boolean = false,
         val retainedTokens: Int = 0,
