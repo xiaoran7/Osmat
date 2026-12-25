@@ -145,7 +145,13 @@ export function partitionMagpieQuotaCards(cards: MagpieQuotaCard[]): {
 export function formatMagpieMcpTestOutput(
   serverName: string,
   res: { ok: boolean; tools: Array<{ name: string }>; error?: string },
+  locale: 'zh' | 'en' = 'zh',
 ): string {
+  if (locale === 'en') {
+    if (!res.ok) return `[${serverName}] tools/list failed: ${res.error || 'check gateway credentials'}`;
+    if (res.tools.length === 0) return `[${serverName}] connected (tools/list returned 0 tools)`;
+    return `[${serverName}] found ${res.tools.length} ${res.tools.length === 1 ? 'tool' : 'tools'}: ${res.tools.map((t) => t.name).join(', ')}`;
+  }
   if (!res.ok) return `[${serverName}] tools/list 失败：${res.error || '请检查网关鉴权'}`;
   if (res.tools.length === 0) return `[${serverName}] 已连通（tools/list 返回 0 个工具）`;
   return `[${serverName}] 已发现 ${res.tools.length} 个工具：${res.tools.map((t) => t.name).join(', ')}`;

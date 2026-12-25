@@ -522,11 +522,11 @@ describe('Magpie dashboard error guards, quota recovery, and credential invalida
     expect(stageStale).not.toContain('Connected');
 
     const stageFailedNull = renderStageEn(failedNoCache);
-    expect(stageFailedNull).toContain('>Sync failed<');
+    expect(stageFailedNull).toContain('>Sync Failed<');
     expect(stageFailedNull).not.toContain('Pending sync');
 
     const stageFailedSnap = renderStageEn(failedSnapshotOnly);
-    expect(stageFailedSnap).toContain('>Sync failed<');
+    expect(stageFailedSnap).toContain('>Sync Failed<');
     expect(stageFailedSnap).not.toContain('Pending sync');
 
     const sheetStale = renderSheetZh(staleWithCache);
