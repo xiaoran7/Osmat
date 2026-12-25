@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Android 进程重启后 `/v1/events` SSE 重连携带旧游标导致审批、急停与回环事件被静默丢弃的问题（`GatewayStreamHub.replayAfter`、`LoopbackControlServer.handleSseStream`）：当客户端 `after` / `Last-Event-ID` 游标大于当前 Hub 最新序号（或为负值）时在锁内重置有效游标为 `0L` 再回放并续推实时帧，保持 `eventsAfter` 既有语义不变，新增回归测试 `GatewayStreamHubCursorResetTest.kt`。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
