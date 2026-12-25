@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复自托管 Web 网关模式工作站绑定码因客户端与服务端时钟偏斜被误判过期或倒计时失准的问题（`apps/web/src/lib/platformGateway.ts`、`apps/web/src/components/PlatformDevicesAndAuditPanels.tsx`）：`createPlatformDeviceBinding` 改经 `platformFetch` 读取响应头并仅在服务端时钟域内按 `expires_in_seconds` / `ttl_seconds` > `expires_at - Date` 优先级计算 `ttlMs`（缺省返回 `null`，不再与浏览器 `Date.now()` 跨时钟相减）；`PlatformDevicesPanel` 改以本地单调截止时间（`performance.now() + ttlMs`）驱动过期判定、定时器与复制守卫，以本地时钟展示有效期，并在 `ttlMs` 缺失时保持非阻塞降级，新增回归测试 `apps/web/test/platform-binding-clock-skew.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

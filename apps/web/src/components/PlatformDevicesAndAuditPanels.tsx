@@ -64,6 +64,23 @@ export function evaluateBindingExpiry(expiresAt: string, nowMs = Date.now()): Bi
   return { expired: remainingMs <= 0, remainingMs };
 }
 
+export function evaluateBindingDeadline(
+  deadlineMonoMs: number | null,
+  nowMonoMs = performance.now(),
+): BindingExpiryState {
+  if (deadlineMonoMs === null || !Number.isFinite(deadlineMonoMs) || !Number.isFinite(nowMonoMs)) {
+    return { expired: false, remainingMs: null };
+  }
+  const remainingMs = Math.max(0, deadlineMonoMs - nowMonoMs);
+  return { expired: remainingMs <= 0, remainingMs };
+}
+
+interface ActiveDeviceBinding {
+  binding_code: string;
+  deadlineMonoMs: number | null;
+  displayExpiresAt: string;
+}
+
 function formatLocalClockTime(ms: number): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -86,8 +103,8 @@ export function PlatformDevicesPanel({
   const [sampledAt, setSampledAt] = useState<number | null>(null);
   const [devicesError, setDevicesError] = useState('');
   const [devicesLoading, setDevicesLoading] = useState(false);
-  const [binding, setBinding] = useState<{ binding_code: string; expires_at: string } | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [binding, setBinding] = useState<ActiveDeviceBinding | null>(null);
+  const [nowMonoMs, setNowMonoMs] = useState(() => performance.now());
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState('');
   const [pendingRevoke, setPendingRevoke] = useState<PlatformDeviceRecord | null>(null);
@@ -98,7 +115,7 @@ export function PlatformDevicesPanel({
   const reqSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
-  const bindingExpiry = binding ? evaluateBindingExpiry(binding.expires_at, nowMs) : null;
+  const bindingExpiry = binding ? evaluateBindingDeadline(binding.deadlineMonoMs, nowMonoMs) : null;
   const bindingExpired = bindingExpiry?.expired ?? false;
   const deviceLabelById = useMemo(
     () => buildDeviceDisplayLabelMap((devices ?? []).map((dev) => ({ id: dev.device_id, name: dev.display_name }))),
@@ -143,12 +160,12 @@ export function PlatformDevicesPanel({
 
   useEffect(() => {
     if (!binding) return;
-    const { expired, remainingMs } = evaluateBindingExpiry(binding.expires_at, nowMs);
+    const { expired, remainingMs } = evaluateBindingDeadline(binding.deadlineMonoMs, nowMonoMs);
     if (expired || remainingMs === null) return;
-    const delay = Math.min(Math.max(1, remainingMs), 2_147_483_647);
-    const timer = window.setTimeout(() => setNowMs(Date.now()), delay);
+    const delay = Math.min(Math.max(1, Math.ceil(remainingMs)), 2_147_483_647);
+    const timer = window.setTimeout(() => setNowMonoMs(performance.now()), delay);
     return () => window.clearTimeout(timer);
-  }, [binding, nowMs]);
+  }, [binding, nowMonoMs]);
 
   const closeRevokeDialog = useCallback(() => setPendingRevoke(null), []);
   useNativeModalDialog(dialogRef, pendingRevoke !== null, closeRevokeDialog);
@@ -158,8 +175,16 @@ export function PlatformDevicesPanel({
     setCopied(false);
     try {
       const nextBinding = await createPlatformDeviceBinding();
-      setNowMs(Date.now());
-      setBinding(nextBinding);
+      const receivedMonoMs = performance.now();
+      const receivedWallMs = Date.now();
+      setNowMonoMs(receivedMonoMs);
+      setBinding({
+        binding_code: nextBinding.binding_code,
+        deadlineMonoMs: nextBinding.ttlMs !== null ? receivedMonoMs + nextBinding.ttlMs : null,
+        displayExpiresAt: nextBinding.ttlMs !== null
+          ? new Date(receivedWallMs + nextBinding.ttlMs).toISOString()
+          : nextBinding.expires_at,
+      });
     } catch (err) {
       store.pushToast(platformAccountErrorMessage(err, isEn));
     } finally {
@@ -169,9 +194,9 @@ export function PlatformDevicesPanel({
 
   const handleCopyCode = async () => {
     if (!binding) return;
-    const currentNow = Date.now();
-    if (evaluateBindingExpiry(binding.expires_at, currentNow).expired) {
-      setNowMs(currentNow);
+    const currentMonoMs = performance.now();
+    if (evaluateBindingDeadline(binding.deadlineMonoMs, currentMonoMs).expired) {
+      setNowMonoMs(currentMonoMs);
       return;
     }
     try {
@@ -275,8 +300,8 @@ export function PlatformDevicesPanel({
             ) : (
               <span className="platform-list-sub">
                 {isEn
-                  ? `Expires ${formatPlatformShortTime(binding.expires_at, true)}`
-                  : `有效期至 ${formatPlatformShortTime(binding.expires_at, false)}，仅在当前窗口显示`}
+                  ? `Expires ${formatPlatformShortTime(binding.displayExpiresAt, true)}`
+                  : `有效期至 ${formatPlatformShortTime(binding.displayExpiresAt, false)}，仅在当前窗口显示`}
               </span>
             )}
           </div>
