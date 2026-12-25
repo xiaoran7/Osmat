@@ -18,7 +18,7 @@ import {
   cloneDiyProfile,
   getBuiltinModelCatalog,
 } from '@osmat/plugins';
-import { formatToolContentForAcp, isMemoryToolName, redactMemoryToolInput } from './acp-memory-redaction.js';
+import { createAcpLoopStreamGuard } from './acp-stream-guard.js';
 import {
   DEFAULT_ACP_IMAGE_PROMPT,
   appendLoopEntriesToAcpHistory,
@@ -524,9 +524,7 @@ export class OsmatAcpServer {
       emit(formatRpcResult(reqId, { stopReason: 'cancelled', sessionId: session.sessionId }));
       return out;
     }
-    let currentTurn = 0;
-    let pendingTurnText = '';
-    let pendingTurnThinking = '';
+    const streamGuard = createAcpLoopStreamGuard(pushUpdate);
     let release: (() => void) | undefined;
     try {
       const requestedSlotId = typeof params.slotId === 'string' && params.slotId.trim() ? params.slotId.trim() : undefined;
@@ -640,45 +638,10 @@ export class OsmatAcpServer {
         maxTurns,
         priorEntries: session.entries,
         signal: abort.signal,
-        onLoopEvent: (ev) => {
-          if (ev.type === 'turn_start') {
-            currentTurn = ev.turn;
-            pendingTurnText = '';
-            pendingTurnThinking = '';
-          } else if (ev.type === 'thinking_delta' && ev.delta) {
-            pendingTurnThinking += ev.delta;
-            pushUpdate('agent_thought_chunk', { content: { type: 'text', text: ev.delta } });
-          } else if (ev.type === 'text_delta' && ev.delta) {
-            pendingTurnText += ev.delta;
-            pushUpdate('agent_message_chunk', { content: { type: 'text', text: ev.delta } });
-          } else if (ev.type === 'tool_start') {
-            pushUpdate('tool_call', {
-              toolCallId: ev.toolCallId,
-              title: ev.toolName,
-              toolName: ev.toolName,
-              kind: 'execute',
-              status: 'in_progress',
-              rawInput: redactMemoryToolInput(ev.toolName, ev.input),
-            });
-          } else if (ev.type === 'tool_output_delta' && ev.delta) {
-            if (!isMemoryToolName(ev.toolName)) {
-              pushUpdate('tool_call_update', {
-                toolCallId: ev.toolCallId,
-                toolName: ev.toolName,
-                status: 'in_progress',
-                content: [{ type: 'content', content: { type: 'text', text: formatToolContentForAcp(ev.toolName, ev.delta) } }],
-              });
-            }
-          } else if (ev.type === 'tool_end') {
-            pushUpdate('tool_call_update', {
-              toolCallId: ev.toolCallId,
-              toolName: ev.toolName,
-              status: ev.isError ? 'failed' : 'completed',
-              rawOutput: formatToolContentForAcp(ev.toolName, ev.outputPreview),
-            });
-          }
-        },
+        onLoopEvent: streamGuard.onLoopEvent,
       });
+
+      const { currentTurn, pendingTurnText, pendingTurnThinking } = streamGuard.getTurnProgress();
 
       const wasCancelled =
         session.cancelled ||
@@ -780,6 +743,7 @@ export class OsmatAcpServer {
       }
       return out;
     } finally {
+      streamGuard.clear();
       release?.();
       collab.close();
       if (this.activeAborts.get(session.sessionId) === abort) {

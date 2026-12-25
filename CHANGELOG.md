@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固 ACP 私密记忆脱敏、历史可见性过滤与插件桥接审批自动拒绝回收：在 `quickjs-runner.ts` 与 `packages/harness/src/agent-tools.ts` 中追踪 `codemode` 内 `memory_read` 调用并向前透传 `memoryTainted`/`memoryTargets` 标记，同步更新 `acp-memory-redaction.ts`（含桥接内联片段）识别并脱敏无键 `codemode` 记忆输出；将 `acp-server.ts` 的 `onLoopEvent` 投影与有状态脱敏状态机抽离至 `apps/server/src/acp-stream-guard.ts`（保持 `acp-server.ts` 远低于 800 行），按 `toolCallId` 维护污染集与 128 字符跨分片重叠窗口，抑制受污染分片并在 `tool_end` 输出单一 `RedactedMemoryEnvelope`；在 `acp-session-helpers.ts` 提取 `isVisibleAcpMessageEntry` 与零依赖 `buildAcpBridgeHistoryFilterSnippet()` 并在 `osmat-acp-plugin-bridge.ts` 复用，统一过滤 `toolStatus === "failed"` 失败助手轮次与 `toolStatus === "blocked"` 内部守卫提示；在 `osmat-acp-plugin-bridge.ts` 补齐 `abortOwnedStreamOnError` 与独立 `denialFailed` 标记，使审批自动拒绝遇非 404/409 错误或 4 秒超时时主动中止归属 `osmat-hub` 运行、取消 SSE 流并返回 `-32000`，补充回归测试 `apps/server/test/acp-redaction-history-and-denial.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
