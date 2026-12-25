@@ -540,13 +540,15 @@ fn rejects_non_runner_http_responses_and_marks_port_occupied_by_other() {
     let runner_401 = serve_once(
         "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 24\r\n\r\n{\"error\":\"unauthorized\"}",
     );
-    assert!(runner_401.reachable);
+    assert!(!runner_401.reachable);
+    assert!(!runner_401.starting);
     assert!(!runner_401.port_occupied_by_other);
 
     let runner_403 = serve_once(
         "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 25\r\n\r\n{\"error\":\"csrf_required\"}",
     );
-    assert!(runner_403.reachable);
+    assert!(!runner_403.reachable);
+    assert!(!runner_403.starting);
     assert!(!runner_403.port_occupied_by_other);
 
     let runner_200 = serve_once(
