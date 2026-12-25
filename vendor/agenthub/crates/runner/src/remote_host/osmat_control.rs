@@ -86,7 +86,7 @@ fn with_osmat_control(mut params: Value, node: Option<PathBuf>, entry: Option<Pa
             json!({
                 "command": node,
                 "args": [entry],
-                "env_vars": ["OSMAT_CONTROL_BROWSER"],
+                "env_vars": ["OSMAT_CONTROL_BROWSER", "OSMAT_HOME", "OSMAT_DATA_DIR"],
                 "omit_tools_from": ["code_mode", "deferred"],
                 "required": false,
                 "startup_timeout_sec": 5
@@ -217,6 +217,10 @@ mod osmat_control_tests {
         assert_eq!(servers["existing"], json!({}));
         assert_eq!(servers["osmat_control"]["command"], json!(exe));
         assert_eq!(servers["osmat_control"]["required"], false);
+        assert_eq!(
+            servers["osmat_control"]["env_vars"],
+            json!(["OSMAT_CONTROL_BROWSER", "OSMAT_HOME", "OSMAT_DATA_DIR"])
+        );
         let disabled = json!({"config":{"mcp_servers":{"osmat_control":{"enabled":false}}}});
         assert_eq!(add(disabled.clone()), disabled);
         assert_eq!(add(json!({"config":null})), add(json!({})));
