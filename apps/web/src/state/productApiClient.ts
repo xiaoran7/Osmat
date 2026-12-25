@@ -740,8 +740,6 @@ export const invokeProductShizuku = (action: ShizukuControlAction, payload?: Rec
   callAndroidNative(`/v1/android/shizuku/${action}`, jsonPost('POST', payload ?? {}), 12_000);
 export const invokeProductTermux = (action: TermuxControlAction, payload?: Record<string, unknown>) =>
   callAndroidNative(`/v1/android/termux/${action}`, action === 'status' ? { method: 'GET' } : jsonPost('POST', payload ?? {}), 20_000);
-export const bootstrapProductEmbeddedTermux = () =>
-  callAndroidNative('/v1/android/termux/bootstrap', { method: 'POST' }, 30_000);
 export const invokeProductMedia = (action: string) =>
   callAndroidNative(action === 'status' ? '/v1/android/media/status' : '/v1/android/media/action', action === 'status' ? { method: 'GET' } : jsonPost('POST', { action }), 5_000);
 
