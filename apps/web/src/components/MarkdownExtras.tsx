@@ -411,7 +411,7 @@ export interface ListGroupNode {
 
 const LIST_ITEM_RE = /^(\s*)(?:([-*+])|(\d+)[.)])\s+(?:\[([ xX])\]\s+)?(.*)$/;
 
-function buildListTree(lines: string[]): NestedListItemNode[] {
+export function buildListTree(lines: string[]): NestedListItemNode[] {
   const flat: NestedListItemNode[] = [];
   for (const raw of lines) {
     const m = LIST_ITEM_RE.exec(raw);

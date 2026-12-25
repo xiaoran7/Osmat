@@ -25,9 +25,12 @@ import {
 } from './MarkdownExtras';
 import {
   extractDisplayMathBody,
-  INLINE_MATH_TOKEN_SOURCE,
   MathFormula,
 } from './MarkdownMath';
+import {
+  parseFencedCodeBlock,
+  scanInlineMarkdown,
+} from './markdownInlineParser';
 
 interface AndroidClipboardWindow {
   OsmatAndroidBridge?: {
@@ -139,44 +142,6 @@ export function isSafeImageSrc(rawSrc: string): boolean {
   return /^(https?:\/\/|\/(?!\/|\\))/i.test(trimmed);
 }
 
-const MD_IMAGE_TOKEN_SOURCE = '!\\[([^\\]\\n]*)\\]\\(((?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
-const MD_LINK_TOKEN_SOURCE = '\\[([^\\]\\n]+)\\]\\((<[^<>\\n]+>|(?:\\/?[a-zA-Z]:[\\\\/][^()\\n]+)|(?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
-function inlineSpanAtom(delimiter: string) {
-  return '(?:`[^`\\n]+`|`(?![^`\\n]+`)|\\\\.|[^`\\\\\\n' + delimiter + '])';
-}
-const INLINE_SPAN_ATOM = inlineSpanAtom('*');
-const INLINE_UNDERSCORE_ATOM = inlineSpanAtom('_');
-
-const INLINE_TOKEN_SOURCE = [
-  '(`{2,})([^\\n]+?)\\1',
-  '`[^`\\n]+`',
-  '\\\\([\\\\`*_\\[\\]{}()#+\\-.!~|$<>])',
-  INLINE_MATH_TOKEN_SOURCE,
-  '<br\\s*\\/?>',
-  '<kbd>([^<\\n]+?)<\\/kbd>',
-  '<sup>([^<\\n]+?)<\\/sup>',
-  '<sub>([^<\\n]+?)<\\/sub>',
-  MD_IMAGE_TOKEN_SOURCE,
-  `\\*\\*\\*${INLINE_SPAN_ATOM}+?\\*\\*\\*`,
-  `(?<![A-Za-z0-9_])___${INLINE_UNDERSCORE_ATOM}+?___(?![A-Za-z0-9_])`,
-  `\\*\\*${INLINE_SPAN_ATOM}+?\\*\\*`,
-  `(?<![A-Za-z0-9_])__${INLINE_UNDERSCORE_ATOM}+?__(?![A-Za-z0-9_])`,
-  `~~${inlineSpanAtom('~')}+?~~`,
-  `==${inlineSpanAtom('=')}+?==`,
-  MD_LINK_TOKEN_SOURCE,
-  '<((?:https?:\\/\\/|mailto:)[^\\s<>]+)>',
-  `(?<!\\*)\\*(?!\\s)${INLINE_SPAN_ATOM}+?(?<!\\s)\\*(?!\\*)`,
-  `(?<![A-Za-z0-9_])_(?!\\s)${INLINE_UNDERSCORE_ATOM}+?(?<!\\s)_(?![A-Za-z0-9_])`,
-  '\\bhttps?:\\/\\/[^\\s<>()]+(?:\\([^\\s<>()]*\\)|[^\\s<>().,!?;:\'"\\]}])',
-].join('|');
-
-const INLINE_TOKEN_POOL: readonly RegExp[] = [
-  new RegExp(INLINE_TOKEN_SOURCE, 'g'),
-  new RegExp(INLINE_TOKEN_SOURCE, 'g'),
-  new RegExp(INLINE_TOKEN_SOURCE, 'g'),
-  new RegExp(INLINE_TOKEN_SOURCE, 'g'),
-];
-
 function inlineCode(text: string, query: string, key: string) {
   const path = isInlineFilePath(text);
   return (
@@ -199,134 +164,133 @@ export function renderInlineMarkdown(
   if (depth > 3) return highlightFind(text, findQuery, keyPrefix);
 
   const nodes: ReactNode[] = [];
-  let lastIndex = 0;
-  const regex = INLINE_TOKEN_POOL[depth]!;
-  regex.lastIndex = 0;
-  let match: RegExpExecArray | null;
   let seq = 0;
 
-  while ((match = regex.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      const plain = text.slice(lastIndex, match.index);
-      const k = `${keyPrefix}-t-${seq++}`;
-      nodes.push(findQuery ? <span key={k}>{highlightFind(plain, findQuery, `${k}-f`)}</span> : plain);
-    }
-    const raw = match[0];
-    if (match[1] && match[2] !== undefined) {
-      let inner = match[2];
-      if (inner.length >= 2 && inner.startsWith(' ') && inner.endsWith(' ') && /[^\s]/.test(inner)) {
-        inner = inner.slice(1, -1);
+  scanInlineMarkdown(text, depth, (kind, value, extra) => {
+    switch (kind) {
+      case 'plain': {
+        const k = `${keyPrefix}-t-${seq++}`;
+        nodes.push(findQuery ? <span key={k}>{highlightFind(value, findQuery, `${k}-f`)}</span> : value);
+        break;
       }
-      nodes.push(inlineCode(inner, findQuery, `${keyPrefix}-cm-${seq++}`));
-    } else if (raw.startsWith('`') && raw.endsWith('`') && raw.length >= 2) {
-      nodes.push(inlineCode(raw.slice(1, -1), findQuery, `${keyPrefix}-c-${seq++}`));
-    } else if (match[3] !== undefined) {
-      const escapedChar = match[3];
-      const k = `${keyPrefix}-esc-${seq++}`;
-      nodes.push(findQuery ? <span key={k}>{highlightFind(escapedChar, findQuery, `${k}-f`)}</span> : escapedChar);
-    } else if (raw.startsWith('$') && raw.endsWith('$') && raw.length >= 3) {
-      const tex = raw.slice(1, -1).trim();
-      if (tex && !/^\d[\d,.\s]*$/.test(tex)) {
-        nodes.push(<MathFormula key={`${keyPrefix}-math-${seq++}`} tex={tex} />);
-      } else {
+      case 'code':
+        nodes.push(inlineCode(value, findQuery, `${keyPrefix}-c-${seq++}`));
+        break;
+      case 'escape': {
+        const k = `${keyPrefix}-esc-${seq++}`;
+        nodes.push(findQuery ? <span key={k}>{highlightFind(value, findQuery, `${k}-f`)}</span> : value);
+        break;
+      }
+      case 'math':
+        nodes.push(<MathFormula key={`${keyPrefix}-math-${seq++}`} tex={value} />);
+        break;
+      case 'mathText': {
         const k = `${keyPrefix}-mt-${seq++}`;
-        nodes.push(findQuery ? <span key={k}>{highlightFind(raw, findQuery, `${k}-f`)}</span> : raw);
+        nodes.push(findQuery ? <span key={k}>{highlightFind(value, findQuery, `${k}-f`)}</span> : value);
+        break;
       }
-    } else if (/^<br\s*\/?>$/i.test(raw)) {
-      nodes.push(<br key={`${keyPrefix}-br-${seq++}`} />);
-    } else if (match[4] !== undefined) {
-      nodes.push(<kbd key={`${keyPrefix}-kbd-${seq++}`} className="md-kbd">{highlightFind(match[4], findQuery, `${keyPrefix}-kbdf-${seq}`)}</kbd>);
-    } else if (match[5] !== undefined) {
-      nodes.push(<sup key={`${keyPrefix}-sup-${seq++}`}>{renderInlineMarkdown(match[5], findQuery, `${keyPrefix}-supi-${seq}`, depth + 1, inLink)}</sup>);
-    } else if (match[6] !== undefined) {
-      nodes.push(<sub key={`${keyPrefix}-sub-${seq++}`}>{renderInlineMarkdown(match[6], findQuery, `${keyPrefix}-subi-${seq}`, depth + 1, inLink)}</sub>);
-    } else if (raw.startsWith('![') && match[8]) {
-      const alt = match[7] ?? '';
-      const src = match[8];
-      if (isSafeImageSrc(src)) {
-        nodes.push(<MarkdownSafeImage key={`${keyPrefix}-img-${seq++}`} src={src} alt={alt} />);
-      } else {
-        nodes.push(<span key={`${keyPrefix}-imgs-${seq++}`}>{alt || src}</span>);
+      case 'br':
+        nodes.push(<br key={`${keyPrefix}-br-${seq++}`} />);
+        break;
+      case 'kbd':
+        nodes.push(<kbd key={`${keyPrefix}-kbd-${seq++}`} className="md-kbd">{highlightFind(value, findQuery, `${keyPrefix}-kbdf-${seq}`)}</kbd>);
+        break;
+      case 'sup':
+        nodes.push(<sup key={`${keyPrefix}-sup-${seq++}`}>{renderInlineMarkdown(value, findQuery, `${keyPrefix}-supi-${seq}`, depth + 1, inLink)}</sup>);
+        break;
+      case 'sub':
+        nodes.push(<sub key={`${keyPrefix}-sub-${seq++}`}>{renderInlineMarkdown(value, findQuery, `${keyPrefix}-subi-${seq}`, depth + 1, inLink)}</sub>);
+        break;
+      case 'image': {
+        const src = extra ?? '';
+        if (isSafeImageSrc(src)) {
+          nodes.push(<MarkdownSafeImage key={`${keyPrefix}-img-${seq++}`} src={src} alt={value} />);
+        } else {
+          nodes.push(<span key={`${keyPrefix}-imgs-${seq++}`}>{value || src}</span>);
+        }
+        break;
       }
-    } else if ((raw.startsWith('***') && raw.endsWith('***') && raw.length >= 6) || (raw.startsWith('___') && raw.endsWith('___') && raw.length >= 6)) {
-      nodes.push(
-        <strong key={`${keyPrefix}-bi-${seq++}`}>
-          <em>{renderInlineMarkdown(raw.slice(3, -3), findQuery, `${keyPrefix}-bii-${seq}`, depth + 1, inLink)}</em>
-        </strong>,
-      );
-    } else if ((raw.startsWith('**') && raw.endsWith('**') && raw.length >= 4) || (raw.startsWith('__') && raw.endsWith('__') && raw.length >= 4)) {
-      nodes.push(
-        <strong key={`${keyPrefix}-b-${seq++}`}>
-          {renderInlineMarkdown(raw.slice(2, -2), findQuery, `${keyPrefix}-bi-${seq}`, depth + 1, inLink)}
-        </strong>,
-      );
-    } else if (raw.startsWith('~~') && raw.endsWith('~~') && raw.length >= 4) {
-      nodes.push(
-        <del key={`${keyPrefix}-d-${seq++}`}>
-          {renderInlineMarkdown(raw.slice(2, -2), findQuery, `${keyPrefix}-di-${seq}`, depth + 1, inLink)}
-        </del>,
-      );
-    } else if (raw.startsWith('==') && raw.endsWith('==') && raw.length >= 4) {
-      nodes.push(
-        <mark key={`${keyPrefix}-mk-${seq++}`} className="md-mark">
-          {renderInlineMarkdown(raw.slice(2, -2), findQuery, `${keyPrefix}-mki-${seq}`, depth + 1, inLink)}
-        </mark>,
-      );
-    } else if (raw.startsWith('[') && match[9] && match[10]) {
-      const label = match[9];
-      const href = match[10].replace(/^<(.+)>$/, '$1');
-      if (!inLink && (isSafeHref(href) || /^[a-z]:[\\/]/i.test(href))) {
+      case 'boldItalic':
         nodes.push(
-          <SessionLink key={`${keyPrefix}-a-${seq++}`} href={href}>
-            {renderInlineMarkdown(label, findQuery, `${keyPrefix}-ai-${seq}`, depth + 1, true)}
-          </SessionLink>,
+          <strong key={`${keyPrefix}-bi-${seq++}`}>
+            <em>{renderInlineMarkdown(value, findQuery, `${keyPrefix}-bii-${seq}`, depth + 1, inLink)}</em>
+          </strong>,
         );
-      } else {
+        break;
+      case 'bold':
         nodes.push(
-          <span key={`${keyPrefix}-as-${seq++}`}>
-            {renderInlineMarkdown(label, findQuery, `${keyPrefix}-asf-${seq}`, depth + 1, inLink)}
-          </span>,
+          <strong key={`${keyPrefix}-b-${seq++}`}>
+            {renderInlineMarkdown(value, findQuery, `${keyPrefix}-bi-${seq}`, depth + 1, inLink)}
+          </strong>,
         );
-      }
-    } else if (match[11]) {
-      const href = match[11];
-      const label = href.replace(/^mailto:/i, '');
-      if (!inLink && isSafeHref(href)) {
+        break;
+      case 'strike':
         nodes.push(
-          <SessionLink key={`${keyPrefix}-al-${seq++}`} href={href}>
-            {highlightFind(label, findQuery, `${keyPrefix}-alf-${seq}`)}
-          </SessionLink>,
+          <del key={`${keyPrefix}-d-${seq++}`}>
+            {renderInlineMarkdown(value, findQuery, `${keyPrefix}-di-${seq}`, depth + 1, inLink)}
+          </del>,
         );
-      } else {
-        nodes.push(<span key={`${keyPrefix}-als-${seq++}`}>{highlightFind(label, findQuery, `${keyPrefix}-alsf-${seq}`)}</span>);
-      }
-    } else if ((raw.startsWith('*') && raw.endsWith('*') && raw.length >= 3) || (raw.startsWith('_') && raw.endsWith('_') && raw.length >= 3)) {
-      nodes.push(
-        <em key={`${keyPrefix}-i-${seq++}`}>
-          {renderInlineMarkdown(raw.slice(1, -1), findQuery, `${keyPrefix}-ii-${seq}`, depth + 1, inLink)}
-        </em>,
-      );
-    } else if (/^https?:\/\//i.test(raw)) {
-      if (!inLink && isSafeHref(raw)) {
+        break;
+      case 'mark':
         nodes.push(
-          <SessionLink key={`${keyPrefix}-u-${seq++}`} href={raw}>
-            {highlightFind(raw, findQuery, `${keyPrefix}-uf-${seq}`)}
-          </SessionLink>,
+          <mark key={`${keyPrefix}-mk-${seq++}`} className="md-mark">
+            {renderInlineMarkdown(value, findQuery, `${keyPrefix}-mki-${seq}`, depth + 1, inLink)}
+          </mark>,
         );
-      } else {
-        nodes.push(<span key={`${keyPrefix}-us-${seq++}`}>{highlightFind(raw, findQuery, `${keyPrefix}-usf-${seq}`)}</span>);
+        break;
+      case 'link': {
+        const href = extra ?? '';
+        if (!inLink && (isSafeHref(href) || /^[a-z]:[\\/]/i.test(href))) {
+          nodes.push(
+            <SessionLink key={`${keyPrefix}-a-${seq++}`} href={href}>
+              {renderInlineMarkdown(value, findQuery, `${keyPrefix}-ai-${seq}`, depth + 1, true)}
+            </SessionLink>,
+          );
+        } else {
+          nodes.push(
+            <span key={`${keyPrefix}-as-${seq++}`}>
+              {renderInlineMarkdown(value, findQuery, `${keyPrefix}-asf-${seq}`, depth + 1, inLink)}
+            </span>,
+          );
+        }
+        break;
       }
-    } else {
-      nodes.push(<span key={`${keyPrefix}-r-${seq++}`}>{highlightFind(raw, findQuery, `${keyPrefix}-rf-${seq}`)}</span>);
+      case 'autolink': {
+        const href = extra ?? value;
+        if (!inLink && isSafeHref(href)) {
+          nodes.push(
+            <SessionLink key={`${keyPrefix}-al-${seq++}`} href={href}>
+              {highlightFind(value, findQuery, `${keyPrefix}-alf-${seq}`)}
+            </SessionLink>,
+          );
+        } else {
+          nodes.push(<span key={`${keyPrefix}-als-${seq++}`}>{highlightFind(value, findQuery, `${keyPrefix}-alsf-${seq}`)}</span>);
+        }
+        break;
+      }
+      case 'italic':
+        nodes.push(
+          <em key={`${keyPrefix}-i-${seq++}`}>
+            {renderInlineMarkdown(value, findQuery, `${keyPrefix}-ii-${seq}`, depth + 1, inLink)}
+          </em>,
+        );
+        break;
+      case 'url':
+        if (!inLink && isSafeHref(value)) {
+          nodes.push(
+            <SessionLink key={`${keyPrefix}-u-${seq++}`} href={value}>
+              {highlightFind(value, findQuery, `${keyPrefix}-uf-${seq}`)}
+            </SessionLink>,
+          );
+        } else {
+          nodes.push(<span key={`${keyPrefix}-us-${seq++}`}>{highlightFind(value, findQuery, `${keyPrefix}-usf-${seq}`)}</span>);
+        }
+        break;
+      case 'raw':
+        nodes.push(<span key={`${keyPrefix}-r-${seq++}`}>{highlightFind(value, findQuery, `${keyPrefix}-rf-${seq}`)}</span>);
+        break;
     }
-    lastIndex = regex.lastIndex;
-  }
-
-  if (lastIndex < text.length) {
-    const tail = text.slice(lastIndex);
-    const k = `${keyPrefix}-tail-${seq}`;
-    nodes.push(findQuery ? <span key={k}>{highlightFind(tail, findQuery, `${k}-f`)}</span> : tail);
-  }
+  });
   return nodes;
 }
 
@@ -536,14 +500,15 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
   if (detailsMatch && nestDepth < 2) {
     const innerRaw = (detailsMatch[1] ?? '').trim();
     const summaryHit = /^<summary>([\s\S]*?)<\/summary>\s*([\s\S]*)$/i.exec(innerRaw);
-    const summaryText = summaryHit ? summaryHit[1]!.trim() : (locale === 'en' ? 'Details' : '展开详情');
     const bodyMd = summaryHit ? summaryHit[2]!.trim() : innerRaw;
     const innerBlocks = bodyMd ? splitMarkdownBlocks(bodyMd) : [];
     const defaultOpen = /^<details\b[^>]*\bopen\b/i.test(trimmed);
     return (
       <details className="md-details" open={defaultOpen || undefined}>
         <summary className="md-details-summary">
-          {renderInlineMarkdown(summaryText, findQuery, `${blockKey}-ds`)}
+          {summaryHit
+            ? renderInlineMarkdown(summaryHit[1]!.trim(), findQuery, `${blockKey}-ds`)
+            : (locale === 'en' ? 'Details' : '展开详情')}
         </summary>
         {innerBlocks.length > 0 ? (
           <div className="md-details-body">
@@ -563,31 +528,13 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
     );
   }
 
-  const fenceStart = /^(`{3,}|~{3,})([^\n]*)\n?([\s\S]*)$/.exec(trimmed);
-  if (fenceStart) {
-    const marker = fenceStart[1]!;
-    const lang = fenceStart[2]?.trim() ?? '';
-    let body = fenceStart[3] ?? '';
-    const lastNl = body.lastIndexOf('\n');
-    const lastLine = (lastNl === -1 ? body : body.slice(lastNl + 1)).trim();
-    const fenceChar = marker[0] ?? '`';
-    let isValidClosingFence = lastLine.length >= marker.length;
-    if (isValidClosingFence) {
-      for (let i = 0; i < lastLine.length; i += 1) {
-        if (lastLine[i] !== fenceChar) {
-          isValidClosingFence = false;
-          break;
-        }
-      }
-    }
-    if (isValidClosingFence) {
-      body = lastNl === -1 ? '' : body.slice(0, lastNl);
-    }
+  const fenced = parseFencedCodeBlock(trimmed);
+  if (fenced) {
     return (
       <FencedCodeBlock
-        lang={lang}
-        code={body}
-        isStreaming={isStreaming && !isValidClosingFence}
+        lang={fenced.lang}
+        code={fenced.code}
+        isStreaming={isStreaming && !fenced.isValidClosingFence}
         findQuery={findQuery}
       />
     );

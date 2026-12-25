@@ -73,9 +73,11 @@ import {
   ToolGroupCard,
 } from '../src/components/TimelineToolGroupCard';
 import { FencedCodeBlock } from '../src/components/MarkdownCodeAndBlocks';
+import { MarkdownView } from '../src/components/MarkdownView';
 import { OsmatRemoteTimeline } from '../src/components/OsmatRemoteTimeline';
 import {
   buildTimelineFindIndex,
+  locateActiveFindMark,
   stepFindMatchIndex,
 } from '../src/utils/timelineFindIndex';
 import {
@@ -189,6 +191,119 @@ describe('@osmat/web timelineFindIndex pure match indexer', () => {
     const thinkingHidden = buildTimelineFindIndex(blocks, 'THINKING_REASONING_TOKEN', false);
     expect(thinkingHidden.totalCount).toBe(0);
     expect(thinkingHidden.matchingBlockIds.size).toBe(0);
+  });
+
+  it('matches rendered Markdown <mark> counts 1:1 across links, formatting markers, code, lists, tables, and repeated matches', () => {
+    const countRenderedMarks = (content: string, query: string): number => {
+      const html = renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'en', setLocale: () => {} },
+          createElement(MarkdownView, { content, findQuery: query, keyPrefix: 'md-parity' }),
+        ),
+      );
+      return (html.match(/<mark class="chat-find-mark">/g) ?? []).length;
+    };
+
+    const cases: Array<{ name: string; content: string; query: string; expected: number }> = [
+      {
+        name: 'link href ignored while trailing visible text matches',
+        content: '[Read the docs](https://example.test/needle) needle',
+        query: 'needle',
+        expected: 1,
+      },
+      {
+        name: 'URL-only match in Markdown link produces zero visible matches',
+        content: '[Read the docs](https://example.test/needle)',
+        query: 'needle',
+        expected: 0,
+      },
+      {
+        name: 'repeated matches across link label, bold, italic, inline code, and plain text',
+        content: '[needle](https://example.test/needle) **needle** *needle* `needle` needle',
+        query: 'needle',
+        expected: 5,
+      },
+      {
+        name: 'formatting syntax tokens do not inflate count',
+        content: '**bold** and ~~strike~~ and ==mark==',
+        query: '**',
+        expected: 0,
+      },
+      {
+        name: 'cross-boundary formatting split matches renderer segmentation',
+        content: '**foo**bar',
+        query: 'foobar',
+        expected: 0,
+      },
+      {
+        name: 'image alt/src, math, hr, and HTML comments are excluded while heading/list/table/code are counted',
+        content: [
+          '<!-- needle -->',
+          '## Heading needle',
+          '',
+          '![needle](https://example.test/needle.png) $needle$ needle',
+          '',
+          '---',
+          '',
+          '- first needle',
+          '  - nested **needle**',
+          '',
+          '| Col | Value |',
+          '| --- | --- |',
+          '| [link](https://example.test/needle) | needle |',
+          '',
+          '```ts',
+          'const x = "needle";',
+          '```',
+        ].join('\n'),
+        query: 'needle',
+        expected: 6,
+      },
+    ];
+
+    for (const tc of cases) {
+      const entry: SessionTreeEntry = {
+        id: 'md-entry',
+        parentId: null,
+        timestamp: '2026-12-25T00:00:00Z',
+        kind: 'assistant',
+        harnessMode: 'auto',
+        content: tc.content,
+      };
+      const blocks = buildTimelineBlocks([entry], false, true);
+      const index = buildTimelineFindIndex(blocks, tc.query, true);
+      const renderedMarks = countRenderedMarks(tc.content, tc.query);
+      expect(renderedMarks, tc.name).toBe(tc.expected);
+      expect(index.totalCount, tc.name).toBe(renderedMarks);
+      expect(index.matches.map((m) => m.localOccurrenceIndex), tc.name).toEqual(
+        Array.from({ length: tc.expected }, (_, i) => i),
+      );
+    }
+
+    // Strict locateActiveFindMark resolves each occurrence without clamping out-of-range indices
+    const mark0 = { id: 'm0', closest: () => null } as unknown as HTMLElement;
+    const mark1 = { id: 'm1', closest: () => null } as unknown as HTMLElement;
+    const container = {
+      querySelectorAll: () => [mark0, mark1],
+    } as unknown as HTMLElement;
+    const root = {
+      querySelector: () => container,
+    } as unknown as HTMLElement;
+
+    const repeatedEntry: SessionTreeEntry = {
+      id: 'a-repeat',
+      parentId: null,
+      timestamp: '2026-12-25T00:00:00Z',
+      kind: 'assistant',
+      harnessMode: 'auto',
+      content: '[Read](https://example.test/needle) needle and **needle**',
+    };
+    const repeatedIndex = buildTimelineFindIndex(buildTimelineBlocks([repeatedEntry], false, true), 'needle', true);
+    expect(repeatedIndex.totalCount).toBe(2);
+    expect(locateActiveFindMark(root, repeatedIndex.matches[0]!)).toBe(mark0);
+    expect(locateActiveFindMark(root, repeatedIndex.matches[1]!)).toBe(mark1);
+    expect(locateActiveFindMark(root, { ...repeatedIndex.matches[1]!, localOccurrenceIndex: 2 })).toBeNull();
   });
 });
 

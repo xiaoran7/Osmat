@@ -266,7 +266,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
       if (cancelled) return;
       const root = timelineRef.current;
       if (!root) return;
-      const mark = locateActiveFindMark(root, activeFindMatch, !allowRetry);
+      const mark = locateActiveFindMark(root, activeFindMatch);
       if (!mark) {
         if (allowRetry && typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
           rafId = window.requestAnimationFrame(() => applyActiveMark(false));

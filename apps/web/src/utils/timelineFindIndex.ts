@@ -5,6 +5,7 @@
  */
 import type { MergedToolItem, TimelineBlock } from '../components/TimelineToolGroupCard';
 import { toolPreview } from '../components/ToolActivitySummary';
+import { visitMarkdownHighlightSegments } from '../components/markdownInlineParser';
 
 export interface TimelineFindMatch {
   blockId: string;
@@ -47,6 +48,15 @@ export function countCaseInsensitiveOccurrences(text: string, lowerQuery: string
     count += 1;
     pos = found + step;
   }
+  return count;
+}
+
+export function countMarkdownOccurrences(markdown: string, lowerQuery: string): number {
+  if (!markdown || !lowerQuery) return 0;
+  let count = 0;
+  visitMarkdownHighlightSegments(markdown, (segment) => {
+    count += countCaseInsensitiveOccurrences(segment, lowerQuery);
+  });
   return count;
 }
 
@@ -113,7 +123,7 @@ export function buildTimelineFindIndex(
       const entryId = block.items[0]?.id ?? block.id;
       if (showReasoning && block.thinkingSegments && block.thinkingSegments.length > 0) {
         const joinedThinking = block.thinkingSegments.map((s) => s.trim()).filter(Boolean).join('\n\n---\n\n');
-        pushMatches(countCaseInsensitiveOccurrences(joinedThinking, lowerQuery), {
+        pushMatches(countMarkdownOccurrences(joinedThinking, lowerQuery), {
           blockId: block.id,
           blockIndex,
           blockKind: 'tool_group',
@@ -136,23 +146,16 @@ export function buildTimelineFindIndex(
     }
 
     const entry = block.entry;
-    if (entry.kind === 'system_delta' || entry.kind === 'mode_handoff' || entry.kind === 'context_edit') {
+    if (
+      entry.kind === 'system_delta' ||
+      entry.kind === 'mode_handoff' ||
+      entry.kind === 'context_edit' ||
+      entry.kind === 'compaction'
+    ) {
       continue;
     }
 
     if (entry.kind === 'user') {
-      const text = entry.content ?? '';
-      pushMatches(countCaseInsensitiveOccurrences(text, lowerQuery), {
-        blockId: entry.id,
-        blockIndex,
-        blockKind: 'entry',
-        entryId: entry.id,
-        inThinking: false,
-      });
-      continue;
-    }
-
-    if (entry.kind === 'compaction') {
       const text = entry.content ?? '';
       pushMatches(countCaseInsensitiveOccurrences(text, lowerQuery), {
         blockId: entry.id,
@@ -171,7 +174,7 @@ export function buildTimelineFindIndex(
     }
 
     if (showInlineThinking && entry.thinking) {
-      pushMatches(countCaseInsensitiveOccurrences(entry.thinking.trim(), lowerQuery), {
+      pushMatches(countMarkdownOccurrences(entry.thinking.trim(), lowerQuery), {
         blockId: entry.id,
         blockIndex,
         blockKind: 'entry',
@@ -181,7 +184,7 @@ export function buildTimelineFindIndex(
     }
 
     if (bodyText.trim()) {
-      pushMatches(countCaseInsensitiveOccurrences(bodyText, lowerQuery), {
+      pushMatches(countMarkdownOccurrences(bodyText, lowerQuery), {
         blockId: entry.id,
         blockIndex,
         blockKind: 'entry',
@@ -215,7 +218,6 @@ function escapeAttr(value: string): string {
 export function locateActiveFindMark(
   root: HTMLElement,
   match: TimelineFindMatch,
-  allowClamp = true,
 ): HTMLElement | null {
   let container: HTMLElement | null = null;
   if (match.toolItemId) {
@@ -235,10 +237,8 @@ export function locateActiveFindMark(
   if (!match.toolItemId && !match.inThinking && match.blockKind === 'entry') {
     marks = marks.filter((m) => !m.closest('.ah-thinking-accordion'));
   }
-  if (marks.length === 0) return null;
-  if (!allowClamp && match.localOccurrenceIndex >= marks.length) return null;
-  const idx = Math.max(0, Math.min(match.localOccurrenceIndex, marks.length - 1));
-  return marks[idx] ?? marks[0] ?? null;
+  if (match.localOccurrenceIndex < 0 || match.localOccurrenceIndex >= marks.length) return null;
+  return marks[match.localOccurrenceIndex] ?? null;
 }
 
 export function resolveMatchAnchorMessageId(match: TimelineFindMatch): string {
