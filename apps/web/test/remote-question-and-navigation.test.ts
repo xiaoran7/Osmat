@@ -69,7 +69,7 @@ it.each([
   ['accepted', true, true, 'confirmed'],
 ] as const)('requires explicit delivery on HTTP, SSE and replay (%s, %s)', async (status, sent, delivered, expectedOutcome) => {
   const { state, params, actions, stream } = setup();
-  const receipt = { status, result: { question_id: 'same', response_sent: sent, turn: { id: 't' } } };
+  const receipt = { status, result: { question_id: 'same', response_sent: sent, host_generation: 'gen', turn: { id: 't' } } };
   vi.stubGlobal('fetch', async () => Response.json({ receipt }));
   const questions = () => Object.values(state.questions).map(q => q.runnerId).sort();
   expect(await actions.answerQuestion(question, 'answer', 'b')).toBe(expectedOutcome);
@@ -94,7 +94,11 @@ it('keeps ambiguous Runner receipts pending and scopes native resolution to a si
   const receipt = { status: 'accepted', result: { question_id: 'same', response_sent: true } };
   stream('a', { receipt });
   expect(Object.keys(state.questions)).toHaveLength(3);
+  // Unfenced receipt omitting host_generation/turn_id fails closed against fenced questions.
   stream('a', { receipt: { ...receipt, hub_session_id: 'hub' } });
+  expect(Object.values(state.questions)).toHaveLength(3);
+  // Confirmed generation + turn fences resolve only the matching session.
+  stream('a', { receipt: { ...receipt, hub_session_id: 'hub', host_generation: 'gen', turn_id: 't' } });
   expect(Object.values(state.questions)).toHaveLength(2);
   stream('a', { event: { kind: 'question_resolved', hub_session_id: 'other', question_id: 'same' } });
   expect(Object.values(state.questions)).toMatchObject([{ runnerId: 'b' }]);

@@ -16,6 +16,12 @@ import {
   type LocalMcpToolDescriptor,
 } from './mcp-client.js';
 import { evictMcpServerFromPool } from './mcp-pool.js';
+import {
+  approveProjectMcpConfig,
+  isProjectMcpApproved,
+  isSameCanonicalPath,
+  revokeProjectMcpConfig,
+} from './mcp-trust.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { writeAtomicUtf8Sync } from './product-store-io.js';
 
@@ -71,7 +77,7 @@ export interface LocalMcpServerStatus {
   scope: LocalMcpScope;
   source: LocalMcpConfigSource;
   transport: 'stdio' | 'http';
-  status: 'connected' | 'failed' | 'disabled';
+  status: 'connected' | 'failed' | 'disabled' | 'unapproved';
   toolCount: number;
   tools: Array<{ name: string; description: string }>;
   error: string | null;
@@ -382,9 +388,17 @@ export function readLocalMcpConfigFile(
   };
 }
 
+interface InactiveConfigEntry {
+  name: string;
+  scope: LocalMcpScope;
+  source: LocalMcpConfigSource;
+  transport: 'stdio' | 'http';
+}
+
 interface ParsedConfigInventory {
   enabled: LocalMcpServerConfig[];
-  disabled: Array<{ name: string; scope: LocalMcpScope; source: LocalMcpConfigSource; transport: 'stdio' | 'http' }>;
+  unapproved: InactiveConfigEntry[];
+  disabled: InactiveConfigEntry[];
   configPaths: { global: string; workspace: string | null };
   configErrors: LocalMcpConfigError[];
 }
@@ -393,7 +407,14 @@ function collectConfigErrorsAndDisabled(options: LocalMcpManagementOptions): Par
   const globalPath = resolveGlobalMcpConfigPath(options.osmatHomeDir);
   const workspacePath = resolveWorkspaceMcpConfigPath(options.workspaceRoot);
   const configErrors: LocalMcpConfigError[] = [];
-  const disabledMap = new Map<string, { name: string; scope: LocalMcpScope; source: LocalMcpConfigSource; transport: 'stdio' | 'http' }>();
+  const disabledMap = new Map<string, InactiveConfigEntry>();
+  const unapprovedMap = new Map<string, InactiveConfigEntry>();
+  const hasDistinctWorkspaceFile = Boolean(
+    workspacePath && !isSameCanonicalPath(workspacePath, globalPath) && existsSync(workspacePath),
+  );
+  const workspaceApproved = hasDistinctWorkspaceFile
+    ? isProjectMcpApproved(options.workspaceRoot, options.osmatHomeDir)
+    : true;
 
   const inspectFile = (scope: LocalMcpScope, filePath: string | null, source: LocalMcpConfigSource) => {
     if (!filePath || !existsSync(filePath)) return;
@@ -436,10 +457,18 @@ function collectConfigErrorsAndDisabled(options: LocalMcpManagementOptions): Par
     for (const [rawName, val] of Object.entries(serverMap)) {
       const name = rawName.trim();
       if (!name || !isPlainRecord(val)) continue;
+      const isHttp = typeof val.url === 'string' && /^https?:\/\//i.test(val.url.trim());
+      const hasCommand = typeof val.command === 'string' && Boolean(val.command.trim());
+      const transport: 'stdio' | 'http' = isHttp ? 'http' : 'stdio';
       if (val.disabled === true || val.enabled === false) {
-        const transport: 'stdio' | 'http' = typeof val.url === 'string' && /^https?:\/\//i.test(val.url.trim()) ? 'http' : 'stdio';
-        disabledMap.set(name, { name, scope, source, transport });
-      } else {
+        if (source !== 'project' || !disabledMap.has(name)) {
+          disabledMap.set(name, { name, scope, source, transport });
+        }
+      } else if (source === 'project' && !workspaceApproved) {
+        if ((hasCommand || isHttp) && !disabledMap.has(name)) {
+          unapprovedMap.set(name, { name, scope, source, transport });
+        }
+      } else if (source !== 'project' || !disabledMap.has(name)) {
         disabledMap.delete(name);
       }
     }
@@ -447,7 +476,7 @@ function collectConfigErrorsAndDisabled(options: LocalMcpManagementOptions): Par
 
   const globalSource: LocalMcpConfigSource = (process.env.OSMAT_MCP_CONFIG ?? '').trim() ? 'env' : 'home';
   inspectFile('global', globalPath, globalSource);
-  if (workspacePath && resolve(workspacePath) !== resolve(globalPath)) {
+  if (hasDistinctWorkspaceFile) {
     inspectFile('workspace', workspacePath, 'project');
   }
 
@@ -456,13 +485,15 @@ function collectConfigErrorsAndDisabled(options: LocalMcpManagementOptions): Par
     workspaceRoot: options.workspaceRoot,
   });
 
-  // Remove any server that is active in enabled from disabledMap
+  // Remove any server that is active in enabled from disabledMap and unapprovedMap
   for (const srv of enabled) {
     disabledMap.delete(srv.name);
+    unapprovedMap.delete(srv.name);
   }
 
   return {
     enabled,
+    unapproved: Array.from(unapprovedMap.values()),
     disabled: Array.from(disabledMap.values()),
     configPaths: { global: globalPath, workspace: workspacePath },
     configErrors,
@@ -537,6 +568,17 @@ export async function probeLocalMcpServersStatus(
   const inventory = collectConfigErrorsAndDisabled(options);
   const probed = await Promise.all(inventory.enabled.map((cfg) => probeSingleServer(cfg, options)));
   const checkedAt = new Date().toISOString();
+  const unapprovedStatuses: LocalMcpServerStatus[] = inventory.unapproved.map((item) => ({
+    name: item.name,
+    scope: item.scope,
+    source: item.source,
+    transport: item.transport,
+    status: 'unapproved',
+    toolCount: 0,
+    tools: [],
+    error: null,
+    checkedAt,
+  }));
   const disabledStatuses: LocalMcpServerStatus[] = inventory.disabled.map((item) => ({
     name: item.name,
     scope: item.scope,
@@ -550,7 +592,7 @@ export async function probeLocalMcpServersStatus(
   }));
 
   return {
-    servers: [...probed, ...disabledStatuses],
+    servers: [...probed, ...unapprovedStatuses, ...disabledStatuses],
     configPaths: inventory.configPaths,
     configErrors: inventory.configErrors,
     checkedAt,
@@ -568,6 +610,14 @@ export async function reconnectLocalMcpServer(
   const inventory = collectConfigErrorsAndDisabled(options);
   const target = inventory.enabled.find((s) => s.name === trimmed);
   if (!target) {
+    if (inventory.unapproved.some((s) => s.name === trimmed)) {
+      return {
+        ok: false,
+        error: 'workspace_mcp_unapproved',
+        message: `Workspace MCP server "${trimmed}" requires explicit trust approval before running.`,
+        status: 403,
+      };
+    }
     const isDisabled = inventory.disabled.some((s) => s.name === trimmed);
     if (isDisabled) {
       return {
@@ -589,6 +639,43 @@ export async function reconnectLocalMcpServer(
   evictMcpServerFromPool(target);
   const refreshed = await probeSingleServer(target, options);
   return { ok: true, server: refreshed };
+}
+
+export async function trustWorkspaceLocalMcpConfig(
+  approved: boolean,
+  options: LocalMcpManagementOptions = {},
+): Promise<
+  | ({ ok: true; approved: boolean; sha256: string | null } & LocalMcpStatusSnapshot)
+  | { ok: false; error: string; message: string; status: number }
+> {
+  const wsRoot = options.workspaceRoot?.trim();
+  if (!wsRoot) {
+    return {
+      ok: false,
+      error: 'workspace_unavailable',
+      message: 'No active workspace directory is available.',
+      status: 400,
+    };
+  }
+  if (approved) {
+    const res = approveProjectMcpConfig(wsRoot, options.osmatHomeDir);
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: res.error,
+        message:
+          res.error === 'project_mcp_config_missing'
+            ? 'Workspace .Osmat/mcp.json does not exist.'
+            : 'Workspace directory is unavailable.',
+        status: res.error === 'project_mcp_config_missing' ? 404 : 400,
+      };
+    }
+    const snapshot = await probeLocalMcpServersStatus(options);
+    return { ok: true, approved: true, sha256: res.sha256, ...snapshot };
+  }
+  revokeProjectMcpConfig(wsRoot, options.osmatHomeDir);
+  const snapshot = await probeLocalMcpServersStatus(options);
+  return { ok: true, approved: false, sha256: null, ...snapshot };
 }
 
 export async function saveLocalMcpConfigAndReload(
@@ -622,6 +709,9 @@ export async function saveLocalMcpConfigAndReload(
 
   mkdirSync(dirname(targetPath), { recursive: true });
   writeAtomicUtf8Sync(targetPath, validation.normalizedJson, false);
+  if (scope === 'workspace' && options.workspaceRoot?.trim()) {
+    approveProjectMcpConfig(options.workspaceRoot, options.osmatHomeDir);
+  }
 
   const snapshot = await probeLocalMcpServersStatus(options);
   return {

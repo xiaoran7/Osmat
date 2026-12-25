@@ -14,14 +14,18 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
+import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.Collections
@@ -495,6 +499,169 @@ class AgentHubProxyHardeningTest {
             assertEquals(0, switchClient.activeSseStreamCount())
         } finally {
             workerPool.shutdownNow()
+            upstream.stop(0)
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    private class FakeHttpConn(
+        url: URL,
+        private val statusCode: Int,
+        private val body: String = "",
+        private val respContentType: String? = "application/json; charset=utf-8",
+    ) : HttpURLConnection(url) {
+        val capturedHeaders = mutableMapOf<String, String>()
+        var disconnected = false
+
+        override fun setRequestProperty(key: String, value: String) {
+            capturedHeaders[key] = value
+            super.setRequestProperty(key, value)
+        }
+
+        override fun connect() {}
+        override fun disconnect() { disconnected = true }
+        override fun usingProxy(): Boolean = false
+        override fun getResponseCode(): Int = statusCode
+        override fun getContentType(): String? = respContentType
+        override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+        override fun getInputStream(): InputStream = ByteArrayInputStream(body.toByteArray(StandardCharsets.UTF_8))
+        override fun getErrorStream(): InputStream = ByteArrayInputStream(body.toByteArray(StandardCharsets.UTF_8))
+    }
+
+    @Test
+    fun eofStatusBelow100RetriesIdempotentGetWithConnectionCloseAndMapsNonRetryableCallsTo502() {
+        val tempRoot = Files.createTempDirectory("osmat-ah-eof-").toFile()
+        try {
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(tempRoot, "store"))
+            store.saveAgentHubConfig(baseUrl = "http://127.0.0.1:4200", token = "ah-tok")
+
+            // 1. Idempotent GET: attempt 1 returns -1 (stale keep-alive EOF), attempt 2 sets Connection: close and succeeds
+            val getConns = mutableListOf<FakeHttpConn>()
+            val getClient = AgentHubGatewayClient(store, json) { url ->
+                val idx = getConns.size
+                val conn = if (idx == 0) {
+                    FakeHttpConn(URI(url).toURL(), statusCode = -1)
+                } else {
+                    FakeHttpConn(URI(url).toURL(), statusCode = 200, body = """{"ok":true,"runners":[]}""")
+                }
+                getConns.add(conn)
+                conn
+            }
+            val getRes = getClient.proxyJson("GET", "/v3/remote/sessions", null)
+            assertTrue("Idempotent GET should recover after EOF retry", getRes.ok)
+            assertEquals(200, getRes.status)
+            assertEquals(2, getConns.size)
+            assertTrue("First EOF connection must be disconnected", getConns[0].disconnected)
+            assertEquals("close", getConns[1].capturedHeaders["Connection"])
+
+            // 2. Non-retryable POST, login, and proxySseStream with -1 -> structured HTTP 502 (never -1)
+            val eofAttempts = AtomicInteger(0)
+            val eofClient = AgentHubGatewayClient(store, json) { url ->
+                eofAttempts.incrementAndGet()
+                FakeHttpConn(URI(url).toURL(), statusCode = -1)
+            }
+            val postRes = eofClient.proxyJson("POST", "/v3/remote/runners/pc-1/commands", """{"action":"interrupt"}""")
+            assertFalse(postRes.ok)
+            assertEquals(502, postRes.status)
+            assertEquals(1, eofAttempts.get())
+            assertEquals("AGENTHUB_UNREACHABLE", json.parseToJsonElement(postRes.bodyJson).jsonObject["error"]?.jsonPrimitive?.content)
+
+            val loginRes = eofClient.login(email = "tanner@example.com", password = "pw")
+            assertFalse(loginRes.ok)
+            assertEquals(502, loginRes.status)
+            assertEquals("AGENTHUB_UNREACHABLE", json.parseToJsonElement(loginRes.bodyJson).jsonObject["error"]?.jsonPrimitive?.content)
+
+            val sseOut = ByteArrayOutputStream()
+            eofClient.proxySseStream("", null, sseOut, "127.0.0.1", 4391)
+            val sseResp = sseOut.toString(StandardCharsets.UTF_8.name())
+            assertTrue("Expected HTTP 502 on SSE EOF, got: $sseResp", sseResp.startsWith("HTTP/1.1 502 "))
+            assertFalse("Must never emit HTTP/1.1 -1", sseResp.contains("HTTP/1.1 -1"))
+            val sseJson = json.parseToJsonElement(sseResp.substringAfter("\r\n\r\n")).jsonObject
+            assertEquals("AGENTHUB_UPSTREAM_UNREACHABLE", sseJson["error"]?.jsonPrimitive?.content)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun loopbackLoginForwardsSanitizedRetryAfterAndConfigSaveClearsCfClientIdOnOriginSwitch() {
+        val tempRoot = Files.createTempDirectory("osmat-ah-login-ra-").toFile()
+        val statusToSend = AtomicInteger(429)
+        var retryAfterToSend = "45"
+        val upstream = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            upstream.createContext("/v1/auth/login") { ex ->
+                val body = """{"ok":false,"error":"rate_limited"}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json; charset=utf-8")
+                ex.responseHeaders.add("Retry-After", retryAfterToSend)
+                ex.sendResponseHeaders(statusToSend.get(), body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            upstream.start()
+
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(tempRoot, "store"))
+            val upstreamUrl = "http://127.0.0.1:${upstream.address.port}"
+            store.saveAgentHubConfig(baseUrl = upstreamUrl, token = "ah-tok")
+
+            LoopbackControlServer(
+                requestedPort = 0,
+                configStore = store,
+                posixShell = EmbeddedPosixShell(workspaceRoot = File(tempRoot, "ws")),
+            ).use { server ->
+                server.start()
+
+                for ((code, ra) in listOf(429 to "45", 503 to "120")) {
+                    statusToSend.set(code)
+                    retryAfterToSend = ra
+                    val conn = (URI("${server.baseUrl}/v1/agenthub/login").toURL().openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    }
+                    conn.outputStream.use {
+                        it.write("""{"baseUrl":"$upstreamUrl","email":"tanner@example.com","password":"pw"}""".toByteArray(StandardCharsets.UTF_8))
+                    }
+                    assertEquals(code, conn.responseCode)
+                    assertEquals(ra, conn.getHeaderField("Retry-After"))
+                    conn.disconnect()
+                }
+            }
+
+            // AgentHubConfigSupport: origin switch without replacement clears both cfClientId & cfClientSecret
+            val initial = store.saveAgentHubConfig(
+                baseUrl = "https://hub-a.example.com",
+                token = "tok-a",
+                cfClientId = "cf-id-a",
+                cfClientSecret = "cf-sec-a",
+            )
+            assertEquals("cf-id-a", initial.cfClientId)
+            assertEquals("cf-sec-a", initial.cfClientSecret)
+
+            val switched = store.saveAgentHubConfig(baseUrl = "https://hub-b.example.com", token = "tok-b")
+            assertEquals("", switched.cfClientId)
+            assertEquals("", switched.cfClientSecret)
+
+            // Origin switch with replacement credentials writes the new CF pair
+            val replaced = store.saveAgentHubConfig(
+                baseUrl = "https://hub-c.example.com",
+                token = "tok-c",
+                cfClientId = "cf-id-c",
+                cfClientSecret = "cf-sec-c",
+            )
+            assertEquals("cf-id-c", replaced.cfClientId)
+            assertEquals("cf-sec-c", replaced.cfClientSecret)
+
+            // clearCfSecret clears both cfClientId and cfClientSecret
+            val cleared = store.saveAgentHubConfig(clearCfSecret = true)
+            assertEquals("", cleared.cfClientId)
+            assertEquals("", cleared.cfClientSecret)
+
+            // Blank cfClientId removes KEY_CF_ID instead of persisting whitespace
+            store.saveAgentHubConfig(cfClientId = "cf-id-temp", cfClientSecret = "cf-sec-temp")
+            val blankCleared = store.saveAgentHubConfig(cfClientId = "   ")
+            assertEquals("", blankCleared.cfClientId)
+            assertEquals("cf-sec-temp", blankCleared.cfClientSecret)
+        } finally {
             upstream.stop(0)
             tempRoot.deleteRecursively()
         }

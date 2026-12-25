@@ -6,6 +6,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { BoardError, BoardService } from './board-service.js';
 import type { ExtraToolRuntime } from './dovet-agent-tools.js';
 import { executeHeadlessRun, unattendedPolicy } from './headless-run.js';
+import { formatCollabIsolationError, type CollabToolRestriction } from './routes-collab.js';
 import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
 import type { OsmatHubStore } from './store.js';
@@ -58,7 +59,10 @@ export async function handleBoardRoute(
   return true;
 }
 
-export function buildBoardToolsRuntime(service: BoardService | undefined, defaults: { workspacePath?: string; modelId?: string } = {}): ExtraToolRuntime | null {
+export function buildBoardToolsRuntime(
+  service: BoardService | undefined,
+  defaults: { workspacePath?: string; modelId?: string; collabRestriction?: CollabToolRestriction } = {},
+): ExtraToolRuntime | null {
   if (!service) return null;
   return {
     runtimeId: 'board',
@@ -89,6 +93,9 @@ export function buildBoardToolsRuntime(service: BoardService | undefined, defaul
       const { action, id: rawId, cards, title, body, text } = call.input;
       const id = typeof rawId === 'string' ? rawId : '';
       try {
+        if (action !== 'list' && defaults.collabRestriction) {
+          throw new BoardError(formatCollabIsolationError('board', String(action), defaults.collabRestriction));
+        }
         let result: Record<string, unknown>;
         if (action === 'list') result = { ...service.get() };
         else if (action === 'add') {

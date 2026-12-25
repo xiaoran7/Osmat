@@ -115,47 +115,52 @@ export async function runIsolatedDelegatedSubagent(
     checkpoint.checkpointId = remapped.checkpointId;
   };
 
-  const subRes = await runLoop({
-    ...parentOptions,
-    model: modelOverride ?? parentOptions.model,
-    prompt: subPrompt,
-    images: undefined,
-    sessionId: childSessionId,
-    runId: undefined,
-    priorEntries: [],
-    activeLeafId: null,
-    initialTodos: [],
-    initialMemory: undefined,
-    memoryStore: undefined,
-    onMemoryMutated: undefined,
-    codemodeRunner: undefined,
-    coordinationContext: undefined,
-    extraTools: undefined,
-    extraToolExecutor: undefined,
-    maxTurns: Math.min(10, Math.max(4, Math.floor(maxTurns / 2))),
-    subagentDepth: subagentDepth + 1,
-    readonlySubagent: readonly,
-    sessionAllowedTools: Array.from(sessionAllowedTools),
-    onAllowToolInSession: (toolName) => {
-      if (sessionAllowedTools.has(toolName)) return;
-      sessionAllowedTools.add(toolName);
-      parentOptions.onAllowToolInSession?.(toolName);
-    },
-    promptCache: new SessionPromptCache(),
-    hostHandlers: isolatedHandlers,
-    drainSteerMessages: undefined,
-    onTodoUpdate: undefined,
-    onSkillMutated: undefined,
-    startInstruction: `You are a delegated child specialist (${role}, access=${readonly ? 'readonly' : 'readwrite'}). Complete the subtask thoroughly and return a concise, verified report with concrete file paths and facts.`,
-    onEntry: undefined,
-    onStreamDelta: undefined,
-    onCheckpointCreated: undefined,
-    onLoopEvent: event => {
-      if (event.type === 'checkpoint_created') {
-        parentOptions.onLoopEvent?.({ ...event, sessionId: parentOptions.sessionId, checkpoint: parentCheckpoint(event.checkpoint) });
-      }
-    },
-  });
+  let subRes: LiveAgentLoopResult;
+  try {
+    subRes = await runLoop({
+      ...parentOptions,
+      model: modelOverride ?? parentOptions.model,
+      prompt: subPrompt,
+      images: undefined,
+      sessionId: childSessionId,
+      runId: undefined,
+      priorEntries: [],
+      activeLeafId: null,
+      initialTodos: [],
+      initialMemory: undefined,
+      memoryStore: undefined,
+      onMemoryMutated: undefined,
+      codemodeRunner: undefined,
+      coordinationContext: undefined,
+      extraTools: undefined,
+      extraToolExecutor: undefined,
+      maxTurns: Math.min(10, Math.max(4, Math.floor(maxTurns / 2))),
+      subagentDepth: subagentDepth + 1,
+      readonlySubagent: readonly,
+      sessionAllowedTools: Array.from(sessionAllowedTools),
+      onAllowToolInSession: (toolName) => {
+        if (sessionAllowedTools.has(toolName)) return;
+        sessionAllowedTools.add(toolName);
+        parentOptions.onAllowToolInSession?.(toolName);
+      },
+      promptCache: new SessionPromptCache(),
+      hostHandlers: isolatedHandlers,
+      drainSteerMessages: undefined,
+      onTodoUpdate: undefined,
+      onSkillMutated: undefined,
+      startInstruction: `You are a delegated child specialist (${role}, access=${readonly ? 'readonly' : 'readwrite'}). Complete the subtask thoroughly and return a concise, verified report with concrete file paths and facts.`,
+      onEntry: undefined,
+      onStreamDelta: undefined,
+      onCheckpointCreated: undefined,
+      onLoopEvent: event => {
+        if (event.type === 'checkpoint_created') {
+          parentOptions.onLoopEvent?.({ ...event, sessionId: parentOptions.sessionId, checkpoint: parentCheckpoint(event.checkpoint) });
+        }
+      },
+    });
+  } catch (error) {
+    return failedSubagent(error);
+  }
 
   const ok = subRes.ok && !subRes.pausedForApproval;
   const lastReply = [...subRes.entries].reverse().find((e) => e.kind === 'assistant' && e.content)?.content ?? '';
@@ -283,7 +288,7 @@ export async function executeLiveOmoDagPrelude(params: {
         maxTurns: 8,
         modelOverride: workerModel,
         runLoop,
-      }).catch(failedSubagent);
+      });
       if (out.subResult) {
         accumulateUsage(totalUsage, out.subResult.totalUsage);
       }
@@ -420,7 +425,7 @@ export function planConcurrentReadonlySubagents(params: PrefetchGuardParams & {
         subagentDepth,
         maxTurns: params.maxTurns,
         runLoop: params.runLoop,
-      }).catch(failedSubagent),
+      }),
     });
   }
 }
@@ -480,20 +485,24 @@ export async function executeDelegatedSubagentForLoop(params: {
 }): Promise<{ outcome: PrefetchedSubagentOutcome; pauseForApproval?: { code: string; reason: string } }> {
   const { call, callIdx, prefetchedSub, consumedSubagentIndices } = params;
   if (prefetchedSub) consumedSubagentIndices.add(callIdx);
-  const outcome = prefetchedSub
-    ? await prefetchedSub.promise
-    : await runIsolatedDelegatedSubagent({
-        call,
-        parentOptions: params.parentOptions,
-        parentHostHandlers: params.parentHostHandlers,
-        sessionAllowedTools: params.sessionAllowedTools,
-        subagentDepth: params.subagentDepth,
-        maxTurns: params.maxTurns,
-        runLoop: params.runLoop,
-      });
-  if (call.input.readonly === false) {
-    params.lastKnownContentByPath.clear();
-    params.readTokensByPath.clear();
+  let outcome: PrefetchedSubagentOutcome;
+  try {
+    outcome = prefetchedSub
+      ? await prefetchedSub.promise
+      : await runIsolatedDelegatedSubagent({
+          call,
+          parentOptions: params.parentOptions,
+          parentHostHandlers: params.parentHostHandlers,
+          sessionAllowedTools: params.sessionAllowedTools,
+          subagentDepth: params.subagentDepth,
+          maxTurns: params.maxTurns,
+          runLoop: params.runLoop,
+        });
+  } finally {
+    if (call.input.readonly === false) {
+      params.lastKnownContentByPath.clear();
+      params.readTokensByPath.clear();
+    }
   }
   let pauseForApproval: { code: string; reason: string } | undefined;
   const child = outcome.subResult;
