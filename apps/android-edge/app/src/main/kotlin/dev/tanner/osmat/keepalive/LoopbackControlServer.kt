@@ -563,8 +563,9 @@ class LoopbackControlServer(
             }
             try {
                 output.write(headerText.toByteArray(StandardCharsets.UTF_8))
-                var lastSentSeq = afterSeq
-                for (missed in streamHub.eventsAfter(afterSeq)) {
+                val replay = streamHub.replayAfter(afterSeq)
+                var lastSentSeq = replay.effectiveAfterSeq
+                for (missed in replay.frames) {
                     output.write(missed.sseWireBytes)
                     if (missed.seq > lastSentSeq) lastSentSeq = missed.seq
                 }

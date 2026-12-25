@@ -49,7 +49,7 @@ export function useComposerAutocompleteController(params: {
   nativeCommands?: ReadonlyArray<NativeSlashCommand>;
   disableFileMention?: boolean;
   isCurrentSessionRunning: boolean;
-  store: Pick<OsmatProductStore, 'skills' | 'checkpoints' | 'listWorkspaceTree' | 'setComposerText' | 'openWelcome' | 'openContextSidebar' | 'pushToast' | 'sendPrompt'> & Partial<Pick<OsmatProductStore, 'connectionMode'>>;
+  store: Pick<OsmatProductStore, 'skills' | 'checkpoints' | 'listWorkspaceTree' | 'setComposerText' | 'openWelcome' | 'openContextSidebar' | 'pushToast' | 'sendPrompt'> & Partial<Pick<OsmatProductStore, 'connectionMode' | 'commands' | 'refreshCommands'>>;
   isEn: boolean;
   writeDraft: (scope: string, text: string) => void;
 }) {
@@ -104,10 +104,19 @@ export function useComposerAutocompleteController(params: {
       agentId,
       codexGoal,
       nativeCommands,
+      customCommands: store.commands ?? [],
       disableFileMention,
     })),
-    [disabled, composerText, effectiveCursor, store.skills, wsFilesCache, isEn, agentId, codexGoal, nativeCommands, disableFileMention],
+    [disabled, composerText, effectiveCursor, store.skills, store.commands, wsFilesCache, isEn, agentId, codexGoal, nativeCommands, disableFileMention],
   );
+  const slashActive = !disabled && /^\/[^\s]*$/.test(composerText.slice(0, effectiveCursor));
+  const wasSlashActiveRef = useRef(false);
+  useEffect(() => {
+    if (slashActive && !wasSlashActiveRef.current) {
+      void store.refreshCommands?.();
+    }
+    wasSlashActiveRef.current = slashActive;
+  }, [slashActive, store.refreshCommands]);
   const activeAtQuery = useMemo(() => {
     if (disabled || disableFileMention) return null;
     const m = /(^|\s)@([^\s@]*)$/.exec(composerText.slice(0, effectiveCursor));
@@ -335,8 +344,15 @@ export const ComposerSlashAndFileMenu = memo(function ComposerSlashAndFileMenu({
                   {item.description}
                 </span>
               </span>
-              {match.mode === 'file' && item.badge ? (
-                <span className="pill" style={{ fontSize: 10.5, flexShrink: 0 }}>
+              {(match.mode === 'file' || item.id.startsWith('cmd-custom:')) && item.badge ? (
+                <span
+                  className={
+                    item.id.startsWith('cmd-custom:')
+                      ? (item.badge === 'Project' || item.badge === '项目' ? 'pill pill-ok' : 'pill pill-muted')
+                      : 'pill'
+                  }
+                  style={{ fontSize: 10.5, flexShrink: 0 }}
+                >
                   {item.badge}
                 </span>
               ) : null}
