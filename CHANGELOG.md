@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 优化远端活跃回合流式输出时的活动块引用稳定性（`apps/web/src/lib/agenthubTurnBlocks.ts`、`apps/web/src/components/AgentHubMainStage.tsx`）：`buildTurnRenderBlocks` 新增可选 `previousBlocks` 参数并在返回前对未变更的 `kind: "activity"` 块按 `block.key` 与条目严格相等语义复用原 `entries` 数组引用（不修改 `previousBlocks`），由 `AgentHubMainStage` 传入 `turnBlocksCacheRef` 命中的 `hit?.blocks`，消除活跃回合尾部流式逐 token 输出对已完成 `AgentHubActivityGroup` 卡片造成的浅层 `React.memo` 失效与 `aggregateFileDiffs` 重复计算，并新增独立回归与基准测试 `apps/web/test/chat-reading-perf.test.ts`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
