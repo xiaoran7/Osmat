@@ -118,7 +118,7 @@ afterEach(() => {
 describe('Hardware telemetry behavioral regressions (#76 + #109 + #107-pick)', () => {
   const stubStore: RemoteDesktopStore = {
     detailTarget: null, activeDesktopTarget: null,
-    openDeviceDetail: () => {}, closeDeviceDetail: () => {}, openRemoteDesktop: () => {}, closeRemoteDesktop: () => {},
+    openDeviceDetail: () => {}, closeDeviceDetail: () => {}, openRemoteDesktop: () => {}, closeRemoteDesktop: () => {}, dismissAllOverlays: () => {},
   };
 
   it('does NOT re-fetch /system when SSE pushes new sessions arrays for the same runner (no telemetry storm)', async () => {

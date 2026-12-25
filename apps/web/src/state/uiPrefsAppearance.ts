@@ -4,7 +4,106 @@
  * Author: Tanner
  */
 import { syncDocumentLanguage } from '../utils/useDocumentMetadata';
-import type { AccentPresetId, OsmatUiPreferences, TextScaleStop } from './uiPreferences';
+import type { AccentPresetId, BackgroundMode, OsmatUiPreferences, TextScaleStop } from './uiPreferences';
+
+export const DEFAULT_MEDIA_PROBE_TIMEOUT_MS = 8000;
+
+export function isValidExternalMediaUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+let runtimeMediaBackdropUnavailable = false;
+
+export function setRuntimeBackdropMediaUnavailable(
+  unavailable: boolean,
+  prefs?: OsmatUiPreferences,
+): void {
+  const changed = runtimeMediaBackdropUnavailable !== unavailable;
+  runtimeMediaBackdropUnavailable = unavailable;
+  if (changed && prefs) {
+    applyUiPrefsToDom(prefs);
+  }
+}
+
+export function probeCustomMediaLoadable(
+  src: string,
+  kind: 'image' | 'video',
+  timeoutMs: number = DEFAULT_MEDIA_PROBE_TIMEOUT_MS,
+): Promise<boolean> {
+  if (!src) return Promise.resolve(false);
+  if (kind === 'video') {
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+      return Promise.resolve(false);
+    }
+    return new Promise<boolean>((resolve) => {
+      const video = document.createElement('video');
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        video.onloadedmetadata = null;
+        video.onloadeddata = null;
+        video.oncanplay = null;
+        video.onerror = null;
+        if (typeof video.removeAttribute === 'function') {
+          video.removeAttribute('src');
+        } else {
+          video.src = '';
+        }
+        if (typeof video.load === 'function') {
+          try {
+            video.load();
+          } catch { /* ignore media teardown error */ }
+        }
+        resolve(ok);
+      };
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      video.preload = 'metadata';
+      video.muted = true;
+      video.playsInline = true;
+      video.onloadedmetadata = () => finish(true);
+      video.onloadeddata = () => finish(true);
+      video.oncanplay = () => finish(true);
+      video.onerror = () => finish(false);
+      video.src = src;
+      if (typeof video.load === 'function') {
+        try {
+          video.load();
+        } catch { /* ignore */ }
+      }
+    });
+  }
+  if (typeof Image === 'undefined') {
+    return Promise.resolve(false);
+  }
+  return new Promise<boolean>((resolve) => {
+    const img = new Image();
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      img.onload = null;
+      img.onerror = null;
+      if (!ok) {
+        img.src = '';
+      }
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    img.onload = () => finish(true);
+    img.onerror = () => finish(false);
+    img.src = src;
+  });
+}
 
 export interface AccentPaletteTokens {
   swatch: string;
@@ -90,9 +189,16 @@ export function applyUiPrefsToDom(prefs: OsmatUiPreferences): void {
   syncDocumentLanguage(prefs.locale);
   root.dataset.surface = prefs.surfaceStyle;
   root.dataset.glassActive = prefs.surfaceStyle !== 'solid' ? 'true' : 'false';
-  root.dataset.pureBlack = prefs.pureBlack && prefs.background.mode === 'none' ? 'true' : 'false';
-  root.dataset.hasBackdrop = prefs.background.mode !== 'none' ? 'true' : 'false';
-  root.dataset.backdropKind = prefs.background.mode;
+  const hasConfiguredMedia =
+    prefs.background.mode === 'media' &&
+    (prefs.background.hasStoredBlob || isValidExternalMediaUrl(prefs.background.mediaExternalUrl));
+  const effectiveBackdropMode: BackgroundMode =
+    prefs.background.mode === 'media' && (!hasConfiguredMedia || runtimeMediaBackdropUnavailable)
+      ? 'none'
+      : prefs.background.mode;
+  root.dataset.pureBlack = prefs.pureBlack && effectiveBackdropMode === 'none' ? 'true' : 'false';
+  root.dataset.hasBackdrop = effectiveBackdropMode !== 'none' ? 'true' : 'false';
+  root.dataset.backdropKind = effectiveBackdropMode;
   root.dataset.wrapCode = prefs.chat.wrapCode;
 
   const isDark = root.dataset.theme === 'dark';

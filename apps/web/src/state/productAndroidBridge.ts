@@ -21,6 +21,8 @@ export interface ProductBootstrapPayload {
   serverVersion: string;
   connectionMode: ConnectionRuntimeMode;
   connectionLabel: string;
+  hubOrigin?: string;
+  androidOrigin?: string | null;
   sessions: PersistentChatSession[];
   sessionsUnavailable?: boolean;
   memory: DeclarativeMemoryState;
