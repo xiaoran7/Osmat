@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复内置 Termux 在 `swapStagingIntoPrefix()` 暴露 `bin/bash` 后、二阶段初始化完成前即上报 `STATE_READY` 且异常/超时被吞且重启不重试的问题（`EmbeddedTermuxBootstrap.kt`）：`status()` 改为门控活跃安装与待执行二阶段脚本（`termux-bootstrap-second-stage.sh` 存在且无 `.lock`），已就绪前缀后台修复包脚本仍保持 `ready = true`；`prepareInstalledPrefix()` 在包脚本修复后复用 `.lock` 幂等补跑二阶段；`runSecondStageIfPresent()` 改为返回超时、非零退出码、进程异常与缺 `.lock` 错误并写入 `lastErrorMessage`，补充隔离 JVM 回归测试 `EmbeddedTermuxBootstrapEdgeCasesTest.kt`。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
