@@ -15,6 +15,26 @@ export type TurnRenderBlock =
   | { kind: 'activity'; key: string; entries: ConversationActivityEntry[] }
   | { kind: 'message'; key: string; item: ConversationItem; answerText?: string; optimisticMeta?: MergedRemoteTranscriptItem };
 
+export function isStreamingTailAssistantBlock(
+  block: TurnRenderBlock | undefined,
+  turnBlocks: ReadonlyArray<TurnRenderBlock>,
+  options: {
+    isLastTurn: boolean;
+    isRemoteRunning: boolean;
+    retryingText?: string | null;
+  },
+): boolean {
+  return Boolean(
+    options.isLastTurn &&
+    options.isRemoteRunning &&
+    !options.retryingText &&
+    block &&
+    block === turnBlocks.at(-1) &&
+    block.kind === 'message' &&
+    block.item.kind === 'assistant',
+  );
+}
+
 function isWhitespaceOnlyAssistant(item: ConversationItem, answerText?: string): boolean {
   if (item.kind !== 'assistant') return false;
   if (item.images && item.images.length > 0) return false;
