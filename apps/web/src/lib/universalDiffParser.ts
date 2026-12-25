@@ -11,9 +11,12 @@
 import { buildUnifiedDiffPatch } from '@osmat/harness/unified-diff';
 import {
   consumeHunkBudget,
+  hasValidUnifiedDiff,
   isGitExtendedHeader,
   isOutsideHunkFileHeader,
+  normalizeCodexPatchHunks,
   parseHunkHeader,
+  stripLeadingUnifiedFileHeaders,
   type HunkBudget,
 } from './unifiedDiffHunkHelpers';
 
@@ -206,8 +209,7 @@ function buildParsedFromUnified(rawPatch: string, fallbackTitle = ''): ParsedDif
   const trimmed = rawPatch.trim();
   if (!trimmed) return null;
   const rawLines = trimmed.split(/\r?\n/);
-  const hasHunk = rawLines.some((l) => l.startsWith('@@') || l.startsWith('--- ') || l.startsWith('+++ '));
-  if (!hasHunk) return null;
+  if (!hasValidUnifiedDiff(rawLines)) return null;
 
   let oldPath = '';
   let newPath = '';
@@ -246,8 +248,7 @@ export function parseAllUnifiedDiffs(raw: string | undefined, fallbackTitle = ''
   const text = (raw ?? '').trim();
   if (!text) return [];
   const rawLines = text.split(/\r?\n/);
-  const hasHunk = rawLines.some((l) => l.startsWith('@@') || l.startsWith('--- ') || l.startsWith('+++ '));
-  if (!hasHunk) return [];
+  if (!hasValidUnifiedDiff(rawLines)) return [];
 
   const sections: string[][] = [];
   let current: string[] = [];
@@ -313,9 +314,7 @@ export function parseCodexApplyPatch(raw: string | undefined, fallbackTitle = ''
     const filePath = cleanFilePath(curPath, fallbackTitle);
     const headerOld = curStatus === 'added' ? '--- /dev/null' : `--- a/${filePath}`;
     const headerNew = curStatus === 'deleted' ? '+++ /dev/null' : `+++ b/${filePath}`;
-    const body = curLines.some((l) => l.startsWith('@@'))
-      ? curLines
-      : ['@@ -1,1 +1,1 @@', ...curLines];
+    const body = normalizeCodexPatchHunks(curLines);
     const patch = [headerOld, headerNew, ...body].join('\n');
     const parsed = buildParsedFromUnified(patch, filePath);
     if (parsed) {
@@ -354,11 +353,7 @@ export function parseCodexApplyPatch(raw: string | undefined, fallbackTitle = ''
       continue;
     }
     if (curPath) {
-      if (line.startsWith('@@')) {
-        curLines.push(line === '@@' ? '@@ -1,1 +1,1 @@' : line);
-      } else {
-        curLines.push(line);
-      }
+      curLines.push(line);
     }
   }
   flush();
@@ -381,7 +376,7 @@ export function parseSearchReplaceBlocks(raw: string | undefined, fallbackTitle 
     const built = buildUnifiedDiffPatch(filePath, match[1] ?? '', match[2] ?? '', true, { maxPatchLines: 220 });
     totalAdd += built.additions;
     totalDel += built.deletions;
-    const bodyLines = built.patch.split('\n').filter((l) => !l.startsWith('--- ') && !l.startsWith('+++ '));
+    const bodyLines = stripLeadingUnifiedFileHeaders(built.patch.split('\n'));
     hunks.push(...bodyLines);
     match = blockRe.exec(text);
   }
@@ -409,9 +404,7 @@ function synthesizeReplacementDiff(
     });
     totalAdded += built.additions;
     totalRemoved += built.deletions;
-    const body = built.patch
-      .split('\n')
-      .filter((l) => !l.startsWith('--- ') && !l.startsWith('+++ '));
+    const body = stripLeadingUnifiedFileHeaders(built.patch.split('\n'));
     hunkLines.push(...body);
   }
   if (hunkLines.length === 0) return null;
