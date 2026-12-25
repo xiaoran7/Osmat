@@ -368,6 +368,7 @@
 .ah-activity-panels > [aria-hidden="true"] { visibility: hidden; }
 .ah-activity-body > .cds-thinking { padding-inline: 10px; }
 .ah-activity-unified :is(button, summary, pre):focus-visible,
+.ah-tool-card :is(button, summary, pre):focus-visible,
 .cds-thinking :is(button, a):focus-visible,
 .remote-bg-tasks-block :is(button, code):focus-visible {
   outline: 2px solid var(--cds-clay-ink);
@@ -453,6 +454,7 @@
 }
 
 .ah-tool-card {
+  container-type: inline-size;
   border-radius: 12px;
   border: 1px solid var(--remote-line);
   background: var(--remote-surface);

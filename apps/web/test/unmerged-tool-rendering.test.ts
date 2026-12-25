@@ -77,6 +77,7 @@ import { AgentHubActivityGroup } from '../src/components/AgentHubActivityGroup';
 import { buildTimelineBlocks, ToolGroupCard, type MergedToolItem } from '../src/components/TimelineToolGroupCard';
 import { I18nContext, I18nProvider, getMessages } from '../src/i18n/messages';
 import type { ConversationActivityEntry, ConversationItem } from '../src/lib/agenthubRemoteFold';
+import { DETAIL_SCROLL_SELECTOR, shouldPauseFollowForInnerScroll } from '../src/utils/chatViewportStage';
 
 type AnyEl = ReactElement<Record<string, unknown>>;
 
@@ -405,5 +406,19 @@ describe('unwrapped single-tool DOM rendering and 1-click expansion', () => {
     const head2 = findElement(tree2, (el) => el.type === 'button' && hasClass(el, 'ah-tool-head'));
     expect(head2!.props['aria-expanded']).toBe(true);
     expect(findElement(tree2, (el) => hasClass(el, 'ah-tool-body'))).not.toBeNull();
+  });
+
+  it('includes .ah-tool-card in DETAIL_SCROLL_SELECTOR so unwrapped standalone tool cards pause auto-follow on vertical inner scroll', () => {
+    const selectors = DETAIL_SCROLL_SELECTOR.split(',').map((s) => s.trim());
+    expect(selectors).toContain('.ah-tool-card');
+    expect(selectors).toContain('.ah-activity-unified');
+
+    // Simulate a standalone unwrapped .ah-tool-card (no .ah-activity-unified ancestor)
+    const standaloneClasses = new Set(['remote-tool', 'ah-tool-card', 'status-completed']);
+    const matchesSelector = selectors.some((sel) => sel.startsWith('.') && standaloneClasses.has(sel.slice(1)));
+    expect(matchesSelector).toBe(true);
+
+    expect(shouldPauseFollowForInnerScroll({ scrollHeight: 420, clientHeight: 200 })).toBe(true);
+    expect(shouldPauseFollowForInnerScroll({ scrollHeight: 200, clientHeight: 200 })).toBe(false);
   });
 });
