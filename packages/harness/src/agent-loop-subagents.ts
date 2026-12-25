@@ -238,6 +238,7 @@ export async function executeLiveOmoDagPrelude(params: {
   if (!available || available.length === 0) return null;
 
   const profile = analyzeTaskPrompt(options.prompt, surface);
+  if (options.images?.length) profile.hasVisualInput = true;
   let dag = planFrontierDag(profile, options.model, available);
   const emitDag = (snapshot: DagNodeState[]): void => {
     options.onLoopEvent?.({
