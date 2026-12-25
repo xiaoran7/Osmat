@@ -77,6 +77,8 @@
 
 - 修复 Android 端 WebView 渲染进程连续崩溃被节流时遗留空白页以及 `OsmatKeepAliveService` 断连时复用过期端口无 `osmat_token` 启动导致受保护接口持续返回 `401` 的问题：抽离 `WebViewRecoveryHelper` 恢复决策、活端口与非空令牌校验及本地静态资源拦截门控，节流崩溃仍重建 WebView 并展示带"重新连接"按钮的回退页，恢复与加载仅接受活跃 `(boundPort, loopbackToken)` 目标并在服务解绑或端口未就绪时自动重绑或后台重启回环服务。
 
+- 修复 Windows 桌面端首帧显示竞态与失焦抢焦问题：在 `window_lifecycle.rs` 引入同步状态机 `WindowRevealMachine`（`Closed`/`Cloaked`/`Revealed`）追踪窗口代次并合并隐藏期聚焦请求，`open_or_focus_main_window` 通过 `initialization_script` 注入 `window.__OSMAT_WINDOW_GEN__` 并由 `tauriHostBridge.ts` 透传至 `osmat_first_frame_ready`，确保每代窗口仅首次显示一次、阻断 1200ms 兜底后迟到回调与 WebView 重载重显且不丢并发托盘唤醒；在 `win32_shell.rs` 新增 `select_show_window_cmd` 使 `activate_focus == false` 时改用 `SW_SHOWNA`（保留最大化态且不激活，最小化时跳过 `ShowWindow`），在 `lib.rs` 保留 `live_win.show()` 以同步 `tao` 的 `WindowFlags::VISIBLE`（仅跳过 `unminimize()`/`set_focus()`），并将 `PENDING_RESTORE_MAXIMIZED` 清理推迟至主线程 `live_win.maximize()` 与 `live_win.show()` 完成后。
+
 ### 2026-12-25 · 审查整合批次（Batch 10，共 4 项）
 
 - **切源凭据隔离与思考强度契约（`#475`）**：`applyOriginSafeSettingsPatch` 对历史凭据来源判定改为 fail-closed（切源/置空同步清理 `upstreamApiKey` 与全部 AgentHub 凭据，兼容无协议头 URL）；`GET /v1/product/bootstrap` 与 `resolveLiveOsmatModels` 接入 `hasSameUrlOrigin` 守卫；保留 `POST /v1/runs/stream` 显式 `effort: ""` 重置与回退模型 `supportedEfforts`。

@@ -20,6 +20,7 @@ interface TauriInternalsBridge {
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: TauriInternalsBridge;
+    __OSMAT_WINDOW_GEN__?: number;
   }
 }
 
@@ -565,9 +566,9 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
       rafInner = window.requestAnimationFrame(() => {
         if (cancelled) return;
         readySeq += 1;
-        void invokeTauriCommand('osmat_first_frame_ready', { seq: readySeq }).catch(
-          () => undefined
-        );
+        const g = window.__OSMAT_WINDOW_GEN__;
+        const args = typeof g === 'number' && Number.isSafeInteger(g) && g > 0 ? { seq: readySeq, windowGen: g } : { seq: readySeq };
+        void invokeTauriCommand('osmat_first_frame_ready', args).catch(() => undefined);
       });
     });
 
