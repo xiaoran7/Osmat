@@ -66,6 +66,15 @@ export async function recheckPlatformAuthSession(): Promise<boolean> {
   return true;
 }
 
+export function applyFetchedPlatformAccount(next: PlatformAccountView | null): PlatformAccountView | null {
+  syncBootstrapTenantScope(next);
+  if (!next) {
+    clearPlatformTenantCaches();
+    void disablePlatformWebPush({ skipServerDelete: true }).catch(() => {});
+  }
+  return next;
+}
+
 const BASIC_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function validateGatewayEmail(raw: string, isEn: boolean, forgot = false): string {
@@ -622,8 +631,7 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
   });
 
   const refreshAccount = useCallback(async (): Promise<PlatformAccountView | null> => {
-    const next = await fetchPlatformAccount();
-    syncBootstrapTenantScope(next);
+    const next = applyFetchedPlatformAccount(await fetchPlatformAccount());
     setBootError(null);
     setAccount(next);
     return next;
