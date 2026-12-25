@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复开启减少动态效果（`prefers-reduced-motion: reduce`）时默认深色月夜壁纸浅色主题下 `.remote-live-progress .remote-text-shimmer` 因 CSS 选择器优先级不足（`(0, 1, 0)` 低于 `(0, 5, 0)`）导致渐变背景未清除且文字退化为深色低对比度的问题（`apps/web/src/styles/live-progress.css`）：在 `@media (prefers-reduced-motion: reduce)` 中为 `.remote-text-shimmer` 显式重置 `background-image: none` 与 `background-clip: border-box`，并补充同优先级选择器 `:root[data-backdrop-kind="default"]:not([data-theme="dark"]) .remote-live-progress .remote-text-shimmer` 清除渐变并应用浅色文字 `rgba(232, 240, 236, 0.84)`（零新增 `!important`、不新增 `ux-v2*.css` 补丁），在 `apps/web/test/product-invariants.test.ts` 补充回归守卫。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
