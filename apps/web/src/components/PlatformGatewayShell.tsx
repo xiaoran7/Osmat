@@ -189,7 +189,7 @@ export function ResetPasswordView({
   );
 }
 
-function BootSkeleton({ locale }: { locale: 'zh' | 'en' }) {
+export function BootSkeleton({ locale }: { locale: 'zh' | 'en' }) {
   useDocumentMetadata({ locale, title: resolveGatewayDocumentTitle('boot', locale) });
   return (
     <div className="osmat-boot-shell" role="status" aria-label={locale === 'en' ? 'Connecting to Osmat' : '正在连接 Osmat'}>

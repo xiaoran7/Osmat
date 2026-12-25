@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 2026-12-25 · Web 启动分包与网关按需加载
+
+- 将 `ESTIMATED_TOKENS_PER_IMAGE` 常量下沉至 `@osmat/protocol`（`@osmat/harness` 保留重导出），`ComposerContextRing` 改从 `@osmat/protocol` 引入，彻底移除入口包中的 `@osmat/harness` 静态桶依赖。
+- 拆分默认构建与云网关构建入口：云网关构建按需懒加载 `App`（认证前仅加载网关壳与鉴权样式，认证后经与 `BootSkeleton` 同几何的 `Suspense` 骨架平滑加载工作台）；非网关构建保持 `App` 直连并排除 `platform-gateway.css` 与网关壳代码。
+- 扩展 `apps/web/vite.config.ts` 的 `manualChunks`，将 `@xiaoran7/agenthub-remote-core` 与 `lucide-react` 拆分为独立可缓存的 `vendor-remote-core` 与 `vendor-lucide` 分包。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。

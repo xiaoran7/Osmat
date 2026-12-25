@@ -146,6 +146,8 @@ export interface FileCheckpointRecord {
   rolledBack: boolean;
 }
 
+export const ESTIMATED_TOKENS_PER_IMAGE = 1024;
+
 export function estimateTextTokens(text: string | undefined): number {
   if (!text) return 0;
   let cjk = 0;
