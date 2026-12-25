@@ -6,6 +6,7 @@ import dev.tanner.osmat.keepalive.OnDeviceAgentHelpers
 import dev.tanner.osmat.keepalive.OnDeviceAgentRunner
 import dev.tanner.osmat.keepalive.OnDeviceContextTools
 import dev.tanner.osmat.keepalive.PhoneDirectWireClient
+import dev.tanner.osmat.keepalive.PhoneWireGeminiAndPayloads
 import dev.tanner.osmat.keepalive.WebViewSecurityPolicy
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.security.SecureConfigStore
@@ -603,5 +604,149 @@ class OnDeviceRuntimeAndSecurityTest {
         } finally {
             tempRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun compactConversation_trailingLiveSteerCompactsThresholdAndOverflowWithAndWithoutPriorCheckpoint() {
+        fun buildToolBatches(withPriorCheckpoint: Boolean): Pair<MutableList<PhoneDirectWireClient.AgentMessage>, List<SecureConfigStore.StoredSessionMessage>> {
+            val stored = ArrayList<SecureConfigStore.StoredSessionMessage>()
+            if (withPriorCheckpoint) {
+                stored.add(SecureConfigStore.StoredSessionMessage("compaction", "Prior checkpoint summary", keepRecentTurns = 1))
+            } else {
+                stored.add(SecureConfigStore.StoredSessionMessage("user", "Investigate build failure"))
+            }
+            for (i in 1..12) {
+                stored.add(
+                    SecureConfigStore.StoredSessionMessage(
+                        role = "assistant",
+                        content = "",
+                        toolCalls = listOf(
+                            SecureConfigStore.StoredToolCall(
+                                id = "call_$i",
+                                name = "exec_shell",
+                                argumentsJson = """{"command":"step $i"}""",
+                                thoughtSignature = "sig-$i",
+                            ),
+                        ),
+                    ),
+                )
+                stored.add(
+                    SecureConfigStore.StoredSessionMessage(
+                        role = "tool",
+                        content = "batch-$i output: " + "x".repeat(80),
+                        toolCallId = "call_$i",
+                        toolName = "exec_shell",
+                    ),
+                )
+            }
+            stored.add(SecureConfigStore.StoredSessionMessage("user", "Please focus on the latest error"))
+            val live = OnDeviceAgentHelpers.rehydrateConversation(stored).messages.toMutableList()
+            return live to stored
+        }
+
+        // 1. Threshold compaction (preserveRecentTurns = 2, onlyIfSmaller = true) without & with prior checkpoint
+        for (withPrior in listOf(false, true)) {
+            val (live, stored) = buildToolBatches(withPriorCheckpoint = withPrior)
+            assertEquals(26, live.size)
+            val outcome = OnDeviceAgentHelpers.compactConversation(
+                systemPrompt = "sys",
+                messages = live,
+                preserveRecentTurns = 2,
+                aggressive = true,
+                focus = "Earlier context",
+                onlyIfSmaller = true,
+            )
+            assertTrue("Threshold compaction with trailing steer must compact (withPrior=$withPrior)", outcome.compacted)
+            assertTrue(outcome.tokensAfter < outcome.tokensBefore)
+            assertTrue(outcome.summary.isNotBlank())
+            // Checkpoint + 2 recent (Assistant + ToolResult) batches + trailing steer User = 6 messages
+            assertEquals(6, live.size)
+            val cp = live.first() as PhoneDirectWireClient.AgentMessage.User
+            assertEquals(outcome.summary, cp.checkpointSummary)
+            if (withPrior) assertTrue(cp.content.contains("Prior checkpoint summary"))
+            assertEquals("call_11", (live[1] as PhoneDirectWireClient.AgentMessage.Assistant).toolCalls.single().id)
+            assertEquals("call_11", (live[2] as PhoneDirectWireClient.AgentMessage.ToolResult).toolCallId)
+            assertEquals("call_12", (live[3] as PhoneDirectWireClient.AgentMessage.Assistant).toolCalls.single().id)
+            assertEquals("call_12", (live[4] as PhoneDirectWireClient.AgentMessage.ToolResult).toolCallId)
+            assertEquals("Please focus on the latest error", (live[5] as PhoneDirectWireClient.AgentMessage.User).content)
+
+            val marker = SecureConfigStore.StoredSessionMessage("compaction", outcome.summary, keepRecentTurns = 2)
+            val replayed = OnDeviceAgentHelpers.rehydrateConversation(stored + marker).messages
+            assertEquals(live, replayed)
+        }
+
+        // 2. HTTP 413 overflow recovery (preserveRecentTurns = 1, onlyIfSmaller = true) without & with prior checkpoint
+        lateinit var overflowCompactedMessages: List<PhoneDirectWireClient.AgentMessage>
+        for (withPrior in listOf(false, true)) {
+            val (live, stored) = buildToolBatches(withPriorCheckpoint = withPrior)
+            assertEquals(26, live.size)
+            val outcome = OnDeviceAgentHelpers.compactConversation(
+                systemPrompt = "sys",
+                messages = live,
+                preserveRecentTurns = 1,
+                aggressive = true,
+                focus = "Context limit",
+                onlyIfSmaller = true,
+            )
+            assertTrue("Overflow compaction with trailing steer must compact (withPrior=$withPrior)", outcome.compacted)
+            assertTrue("Tokens should drop well below 200 (was ${outcome.tokensBefore} -> ${outcome.tokensAfter})", outcome.tokensAfter < 200)
+            assertTrue(outcome.tokensAfter < outcome.tokensBefore)
+            assertEquals(4, live.size)
+            val cp = live[0] as PhoneDirectWireClient.AgentMessage.User
+            assertEquals(outcome.summary, cp.checkpointSummary)
+            if (withPrior) assertTrue(cp.content.contains("Prior checkpoint summary"))
+            assertEquals("call_12", (live[1] as PhoneDirectWireClient.AgentMessage.Assistant).toolCalls.single().id)
+            assertEquals("call_12", (live[2] as PhoneDirectWireClient.AgentMessage.ToolResult).toolCallId)
+            assertEquals("Please focus on the latest error", (live[3] as PhoneDirectWireClient.AgentMessage.User).content)
+
+            val marker = SecureConfigStore.StoredSessionMessage("compaction", outcome.summary, keepRecentTurns = 1)
+            val replayed = OnDeviceAgentHelpers.rehydrateConversation(stored + marker).messages
+            assertEquals(live, replayed)
+            if (!withPrior) overflowCompactedMessages = live.toList()
+        }
+
+        // 3. Wire payload validity across OpenAI (CHAT_COMPLETIONS & RESPONSES), Anthropic (MESSAGES), and Gemini
+        val baseReq = PhoneDirectWireClient.AgentWireRequest(
+            baseUrl = "https://example.test/v1",
+            apiKey = "sk-test",
+            modelId = "gpt-5.4",
+            systemPrompt = "sys",
+            messages = overflowCompactedMessages,
+            tools = emptyList(),
+            sessionId = "s-steer-overflow",
+        )
+        fun payloadFor(protocol: PhoneDirectWireClient.WireProtocol) =
+            Json.parseToJsonElement(PhoneWireGeminiAndPayloads.buildPayload(baseReq.copy(protocol = protocol))).jsonObject
+
+        val chatMsgs = payloadFor(PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS)["messages"]!!.jsonArray
+        assertEquals(listOf("system", "user", "assistant", "tool", "user"), chatMsgs.map { it.jsonObject["role"]!!.jsonPrimitive.content })
+        assertEquals("call_12", chatMsgs[3].jsonObject["tool_call_id"]!!.jsonPrimitive.content)
+        assertEquals("Please focus on the latest error", chatMsgs[4].jsonObject["content"]!!.jsonPrimitive.content)
+
+        val respInput = payloadFor(PhoneDirectWireClient.WireProtocol.RESPONSES)["input"]!!.jsonArray
+        assertEquals("user", respInput[0].jsonObject["role"]!!.jsonPrimitive.content)
+        assertEquals("function_call", respInput[1].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("call_12", respInput[1].jsonObject["call_id"]!!.jsonPrimitive.content)
+        assertEquals("function_call_output", respInput[2].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("call_12", respInput[2].jsonObject["call_id"]!!.jsonPrimitive.content)
+        assertEquals("user", respInput[3].jsonObject["role"]!!.jsonPrimitive.content)
+        assertEquals("Please focus on the latest error", respInput[3].jsonObject["content"]!!.jsonPrimitive.content)
+
+        val claudeMsgs = payloadFor(PhoneDirectWireClient.WireProtocol.MESSAGES)["messages"]!!.jsonArray
+        assertEquals(listOf("user", "assistant", "user"), claudeMsgs.map { it.jsonObject["role"]!!.jsonPrimitive.content })
+        val claudeAssistantBlocks = claudeMsgs[1].jsonObject["content"]!!.jsonArray
+        assertEquals("tool_use", claudeAssistantBlocks.single().jsonObject["type"]!!.jsonPrimitive.content)
+        val claudeTailBlocks = claudeMsgs[2].jsonObject["content"]!!.jsonArray
+        assertEquals("tool_result", claudeTailBlocks[0].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("text", claudeTailBlocks[1].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("Please focus on the latest error", claudeTailBlocks[1].jsonObject["text"]!!.jsonPrimitive.content)
+
+        val geminiContents = payloadFor(PhoneDirectWireClient.WireProtocol.GEMINI)["contents"]!!.jsonArray
+        assertEquals(listOf("user", "model", "user", "user"), geminiContents.map { it.jsonObject["role"]!!.jsonPrimitive.content })
+        val geminiCall = geminiContents[1].jsonObject["parts"]!!.jsonArray.single().jsonObject
+        assertEquals("sig-12", geminiCall["thoughtSignature"]!!.jsonPrimitive.content)
+        val geminiResp = geminiContents[2].jsonObject["parts"]!!.jsonArray.single().jsonObject["functionResponse"]!!.jsonObject
+        assertEquals("call_12", geminiResp["id"]!!.jsonPrimitive.content)
+        assertEquals("Please focus on the latest error", geminiContents[3].jsonObject["parts"]!!.jsonArray.single().jsonObject["text"]!!.jsonPrimitive.content)
     }
 }
