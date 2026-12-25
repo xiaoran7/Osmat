@@ -65,6 +65,7 @@ describe('Web branch switcher todo sync & compiledPrompt refresh', () => {
           session: {
             ...sessions[0],
             activeLeafId: body.activeLeafId,
+            updatedAt: body.activeLeafId === 'leaf_b' ? '2026-12-23T00:05:00Z' : '2026-12-23T00:06:00Z',
             todos: body.activeLeafId === 'leaf_b' ? [] : branchATodos,
           },
         });
@@ -115,10 +116,11 @@ describe('Web branch switcher todo sync & compiledPrompt refresh', () => {
     expect(setCompiledCalls).toHaveLength(0);
     expect(toast).toHaveBeenCalledTimes(1);
 
-    // Successful switch to leaf_b applies empty Branch B todos, clears stale compiledPrompt, and refreshes with leaf_b
+    // Successful switch to leaf_b applies empty Branch B todos, updatedAt, clears stale compiledPrompt, and refreshes with leaf_b
     await switchLeaf('sess_1', 'leaf_b');
     await new Promise((r) => setTimeout(r, 10));
     expect(sessions[0]?.activeLeafId).toBe('leaf_b');
+    expect(sessions[0]?.updatedAt).toBe('2026-12-23T00:05:00Z');
     expect(sessions[0]?.todos).toEqual([]);
     expect(setCompiledCalls[0]).toBeNull();
     expect(refreshCalls).toEqual([{ invalidate: false, overrideLeafId: 'leaf_b' }]);
