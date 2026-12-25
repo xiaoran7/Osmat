@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 端长会话裁剪（`SessionStoreSupport.trimMessagesAtTurnBoundary`）在尾部追加 `user` 追问时无界前跳导致丢失近 98% 历史的问题：将裁剪算法抽离至 `SessionHistoryTrimmer.kt`（使 `SessionStoreSupport.kt` 显著低于 800 行门禁，原方法保持薄委托兼容），对前向 `user` 回合对齐与 `pc_control` 合成锚点槽位预留统一施加有界前瞻窗口（`MAX_TURN_SNAP_LOOKAHEAD = 16`，上限 `maxMessages / 4`），未命中时保留邻近窗口、跳过前导孤立工具消息并置顶归属 `user` 请求或 `compaction` 检查点；同时在保留或合成 `compaction` 锚点时同步折叠被裁剪的 `tool_search` 激活工具名（维持 `activeAccount` 账号隔离语义），并补充回归测试（`OnDeviceRuntimeAndSecurityTest.kt`）。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。

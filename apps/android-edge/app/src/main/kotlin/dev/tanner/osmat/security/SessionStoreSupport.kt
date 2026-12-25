@@ -110,44 +110,8 @@ internal object SessionStoreSupport {
         messages: List<SecureConfigStore.StoredSessionMessage>,
         maxMessages: Int = MAX_STRUCTURED_MESSAGES_PER_SESSION,
         activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
-    ): List<SecureConfigStore.StoredSessionMessage> {
-        if (messages.size <= maxMessages) return messages
-        val checkpoint = messages.indexOfLast { it.role == "compaction" }
-        var start = messages.size - maxMessages
-        // Keep the last checkpoint even when snapping forward to a newer user turn.
-        if (checkpoint in 0 until start) start++
-        val user = (start until messages.lastIndex).firstOrNull { messages[it].role == "user" }
-        var anchor = checkpoint
-        if (user != null) start = user
-        else if (checkpoint < 0) {
-            // No full user turn fits. Pin the request that owns the retained assistant batches.
-            anchor = (start - 1 downTo 0).firstOrNull { messages[it].role == "user" } ?: -1
-            if (anchor >= 0) start++
-        }
-        while (start < messages.size && isToolRole(messages[start].role)) start++
-        if (checkpoint in 0 until start) {
-            val tail = messages.drop(start)
-            val anchorMsg = if (PcSessionContextSupport.hasFoldablePcControl(messages, checkpoint + 1, start, activeAccount)) {
-                PcSessionContextSupport.foldDroppedPcControlAnchor(messages[checkpoint], messages, checkpoint + 1, start, activeAccount)
-            } else {
-                messages[checkpoint]
-            }
-            return listOf(anchorMsg) + tail
-        }
-        if (checkpoint < 0 && maxMessages > 1 && PcSessionContextSupport.hasFoldablePcControl(messages, 0, start, activeAccount)) {
-            if (messages.size - start >= maxMessages) {
-                var nextStart = (messages.size - maxMessages + 1).coerceAtLeast(start + 1)
-                val nextUser = (nextStart until messages.lastIndex).firstOrNull { messages[it].role == "user" }
-                if (nextUser != null) nextStart = nextUser
-                while (nextStart < messages.size && isToolRole(messages[nextStart].role)) nextStart++
-                start = nextStart
-            }
-            val compactAnchor = PcSessionContextSupport.foldDroppedPcControlAnchor(null, messages, 0, start, activeAccount)
-            return listOf(compactAnchor) + messages.drop(start)
-        }
-        val tail = messages.drop(start)
-        return if (anchor in 0 until start) listOf(messages[anchor]) + tail else tail
-    }
+    ): List<SecureConfigStore.StoredSessionMessage> =
+        SessionHistoryTrimmer.trimMessagesAtTurnBoundary(messages, maxMessages, activeAccount)
 
     fun appendStructuredMessagesToList(
         existing: List<SecureConfigStore.StoredSessionRecord>,
