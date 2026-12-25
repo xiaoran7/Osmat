@@ -580,7 +580,7 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
     expect((await fetch(`${url}/v1/plugins/dovet/stream`)).status).toBe(401);
   });
 
-  it('streams GET /v1/plugins/dovet/file/* immediately on upstream 200, bounds RSS on 32 MiB payload, forwards mid-stream aborts, and returns pre-header errors', async () => {
+  it('streams GET /v1/plugins/dovet/file/* immediately on upstream 200, enforces streaming backpressure on 32 MiB payload, forwards mid-stream aborts, and returns pre-header errors', async () => {
     const dataDir = makeDir('osmat-dovet-stream-data-');
     const wsDir = makeDir('osmat-dovet-stream-ws-');
     const gatedUuid = '33333333333333333333333333333333';
@@ -592,10 +592,13 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
     const gatedSecondChunkReady = new Promise<void>((r) => { releaseGatedSecondChunk = r; });
     let upstreamFinished = false;
     let midStreamAborted = false;
+    let resolveMidStreamAborted!: () => void;
+    const midStreamAbortedReady = new Promise<void>((r) => { resolveMidStreamAborted = r; });
 
     const largeChunk = new Uint8Array(64 * 1024).fill(0x5a);
     const largeChunkCount = 512; // 32 MiB
     const largeTotalBytes = largeChunk.byteLength * largeChunkCount;
+    let largePulledChunks = 0;
 
     const mockFetch: typeof fetch = (async (input, init) => {
       const u = String(input);
@@ -628,15 +631,14 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
         });
       }
       if (u.includes(`/file/${largeUuid}`)) {
-        let sent = 0;
         const body = new ReadableStream<Uint8Array>({
           async pull(controller) {
-            if (sent >= largeChunkCount) {
+            if (largePulledChunks >= largeChunkCount) {
               controller.close();
               return;
             }
-            sent += 1;
-            if (sent % 16 === 0) await new Promise((r) => setImmediate(r));
+            largePulledChunks += 1;
+            if (largePulledChunks % 16 === 0) await new Promise((r) => setImmediate(r));
             controller.enqueue(largeChunk);
           },
         });
@@ -649,7 +651,10 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
         });
       }
       if (u.includes(`/file/${abortUuid}`)) {
-        init?.signal?.addEventListener('abort', () => { midStreamAborted = true; }, { once: true });
+        init?.signal?.addEventListener('abort', () => {
+          midStreamAborted = true;
+          resolveMidStreamAborted();
+        }, { once: true });
         let sentFirst = false;
         const body = new ReadableStream<Uint8Array>({
           pull(controller) {
@@ -711,32 +716,51 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
     expect(gatedBody).toBe('FIRST-CHUNK-SECOND-CHUNK');
     expect(upstreamFinished).toBe(true);
 
-    // 2. Streaming 32 MiB payload delivers exact byte count with bounded RSS delta (< 48 MB vs > 96 MB triple-buffered)
-    const rssBefore = process.memoryUsage().rss;
-    let peakRss = rssBefore;
+    // 2. Streaming 32 MiB payload applies backpressure when downstream pauses and delivers exact byte count on resume
     let receivedLargeBytes = 0;
+    let pulledWhilePaused = 0;
+    let stalledWhilePaused = false;
     await new Promise<void>((resolveLarge, rejectLarge) => {
       const req = httpRequest(
         { host: '127.0.0.1', port, method: 'GET', path: `/v1/plugins/dovet/file/${largeUuid}/big-32m.bin` },
-        (res) => {
-          expect(res.statusCode).toBe(200);
-          expect(res.headers['content-length']).toBe(String(largeTotalBytes));
-          expect(res.headers['content-disposition']).toContain('attachment');
-          res.on('data', (chunk: Buffer) => {
-            receivedLargeBytes += chunk.byteLength;
-            const cur = process.memoryUsage().rss;
-            if (cur > peakRss) peakRss = cur;
-          });
-          res.on('end', resolveLarge);
-          res.on('error', rejectLarge);
+        async (res) => {
+          try {
+            expect(res.statusCode).toBe(200);
+            expect(res.headers['content-length']).toBe(String(largeTotalBytes));
+            expect(res.headers['content-disposition']).toContain('attachment');
+            res.pause();
+            let prevPulled = -1;
+            let stableTicks = 0;
+            const deadline = Date.now() + 2_000;
+            while (Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 25));
+              if (largePulledChunks === prevPulled) {
+                stableTicks += 1;
+                if (stableTicks >= 2) break;
+              } else {
+                prevPulled = largePulledChunks;
+                stableTicks = 0;
+              }
+            }
+            pulledWhilePaused = largePulledChunks;
+            stalledWhilePaused = stableTicks >= 2;
+            res.on('data', (chunk: Buffer) => { receivedLargeBytes += chunk.byteLength; });
+            res.on('end', resolveLarge);
+            res.on('error', rejectLarge);
+            res.resume();
+          } catch (err) {
+            rejectLarge(err);
+          }
         },
       );
       req.on('error', rejectLarge);
       req.end();
     });
+    expect(stalledWhilePaused).toBe(true);
+    expect(pulledWhilePaused).toBeGreaterThan(0);
+    expect(pulledWhilePaused).toBeLessThan(largeChunkCount);
     expect(receivedLargeBytes).toBe(largeTotalBytes);
-    const rssDeltaMb = (peakRss - rssBefore) / (1024 * 1024);
-    expect(rssDeltaMb).toBeLessThan(48);
+    expect(largePulledChunks).toBe(largeChunkCount);
 
     // 3. Client disconnect mid-stream (after headers are sent) aborts upstream fetch
     await new Promise<void>((resolveAbort) => {
@@ -753,7 +777,7 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
       req.on('error', () => { /* expected client destroy */ });
       req.end();
     });
-    await new Promise((r) => setTimeout(r, 80));
+    await midStreamAbortedReady;
     expect(midStreamAborted).toBe(true);
 
     // 4. Upstream error before headers returns structured JSON error
