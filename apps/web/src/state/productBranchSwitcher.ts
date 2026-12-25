@@ -28,7 +28,7 @@ export async function runGuardedBranchFromEntry(params: {
   const beforeSelectSeq = params.selectSessionSeqRef.current;
   const beforeActiveSessionId = params.activeSessionIdRef.current;
   const source = params.sessionsRef.current.find((s) => s.sessionId === params.sessionId);
-  const branched = await branchProductSession(params.sessionId, params.entryId, source);
+  const branched = await branchProductSession(params.sessionId, params.entryId, source, scopeGuard.isCurrent);
   if (!scopeGuard.isCurrent()) return;
   const decision: BranchCompletionDecision =
     params.selectSessionSeqRef.current !== beforeSelectSeq ||

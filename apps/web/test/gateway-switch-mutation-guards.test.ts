@@ -700,4 +700,86 @@ describe('Gateway-scope guard across async web store mutations', () => {
     expect(androidOutcome.ok).toBe(true);
     expect(JSON.parse(window.localStorage.getItem('osmat.v2.settings') ?? '{}').startInstruction).toBe('prompt-A');
   });
+
+  it('aborts Android branchProductSession fallback before createProductSession and persistLocalSessionTurn on mid-flight gateway switch', async () => {
+    stubBrowserWindow();
+    const deferredFetchSrc = Promise.withResolvers<Response>();
+    const deferredCreate = Promise.withResolvers<Response>();
+    const gwARequests: string[] = [];
+    const gwBRequests: string[] = [];
+
+    const sourceSession = makeSession('sess_android_src', 'Android Source', {
+      entries: [
+        { id: 'e1', parentId: null, role: 'user', text: 'hello', createdAt: '2026-12-25T00:00:00Z' },
+        { id: 'e2', parentId: 'e1', role: 'assistant', text: 'world', createdAt: '2026-12-25T00:00:01Z' },
+      ],
+      todos: [{ id: 't1', content: 'android todo', status: 'pending' }],
+    });
+
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.startsWith(GW_A)) gwARequests.push(`${method} ${url}`);
+      if (url.startsWith(GW_B)) gwBRequests.push(`${method} ${url}`);
+      if (url.startsWith(`${GW_A}/v1/product/bootstrap`)) {
+        return Promise.resolve(makeBootstrapJson('A', [makeSession('sess_a', 'Gateway A')]));
+      }
+      if (url.startsWith(`${GW_B}/v1/product/bootstrap`)) {
+        return Promise.resolve(Response.json({ ok: false }, { status: 404 }));
+      }
+      if (url.startsWith(`${GW_B}/v1/android/status`)) {
+        return Promise.resolve(Response.json({ ok: true, version: '2.11.1', config: {} }));
+      }
+      if (url.startsWith(`${GW_B}/v1/sessions/sess_android_src/branch`) && method === 'POST') {
+        return Promise.resolve(Response.json({ ok: false }, { status: 404 }));
+      }
+      if (url.startsWith(`${GW_B}/v1/sessions/sess_android_src`) && method === 'GET') {
+        return deferredFetchSrc.promise;
+      }
+      if (url === `${GW_B}/v1/sessions` && method === 'POST') {
+        return deferredCreate.promise;
+      }
+      if (url.startsWith(`${GW_B}/v1/sessions`) && method === 'GET') {
+        return Promise.resolve(Response.json({ ok: true, sessions: [] }));
+      }
+      if (url.startsWith(`${GW_B}/v1/memory`)) {
+        return Promise.resolve(Response.json({ ok: true, memoryMd: '', userMd: '' }));
+      }
+      if (url.startsWith(`${GW_B}/v1/skills`)) {
+        return Promise.resolve(Response.json({ ok: true, skills: [] }));
+      }
+      return Promise.resolve(Response.json({ ok: true }));
+    });
+
+    const apiMod = await import('../src/state/productApiClient');
+
+    // Stage 1: switch gateway while Android fallback awaits fetchProductSession (no fallbackSource)
+    apiMod.setStoredGatewayBaseUrl(GW_B);
+    await apiMod.fetchProductBootstrap();
+    const pendingDuringFetch = apiMod.branchProductSession('sess_android_src', 'e2');
+    await vi.waitFor(() => expect(gwBRequests.some((r) => r === `GET ${GW_B}/v1/sessions/sess_android_src`)).toBe(true));
+
+    apiMod.setStoredGatewayBaseUrl(GW_A);
+    await apiMod.fetchProductBootstrap();
+    deferredFetchSrc.resolve(Response.json({ ok: true, session: { id: 'sess_android_src', title: 'Android Source', messages: sourceSession.entries } }));
+
+    expect(await pendingDuringFetch).toBeNull();
+    expect(gwARequests.some((r) => r === `POST ${GW_A}/v1/sessions`)).toBe(false);
+    expect(window.localStorage.getItem('osmat.v2.sessions')).toBeNull();
+    expect(window.localStorage.getItem('osmat.v2.android-session-meta')).toBeNull();
+
+    // Stage 2: switch gateway while Android fallback awaits createProductSession (before persistLocalSessionTurn)
+    apiMod.setStoredGatewayBaseUrl(GW_B);
+    await apiMod.fetchProductBootstrap();
+    const pendingDuringCreate = apiMod.branchProductSession('sess_android_src', 'e2', sourceSession);
+    await vi.waitFor(() => expect(gwBRequests.some((r) => r === `POST ${GW_B}/v1/sessions`)).toBe(true));
+
+    apiMod.setStoredGatewayBaseUrl(GW_A);
+    await apiMod.fetchProductBootstrap();
+    deferredCreate.resolve(Response.json({ ok: true, session: { id: 'sess_android_branch_late', title: 'Android Source (分支)', messages: [] } }));
+
+    expect(await pendingDuringCreate).toBeNull();
+    expect(window.localStorage.getItem('osmat.v2.sessions')).toBeNull();
+    expect(window.localStorage.getItem('osmat.v2.android-session-meta')).toBeNull();
+  });
 });

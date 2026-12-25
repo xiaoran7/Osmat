@@ -616,8 +616,8 @@ export async function deleteProductSession(sessionId: string): Promise<boolean> 
   return true;
 }
 
-export async function branchProductSession(sessionId: string, entryId: string, fallbackSource?: PersistentChatSession | null): Promise<PersistentChatSession | null> {
-  const canPersist = captureApiScopeCheck();
+export async function branchProductSession(sessionId: string, entryId: string, fallbackSource?: PersistentChatSession | null, isScopeCurrent?: () => boolean): Promise<PersistentChatSession | null> {
+  const canPersist = captureApiScopeCheck(isScopeCurrent);
   const mode = getActiveConnectionInfo().mode;
   if (mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}/branch`), jsonPost('POST', { entryId }));
@@ -626,13 +626,15 @@ export async function branchProductSession(sessionId: string, entryId: string, f
   if (mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}/branch`), jsonPost('POST', { entryId }));
     if (res.ok && res.data?.session) {
+      if (!canPersist()) return null;
       const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, readLocalJson(LS_PRODUCT_KEYS.androidOverlay, {}));
-      if (canPersist()) syncAndroidSessionOverlay(mapped);
+      syncAndroidSessionOverlay(mapped);
       return mapped;
     }
   }
   if (!canPersist()) return null;
   const src = fallbackSource ?? (await fetchProductSession(sessionId));
+  if (!canPersist()) return null;
   const sliced = src ? sliceEntriesForBranch(src.entries, entryId) : null;
   if (!src || !sliced) return null;
   const resolvedEntryId = entryId?.trim() || sliced.at(-1)?.id;
@@ -646,6 +648,7 @@ export async function branchProductSession(sessionId: string, entryId: string, f
     ...(resolvedEntryId ? { branchedFromEntryId: resolvedEntryId, activeLeafId: resolvedEntryId } : {}),
     ...(src.allowedTools && src.allowedTools.length > 0 ? { allowedTools: [...src.allowedTools] } : {}),
   });
+  if (!canPersist()) return null;
   return persistLocalSessionTurn(created.sessionId, sliced, src.todos) ?? {
     ...created,
     entries: sliced,
