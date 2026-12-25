@@ -571,8 +571,8 @@ describe('Local Welcome sendPrompt transactional rollback & acceptance timing', 
     const accepted = await pendingSend;
     expect(accepted).toBe(true);
     expect(getComposerText()).toBe('initial welcome prompt + follow-up typing');
-    expect(harness.clearQuotes).toHaveBeenCalledWith('');
-    expect(harness.clearImageAttachments).toHaveBeenCalledWith('');
+    expect(harness.clearQuotes).toHaveBeenCalledWith('', ['q1']);
+    expect(harness.clearImageAttachments).toHaveBeenCalledWith('', ['img1', 'img2']);
   });
 
   it('clears text, quotes, and images and preserves image order on valid Welcome send', async () => {
@@ -593,8 +593,8 @@ describe('Local Welcome sendPrompt transactional rollback & acceptance timing', 
 
     expect(accepted).toBe(true);
     expect(getComposerText()).toBe('');
-    expect(harness.clearQuotes).toHaveBeenCalledWith('');
-    expect(harness.clearImageAttachments).toHaveBeenCalledWith('');
+    expect(harness.clearQuotes).toHaveBeenCalledWith('', ['q1']);
+    expect(harness.clearImageAttachments).toHaveBeenCalledWith('', ['img1', 'img2']);
     const userEntry = harness.getSessions()[0]?.entries.find((e) => e.kind === 'user');
     expect(userEntry?.images?.map((img) => img.name)).toEqual(['1.png', '2.png']);
   });

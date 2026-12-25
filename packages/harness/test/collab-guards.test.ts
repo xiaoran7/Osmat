@@ -379,6 +379,295 @@ describe('Multi-Agent Collaboration Guardrails (isomorphic)', () => {
     }
   });
 
+  it('tracks segment-scoped cwd for command substitutions and wrapper directory overrides in scoped_shared mode', () => {
+    const srcScope = { allowGlobs: ['src/**'] };
+
+    // 5 command-substitution bypasses (cd + $(), backticks, redirection, /tmp, ..)
+    for (const cmd of [
+      'cd packages/protocol && echo $(touch src/pwn.ts)',
+      'cd packages/protocol && echo `touch src/pwn.ts`',
+      'cd packages/protocol && echo $(echo x > src/pwn.ts)',
+      'cd /tmp && echo $(rm -rf src/foo)',
+      'cd .. && echo $(touch src/pwn.ts)',
+      'pushd packages/protocol && echo $(touch src/pwn.ts)',
+      'chdir /tmp && echo $(touch src/pwn.ts)',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope);
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('OUT_OF_SCOPE');
+    }
+
+    // 4 env wrapper directory bypasses + attached/spaced/sudo/dynamic/home/escaping/nested variants
+    for (const cmd of [
+      'env -C packages/protocol touch src/pwn.ts',
+      'env --chdir=packages/protocol touch src/pwn.ts',
+      'env -C /tmp rm -rf src/foo',
+      'env --chdir=/tmp rm -rf src/foo',
+      'env -Cpackages/protocol touch src/pwn.ts',
+      'env --chdir packages/protocol touch src/pwn.ts',
+      'env -C "$DIR" touch src/ok.ts',
+      'env --chdir=~/outside touch src/ok.ts',
+      'env --chdir= touch src/ok.ts',
+      'env -C .. touch src/ok.ts',
+      'env -C packages/protocol sh -c "touch src/pwn.ts"',
+      'sudo -D packages/protocol touch src/pwn.ts',
+      'sudo --chdir packages/protocol touch src/pwn.ts',
+      'sudo --chdir=/tmp rm -rf src/foo',
+      'sudo -D .. touch src/ok.ts',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope);
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('OUT_OF_SCOPE');
+    }
+
+    // Legitimate in-scope command substitutions and wrapper directory overrides remain allowed
+    for (const cmd of [
+      'cd src && echo $(touch ok.ts)',
+      'env -C src touch ok.ts',
+      'env --chdir=src touch ok.ts',
+      'env -C src sh -c "touch ok.ts"',
+      'sudo -D src touch ok.ts',
+      'env -C packages/protocol ls && touch src/ok.ts',
+    ]) {
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope).blocked, cmd).toBe(false);
+    }
+  });
+
+  it('parses git global flags across readonly, scoped_shared, and isolated_worktree modes while preserving safe reads', () => {
+    const srcScope = { allowGlobs: ['src/**'] };
+
+    // scoped_shared destructive git commands with global flags
+    for (const [cmd, expectedRule] of [
+      ['git --no-pager reset --hard', 'git_reset'],
+      ['git --git-dir=.git --work-tree=. checkout -- .', 'git_checkout_discard_or_switch'],
+      ['git --git-dir .git --work-tree . reset --hard', 'git_reset'],
+      ['git --no-optional-locks --literal-pathspecs clean -fd', 'git_clean'],
+      ['git -p stash push', 'git_stash'],
+      ['git --namespace=ns --no-pager add -A', 'git_add_all'],
+      ['git --config-env=foo=BAR --no-pager commit -am "bypass"', 'git_commit_all'],
+      ['git --exec-path=/usr/lib/git-core rebase main', 'git_history_rewrite'],
+    ] as const) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope);
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('DESTRUCTIVE_GIT_BLOCKED');
+      expect(res.matchedRule, cmd).toBe(expectedRule);
+    }
+
+    // scoped_shared git mv / git rm with global flags still enforce writeScope
+    for (const cmd of [
+      'git --no-pager rm packages/protocol/src/pwn.ts',
+      'git --git-dir=.git --work-tree=. mv src/ok.ts packages/protocol/src/pwn.ts',
+      'git -C /tmp rm src/ok.ts',
+      'git -C .. rm src/ok.ts',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope);
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('OUT_OF_SCOPE');
+    }
+
+    // readonly mutating git commands with global flags
+    for (const cmd of [
+      'git --no-pager commit -m "bypass"',
+      'git --git-dir=.git --work-tree=. commit -m "bypass"',
+      'git --no-pager reset --hard',
+      'git --no-optional-locks branch -D feature',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('DESTRUCTIVE_GIT_BLOCKED');
+      expect(res.matchedRule, cmd).toBe('readonly_git_mutation');
+    }
+
+    // isolated_worktree push / main mutations with global flags
+    for (const [cmd, expectedRule] of [
+      ['git --no-pager push origin main', 'git_push_from_slot'],
+      ['git --git-dir=.git --work-tree=. push origin main', 'git_push_from_slot'],
+      ['git --no-pager checkout main', 'git_switch_main_from_slot'],
+      ['git --git-dir=.git switch master', 'git_switch_main_from_slot'],
+      ['git --no-pager branch -D main', 'git_delete_main_branch'],
+    ] as const) {
+      const res = detectDestructiveGitCommand(cmd, 'isolated_worktree');
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('DESTRUCTIVE_GIT_BLOCKED');
+      expect(res.matchedRule, cmd).toBe(expectedRule);
+    }
+
+    // Safe read-only and allowed git commands with global flags remain allowed
+    for (const cmd of [
+      'git --no-pager status',
+      'git --no-pager diff',
+      'git --no-pager log -n 5',
+      'git --no-pager checkout --help',
+      'git --no-pager stash list',
+      'git --git-dir=.git --work-tree=. stash show',
+    ]) {
+      expect(detectDestructiveGitCommand(cmd, 'readonly').blocked, `readonly: ${cmd}`).toBe(false);
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope).blocked, `scoped_shared: ${cmd}`).toBe(false);
+    }
+  });
+
+  it('distinguishes optional attached-only, required separate-value, combined, and unknown git commit/checkout flags', () => {
+    // Optional attached-only flags (-S/--gpg-sign, -u/--untracked-files) must NEVER swallow a following -a/--all
+    for (const cmd of [
+      'git commit -S -a -m "all"',
+      'git commit --gpg-sign -a -m "all"',
+      'git commit --gpg-sign=KEY123 -a -m "all"',
+      'git commit -SKEY123 -a -m "all"',
+      'git commit -u -a -m "all"',
+      'git commit --untracked-files -a -m "all"',
+      'git commit -uno -a -m "all"',
+      'git commit -S --all -m "all"',
+      'git commit -u --all -m "all"',
+      'git commit -vS -a -m "all"',
+      'git commit -aS -m "all"',
+      'git commit -vam "all"',
+      'git commit -mfix -a',
+      'git commit --message=fix -a',
+      // Unknown flags fail closed: never swallow subsequent -a/--all or trailing `a` in a cluster
+      'git commit --unknown-flag -a -m "all"',
+      'git commit --unknown-flag --all -m "all"',
+      'git commit -X -a -m "all"',
+      'git commit -Xa -m "all"',
+      'git commit -Xm -a',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared');
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('DESTRUCTIVE_GIT_BLOCKED');
+      expect(res.matchedRule, cmd).toBe('git_commit_all');
+    }
+
+    // Legitimate git commit invocations with required-value or attached-value flags remain allowed
+    for (const cmd of [
+      'git commit -S -m "signed"',
+      'git commit -Sa -m "key-id-a"',
+      'git commit --gpg-sign -m "signed"',
+      'git commit -u -m "show-untracked"',
+      'git commit -m "-a"',
+      'git commit --message "-a"',
+      'git commit -vm "-a"',
+      'git commit -ma',
+      'git commit -- -a',
+    ]) {
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared').blocked, cmd).toBe(false);
+    }
+
+    // Optional attached-only -t/--track on checkout/switch must not swallow main/master in isolated_worktree
+    for (const cmd of [
+      'git checkout -t main',
+      'git switch --track main',
+      'git checkout -b main',
+      'git switch -c master',
+      'git checkout --conflict diff3 main',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'isolated_worktree');
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('DESTRUCTIVE_GIT_BLOCKED');
+      expect(res.matchedRule, cmd).toBe('git_switch_main_from_slot');
+    }
+    expect(detectDestructiveGitCommand('git checkout -b slot-feature', 'isolated_worktree').blocked).toBe(false);
+    expect(detectDestructiveGitCommand('git switch -c slot-feature', 'isolated_worktree').blocked).toBe(false);
+  });
+
+  it('fails closed on deep nesting, unclosed quotes, obfuscated git, -- branch targets, branch -m/-M, and --work-tree', () => {
+    const srcScope = { allowGlobs: ['src/**'] };
+
+    // Deep nesting and unclosed quotes fail closed in isolated_worktree
+    for (const [cmd, expectedRule] of [
+      ['echo $(echo $(echo $(echo $(git push origin main))))', 'nested_git_depth_exceeded'],
+      ['sh -c \'sh -c "sh -c \\"sh -c \\\\\\"git push origin main\\\\\\"\\""\'', 'nested_git_depth_exceeded'],
+      ['git push origin "main', 'unparseable_git_quotes'],
+      ['echo "unclosed', 'unparseable_git_quotes'],
+    ] as const) {
+      const res = detectDestructiveGitCommand(cmd, 'isolated_worktree');
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('DESTRUCTIVE_GIT_BLOCKED');
+      expect(res.matchedRule, cmd).toBe(expectedRule);
+    }
+
+    // Quoted or backslash-escaped git binary names cannot bypass /\bgit\b/ pre-pruning
+    for (const [cmd, mode] of [
+      ["'g''it' push origin main", 'isolated_worktree'],
+      ['g\\it push origin main', 'isolated_worktree'],
+      ["'g''it' reset --hard", 'scoped_shared'],
+      ['g\\it reset --hard', 'scoped_shared'],
+      ["'g''it' commit -m 'x'", 'readonly'],
+      ['g\\it commit -m "x"', 'readonly'],
+    ] as const) {
+      const res = detectDestructiveGitCommand(cmd, mode, srcScope);
+      expect(res.blocked, `${mode}: ${cmd}`).toBe(true);
+      expect(res.code, `${mode}: ${cmd}`).toBe('DESTRUCTIVE_GIT_BLOCKED');
+    }
+
+    // `--` end-of-options and branch rename (-m/-M/--move) in isolated_worktree
+    for (const cmd of [
+      'git branch -D -- main',
+      'git switch -- main',
+      'git branch -m main backup',
+      'git branch -M main',
+      'git branch --move main backup',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'isolated_worktree');
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('DESTRUCTIVE_GIT_BLOCKED');
+    }
+    expect(detectDestructiveGitCommand('git branch -m slot-a slot-b', 'isolated_worktree').blocked).toBe(false);
+    expect(detectDestructiveGitCommand('git checkout -- main', 'isolated_worktree').blocked).toBe(false);
+
+    // `--work-tree` fails closed for git rm / git mv in scoped_shared
+    for (const cmd of [
+      'git --work-tree=packages/protocol rm src/ok.ts',
+      'git --work-tree packages/protocol rm src/ok.ts',
+      'git --work-tree=packages/protocol mv src/ok.ts src/ok2.ts',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope);
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('OUT_OF_SCOPE');
+    }
+  });
+
+  it('isolates cwdState across subshells, pipelines, conditionals, and popd/pop-location in scoped_shared mode', () => {
+    const srcScope = { allowGlobs: ['src/**'] };
+    const wildcardScope = { allowGlobs: ['**'] };
+
+    for (const cmd of [
+      '(cd src) && touch package.json',
+      'cd src | touch package.json',
+      'false && cd src || touch package.json',
+      'pushd src && popd && touch package.json',
+      'push-location src; pop-location; set-content package.json hi',
+      'cd src || touch package.json',
+      'false && cd src; touch package.json',
+      'true || cd src; touch package.json',
+      'cd src & touch package.json',
+      '((cd src) && touch package.json)',
+      'popd && touch ok.ts',
+      'pushd src && popd -n && touch package.json',
+      'false && { cd src; } || touch package.json',
+    ]) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope);
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('OUT_OF_SCOPE');
+    }
+
+    // Restored root cwd also enforces hotspot protection under wildcard scope
+    for (const cmd of ['(cd src) && touch package.json', 'pushd src && popd && touch package.json']) {
+      const res = detectDestructiveGitCommand(cmd, 'scoped_shared', wildcardScope);
+      expect(res.blocked, cmd).toBe(true);
+      expect(res.code, cmd).toBe('HOTSPOT_PROTECTED');
+    }
+
+    // Legitimate in-scope subshell, pushd/popd, pipeline, and conditional chains remain allowed
+    for (const cmd of [
+      '(cd src && touch ok.ts) && touch src/ok2.ts',
+      'pushd src && touch ok.ts && popd && touch src/ok2.ts',
+      'test -d src && cd src && touch ok.ts',
+      'cd src && echo hi | tee ok.ts',
+      'cd src; test -f ok.ts || touch ok.ts',
+    ]) {
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope).blocked, cmd).toBe(false);
+    }
+  });
+
   it('formats Intent-CAS anti-revert feedback and tail decision deltas cleanly', () => {
     const entries: FileChangeLedgerEntry[] = [
       {
