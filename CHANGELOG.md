@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `CheckpointsModal` 并发回滚多个检查点时单值 `busyId` 相互覆盖及 `finally` 无条件清空导致在途按钮提前恢复可点的问题：在 `apps/web/src/components/CommandPaletteAndCheckpoints.tsx` 改用按 `checkpointId` 追踪的 `busyIds`（`Set<string>`）与 `inFlightRollbackIdsRef` 防重入守卫，拦截重渲染前连点，并在各回滚完成或异常时仅移除自身条目，补充回归测试 `apps/web/test/checkpoints-modal-concurrent-rollback.test.ts`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
