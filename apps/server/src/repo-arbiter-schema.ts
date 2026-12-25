@@ -119,7 +119,10 @@ export const COLLAB_DDL_SQL = `
     write_scope_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL
+    expires_at TEXT NOT NULL,
+    owner_pid INTEGER,
+    owner_instance_id TEXT,
+    heartbeat_at TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_write_leases_repo ON write_leases(repo_key, expires_at);
 
@@ -171,7 +174,10 @@ export const COLLAB_DDL_SQL = `
     holder_run_id TEXT NOT NULL,
     holder_label TEXT NOT NULL,
     acquired_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL
+    expires_at TEXT NOT NULL,
+    owner_pid INTEGER,
+    owner_instance_id TEXT,
+    heartbeat_at TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_resource_locks_repo ON resource_locks(repo_key, expires_at);
 `;
@@ -214,6 +220,15 @@ export function ensureCollabSchema(db: SqliteDatabaseLike): void {
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_change_ledger_workspace ON file_change_ledger(repo_key, workspace_path, rel_path, created_at DESC)',
   );
+  const ensureLivenessCols = (table: 'write_leases' | 'resource_locks'): void => {
+    const tableCols = db.prepare(`PRAGMA table_info(${table})`).all();
+    const has = (name: string) => tableCols.some((col) => String(col.name ?? '') === name);
+    if (!has('owner_pid')) db.exec(`ALTER TABLE ${table} ADD COLUMN owner_pid INTEGER`);
+    if (!has('owner_instance_id')) db.exec(`ALTER TABLE ${table} ADD COLUMN owner_instance_id TEXT`);
+    if (!has('heartbeat_at')) db.exec(`ALTER TABLE ${table} ADD COLUMN heartbeat_at TEXT`);
+  };
+  ensureLivenessCols('write_leases');
+  ensureLivenessCols('resource_locks');
 }
 
 function parseJsonArrayStrings(raw: unknown): string[] {
@@ -305,5 +320,89 @@ export function rowToResourceLock(row: Record<string, unknown>): ResourceLockLea
     holderLabel: String(row.holder_label),
     acquiredAt: String(row.acquired_at),
     expiresAt: String(row.expires_at),
+  };
+}
+
+export function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | undefined)?.code === 'EPERM';
+  }
+}
+
+export function pruneCollabLiveness(
+  db: SqliteDatabaseLike,
+  params: {
+    nowIso: string;
+    ownerPid: number;
+    ownerInstanceId: string;
+    isPidAlive: (pid: number) => boolean;
+    isRunActive?: (runId: string) => boolean;
+  },
+): void {
+  db.prepare(
+    'DELETE FROM run_read_snapshots WHERE run_id IN (SELECT run_id FROM write_leases WHERE expires_at <= ?)',
+  ).run(params.nowIso);
+  db.prepare('DELETE FROM write_leases WHERE expires_at <= ?').run(params.nowIso);
+  db.prepare('DELETE FROM resource_locks WHERE expires_at <= ?').run(params.nowIso);
+
+  const pidCache = new Map<number, boolean>();
+  const checkPidAlive = (pid: number): boolean => {
+    const cached = pidCache.get(pid);
+    if (cached !== undefined) return cached;
+    const alive = params.isPidAlive(pid);
+    pidCache.set(pid, alive);
+    return alive;
+  };
+  const isOwnerDead = (ownerPid: number, ownerInstanceId: string | null, runId: string): boolean => {
+    if (ownerPid !== params.ownerPid) return !checkPidAlive(ownerPid);
+    if (params.isRunActive && ownerInstanceId === params.ownerInstanceId) {
+      return !params.isRunActive(runId);
+    }
+    return false;
+  };
+
+  const leaseRows = db
+    .prepare('SELECT run_id, owner_pid, owner_instance_id FROM write_leases WHERE owner_pid IS NOT NULL')
+    .all();
+  for (const row of leaseRows) {
+    const runId = String(row.run_id ?? '');
+    const ownerPid = Number(row.owner_pid);
+    const ownerInstanceId = typeof row.owner_instance_id === 'string' && row.owner_instance_id ? row.owner_instance_id : null;
+    if (isOwnerDead(ownerPid, ownerInstanceId, runId)) {
+      db.prepare('DELETE FROM write_leases WHERE run_id = ?').run(runId);
+      db.prepare('DELETE FROM run_read_snapshots WHERE run_id = ?').run(runId);
+    }
+  }
+
+  const lockRows = db
+    .prepare('SELECT lock_key, holder_run_id, owner_pid, owner_instance_id FROM resource_locks WHERE owner_pid IS NOT NULL')
+    .all();
+  for (const row of lockRows) {
+    const lockKey = String(row.lock_key ?? '');
+    const holderRunId = String(row.holder_run_id ?? '');
+    const ownerPid = Number(row.owner_pid);
+    const ownerInstanceId = typeof row.owner_instance_id === 'string' && row.owner_instance_id ? row.owner_instance_id : null;
+    if (isOwnerDead(ownerPid, ownerInstanceId, holderRunId)) {
+      db.prepare('DELETE FROM resource_locks WHERE lock_key = ?').run(lockKey);
+    }
+  }
+}
+
+export function releaseInstanceOwnedRows(
+  db: SqliteDatabaseLike,
+  ownerInstanceId: string,
+): { leases: number; resourceLocks: number } {
+  db.prepare(
+    'DELETE FROM run_read_snapshots WHERE run_id IN (SELECT run_id FROM write_leases WHERE owner_instance_id = ?)',
+  ).run(ownerInstanceId);
+  const leaseRes = db.prepare('DELETE FROM write_leases WHERE owner_instance_id = ?').run(ownerInstanceId);
+  const lockRes = db.prepare('DELETE FROM resource_locks WHERE owner_instance_id = ?').run(ownerInstanceId);
+  return {
+    leases: Number(leaseRes.changes ?? 0),
+    resourceLocks: Number(lockRes.changes ?? 0),
   };
 }
