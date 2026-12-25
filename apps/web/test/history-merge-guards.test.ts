@@ -10,6 +10,7 @@ import {
   reconcileHistoryRefresh,
   type readRemoteHistory,
 } from '../src/state/agentHubHistory';
+import { shouldRejectRegressiveBackgroundSnapshot } from '../src/state/agentHubSnapshotGuard';
 import type { CachedRemoteSessionEntry } from '../src/state/agentHubPreload';
 
 type HistoryReadResult = NonNullable<Awaited<ReturnType<typeof readRemoteHistory>>>;
@@ -309,5 +310,186 @@ describe('mergeHistoryWithLiveEvents trailing snapshot and empty fast-resume gua
     expect(percentile(d2aLatenciesMs, 0.95)).toBeLessThan(5);
     expect(percentile(d2bLatenciesMs, 0.5)).toBeLessThan(1);
     expect(percentile(d2bLatenciesMs, 0.95)).toBeLessThan(5);
+  });
+
+  it('R1a: accepts preserved live tails in background snapshot guard and reconcileHistoryRefresh while rejecting stale snapshots without tail', () => {
+    const base = makeSnapshot(10, BASE_ITEMS);
+    const newerLiveAnswer = makeEvent(14, 'item/completed', {
+      turnId: 't2',
+      item: { type: 'agentMessage', id: 'a2', text: 'Newer live answer', phase: 'final_answer' },
+    });
+    const prev = [base, newerLiveAnswer];
+    const snapshot12 = makeSnapshot(12, BASE_ITEMS);
+    const nextWithTail = [snapshot12, newerLiveAnswer];
+
+    // Direct guard must accept [snapshot@12, liveAnswer@14]
+    expect(shouldRejectRegressiveBackgroundSnapshot(prev, nextWithTail, false)).toBe(false);
+
+    // Background reconcileHistoryRefresh must accept [snapshot@12, liveAnswer@14] so cursor converges
+    const cached = makeCached([base], 10);
+    const bgReconciled = reconcileHistoryRefresh({
+      result: makeHistoryResult([snapshot12], 12),
+      cachedHit: cached,
+      liveEvents: prev,
+      isBackground: true,
+      currentSession: undefined,
+      detailRequestedAt: 2_000,
+      runnerId: RUNNER_ID,
+    });
+    expect(bgReconciled.nextEvents?.map((e) => e.cursor)).toEqual([12, 14]);
+
+    // Shorter-prefix snapshot with preserved trailing event carrying newer turn/message progress must be accepted
+    const longerPrev = [
+      makeSnapshot(10, [
+        ...BASE_ITEMS,
+        { kind: 'message', role: 'user', id: 'u2', turn_id: 't2', text: 'Question 2' },
+      ]),
+    ];
+    const shorterWithNewerTail = [
+      makeSnapshot(12, BASE_ITEMS),
+      makeEvent(14, 'item/completed', {
+        turnId: 't3',
+        item: { type: 'agentMessage', id: 'a3', text: 'Turn 3 live answer', phase: 'final_answer' },
+      }),
+    ];
+    expect(shouldRejectRegressiveBackgroundSnapshot(longerPrev, shorterWithNewerTail, false)).toBe(false);
+
+    // Negative guard: stale snapshot without live tail must still be rejected
+    expect(shouldRejectRegressiveBackgroundSnapshot(prev, [snapshot12], false)).toBe(true);
+
+    // Negative guard: Codex same-turn compaction regression to an earlier final_answer must still be rejected
+    const compactedPrev = [
+      makeSnapshot(10, [
+        ...BASE_ITEMS,
+        { kind: 'message', role: 'assistant', id: 'a2-old', turn_id: 't2', text: 'Draft final', phase: 'final_answer' },
+        { kind: 'message', role: 'assistant', id: 'a2-new', turn_id: 't2', text: 'Updated final', phase: 'final_answer' },
+      ]),
+    ];
+    const regressedSameTurn = [
+      makeSnapshot(12, [
+        ...BASE_ITEMS,
+        { kind: 'message', role: 'assistant', id: 'a2-old', turn_id: 't2', text: 'Draft final', phase: 'final_answer' },
+      ]),
+    ];
+    expect(shouldRejectRegressiveBackgroundSnapshot(compactedPrev, regressedSameTurn, false)).toBe(true);
+  });
+
+  it('R1b: rejects non-truncated delta-only refreshes that drop a loaded snapshot while preserving resets and cold-start streams', () => {
+    const multiTurnItems = [
+      ...BASE_ITEMS,
+      { kind: 'message', role: 'user', id: 'u2', turn_id: 't2', text: 'Question 2' },
+      { kind: 'message', role: 'assistant', id: 'a2', turn_id: 't2', text: 'Answer 2', phase: 'final_answer' },
+    ];
+    const loadedLive = [makeSnapshot(10, multiTurnItems)];
+    const cached = makeCached(loadedLive, 10, 'epoch-1');
+    const deltaEvent = makeEvent(15, 'item/agentMessage/delta', {
+      turnId: 't3',
+      itemId: 'a3',
+      delta: 'Streaming turn 3',
+    });
+
+    // Non-truncated delta-only HTTP refresh must return null instead of wiping multi-turn history
+    const deltaOnlyResult = makeHistoryResult([deltaEvent], 15, { truncatedReset: false, replayEpoch: 'epoch-1' });
+    expect(mergeHistoryWithLiveEvents(deltaOnlyResult, cached, loadedLive)).toBeNull();
+
+    const reconciledBg = reconcileHistoryRefresh({
+      result: deltaOnlyResult,
+      cachedHit: cached,
+      liveEvents: loadedLive,
+      isBackground: true,
+      currentSession: undefined,
+      detailRequestedAt: 2_000,
+      runnerId: RUNNER_ID,
+    });
+    expect(reconciledBg.nextEvents).toBeNull();
+
+    // Defense-in-depth: snapshot guard rejects delta-only next when prev holds a loaded snapshot with content
+    expect(shouldRejectRegressiveBackgroundSnapshot(loadedLive, [deltaEvent], false)).toBe(true);
+
+    // truncatedReset === true must still accept the replacement
+    const truncatedDelta = makeHistoryResult([deltaEvent], 15, { truncatedReset: true, replayEpoch: 'epoch-1' });
+    expect(mergeHistoryWithLiveEvents(truncatedDelta, cached, loadedLive)).toEqual([deltaEvent]);
+
+    // replay_epoch change must still accept the replacement
+    const epochResetDelta = makeHistoryResult([deltaEvent], 15, { truncatedReset: false, replayEpoch: 'epoch-2' });
+    expect(mergeHistoryWithLiveEvents(epochResetDelta, cached, loadedLive)).toEqual([deltaEvent]);
+
+    // Cold-start streaming live (no loaded snapshot) must still accept delta-only merge
+    const coldLive = [
+      makeEvent(11, 'item/agentMessage/delta', { turnId: 't1', itemId: 'a1', delta: 'Cold partial' }),
+    ];
+    expect(mergeHistoryWithLiveEvents(deltaOnlyResult, makeCached(coldLive, 11), coldLive)).toEqual([deltaEvent]);
+    expect(shouldRejectRegressiveBackgroundSnapshot(coldLive, [deltaEvent], false)).toBe(false);
+
+    // Control-only live (no snapshot) must still accept delta-only merge
+    const controlOnlyLive = [makeEvent(10, 'turn/started', { turn: { id: 't1' } })];
+    expect(mergeHistoryWithLiveEvents(deltaOnlyResult, makeCached(controlOnlyLive, 10), controlOnlyLive)).toEqual([deltaEvent]);
+  });
+
+  it('maintains 0/50 R1a false rejects and 0/50 R1b history wipes across N=50 runs', () => {
+    const N = 50;
+    const multiTurnItems = [
+      ...BASE_ITEMS,
+      { kind: 'message', role: 'user', id: 'u2', turn_id: 't2', text: 'Question 2' },
+      { kind: 'message', role: 'assistant', id: 'a2', turn_id: 't2', text: 'Answer 2', phase: 'final_answer' },
+    ];
+    let r1aFalseRejects = 0;
+    let r1bHistoryWipes = 0;
+    const r1aLatenciesMs: number[] = [];
+    const r1bLatenciesMs: number[] = [];
+
+    for (let i = 0; i < N; i++) {
+      const base = makeSnapshot(10, BASE_ITEMS);
+      const liveAnswer = makeEvent(14, 'item/completed', {
+        turnId: `t2-${i}`,
+        item: { type: 'agentMessage', id: `a2-${i}`, text: `Live answer ${i}`, phase: 'final_answer' },
+      });
+      const liveA = [base, liveAnswer];
+      const cachedA = makeCached([base], 10);
+      const httpSnapA = makeHistoryResult([makeSnapshot(12, BASE_ITEMS)], 12);
+
+      const t0 = performance.now();
+      const recA = reconcileHistoryRefresh({
+        result: httpSnapA,
+        cachedHit: cachedA,
+        liveEvents: liveA,
+        isBackground: true,
+        currentSession: undefined,
+        detailRequestedAt: 2_000,
+        runnerId: RUNNER_ID,
+      });
+      r1aLatenciesMs.push(performance.now() - t0);
+      if (recA.nextEvents === null) r1aFalseRejects++;
+
+      const liveB = [makeSnapshot(10, multiTurnItems)];
+      const cachedB = makeCached(liveB, 10);
+      const deltaOnlyB = makeHistoryResult([
+        makeEvent(15, 'item/agentMessage/delta', {
+          turnId: `t3-${i}`,
+          itemId: `a3-${i}`,
+          delta: `Delta ${i}`,
+        }),
+      ], 15);
+
+      const t1 = performance.now();
+      const mergedB = mergeHistoryWithLiveEvents(deltaOnlyB, cachedB, liveB);
+      r1bLatenciesMs.push(performance.now() - t1);
+      const effectiveB = mergedB ?? liveB;
+      const foldedB = foldRemoteEvents(effectiveB, HUB_SESSION_ID).items;
+      if (!foldedB.some((item) => item.text === 'Question 1')) r1bHistoryWipes++;
+    }
+
+    const percentile = (values: number[], p: number) => {
+      const sorted = [...values].sort((a, b) => a - b);
+      const idx = Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p));
+      return sorted[idx]!;
+    };
+
+    expect(r1aFalseRejects).toBe(0);
+    expect(r1bHistoryWipes).toBe(0);
+    expect(percentile(r1aLatenciesMs, 0.5)).toBeLessThan(1);
+    expect(percentile(r1aLatenciesMs, 0.95)).toBeLessThan(5);
+    expect(percentile(r1bLatenciesMs, 0.5)).toBeLessThan(1);
+    expect(percentile(r1bLatenciesMs, 0.95)).toBeLessThan(5);
   });
 });
