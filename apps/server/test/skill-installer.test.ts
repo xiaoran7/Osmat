@@ -40,7 +40,7 @@ beforeEach(() => {
     },
   }, store.skillsDir, () => pathToFileURL(origin).href);
 });
-afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { store?.close(); rmSync(dir, { recursive: true, force: true }); });
 
 describe('SkillInstaller', () => {
   it('previews, installs with attached files, and leaves auto-load off', async () => {
