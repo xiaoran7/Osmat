@@ -45,6 +45,12 @@ class GatewayStreamHub(
         }
     }
 
+    data class ReplaySnapshot(
+        val effectiveAfterSeq: Long,
+        val frames: List<StreamFrame>,
+        val cursorReset: Boolean,
+    )
+
     private val lock = Any()
     private val ring = ArrayDeque<StreamFrame>(minOf(maxRingCapacity, 256))
     private val latestSeqAtomic = AtomicLong(0L)
@@ -74,6 +80,21 @@ class GatewayStreamHub(
     }
 
     fun eventsAfter(afterSeq: Long): List<StreamFrame> = synchronized(lock) {
+        collectFramesAfterLocked(afterSeq)
+    }
+
+    fun replayAfter(afterSeq: Long): ReplaySnapshot = synchronized(lock) {
+        val currentLatest = latestSeqAtomic.get()
+        val cursorReset = afterSeq > currentLatest
+        val effectiveAfterSeq = if (cursorReset || afterSeq < 0L) 0L else afterSeq
+        ReplaySnapshot(
+            effectiveAfterSeq = effectiveAfterSeq,
+            frames = collectFramesAfterLocked(effectiveAfterSeq),
+            cursorReset = cursorReset,
+        )
+    }
+
+    private fun collectFramesAfterLocked(afterSeq: Long): List<StreamFrame> {
         val size = ring.size
         if (size == 0) return emptyList()
         val firstSeq = ring.first().seq
@@ -85,7 +106,7 @@ class GatewayStreamHub(
         for (i in startIdx until size) {
             result.add(ring[i])
         }
-        result
+        return result
     }
 
     fun acquireUpstream(): Int = synchronized(lock) {

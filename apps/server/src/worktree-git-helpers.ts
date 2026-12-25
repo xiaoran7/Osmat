@@ -418,6 +418,41 @@ export function ensureSlotsSchema(db: SqliteDatabaseLike): void {
   }
 }
 
+const INTERRUPTED_MERGE_NOTICE =
+  'Previous merge was interrupted before completion. Check repository Git status before retrying.';
+
+export function reconcileInterruptedMerges(db: SqliteDatabaseLike): void {
+  const rows = db
+    .prepare("SELECT slot_id, worktree_path FROM worktree_slots WHERE status = 'merging'")
+    .all();
+  if (rows.length === 0) return;
+
+  const nowIso = new Date().toISOString();
+  const markActiveStmt = db.prepare(
+    "UPDATE worktree_slots SET status = 'active', last_error = ?, updated_at = ? WHERE slot_id = ? AND status = 'merging'",
+  );
+  const markRemovedStmt = db.prepare(
+    "UPDATE worktree_slots SET status = 'removed', updated_at = ? WHERE slot_id = ? AND status = 'merging'",
+  );
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const row of rows) {
+      const slotId = String(row.slot_id ?? '');
+      const worktreePath = typeof row.worktree_path === 'string' ? row.worktree_path.trim() : '';
+      if (worktreePath && existsSync(worktreePath) && existsSync(join(worktreePath, '.git'))) {
+        markActiveStmt.run(INTERRUPTED_MERGE_NOTICE, nowIso, slotId);
+      } else {
+        markRemovedStmt.run(nowIso, slotId);
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
 export interface ConflictIntentSource {
   listRecentChanges(repoKey: string, relPath?: string, limit?: number): FileChangeLedgerEntry[];
   listDecisions(repoKey: string, limit?: number): WorkspaceDecisionRecord[];
@@ -518,6 +553,7 @@ export function rowToSlot(row: Record<string, unknown>): WorktreeSlotRecord {
 
 export type SlotProbeResult =
   | { kind: 'missing'; slot: WorktreeSlotRecord }
+  | { kind: 'error'; slot: WorktreeSlotRecord; error: string }
   | {
       kind: 'inspected';
       slot: WorktreeSlotRecord;
@@ -548,7 +584,13 @@ export async function probeSlotChanges(slot: WorktreeSlotRecord): Promise<SlotPr
   ]);
 
   const failed = [porcelain, numstatCommit, numstatWork].find((result) => !result.ok);
-  if (failed) throw new Error(failed.stderr.trim());
+  if (failed) {
+    return {
+      kind: 'error',
+      slot,
+      error: failed.stderr.trim() || failed.stdout.trim() || `git probe failed (exit ${failed.code})`,
+    };
+  }
   const cStat = parseNumstatZ(numstatCommit.stdout);
   const files = new Set(cStat.files);
   for (const f of parsePorcelainPaths(porcelain.stdout)) {
@@ -560,6 +602,7 @@ export async function probeSlotChanges(slot: WorktreeSlotRecord): Promise<SlotPr
   const additions = cStat.additions + wTot.additions;
   const deletions = cStat.deletions + wTot.deletions;
   const changed =
+    slot.status === 'error' ||
     additions !== slot.additions ||
     deletions !== slot.deletions ||
     !sameStringArray(changedFiles, slot.changedFiles);
@@ -574,30 +617,53 @@ function selectSlotById(db: SqliteDatabaseLike, slotId: string): WorktreeSlotRec
 export function applySlotProbeUpdates(
   db: SqliteDatabaseLike,
   probes: readonly SlotProbeResult[],
-  opts?: { readUnchanged?: boolean; batch?: boolean },
+  opts?: { readUnchanged?: boolean; batch?: boolean; onMarkedRemoved?: (slots: WorktreeSlotRecord[]) => void },
 ): WorktreeSlotRecord[] {
-  if (!probes.some((p) => p.kind === 'missing' || p.changed)) {
+  const needsWrite = (p: SlotProbeResult): boolean =>
+    p.kind === 'missing' ||
+    (p.kind === 'error'
+      ? p.slot.status !== 'error' || (p.slot.lastError ?? '') !== p.error
+      : p.changed || p.slot.status === 'error');
+  if (!probes.some(needsWrite)) {
     return opts?.readUnchanged ? probes.map((p) => selectSlotById(db, p.slot.slotId) ?? p.slot) : probes.map((p) => p.slot);
   }
   const nowIso = new Date().toISOString();
   const markRemovedStmt = db.prepare(
     "UPDATE worktree_slots SET status = 'removed', updated_at = ? WHERE slot_id = ? AND status NOT IN ('merged', 'removed')",
   );
+  const markErrorStmt = db.prepare(
+    "UPDATE worktree_slots SET status = 'error', last_error = ?, updated_at = ? WHERE slot_id = ? AND status NOT IN ('merged', 'removed')",
+  );
   const updateStatsStmt = db.prepare(
-    "UPDATE worktree_slots SET changed_files_json = ?, additions = ?, deletions = ?, updated_at = ? WHERE slot_id = ? AND status NOT IN ('merged', 'removed')",
+    "UPDATE worktree_slots SET changed_files_json = ?, additions = ?, deletions = ?, status = CASE WHEN status = 'error' THEN 'active' ELSE status END, last_error = CASE WHEN status = 'error' THEN NULL ELSE last_error END, updated_at = ? WHERE slot_id = ? AND status NOT IN ('merged', 'removed')",
   );
   const results = new Array<WorktreeSlotRecord>(probes.length);
+  const markedRemoved: WorktreeSlotRecord[] = [];
 
   const runUpdates = () => {
     for (let i = 0; i < probes.length; i += 1) {
       const probe = probes[i]!;
       if (probe.kind === 'missing') {
         const res = markRemovedStmt.run(nowIso, probe.slot.slotId);
+        if (Number(res.changes ?? 0) > 0) {
+          const updated: WorktreeSlotRecord = { ...probe.slot, status: 'removed', updatedAt: nowIso };
+          results[i] = updated;
+          markedRemoved.push(updated);
+        } else {
+          results[i] =
+            selectSlotById(db, probe.slot.slotId) ?? { ...probe.slot, status: probe.slot.status === 'merged' ? 'merged' : 'removed' };
+        }
+      } else if (probe.kind === 'error') {
+        if (probe.slot.status === 'error' && (probe.slot.lastError ?? '') === probe.error) {
+          results[i] = opts?.readUnchanged ? (selectSlotById(db, probe.slot.slotId) ?? probe.slot) : probe.slot;
+          continue;
+        }
+        const res = markErrorStmt.run(probe.error, nowIso, probe.slot.slotId);
         results[i] =
           Number(res.changes ?? 0) > 0
-            ? { ...probe.slot, status: 'removed', updatedAt: nowIso }
-            : (selectSlotById(db, probe.slot.slotId) ?? { ...probe.slot, status: probe.slot.status === 'merged' ? 'merged' : 'removed' });
-      } else if (!probe.changed) {
+            ? { ...probe.slot, status: 'error', lastError: probe.error, updatedAt: nowIso }
+            : (selectSlotById(db, probe.slot.slotId) ?? probe.slot);
+      } else if (!probe.changed && probe.slot.status !== 'error') {
         results[i] = opts?.readUnchanged ? (selectSlotById(db, probe.slot.slotId) ?? probe.slot) : probe.slot;
       } else {
         const res = updateStatsStmt.run(
@@ -607,10 +673,26 @@ export function applySlotProbeUpdates(
           nowIso,
           probe.slot.slotId,
         );
-        results[i] =
-          Number(res.changes ?? 0) > 0
-            ? { ...probe.slot, changedFiles: probe.changedFiles, additions: probe.additions, deletions: probe.deletions, updatedAt: nowIso }
-            : (selectSlotById(db, probe.slot.slotId) ?? { ...probe.slot, changedFiles: probe.changedFiles, additions: probe.additions, deletions: probe.deletions });
+        if (Number(res.changes ?? 0) > 0) {
+          const next: WorktreeSlotRecord = {
+            ...probe.slot,
+            status: probe.slot.status === 'error' ? 'active' : probe.slot.status,
+            changedFiles: probe.changedFiles,
+            additions: probe.additions,
+            deletions: probe.deletions,
+            updatedAt: nowIso,
+          };
+          if (probe.slot.status === 'error') delete next.lastError;
+          results[i] = next;
+        } else {
+          results[i] =
+            selectSlotById(db, probe.slot.slotId) ?? {
+              ...probe.slot,
+              changedFiles: probe.changedFiles,
+              additions: probe.additions,
+              deletions: probe.deletions,
+            };
+        }
       }
     }
   };
@@ -626,6 +708,9 @@ export function applySlotProbeUpdates(
     }
   } else {
     runUpdates();
+  }
+  if (markedRemoved.length > 0) {
+    opts?.onMarkedRemoved?.(markedRemoved);
   }
   return results;
 }

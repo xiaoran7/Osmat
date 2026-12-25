@@ -322,7 +322,7 @@ async function collectSingleFileFallbackDiff(
   const refRes = await execGit(gitRoot, refDiffArgs);
   if (refRes.ok) {
     const parsed = splitMultiFileGitDiff(refRes.stdout);
-    return parsed.get(gitRelPath) ?? parsed.values().next().value ?? null;
+    return parsed.get(gitRelPath) ?? (oldGitRelPath ? parsed.get(oldGitRelPath) : undefined) ?? parsed.values().next().value ?? null;
   }
   if (refRes.maxBufferExceeded) {
     overflowed = true;
@@ -374,7 +374,7 @@ async function collectSingleFileFallbackDiff(
   }
 
   const parsedSnippet = splitMultiFileGitDiff(snippet);
-  const hit = parsedSnippet.get(gitRelPath) ?? parsedSnippet.values().next().value;
+  const hit = parsedSnippet.get(gitRelPath) ?? (oldGitRelPath ? parsedSnippet.get(oldGitRelPath) : undefined) ?? parsedSnippet.values().next().value;
   if (hit) {
     const boundedLines = hit.patch
       .split('\n')
@@ -428,6 +428,54 @@ async function readUntrackedFileDiff(
   return {
     filePath: normRel,
     status: 'untracked',
+    added: built.additions,
+    removed: built.deletions,
+    patch: built.patch,
+    ...(isTruncated ? { truncated: true } : {}),
+  };
+}
+
+async function readRecreatedFileDiff(
+  gitRoot: string,
+  rootDir: string,
+  realRoot: string,
+  hasHead: boolean,
+  gitRelPath: string,
+  wsRelPath: string,
+): Promise<WorkspaceGitFileDiff | null> {
+  if (isSensitiveRelPath(wsRelPath) || isSensitiveRelPath(gitRelPath)) return null;
+  const realTarget = await realpath(resolve(rootDir, wsRelPath)).catch(() => null);
+  if (!realTarget || !isPathInsideRoot(realRoot, realTarget) || isSensitiveRelPath(relative(realRoot, realTarget))) return null;
+  const prefix = await readFilePrefix(realTarget, MAX_UNTRACKED_BYTES).catch(() => null);
+  if (!prefix) return null;
+  const headRes = hasHead ? await execGit(gitRoot, ['show', `HEAD:${gitRelPath}`]) : { ok: false, stdout: '' };
+  const normRel = wsRelPath.replace(/\\/g, '/');
+  if (prefix.slice.includes(0) || (headRes.ok && headRes.stdout.includes('\0'))) {
+    return {
+      filePath: normRel,
+      status: 'modified',
+      added: 0,
+      removed: 0,
+      patch: buildBinaryPatch(normRel, false, false),
+    };
+  }
+  if (headRes.maxBufferExceeded) {
+    return {
+      filePath: normRel,
+      status: 'modified',
+      added: 0,
+      removed: 0,
+      patch: `--- a/${normRel}\n+++ b/${normRel}\n@@ -0,0 +0,0 @@\n... (diff patch truncated)`,
+      truncated: true,
+    };
+  }
+  const built = buildUnifiedDiffPatch(normRel, headRes.ok ? headRes.stdout : '', prefix.slice.toString('utf8'), headRes.ok, {
+    maxPatchLines: MAX_PATCH_LINES_PER_FILE,
+  });
+  const isTruncated = prefix.truncated || built.patch.endsWith('\n... (diff patch truncated)');
+  return {
+    filePath: normRel,
+    status: 'modified',
     added: built.additions,
     removed: built.deletions,
     patch: built.patch,
@@ -494,16 +542,34 @@ export async function collectWorkspaceGitDiff(workspaceDir: string): Promise<Wor
     }
   }
   const files: WorkspaceGitFileDiff[] = [];
-  const seenGitPaths = new Set<string>();
+  const pendingIndexByGitPath = new Map<string, number>();
+  const consumedDiffPaths = new Set<string>();
   let truncatedFiles = 0;
 
   const statusEntries = statusRes.ok ? parseGitStatusZ(statusRes.stdout) : [];
-  const pending: Array<{ xy: string; gitPath: string; wsRelPath: string; oldGitPath?: string; wsOldPath?: string }> = [];
+  const pending: Array<{
+    xy: string;
+    gitPath: string;
+    wsRelPath: string;
+    oldGitPath?: string;
+    wsOldPath?: string;
+    recreated?: boolean;
+  }> = [];
   for (const entry of statusEntries) {
     if (isSensitiveRelPath(entry.path) || (entry.oldPath && isSensitiveRelPath(entry.oldPath))) continue;
     const wsRelPath = toWorkspaceRelPath(entry.path);
-    if (!wsRelPath || seenGitPaths.has(entry.path)) continue;
-    seenGitPaths.add(entry.path);
+    if (!wsRelPath) continue;
+    const existingIdx = pendingIndexByGitPath.get(entry.path);
+    if (existingIdx !== undefined) {
+      if (entry.xy === '??' && pending[existingIdx]!.xy === 'D ') {
+        pending[existingIdx]!.recreated = true;
+      }
+      continue;
+    }
+    pendingIndexByGitPath.set(entry.path, pending.length);
+    if (entry.xy.includes('R') && entry.xy.includes('D') && entry.oldPath) {
+      consumedDiffPaths.add(entry.oldPath);
+    }
     const wsOldPath = entry.oldPath ? toWorkspaceRelPath(entry.oldPath) ?? undefined : undefined;
     pending.push({
       xy: entry.xy,
@@ -518,28 +584,42 @@ export async function collectWorkspaceGitDiff(workspaceDir: string): Promise<Wor
   while (cursor < pending.length && files.length < MAX_FILES) {
     const slice = pending.slice(cursor, cursor + (MAX_FILES - files.length));
     cursor += slice.length;
-    const untrackedResults: Array<WorkspaceGitFileDiff | null> = [];
+    const localReadResults: Array<WorkspaceGitFileDiff | null> = [];
     const fallbackResults: Array<ParsedDiffEntry | null> = [];
     await mapWithConcurrency(slice, UNTRACKED_READ_CONCURRENCY, async (item, i) => {
       if (item.xy === '??') {
-        untrackedResults[i] = await readUntrackedFileDiff(workspaceDir, realWorkspaceDir, item.wsRelPath);
+        localReadResults[i] = await readUntrackedFileDiff(workspaceDir, realWorkspaceDir, item.wsRelPath);
+      } else if (item.recreated) {
+        localReadResults[i] = await readRecreatedFileDiff(
+          gitRoot,
+          workspaceDir,
+          realWorkspaceDir,
+          headCheck.ok,
+          item.gitPath,
+          item.wsRelPath,
+        );
       }
     });
     if (bulkMaxBufferExceeded) {
       await mapWithConcurrency(slice, FALLBACK_DIFF_CONCURRENCY, async (item, i) => {
-        if (item.xy !== '??' && (forcePerFileFallback || !parsedDiffs.has(item.gitPath))) {
+        if (item.xy === '??' || item.recreated) return;
+        const isRenameDelete = item.xy.includes('R') && item.xy.includes('D') && Boolean(item.oldGitPath);
+        const hasParsed = parsedDiffs.has(item.gitPath) || (isRenameDelete && parsedDiffs.has(item.oldGitPath!));
+        if (forcePerFileFallback || !hasParsed) {
           fallbackResults[i] = await collectSingleFileFallbackDiff(gitRoot, headCheck.ok, item.gitPath, item.oldGitPath);
         }
       });
     }
     for (let i = 0; i < slice.length; i += 1) {
       const item = slice[i]!;
-      if (item.xy === '??') {
-        const untracked = untrackedResults[i];
-        if (untracked) files.push(untracked);
+      if (item.xy === '??' || item.recreated) {
+        const localDiff = localReadResults[i];
+        if (localDiff) files.push(localDiff);
         continue;
       }
-      const hit = (forcePerFileFallback ? fallbackResults[i] : undefined) ?? parsedDiffs.get(item.gitPath) ?? fallbackResults[i] ?? undefined;
+      const isRenameDelete = item.xy.includes('R') && item.xy.includes('D') && Boolean(item.oldGitPath);
+      const parsedHit = parsedDiffs.get(item.gitPath) ?? (isRenameDelete ? parsedDiffs.get(item.oldGitPath!) : undefined);
+      const hit = (forcePerFileFallback ? fallbackResults[i] : undefined) ?? parsedHit ?? fallbackResults[i] ?? undefined;
       const status: WorkspaceGitFileDiff['status'] =
         item.xy.includes('D')
           ? 'deleted'
@@ -573,7 +653,7 @@ export async function collectWorkspaceGitDiff(workspaceDir: string): Promise<Wor
   truncatedFiles += pending.length - cursor;
 
   for (const [gitPath, entry] of parsedDiffs.entries()) {
-    if (seenGitPaths.has(gitPath) || isSensitiveRelPath(gitPath)) continue;
+    if (pendingIndexByGitPath.has(gitPath) || consumedDiffPaths.has(gitPath) || isSensitiveRelPath(gitPath)) continue;
     const wsRelPath = toWorkspaceRelPath(gitPath);
     if (!wsRelPath) continue;
     if (files.length >= MAX_FILES) {

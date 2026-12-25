@@ -9,14 +9,18 @@ import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.app.ActivityCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import kotlinx.serialization.json.buildJsonObject
@@ -163,7 +167,7 @@ internal class MandarinDictationCoordinator(
         }
         mandarin = startMandarin { phase, text ->
             if (requestId != id) return@startMandarin
-            clearTimer()
+            if (!flushing) clearTimer()
             if (phase == "final") {
                 if (flushing && abortIfEmpty && text.isBlank()) complete("error", "aborted")
                 else complete("final", text)
@@ -217,6 +221,53 @@ internal class MandarinDictationCoordinator(
     }
 }
 
+internal enum class AudioPermissionAction {
+    GRANTED,
+    REQUEST_RUNTIME,
+    OPEN_SETTINGS,
+}
+
+internal class AudioPermissionGate(
+    private val hasPermission: () -> Boolean,
+    private val shouldShowRationale: () -> Boolean,
+    private val readAsked: () -> Boolean,
+    private val writeAsked: (Boolean) -> Unit,
+    private val readPermanentlyDenied: () -> Boolean,
+    private val writePermanentlyDenied: (Boolean) -> Unit,
+    private val launchRuntimeRequest: () -> Unit,
+    private val openAppSettings: () -> Boolean,
+) {
+    fun requestOrProceed(): AudioPermissionAction {
+        if (hasPermission()) {
+            clearDeniedState()
+            return AudioPermissionAction.GRANTED
+        }
+        val canShowRationale = shouldShowRationale()
+        if (readPermanentlyDenied() && !canShowRationale) {
+            openAppSettings()
+            return AudioPermissionAction.OPEN_SETTINGS
+        }
+        writeAsked(true)
+        launchRuntimeRequest()
+        return AudioPermissionAction.REQUEST_RUNTIME
+    }
+
+    fun onPermissionResult(granted: Boolean) {
+        if (granted) {
+            clearDeniedState()
+            return
+        }
+        if (readAsked() && !shouldShowRationale()) {
+            writePermanentlyDenied(true)
+        }
+    }
+
+    private fun clearDeniedState() {
+        if (readPermanentlyDenied()) writePermanentlyDenied(false)
+        if (readAsked()) writeAsked(false)
+    }
+}
+
 internal class OsmatDictation(
     private val activity: FragmentActivity,
     private val emit: (String) -> Unit,
@@ -257,12 +308,28 @@ internal class OsmatDictation(
             }
         },
     )
-    private val permission = activity.registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+    private val permission: ActivityResultLauncher<String> =
+        activity.registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        audioPermissionGate.onPermissionResult(granted)
         val language = pendingLanguage ?: return@registerForActivityResult
         pendingLanguage = null
         if (granted) resumeLanguage = language else complete("error", "not-allowed")
         if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) onResume()
     }
+    private val audioPermissionGate = AudioPermissionGate(
+        hasPermission = {
+            activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        },
+        shouldShowRationale = {
+            ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.RECORD_AUDIO)
+        },
+        readAsked = { readAudioPermFlag(KEY_AUDIO_PERM_ASKED) },
+        writeAsked = { writeAudioPermFlag(KEY_AUDIO_PERM_ASKED, it) },
+        readPermanentlyDenied = { readAudioPermFlag(KEY_AUDIO_PERM_PERMANENTLY_DENIED) },
+        writePermanentlyDenied = { writeAudioPermFlag(KEY_AUDIO_PERM_PERMANENTLY_DENIED, it) },
+        launchRuntimeRequest = { permission.launch(Manifest.permission.RECORD_AUDIO) },
+        openAppSettings = { openAppSettings() },
+    )
     private val external = activity.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val id = externalRequest ?: return@registerForActivityResult
         externalRequest = null
@@ -302,14 +369,44 @@ internal class OsmatDictation(
         val local = Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(activity)
         if (!chinese && !local && !SpeechRecognizer.isRecognitionAvailable(activity)) {
             launchSystemInput(language)
-        } else if (activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            pendingLanguage = language
-            permission.launch(Manifest.permission.RECORD_AUDIO)
-        } else if (chinese) {
-            val id = requestId ?: return
-            mandarinCoordinator.startAuthorized(id)
-        } else listen(language, local)
+            return
+        }
+        pendingLanguage = language
+        when (audioPermissionGate.requestOrProceed()) {
+            AudioPermissionAction.GRANTED -> {
+                pendingLanguage = null
+                if (chinese) {
+                    val id = requestId ?: return
+                    mandarinCoordinator.startAuthorized(id)
+                } else listen(language, local)
+            }
+            AudioPermissionAction.REQUEST_RUNTIME -> Unit
+            AudioPermissionAction.OPEN_SETTINGS -> complete("error", "not-allowed")
+        }
     }
+
+    private fun readAudioPermFlag(key: String): Boolean = runCatching {
+        activity.getSharedPreferences(DICTATION_PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(key, false)
+    }.getOrDefault(false)
+
+    private fun writeAudioPermFlag(key: String, value: Boolean) {
+        runCatching {
+            activity.getSharedPreferences(DICTATION_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(key, value)
+                .apply()
+        }
+    }
+
+    private fun openAppSettings(): Boolean = runCatching {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", activity.packageName, null)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        activity.startActivity(intent)
+        true
+    }.getOrDefault(false)
 
     private fun speechIntent(language: String) =
         Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -467,4 +564,10 @@ internal class OsmatDictation(
 
     private fun transcript(results: Bundle?): String =
         results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+
+    companion object {
+        private const val DICTATION_PREFS_NAME = "osmat_dictation_prefs"
+        private const val KEY_AUDIO_PERM_ASKED = "record_audio_asked_v1"
+        private const val KEY_AUDIO_PERM_PERMANENTLY_DENIED = "record_audio_permanently_denied_v1"
+    }
 }
