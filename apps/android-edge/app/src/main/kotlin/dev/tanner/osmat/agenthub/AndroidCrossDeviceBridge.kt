@@ -327,7 +327,8 @@ class AndroidCrossDeviceBridge(
 
     internal fun relayResetGeneration(): Long = relayWorker.currentResetGeneration()
 
-    fun setNetworkAvailable(available: Boolean) = relayWorker.setNetworkAvailable(available)
+    fun setNetworkAvailable(available: Boolean, networkChanged: Boolean = false) =
+        relayWorker.setNetworkAvailable(available, networkChanged)
 
     internal fun handlePollBody(
         pollBodyJson: String,

@@ -438,10 +438,12 @@ class AgentHubGatewayClientTest {
         val now = 1_700_000_000_000L
         assertEquals(50L, AgentHubGatewayClient.computeRetryDelayMs(0, "Tue, 14 Nov 2023 22:13:10 GMT", nowEpochMs = now))
         assertEquals(AgentHubGatewayClient.MAX_RETRY_AFTER_MS, AgentHubGatewayClient.computeRetryDelayMs(0, "Tue, 14 Nov 2023 22:14:00 GMT", nowEpochMs = now))
+        assertFalse(429 in AgentHubGatewayClient.RETRYABLE_HTTP_STATUS)
 
         val tempRoot = Files.createTempDirectory("osmat-ah-retry-").toFile()
         val hits429 = AtomicInteger(0)
         val hits408 = AtomicInteger(0)
+        val hits503 = AtomicInteger(0)
         val hits529 = AtomicInteger(0)
         val hits401 = AtomicInteger(0)
         val hits403 = AtomicInteger(0)
@@ -449,21 +451,29 @@ class AgentHubGatewayClientTest {
         val upstream = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         try {
             upstream.createContext("/v3/remote/rate-limited") { ex ->
-                val n = hits429.incrementAndGet()
-                val (code, body) = if (n == 1) {
-                    ex.responseHeaders.add("Retry-After", "0")
-                    429 to """{"ok":false,"error":"rate_limited"}"""
-                } else {
-                    200 to """{"ok":true,"recovered":true}"""
-                }
-                val b = body.toByteArray(StandardCharsets.UTF_8)
+                hits429.incrementAndGet()
+                ex.responseHeaders.add("Retry-After", "15")
+                val b = """{"ok":false,"error":"rate_limited"}""".toByteArray(StandardCharsets.UTF_8)
                 ex.responseHeaders.add("Content-Type", "application/json")
-                ex.sendResponseHeaders(code, b.size.toLong())
+                ex.sendResponseHeaders(429, b.size.toLong())
                 ex.responseBody.use { it.write(b) }
             }
             upstream.createContext("/v3/remote/timeout-status") { ex ->
                 val n = hits408.incrementAndGet()
                 val (code, body) = if (n == 1) 408 to """{"ok":false}""" else 200 to """{"ok":true}"""
+                val b = body.toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(code, b.size.toLong())
+                ex.responseBody.use { it.write(b) }
+            }
+            upstream.createContext("/v3/remote/unavailable") { ex ->
+                val n = hits503.incrementAndGet()
+                val (code, body) = if (n == 1) {
+                    ex.responseHeaders.add("Retry-After", "0")
+                    503 to """{"ok":false,"error":"unavailable"}"""
+                } else {
+                    200 to """{"ok":true,"recovered":true}"""
+                }
                 val b = body.toByteArray(StandardCharsets.UTF_8)
                 ex.responseHeaders.add("Content-Type", "application/json")
                 ex.sendResponseHeaders(code, b.size.toLong())
@@ -494,7 +504,14 @@ class AgentHubGatewayClientTest {
             upstream.createContext("/v3/remote/runners/r1/commands") { ex ->
                 ex.requestBody.use { it.readBytes() }
                 postHits.incrementAndGet()
-                ex.responseHeaders.add("Retry-After", "0")
+                ex.responseHeaders.add("Retry-After", "7")
+                val b = """{"ok":false,"error":"rate_limited"}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(429, b.size.toLong())
+                ex.responseBody.use { it.write(b) }
+            }
+            upstream.createContext("/v3/remote/stream") { ex ->
+                ex.responseHeaders.add("Retry-After", "42")
                 val b = """{"ok":false,"error":"rate_limited"}""".toByteArray(StandardCharsets.UTF_8)
                 ex.responseHeaders.add("Content-Type", "application/json")
                 ex.sendResponseHeaders(429, b.size.toLong())
@@ -507,10 +524,28 @@ class AgentHubGatewayClientTest {
             val client = AgentHubGatewayClient(store, json)
 
             val r429 = client.proxyJson("GET", "/v3/remote/rate-limited", null)
-            assertTrue(r429.ok); assertEquals(200, r429.status); assertEquals(2, hits429.get())
+            assertFalse(r429.ok); assertEquals(429, r429.status); assertEquals(1, hits429.get())
+            assertEquals("15", r429.retryAfter)
+
+            val loopbackOut = java.io.ByteArrayOutputStream()
+            dev.tanner.osmat.keepalive.LoopbackHttpCodec.writeJsonResponse(
+                loopbackOut, r429.status, r429.bodyJson, "127.0.0.1", 4391, retryAfter = r429.retryAfter,
+            )
+            val loopbackWire = loopbackOut.toString(StandardCharsets.UTF_8.name())
+            assertTrue(loopbackWire.startsWith("HTTP/1.1 429 Too Many Requests\r\n"))
+            assertTrue(loopbackWire.contains("Retry-After: 15\r\n"))
+
+            val sseOut = java.io.ByteArrayOutputStream()
+            client.proxySseStream("", null, sseOut, "127.0.0.1", 4391)
+            val sseWire = sseOut.toString(StandardCharsets.UTF_8.name())
+            assertTrue(sseWire.startsWith("HTTP/1.1 429 Too Many Requests\r\n"))
+            assertTrue(sseWire.contains("Retry-After: 42\r\n"))
 
             val r408 = client.proxyJson("GET", "/v3/remote/timeout-status", null)
             assertTrue(r408.ok); assertEquals(2, hits408.get())
+
+            val r503 = client.proxyJson("GET", "/v3/remote/unavailable", null)
+            assertTrue(r503.ok); assertEquals(2, hits503.get())
 
             val r529 = client.proxyJson("GET", "/v3/remote/overloaded", null)
             assertTrue(r529.ok); assertEquals(2, hits529.get())
@@ -523,6 +558,7 @@ class AgentHubGatewayClientTest {
 
             val postRes = client.proxyJson("POST", "/v3/remote/runners/r1/commands", """{"action":"interrupt"}""")
             assertFalse(postRes.ok); assertEquals(429, postRes.status); assertEquals(1, postHits.get())
+            assertEquals("7", postRes.retryAfter)
         } finally {
             upstream.stop(0)
             tempRoot.deleteRecursively()
