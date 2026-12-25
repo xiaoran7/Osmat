@@ -44,6 +44,8 @@
 
 - 修复 Windows 桌面端 `osmat-runner` 探活、启动宽限与停止守卫：`probe_runner_http_api_status` 不再将未鉴权 `401`/`403` 误判为健康，新增 `probe_runner_http_api_status_with_tokens` 携带 `local-web.token` 探活并在 `daemon_starting` 时标记 `starting`（按 PID 设 30 秒有界宽限期，超时后纳入看门狗回收）；自动 `ensure_osmat_runner_online_if_enabled` 与看门狗启动路径在 `runner_lock` 内复核停止/关机/偏好状态且绝不清除手动 `RUNNER_STOP_REQUESTED`。
 
+- 修复本机 `osmat-runner` 直连会话增强与 Windows 路径规范化缺陷：在多工作站场景下，`enrichRemoteSessionsResponse` 改为按本机 `runnerId` 是否存在于云端 `runners` 判定是否拉取本机目录快照，并对 `cachedLiveSnap` 统一执行 2000ms TTL 校验防止过期工作区与 Agent 列表复活；`normalizePathSlashes` 同步剥离 Windows verbatim 前缀（`\\?\` / `//?/`），确保 `ws-*` 工作区 ID 映射与合并去重一致。
+
 ### 2026-12-25 · 工作区记忆与手机梦游
 
 - 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。
