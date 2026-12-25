@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { classifyMagpieModel, streamWireModelTurn } from '../src/index.js';
+import { classifyMagpieModel, resolveModelListUrl, streamWireModelTurn } from '../src/index.js';
 
 function sseResponse(payload: string): Response {
   const bytes = new TextEncoder().encode(payload);
@@ -102,5 +102,15 @@ describe('Wire client direct native vs OpenAI-compatible endpoint routing', () =
     expect(compatRes.ok).toBe(true);
     expect(compatRes.protocolUsed).toBe('openai-completions');
     expect(seenUrls[1]).toBe('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
+  });
+
+  it('lists models from the versioned Google OpenAI-compat base without inserting /v1', () => {
+    expect(resolveModelListUrl('https://generativelanguage.googleapis.com/v1beta/openai/')).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/openai/models',
+    );
+    expect(resolveModelListUrl('https://gateway.example/openai')).toBe('https://gateway.example/openai/models');
+    expect(resolveModelListUrl('https://openai')).toBe('https://openai/v1/models');
+    expect(resolveModelListUrl('https://gateway.example/openai/v1/')).toBe('https://gateway.example/openai/v1/models');
+    expect(resolveModelListUrl('https://api.openai.com')).toBe('https://api.openai.com/v1/models');
   });
 });

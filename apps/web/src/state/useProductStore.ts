@@ -13,7 +13,7 @@ import type {
 } from '@osmat/protocol';
 import type {
   ActiveStreamingRun, ComposerImageAttachment, ConnectionRuntimeMode, MainPageId, OsmatHomeMetadata, OsmatProductStore,
-  PendingRuntimeApproval, ProductEffortLevel, ProductSettingsPatch, ProductSettingsState,
+  ProductEffortLevel, ProductSettingsPatch, ProductSettingsState,
   QueuedFollowUpItem, QuotedSnippet, ScopedQueuedPrompt, SessionFilterKind,
 } from '../types/product';
 import {
@@ -45,7 +45,7 @@ import {
   registerWakeFreshnessListeners, resolveActiveQueuedPrompt, resolveBootstrapLocalSession,
   useDesktopLocalHubWakeup, useProductLayoutState, useProductStoreAux, useProductToasts,
 } from './useProductStoreAux';
-import { useVisibleApprovals } from './useVisibleApprovals';
+import { useBackgroundApprovalRefresh, useNativeApprovalState } from './nativeApprovalStore';
 
 export { resolveActiveQueuedPrompt };
 
@@ -129,8 +129,7 @@ export function useProductStore(options?: {
   const [streamingRun, setStreamingRun] = useState<ActiveStreamingRun | null>(null);
   const [lastRunAborted, setLastRunAborted] = useState<boolean>(false);
   const [queuedBySession, setQueuedBySession] = useState<Record<string, QueuedFollowUpItem[]>>({});
-  const [requestedApproval, setPendingApproval] = useState<PendingRuntimeApproval | null>(null);
-  const pendingApproval = useVisibleApprovals(requestedApproval ? [requestedApproval] : [])[0] ?? null;
+  const { pendingApprovals, pendingApproval, setPendingApprovals, clearAllApprovals, clearSessionApproval } = useNativeApprovalState(activeSessionId);
   const [checkpoints, setCheckpoints] = useState<FileCheckpointRecord[]>([]);
   const [bootstrapSeq, setBootstrapSeq] = useState<number>(0);
   const { toasts, pushToast, dismissToast, pauseToast, resumeToast } = useProductToasts();
@@ -541,7 +540,7 @@ export function useProductStore(options?: {
     connectionMode, settings, hostCapabilities, models, selectedWorkspacePath, selectedAgentId,
     strengthProfile, selectedModelId, harnessMode, executionPlane, effortLevel,
     quotesByScopeRef, imagesByScopeRef, clearQuotes, clearImageAttachments,
-    pendingApproval, setPendingApproval, setActivePageState,
+    pendingApproval, pendingApprovals, setPendingApprovals, setActivePageState,
     setSessions, setStreamingRun, setLastRunAborted, setQueuedBySession, setCheckpoints,
     setCompiledPrompt, setActiveSessionId, enqueuePrompt, removeQueuedPrompt, pushToast, refreshAgentHub,
     onOpenModelSettings: openModelSettings,
@@ -554,7 +553,7 @@ export function useProductStore(options?: {
     gatewayScopeSeqRef.current += 1;
     resetStateForGatewaySwitch({
       runEpochRef, runAbortRef, manualAbortedRef, setLastRunAborted, streamingRunRef, setStreamingRun,
-      liveEntriesRef, activeRunSettledRef, queuedBySessionRef, setQueuedBySession, setPendingApproval,
+      liveEntriesRef, activeRunSettledRef, queuedBySessionRef, setQueuedBySession, clearAllApprovals,
       selectSessionAbortRef, selectSessionSeqRef, promptCompileSeqRef, setActiveSessionId, sessionsRef,
       setSessions, setSessionsUnavailable, settingsRef, setSettings, setWorkspaces, setSelectedWorkspacePathState,
       workspaceExplicitlyClearedRef, setHistory, setCheckpoints, setMemory, setSkills, setModels, composerRef,
@@ -563,7 +562,7 @@ export function useProductStore(options?: {
     }, url);
     await refreshBootstrap();
     pushToast(url.trim() ? '已保存服务地址并重新连接' : '已恢复默认本机自动连接');
-  }, [refreshBootstrap, pushToast, setActiveSessionId, setAgents, setAndroidStatus, setMemory, setSkills, setWorkspaces]);
+  }, [clearAllApprovals, refreshBootstrap, pushToast, setActiveSessionId, setAgents, setAndroidStatus, setMemory, setSkills, setWorkspaces]);
 
   const promoteQueuedPromptToSteer = useCallback(async (itemId: string) => {
     const target = Object.values(queuedBySessionRef.current).flat().find((it) => it.id === itemId);
@@ -588,6 +587,11 @@ export function useProductStore(options?: {
     const timer = window.setInterval(() => { if (!document.hidden) void reattachActiveSessionRun(activeSessionId); }, 4_000);
     return () => window.clearInterval(timer);
   }, [connectionMode, activeSessionId, reattachActiveSessionRun]);
+
+  useBackgroundApprovalRefresh(
+    connectionMode === 'server-hub' || connectionMode === 'android-standalone',
+    pendingApprovals, activeSessionId, reattachActiveSessionRun,
+  );
 
   useEffect(() => registerWakeFreshnessListeners({
     connectionMode,
@@ -617,7 +621,7 @@ export function useProductStore(options?: {
     queuedBySessionRef, streamingRunRef, runAbortRef, manualAbortedRef, runEpochRef,
     activeRunSettledRef, sendPromptRef, setSessions, setActiveSessionId,
     setPendingRestoreSessionId, setActivePageState, setDrawerOpen, setQuotesByScope,
-    setImagesByScope, setQueuedBySession, setPendingApproval, setLastRunAborted,
+    setImagesByScope, setQueuedBySession, clearSessionApproval, setLastRunAborted,
     setStreamingRun, clearQuotes, clearImageAttachments, pushToast,
   });
 
@@ -663,7 +667,7 @@ export function useProductStore(options?: {
     quotes, addQuote, removeQuote, clearQuotes,
     attachedImages, addImageAttachments, removeImageAttachment, clearImageAttachments,
     streamingRun, lastRunAborted, queuedPrompt, queuedPromptEntry, queuedPrompts, sendPrompt, steerActiveRun,
-    enqueuePrompt, removeQueuedPrompt, promoteQueuedPromptToSteer, abortRun, pendingApproval,
+    enqueuePrompt, removeQueuedPrompt, promoteQueuedPromptToSteer, abortRun, pendingApproval, pendingApprovals,
     resolvePendingApproval, retryLastTurn, regenerateFromEntry, editUserEntryAndRerun, checkpoints, rollbackCheckpoint, settings, updateSettings, compiledPrompt,
     refreshCompiledPrompt, memory, mutateMemory, skills, toggleSkill, createSkill, patchSkill, deleteSkill,
     terminalEngine, setTerminalEngine, terminalCwd, terminalBusy, terminalHistory, commandHistoryRing,
@@ -684,7 +688,7 @@ export function useProductStore(options?: {
     setStrengthProfile, harnessMode, setHarnessMode, executionPlane, setExecutionPlane, effortLevel,
     quotes, addQuote, removeQuote, clearQuotes, attachedImages, addImageAttachments, removeImageAttachment, clearImageAttachments,
     streamingRun, lastRunAborted, queuedPrompt, queuedPromptEntry, queuedPrompts,
-    sendPrompt, steerActiveRun, enqueuePrompt, removeQueuedPrompt, promoteQueuedPromptToSteer, abortRun, pendingApproval, resolvePendingApproval,
+    sendPrompt, steerActiveRun, enqueuePrompt, removeQueuedPrompt, promoteQueuedPromptToSteer, abortRun, pendingApproval, pendingApprovals, resolvePendingApproval,
     retryLastTurn, regenerateFromEntry, editUserEntryAndRerun, checkpoints,
     rollbackCheckpoint, settings, updateSettings, compiledPrompt, refreshCompiledPrompt, memory, mutateMemory, skills,
     toggleSkill, createSkill, patchSkill, deleteSkill, terminalEngine, terminalCwd, terminalBusy, terminalHistory,

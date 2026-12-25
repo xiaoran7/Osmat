@@ -198,23 +198,24 @@ export function useAppNotifications(params: {
     agentHub.activePlanSteps, agentHub.activeRetry, agentHub.runners, agentHub.allPendingApprovals, agentHub.allPendingQuestions, showToolActivity, locale]);
 
   // Local Pending Approval Notification
-  const prevApprovalIdRef = useRef<string | null>(null);
+  const seenLocalApprovalsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    const cur = store.pendingApproval;
-    if (cur && cur.id !== prevApprovalIdRef.current && notifications.notifyApprovals) {
-      const targetSessionId = cur.sessionId;
+    const previouslySeen = seenLocalApprovalsRef.current;
+    seenLocalApprovalsRef.current = new Set(store.pendingApprovals.map(approvalKey));
+    if (!notifications.notifyApprovals) return;
+    for (const approval of store.pendingApprovals) {
+      if (previouslySeen.has(approvalKey(approval)) || approval.submitting) continue;
       void dispatchOsmatNotification(
-        locale === 'en' ? `Approval Needed: ${cur.toolName}` : `等待确认：${cur.toolName}`,
-        cur.detail || cur.title,
+        locale === 'en' ? `Approval Needed: ${approval.toolName}` : `等待确认：${approval.toolName}`,
+        approval.detail || approval.title,
         localNotifPrefs,
         false,
-        targetSessionId && onOpenLocalSession ? () => onOpenLocalSession(targetSessionId) : undefined,
+        approval.sessionId && onOpenLocalSession ? () => onOpenLocalSession(approval.sessionId) : undefined,
         nativeTaskAlerts,
-        { type: 'approval', sessionId: cur.sessionId, approvalId: cur.approvalId || cur.id },
+        { type: 'approval', sessionId: approval.sessionId, approvalId: approval.approvalId || approval.id },
       );
     }
-    prevApprovalIdRef.current = cur?.id ?? null;
-  }, [store.pendingApproval, locale, notifications.notifyApprovals, localNotifPrefs, nativeTaskAlerts, onOpenLocalSession]);
+  }, [store.pendingApprovals, locale, notifications.notifyApprovals, localNotifPrefs, nativeTaskAlerts, onOpenLocalSession]);
 
   // Global AgentHub Remote Approval OS Notifications
   const seenRemoteApprovalsRef = useRef<Set<string>>(new Set());

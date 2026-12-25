@@ -81,7 +81,7 @@ function createSharedPromptStore(initialPrompt: CompiledSystemPrompt | null = nu
         setLastRunAborted: vi.fn(),
         setCheckpoints: vi.fn(),
         setCompiledPrompt,
-        setPendingApproval: vi.fn(),
+        setPendingApprovals: vi.fn(),
         pushToast: vi.fn(),
       },
       {

@@ -1,5 +1,6 @@
 import { memo } from 'react';
 import { useI18n } from '../i18n/messages';
+import { getNativeApprovalsList } from '../state/nativeApprovalStore';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import type { PrimaryStageId } from '../utils/experienceContinuity';
@@ -26,6 +27,7 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
   store, agentHub, primaryStage = 'local', onSwitchStage, onOpenRemoteSession, isMobile,
 }: OsmatRemoteSidebarProps) {
   const { locale, t } = useI18n();
+  const isEn = locale === 'en';
   const hidden = isMobile ? !store.drawerOpen : store.sidebarCollapsed;
   const width = hidden ? 0 : clampWidth(store.sidebarWidth);
   const isPlatformGateway = store.connectionMode === 'platform-gateway';
@@ -34,10 +36,10 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
     : (store.connectionMode !== 'browser-local' || store.magpieConnected);
   const connection = isPlatformGateway
     ? (agentHub.onlineRunners.length > 0
-      ? (locale === 'en' ? `${agentHub.onlineRunners.length} online` : `${agentHub.onlineRunners.length} 台工作站在线`)
+      ? (isEn ? `${agentHub.onlineRunners.length} online` : `${agentHub.onlineRunners.length} 台工作站在线`)
       : formatLocalizedConnectionLabel(store, locale, t))
     : formatLocalizedConnectionLabel(store, locale, t);
-  const approval = store.pendingApproval;
+  const approvals = getNativeApprovalsList(store);
   const openLocal = (sessionId?: string) => {
     if (onSwitchStage) onSwitchStage('local', { clearRemote: true });
     else agentHub.clearRemoteTarget();
@@ -86,26 +88,48 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
             <IconPlus size={16} /><span>{t.newChat}</span>
           </button>
         </div>
-        {approval ? (
+        {approvals.length > 0 ? (
           <section className="remote-attention-queue" aria-label={t.awaitingConfirm}>
             <div className="remote-attention-header">
               <span className="remote-attention-title"><IconShieldKey size={14} />{t.awaitingConfirm}</span>
-              <span className="pill pill-danger">{approval.toolName}</span>
+              {approvals.length > 1 ? (
+                <span className="remote-attention-count">{approvals.length}</span>
+              ) : (
+                <span className="pill pill-danger">{approvals[0]!.toolName}</span>
+              )}
             </div>
-            <div className="remote-attention-item">
-              <div className="remote-attention-item-title">{approval.title}</div>
-              <div className="remote-attention-item-desc">{approval.detail}</div>
-              <div className="remote-attention-actions">
-                {approval.sessionId && approval.sessionId !== store.activeSession?.sessionId ? (
-                  <button type="button" className="remote-attention-decline"
-                    onClick={() => openLocal(approval.sessionId)}>{locale === 'en' ? 'Review' : '查看审批'}</button>
+            {approvals.map((approval) => (
+              <div
+                key={approval.id}
+                className="remote-attention-item"
+                aria-busy={Boolean(approval.submitting)}
+              >
+                <div className="remote-attention-item-head">
+                  <div className="remote-attention-item-title">{approval.title}</div>
+                  {approvals.length > 1 ? <span className="pill pill-danger">{approval.toolName}</span> : null}
+                </div>
+                <div className="remote-attention-item-desc">{approval.detail}</div>
+                {approval.failed ? (
+                  <span className="ah-opt-failed" role="alert">
+                    {isEn ? 'No confirmation. Check your connection and try again.' : '未收到确认，检查连接后可重试'}
+                  </span>
                 ) : null}
-                <button type="button" className="remote-attention-decline" disabled={!!approval.submitting}
-                  onClick={() => void store.resolvePendingApproval(false)}>{t.decline}</button>
-                <button type="button" className="remote-attention-approve" disabled={!!approval.submitting}
-                  onClick={() => void store.resolvePendingApproval(true)}>{t.allowExec}</button>
+                <div className="remote-attention-actions">
+                  {approval.sessionId && approval.sessionId !== store.activeSession?.sessionId ? (
+                    <button type="button" className="remote-attention-decline"
+                      onClick={() => openLocal(approval.sessionId)}>{isEn ? 'Review' : '查看审批'}</button>
+                  ) : null}
+                  <button type="button" className="remote-attention-decline" disabled={!!approval.submitting}
+                    onClick={() => void store.resolvePendingApproval(false, false, approval.id)}>
+                    {approval.submitting === 'decline' ? (isEn ? 'Declining…' : '拒绝中…') : t.decline}
+                  </button>
+                  <button type="button" className="remote-attention-approve" disabled={!!approval.submitting}
+                    onClick={() => void store.resolvePendingApproval(true, false, approval.id)}>
+                    {approval.submitting === 'allow' || approval.submitting === 'session' ? (isEn ? 'Allowing…' : '允许中…') : t.allowExec}
+                  </button>
+                </div>
               </div>
-            </div>
+            ))}
           </section>
         ) : null}
         <SidebarAgentHubPanel store={store} agentHub={agentHub} isMobile={isMobile}

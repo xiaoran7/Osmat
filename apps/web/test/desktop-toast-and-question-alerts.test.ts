@@ -67,6 +67,7 @@ function createFakeStore(overrides: Partial<OsmatProductStore> = {}): OsmatProdu
   return {
     connectionMode: 'browser-local',
     pendingApproval: null,
+    pendingApprovals: [],
     streamingRun: null,
     lastRunAborted: false,
     sessions: [
@@ -317,6 +318,51 @@ describe('useAppNotifications remote question alerts and Web click navigation', 
     expect(createdNotifs).toHaveLength(2);
   });
 
+  it('alerts once per local approval across sessions and stays quiet when the primary approval flips', () => {
+    const titles: string[] = [];
+    class FakeNotification {
+      static permission = 'granted';
+      close = vi.fn();
+      constructor(title: string) { titles.push(title); }
+    }
+    vi.stubGlobal('window', {
+      Notification: FakeNotification,
+      focus: vi.fn(),
+      dispatchEvent: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      setTimeout: vi.fn(() => 1),
+      clearTimeout: vi.fn(),
+    });
+    vi.stubGlobal('document', { hidden: true, hasFocus: () => false });
+    vi.stubGlobal('Notification', FakeNotification);
+
+    const approval = (sessionId: string) => ({
+      id: `ap-${sessionId}`, approvalId: `ap-${sessionId}`, sessionId, toolName: `tool-${sessionId}`, title: 'Run', detail: 'npm test',
+    }) as unknown as OsmatProductStore['pendingApprovals'][number];
+    const [a, b] = [approval('a'), approval('b')];
+    const render = (pendingApprovals: OsmatProductStore['pendingApprovals'], pendingApproval: OsmatProductStore['pendingApproval']) =>
+      renderHookPass(() => {
+        useAppNotifications({
+          store: createFakeStore({ pendingApprovals, pendingApproval }),
+          agentHub: createFakeAgentHub(),
+          locale: 'en',
+          notifications: {
+            ...DEFAULT_UI_PREFS.notifications, enabled: true, notifyApprovals: true, fcmEnabled: false, ntfyEnabled: false,
+          },
+          showToolActivity: true,
+          onOpenRemoteSession: vi.fn(),
+          onOpenLocalSession: vi.fn(),
+        });
+      });
+
+    render([a], a);
+    render([a, b], a);
+    render([a, b], b);
+    render([a, b], a);
+    expect(titles).toEqual(['Approval Needed: tool-a', 'Approval Needed: tool-b']);
+  });
+
   it('wires Web Notification click handlers for local approvals and local replies', () => {
     const focusSpy = vi.fn();
     const createdNotifs: Array<{ title: string; onclick?: () => void; close: ReturnType<typeof vi.fn> }> = [];
@@ -353,14 +399,14 @@ describe('useAppNotifications remote question alerts and Web click navigation', 
     renderHookPass(() => {
       useAppNotifications({
         store: createFakeStore({
-          pendingApproval: {
+          pendingApprovals: [{
             id: 'ap-1',
             approvalId: 'ap-1',
             sessionId: 'local-1',
             toolName: 'exec_shell',
             title: 'Run tests',
             detail: 'npm test',
-          } as unknown as OsmatProductStore['pendingApproval'],
+          }] as unknown as OsmatProductStore['pendingApprovals'],
           streamingRun: { runId: 'run-1', sessionId: 'local-1' } as unknown as OsmatProductStore['streamingRun'],
         }),
         agentHub: createFakeAgentHub(),
