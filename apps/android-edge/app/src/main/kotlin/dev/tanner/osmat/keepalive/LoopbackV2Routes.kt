@@ -515,11 +515,12 @@ internal class LoopbackV2Routes(
                     password = body["password"].strOrNull().orEmpty(),
                     cfClientId = body["cfClientId"].strOrNull(),
                     cfClientSecret = body["cfClientSecret"].strOrNull(),
+                    beforeSave = { nextHub ->
+                        val prevToUnregister = if (hasAgentHubAuthOrOriginChanged(prevHub, nextHub)) prevHub else null
+                        cleanupAgentHubAccountState(prevToUnregister)
+                    },
                 )
                 if (res.ok) {
-                    val nextHub = configStore.getAgentHubConfig()
-                    val prevToUnregister = if (hasAgentHubAuthOrOriginChanged(prevHub, nextHub)) prevHub else null
-                    cleanupAgentHubAccountState(prevToUnregister)
                     nativeAgentHubStream?.refreshConnection(clearBuffer = true)
                 }
                 respond(res.status, res.bodyJson)
