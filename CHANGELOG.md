@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复启用 CSS 缩放回退（如 125% 时 `html` 注入 `zoom: 1.25` 与 `--osmat-css-zoom: 1.25`）后模态弹窗、底部抽屉、浮层提示与远程连接卡片仍使用原始 `vw`/`dvh` 单位导致横纵向越界的问题：在 `apps/web/src/styles/device-remote.css`、`apps/web/src/styles/remote-modals.css` 与 `apps/web/src/styles/product-v2.css` 中按 `.rd-overlay` 既有模式将视口单位统一除以 `var(--osmat-css-zoom, 1)`，100% 与原生 WebView2 缩放保持不变。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
