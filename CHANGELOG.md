@@ -6,5 +6,6 @@
 
 ## [Unreleased]
 
-- 修复 Windows 桌面端退出期重启丢实例与退出过程误开窗/显窗竞态：`SingleInstanceServer` 新增 `shutdown()`，在 `request_app_quit()` 开头（及 `ExitRequested`/`Exit` 兜底）同步关闭 `127.0.0.1:4392` 监听并拒绝继续回复 `OSMAT_ACK`（释放全局单实例锁后再执行 `shutdown()`/`join()` 避免与 `QUIT` 回调循环等待）；`open_or_focus_main_window`、1200ms 兜底定时器与 `osmat_first_frame_ready` 在 `QUIT_REQUESTED` 置位后立即短路不再建窗或显窗，并补齐 `PENDING_RESTORE_MAXIMIZED` 事件守卫回归测试。
+- **SQLite 损坏隔离与服务端启动恢复加固**：在 `ProductSqliteEngine` 与 `ProductStore` 启动阶段对 `SQLITE_CORRUPT`（11）与 `SQLITE_NOTADB`（26）执行单次隔离，将受损 `osmat-product.db` 及现存 `-wal`/`-shm` 伴随文件重命名为带时间戳的 `.corrupt.<ts>` 备份并重建干净库；`initProductSqliteSchema` 明确拒绝高于支持版本的 `user_version` 且为 `ROLLBACK` 补齐异常保护以保留根因错误；`ProductStore` 启动读取失败时始终关闭 SQLite 句柄防泄漏；CLI 入口为 `hub.start()` 补齐 `.catch()`，在端口占用（`EADDRINUSE`）等绑定失败时记录错误、执行 `hub.shutdown()` 并以退出码 1 退出。
 
+### 2026-12-25 · 合并审查批次
