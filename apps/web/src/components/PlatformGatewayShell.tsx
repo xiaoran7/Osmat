@@ -656,9 +656,15 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('online', onOnline);
   }, [isGatewayErrorView, loadBootAccount]);
 
+  const prevAccountRef = useRef<PlatformAccountView | null | undefined>(account);
   useEffect(() => {
+    const prevAccount = prevAccountRef.current;
+    prevAccountRef.current = account;
     applyAccountScope(account);
-  }, [account, applyAccountScope]);
+    if (enabled && prevAccount && account === null) {
+      clearPlatformTenantCaches();
+    }
+  }, [account, applyAccountScope, enabled]);
 
   const signOut = useCallback(async () => {
     await performPlatformSignOut();

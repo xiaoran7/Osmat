@@ -1,8 +1,9 @@
 /**
  * Behavioral regression tests for Web Gateway Tenant Cache Isolation (`platform-tenant-isolation.test.ts`).
- * Verifies that `clearPlatformTenantCaches`, `PlatformGatewayShell` transitions, and `useAgentHubEndpoint`
- * gateway unmounts wipe browser storage plus all four module-level in-memory stores (`agenthubInsightsCache`,
- * `agentHubPreload`, `questionDraftStore`, `archivedSessionsStore`) while preserving UI theme/locale preferences.
+ * Verifies that `clearPlatformTenantCaches` and `PlatformGatewayShell` account transitions wipe browser
+ * storage plus all four module-level in-memory stores (`agenthubInsightsCache`, `agentHubPreload`,
+ * `questionDraftStore`, `archivedSessionsStore`) while preserving UI theme/locale preferences and never
+ * wiping active session drafts/caches on StrictMode or ErrorBoundary remounts of `useAgentHubEndpoint`.
  * Author: Tanner
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -164,6 +165,7 @@ import {
 } from '../src/lib/agenthubInsightsCache';
 import { clearPlatformTenantCaches } from '../src/lib/platformCacheReset';
 import {
+  PlatformGatewayShell,
   performPlatformSignOut,
   recheckPlatformAuthSession,
   resolvePlatformTenantScope,
@@ -488,8 +490,7 @@ describe('Platform gateway tenant cache isolation', () => {
     expectZeroUserAData(localStorage, sessionStorage);
   });
 
-  it('clears tenant caches when useAgentHubEndpoint unmounts in gateway mode, but preserves them in non-gateway mode', async () => {
-    // 1. Gateway mode unmount wipes all tenant caches
+  it('preserves active tenant caches and drafts when useAgentHubEndpoint unmounts/remounts (StrictMode or ErrorBoundary retry)', async () => {
     await seedUserATenantState(localStorage, sessionStorage);
     mockGatewayContext.current = {
       enabled: true,
@@ -507,31 +508,77 @@ describe('Platform gateway tenant cache isolation', () => {
     flushEffects(gatewayHarness, gatewayHarness.pendingPassiveEffects);
     activeHarness = null;
 
+    // Simulate React StrictMode mount->unmount->remount or OsmatErrorBoundary retry remount
     unmountHarness(gatewayHarness);
-    expectZeroUserAData(localStorage, sessionStorage);
 
-    // 2. Non-gateway mode unmount preserves caches
-    await seedUserATenantState(localStorage, sessionStorage);
-    mockGatewayContext.current = {
-      enabled: false,
-      account: null,
-      setAccount: () => {},
-      refreshAccount: async () => null,
-      signOut: async () => {},
-      notifyAuthExpired: () => {},
-    };
-
-    const localHarness = createHookHarness();
-    activeHarness = localHarness;
-    useAgentHubEndpoint({ gatewayBaseUrl: 'http://127.0.0.1:4390', agentHubBaseUrl: 'https://hub.example.test', hasAgentHubAuth: true });
-    flushEffects(localHarness, localHarness.pendingLayoutEffects);
-    flushEffects(localHarness, localHarness.pendingPassiveEffects);
-    activeHarness = null;
-
-    unmountHarness(localHarness);
+    expect(localStorage.getItem('osmat.v25.session-drafts')).toBe('{"remote:runner-user-a:sess-a-1":"user-a-secret"}');
+    expect(localStorage.getItem('osmat.v25.agenthub-snapshot-cache')).toBe('{"runners":[{"id":"runner-user-a"}]}');
+    expect(sessionStorage.getItem('osmat.v25.scroll-positions')).toBe('{"remote:runner-user-a:sess-a-1":320}');
     expect(getCachedUsageSummary('7d')).not.toBeNull();
+    expect(getCachedRunnerUsage('runner-user-a', '7d')).not.toBeNull();
+    expect(getCachedRunnerCapabilities('runner-user-a')).not.toBeNull();
+    expect(getCachedRemotePlugins('runner-user-a')).not.toBeNull();
     expect(getCachedRemoteSessionEvents('runner-user-a', 'sess-a-1')).not.toBeNull();
     expect(getQuestionDraft(JSON.stringify(['runner-user-a', 'sess-a-1', 'q-user-a']))?.custom).toBe('Secret answer A');
     expect(readArchivedRemoteSessionKeys().has('h:runner-user-a:sess-a-1')).toBe(true);
+  });
+
+  it('PlatformGatewayShell preserves caches across StrictMode mount and clears post-unmount write-backs on account non-null to null transition', async () => {
+    vi.stubEnv('VITE_OSMAT_PLATFORM_MODE', 'gateway');
+    await seedUserATenantState(localStorage, sessionStorage);
+
+    const userA = makeAccount('user-a', 'a@example.test', 'ws-user-a');
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/v1/auth/me')) {
+        return new Response(JSON.stringify(userA), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.includes('/v1/auth/logout')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }));
+
+    const shellHarness = createHookHarness();
+    const renderShell = () => {
+      shellHarness.cursor = 0;
+      activeHarness = shellHarness;
+      const el = PlatformGatewayShell({ children: null });
+      flushEffects(shellHarness, shellHarness.pendingLayoutEffects);
+      flushEffects(shellHarness, shellHarness.pendingPassiveEffects);
+      activeHarness = null;
+      return el as { props?: { value?: { signOut?: () => Promise<void> } } };
+    };
+
+    // 1. Initial boot mount (and StrictMode-like double effect pass while account is undefined)
+    renderShell();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // 2. Render after /v1/auth/me resolves with User A (account: undefined -> userA)
+    const authedEl = renderShell();
+    expect(localStorage.getItem('osmat.v25.session-drafts')).toBe('{"remote:runner-user-a:sess-a-1":"user-a-secret"}');
+    expect(getCachedUsageSummary('7d')).not.toBeNull();
+    expect(getCachedRemoteSessionEvents('runner-user-a', 'sess-a-1')).not.toBeNull();
+
+    // 3. User A signs out; simulate a child unmount cleanup writing back stale data before PlatformGatewayShell effect runs
+    const signOut = authedEl.props?.value?.signOut;
+    expect(typeof signOut).toBe('function');
+    await signOut!();
+
+    // Simulate child unmount write-back occurring between setAccount(null) and PlatformGatewayShell's post-unmount effect
+    localStorage.setItem('osmat.v25.session-drafts', '{"remote:runner-user-a:sess-a-1":"unmount-writeback"}');
+    setQuestionDraft(
+      JSON.stringify(['runner-user-a', 'sess-a-1', 'q-user-a']),
+      { picked: [], custom: 'Unmount writeback', preferCustom: true },
+    );
+    setCachedRemoteSessionEvents('runner-user-a', 'sess-a-1', [
+      { cursor: 99, runner_id: 'runner-user-a', payload: { type: 'event' } },
+    ], 99);
+
+    // 4. Re-render PlatformGatewayShell with account === null (non-null -> null transition edge)
+    renderShell();
+    expectZeroUserAData(localStorage, sessionStorage);
+
+    unmountHarness(shellHarness);
   });
 });
