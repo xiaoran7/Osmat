@@ -14,6 +14,8 @@ const NAME: &str = "osmat_control";
 const ENTRY: &str = "osmat-control.mjs";
 const DRIVER: &str = "osmat-win-driver.exe";
 const PLAYWRIGHT: &str = "node_modules/playwright-core";
+// Codex drops every other variable; the control server needs the data folders to protect them.
+const ENV_VARS: &[&str] = &["OSMAT_CONTROL_BROWSER", "OSMAT_HOME", "OSMAT_DATA_DIR"];
 const RUNTIME_FILES: &[&str] = &["node.exe", ENTRY, DRIVER, "NODE-LICENSE.txt"];
 const BROWSER_FILES: &[&str] = &[
     "package.json",
@@ -167,9 +169,16 @@ fn configure(doc: &mut DocumentMut, dir: &Path, action: &str) -> io::Result<()> 
     server
         .entry("omit_tools_from")
         .or_insert(value(Array::from_iter(["code_mode", "deferred"])));
-    server
+    let env_vars = server
         .entry("env_vars")
-        .or_insert(value(Array::from_iter(["OSMAT_CONTROL_BROWSER"])));
+        .or_insert(value(Array::new()))
+        .as_array_mut()
+        .ok_or_else(invalid)?;
+    for name in ENV_VARS {
+        if !env_vars.iter().any(|v| v.as_str() == Some(name)) {
+            env_vars.push(*name);
+        }
+    }
     if action == "enable" && server.get("enabled").and_then(Item::as_bool) == Some(false) {
         server.insert("enabled", value(true));
     }
@@ -279,9 +288,24 @@ mod tests {
             assert_eq!(run("update"), State::Ready);
             assert_eq!(current(), first);
             fs::write(first.join("osmat-version"), "0.1.0").unwrap();
+            let mut doc = read();
+            doc["mcp_servers"][NAME]["env_vars"] =
+                value(Array::from_iter(["OSMAT_CONTROL_BROWSER", "MINE"]));
+            fs::write(&path, doc.to_string()).unwrap();
             assert_eq!(run("status"), State::Outdated);
             assert_eq!(run("update"), State::Ready);
             assert_ne!(first, current());
+            let doc = read();
+            let names = doc["mcp_servers"][NAME]["env_vars"].as_array().unwrap();
+            assert_eq!(
+                names.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>(),
+                [
+                    "OSMAT_CONTROL_BROWSER",
+                    "MINE",
+                    "OSMAT_HOME",
+                    "OSMAT_DATA_DIR"
+                ]
+            );
             fs::remove_file(current().join(DRIVER)).unwrap();
             assert_eq!(run("status"), State::Incomplete);
             assert_eq!(run("repair"), State::Ready);

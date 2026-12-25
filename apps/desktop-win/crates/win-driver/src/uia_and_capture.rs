@@ -356,7 +356,8 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     .unwrap_or(BOOL(0))
 }
 
-pub fn list_desktop_windows() -> Vec<LiveDesktopWindowInfo> {
+pub fn list_desktop_windows() -> Result<Vec<LiveDesktopWindowInfo>, String> {
+    crate::desktop_session::DesktopSession::current().require_ready()?;
     let (self_pid, self_rid) = get_self_pid_and_integrity_cached();
     let (self_set_pids, exe_by_pid) = collect_self_set_and_exe_map();
     let mut ctx = EnumCtx {
@@ -370,7 +371,7 @@ pub fn list_desktop_windows() -> Vec<LiveDesktopWindowInfo> {
     unsafe {
         let _ = EnumWindows(Some(enum_windows_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
     }
-    ctx.out
+    Ok(ctx.out)
 }
 
 pub(crate) fn check_hwnd_safety_gate(hwnd: HWND) -> Result<(), String> {

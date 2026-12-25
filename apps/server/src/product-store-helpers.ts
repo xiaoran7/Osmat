@@ -5,7 +5,13 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, resolve } from 'node:path';
-import { isReasoningEffort, resolveBranchTodos, resolveEffectiveSessionLeafId } from '@osmat/protocol';
+import {
+  deriveBranchPreview,
+  isReasoningEffort,
+  projectActiveBranchEntries,
+  resolveBranchTodos,
+  resolveEffectiveSessionLeafId,
+} from '@osmat/protocol';
 import type {
   ExecutionPlane, FileCheckpointRecord, HarnessMode, ModelStrengthProfile,
   PersistentChatSession, RunStreamSseEvent, SessionTreeEntry, SkillDocument, ToolApprovalDecision, WireUserMessage,
@@ -124,8 +130,12 @@ export const stripCredentialCrLf = (raw: string): string => raw.replace(/[\r\n]+
 export function extractNormalizedOrigin(rawUrl: string | undefined): string {
   const trimmed = rawUrl ? stripCredentialCrLf(rawUrl) : '';
   if (!trimmed) return '';
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   try {
-    return new URL(trimmed).origin.toLowerCase();
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    const origin = parsed.origin.toLowerCase();
+    return origin === 'null' ? '' : origin;
   } catch {
     return '';
   }
@@ -169,16 +179,6 @@ export const cloneSession = (s: PersistentChatSession): PersistentChatSession =>
   ...(s.allowedTools ? { allowedTools: [...s.allowedTools] } : {}),
 });
 
-export function derivePreview(entries: readonly SessionTreeEntry[]): string {
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const e = entries[i]!;
-    if ((e.kind === 'assistant' || e.kind === 'user') && e.content) {
-      return e.content.replace(/\s+/g, ' ').trim().slice(0, 140);
-    }
-  }
-  return '';
-}
-
 export function sessionToSummaryRow(s: PersistentChatSession): SessionSummaryRow {
   return {
     sessionId: s.sessionId,
@@ -201,7 +201,7 @@ export function sessionToSummaryRow(s: PersistentChatSession): SessionSummaryRow
     ...(s.allowedTools && s.allowedTools.length > 0 ? { allowedTools: [...s.allowedTools] } : {}),
     todos: s.todos.map((t) => ({ ...t })),
     entryCount: s.entries.length,
-    lastPreview: derivePreview(s.entries),
+    lastPreview: deriveBranchPreview(s.entries, s.activeLeafId),
   };
 }
 
@@ -462,25 +462,25 @@ export function toPublicProductSettings(settings: ProductSettings): PublicProduc
 export function applyOriginSafeSettingsPatch(
   current: ProductSettings,
   patch: Partial<ProductSettings>,
-  defaults: { defaultUpstreamBaseUrl: string; defaultAgentHubBaseUrl: string },
+  _defaults?: { defaultUpstreamBaseUrl?: string; defaultAgentHubBaseUrl?: string },
 ): ProductSettings {
   const sanitizedPatch: Partial<ProductSettings> = { ...patch };
 
   if (typeof patch.upstreamBaseUrl === 'string') {
-    const prevOrigin = extractNormalizedOrigin(current.upstreamBaseUrl || defaults.defaultUpstreamBaseUrl);
-    const nextUrl = stripCredentialCrLf(patch.upstreamBaseUrl);
-    const nextOrigin = extractNormalizedOrigin(nextUrl || defaults.defaultUpstreamBaseUrl);
+    const prevOrigin = extractNormalizedOrigin(current.upstreamBaseUrl);
+    const nextOrigin = extractNormalizedOrigin(patch.upstreamBaseUrl);
+    const sameValidOrigin = Boolean(prevOrigin && nextOrigin && prevOrigin === nextOrigin);
     const hasExplicitKey = typeof patch.upstreamApiKey === 'string' && stripCredentialCrLf(patch.upstreamApiKey).length > 0;
-    if (prevOrigin !== nextOrigin && !hasExplicitKey) {
+    if (!sameValidOrigin && !hasExplicitKey) {
       sanitizedPatch.upstreamApiKey = '';
     }
   }
 
   if (typeof patch.agentHubBaseUrl === 'string') {
-    const prevHubOrigin = extractNormalizedOrigin(current.agentHubBaseUrl || defaults.defaultAgentHubBaseUrl);
-    const nextHubUrl = stripCredentialCrLf(patch.agentHubBaseUrl);
-    const nextHubOrigin = extractNormalizedOrigin(nextHubUrl || defaults.defaultAgentHubBaseUrl);
-    if (prevHubOrigin !== nextHubOrigin) {
+    const prevHubOrigin = extractNormalizedOrigin(current.agentHubBaseUrl);
+    const nextHubOrigin = extractNormalizedOrigin(patch.agentHubBaseUrl);
+    const sameValidHubOrigin = Boolean(prevHubOrigin && nextHubOrigin && prevHubOrigin === nextHubOrigin);
+    if (!sameValidHubOrigin) {
       if (!(typeof patch.agentHubToken === 'string' && stripCredentialCrLf(patch.agentHubToken).length > 0)) {
         sanitizedPatch.agentHubToken = '';
       }
@@ -489,6 +489,9 @@ export function applyOriginSafeSettingsPatch(
       }
       if (!(typeof patch.agentHubCfClientSecret === 'string' && stripCredentialCrLf(patch.agentHubCfClientSecret).length > 0)) {
         sanitizedPatch.agentHubCfClientSecret = '';
+      }
+      if (!(typeof patch.agentHubCfClientId === 'string' && stripCredentialCrLf(patch.agentHubCfClientId).length > 0)) {
+        sanitizedPatch.agentHubCfClientId = '';
       }
     }
   }
@@ -681,6 +684,12 @@ export function searchHotSessionsInMemory(
 }
 
 export function formatSessionExportMarkdown(session: PersistentChatSession): { markdown: string; filename: string } {
+  const activeEntries = projectActiveBranchEntries(session.entries, session.activeLeafId);
+  const activeTodos = resolveBranchTodos(
+    session.entries,
+    session.activeLeafId,
+    session.activeLeafId === null ? [] : session.todos,
+  );
   const lines: string[] = [
     `# ${session.title}`, '',
     `- **Session ID**: \`${session.sessionId}\``,
@@ -691,15 +700,15 @@ export function formatSessionExportMarkdown(session: PersistentChatSession): { m
     ...(session.parentSessionId ? [`- **Branched From**: \`${session.parentSessionId}\` (${session.branchedFromEntryId ?? 'latest'})`] : []),
     '',
   ];
-  if (session.todos.length > 0) {
+  if (activeTodos.length > 0) {
     lines.push('## Checklist', '');
-    for (const item of session.todos) {
+    for (const item of activeTodos) {
       lines.push(`- [${item.status === 'completed' ? 'x' : item.status === 'in_progress' ? '-' : ' '}] ${item.title}`);
     }
     lines.push('');
   }
   lines.push('## Transcript', '');
-  for (const entry of session.entries) {
+  for (const entry of activeEntries) {
     if (entry.kind === 'user') lines.push(`### User (${entry.timestamp})`, '', entry.content ?? '', '');
     else if (entry.kind === 'assistant') {
       lines.push(`### Assistant — ${entry.modelId ?? session.modelId} (${entry.timestamp})`, '');

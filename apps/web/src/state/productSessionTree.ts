@@ -214,6 +214,19 @@ function activeLeaf(session: PersistentChatSession): string | null {
   return entries.at(-1)?.id ?? null;
 }
 
+export function resolveSubmittedUserParentId(
+  curSession: Pick<PersistentChatSession, 'entries' | 'activeLeafId'> | undefined,
+  activeBranchEntries: readonly SessionTreeEntry[],
+  opts?: { branchParentId?: string | null; truncateBeforeEntryId?: string },
+): string | null {
+  if (opts?.branchParentId !== undefined) return opts.branchParentId;
+  if (activeBranchEntries.length > 0) return activeBranchEntries[activeBranchEntries.length - 1]!.id;
+  if (!opts?.truncateBeforeEntryId && (curSession?.entries.length ?? 0) === 0) {
+    return curSession?.activeLeafId ?? null;
+  }
+  return null;
+}
+
 export function appendLiveEntry(session: PersistentChatSession, entry: SessionTreeEntry): PersistentChatSession {
   if (session.entries.some(e => e.id === entry.id)) return session;
   const fallback = entry.kind === 'tool_result' ? entry.toolCallId ?? null : null;

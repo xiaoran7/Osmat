@@ -399,5 +399,161 @@ describe('SettingsLocalMcpPanel Cross-Scope Save Fencing', () => {
     await flushMicrotasks();
     expect(harness.saveLocalMcpConfig).not.toHaveBeenCalled();
   });
-});
 
+  it('switches a server off in its own file, reading that file first and leaving the open editor alone', async () => {
+    const files: Record<string, string> = {
+      global: '{"mcpServers":{"g":{"command":"node"}}}',
+      workspace: '{"mcpServers":{"constructor":{"command":"node","env":{"K":"v"}}}}',
+    };
+    const harness = await mountLocalMcpPanelHarness({
+      fetchStatus: async () => ({
+        ok: true,
+        servers: [{ name: 'constructor', scope: 'workspace', source: 'project', transport: 'stdio', status: 'connected', toolCount: 0, tools: [], error: null, checkedAt: '' }],
+        configPaths: { global: '', workspace: '' }, configErrors: [], checkedAt: '',
+      }),
+      fetchConfig: async (scope) => ({ ok: true, scope, path: scope, exists: true, content: files[scope]!, valid: true }),
+      saveConfig: async (scope, content) => { files[scope] = content; return { ok: true, content, servers: [], configErrors: [] }; },
+    });
+    activeCleanup = harness.cleanup;
+    const { ModernSwitch } = await import('../src/components/Primitives');
+    const flip = () => {
+      const toggle = harness.render().elements.find((el) => el.type === ModernSwitch)!;
+      expect(toggle.props.disabled).toBe(false);
+      (toggle.props.onChange as (next: boolean) => void)(false);
+    };
+
+    harness.render();
+    await flushMicrotasks();
+    harness.render();
+    // Changed on disk after the panel was opened.
+    files.workspace = '{"mcpServers":{"constructor":{"command":"node","env":{"K":"v2"}}}}';
+    flip();
+    await flushMicrotasks(20);
+    expect(harness.saveLocalMcpConfig).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(files.workspace)).toEqual({ mcpServers: { constructor: { command: 'node', env: { K: 'v2' }, disabled: true } } });
+    expect(harness.render().textarea?.props.value).toBe(files.global);
+  });
+
+  it('does not write a file that has unsaved changes in the editor', async () => {
+    const harness = await mountLocalMcpPanelHarness({
+      fetchStatus: async () => ({
+        ok: true,
+        servers: [{ name: 'g', scope: 'global', source: 'home', transport: 'stdio', status: 'connected', toolCount: 0, tools: [], error: null, checkedAt: '' }],
+        configPaths: { global: '', workspace: '' }, configErrors: [], checkedAt: '',
+      }),
+      fetchConfig: async (scope) => ({ ok: true, scope, path: '', exists: true, content: '{"mcpServers":{"g":{"command":"node"}}}', valid: true }),
+      saveConfig: async () => ({ ok: true }),
+    });
+    activeCleanup = harness.cleanup;
+    const { ModernSwitch } = await import('../src/components/Primitives');
+    harness.render();
+    await flushMicrotasks();
+    (harness.render().textarea!.props.onChange as (event: unknown) => void)({ target: { value: '{"mcpServers":{}}' } });
+    (harness.render().elements.find((el) => el.type === ModernSwitch)!.props.onChange as (next: boolean) => void)(false);
+    await flushMicrotasks(20);
+    expect(harness.saveLocalMcpConfig).not.toHaveBeenCalled();
+    expect(harness.store.pushToast).toHaveBeenCalledWith(expect.stringContaining('Save or reset'));
+    expect(harness.render().textarea?.props.value).toBe('{"mcpServers":{}}');
+  });
+
+  it('treats both scopes as one file when they resolve to the same path', async () => {
+    let file = '{"mcpServers":{"g":{"command":"node"}}}';
+    const harness = await mountLocalMcpPanelHarness({
+      fetchStatus: async () => ({
+        ok: true,
+        servers: [{ name: 'g', scope: 'workspace', source: 'project', transport: 'stdio', status: 'connected', toolCount: 0, tools: [], error: null, checkedAt: '' }],
+        configPaths: { global: '/h/mcp.json', workspace: '/h/mcp.json' }, configErrors: [], checkedAt: '',
+      }),
+      fetchConfig: async (scope) => ({ ok: true, scope, path: '/h/mcp.json', exists: true, content: file, valid: true }),
+      saveConfig: async (scope, content) => { file = content; return { ok: true, scope, path: '/h/mcp.json', content, servers: [], configErrors: [] }; },
+    });
+    activeCleanup = harness.cleanup;
+    const { ModernSwitch } = await import('../src/components/Primitives');
+    const edit = (value: string) => (harness.render().textarea!.props.onChange as (event: unknown) => void)({ target: { value } });
+    const flip = () => (harness.render().elements.find((el) => el.type === ModernSwitch)!.props.onChange as (next: boolean) => void)(false);
+    harness.render();
+    await flushMicrotasks();
+    const original = file;
+    edit('{"mcpServers":{}}');
+    flip();
+    await flushMicrotasks(20);
+    expect(harness.saveLocalMcpConfig).not.toHaveBeenCalled();
+    edit(original);
+    flip();
+    await flushMicrotasks(20);
+    expect(JSON.parse(file).mcpServers.g.disabled).toBe(true);
+    const view = harness.render();
+    expect(view.textarea?.props.value).toBe(file);
+    expect(view.saveButton?.props.disabled).toBe(false);
+  });
+
+  it('never writes to a new workspace from rows or dialogs opened for the previous one', async () => {
+    const entry = '{"mcpServers":{"same":{"command":"node"}}}';
+    const files: Record<string, string> = { '/repo/ws-a': entry, '/repo/ws-b': entry };
+    const probeB = createDeferred<LocalMcpStatusResponse>();
+    const status = (ok: boolean): LocalMcpStatusResponse => ({
+      ok,
+      servers: ok ? [{ name: 'same', scope: 'workspace', source: 'project', transport: 'stdio', status: 'connected', toolCount: 0, tools: [], error: null, checkedAt: '' }] : [],
+      configPaths: { global: '', workspace: '' }, configErrors: [], checkedAt: '', ...(ok ? {} : { error: 'probe failed' }),
+    });
+    const harness = await mountLocalMcpPanelHarness({
+      workspacePath: '/repo/ws-a',
+      fetchStatus: async (ws) => (ws === '/repo/ws-a' ? status(true) : probeB.promise),
+      fetchConfig: async (scope, ws) => ({ ok: true, scope, path: `${ws}/${scope}`, exists: true, content: scope === 'workspace' ? files[ws!]! : '{"mcpServers":{}}', valid: true }),
+      saveConfig: async (_scope, content, ws) => { files[ws!] = content; return { ok: true, content, servers: [], configErrors: [] }; },
+    });
+    activeCleanup = harness.cleanup;
+    const { ModernSwitch } = await import('../src/components/Primitives');
+    const { LocalMcpAddDialog, LocalMcpRemoveDialog } = await import('../src/components/LocalMcpDialogs');
+    const has = (type: unknown) => harness.render().elements.some((el) => el.type === type);
+    const click = (match: (props: Record<string, unknown>) => boolean) =>
+      (harness.render().elements.find((el) => el.type === 'button' && match(el.props))!.props.onClick as () => void)();
+
+    harness.render();
+    await flushMicrotasks();
+    click((props) => props['aria-label'] === 'Delete same');
+    click((props) => collectElements(props.children as ReactNode).some((el) => el.props.children === 'Add'));
+    const inA = harness.render().elements;
+    expect(inA.some((el) => el.type === LocalMcpAddDialog)).toBe(true);
+    expect(inA.some((el) => el.type === LocalMcpRemoveDialog)).toBe(true);
+    const staleToggle = inA.find((el) => el.type === ModernSwitch)!;
+
+    (harness.store as { selectedWorkspacePath: string }).selectedWorkspacePath = '/repo/ws-b';
+    for (const type of [ModernSwitch, LocalMcpAddDialog, LocalMcpRemoveDialog]) expect(has(type)).toBe(false);
+    probeB.resolve(status(false));
+    await flushMicrotasks();
+    for (const type of [ModernSwitch, LocalMcpAddDialog, LocalMcpRemoveDialog]) expect(has(type)).toBe(false);
+
+    // A click already on its way still lands in the workspace the row came from.
+    (staleToggle.props.onChange as (next: boolean) => void)(false);
+    await flushMicrotasks(20);
+    expect(files['/repo/ws-b']).toBe(entry);
+    expect(JSON.parse(files['/repo/ws-a']!).mcpServers.same.disabled).toBe(true);
+  });
+
+  it('drops the old rows when a refresh of the same workspace fails', async () => {
+    let ok = true;
+    const harness = await mountLocalMcpPanelHarness({
+      fetchStatus: async () => ({
+        ok,
+        servers: ok ? [{ name: 'g', scope: 'global', source: 'home', transport: 'stdio', status: 'connected', toolCount: 0, tools: [], error: null, checkedAt: '' }] : [],
+        configPaths: { global: '', workspace: '' }, configErrors: [], checkedAt: '', ...(ok ? {} : { error: 'probe failed' }),
+      }),
+      fetchConfig: async (scope) => ({ ok: true, scope, path: scope, exists: true, content: '{"mcpServers":{}}', valid: true }),
+      saveConfig: async () => ({ ok: true }),
+    });
+    activeCleanup = harness.cleanup;
+    const { ModernSwitch } = await import('../src/components/Primitives');
+    harness.render();
+    await flushMicrotasks();
+    const view = harness.render();
+    expect(view.elements.some((el) => el.type === ModernSwitch)).toBe(true);
+    ok = false;
+    const refresh = view.elements.find((el) => el.type === 'button' && collectElements(el.props.children as ReactNode).some((c) => c.props.children === 'Refresh'))!;
+    (refresh.props.onClick as () => void)();
+    await flushMicrotasks();
+    const failed = harness.render().elements;
+    expect(failed.some((el) => el.type === ModernSwitch)).toBe(false);
+    expect(failed.some((el) => el.props.children === 'probe failed')).toBe(true);
+  });
+});

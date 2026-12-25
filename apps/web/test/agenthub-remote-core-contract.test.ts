@@ -292,6 +292,26 @@ describe('AgentHub remote-core forward contract', () => {
     expect(html).not.toContain('svg');
   });
 
+  it.each([
+    ['missing', undefined, true],
+    ['empty', '', true],
+    ['another session', 'hub-other', false],
+  ])('reconciles receipts and turn ends whose session ID is %s', (_label, hub_session_id, reconciles) => {
+    for (const payload of [
+      { type: 'receipt', receipt: { client_cmd_id: 'c1', hub_session_id, status: 'completed' } },
+      { type: 'event', event: { kind: 'turn/completed', hub_session_id } },
+    ]) {
+      const batch = parseDirectSseBatch(
+        [{ id: '7', event: 'remote', data: JSON.stringify({ cursor: 7, runner_id: 'r1', payload }) }],
+        'r1',
+        'hub-1',
+      );
+      expect(batch.needsDetailReconcile).toBe(reconciles);
+      expect(batch.relevant).toBe(reconciles);
+      expect(batch.events).toHaveLength(0);
+    }
+  });
+
   it('handles history/snapshot_updated via parseDirectSseBatch, extractReadyRunnerIds, title hot-updates, and v2.8.61 errors', () => {
     const batch = parseDirectSseBatch(
       [

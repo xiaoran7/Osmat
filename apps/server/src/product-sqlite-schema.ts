@@ -10,12 +10,12 @@ import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import type {
   FileCheckpointRecord,
   PersistentChatSession,
-  SessionTreeEntry,
   SkillDocument,
   TodoChecklistItem,
 } from '@osmat/protocol';
 import {
-  loadPersistedCheckpoints, loadPersistedSessions, readJsonFileSafe,
+  loadPersistedCheckpoints, loadPersistedSessions, readJsonFileStrict,
+  validateJsonArray, validatePlainJsonObject,
   type PersistedCheckpointRecord,
 } from './product-store-io.js';
 
@@ -90,10 +90,16 @@ export function tokenizeForFts(raw: string): string {
 }
 
 export function buildFtsMatchQuery(raw: string): string {
-  const tokenized = tokenizeForFts(raw).trim();
-  const terms = tokenized.split(/\s+/).filter(Boolean);
-  if (terms.length === 0) return '';
-  return terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(' ');
+  const segments = raw.trim().split(/\s+/).filter(Boolean);
+  if (segments.length === 0) return '';
+  const phrases: string[] = [];
+  for (const segment of segments) {
+    if (!/[\p{L}\p{N}]/u.test(segment)) continue;
+    const tokenized = tokenizeForFts(segment).replace(/\s+/g, ' ').trim();
+    if (!tokenized) continue;
+    phrases.push(`"${tokenized.replace(/"/g, '""')}"`);
+  }
+  return phrases.join(' ');
 }
 
 export function escapeLikePattern(raw: string): string {
@@ -179,16 +185,6 @@ export function extractRawSnippet(rawText: string, query: string, maxLen = 180):
 
   const [safeStart, safeEnd] = adjustSurrogateBounds(cleanText, start, end);
   return `${hasPrefix ? '…' : ''}${cleanText.slice(safeStart, safeEnd)}${hasSuffix ? '…' : ''}`;
-}
-
-export function derivePreview(entries: readonly SessionTreeEntry[]): string {
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const e = entries[i]!;
-    if ((e.kind === 'assistant' || e.kind === 'user') && e.content) {
-      return e.content.replace(/\s+/g, ' ').trim().slice(0, 140);
-    }
-  }
-  return '';
 }
 
 export function encodeBlob(raw: string): { data: Uint8Array | string; compressed: number } {
@@ -518,10 +514,18 @@ export function loadLegacyJsonMigrationData(dataDir: string, maxCheckpoints: num
   return {
     hasAnyLegacy,
     legacySessionsExists,
-    sessions: loadPersistedSessions(dataDir, { cleanupLegacy: false }),
-    checkpoints: loadPersistedCheckpoints(dataDir, maxCheckpoints),
-    settings: readJsonFileSafe<Record<string, unknown>>(join(dataDir, 'product-settings.json')),
-    skills: readJsonFileSafe<SkillDocument[]>(join(dataDir, 'product-skills.json')),
+    sessions: loadPersistedSessions(dataDir, { cleanupLegacy: false, strictSessionFiles: true }),
+    checkpoints: loadPersistedCheckpoints(dataDir, maxCheckpoints, { strict: true }),
+    settings: readJsonFileStrict(
+      join(dataDir, 'product-settings.json'),
+      validatePlainJsonObject,
+      'legacy product-settings.json',
+    ),
+    skills: readJsonFileStrict(
+      join(dataDir, 'product-skills.json'),
+      validateJsonArray<SkillDocument>,
+      'legacy product-skills.json',
+    ),
   };
 }
 
