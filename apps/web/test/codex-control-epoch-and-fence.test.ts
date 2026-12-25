@@ -616,7 +616,7 @@ describe('Same-session navigationEpochRef guard & control merge fencing', () => 
 
     releaseGate.resolve();
 
-    await expect(pendingRelease).resolves.toBe('hub-1');
+    await expect(pendingRelease).resolves.toBeUndefined();
     expect(ctx.getSessions()[0]).toMatchObject({
       controlConnected: false,
       executionState: 'running',
