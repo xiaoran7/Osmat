@@ -45,11 +45,22 @@ function statusBadgeLabel(status: string, isEn: boolean): string {
   }
 }
 
+const EMPTY_DIFFS: readonly ParsedDiffStats[] = [];
+
 export interface ContextReviewPanelProps {
   store: OsmatProductStore;
   agentHub?: AgentHubGlobalStore;
   active?: boolean;
   remoteSessionDiffs?: ReadonlyArray<ParsedDiffStats>;
+  nativeFallbackToolDiffs?: ReadonlyArray<ParsedDiffStats>;
+}
+
+function resolveActiveRunnerForReview(
+  agentHub: AgentHubGlobalStore | undefined,
+): AgentHubGlobalStore['activeRunner'] {
+  const session = agentHub?.activeSession ?? null;
+  if (!session || !agentHub) return null;
+  return agentHub.activeRunner ?? agentHub.runners.find((r) => r.id === session.runnerId) ?? null;
 }
 
 function areContextReviewPanelPropsEqual(
@@ -61,6 +72,7 @@ function areContextReviewPanelPropsEqual(
   if (!prevActive && !nextActive) return true;
   if (prevActive !== nextActive) return false;
   if (prev.remoteSessionDiffs !== next.remoteSessionDiffs) return false;
+  if (prev.nativeFallbackToolDiffs !== next.nativeFallbackToolDiffs) return false;
   if (
     prev.store !== next.store &&
     (prev.store.connectionMode !== next.store.connectionMode ||
@@ -73,17 +85,27 @@ function areContextReviewPanelPropsEqual(
     return false;
   }
   if (prev.agentHub === next.agentHub) return true;
-  if (prev.agentHub?.activeSession !== next.agentHub?.activeSession) return false;
-  if (prev.agentHub?.activeRunner !== next.agentHub?.activeRunner) return false;
-  if (next.remoteSessionDiffs === undefined && prev.agentHub?.activeItems !== next.agentHub?.activeItems) {
-    return false;
+  const prevSession = prev.agentHub?.activeSession ?? null;
+  const nextSession = next.agentHub?.activeSession ?? null;
+  if (Boolean(prevSession) !== Boolean(nextSession)) return false;
+  if (prevSession && nextSession) {
+    if (
+      prevSession.runnerId !== nextSession.runnerId ||
+      prevSession.hubSessionId !== nextSession.hubSessionId ||
+      prevSession.workspacePath !== nextSession.workspacePath
+    ) {
+      return false;
+    }
+    const prevRunner = resolveActiveRunnerForReview(prev.agentHub);
+    const nextRunner = resolveActiveRunnerForReview(next.agentHub);
+    if ((prevRunner?.localDirect === true) !== (nextRunner?.localDirect === true)) return false;
+    const wsPath = nextSession.workspacePath;
+    if ((prevRunner?.workspaceLabels?.[wsPath] ?? '') !== (nextRunner?.workspaceLabels?.[wsPath] ?? '')) {
+      return false;
+    }
   }
-  const prevSession = prev.agentHub?.activeSession;
-  const nextSession = next.agentHub?.activeSession;
-  if (prevSession && !prev.agentHub?.activeRunner && !next.agentHub?.activeRunner) {
-    const prevRunner = prev.agentHub?.runners.find((r) => r.id === prevSession.runnerId) ?? null;
-    const nextRunner = next.agentHub?.runners.find((r) => r.id === nextSession?.runnerId) ?? null;
-    if (prevRunner !== nextRunner) return false;
+  if (nextSession && next.remoteSessionDiffs === undefined && prev.agentHub?.activeItems !== next.agentHub?.activeItems) {
+    return false;
   }
   return true;
 }
@@ -93,6 +115,7 @@ function ContextReviewPanelImpl({
   agentHub,
   active = true,
   remoteSessionDiffs: precomputedRemoteSessionDiffs,
+  nativeFallbackToolDiffs: precomputedNativeFallbackToolDiffs,
 }: ContextReviewPanelProps) {
   const { locale } = useI18n();
   const isEn = locale === 'en';
@@ -195,11 +218,14 @@ function ContextReviewPanelImpl({
   }, [active, activeSessionKey, canInspectGit, loadGitDiff, sourceTab]);
 
   // 1. AgentHub remote session diffs (ALL agents: Claude / Codex / Antigravity / Gemini / OpenCode / Cursor / Qwen / ACP / Osmat)
+  const hasActiveRemote = Boolean(activeRemote);
   const activeRemoteItems = agentHub?.activeItems;
   const fallbackRemoteSessionDiffs = useMemo<ReadonlyArray<ParsedDiffStats>>(() => {
-    if (precomputedRemoteSessionDiffs !== undefined || !activeRemote || !activeRemoteItems) return [];
+    if (precomputedRemoteSessionDiffs !== undefined || !hasActiveRemote || !activeRemoteItems) {
+      return EMPTY_DIFFS;
+    }
     return extractSessionDiffsFromItems(activeRemoteItems);
-  }, [activeRemote, activeRemoteItems, precomputedRemoteSessionDiffs]);
+  }, [activeRemoteItems, hasActiveRemote, precomputedRemoteSessionDiffs]);
   const remoteSessionDiffs = precomputedRemoteSessionDiffs ?? fallbackRemoteSessionDiffs;
 
   // 2. Osmat native session checkpoints + inline tool diffs
@@ -212,20 +238,23 @@ function ContextReviewPanelImpl({
   );
 
   const diffs = useCheckpointDiffs(osmatCheckpoints, store.activeSession?.sessionId ?? '',
-    !activeRemote && sourceTab === 'session' && osmatCheckpoints.some(cp => cp.checkpointId === expandedId && cp.diffDeferred));
+    !hasActiveRemote && sourceTab === 'session' && osmatCheckpoints.some(cp => cp.checkpointId === expandedId && cp.diffDeferred));
 
-  const osmatFallbackToolDiffs = useMemo<ParsedDiffStats[]>(() => {
-    if (activeRemote || !store.activeSession) return [];
+  const fallbackOsmatToolDiffs = useMemo<ReadonlyArray<ParsedDiffStats>>(() => {
+    if (precomputedNativeFallbackToolDiffs !== undefined || hasActiveRemote || !store.activeSession) {
+      return EMPTY_DIFFS;
+    }
     return extractNativeFallbackToolDiffs(store.activeSession.entries, osmatCheckpoints);
-  }, [activeRemote, osmatCheckpoints, store.activeSession]);
+  }, [hasActiveRemote, osmatCheckpoints, precomputedNativeFallbackToolDiffs, store.activeSession]);
+  const osmatFallbackToolDiffs = precomputedNativeFallbackToolDiffs ?? fallbackOsmatToolDiffs;
 
-  const sessionCount = activeRemote
+  const sessionCount = hasActiveRemote
     ? remoteSessionDiffs.length
     : osmatCheckpoints.length + osmatFallbackToolDiffs.length;
   const gitFiles = gitDiff?.files ?? [];
 
   const sessionTotals = useMemo(() => {
-    if (activeRemote) {
+    if (hasActiveRemote) {
       return {
         added: remoteSessionDiffs.reduce((s, d) => s + d.added, 0),
         removed: remoteSessionDiffs.reduce((s, d) => s + d.removed, 0),
@@ -239,7 +268,7 @@ function ContextReviewPanelImpl({
         osmatCheckpoints.reduce((s, c) => s + c.deletions, 0) +
         osmatFallbackToolDiffs.reduce((s, d) => s + d.removed, 0),
     };
-  }, [activeRemote, osmatCheckpoints, osmatFallbackToolDiffs, remoteSessionDiffs]);
+  }, [hasActiveRemote, osmatCheckpoints, osmatFallbackToolDiffs, remoteSessionDiffs]);
 
   return (
     <div className="ctx-panel-stack">
