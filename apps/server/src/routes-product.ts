@@ -38,6 +38,7 @@ import {
   readJsonBody,
   sendJson,
 } from './routes-v2.js';
+import { handleSkillSourcesRoute } from './routes-skill-sources.js';
 import type { OsmatHubStore } from './store.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 import { NodeWorkspaceOperations } from './workspace-ops.js';
@@ -118,12 +119,16 @@ export async function handleOsmatProductRoute(
   if (method === 'GET' && pathname === '/v1/product/bootstrap') {
     const settings = productStore.getSettings();
     const effectiveMagpieUrl = settings.upstreamBaseUrl || options.magpieUrl;
+    const effectiveApiKey =
+      settings.upstreamBaseUrl.trim() && hasSameUrlOrigin(effectiveMagpieUrl, settings.upstreamBaseUrl)
+        ? settings.upstreamApiKey
+        : '';
     const includeArchived = parseBoolParam(reqUrl.searchParams.get('includeArchived'));
     const forceRefresh = parseBoolParam(reqUrl.searchParams.get('refresh'));
     const summaryMode = parseBoolParam(reqUrl.searchParams.get('summary'));
     const fastMode = parseBoolParam(reqUrl.searchParams.get('fast'));
     const [discovery, hostCapabilities, workspaces] = await Promise.all([
-      discoverMagpieModelsReadOnly(store, effectiveMagpieUrl, settings.upstreamApiKey, options.fetchImpl, {
+      discoverMagpieModelsReadOnly(store, effectiveMagpieUrl, effectiveApiKey, options.fetchImpl, {
         useCache: !forceRefresh,
         allowStale: !forceRefresh,
         timeoutMs: fastMode ? 800 : 3_500,
@@ -343,7 +348,7 @@ export async function handleOsmatProductRoute(
     const clearKey = body.clearUpstreamApiKey === true || body.clearApiKey === true;
     const clearHubToken = body.clearAgentHubToken === true;
     const clearHubCookie = body.clearAgentHubCookie === true;
-    const clearHubCfSecret = body.clearAgentHubCfSecret === true;
+    const clearHubCfSecret = body.clearAgentHubCfSecret === true || body.clearAgentHubCfClientSecret === true;
     const rawUpstreamKey =
       typeof body.upstreamApiKey === 'string' && body.upstreamApiKey.trim()
         ? body.upstreamApiKey.trim()
@@ -648,6 +653,8 @@ export async function handleOsmatProductRoute(
     });
     return true;
   }
+
+  if (await handleSkillSourcesRoute(req, res, reqUrl, productStore)) return true;
 
   if (method === 'GET' && pathname === '/v1/skills') {
     const wsParam = reqUrl.searchParams.get('workspacePath')?.trim();

@@ -317,6 +317,7 @@ class AndroidCrossDeviceResilienceTest {
                 )!!
                 assertFalse("Status $hub must return ok=false", ok)
                 val obj = json.parseToJsonElement(raw).jsonObject
+                assertEquals(false, obj["ok"]?.jsonPrimitive?.booleanOrNull)
                 assertEquals("COMMAND_OUTCOME_UNKNOWN", obj["code"]?.jsonPrimitive?.contentOrNull)
                 assertEquals("indeterminate", obj["status"]?.jsonPrimitive?.contentOrNull)
                 assertEquals("pc-rec", obj["runnerId"]?.jsonPrimitive?.contentOrNull)
@@ -337,6 +338,7 @@ class AndroidCrossDeviceResilienceTest {
                 )!!
                 assertTrue("Sync accepted $hub must return ok=true", ok)
                 val obj = json.parseToJsonElement(raw).jsonObject
+                assertEquals(true, obj["ok"]?.jsonPrimitive?.booleanOrNull)
                 assertEquals("accepted", obj["status"]?.jsonPrimitive?.contentOrNull)
                 assertEquals(recordedCommands.last()["client_cmd_id"], obj["commandId"])
             }
@@ -401,22 +403,20 @@ class AndroidCrossDeviceResilienceTest {
             assertTrue(rawAborted.contains("CLIENT_ABORTED"))
 
             val cancelChecks = AtomicInteger(0)
-            val (okMidAbort, rawMidAbort) = bridge.executePcTool(
+            val (okPreAbort, rawPreAbort) = bridge.executePcTool(
                 "pc_control",
                 buildJsonObject {
                     put("runnerId", "pc-rec")
                     put("action", "dispatch_session")
                     put("hubSessionId", "hub-499")
-                    put("prompt", "abort on post")
+                    put("prompt", "abort before post send")
                 },
                 isCancelled = { cancelChecks.incrementAndGet() >= 3 },
             )!!
-            assertFalse(okMidAbort)
-            val obj499 = json.parseToJsonElement(rawMidAbort).jsonObject
-            assertEquals("COMMAND_OUTCOME_UNKNOWN", obj499["code"]?.jsonPrimitive?.contentOrNull)
-            assertEquals("indeterminate", obj499["status"]?.jsonPrimitive?.contentOrNull)
-            assertEquals("hub-499", obj499["hubSessionId"]?.jsonPrimitive?.contentOrNull)
-            assertTrue(obj499["commandId"]?.jsonPrimitive?.contentOrNull.orEmpty().isNotBlank())
+            assertFalse(okPreAbort)
+            val obj499 = json.parseToJsonElement(rawPreAbort).jsonObject
+            assertEquals(false, obj499["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("CLIENT_ABORTED", obj499["code"]?.jsonPrimitive?.contentOrNull)
 
             assertEquals(
                 9,

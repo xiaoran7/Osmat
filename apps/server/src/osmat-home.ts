@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync,
 import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { createConnection } from 'node:net';
-import { basename, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { ExecutionPlane, HarnessMode, SkillCategory, SkillDocument } from '@osmat/protocol';
 import { scanSkillContent } from '@osmat/harness';
 import {
@@ -438,18 +438,28 @@ export function openOsmatHomeInExplorer(rootDir: string): Promise<{ ok: boolean;
   });
 }
 
+/** Written into the folder of a skill installed from a Git repository. */
+export const SKILL_ORIGIN_FILE = '.osmat-origin.json';
+
 const VALID_SKILL_CATS = new Set<SkillCategory>(['mobile', 'code', 'desktop', 'devops', 'custom']);
 
-function sanitizeSkillSlug(raw: string): string {
+export function sanitizeSkillSlug(raw: string): string {
   return raw.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'custom-skill';
 }
 
-function extractFrontmatterSkillId(raw: string, fallbackId: string): string {
+/** Lines with the indentation of the first one removed; what is still indented belongs to the key above it. */
+function frontmatterLines(frontmatter: string): string[] {
+  const indent = /^[ \t]*/.exec(frontmatter)![0];
+  return frontmatter.split('\n').map((line) => (line.startsWith(indent) ? line.slice(indent.length) : line));
+}
+
+export function extractFrontmatterSkillId(raw: string, fallbackId: string): string {
   const lf = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   if (lf.startsWith('---\n')) {
     const endIdx = lf.indexOf('\n---', 4);
     if (endIdx !== -1) {
-      for (const line of lf.slice(4, endIdx).split('\n')) {
+      for (const line of frontmatterLines(lf.slice(4, endIdx))) {
+        if (/^\s/.test(line)) continue;
         const colon = line.indexOf(':');
         if (colon <= 0) continue;
         if (line.slice(0, colon).trim().toLowerCase() === 'id') {
@@ -462,7 +472,7 @@ function extractFrontmatterSkillId(raw: string, fallbackId: string): string {
   return sanitizeSkillSlug(fallbackId);
 }
 
-function parseSkillMarkdownFile(
+export function parseSkillMarkdownFile(
   raw: string,
   fallbackId: string,
   updatedAt: string,
@@ -476,11 +486,18 @@ function parseSkillMarkdownFile(
     if (endIdx !== -1) {
       const fm = lf.slice(4, endIdx);
       body = lf.slice(endIdx + 4).trim();
-      for (const line of fm.split('\n')) {
+      const lines = frontmatterLines(fm);
+      for (const [index, line] of lines.entries()) {
+        if (/^\s/.test(line)) continue;
         const colon = line.indexOf(':');
         if (colon <= 0) continue;
         const k = line.slice(0, colon).trim().toLowerCase();
-        const v = line.slice(colon + 1).trim().replace(/^["']|["']$/g, '');
+        let v = line.slice(colon + 1).trim().replace(/^["']|["']$/g, '');
+        if (/^[>|][-+]?$/.test(v)) {
+          const rest = lines.slice(index + 1);
+          const end = rest.findIndex((next) => /^\S/.test(next));
+          v = rest.slice(0, end === -1 ? undefined : end).map((next) => next.trim()).filter(Boolean).join(' ');
+        }
         if (k && v) meta[k] = v;
       }
     }
@@ -663,7 +680,7 @@ export function loadDiskSkillsFromOsmatHome(
       const parsed = parseSkillMarkdownFile(readFileSync(cand.filePath, 'utf8'), cand.fallbackId, st.mtime.toISOString(), source);
       if (parsed && !seen.has(parsed.id)) {
         seen.add(parsed.id);
-        out.push(parsed);
+        out.push(cand.isNested ? { ...parsed, directory: resolve(dirname(cand.filePath)) } : parsed);
       }
     } catch { /* ignore unreadable skill file */ }
   }
@@ -687,7 +704,7 @@ export async function loadDiskSkillsFromOsmatHomeAsync(
       const parsed = parseSkillMarkdownFile(raw, cand.fallbackId, st.mtime.toISOString(), source);
       if (parsed && !seen.has(parsed.id)) {
         seen.add(parsed.id);
-        out.push(parsed);
+        out.push(cand.isNested ? { ...parsed, directory: resolve(dirname(cand.filePath)) } : parsed);
       }
     } catch { /* ignore unreadable skill file */ }
   }
@@ -722,6 +739,10 @@ export function removeCustomSkillFromOsmatHome(skillsDir: string, skillId: strin
   if (!skillsDir || !existsSync(skillsDir)) return;
   const slug = sanitizeSkillSlug(skillId);
   try {
+    if (existsSync(join(skillsDir, slug, SKILL_ORIGIN_FILE)) && existsSync(join(skillsDir, slug, 'SKILL.md'))) {
+      rmSync(join(skillsDir, slug), { recursive: true, force: true });
+      return;
+    }
     const flatFile = join(skillsDir, `${slug}.md`);
     if (existsSync(flatFile)) rmSync(flatFile, { force: true });
     for (const ent of readdirSync(skillsDir, { withFileTypes: true })) {

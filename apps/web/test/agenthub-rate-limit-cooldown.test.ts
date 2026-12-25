@@ -11,7 +11,11 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { openContentStream } from '@xiaoran7/agenthub-remote-core/transport';
-import { createRateLimitCooldownTracker } from '../src/lib/rateLimitCooldown';
+import {
+  createRateLimitCooldownTracker,
+  resolveRateLimitedPollDelayMs,
+  syncRateLimitFromFeedback,
+} from '../src/lib/rateLimitCooldown';
 import { createGuardedStreamFetch } from '../src/lib/remoteStreamGuard';
 import { formatGatewayFeedbackMessage, parseSnapshotGateway } from '../src/state/agentHubGatewayFeedback';
 
@@ -681,5 +685,41 @@ describe('Web HTTP 429 Retry-After cooldown gating', () => {
     expect(cloudHistoryFetches).toBeGreaterThan(fetchesBeforeRecovery);
 
     mounted.unmount();
+  });
+
+  it('preserves longer active deadlines monotonically, keeps cooldown on offline errors without Retry-After, and floors poll delay at baseDelayMs', () => {
+    const tracker = createRateLimitCooldownTracker(300_000);
+    const now = 2_000_000;
+
+    // 1) Monotonic deadline preservation in record()
+    expect(tracker.record('ep-1', 60_000, now)).toBe(now + 60_000);
+    expect(tracker.record('ep-1', 5_000, now + 10_000)).toBe(now + 60_000);
+    expect(tracker.record('ep-1', 0, now + 10_000)).toBe(now + 60_000);
+    expect(tracker.record('ep-1', null, now + 10_000)).toBe(now + 60_000);
+    expect(tracker.record('ep-1', 90_000, now + 10_000)).toBe(now + 100_000);
+
+    // 2) syncRateLimitFromFeedback keeps active 429 cooldown on offline errors & pending, clears on recovery
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    const syncTracker = createRateLimitCooldownTracker(300_000);
+    syncRateLimitFromFeedback(syncTracker, 'ep-sync', { pending: false, offline: true, retryAfterMs: 60_000 });
+    expect(syncTracker.getRetryUntilMs('ep-sync', now)).toBe(now + 60_000);
+
+    syncRateLimitFromFeedback(syncTracker, 'ep-sync', { pending: false, offline: true });
+    expect(syncTracker.getRetryUntilMs('ep-sync', now)).toBe(now + 60_000);
+
+    syncRateLimitFromFeedback(syncTracker, 'ep-sync', { pending: true, offline: false });
+    expect(syncTracker.getRetryUntilMs('ep-sync', now)).toBe(now + 60_000);
+
+    syncRateLimitFromFeedback(syncTracker, 'ep-sync', { pending: false, offline: false });
+    expect(syncTracker.isCoolingDown('ep-sync', now)).toBe(false);
+
+    // 3) resolveRateLimitedPollDelayMs enforces Math.max(baseDelayMs, remainingMs) so Retry-After: 1s never amplifies polling
+    const pollTracker = createRateLimitCooldownTracker(300_000);
+    pollTracker.record('ep-poll', 1_000, now);
+    expect(resolveRateLimitedPollDelayMs(pollTracker, 'ep-poll', 20_000, now)).toBe(20_000);
+    expect(resolveRateLimitedPollDelayMs(pollTracker, 'ep-poll', 24_000, now)).toBe(24_000);
+    pollTracker.record('ep-poll', 60_000, now);
+    expect(resolveRateLimitedPollDelayMs(pollTracker, 'ep-poll', 20_000, now)).toBe(60_000);
   });
 });

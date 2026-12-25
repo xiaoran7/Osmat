@@ -144,10 +144,12 @@ fn load_session_conversation_inner(
         AgentType::Codex => {
             let codex_root = home.join(".codex");
             let fresh_index = ensure_codex_path_index(&codex_root);
+            let mut index_matched_root = false;
             if let Ok(guard) = codex_path_index().read()
                 && let Some((_, _, ref cached_root, ref index)) = *guard
                 && cached_root == &codex_root
             {
+                index_matched_root = true;
                 if let Some(matched) = index.by_id.get(raw_session_id) {
                     for p in matched {
                         if p.is_file() {
@@ -163,7 +165,9 @@ fn load_session_conversation_inner(
                     }
                 }
             }
-            if paths.is_empty() && !fresh_index && !is_watched_codex_root(&codex_root) {
+            if paths.is_empty()
+                && (!index_matched_root || (!fresh_index && !is_watched_codex_root(&codex_root)))
+            {
                 let sessions_dir = codex_root.join("sessions");
                 let archived_dir = codex_root.join("archived_sessions");
                 if sessions_dir.is_dir() {
@@ -226,19 +230,21 @@ fn load_session_conversation_inner(
                     let projects_root = home.join(".claude").join("projects");
                     let fresh_index = ensure_claude_path_index(&projects_root);
                     let mut found = false;
+                    let mut index_matched_root = false;
                     if let Ok(guard) = claude_path_index().read() {
                         if let Some((_, _, ref cached_root, ref map)) = *guard {
-                            if cached_root == &projects_root
-                                && let Some(p) = map.get(raw_session_id)
-                            {
-                                if p.is_file() {
+                            if cached_root == &projects_root {
+                                index_matched_root = true;
+                                if let Some(p) = map.get(raw_session_id)
+                                    && p.is_file()
+                                {
                                     paths.push(p.clone());
                                     found = true;
                                 }
                             }
                         }
                     }
-                    if !found && !fresh_index {
+                    if !found && (!fresh_index || !index_matched_root) {
                         collect_transcript_files(&projects_root, raw_session_id, 0, &mut paths);
                         if let Some(first) = paths.first() {
                             if let Ok(mut guard) = claude_path_index().write() {

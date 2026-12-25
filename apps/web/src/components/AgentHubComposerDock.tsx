@@ -44,6 +44,7 @@ export interface AgentHubComposerDockProps {
   browserOnline: boolean;
   desktopOccupied?: boolean;
   canDeliverNow: boolean;
+  canRetryQueueHeadNow?: boolean;
   canEnqueuePrompt?: boolean;
   writeBlockedReason?: string;
   canSteer: boolean;
@@ -73,6 +74,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   browserOnline,
   desktopOccupied = false,
   canDeliverNow,
+  canRetryQueueHeadNow = canDeliverNow,
   canEnqueuePrompt = !controlPending && !desktopOccupied,
   writeBlockedReason = '',
   canSteer,
@@ -99,11 +101,16 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   const bufferedText = bufferedPayload?.command.text ?? '';
   const bufferedGoal = canSendGoalNow && isCodexGoalCommand(bufferedText);
   const bufferedAllowSteerNow = !bufferedGoal && canSteer && !bufferedText.startsWith('/');
-  const canRetryDirectNow = bufferedGoal || canDeliverNow || bufferedAllowSteerNow;
-  const retryBlockedByFifo = bufferedPayload?.state === 'failed' && !canRetryDirectNow && selectedIndex < queued.length - 1;
-  const fifoRetryBlockedReason = isEn
-    ? 'Wait for the current turn to finish before retrying so queued order is preserved.'
-    : '请等待当前轮次结束后再重试，以保持队列发送顺序';
+  const canRetryHeadDirectNow = selectedIndex === 0 && canRetryQueueHeadNow;
+  const canRetryDirectNow = bufferedGoal || canRetryHeadDirectNow || bufferedAllowSteerNow;
+  const retryBlockedByFifo = bufferedPayload?.state === 'failed' && !canRetryDirectNow && queued.length > 1;
+  const fifoRetryBlockedReason = selectedIndex > 0
+    ? (isEn
+      ? 'Retry or clear earlier queued messages first so queued order is preserved.'
+      : '请先处理前面的排队消息再重试，以保持队列发送顺序')
+    : (isEn
+      ? 'Wait for the current turn to finish before retrying so queued order is preserved.'
+      : '请等待当前轮次结束后再重试，以保持队列发送顺序');
   const retryingQueuedRef = useRef(false);
   const lastItem = agentHub.activeItems.at(-1);
   const starting = agentHub.startingTurn || (!cmdBusy && session.executionState !== 'releasing_control' &&
@@ -234,8 +241,8 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     };
     const goal = canSendGoalNow && isCodexGoalCommand(payload.prompt);
     const allowSteerNow = !goal && canSteer && !payload.prompt.startsWith('/');
-    const canDirectNow = goal || canDeliverNow || allowSteerNow;
-    if (!canDirectNow && selectedIndex < queued.length - 1) {
+    const canDirectNow = goal || (selectedIndex === 0 && canRetryQueueHeadNow) || allowSteerNow;
+    if (!canDirectNow && queued.length > 1) {
       agentHub.pushToast?.(fifoRetryBlockedReason);
       return;
     }
@@ -277,7 +284,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     } finally {
       retryingQueuedRef.current = false;
     }
-  }, [agentHub, appendQueuedToDraft, bufferedPayload, canDeliverNow, canEnqueuePrompt, canSendGoalNow, canSteer, controlPending, desktopOccupied, fifoRetryBlockedReason, isEn, onDispatchPayload, queued.length, selectedIndex, session.hubSessionId, session.runnerId, sessionScopeKey, writeBlockedReason]);
+  }, [agentHub, appendQueuedToDraft, bufferedPayload, canEnqueuePrompt, canRetryQueueHeadNow, canSendGoalNow, canSteer, controlPending, desktopOccupied, fifoRetryBlockedReason, isEn, onDispatchPayload, queued.length, selectedIndex, session.hubSessionId, session.runnerId, sessionScopeKey, writeBlockedReason]);
   const handleCancelQueued = useCallback(
     () => { if (bufferedPayload) void agentHub.queue.remove(bufferedPayload.id); },
     [agentHub.queue, bufferedPayload],
