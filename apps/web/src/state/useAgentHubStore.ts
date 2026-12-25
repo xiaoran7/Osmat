@@ -215,9 +215,11 @@ export function useAgentHubStore(params: {
   const hydrateRunnerHello = useCallback((runnerIds: readonly string[], force = false, localOnly = false) => {
     hydrateRunnersHello(runnerIds, force, localOnly, {
       helloEpochRef, helloTrackerRef, timersRef, runnersRef, sessionsRef,
-      globalCursorRef, setRunners, setGlobalApprovals, setGlobalQuestions, writeCache,
+      globalCursorRef,
+      shouldSkipRemote: () => authGuardRef.current.isPaused() || rateLimitRef.current.isCoolingDown(endpointKey),
+      setRunners, setGlobalApprovals, setGlobalQuestions, writeCache,
     });
-  }, [writeCache]);
+  }, [endpointKey, writeCache]);
 
   const refreshSnapshot = useCallback(async (opts?: { silent?: boolean; forceHello?: boolean }) => {
     const scope = draftScopeRef.current;

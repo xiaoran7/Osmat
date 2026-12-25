@@ -30,6 +30,7 @@ export interface RunnerHelloHydrationDeps {
   runnersRef: MutableRefObject<RemoteRunnerInfo[]>;
   sessionsRef: MutableRefObject<RemoteSessionInfo[]>;
   globalCursorRef: MutableRefObject<number>;
+  shouldSkipRemote: () => boolean;
   setRunners: Dispatch<SetStateAction<RemoteRunnerInfo[]>>;
   setGlobalApprovals: Dispatch<SetStateAction<Record<string, GlobalRemoteApproval>>>;
   setGlobalQuestions: Dispatch<SetStateAction<Record<string, GlobalRemoteQuestion>>>;
@@ -60,8 +61,9 @@ export function hydrateRunnersHello(
 ): void {
   const {
     helloEpochRef, helloTrackerRef, timersRef, runnersRef, sessionsRef,
-    globalCursorRef, setRunners, setGlobalApprovals, setGlobalQuestions, writeCache,
+    globalCursorRef, shouldSkipRemote, setRunners, setGlobalApprovals, setGlobalQuestions, writeCache,
   } = deps;
+  if (!localOnly && shouldSkipRemote()) return;
   const epoch = helloEpochRef.current;
   const now = Date.now();
   for (const id of runnerIds) {
@@ -69,11 +71,13 @@ export function hydrateRunnersHello(
     const attempt = helloTrackerRef.current.beginAttempt(id, now, force);
     if (!attempt.allowed) {
       timersRef.current.schedule(`hello-trailing:${id}`, () => {
-        hydrateRunnersHello([id], true, false, deps);
+        if (epoch !== helloEpochRef.current) return;
+        hydrateRunnersHello([id], true, localOnly, deps);
       }, attempt.retryAfterMs);
       continue;
     }
     const expectedGen = runnersRef.current.find(runner => runner.id === id)?.hostGeneration ?? '';
+    const helloStartCursor = globalCursorRef.current;
     void fetchRemoteRunnerHello(id, AbortSignal.timeout(15_000), localOnly).catch(() => null).then(res => {
       if (epoch !== helloEpochRef.current) return;
       const current = runnersRef.current.find(runner => runner.id === id);
@@ -99,10 +103,11 @@ export function hydrateRunnersHello(
         });
       }
       if (runner) {
+        const helloOpts = { stale: helloStartCursor < globalCursorRef.current, prevGenById: new Map([[id, current.hostGeneration ?? expectedGen]]) };
         setGlobalApprovals((prev) => reconcileRunnerInterventions(prev, updatedById, (fresh) =>
-          (fresh.pendingApprovals ?? []).map((app) => [interventionKey(fresh.id, app.hubSessionId, app.approvalId), { ...app, runnerId: fresh.id }])));
+          (fresh.pendingApprovals ?? []).map((app) => [interventionKey(fresh.id, app.hubSessionId, app.approvalId), { ...app, runnerId: fresh.id }]), helloOpts));
         setGlobalQuestions((prev) => reconcileRunnerInterventions(prev, updatedById, (fresh) =>
-          (fresh.pendingQuestions ?? []).map((q) => [questionKey(fresh.id, q), { ...q, runnerId: fresh.id }])));
+          (fresh.pendingQuestions ?? []).map((q) => [questionKey(fresh.id, q), { ...q, runnerId: fresh.id }]), helloOpts));
       }
     });
   }
