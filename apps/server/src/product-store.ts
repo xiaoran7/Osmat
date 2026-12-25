@@ -10,7 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { hasTodoWriteEntries, resolveBranchTodos, resolveEffectiveSessionLeafId, truncateSessionTreeEntries } from '@osmat/protocol';
+import { deriveBranchPreview, hasTodoWriteEntries, resolveBranchTodos, resolveEffectiveSessionLeafId, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryState, FileCheckpointRecord,
   MemoryMutationResult, MemoryTargetFile, PersistentChatSession, RunStreamSseEvent,
@@ -32,7 +32,7 @@ import {
 } from './product-sqlite.js';
 import {
   applyOriginSafeSettingsPatch, applySessionMetaPatch, buildBranchedSessionInput, buildDefaultProductSettings, buildNewSessionRecord,
-  cloneEntry, cloneSession, derivePreview, formatSessionExportMarkdown,
+  cloneEntry, cloneSession, formatSessionExportMarkdown,
   maskSecretKey, mergeSeedSkills, normalizeProductSettings, searchHotSessionsInMemory, sessionToSummaryRow,
   stripCheckpointBlobs, summaryRowToSession, toPublicProductSettings,
   type ActiveRunController, type ActiveRunSummary, type CreateSessionInput, type PendingRunApprovalState,
@@ -404,10 +404,13 @@ export class ProductStore {
     const hot = this.hotSessions.get(cleanId);
     const { changed, invalidateCache } = applySessionMetaPatch(meta, patch, hot);
     const full = hot ?? this.getOrLoadSessionRef(cleanId);
-    if (full && meta.activeLeafId !== prevLeafId && !Array.isArray(patch.todos)) {
-      const projected = resolveBranchTodos(full.entries, meta.activeLeafId, meta.todos);
-      meta.todos = projected;
-      full.todos = projected.map((t) => ({ ...t }));
+    if (full && meta.activeLeafId !== prevLeafId) {
+      meta.lastPreview = deriveBranchPreview(full.entries, meta.activeLeafId);
+      if (!Array.isArray(patch.todos)) {
+        const projected = resolveBranchTodos(full.entries, meta.activeLeafId, meta.todos);
+        meta.todos = projected;
+        full.todos = projected.map((t) => ({ ...t }));
+      }
     }
     if (changed) {
       if (invalidateCache) this.promptCache.invalidate(cleanId);
@@ -481,7 +484,7 @@ export class ProductStore {
     existing.updatedAt = now;
     meta.updatedAt = now;
     meta.entryCount = existing.entries.length;
-    meta.lastPreview = derivePreview(existing.entries);
+    meta.lastPreview = deriveBranchPreview(existing.entries, existing.activeLeafId);
     this.bumpSessionRevision(cleanId);
 
     if (this.sqlite) {
@@ -542,7 +545,7 @@ export class ProductStore {
     existing.updatedAt = now;
     meta.updatedAt = now;
     meta.entryCount = existing.entries.length;
-    meta.lastPreview = derivePreview(existing.entries);
+    meta.lastPreview = deriveBranchPreview(existing.entries, existing.activeLeafId);
     this.promptCache.invalidate(cleanId);
     this.bumpSessionRevision(cleanId);
     if (this.sqlite) this.sqlite.scheduleCreateSession(cloneSession(existing));

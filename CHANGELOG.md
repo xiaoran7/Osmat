@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复多分支会话 Markdown 导出泄漏非活跃兄弟分支消息/待办以及侧边栏 `lastPreview` 在切换 `activeLeafId`、截断至根（`activeLeafId: null`）与 SQLite 冷启动后停留在废弃分支的问题：在 `@osmat/protocol` 新增纯函数 `projectActiveBranchEntries` 与 `deriveBranchPreview`，移除服务端重复 `derivePreview`，统一接入 `formatSessionExportMarkdown`、`sessionToSummaryRow`、`ProductStore`（`updateSession`/`appendSessionEntriesFast`/`truncateSessionEntries`）与 `ProductSqliteEngine.writeSessionFullSync`，保持旧版扁平会话兼容并补充回归测试。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
