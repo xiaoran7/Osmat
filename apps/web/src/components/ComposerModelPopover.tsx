@@ -13,7 +13,7 @@ import type { ModelProviderProfile } from '../state/modelProviderProfiles';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { getActiveCssZoom } from '../utils/tauriHostBridge';
-import { isImeComposingEvent } from '../utils/useAccessibleOverlay';
+import { createImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { intentPreloadHandlers, preloadSettingsPage } from '../utils/viewPreloader';
 import { IconCheck, IconChevronRight, IconSliders } from './Icons';
 import { ModelVendorIcon } from './ModelVendorIcon';
@@ -392,8 +392,13 @@ export function useComposerPopoverFocus({
     const container = containerRef.current;
     if (!container) return;
 
+    const imeGuard = createImeCompositionGuard();
+    const onCompositionStart = () => imeGuard.onCompositionStart();
+    const onCompositionEnd = (event: CompositionEvent) => imeGuard.onCompositionEnd(event);
+    const onFocusOut = () => imeGuard.onBlur();
+
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || isImeComposingEvent(event)) return;
+      if (event.defaultPrevented || imeGuard.isComposingKeyEvent(event)) return;
       if (event.key === 'Escape') {
         keyboardDismissRef.current = true;
         pointerOutsideRef.current = false;
@@ -416,8 +421,17 @@ export function useComposerPopoverFocus({
       else items[(index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
     };
 
+    container.addEventListener('compositionstart', onCompositionStart);
+    container.addEventListener('compositionend', onCompositionEnd);
+    container.addEventListener('focusout', onFocusOut);
     container.addEventListener('keydown', onKeyDown);
-    return () => container.removeEventListener('keydown', onKeyDown);
+    return () => {
+      imeGuard.reset();
+      container.removeEventListener('compositionstart', onCompositionStart);
+      container.removeEventListener('compositionend', onCompositionEnd);
+      container.removeEventListener('focusout', onFocusOut);
+      container.removeEventListener('keydown', onKeyDown);
+    };
   }, [open, ready, containerRef]);
 }
 
