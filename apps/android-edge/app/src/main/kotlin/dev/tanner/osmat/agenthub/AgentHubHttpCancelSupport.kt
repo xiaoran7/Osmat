@@ -17,10 +17,14 @@ internal object AgentHubHttpCancelSupport {
         abortedByHook: AtomicBoolean? = null,
     ): Boolean = abortedByHook?.get() == true || isCancelled?.invoke() == true || Thread.currentThread().isInterrupted
 
-    fun clientAbortedResult(): AgentHubGatewayClient.GatewayCallResult = AgentHubGatewayClient.GatewayCallResult(
+    fun clientAbortedResult(preSend: Boolean = false): AgentHubGatewayClient.GatewayCallResult = AgentHubGatewayClient.GatewayCallResult(
         ok = false,
         status = 499,
-        bodyJson = """{"ok":false,"error":"CLIENT_ABORTED","code":"CLIENT_ABORTED","message":"Request cancelled by caller."}""",
+        bodyJson = if (preSend) {
+            """{"ok":false,"error":"CLIENT_ABORTED","code":"CLIENT_ABORTED","pre_send_abort":true,"message":"Request cancelled by caller."}"""
+        } else {
+            """{"ok":false,"error":"CLIENT_ABORTED","code":"CLIENT_ABORTED","message":"Request cancelled by caller."}"""
+        },
     )
 
     fun sleepWithCancel(delayMs: Long, isCancelled: (() -> Boolean)?): Boolean {

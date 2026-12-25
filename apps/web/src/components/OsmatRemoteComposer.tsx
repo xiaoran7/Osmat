@@ -648,7 +648,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
               </button>
               {openMenu === 'add' ? (
                 <ComposerAddMenuPopover
-                  store={store} dovetPlugin={dovetPlugin} currentWsLabel={currentWsLabel}
+                  store={store} dovetPlugin={dovetPlugin} currentWsLabel={activeRemoteLaunch ? workspaceLabel : currentWsLabel}
                   onOpenDovetStage={onOpenDovetStage} onTriggerFileUpload={() => fileInputRef.current?.click()}
                   onTriggerPhotoUpload={() => photoInputRef.current?.click()}
                   onStop={isCurrentSessionRunning && canSendIdle ? () => void store.abortRun() : undefined}

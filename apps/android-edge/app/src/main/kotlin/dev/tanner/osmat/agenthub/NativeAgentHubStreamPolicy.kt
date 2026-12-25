@@ -26,8 +26,11 @@ data class ParsedRelayQuery(
 )
 
 sealed interface UpstreamHttpDirective {
-    /** HTTP 300..399, 401, 403: pause upstream retries until explicit `refreshConnection()`. */
-    object PauseAuthOrRedirect : UpstreamHttpDirective
+    /** HTTP 401, 403: pause upstream retries until explicit `refreshConnection()`. */
+    object PauseAuth : UpstreamHttpDirective
+
+    /** HTTP 300..399: pause upstream retries until network recovery/handover or explicit `refreshConnection()`. */
+    object PauseRedirect : UpstreamHttpDirective
 
     /** HTTP 400: clear cursor/epoch state and disconnect clients before retrying. */
     object ResetCursorAndRetry : UpstreamHttpDirective
@@ -114,6 +117,25 @@ object NativeAgentHubStreamPolicy {
         return ParsedRelayQuery(true, after, epoch)
     }
 
+    private val NUMERIC_RETRY_AFTER_REGEX = Regex("^\\d+(?:\\.\\d+)?$")
+
+    /**
+     * Sanitizes a `Retry-After` header value for safe HTTP forwarding.
+     * Strips CR/LF, trims whitespace, and accepts only non-negative numeric seconds or valid RFC-1123 HTTP-dates.
+     */
+    fun sanitizeRetryAfterHeader(raw: String?): String? {
+        val cleaned = raw?.replace("\r", "")?.replace("\n", "")?.trim().orEmpty()
+        if (cleaned.isEmpty()) return null
+        if (NUMERIC_RETRY_AFTER_REGEX.matches(cleaned)) {
+            val secs = cleaned.toDoubleOrNull()
+            if (secs != null && secs.isFinite() && secs >= 0.0) return cleaned
+        }
+        val validDate = runCatching {
+            ZonedDateTime.parse(cleaned, DateTimeFormatter.RFC_1123_DATE_TIME)
+        }.isSuccess
+        return if (validDate) cleaned else null
+    }
+
     /**
      * Parses a numeric-seconds or RFC-1123 HTTP-date `Retry-After` header into milliseconds
      * clamped to `[minMs, maxMs]`. Returns `null` when absent or invalid.
@@ -145,8 +167,11 @@ object NativeAgentHubStreamPolicy {
         retryAfterHeader: String?,
         nowEpochMs: Long = System.currentTimeMillis(),
     ): UpstreamHttpDirective = when {
-        statusCode in 300..399 || statusCode == 401 || statusCode == 403 -> {
-            UpstreamHttpDirective.PauseAuthOrRedirect
+        statusCode == 401 || statusCode == 403 -> {
+            UpstreamHttpDirective.PauseAuth
+        }
+        statusCode in 300..399 -> {
+            UpstreamHttpDirective.PauseRedirect
         }
         statusCode == 400 -> {
             UpstreamHttpDirective.ResetCursorAndRetry
