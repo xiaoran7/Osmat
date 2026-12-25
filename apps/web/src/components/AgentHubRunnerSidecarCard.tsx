@@ -191,6 +191,28 @@ function formatLocalClockTime(ms: number): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+function raceWithAbortSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 export function AgentHubRunnerSidecarCard({
   store,
   target,
@@ -235,13 +257,8 @@ export function AgentHubRunnerSidecarCard({
     setLoading(true);
     try {
       if (inTauri) {
-        const nativeStatus = await getDesktopOsmatRunnerStatus();
-        if (!mountedRef.current || seq !== loadSeqRef.current) return;
-        if (timedOut) {
-          setErrorMsg(RUNNER_STATUS_TIMEOUT_MSG);
-          return;
-        }
-        if (ctrl.signal.aborted) return;
+        const nativeStatus = await raceWithAbortSignal(getDesktopOsmatRunnerStatus(), ctrl.signal);
+        if (!mountedRef.current || ctrl.signal.aborted || seq !== loadSeqRef.current) return;
         if (nativeStatus) {
           applyFreshStatus(nativeStatus);
           return;

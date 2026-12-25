@@ -610,7 +610,7 @@ describe('AgentHubRunnerSidecarCard hardening', () => {
     expect(view.html.indexOf('role="alert"')).toBeLessThan(view.html.indexOf('Workstation-Solo'));
   });
 
-  it('surfaces timeout error on Tauri getDesktopOsmatRunnerStatus path instead of swallowing abort', async () => {
+  it('ends loading and surfaces timeout error at 8s when Tauri IPC hangs, and discards late replies', async () => {
     vi.useFakeTimers();
     try {
       const ipcDeferred = createDeferred<DesktopOsmatRunnerStatus>();
@@ -621,18 +621,32 @@ describe('AgentHubRunnerSidecarCard hardening', () => {
       renderWithHarness(() => AgentHubRunnerSidecarCard({ store }));
       flushEffects();
 
-      // Advance past 8s RUNNER_STATUS_TIMEOUT_MS before Tauri IPC resolves
+      // Still loading before 8s timeout fires (button shows checking state and is disabled)
+      let view = renderWithHarness(() => AgentHubRunnerSidecarCard({ store }));
+      let refreshBtn = findButton(view.tree, (b) => extractText(b.props.children).includes('检测中'));
+      expect(refreshBtn?.props.disabled).toBe(true);
+      expect(view.html).not.toContain('role="alert"');
+
+      // Advance to 8s timeout WITHOUT resolving the hanging Tauri IPC promise
       vi.advanceTimersByTime(8_000);
-      ipcDeferred.resolve(makeRunnerStatus());
       for (let i = 0; i < 6; i += 1) {
         await Promise.resolve();
       }
 
-      const view = renderWithHarness(() => AgentHubRunnerSidecarCard({ store }));
+      view = renderWithHarness(() => AgentHubRunnerSidecarCard({ store }));
       expect(view.html).toContain('role="alert"');
       expect(view.html).toContain('查询本机 osmat-runner 状态超时');
-      const refreshBtn = findButton(view.tree, (b) => extractText(b.props.children).includes('刷新'));
+      refreshBtn = findButton(view.tree, (b) => extractText(b.props.children).includes('刷新'));
       expect(refreshBtn?.props.disabled).toBe(false);
+
+      // Late IPC resolution after timeout must be discarded
+      ipcDeferred.resolve(makeRunnerStatus({ deviceName: 'Late-Workstation' }));
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+      view = renderWithHarness(() => AgentHubRunnerSidecarCard({ store }));
+      expect(view.html).toContain('查询本机 osmat-runner 状态超时');
+      expect(view.html).not.toContain('Late-Workstation');
     } finally {
       vi.useRealTimers();
     }
