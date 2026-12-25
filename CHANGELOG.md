@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复关闭"合并同轮相邻工具调用"（`mergeAdjacentTools: false`）时，Osmat 原生时间线遇到透明分隔项（`system_delta`、`mode_handoff`、`context_edit`、空 `assistant`）拆分 `tool_call`/`tool_result` 配对的问题（`TimelineToolGroupCard.tsx`），并在 `ToolActivityGroup` 新增可选 `unwrapSingle` 属性，使原生（`ToolGroupCard`/`NativeToolRow`）与 AgentHub 远端（`AgentHubActivityGroup`/`AgentHubToolCard`）双轨在未合并模式下将单条工具直接渲染为独立 `.ah-tool-card` 行（首屏直显工具名、文件名/命令预览与 diff 统计，1 次点击即可展开详情）。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

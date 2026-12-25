@@ -578,6 +578,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                               isEn={isEn}
                               showReasoning={showReasoning}
                               showToolActivity={showToolActivity}
+                              unwrapSingle={!mergeAdjacentTools}
                               isTurnActive={isLastTurn && isRemoteRunning && block === lastBlock}
                             />
                           );

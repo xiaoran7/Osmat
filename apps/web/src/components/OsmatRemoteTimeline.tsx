@@ -335,6 +335,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
           thinkingSegments={block.thinkingSegments}
           showReasoning={showReasoning}
           showToolActivity={showToolActivity}
+          unwrapSingle={!mergeAdjacentTools}
           onQuote={store.addQuote}
         />
       );

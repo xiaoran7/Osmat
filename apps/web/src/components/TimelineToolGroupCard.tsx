@@ -231,7 +231,7 @@ export function buildTimelineBlocks(
           idx += 1;
           continue;
         }
-        if (mergeAdjacentTools && isTransparentSeparator(next)) {
+        if (isTransparentSeparator(next)) {
           idx += 1;
           continue;
         }
@@ -384,6 +384,7 @@ function NativeToolRowBody({
 const NativeToolRow = memo(function NativeToolRow({
   item,
   isEn,
+  compact = true,
   copyBtn,
   copiedBtn,
   quoteBtn,
@@ -391,6 +392,7 @@ const NativeToolRow = memo(function NativeToolRow({
 }: {
   item: MergedToolItem;
   isEn: boolean;
+  compact?: boolean;
   copyBtn: string;
   copiedBtn: string;
   quoteBtn: string;
@@ -410,7 +412,7 @@ const NativeToolRow = memo(function NativeToolRow({
   return (
     <div
       data-message-id={`tool:${item.id}`}
-      className={`remote-tool ah-tool-card is-compact status-${isFailed ? 'failed' : item.status}`}
+      className={`remote-tool ah-tool-card${compact ? ' is-compact' : ''} status-${isFailed ? 'failed' : item.status}`}
     >
       <button
         type="button"
@@ -474,6 +476,7 @@ export const ToolGroupCard = memo(function ToolGroupCard({
   showReasoning = true,
   showToolActivity = true,
   defaultExpanded = false,
+  unwrapSingle = false,
   onQuote,
 }: {
   items: MergedToolItem[];
@@ -481,6 +484,7 @@ export const ToolGroupCard = memo(function ToolGroupCard({
   showReasoning?: boolean;
   showToolActivity?: boolean;
   defaultExpanded?: boolean;
+  unwrapSingle?: boolean;
   onQuote: (label: string, text: string) => void;
 }) {
   const { locale, t } = useI18n();
@@ -489,27 +493,31 @@ export const ToolGroupCard = memo(function ToolGroupCard({
     () => (showReasoning ? thinkingSegments.map((s) => s.trim()).filter(Boolean) : EMPTY_THINKING_SEGMENTS),
     [showReasoning, thinkingSegments],
   );
+  const visibleTools = showToolActivity ? items : EMPTY_TOOL_ITEMS;
+  const isStandalone = unwrapSingle && visibleTools.length === 1 && visibleThinking.length === 0;
   const renderTool = useCallback(
     (item: MergedToolItem) => (
       <NativeToolRow
         key={item.id}
         item={item}
         isEn={isEn}
+        compact={!isStandalone}
         copyBtn={t.copyBtn}
         copiedBtn={t.copiedBtn}
         quoteBtn={t.quoteBtn}
         onQuote={onQuote}
       />
     ),
-    [isEn, t.copyBtn, t.copiedBtn, t.quoteBtn, onQuote],
+    [isEn, isStandalone, t.copyBtn, t.copiedBtn, t.quoteBtn, onQuote],
   );
   return (
     <ToolActivityGroup
-      tools={showToolActivity ? items : EMPTY_TOOL_ITEMS}
+      tools={visibleTools}
       thoughts={visibleThinking}
       isEn={isEn}
       includeBlocked
       defaultExpanded={defaultExpanded}
+      unwrapSingle={unwrapSingle}
       describe={describeMergedToolItem}
       renderTool={renderTool}
     />

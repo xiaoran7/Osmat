@@ -100,11 +100,12 @@ interface ActivityProps<T extends ActivityItem> {
 }
 
 export function ToolActivityGroup<T extends ActivityItem>({
-  thoughts, isThinkingLive, defaultExpanded, describe, ...props
+  thoughts, isThinkingLive, defaultExpanded, unwrapSingle = false, describe, ...props
 }: ActivityProps<T> & {
   thoughts: readonly string[];
   isThinkingLive?: boolean;
   defaultExpanded: boolean;
+  unwrapSingle?: boolean;
   describe: (item: T) => { name: string; detail?: string };
 }) {
   const { tools, isEn } = props;
@@ -121,6 +122,9 @@ export function ToolActivityGroup<T extends ActivityItem>({
       }} />
   ) : null;
   if (!tools.length) return thinking;
+  if (unwrapSingle && tools.length === 1 && thoughts.length === 0) {
+    return props.renderTool(tools[0]!);
+  }
 
   return (
     <div className={`ah-activity-unified${expanded ? ' is-open' : ''}`}>
