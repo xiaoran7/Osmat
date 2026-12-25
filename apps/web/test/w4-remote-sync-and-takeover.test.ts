@@ -11,9 +11,11 @@ import type { PersistentChatSession } from '@osmat/protocol';
 import { I18nProvider } from '../src/i18n/messages';
 import { AgentHubComposer } from '../src/components/AgentHubComposer';
 import { AgentHubMainStage } from '../src/components/AgentHubMainStage';
+import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
 import { reviveRemoteStreams, type RemoteRunnerInfo, type RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import { buildAgentHubSidebarModel, isRemoteSessionRunning } from '../src/lib/agenthubSessionTree';
-import { combineConversations, LOCAL_DEVICE, resolveDeviceFilter } from '../src/lib/conversationList';
+import { combineConversations, filterConversations, LOCAL_DEVICE, resolveDeviceFilter } from '../src/lib/conversationList';
+import type { OsmatProductStore } from '../src/types/product';
 import { stabilizeSessions } from '../src/state/agentHubDiff';
 import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
 import { applyExplicitRemoteSelection } from '../src/state/agentHubNativeHandoff';
@@ -301,7 +303,84 @@ describe('Wave 4 deterministic sorting (#53) & multi-workstation sidebar/handoff
     expect(resolveDeviceFilter({ selectedRunnerId: LOCAL_DEVICE, runners: [{ id: 'ws-a', localDirect: false }], hasSeparateLocal: true })).toBe(LOCAL_DEVICE);
     expect(resolveDeviceFilter({ selectedRunnerId: LOCAL_DEVICE, runners: [{ id: 'pc-local', localDirect: true }, { id: 'ws-a', localDirect: false }], hasSeparateLocal: false })).toBe('pc-local');
     expect(resolveDeviceFilter({ selectedRunnerId: 'pc-local', runners: [{ id: 'ws-a', localDirect: false }], hasSeparateLocal: true, lastLocalRunnerId: 'pc-local' })).toBe(LOCAL_DEVICE);
+    expect(resolveDeviceFilter({ selectedRunnerId: 'pc-local-1', runners: [{ id: 'pc-local-2', localDirect: true }, { id: 'ws-a', localDirect: false }], hasSeparateLocal: false, lastLocalRunnerId: 'pc-local-1' })).toBe('pc-local-2');
+    expect(resolveDeviceFilter({ selectedRunnerId: 'pc-local', runners: [{ id: 'ws-a', localDirect: false }], hasSeparateLocal: false, lastLocalRunnerId: 'pc-local' })).toBe('pc-local');
     expect(resolveDeviceFilter({ selectedRunnerId: 'ws-a', runners: [{ id: 'pc-local', localDirect: true }], hasSeparateLocal: false, lastLocalRunnerId: 'pc-local' })).toBe('ws-a');
+    expect(resolveDeviceFilter({ selectedRunnerId: 'ws-a', runners: [{ id: 'pc-local-2', localDirect: true }], hasSeparateLocal: false, lastLocalRunnerId: 'pc-local-1' })).toBe('ws-a');
+
+    // Rotated localDirect runner keeps local conversations visible when filtered by resolved device
+    const rotatedLocalRunner = { ...makeRunner('pc-local-2'), localDirect: true };
+    const localSession = {
+      sessionId: 'loc-rot-1', title: 'Local Work', agentId: 'osmat', modelId: 'gpt-5',
+      workspacePath: '/work/project', workspaceLabel: 'project',
+      createdAt: '2026-04-12T10:00:00.000Z', updatedAt: '2026-04-12T10:00:00.000Z', messages: [],
+    } as PersistentChatSession;
+    const rotatedDevice = resolveDeviceFilter({
+      selectedRunnerId: 'pc-local-1',
+      runners: [rotatedLocalRunner, makeRunner('ws-a')],
+      hasSeparateLocal: false,
+      lastLocalRunnerId: 'pc-local-1',
+    });
+    const combined = combineConversations([localSession], [], rotatedLocalRunner, undefined, undefined, true);
+    expect(filterConversations(combined, rotatedDevice, 'all', '', true).items.map(i => i.key)).toEqual(['local:loc-rot-1']);
+
+    // All devices badge and status dot include separate local device when hasSeparateLocal is true
+    const offlineRemote = { ...makeRunner('ws-off'), online: false, localDirect: false };
+    const stubStore = {
+      sessions: [localSession],
+      activeSessionId: 'loc-rot-1',
+      sessionFilter: 'all',
+      sessionSearchQuery: '',
+      setSessionSearchQuery: () => {},
+      setSessionFilter: () => {},
+      selectSession: () => {},
+      setDrawerOpen: () => {},
+      renameSession: async () => {},
+      togglePinSession: async () => {},
+      exportSessionMarkdown: async () => {},
+      archiveSession: async () => {},
+      deleteSession: async () => {},
+      pushToast: () => {},
+      refreshBootstrap: async () => {},
+    } as unknown as OsmatProductStore;
+    const separateLocalHub = {
+      configured: true,
+      loading: false,
+      error: '',
+      runners: [offlineRemote],
+      onlineRunners: [],
+      sessions: [],
+      activeTarget: null,
+      allPendingApprovals: [],
+      allPendingQuestions: [],
+      pendingCountForSession: () => 0,
+      refreshSnapshot: async () => {},
+      selectRemoteSession: () => {},
+      clearRemoteTarget: () => {},
+    } as unknown as AgentHubGlobalStore;
+    const separateLocalHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(SidebarAgentHubPanel, { store: stubStore, agentHub: separateLocalHub, isMobile: false }),
+      ),
+    );
+    expect(separateLocalHtml).toContain('All devices');
+    expect(separateLocalHtml).toContain('remote-status-dot online');
+
+    const offlineOnlyHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(SidebarAgentHubPanel, {
+          store: { ...stubStore, sessions: [] } as unknown as OsmatProductStore,
+          agentHub: { ...separateLocalHub, runners: [offlineRemote, { ...makeRunner('ws-off-2'), online: false, localDirect: false }] } as unknown as AgentHubGlobalStore,
+          isMobile: false,
+        }),
+      ),
+    );
+    expect(offlineOnlyHtml).toContain('All devices');
+    expect(offlineOnlyHtml).not.toContain('remote-status-dot online');
 
     const selectedNative: string[] = [];
     let activeTarget: { runnerId: string; hubSessionId: string } | null = { runnerId: 'pc-local', hubSessionId: 'hub-1' };
