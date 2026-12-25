@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `AgentHubGatewayClient.sendRemoteText`（`apps/server/src/agenthub-client.ts`）对非 `GET` 写请求武装 2 秒 `TAILNET_CONNECT_MS` 与 5 秒 `TAILNET_BODY_TIMEOUT_MS` 路由中止定时器导致耗时超过 2 秒的 Tailnet 指令（`POST /v3/remote/runners/:id/commands`）与队列写入（`POST /v3/remote/sessions/:r/:h/queue`）被提前中止为 HTTP 502 `AGENTHUB_TIMEOUT` 并触发 60 秒冷却的问题：仅在 `request.method === 'GET'` 时启用 Tailnet 快速切换定时器，非 `GET` 写请求统一复用完整 `reqSignal`（`request.timeoutMs` + 调用方中止信号）并保持非 `GET` 不切公网网关的至多一次写语义，在 `apps/server/test/agenthub-gateway-recovery.test.ts` 补充慢速 Tailnet `POST`、`GET` 2 秒故障切换与 `POST` 超 `timeoutMs` 回归测试。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
