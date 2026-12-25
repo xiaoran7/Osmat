@@ -409,6 +409,10 @@ export function buildBgProcessToolsRuntime(options: {
       const cwd = typeof call.input.cwd === 'string' ? call.input.cwd : undefined;
       const error = options.shellError?.(command, cwd);
       if (error) return { ok: false, isError: true, content: JSON.stringify({ ok: false, error }) };
+      if (options.readonly) {
+        const readonlyError = 'BLOCKED (READONLY_MODE): Cannot start background processes in readonly mode.';
+        return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: readonlyError }) };
+      }
       const res = manager.startTask({
         workspaceRoot: options.workspaceRoot,
         command,
@@ -440,6 +444,10 @@ export function buildBgProcessToolsRuntime(options: {
       return { ok: res.ok, isError: !res.ok, content: JSON.stringify(res) };
     }
     if (action === 'stop') {
+      if (options.readonly) {
+        const error = 'BLOCKED (READONLY_MODE): Cannot stop background processes in readonly mode.';
+        return { ok: false, isError: true, content: JSON.stringify({ ok: false, error }) };
+      }
       const res = await manager.stopTask(String(call.input.taskId ?? ''), options.workspaceRoot);
       return { ok: res.ok, isError: !res.ok, content: JSON.stringify(res) };
     }
