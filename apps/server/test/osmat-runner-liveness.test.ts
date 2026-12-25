@@ -3,11 +3,12 @@
  * hung-child reaping on restart/stop, startup grace, and `external_running` protection.
  * Author: Tanner
  */
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChildProcess } from 'node:child_process';
+import { makeSyntheticRunnerIdentity } from './helpers/synthetic-identity.js';
 
 const reapSim = vi.hoisted(() => ({ emitExitCodeBeforeKill: null as number | null }));
 
@@ -602,34 +603,42 @@ describe('@osmat/server managed runner HTTP liveness & hung-child recovery', () 
     expect((await sidecar.getStatus()).lastError).toBe(timedOut.message);
   });
 
-  it('validates identity.json, re-initializes corrupt files, and omits AGENT_PLATFORM_IDENTITY if device init fails', async () => {
+  it('validates identity.json against Runner contract, backs up invalid files, and strips inherited AGENT_PLATFORM_IDENTITY on fallback', async () => {
     const tmp = makeTmp('osmat-runner-identity-');
-    const missingFile = join(tmp, 'missing.json');
-    const corruptFile = join(tmp, 'corrupt.json');
-    const arrayFile = join(tmp, 'array.json');
-    const validFile = join(tmp, 'valid.json');
-    writeFileSync(corruptFile, '{not-json', 'utf8');
-    writeFileSync(arrayFile, '[]', 'utf8');
-    writeFileSync(validFile, '{"device_id":"dev-1"}', 'utf8');
+    const validIdentity = makeSyntheticRunnerIdentity();
+    const otherIdentity = makeSyntheticRunnerIdentity();
+    const writeJson = (name: string, content: string | Record<string, unknown>) => {
+      const p = join(tmp, name);
+      writeFileSync(p, typeof content === 'string' ? content : JSON.stringify(content), 'utf8');
+      return p;
+    };
 
-    expect(isValidRunnerIdentityFile(missingFile)).toBe(false);
-    expect(isValidRunnerIdentityFile(corruptFile)).toBe(false);
-    expect(isValidRunnerIdentityFile(arrayFile)).toBe(false);
-    expect(isValidRunnerIdentityFile(validFile)).toBe(true);
+    expect(isValidRunnerIdentityFile(join(tmp, 'missing.json'))).toBe(false);
+    expect(isValidRunnerIdentityFile(writeJson('corrupt.json', '{not-json'))).toBe(false);
+    expect(isValidRunnerIdentityFile(writeJson('array.json', '[]'))).toBe(false);
+    expect(isValidRunnerIdentityFile(writeJson('partial.json', { device_id: 'dev-1' }))).toBe(false);
+    expect(isValidRunnerIdentityFile(writeJson('bad-ver.json', { ...validIdentity, version: 2 }))).toBe(false);
+    expect(isValidRunnerIdentityFile(writeJson('bad-hex.json', { ...validIdentity, private_key: 'zz' }))).toBe(false);
+    expect(isValidRunnerIdentityFile(writeJson('pub-mismatch.json', { ...validIdentity, public_key: otherIdentity.public_key }))).toBe(false);
+    expect(isValidRunnerIdentityFile(writeJson('id-mismatch.json', { ...validIdentity, device_id: otherIdentity.device_id }))).toBe(false);
+    expect(isValidRunnerIdentityFile(writeJson('bad-ts.json', { ...validIdentity, created_at: 'not-a-timestamp' }))).toBe(false);
+    expect(isValidRunnerIdentityFile(writeJson('valid.json', validIdentity))).toBe(true);
 
     if (process.platform === 'win32') return;
 
     vi.stubEnv('OSMAT_RUNNER_SUPERVISED_BY_HOST', '0');
 
-    // Case 1: corrupt identity.json is unlinked, re-initialized by `device init`, and exported
+    // Case 1: incomplete JSON identity.json is backed up (not destroyed), re-initialized with valid synthetic identity, and exported
     const okWs = makeTmp('osmat-runner-id-recover-');
     const okRunnerDir = join(okWs, '.Osmat', 'runner');
     mkdirSync(okRunnerDir, { recursive: true });
     const okIdPath = join(okRunnerDir, 'identity.json');
-    writeFileSync(okIdPath, '{corrupt', 'utf8');
+    const brokenPayload = '{"device_id":"dev-incomplete"}';
+    writeFileSync(okIdPath, brokenPayload, 'utf8');
     const okInitLog = join(okWs, 'init.log');
     const okEnvLog = join(okWs, 'env.log');
     const okBin = join(okWs, 'osmat-runner');
+    const recoveredIdentity = makeSyntheticRunnerIdentity();
     writeFileSync(
       okBin,
       `#!/usr/bin/env node
@@ -637,11 +646,11 @@ const fs = require('node:fs');
 const args = process.argv.slice(2);
 if (args[0] === 'device' && args[1] === 'init') {
   const out = args[args.indexOf('--identity') + 1];
-  fs.appendFileSync(${JSON.stringify(okInitLog)}, (fs.existsSync(out) ? 'exists' : 'unlinked') + '\\n');
-  fs.writeFileSync(out, JSON.stringify({ device_id: 'dev-reinit' }), 'utf8');
+  fs.appendFileSync(${JSON.stringify(okInitLog)}, (fs.existsSync(out) ? 'exists' : 'backed-up') + '\\n');
+  fs.writeFileSync(out, ${JSON.stringify(JSON.stringify(recoveredIdentity))}, 'utf8');
   process.exit(0);
 }
-fs.writeFileSync(${JSON.stringify(okEnvLog)}, JSON.stringify({ identity: process.env.AGENT_PLATFORM_IDENTITY ?? null }), 'utf8');
+fs.writeFileSync(${JSON.stringify(okEnvLog)}, JSON.stringify({ hasKey: 'AGENT_PLATFORM_IDENTITY' in process.env, identity: process.env.AGENT_PLATFORM_IDENTITY ?? null }), 'utf8');
 setInterval(() => {}, 1000);
 `,
       'utf8',
@@ -666,16 +675,21 @@ setInterval(() => {}, 1000);
 
     const okStart = await okSidecar.start(okWs);
     expect(okStart.ok).toBe(true);
-    expect(readFileSync(okInitLog, 'utf8').trim()).toBe('unlinked');
+    expect(readFileSync(okInitLog, 'utf8').trim()).toBe('backed-up');
+    const okBackups = readdirSync(okRunnerDir).filter((f) => f.startsWith('identity.json.corrupt-') && f.endsWith('.bak'));
+    expect(okBackups).toHaveLength(1);
+    expect(readFileSync(join(okRunnerDir, okBackups[0]!), 'utf8')).toBe(brokenPayload);
     expect(isValidRunnerIdentityFile(okIdPath)).toBe(true);
-    expect(JSON.parse(readFileSync(okEnvLog, 'utf8'))).toEqual({ identity: okIdPath });
+    expect(JSON.parse(readFileSync(okEnvLog, 'utf8'))).toEqual({ hasKey: true, identity: okIdPath });
 
-    // Case 2: if `device init` fails after unlinking corrupt identity.json, omit AGENT_PLATFORM_IDENTITY
+    // Case 2: pre-set inherited AGENT_PLATFORM_IDENTITY + local device init failure -> child env must NOT contain AGENT_PLATFORM_IDENTITY
+    vi.stubEnv('AGENT_PLATFORM_IDENTITY', '/tmp/inherited-foreign-identity.json');
     const failWs = makeTmp('osmat-runner-id-fail-');
     const failRunnerDir = join(failWs, '.Osmat', 'runner');
     mkdirSync(failRunnerDir, { recursive: true });
     const failIdPath = join(failRunnerDir, 'identity.json');
     writeFileSync(failIdPath, '{corrupt', 'utf8');
+    const failInitEnvLog = join(failWs, 'init-env.log');
     const failEnvLog = join(failWs, 'env.log');
     const failBin = join(failWs, 'osmat-runner');
     writeFileSync(
@@ -684,9 +698,10 @@ setInterval(() => {}, 1000);
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 if (args[0] === 'device' && args[1] === 'init') {
+  fs.writeFileSync(${JSON.stringify(failInitEnvLog)}, JSON.stringify({ hasKey: 'AGENT_PLATFORM_IDENTITY' in process.env }), 'utf8');
   process.exit(1);
 }
-fs.writeFileSync(${JSON.stringify(failEnvLog)}, JSON.stringify({ identity: process.env.AGENT_PLATFORM_IDENTITY ?? null }), 'utf8');
+fs.writeFileSync(${JSON.stringify(failEnvLog)}, JSON.stringify({ hasKey: 'AGENT_PLATFORM_IDENTITY' in process.env, identity: process.env.AGENT_PLATFORM_IDENTITY ?? null }), 'utf8');
 setInterval(() => {}, 1000);
 `,
       'utf8',
@@ -712,6 +727,9 @@ setInterval(() => {}, 1000);
     const failStart = await failSidecar.start(failWs);
     expect(failStart.ok).toBe(true);
     expect(existsSync(failIdPath)).toBe(false);
-    expect(JSON.parse(readFileSync(failEnvLog, 'utf8'))).toEqual({ identity: null });
+    const failBackups = readdirSync(failRunnerDir).filter((f) => f.startsWith('identity.json.corrupt-') && f.endsWith('.bak'));
+    expect(failBackups).toHaveLength(1);
+    expect(JSON.parse(readFileSync(failInitEnvLog, 'utf8'))).toEqual({ hasKey: false });
+    expect(JSON.parse(readFileSync(failEnvLog, 'utf8'))).toEqual({ hasKey: false, identity: null });
   });
 });

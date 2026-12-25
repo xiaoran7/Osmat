@@ -8,7 +8,8 @@
  * - Enforces single-supervisor ownership when Tauri manages `osmat-runner` under `FloorJobCage`.
  * Author: Tanner
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { createHash, createPrivateKey, createPublicKey, randomBytes } from 'node:crypto';
+import { existsSync, readFileSync, renameSync } from 'node:fs';
 
 export type DesktopRunnerState = 'external_running' | 'managed_running' | 'stopped' | 'binary_missing';
 
@@ -233,8 +234,66 @@ export function readPlainJsonFile(filePath: string): Record<string, unknown> | n
   }
 }
 
+const IDENTITY_VERSION = 1;
+const HEX_32_BYTES_RE = /^[0-9a-fA-F]{64}$/;
+const RFC3339_UTC_RE = /^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$/;
+const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+
+/**
+ * Validates `identity.json` against the bundled Rust runner's `DeviceIdentity::load` contract
+ * (`vendor/agenthub/crates/runner/src/device.rs:37-45,65-82`). Never logs identity material.
+ */
 export function isValidRunnerIdentityFile(filePath: string): boolean {
-  return readPlainJsonFile(filePath) !== null;
+  const raw = readPlainJsonFile(filePath);
+  if (!raw) return false;
+  if (raw.version !== IDENTITY_VERSION) return false;
+  if (typeof raw.device_id !== 'string' || !raw.device_id) return false;
+  if (typeof raw.public_key !== 'string' || !HEX_32_BYTES_RE.test(raw.public_key)) return false;
+  if (typeof raw.private_key !== 'string' || !HEX_32_BYTES_RE.test(raw.private_key)) return false;
+  if (typeof raw.created_at !== 'string' || !RFC3339_UTC_RE.test(raw.created_at)) return false;
+  if (!Number.isFinite(Date.parse(raw.created_at))) return false;
+
+  const privateKeyBytes = Buffer.from(raw.private_key, 'hex');
+  const expectedPublicKey = Buffer.from(raw.public_key, 'hex');
+  try {
+    const privateKeyObj = createPrivateKey({
+      key: Buffer.concat([ED25519_PKCS8_PREFIX, privateKeyBytes]),
+      format: 'der',
+      type: 'pkcs8',
+    });
+    const spki = createPublicKey(privateKeyObj).export({ format: 'der', type: 'spki' });
+    const actualPublicKey = spki.subarray(spki.length - 32);
+    if (!actualPublicKey.equals(expectedPublicKey)) return false;
+    const expectedDeviceId = `dev_${createHash('sha256').update(actualPublicKey).digest('hex').slice(0, 32)}`;
+    return raw.device_id === expectedDeviceId;
+  } catch {
+    return false;
+  } finally {
+    privateKeyBytes.fill(0);
+  }
+}
+
+export function backupInvalidRunnerIdentityFile(filePath: string): string | null {
+  try {
+    if (!existsSync(filePath)) return null;
+    const ts = Date.now();
+    let backupPath = `${filePath}.corrupt-${ts}.bak`;
+    if (existsSync(backupPath)) {
+      backupPath = `${filePath}.corrupt-${ts}-${randomBytes(4).toString('hex')}.bak`;
+    }
+    renameSync(filePath, backupPath);
+    return backupPath;
+  } catch {
+    return null;
+  }
+}
+
+export function stripRunnerIdentityEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const cleaned: NodeJS.ProcessEnv = { ...env };
+  for (const key of Object.keys(cleaned)) {
+    if (key.toUpperCase() === 'AGENT_PLATFORM_IDENTITY') delete cleaned[key];
+  }
+  return cleaned;
 }
 
 export function buildRunnerStartFailedResult(

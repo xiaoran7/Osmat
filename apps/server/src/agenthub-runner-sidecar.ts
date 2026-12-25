@@ -8,7 +8,7 @@
  * Author: Tanner
  */
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +25,7 @@ import {
 import { killProcessTreeSafe } from './process-tree.js';
 import { controlMcpEntry } from './control-entry.js';
 import {
+  backupInvalidRunnerIdentityFile,
   buildExternalRunnerProtectedResult,
   buildExternalRunnerReusedResult,
   buildHostSupervisedNotRunningResult,
@@ -41,6 +42,7 @@ import {
   readPlainJsonFile,
   resolveHostSupervisedWaitMs,
   resolveRunnerSupervisor,
+  stripRunnerIdentityEnv,
   waitForHostSupervisedRunner,
   waitForStartingRunner,
   type DesktopRunnerState,
@@ -483,15 +485,15 @@ export class AgentHubRunnerSidecarManager {
     }
     const binLower = basename(current.binaryPath).toLowerCase();
     const isRealRunnerBin = binLower.includes('osmat-runner') || binLower.includes('agenthub-runner');
+    const cleanBaseEnv = stripRunnerIdentityEnv(process.env);
     let hasValidIdentity = isValidRunnerIdentityFile(osmatIdentityPath);
     if (!hasValidIdentity && existsSync(osmatIdentityPath)) {
-      try {
-        unlinkSync(osmatIdentityPath);
-      } catch { /* best-effort corrupt identity cleanup */ }
+      backupInvalidRunnerIdentityFile(osmatIdentityPath);
     }
     if (!hasValidIdentity && isRealRunnerBin) {
       try {
         execFileSync(current.binaryPath, ['device', 'init', '--identity', osmatIdentityPath], {
+          env: cleanBaseEnv,
           windowsHide: true,
           stdio: 'ignore',
           timeout: 5_000,
@@ -506,7 +508,7 @@ export class AgentHubRunnerSidecarManager {
     this.lastError = null;
     let stderrTail = '';
     const spawnEnv: NodeJS.ProcessEnv = {
-      ...process.env,
+      ...cleanBaseEnv,
       OSMAT_RUNNER_HOME: this.osmatRunnerDir,
       OSMAT_EMBEDDED_RUNNER: '1',
       ...(process.platform === 'win32' ? { OSMAT_CONTROL_MCP: controlMcpEntry(), NODE_BINARY: process.execPath } : {}),
