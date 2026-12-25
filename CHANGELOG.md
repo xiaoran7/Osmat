@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 收敛 MCP 响应归一化与错误处理辅助函数（`apps/server/src/mcp-pool.ts`、`apps/server/src/mcp-client.ts`）：从 `mcp-pool.ts` 统一导出 `isPlainRecord`、`extractMcpTextContent`、`formatMcpRpcError` 与 `normalizeMcpCallResponse`，在池化 stdio、一次性 stdio 与 Streamable HTTP 三条传输路径中复用，删除 `mcp-client.ts` 中的重复定义并保留 HTTP 缺失 `result` 校验与既有错误文案语义。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。

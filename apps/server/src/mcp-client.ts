@@ -18,9 +18,13 @@ import {
   configureLocalMcpPool,
   deleteHttpSessionEntry,
   disposeLocalMcpPool,
+  extractMcpTextContent,
+  formatMcpRpcError,
   getHttpSessionPool,
   getHttpSignatureVersion,
   getLocalMcpPoolStats,
+  isPlainRecord,
+  normalizeMcpCallResponse,
   reconcileMcpPoolScope,
   setHttpSessionEntry,
   terminateMcpChildTree,
@@ -63,10 +67,6 @@ export interface LocalMcpToolDescriptor {
 const DEFAULT_MCP_TIMEOUT_MS = 25_000;
 const MAX_MCP_TIMEOUT_MS = 60_000;
 const MCP_PROTOCOL_VERSION = '2025-03-26';
-
-function isPlainRecord(v: unknown): v is Record<string, unknown> {
-  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
-}
 
 function toStringRecord(raw: unknown): Record<string, string> | undefined {
   if (!isPlainRecord(raw)) return undefined;
@@ -218,22 +218,6 @@ export function loadLocalMcpServers(input?: string | LocalMcpLoadOptions): Local
   return servers;
 }
 
-function extractMcpTextContent(result: unknown): string {
-  if (!isPlainRecord(result)) return JSON.stringify(result ?? null);
-  const content = result.content;
-  if (Array.isArray(content)) {
-    const parts = content
-      .map((item) => {
-        if (!isPlainRecord(item)) return String(item ?? '');
-        if (typeof item.text === 'string') return item.text;
-        return JSON.stringify(item);
-      })
-      .filter(Boolean);
-    if (parts.length > 0) return parts.join('\n');
-  }
-  return JSON.stringify(result);
-}
-
 function parseSseJsonRpcMessages(rawSse: string): Record<string, unknown>[] {
   const out: Record<string, unknown>[] = [];
   for (const block of rawSse.split(/\r?\n\r?\n/)) {
@@ -342,21 +326,12 @@ async function invokeOneShotStdioMcp(
           clientInfo: { name: 'osmat', version: '2.6.8' },
         });
         if (isPlainRecord(initRes.error)) {
-          finish({ ok: false, error: String(initRes.error.message ?? 'MCP initialize failed') });
+          finish({ ok: false, error: formatMcpRpcError(initRes.error, 'MCP initialize failed') });
           return;
         }
         sendFrame({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
         const callRes = await requestRpc(2, method, params);
-        if (isPlainRecord(callRes.error)) {
-          finish({ ok: false, error: String(callRes.error.message ?? JSON.stringify(callRes.error)) });
-          return;
-        }
-        const isToolErr = isPlainRecord(callRes.result) && callRes.result.isError === true;
-        finish({
-          ok: !isToolErr,
-          result: callRes.result,
-          ...(isToolErr ? { error: extractMcpTextContent(callRes.result) } : {}),
-        });
+        finish(normalizeMcpCallResponse(callRes));
       } catch (err) {
         finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
       }
@@ -506,15 +481,10 @@ async function invokeHttpMcp(
     if (!call.msg) {
       return { ok: false, error: 'Missing JSON-RPC response payload from HTTP MCP server.' };
     }
-    if (isPlainRecord(call.msg.error)) {
-      return { ok: false, error: String(call.msg.error.message ?? JSON.stringify(call.msg.error)) };
-    }
-    if (!Object.prototype.hasOwnProperty.call(call.msg, 'result')) {
+    if (!isPlainRecord(call.msg.error) && !Object.prototype.hasOwnProperty.call(call.msg, 'result')) {
       return { ok: false, error: 'Malformed JSON-RPC response from HTTP MCP server: missing result.' };
     }
-    const result = call.msg.result;
-    const isToolErr = isPlainRecord(result) && result.isError === true;
-    return { ok: !isToolErr, result, ...(isToolErr ? { error: extractMcpTextContent(result) } : {}) };
+    return normalizeMcpCallResponse(call.msg);
   };
 
   if (!pooled) {
@@ -529,7 +499,7 @@ async function invokeHttpMcp(
       if (init.sessionId) activeSessionId = init.sessionId;
       if (!init.ok) return { ok: false, error: init.error };
       if (init.msg && isPlainRecord(init.msg.error)) {
-        return { ok: false, error: String(init.msg.error.message ?? JSON.stringify(init.msg.error)) };
+        return { ok: false, error: formatMcpRpcError(init.msg.error) };
       }
       const initialized = await postRpc(
         { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
@@ -583,7 +553,7 @@ async function invokeHttpMcp(
         if (!init.ok) return { ok: false, error: init.error };
         if (init.msg && isPlainRecord(init.msg.error)) {
           if (activeSessionId) teardown(activeSessionId);
-          return { ok: false, error: String(init.msg.error.message ?? JSON.stringify(init.msg.error)) };
+          return { ok: false, error: formatMcpRpcError(init.msg.error) };
         }
         const initialized = await postRpc(
           { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
