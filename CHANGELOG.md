@@ -8,6 +8,13 @@
 
 - 修复 Windows 桌面端首帧显示竞态与失焦抢焦问题：在 `window_lifecycle.rs` 引入同步状态机 `WindowRevealMachine`（`Closed`/`Cloaked`/`Revealed`）追踪窗口代次并合并隐藏期聚焦请求，`open_or_focus_main_window` 通过 `initialization_script` 注入 `window.__OSMAT_WINDOW_GEN__` 并由 `tauriHostBridge.ts` 透传至 `osmat_first_frame_ready`，确保每代窗口仅首次显示一次、阻断 1200ms 兜底后迟到回调与 WebView 重载重显且不丢并发托盘唤醒；在 `win32_shell.rs` 新增 `select_show_window_cmd` 使 `activate_focus == false` 时改用 `SW_SHOWNA`（保留最大化态且不激活，最小化时跳过 `ShowWindow`），在 `lib.rs` 保留 `live_win.show()` 以同步 `tao` 的 `WindowFlags::VISIBLE`（仅跳过 `unminimize()`/`set_focus()`），并将 `PENDING_RESTORE_MAXIMIZED` 清理推迟至主线程 `live_win.maximize()` 与 `live_win.show()` 完成后。
 
+### 2026-12-25 · 审查整合批次（Batch 10，共 4 项）
+
+- **切源凭据隔离与思考强度契约（`#475`）**：`applyOriginSafeSettingsPatch` 对历史凭据来源判定改为 fail-closed（切源/置空同步清理 `upstreamApiKey` 与全部 AgentHub 凭据，兼容无协议头 URL）；`GET /v1/product/bootstrap` 与 `resolveLiveOsmatModels` 接入 `hasSameUrlOrigin` 守卫；保留 `POST /v1/runs/stream` 显式 `effort: ""` 重置与回退模型 `supportedEfforts`。
+- **网关冷启动 401 清理与 Web Push 归属校验（`#492`）**：冷启动 401 时立即清理租户缓存并本地退订推送（跳过无鉴权服务端删除）；持久化推送归属 `user_id`/`endpoint`，校验 `applicationServerKey` 字节并在 VAPID 轮换或保存失败时自动轮换/回滚。
+- **本机直连边界契约修复（`#493`）**：较新本地绑定省略 `desktop_active` 时清除陈旧云端占用；映射 `command_timeout` -> HTTP 504（`indeterminate: true`）与派发前守护进程异常 -> HTTP 503（`not_delivered`）；阻断合成 `local-osmat-runner` 透传至云端网关。
+- **跨会话搜索跳转视口与命中标记（`#499`）**：仅页内查找时暂停 `useOsmatChatViewportStage`，新增一次性 `jumpToMessage` 定位移交与早期条目 `windowLimit` 展开，抽离共享 `SearchHitBadge` 并补齐浅/深色 `>= 4.5:1` 对比度样式。
+
 ### 2026-12-25 · 审查整合批次（Batch 9，共 65 项）
 
 - **服务端、隔离浏览器与 ACP 加固（`#402`、`#436`、`#440`、`#441`、`#445`、`#448`、`#451`、`#452`、`#454`、`#455`、`#456`、`#457`、`#459`、`#477`、`#478`、`#490`、`#498`、`#501`、`#517`、`#534`、`#537`）**：新增隔离浏览器等待/下拉/前进后退/弹窗/路径守卫上传；设置页补齐本地 MCP 服务直接增删启停；修复工作树锁文件 CRLF/LF 归一化、Dovet 凭据源站持久化与本地令牌鉴权、损坏 `state.json` 保留与去重备份、FTS5 中文短语分词、ACP 私有记忆白名单重建与图片附件转发、活跃分支导出投影、多协议工具调用回放、编辑后 TS 语法检查与长任务提示词缓存冻结。
@@ -26,6 +33,15 @@
 - **长任务连续性与远程桌面推流（`#424`、`#431`、`#432`）**：借鉴 Alma 补齐宣布步骤续行、流中断自动续接与压缩结转清单（无 `node:*`/DOM 耦合）；打通桌面服务/Android 回环/Web 端 H.264 桌面画面推流与自动重连（含来源校验、慢消费者背压、首帧输入门控、配置串行合并与 `input_result` 回执防丢草稿，旧端自动优雅回退 JPEG）。
 
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
+
+### 2026-12-25 · 从 Git 仓库安装技能
+
+- 设置里的"技能"页可从公开 Git 仓库安装技能：填写 `作者/仓库` 或 https 地址，查看仓库里的 `SKILL.md` 与扫描结果，勾选后安装；附带的脚本和参考文件一并复制到 `<dataDir>/skills/<id>/`。
+- 可检查更新并重新安装；本地改过的技能会先提示改动将丢失。更新保留启用状态，仓库不能自行开启"每次对话自动加载"。
+- 安装前扫描技能的全部文本文件，发现危险命令、与内置或已有技能同名、超过 300 个文件或 10 MB 时拒绝。只允许 https，不运行仓库钩子，也不使用本机 Git 配置里的内容过滤器（含 Git LFS）、模板和子模块设置，各系统都不安装符号链接；包含 Git LFS 文件的技能会提示暂不支持。
+- Hub 镜像带上 Git；缺少 Git 时会明确提示。
+- 新增 `/v1/skill-sources` 接口；`skill_view` 返回技能所在目录，文件夹改名后随之更新；`SKILL.md` 支持多行 `description`，嵌套字段不再覆盖顶层字段。
+- 流程借鉴 [Alma](https://github.com/yetone/alma)（MIT），代码按 Osmat 结构独立实现。
 
 ### 2026-12-25 · 常驻助手
 

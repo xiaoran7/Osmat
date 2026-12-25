@@ -667,4 +667,21 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
     nowMs = 1060;
     expect(guard.isComposingKeyEvent({ key: 'Enter', timeStamp: 1060, nativeEvent: { isComposing: false } })).toBe(false);
   });
+
+  it('preserves supportedEfforts as reasoningEfforts on fallback osmat models before /hello arrives', () => {
+    const options = resolveRemoteAgentModelOptions(null, 'osmat', {
+      fallbackOsmatModels: [
+        { id: 'openai/gpt-5.4', displayName: 'GPT-5.4', supportedEfforts: ['low', 'medium', 'high', 'xhigh'] },
+        { id: 'openai/gpt-4.1-mini', displayName: 'GPT-4.1 Mini', supportedEfforts: [] },
+      ],
+    });
+    const gpt54 = options.find((item) => item.id === 'openai/gpt-5.4');
+    const mini = options.find((item) => item.id === 'openai/gpt-4.1-mini');
+    expect(gpt54?.source).toBe('osmat');
+    expect(gpt54?.reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh']);
+    expect(supportedReasoningEffort('high', gpt54?.reasoningEfforts)).toBe('high');
+    expect(mini?.source).toBe('osmat');
+    expect(mini?.reasoningEfforts).toBeUndefined();
+    expect(supportedReasoningEffort('high', mini?.reasoningEfforts)).toBe('');
+  });
 });
