@@ -105,6 +105,18 @@ export function clearScopedSessionDraft(
 
 const endpointCapabilities = new Map<string, DraftEndpointCapability>();
 const capabilityListeners = new Set<() => void>();
+const draftEditGenerations = new Map<string, number>();
+let nextDraftEditGeneration = 0;
+
+function getDraftEditGeneration(storageKey: string): number {
+  return draftEditGenerations.get(storageKey) ?? 0;
+}
+
+function bumpDraftEditGeneration(storageKey: string): number {
+  nextDraftEditGeneration += 1;
+  draftEditGenerations.set(storageKey, nextDraftEditGeneration);
+  return nextDraftEditGeneration;
+}
 
 function notifyDraftCapabilityListeners(): void {
   for (const listener of capabilityListeners) listener();
@@ -223,17 +235,14 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
   let deferredPullTimer: ReturnType<typeof setTimeout> | null = null;
   let interval: ReturnType<typeof setInterval> | null = null;
   let sync: Sync | null = null;
-  let syncLoaded = false;
 
   const refreshFromStorage = (): Sync | null => {
     sync = readLocalJson<Sync | null>(storageKey, null);
-    syncLoaded = true;
     return sync;
   };
   const remember = (revision: number, dirty: boolean) => {
     if (sync && sync.revision === revision && sync.dirty === dirty) return;
     sync = { revision, dirty };
-    syncLoaded = true;
     writeLocalJson(storageKey, sync);
   };
   const clearDeferredPull = () => {
@@ -267,11 +276,13 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       void reconcile();
     }, debounceMs);
   };
-  const persistSavedRevision = (saved: SharedDraftSnapshot, initial: string): boolean => {
+  const persistSavedRevision = (saved: SharedDraftSnapshot, initial: string, editGen: number): boolean => {
     if (typeof saved.text === 'string' && saved.text !== initial) return false;
-    const latestStored = readLocalJson<Sync | null>(storageKey, null);
+    const latestStored = refreshFromStorage();
     if (latestStored && latestStored.revision > saved.revision) return true;
-    const dirty = getText() !== initial
+    const hasNewerEdit = getDraftEditGeneration(storageKey) !== editGen;
+    const dirty = hasNewerEdit
+      || getText() !== initial
       || Boolean(latestStored && latestStored.revision === saved.revision && latestStored.dirty);
     remember(saved.revision, dirty);
     return true;
@@ -301,12 +312,13 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
     clearDeferredPull();
     onStatus('syncing', null);
     const initial = getText();
+    const editGen = getDraftEditGeneration(storageKey);
     const currentSync = refreshFromStorage();
     let deferPull = false;
     try {
       if (currentSync !== null && currentSync.dirty) {
         const saved = await request(path, { action: 'save_draft', text: initial, revision: currentSync.revision });
-        const matched = persistSavedRevision(saved, initial);
+        const matched = persistSavedRevision(saved, initial, editGen);
         if (!active) return;
         setDraftEndpointCapability(endpoint, 'supported');
         if (!matched) {
@@ -344,7 +356,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       }
       if (action === 'push') {
         const saved = await request(path, { action: 'save_draft', text: initial, revision: remote.revision });
-        const matched = persistSavedRevision(saved, initial);
+        const matched = persistSavedRevision(saved, initial, editGen);
         if (!active) return;
         if (!matched) {
           handleConflictSnapshot(saved, initial);
@@ -397,7 +409,6 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
   const refresh = () => { void reconcile(); };
   const onStorage = (e: StorageEvent) => {
     if (e.key !== null && e.key !== storageKey) return;
-    syncLoaded = false;
     sync = null;
   };
   const start = () => {
@@ -417,12 +428,14 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
   };
   const notifyLocalChange = (hasConflict: boolean) => {
     clearDeferredPull();
-    const current = syncLoaded ? sync : refreshFromStorage();
+    bumpDraftEditGeneration(storageKey);
+    const current = refreshFromStorage();
     remember(current?.revision ?? 0, true);
     if (!hasConflict && !blocked) schedule();
   };
   const resolveKeepLocal = (revision: number) => {
     clearDeferredPull();
+    bumpDraftEditGeneration(storageKey);
     remember(revision, true);
     blocked = false;
     onConflict(null);
@@ -506,6 +519,7 @@ export function useSharedDraft(
     latest.current = value;
     const engine = engineRef.current;
     if (!enabled || !engine) {
+      bumpDraftEditGeneration(storage);
       const existing = readLocalJson<Sync | null>(storage, null);
       if (existing) {
         if (!existing.dirty) writeLocalJson(storage, { revision: existing.revision, dirty: true });

@@ -683,4 +683,85 @@ describe('Shared draft pull guard & clear cleanup regressions', () => {
     expect(onConflict).not.toHaveBeenCalled();
     expect(onStatus.mock.calls.length).toBe(statusCallsBeforeStop);
   });
+
+  it('preserves dirty for a newly mounted same-scope edit when an unmounted save_draft receipt returns, and pushes on next reconcile', async () => {
+    vi.useFakeTimers();
+    const { store } = stubStorageWindow();
+    const scope = { endpoint: 'https://gw.example.com', account: 'user:alice', explicitAccount: true };
+    const path = '/sessions/pc/hub-remount-edit-race/queue';
+    const storageKey = buildDraftStorageKey(path, scope);
+    store.set(storageKey, JSON.stringify({ revision: 1, dirty: true }));
+
+    let serverDraft: SharedDraftSnapshot = { revision: 1, text: 'old' };
+    const text1 = 'A';
+    let resolveOldSave!: (snap: SharedDraftSnapshot) => void;
+    const engine1 = createSharedDraftSync({
+      path,
+      storageKey,
+      endpoint: scope.endpoint,
+      getText: () => text1,
+      setText: vi.fn(),
+      onConflict: vi.fn(),
+      onStatus: vi.fn(),
+      requestFn: async () => new Promise<SharedDraftSnapshot>((resolve) => { resolveOldSave = resolve; }),
+    });
+
+    engine1.start();
+    await vi.advanceTimersByTimeAsync(0);
+    // Unmount old instance while save_draft('A', rev=1) is still in flight; engine1's getText() stays 'A'
+    engine1.stop();
+
+    // New instance mounts on the same scope and user edits to 'B' before old receipt returns
+    let text2 = 'A';
+    let conflict2: SharedDraftSnapshot | null = null;
+    let status2: SharedDraftStatus = 'idle';
+    const calls2: object[] = [];
+    let conflictCount2 = 0;
+
+    const engine2 = createSharedDraftSync({
+      path,
+      storageKey,
+      endpoint: scope.endpoint,
+      getText: () => text2,
+      setText: (v) => { text2 = v; },
+      onConflict: (c) => { conflict2 = c; },
+      onStatus: (s) => { status2 = s; },
+      requestFn: async (_p, body) => {
+        calls2.push(body);
+        const req = body as { action: string; text?: string; revision?: number };
+        if (req.action === 'draft') return { ...serverDraft };
+        if (req.revision !== serverDraft.revision) {
+          conflictCount2 += 1;
+          throw Object.assign(new Error('draft_conflict'), { status: 409, code: 'draft_conflict', payload: { ...serverDraft } });
+        }
+        serverDraft = { revision: serverDraft.revision + 1, text: req.text ?? '' };
+        return { ...serverDraft };
+      },
+    });
+
+    text2 = 'B';
+    engine2.notifyLocalChange(false);
+    expect(JSON.parse(store.get(storageKey) ?? 'null')).toEqual({ revision: 1, dirty: true });
+
+    // Old in-flight save_draft('A', rev=1) settles with rev=2 while new instance holds unsaved 'B'
+    serverDraft = { revision: 2, text: 'A' };
+    resolveOldSave({ ...serverDraft });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const persistedAfterOldAck = JSON.parse(store.get(storageKey) ?? 'null') as { revision: number; dirty: boolean } | null;
+    expect(persistedAfterOldAck).toEqual({ revision: 2, dirty: true });
+    expect(draftAction(text2, serverDraft, persistedAfterOldAck)).toBe('push');
+
+    // Reconcile on the new instance pushes 'B' at rev=2 instead of pulling 'A' over 'B'
+    await engine2.reconcile();
+    expect(text2).toBe('B');
+    expect(conflictCount2).toBe(0);
+    expect(conflict2).toBeNull();
+    expect(status2).toBe('synced');
+    expect(calls2).toEqual([{ action: 'save_draft', text: 'B', revision: 2 }]);
+    expect(serverDraft).toEqual({ revision: 3, text: 'B' });
+    expect(JSON.parse(store.get(storageKey) ?? 'null')).toEqual({ revision: 3, dirty: false });
+    engine2.stop();
+  });
 });
