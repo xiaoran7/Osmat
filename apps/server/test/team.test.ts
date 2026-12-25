@@ -97,7 +97,7 @@ describe('TeamService', () => {
     service.dispose();
   });
 
-  it('wakes the coordinator for a note without a mention and skips a duplicate result post', async () => {
+  it('wakes the coordinator for a note without a mention and still delivers the final reply', async () => {
     const h = harness();
     const service = h.open();
     const team = service.create('lead', { title: 'x' });
@@ -107,9 +107,18 @@ describe('TeamService', () => {
     service.tick();
     expect(h.started.at(-1)).toMatchObject({ sessionId: 'lead' });
     await h.finish('s-a', { ok: true, reply: '查完了' });
-    const posts = service.get(team.id).posts;
-    expect(posts.filter((post) => post.from === 'a' && post.to.includes('coordinator'))).toHaveLength(1);
-    expect(posts.filter((post) => post.kind === 'result')).toHaveLength(0);
+    expect(service.get(team.id).posts.at(-1)).toMatchObject({ kind: 'result', to: ['coordinator'], text: 'a: 查完了' });
+    service.dispose();
+  });
+
+  it('does not repeat the final reply after a [done] report', async () => {
+    const h = harness();
+    const service = h.open();
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: 't' });
+    service.post(team.id, 'a', '[done] 查完了');
+    await h.finish('s-a', { ok: true, reply: '查完了' });
+    expect(service.get(team.id).posts.filter((post) => post.kind === 'result')).toHaveLength(0);
     service.dispose();
   });
 

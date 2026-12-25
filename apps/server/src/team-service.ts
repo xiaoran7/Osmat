@@ -269,7 +269,7 @@ export class TeamService {
         this.append(team, 'system', `${member.name} 运行失败：${result.error ?? '未知错误'}`, member.role === 'worker' ? [COORDINATOR] : [], 'error');
       } else if (this.stateOf(member) === 'running') {
         member.state = 'idle';
-        const reported = team.posts.some((post) => post.seq > before && post.from === member.name && post.to.length > 0);
+        const reported = team.posts.some((post) => post.seq > before && post.from === member.name && (post.kind === 'done' || this.mentions(team, post.text).length > 0));
         if (member.role === 'worker' && !reported) this.append(team, 'system', `${member.name}: ${(result.reply ?? '运行结束，没有留下回复。').slice(0, MAX_POST_CHARS)}`, [COORDINATOR], 'result');
       }
     }
