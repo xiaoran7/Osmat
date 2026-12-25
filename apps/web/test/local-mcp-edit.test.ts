@@ -22,8 +22,8 @@ describe('editLocalMcpJson', () => {
   });
 
   it('handles a file that switches off a global server by name alone', () => {
-    const file = JSON.stringify({ mcpServers: { off: { disabled: true }, a: { command: 'node' } } });
-    expect(edited(file, { type: 'toggle', name: 'a', enabled: false }, true).mcpServers).toEqual({ off: { disabled: true }, a: { command: 'node', disabled: true } });
+    const file = JSON.stringify({ mcpServers: { off: { timeoutMs: 5000, disabled: true }, a: { command: 'node' } } });
+    expect(edited(file, { type: 'toggle', name: 'a', enabled: false }, true).mcpServers).toEqual({ off: { timeoutMs: 5000, disabled: true }, a: { command: 'node', disabled: true } });
     expect(edited(file, { type: 'toggle', name: 'off', enabled: true }, true).mcpServers).toEqual({ a: { command: 'node' } });
     expect(edited(file, { type: 'remove', name: 'off' }, true).mcpServers).toEqual({ a: { command: 'node' } });
   });
