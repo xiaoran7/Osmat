@@ -559,3 +559,207 @@ describe('Intent-CAS workspacePath scoping across isolated worktrees and shared 
     expect(((await checkBStillOk.json()) as { allowed: boolean }).allowed).toBe(true);
   });
 });
+
+describe('Session-scoped CAS continuity and single-file Git dirty guard', () => {
+  it('allows same-session Turn 2 edits on unchanged disk and blocks when a human edits between turns', async () => {
+    const repo = initGitRepo();
+    const dataDir = makeTempDir('osmat-sess-cas-');
+    const arbiter = new RepoArbiter(dataDir);
+    activeClosables.push(arbiter);
+    const { repoKey } = resolveCanonicalRepoIdentity(repo);
+    const sharedInner = new NodeWorkspaceOperations(repo, { dataDir });
+
+    arbiter.acquireLease({
+      runId: 'turn-1',
+      sessionId: 'sess-alpha',
+      repoKey,
+      workspacePath: repo,
+      mode: 'scoped_shared',
+      agentLabel: 'Agent-A',
+      taskTitle: 'Turn 1 auth',
+      intentSummary: 'Update login to v2',
+      writeScope: { allowGlobs: ['src/**'] },
+      force: true,
+    });
+    const ops1 = new ArbiterWorkspaceOps(sharedInner, { arbiter, runId: 'turn-1', sessionId: 'sess-alpha', repoKey });
+    expect((await ops1.readFile({ path: 'src/auth.ts' })).ok).toBe(true);
+    expect((await ops1.editFile({ path: 'src/auth.ts', oldText: 'return "v1";', newText: 'return "v2";' })).ok).toBe(true);
+    arbiter.releaseLease('turn-1');
+
+    // Turn 2 under same sessionId succeeds without re-reading because disk matches Turn 1 nextHash
+    arbiter.acquireLease({
+      runId: 'turn-2',
+      sessionId: 'sess-alpha',
+      repoKey,
+      workspacePath: repo,
+      mode: 'scoped_shared',
+      agentLabel: 'Agent-A',
+      taskTitle: 'Turn 2 auth',
+      writeScope: { allowGlobs: ['src/**'] },
+      force: true,
+    });
+    const ops2 = new ArbiterWorkspaceOps(sharedInner, { arbiter, runId: 'turn-2', sessionId: 'sess-alpha', repoKey });
+    const edit2 = await ops2.editFile({ path: 'src/auth.ts', oldText: 'return "v2";', newText: 'return "v3";' });
+    expect(edit2.ok).toBe(true);
+    expect(readFileSync(join(repo, 'src', 'auth.ts'), 'utf8')).toContain('return "v3";');
+    arbiter.releaseLease('turn-2');
+
+    // Human edits file on disk between Turn 2 and Turn 3 -> Turn 3 MUST block with STALE_READ_CONFLICT
+    writeFileSync(join(repo, 'src', 'auth.ts'), 'export function login() {\n  // human edit\n  return "v3-human";\n}\n', 'utf8');
+    arbiter.acquireLease({
+      runId: 'turn-3',
+      sessionId: 'sess-alpha',
+      repoKey,
+      workspacePath: repo,
+      mode: 'scoped_shared',
+      agentLabel: 'Agent-A',
+      taskTitle: 'Turn 3 auth',
+      writeScope: { allowGlobs: ['src/**'] },
+      force: true,
+    });
+    const ops3 = new ArbiterWorkspaceOps(sharedInner, { arbiter, runId: 'turn-3', sessionId: 'sess-alpha', repoKey });
+    const blocked3 = await ops3.writeFile({ path: 'src/auth.ts', content: 'export function login() { return "clobber"; }\n' });
+    expect(blocked3.ok).toBe(false);
+    expect(blocked3.error).toContain('STALE_READ_CONFLICT');
+    expect(readFileSync(join(repo, 'src', 'auth.ts'), 'utf8')).toContain('v3-human');
+  });
+
+  it('still blocks cross-session and missing-sessionId writes with teammate intent preserved', async () => {
+    const repo = initGitRepo();
+    const dataDir = makeTempDir('osmat-sess-cross-');
+    const arbiter = new RepoArbiter(dataDir);
+    activeClosables.push(arbiter);
+    const { repoKey } = resolveCanonicalRepoIdentity(repo);
+    const sharedInner = new NodeWorkspaceOperations(repo, { dataDir });
+
+    arbiter.acquireLease({
+      runId: 'run-s1',
+      sessionId: 'sess-1',
+      repoKey,
+      workspacePath: repo,
+      mode: 'scoped_shared',
+      agentLabel: 'Agent-1',
+      taskTitle: 'Session 1 auth',
+      intentSummary: 'Preserve session 1 refresh token',
+      writeScope: { allowGlobs: ['src/**'] },
+      force: true,
+    });
+    const ops1 = new ArbiterWorkspaceOps(sharedInner, { arbiter, runId: 'run-s1', sessionId: 'sess-1', repoKey });
+    await ops1.readFile({ path: 'src/auth.ts' });
+    expect((await ops1.editFile({ path: 'src/auth.ts', oldText: 'return "v1";', newText: 'return "s1";' })).ok).toBe(true);
+    arbiter.releaseLease('run-s1');
+
+    // Different sessionId -> blocked with Session 1 intent
+    const ops2 = new ArbiterWorkspaceOps(sharedInner, { arbiter, runId: 'run-s2', sessionId: 'sess-2', repoKey });
+    const crossBlock = await ops2.writeFile({ path: 'src/auth.ts', content: 'export const x = 2;\n' });
+    expect(crossBlock.ok).toBe(false);
+    expect(crossBlock.error).toContain('STALE_READ_CONFLICT');
+    expect(crossBlock.error).toContain('Preserve session 1 refresh token');
+
+    // Missing sessionId -> falls back strictly to authorRunId and blocks
+    const opsNoSess = new ArbiterWorkspaceOps(sharedInner, { arbiter, runId: 'run-ext', repoKey });
+    const noSessBlock = await opsNoSess.writeFile({ path: 'src/auth.ts', content: 'export const x = 3;\n' });
+    expect(noSessBlock.ok).toBe(false);
+    expect(noSessBlock.error).toContain('STALE_READ_CONFLICT');
+  });
+
+  it('blocks unread ArbiterWorkspaceOps writes on dirty tracked user files and allows after readFile', async () => {
+    const repo = initGitRepo();
+    const dataDir = makeTempDir('osmat-dirty-ops-');
+    const arbiter = new RepoArbiter(dataDir);
+    activeClosables.push(arbiter);
+    const { repoKey } = resolveCanonicalRepoIdentity(repo);
+    const sharedInner = new NodeWorkspaceOperations(repo, { dataDir });
+
+    // Human edits tracked file without committing
+    writeFileSync(join(repo, 'src', 'auth.ts'), 'export function login() {\n  // local WIP\n  return "human";\n}\n', 'utf8');
+    const ops = new ArbiterWorkspaceOps(sharedInner, { arbiter, runId: 'run-dirty', sessionId: 'sess-dirty', repoKey });
+    const blocked = await ops.writeFile({ path: 'src/auth.ts', content: 'export function login() { return "agent"; }\n' });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.error).toContain('STALE_READ_CONFLICT');
+    expect(blocked.error).toContain('read_file');
+    expect(readFileSync(join(repo, 'src', 'auth.ts'), 'utf8')).toContain('local WIP');
+
+    // After reading the dirty file, edit succeeds while preserving human changes
+    expect((await ops.readFile({ path: 'src/auth.ts' })).ok).toBe(true);
+    const merged = await ops.editFile({ path: 'src/auth.ts', oldText: 'return "human";', newText: 'return "human+agent";' });
+    expect(merged.ok).toBe(true);
+    expect(readFileSync(join(repo, 'src', 'auth.ts'), 'utf8')).toContain('human+agent');
+  });
+
+  it('migrates legacy osmat-collab.db missing author_session_id idempotently across restarts', () => {
+    const dataDir = makeTempDir('osmat-legacy-sess-db-');
+    const dbPath = join(dataDir, 'osmat-collab.db');
+    const sqlite = tryLoadNodeSqlite();
+    expect(sqlite).not.toBeNull();
+    const legacyDb = new sqlite!.DatabaseSync(dbPath);
+    legacyDb.exec(`
+      CREATE TABLE file_change_ledger (
+        id TEXT PRIMARY KEY,
+        repo_key TEXT NOT NULL,
+        workspace_path TEXT NOT NULL DEFAULT '',
+        rel_path TEXT NOT NULL,
+        prev_hash TEXT NOT NULL,
+        next_hash TEXT NOT NULL,
+        author_run_id TEXT NOT NULL,
+        author_label TEXT NOT NULL,
+        task_title TEXT NOT NULL,
+        intent_summary TEXT NOT NULL,
+        additions INTEGER NOT NULL DEFAULT 0,
+        deletions INTEGER NOT NULL DEFAULT 0,
+        changed_summary TEXT,
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO file_change_ledger (
+        id, repo_key, workspace_path, rel_path, prev_hash, next_hash, author_run_id,
+        author_label, task_title, intent_summary, additions, deletions, changed_summary, created_at
+      ) VALUES (
+        'chg_old_1', 'repo-old', '', 'src/auth.ts', 'h0', 'h1', 'old-run',
+        'OldAgent', 'Old Task', 'Old intent', 1, 0, NULL, '2026-01-01T00:00:00.000Z'
+      );
+    `);
+    legacyDb.close();
+
+    const arbiter1 = new RepoArbiter(dataDir);
+    activeClosables.push(arbiter1);
+    const rec = arbiter1.recordFileChange({
+      repoKey: 'repo-old',
+      relPath: 'src/auth.ts',
+      prevHash: 'h1',
+      nextHash: 'h2',
+      authorRunId: 'new-run',
+      authorSessionId: 'sess-migrated',
+      intentSummary: 'Migrated session edit',
+    });
+    expect(rec.authorSessionId).toBe('sess-migrated');
+    arbiter1.close();
+
+    // Reopen idempotently and verify both legacy and migrated rows
+    const arbiter2 = new RepoArbiter(dataDir);
+    activeClosables.push(arbiter2);
+    const rows = arbiter2.listRecentChanges('repo-old', 'src/auth.ts', 10);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]?.authorSessionId).toBe('sess-migrated');
+    expect(rows[1]?.authorSessionId).toBeUndefined();
+  });
+
+  it('skips Git dirty guard cleanly for non-Git directories and clean isolated worktrees', async () => {
+    const plainDir = makeTempDir('osmat-non-git-');
+    mkdirSync(join(plainDir, 'src'), { recursive: true });
+    writeFileSync(join(plainDir, 'src', 'note.ts'), 'export const N = 1;\n', 'utf8');
+    const dataDir = makeTempDir('osmat-non-git-data-');
+    const arbiter = new RepoArbiter(dataDir);
+    activeClosables.push(arbiter);
+    const { repoKey, isGitRepo } = resolveCanonicalRepoIdentity(plainDir);
+    expect(isGitRepo).toBe(false);
+
+    const plainOps = new ArbiterWorkspaceOps(new NodeWorkspaceOperations(plainDir, { dataDir }), {
+      arbiter,
+      runId: 'plain-run',
+      sessionId: 'plain-sess',
+      repoKey,
+    });
+    expect((await plainOps.writeFile({ path: 'src/note.ts', content: 'export const N = 2;\n' })).ok).toBe(true);
+    expect(readFileSync(join(plainDir, 'src', 'note.ts'), 'utf8')).toContain('N = 2');
+  });
+});

@@ -4,11 +4,14 @@
  * and destructive Git command blocking without modifying `workspace-ops.ts`.
  * Author: Tanner
  */
+import { execFile } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { MAX_READ_FILE_BYTES, resolveJailedWorkspacePath, type ProtectedDataDirContext } from './workspace-jail.js';
 import type {
+  ArbiterWriteCheckResult,
   WorkspaceEditInput,
   WorkspaceEditResult,
   WorkspaceFileEntry,
@@ -19,7 +22,69 @@ import type {
 } from '@osmat/protocol';
 import type { NodeWorkspaceOperations } from './workspace-ops.js';
 import { computeContentReadToken } from './code-intel-and-edit.js';
+import { resolveCanonicalRepoIdentity } from './repo-arbiter-schema.js';
 import type { RepoArbiter } from './repo-arbiter.js';
+
+const execFileAsync = promisify(execFile);
+
+export async function isTrackedFileDirtyInGit(workspaceRoot: string, relPath: string): Promise<boolean> {
+  try {
+    const { stdout } = await execFileAsync('git', ['status', '--porcelain=v1', '-z', '--', relPath], {
+      cwd: workspaceRoot,
+      windowsHide: true,
+      timeout: 5_000,
+      maxBuffer: 64 * 1024,
+    });
+    const first = stdout.split('\0').find((entry) => entry.length >= 3);
+    if (!first) return false;
+    const xy = first.slice(0, 2);
+    return xy !== '??' && xy !== '!!' && xy !== '  ';
+  } catch {
+    return false;
+  }
+}
+
+export async function checkUnreadGitDirtyGuard(params: {
+  arbiter: RepoArbiter;
+  runId: string;
+  sessionId?: string;
+  repoKey: string;
+  workspacePath: string;
+  relPath: string;
+  fileExists: boolean;
+  currentDiskHash?: string;
+  expectedReadHash?: string;
+  isGitRepo?: boolean;
+}): Promise<ArbiterWriteCheckResult | null> {
+  if (!params.fileExists || !params.currentDiskHash) return null;
+  if (
+    params.arbiter.hasReadOrSameSessionMatch({
+      runId: params.runId,
+      sessionId: params.sessionId,
+      repoKey: params.repoKey,
+      workspacePath: params.workspacePath,
+      relPath: params.relPath,
+      currentDiskHash: params.currentDiskHash,
+      expectedReadHash: params.expectedReadHash,
+    })
+  ) {
+    return null;
+  }
+  const isGitRepo = params.isGitRepo ?? resolveCanonicalRepoIdentity(params.workspacePath).isGitRepo;
+  if (!isGitRepo) return null;
+  if (!(await isTrackedFileDirtyInGit(params.workspacePath, params.relPath))) return null;
+  const feedback = [
+    `BLOCKED (STALE_READ_CONFLICT): "${params.relPath}" has uncommitted local Git changes on disk and has not been read in this run (current hash: ${params.currentDiskHash}).`,
+    'Action required: Call read_file first to inspect the current file content and preserve local user changes before applying your edit.',
+  ].join('\n');
+  return {
+    allowed: false,
+    code: 'STALE_READ_CONFLICT',
+    reason: feedback,
+    recoveryInstruction: feedback,
+    currentDiskHash: params.currentDiskHash,
+  };
+}
 
 export async function probeArbiterFile(
   root: string,
@@ -50,6 +115,7 @@ export async function probeArbiterFile(
 export interface ArbiterWorkspaceOpsOptions {
   arbiter: RepoArbiter;
   runId: string;
+  sessionId?: string;
   repoKey: string;
   authorLabel?: string;
   taskTitle?: string;
@@ -91,8 +157,9 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
         exists: false,
       };
     }
-    const gate = this.opts.arbiter.checkWriteAllowed({
+    let gate = this.opts.arbiter.checkWriteAllowed({
       runId: this.opts.runId,
+      sessionId: this.opts.sessionId,
       repoKey: this.opts.repoKey,
       workspacePath: this.rootDir,
       relPath: disk.relPath,
@@ -100,6 +167,20 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
       currentDiskHash: disk.hash,
       expectedReadHash,
     });
+    if (gate.allowed && disk.exists) {
+      const dirtyBlock = await checkUnreadGitDirtyGuard({
+        arbiter: this.opts.arbiter,
+        runId: this.opts.runId,
+        sessionId: this.opts.sessionId,
+        repoKey: this.opts.repoKey,
+        workspacePath: this.rootDir,
+        relPath: disk.relPath,
+        fileExists: disk.exists,
+        currentDiskHash: disk.hash,
+        expectedReadHash,
+      });
+      if (dirtyBlock) gate = dirtyBlock;
+    }
     return {
       ...disk,
       allowed: gate.allowed,
@@ -140,6 +221,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
         prevHash: disk.hash,
         nextHash,
         authorRunId: this.opts.runId,
+        authorSessionId: this.opts.sessionId,
         authorLabel: this.opts.authorLabel,
         taskTitle: this.opts.taskTitle,
         intentSummary: this.opts.intentSummary,
@@ -205,6 +287,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
           prevHash: disk.hash,
           nextHash: res.nextReadToken,
           authorRunId: this.opts.runId,
+          authorSessionId: this.opts.sessionId,
           authorLabel: this.opts.authorLabel,
           taskTitle: this.opts.taskTitle,
           intentSummary: this.opts.intentSummary,
@@ -239,6 +322,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
           prevHash: disk.hash,
           nextHash: res.nextReadToken ?? '',
           authorRunId: this.opts.runId,
+          authorSessionId: this.opts.sessionId,
           authorLabel: this.opts.authorLabel,
           taskTitle: this.opts.taskTitle,
           intentSummary: this.opts.intentSummary,
@@ -273,6 +357,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
           prevHash: disk.hash,
           nextHash: 'DELETED',
           authorRunId: this.opts.runId,
+          authorSessionId: this.opts.sessionId,
           authorLabel: this.opts.authorLabel,
           taskTitle: this.opts.taskTitle,
           intentSummary: this.opts.intentSummary,

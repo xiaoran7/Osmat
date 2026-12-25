@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复多轮同会话跨回合误报 `STALE_READ_CONFLICT` 与未读写入覆盖未提交人工修改的问题：`file_change_ledger` 新增可空 `author_session_id` 列及 `ensureCollabSchema` 幂等迁移（同步扩展 `FileChangeLedgerEntry`、`RecordChangeInput`、`ArbiterWorkspaceOpsOptions` 与 `/v1/arbiter/read|check|record` 透传 `sessionId`），`RepoArbiter.checkWriteAllowed` 仅在最新账本条目归属同一 `sessionId` 且磁盘哈希匹配 `nextHash` 时放行同会话续写（磁盘被外部修改、跨会话或缺失 `sessionId` 仍严格阻断）；并在 `ArbiterWorkspaceOps.checkWrite` 与 `POST /v1/arbiter/check` 增加仅针对未读已存在文件的单文件 Git 脏状态守卫（`git status --porcelain=v1 -z -- <relPath>`），拦截未读覆盖已追踪未提交本地改动并提示先调用 `read_file` 保留人工修改（非 Git 目录与已有读快照路径零子进程开销）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
