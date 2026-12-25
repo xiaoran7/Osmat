@@ -271,10 +271,27 @@ describe('compaction carryover', () => {
     expect(extractUserRules("Don't touch vendor/agenthub, can you check the tests?")).toEqual(["Don't touch vendor/agenthub"]);
     expect(extractUserRules('不允许合并，只允许留 comment')).toEqual(['不允许合并，只允许留 comment']);
     expect(extractUserRules('先看一下日志，能不能快一点？')).toEqual([]);
+    expect(extractUserRules('Never change generated files; except when regeneration is explicitly requested.')).toEqual([
+      'Never change generated files; except when regeneration is explicitly requested.',
+    ]);
+    expect(extractUserRules('不允许改自动生成的文件；除非明确要求重新生成。')).toEqual([
+      '不允许改自动生成的文件；除非明确要求重新生成。',
+    ]);
 
     const base = { timestamp: '2026-12-25T00:00:00Z', harnessMode: 'pi-sovereign' as const };
     const entries: SessionTreeEntry[] = [
-      { ...base, id: 'u1', parentId: null, kind: 'user', content: 'Never force-push to main. Can you check the diff?\n不允许合并 PR，你能先看看日志吗？' },
+      {
+        ...base,
+        id: 'u1',
+        parentId: null,
+        kind: 'user',
+        content: [
+          'Never force-push to main. Can you check the diff?',
+          '不允许合并 PR，你能先看看日志吗？',
+          'Never change generated files; except when regeneration is explicitly requested.',
+          '不允许改自动生成的文件；除非明确要求重新生成。',
+        ].join('\n'),
+      },
       { ...base, id: 'a1', parentId: 'u1', kind: 'assistant', content: 'Checked.' },
       { ...base, id: 'u2', parentId: 'a1', kind: 'user', content: '继续' },
       { ...base, id: 'a2', parentId: 'u2', kind: 'assistant', content: 'Ok.' },
@@ -285,8 +302,15 @@ describe('compaction carryover', () => {
       system: [], protocol: 'anthropic-messages', currentPromptId: 'u2', currentPrompt: '继续',
       readFiles: new Set(), modifiedFiles: [], todos: [], constraints: [],
     });
-    expect(staged.compaction.userRules).toEqual(['Never force-push to main.', '不允许合并 PR']);
+    expect(staged.compaction.userRules).toEqual([
+      'Never force-push to main.',
+      '不允许合并 PR',
+      'Never change generated files; except when regeneration is explicitly requested.',
+      '不允许改自动生成的文件；除非明确要求重新生成。',
+    ]);
     expect(staged.summary).toContain('Never force-push to main.');
     expect(staged.summary).toContain('不允许合并 PR');
+    expect(staged.summary).toContain('Never change generated files; except when regeneration is explicitly requested.');
+    expect(staged.summary).toContain('不允许改自动生成的文件；除非明确要求重新生成。');
   });
 });

@@ -30,7 +30,10 @@ export function extractUserRules(text: string): string[] {
   for (const rawLine of text.replace(CODE_FENCE, '\n').split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('>')) continue;
-    for (const part of line.split(/(?<=[。！？!?；;])|(?<=\.)\s+/)) {
+    const parts = line.length <= MAX_RULE_LENGTH && !QUESTION_END.test(line)
+      ? [line]
+      : line.split(/(?<=[。！？!?；;])|(?<=\.)\s+/);
+    for (const part of parts) {
       const rule = part.replace(/^(?:[-*•]|\d+[.)、])\s*/, '').trim();
       if (!rule || !hasRuleCue(rule)) continue;
       if (!QUESTION_END.test(rule)) {
