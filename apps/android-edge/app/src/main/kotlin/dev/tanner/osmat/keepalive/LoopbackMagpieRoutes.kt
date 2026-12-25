@@ -1,6 +1,7 @@
 package dev.tanner.osmat.keepalive
 
 import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
+import dev.tanner.osmat.magpie.MagpiePayloadNormalizer
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -155,23 +156,13 @@ internal class LoopbackMagpieRoutes(
         }
 
         if (req.method == "GET" && req.path == "/v1/plugins/magpie/statusline") {
-            val res = magpieClient.proxyJson("GET", "/v1/magpie/statusline?format=json")
+            val res = magpieClient.proxyJson("GET", "/v1/magpie/statusline?format=json", allowPlainText = true)
             if (!res.ok) return reply(res.status, res.bodyJson)
-            val parsedObj = json.parseObjectOrNull(res.bodyJson)
-            val statuslineObj = parsedObj?.get("statusline").objOrNull() ?: buildJsonObject {
-                put("ok", true)
-                val txt = parsedObj?.get("text").strOrNull()
-                    ?: parsedObj?.get("line").strOrNull()
-                    ?: parsedObj?.get("summary").strOrNull()
-                    ?: res.rawText.trim()
-                put("text", txt)
-                put("compact", parsedObj?.get("compact").strOrNull() ?: txt.take(64))
-                if (parsedObj != null) {
-                    for ((k, v) in parsedObj) {
-                        if (k != "ok" && k != "text" && k != "compact") put(k, v)
-                    }
-                }
-            }
+            val statuslineObj = MagpiePayloadNormalizer.normalizeStatuslinePayload(
+                json,
+                res.bodyJson,
+                res.rawText.ifBlank { res.bodyJson },
+            )
             val envelope = buildJsonObject {
                 put("ok", true)
                 put("statusline", statuslineObj)

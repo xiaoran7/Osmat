@@ -135,6 +135,25 @@ export function redactSecretInErrorText(rawMessage: string, secretToRedact?: str
   return urlRedacted.replaceAll(trimmedSecret, '***');
 }
 
+export function redactSecretsInErrorText(
+  rawMessage: string,
+  secrets?: ReadonlyArray<string | null | undefined>,
+): string {
+  let redacted = redactUrlSecretsInMessage(rawMessage).replace(/\b(Bearer[ \t]+)[^\s'",;)}\]]+/gi, '$1***');
+  if (!secrets || secrets.length === 0) return redacted;
+  const uniqueSecrets = Array.from(
+    new Set(
+      secrets
+        .map((s) => s?.trim() ?? '')
+        .filter((s) => s.length >= 6),
+    ),
+  ).sort((a, b) => b.length - a.length);
+  for (const secret of uniqueSecrets) {
+    redacted = redactSecretInErrorText(redacted, secret);
+  }
+  return redacted;
+}
+
 export function describeFetchError(err: unknown, timeoutMs?: number): FetchErrorInfo {
   const visited = new Set<unknown>();
   const queue: Array<{ value: unknown; depth: number }> = [{ value: err, depth: 0 }];

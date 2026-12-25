@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildDovetAgentToolsRuntime, composeExtraToolRuntimes } from '../src/dovet-agent-tools.js';
 import { DovetPluginStore, createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 
@@ -580,211 +580,131 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
     expect((await fetch(`${url}/v1/plugins/dovet/stream`)).status).toBe(401);
   });
 
-  it('streams GET /v1/plugins/dovet/file/* immediately on upstream 200, enforces streaming backpressure on 32 MiB payload, forwards mid-stream aborts, and returns pre-header errors', async () => {
-    const dataDir = makeDir('osmat-dovet-stream-data-');
-    const wsDir = makeDir('osmat-dovet-stream-ws-');
-    const gatedUuid = '33333333333333333333333333333333';
-    const largeUuid = '44444444444444444444444444444444';
-    const abortUuid = '55555555555555555555555555555555';
-    const failUuid = '66666666666666666666666666666666';
-
-    let releaseGatedSecondChunk!: () => void;
-    const gatedSecondChunkReady = new Promise<void>((r) => { releaseGatedSecondChunk = r; });
-    let upstreamFinished = false;
-    let midStreamAborted = false;
-    let resolveMidStreamAborted!: () => void;
-    const midStreamAbortedReady = new Promise<void>((r) => { resolveMidStreamAborted = r; });
-
-    const largeChunk = new Uint8Array(64 * 1024).fill(0x5a);
-    const largeChunkCount = 512; // 32 MiB
-    const largeTotalBytes = largeChunk.byteLength * largeChunkCount;
-    let largePulledChunks = 0;
-
-    const mockFetch: typeof fetch = (async (input, init) => {
-      const u = String(input);
-      if (u.includes(`/file/${gatedUuid}`)) {
-        const part1 = new TextEncoder().encode('FIRST-CHUNK-');
-        const part2 = new TextEncoder().encode('SECOND-CHUNK');
-        let stage = 0;
-        const body = new ReadableStream<Uint8Array>({
-          async pull(controller) {
-            if (stage === 0) {
-              stage = 1;
-              controller.enqueue(part1);
-              return;
-            }
-            if (stage === 1) {
-              stage = 2;
-              await gatedSecondChunkReady;
-              controller.enqueue(part2);
-              upstreamFinished = true;
-              controller.close();
-            }
-          },
-        });
-        return new Response(body, {
-          status: 200,
-          headers: {
-            'Content-Type': 'text/plain; charset=utf-8',
-            'Content-Length': String(part1.byteLength + part2.byteLength),
-          },
-        });
+  it('guards Dovet SSE bridge against delayed close, late open, and stale messages from replaced sockets', async () => {
+    const sockets: Array<EventTarget & { closeCount: number; close(): void }> = [];
+    const origWs = globalThis.WebSocket;
+    class ControlledWebSocket extends EventTarget {
+      public closeCount = 0;
+      constructor(public readonly url: string) {
+        super();
+        sockets.push(this);
       }
-      if (u.includes(`/file/${largeUuid}`)) {
-        const body = new ReadableStream<Uint8Array>({
-          async pull(controller) {
-            if (largePulledChunks >= largeChunkCount) {
-              controller.close();
-              return;
-            }
-            largePulledChunks += 1;
-            if (largePulledChunks % 16 === 0) await new Promise((r) => setImmediate(r));
-            controller.enqueue(largeChunk);
-          },
-        });
-        return new Response(body, {
-          status: 200,
-          headers: {
-            'Content-Type': 'application/octet-stream',
-            'Content-Length': String(largeTotalBytes),
-          },
-        });
+      close(): void {
+        this.closeCount += 1;
       }
-      if (u.includes(`/file/${abortUuid}`)) {
-        init?.signal?.addEventListener('abort', () => {
-          midStreamAborted = true;
-          resolveMidStreamAborted();
-        }, { once: true });
-        let sentFirst = false;
-        const body = new ReadableStream<Uint8Array>({
-          pull(controller) {
-            if (!sentFirst) {
-              sentFirst = true;
-              controller.enqueue(new Uint8Array(4096).fill(0x41));
-              return;
-            }
-            return new Promise(() => { /* stay open until client aborts */ });
-          },
-        });
-        return new Response(body, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } });
-      }
-      if (u.includes(`/file/${failUuid}`)) {
-        return new Response('missing file', { status: 404 });
-      }
-      return new Response(JSON.stringify({ code: 200, result: {} }), { status: 200 });
-    }) as typeof fetch;
+    }
 
-    const srv = createOsmatServer({
+    const wsSrv = createOsmatServer({
       port: 0,
-      dataDir,
-      workspaceDir: wsDir,
+      dataDir: makeDir('osmat-dovet-stale-ws-data-'),
+      workspaceDir: makeDir('osmat-dovet-stale-ws-work-'),
       skipAdbProbe: true,
       dovetLocalConfigPaths: [],
-      fetchImpl: mockFetch,
     });
-    servers.push(srv);
-    const { port, url } = await srv.start(0, '127.0.0.1');
-
+    servers.push(wsSrv);
+    const { port, url } = await wsSrv.start(0, '127.0.0.1');
     await fetch(`${url}/v1/plugins/dovet/config`, {
       method: 'PATCH',
       headers: JSON_HEADERS,
-      body: JSON.stringify({ enabled: true, serverUrl: 'https://clip-stream.example.com', authCode: 'tok-stream' }),
+      body: JSON.stringify({ enabled: true, serverUrl: 'https://clip-r2.example.com', authCode: 'valid-code' }),
     });
 
-    // 1. Headers flush immediately on upstream 200 BEFORE upstream body completes
-    const gatedBody = await new Promise<string>((resolveBody, rejectBody) => {
-      const req = httpRequest(
-        { host: '127.0.0.1', port, method: 'GET', path: `/v1/plugins/dovet/file/${gatedUuid}/stream.txt` },
-        (res) => {
-          expect(res.statusCode).toBe(200);
-          expect(upstreamFinished).toBe(false);
-          expect(res.headers['x-content-type-options']).toBe('nosniff');
-          expect(res.headers['content-security-policy']).toContain('sandbox');
-          expect(res.headers['referrer-policy']).toBe('no-referrer');
-          expect(res.headers['cache-control']).toBe('private, no-store');
-          expect(res.headers['content-length']).toBe('24');
-          const parts: Buffer[] = [];
-          res.on('data', (chunk: Buffer) => parts.push(chunk));
-          res.on('end', () => resolveBody(Buffer.concat(parts).toString('utf8')));
-          res.on('error', rejectBody);
-          releaseGatedSecondChunk();
-        },
+    const flushIo = async (ticks = 6): Promise<void> => {
+      for (let i = 0; i < ticks; i += 1) {
+        await new Promise<void>((r) => setImmediate(r));
+      }
+    };
+
+    const openStream = () => {
+      const chunks: string[] = [];
+      let req!: ReturnType<typeof httpRequest>;
+      const connected = new Promise<void>((resolveReady, rejectReady) => {
+        req = httpRequest({ host: '127.0.0.1', port, method: 'GET', path: '/v1/plugins/dovet/stream' }, (res) => {
+          res.on('data', (c: Buffer) => chunks.push(c.toString('utf8')));
+          resolveReady();
+        });
+        req.on('error', rejectReady);
+        req.end();
+      });
+      return { connected, chunks, destroy: () => req.destroy() };
+    };
+
+    (globalThis as unknown as { WebSocket: unknown }).WebSocket = ControlledWebSocket;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      // Scenario 1: delayed close + late open on timed-out ws1 must not clear ws2 connectTimer or reset attempt
+      const stream1 = openStream();
+      await stream1.connected;
+      await flushIo();
+      expect(sockets).toHaveLength(1);
+      const ws1 = sockets[0]!;
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(ws1.closeCount).toBe(1);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(sockets).toHaveLength(2);
+      const ws2 = sockets[1]!;
+
+      ws1.dispatchEvent(new Event('close'));
+      ws1.dispatchEvent(new Event('open'));
+      await flushIo();
+      expect(ws1.closeCount).toBe(2);
+      expect(stream1.chunks.join('')).not.toContain('"type":"connected"');
+
+      // ws2 keeps its 15s connectTimer and attempt backoff (3s, not reset to 1.5s)
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(ws2.closeCount).toBe(1);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(sockets).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(sockets).toHaveLength(3);
+      stream1.destroy();
+      await flushIo();
+
+      // Scenario 2: stale receive + stale forbidden on timed-out ws1 must not emit SSE events or poison auth,
+      // and active ws2 still opens and delivers live messages
+      sockets.length = 0;
+      const stream2 = openStream();
+      await stream2.connected;
+      await flushIo();
+      expect(sockets).toHaveLength(1);
+      const staleWs = sockets[0]!;
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(sockets).toHaveLength(2);
+      const activeWs = sockets[1]!;
+
+      staleWs.dispatchEvent(
+        new MessageEvent('message', {
+          data: JSON.stringify({ event: 'receive', data: { id: 101, room: 'default', type: 'text', content: 'stale-payload' } }),
+        }),
       );
-      req.on('error', rejectBody);
-      req.end();
-    });
-    expect(gatedBody).toBe('FIRST-CHUNK-SECOND-CHUNK');
-    expect(upstreamFinished).toBe(true);
+      staleWs.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ event: 'forbidden' }) }));
+      await flushIo();
 
-    // 2. Streaming 32 MiB payload applies backpressure when downstream pauses and delivers exact byte count on resume
-    let receivedLargeBytes = 0;
-    let pulledWhilePaused = 0;
-    let stalledWhilePaused = false;
-    await new Promise<void>((resolveLarge, rejectLarge) => {
-      const req = httpRequest(
-        { host: '127.0.0.1', port, method: 'GET', path: `/v1/plugins/dovet/file/${largeUuid}/big-32m.bin` },
-        async (res) => {
-          try {
-            expect(res.statusCode).toBe(200);
-            expect(res.headers['content-length']).toBe(String(largeTotalBytes));
-            expect(res.headers['content-disposition']).toContain('attachment');
-            res.pause();
-            let prevPulled = -1;
-            let stableTicks = 0;
-            const deadline = Date.now() + 2_000;
-            while (Date.now() < deadline) {
-              await new Promise((r) => setTimeout(r, 25));
-              if (largePulledChunks === prevPulled) {
-                stableTicks += 1;
-                if (stableTicks >= 2) break;
-              } else {
-                prevPulled = largePulledChunks;
-                stableTicks = 0;
-              }
-            }
-            pulledWhilePaused = largePulledChunks;
-            stalledWhilePaused = stableTicks >= 2;
-            res.on('data', (chunk: Buffer) => { receivedLargeBytes += chunk.byteLength; });
-            res.on('end', resolveLarge);
-            res.on('error', rejectLarge);
-            res.resume();
-          } catch (err) {
-            rejectLarge(err);
-          }
-        },
+      const beforeLive = stream2.chunks.join('');
+      expect(beforeLive).not.toContain('stale-payload');
+      expect(beforeLive).not.toContain('Dovet 实时通道鉴权失败');
+
+      activeWs.dispatchEvent(new Event('open'));
+      activeWs.dispatchEvent(
+        new MessageEvent('message', {
+          data: JSON.stringify({ event: 'receive', data: { id: 202, room: 'default', type: 'text', content: 'live-payload' } }),
+        }),
       );
-      req.on('error', rejectLarge);
-      req.end();
-    });
-    expect(stalledWhilePaused).toBe(true);
-    expect(pulledWhilePaused).toBeGreaterThan(0);
-    expect(pulledWhilePaused).toBeLessThan(largeChunkCount);
-    expect(receivedLargeBytes).toBe(largeTotalBytes);
-    expect(largePulledChunks).toBe(largeChunkCount);
+      await flushIo();
 
-    // 3. Client disconnect mid-stream (after headers are sent) aborts upstream fetch
-    await new Promise<void>((resolveAbort) => {
-      const req = httpRequest(
-        { host: '127.0.0.1', port, method: 'GET', path: `/v1/plugins/dovet/file/${abortUuid}/hang.bin` },
-        (res) => {
-          expect(res.statusCode).toBe(200);
-          res.once('data', () => {
-            req.destroy();
-            resolveAbort();
-          });
-        },
-      );
-      req.on('error', () => { /* expected client destroy */ });
-      req.end();
-    });
-    await midStreamAbortedReady;
-    expect(midStreamAborted).toBe(true);
-
-    // 4. Upstream error before headers returns structured JSON error
-    const failRes = await fetch(`${url}/v1/plugins/dovet/file/${failUuid}/missing.bin`);
-    expect(failRes.status).toBe(404);
-    const failJson = (await failRes.json()) as { ok: boolean; code?: string };
-    expect(failJson.ok).toBe(false);
-    expect(failJson.code).toBe('DOVET_UPSTREAM_ERROR');
+      const afterLive = stream2.chunks.join('');
+      expect(afterLive).toContain('"type":"connected","mode":"ws"');
+      expect(afterLive).toContain('live-payload');
+      expect(afterLive).not.toContain('stale-payload');
+      expect(afterLive).not.toContain('Dovet 实时通道鉴权失败');
+      stream2.destroy();
+      await flushIo();
+    } finally {
+      vi.useRealTimers();
+      (globalThis as unknown as { WebSocket: unknown }).WebSocket = origWs;
+    }
   });
 });

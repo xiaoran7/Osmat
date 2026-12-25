@@ -223,7 +223,7 @@ export function CommandPaletteModal({
               id: 'ah-sidebar',
               group: 'pages',
               label: t.cmdkOpenAllChats,
-              badge: 'Alt+1',
+              badge: formatShortcutLabel(['Alt', '1']),
               keywords: 'agenthub workstation runner remote pc conversations chats 工作站 电脑 远端 列表 全部对话',
               run: () => { close(); onOpenAgentHubSidebar(); },
             },
@@ -232,7 +232,7 @@ export function CommandPaletteModal({
       {
         id: 'nav-overview', group: 'pages',
         label: isPlatformGateway ? t.cmdkOverviewGateway : showMobileOnly ? t.cmdkOverviewMobile : t.cmdkOverviewDesktop,
-        badge: 'Ctrl+I', keywords: 'overview sidebar context panel 概览 侧栏 右侧',
+        badge: formatShortcutLabel(['Mod', 'I']), keywords: 'overview sidebar context panel 概览 侧栏 右侧',
         run: () => { close(); store.openContextSidebar('overview'); },
       },
       ...(!isPlatformGateway
@@ -305,7 +305,7 @@ export function CommandPaletteModal({
 
     if (localChatId) {
       list.push({
-        id: 'act-find', group: 'actions', label: t.cmdkFindInChat, badge: 'Ctrl+F', keywords: 'find search 查找 搜索',
+        id: 'act-find', group: 'actions', label: t.cmdkFindInChat, badge: formatShortcutLabel(['Mod', 'F']), keywords: 'find search 查找 搜索',
         run: () => { close(); store.setFindInChatOpen(true); },
       });
       list.push({

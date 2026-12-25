@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -43,6 +45,7 @@ class OsmatKeepAliveService : Service() {
     private var loopbackServer: LoopbackControlServer? = null
     private var taskWakeLock: PowerManager.WakeLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var screenStateReceiver: BroadcastReceiver? = null
     private val networkLock = Any()
     private var activeNetwork: Network? = null
     private var networkWasLost: Boolean = false
@@ -83,6 +86,8 @@ class OsmatKeepAliveService : Service() {
         runCatching { server.start() }.onFailure { err ->
             Log.w(TAG, "Loopback server failed on default port; retrying ephemeral", err)
         }
+        val initialInteractive = runCatching { powerManager?.isInteractive }.getOrNull() ?: true
+        server.nativeAgentHubStream.setScreenInteractive(initialInteractive)
         if (OsmatNotificationHelper.isPersistentKeepAliveEnabled(applicationContext)) {
             server.startNativeKeepAliveStream()
         }
@@ -90,6 +95,7 @@ class OsmatKeepAliveService : Service() {
         OsmatWorkOverlayManager.bind(applicationContext, server.agentHubClient)
         activeInstance = this
         registerNetworkRecoveryCallback()
+        registerScreenStateReceiver()
 
         // Existing installations also need the package scripts checked after an app update.
         server.posixShell.termuxBootstrap?.ensureInstalledAsync()
@@ -249,6 +255,34 @@ class OsmatKeepAliveService : Service() {
         }
     }
 
+    private fun registerScreenStateReceiver() {
+        if (screenStateReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val interactive = when (intent?.action) {
+                    Intent.ACTION_SCREEN_ON -> true
+                    Intent.ACTION_SCREEN_OFF -> false
+                    else -> return
+                }
+                loopbackServer?.nativeAgentHubStream?.setScreenInteractive(interactive)
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(applicationContext, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            screenStateReceiver = receiver
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        val receiver = screenStateReceiver ?: return
+        screenStateReceiver = null
+        runCatching { applicationContext.unregisterReceiver(receiver) }
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         // Preserve healthy persistent native keep-alive sockets untouched across Recents swipe.
@@ -257,6 +291,7 @@ class OsmatKeepAliveService : Service() {
     override fun onDestroy() {
         OsmatWorkOverlayManager.release()
         if (activeInstance === this) activeInstance = null
+        unregisterScreenStateReceiver()
         unregisterNetworkRecoveryCallback()
         stateLatch.onDestroyed()
         forceReleaseAllTaskWakeLocks()

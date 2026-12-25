@@ -77,12 +77,36 @@ internal object LoopbackHttpSupport {
      * Strips credentials, query string, and fragment from a URL before including it in user-visible errors.
      */
     fun sanitizeUrlForError(rawUrl: String): String {
-        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return rawUrl.substringBefore('?').take(120)
-        val scheme = uri.scheme?.takeIf { it.isNotBlank() } ?: return rawUrl.substringBefore('?').take(120)
-        val host = uri.host?.takeIf { it.isNotBlank() } ?: return rawUrl.substringBefore('?').take(120)
-        val portPart = if (uri.port > 0) ":${uri.port}" else ""
-        val pathPart = uri.rawPath.orEmpty().ifEmpty { "/" }.take(96)
-        return "$scheme://$host$portPart$pathPart"
+        val trimmed = rawUrl.trim()
+        val uri = runCatching { URI(trimmed) }.getOrNull()
+        val scheme = uri?.scheme?.takeIf { it.isNotBlank() }
+        val host = uri?.host?.takeIf { it.isNotBlank() }
+        if (scheme != null && host != null) {
+            val portPart = if (uri.port > 0) ":${uri.port}" else ""
+            val pathPart = uri.rawPath.orEmpty().ifEmpty { "/" }.take(96)
+            return "$scheme://$host$portPart$pathPart"
+        }
+
+        val withoutQf = trimmed
+            .substringBefore('#')
+            .substringBefore('?')
+            .replace(Regex("[\\x00-\\x1F\\x7F]+"), "")
+        val schemeSep = withoutQf.indexOf("://")
+        if (schemeSep > 0) {
+            val rawScheme = withoutQf.substring(0, schemeSep).trim()
+            val afterScheme = withoutQf.substring(schemeSep + 3)
+            val pathStart = afterScheme.indexOf('/')
+            val rawAuthority = if (pathStart >= 0) afterScheme.substring(0, pathStart) else afterScheme
+            val rawPath = if (pathStart >= 0) afterScheme.substring(pathStart) else "/"
+            val safeAuthority = rawAuthority.substringAfterLast('@').trim()
+            if (rawScheme.isNotEmpty() && safeAuthority.isNotEmpty() && !safeAuthority.contains('@')) {
+                val safePath = rawPath.ifEmpty { "/" }.take(96)
+                return "$rawScheme://$safeAuthority$safePath".take(120)
+            }
+            return "<invalid-url>"
+        }
+        if (withoutQf.isEmpty() || withoutQf.contains('@')) return "<invalid-url>"
+        return withoutQf.take(120)
     }
 
     /**

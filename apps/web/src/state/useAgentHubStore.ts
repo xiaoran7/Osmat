@@ -210,6 +210,7 @@ export function useAgentHubStore(params: {
   }, [writeCache]);
 
   const hydrateRunnerHello = useCallback((runnerIds: readonly string[], force = false, localOnly = false) => {
+    if (!localOnly && (authGuardRef.current.isPaused() || rateLimitRef.current.isCoolingDown(endpointKey))) return;
     const epoch = helloEpochRef.current;
     const now = Date.now();
     for (const id of runnerIds) {
@@ -217,11 +218,13 @@ export function useAgentHubStore(params: {
       const attempt = helloTrackerRef.current.beginAttempt(id, now, force);
       if (!attempt.allowed) {
         timersRef.current.schedule(`hello-trailing:${id}`, () => {
-          void hydrateRunnerHello([id], true);
+          if (epoch !== helloEpochRef.current) return;
+          void hydrateRunnerHello([id], true, localOnly);
         }, attempt.retryAfterMs);
         continue;
       }
       const expectedGen = runnersRef.current.find(runner => runner.id === id)?.hostGeneration ?? '';
+      const helloStartCursor = globalCursorRef.current;
       void fetchRemoteRunnerHello(id, AbortSignal.timeout(15_000), localOnly).catch(() => null).then(res => {
         if (epoch !== helloEpochRef.current) return;
         const current = runnersRef.current.find(runner => runner.id === id);
@@ -247,14 +250,15 @@ export function useAgentHubStore(params: {
           });
         }
         if (runner) {
+          const helloOpts = { stale: helloStartCursor < globalCursorRef.current, prevGenById: new Map([[id, current.hostGeneration ?? expectedGen]]) };
           setGlobalApprovals((prev) => reconcileRunnerInterventions(prev, updatedById, (fresh) =>
-            (fresh.pendingApprovals ?? []).map((app) => [interventionKey(fresh.id, app.hubSessionId, app.approvalId), { ...app, runnerId: fresh.id }])));
+            (fresh.pendingApprovals ?? []).map((app) => [interventionKey(fresh.id, app.hubSessionId, app.approvalId), { ...app, runnerId: fresh.id }]), helloOpts));
           setGlobalQuestions((prev) => reconcileRunnerInterventions(prev, updatedById, (fresh) =>
-            (fresh.pendingQuestions ?? []).map((q) => [questionKey(fresh.id, q), { ...q, runnerId: fresh.id }])));
+            (fresh.pendingQuestions ?? []).map((q) => [questionKey(fresh.id, q), { ...q, runnerId: fresh.id }]), helloOpts));
         }
       });
     }
-  }, [writeCache]);
+  }, [endpointKey, writeCache]);
 
   const refreshSnapshot = useCallback(async (opts?: { silent?: boolean; forceHello?: boolean }) => {
     const scope = draftScopeRef.current;
