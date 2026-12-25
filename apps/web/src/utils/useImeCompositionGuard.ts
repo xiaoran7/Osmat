@@ -2,14 +2,16 @@
  * Shared IME composition lifecycle guard for desktop and mobile WebView composers (`useImeCompositionGuard.ts`).
  * - Tracks `compositionstart` / `compositionend` alongside `nativeEvent.isComposing`,
  *   `event.key === 'Process'`, and `nativeEvent.keyCode === 229`.
- * - Guards Safari/WebKit post-`compositionend` trailing Enter via a conservative window
- *   (default 100 ms), clearing immediately on the consumed Enter, any non-Enter key,
- *   `onBlur`, scope change, or explicit `reset()`.
+ * - Guards Safari/WebKit and Android WebView post-`compositionend` trailing `Enter`,
+ *   `Escape`, and `Tab` via a conservative window (default 100 ms), staying idempotent
+ *   for the exact same `KeyboardEvent` instance across capture/bubble phases and clearing
+ *   immediately on any other key, `onBlur`, scope change, or explicit `reset()`.
  * Author: Tanner
  */
 import { useEffect, useRef } from 'react';
 
 export const DEFAULT_IME_POST_END_WINDOW_MS = 100;
+const POST_END_SUPPRESSED_KEYS = new Set(['Enter', 'Escape', 'Tab']);
 
 export interface ImeCompositionEventLike {
   timeStamp?: number;
@@ -69,6 +71,7 @@ export function createImeCompositionGuard(
   let composing = false;
   let lastEndEventTs: number | null = null;
   let lastEndNowMs: number | null = null;
+  let lastSuppressedEvent: object | null = null;
 
   const clearPostEndSuppression = () => {
     lastEndEventTs = null;
@@ -77,16 +80,19 @@ export function createImeCompositionGuard(
 
   const reset = () => {
     composing = false;
+    lastSuppressedEvent = null;
     clearPostEndSuppression();
   };
 
   const onCompositionStart = () => {
     composing = true;
+    lastSuppressedEvent = null;
     clearPostEndSuppression();
   };
 
   const onCompositionEnd = (event?: ImeCompositionEventLike) => {
     composing = false;
+    lastSuppressedEvent = null;
     lastEndEventTs = readValidTimeStamp(event);
     lastEndNowMs = now();
   };
@@ -105,6 +111,11 @@ export function createImeCompositionGuard(
 
   const isComposingKeyEvent = (event: ImeKeyboardEventLike): boolean => {
     const native = event.nativeEvent ?? event;
+    if (lastSuppressedEvent !== null && native === lastSuppressedEvent) {
+      return true;
+    }
+    lastSuppressedEvent = null;
+
     if (
       Boolean(native.isComposing) ||
       composing ||
@@ -116,13 +127,16 @@ export function createImeCompositionGuard(
 
     if (lastEndNowMs === null && lastEndEventTs === null) return false;
 
-    if (event.key !== 'Enter') {
+    if (!event.key || !POST_END_SUPPRESSED_KEYS.has(event.key)) {
       clearPostEndSuppression();
       return false;
     }
 
     const shouldSuppress = isWithinPostEndWindow(event);
     clearPostEndSuppression();
+    if (shouldSuppress) {
+      lastSuppressedEvent = native;
+    }
     return shouldSuppress;
   };
 

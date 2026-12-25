@@ -14,10 +14,15 @@ import {
 } from '../src/state/productAndroidBridge';
 import {
   GATEWAY_BASE_STORAGE_KEY,
+  createProductSession,
+  deleteProductSession,
   fetchProductBootstrap,
+  fetchProductSession,
   getActiveConnectionInfo,
   readCachedProductBootstrap,
+  resolveAndroidNativeUrl,
   setStoredGatewayBaseUrl,
+  updateProductSession,
 } from '../src/state/productApiClient';
 import { performPlatformSignOut } from '../src/components/PlatformGatewayShell';
 import { clearPlatformTenantCaches } from '../src/lib/platformCacheReset';
@@ -569,5 +574,146 @@ describe('clearPlatformTenantCaches product storage cleanup', () => {
     expect(localStorage.getItem('osmat-right-sidebar-width')).toBe('340');
     expect(localStorage.getItem('osmat-sidebar-collapsed')).toBe('false');
     expect(localStorage.getItem('osmat-right-sidebar-open')).toBe('true');
+  });
+});
+
+describe('Cold-start activeConn priming from bootstrap SWR cache', () => {
+  it('primes server-hub and android-standalone activeConn immediately, routes CRUD remotely, and never falls back to LS_PRODUCT_KEYS.sessions on failure', async () => {
+    const { localStorage } = stubBrowserWindow('https://app.example.com');
+    const warmHubOrigin = 'https://hub-warm.example.com';
+    localStorage.setItem(BOOTSTRAP_SWR_KEY, JSON.stringify({
+      cachedAt: Date.now(),
+      scopeKey: resolveBootstrapSwrScopeKey(),
+      serverVersion: '2.10.9',
+      connectionMode: 'server-hub',
+      connectionLabel: '远程服务已连接',
+      hubOrigin: warmHubOrigin,
+      androidOrigin: null,
+      sessions: [makeSession('sess_warm', 'Warm Cached Session')],
+      settings: {},
+    }));
+
+    const cachedHub = readCachedProductBootstrap();
+    expect(cachedHub?.connectionMode).toBe('server-hub');
+    expect(getActiveConnectionInfo()).toEqual({
+      mode: 'server-hub',
+      hubOrigin: warmHubOrigin,
+      androidOrigin: null,
+    });
+
+    const requests: Array<{ url: string; method: string }> = [];
+    let failRemote = false;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      requests.push({ url, method });
+      if (failRemote) return Response.json({ ok: false, error: 'starting' }, { status: 503 });
+      if (method === 'GET' && url === `${warmHubOrigin}/v1/sessions/sess_warm`) {
+        return Response.json({ ok: true, session: makeSession('sess_warm', 'Warm Cached Session', [makeEntry('e1', 'hello')]) });
+      }
+      if (method === 'POST' && url === `${warmHubOrigin}/v1/sessions`) {
+        return Response.json({ ok: true, session: makeSession('sess_new', 'Created Remote') });
+      }
+      if (method === 'PATCH' && url === `${warmHubOrigin}/v1/sessions/sess_warm`) {
+        return Response.json({ ok: true, session: makeSession('sess_warm', 'Renamed Remote') });
+      }
+      if (method === 'DELETE' && url === `${warmHubOrigin}/v1/sessions/sess_warm`) {
+        return Response.json({ ok: true });
+      }
+      return Response.json({ ok: false }, { status: 404 });
+    }));
+
+    expect((await fetchProductSession('sess_warm'))?.entries).toHaveLength(1);
+    expect((await createProductSession({ sessionId: 'sess_new', title: 'Created Remote' }))?.title).toBe('Created Remote');
+    expect((await updateProductSession('sess_warm', { title: 'Renamed Remote' }))?.title).toBe('Renamed Remote');
+    expect(await deleteProductSession('sess_warm')).toBe(true);
+    expect(requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+      `GET ${warmHubOrigin}/v1/sessions/sess_warm`,
+      `POST ${warmHubOrigin}/v1/sessions`,
+      `PATCH ${warmHubOrigin}/v1/sessions/sess_warm`,
+      `DELETE ${warmHubOrigin}/v1/sessions/sess_warm`,
+    ]);
+    expect(localStorage.getItem(LS_PRODUCT_KEYS.sessions)).toBeNull();
+
+    // Fail-fast: remote 503 must never silently write to LS_PRODUCT_KEYS.sessions
+    failRemote = true;
+    expect(await fetchProductSession('sess_warm')).toBeNull();
+    expect(await createProductSession({ sessionId: 'sess_fail', title: 'Should Not Write Local' })).toBeNull();
+    expect(await updateProductSession('sess_warm', { title: 'No Local Write' })).toBeNull();
+    expect(await deleteProductSession('sess_warm')).toBe(false);
+    expect(localStorage.getItem(LS_PRODUCT_KEYS.sessions)).toBeNull();
+
+    // Warm android-standalone SWR snapshot primes both hubOrigin and androidOrigin
+    localStorage.setItem(BOOTSTRAP_SWR_KEY, JSON.stringify({
+      cachedAt: Date.now(),
+      scopeKey: resolveBootstrapSwrScopeKey(),
+      serverVersion: '2.10.9',
+      connectionMode: 'android-standalone',
+      connectionLabel: '手机本地运行中',
+      hubOrigin: 'http://127.0.0.1:4391',
+      androidOrigin: 'http://127.0.0.1:4391',
+      sessions: [makeSession('sess_android', 'Android Warm')],
+      settings: {},
+    }));
+    expect(readCachedProductBootstrap()?.connectionMode).toBe('android-standalone');
+    expect(getActiveConnectionInfo()).toEqual({
+      mode: 'android-standalone',
+      hubOrigin: 'http://127.0.0.1:4391',
+      androidOrigin: 'http://127.0.0.1:4391',
+    });
+    expect(resolveAndroidNativeUrl('/v1/android/status')).toBe('http://127.0.0.1:4391/v1/android/status');
+  });
+
+  it('loads legacy SWR snapshots lacking hubOrigin/androidOrigin safely and resets activeConn on gateway switch or downgrade', async () => {
+    const { localStorage } = stubBrowserWindow('https://app.example.com');
+    localStorage.setItem(BOOTSTRAP_SWR_KEY, JSON.stringify({
+      cachedAt: Date.now(),
+      scopeKey: resolveBootstrapSwrScopeKey(),
+      serverVersion: '2.10.5',
+      connectionMode: 'server-hub',
+      connectionLabel: '本机服务已就绪',
+      sessions: [makeSession('sess_legacy', 'Legacy Snapshot')],
+      settings: {},
+    }));
+
+    const legacy = readCachedProductBootstrap();
+    expect(legacy?.connectionMode).toBe('server-hub');
+    expect(legacy?.hubOrigin).toBeUndefined();
+    expect(legacy?.androidOrigin).toBeUndefined();
+    expect(getActiveConnectionInfo()).toEqual({ mode: 'server-hub', hubOrigin: '', androidOrigin: null });
+
+    const seenUrls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url === '/v1/sessions/sess_legacy') {
+        return Response.json({ ok: true, session: makeSession('sess_legacy', 'Legacy Snapshot', [makeEntry('l1', 'ok')]) });
+      }
+      return Response.json({ ok: false }, { status: 503 });
+    }));
+
+    expect((await fetchProductSession('sess_legacy'))?.entries).toHaveLength(1);
+    expect(seenUrls).toEqual(['/v1/sessions/sess_legacy']);
+
+    // Switching gateway scope resets activeConn to browser-local immediately
+    setStoredGatewayBaseUrl('https://new-gateway.example.com');
+    expect(getActiveConnectionInfo()).toEqual({ mode: 'browser-local', hubOrigin: '', androidOrigin: null });
+
+    // Re-prime from warm SWR, then verify live bootstrap downgrade resets activeConn to browser-local
+    localStorage.setItem(BOOTSTRAP_SWR_KEY, JSON.stringify({
+      cachedAt: Date.now(),
+      scopeKey: resolveBootstrapSwrScopeKey(),
+      connectionMode: 'server-hub',
+      hubOrigin: 'https://new-gateway.example.com',
+      androidOrigin: null,
+      sessions: [makeSession('sess_down', 'Down')],
+      settings: {},
+    }));
+    expect(readCachedProductBootstrap()?.connectionMode).toBe('server-hub');
+    expect(getActiveConnectionInfo().mode).toBe('server-hub');
+
+    const downgraded = await fetchProductBootstrap();
+    expect(downgraded.connectionMode).toBe('browser-local');
+    expect(getActiveConnectionInfo()).toEqual({ mode: 'browser-local', hubOrigin: '', androidOrigin: null });
   });
 });

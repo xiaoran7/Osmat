@@ -6,6 +6,7 @@ import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStat
 import { supportedReasoningEffort, truncateSessionTreeEntries } from '@osmat/protocol';
 import { firstPromptTitle } from '../lib/codexTranscript';
 import { formatQuotedPrompt, shouldClearSubmittedDraft } from '../lib/composerSubmitPreflight';
+import { expandSlashCommandPrompt } from '@osmat/harness';
 import type {
   CompiledSystemPrompt, ExecutionPlane, FileCheckpointRecord, HarnessMode, ModelDescriptor,
   ModelStrengthProfile, PersistentChatSession, ProductHostCapabilities,
@@ -40,6 +41,9 @@ import {
   removeNativeApprovalById, removeNativeApprovalByRun, removeNativeApprovalBySession,
   toPendingRuntimeApproval, upsertNativeApproval, type NativeApprovalMap,
 } from './nativeApprovalStore';
+import {
+  reconcileDetachedRunDisconnect, resyncSessionSnapshotOnReplayGap,
+} from './productRunDisconnectReconciler';
 
 export { tagCompiledPromptPreview };
 
@@ -91,6 +95,7 @@ export interface ProductRunActionsDeps {
   refreshAgentHub: (force?: boolean) => Promise<void>;
   refreshBootstrap: () => Promise<void>;
   activeSessionIdRef: MutableRefObject<string>;
+  promptCompileSeqRef?: MutableRefObject<number>;
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
   streamingRunRef: MutableRefObject<ActiveStreamingRun | null>;
   queuedBySessionRef: MutableRefObject<Record<string, QueuedFollowUpItem[]>>;
@@ -103,6 +108,7 @@ export interface ProductRunActionsDeps {
   sendPromptRef: MutableRefObject<
     (overrideText?: string, targetSessionId?: string, opts?: SendPromptOptions) => Promise<boolean>
   >;
+  commandsRef?: MutableRefObject<ReadonlyArray<{ id: string; body: string }>>;
 }
 
 function dispatchPromptAndWaitForAcceptance(
@@ -143,9 +149,9 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     pendingApproval, pendingApprovals, setPendingApprovals, setActivePageState,
     setSessions, setStreamingRun, setLastRunAborted, setQueuedBySession, setCheckpoints,
     setCompiledPrompt, setActiveSessionId, enqueuePrompt, removeQueuedPrompt, pushToast, onOpenModelSettings, refreshAgentHub,
-    refreshBootstrap, activeSessionIdRef, sessionsRef, streamingRunRef, queuedBySessionRef,
+    refreshBootstrap, activeSessionIdRef, promptCompileSeqRef, sessionsRef, streamingRunRef, queuedBySessionRef,
     runAbortRef, manualAbortedRef, startingRunRef, runEpochRef, activeRunSettledRef,
-    deletedSessionIdsRef, sendPromptRef,
+    deletedSessionIdsRef, sendPromptRef, commandsRef,
   } = deps;
 
   const upsertApproval = useCallback((approval: PendingRuntimeApproval) => {
@@ -164,13 +170,13 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     (ctx: StreamEventProcessorContext) =>
       createRunStreamEventProcessor(
         {
-          activeSessionIdRef, liveEntriesRef, sessionsRef, streamingRunRef, runEpochRef, manualAbortedRef,
+          activeSessionIdRef, promptCompileSeqRef, liveEntriesRef, sessionsRef, streamingRunRef, runEpochRef, manualAbortedRef,
           deletedSessionIdsRef, setSessions, setStreamingRun, setLastRunAborted,
           setCheckpoints, setCompiledPrompt, setPendingApprovals, pushToast, onOpenModelSettings,
         },
         ctx,
       ),
-    [activeSessionIdRef, deletedSessionIdsRef, manualAbortedRef, onOpenModelSettings, pushToast, runEpochRef, sessionsRef, setCheckpoints, setCompiledPrompt, setLastRunAborted, setPendingApprovals, setSessions, setStreamingRun, streamingRunRef],
+    [activeSessionIdRef, deletedSessionIdsRef, manualAbortedRef, onOpenModelSettings, promptCompileSeqRef, pushToast, runEpochRef, sessionsRef, setCheckpoints, setCompiledPrompt, setLastRunAborted, setPendingApprovals, setSessions, setStreamingRun, streamingRunRef],
   );
 
   const promoting = useRef<Promise<boolean> | null>(null);
@@ -196,7 +202,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       ? opts.images
       : scopedImages.map((img) => ({ mediaType: img.mediaType, dataBase64: img.dataBase64, name: img.name }));
     const submittedDraft = overrideText === undefined ? getComposerText() : '';
-    const rawBody = (overrideText ?? submittedDraft).trim();
+    const trimmedInput = (overrideText ?? submittedDraft).trim();
+    const rawBody = trimmedInput ? expandSlashCommandPrompt(trimmedInput, commandsRef?.current ?? []).text : '';
     if (!rawBody && scopedQuotes.length === 0 && useImages.length === 0) return false;
     const fullPrompt = formatQuotedPrompt(rawBody, scopedQuotes) || (useImages.length > 0 ? '请分析附带的图片。' : '');
     if (!fullPrompt || startingRunRef.current) return false;
@@ -360,6 +367,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       initialEntries: [userEntry], promptScopeKey,
     });
 
+    let sawTerminal = false;
+    let streamError: unknown = null;
     try {
       await streamProductRun({
         connectionMode, streamUrl: resolveHubApiUrl('/v1/runs/stream'), runId, sessionId: sid,
@@ -368,8 +377,14 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         harnessMode: runHarness, permissionPolicy, executionPlane: runPlane, effort: runEffort,
         ...(!backendAlreadyTruncated && opts?.truncateBeforeEntryId ? { truncateBeforeEntryId: opts.truncateBeforeEntryId } : {}),
         ...(opts?.branchParentId !== undefined ? { branchParentId: opts.branchParentId } : {}),
-        settings, hostCapabilities, models, signal: abortCtrl.signal, onEvent: event => {
+        settings, hostCapabilities, models, signal: abortCtrl.signal,
+        onReplayGap: () => resyncSessionSnapshotOnReplayGap({
+          connectionMode, sessionId: sid, myEpoch, runEpochRef, deletedSessionIdsRef,
+          signal: abortCtrl.signal, setSessions, cancelPendingDelta: processor.cancelPendingDelta,
+        }),
+        onEvent: event => {
           if (myEpoch !== runEpochRef.current) return;
+          if (event.type === 'run_done' || event.type === 'run_error') sawTerminal = true;
           if (opts?.queuedId && (event.type === 'run_start' || event.type === 'run_done')) {
             removeQueuedPrompt(opts.queuedId);
           }
@@ -377,26 +392,20 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         },
       });
     } catch (err) {
-      if (!abortCtrl.signal.aborted && myEpoch === runEpochRef.current) {
-        const msg = err instanceof Error ? err.message : String(err);
-        pushToast(`连接中断：${msg}`);
-        processor.appendErrorTextIfEmpty(`连接中断：${msg}`);
-      }
+      streamError = err;
     } finally {
-      processor.finalizeTail();
-      const { effectiveRunId, liveEntries, accTodos, mutatedStateTools, sawRunError } = processor.getState();
-      const wasDeleted = deletedSessionIdsRef.current.has(sid);
-      const wasAborted = manualAbortedRef.current || abortCtrl.signal.aborted || wasDeleted;
-      if (myEpoch === runEpochRef.current) {
-        setLastRunAborted(wasAborted);
-        streamingRunRef.current = null;
-        runAbortRef.current = null;
-        setStreamingDeltaSnapshot(null);
-        setStreamingRun(null);
-        clearRunApproval([effectiveRunId, runId]);
-      }
+      const { effectiveRunId } = processor.getState();
+      const { keepActiveState, abortedAfterProbe } = await reconcileDetachedRunDisconnect({
+        connectionMode,
+        resolveBaseUrl: () => getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, ''),
+        sessionId: sid, runIds: [effectiveRunId, runId],
+        myEpoch, runEpochRef, manualAbortedRef, deletedSessionIdsRef, signal: abortCtrl.signal,
+        sawTerminal, streamError, processor, streamingRunRef, runAbortRef, setStreamingRun,
+        setLastRunAborted, upsertApproval, clearRunApproval, pushToast,
+      });
+      const { liveEntries, accTodos, mutatedStateTools, sawRunError } = processor.getState();
       try {
-        if (myEpoch === runEpochRef.current && !wasDeleted) {
+        if (myEpoch === runEpochRef.current && !keepActiveState && !deletedSessionIdsRef.current.has(sid)) {
           if (connectionMode === 'server-hub') {
             const canonical = await fetchProductSession(sid);
             if (myEpoch === runEpochRef.current) {
@@ -434,7 +443,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         if (activeRunSettledRef.current === runSettledPromise) activeRunSettledRef.current = null;
       }
       if (myEpoch === runEpochRef.current) {
-        const paused = wasAborted || sawRunError || !!opts?.queuedId && queuedBySessionRef.current[sid]?.[0]?.id === opts.queuedId;
+        const paused = keepActiveState || abortedAfterProbe || sawRunError || !!opts?.queuedId && queuedBySessionRef.current[sid]?.[0]?.id === opts.queuedId;
         await dequeueAndSendNext(sid, paused, myEpoch);
       }
     }
@@ -443,7 +452,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     quotesByScopeRef, imagesByScopeRef, clearQuotes, clearImageAttachments, dequeueAndSendNext, enqueuePrompt, pushToast, selectedWorkspacePath,
     selectedAgentId, strengthProfile, selectedModelId, harnessMode, executionPlane, effortLevel,
     connectionMode, settings, hostCapabilities, models, setActiveSessionId, setActivePageState,
-    setSessions, setStreamingRun, setLastRunAborted, clearRunApproval,
+    setSessions, setStreamingRun, setLastRunAborted, clearRunApproval, upsertApproval,
     refreshAgentHub, refreshBootstrap, createStreamEventProcessor, activeSessionIdRef, sessionsRef,
     streamingRunRef, runAbortRef, manualAbortedRef, startingRunRef, runEpochRef,
     activeRunSettledRef, deletedSessionIdsRef,
@@ -536,6 +545,10 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         sessionId: cleanId,
         modelId: curSession?.modelId || selectedModelId,
         signal: abortCtrl.signal,
+        onReplayGap: () => resyncSessionSnapshotOnReplayGap({
+          connectionMode, sessionId: cleanId, myEpoch, runEpochRef, deletedSessionIdsRef,
+          signal: abortCtrl.signal, setSessions, cancelPendingDelta: processor.cancelPendingDelta,
+        }),
         onEvent: (ev) => {
           if (ev.type === 'run_done' || ev.type === 'run_error') sawTerminal = true;
           processor.handleEvent(ev);
@@ -545,41 +558,12 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     } catch {
       // Non-terminal transport failure; reconcile against server active runs below.
     } finally {
-      const wasDeleted = deletedSessionIdsRef.current.has(cleanId);
-      const wasAborted = manualAbortedRef.current || abortCtrl.signal.aborted || wasDeleted;
-      let stillActive: ActiveRunDescriptor | undefined;
-      let probeFailed = false;
-      if (myEpoch === runEpochRef.current && !sawTerminal && !wasAborted) {
-        try {
-          const runs = await fetchActiveProductRuns(base, cleanId, true);
-          stillActive = runs.find((r) => r.runId === live.runId && !r.finished)
-            ?? runs.find((r) => r.sessionId === cleanId && !r.finished);
-        } catch {
-          probeFailed = true;
-        }
-      }
-      const abortedAfterProbe = wasAborted || manualAbortedRef.current || abortCtrl.signal.aborted || deletedSessionIdsRef.current.has(cleanId);
-      const keepActiveState = !sawTerminal && !abortedAfterProbe && (probeFailed || Boolean(stillActive));
-      if (!keepActiveState) processor.finalizeTail();
-      else processor.cancelPendingDelta();
-      if (myEpoch === runEpochRef.current) {
-        streamingRunRef.current = null;
-        runAbortRef.current = null;
-        setStreamingDeltaSnapshot(null);
-        setStreamingRun(null);
-        if (keepActiveState) {
-          if (stillActive) {
-            if (stillActive.pendingApproval) {
-              upsertApproval(toPendingRuntimeApproval(stillActive.runId, cleanId, stillActive.pendingApproval));
-            } else {
-              clearRunApproval([live.runId, stillActive.runId]);
-            }
-          }
-          pushToast('连接已断开，任务仍在后台运行，恢复连接或切回页面后将自动续接');
-        } else {
-          clearRunApproval([live.runId]);
-        }
-      }
+      const { keepActiveState, abortedAfterProbe } = await reconcileDetachedRunDisconnect({
+        connectionMode, baseUrl: base, sessionId: cleanId, runIds: [live.runId],
+        myEpoch, runEpochRef, manualAbortedRef, deletedSessionIdsRef, signal: abortCtrl.signal,
+        sawTerminal, processor, streamingRunRef, runAbortRef, setStreamingRun,
+        upsertApproval, clearRunApproval, pushToast,
+      });
       try {
         if (myEpoch === runEpochRef.current && !keepActiveState && !deletedSessionIdsRef.current.has(cleanId)) {
           const canonical = await fetchProductSession(cleanId);

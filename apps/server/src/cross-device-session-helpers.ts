@@ -72,11 +72,24 @@ export function validateAndEnrichReadSessionPage(
   };
 }
 
-export function crossDeviceToolErrorStatus(result: { ok: boolean; code?: string }): number {
+const PRESERVED_UPSTREAM_ERROR_STATUSES = new Set([400, 401, 403, 404, 429, 499, 501, 503, 504]);
+
+export function crossDeviceToolErrorStatus(result: { ok: boolean; code?: string; status?: number }): number {
   if (result.ok) return 200;
   if (result.code === 'CLIENT_ABORTED') return 499;
   if (result.code === 'CROSS_DEVICE_TOOL_DISABLED') return 403;
   if (result.code && BAD_REQUEST_TOOL_CODES.has(result.code)) return 400;
-  if (result.code === 'RUNNER_OFFLINE' || result.code === 'NO_ONLINE_PHONE_NODE') return 404;
+  if (result.code === 'UNSUPPORTED_GATEWAY_FEATURE') return 501;
+  if (
+    result.code === 'RUNNER_OFFLINE' ||
+    result.code === 'NO_ONLINE_PHONE_NODE' ||
+    result.code === 'RUNNER_NOT_FOUND' ||
+    result.code === 'MOBILE_NODE_NOT_FOUND'
+  ) {
+    return 404;
+  }
+  if (typeof result.status === 'number' && PRESERVED_UPSTREAM_ERROR_STATUSES.has(result.status)) {
+    return result.status;
+  }
   return 502;
 }
