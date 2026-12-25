@@ -107,12 +107,16 @@ pub fn legacy_agenthub_home_dir() -> PathBuf {
     default_user_home_dir().join(".agenthub")
 }
 
+pub(crate) fn strip_utf8_bom(raw: &str) -> &str {
+    raw.strip_prefix('\u{feff}').unwrap_or(raw)
+}
+
 pub fn load_runner_prefs_from(base_dir: &Path) -> OsmatRunnerPrefs {
     let path = base_dir.join(RUNNER_PREFS_FILE);
     let Ok(raw) = fs::read_to_string(&path) else {
         return OsmatRunnerPrefs::default();
     };
-    serde_json::from_str::<OsmatRunnerPrefs>(&raw).unwrap_or_default()
+    serde_json::from_str::<OsmatRunnerPrefs>(strip_utf8_bom(&raw)).unwrap_or_default()
 }
 
 pub fn save_runner_prefs_to(base_dir: &Path, prefs: &OsmatRunnerPrefs) -> bool {
@@ -125,7 +129,7 @@ pub fn save_runner_prefs_to(base_dir: &Path, prefs: &OsmatRunnerPrefs) -> bool {
 
 fn read_json_object(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
     let raw = fs::read_to_string(path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let val: serde_json::Value = serde_json::from_str(strip_utf8_bom(&raw)).ok()?;
     val.as_object().cloned()
 }
 
@@ -134,7 +138,7 @@ fn read_valid_runner_json(
     require_device_id: bool,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     let obj = read_json_object(path)?;
-    if require_device_id && read_non_empty_str(Some(&obj), &["device_id"]).is_none() {
+    if require_device_id && read_non_empty_str(Some(&obj), &["device_id", "deviceId"]).is_none() {
         return None;
     }
     Some(obj)
@@ -273,7 +277,7 @@ pub fn read_candidate_local_web_tokens(osmat_dir: &Path, legacy_dir: &Path) -> V
     let mut tokens = Vec::new();
     for p in order {
         if let Ok(raw) = fs::read_to_string(p) {
-            let trimmed = raw.trim();
+            let trimmed = strip_utf8_bom(&raw).trim();
             if !trimmed.is_empty() && !tokens.iter().any(|t| t == trimmed) {
                 tokens.push(trimmed.to_string());
             }
@@ -376,7 +380,10 @@ pub fn migrate_legacy_config_between(osmat_dir: &Path, legacy_dir: &Path) -> (Ve
             skipped.push(file.to_string());
             continue;
         }
-        match fs::read(&src).and_then(|bytes| write_atomic_bytes(&dst, &bytes)) {
+        match fs::read(&src).and_then(|bytes| {
+            let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            write_atomic_bytes(&dst, clean)
+        }) {
             Ok(()) => {
                 align_mtime_if_newer(&src, &dst);
                 migrated.push(file.to_string());
@@ -387,6 +394,17 @@ pub fn migrate_legacy_config_between(osmat_dir: &Path, legacy_dir: &Path) -> (Ve
     (migrated, skipped)
 }
 
+fn is_legacy_runtime_state_compatible(osmat_dir: &Path, legacy_dir: &Path) -> bool {
+    let osmat_identity = read_valid_runner_json(&osmat_dir.join("identity.json"), true);
+    let Some(osmat_id) = read_non_empty_str(osmat_identity.as_ref(), &["device_id", "deviceId"])
+    else {
+        return true;
+    };
+    let legacy_identity = read_valid_runner_json(&legacy_dir.join("identity.json"), true);
+    let legacy_id = read_non_empty_str(legacy_identity.as_ref(), &["device_id", "deviceId"]);
+    legacy_id.as_deref() == Some(osmat_id.as_str())
+}
+
 /// Extends lossless migration with `local-web.token` and optional one-time `agenthub.db` copy
 /// (safe to copy DB only when no legacy runner process is actively writing its SQLite WAL).
 pub fn migrate_legacy_runtime_state_between(
@@ -395,20 +413,24 @@ pub fn migrate_legacy_runtime_state_between(
     include_db: bool,
 ) -> (Vec<String>, Vec<String>) {
     let (mut migrated, mut skipped) = migrate_legacy_config_between(osmat_dir, legacy_dir);
+    let runtime_compatible = is_legacy_runtime_state_compatible(osmat_dir, legacy_dir);
 
     let token_src = legacy_dir.join(LOCAL_WEB_TOKEN_FILE);
     let token_dst = osmat_dir.join(LOCAL_WEB_TOKEN_FILE);
     if token_src.is_file() && token_src != token_dst {
-        if let Ok(raw) = fs::read_to_string(&token_src) {
-            if !raw.trim().is_empty() {
+        if !runtime_compatible {
+            skipped.push(LOCAL_WEB_TOKEN_FILE.to_string());
+        } else if let Ok(raw) = fs::read_to_string(&token_src) {
+            let clean = strip_utf8_bom(&raw);
+            if !clean.trim().is_empty() {
                 let dst_has_token = fs::read_to_string(&token_dst)
-                    .map(|s| !s.trim().is_empty())
+                    .map(|s| !strip_utf8_bom(&s).trim().is_empty())
                     .unwrap_or(false);
-                if !dst_has_token || is_file_strictly_newer(&token_src, &token_dst) {
-                    if write_atomic_bytes(&token_dst, raw.as_bytes()).is_ok() {
-                        align_mtime_if_newer(&token_src, &token_dst);
-                        migrated.push(LOCAL_WEB_TOKEN_FILE.to_string());
-                    }
+                if (!dst_has_token || is_file_strictly_newer(&token_src, &token_dst))
+                    && write_atomic_bytes(&token_dst, clean.as_bytes()).is_ok()
+                {
+                    align_mtime_if_newer(&token_src, &token_dst);
+                    migrated.push(LOCAL_WEB_TOKEN_FILE.to_string());
                 }
             }
         }
@@ -417,7 +439,11 @@ pub fn migrate_legacy_runtime_state_between(
     if include_db {
         let db_src = legacy_dir.join(RUNNER_DB_FILE);
         let db_dst = osmat_dir.join(RUNNER_DB_FILE);
-        if db_src.is_file() && !db_dst.is_file() {
+        if !runtime_compatible {
+            if db_src.is_file() && db_src != db_dst {
+                skipped.push(RUNNER_DB_FILE.to_string());
+            }
+        } else if db_src.is_file() && !db_dst.is_file() {
             if fs::copy(&db_src, &db_dst).is_ok() {
                 migrated.push(RUNNER_DB_FILE.to_string());
                 for suffix in ["-wal", "-shm"] {

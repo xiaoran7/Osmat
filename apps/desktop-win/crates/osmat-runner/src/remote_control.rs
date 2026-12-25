@@ -2,7 +2,8 @@
 // Osmat Native Runner — Remote Control Host Readiness & Unified Platform Binding Probe (`remote_control.rs`)
 
 use crate::config::{
-    inspect_runner_meta, legacy_agenthub_home_dir, osmat_runner_home_dir, RunnerPublicMeta,
+    inspect_runner_meta, legacy_agenthub_home_dir, osmat_runner_home_dir, strip_utf8_bom,
+    RunnerPublicMeta,
 };
 use osmat_win_driver::collect_system_snapshot;
 use osmat_win_driver::system_telemetry::sanitize_openuu_endpoint_url;
@@ -27,7 +28,7 @@ pub struct OsmatRunnerRemoteControlStatus {
 
 fn read_gateway_sync_hint(runner_dir: &Path) -> Option<String> {
     let raw = fs::read_to_string(runner_dir.join("gateway-sync.json")).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let val: serde_json::Value = serde_json::from_str(strip_utf8_bom(&raw)).ok()?;
     val.get("gatewayUrl")
         .and_then(|v| v.as_str())
         .and_then(|s| sanitize_openuu_endpoint_url(Some(s)))
@@ -83,5 +84,19 @@ mod tests {
         assert_eq!(sanitize_openuu_endpoint_url(Some("https://n1.iroh.link")), None);
         assert_eq!(sanitize_openuu_endpoint_url(Some("https://user:pass@coord.example.com")), None);
         assert_eq!(sanitize_openuu_endpoint_url(Some("file:///C:/Windows")), None);
+    }
+
+    #[test]
+    fn read_gateway_sync_hint_tolerates_utf8_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("gateway-sync.json"),
+            "\u{feff}{\"gatewayUrl\":\"https://coord.example.com/\"}",
+        )
+        .unwrap();
+        assert_eq!(
+            read_gateway_sync_hint(dir.path()).as_deref(),
+            Some("https://coord.example.com")
+        );
     }
 }

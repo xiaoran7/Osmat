@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `osmat-runner` 与服务端在 Windows UTF-8 BOM 文件读取及旧版配置迁移校验上的不一致：`osmat-runner` 统一通过 `strip_utf8_bom` 兼容带 BOM 的 `runner-prefs.json`、`identity.json`、`device.json`、`binding.json`、`local-web.token`、`local-hub-runtime.json`、`gateway-sync.json` 与 Codex `config.toml`（保留 `control_cli.rs` 原始文本乐观并发校验并在 `process_probe.rs` 构造 Bearer 头前过滤非 ASCII/控制字节）；`read_valid_runner_json` 补齐 `device_id`/`deviceId` 一致性，`migrate_legacy_runtime_state_between` 按 `device_id` 兼容守卫 `local-web.token` 与 `agenthub.db`（含 `-wal`/`-shm`）复制并去除迁移写入前导 BOM；服务端 `readPlainJsonFile` 与 `readValidRunnerJson` 统一去除前导 `\uFEFF` 并将 `requireDeviceId` 校验对齐至 `isValidRunnerIdentityFile`（完整 Ed25519 校验），补齐 Rust 与服务端回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
