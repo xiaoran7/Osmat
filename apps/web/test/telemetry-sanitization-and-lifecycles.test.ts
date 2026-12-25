@@ -479,8 +479,8 @@ describe('telemetry sanitization, honest runner state, resume recovery & Windows
   });
 
   it('aborts in-flight snapshot, floor-job, and capture probes on collapse and sanitizes capture outputPath', async () => {
-    expect(sanitizeCaptureOutputName('C:\\Users\\Tanner\\AppData\\Local\\Temp\\osmat-cap-101.png')).toBe('osmat-cap-101.png');
-    expect(sanitizeCaptureOutputName('/Users/tanner/.osmat/captures/window-101.bmp')).toBe('window-101.bmp');
+    expect(sanitizeCaptureOutputName('C:\\Users\\example\\AppData\\Local\\Temp\\osmat-cap-101.png')).toBe('osmat-cap-101.png');
+    expect(sanitizeCaptureOutputName('/Users/example/.osmat/captures/window-101.bmp')).toBe('window-101.bmp');
     expect(sanitizeCaptureOutputName('captures/window-101.bmp')).toBe('window-101.bmp');
     expect(sanitizeCaptureOutputName('C:\\')).toBe('');
     expect(sanitizeCaptureOutputName('..')).toBe('');
@@ -518,7 +518,7 @@ describe('telemetry sanitization, honest runner state, resume recovery & Windows
           width: 1280,
           height: 720,
           bytesWritten: 24576,
-          outputPath: 'C:\\Users\\Tanner\\AppData\\Local\\Temp\\window-101.bmp',
+          outputPath: 'C:\\Users\\example\\AppData\\Local\\Temp\\window-101.bmp',
           foregroundUnchanged: true,
         } satisfies DesktopPrintWindowResult);
       }
@@ -556,7 +556,7 @@ describe('telemetry sanitization, honest runner state, resume recovery & Windows
     tree = renderWinCard(true);
     const html = renderToStaticMarkup(tree);
     expect(html).toContain('window-101.bmp');
-    expect(html).not.toContain('C:\\Users\\Tanner');
+    expect(html).not.toContain('C:\\Users\\example');
     expect(html).not.toContain('AppData');
 
     // Start in-flight floor-job, capture, and snapshot probes, then collapse
