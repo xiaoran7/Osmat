@@ -41,6 +41,7 @@ import {
   requestLocalApiWithTokens,
   systemStatusDirect as readLocalSystemStatusDirect,
 } from './local-runner-readback.js';
+import { LocalReplyDeltaCache } from './local-runner-reply-assembler.js';
 import type { ProductStore } from './product-store.js';
 import {
   getFreshCachedLiveCatalog,
@@ -74,6 +75,7 @@ export class LocalOsmatRunnerDirectClient {
   private inFlightLightSnap: Promise<LocalRunnerLightSnapshot | null> | null = null;
   private forceStatusRefresh = false;
   private readonly receiptBuffer = new LocalCommandReceiptBuffer();
+  private readonly replyDeltaCache = new LocalReplyDeltaCache();
 
   constructor(options: LocalRunnerDirectOptions) {
     this.runnerSidecar = options.runnerSidecar;
@@ -93,12 +95,14 @@ export class LocalOsmatRunnerDirectClient {
     this.invalidateSnapshotCaches();
     this.cachedPathToWsId.clear();
     this.receiptBuffer.clear();
+    this.replyDeltaCache.clear();
   }
 
   public invalidateRunnerStatusCache(): void {
     this.forceStatusRefresh = true;
     (this.runnerSidecar as { invalidateStatusCache?: () => void }).invalidateStatusCache?.();
     this.invalidateSnapshotCaches();
+    this.replyDeltaCache.clear();
   }
 
   private rememberCloudWorkspaceLabels(labels?: Record<string, string> | null): void {
@@ -345,6 +349,7 @@ export class LocalOsmatRunnerDirectClient {
     const result = await readLocalSessionDirect({
       requestLocalApi: this.requestLocalApi.bind(this),
       receiptBuffer: this.receiptBuffer,
+      replyDeltaCache: this.replyDeltaCache,
       port: status.port,
       runnerId: localId,
       hubSessionId,
@@ -422,12 +427,14 @@ export class LocalOsmatRunnerDirectClient {
     const localOnly = mode === true || mode === 'live';
     const gatewayMeta = buildGatewayDegradationMeta(cloudStatus, cloudBody, localOnly, cloudRetryAfterMs);
     const cloudCursor = cloudOk && typeof cloudBody.cursor === 'number' ? cloudBody.cursor : 0;
+    const localCursor = Number.isSafeInteger(live.cursor) && live.cursor >= 0 ? live.cursor : 0;
     return {
       status: 200,
       body: {
         ...(cloudOk ? cloudBody : {}),
         ok: true,
         local_direct: true,
+        local_cursor: localCursor,
         ...(gatewayMeta ?? { cursor: cloudCursor }),
         runners: baseRunners,
         sessions,

@@ -147,11 +147,13 @@ interface PcSessionState {
   status?: string;
   state?: string;
   code?: string;
+  hasMore?: boolean;
 }
 
 function isPriorityPcSession(session: PcSessionState): boolean {
   return (Boolean(session.commandId) && isUnresolvedCommandStatus(session.status)) ||
-    session.state?.toLowerCase() === 'running';
+    session.state?.toLowerCase() === 'running' ||
+    session.hasMore === true;
 }
 
 function selectRetainedPcSessions(all: PcSessionState[], cap = MAX_RETAINED_PC_SESSIONS): PcSessionState[] {
@@ -191,6 +193,7 @@ function pcSessionNotes(branch: SessionTreeEntry[]) {
     const isReset = data.reset === true;
     const cursor = prev && !isReset ? Math.max(prev.cursor, data.cursor) : data.cursor;
     const isLocal = data.local === true;
+    const hasMore = data.has_more === true ? true : undefined;
     const incomingCommandId = typeof data.commandId === 'string' && data.commandId.trim() ? data.commandId.trim() : undefined;
     const incomingStatus = typeof data.status === 'string' && data.status.trim() ? data.status.trim() : undefined;
     const incomingState = typeof data.state === 'string' && data.state.trim() ? data.state.trim() : undefined;
@@ -199,15 +202,11 @@ function pcSessionNotes(branch: SessionTreeEntry[]) {
     let commandId: string | undefined;
     let status: string | undefined;
     let code: string | undefined;
-    if (isLocal) {
-      commandId = undefined;
-      status = incomingStatus;
-      code = incomingCode;
-    } else if (incomingCommandId) {
-      commandId = incomingCommandId;
+    if (incomingCommandId) {
       const sameCmd = prev?.commandId === incomingCommandId;
       status = incomingStatus ?? (sameCmd ? prev?.status : undefined);
       code = incomingCode ?? (sameCmd && !incomingStatus ? prev?.code : undefined);
+      commandId = isLocal && !isUnresolvedCommandStatus(status) ? undefined : incomingCommandId;
     } else if (incomingStatus && !isUnresolvedCommandStatus(incomingStatus)) {
       commandId = undefined;
       status = incomingStatus;
@@ -231,10 +230,11 @@ function pcSessionNotes(branch: SessionTreeEntry[]) {
       status,
       state: incomingState ?? prev?.state,
       code,
+      hasMore,
     });
   }
-  return selectRetainedPcSessions(Array.from(sessions.values())).reverse().map(({ runnerId, hubSessionId, cursor, commandId, status, state, code }) =>
-    `pc_control read_session: ${JSON.stringify({ runnerId, hubSessionId, commandId, after: cursor, status, state, code })}`,
+  return selectRetainedPcSessions(Array.from(sessions.values())).reverse().map(({ runnerId, hubSessionId, cursor, commandId, status, state, code, hasMore }) =>
+    `pc_control read_session: ${JSON.stringify({ runnerId, hubSessionId, commandId, after: cursor, status, state, code, ...(hasMore ? { has_more: true } : {}) })}`,
   );
 }
 
