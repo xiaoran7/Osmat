@@ -88,6 +88,11 @@ vi.mock('react', async (importOriginal) => {
       const idx = h.cursor++;
       h.pendingEffects.push({ index: idx, create, deps });
     },
+    useId() {
+      const h = activeHarness;
+      if (!h) return actual.useId();
+      return `:r-${h.cursor++}:`;
+    },
   };
 });
 
