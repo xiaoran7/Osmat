@@ -19,6 +19,7 @@ import {
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
+import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
 import { useComposerPopoverFocus, useComposerPopoverStyle } from './ComposerModelPopover';
 import {
@@ -90,6 +91,7 @@ export function ComposerRemoteTargetPicker({
     if (allRunners.length === 0) return null;
     return allRunners.find((r) => r.id === pickedRunnerId) ?? allRunners[0] ?? null;
   }, [allRunners, pickedRunnerId]);
+  const imeGuard = useImeCompositionGuard({ scopeKey: activeRunner?.id ?? null });
 
   const shouldExcludeOsmat = useCallback(
     (runner: RemoteRunnerInfo | null | undefined) => !isMobileHost && Boolean(runner?.localDirect),
@@ -314,7 +316,13 @@ export function ComposerRemoteTargetPicker({
           <input
             type="search"
             value={wsSearch}
+            {...imeGuard.inputProps}
             onChange={(e) => setWsSearch(e.target.value)}
+            onKeyDown={(e) => {
+              if (imeGuard.isComposingKeyEvent(e)) {
+                e.stopPropagation?.();
+              }
+            }}
             placeholder={isEn ? 'Filter folders…' : '筛选工作目录…'}
             aria-label={isEn ? 'Filter workstation folders' : '筛选工作站目录'}
           />

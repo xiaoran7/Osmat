@@ -6,7 +6,7 @@ import { killProcessTreeSafe } from './process-tree.js';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
-import { lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import type {
   WorkspaceEditInput, WorkspaceEditResult, WorkspaceFileEntry,
@@ -216,9 +216,21 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
       }
       writeTarget = realTarget;
     }
+    let existingMode: number | undefined;
+    if (process.platform !== 'win32') {
+      try {
+        existingMode = (await stat(writeTarget)).mode & 0o777;
+      } catch (err) {
+        const code = typeof err === 'object' && err !== null && 'code' in err ? (err as { code?: unknown }).code : undefined;
+        if (code !== 'ENOENT') throw err;
+      }
+    }
     const tmpPath = `${writeTarget}.osmat-${randomUUID().slice(0, 8)}.tmp`;
     try {
       await writeFile(tmpPath, rawContent, { encoding: 'utf8', signal });
+      if (existingMode !== undefined) {
+        await chmod(tmpPath, existingMode);
+      }
       signal?.throwIfAborted();
       await rename(tmpPath, writeTarget);
     } catch (err) {

@@ -170,6 +170,55 @@ fn align_mtime_if_newer(src: &Path, dst: &Path) {
     }
 }
 
+/// Redacts embedded `user:pass@` credentials, `?query`, and `#fragment` from diagnostic
+/// endpoint URLs while rejecting ASCII control characters and internal whitespace.
+pub fn redact_diagnostic_endpoint_url(raw: &str) -> Option<String> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let no_qf = trimmed.split(&['?', '#'][..]).next().unwrap_or(trimmed);
+    let (scheme, rest) = no_qf.split_once("://")?;
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "https" | "http" | "wss" | "ws"
+    ) {
+        return None;
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    if host_port.is_empty() || host_port.contains('\\') || host_port.contains('@') {
+        return None;
+    }
+    if let Some(inner) = host_port.strip_prefix('[') {
+        let (host, after) = inner.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        if !after.is_empty() {
+            let port_str = after.strip_prefix(':')?;
+            if port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+                return None;
+            }
+        }
+    } else if let Some((host, port_str)) = host_port.split_once(':') {
+        if host.is_empty() || port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+            return None;
+        }
+    }
+    let clean_path = path.trim_end_matches('/');
+    Some(format!("{scheme}://{host_port}{clean_path}"))
+}
+
 fn read_non_empty_str(
     map: Option<&serde_json::Map<String, serde_json::Value>>,
     keys: &[&str],
@@ -326,8 +375,12 @@ pub fn inspect_runner_meta(osmat_dir: &Path, legacy_dir: &Path) -> RunnerPublicM
     let device_id = read_non_empty_str(identity.as_ref(), &["device_id", "deviceId"]);
     let device_name = read_non_empty_str(device.as_ref(), &["device_name", "name", "deviceName"]);
     let bound_gateway =
-        read_non_empty_str(binding.as_ref(), &["gateway", "server", "gateway_url", "gatewayUrl"]);
-    let preferred_gateways = read_string_array(binding.as_ref(), "preferred_gateways");
+        read_non_empty_str(binding.as_ref(), &["gateway", "server", "gateway_url", "gatewayUrl"])
+            .and_then(|s| redact_diagnostic_endpoint_url(&s));
+    let preferred_gateways = read_string_array(binding.as_ref(), "preferred_gateways")
+        .into_iter()
+        .filter_map(|s| redact_diagnostic_endpoint_url(&s))
+        .collect();
     let unified_home_active = has_valid_runner_identity(osmat_dir);
 
     RunnerPublicMeta {

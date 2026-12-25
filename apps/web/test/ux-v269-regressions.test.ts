@@ -77,6 +77,15 @@ describe('Osmat v2.6.9 UX, Markdown, Thinking Merge & IME Workspace Sheet regres
       item: { id: 'remote', kind: 'assistant', text: 'Result' }, agent: 'codex', runnerLabel: 'PC', durationMs: 2000, showFooterActions: true,
     }));
     expect(remote).toMatch(/Result[\s\S]*<footer[\s\S]*用时 2s/);
+    const remoteUser = renderToStaticMarkup(createElement(AgentHubMessageCard, {
+      item: { id: 'remote-u1', kind: 'user', text: 'bro你好' }, agent: 'codex', runnerLabel: 'PC', isMobile: true,
+    }));
+    const ahUserBubbleMatch = /<div class="ah-user-bubble">([\s\S]*?)<\/div>/.exec(remoteUser);
+    expect(ahUserBubbleMatch).not.toBeNull();
+    expect(ahUserBubbleMatch![1]).toContain('bro你好');
+    expect(ahUserBubbleMatch![1]).not.toContain('msg-action-row');
+    expect(remoteUser).toContain('msg-action-row is-align-end');
+    expect(remoteUser).toContain('aria-label="更多消息操作"');
   });
 
   it('breaks paths between directories while retaining the exact searchable text', () => {

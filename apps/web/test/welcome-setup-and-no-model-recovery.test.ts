@@ -6,12 +6,15 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+import { OsmatRemoteTimeline } from '../src/components/OsmatRemoteTimeline';
 import { OsmatWelcome } from '../src/components/OsmatWelcome';
 import { I18nProvider, MESSAGES } from '../src/i18n/messages';
 import {
   createRunStreamEventProcessor,
   isMissingModelErrorText,
 } from '../src/state/productRunStreamProcessor';
+import { DEFAULT_UI_PREFS } from '../src/state/uiPreferences';
+import type { SessionTreeEntry } from '@osmat/protocol';
 import type { ConnectionRuntimeMode, OsmatProductStore } from '../src/types/product';
 
 describe('Welcome setup banner and no_model error recovery', () => {
@@ -121,5 +124,196 @@ describe('Welcome setup banner and no_model error recovery', () => {
     const otherRes = runCase('zh', { type: 'run_error', sessionId: 's1', turn: 1, message: 'Upstream timeout' });
     expect(otherRes.pushToast).toHaveBeenCalledWith('执行未完成：Upstream timeout');
     expect(isMissingModelErrorText(otherRes.entries.at(-1)?.content ?? '')).toBe(false);
+    expect(otherRes.entries.at(-1)?.isError).toBe(true);
+    expect(otherRes.entries.at(-1)?.errorCode).toBe('timeout_network');
+  });
+
+  it('localizes classified run_error in en/zh, preserves partial streamed text, and ignores manual aborts', () => {
+    const prevWindow = globalThis.window;
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      writable: true,
+      value: {
+        requestAnimationFrame: (cb: () => void) => { cb(); return 1; },
+        cancelAnimationFrame: () => {},
+      },
+    });
+    try {
+      const runSequence = (
+        locale: 'zh' | 'en',
+        events: Array<
+          | { type: 'text_delta'; sessionId: string; turn: number; delta: string }
+          | { type: 'run_error'; sessionId: string; turn: number; message: string; code?: string; aborted?: boolean }
+        >,
+      ) => {
+        const pushToast = vi.fn();
+        const onOpenModelSettings = vi.fn();
+        const setLastRunAborted = vi.fn();
+        let sessions: OsmatProductStore['sessions'] = [
+          { sessionId: 's1', title: 'New', entries: [], todos: [] } as unknown as OsmatProductStore['sessions'][number],
+        ];
+        const processor = createRunStreamEventProcessor(
+          {
+            liveEntriesRef: { current: [] },
+            sessionsRef: { current: sessions },
+            streamingRunRef: { current: null },
+            runEpochRef: { current: 1 },
+            manualAbortedRef: { current: false },
+            deletedSessionIdsRef: { current: new Set() },
+            setSessions: (updater) => {
+              sessions = typeof updater === 'function' ? updater(sessions) : updater;
+            },
+            setStreamingRun: vi.fn(),
+            setLastRunAborted,
+            setCheckpoints: vi.fn(),
+            setCompiledPrompt: vi.fn(),
+            setPendingApprovals: vi.fn(),
+            pushToast,
+            onOpenModelSettings,
+            getLocale: () => locale,
+          },
+          { sid: 's1', initialRunId: 'r1', myEpoch: 1, initialModel: 'm1', initialMode: 'pi-sovereign', initialEntries: [] },
+        );
+        for (const ev of events) processor.handleEvent(ev);
+        processor.finalizeTail();
+        return { pushToast, onOpenModelSettings, setLastRunAborted, entries: sessions[0]?.entries ?? [] };
+      };
+
+      // English auth error attaches Model Settings toast action and flags entry
+      const enAuth = runSequence('en', [
+        { type: 'run_error', sessionId: 's1', turn: 1, code: 'auth', message: 'HTTP 401 Unauthorized' },
+      ]);
+      expect(enAuth.pushToast).toHaveBeenCalledWith(
+        `${MESSAGES.en.runErrorToastPrefix}HTTP 401 Unauthorized`,
+        MESSAGES.en.openModelSettingsAction,
+        enAuth.onOpenModelSettings,
+      );
+      expect(enAuth.entries.at(-1)?.content).toBe(`${MESSAGES.en.runErrorMessagePrefix}HTTP 401 Unauthorized`);
+      expect(enAuth.entries.at(-1)?.isError).toBe(true);
+      expect(enAuth.entries.at(-1)?.errorCode).toBe('auth');
+
+      // Partial streamed text before error remains intact while entry is marked isError + errorCode
+      const partial = runSequence('zh', [
+        { type: 'text_delta', sessionId: 's1', turn: 1, delta: 'Partial answer before drop' },
+        { type: 'run_error', sessionId: 's1', turn: 1, message: 'HTTP 429 Too Many Requests' },
+      ]);
+      expect(partial.entries.at(-1)?.content).toBe('Partial answer before drop');
+      expect(partial.entries.at(-1)?.isError).toBe(true);
+      expect(partial.entries.at(-1)?.errorCode).toBe('rate_limit');
+
+      // Manual abort must not mark entry as error or emit error toast
+      const aborted = runSequence('en', [
+        { type: 'text_delta', sessionId: 's1', turn: 1, delta: 'Stopped mid-way' },
+        { type: 'run_error', sessionId: 's1', turn: 1, message: 'Aborted by user', aborted: true },
+      ]);
+      expect(aborted.setLastRunAborted).toHaveBeenCalledWith(true);
+      expect(aborted.pushToast).not.toHaveBeenCalled();
+      expect(aborted.entries.at(-1)?.isError).toBeUndefined();
+      expect(aborted.entries.at(-1)?.errorCode).toBeUndefined();
+    } finally {
+      Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: prevWindow });
+    }
+  });
+
+  it('renders localized inline diagnosis, Retry, and conditional Model Settings in OsmatRemoteTimeline', () => {
+    const renderTimeline = (opts: {
+      locale: 'zh' | 'en';
+      entries: SessionTreeEntry[];
+      streaming?: boolean;
+    }) => {
+      const store = {
+        activeSession: {
+          sessionId: 's1',
+          title: 'Error Recovery Test',
+          modelId: 'm1',
+          activeLeafId: opts.entries.at(-1)?.id ?? null,
+          entries: opts.entries,
+          todos: [],
+        },
+        models: [{ id: 'm1', displayName: 'Test Model' }],
+        streamingRun: opts.streaming ? { sessionId: 'other', runId: 'r-other', todos: [], activeTools: [] } : null,
+        sessionHistory: 'ready',
+        findInChatOpen: false,
+        findInChatQuery: '',
+        searchJumpTarget: null,
+        clearSearchJumpTarget: () => {},
+        addQuote: () => {},
+        sendPrompt: async () => {},
+        selectSession: () => {},
+        setFindInChatOpen: () => {},
+        setFindInChatQuery: () => {},
+        regenerateFromEntry: vi.fn(),
+        retryLastTurn: vi.fn(),
+      } as unknown as OsmatProductStore;
+
+      return renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: opts.locale, setLocale: () => {} },
+          createElement(OsmatRemoteTimeline, {
+            store,
+            isMobile: false,
+            chatPrefs: DEFAULT_UI_PREFS.chat,
+            onOpenModelSettings: vi.fn(),
+          }),
+        ),
+      );
+    };
+
+    const userEntry: SessionTreeEntry = {
+      id: 'u1', parentId: null, timestamp: '2026-12-25T00:00:00Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'Hello',
+    };
+
+    // Auth failure in English: diagnosis + Retry + Model Settings
+    const authHtml = renderTimeline({
+      locale: 'en',
+      entries: [
+        userEntry,
+        { id: 'a1', parentId: 'u1', timestamp: '2026-12-25T00:00:01Z', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Run encountered an error: HTTP 401 Unauthorized', isError: true, errorCode: 'auth' },
+      ],
+    });
+    expect(authHtml).toContain('run-error-recovery');
+    expect(authHtml).toContain('data-error-code="auth"');
+    expect(authHtml).toContain(MESSAGES.en.runErrorDiagnosis.auth.label);
+    expect(authHtml).toContain(MESSAGES.en.runErrorDiagnosis.auth.hint);
+    expect(authHtml).toContain(MESSAGES.en.runErrorRetryAction);
+    expect(authHtml).toContain(MESSAGES.en.openModelSettingsAction);
+
+    // Timeout failure in Chinese: diagnosis + Retry, NO Model Settings; disabled when streaming
+    const timeoutHtml = renderTimeline({
+      locale: 'zh',
+      streaming: true,
+      entries: [
+        userEntry,
+        { id: 'a2', parentId: 'u1', timestamp: '2026-12-25T00:00:01Z', kind: 'assistant', harnessMode: 'pi-sovereign', content: '执行遇到问题：Upstream timeout', isError: true, errorCode: 'timeout_network' },
+      ],
+    });
+    expect(timeoutHtml).toContain('data-error-code="timeout_network"');
+    expect(timeoutHtml).toContain(MESSAGES.zh.runErrorDiagnosis.timeout_network.label);
+    expect(timeoutHtml).toContain(MESSAGES.zh.runErrorRetryAction);
+    expect(timeoutHtml).not.toContain(MESSAGES.zh.openModelSettingsAction);
+    expect(timeoutHtml).toContain('disabled=""');
+
+    // Legacy persisted failed entry without errorCode falls back to classifyRunError({ message })
+    const legacyHtml = renderTimeline({
+      locale: 'zh',
+      entries: [
+        userEntry,
+        { id: 'a3', parentId: 'u1', timestamp: '2026-12-25T00:00:01Z', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'HTTP 429 Too Many Requests', toolStatus: 'failed' },
+      ],
+    });
+    expect(legacyHtml).toContain('data-error-code="rate_limit"');
+    expect(legacyHtml).toContain(MESSAGES.zh.runErrorDiagnosis.rate_limit.label);
+    expect(legacyHtml).toContain(MESSAGES.zh.openModelSettingsAction);
+
+    // Normal assistant reply must not show error recovery block
+    const normalHtml = renderTimeline({
+      locale: 'en',
+      entries: [
+        userEntry,
+        { id: 'a4', parentId: 'u1', timestamp: '2026-12-25T00:00:01Z', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'All good.' },
+      ],
+    });
+    expect(normalHtml).not.toContain('run-error-recovery');
   });
 });

@@ -11,6 +11,7 @@ import { analyzeTaskPrompt, buildHarnessToolSchemas, routeTaskAndModel } from '@
 import { DEFAULT_DIY_PROFILE, classifyMagpieModel } from '@osmat/plugins';
 import type { CompiledPromptToolDescriptor, SkillCategory, SkillDocument } from '@osmat/protocol';
 import { WorkspaceMemoryPanel } from './WorkspaceMemoryPanel';
+import { CommandsHubTab } from './CommandsHubTab';
 import { useI18n } from '../i18n/messages';
 import { loadSkillForEdit, updateProductSession } from '../state/productApiClient';
 import type { OsmatProductStore } from '../types/product';
@@ -26,7 +27,7 @@ import {
 import { SkillInstallPanel } from './SkillInstallPanel';
 import { ModernSwitch, ZeroShiftTabs, registerOverlayBackHandler, type TabSpec } from './Primitives';
 
-type HubTabId = 'skills' | 'tools' | 'memory';
+type HubTabId = 'skills' | 'commands' | 'tools' | 'memory';
 
 const FALLBACK_TOOL_DESCRIPTIONS = {
   glob_files: '按路径模式快速查找工作区内的匹配文件',
@@ -300,9 +301,10 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   );
   const tabs = useMemo<ReadonlyArray<TabSpec<HubTabId>>>(() => [
     { id: 'skills', label: isEn ? 'Skills' : '技能库', badge: `${visibleSkills.filter((s) => s.enabled).length}` },
+    { id: 'commands', label: isEn ? 'Commands' : '命令', badge: `${store.commands?.length ?? 0}` },
     { id: 'tools', label: isEn ? 'Tools' : '工具范围' },
     ...(store.connectionMode === 'server-hub' || isAndroidStandalone ? [{ id: 'memory' as const, label: isEn ? 'Memory' : '记忆' }] : []),
-  ], [isEn, visibleSkills, store.connectionMode, isAndroidStandalone]);
+  ], [isEn, visibleSkills, store.commands, store.connectionMode, isAndroidStandalone]);
 
   return (
     <div className="product-subpage-inner">
@@ -321,6 +323,9 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
           minHeight={420}
         >
           {(tab) => {
+            if (tab === 'commands') {
+              return activeTab === tab ? <CommandsHubTab store={store} isEn={isEn} /> : null;
+            }
             if (tab === 'memory') {
               const root = isAndroidStandalone ? '' : store.activeSession?.workspacePath || store.selectedWorkspacePath || '';
               return activeTab === tab
