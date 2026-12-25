@@ -145,6 +145,57 @@ export async function readResponseTextWithSignal(response: Response, signal: Abo
   });
 }
 
+export async function readFirstStreamChunkWithSignal(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+): Promise<{ reader: ReadableStreamDefaultReader<Uint8Array>; firstChunk: Uint8Array } | null> {
+  const abortError = (): Error =>
+    signal.reason instanceof Error ? signal.reason : new DOMException('Request aborted', 'AbortError');
+  if (signal.aborted) {
+    void body.cancel().catch(() => undefined);
+    throw abortError();
+  }
+  const reader = body.getReader();
+  while (true) {
+    const result = await new Promise<Awaited<ReturnType<typeof reader.read>>>((resolve, reject) => {
+      let settled = false;
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        void reader.cancel().catch(() => undefined);
+        reject(abortError());
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      reader.read().then(
+        (chunk) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          resolve(chunk);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          void reader.cancel().catch(() => undefined);
+          reject(err);
+        },
+      );
+    });
+    if (signal.aborted) {
+      void reader.cancel().catch(() => undefined);
+      throw abortError();
+    }
+    if (result.done) {
+      reader.releaseLock();
+      return null;
+    }
+    if (result.value && result.value.byteLength > 0) {
+      return { reader, firstChunk: result.value };
+    }
+  }
+}
+
 export function isRetryableBodyError(err: unknown, routeAborted: boolean): boolean {
   if (routeAborted || describeGatewayFetchError(err).retryable) return true;
   const rec = err as { code?: unknown; message?: unknown } | null;

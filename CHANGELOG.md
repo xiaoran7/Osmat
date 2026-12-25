@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `AgentHubGatewayClient`（`apps/server/src/agenthub-client.ts`、`apps/server/src/agenthub-client-helpers.ts`）在 Tailnet SSE 响应头后卡死/空 EOF、流中意外断连未冷却以及冷启动并发 GET 未单飞探活的问题：新增 `readFirstStreamChunkWithSignal` 并在 Tailnet SSE 2xx 响应上等待首个非空分片（`TAILNET_SSE_FIRST_BYTE_MS = 2000ms`）后再向客户端冲刷 HTTP 200 并标记路由健康，首字节超时、空 EOF 或可重试读错时取消上游体、冷却 Tailnet 60s 并无缝切换至公网网关；在 `proxySseStream` 捕获 Tailnet 流中可重试读错（非客户端主动断开）并触发冷却，避免重连持续撞击故障路由；抽离 `verifiedRoutes` 与共享门控辅助函数 `tryAcquireTailnetRoute`/`markTailnetHealthy`/`markTailnetCooldown`，将冷态与冷却到期后的 Tailnet GET 探活收敛为单飞（同批并发 GET/POST 直走公网，保持冷态无探活时的既有非 GET 行为、401/403/3xx 不绕行与非幂等写零重放），并补充回归测试（`apps/server/test/agenthub-gateway-recovery.test.ts`）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
