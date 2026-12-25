@@ -296,9 +296,6 @@ internal class AndroidCrossDevicePcClient(
         return ResolvedRunnerTarget(targetRunner, hello, hostGen, cursor) to null
     }
 
-    private fun isIndeterminateStatus(status: Int): Boolean =
-        status >= 500 || status == 408 || status == 429 || status == 499
-
     private fun submitRunnerCommand(
         runnerId: String,
         encodedRunnerId: String,
@@ -488,6 +485,9 @@ internal class AndroidCrossDevicePcClient(
         var publicRelay = ""
         var hostRunning = false
         var source = "manual"
+        var errorStatus: Int? = null
+        var errorCode: String? = null
+        var errorMessage: String? = null
 
         fun ingestUrl(raw: String?, isRelay: Boolean, expectedTailnet: Boolean? = null) {
             val sanitized = CrossDeviceUrlSanitizer.sanitizeUrl(raw, isRelay) ?: return
@@ -522,7 +522,7 @@ internal class AndroidCrossDevicePcClient(
                     ingestUrl(obj["relay_url"].asStringOrNull() ?: obj["relayUrl"].asStringOrNull(), isRelay = true)
                     hostRunning = obj["host_running"].asBooleanOrNull() != false
                 }
-            } else {
+            } else if (rcRes.status in REMOTE_CONTROL_FALLBACK_STATUSES) {
                 val sysRes = agentHubClient.proxyJson(
                     "GET", "/v3/remote/runners/$encoded/system", null,
                     isCancelled = isCancelled,
@@ -544,6 +544,14 @@ internal class AndroidCrossDevicePcClient(
                         }
                     }
                 }
+            } else {
+                val errObj = json.parseObjectOrNull(rcRes.bodyJson)
+                errorStatus = rcRes.status
+                errorCode = errObj?.get("code").asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: errObj?.get("error").asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: "HTTP_${rcRes.status}"
+                errorMessage = errObj?.get("message").asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: "Remote control session request failed (HTTP ${rcRes.status})."
             }
         }
 
@@ -560,6 +568,11 @@ internal class AndroidCrossDevicePcClient(
             put("publicRelayUrl", publicRelay)
             put("hostRunning", hostRunning)
             put("requiresPin", true)
+            if (errorStatus != null) {
+                put("status", errorStatus)
+                put("code", errorCode.orEmpty())
+                put("message", errorMessage.orEmpty())
+            }
         }
     }
 
@@ -646,7 +659,11 @@ internal class AndroidCrossDevicePcClient(
         },
     )
 
-    companion object {
+    internal companion object {
         private const val MAX_ERROR_PAYLOAD_CHARS = 12_000
+        private val REMOTE_CONTROL_FALLBACK_STATUSES = setOf(404, 405, 501)
+
+        internal fun isIndeterminateStatus(status: Int): Boolean =
+            status < 100 || status >= 500 || status == 408 || status == 429 || status == 499
     }
 }

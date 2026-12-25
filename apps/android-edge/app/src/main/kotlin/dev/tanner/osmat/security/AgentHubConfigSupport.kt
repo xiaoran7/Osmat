@@ -43,13 +43,13 @@ internal object AgentHubConfigSupport {
         val originChanged = baseUrl != null && prevUrl.isNotEmpty() && !HttpOriginGuard.isSameOrigin(prevUrl, baseUrl.trim())
         val effToken = token?.takeUnless { LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
         val effCookie = cookie?.takeUnless { LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
-        val effCf = cfClientSecret?.takeUnless { LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
         val trimmedCfId = cfClientId?.trim()
+        val effCf = cfClientSecret?.takeUnless { LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
         val shouldClearAuth = clearAuth || (originChanged && effToken.isNullOrBlank() && effCookie.isNullOrBlank())
         val shouldClearCf = clearCfSecret || (originChanged && effCf.isNullOrBlank())
-        val shouldRemoveCfId = originChanged ||
-            (clearCfSecret && trimmedCfId.isNullOrEmpty()) ||
-            (cfClientId != null && trimmedCfId.isNullOrEmpty())
+        val shouldClearCfId = clearCfSecret ||
+            (originChanged && trimmedCfId.isNullOrEmpty()) ||
+            (trimmedCfId != null && trimmedCfId.isEmpty())
 
         // Clear stale credentials BEFORE writing the new base URL or replacement credentials.
         if (shouldClearAuth) {
@@ -62,11 +62,11 @@ internal object AgentHubConfigSupport {
             removeSecret(KEY_TOKEN)
             if (originChanged) removeSecret(KEY_COOKIE)
         }
-        if (shouldRemoveCfId) {
-            removeSecret(KEY_CF_ID)
-        }
         if (shouldClearCf || (originChanged && !effCf.isNullOrBlank())) {
             removeSecret(KEY_CF_SECRET)
+        }
+        if (shouldClearCfId || (originChanged && !trimmedCfId.isNullOrEmpty())) {
+            removeSecret(KEY_CF_ID)
         }
 
         baseUrl?.let { putSecret(KEY_BASE_URL, it.trim()) }
@@ -74,7 +74,7 @@ internal object AgentHubConfigSupport {
             if (!effToken.isNullOrBlank()) putSecret(KEY_TOKEN, effToken.trim())
             else if (!effCookie.isNullOrBlank()) putSecret(KEY_COOKIE, effCookie.trim())
         }
-        if (!trimmedCfId.isNullOrEmpty()) {
+        if (!shouldClearCfId && !trimmedCfId.isNullOrEmpty()) {
             putSecret(KEY_CF_ID, trimmedCfId)
         }
         if (!shouldClearCf && !effCf.isNullOrBlank()) {
