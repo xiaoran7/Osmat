@@ -571,8 +571,9 @@ export class OsmatAcpServer {
         harnessMode: decision.resolvedMode,
         modelId: model.id,
       });
-      session.context.refreshDiskSkills();
-      const refreshed = session.context.refreshWorkspaceContext();
+      session.memoryStore = session.context.reloadMemoryFromDisk();
+      session.context.refreshDiskSkills(prep.workspace.rootDir);
+      const refreshed = session.context.refreshWorkspaceContext(prep.workspace.rootDir);
       const hostHandlers = createServerHostToolHandlers({
         shellError: prep.shellError,
         workspace: prep.workspace,
@@ -580,7 +581,7 @@ export class OsmatAcpServer {
         sessionId: session.sessionId,
         sessionCwds: this.sessionCwds,
         signal: abort.signal,
-        onMemoryMutated: () => { session.context.persistMemoryFiles(); },
+        onMemoryMutated: (_state, target) => { session.context.persistMemoryFiles(target); },
         onSkillMutated: () => { session.context.persistSkills(); },
       });
 
@@ -665,7 +666,7 @@ export class OsmatAcpServer {
                 toolCallId: ev.toolCallId,
                 toolName: ev.toolName,
                 status: 'in_progress',
-                content: [{ type: 'content', content: { type: 'text', text: ev.delta } }],
+                content: [{ type: 'content', content: { type: 'text', text: formatToolContentForAcp(ev.toolName, ev.delta) } }],
               });
             }
           } else if (ev.type === 'tool_end') {
