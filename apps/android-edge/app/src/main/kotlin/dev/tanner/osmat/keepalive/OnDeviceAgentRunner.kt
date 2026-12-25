@@ -160,6 +160,17 @@ class OnDeviceAgentRunner(
         )
         val conversation = rehydrated.messages
         val usedToolCallIds = rehydrated.usedToolCallIds
+        val remotePcResultAccounts = HashMap<String, AgentHubAccountScope?>()
+        fun sanitizeLiveConversation(): List<PhoneDirectWireClient.AgentMessage> {
+            val sanitized = OnDeviceAgentHelpers.sanitizeConversationForAccount(
+                conversation,
+                activeAgentHubAccount(),
+                remotePcResultAccounts,
+            )
+            conversation.clear()
+            conversation.addAll(sanitized)
+            return sanitized
+        }
         var currentTodos: JsonArray = existingSession?.todos?.takeIf { it.isNotEmpty() }
             ?.let(OnDeviceAgentHelpers::toTodoJsonArray) ?: JsonArray(emptyList())
 
@@ -193,6 +204,7 @@ class OnDeviceAgentRunner(
         var systemPrompt = buildPrompt()
         var checkpointNumber = 0
         fun checkpoint(trigger: String, note: String, keep: Int, foldOnly: Boolean = false): OnDeviceAgentHelpers.CompactionOutcome {
+            sanitizeLiveConversation()
             val accountScope = activeAgentHubAccount()
             val snapshot = sessionContext(
                 configStore.getSession(params.sessionId)?.messages.orEmpty() + pendingPersist,
@@ -319,7 +331,7 @@ class OnDeviceAgentRunner(
                 fun invokeTurn(): PhoneDirectWireClient.AgentWireOutcome = wireClient.streamAgentTurn(
                     request = PhoneDirectWireClient.AgentWireRequest(
                         baseUrl = resolvedBaseUrl, apiKey = resolvedApiKey, modelId = resolvedModel,
-                        systemPrompt = systemPrompt, messages = conversation.toList(), tools = contextTools.active.toList(),
+                        systemPrompt = systemPrompt, messages = sanitizeLiveConversation(), tools = contextTools.active.toList(),
                         protocol = resolvedProtocol, sessionId = params.sessionId, extraHeaders = mpExtraHeaders,
                         reasoningEffort = params.effort, thinkingBudgetTokens = thinkingBudget,
                         isCancelled = runControl?.isCancelled, onAbortableConnection = runControl?.onAbortableConnection,
@@ -493,6 +505,7 @@ class OnDeviceAgentRunner(
 
                     val (cleanedForModel, screenshotAttachment) = OnDeviceAgentHelpers.extractScreenshotAttachment(toolOutputJson, call.name)
                     if (pcAccountChanged) {
+                        remotePcResultAccounts[call.id] = null
                         conversation.add(
                             PhoneDirectWireClient.AgentMessage.ToolResult(
                                 toolCallId = call.id,
@@ -502,6 +515,7 @@ class OnDeviceAgentRunner(
                             ),
                         )
                     } else {
+                        if (isRemotePcCall) remotePcResultAccounts[call.id] = pcAccountBefore
                         if (screenshotAttachment != null && !capturedScreen) {
                             OnDeviceAgentHelpers.clearPriorToolImages(conversation)
                             capturedScreen = true

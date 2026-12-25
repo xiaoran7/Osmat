@@ -37,6 +37,7 @@ internal object OnDeviceAgentHelpers {
     const val MAX_SINGLE_IMAGE_B64_CHARS = 7 * 1024 * 1024
     private const val FOLD_TOOL_RESULT_CHAR_THRESHOLD = 240
     private const val CHECKPOINT_HEADER = "[Context Checkpoint Summary]\n"
+    private const val PC_SESSION_CHECKPOINT_LINE_PREFIX = "pc_control read_session: "
     private val WHITESPACE_RE = Regex("\\s+")
     private val GENERIC_CALL_ID_RE = Regex("^(?:call|toolu|fc|gemini_call|c)[_-]?\\d+$", RegexOption.IGNORE_CASE)
 
@@ -236,6 +237,80 @@ internal object OnDeviceAgentHelpers {
         return RehydratedHistory(out, usedIds)
     }
 
+    fun sanitizeConversationForAccount(
+        messages: List<PhoneDirectWireClient.AgentMessage>,
+        activeAccount: AgentHubAccountScope?,
+        toolResultAccounts: Map<String, AgentHubAccountScope?> = emptyMap(),
+    ): List<PhoneDirectWireClient.AgentMessage> {
+        if (activeAccount == null) return messages.toList()
+        val toolCallNames = HashMap<String, String>()
+        val out = ArrayList<PhoneDirectWireClient.AgentMessage>(messages.size)
+        for (msg in messages) {
+            when (msg) {
+                is PhoneDirectWireClient.AgentMessage.Assistant -> {
+                    for (tc in msg.toolCalls) {
+                        if (tc.id.isNotBlank() && tc.name.isNotBlank()) toolCallNames[tc.id] = tc.name
+                    }
+                    out.add(msg)
+                }
+                is PhoneDirectWireClient.AgentMessage.ToolResult -> {
+                    val resolvedName = msg.toolName.ifBlank { toolCallNames[msg.toolCallId].orEmpty() }
+                    if (!PcSessionContextSupport.isRemotePcToolName(resolvedName)) {
+                        out.add(msg)
+                    } else {
+                        val visible = when {
+                            !activeAccount.isConfigured -> false
+                            toolResultAccounts.containsKey(msg.toolCallId) -> {
+                                val owner = toolResultAccounts[msg.toolCallId]
+                                owner != null && owner.isConfigured && owner == activeAccount
+                            }
+                            else -> PcSessionContextSupport.isToolMessageVisibleForAccount(
+                                SecureConfigStore.StoredSessionMessage(
+                                    role = "tool",
+                                    content = msg.content,
+                                    toolName = resolvedName,
+                                ),
+                                activeAccount,
+                            )
+                        }
+                        if (visible) {
+                            out.add(msg)
+                        } else {
+                            out.add(
+                                PhoneDirectWireClient.AgentMessage.ToolResult(
+                                    toolCallId = msg.toolCallId,
+                                    content = PcSessionContextSupport.redactedCrossAccountToolContent(resolvedName),
+                                    isError = true,
+                                    toolName = resolvedName,
+                                    images = emptyList(),
+                                ),
+                            )
+                        }
+                    }
+                }
+                is PhoneDirectWireClient.AgentMessage.User -> {
+                    if (msg.checkpointSummary != null && msg.content.contains(PC_SESSION_CHECKPOINT_LINE_PREFIX)) {
+                        val filtered = msg.content.lines().filter { line ->
+                            if (!line.startsWith(PC_SESSION_CHECKPOINT_LINE_PREFIX)) {
+                                true
+                            } else if (!activeAccount.isConfigured) {
+                                false
+                            } else {
+                                val rawObj = line.removePrefix(PC_SESSION_CHECKPOINT_LINE_PREFIX).trim()
+                                val obj = json.parseObjectOrNull(rawObj)
+                                obj != null && PcSessionContextSupport.pcSessionMatchesAccount(obj, activeAccount)
+                            }
+                        }.joinToString("\n")
+                        out.add(if (filtered == msg.content) msg else msg.copy(content = filtered))
+                    } else {
+                        out.add(msg)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
     fun normalizeUniqueToolCallId(rawId: String, turn: Int, index: Int, usedIds: MutableSet<String>): String {
         val clean = rawId.trim()
         var candidate = when {
@@ -343,7 +418,7 @@ internal object OnDeviceAgentHelpers {
                 append(CHECKPOINT_HEADER)
                 context?.initialRequest?.takeIf { it.isNotBlank() }?.let { appendLine("Initial request: $it") }
                 PcSessionContextSupport.filterPcSessionsForAccount(context?.pcSessions.orEmpty(), activeAgentHubAccount)
-                    .forEach { appendLine("pc_control read_session: $it") }
+                    .forEach { appendLine("$PC_SESSION_CHECKPOINT_LINE_PREFIX$it") }
                 append(summary)
             }
             projected.add(PhoneDirectWireClient.AgentMessage.User(content, checkpointSummary = summary))
