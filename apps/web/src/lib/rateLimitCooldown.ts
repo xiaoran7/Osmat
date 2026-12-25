@@ -89,3 +89,18 @@ export function resolveRateLimitedPollDelayMs(
   const remainingMs = tracker.getRemainingMs(endpointKey, nowMs);
   return remainingMs > 0 ? remainingMs : baseDelayMs;
 }
+
+export interface BoundRateLimitCooldown {
+  isCoolingDown: () => boolean;
+  onRateLimited: (retryAfterMs: number) => number | null;
+}
+
+export function bindRateLimitCooldown(
+  tracker: RateLimitCooldownTracker,
+  endpointKey: string,
+): BoundRateLimitCooldown {
+  return {
+    isCoolingDown: () => tracker.isCoolingDown(endpointKey),
+    onRateLimited: (retryAfterMs: number) => tracker.record(endpointKey, retryAfterMs),
+  };
+}
