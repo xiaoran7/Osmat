@@ -399,33 +399,9 @@ function frontmatterLines(frontmatter: string): string[] {
   return frontmatter.split('\n').map((line) => (line.startsWith(indent) ? line.slice(indent.length) : line));
 }
 
-export function extractFrontmatterSkillId(raw: string, fallbackId: string): string {
+function parseSkillFrontmatter(raw: string): { meta: Record<string, string>; body: string } {
   const lf = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  if (lf.startsWith('---\n')) {
-    const endIdx = lf.indexOf('\n---', 4);
-    if (endIdx !== -1) {
-      for (const line of frontmatterLines(lf.slice(4, endIdx))) {
-        if (/^\s/.test(line)) continue;
-        const colon = line.indexOf(':');
-        if (colon <= 0) continue;
-        if (line.slice(0, colon).trim().toLowerCase() === 'id') {
-          const val = line.slice(colon + 1).trim().replace(/^["']|["']$/g, '');
-          if (val) return sanitizeSkillSlug(val);
-        }
-      }
-    }
-  }
-  return sanitizeSkillSlug(fallbackId);
-}
-
-export function parseSkillMarkdownFile(
-  raw: string,
-  fallbackId: string,
-  updatedAt: string,
-  source: 'global' | 'project' = 'global',
-): SkillDocument | null {
-  const lf = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  let meta: Record<string, string> = {};
+  const meta: Record<string, string> = {};
   let body = lf.trim();
   if (lf.startsWith('---\n')) {
     const endIdx = lf.indexOf('\n---', 4);
@@ -448,6 +424,21 @@ export function parseSkillMarkdownFile(
       }
     }
   }
+  return { meta, body };
+}
+
+export function extractFrontmatterSkillId(raw: string, fallbackId: string): string {
+  const { meta } = parseSkillFrontmatter(raw);
+  return sanitizeSkillSlug(meta.id || fallbackId);
+}
+
+export function parseSkillMarkdownFile(
+  raw: string,
+  fallbackId: string,
+  updatedAt: string,
+  source: 'global' | 'project' = 'global',
+): SkillDocument | null {
+  const { meta, body } = parseSkillFrontmatter(raw);
   if (!body) return null;
   const headingMatch = /^#\s+(.+)$/m.exec(body);
   const id = sanitizeSkillSlug(meta.id || fallbackId);

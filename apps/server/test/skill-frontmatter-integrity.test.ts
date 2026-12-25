@@ -4,7 +4,9 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createOsmatServer } from '../src/index.js';
 import {
+  extractFrontmatterSkillId,
   loadDiskSkillsFromOsmatHome,
+  parseSkillMarkdownFile,
   removeCustomSkillFromOsmatHome,
   SKILL_ORIGIN_FILE,
   writeCustomSkillToOsmatHome,
@@ -116,5 +118,45 @@ describe('Skill frontmatter ID verification and empty PATCH rejection', () => {
     } finally {
       reloadedStoreB.close();
     }
+  });
+
+  it('parses folded and literal YAML scalar frontmatter IDs consistently and updates existing files in place without duplicates', () => {
+    const home = makeTempDir('osmat-skill-folded-id-');
+    const skillsDir = join(home, 'skills');
+    mkdirSync(join(skillsDir, 'nested-notes'), { recursive: true });
+
+    const foldedFlatRaw = '---\nid: >-\n  invoice-notes\nname: Invoice Notes\n---\n# Invoice Notes\nORIGINAL_FLAT\n';
+    const foldedNestedRaw = '---\nid: >\n  nested-notes\nname: Nested Notes\n---\n# Nested Notes\nORIGINAL_NESTED\n';
+    const literalRaw = '---\nid: |-\n  literal-notes\nname: Literal Notes\n---\n# Literal Notes\nLITERAL_BODY\n';
+
+    expect(extractFrontmatterSkillId(foldedFlatRaw, 'invoice-notes')).toBe('invoice-notes');
+    expect(parseSkillMarkdownFile(foldedFlatRaw, 'invoice-notes', '')?.id).toBe('invoice-notes');
+    expect(extractFrontmatterSkillId(foldedNestedRaw, 'nested-notes')).toBe('nested-notes');
+    expect(parseSkillMarkdownFile(foldedNestedRaw, 'nested-notes', '')?.id).toBe('nested-notes');
+    expect(extractFrontmatterSkillId(literalRaw, 'fallback')).toBe('literal-notes');
+    expect(parseSkillMarkdownFile(literalRaw, 'fallback', '')?.id).toBe('literal-notes');
+
+    const flatPath = join(skillsDir, 'invoice-notes.md');
+    const nestedPath = join(skillsDir, 'nested-notes', 'SKILL.md');
+    writeFileSync(flatPath, foldedFlatRaw, 'utf8');
+    writeFileSync(nestedPath, foldedNestedRaw, 'utf8');
+
+    const loaded = loadDiskSkillsFromOsmatHome(skillsDir);
+    const flatSkill = loaded.find((s) => s.id === 'invoice-notes');
+    const nestedSkill = loaded.find((s) => s.id === 'nested-notes');
+    expect(flatSkill?.content).toContain('ORIGINAL_FLAT');
+    expect(nestedSkill?.content).toContain('ORIGINAL_NESTED');
+
+    writeCustomSkillToOsmatHome(skillsDir, { ...flatSkill!, content: '# Invoice Notes\nUPDATED_FLAT' });
+    writeCustomSkillToOsmatHome(skillsDir, { ...nestedSkill!, content: '# Nested Notes\nUPDATED_NESTED' });
+
+    expect(existsSync(join(skillsDir, 'invoice-notes-2.md'))).toBe(false);
+    expect(existsSync(join(skillsDir, 'nested-notes.md'))).toBe(false);
+    expect(readFileSync(flatPath, 'utf8')).toContain('UPDATED_FLAT');
+    expect(readFileSync(nestedPath, 'utf8')).toContain('UPDATED_NESTED');
+
+    writeFileSync(flatPath, foldedFlatRaw, 'utf8');
+    removeCustomSkillFromOsmatHome(skillsDir, 'invoice-notes');
+    expect(existsSync(flatPath)).toBe(false);
   });
 });
