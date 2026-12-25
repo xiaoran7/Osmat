@@ -48,7 +48,7 @@ export class ScheduleService {
     if (this.timer) clearTimeout(this.timer);
     if (this.active.size === 0) return;
     for (const run of this.active.values()) Object.assign(run, this.interrupted(run));
-    this.save();
+    this.saveInBackground();
   }
 
   list(): ScheduledTask[] {
@@ -152,6 +152,7 @@ export class ScheduleService {
       run.sessionId = this.host.prepareSession(task);
       this.save();
       timeout = setTimeout(() => { timedOut = true; this.host.abort(run.runId!); }, task.timeoutMinutes * 60_000);
+      timeout.unref?.();
       result = await this.host.run(task, run.runId!, run.sessionId);
     } catch (err) {
       result = { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -267,7 +268,7 @@ export class ScheduleService {
     }
   }
 
-  /** Timer and run callbacks have no caller to report to; a full disk must not take the hub down. */
+  /** Timers, run callbacks and shutdown have no caller to report to; a full disk must not take the hub down or cut its cleanup short. */
   private saveInBackground(): void {
     try {
       this.save();

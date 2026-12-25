@@ -113,7 +113,7 @@ export function buildTeamToolsRuntime(
         type: 'object',
         properties: {
           action: { type: 'string', enum: ['start', 'spawn', 'post', 'read', 'transcript', 'stop', 'end'] },
-          lead: { type: 'boolean', description: 'start: from your next turn on, you can read but not edit files or run commands.' },
+          lead: { type: 'boolean', description: 'start: from your next run on, you can read but not edit files or run commands.' },
           title: { type: 'string', description: 'start: the shared goal in one line.' },
           name: { type: 'string', description: 'spawn, stop, transcript: member name such as tests or api.' },
           task: { type: 'string', description: 'spawn: self-contained task with the files it may edit and how to check it. The member does not see this conversation.' },
