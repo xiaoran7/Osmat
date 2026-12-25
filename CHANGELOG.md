@@ -8,6 +8,13 @@
 
 - 修复 AgentHub 远端审批在跨轮次/工作站重启复用 `approvalId` 及重试失败后的状态错乱问题：新增复合尝试键 `approvalAttemptKey`（含 `runnerId`、`hubSessionId`、`approvalId`、`hostGeneration`、`turnId`）、本地发送尝试元数据记录（`rememberApprovalCommandAttempt` / `clearApprovalCommandAttempts`）与带代次/轮次围栏的 `removeApproval`，同步接入流帧回执/事件清理、`mergeGlobalPendingApprovals` 指令合并（对缺失 `turn` 的历史成功回执改为不可确认时不删当前轮次待审批、以权威快照为准）、`useVisibleApprovals`、`useAgentHubActions`（幂等锁、指令 ID、尝试记录与移除）及 `AgentHubMainStage`/`AgentHubApprovalCard`（兼容省略 `turn_id`/`host_generation` 的旧版 Runner 帧，无 `hub_session_id` 时仅清理唯一匹配）；为审批 `decision` 附带 `clientCmdId` 并改用值与指令 ID 比较，消除快照刷新将重试等待态误重置回失败态的问题，补充 `apps/web/test/approval-attempt-fencing.test.ts` 回归测试。
 
+### 2026-12-25 · 补齐 Windows 浏览器上传防护
+
+- 用 `OSMAT_HOME` 或 `OSMAT_DATA_DIR` 自定义数据目录并经 Codex 启动时，隔离浏览器现在能收到这两个变量，拒绝上传该目录里的文件。已启用的 CLI 配置在 Osmat 升级后首次启动时补上，保留用户自己加的变量。
+- 数据目录写成 8.3 短名或 `subst` 盘符时，也能认出真实路径下的文件。
+- 拒绝上传 `AppData` 下的 gcloud、GitHub CLI、Windows 凭据，以及 Chrome、Edge、Firefox 等浏览器的用户数据。
+- `osmat_control.rs` 是 Osmat 在 `vendor/agenthub` 内的专有文件，上游没有；`agenthub-compat.json` 只更新校验值，上游提交不变。
+
 ### 2026-12-25 · 工作区记忆与手机梦游
 
 - 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。
