@@ -66,9 +66,24 @@ import { captureGatewayScopeGuard } from './productGatewaySwitch';
 import { createProductSkillMutations } from './productSkillMutations';
 import { useProductCommandsState } from './productCommandsApi';
 import { pruneCachedSessionEntries, recordHydratedSession } from './productSessionTree';
-import { applyConfirmedSessionPatch, createSessionPatchSequence, type SessionPatchSequence } from './sessionPatchMerge';
+import {
+  applyConfirmedSessionPatch,
+  createSessionPatchSequence,
+  mergeBootstrapSessionsPreservingEntries,
+  shouldReloadActiveSessionOnWake,
+  type MergeBootstrapSessionsOptions,
+  type SessionPatchSequence,
+} from './sessionPatchMerge';
 
-export { createBranchSwitcher, pruneCachedSessionEntries, recordHydratedSession, type BranchSwitcherHooks };
+export {
+  createBranchSwitcher,
+  mergeBootstrapSessionsPreservingEntries,
+  pruneCachedSessionEntries,
+  recordHydratedSession,
+  shouldReloadActiveSessionOnWake,
+  type BranchSwitcherHooks,
+  type MergeBootstrapSessionsOptions,
+};
 
 export const SIDEBAR_WIDTH_KEY = 'osmat-sidebar-width';
 export const SIDEBAR_COLLAPSED_KEY = 'osmat-sidebar-collapsed';
@@ -230,61 +245,6 @@ export function upsertDeduplicatedToast(
   };
 }
 
-export interface MergeBootstrapSessionsOptions {
-  preserveEntriesSessionId?: string;
-  deletedSessionIds?: ReadonlySet<string>;
-}
-
-export function mergeBootstrapSessionsPreservingEntries(
-  prev: PersistentChatSession[],
-  incoming: PersistentChatSession[],
-  options?: MergeBootstrapSessionsOptions,
-): PersistentChatSession[] {
-  const deletedSessionIds = options?.deletedSessionIds;
-  const filteredIncoming = deletedSessionIds && deletedSessionIds.size > 0
-    ? incoming.filter((s) => !deletedSessionIds.has(s.sessionId))
-    : incoming;
-  if (prev.length === 0) return filteredIncoming;
-  const preserveEntriesSessionId = options?.preserveEntriesSessionId;
-  const prevById = new Map(prev.map((s) => [s.sessionId, s]));
-  let anyChanged = prev.length !== filteredIncoming.length;
-  const merged = filteredIncoming.map((item, idx) => {
-    const existing = prevById.get(item.sessionId);
-    const keepActiveEntries = Boolean(preserveEntriesSessionId) && item.sessionId === preserveEntriesSessionId;
-    const canPreserveEntries =
-      item.entries.length === 0 &&
-      Boolean(existing) &&
-      existing!.entries.length > 0 &&
-      (keepActiveEntries ||
-        (existing!.updatedAt === item.updatedAt &&
-          existing!.activeLeafId === item.activeLeafId &&
-          (!item.activeLeafId || existing!.entries.some((e) => e.id === item.activeLeafId))));
-    const nextItem = canPreserveEntries ? { ...item, entries: existing!.entries } : item;
-    if (
-      existing &&
-      existing.title === nextItem.title &&
-      existing.activeLeafId === nextItem.activeLeafId &&
-      existing.updatedAt === nextItem.updatedAt &&
-      existing.pinned === nextItem.pinned &&
-      existing.archived === nextItem.archived &&
-      existing.modelId === nextItem.modelId &&
-      existing.agentId === nextItem.agentId &&
-      existing.workspacePath === nextItem.workspacePath &&
-      existing.workspaceLabel === nextItem.workspaceLabel &&
-      existing.harnessMode === nextItem.harnessMode &&
-      existing.executionPlane === nextItem.executionPlane &&
-      existing.strengthProfile === nextItem.strengthProfile &&
-      existing.entries === nextItem.entries
-    ) {
-      if (prev[idx] !== existing) anyChanged = true;
-      return existing;
-    }
-    anyChanged = true;
-    return nextItem;
-  });
-  return anyChanged ? merged : prev;
-}
-
 export async function fetchWakeSessionSummaries(
   connectionMode: ConnectionRuntimeMode,
 ): Promise<PersistentChatSession[] | null> {
@@ -303,22 +263,6 @@ export async function fetchWakeSessionSummaries(
   } catch {
     return null;
   }
-}
-
-export function shouldReloadActiveSessionOnWake(
-  before: PersistentChatSession | undefined,
-  incoming: PersistentChatSession | undefined,
-  current: PersistentChatSession | undefined,
-): boolean {
-  const target = current ?? before;
-  if (!incoming) return Boolean(target && target.entries.length === 0);
-  if (!before) return incoming.entries.length === 0;
-  if (before.updatedAt !== incoming.updatedAt || before.activeLeafId !== incoming.activeLeafId) {
-    return incoming.entries.length === 0;
-  }
-  if (!target || target.entries.length === 0) return true;
-  if (incoming.activeLeafId && !target.entries.some((e) => e.id === incoming.activeLeafId)) return true;
-  return false;
 }
 
 export function registerWakeFreshnessListeners(params: {

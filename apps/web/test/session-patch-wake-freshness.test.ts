@@ -167,6 +167,72 @@ function makeSession(overrides: Partial<PersistentChatSession> = {}): Persistent
 
 const flush = () => new Promise((r) => setTimeout(r, 10));
 
+function buildSessionActionsParams(
+  sessionsRef: { current: PersistentChatSession[] },
+  setSessions: (upd: PersistentChatSession[] | ((prev: PersistentChatSession[]) => PersistentChatSession[])) => void,
+): Parameters<typeof useProductSessionActions>[0] {
+  return {
+    connectionMode: 'server-hub',
+    selectedWorkspacePath: '/ws/a',
+    selectedAgentId: 'osmat',
+    strengthProfile: 'auto',
+    selectedModelId: 'm1',
+    effortLevel: '',
+    harnessMode: 'auto',
+    executionPlane: 'cloud-hub',
+    sessionsRef,
+    activeSessionIdRef: { current: 'sess_1' },
+    pendingRestoreSessionIdRef: { current: null },
+    selectSessionSeqRef: { current: 0 },
+    gatewayScopeSeqRef: { current: 0 },
+    deletedSessionIdsRef: { current: new Set<string>() },
+    quotesByScopeRef: { current: {} },
+    imagesByScopeRef: { current: {} },
+    queuedBySessionRef: { current: {} },
+    streamingRunRef: { current: null },
+    runAbortRef: { current: null },
+    manualAbortedRef: { current: false },
+    runEpochRef: { current: 0 },
+    activeRunSettledRef: { current: null },
+    sendPromptRef: { current: async () => false },
+    setSessions,
+    setActiveSessionId: vi.fn(),
+    setPendingRestoreSessionId: vi.fn(),
+    setActivePageState: vi.fn(),
+    setDrawerOpen: vi.fn(),
+    setQuotesByScope: vi.fn(),
+    setImagesByScope: vi.fn(),
+    setQueuedBySession: vi.fn(),
+    clearSessionApproval: vi.fn(),
+    setLastRunAborted: vi.fn(),
+    setStreamingRun: vi.fn(),
+    clearQuotes: vi.fn(),
+    clearImageAttachments: vi.fn(),
+    pushToast: vi.fn(),
+  };
+}
+
+function installWakeWindowStub(): Map<string, Set<(ev?: Event) => void>> {
+  const winListeners = new Map<string, Set<(ev?: Event) => void>>();
+  vi.stubGlobal('window', {
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {}, clear: () => {} },
+    location: { origin: 'http://127.0.0.1:4390', hostname: '127.0.0.1', port: '4390', pathname: '/', search: '', hash: '' },
+    addEventListener: (type: string, fn: (ev?: Event) => void) => {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type)!.add(fn);
+    },
+    removeEventListener: (type: string, fn: (ev?: Event) => void) => {
+      winListeners.get(type)?.delete(fn);
+    },
+  });
+  vi.stubGlobal('document', {
+    visibilityState: 'visible',
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  });
+  return winListeners;
+}
+
 describe('sessionPatchMerge helper & all six web session PATCH callers', () => {
   it('merges confirmed updatedAt with freshness fencing and opt-in syncTodos while preserving hydrated entries', () => {
     const existingTodo = { id: 't_cur', title: 'Current todo', status: 'in_progress' as const };
@@ -252,45 +318,7 @@ describe('sessionPatchMerge helper & all six web session PATCH callers', () => {
 
     let actions!: ReturnType<typeof useProductSessionActions>;
     function ActionsProbe() {
-      actions = useProductSessionActions({
-        connectionMode: 'server-hub',
-        selectedWorkspacePath: '/ws/a',
-        selectedAgentId: 'osmat',
-        strengthProfile: 'auto',
-        selectedModelId: 'm1',
-        effortLevel: '',
-        harnessMode: 'auto',
-        executionPlane: 'cloud-hub',
-        sessionsRef,
-        activeSessionIdRef: { current: 'sess_1' },
-        pendingRestoreSessionIdRef: { current: null },
-        selectSessionSeqRef: { current: 0 },
-        gatewayScopeSeqRef: { current: 0 },
-        deletedSessionIdsRef: { current: new Set<string>() },
-        quotesByScopeRef: { current: {} },
-        imagesByScopeRef: { current: {} },
-        queuedBySessionRef: { current: {} },
-        streamingRunRef: { current: null },
-        runAbortRef: { current: null },
-        manualAbortedRef: { current: false },
-        runEpochRef: { current: 0 },
-        activeRunSettledRef: { current: null },
-        sendPromptRef: { current: async () => false },
-        setSessions,
-        setActiveSessionId: vi.fn(),
-        setPendingRestoreSessionId: vi.fn(),
-        setActivePageState: vi.fn(),
-        setDrawerOpen: vi.fn(),
-        setQuotesByScope: vi.fn(),
-        setImagesByScope: vi.fn(),
-        setQueuedBySession: vi.fn(),
-        clearSessionApproval: vi.fn(),
-        setLastRunAborted: vi.fn(),
-        setStreamingRun: vi.fn(),
-        clearQuotes: vi.fn(),
-        clearImageAttachments: vi.fn(),
-        pushToast: vi.fn(),
-      });
+      actions = useProductSessionActions(buildSessionActionsParams(sessionsRef, setSessions));
       return null;
     }
     renderToStaticMarkup(createElement(ActionsProbe));
@@ -398,45 +426,7 @@ describe('sessionPatchMerge helper & all six web session PATCH callers', () => {
     // 2, 3, 4. renameSession, togglePinSession, archiveSession
     let actions!: ReturnType<typeof useProductSessionActions>;
     function ActionsProbe() {
-      actions = useProductSessionActions({
-        connectionMode: 'server-hub',
-        selectedWorkspacePath: '/ws/a',
-        selectedAgentId: 'osmat',
-        strengthProfile: 'auto',
-        selectedModelId: 'm1',
-        effortLevel: '',
-        harnessMode: 'auto',
-        executionPlane: 'cloud-hub',
-        sessionsRef,
-        activeSessionIdRef: { current: 'sess_1' },
-        pendingRestoreSessionIdRef: { current: null },
-        selectSessionSeqRef: { current: 0 },
-        gatewayScopeSeqRef: { current: 0 },
-        deletedSessionIdsRef: { current: new Set<string>() },
-        quotesByScopeRef: { current: {} },
-        imagesByScopeRef: { current: {} },
-        queuedBySessionRef: { current: {} },
-        streamingRunRef: { current: null },
-        runAbortRef: { current: null },
-        manualAbortedRef: { current: false },
-        runEpochRef: { current: 0 },
-        activeRunSettledRef: { current: null },
-        sendPromptRef: { current: async () => false },
-        setSessions,
-        setActiveSessionId: vi.fn(),
-        setPendingRestoreSessionId: vi.fn(),
-        setActivePageState: vi.fn(),
-        setDrawerOpen: vi.fn(),
-        setQuotesByScope: vi.fn(),
-        setImagesByScope: vi.fn(),
-        setQueuedBySession: vi.fn(),
-        clearSessionApproval: vi.fn(),
-        setLastRunAborted: vi.fn(),
-        setStreamingRun: vi.fn(),
-        clearQuotes: vi.fn(),
-        clearImageAttachments: vi.fn(),
-        pushToast: vi.fn(),
-      });
+      actions = useProductSessionActions(buildSessionActionsParams(sessionsRef, setSessions));
       return null;
     }
     renderToStaticMarkup(createElement(ActionsProbe));
@@ -601,23 +591,7 @@ describe('sessionPatchMerge helper & all six web session PATCH callers', () => {
 
 describe('Wake freshness summary merge keeps active entries visible until loadHistory settles', () => {
   it('skips redundant loadHistory after a local PATCH synced updatedAt, and keeps active entries visible on genuine remote changes even if loadHistory fails', async () => {
-    const winListeners = new Map<string, Set<(ev?: Event) => void>>();
-    vi.stubGlobal('window', {
-      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {}, clear: () => {} },
-      location: { origin: 'http://127.0.0.1:4390', hostname: '127.0.0.1', port: '4390', pathname: '/', search: '', hash: '' },
-      addEventListener: (type: string, fn: (ev?: Event) => void) => {
-        if (!winListeners.has(type)) winListeners.set(type, new Set());
-        winListeners.get(type)!.add(fn);
-      },
-      removeEventListener: (type: string, fn: (ev?: Event) => void) => {
-        winListeners.get(type)?.delete(fn);
-      },
-    });
-    vi.stubGlobal('document', {
-      visibilityState: 'visible',
-      addEventListener: () => {},
-      removeEventListener: () => {},
-    });
+    const winListeners = installWakeWindowStub();
 
     const e1 = makeEntry('e1', null, 'user', 'first turn');
     const e2 = makeEntry('e2', 'e1', 'assistant', 'remote second turn');
@@ -717,6 +691,80 @@ describe('Wake freshness summary merge keeps active entries visible until loadHi
     expect(loadHistory).toHaveBeenCalledTimes(2);
     expect(sessionsRef.current[0]?.entries).toEqual([e1, e2]);
 
+    dispose();
+  });
+
+  it('retries loadHistory on subsequent wakes when a same-leaf entry update fails its first load', async () => {
+    const e1Old = makeEntry('e1', null, 'assistant', 'partial text');
+    const e1Updated = makeEntry('e1', null, 'assistant', 'finalized upserted text');
+    const initial = makeSession({ updatedAt: '2026-12-25T00:01:00Z', activeLeafId: 'e1', entries: [e1Old] });
+    const summaryBumped = makeSession({ updatedAt: '2026-12-25T00:02:00Z', activeLeafId: 'e1', entries: [] });
+
+    // Pure helper synthesis: same leaf, updatedAt 00:01 -> 00:02, first loadHistory fails
+    const afterWake1 = mergeBootstrapSessionsPreservingEntries([initial], [summaryBumped], { preserveEntriesSessionId: 'sess_1' });
+    expect(afterWake1[0]?.updatedAt).toBe('2026-12-25T00:02:00Z');
+    expect(afterWake1[0]?.entries).toEqual([e1Old]);
+    expect(shouldReloadActiveSessionOnWake(initial, summaryBumped, afterWake1[0])).toBe(true);
+    // Caller's original initial.entries must not be tainted
+    expect(shouldReloadActiveSessionOnWake(initial, { ...initial, entries: [] }, initial)).toBe(false);
+
+    // Second wake with identical summary (00:02, same leaf e1) must still request reload
+    const afterWake2 = mergeBootstrapSessionsPreservingEntries(afterWake1, [summaryBumped], { preserveEntriesSessionId: 'sess_1' });
+    expect(afterWake2).toBe(afterWake1);
+    expect(shouldReloadActiveSessionOnWake(afterWake1[0], summaryBumped, afterWake2[0])).toBe(true);
+    expect(shouldReloadActiveSessionOnWake(afterWake1[0], undefined, afterWake2[0])).toBe(true);
+    // A local metadata PATCH while stale must not clear the pending reload marker
+    const afterLocalPatch = applyConfirmedSessionPatch(afterWake2, 'sess_1', {
+      ...summaryBumped, title: 'Renamed', updatedAt: '2026-12-25T00:03:00Z',
+    }, { fields: { title: 'Renamed' } });
+    expect(shouldReloadActiveSessionOnWake(afterLocalPatch[0], { ...afterLocalPatch[0]!, entries: [] }, afterLocalPatch[0])).toBe(true);
+    // Dropping preserveEntriesSessionId (inactive/bootstrap) invalidates stale entries to []
+    expect(mergeBootstrapSessionsPreservingEntries(afterWake2, [summaryBumped])[0]?.entries).toEqual([]);
+
+    // End-to-end wake listener: same leaf, 00:01 -> 00:02, fail once then succeed
+    const winListeners = installWakeWindowStub();
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/v1/product/bootstrap')) return Response.json({ ok: true, sessions: [], memory: {}, skills: [], settings: {} });
+      if (url.includes('/v1/sessions?includeArchived=1&summary=1')) return Response.json({ ok: true, sessions: [summaryBumped] });
+      return Response.json({ ok: false }, { status: 404 });
+    }));
+    await api.fetchProductBootstrap();
+
+    const sessionsRef = { current: [initial] };
+    const loadHistory = vi.fn(async () => null);
+    const dispose = registerWakeFreshnessListeners({
+      connectionMode: 'server-hub',
+      sessionsRef,
+      activeSessionIdRef: { current: 'sess_1' },
+      streamingRunRef: { current: null },
+      startingRunRef: { current: false },
+      deletedSessionIdsRef: { current: new Set<string>() },
+      setSessions: (updater) => { sessionsRef.current = typeof updater === 'function' ? updater(sessionsRef.current) : updater; },
+      reattachActiveSessionRun: async () => false,
+      loadHistory,
+    });
+
+    // Wake 1: loadHistory fails -> old entry stays visible
+    for (const fn of winListeners.get('online') ?? []) fn({ type: 'online' } as Event);
+    await flush();
+    expect(loadHistory).toHaveBeenCalledTimes(1);
+    expect(sessionsRef.current[0]?.entries).toEqual([e1Old]);
+
+    // Wake 2: same leaf & same 00:02 summary -> MUST retry loadHistory and apply updated entry
+    loadHistory.mockImplementationOnce(async () => {
+      sessionsRef.current = [{ ...summaryBumped, entries: [e1Updated] }];
+      return sessionsRef.current[0]!;
+    });
+    for (const fn of winListeners.get('online') ?? []) fn({ type: 'online' } as Event);
+    await flush();
+    expect(loadHistory).toHaveBeenCalledTimes(2);
+    expect(sessionsRef.current[0]?.entries).toEqual([e1Updated]);
+
+    // Wake 3: now hydrated with fresh entries -> must not reload again
+    for (const fn of winListeners.get('online') ?? []) fn({ type: 'online' } as Event);
+    await flush();
+    expect(loadHistory).toHaveBeenCalledTimes(2);
     dispose();
   });
 });

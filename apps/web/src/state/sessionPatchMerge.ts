@@ -1,12 +1,100 @@
 /**
- * Confirmed session PATCH response merge & per-session sequencing helpers (`sessionPatchMerge.ts`).
+ * Confirmed session PATCH response merge, per-session sequencing, and wake freshness helpers (`sessionPatchMerge.ts`).
  * - Preserves hydrated `entries` while applying server-confirmed `updatedAt` (and `todos` when opted in)
  *   only when the PATCH response is not older than the session's current server `updatedAt`.
- * - Guards fire-and-forget PATCH callers against out-of-order responses overwriting newer local edits.
+ * - Tracks staleness of wake-preserved active `entries` independently of summary `updatedAt` so
+ *   same-leaf content updates continue retrying `loadHistory` after transient failures.
  * Author: Tanner
  */
 import type { PersistentChatSession } from '@osmat/protocol';
 import { sortSessionsList } from './productApiClient';
+
+type SessionEntries = PersistentChatSession['entries'];
+const stalePreservedEntries = new WeakSet<readonly SessionEntries[number][]>();
+
+function isHydratedEntriesStale(entries: readonly SessionEntries[number][] | undefined): boolean {
+  return Boolean(entries && stalePreservedEntries.has(entries));
+}
+
+function retainStaleHydratedEntries(entries: SessionEntries): SessionEntries {
+  if (stalePreservedEntries.has(entries)) return entries;
+  const copy = entries.slice();
+  stalePreservedEntries.add(copy);
+  return copy;
+}
+
+export interface MergeBootstrapSessionsOptions {
+  preserveEntriesSessionId?: string;
+  deletedSessionIds?: ReadonlySet<string>;
+}
+
+export function mergeBootstrapSessionsPreservingEntries(
+  prev: PersistentChatSession[],
+  incoming: PersistentChatSession[],
+  options?: MergeBootstrapSessionsOptions,
+): PersistentChatSession[] {
+  const deletedSessionIds = options?.deletedSessionIds;
+  const filteredIncoming = deletedSessionIds && deletedSessionIds.size > 0
+    ? incoming.filter((s) => !deletedSessionIds.has(s.sessionId))
+    : incoming;
+  if (prev.length === 0) return filteredIncoming;
+  const preserveEntriesSessionId = options?.preserveEntriesSessionId;
+  const prevById = new Map(prev.map((s) => [s.sessionId, s]));
+  let anyChanged = prev.length !== filteredIncoming.length;
+  const merged = filteredIncoming.map((item, idx) => {
+    const existing = prevById.get(item.sessionId);
+    const hasExistingEntries = item.entries.length === 0 && Boolean(existing?.entries.length);
+    const entriesFresh = hasExistingEntries
+      && !isHydratedEntriesStale(existing!.entries)
+      && existing!.updatedAt === item.updatedAt
+      && existing!.activeLeafId === item.activeLeafId
+      && (!item.activeLeafId || existing!.entries.some((e) => e.id === item.activeLeafId));
+    const nextEntries = entriesFresh
+      ? existing!.entries
+      : hasExistingEntries && Boolean(preserveEntriesSessionId) && item.sessionId === preserveEntriesSessionId
+        ? retainStaleHydratedEntries(existing!.entries)
+        : null;
+    const nextItem = nextEntries ? { ...item, entries: nextEntries } : item;
+    if (
+      existing &&
+      existing.title === nextItem.title &&
+      existing.activeLeafId === nextItem.activeLeafId &&
+      existing.updatedAt === nextItem.updatedAt &&
+      existing.pinned === nextItem.pinned &&
+      existing.archived === nextItem.archived &&
+      existing.modelId === nextItem.modelId &&
+      existing.agentId === nextItem.agentId &&
+      existing.workspacePath === nextItem.workspacePath &&
+      existing.workspaceLabel === nextItem.workspaceLabel &&
+      existing.harnessMode === nextItem.harnessMode &&
+      existing.executionPlane === nextItem.executionPlane &&
+      existing.strengthProfile === nextItem.strengthProfile &&
+      existing.entries === nextItem.entries
+    ) {
+      if (prev[idx] !== existing) anyChanged = true;
+      return existing;
+    }
+    anyChanged = true;
+    return nextItem;
+  });
+  return anyChanged ? merged : prev;
+}
+
+export function shouldReloadActiveSessionOnWake(
+  before: PersistentChatSession | undefined,
+  incoming: PersistentChatSession | undefined,
+  current: PersistentChatSession | undefined,
+): boolean {
+  const target = current ?? before;
+  if (!incoming) return Boolean(target && (target.entries.length === 0 || isHydratedEntriesStale(target.entries)));
+  if (!before) return incoming.entries.length === 0;
+  if (before.updatedAt !== incoming.updatedAt || before.activeLeafId !== incoming.activeLeafId) {
+    return incoming.entries.length === 0;
+  }
+  if (!target || target.entries.length === 0 || isHydratedEntriesStale(target.entries)) return true;
+  if (incoming.activeLeafId && !target.entries.some((e) => e.id === incoming.activeLeafId)) return true;
+  return false;
+}
 
 export type SessionPatchOverride = Partial<Omit<PersistentChatSession, 'sessionId' | 'entries'>>;
 
