@@ -8,6 +8,7 @@
  * Author: Tanner
  */
 import { useMemo, useState } from 'react';
+import { useI18n } from '../i18n/messages';
 import { formatCompactTokens, type RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
 import { collectDuplicateRunnerNames, formatRunnerDisplayLabel } from '../lib/agenthubRunnerLabels';
 import { isLiveWaitingExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
@@ -68,6 +69,8 @@ export function AgentHubRemoteCard({
   store: OsmatProductStore;
   agentHub?: AgentHubGlobalStore;
 }) {
+  const { locale, m } = useI18n();
+  const isEn = locale === 'en';
   const [activeTab, setActiveTab] = useState<HubCardTab>('insights');
   const [folderRunner, setFolderRunner] = useState<RemoteRunnerInfo | null>(null);
 
@@ -82,8 +85,8 @@ export function AgentHubRemoteCard({
     [runners, onlineRunners],
   );
   const formattedError = useMemo(
-    () => (errorMsg ? formatAgentHubBannerError(errorMsg, false) : null),
-    [errorMsg],
+    () => (errorMsg ? formatAgentHubBannerError(errorMsg, isEn) : null),
+    [errorMsg, isEn],
   );
   const discoveryItems = onlineRunners.flatMap((r) =>
     r.candidates.slice(0, 6).map((c) => ({ runner: r, cand: c })),
@@ -95,32 +98,32 @@ export function AgentHubRemoteCard({
   };
 
   return (
-    <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }} aria-label="AgentHub 远端工作站与用量洞察">
+    <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }} aria-label={m.ahCardAria}>
       <div className="card-header-row" style={{ marginBottom: 0 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
           <IconMonitor size={16} />
-          <h2 className="section-title">AgentHub 洞察与执行器</h2>
+          <h2 className="section-title">{m.ahCardTitle}</h2>
           <span className={`pill ${configured && !errorMsg ? 'pill-ok' : 'pill-muted'}`}>
-            {!configured ? '未配置网关' : errorMsg ? '连接异常' : `${onlineRunners.length} 台在线`}
+            {!configured ? m.ahGatewayUnconfigured : errorMsg ? m.ahConnectionError : m.ahOnlineRunnersCount(onlineRunners.length)}
           </span>
         </div>
         {agentHub ? (
           <button type="button" className="btn btn-compact btn-subtle" disabled={loading} onClick={() => void agentHub.refreshSnapshot()}>
             <IconRefresh size={13} />
-            <span>{loading ? '同步中…' : '刷新'}</span>
+            <span>{loading ? m.ahSyncing : m.ahRefresh}</span>
           </button>
         ) : null}
       </div>
 
       <SegmentedControl<HubCardTab>
-        ariaLabel="AgentHub 功能分区"
+        ariaLabel={m.ahTabsAria}
         compact
         value={activeTab}
         onChange={setActiveTab}
         options={[
-          { value: 'insights', label: '用量洞察' },
-          { value: 'sessions', label: '工作站会话', ...(sessions.length > 0 ? { badge: String(sessions.length) } : {}) },
-          { value: 'runner', label: '本机 Runner' },
+          { value: 'insights', label: m.ahTabInsights },
+          { value: 'sessions', label: m.ahTabSessions, ...(sessions.length > 0 ? { badge: String(sessions.length) } : {}) },
+          { value: 'runner', label: m.ahTabRunner },
         ]}
       />
 
@@ -128,7 +131,7 @@ export function AgentHubRemoteCard({
         <AgentHubRunnerSidecarCard store={store} target={agentHub?.activeTarget} />
       ) : !configured ? (
         <div className="muted-text" style={{ fontSize: 13, lineHeight: 1.6 }}>
-          尚未配置外部 AgentHub 网关。请前往「设置 → 连接与模型 → AgentHub」填写网关地址并登录账号或配置 Token，即可在左侧栏和主舞台直接操控电脑工作站并查看多机用量。
+          {m.ahUnconfiguredHint}
         </div>
       ) : activeTab === 'insights' ? (
         <AgentHubInsightsPanel runners={runners} onToast={store.pushToast} />
@@ -141,7 +144,7 @@ export function AgentHubRemoteCard({
               style={{ gap: 6, minWidth: 0, overflow: 'hidden', borderColor: 'var(--danger-border)' }}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', width: '100%' }}>
-                <span className="pill pill-danger"><IconAlertFence size={12} /><span>无法拉取远端会话</span></span>
+                <span className="pill pill-danger"><IconAlertFence size={12} /><span>{m.ahSessionsLoadFailed}</span></span>
                 {agentHub ? (
                   <button
                     type="button"
@@ -150,7 +153,7 @@ export function AgentHubRemoteCard({
                     onClick={() => void agentHub.refreshSnapshot()}
                   >
                     <IconRefresh size={13} />
-                    <span>{loading ? '重试中…' : '重试'}</span>
+                    <span>{loading ? m.ahRetrying : m.ahRetry}</span>
                   </button>
                 ) : null}
               </div>
@@ -176,7 +179,7 @@ export function AgentHubRemoteCard({
                   onClick={() => setFolderRunner(r)}
                 >
                   <IconFolder size={13} />
-                  <span>{runnerDisplayLabelById.get(r.id) || r.deviceName || r.id} · 选目录新建</span>
+                  <span>{runnerDisplayLabelById.get(r.id) || r.deviceName || r.id} · {m.ahPickFolderNew}</span>
                 </button>
               ))}
             </div>
@@ -185,7 +188,7 @@ export function AgentHubRemoteCard({
           {sessions.length === 0 ? (
             errorMsg ? null : (
               <div className="muted-text" style={{ fontSize: 13 }}>
-                已连接 AgentHub（{runners.length} 个 Runner），当前暂无远端活跃会话。点击左侧「新建对话」并在输入框顶部选择工作站即可启动。
+                {m.ahNoActiveSessions(runners.length)}
               </div>
             )
           ) : (
@@ -195,12 +198,12 @@ export function AgentHubRemoteCard({
                 const pending = agentHub?.pendingCountForSession(s.runnerId, s.hubSessionId) ?? 0;
                 const runnerLabel = runnerDisplayLabelById.get(s.runnerId) || s.runnerId;
                 const stateLabel = isRemoteSessionRunning(s)
-                  ? '运行中'
+                  ? m.ahStateRunning
                   : s.online && (pending > 0 || isLiveWaitingExecutionState(s.executionState))
-                    ? '待确认'
+                    ? m.ahStateWaiting
                     : s.online
-                      ? '在线'
-                      : '离线';
+                      ? m.ahStateOnline
+                      : m.ahStateOffline;
                 return (
                   <button
                     key={key}
@@ -212,7 +215,7 @@ export function AgentHubRemoteCard({
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, width: '100%', minWidth: 0 }}>
                       <strong style={{ fontSize: 13, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.title}</strong>
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                        {pending > 0 ? <span className="pill pill-danger tabular">{pending} 待确认</span> : null}
+                        {pending > 0 ? <span className="pill pill-danger tabular">{m.ahPendingCount(pending)}</span> : null}
                         <span className={`pill ${s.controlConnected ? 'pill-ok' : 'pill-muted'}`}>
                           {s.controlConnected ? <IconCheck size={11} /> : null}
                           <span>{stateLabel}</span>
@@ -221,7 +224,7 @@ export function AgentHubRemoteCard({
                       </span>
                     </div>
                     <span className="muted-text mono" style={{ fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {runnerLabel} · {s.agent} · 点击在主舞台全屏打开
+                      {runnerLabel} · {s.agent} · {m.ahClickOpenFullScreen}
                     </span>
                   </button>
                 );
@@ -232,7 +235,7 @@ export function AgentHubRemoteCard({
           {discoveryItems.length > 0 && agentHub ? (
             <details className="workspace-disclosure">
               <summary className="workspace-summary" style={{ fontSize: 13 }}>
-                <span>可恢复的本机历史会话 ({discoveryItems.length})</span>
+                <span>{m.ahRecoverableHistory(discoveryItems.length)}</span>
               </summary>
               <div className="workspace-body" style={{ gap: 6 }}>
                 {discoveryItems.slice(0, 8).map(({ runner, cand }) => (
@@ -249,7 +252,7 @@ export function AgentHubRemoteCard({
                           });
                         }}
                       >
-                        <span>{agentHub.launchingKey === cand.providerSessionId ? '恢复中…' : '在主舞台恢复'}</span>
+                        <span>{agentHub.launchingKey === cand.providerSessionId ? m.ahResuming : m.ahResumeInStage}</span>
                       </button>
                     </div>
                     <span className="muted-text mono" style={{ fontSize: 11 }}>

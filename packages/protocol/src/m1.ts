@@ -177,6 +177,8 @@ export interface WireTurnResult {
   ttftMs: number;
   usage: WireTokenUsage;
   errorMessage?: string;
+  /** The connection dropped after output started; `text` holds only what arrived. */
+  streamInterrupted?: boolean;
 }
 
 export type WireStreamFn = (request: WireTurnRequest) => Promise<WireTurnResult>;
@@ -328,6 +330,8 @@ export interface LiveAgentLoopOptions extends ExtendedHostToolHandlers {
   permissionPolicy?: PermissionPolicy;
   subagentDepth?: number;
   readonlySubagent?: boolean;
+  /** Limits the run to these tools; everything else is neither offered nor executed. */
+  allowedToolNames?: ReadonlySet<string>;
   sessionAllowedTools?: string[];
   onAllowToolInSession?: (toolName: string) => void;
   availableModels?: ModelDescriptor[];
