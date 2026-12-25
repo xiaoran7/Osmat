@@ -25,6 +25,7 @@ import {
   syncOsmatConfigFile,
   type OsmatHomeLayout,
 } from './osmat-home.js';
+import { WorkspaceDreams } from './workspace-dreams.js';
 import { ProductRunRegistry } from './product-run-registry.js';
 import {
   ProductSqliteEngine, tryLoadNodeSqlite,
@@ -59,6 +60,7 @@ const MAX_HOT_SESSIONS = 32;
 
 export class ProductStore {
   readonly dataDir: string | null;
+  readonly dreams: WorkspaceDreams;
   readonly osmatHome: OsmatHomeLayout | null;
   readonly promptCache = new SessionPromptCache();
   readonly memoryStore: DeclarativeMemoryStore;
@@ -87,6 +89,7 @@ export class ProductStore {
     if (this.dataDir) mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
 
     const rawWs = options.workspaceRoot?.trim();
+    this.dreams = new WorkspaceDreams(this, rawWs || '.osmat-workspace');
     this.workspaceLabel = rawWs ? basename(resolve(rawWs)) || rawWs : '.osmat-workspace';
     const { defaultSettings, defaultUpstreamBaseUrl, defaultAgentHubBaseUrl } = buildDefaultProductSettings(options.magpieUrl);
     this.defaultUpstreamBaseUrl = defaultUpstreamBaseUrl;
@@ -195,6 +198,7 @@ export class ProductStore {
     return this.skillSync.reconcileIfStaleAsync(this.skillsRegistry, this.commitGlobalSkills, force);
   }
 
+  get skillsDir(): string | null { return this.osmatHome?.skillsDir ?? null; }
   getRevision(): number { return this.revision; }
   isSqliteEnabled(): boolean { return this.sqlite !== null; }
   private bumpRevision(): void { this.revision += 1; }
@@ -779,6 +783,7 @@ export class ProductStore {
   }
 
   close(): void {
+    this.dreams.close();
     this.sqlite?.close();
   }
 }

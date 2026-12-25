@@ -15,6 +15,7 @@ import {
 } from '../src/state/composerPreferences';
 import { lastUsageBySession } from '../src/state/ephemeralStores';
 import { fetchProductBootstrap } from '../src/state/productApiClient';
+import { streamProductRun } from '../src/state/productSseClient';
 import {
   createDeduplicatedToastPusher,
   createModelProbeGuard,
@@ -523,5 +524,40 @@ describe('Web model-fetch pipeline & toast deduplication (Issue #2)', () => {
     await switchLeaf('sess_branch', 'leaf_b');
     expect(sessions[0]?.activeLeafId).toBe('leaf_b');
     expect(lastUsageBySession.has('sess_branch')).toBe(false);
+  });
+
+  it('serializes explicit empty-string effort resets as "effort":"" in POST /v1/runs/stream', async () => {
+    const sentBodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = vi.fn(async (_input, init) => {
+      sentBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      return new Response(
+        'event: run_done\ndata: {"type":"run_done","runId":"r1","sessionId":"s1","turnsExecuted":1,"resolvedModel":"gpt-5.4","usage":{"inputTokens":1,"outputTokens":1,"cacheReadTokens":0,"cacheWriteTokens":0},"finalText":"ok"}\n\n',
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }) as typeof fetch;
+
+    const baseParams = {
+      connectionMode: 'connected' as const,
+      streamUrl: 'http://127.0.0.1:4390/v1/runs/stream',
+      runId: 'run_effort_1',
+      sessionId: 'sess_effort_1',
+      prompt: 'hi',
+      modelId: 'gpt-5.4',
+      harnessMode: 'pi-sovereign' as const,
+      executionPlane: 'cloud-hub' as const,
+      settings: { upstreamBaseUrl: 'https://api.example.com/v1', upstreamApiKey: '' } as never,
+      hostCapabilities: {} as never,
+      models: [],
+      signal: new AbortController().signal,
+      onEvent: () => {},
+    };
+
+    await streamProductRun({ ...baseParams, effort: '' });
+    await streamProductRun({ ...baseParams, runId: 'run_effort_2', effort: 'high' });
+
+    expect(sentBodies).toHaveLength(2);
+    expect(Object.prototype.hasOwnProperty.call(sentBodies[0], 'effort')).toBe(true);
+    expect(sentBodies[0]?.effort).toBe('');
+    expect(sentBodies[1]?.effort).toBe('high');
   });
 });

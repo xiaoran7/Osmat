@@ -3,8 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { fileURLToPath } from 'node:url';
-import ts from 'typescript';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { OsmatAcpServer } from '../src/acp-server.js';
@@ -428,68 +427,14 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
   ])(
     'keeps the event loop alive until shutdownTimeoutMs and exits with $expectedCode on real $signal when dispose() hangs',
     async ({ signal, expectedCode }) => {
+      const serverDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+      const moduleUrl = pathToFileURL(join(serverDir, 'dist/acp-session-helpers.js')).href;
       const root = makeTempDir('osmat-acp-real-signal-');
-      const srcDir = resolve(dirname(fileURLToPath(import.meta.url)), '../src');
-      writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
-      // Only attachAcpStdioServer (which uses node:readline) runs in this isolated temp dir;
-      // stub non-node imports so adding workspace/sibling imports to acp-session-helpers.ts
-      // does not break module resolution outside the repo root.
-      const stubNonNodeImports: ts.TransformerFactory<ts.SourceFile> = (context) => (sourceFile) => {
-        const { factory } = context;
-        const statements: ts.Statement[] = [];
-        for (const stmt of sourceFile.statements) {
-          if (
-            ts.isImportDeclaration(stmt) &&
-            ts.isStringLiteral(stmt.moduleSpecifier) &&
-            !stmt.moduleSpecifier.text.startsWith('node:')
-          ) {
-            const bindings: string[] = [];
-            const clause = stmt.importClause;
-            if (clause && !clause.isTypeOnly) {
-              if (clause.name) bindings.push(clause.name.text);
-              if (clause.namedBindings) {
-                if (ts.isNamespaceImport(clause.namedBindings)) {
-                  bindings.push(clause.namedBindings.name.text);
-                } else {
-                  for (const spec of clause.namedBindings.elements) {
-                    if (!spec.isTypeOnly) bindings.push(spec.name.text);
-                  }
-                }
-              }
-            }
-            if (bindings.length > 0) {
-              statements.push(
-                factory.createVariableStatement(
-                  undefined,
-                  factory.createVariableDeclarationList(
-                    bindings.map((name) =>
-                      factory.createVariableDeclaration(name, undefined, undefined, factory.createIdentifier('undefined')),
-                    ),
-                    ts.NodeFlags.Const,
-                  ),
-                ),
-              );
-            }
-            continue;
-          }
-          statements.push(stmt);
-        }
-        return factory.updateSourceFile(sourceFile, statements);
-      };
-      const compiled = ts.transpileModule(readFileSync(join(srcDir, 'acp-session-helpers.ts'), 'utf8'), {
-        compilerOptions: {
-          module: ts.ModuleKind.ESNext,
-          target: ts.ScriptTarget.ES2023,
-        },
-        transformers: { after: [stubNonNodeImports] },
-      });
-      writeFileSync(join(root, 'acp-session-helpers.js'), compiled.outputText, 'utf8');
-
       const runnerScript = join(root, 'runner.mjs');
       writeFileSync(
         runnerScript,
         [
-          "import { attachAcpStdioServer } from './acp-session-helpers.js';",
+          `import { attachAcpStdioServer } from ${JSON.stringify(moduleUrl)};`,
           'attachAcpStdioServer(',
           '  {',
           '    handleRpcLine: async () => [],',
@@ -506,6 +451,7 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
       );
 
       const child = spawn(process.execPath, [runnerScript], {
+        cwd: serverDir,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       if (child.pid) spawnedPids.add(child.pid);
