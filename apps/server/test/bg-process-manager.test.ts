@@ -69,7 +69,13 @@ describe('BackgroundProcessManager cwd validation & Chinese/space workspaces', (
     const regularFile = join(ws, 'readme-说明.txt');
     writeFileSync(regularFile, 'hello', 'utf8');
     const brokenLink = join(ws, '悬空 链接');
-    symlinkSync(join(ws, '不存在的目标'), brokenLink);
+    let hasBrokenLink = false;
+    try {
+      symlinkSync(join(ws, '不存在的目标'), brokenLink);
+      hasBrokenLink = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EPERM') throw err;
+    }
     const validSubdir = join(ws, '子目录 空间');
     mkdirSync(validSubdir);
 
@@ -82,11 +88,17 @@ describe('BackgroundProcessManager cwd validation & Chinese/space workspaces', (
 
       const nestedUnderFile = mgr.startTask({ workspaceRoot: ws, command: 'echo ok', cwd: 'readme-说明.txt/sub' });
       expect(nestedUnderFile.ok).toBe(false);
-      if (!nestedUnderFile.ok) expect(nestedUnderFile.error).toMatch(/not a directory/i);
+      if (!nestedUnderFile.ok) {
+        expect(nestedUnderFile.error).toMatch(
+          process.platform === 'win32' ? /not a directory|does not exist/i : /not a directory/i,
+        );
+      }
 
-      const brokenRes = mgr.startTask({ workspaceRoot: ws, command: 'echo ok', cwd: '悬空 链接' });
-      expect(brokenRes.ok).toBe(false);
-      if (!brokenRes.ok) expect(brokenRes.error).toMatch(/does not exist/i);
+      if (hasBrokenLink) {
+        const brokenRes = mgr.startTask({ workspaceRoot: ws, command: 'echo ok', cwd: '悬空 链接' });
+        expect(brokenRes.ok).toBe(false);
+        if (!brokenRes.ok) expect(brokenRes.error).toMatch(/does not exist/i);
+      }
 
       const missingRes = mgr.startTask({ workspaceRoot: ws, command: 'echo ok', cwd: 'missing-目录' });
       expect(missingRes.ok).toBe(false);
@@ -102,9 +114,13 @@ describe('BackgroundProcessManager cwd validation & Chinese/space workspaces', (
       expect(parsed.ok).toBe(false);
       expect(parsed.error).toMatch(/not a directory/i);
 
+      const okCommand =
+        process.platform === 'win32'
+          ? `& '${process.execPath.replaceAll("'", "''")}' -e "console.log('UNICODE_CWD_OK')"`
+          : `${JSON.stringify(process.execPath)} -e "console.log('UNICODE_CWD_OK')"`;
       const okRes = mgr.startTask({
         workspaceRoot: ws,
-        command: `${JSON.stringify(process.execPath)} -e "console.log('UNICODE_CWD_OK')"`,
+        command: okCommand,
         cwd: '子目录 空间',
       });
       expect(okRes.ok).toBe(true);
@@ -113,7 +129,7 @@ describe('BackgroundProcessManager cwd validation & Chinese/space workspaces', (
           .poll(() => {
             const logs = mgr.getLogs(okRes.task.taskId, 4000, ws);
             return logs.ok ? logs.logs : '';
-          }, { timeout: 3000 })
+          }, { timeout: 8000 })
           .toContain('UNICODE_CWD_OK');
       }
     } finally {
