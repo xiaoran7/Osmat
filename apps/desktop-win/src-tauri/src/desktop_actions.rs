@@ -1,8 +1,10 @@
+use serde::{Deserialize, Serialize};
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use std::{fs, sync::OnceLock};
-use tauri::{AppHandle, Url, WebviewWindow};
+use tauri::{AppHandle, Manager, Url, WebviewWindow};
 use windows::{
     core::{w, IInspectable, HSTRING, PCWSTR},
     Data::Xml::Dom::XmlDocument,
@@ -80,10 +82,82 @@ fn toast_xml(title: &str, body: &str) -> String {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopNotificationTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<String>,
+}
+
+impl DesktopNotificationTarget {
+    pub fn normalize(self) -> Option<Self> {
+        let clean = |value: Option<String>| {
+            value.and_then(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            })
+        };
+        let normalized = Self {
+            session_id: clean(self.session_id),
+            runner_id: clean(self.runner_id),
+            hub_session_id: clean(self.hub_session_id),
+            question_id: clean(self.question_id),
+        };
+        if normalized.session_id.is_none()
+            && normalized.runner_id.is_none()
+            && normalized.hub_session_id.is_none()
+            && normalized.question_id.is_none()
+        {
+            None
+        } else {
+            Some(normalized)
+        }
+    }
+}
+
+fn pending_notification_target_slot() -> &'static Mutex<Option<DesktopNotificationTarget>> {
+    static SLOT: OnceLock<Mutex<Option<DesktopNotificationTarget>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn store_pending_notification_target(target: DesktopNotificationTarget) {
+    if let Some(clean) = target.normalize() {
+        let mut slot = pending_notification_target_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = Some(clean);
+    }
+}
+
+pub fn take_pending_notification_target() -> Option<DesktopNotificationTarget> {
+    let mut slot = pending_notification_target_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    slot.take()
+}
+
+fn desktop_notification_click_script(target: &DesktopNotificationTarget) -> Option<String> {
+    let detail = serde_json::to_string(target).ok()?;
+    Some(format!(
+        "window.dispatchEvent(new CustomEvent('osmat-desktop-notification-click',{{detail:{detail}}}))"
+    ))
+}
+
 pub fn notify(
     app: &AppHandle,
     title: &str,
     body: &str,
+    target: Option<DesktopNotificationTarget>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     if title.trim().is_empty() && body.trim().is_empty() {
         return Ok(false);
@@ -98,9 +172,18 @@ pub fn notify(
     let xml = XmlDocument::new()?;
     xml.LoadXml(&HSTRING::from(toast_xml(title, body)))?;
     let toast = ToastNotification::CreateToastNotification(&xml)?;
+    let normalized_target = target.and_then(DesktopNotificationTarget::normalize);
     let handle = app.clone();
     toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
         move |_, _| {
+            if let Some(ref deep_link) = normalized_target {
+                store_pending_notification_target(deep_link.clone());
+                if let Some(win) = handle.get_webview_window("main") {
+                    if let Some(script) = desktop_notification_click_script(deep_link) {
+                        let _ = win.eval(&script);
+                    }
+                }
+            }
             crate::tray_and_selftest::wake_workbench_and_hub(handle.clone());
             Ok(())
         },
@@ -329,5 +412,47 @@ mod tests {
         assert!(non_bmp.is_file(), "Non-bmp file must not be deleted");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notification_target_normalizes_and_roundtrips_pending_slot() {
+        let _ = take_pending_notification_target();
+        assert!(DesktopNotificationTarget {
+            session_id: Some("   ".into()),
+            runner_id: None,
+            hub_session_id: Some("".into()),
+            question_id: None,
+        }
+        .normalize()
+        .is_none());
+
+        store_pending_notification_target(DesktopNotificationTarget {
+            session_id: Some(" ah:r1::s1 ".into()),
+            runner_id: Some(" r1 ".into()),
+            hub_session_id: Some(" s1 ".into()),
+            question_id: Some(" q-42 ".into()),
+        });
+        let taken = take_pending_notification_target().expect("pending target");
+        assert_eq!(taken.session_id.as_deref(), Some("ah:r1::s1"));
+        assert_eq!(taken.runner_id.as_deref(), Some("r1"));
+        assert_eq!(taken.hub_session_id.as_deref(), Some("s1"));
+        assert_eq!(taken.question_id.as_deref(), Some("q-42"));
+        assert!(take_pending_notification_target().is_none());
+    }
+
+    #[test]
+    fn desktop_notification_click_script_serializes_camel_case_payload() {
+        let target = DesktopNotificationTarget {
+            session_id: None,
+            runner_id: Some("r1".into()),
+            hub_session_id: Some("s1".into()),
+            question_id: Some("q1".into()),
+        };
+        let script = desktop_notification_click_script(&target).expect("script");
+        assert!(script.contains("osmat-desktop-notification-click"));
+        assert!(script.contains("\"runnerId\":\"r1\""));
+        assert!(script.contains("\"hubSessionId\":\"s1\""));
+        assert!(script.contains("\"questionId\":\"q1\""));
+        assert!(!script.contains("sessionId"));
     }
 }
