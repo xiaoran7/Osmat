@@ -3,6 +3,7 @@ import { useI18n } from '../i18n/messages';
 import { codexDisplayItem } from '../lib/codexTranscript';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import { splitThinkingContent } from '../lib/agenthubRemoteFold';
+import { stabilizeLiveProgressItems } from '../lib/remoteFoldLineage';
 import { buildTurnRenderBlocks, type TurnRenderBlock } from '../lib/agenthubTurnBlocks';
 import { isLiveWaitingExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { AgentHubControlStrip, useSessionControl } from './AgentHubControlStrip';
@@ -121,10 +122,13 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const isControlled = session.controlConnected;
   const isRemoteRunning = isRemoteSessionRunning(session);
 
-  const liveProgressItems = useMemo(
-    () => (showToolActivity ? activeItems : activeItems.filter((it) => it.kind !== 'tool')),
-    [activeItems, showToolActivity],
-  );
+  const liveProgressItemsRef = useRef<readonly MergedRemoteTranscriptItem[] | null>(null);
+  const liveProgressItems = useMemo(() => {
+    const filtered = showToolActivity ? activeItems : activeItems.filter((it) => it.kind !== 'tool');
+    const stabilized = stabilizeLiveProgressItems(liveProgressItemsRef.current, filtered);
+    liveProgressItemsRef.current = stabilized;
+    return stabilized;
+  }, [activeItems, showToolActivity]);
 
   const allTurns = useMemo(
     () => {

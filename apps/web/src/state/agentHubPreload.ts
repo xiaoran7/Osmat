@@ -20,6 +20,7 @@ import { collectTurnRetries, type TurnRetries } from '../lib/remoteTurnRetry';
 import { shouldRejectRegressiveBackgroundSnapshot } from './agentHubDiff';
 import { isRemoteFrameForSession } from './agentHubFsm';
 import { clearPromptImages, restorePromptImages } from './remotePromptImages';
+import { clearRemoteFoldLineageCache } from '../lib/remoteFoldLineage';
 import { canReadPureLocalHistory, hasLoadedHistory, mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory, type HistorySource } from './agentHubHistory';
 import type { BoundRateLimitCooldown } from '../lib/rateLimitCooldown';
 import type { ActiveRemoteTarget } from './useAgentHubActions';
@@ -367,6 +368,7 @@ export function clearCachedRemoteSessionEvents(): void {
   sessionEventCache.clear();
   totalCacheBytes = 0;
   clearPromptImages();
+  clearRemoteFoldLineageCache();
   bumpPromptTitleVersion();
 }
 
