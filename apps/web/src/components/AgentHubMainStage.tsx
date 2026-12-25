@@ -6,6 +6,7 @@ import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import { splitThinkingContent } from '../lib/agenthubRemoteFold';
 import { stabilizeLiveProgressItems } from '../lib/remoteFoldLineage';
 import { buildTurnRenderBlocks, type TurnRenderBlock } from '../lib/agenthubTurnBlocks';
+import { filterRemoteTurnsByFindQuery } from '../lib/remoteChatFind';
 import { isLiveWaitingExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { AgentHubControlStrip, useSessionControl } from './AgentHubControlStrip';
 import { resolveCodexControlView } from '../lib/codexControlView';
@@ -37,8 +38,9 @@ import { AgentHubApprovalCard } from './AgentHubApprovalCard';
 import { AgentHubQuestionCard } from './AgentHubQuestionCard';
 import { IconAlertFence, IconPlay } from './Icons';
 import { LiveTurnProgress } from './LiveTurnProgress';
-import { RemoteLinkContext } from './MarkdownCodeAndBlocks';
+import { RemoteLinkContext, highlightFind } from './MarkdownCodeAndBlocks';
 import { RemotePageDialog } from './RemotePageDialog';
+import { TimelineFindBar } from './TimelineFindBar';
 import { JumpToLatest } from './TimelineMessageActions';
 import { buildContextualFollowups, formatEntryTime } from './TimelineToolGroupCard';
 
@@ -60,6 +62,10 @@ export interface AgentHubMainStageProps {
   session: RemoteSessionInfo;
   isMobile: boolean;
   chatPrefs?: OsmatChatUiPrefs;
+  findInChatOpen?: boolean;
+  findInChatQuery?: string;
+  onFindInChatOpenChange?: (open: boolean) => void;
+  onFindInChatQueryChange?: (query: string) => void;
   onOpenDesktop?: RemoteDesktopStore['openRemoteDesktop'];
   onScroll?: (event: UIEvent<HTMLDivElement>) => void;
 }
@@ -82,6 +88,10 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   session,
   isMobile,
   chatPrefs,
+  findInChatOpen = false,
+  findInChatQuery = '',
+  onFindInChatOpenChange,
+  onFindInChatQueryChange,
   onOpenDesktop,
   onScroll,
 }: AgentHubMainStageProps) {
@@ -172,13 +182,20 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     },
     [activeItems, session.agent, mergeAdjacentTools, showReasoning, showToolActivity, isRemoteRunning],
   );
-  const hiddenEarlierCount = Math.min(
-    readHistoryStart(sessionScopeKey) ?? allTurns.length,
-    Math.max(0, allTurns.length - windowLimit),
+  const findQuery = findInChatOpen ? findInChatQuery.trim() : '';
+  const { turns: matchedTurns, matchCount: findMatchCount } = useMemo(
+    () => filterRemoteTurnsByFindQuery(allTurns, findQuery, { showReasoning, showToolActivity }),
+    [allTurns, findQuery, showReasoning, showToolActivity],
   );
+  const hiddenEarlierCount = findQuery
+    ? 0
+    : Math.min(
+        readHistoryStart(sessionScopeKey) ?? matchedTurns.length,
+        Math.max(0, matchedTurns.length - windowLimit),
+      );
   const turns = useMemo(
-    () => (hiddenEarlierCount > 0 ? allTurns.slice(hiddenEarlierCount) : allTurns),
-    [allTurns, hiddenEarlierCount],
+    () => (hiddenEarlierCount > 0 ? matchedTurns.slice(hiddenEarlierCount) : matchedTurns),
+    [matchedTurns, hiddenEarlierCount],
   );
   const waiting = isLiveWaitingExecutionState(session.executionState) || activePendingApprovals.length > 0 || activePendingQuestions.length > 0;
   const activeTurnKey = session.currentTurnId || '';
@@ -198,8 +215,9 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const viewportStage = useOsmatChatViewportStage({
     getScrollHost,
     sessionScopeKey,
-    hasItems: allTurns.length > 0,
+    hasItems: matchedTurns.length > 0,
     isLoading: loadingHistory && allTurns.length === 0,
+    isSearchActive: Boolean(findQuery),
     contentVersion,
     submission,
     historyStart: hiddenEarlierCount,
@@ -483,8 +501,16 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
               isEn={isEn}
             />
 
+            <TimelineFindBar
+              open={findInChatOpen}
+              query={findInChatQuery}
+              matchCount={findMatchCount}
+              onQueryChange={(next) => onFindInChatQueryChange?.(next)}
+              onClose={() => onFindInChatOpenChange?.(false)}
+            />
+
             {turns.length === 0 ? (
-              isRenderingEmpty ? (
+              findQuery ? null : isRenderingEmpty ? (
                 <div className="ah-rendering-stage" role="status" aria-busy="true">
                   <span className="osmat-text-shimmer is-inline">
                     {isEn ? 'Loading session…' : '正在加载会话…'}
@@ -556,6 +582,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                   const lastAssistantBlock = lastAssistantBlockIdx >= 0 ? turnBlocks[lastAssistantBlockIdx] : undefined;
                   const followupBodyText =
                     showSuggestedReplies &&
+                    !findQuery &&
                     isLastTurn &&
                     !active &&
                     !streaming &&
@@ -577,7 +604,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                           return (
                             <div key={block.id} data-message-id={block.id} className={`ah-system-notice${block.informational ? ' is-info' : ''}`}>
                               <IconAlertFence size={15} />
-                              <span>{block.text}</span>
+                              <span>{findQuery ? highlightFind(block.text, findQuery, `ahs-${block.id}`) : block.text}</span>
                             </div>
                           );
                         }
@@ -590,6 +617,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                               showReasoning={showReasoning}
                               showToolActivity={showToolActivity}
                               isTurnActive={isLastTurn && isRemoteRunning && block === lastBlock}
+                              findQuery={findQuery || undefined}
                               onQuote={handleQuote}
                             />
                           );
@@ -618,6 +646,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                             isMobile={isMobile}
                             isEn={isEn}
                             showReasoning={showReasoning}
+                            findQuery={findQuery || undefined}
                             isContinuation={isContinuationAssistant}
                             showFooterActions={!progress && !active}
                             optimisticStatus={meta?.optimisticStatus}

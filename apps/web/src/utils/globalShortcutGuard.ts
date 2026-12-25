@@ -26,7 +26,7 @@ export interface GlobalShortcutKeyEventLike {
 
 export interface GlobalShortcutContext extends ModalShortcutGuardState {
   dovetEnabled: boolean;
-  hasLocalChat: boolean;
+  hasActiveChat: boolean;
 }
 
 export type GlobalShortcutAction =
@@ -144,7 +144,7 @@ export function resolveGlobalShortcutAction(
   if (mod && !event.shiftKey && !event.altKey && key === 'i') {
     return 'toggle-right-sidebar';
   }
-  if (mod && !event.altKey && key === 'f' && context.hasLocalChat) {
+  if (mod && !event.altKey && key === 'f' && context.hasActiveChat) {
     return 'toggle-find-in-chat';
   }
 
