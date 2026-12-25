@@ -189,6 +189,27 @@ internal object AgentHubFcmPayloadHandler {
         seenEventIds.remove("approval:$clean")
     }
 
+    @Synchronized
+    fun duplicateQuestion(questionId: String?, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val clean = questionId?.trim().orEmpty()
+        if (clean.isEmpty()) return false
+        pruneExpiredLocked(nowMs)
+        val key = "question:$clean"
+        val prev = seenEventIds[key]
+        if (prev != null && nowMs - prev <= DEDUP_TTL_MS) {
+            return true
+        }
+        recordSeenLocked(key, nowMs)
+        return false
+    }
+
+    @Synchronized
+    fun clearQuestionDedup(questionId: String?) {
+        val clean = questionId?.trim().orEmpty()
+        if (clean.isEmpty()) return
+        seenEventIds.remove("question:$clean")
+    }
+
     private fun matchesTurnDedupEntry(entryKey: String, sessionKey: String, turnId: String): Boolean {
         if (!entryKey.startsWith("turn:")) return false
         val suffix = ":$turnId"
@@ -416,7 +437,9 @@ internal object AgentHubFcmPayloadHandler {
                     if (shouldDropDuplicate(action.eventId)) return false
                 }
                 val isApproval = action.kind == "approval" && !action.targetId.isNullOrBlank()
+                val isQuestion = action.kind == "question" && !action.targetId.isNullOrBlank()
                 if (isApproval && duplicateApproval(action.targetId)) return false
+                if (isQuestion && duplicateQuestion(action.targetId)) return false
                 val delivered = if (type != "test" && OsmatNotificationHelper.isSessionInForeground(action.sessionKey)) {
                     playAlertSound(context)
                     true
@@ -431,8 +454,9 @@ internal object AgentHubFcmPayloadHandler {
                         type == "approval" || type == "question",
                     )
                 }
-                if (!delivered && isApproval) {
-                    clearApprovalDedup(action.targetId)
+                if (!delivered) {
+                    if (isApproval) clearApprovalDedup(action.targetId)
+                    if (isQuestion) clearQuestionDedup(action.targetId)
                 }
                 delivered
             }

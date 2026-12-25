@@ -447,4 +447,132 @@ describe('useAppNotifications remote question alerts and Web click navigation', 
     expect(focusSpy).toHaveBeenCalledTimes(2);
     expect(onOpenLocalSession).toHaveBeenCalledWith('local-1');
   });
+
+  it('syncs non-selected question-only sessions via syncRemoteWork and suppresses untagged Android WebView alerts by default', () => {
+    const syncPayloads: Array<Record<string, unknown>> = [];
+    const postAlertNotification = vi.fn(() => true);
+    const playAlertSound = vi.fn(() => true);
+    const setTaskAlerts = vi.fn();
+    vi.stubGlobal('window', {
+      OsmatAndroidBridge: {
+        syncRemoteWork: (payload: string) => syncPayloads.push(JSON.parse(payload)),
+        postAlertNotification,
+        playAlertSound,
+        setTaskAlerts,
+        isWorkOverlayEnabled: () => false,
+        isAppInForeground: () => false,
+      },
+      focus: vi.fn(),
+    });
+    vi.stubGlobal('document', { hidden: true, hasFocus: () => false });
+
+    const selectedSession = {
+      runnerId: 'pc-1',
+      hubSessionId: 'hub-selected',
+      title: 'Selected Chat',
+      agent: 'codex',
+      workspacePath: '.',
+      online: true,
+      controlConnected: true,
+      executionState: 'idle',
+      currentTurnId: 'turn-0',
+      hostGeneration: 'gen-1',
+    };
+    const bgQuestionSession = {
+      runnerId: 'pc-1',
+      hubSessionId: 'hub-bg-q',
+      title: 'Background Question Task',
+      agent: 'codex',
+      workspacePath: '.',
+      online: true,
+      controlConnected: true,
+      executionState: 'awaiting_input',
+      currentTurnId: 'turn-q1',
+      hostGeneration: 'gen-1',
+    };
+    const bgApprovalSession = {
+      runnerId: 'pc-1',
+      hubSessionId: 'hub-bg-a',
+      title: 'Background Approval Task',
+      agent: 'codex',
+      workspacePath: '.',
+      online: true,
+      controlConnected: true,
+      executionState: 'awaiting_permission',
+      currentTurnId: 'turn-a1',
+      hostGeneration: 'gen-1',
+    };
+    const pendingQuestion = {
+      questionId: 'q-bg-1',
+      hubSessionId: 'hub-bg-q',
+      runnerId: 'pc-1',
+      hostGeneration: 'gen-1',
+      turnId: 'turn-q1',
+      header: 'Confirm deploy',
+      prompt: 'Deploy to staging?',
+      options: [],
+      multiSelect: false,
+      sessionTitle: 'Background Question Task',
+    };
+    const pendingApproval = {
+      approvalId: 'ap-bg-1',
+      hubSessionId: 'hub-bg-a',
+      runnerId: 'pc-1',
+      hostGeneration: 'gen-1',
+      turnId: 'turn-a1',
+      toolName: 'bash',
+      description: 'Run release script',
+      commandPreview: 'npm run release',
+    };
+
+    const defaultPrefs = {
+      ...DEFAULT_UI_PREFS.notifications,
+      enabled: true,
+      notifyApprovals: true,
+      fcmEnabled: false,
+      ntfyEnabled: false,
+    };
+    expect(defaultPrefs.agentHubFcmEnabled).toBe(false);
+
+    renderHookPass(() => {
+      useAppNotifications({
+        store: createFakeStore({ connectionMode: 'android-standalone' }),
+        agentHub: createFakeAgentHub({
+          sessions: [selectedSession, bgQuestionSession, bgApprovalSession] as never,
+          activeSession: selectedSession as never,
+          runners: [{ id: 'pc-1', deviceName: 'Workstation', online: true }] as never,
+          allPendingQuestions: [pendingQuestion] as never,
+          allPendingApprovals: [pendingApproval] as never,
+        }),
+        locale: 'en',
+        notifications: defaultPrefs,
+        showToolActivity: true,
+        onOpenRemoteSession: vi.fn(),
+        onOpenLocalSession: vi.fn(),
+      });
+    });
+
+    // Non-selected question-only session must sync to RemoteWorkMonitor with questionId and notifyOnFinish
+    const qSync = syncPayloads.find((p) => p.hubSessionId === 'hub-bg-q');
+    expect(qSync).toMatchObject({
+      runnerId: 'pc-1',
+      hubSessionId: 'hub-bg-q',
+      state: 'waiting_input',
+      questionId: 'q-bg-1',
+      notifyOnFinish: true,
+      start: true,
+    });
+    const aSync = syncPayloads.find((p) => p.hubSessionId === 'hub-bg-a');
+    expect(aSync).toMatchObject({
+      runnerId: 'pc-1',
+      hubSessionId: 'hub-bg-a',
+      state: 'waiting',
+      notifyOnFinish: true,
+      approval: { id: 'ap-bg-1', tool: 'bash' },
+    });
+
+    // Default Android WebView must NOT post untagged 100_xxx duplicate alerts or extra foreground sound
+    expect(postAlertNotification).not.toHaveBeenCalled();
+    expect(playAlertSound).not.toHaveBeenCalled();
+  });
 });

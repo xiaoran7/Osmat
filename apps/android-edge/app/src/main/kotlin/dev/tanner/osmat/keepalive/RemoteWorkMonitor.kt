@@ -70,6 +70,8 @@ internal class RemoteWorkMonitor(
     private val isPersistentKeepAlive: () -> Boolean = { OsmatNotificationHelper.DEFAULT_PERSISTENT_KEEPALIVE },
     private val isOverlayVisible: () -> Boolean = { false },
     private val onApproval: (RemoteWork, WorkApproval) -> Boolean = { _, _ -> true },
+    private val onQuestion: (RemoteWork, String) -> Boolean = { _, _ -> true },
+    private val onRetractNotification: (Int) -> Unit = {},
     scope: CoroutineScope? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val pollGateway: (AgentHubGatewayClient, Map<String, RemoteWork>) -> Pair<Int, List<RemoteWork>> = ::defaultPollGateway,
@@ -77,6 +79,7 @@ internal class RemoteWorkMonitor(
     private val monitorScope: CoroutineScope by lazy { scope ?: defaultScope() }
     private val watching = linkedMapOf<String, RemoteWork>()
     private val notifiedApprovalIds = linkedSetOf<String>()
+    private val notifiedQuestionIds = linkedSetOf<String>()
     private var checkJob: Job? = null
     private var refreshJob: Job? = null
     private var client: AgentHubGatewayClient? = null
@@ -130,6 +133,7 @@ internal class RemoteWorkMonitor(
         if (gateway == null) {
             watching.clear()
             notifiedApprovalIds.clear()
+            notifiedQuestionIds.clear()
             refreshJob?.cancel()
             refreshJob = null
         }
@@ -137,8 +141,11 @@ internal class RemoteWorkMonitor(
     }
 
     fun resetForAccountSwitch() {
+        val previousEntries = watching.values.toList()
         watching.clear()
         notifiedApprovalIds.clear()
+        notifiedQuestionIds.clear()
+        previousEntries.forEach { retractClearedInterventions(it, null) }
         checkJob?.cancel()
         checkJob = null
         refreshJob?.cancel()
@@ -169,7 +176,9 @@ internal class RemoteWorkMonitor(
 
     fun update(work: RemoteWork, fromSnapshot: Boolean = false) {
         if (work.reset) {
+            val previousEntries = watching.values.toList()
             watching.clear()
+            previousEntries.forEach { retractClearedInterventions(it, null) }
         } else {
             if (work.runnerId.isBlank() || work.hubSessionId.isBlank()) return
             val previous = watching[work.key]
@@ -178,12 +187,15 @@ internal class RemoteWorkMonitor(
             if (work.start && work.active && work.startedAtMs > 0 && !sameTurn) {
                 val initial = work.copy(questionId = if (work.state == "waiting_input") work.questionId.trim() else "")
                 watching.remove(work.key)
+                if (previous != null) retractClearedInterventions(previous, initial)
                 watching[work.key] = initial
                 notifyApprovalIfNeeded(initial)
+                notifyQuestionIfNeeded(initial)
             } else {
                 if (previous == null || !sameTurn) return
                 if (work.completed || work.failed || work.stopped) {
                     watching.remove(work.key)
+                    retractClearedInterventions(previous, null)
                     if (previous.notifyOnFinish && !work.stopped) onFinish(previous.copy(state = work.state))
                 } else {
                     val nextState = if (!fromSnapshot && background && work.running && !previous.active) previous.state else work.state
@@ -197,8 +209,10 @@ internal class RemoteWorkMonitor(
                         state = nextState,
                         questionId = if (nextState == "waiting_input") work.questionId.trim() else "",
                     )
+                    retractClearedInterventions(previous, next)
                     watching[work.key] = next
                     notifyApprovalIfNeeded(next)
+                    notifyQuestionIfNeeded(next)
                 }
             }
         }
@@ -220,6 +234,7 @@ internal class RemoteWorkMonitor(
             val minValidSentAtMs = (work.startedAtMs - skewToleranceMs).coerceAtLeast(0L)
             if (sentAtMs > 0 && sentAtMs < minValidSentAtMs) continue
             watching.remove(watchedKey)
+            retractClearedInterventions(work, null)
             changed = true
         }
         if (changed) sync()
@@ -233,10 +248,12 @@ internal class RemoteWorkMonitor(
         for ((key, work) in watching.entries.toList()) {
             if (cleanSession.isNotEmpty() && !work.matchesSessionKey(cleanSession)) continue
             if (work.approval?.id == cleanId) {
-                watching[key] = work.copy(
+                val updated = work.copy(
                     approval = null,
                     state = if (work.state == "waiting") "running" else work.state,
                 )
+                watching[key] = updated
+                retractClearedInterventions(work, updated)
                 changed = true
             }
         }
@@ -246,21 +263,23 @@ internal class RemoteWorkMonitor(
     fun cancelQuestionFromPush(questionId: String, sessionKey: String?, turnId: String = "") {
         val cleanId = questionId.trim()
         val cleanSession = sessionKey?.trim().orEmpty()
-        if (cleanSession.isEmpty()) return
+        if (cleanId.isEmpty() && cleanSession.isEmpty()) return
         val cleanTurn = turnId.trim()
         var changed = false
         var needsRefresh = false
         for ((key, work) in watching.entries.toList()) {
-            if (!work.matchesSessionKey(cleanSession)) continue
+            if (cleanSession.isNotEmpty() && !work.matchesSessionKey(cleanSession)) continue
             if (!work.matchesTurn(cleanTurn)) continue
             if (work.state != "waiting_input" || work.approval != null) continue
             val currentQuestionId = work.questionId.trim()
             if (cleanId.isNotEmpty() && currentQuestionId.isNotEmpty()) {
                 if (currentQuestionId == cleanId) {
-                    watching[key] = work.copy(state = "running", questionId = "")
+                    val updated = work.copy(state = "running", questionId = "")
+                    watching[key] = updated
+                    retractClearedInterventions(work, updated)
                     changed = true
                 }
-            } else {
+            } else if (cleanSession.isNotEmpty()) {
                 needsRefresh = true
             }
         }
@@ -324,6 +343,7 @@ internal class RemoteWorkMonitor(
         for (work in watching.values.toList()) {
             if (work.key !in updatedKeys) {
                 notifyApprovalIfNeeded(work)
+                notifyQuestionIfNeeded(work)
             }
         }
     }
@@ -335,6 +355,28 @@ internal class RemoteWorkMonitor(
         if (approvalId.isEmpty() || approvalId in notifiedApprovalIds) return
         if (onApproval(work, approval)) {
             notifiedApprovalIds.add(approvalId)
+        }
+    }
+
+    private fun notifyQuestionIfNeeded(work: RemoteWork) {
+        if (work.state != "waiting_input" || work.approval != null) return
+        val questionId = work.questionId.trim()
+        if (questionId.isEmpty() || questionId in notifiedQuestionIds) return
+        if (onQuestion(work, questionId)) {
+            notifiedQuestionIds.add(questionId)
+        }
+    }
+
+    private fun retractClearedInterventions(previous: RemoteWork, next: RemoteWork?) {
+        val prevApprovalId = previous.approval?.id?.trim().orEmpty()
+        val nextApprovalId = if (next?.waiting == true) next.approval?.id?.trim().orEmpty() else ""
+        if (previous.waiting && prevApprovalId.isNotEmpty() && prevApprovalId != nextApprovalId) {
+            onRetractNotification(AgentHubFcmPayloadHandler.approvalNotificationId(prevApprovalId))
+        }
+        val prevQuestionId = previous.questionId.trim()
+        val nextQuestionId = if (next?.state == "waiting_input" && next.approval == null) next.questionId.trim() else ""
+        if (previous.state == "waiting_input" && previous.approval == null && prevQuestionId.isNotEmpty() && prevQuestionId != nextQuestionId) {
+            onRetractNotification(AgentHubFcmPayloadHandler.questionNotificationId(prevQuestionId))
         }
     }
 

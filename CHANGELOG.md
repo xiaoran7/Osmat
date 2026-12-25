@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 远端提问漏报、默认设置下审批/提问重复弹窗及通知栏卡片残留问题（`useAppNotifications.ts`、`RemoteWorkMonitor.kt`、`OsmatWorkOverlayManager.kt`、`AgentHubFcmPayloadHandler.kt`）：`syncAndroidWork` 纳入未选中远端会话的待回答提问并开启 `notifyOnFinish`，Android WebView 在 `syncRemoteWork` 或 FCM 已接管原生干预通知时抑制未标记的 `postAlertNotification` 兜底弹窗；`RemoteWorkMonitor` 与 `OsmatWorkOverlayManager` 补齐轮询提问通知（`onQuestion` / `handlePolledQuestion`）、FCM/轮询双向提问去重（`duplicateQuestion` / `clearQuestionDedup`）、审批/提问清除或会话结束/切账号时的确定性通知栏撤回（`onRetractNotification`），以及无 `sessionKey` 的 `cancel_question` 推送按 `questionId` 匹配清除。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

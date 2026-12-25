@@ -119,13 +119,18 @@ export function syncAndroidWork(
     const actionableApproval = matchingApprovals.find(item => item.decision?.status !== 'pending');
     const matchingQuestions = agentHub.allPendingQuestions?.filter(item => item.runnerId === runnerId && item.hubSessionId === hubSessionId &&
       item.hostGeneration && item.hostGeneration === session.hostGeneration && item.turnId && item.turnId === session.currentTurnId) ?? [];
-    if (!selected && !previous && !hasPendingApproval && !showAll) continue;
+    const hasPendingQuestion = matchingQuestions.length > 0;
+    if (!selected && !previous && !hasPendingApproval && !hasPendingQuestion && !showAll) continue;
     const approval = actionableApproval ? {
       id: actionableApproval.approvalId, turnId: actionableApproval.turnId, generation: actionableApproval.hostGeneration,
       tool: actionableApproval.toolName, reason: actionableApproval.description, target: actionableApproval.commandPreview || actionableApproval.path,
       risk: actionableApproval.riskLevel, canApprove: actionableApproval.canApprove !== false, canDecline: actionableApproval.canDecline !== false,
     } : undefined;
-    const state = hasPendingApproval && session.online ? 'waiting' : remoteWorkState(session);
+    const state = hasPendingApproval && session.online
+      ? 'waiting'
+      : hasPendingQuestion && session.online
+        ? 'waiting_input'
+        : remoteWorkState(session);
     const questionId = state === 'waiting_input' && matchingQuestions.length === 1 ? (matchingQuestions[0]?.questionId ?? '') : '';
     const live = state === 'running' || state === 'waiting' || state === 'waiting_input';
     const desktopSessionId = (live ? session.desktopSessionId : previous?.desktopSessionId) ?? '';
@@ -148,7 +153,7 @@ export function syncAndroidWork(
     const keepProgress = previous && !start && showTools && activityAtMs <= previous.activityAtMs;
     const progress = selected && live ? currentProgress(agentHub, turnId, showTools, isEn)
       : keepProgress ? previous.progress : {};
-    const notifyOnFinish = selected || hasPendingApproval || (!start && previous?.notifyOnFinish === true);
+    const notifyOnFinish = selected || hasPendingApproval || hasPendingQuestion || (!start && previous?.notifyOnFinish === true);
     const retry = selected ? agentHub.activeRetry : peekRemoteSession(session)?.retries?.get(turnId);
     const sessionInfo = { runnerId, hubSessionId, desktopSessionId, turnId, startedAtMs, state, title, deviceName, agent,
       activityAtMs, approval, ...(questionId ? { questionId } : {}), notifyOnFinish, reconnecting: retry?.sinceMs !== undefined, pausedMs: retry?.pausedMs ?? 0 };
@@ -175,7 +180,9 @@ export function useAppNotifications(params: {
   onOpenLocalSession?: (sessionId: string) => void;
 }): void {
   const { store, agentHub, locale, notifications, showToolActivity, onOpenRemoteSession, onOpenLocalSession } = params;
-  const nativeTaskAlerts = store.connectionMode === 'android-standalone' && !!androidWorkBridge()?.setTaskAlerts;
+  const bridge = androidWorkBridge();
+  const nativeTaskAlerts = store.connectionMode === 'android-standalone' && !!bridge?.setTaskAlerts;
+  const nativeRemoteAlerts = Boolean(bridge?.syncRemoteWork) || (nativeTaskAlerts && Boolean(notifications.agentHubFcmEnabled));
   const localNotifPrefs = useMemo(
     () => resolveLocalNotificationPrefs(store.connectionMode, notifications),
     [store.connectionMode, notifications],
@@ -238,7 +245,7 @@ export function useAppNotifications(params: {
         notifications.agentHubFcmEnabled ? { ...notifications, fcmEnabled: false } : notifications,
         false,
         () => onOpenRemoteSession(app.runnerId, app.hubSessionId),
-        nativeTaskAlerts && notifications.agentHubFcmEnabled,
+        nativeRemoteAlerts,
         {
           type: 'approval',
           sessionId: `ah:${app.runnerId}::${app.hubSessionId}`,
@@ -248,7 +255,7 @@ export function useAppNotifications(params: {
         },
       );
     }
-  }, [agentHub.allPendingApprovals, onOpenRemoteSession, locale, notifications, nativeTaskAlerts]);
+  }, [agentHub.allPendingApprovals, onOpenRemoteSession, locale, notifications, nativeRemoteAlerts]);
 
   // Global AgentHub Remote Question OS Notifications
   const seenRemoteQuestionsRef = useRef<Set<string>>(new Set());
@@ -271,7 +278,7 @@ export function useAppNotifications(params: {
         notifications.agentHubFcmEnabled ? { ...notifications, fcmEnabled: false } : notifications,
         false,
         () => onOpenRemoteSession(q.runnerId, q.hubSessionId),
-        nativeTaskAlerts && notifications.agentHubFcmEnabled,
+        nativeRemoteAlerts,
         {
           type: 'approval',
           sessionId: `ah:${q.runnerId}::${q.hubSessionId}`,
@@ -281,7 +288,7 @@ export function useAppNotifications(params: {
         },
       );
     }
-  }, [agentHub.allPendingQuestions, onOpenRemoteSession, locale, notifications, nativeTaskAlerts]);
+  }, [agentHub.allPendingQuestions, onOpenRemoteSession, locale, notifications, nativeRemoteAlerts]);
 
   // Reply Completion Notification
   const prevRunRef = useRef<{ runId: string; sessionId: string } | null>(null);
