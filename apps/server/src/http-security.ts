@@ -280,6 +280,8 @@ export function isAllowedLocalOrTauriOrigin(
   return false;
 }
 
+const DOVET_FILE_PROXY_PATH_RE = /^\/v1\/plugins\/dovet\/file\/[0-9a-f]{32}(?:\/.+)?$/i;
+
 export function isApiTokenAuthorized(
   req: IncomingMessage,
   reqUrl: URL,
@@ -289,10 +291,13 @@ export function isApiTokenAuthorized(
   const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
   const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
   const customToken = typeof req.headers['x-osmat-token'] === 'string' ? req.headers['x-osmat-token'].trim() : '';
-  const isSseGet =
+  const allowQueryToken =
     (req.method ?? 'GET').toUpperCase() === 'GET' &&
-    (reqUrl.pathname === '/v1/events' || reqUrl.pathname === '/v3/remote/stream' || reqUrl.pathname === '/v1/plugins/dovet/stream');
-  const queryToken = isSseGet ? (reqUrl.searchParams.get('osmat_token')?.trim() ?? '') : '';
+    (reqUrl.pathname === '/v1/events' ||
+      reqUrl.pathname === '/v3/remote/stream' ||
+      reqUrl.pathname === '/v1/plugins/dovet/stream' ||
+      DOVET_FILE_PROXY_PATH_RE.test(reqUrl.pathname));
+  const queryToken = allowQueryToken ? (reqUrl.searchParams.get('osmat_token')?.trim() ?? '') : '';
   const candidate = customToken || bearer || queryToken;
   if (!candidate) return false;
   const expectedBuf = Buffer.from(expectedToken, 'utf8');

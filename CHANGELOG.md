@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Windows 桌面端与开启 `OSMAT_API_TOKEN` 的本地 Hub 上 Dovet 实时 SSE 反复重连及图片预览/文件下载报 HTTP 401 的问题：`apps/server/src/http-security.ts` 的 `isApiTokenAuthorized` 仅对匹配 `/^\/v1\/plugins\/dovet\/file\/[0-9a-f]{32}(?:\/.+)?$/i` 的 `GET` 请求放行 `?osmat_token=` 常量时间校验（其余路由与非 `GET` 请求仍严格拒绝），`apps/server/src/routes-dovet-plugin.ts` 为文件代理响应加固 `Referrer-Policy: no-referrer` 与 `Cache-Control: private, no-store`；Web 端在 `productApiClient.ts` 导出桌面本地 Hub 令牌辅助并在 `dovetPluginClient.ts` 统一为 `appendLocalHubTokenIfNeeded`（同时覆盖 Android 回环与桌面本地 Hub，不向外部源站泄露令牌），`useDovetPluginStore.ts` 新增 `osmat:hub-token-ready` 监听以自动重载配置、重连 SSE 并刷新文件代理 URL，补充服务端与 Web 回归测试。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
