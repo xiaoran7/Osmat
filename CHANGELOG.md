@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `useAgentHubStore.hydrateRunnerHello`（`apps/web/src/state/useAgentHubStore.ts`）节流尾随重试（`hello-trailing:${id}`）未透传 `localOnly` 且缺少 `helloEpochRef` 代次校验与 429 冷却/401 鉴权暂停入口守卫，导致快速本地水合在冷却或鉴权暂停期间泄漏云端 `/v3/remote/runners/:id/hello` 请求的问题；补齐 `endpointKey` 回调依赖并在 `agenthub-rate-limit-cooldown.test.ts` 与 `agenthub-store-auth-pause.test.ts` 新增行为回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

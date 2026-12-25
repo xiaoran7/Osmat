@@ -210,6 +210,7 @@ export function useAgentHubStore(params: {
   }, [writeCache]);
 
   const hydrateRunnerHello = useCallback((runnerIds: readonly string[], force = false, localOnly = false) => {
+    if (!localOnly && (authGuardRef.current.isPaused() || rateLimitRef.current.isCoolingDown(endpointKey))) return;
     const epoch = helloEpochRef.current;
     const now = Date.now();
     for (const id of runnerIds) {
@@ -217,7 +218,8 @@ export function useAgentHubStore(params: {
       const attempt = helloTrackerRef.current.beginAttempt(id, now, force);
       if (!attempt.allowed) {
         timersRef.current.schedule(`hello-trailing:${id}`, () => {
-          void hydrateRunnerHello([id], true);
+          if (epoch !== helloEpochRef.current) return;
+          void hydrateRunnerHello([id], true, localOnly);
         }, attempt.retryAfterMs);
         continue;
       }
@@ -254,7 +256,7 @@ export function useAgentHubStore(params: {
         }
       });
     }
-  }, [writeCache]);
+  }, [endpointKey, writeCache]);
 
   const refreshSnapshot = useCallback(async (opts?: { silent?: boolean; forceHello?: boolean }) => {
     const scope = draftScopeRef.current;
