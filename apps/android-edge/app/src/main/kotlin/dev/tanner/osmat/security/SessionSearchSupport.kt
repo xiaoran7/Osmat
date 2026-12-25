@@ -132,7 +132,7 @@ internal object SessionSearchSupport {
         if (i >= raw.length) {
             return BoundedSnippetWindow("", -1, 0, hasPrefixOutside = false, hasSuffixOutside = false)
         }
-        val limit = maxLen + GRAPHEME_MARGIN
+        val limit = maxLen.coerceAtMost(Int.MAX_VALUE - GRAPHEME_MARGIN) + GRAPHEME_MARGIN
         val sb = StringBuilder(limit.coerceAtMost(raw.length - i) + 4)
         var inWs = false
         while (i < raw.length && sb.length < limit) {
@@ -163,7 +163,7 @@ internal object SessionSearchSupport {
     }
 
     private fun sliceMatchWindow(raw: String, rawMatchStart: Int, rawMatchEnd: Int, maxLen: Int): BoundedSnippetWindow {
-        val sideBudget = maxLen + GRAPHEME_MARGIN
+        val sideBudget = maxLen.coerceAtMost(Int.MAX_VALUE - GRAPHEME_MARGIN) + GRAPHEME_MARGIN
         var leftRawStart = rawMatchStart
         var leftCollapsed = 0
         var inWsBack = false
@@ -187,7 +187,10 @@ internal object SessionSearchSupport {
         }
         val hasPrefixOutside = hasNonWhitespaceBefore(raw, leftRawStart)
 
-        val sb = StringBuilder((sideBudget * 2 + 16).coerceAtMost(raw.length - leftRawStart + 16))
+        val initialCapacity = (sideBudget.toLong() * 2L + 16L)
+            .coerceAtMost((raw.length - leftRawStart).toLong() + 16L)
+            .toInt()
+        val sb = StringBuilder(initialCapacity)
         var i = leftRawStart
         if (!hasPrefixOutside) {
             while (i < rawMatchStart && raw[i].isWhitespace()) i += 1
@@ -207,7 +210,7 @@ internal object SessionSearchSupport {
             i += 1
         }
         val matchIdx = sb.length
-        val forwardLimit = matchIdx + sideBudget
+        val forwardLimit = sideBudget.coerceAtMost(Int.MAX_VALUE - matchIdx) + matchIdx
         var matchEndInWindow = -1
         inWs = false
         while (i < raw.length && sb.length < forwardLimit) {
