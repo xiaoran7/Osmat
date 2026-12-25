@@ -7,13 +7,13 @@ body:
     attributes:
       value: |
         Thanks for taking the time to fill out this bug report!
-        Please remove API keys, tokens, passwords, and other secrets from any logs or screenshots before submitting.
+        Please remove API keys, tokens, passwords, device/pairing/auth codes, endpoint URLs with embedded credentials, local file paths/usernames, and other secrets from any logs or screenshots before submitting.
   - type: input
     id: osmat-version
     attributes:
       label: Osmat version
       description: Which version of Osmat are you running?
-      placeholder: "e.g. v0.1.0, or the commit hash if built from source"
+      placeholder: "e.g. v2.5.8, or the commit hash if built from source"
     validations:
       required: true
   - type: dropdown
@@ -26,6 +26,7 @@ body:
         - Windows
         - Web
         - Relay / gateway / runner
+        - Server / gateway
         - Other
     validations:
       required: true
@@ -75,9 +76,15 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Logs and screenshots
-      description: Paste relevant logs or attach screenshots. Please remove API keys, tokens, passwords, and other secrets first.
+      label: Logs
+      description: Paste relevant logs. Please remove API keys, tokens, passwords, device/pairing/auth codes, endpoint URLs with embedded credentials, local file paths/usernames, and other secrets first.
       render: shell
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots
+      description: Attach screenshots here. Please remove or cover API keys, tokens, passwords, device/pairing/auth codes, local file paths/usernames, and other private content first.
+      placeholder: "Drag and drop screenshots here"
   - type: textarea
     id: additional
     attributes:
