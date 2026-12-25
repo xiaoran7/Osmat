@@ -317,7 +317,7 @@ export function MagpieStage({
                   <strong className="mp-kpi-val tabular">{formatMagpieOptionalTokens(usageHealthy ? usage?.totalTokens : null)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
-                  <span className="mp-kpi-label">{isEn ? 'Cost / Active' : '预估费用 / 并发'}</span>
+                  <span className="mp-kpi-label">{isEn ? `Cost (${usageWindowLabel}) / Active` : `预估费用 (${usageWindowLabel}) / 并发`}</span>
                   <strong className="mp-kpi-val tabular">
                     <span>{formatMagpieOptionalUsd(usageHealthy ? usage?.costUsd : null)}</span>
                     <span className="mp-kpi-sub">
@@ -397,6 +397,9 @@ export function MagpieStage({
               win={win}
               onChangeWindow={magpiePlugin.setWindow}
               usage={usage}
+              usageHealthy={usageHealthy}
+              usageWindowMismatch={usageWindowMismatch}
+              usageWindowLabel={usageWindowLabel}
               requests={requests}
             />
           ) : null}

@@ -67,7 +67,8 @@ export function MagpieTelemetrySheet({
   const refreshError = magpiePlugin.dashboardError || magpiePlugin.statuslineError || null;
   const hasHealthySnapshot = Boolean(dashboard?.ok);
   const errorMessage = refreshError || dashboard?.error || null;
-  const isConnected = hasHealthySnapshot && !errorMessage;
+  const canRefresh = config.enabled && Boolean(config.effectiveBaseUrl);
+  const isConnected = config.enabled && hasHealthySnapshot && !errorMessage;
   const hasErrorState = Boolean(errorMessage) || Boolean(dashboard && !dashboard.ok);
 
   useEffect(() => {
@@ -146,7 +147,9 @@ export function MagpieTelemetrySheet({
           <div className="mp-telemetry-host">
             <span className={`remote-status-dot ${isConnected ? 'online' : ''}`} />
             <span className="mono">{config.effectiveBaseUrl || m.mpUnconfiguredAddress}</span>
-            {hasErrorState ? (
+            {!config.enabled ? (
+              <span className="pill pill-muted">{locale === 'en' ? 'Disabled' : '未启用'}</span>
+            ) : hasErrorState ? (
               <span className="pill pill-warn">{hasHealthySnapshot ? m.mpStaleData : m.mpSyncFailed}</span>
             ) : null}
             {dashboard?.hello?.version ? <span className="pill pill-muted mono">v{dashboard.hello.version}</span> : null}
@@ -156,7 +159,7 @@ export function MagpieTelemetrySheet({
             <button
               type="button"
               className="btn btn-compact btn-subtle"
-              disabled={loadingDashboard}
+              disabled={!canRefresh || loadingDashboard}
               onClick={() => void magpiePlugin.refreshDashboard(win, { forceRefresh: true })}
             >
               <IconRefresh size={13} />
@@ -240,7 +243,7 @@ export function MagpieTelemetrySheet({
                   <button
                     type="button"
                     className="btn btn-compact btn-subtle"
-                    disabled={refreshingQuotas}
+                    disabled={!canRefresh || refreshingQuotas}
                     onClick={() => void magpiePlugin.refreshQuotas()}
                   >
                     <IconRefresh size={12} />
@@ -273,11 +276,13 @@ export function MagpieTelemetrySheet({
 
               {cards.length === 0 ? (
                 <div className="mp-empty">
-                  {loadingDashboard
-                    ? m.mpLoadingQuotaCards
-                    : dashboard?.heldKeyMode
-                      ? m.mpHeldKeyNoGlobalQuotas
-                      : m.mpNoQuotaCards}
+                  {!config.enabled
+                    ? m.mpEnableInSettingsHint
+                    : loadingDashboard
+                      ? m.mpLoadingQuotaCards
+                      : dashboard?.heldKeyMode
+                        ? m.mpHeldKeyNoGlobalQuotas
+                        : m.mpNoQuotaCards}
                 </div>
               ) : (
                 <>
@@ -445,11 +450,11 @@ export function MagpieTelemetrySheet({
                   <strong className="mp-kpi-num">{formatMagpieOptionalTokens(usageHealthy ? usage?.totalTokens : null)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
-                  <span className="mp-kpi-label">{m.mpKpiEstCost}</span>
+                  <span className="mp-kpi-label">{m.mpKpiEstCost}{usageMismatchSuffix}</span>
                   <strong className="mp-kpi-num">{formatMagpieOptionalUsd(usageHealthy ? usage?.costUsd : null)}</strong>
                 </div>
                 <div className="mp-kpi-tile">
-                  <span className="mp-kpi-label">{m.mpKpiCacheHit}</span>
+                  <span className="mp-kpi-label">{m.mpKpiCacheHit}{usageMismatchSuffix}</span>
                   <strong className="mp-kpi-num">{formatMagpieOptionalTokens(usageHealthy ? usage?.cacheReadTokens : null)}</strong>
                 </div>
               </div>
