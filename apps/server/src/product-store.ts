@@ -537,14 +537,14 @@ export class ProductStore {
     opts: { keepCount?: number; beforeEntryId?: string; afterEntryId?: string },
   ): PersistentChatSession | undefined {
     const cleanId = sessionId.trim();
-    this.bumpSessionEpoch(cleanId);
-    this.runRegistry.abortSessionRun(cleanId);
     const existing = this.getOrLoadSessionRef(cleanId);
     const meta = this.sessionMeta.get(cleanId);
     if (!existing || !meta) return undefined;
     const hadTodoWrites = hasTodoWriteEntries(existing.entries);
     const pruned = truncateSessionTreeEntries(existing.entries, opts);
     if (!pruned) return undefined;
+    this.bumpSessionEpoch(cleanId);
+    this.runRegistry.abortSessionRun(cleanId);
     existing.entries = pruned.entries;
     if (pruned.activeLeafId !== undefined) {
       existing.activeLeafId = pruned.activeLeafId;

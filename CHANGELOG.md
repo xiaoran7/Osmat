@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `ProductStore.truncateSessionEntries`（`apps/server/src/product-store.ts`）在校验会话存在性与 `beforeEntryId`/`afterEntryId` 边界之前就递增会话代次并中止在途运行的问题：将 `bumpSessionEpoch` 与 `runRegistry.abortSessionRun` 移至 `if (!pruned) return undefined` 之后，避免无效截断请求（HTTP 404）误杀活跃运行或产生孤儿代次键，同时保持有效截断的中止与代次围栏语义，并在 `apps/server/test/session-branch-and-tree-truncate.test.ts` 补充回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
