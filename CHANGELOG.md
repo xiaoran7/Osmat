@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 统一全端 Web 界面同名设备防碰撞标签消歧：`apps/web/src/lib/agenthubRunnerLabels.ts` 新增通用 `buildDeviceDisplayLabelMap` 与 `buildDeviceDisambiguatorMap`（唯一名称直出、重名追加 6 位 ID 后缀、6 位后缀碰撞时自动升级为完整 ID 并保留本机 `Local`/`本机` 标识）；`AgentHubRemoteCard` 委托复用单一实现，`PlatformDevicesPanel` 在已绑定设备列表与撤销确认弹窗同步展示消歧标签、等宽数字（`tabular-nums`）设备 ID 与系统元信息，`SidebarAgentHubPanel`、`ComposerRemoteTargetPicker`（含 `ComposerRemoteAgentPopover`）、`ComposerWorkspaceMenu` 与 `SettingsCrossDevicePanel`（在线电脑与手机）全面接入，同时 `ContextHostTelemetryCard` 与 `RemoteDesktopOverlayHost.resolveLiveDeviceDetailTarget` 在实时 Runner 列表变更时动态重算防碰撞 `disambiguator`。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

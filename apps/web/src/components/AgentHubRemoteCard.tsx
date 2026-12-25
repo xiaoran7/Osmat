@@ -9,7 +9,7 @@
  */
 import { useMemo, useState } from 'react';
 import { formatCompactTokens, type RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
-import { collectDuplicateRunnerNames, formatRunnerDisplayLabel } from '../lib/agenthubRunnerLabels';
+import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
 import { isLiveWaitingExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { formatAgentHubBannerError } from '../lib/agenthubWorkspaceFormat';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
@@ -25,40 +25,9 @@ type HubCardTab = 'insights' | 'sessions' | 'runner';
 export function buildRunnerDisplayLabelMap(
   runners: ReadonlyArray<Pick<RemoteRunnerInfo, 'id' | 'deviceName'>>,
 ): Map<string, string> {
-  const uniqueRunners: Array<Pick<RemoteRunnerInfo, 'id' | 'deviceName'>> = [];
-  const seenIds = new Set<string>();
-  for (const runner of runners) {
-    if (seenIds.has(runner.id)) continue;
-    seenIds.add(runner.id);
-    uniqueRunners.push(runner);
-  }
-
-  const duplicateNames = collectDuplicateRunnerNames(
-    uniqueRunners.map((r) => (r.deviceName ?? '').trim() || r.id),
+  return buildDeviceDisplayLabelMap(
+    runners.map((runner) => ({ id: runner.id, name: runner.deviceName })),
   );
-  const initialLabels = uniqueRunners.map((r) => ({
-    runner: r,
-    label: formatRunnerDisplayLabel(r.deviceName, r.id, duplicateNames),
-  }));
-
-  const labelCounts = new Map<string, number>();
-  for (const { label } of initialLabels) {
-    const key = label.trim().toLowerCase();
-    labelCounts.set(key, (labelCounts.get(key) ?? 0) + 1);
-  }
-
-  const map = new Map<string, string>();
-  for (const { runner, label } of initialLabels) {
-    const key = label.trim().toLowerCase();
-    if ((labelCounts.get(key) ?? 0) > 1) {
-      const base = (runner.deviceName ?? '').trim() || runner.id;
-      const cleanId = runner.id.trim();
-      map.set(runner.id, base === cleanId ? base : `${base} (${cleanId})`);
-    } else {
-      map.set(runner.id, label);
-    }
-  }
-  return map;
 }
 
 export function AgentHubRemoteCard({
