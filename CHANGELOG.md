@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 为 Android 可选常驻保活流新增息屏退避与心跳策略并修复重连计数漏报（`NativeAgentHubScreenBackoffPolicy.kt`、`NativeAgentHubKeepAliveStream.kt`、`OsmatKeepAliveService.kt`）：抽离 `NativeAgentHubScreenBackoffPolicy`（亮屏维持 1s–15s 退避与 10s 心跳/未配置空闲间隔，息屏放宽至最大 120s 退避与 60s 心跳/未配置空闲间隔，并按当前屏幕态边界收敛服务端 `Retry-After`）；`OsmatKeepAliveService` 启动同步 `PowerManager.isInteractive` 并注册 `ACTION_SCREEN_ON`/`ACTION_SCREEN_OFF` 广播直连转发至 `nativeAgentHubStream.setScreenInteractive`，息屏保持健康 SSE 长连不断开、亮屏立即唤醒长睡眠并重置初始 1s 退避；修复 `runUpstreamLoop` 在非 2xx（`DisconnectAndBackoff`/`BackoffOnly`/`ResetCursorAndRetry`）与非法 SSE Content-Type 重试路径跳过 `reconnectCount` 递增的问题，新增 JVM 单测与 503 回放测试 `NativeAgentHubScreenOffBackoffTest.kt`。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
