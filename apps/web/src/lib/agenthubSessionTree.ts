@@ -172,9 +172,55 @@ export interface CandidateConnectPlan {
   command?: Record<string, unknown>;
 }
 
+function scoreExistingCandidateSibling(runner: RemoteRunnerInfo, session: RemoteSessionInfo): [number, number, number, number, number] {
+  const runnerGen = runner.hostGeneration.trim();
+  const sessGen = session.hostGeneration.trim();
+  const staleGen = Boolean(runnerGen && sessGen && sessGen !== runnerGen);
+  const genRank = !runnerGen ? 1 : sessGen === runnerGen ? 2 : !sessGen ? 1 : 0;
+  const activeControlRank = !staleGen && session.controlConnected ? 1 : 0;
+  const onlineRank = !staleGen && session.online ? 1 : 0;
+  const state = session.executionState.trim().toLowerCase();
+  const stateRank = staleGen || !state || state === 'unknown' || state === 'releasing_control'
+    ? 0
+    : isAnyLiveExecutionState(state)
+      ? 2
+      : 1;
+  const activityAt = Math.max(session.lastActivityAtMs ?? 0, session.bindingStateAtMs ?? 0);
+  return [genRank, activeControlRank, onlineRank, stateRank, activityAt];
+}
+
+function selectBestExistingCandidateSession(
+  runner: RemoteRunnerInfo,
+  sessions: ReadonlyArray<RemoteSessionInfo>,
+  pidLower: string,
+): RemoteSessionInfo | undefined {
+  if (!pidLower) return undefined;
+  let best: RemoteSessionInfo | undefined;
+  let bestScore: [number, number, number, number, number] | undefined;
+  for (const session of sessions) {
+    if (session.runnerId !== runner.id || session.providerSessionId?.trim().toLowerCase() !== pidLower) continue;
+    const score = scoreExistingCandidateSibling(runner, session);
+    if (!bestScore) {
+      best = session;
+      bestScore = score;
+      continue;
+    }
+    for (let i = 0; i < score.length; i++) {
+      if (score[i]! !== bestScore[i]!) {
+        if (score[i]! > bestScore[i]!) {
+          best = session;
+          bestScore = score;
+        }
+        break;
+      }
+    }
+  }
+  return best;
+}
+
 /**
  * Aligns candidate click routing with AgentHub Web (`useRemoteLaunch.ts`):
- * - Reuses any already-bound session for `(runner.id, cand.providerSessionId)` (avoids `native_session_already_bound`).
+ * - Reuses the highest-ranked already-bound session for `(runner.id, cand.providerSessionId)` (avoids `native_session_already_bound`).
  * - Prefers `preview` when `runner.universalPreview`, `codex_session_control` on Codex threads, or `cand.resumable === false`.
  * - Omits `agent_type` on preview/resume and preserves Codex UUID as `hub_session_id`.
  */
@@ -186,9 +232,7 @@ export function resolveCandidateConnectPlan(params: {
 }): CandidateConnectPlan {
   const { runner, candidate, sessions, makeFallbackHubId } = params;
   const pidLower = candidate.providerSessionId.trim().toLowerCase();
-  const existing = sessions.find(
-    (s) => s.runnerId === runner.id && s.providerSessionId?.trim().toLowerCase() === pidLower,
-  );
+  const existing = selectBestExistingCandidateSession(runner, sessions, pidLower);
   if (existing) {
     return { kind: 'existing', hubSessionId: existing.hubSessionId };
   }

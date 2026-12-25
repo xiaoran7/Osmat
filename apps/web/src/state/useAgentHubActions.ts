@@ -38,6 +38,7 @@ import {
 import {
   createOptimisticCandidateSession,
   executeCandidateConnect,
+  migrateRemoteHubIdentityState,
   prunePendingCandidateSessions,
   resolvePendingCandidatePlan,
   upsertCandidateSession,
@@ -47,7 +48,7 @@ import { resolveWireWorkspaceId } from '../lib/agenthubSessionTree';
 import { findRemoteModel, resolveRemoteAgentModelOptions, resolveRemoteEffort } from '../lib/agenthubWorkspaceFormat';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { rememberSentImages } from './remotePromptImages';
-import { migrateSessionDraft, type createIdempotencyGuard } from '../utils/experienceContinuity';
+import type { createIdempotencyGuard } from '../utils/experienceContinuity';
 import type { createTimerBag } from './ephemeralStores';
 import {
   interventionKey, questionAttemptKey, removeApprovalFromMap, removeQuestion, remoteUserKey,
@@ -61,7 +62,6 @@ import { DEFAULT_PERMISSION, remotePermissionSettings, type ComposerPermission }
 import { isLaunchWorkspaceOversized, REMOTE_PAYLOAD_TOO_LARGE_ZH } from '../lib/composerSubmitPreflight';
 import { rememberedFolderLaunch, rememberRemoteSession } from './useRemoteComposerPreferences';
 import { buildSessionDraftScopeKey, type DraftScopeIdentity } from './useSharedDraft';
-import { migrateCachedRemoteSessionEvents } from './agentHubPreload';
 import {
   clearAllQuestionDrafts, deleteQuestionDraft, getOrCreateQuestionCmdId, settleQuestionDispatch,
   type QuestionAnswerOutcome,
@@ -355,6 +355,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           succeeded = true;
           triggerTactileFeedback('confirm');
           updateSessions((prev) => upsertCandidateSession(prev, outcome.resolvedSession, targetHubId, candPidLower));
+          migrateRemoteHubIdentityState({ runnerId: runner.id, fromHubSessionId: targetHubId, toHubSessionId: outcome.authoritativeHubId, draftScope, migrateAttachments });
           scheduleSnap();
           if (navEpoch !== navigationEpochRef.current) return null;
           if (outcome.authoritativeHubId !== targetHubId) {
@@ -379,11 +380,11 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       } finally {
         if (connEpoch === activeConnectionEpochRef.current) {
           idempotencyRef.current.release(guardKey, succeeded);
-          setLaunchingKey(null);
+          setLaunchingKey((prev) => (prev === cand.providerSessionId ? null : prev));
         }
       }
     },
-    [activeConnectionEpochRef, idempotencyRef, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, sessionsRef, setActiveTarget, setSessions, timersRef],
+    [activeConnectionEpochRef, draftScope, idempotencyRef, migrateAttachments, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, sessionsRef, setActiveTarget, setSessions, timersRef],
   );
 
   const changeSessionControl = useCallback(async (
@@ -407,11 +408,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       setSessions(prev => applyConfirmedControlToSessions(prev, runnerId, confirmed, observedAt));
       if (ownerId !== hubSessionId) {
         // An idle sibling can already own this native thread. Keep cached transcript, unsent messages, drafts, and attachments.
-        migrateCachedRemoteSessionEvents(runnerId, hubSessionId, ownerId);
-        flushDraft?.();
-        const draftKey = (id: string) => draftScope ? buildSessionDraftScopeKey({ runnerId, hubSessionId: id }, draftScope) : `ah:${runnerId}::${id}`;
-        migrateSessionDraft(draftKey(hubSessionId), draftKey(ownerId));
-        migrateAttachments?.({ runnerId, hubSessionId }, { runnerId, hubSessionId: ownerId });
+        migrateRemoteHubIdentityState({ runnerId, fromHubSessionId: hubSessionId, toHubSessionId: ownerId, draftScope, flushDraft, migrateAttachments });
         setOptimisticPrompts(prev => prev.map(item =>
           item.runnerId === runnerId && item.hubSessionId === hubSessionId && item.status === 'failed' &&
           item.errorCode === 'native_writer_busy' ? { ...item, hubSessionId: ownerId } : item));

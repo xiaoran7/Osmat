@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复发现态 Codex 会话打开与恢复中的三项状态衔接缺陷：`buildResolvedCandidateSession`（`apps/web/src/lib/remoteCandidateConnect.ts`）保留回执绑定中的 `current_turn_id`（含显式 `null`，缺省回退 `initial.currentTurnId`），使 `enrichSessionsWithRunners` 正确识别空闲预览并即时开放接管；`resolveCandidateConnectPlan`（`apps/web/src/lib/agenthubSessionTree.ts`）改为按当前 `hostGeneration`、`controlConnected`、非陈旧绑定状态与最近活跃时间戳对同 `(runnerId, providerSessionId)` 兄弟会话排序，避免命中陈旧只读预览；在 `remoteCandidateConnect.ts` 抽离共享 `migrateRemoteHubIdentityState` 并在 `useAgentHubActions.ts` 的 `resumeCandidate` 与 `changeSessionControl` 中复用以迁移缓存事件、本地草稿（含可选 `flushDraft`）与附件，同时将 `resumeCandidate` 的 `launchingKey` 清理收敛为仅在仍匹配当前 `cand.providerSessionId` 时置空。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
