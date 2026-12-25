@@ -10,7 +10,6 @@ import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import type {
   FileCheckpointRecord,
   PersistentChatSession,
-  SessionTreeEntry,
   SkillDocument,
   TodoChecklistItem,
 } from '@osmat/protocol';
@@ -179,16 +178,6 @@ export function extractRawSnippet(rawText: string, query: string, maxLen = 180):
 
   const [safeStart, safeEnd] = adjustSurrogateBounds(cleanText, start, end);
   return `${hasPrefix ? '…' : ''}${cleanText.slice(safeStart, safeEnd)}${hasSuffix ? '…' : ''}`;
-}
-
-export function derivePreview(entries: readonly SessionTreeEntry[]): string {
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const e = entries[i]!;
-    if ((e.kind === 'assistant' || e.kind === 'user') && e.content) {
-      return e.content.replace(/\s+/g, ' ').trim().slice(0, 140);
-    }
-  }
-  return '';
 }
 
 export function encodeBlob(raw: string): { data: Uint8Array | string; compressed: number } {
