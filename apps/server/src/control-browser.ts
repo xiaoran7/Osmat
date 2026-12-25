@@ -234,10 +234,12 @@ function pageUrl(value: unknown) {
 
 const NETWORK_PATH = /^[\\/]{2}/;
 
+const WINDOWS_CREDENTIALS = /[\\/]AppData[\\/](?:Local|LocalLow|Roaming)[\\/](?:gcloud|GitHub CLI|Microsoft[\\/](?:Credentials|Protect|Vault|UserSecrets)|Mozilla[\\/]Firefox|(?:[^\\/]+[\\/]){1,2}User Data)(?:[\\/]|$)/i;
+
 /** Credentials, system files and the hub's own data never leave through a web page. */
 function isPrivateFile(path: string): boolean {
   return hasForbiddenPathSegment(path) || isSensitivePreviewFile(path) || isProtectedSystemPath(path)
-    || /[\\/]\.(?:codex|claude|gemini)[. ]*[\\/]/i.test(path)
+    || /[\\/]\.(?:codex|claude|gemini)[. ]*[\\/]/i.test(path) || WINDOWS_CREDENTIALS.test(path)
     || [process.env.OSMAT_DATA_DIR, resolveDefaultOsmatHomeDir()].some(dir => isProtectedDataPath(createProtectedDataDirContext(dir), path, true));
 }
 
