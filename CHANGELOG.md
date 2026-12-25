@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 加固 Android 端 Dovet 禁用门控、工作区拉取沙箱与传输解析（`LoopbackDovetRoutes`、`DovetGatewayClient`、`DovetGuards`、`DovetHttpTransport`）：在 `LoopbackDovetRoutes.tryHandle` 的 `/config` 与 `/probe` 之后增加统一 `requireEnabled()` 门控并在 `DovetGatewayClient` 的 `listRooms`/`listChannels`/`upsertChannel`/`deleteChannel`/`revokeMessage` 补齐 HTTP 409 `DOVET_PLUGIN_DISABLED` 拦截（禁用态零出站请求，含 `/stream`）；在 `DovetGuards` 新增工作区拉取沙箱校验并接入 `pullFile`，拦截 `.`、`..`、空字节、NTFS ADS (`:`)、Windows 8.3 短文件名、`.git`/`.ssh`/`.osmat-data`、符号链接目标及符号链接/悬空父目录；在 `DovetHttpTransport.uploadChunkedStream` 校验分片上传会话 `uuid`（`^[A-Za-z0-9._-]{1,64}$` 且排除 `.`/`..`），将 `LoopbackDovetRoutes.headerDecoded` 改为纯百分号解码以保留 `X-Dovet-Idempotency-Key` 中的字面 `+`，并扩展 `parseEnvelope` 解析 Relay v2 的 `msg` / `error.msg` 错误字段，同步补充 `DovetHardeningTest.kt` 回归测试。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
