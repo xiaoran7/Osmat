@@ -363,13 +363,14 @@ object GatewayModelProfiles {
         magpieBaseUrl: String,
         credentialOrigin: String,
     ): Boolean {
+        if (!reusePrimaryEndpoint) return false
         if (prevPrimaryBase.isEmpty() || HttpOriginGuard.isSameOrigin(prevPrimaryBase, nextPrimaryBase)) return false
         val oldOrigin = HttpOriginGuard.extractNormalizedOrigin(prevPrimaryBase)
-        val prevEffective = if (reusePrimaryEndpoint && magpieBaseUrl.isBlank()) prevPrimaryBase else magpieBaseUrl
-        val nextEffective = if (reusePrimaryEndpoint && magpieBaseUrl.isBlank()) nextPrimaryBase else magpieBaseUrl
+        val prevEffective = if (magpieBaseUrl.isBlank()) prevPrimaryBase else magpieBaseUrl
+        val nextEffective = if (magpieBaseUrl.isBlank()) nextPrimaryBase else magpieBaseUrl
         val prevMagpieOrigin = HttpOriginGuard.extractNormalizedOrigin(prevEffective)
         val nextMagpieOrigin = HttpOriginGuard.extractNormalizedOrigin(nextEffective)
-        return (reusePrimaryEndpoint && magpieBaseUrl.isBlank()) ||
+        return magpieBaseUrl.isBlank() ||
             (oldOrigin.isNotEmpty() && credentialOrigin == oldOrigin) ||
             prevMagpieOrigin != nextMagpieOrigin
     }

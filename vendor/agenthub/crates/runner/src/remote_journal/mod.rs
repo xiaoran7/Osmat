@@ -15,6 +15,8 @@ pub type Result<T> = std::result::Result<T, JournalError>;
 pub mod types;
 pub use types::*;
 
+mod projection_bounds;
+use projection_bounds::*;
 pub mod projection;
 pub(crate) use projection::*;
 #[cfg(test)]

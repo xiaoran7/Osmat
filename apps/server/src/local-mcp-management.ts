@@ -260,7 +260,8 @@ export function validateLocalMcpJsonText(rawText: string): LocalMcpValidationRes
         messageZh: `服务 "${name}" 不能同时配置 "command" 和 "url"。`,
       };
     }
-    if (!hasCommand && !hasUrl) {
+    // A workspace may switch off a global server by name alone.
+    if (!hasCommand && !hasUrl && val.disabled !== true && val.enabled !== false) {
       return {
         ok: false,
         code: 'missing_transport',
