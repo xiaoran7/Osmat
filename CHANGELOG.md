@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Windows 开机自启动状态检查仅校验旧路径文件存在而忽略当前运行程序的问题（`apps/desktop-win/src-tauri/src/desktop_actions.rs`）：`get_launch_at_login` 现将 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OsmatDesktop` 解析出的可执行路径与 `std::env::current_exe()` 规范化比对（兼容 `\\?\`、`\\?\UNC\` 前缀、斜杠与大小写差异），便携版升级后指向旧目录可执行文件的陈旧自启动项会显示为关闭，重新开启即可覆盖为当前路径。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
