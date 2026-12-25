@@ -40,6 +40,7 @@ import {
   resolveLoopbackStreamAuthHeaders,
   setDesktopHubToken,
 } from '../src/state/productAndroidBridge';
+import { setStoredGatewayBaseUrl } from '../src/state/productApiClient';
 import {
   createSidebarArchiveController,
   type SidebarArchiveDeps,
@@ -561,6 +562,58 @@ describe('Osmat v2.7.4 — Running Session Separation, Separate User Media DOM, 
     expect(undoStack).toHaveLength(0);
     expect(toasts).toHaveLength(0);
     expect(selected).toBe('local-flight');
+  });
+
+  it('blocks stale sidebar archive Undo and drops in-flight undo/toast when gateway URL switches', async () => {
+    setStoredGatewayBaseUrl('http://127.0.0.1:4101');
+    const undoStack: ArchiveUndoEntry[] = [];
+    const localCalls: Array<[string, boolean, boolean]> = [];
+    const toasts: Array<{ msg: string; actionLabel?: string; onAction?: () => void }> = [];
+    let selected = 'local-gw-1';
+    let pendingResolve: ((ok: boolean) => void) | null = null;
+
+    const controller = createSidebarArchiveController(undoStack, () => ({
+      showArchived: false,
+      isEn: true,
+      archiveLocation: '',
+      activeSessionId: selected,
+      isRemoteArchived: () => false,
+      archiveOne: () => false,
+      unarchiveOne: () => false,
+      archiveMany: () => 0,
+      unarchiveMany: () => 0,
+      archiveLocalSession: async (id, archived = true, fromMirror = false) => {
+        localCalls.push([id, archived, fromMirror]);
+        if (pendingResolve) return new Promise<boolean>((resolve) => { pendingResolve = resolve; });
+        return true;
+      },
+      selectSession: (id) => { selected = id; },
+      pushToast: (msg, actionLabel, onAction) => { toasts.push({ msg, actionLabel, onAction }); },
+    }));
+
+    // 1. Archive on Gateway A, then switch to Gateway B before clicking Undo.
+    expect(await controller.archiveLocalSession('local-gw-1', true)).toBe(true);
+    expect(undoStack).toHaveLength(1);
+    const staleUndoToast = toasts[toasts.length - 1]!;
+    expect(staleUndoToast.actionLabel).toBe('Undo');
+
+    setStoredGatewayBaseUrl('http://127.0.0.1:4102');
+    staleUndoToast.onAction?.();
+    await Promise.resolve();
+    expect(localCalls).toEqual([['local-gw-1', true, true]]);
+    expect(undoStack).toHaveLength(0);
+
+    // 2. Switching gateway while archiveLocalSession is in flight drops undo entry, toast, and selection clear.
+    selected = 'local-gw-2';
+    pendingResolve = () => {};
+    const inflight = controller.archiveLocalSession('local-gw-2', true);
+    setStoredGatewayBaseUrl('http://127.0.0.1:4103');
+    pendingResolve(true);
+    expect(await inflight).toBe(true);
+    expect(undoStack).toHaveLength(0);
+    expect(toasts).toHaveLength(1);
+    expect(selected).toBe('local-gw-2');
+    setStoredGatewayBaseUrl('');
   });
 
   it('persists single and batch remote session archive state non-destructively across restarts', () => {

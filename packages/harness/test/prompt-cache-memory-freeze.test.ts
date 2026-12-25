@@ -19,10 +19,12 @@ import { createBranchPromptSlotTracker } from '../src/prompt-branch-slot.js';
 import {
   DeclarativeMemoryStore,
   SessionPromptCache,
+  SkillsRegistry,
   analyzeTaskPrompt,
   compileThreeTierSystemPrompt,
   previewSessionPrompt,
   routeTaskAndModel,
+  runAdaptiveAgentLoop,
 } from '../src/index.js';
 
 const CLAUDE_MODEL: ModelDescriptor = {
@@ -128,6 +130,7 @@ describe('@osmat/harness — Epoch Memory & Runtime Snapshot Pinning in SessionP
       userLimit: 1375,
     });
     expect(turn1.prompt.frozenRuntimeSnapshot).toEqual({
+      platform: 'android',
       executionPlane: initialPlane,
       enabledGuards: initialGuards,
       gitDirtyCount: 0,
@@ -185,6 +188,7 @@ describe('@osmat/harness — Epoch Memory & Runtime Snapshot Pinning in SessionP
     expect(turn4.prompt.systemBlocks[2]).toContain('FROZEN_EPOCH_1_MEMORY');
     expect(turn4.prompt.systemBlocks[2]).not.toContain('MUTATED_MID_SESSION_MEMORY_SHOULD_STAY_FROZEN');
     expect(turn4.prompt.frozenRuntimeSnapshot).toEqual({
+      platform: 'android',
       executionPlane: initialPlane,
       enabledGuards: initialGuards,
       gitDirtyCount: 0,
@@ -234,6 +238,7 @@ describe('@osmat/harness — Epoch Memory & Runtime Snapshot Pinning in SessionP
     const first = cache.getOrCompile('sess-clone', baseParams(0));
     expect(first.prompt.frozenMemorySnapshot?.memoryEntries).toEqual(['INITIAL_FACT']);
     expect(first.prompt.frozenRuntimeSnapshot).toEqual({
+      platform: 'linux',
       executionPlane: 'phone-direct-api',
       enabledGuards: [],
       gitDirtyCount: 0,
@@ -388,6 +393,7 @@ describe('@osmat/harness — Epoch Memory & Runtime Snapshot Pinning in SessionP
     expect(preview.prompt.systemBlocks[2]).toContain('financial-checkout-fence');
     expect(preview.prompt.frozenMemorySnapshot?.memoryEntries).toEqual(['FALLBACK_LIVE_FACT']);
     expect(preview.prompt.frozenRuntimeSnapshot).toEqual({
+      platform: 'linux',
       executionPlane: 'cloud-hub',
       enabledGuards: liveDecision.enabledGuards,
       gitDirtyCount: 2,
@@ -477,5 +483,299 @@ describe('@osmat/harness — Epoch Memory & Runtime Snapshot Pinning in SessionP
     expect(refreshed.fromCache).toBe(false);
     expect(refreshed.prompt.systemBlocks[2]).toContain('gitDirtyFiles=3');
     expect(refreshed.prompt.systemBlocks[2]).toContain('activeGuards=financial-checkout-fence');
+  });
+
+  it('freezes all ProductHostCapabilities fields across mid-epoch tool_search recompiles and prevents newly appearing live fields from leaking', () => {
+    const cache = new SessionPromptCache();
+    const decision = makeDecision('pi-sovereign', 'Inspect device status');
+    const capBlock = (text: string) => text.match(/<runtime_capabilities>[\s\S]*?<\/runtime_capabilities>/)?.[0] ?? '';
+
+    const mutableShizuku = {
+      installed: true,
+      binderAlive: false,
+      permissionGranted: false,
+      serviceBound: false,
+      uid: 2000,
+      version: 13,
+      armed: false,
+      displayMode: 'main_screen' as const,
+      virtualDisplayId: null,
+      lastError: null,
+    };
+    const mutableTermux = {
+      installed: true,
+      runCommandGranted: false,
+      prefixAccessible: false,
+      builtinShellReady: true,
+      lastError: null,
+    };
+
+    const turn1 = cache.getOrCompile('sess-caps-full', {
+      model: CLAUDE_MODEL,
+      decision,
+      diy: DIY,
+      conversationDate: '2026-12-25',
+      capabilities: {
+        platform: 'android',
+        workspaceRoot: '/repo',
+        gitBranch: 'main',
+        gitDirtyCount: 0,
+        shizuku: mutableShizuku,
+        termux: mutableTermux,
+        desktopDriverAvailable: false,
+        adbDevicesCount: 0,
+      },
+      activeToolNames: ['read_file', 'tool_search'],
+    });
+
+    // Mutate nested capability objects in place and pass drifted live values during mid-epoch tool_search recompile
+    mutableShizuku.binderAlive = true;
+    mutableShizuku.permissionGranted = true;
+    mutableShizuku.armed = true;
+    mutableTermux.runCommandGranted = true;
+    mutableTermux.prefixAccessible = true;
+
+    const turn2 = cache.getOrCompile('sess-caps-full', {
+      model: CLAUDE_MODEL,
+      decision,
+      diy: DIY,
+      conversationDate: '2026-12-25',
+      capabilities: {
+        platform: 'android',
+        workspaceRoot: '/repo',
+        gitBranch: 'main',
+        gitDirtyCount: 4,
+        shizuku: { ...mutableShizuku, displayMode: 'virtual_display', virtualDisplayId: 7 },
+        termux: { ...mutableTermux },
+        desktopDriverAvailable: true,
+        adbDevicesCount: 2,
+      },
+      activeToolNames: ['read_file', 'tool_search', 'grep_search'],
+    });
+
+    expect(turn2.fromCache).toBe(false);
+    expect(capBlock(turn2.prompt.combinedText)).toBe(capBlock(turn1.prompt.combinedText));
+    expect(turn2.prompt.combinedText).toContain('desktopDriverAvailable=false');
+    expect(turn2.prompt.combinedText).toContain('adbDevicesCount=0');
+    expect(turn2.prompt.combinedText).toContain('armed=false');
+    expect(turn2.prompt.combinedText).toContain('runCommandGranted=false');
+
+    // Second session without optional fields at epoch start must not leak newly appearing live fields mid-epoch
+    const absent1 = cache.getOrCompile('sess-caps-absent', {
+      model: CLAUDE_MODEL,
+      decision,
+      diy: DIY,
+      conversationDate: '2026-12-25',
+      capabilities: { platform: 'linux', workspaceRoot: '/repo' },
+      activeToolNames: ['read_file', 'tool_search'],
+    });
+    const absent2 = cache.getOrCompile('sess-caps-absent', {
+      model: CLAUDE_MODEL,
+      decision,
+      diy: DIY,
+      conversationDate: '2026-12-25',
+      capabilities: {
+        platform: 'linux',
+        workspaceRoot: '/repo',
+        shizuku: mutableShizuku,
+        termux: mutableTermux,
+        desktopDriverAvailable: true,
+        adbDevicesCount: 1,
+      },
+      activeToolNames: ['read_file', 'tool_search', 'grep_search'],
+    });
+    expect(capBlock(absent2.prompt.combinedText)).toBe(capBlock(absent1.prompt.combinedText));
+    expect(absent2.prompt.combinedText).not.toContain('desktopDriverAvailable=');
+    expect(absent2.prompt.combinedText).not.toContain('adbDevicesCount=');
+    expect(absent2.prompt.combinedText).not.toContain('shizuku:');
+
+    // Explicit invalidation starts a fresh epoch with updated live capabilities
+    cache.invalidate('sess-caps-full');
+    const refreshed = cache.getOrCompile('sess-caps-full', {
+      model: CLAUDE_MODEL,
+      decision,
+      diy: DIY,
+      conversationDate: '2026-12-25',
+      capabilities: {
+        platform: 'android',
+        workspaceRoot: '/repo',
+        gitBranch: 'main',
+        gitDirtyCount: 4,
+        shizuku: { ...mutableShizuku, displayMode: 'virtual_display', virtualDisplayId: 7 },
+        termux: { ...mutableTermux },
+        desktopDriverAvailable: true,
+        adbDevicesCount: 2,
+      },
+      activeToolNames: ['read_file', 'tool_search', 'grep_search'],
+    });
+    expect(refreshed.prompt.combinedText).toContain('desktopDriverAvailable=true');
+    expect(refreshed.prompt.combinedText).toContain('adbDevicesCount=2');
+    expect(refreshed.prompt.combinedText).toContain('armed=true');
+    expect(refreshed.prompt.combinedText).toContain('runCommandGranted=true');
+  });
+
+  it('falls back to live caps when a legacy FrozenRuntimeSnapshot omits optional capability fields', () => {
+    const decision = makeDecision('pi-sovereign');
+    const store = new Map<string, CompiledSystemPrompt>();
+    const legacyCache: PromptCachePort = {
+      get: (id) => store.get(id),
+      set: (id, prompt) => { store.set(id, prompt); },
+      has: (id) => store.has(id),
+      invalidate: (id) => store.delete(id),
+    };
+
+    const legacyEntry = compileThreeTierSystemPrompt({
+      model: CLAUDE_MODEL,
+      decision,
+      diy: DIY,
+      conversationDate: '2026-12-25',
+      capabilities: { platform: 'windows', workspaceRoot: '/repo', gitDirtyCount: 1 },
+    });
+    legacyEntry.frozenRuntimeSnapshot = {
+      executionPlane: 'phone-direct-api',
+      enabledGuards: [],
+      gitDirtyCount: 1,
+    };
+    legacyEntry.configurationHash = 'legacy-runtime-only';
+    legacyCache.set('sess-legacy-caps', legacyEntry);
+
+    const preview = previewSessionPrompt(legacyCache, 'sess-legacy-caps', {
+      model: CLAUDE_MODEL,
+      decision,
+      diy: DIY,
+      conversationDate: '2026-12-25',
+      capabilities: {
+        platform: 'windows',
+        workspaceRoot: '/repo',
+        gitDirtyCount: 5,
+        desktopDriverAvailable: true,
+        adbDevicesCount: 2,
+      },
+    });
+    expect(preview.fromCache).toBe(false);
+    expect(preview.prompt.systemBlocks[2]).toContain('platform=windows');
+    expect(preview.prompt.systemBlocks[2]).toContain('executionPlane=phone-direct-api');
+    expect(preview.prompt.systemBlocks[2]).toContain('gitDirtyFiles=1');
+    expect(preview.prompt.systemBlocks[2]).toContain('desktopDriverAvailable=true');
+    expect(preview.prompt.systemBlocks[2]).toContain('adbDevicesCount=2');
+  });
+
+  it('keeps frozenSkills unchanged on toolsChanged-only mid-epoch tool_search recompile while refreshing on cache invalidation', async () => {
+    const cache = new SessionPromptCache();
+    const memoryStore = new DeclarativeMemoryStore({ memoryEntries: ['EPOCH_MEM'] });
+    const skillsRegistry = new SkillsRegistry([]);
+    const decision = makeDecision('pi-sovereign', 'Find files with grep');
+    const observedVolatileBlocks: string[] = [];
+    let turn = 0;
+
+    const result = await runAdaptiveAgentLoop({
+      sessionId: 'sess-skills-gate',
+      prompt: 'Discover grep_search and finish.',
+      endpointBase: 'https://api.example.test',
+      apiKey: 'test-key',
+      model: CLAUDE_MODEL,
+      decision,
+      diy: DIY,
+      tieredTools: true,
+      disableApprovals: true,
+      promptCache: cache,
+      memoryStore,
+      skillsRegistry,
+      conversationDate: '2026-12-25',
+      workspace: {
+        rootDir: '/repo',
+        readFile: () => '',
+        writeFile: () => {},
+        listFiles: () => [],
+        grep: () => [],
+      },
+      hostCapabilities: { platform: 'linux', workspaceRoot: '/repo', desktopDriverAvailable: false, adbDevicesCount: 0 },
+      streamTurn: async (req) => {
+        turn += 1;
+        observedVolatileBlocks.push(req.systemBlocks[2] ?? '');
+        if (turn === 1) {
+          // External skill edit while loop is mid-epoch (skillsDirty stays false, cache slot stays valid)
+          skillsRegistry.create({
+            id: 'external-auto-skill',
+            name: 'External Auto Skill',
+            summary: 'Added externally mid-epoch',
+            content: 'EXTERNAL_AUTO_SKILL_LEAK_SENTINEL',
+            autoLoad: true,
+          });
+          return {
+            ok: true,
+            protocolUsed: 'anthropic-messages',
+            resolvedModel: CLAUDE_MODEL.id,
+            resolvedProvider: CLAUDE_MODEL.provider,
+            ttftMs: 1,
+            thinking: '',
+            text: '',
+            toolCalls: [{ id: 'tc_ts_1', name: 'tool_search', inputJson: '{}', input: { query: 'grep_search' } }],
+            stopReason: 'tool_use',
+            usage: { inputTokens: 400, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          };
+        }
+        return {
+          ok: true,
+          protocolUsed: 'anthropic-messages',
+          resolvedModel: CLAUDE_MODEL.id,
+          resolvedProvider: CLAUDE_MODEL.provider,
+          ttftMs: 1,
+          thinking: '',
+          text: 'Done.',
+          toolCalls: [],
+          stopReason: 'end_turn',
+          usage: { inputTokens: 420, outputTokens: 10, cacheReadTokens: 400, cacheWriteTokens: 0 },
+        };
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(observedVolatileBlocks).toHaveLength(2);
+    expect(observedVolatileBlocks[0]).not.toContain('EXTERNAL_AUTO_SKILL_LEAK_SENTINEL');
+    expect(observedVolatileBlocks[1]).not.toContain('EXTERNAL_AUTO_SKILL_LEAK_SENTINEL');
+    expect(observedVolatileBlocks[1]).toBe(observedVolatileBlocks[0]);
+
+    // After explicit cache invalidation, the next run refreshes frozenSkills
+    cache.invalidate('sess-skills-gate');
+    const afterInvalidate = await runAdaptiveAgentLoop({
+      sessionId: 'sess-skills-gate',
+      prompt: 'Check skills after invalidation.',
+      priorEntries: result.entries,
+      activeLeafId: result.entries[result.entries.length - 1]?.id,
+      endpointBase: 'https://api.example.test',
+      apiKey: 'test-key',
+      model: CLAUDE_MODEL,
+      decision,
+      diy: DIY,
+      tieredTools: true,
+      disableApprovals: true,
+      promptCache: cache,
+      memoryStore,
+      skillsRegistry,
+      conversationDate: '2026-12-25',
+      workspace: {
+        rootDir: '/repo',
+        readFile: () => '',
+        writeFile: () => {},
+        listFiles: () => [],
+        grep: () => [],
+      },
+      hostCapabilities: { platform: 'linux', workspaceRoot: '/repo', desktopDriverAvailable: false, adbDevicesCount: 0 },
+      streamTurn: async (req) => ({
+        ok: true,
+        protocolUsed: 'anthropic-messages',
+        resolvedModel: CLAUDE_MODEL.id,
+        resolvedProvider: CLAUDE_MODEL.provider,
+        ttftMs: 1,
+        thinking: '',
+        text: req.systemBlocks[2]?.includes('EXTERNAL_AUTO_SKILL_LEAK_SENTINEL') ? 'saw-skill' : 'missing-skill',
+        toolCalls: [],
+        stopReason: 'end_turn',
+        usage: { inputTokens: 450, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      }),
+    });
+    expect(afterInvalidate.ok).toBe(true);
+    expect(afterInvalidate.compiledPrompt.combinedText).toContain('EXTERNAL_AUTO_SKILL_LEAK_SENTINEL');
   });
 });
