@@ -6,7 +6,17 @@
 
 ## [Unreleased]
 
-- 修复本机 `GET /v3/remote/runners/:id/system` 在网关故障时绕过本机遥测触发 3 次网关重试、远端并发 `/system` 探测未去重且默认 20s×3 次重试以及 5 条服务端路由未透传客户端 `AbortSignal` 的问题：抽离 `apps/server/src/routes-agenthub-v3-helpers.ts`（`createClientAbort`/`withClientAbort`、跨设备/远控与本机/远端 `/system` 遥测路由），为本机 Runner 优先直读 `ctx.systemTelemetry.getSnapshot(force)`（缺失遥测服务时回退有界网关代理），为 `/v1/desktop/system-status`、`/v1/cross-device/peers`、`/v1/cross-device/invoke`、`/v1/remote-control/session` 与 `/v1/agenthub/status` 补齐 `AbortSignal` 透传与响应可写守卫（POST 路由在读取请求体后绑定），在 `agenthub-client.ts` 将非强制 `/system` 纳入 `inFlightGets` 并发合并（默认 `timeoutMs=10_000`、`maxRetries=0` 且不绑定首个调用方信号，`?force=1`/`?force=true` 跳过合并），并将 `crossDeviceToolErrorStatus` 的 `CLIENT_ABORTED` 映射为 HTTP `499`。
+- 修复本机 `GET /v3/remote/runners/:id/system` 在网关故障时绕过本机遥测触发 3 次网关重试、远端并发 `/system` 探测未去重且默认 20s×3 次重试以及 5 条服务端路由未透传客户端 `AbortSignal` 的问题：抽离 `apps/server/src/routes-agenthub-v3-helpers.ts`（`createClientAbort`/`withClientAbort`、跨设备/远控与本机/远端 `/system` 遥测路由）并将 `inFlightGets` 并发合并辅助下沉至 `apps/server/src/agenthub-client-helpers.ts`，为本机 Runner 优先直读 `ctx.systemTelemetry.getSnapshot(force)`（缺失遥测服务时回退有界网关代理），为 `/v1/desktop/system-status`、`/v1/cross-device/peers`、`/v1/cross-device/invoke`、`/v1/remote-control/session` 与 `/v1/agenthub/status` 补齐 `AbortSignal` 透传与响应可写守卫（POST 路由在读取请求体后绑定），在 `agenthub-client.ts` 将非强制 `/system` 纳入 `inFlightGets` 并发合并（默认 `timeoutMs=10_000`、`maxRetries=0` 且不绑定首个调用方信号，`?force=1`/`?force=true` 跳过合并），并将 `crossDeviceToolErrorStatus` 的 `CLIENT_ABORTED` 映射为 HTTP `499`。
+
+### 2026-12-25 · 工作区记忆与手机梦游
+
+- 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。
+- 独立 Android 端支持工作区记忆、自动梦游、手动总结与跨会话召回。手机的工作区摘要保存在应用私有目录。
+- 手机和 Hub 在摘要以外保留最多 12 条带主题词和同义词的细节，按命中词数和时间选取最多 3 条。支持单独关闭引用记忆，手动设为通用偏好，或在远端会话的附件菜单中预览并插入草稿。
+- 修正 Android 断线重连测试的 HTTP 日期精度。503 的 Retry-After 取整秒后仍留足一秒，保留原有 800 毫秒断言。
+
+- Osmat Hub 新增按工作区隔离的记忆摘要。可立即总结或开启空闲 2 分钟后的自动梦游，支持来源回看、编辑、清除和跨会话召回。只向已配置的模型发送筛选后的用户文字和已有摘要，默认关闭自动整理。
+- 视口回归在每个场景启动前清理上个场景保存的会话选择，确保欢迎页和已打开会话按顺序验收。
 
 ### 2026-12-25 · 审查整合批次（Batch 10，共 4 项）
 

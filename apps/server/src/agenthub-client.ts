@@ -29,6 +29,10 @@ import {
   validateAgentHubBaseUrl,
   readErrorCode,
   writeSseJsonError,
+  failProxyResponse,
+  type InFlightGetEntry,
+  resolveProxyGetCoalescePolicy,
+  runWithInFlightGetCoalescing,
 } from './agenthub-client-helpers.js';
 import { OSMAT_REUSED_SOCKET_ERROR_SYMBOL, requestViaFreshNodeHttp, resolveEnvProxyUrl } from './outbound-http.js';
 import type { ProductStore } from './product-store.js';
@@ -68,12 +72,6 @@ interface UpstreamRequest {
   isSse?: boolean;
 }
 
-interface InFlightGetEntry {
-  promise: Promise<AgentHubProxyResponse>;
-  controller: AbortController;
-  waiters: number;
-}
-
 export class AgentHubGatewayClient {
   private readonly fetchImpl: typeof fetch;
   private readonly hasCustomFetch: boolean;
@@ -91,7 +89,7 @@ export class AgentHubGatewayClient {
   }
 
   private fail(status: number, code: string, message: string, extra?: Record<string, unknown>): AgentHubProxyResponse {
-    return { ok: false, status, code, body: { ok: false, error: code, ...(extra ?? {}), message } };
+    return failProxyResponse(status, code, message, extra);
   }
 
   private resolveValidatedConfig() {
@@ -451,72 +449,6 @@ export class AgentHubGatewayClient {
     }
   }
 
-  private async awaitSharedInFlightGet(
-    sharedKey: string,
-    entry: InFlightGetEntry,
-    host: string,
-    safePath: string,
-    options: { timeoutMs?: number; signal?: AbortSignal },
-  ): Promise<AgentHubProxyResponse> {
-    if (options.signal?.aborted) {
-      return this.fail(499, 'CLIENT_ABORTED', 'Client disconnected before upstream response.');
-    }
-    const boundedTimeoutMs =
-      typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
-        ? Math.max(1_000, Math.min(60_000, Math.round(options.timeoutMs)))
-        : undefined;
-    if (!options.signal && boundedTimeoutMs === undefined) {
-      entry.waiters += 1;
-      try {
-        const shared = await entry.promise;
-        return { ...shared, body: { ...shared.body } };
-      } finally {
-        entry.waiters -= 1;
-      }
-    }
-    entry.waiters += 1;
-    return new Promise<AgentHubProxyResponse>((resolve) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const finish = (result: AgentHubProxyResponse, callerDropped = false): void => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        options.signal?.removeEventListener('abort', onAbort);
-        entry.waiters -= 1;
-        if (callerDropped && entry.waiters <= 0) {
-          if (this.inFlightGets.get(sharedKey) === entry) this.inFlightGets.delete(sharedKey);
-          entry.controller.abort();
-        }
-        resolve(result);
-      };
-      const onAbort = (): void => {
-        finish(this.fail(499, 'CLIENT_ABORTED', 'Client disconnected.'), true);
-      };
-      options.signal?.addEventListener('abort', onAbort, { once: true });
-      if (boundedTimeoutMs !== undefined) {
-        timer = setTimeout(() => {
-          finish(this.fail(
-            502,
-            'AGENTHUB_UNREACHABLE',
-            `AgentHub Gateway unreachable (${host}${safePath}): request timed out after ${boundedTimeoutMs}ms`,
-            { causeCode: 'AGENTHUB_TIMEOUT', host, path: safePath, attempts: 1 },
-          ), true);
-        }, boundedTimeoutMs);
-        timer.unref?.();
-      }
-      void entry.promise.then(
-        (shared) => finish({ ...shared, body: { ...shared.body } }),
-        (err) => {
-          const info = describeGatewayFetchError(err, boundedTimeoutMs);
-          finish(this.fail(502, 'AGENTHUB_UNREACHABLE', `AgentHub Gateway unreachable (${host}${safePath}): ${info.detail}`, {
-            causeCode: info.code, host, path: safePath, attempts: 1,
-          }));
-        },
-      );
-    });
-  }
-
   public async proxyJson(
     method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     pathWithQuery: string,
@@ -531,27 +463,13 @@ export class AgentHubGatewayClient {
     const safePath = normalizeRemoteV3Path(rawPathPart);
     if (!safePath) return this.fail(400, 'INVALID_REMOTE_PATH', 'Path traversal outside /v3/remote/ is forbidden.');
 
-    const isSystemPath = method === 'GET' && /^\/v3\/remote\/runners\/[^/]+\/system$/i.test(safePath);
-    const queryParams = querySuffix ? new URLSearchParams(querySuffix.slice(1)) : null;
-    const forceParam = queryParams?.get('force');
-    const isForcedSystem = isSystemPath && (forceParam === '1' || forceParam === 'true');
-    const isCoalescableSystem = isSystemPath && !isForcedSystem;
-    const isCoalescablePath =
-      method === 'GET' &&
-      (safePath === '/v3/remote/sessions' ||
-        /^\/v3\/remote\/runners\/[^/]+\/hello$/i.test(safePath) ||
-        isCoalescableSystem);
+    const { isSystemPath, isCoalescablePath } = resolveProxyGetCoalescePolicy(method, safePath, querySuffix);
     const sharedKey = isCoalescablePath
       ? `${cfg.baseUrl}\0${cfg.token}\0${cfg.cookie}\0${cfg.cfClientId}\0${safePath}${querySuffix}`
       : '';
-    const existing = sharedKey ? this.inFlightGets.get(sharedKey) : undefined;
-    if (existing) {
-      return this.awaitSharedInFlightGet(sharedKey, existing, safeHostLabel(cfg.baseUrl), safePath, options);
-    }
     const canCoalesce =
       isCoalescablePath &&
       options.timeoutMs === undefined && options.maxRetries === undefined && options.retryBaseDelayMs === undefined;
-    const coalesceKey = canCoalesce ? sharedKey : '';
 
     const run = async (upstreamSignal?: AbortSignal): Promise<AgentHubProxyResponse> => {
       const host = safeHostLabel(cfg.baseUrl);
@@ -619,19 +537,15 @@ export class AgentHubGatewayClient {
       return this.fail(502, 'AGENTHUB_UNREACHABLE', `AgentHub Gateway unreachable (${host}${safePath})`, { host, path: safePath });
     };
 
-    if (!coalesceKey) return run(options.signal);
-    if (options.signal?.aborted) {
-      return this.fail(499, 'CLIENT_ABORTED', 'Client disconnected before upstream response.');
-    }
-    const controller = new AbortController();
-    const promise = run(controller.signal);
-    const entry: InFlightGetEntry = { promise, controller, waiters: 0 };
-    this.inFlightGets.set(coalesceKey, entry);
-    const cleanup = (): void => {
-      if (this.inFlightGets.get(coalesceKey) === entry) this.inFlightGets.delete(coalesceKey);
-    };
-    void promise.then(cleanup, cleanup);
-    return this.awaitSharedInFlightGet(coalesceKey, entry, safeHostLabel(cfg.baseUrl), safePath, options);
+    return runWithInFlightGetCoalescing(
+      this.inFlightGets,
+      sharedKey,
+      canCoalesce,
+      safeHostLabel(cfg.baseUrl),
+      safePath,
+      options,
+      run,
+    );
   }
 
   /** Relays one long response: session events, or desktop video when `desktopPath` is given. */
