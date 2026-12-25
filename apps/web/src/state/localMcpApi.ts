@@ -19,7 +19,7 @@ export interface LocalMcpServerStatus {
   scope: LocalMcpScope;
   source: 'env' | 'home' | 'project';
   transport: 'stdio' | 'http';
-  status: 'connected' | 'failed' | 'disabled';
+  status: 'connected' | 'failed' | 'disabled' | 'unapproved';
   toolCount: number;
   tools: LocalMcpToolSummary[];
   error: string | null;
@@ -78,6 +78,18 @@ export interface LocalMcpSaveResponse {
 export interface LocalMcpReconnectResponse {
   ok: boolean;
   server?: LocalMcpServerStatus;
+  error?: string;
+  message?: string;
+}
+
+export interface LocalMcpTrustResponse {
+  ok: boolean;
+  approved?: boolean;
+  sha256?: string | null;
+  servers?: LocalMcpServerStatus[];
+  configPaths?: { global: string; workspace: string | null };
+  configErrors?: LocalMcpConfigError[];
+  checkedAt?: string;
   error?: string;
   message?: string;
 }
@@ -338,6 +350,41 @@ export async function reconnectLocalMcpServerApi(
     ok: false,
     error: typeof res.data?.error === 'string' ? res.data.error : 'reconnect_failed',
     message: typeof res.data?.message === 'string' ? res.data.message : 'Failed to reconnect MCP server.',
+  };
+}
+
+export async function trustLocalMcpWorkspaceApi(
+  workspacePath?: string,
+  approved = true,
+  signal?: AbortSignal,
+): Promise<LocalMcpTrustResponse> {
+  const url = resolveHubApiUrl('/v1/mcp/local/trust');
+  const res = await fetchProductJson(
+    url,
+    {
+      ...jsonPost('POST', {
+        approved,
+        ...(workspacePath?.trim() ? { workspacePath: workspacePath.trim() } : {}),
+      }),
+      signal,
+    },
+    18_000,
+  );
+  if (res.ok && res.data?.ok === true) {
+    return {
+      ok: true,
+      approved: Boolean(res.data.approved),
+      sha256: typeof res.data.sha256 === 'string' ? res.data.sha256 : null,
+      servers: Array.isArray(res.data.servers) ? (res.data.servers as LocalMcpServerStatus[]) : [],
+      configPaths: res.data.configPaths as { global: string; workspace: string | null } | undefined,
+      configErrors: Array.isArray(res.data.configErrors) ? (res.data.configErrors as LocalMcpConfigError[]) : [],
+      checkedAt: typeof res.data.checkedAt === 'string' ? res.data.checkedAt : undefined,
+    };
+  }
+  return {
+    ok: false,
+    error: typeof res.data?.error === 'string' ? res.data.error : 'trust_failed',
+    message: typeof res.data?.message === 'string' ? res.data.message : 'Failed to update workspace MCP trust.',
   };
 }
 

@@ -2,6 +2,7 @@
  * Osmat Local MCP Management HTTP Routes (`routes-local-mcp.ts`):
  * - `GET  /v1/mcp/local/status`    Live status & tool counts for global + workspace MCP servers
  * - `POST /v1/mcp/local/reconnect` Evict pooled session/process and re-probe a single MCP server
+ * - `POST /v1/mcp/local/trust`     Approve or revoke trust for the active workspace `.Osmat/mcp.json`
  * - `GET  /v1/mcp/local/config`    Read raw global or workspace `mcp.json`
  * - `PUT  /v1/mcp/local/config`    Validate JSON + `mcpServers` schema, save atomically, and reload status
  * - `GET  /v1/mcp/local/discover`  Read-only discovery of external local MCP configs (secrets masked)
@@ -21,6 +22,7 @@ import {
   readLocalMcpConfigFile,
   reconnectLocalMcpServer,
   saveLocalMcpConfigAndReload,
+  trustWorkspaceLocalMcpConfig,
   type LocalMcpScope,
 } from './local-mcp-management.js';
 import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
@@ -106,6 +108,37 @@ export async function handleLocalMcpRoute(
           sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
         } else {
           sendJson(res, 200, { ok: true, server: result.server });
+        }
+      }
+    } finally {
+      res.off('close', onClose);
+    }
+    return true;
+  }
+
+  if (method === 'POST' && pathname === '/v1/mcp/local/trust') {
+    const body = await readJsonBody(req);
+    const approved = body.approved !== false;
+    const ws = resolveRequestedWorkspace(typeof body.workspacePath === 'string' ? body.workspacePath : null, options);
+    if (!ws.ok) {
+      sendJson(res, 403, { ok: false, error: 'workspace_not_registered', message: 'Workspace path is not registered.' });
+      return true;
+    }
+    const controller = new AbortController();
+    const onClose = () => { if (!res.writableEnded) controller.abort(); };
+    res.once('close', onClose);
+    try {
+      const result = await trustWorkspaceLocalMcpConfig(approved, {
+        osmatHomeDir: resolveOsmatHomeDir(options),
+        workspaceRoot: ws.workspaceRoot,
+        fetchImpl: options.fetchImpl,
+        signal: controller.signal,
+      });
+      if (!res.writableEnded && !res.destroyed) {
+        if (!result.ok) {
+          sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
+        } else {
+          sendJson(res, 200, result);
         }
       }
     } finally {
