@@ -11,6 +11,13 @@
 - 服务端（`apps/server/src/osmat-runner-migration.ts`、`apps/server/src/agenthub-runner-sidecar.ts`）与 Windows Rust Runner（`apps/desktop-win/crates/osmat-runner/src/config.rs`）统一按 `device_id` 校验旧版 `~/.agenthub/` 的 `binding.json` 与 `device.json`：当 `~/.Osmat/runner/identity.json` 已有有效身份时，要求旧文件自身或完整旧版 `identity.json` 提供同设备匹配证明（且均不冲突）才允许参与迁移、新鲜度读取与 `legacyMigrationAvailable` 判定，无归属或跨设备旧文件原样保留并记入 `skippedFiles`；首次空目录迁移与同设备刷新保持不变。
 - 对齐 Rust 侧 Runner 二进制发现优先级与 Node 侧一致：优先查找 `exe_dir` 与 `osmat_runner_dir` 中的 `osmat-runner.exe`，再回退旧版 `agenthub-runner.exe`；三元组后缀按当前宿主架构选择（`x86_64-pc-windows-msvc.exe` 或 `aarch64-pc-windows-msvc.exe`），避免 x64 主机误选不可执行的 ARM64 文件；`PATH` 搜索先全量查找 `osmat-runner.exe` 再回退 `agenthub-runner.exe`。
 
+### 2026-12-25 · 补齐 Windows 浏览器上传防护
+
+- 用 `OSMAT_HOME` 或 `OSMAT_DATA_DIR` 自定义数据目录并经 Codex 启动时，隔离浏览器现在能收到这两个变量，拒绝上传该目录里的文件。已启用的 CLI 配置在 Osmat 升级后首次启动时补上，保留用户自己加的变量。
+- 数据目录写成 8.3 短名或 `subst` 盘符时，也能认出真实路径下的文件。
+- 拒绝上传 `AppData` 下的 gcloud、GitHub CLI、Windows 凭据，以及 Chrome、Edge、Firefox 等浏览器的用户数据。
+- `osmat_control.rs` 是 Osmat 在 `vendor/agenthub` 内的专有文件，上游没有；`agenthub-compat.json` 只更新校验值，上游提交不变。
+
 ### 2026-12-25 · 工作区记忆与手机梦游
 
 - 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。
