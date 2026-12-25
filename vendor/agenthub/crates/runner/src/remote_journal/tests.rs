@@ -603,6 +603,57 @@ mod inbound_journal_tests {
     }
 
     #[test]
+    fn replaying_same_client_cmd_id_across_host_generations_is_idempotent() {
+        let (_dir, mut journal) = open();
+        let gen1_cmd = command("cmd-A-gen1-buffered", "gen-1");
+        let gen1_receipt = receipt("cmd-A-gen1-buffered");
+        apply(&mut journal, 1, &gen1_cmd);
+
+        // Same seq (<= received) replayed with new host_generation returns AlreadyCompleted.
+        let gen2_replay = command("cmd-A-gen1-buffered", "gen-2");
+        let same_seq = journal.begin_inbound_command(1, &gen2_replay).unwrap();
+        assert!(matches!(
+            same_seq,
+            BeginInboundCommand::AlreadyCompleted(ref r) if *r == gen1_receipt
+        ));
+
+        // New seq (received + 1) replayed with new host_generation returns CompleteExisting(cached receipt).
+        let next_seq = journal.begin_inbound_command(2, &gen2_replay).unwrap();
+        assert!(matches!(
+            next_seq,
+            BeginInboundCommand::CompleteExisting(ref r) if *r == gen1_receipt
+        ));
+        journal
+            .finish_recovered_inbound_command(2, &gen1_receipt)
+            .unwrap();
+        assert_eq!(journal.received_command_seq().unwrap(), 2);
+
+        // Conflicting payload (different hub_session_id) for same client_cmd_id at new seq returns
+        // rejected command_id_conflict without clobbering the original durable receipt.
+        let mut conflicting = command("cmd-A-gen1-buffered", "gen-2");
+        conflicting.hub_session_id = "hub-B".into();
+        let conflict_res = journal.begin_inbound_command(3, &conflicting).unwrap();
+        assert!(matches!(
+            conflict_res,
+            BeginInboundCommand::CompleteExisting(ref r)
+                if r.status == "rejected" && r.code.as_deref() == Some("command_id_conflict")
+        ));
+        let BeginInboundCommand::CompleteExisting(conflict_receipt) = conflict_res else {
+            unreachable!()
+        };
+        journal
+            .finish_recovered_inbound_command(3, &conflict_receipt)
+            .unwrap();
+
+        // Original durable receipt remains intact on subsequent replay.
+        let still_original = journal.begin_inbound_command(1, &gen1_cmd).unwrap();
+        assert!(matches!(
+            still_original,
+            BeginInboundCommand::AlreadyCompleted(ref r) if *r == gen1_receipt
+        ));
+    }
+
+    #[test]
     fn journal_migrates_legacy_db_to_incremental_vacuum_and_reclaims_trimmed_pages() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("legacy_journal.sqlite");

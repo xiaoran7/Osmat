@@ -1,5 +1,12 @@
 use super::*;
 
+fn same_command_ignoring_generation(stored_json: &str, incoming: &RemoteCommand) -> Result<bool> {
+    let stored: RemoteCommand = serde_json::from_str(stored_json)?;
+    Ok(stored.client_cmd_id == incoming.client_cmd_id
+        && stored.hub_session_id == incoming.hub_session_id
+        && stored.command == incoming.command)
+}
+
 impl RemoteJournal {
     pub fn begin_command(&mut self, command: &RemoteCommand) -> Result<BeginCommand> {
         let transaction = self.connection.transaction()?;
@@ -64,7 +71,9 @@ impl RemoteJournal {
             )
             .optional()?;
         if let Some((stored_id, stored)) = inbound {
-            if stored_id != command.client_cmd_id || stored != serialized {
+            let same_inbound = stored_id == command.client_cmd_id
+                && (stored == serialized || same_command_ignoring_generation(&stored, command)?);
+            if !same_inbound {
                 // The Gateway re-issued a sequence whose previous occupant this
                 // journal had already *completed*. That happens when its command
                 // journal was rebuilt (database reset, server move, or a
@@ -115,10 +124,20 @@ impl RemoteJournal {
             })
             .optional()?;
         let result = if let Some((stored, receipt)) = previous {
-            if stored != serialized {
-                return Err(JournalError::InvalidAck);
-            }
-            if let Some(receipt) = receipt {
+            let same_cmd =
+                stored == serialized || same_command_ignoring_generation(&stored, command)?;
+            if !same_cmd {
+                if seq <= received {
+                    return Err(JournalError::InvalidAck);
+                }
+                BeginInboundCommand::CompleteExisting(CommandReceipt {
+                    client_cmd_id: command.client_cmd_id.clone(),
+                    hub_session_id: command.hub_session_id.clone(),
+                    status: "rejected".into(),
+                    code: Some("command_id_conflict".into()),
+                    result: None,
+                })
+            } else if let Some(receipt) = receipt {
                 let receipt = serde_json::from_str(&receipt)?;
                 if seq <= received {
                     BeginInboundCommand::AlreadyCompleted(receipt)
@@ -225,7 +244,9 @@ impl RemoteJournal {
             return Err(JournalError::InvalidAck);
         }
         transaction
-            .prepare_cached("UPDATE remote_commands SET receipt_json=?2 WHERE cmd_id=?1")?
+            .prepare_cached(
+                "UPDATE remote_commands SET receipt_json=?2 WHERE cmd_id=?1 AND receipt_json IS NULL",
+            )?
             .execute(params![
                 receipt.client_cmd_id,
                 serde_json::to_string(receipt)?

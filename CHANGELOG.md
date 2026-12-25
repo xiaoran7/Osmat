@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 2026-12-25 · 同步 AgentHub 2.8.81
+
+- `vendor/agenthub` 升级到上游 `20343bec`（`2.8.81`）：随包 Runner 新增 Windows 桌面 H.264 推流（DXGI 截屏、码率与分辨率自适应、输入执行回执），配合新版网关后远程操控不再逐帧拉取 JPEG；同时带入上游 `2.8.80`、`2.8.81` 的会话与状态修复。Osmat 独有的 Codex 控制注入、命令输出合并和会话分段识别均保留。
+- 适配新版共享核心：历史消息 ID 继续带会话前缀，时间、耗时与去重不受影响，重复 ID 的消息各自显示正确时间（`apps/web/src/lib/remoteHistoryIds.ts`）；没有会话 ID 的回执或回合结束事件仍会触发历史核对（`apps/web/src/lib/remoteStreamGuard.ts`）。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。

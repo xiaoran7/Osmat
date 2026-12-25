@@ -75,6 +75,15 @@ describe('Remote message timestamps & universal clipboard feedback', () => {
     expect(folded.items.find((it) => it.id.endsWith('a1'))?.timestamp).toBe(secTs * 1000);
     expect(folded.items.find((it) => it.id.endsWith('a2'))?.timestamp).toBeUndefined();
 
+    const entry = { id: 'same', kind: 'message', role: 'assistant' };
+    const repeated = foldRemoteEvents([{ cursor: 1, runner_id: 'r1', payload: { type: 'event', event: {
+      kind: 'history/snapshot', hub_session_id: 's1', raw: { params: { items: [
+        { ...entry, text: 'First', timestamp: isoTs }, { ...entry, text: 'Second', timestamp: secTs },
+      ] } },
+    } } }], 's1').items;
+    expect(new Set(repeated.map((it) => it.id)).size).toBe(2);
+    expect(repeated.map((it) => it.timestamp)).toEqual([isoTs, secTs * 1000]);
+
     const optimisticTs = 1_766_395_000_000;
     const merged = mergeOptimisticTranscript([], [{
       id: 'opt-1', runnerId: 'r1', hubSessionId: 's1', text: 'Queued prompt', createdAt: optimisticTs, status: 'sending',

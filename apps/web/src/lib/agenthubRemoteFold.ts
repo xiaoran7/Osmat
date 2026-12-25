@@ -662,6 +662,7 @@ export function foldRemoteEvents(
   planSteps: PlanStepEntry[];
   nativeCommands?: ReturnType<typeof readNativeSlashCommands>;
 } {
+  const scope = `${events.find(e => e.runner_id)?.runner_id ?? 'remote'}::${hubSessionId}::`;
   const coreEvents: RemoteEvent[] = [];
   const interruptedTurns = new Set<string>();
   let rawNativeCommands: unknown;
@@ -671,7 +672,7 @@ export function foldRemoteEvents(
   const lastAnswer = new Map<string, string>();
   const durations = new Map<string, number>();
   for (let i = 0; i < events.length; i += 1) {
-    const core = withHistoryIds(toCoreRemoteEvent(events[i]!));
+    const core = withHistoryIds(toCoreRemoteEvent(events[i]!), scope);
     const native = core.payload.event;
     if (native) {
       const targetHub = native.binding?.hub_session_id || ('hub_session_id' in native && native.hub_session_id);
@@ -715,15 +716,14 @@ export function foldRemoteEvents(
     coreEvents.push(core);
   }
 
-  const runnerScope = coreEvents.find((e) => e.runner_id)?.runner_id ?? 'remote';
-  const scope = `${runnerScope}::${hubSessionId}::`;
   const notices = new Map<string, 'completed' | 'failed'>();
-  history.forEach((entry, index) => {
-    const id = scope + (entry.id || `history-${index}`);
+  history.forEach((entry) => {
+    const id = entry.id!;
+    const userTurn = id.startsWith(`${scope}user:`) ? id.slice(scope.length + 5) : undefined;
     const timestamp = readRemoteTimestamp(entry);
-    if (entry.kind === 'message' && (entry.turn_id || entry.phase || timestamp !== undefined || entry.id?.startsWith('user:'))) {
+    if (entry.kind === 'message' && (entry.turn_id || entry.phase || timestamp !== undefined || userTurn)) {
       const phase = entry.phase === 'commentary' || entry.phase === 'final_answer' ? entry.phase : undefined;
-      messageMeta.set(id, { turnId: entry.turn_id || (entry.id?.startsWith('user:') ? entry.id.slice(5) : undefined), phase, timestamp });
+      messageMeta.set(id, { turnId: entry.turn_id || userTurn, phase, timestamp });
     }
     if (entry.role === 'system' && entry.kind === 'status') {
       notices.set(id, entry.status === 'failed' ? 'failed' : 'completed');
