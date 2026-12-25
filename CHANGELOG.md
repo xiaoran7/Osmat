@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复队列消息编辑或重试回滚期间切换会话/卸载组件导致附件丢失的问题：`useRemotePromptQueue.ts` 为 `setAttachments` 新增可选 `targetOverride` 与 `endpointRef` 跨端点写回阻断；`AgentHubComposerDock.tsx` 在 `handleEditQueued` 与 `handleRetryQueued` 捕获原会话目标，并在 `appendQueuedToDraft` 的 `!isSameActiveScope` 分支以追加方式将队列附件恢复至原会话暂存区（零跨会话/跨账号串台），补充跨模块 Vitest 回归测试（`apps/web/test/remote-prompt-queue-reconcile.test.ts`）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 

@@ -569,9 +569,12 @@ describe('AgentHubComposerDock behavioral retry, edit draftRef sync, and Cmd+Ent
     resolveDispatch(false);
     await retryPromise;
 
-    // Session B active draft & attachments must NOT be polluted
+    // Session B active draft must NOT be polluted; attachments restore strictly to original session target
     expect(states[0]).toBe('Session B active draft');
-    expect(setAttachments).not.toHaveBeenCalled();
+    expect(setAttachments).toHaveBeenCalledTimes(1);
+    const [restoreAttachments, targetOverride] = setAttachments.mock.calls[0]!;
+    expect(targetOverride).toEqual({ runnerId: propsA.session.runnerId, hubSessionId: propsA.session.hubSessionId });
+    expect((restoreAttachments as (prev: unknown[]) => unknown[])([])).toEqual([attachment]);
     expect(propsA.agentHub.pushToast).not.toHaveBeenCalled();
 
     // Original A text must be persisted only to session-A's storage entry
