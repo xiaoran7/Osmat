@@ -38,6 +38,8 @@
 
 - 修复硬件遥测错误恢复、本机目标键稳定与 CPU 核心数可空语义：抽离 `apps/web/src/components/contextHostTelemetryHelpers.ts` 控制单文件行数；`ContextHostTelemetryCard` 以稳定 `telemetryKey`（本机固定 `'local-host'` 并屏蔽 `localRunnerId` 对抓取依赖的抖动）保留本机快照并避免重复请求 `/v1/desktop/system-status`，同时在 `.ctx-host-freshness` 展示 `activeSnapshot.source`；`ContextHostTelemetryCard` 与 `DeviceDetailSheet` 在 `online`/`visibilitychange` 恢复事件中允许空快照报错后自动重试（保留隐藏页签、在途加载、离线与未绑定目标守卫）；端到端将 `DeviceCpuTelemetry.logicalCores` 改为 `number | null`（不再伪造 `1` 核），补齐服务端与前端回归测试。
 
+- 修复 `AgentHubGatewayClient`（`apps/server/src/agenthub-client.ts`、`apps/server/src/agenthub-client-helpers.ts`）在 Tailnet SSE 响应头后卡死/空 EOF、流中意外断连未冷却以及冷启动并发 GET 未单飞探活的问题：新增 `readFirstStreamChunkWithSignal` 并在 Tailnet SSE 2xx 响应上等待首个非空分片（`TAILNET_SSE_FIRST_BYTE_MS = 2000ms`）后再向客户端冲刷 HTTP 200 并标记路由健康，首字节超时、空 EOF 或可重试读错时取消上游体、冷却 Tailnet 60s 并无缝切换至公网网关；在 `proxySseStream` 捕获 Tailnet 流中可重试读错（非客户端主动断开）并触发冷却，避免重连持续撞击故障路由；抽离 `verifiedRoutes` 与共享门控辅助函数 `tryAcquireTailnetRoute`/`markTailnetHealthy`/`markTailnetCooldown`，将冷态与冷却到期后的 Tailnet GET 探活收敛为单飞（同批并发 GET/POST 直走公网，保持冷态无探活时的既有非 GET 行为、401/403/3xx 不绕行与非幂等写零重放），并拆分为独立回归测试模块（`apps/server/test/agenthub-tailnet-sse-failover.test.ts`）。
+
 ### 2026-12-25 · 工作区记忆与手机梦游
 
 - 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。
