@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 抽离工作站硬件遥测共享 Hook（`apps/web/src/state/useHostTelemetry.ts`），统一 `ContextHostTelemetryCard` 与 `DeviceDetailSheet` 的键控快照、按序 `AbortController` 取消、本机/远端采集分发、新鲜度过期定时与 `visibilitychange`/`online` 恢复刷新逻辑，保持双视图按调用隔离、既有文案与行为完全一致，并将两组件文件行数均压降至 650 行告警线以下，新增单元测试 `apps/web/test/use-host-telemetry.test.ts`。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
