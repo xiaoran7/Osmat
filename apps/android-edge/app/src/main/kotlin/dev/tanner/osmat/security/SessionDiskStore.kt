@@ -27,13 +27,18 @@ internal class SessionDiskStore(
     val pendingEvictionsFile: File get() = File(storageDir, PENDING_EVICTIONS_FILE)
 
     private val pendingEvictionIds = LinkedHashSet<String>()
+    private val cleanSessionIds = HashSet<String>()
 
     fun sessionFile(sessionId: String): File = File(sessionsDir, sessionFileName(sessionId))
 
     fun writeSession(record: SecureConfigStore.StoredSessionRecord) {
         val target = sessionFile(record.id)
+        if (target.isFile && record.id !in cleanSessionIds) {
+            quarantineIfCorruptSessionFile(target, "before write")
+        }
         val bytes = json.encodeToString(record).toByteArray(StandardCharsets.UTF_8)
         AtomicFileSupport.writeAtomically(target, bytes, syncFd)
+        cleanSessionIds.add(record.id)
         if (pendingEvictionIds.remove(record.id)) {
             try {
                 persistPendingEvictionsOrThrow()
@@ -51,6 +56,7 @@ internal class SessionDiskStore(
         if (tmp.exists()) {
             deleteFileStrictly(tmp)
         }
+        cleanSessionIds.remove(sessionId)
     }
 
     /**
@@ -107,7 +113,14 @@ internal class SessionDiskStore(
             json.decodeFromString<List<String>>(
                 pendingEvictionsFile.readText(StandardCharsets.UTF_8),
             )
-        }.getOrNull() ?: return
+        }.getOrElse { err ->
+            AtomicFileSupport.quarantineCorruptFile(
+                pendingEvictionsFile,
+                describeDecodeError("pending evictions", err),
+                LOG_TAG,
+            )
+            return
+        }
         pendingEvictionIds.addAll(ids)
     }
 
@@ -140,7 +153,14 @@ internal class SessionDiskStore(
                 json.decodeFromString<List<SecureConfigStore.StoredSessionRecord>>(
                     legacyFile.readText(StandardCharsets.UTF_8),
                 )
-            }.getOrNull()
+            }.getOrElse { err ->
+                AtomicFileSupport.quarantineCorruptFile(
+                    legacyFile,
+                    describeDecodeError("legacy sessions.json", err),
+                    LOG_TAG,
+                )
+                null
+            }
 
             if (legacyRecords != null) {
                 val capped = SessionStoreSupport.retainSessions(legacyRecords)
@@ -178,17 +198,52 @@ internal class SessionDiskStore(
     }
 
     private fun readExistingSessions(dest: MutableMap<String, SecureConfigStore.StoredSessionRecord>) {
+        cleanSessionIds.clear()
         val files = sessionsDir.listFiles { f -> f.isFile && f.name.endsWith(".json") } ?: return
         for (file in files) {
             val record = runCatching {
                 json.decodeFromString<SecureConfigStore.StoredSessionRecord>(
                     file.readText(StandardCharsets.UTF_8),
                 )
-            }.getOrNull() ?: continue
+            }.getOrElse { err ->
+                AtomicFileSupport.quarantineCorruptFile(
+                    file,
+                    describeDecodeError("session file", err),
+                    LOG_TAG,
+                )
+                continue
+            }
+            if (file.name == sessionFileName(record.id)) {
+                cleanSessionIds.add(record.id)
+            }
             val prev = dest[record.id]
             if (prev == null || record.updatedAt > prev.updatedAt) {
                 dest[record.id] = record
             }
+        }
+    }
+
+    private fun quarantineIfCorruptSessionFile(file: File, context: String) {
+        val decoded = runCatching {
+            json.decodeFromString<SecureConfigStore.StoredSessionRecord>(
+                file.readText(StandardCharsets.UTF_8),
+            )
+        }
+        decoded.onFailure { err ->
+            AtomicFileSupport.quarantineCorruptFile(
+                file,
+                describeDecodeError("session file ($context)", err),
+                LOG_TAG,
+            )
+        }
+    }
+
+    private fun describeDecodeError(kind: String, err: Throwable): String {
+        val detail = err.message?.lineSequence()?.firstOrNull()?.trim().orEmpty()
+        return if (detail.isNotEmpty()) {
+            "malformed $kind: $detail"
+        } else {
+            "malformed $kind: ${err.javaClass.simpleName}"
         }
     }
 

@@ -10,13 +10,13 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { deriveBranchPreview, hasTodoWriteEntries, resolveBranchTodos, resolveEffectiveSessionLeafId, truncateSessionTreeEntries } from '@osmat/protocol';
+import { deriveBranchPreview, hasTodoWriteEntries, projectActiveBranchEntries, resolveBranchTodos, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryState, FileCheckpointRecord,
   MemoryMutationResult, MemoryTargetFile, PersistentChatSession, RunStreamSseEvent,
   SessionTreeEntry, SkillCategory, SkillDocument, TodoChecklistItem, ToolApprovalDecision, WireUserMessage,
 } from '@osmat/protocol';
-import { DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry, sessionBranch } from '@osmat/harness';
+import { DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry } from '@osmat/harness';
 import {
   ensureOsmatHomeLayout,
   loadDiskSkillsFromOsmatHome,
@@ -355,7 +355,7 @@ export class ProductStore {
     const full = this.getOrLoadSessionRef(cleanId);
     if (!full) return undefined;
     const sourceEntries = opts?.activeBranchOnly
-      ? sessionBranch(full.entries, resolveEffectiveSessionLeafId(full.entries, full.activeLeafId))
+      ? projectActiveBranchEntries(full.entries, full.activeLeafId)
       : full.entries;
     const totalEntries = sourceEntries.length;
     const offset = Math.max(0, opts?.offset ?? 0);

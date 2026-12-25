@@ -687,7 +687,7 @@ export async function removeFcmDeviceToken(deviceId: string): Promise<{ ok: bool
 export async function sendFcmPushNotification(params: {
   title?: string;
   body?: string;
-  type?: 'reply' | 'approval' | 'test' | 'alert';
+  type?: 'reply' | 'approval' | 'error' | 'test' | 'alert';
   sessionId?: string;
   runId?: string;
   approvalId?: string;
@@ -721,26 +721,4 @@ export async function sendFcmPushNotification(params: {
       ? 'Firebase 推送请求超时，请检查网络或代理状态后重试'
       : res.networkError || 'Firebase 推送请求失败',
   };
-}
-
-let lastAutoSyncedFcmKey = '';
-
-export async function syncAndroidFcmTokenToHubIfReady(force = false): Promise<boolean> {
-  const conn = getActiveConnectionInfo();
-  if (conn.mode !== 'server-hub') return false;
-  const androidFcm = readAndroidFcmBridgeStatus();
-  if (!androidFcm?.hasToken || !androidFcm.token) {
-    if (androidFcm?.configured) requestAndroidFcmTokenRefresh();
-    return false;
-  }
-  const syncKey = `${conn.hubOrigin || ''}|${androidFcm.token}`;
-  if (!force && syncKey === lastAutoSyncedFcmKey) return true;
-  const res = await registerFcmDeviceToken({
-    token: androidFcm.token,
-    deviceName: androidFcm.deviceName,
-    platform: 'android',
-    appVersion: androidFcm.appVersion,
-  });
-  if (res.ok) lastAutoSyncedFcmKey = syncKey;
-  return res.ok;
 }
