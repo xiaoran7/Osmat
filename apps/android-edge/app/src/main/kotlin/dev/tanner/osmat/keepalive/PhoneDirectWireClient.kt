@@ -260,7 +260,7 @@ open class PhoneDirectWireClient(
                         if (PhoneWireGeminiAndPayloads.sleepCancellable(delayMs, request.isCancelled)) continue
                         return cancelledOutcome(request.protocol)
                     }
-                    val safeErrBody = redactErrorText(errBody, request.apiKey).take(280)
+                    val safeErrBody = redactErrorText(errBody, request.apiKey, request.extraHeaders).take(280)
                     return errorOutcome(request.protocol, code, "HTTP $code: $safeErrBody")
                 }
                 val rawContentType = conn.getHeaderField("Content-Type")
@@ -275,17 +275,17 @@ open class PhoneDirectWireClient(
                             }
                         }.getOrDefault("")
                         abortHook()
-                        val detail = redactErrorText(rawBody.trim(), request.apiKey)
+                        val detail = redactErrorText(rawBody.trim(), request.apiKey, request.extraHeaders)
                             .take(280)
                             .ifEmpty { "Expected text/event-stream, received $mediaType" }
                         return errorOutcome(request.protocol, code, "Unexpected HTTP $code Content-Type ($mediaType): $detail")
                     }
                 }
                 val parsed = BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8), 16 * 1024).use { reader ->
-                    parseSseReader(reader, request.protocol, code, { firstDeltaEmitted = true }, onThinkingDelta, onTextDelta, request.tools)
+                    parseSseReader(reader, request.protocol, code, { firstDeltaEmitted = true }, onThinkingDelta, onTextDelta, request.tools, request.isCancelled)
                 }
                 return if (parsed.errorMessage != null) {
-                    parsed.copy(errorMessage = redactErrorText(parsed.errorMessage, request.apiKey))
+                    parsed.copy(errorMessage = redactErrorText(parsed.errorMessage, request.apiKey, request.extraHeaders))
                 } else {
                     parsed
                 }
@@ -299,7 +299,7 @@ open class PhoneDirectWireClient(
                     if (PhoneWireGeminiAndPayloads.sleepCancellable(PhoneWireGeminiAndPayloads.RETRY_DELAYS_MS[attempt], request.isCancelled)) continue
                     return cancelledOutcome(request.protocol)
                 }
-                val safeMsg = redactErrorText(e.message ?: e::class.java.simpleName, request.apiKey)
+                val safeMsg = redactErrorText(e.message ?: e::class.java.simpleName, request.apiKey, request.extraHeaders)
                 return errorOutcome(request.protocol, 0, safeMsg)
             } finally {
                 request.onAbortableConnection?.invoke(null)
@@ -352,8 +352,9 @@ open class PhoneDirectWireClient(
         protocol: WireProtocol = WireProtocol.CHAT_COMPLETIONS,
         onThinkingDelta: (String) -> Unit = {},
         onTextDelta: (String) -> Unit = {},
+        isCancelled: (() -> Boolean)? = null,
     ): AgentWireOutcome = BufferedReader(StringReader(rawSseText)).use { reader ->
-        parseSseReader(reader, protocol, 200, {}, onThinkingDelta, onTextDelta)
+        parseSseReader(reader, protocol, 200, {}, onThinkingDelta, onTextDelta, isCancelled = isCancelled)
     }
 
     private fun parseSseReader(
@@ -364,11 +365,11 @@ open class PhoneDirectWireClient(
         onThinkingDelta: (String) -> Unit,
         onTextDelta: (String) -> Unit,
         tools: List<AgentToolSpec> = emptyList(),
+        isCancelled: (() -> Boolean)? = null,
     ): AgentWireOutcome {
         val slotsById = mutableMapOf<String, Int>()
         val slotsByIndex = mutableMapOf<Int, Int>()
         val positions = mutableMapOf<Int, Int>()
-        val indexedSlots = mutableSetOf<Int>()
         var activeSlot = 0
         var nextSlot = 0
         lateinit var st: PhoneWireSseProcessors.SseParseState
@@ -530,10 +531,8 @@ open class PhoneDirectWireClient(
                             val incomingId = tcObj["id"].strOrNull().orEmpty()
                             val existingById = if (incomingId.isNotEmpty()) slotsById[incomingId] else null
                             var slot = when {
-                                explicitIdx != null -> slotsByIndex[explicitIdx]
-                                    ?: existingById?.takeIf { it !in indexedSlots }
-                                    ?: explicitIdx
                                 existingById != null -> existingById
+                                explicitIdx != null -> slotsByIndex[explicitIdx] ?: explicitIdx
                                 calls.size == 1 && incomingId.isEmpty() -> activeSlot
                                 else -> positions[arrPos] ?: arrPos
                             }
@@ -541,10 +540,7 @@ open class PhoneDirectWireClient(
                             if (incomingId.isNotEmpty() && occupied.isNotEmpty() && occupied != incomingId) slot = nextSlot
                             nextSlot = maxOf(nextSlot, slot + 1)
                             if (incomingId.isNotEmpty()) slotsById[incomingId] = slot
-                            if (explicitIdx != null) {
-                                slotsByIndex[explicitIdx] = slot
-                                indexedSlots.add(slot)
-                            }
+                            if (explicitIdx != null) slotsByIndex[explicitIdx] = slot
                             positions[arrPos] = slot
                             activeSlot = slot
                             val slotKey = slot.toString()
@@ -635,7 +631,9 @@ open class PhoneDirectWireClient(
 
         var isFirstLine = true
         while (true) {
+            if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) return cancelledOutcome(protocol)
             val rawLine = reader.readLine()
+            if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) return cancelledOutcome(protocol)
             if (rawLine == null) {
                 dispatchFrame()
                 break
@@ -736,13 +734,24 @@ open class PhoneDirectWireClient(
         return obj["choices"].arrOrNull()?.firstOrNull().objOrNull()?.get("delta").objOrNull()?.get("content").strOrNull().orEmpty()
     }
 
-    internal fun redactErrorText(rawMessage: String, secretToRedact: String?): String {
+    internal fun redactErrorText(
+        rawMessage: String,
+        secretToRedact: String?,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ): String {
         var redacted = rawMessage
             .replace(URL_QUERY_SECRET_REGEX, "$1***")
             .replace(URL_USERINFO_SECRET_REGEX, "$1***@")
+            .replace(CF_ACCESS_SECRET_HEADER_REGEX, "$1***")
         val trimmedSecret = secretToRedact?.trim().orEmpty()
         if (trimmedSecret.length >= 6) {
             redacted = redacted.replace(trimmedSecret, "***")
+        }
+        for ((k, v) in extraHeaders) {
+            if (k.equals("CF-Access-Client-Secret", ignoreCase = true)) {
+                val cfSecret = v.trim()
+                if (cfSecret.length >= 6) redacted = redacted.replace(cfSecret, "***")
+            }
         }
         return redacted
     }
@@ -752,5 +761,7 @@ open class PhoneDirectWireClient(
             Regex("""([?&](?:auth|token|osmat_token|api_key|key|password|secret)=)[^&\s)'"]+""", RegexOption.IGNORE_CASE)
         private val URL_USERINFO_SECRET_REGEX =
             Regex("""(https?://|wss?://)[^@\s/]+@""", RegexOption.IGNORE_CASE)
+        private val CF_ACCESS_SECRET_HEADER_REGEX =
+            Regex("""(CF-Access-Client-Secret["']?\s*[:=]\s*["']?)[^\s,;'"}\]]+""", RegexOption.IGNORE_CASE)
     }
 }

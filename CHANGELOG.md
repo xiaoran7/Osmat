@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 原生直连 Wire 客户端与 TypeScript 参考实现的解析和载荷一致性（`PhoneWireSseProcessors.kt`、`PhoneDirectWireClient.kt`、`PhoneWireGeminiAndPayloads.kt`）：OpenAI Responses `resolvePendingResponseTool` 新增 `allowSingleFallback` 参数并在 `response.completed`/`response.incomplete` 禁用单待处理项回退，避免已完成工具覆盖并行兄弟工具；OpenAI Chat Completions 工具增量改为先查 `existingById` 再查 `slotsByIndex` 并移除未使用的 `indexedSlots`；Gemini 解析器在非思考文本、非思考 `thoughtSignature` 与 `functionCall` 到达时清空 `pendingGeminiThought` 并以空 `thinking` 记录尾随签名，避免回放过期 `thought: true` 触发 HTTP 400；`CLEAN_BASE_V1BETA_REGEX` 去除尾部 `/v1beta/models` 防止 URL 重复拼接；`openAiEffort` 将 `OPENAI_REASONING_EFFORT_MODEL_REGEX` 守卫前移至 `minimal`/`max`/`ultra`/`persistent` 之前，并补齐 Anthropic（1024）与 Gemini（512）的 `minimal` 思考预算映射；`isRetryableTransportError` 排除 `SSLException` 实现 TLS 快速失败；`parseSseReader` 接入 `isCancelled` 支持流中取消；`redactErrorText` 同步脱敏 `CF-Access-Client-Secret`；Anthropic 多模态用户消息与工具结果改用 `isNotBlank()` 过滤纯空白文本块；新增单测 `AndroidWireParallelToolsAndGeminiParityTest.kt`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

@@ -14,6 +14,7 @@ import java.net.URI
 import java.net.URLEncoder
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import javax.net.ssl.SSLException
 
 /**
  * Multi-protocol payload builders (Anthropic Messages, OpenAI Responses, OpenAI Chat Completions,
@@ -29,7 +30,7 @@ internal object PhoneWireGeminiAndPayloads {
     val RETRY_DELAYS_MS: LongArray = longArrayOf(600L, 1500L)
     private const val MAX_RETRY_AFTER_MS: Long = 60_000L
 
-    private val CLEAN_BASE_V1BETA_REGEX = Regex("/v1beta$", RegexOption.IGNORE_CASE)
+    private val CLEAN_BASE_V1BETA_REGEX = Regex("/v1beta(?:/models)?$", RegexOption.IGNORE_CASE)
     private val GEMINI_NAME_PREFIX = Regex("^(?:(?:google|gemini)/)?(?:models/)?", RegexOption.IGNORE_CASE)
     private val CLEAN_BASE_V1_REGEX = Regex("/v1(?:/(?:models|chat/completions|responses|messages))?$", RegexOption.IGNORE_CASE)
     private val ANTHROPIC_THINKING_MODEL_REGEX = Regex("claude-(?:3[.-]7|[45]|opus-[45]|sonnet-[45]|haiku-[45])", RegexOption.IGNORE_CASE)
@@ -100,6 +101,7 @@ internal object PhoneWireGeminiAndPayloads {
             err !is MalformedURLException &&
             err !is IllegalArgumentException &&
             err !is SecurityException &&
+            err !is SSLException &&
             err is IOException
 
     fun sleepCancellable(delayMs: Long, isCancelled: (() -> Boolean)?): Boolean {
@@ -130,6 +132,7 @@ internal object PhoneWireGeminiAndPayloads {
         val eff = req.reasoningEffort?.trim()?.lowercase().orEmpty()
         if (eff.isEmpty() || eff == "none" || !ANTHROPIC_THINKING_MODEL_REGEX.containsMatchIn(req.modelId)) return 0
         return when (eff) {
+            "minimal" -> 1024
             "low" -> 2048
             "medium" -> 4096
             "xhigh" -> 16384
@@ -140,9 +143,9 @@ internal object PhoneWireGeminiAndPayloads {
     private fun openAiEffort(req: PhoneDirectWireClient.AgentWireRequest): String? {
         val model = stripProviderPrefix(req.modelId).lowercase()
         val eff = req.reasoningEffort?.trim()?.lowercase()
-        when (eff) { "minimal", "max", "ultra", "persistent" -> return eff }
         if (req.thinkingBudgetTokens <= 0 && !OPENAI_REASONING_EFFORT_MODEL_REGEX.containsMatchIn(model)) return null
         return when (eff) {
+            "minimal", "max", "ultra", "persistent" -> eff
             "none" -> if (model.startsWith("o")) null else eff
             "xhigh" -> if (model.startsWith("o")) "high" else eff
             "low", "medium", "high" -> eff
@@ -254,7 +257,7 @@ internal object PhoneWireGeminiAndPayloads {
                 is PhoneDirectWireClient.AgentMessage.User -> {
                     if (msg.images.isNotEmpty()) {
                         val blocks = ArrayList<JsonObject>(msg.images.size + 1)
-                        if (msg.content.isNotEmpty()) blocks.add(buildJsonObject { put("type", "text"); put("text", msg.content) })
+                        if (msg.content.isNotBlank()) blocks.add(buildJsonObject { put("type", "text"); put("text", msg.content) })
                         msg.images.forEach { blocks.add(toAnthropicImageBlock(it)) }
                         pushTextOrBlocks("user", null, blocks)
                     } else if (msg.content.isNotEmpty() || turns.isEmpty()) {
@@ -294,7 +297,7 @@ internal object PhoneWireGeminiAndPayloads {
                             put("type", "tool_result"); put("tool_use_id", normalizeToolId(tr.toolCallId))
                             if (tr.images.isNotEmpty()) {
                                 put("content", buildJsonArray {
-                                    if (tr.content.isNotEmpty()) add(buildJsonObject { put("type", "text"); put("text", tr.content) })
+                                    if (tr.content.isNotBlank()) add(buildJsonObject { put("type", "text"); put("text", tr.content) })
                                     tr.images.forEach { add(toAnthropicImageBlock(it)) }
                                 })
                             } else {
@@ -650,7 +653,7 @@ internal object PhoneWireGeminiAndPayloads {
         val thinkingBudget = when {
             req.thinkingBudgetTokens > 0 -> req.thinkingBudgetTokens
             eff.isNotEmpty() && eff != "none" && supportsGeminiThinking(req.modelId) ->
-                when (eff) { "low" -> 1024; "medium" -> 4096; "xhigh" -> 16384; else -> 8192 }
+                when (eff) { "minimal" -> 512; "low" -> 1024; "medium" -> 4096; "xhigh" -> 16384; else -> 8192 }
             else -> 0
         }
 
