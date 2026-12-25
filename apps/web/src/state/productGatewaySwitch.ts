@@ -23,6 +23,7 @@ import { EMPTY_DECLARATIVE_MEMORY } from './productSseClient';
 import {
   lastTurnUsageBySession, lastUsageBySession, setStreamingDeltaSnapshot,
 } from './ephemeralStores';
+import type { ApprovalSnapshotTracker } from './nativeApprovalStore';
 
 export interface GatewaySwitchResetDeps {
   runEpochRef: MutableRefObject<number>;
@@ -36,6 +37,8 @@ export interface GatewaySwitchResetDeps {
   queuedBySessionRef: MutableRefObject<Record<string, QueuedFollowUpItem[]>>;
   setQueuedBySession: Dispatch<SetStateAction<Record<string, QueuedFollowUpItem[]>>>;
   clearAllApprovals: () => void;
+  submittingApprovalIdsRef: MutableRefObject<Set<string>>;
+  approvalSnapshotRef: MutableRefObject<ApprovalSnapshotTracker>;
   selectSessionAbortRef: MutableRefObject<AbortController | null>;
   selectSessionSeqRef: MutableRefObject<number>;
   promptCompileSeqRef: MutableRefObject<number>;
@@ -89,6 +92,9 @@ export function resetStateForGatewaySwitch(deps: GatewaySwitchResetDeps, url: st
   deps.queuedBySessionRef.current = {};
   deps.setQueuedBySession({});
   deps.clearAllApprovals();
+  deps.submittingApprovalIdsRef.current.clear();
+  deps.approvalSnapshotRef.current.settled.clear();
+  deps.approvalSnapshotRef.current.issued += 1;
   lastUsageBySession.clear();
   lastTurnUsageBySession.clear();
 

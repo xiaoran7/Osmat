@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Web 端原生工具审批无法发现未打开后台会话待审批项及跨会话/切网关状态串台问题（`apps/web/src/state/nativeApprovalStore.ts`、`apps/web/src/state/productRunActions.ts`、`apps/web/src/state/productGatewaySwitch.ts`、`apps/web/src/state/useProductStore.ts`、`apps/web/src/state/productRunStreamProcessor.ts`、`apps/web/src/components/OsmatRemoteSidebar.tsx`、`apps/web/src/components/OsmatRemoteComposer.tsx`）：`useBackgroundApprovalRefresh` 改为在 `server-hub`/`android-standalone` 且页面可见时每 4 秒轮询无过滤 `GET /v1/runs/active`，按单调快照序号对账补齐后台待审批并清理已结束审批（跳过已删除会话）；`nativeApprovalKey` 升级为 `(sessionId, runId, id)` 复合键并同步覆盖侧栏、输入框与流式 `approval_resolved` 作用域匹配；`resolvePendingApproval` 按复合键记录提交锁与快照序号并补齐 `runEpochRef` 跨 `await` 代次围栏；切网关同步清空 `submittingApprovalIdsRef` 与 `approvalSnapshotRef`；空闲态 `abortRun` 仅清理当前激活会话审批，不再清空后台审批队列。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

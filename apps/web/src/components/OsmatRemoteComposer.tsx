@@ -20,7 +20,7 @@ import {
 } from '../lib/agenthubWorkspaceFormat';
 import { useRemoteComposerPreferences, useRemoteLaunchTarget } from '../state/useRemoteComposerPreferences';
 import { useComposerText } from '../state/ephemeralStores';
-import { getNativeApprovalsList, selectSessionNativeApproval } from '../state/nativeApprovalStore';
+import { getNativeApprovalsList, nativeApprovalKey, selectSessionNativeApproval } from '../state/nativeApprovalStore';
 import { triggerOsmatHaptic, type RunningSendMode } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
@@ -310,7 +310,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   if (collapsed) {
     return (
       <>
-        <ComposerApprovalBanner approval={visibleApproval} onResolve={(ok, allow) => void store.resolvePendingApproval(ok, allow, visibleApproval?.id)} />
+        <ComposerApprovalBanner approval={visibleApproval} onResolve={(ok, allow) => void store.resolvePendingApproval(ok, allow, visibleApproval ? nativeApprovalKey(visibleApproval) : undefined)} />
         <div className="composer-folded-row">
           <ComposerFoldedPill
             onExpand={() => {
@@ -443,7 +443,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
 
   return (
     <>
-      <ComposerApprovalBanner approval={visibleApproval} onResolve={(ok, allow) => void store.resolvePendingApproval(ok, allow, visibleApproval?.id)} />
+      <ComposerApprovalBanner approval={visibleApproval} onResolve={(ok, allow) => void store.resolvePendingApproval(ok, allow, visibleApproval ? nativeApprovalKey(visibleApproval) : undefined)} />
       <ComposerQuotesTray quotes={store.quotes} onRemove={store.removeQuote} />
       <ComposerQueuedBar
         queuedPrompt={store.queuedPrompt}

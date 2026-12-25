@@ -1,6 +1,6 @@
 import { memo } from 'react';
 import { useI18n } from '../i18n/messages';
-import { getNativeApprovalsList } from '../state/nativeApprovalStore';
+import { getNativeApprovalsList, nativeApprovalKey } from '../state/nativeApprovalStore';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import type { PrimaryStageId } from '../utils/experienceContinuity';
@@ -98,9 +98,11 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
                 <span className="pill pill-danger">{approvals[0]!.toolName}</span>
               )}
             </div>
-            {approvals.map((approval) => (
+            {approvals.map((approval) => {
+              const approvalKey = nativeApprovalKey(approval);
+              return (
               <div
-                key={approval.id}
+                key={approvalKey}
                 className="remote-attention-item"
                 aria-busy={Boolean(approval.submitting)}
               >
@@ -120,16 +122,17 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
                       onClick={() => openLocal(approval.sessionId)}>{isEn ? 'Review' : '查看审批'}</button>
                   ) : null}
                   <button type="button" className="remote-attention-decline" disabled={!!approval.submitting}
-                    onClick={() => void store.resolvePendingApproval(false, false, approval.id)}>
+                    onClick={() => void store.resolvePendingApproval(false, false, approvalKey)}>
                     {approval.submitting === 'decline' ? (isEn ? 'Declining…' : '拒绝中…') : t.decline}
                   </button>
                   <button type="button" className="remote-attention-approve" disabled={!!approval.submitting}
-                    onClick={() => void store.resolvePendingApproval(true, false, approval.id)}>
+                    onClick={() => void store.resolvePendingApproval(true, false, approvalKey)}>
                     {approval.submitting === 'allow' || approval.submitting === 'session' ? (isEn ? 'Allowing…' : '允许中…') : t.allowExec}
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </section>
         ) : null}
         <SidebarAgentHubPanel store={store} agentHub={agentHub} isMobile={isMobile}

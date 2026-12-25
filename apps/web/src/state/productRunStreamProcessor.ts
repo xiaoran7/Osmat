@@ -398,7 +398,9 @@ export function createRunStreamEventProcessor(
       };
       setPendingApprovals((prev) => upsertNativeApproval(prev, nextApproval));
     } else if (ev.type === 'approval_resolved') {
-      setPendingApprovals((prev) => removeNativeApprovalByResolvedEvent(prev, ev));
+      setPendingApprovals((prev) =>
+        removeNativeApprovalByResolvedEvent(prev, { ...ev, sessionId: ctx.sid, runId: effectiveRunId }),
+      );
     } else if (ev.type === 'steer_applied') {
       pushToast('已按你的补充要求调整方向');
     } else if (ev.type === 'dag_update') {
