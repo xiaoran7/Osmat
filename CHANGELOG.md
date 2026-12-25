@@ -12,6 +12,13 @@
 - **开机自启注册表校验**：`apps/desktop-win/src-tauri/src/desktop_actions.rs` 的 `get_launch_at_login` 改为读取并解码 `REG_SZ` UTF-16 命令、校验格式与可执行文件在磁盘上真实存在；`set_launch_at_login` 启用时改用 `RegCreateKeyExW` 自动创建缺失的 `HKCU\...\Run` 子键，关闭时仅对成功或 `ERROR_FILE_NOT_FOUND` 返回 `Ok(false)`，其余注册表错误如实上抛。
 - **控制 CLI 路径大小写与旧运行目录清理**：`apps/desktop-win/crates/osmat-runner/src/control_cli.rs` 在 Windows 上按大小写不敏感与分隔符归一化匹配 `root`/`dir`/`command`/`args[0]`，避免误将 Osmat 自管 MCP 项判为 `External`；`apply` 仅清理当前 `config.toml` 明确替换或移除的 `previous` 自管 `cli-*` 目录（保护共用 `control` 根目录的其他 `CODEX_HOME` profile），并在 `node.exe` 已缺失（`NotFound`）或 `osmat-version` 缺失时继续回收旧目录，同时保留被运行中进程锁定的 `node.exe` 目录与只读 `status` 零清扫边界。
 
+### 2026-12-25 · 补齐 Windows 浏览器上传防护
+
+- 用 `OSMAT_HOME` 或 `OSMAT_DATA_DIR` 自定义数据目录并经 Codex 启动时，隔离浏览器现在能收到这两个变量，拒绝上传该目录里的文件。已启用的 CLI 配置在 Osmat 升级后首次启动时补上，保留用户自己加的变量。
+- 数据目录写成 8.3 短名或 `subst` 盘符时，也能认出真实路径下的文件。
+- 拒绝上传 `AppData` 下的 gcloud、GitHub CLI、Windows 凭据，以及 Chrome、Edge、Firefox 等浏览器的用户数据。
+- `osmat_control.rs` 是 Osmat 在 `vendor/agenthub` 内的专有文件，上游没有；`agenthub-compat.json` 只更新校验值，上游提交不变。
+
 ### 2026-12-25 · 工作区记忆与手机梦游
 
 - 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。
