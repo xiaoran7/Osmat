@@ -14,7 +14,7 @@
     "@osmat/mobile-bridge": "*",
     "@osmat/plugins": "*",
     "@xiaoran7/agenthub-remote-core": "2.8.81",
-    "katex": "^0.16.21",
+    "katex": "^0.18.2",
     "lucide-react": "1.90.0"
   },
   "devDependencies": {
