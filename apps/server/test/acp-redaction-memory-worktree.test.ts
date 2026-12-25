@@ -15,6 +15,7 @@ import {
   buildAcpBridgeRedactionSnippet,
   formatToolContentForAcp,
   isMemoryBearingPayload,
+  redactMemoryToolInput,
 } from '../src/acp-memory-redaction.js';
 import { OsmatAcpServer } from '../src/acp-server.js';
 import { bootstrapScopedAgentContext } from '../src/context-bootstrap.js';
@@ -108,14 +109,24 @@ describe('ACP redaction, disk memory reload, and worktree refresh hardening', ()
         expect(parsed.view).toBe('GET /v1/memory');
       }
 
-      // Clean redacted envelope must pass through unchanged
-      const cleanEnvelope = JSON.stringify({
-        redacted: true,
-        name: 'MEMORY.md',
-        summary: 'Private memory ok',
-        view: 'GET /v1/memory',
-      });
-      expect(formatter('any_tool', cleanEnvelope), `${label} preserves clean envelope`).toBe(cleanEnvelope);
+      // Clean canonical redacted envelopes must be reconstructed idempotently
+      const cleanEnvelopes = [
+        JSON.stringify({
+          redacted: true,
+          name: 'MEMORY.md',
+          summary: 'Private memory output redacted by default',
+          view: 'GET /v1/memory',
+        }),
+        JSON.stringify({
+          redacted: true,
+          name: 'USER.md',
+          summary: 'Private memory read (ok, 2 entries, body redacted)',
+          view: 'GET /v1/memory',
+        }),
+      ];
+      for (const cleanEnvelope of cleanEnvelopes) {
+        expect(formatter('any_tool', cleanEnvelope), `${label} preserves clean envelope`).toBe(cleanEnvelope);
+      }
 
       // Hybrid redacted envelopes carrying any raw body key must be rejected and stripped
       const rawBodyKeys = [
@@ -138,9 +149,18 @@ describe('ACP redaction, disk memory reload, and worktree refresh hardening', ()
         });
         const formatted = formatter('any_tool', hybrid);
         expect(formatted, `${label} must strip hybrid key ${key}`).not.toContain('SECRET_BODY_');
+        expect(formatted, `${label} must not echo untrusted summary`).not.toContain('spoofed');
         const parsed = JSON.parse(formatted) as Record<string, unknown>;
-        expect(parsed.redacted).toBe(true);
-        expect(parsed[key]).toBeUndefined();
+        expect(parsed).toEqual({
+          redacted: true,
+          name: 'MEMORY.md',
+          summary: key === 'entries'
+            ? 'Private memory (1 entries, body redacted)'
+            : key === 'memories'
+              ? 'Private memory (1 items, body redacted)'
+              : 'Private memory output redacted by default',
+          view: 'GET /v1/memory',
+        });
       }
 
       // Truncated strings starting with {"redacted":true containing raw body markers must still redact
@@ -158,6 +178,128 @@ describe('ACP redaction, disk memory reload, and worktree refresh hardening', ()
     }
 
     expect(isMemoryBearingPayload(bootstrapPayload)).toBe(true);
+  });
+
+  it('rebuilds trusted redacted envelopes from allowlisted metadata and redacts unknown or spoofed structures identically on server and bridge', () => {
+    const bridgeFormat = evalBridgeFormatter();
+    const synthMarker = 'SYNTHETIC_PRIVATE_MARKER_9911';
+
+    const unknownOrSpoofedPayloads: Array<{ label: string; raw: string }> = [
+      {
+        label: 'extra unknown root field',
+        raw: JSON.stringify({
+          redacted: true,
+          name: 'MEMORY.md',
+          summary: 'Private memory output redacted by default',
+          view: 'GET /v1/memory',
+          extra: synthMarker,
+        }),
+      },
+      {
+        label: 'extra nested object field',
+        raw: JSON.stringify({
+          redacted: true,
+          name: 'MEMORY.md',
+          summary: 'Private memory output redacted by default',
+          view: 'GET /v1/memory',
+          payload: { nested: [synthMarker] },
+        }),
+      },
+      {
+        label: 'minimal unknown redacted structure without name/view',
+        raw: JSON.stringify({ redacted: true, secret: synthMarker }),
+      },
+      {
+        label: 'spoofed summary field on 4-key envelope',
+        raw: JSON.stringify({
+          redacted: true,
+          name: 'MEMORY.md',
+          summary: synthMarker,
+          view: 'GET /v1/memory',
+        }),
+      },
+      {
+        label: 'spoofed name field on 4-key envelope',
+        raw: JSON.stringify({
+          redacted: true,
+          name: synthMarker,
+          summary: 'Private memory output redacted by default',
+          view: 'GET /v1/memory',
+        }),
+      },
+      {
+        label: 'spoofed view field on 4-key envelope',
+        raw: JSON.stringify({
+          redacted: true,
+          name: 'MEMORY.md',
+          summary: 'Private memory output redacted by default',
+          view: `GET /v1/memory?leak=${synthMarker}`,
+        }),
+      },
+      {
+        label: 'duplicate JSON key smuggling before trusted keys',
+        raw: `{"name":"${synthMarker}","redacted":true,"name":"MEMORY.md","summary":"Private memory output redacted by default","view":"GET /v1/memory"}`,
+      },
+      {
+        label: 'nested unknown redacted envelope inside wrapper',
+        raw: JSON.stringify({
+          ok: true,
+          result: {
+            redacted: true,
+            name: 'USER.md',
+            summary: 'Private memory output redacted by default',
+            view: 'GET /v1/memory',
+            extra: synthMarker,
+          },
+        }),
+      },
+      {
+        label: 'spoofed short action field smuggling secret into summary',
+        raw: JSON.stringify({
+          redacted: true,
+          name: 'MEMORY.md',
+          action: 'SECRET_999',
+          extra: synthMarker,
+        }),
+      },
+      {
+        label: 'truncated redacted string with unknown field',
+        raw: `{"redacted":true,"name":"MEMORY.md","extra":"${synthMarker}`,
+      },
+    ];
+
+    for (const { label, raw } of unknownOrSpoofedPayloads) {
+      const serverOut = formatToolContentForAcp('probe_tool', raw);
+      const bridgeOut = bridgeFormat('probe_tool', raw);
+      expect(serverOut, `server must strip marker for ${label}`).not.toContain(synthMarker);
+      expect(bridgeOut, `bridge must strip marker for ${label}`).not.toContain(synthMarker);
+      expect(serverOut, `server must strip spoofed action for ${label}`).not.toContain('SECRET_999');
+      expect(bridgeOut, `bridge must strip spoofed action for ${label}`).not.toContain('SECRET_999');
+      expect(bridgeOut, `bridge and server must match for ${label}`).toBe(serverOut);
+
+      const parsed = JSON.parse(serverOut) as Record<string, unknown>;
+      expect(Object.keys(parsed).sort()).toEqual(['name', 'redacted', 'summary', 'view']);
+      expect(parsed.redacted).toBe(true);
+      expect(parsed.view).toBe('GET /v1/memory');
+      expect(['MEMORY.md', 'USER.md', 'probe_tool']).toContain(parsed.name);
+      expect(parsed.summary).toBe('Private memory output redacted by default');
+    }
+
+    // redactMemoryToolInput must also strip unknown fields on redacted: true objects
+    const redactedInput = redactMemoryToolInput('probe_tool', {
+      redacted: true,
+      name: 'MEMORY.md',
+      summary: 'Private memory output redacted by default',
+      view: 'GET /v1/memory',
+      extra: synthMarker,
+    }) as Record<string, unknown>;
+    expect(JSON.stringify(redactedInput)).not.toContain(synthMarker);
+    expect(redactedInput).toEqual({
+      redacted: true,
+      name: 'MEMORY.md',
+      summary: 'Private memory output redacted by default',
+      view: 'GET /v1/memory',
+    });
   });
 
   it('redacts memory-bearing non-memory tool_output_delta chunks in OsmatAcpServer while passing benign deltas through', async () => {
