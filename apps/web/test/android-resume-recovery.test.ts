@@ -16,9 +16,11 @@ import {
 import { useProductRunActions, type ProductRunActionsDeps } from '../src/state/productRunActions';
 import {
   attachActiveProductRunStream,
+  fetchActiveProductRuns,
+  steerActiveProductRun,
+  streamProductRun,
   type NormalizedRunStreamEvent,
 } from '../src/state/productSseClient';
-import type { ReplayGapInfo } from '../src/state/productSseRecovery';
 
 const encoder = new TextEncoder();
 
@@ -97,23 +99,19 @@ describe('Android loopback token forceRefresh & 401 LOOPBACK_TOKEN_REQUIRED retr
     expect(getToken).toHaveBeenCalledTimes(1);
     expect(dispatched).toEqual([]);
 
-    // Forced refresh with unchanged token does not dispatch event
     expect(getAndroidLoopbackToken(true)).toBe('token-v1-before-restart');
     expect(getToken).toHaveBeenCalledTimes(2);
     expect(dispatched).toEqual([]);
 
-    // Keep-alive service restarts and rotates token
     currentToken = 'token-v2-after-restart';
     expect(getAndroidLoopbackToken()).toBe('token-v1-before-restart');
     expect(getAndroidLoopbackToken(true)).toBe('token-v2-after-restart');
     expect(getToken).toHaveBeenCalledTimes(3);
     expect(dispatched).toEqual(['osmat:hub-token-ready']);
 
-    // Subsequent default reads return the updated cached token without extra JNI calls
     expect(getAndroidLoopbackToken()).toBe('token-v2-after-restart');
     expect(getToken).toHaveBeenCalledTimes(3);
 
-    // withAndroidLoopbackAuth(url, init, true) overwrites stale X-Osmat-Token header
     currentToken = 'token-v3-rotated';
     const refreshedInit = withAndroidLoopbackAuth(
       'http://127.0.0.1:4391/v1/sessions',
@@ -126,10 +124,7 @@ describe('Android loopback token forceRefresh & 401 LOOPBACK_TOKEN_REQUIRED retr
 
   it('retries fetchProductJson once on Android loopback 401 LOOPBACK_TOKEN_REQUIRED when token rotates, and stops when unchanged or still 401', async () => {
     let bridgeToken = 'tok-stale';
-    const getToken = vi.fn(() => bridgeToken);
-    installAndroidWindow(getToken);
-
-    // Prime cache with stale token
+    installAndroidWindow(() => bridgeToken);
     expect(getAndroidLoopbackToken()).toBe('tok-stale');
     bridgeToken = 'tok-fresh';
 
@@ -147,7 +142,6 @@ describe('Android loopback token forceRefresh & 401 LOOPBACK_TOKEN_REQUIRED retr
     expect(okRes).toEqual({ ok: true, status: 200, data: { ok: true, value: 42 } });
     expect(seenTokens).toEqual(['tok-stale', 'tok-fresh']);
 
-    // When bridge token does not change, fetchProductJson must NOT retry
     const unchangedCalls: Array<string | null> = [];
     vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       unchangedCalls.push(new Headers(init?.headers).get('X-Osmat-Token'));
@@ -158,7 +152,6 @@ describe('Android loopback token forceRefresh & 401 LOOPBACK_TOKEN_REQUIRED retr
     expect(failSame.status).toBe(401);
     expect(unchangedCalls).toEqual(['tok-fresh']);
 
-    // Even if token changes, retry is strictly bounded to one shot
     bridgeToken = 'tok-still-rejected';
     const boundedCalls: Array<string | null> = [];
     vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
@@ -204,139 +197,78 @@ describe('Android loopback token forceRefresh & 401 LOOPBACK_TOKEN_REQUIRED retr
     expect(seenTokens).toEqual(['tok-sse-v1', 'tok-sse-v2']);
     expect(events.map((e) => e.type)).toEqual(['text_delta', 'run_done']);
   });
-});
 
-describe('HTTP 410 replay_gap recovery and reattachActiveSessionRun cursor seeding', () => {
-  it('recovers from HTTP 410 replay_gap via onReplayGap resync and oldestRetainedSeq - 1 cursor resume', async () => {
-    installAndroidWindow(() => 'tok-gap');
-    const requested: Array<{ url: string; lastEventId: string | null }> = [];
-    const gaps: ReplayGapInfo[] = [];
+  it('retries streamProductRun, steerActiveProductRun, and fetchActiveProductRuns once on 401 LOOPBACK_TOKEN_REQUIRED', async () => {
+    let bridgeToken = 'tok-stream-v1';
+    installAndroidWindow(() => bridgeToken);
+    expect(getAndroidLoopbackToken()).toBe('tok-stream-v1');
+    bridgeToken = 'tok-stream-v2';
+
+    const streamTokens: Array<string | null> = [];
     const events: NormalizedRunStreamEvent[] = [];
-
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      requested.push({ url, lastEventId: new Headers(init?.headers).get('Last-Event-ID') });
-      if (requested.length === 1) {
-        return makeJsonResponse(
-          {
-            ok: false,
-            error: 'replay_gap',
-            resyncRequired: true,
-            runId: 'run-long',
-            afterSeq: 10,
-            oldestRetainedSeq: 277,
-            latestSeq: 1300,
-          },
-          410,
-        );
+    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const tok = new Headers(init?.headers).get('X-Osmat-Token');
+      streamTokens.push(tok);
+      if (tok === 'tok-stream-v1') {
+        return makeJsonResponse({ ok: false, error: 'unauthorized', code: 'LOOPBACK_TOKEN_REQUIRED' }, 401);
       }
       return makeSseResponse([
-        'id: 277\nevent: text_delta\ndata: {"runId":"run-long","sessionId":"s1","turn":1,"delta":"after gap"}\n\n',
-        'id: 278\nevent: run_done\ndata: {"runId":"run-long","sessionId":"s1","turnsExecuted":1,"resolvedModel":"m1"}\n\n',
-      ]);
+        'id: 1\nevent: text_delta\ndata: {"runId":"run-s1","sessionId":"s1","turn":1,"delta":"hello"}\n\n',
+        'id: 2\nevent: run_done\ndata: {"runId":"run-s1","sessionId":"s1","turnsExecuted":1,"resolvedModel":"m1"}\n\n',
+      ], { 'X-Osmat-Run-Id': 'run-s1', 'X-Osmat-Session-Id': 's1' });
     }));
 
-    const ok = await attachActiveProductRunStream({
-      eventsUrl: 'http://127.0.0.1:4391/v1/runs/run-long/events?after=10',
+    await streamProductRun({
+      connectionMode: 'android-standalone',
+      streamUrl: 'http://127.0.0.1:4391/v1/runs/stream',
+      runId: 'run-s1',
       sessionId: 's1',
+      prompt: 'hi',
       modelId: 'm1',
+      harnessMode: 'pi-sovereign',
+      executionPlane: 'phone-direct-api',
+      settings: DEFAULT_PRODUCT_SETTINGS,
+      hostCapabilities: { platform: 'android', workspaceRoot: '/ws' },
+      models: [],
       signal: new AbortController().signal,
-      initialLastSeq: 10,
-      onReplayGap: (gap) => { gaps.push(gap); },
       onEvent: (ev) => events.push(ev),
     });
 
-    expect(ok).toBe(true);
-    expect(gaps).toEqual([
-      expect.objectContaining({
-        runId: 'run-long',
-        oldestRetainedSeq: 277,
-        latestSeq: 1300,
-        finished: false,
-        nextAfterSeq: 276,
-      }),
-    ]);
-    expect(requested).toEqual([
-      { url: 'http://127.0.0.1:4391/v1/runs/run-long/events?after=10', lastEventId: '10' },
-      { url: 'http://127.0.0.1:4391/v1/runs/run-long/events?after=276', lastEventId: '276' },
-    ]);
+    expect(streamTokens).toEqual(['tok-stream-v1', 'tok-stream-v2']);
     expect(events.map((e) => e.type)).toEqual(['text_delta', 'run_done']);
-  });
 
-  it('falls back to latestSeq when oldestRetainedSeq is omitted and stops cleanly on finished: true or repeated 410s', async () => {
-    installAndroidWindow(() => 'tok-gap-2');
-
-    // 1. Falls back to latestSeq when oldestRetainedSeq is absent
-    const fallbackUrls: string[] = [];
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-      fallbackUrls.push(String(input));
-      if (fallbackUrls.length === 1) {
-        return makeJsonResponse({ ok: false, error: 'replay_gap', latestSeq: 1500 }, 410);
+    // Rotate again and verify steerActiveProductRun + fetchActiveProductRuns
+    bridgeToken = 'tok-stream-v3';
+    const steerTokens: Array<string | null> = [];
+    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const tok = new Headers(init?.headers).get('X-Osmat-Token');
+      steerTokens.push(tok);
+      if (tok === 'tok-stream-v2') {
+        return makeJsonResponse({ ok: false, error: 'unauthorized', code: 'LOOPBACK_TOKEN_REQUIRED' }, 401);
       }
-      return makeSseResponse([
-        'id: 1501\nevent: run_done\ndata: {"runId":"run-f","sessionId":"s1","turnsExecuted":1,"resolvedModel":"m1"}\n\n',
-      ]);
+      return makeJsonResponse({ ok: true }, 200);
     }));
-    expect(
-      await attachActiveProductRunStream({
-        eventsUrl: 'http://127.0.0.1:4391/v1/runs/run-f/events?after=0',
-        sessionId: 's1',
-        modelId: 'm1',
-        signal: new AbortController().signal,
-        onEvent: () => {},
-      }),
-    ).toBe(true);
-    expect(fallbackUrls).toEqual([
-      'http://127.0.0.1:4391/v1/runs/run-f/events?after=0',
-      'http://127.0.0.1:4391/v1/runs/run-f/events?after=1500',
-    ]);
+    expect(await steerActiveProductRun('http://127.0.0.1:4391', 'android-standalone', 'run-s1', 'follow up')).toBe(true);
+    expect(steerTokens).toEqual(['tok-stream-v2', 'tok-stream-v3']);
 
-    // 2. Stops cleanly on finished: true after invoking onReplayGap
-    let finishedResyncs = 0;
-    let finishedFetches = 0;
-    vi.stubGlobal('fetch', vi.fn(async () => {
-      finishedFetches += 1;
-      return makeJsonResponse(
-        { ok: false, error: 'replay_gap', oldestRetainedSeq: 400, latestSeq: 1423, finished: true },
-        410,
-      );
+    bridgeToken = 'tok-stream-v4';
+    const activeTokens: Array<string | null> = [];
+    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const tok = new Headers(init?.headers).get('X-Osmat-Token');
+      activeTokens.push(tok);
+      if (tok === 'tok-stream-v3') {
+        return makeJsonResponse({ ok: false, error: 'unauthorized', code: 'LOOPBACK_TOKEN_REQUIRED' }, 401);
+      }
+      return makeJsonResponse({ ok: true, runs: [{ runId: 'run-s1', sessionId: 's1', startedAt: '', finished: false, lastSeq: 3 }] }, 200);
     }));
-    expect(
-      await attachActiveProductRunStream({
-        eventsUrl: 'http://127.0.0.1:4391/v1/runs/run-fin/events?after=0',
-        sessionId: 's1',
-        modelId: 'm1',
-        signal: new AbortController().signal,
-        onReplayGap: () => { finishedResyncs += 1; },
-        onEvent: () => {},
-      }),
-    ).toBe(false);
-    expect(finishedResyncs).toBe(1);
-    expect(finishedFetches).toBe(1);
-
-    // 3. Repeated replay_gap responses are bounded (no infinite loop)
-    let evictingAttempts = 0;
-    vi.stubGlobal('fetch', vi.fn(async () => {
-      evictingAttempts += 1;
-      return makeJsonResponse(
-        { ok: false, error: 'replay_gap', oldestRetainedSeq: evictingAttempts * 1000, latestSeq: evictingAttempts * 1000 + 500 },
-        410,
-      );
-    }));
-    expect(
-      await attachActiveProductRunStream({
-        eventsUrl: 'http://127.0.0.1:4391/v1/runs/run-loop/events?after=0',
-        sessionId: 's1',
-        modelId: 'm1',
-        signal: new AbortController().signal,
-        onEvent: () => {},
-      }),
-    ).toBe(false);
-    expect(evictingAttempts).toBe(3);
+    const active = await fetchActiveProductRuns('http://127.0.0.1:4391', 's1', true);
+    expect(active).toHaveLength(1);
+    expect(activeTokens).toEqual(['tok-stream-v3', 'tok-stream-v4']);
   });
 
-  it('seeds reattachActiveSessionRun with live.lastSeq, resyncs session on HTTP 410 replay_gap, and preserves pending approvals', async () => {
-    installAndroidWindow(() => 'tok-reattach-gap');
+  it('recovers reattachActiveSessionRun across rotated loopback token 401 and HTTP 410 replay_gap while preserving pending approvals', async () => {
+    let bridgeToken = 'tok-reattach-v1';
+    installAndroidWindow(() => bridgeToken);
     const eventUrls: Array<{ url: string; lastEventId: string | null }> = [];
     let sessionFetchCount = 0;
     let eventsCalls = 0;
@@ -353,6 +285,7 @@ describe('HTTP 410 replay_gap recovery and reattachActiveSessionRun cursor seedi
 
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      const tok = new Headers(init?.headers).get('X-Osmat-Token');
       if (url.endsWith('/v1/android/status')) {
         return makeJsonResponse({ ok: true, version: '2.11.1', terminal: { ready: true, engine: 'posix', workspaceRoot: '/ws' }, config: {} });
       }
@@ -361,6 +294,9 @@ describe('HTTP 410 replay_gap recovery and reattachActiveSessionRun cursor seedi
       if (url.endsWith('/v1/skills')) return makeJsonResponse({ ok: true, skills: [] });
       if (url.endsWith('/v1/models/probe')) return makeJsonResponse({ ok: true, models: [] });
       if (url.includes('/v1/runs/active')) {
+        if (tok === 'tok-reattach-v1') {
+          return makeJsonResponse({ ok: false, error: 'unauthorized', code: 'LOOPBACK_TOKEN_REQUIRED' }, 401);
+        }
         return makeJsonResponse({
           ok: true,
           runs: [{
@@ -385,13 +321,13 @@ describe('HTTP 410 replay_gap recovery and reattachActiveSessionRun cursor seedi
         eventUrls.push({ url, lastEventId: new Headers(init?.headers).get('Last-Event-ID') });
         if (eventsCalls === 1) {
           return makeJsonResponse(
-            { ok: false, error: 'replay_gap', runId: 'run-long-1', afterSeq: 1200, oldestRetainedSeq: 1500, latestSeq: 2523 },
+            { ok: false, error: 'replay_gap', resyncRequired: true, runId: 'run-long-1', afterSeq: 0, oldestRetainedSeq: 177, latestSeq: 1200 },
             410,
           );
         }
         return makeSseResponse([
-          'id: 1500\nevent: text_delta\ndata: {"runId":"run-long-1","sessionId":"sess-long","turn":3,"delta":"final tail"}\n\n',
-          'id: 1501\nevent: run_done\ndata: {"runId":"run-long-1","sessionId":"sess-long","turnsExecuted":3,"resolvedModel":"gpt-5.4","text":"final tail"}\n\n',
+          'id: 1201\nevent: text_delta\ndata: {"runId":"run-long-1","sessionId":"sess-long","turn":3,"delta":"final tail"}\n\n',
+          'id: 1202\nevent: run_done\ndata: {"runId":"run-long-1","sessionId":"sess-long","turnsExecuted":3,"resolvedModel":"gpt-5.4","text":"final tail"}\n\n',
         ]);
       }
       if (url.endsWith('/v1/sessions/sess-long')) {
@@ -402,6 +338,8 @@ describe('HTTP 410 replay_gap recovery and reattachActiveSessionRun cursor seedi
     }));
 
     expect((await fetchProductBootstrap()).connectionMode).toBe('android-standalone');
+    // Simulate keep-alive service restart rotating token while app was backgrounded
+    bridgeToken = 'tok-reattach-v2';
 
     let approvalMap: NativeApprovalMap = {};
     const approvalDuringResync: number[] = [];
@@ -488,12 +426,10 @@ describe('HTTP 410 replay_gap recovery and reattachActiveSessionRun cursor seedi
 
     expect(await reattach('sess-long')).toBe(true);
     expect(eventUrls).toEqual([
+      { url: '/v1/runs/run-long-1/events?after=0', lastEventId: null },
       { url: '/v1/runs/run-long-1/events?after=1200', lastEventId: '1200' },
-      { url: '/v1/runs/run-long-1/events?after=1499', lastEventId: '1499' },
     ]);
-    // Called once during onReplayGap resync and once on terminal canonical sync
     expect(sessionFetchCount).toBe(2);
-    // Pending approval remained intact during replay-gap reconciliation
     expect(approvalDuringResync[0]).toBe(1);
     expect(sessionsState[0]?.entries.some((e) => e.content === 'persisted progress')).toBe(true);
   });

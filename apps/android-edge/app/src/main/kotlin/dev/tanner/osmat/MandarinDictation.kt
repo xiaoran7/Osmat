@@ -48,10 +48,11 @@ internal class VoskModelCache<T : AutoCloseable>(
 
     fun acquire(path: String, loader: (String) -> T): T {
         val stale: T?
+        val acquireGen: Long
         synchronized(lock) {
             cancelIdle?.invoke()
             cancelIdle = null
-            generation++
+            acquireGen = ++generation
             val existing = cachedModel
             if (existing != null && cachedPath == path) {
                 inUse = true
@@ -70,7 +71,7 @@ internal class VoskModelCache<T : AutoCloseable>(
             cachedModel = loaded
             cachedPath = path
             inUse = true
-            evictWhenIdle = false
+            evictWhenIdle = (generation != acquireGen)
         }
         return loaded
     }

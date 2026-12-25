@@ -13,7 +13,9 @@ import {
   CURRENT_NOTIF_SCHEMA_VER,
   DEFAULT_UI_PREFS,
   readStoredUiPrefs,
+  type AccentPresetId,
 } from '../src/state/uiPreferences';
+import { ACCENT_PALETTES, applyUiPrefsToDom } from '../src/state/uiPrefsAppearance';
 
 const REPO_ROOT = resolve(__dirname, '../../..');
 
@@ -122,5 +124,74 @@ describe('Osmat Product Invariants & Anti-Regression Guardrails', () => {
       expect(agentHubStage).toContain(key);
     }
     expect(agentHubStage).not.toContain('已连接远端工作站实时流');
+  });
+
+  it('clears default-backdrop shimmer gradient and preserves light ink under prefers-reduced-motion', () => {
+    const liveProgressCss = readRepoFile('apps/web/src/styles/live-progress.css');
+    const reducedMotionIdx = liveProgressCss.indexOf('@media (prefers-reduced-motion: reduce)');
+    expect(reducedMotionIdx).toBeGreaterThan(-1);
+    const reducedMotionBlock = liveProgressCss.slice(reducedMotionIdx);
+
+    expect(reducedMotionBlock).toMatch(
+      /\.remote-text-shimmer\s*\{[^}]*background-image:\s*none;[^}]*background-clip:\s*border-box;/s,
+    );
+    expect(reducedMotionBlock).toMatch(
+      /:root\[data-backdrop-kind="default"\]:not\(\[data-theme="dark"\]\)\s+\.remote-live-progress\s+\.remote-text-shimmer\s*\{[^}]*background-image:\s*none;[^}]*color:\s*rgba\(232,\s*240,\s*236,\s*0\.84\);/s,
+    );
+    expect(reducedMotionBlock).not.toContain('!important');
+  });
+
+  it('aligns model setup styles to defined semantic tokens and ultra-glass light contrast selectors', () => {
+    const settingsCss = readRepoFile('apps/web/src/styles/settings-page.css');
+    // Ban undefined tokens previously referenced by model setup controls
+    expect(settingsCss).not.toMatch(/var\(\s*--danger(?![a-zA-Z0-9_-])/);
+    expect(settingsCss).not.toMatch(/var\(\s*--accent(?![a-zA-Z0-9_-])/);
+    expect(settingsCss).not.toContain('--remote-surface-soft');
+
+    // Semantic tokens for delete button and draft tag
+    expect(settingsCss).toMatch(/\.model-profile-delete-btn\s*\{[^}]*color:\s*var\(--danger-ink\)/);
+    expect(settingsCss).toMatch(/\.model-profile-draft-tag\s*\{[^}]*color:\s*var\(--cds-clay-ink\)/);
+
+    // Ultra-glass light selectors paired with dark-mode overrides for badge & connection banners
+    expect(settingsCss).toContain(':root[data-ultra-glass="true"] .model-profile-badge');
+    expect(settingsCss).toContain(':root[data-ultra-glass="true"] .model-conn-status.is-ok');
+    expect(settingsCss).toContain(':root[data-ultra-glass="true"] .model-conn-status.is-fail');
+
+    // Verify applyUiPrefsToDom adapts --cds-clay-ink for every accent palette in ultra-glass light
+    const origDoc = (globalThis as { document?: unknown }).document;
+    try {
+      for (const accent of Object.keys(ACCENT_PALETTES) as AccentPresetId[]) {
+        const pal = ACCENT_PALETTES[accent];
+        const vars = new Map<string, string>();
+        const dataset: Record<string, string> = { theme: 'light' };
+        (globalThis as { document?: unknown }).document = {
+          documentElement: {
+            lang: 'zh-CN',
+            dataset,
+            style: { setProperty: (k: string, v: string) => { vars.set(k, v); } },
+          },
+        };
+        applyUiPrefsToDom({
+          ...DEFAULT_UI_PREFS,
+          accent,
+          surfaceStyle: 'acrylic',
+          background: { ...DEFAULT_UI_PREFS.background, mode: 'default', glassAlpha: 0.2, veilPct: 8 },
+        });
+        expect(dataset.ultraGlass).toBe('true');
+        expect(vars.get('--cds-clay-ink')).toBe(pal.darkInk);
+
+        applyUiPrefsToDom({
+          ...DEFAULT_UI_PREFS,
+          accent,
+          surfaceStyle: 'solid',
+          background: { ...DEFAULT_UI_PREFS.background, mode: 'none', glassAlpha: 0.72, veilPct: 14 },
+        });
+        expect(dataset.ultraGlass).toBe('false');
+        expect(vars.get('--cds-clay-ink')).toBe(pal.lightInk);
+      }
+    } finally {
+      if (origDoc === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = origDoc;
+    }
   });
 });

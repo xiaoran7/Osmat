@@ -29,17 +29,18 @@ import {
   mutateStandaloneSkills, normalizeProductSettings, sanitizeSettingsForStorage,
   saveStandaloneSessionTurn, sliceEntriesForBranch,
 } from './productSseClient';
+import { fetchWithLoopbackTokenRetry } from './productSseReplayRecovery';
 import {
-  isAndroidLoopbackTokenRequiredError,
-  readLoopbackAuthTokenHeader,
-  tryBuildLoopbackTokenRetryInit,
-} from './productSseRecovery';
+  getActiveConnectionInfo, primeActiveConnectionFromBootstrap,
+  resetActiveConnectionInfo, setActiveConnectionInfo,
+} from './productBootstrapConn';
 import { getDesktopLocalHubToken, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import { isPlatformGatewayBuild } from '../lib/platformGateway';
 import { clientVersion } from '../lib/clientRelease';
 
 export {
   DEFAULT_PRODUCT_SETTINGS,
+  getActiveConnectionInfo,
   getAndroidLoopbackToken,
   getDesktopHubToken,
   isAndroidLoopbackHostRuntime,
@@ -67,12 +68,6 @@ export const DEFAULT_BUILTIN_AGENTS: EmbeddedAgentDescriptor[] = [
   },
 ];
 
-let activeConn: { mode: ConnectionRuntimeMode; hubOrigin: string; androidOrigin: string | null } = {
-  mode: 'browser-local', hubOrigin: '', androidOrigin: null,
-};
-
-export const getActiveConnectionInfo = () => ({ ...activeConn });
-
 export function getStoredGatewayBaseUrl(): string {
   if (typeof window === 'undefined') return '';
   try { return (window.localStorage.getItem(GATEWAY_BASE_STORAGE_KEY) ?? '').trim().replace(/\/+$/, ''); } catch { return ''; }
@@ -83,6 +78,7 @@ export function setStoredGatewayBaseUrl(url: string): void {
   bootstrapInFlightScope = '';
   bootstrapInFlightEpoch = -1;
   bumpBootstrapSwrScopeEpoch();
+  resetActiveConnectionInfo();
   if (typeof window === 'undefined') return;
   const cleaned = url.trim().replace(/\/+$/, '');
   try { if (!cleaned) window.localStorage.removeItem(GATEWAY_BASE_STORAGE_KEY); else window.localStorage.setItem(GATEWAY_BASE_STORAGE_KEY, cleaned); }
@@ -104,14 +100,16 @@ export function resolveHubApiUrl(path: string): string {
   if (isPlatformGatewayBuild()) return clean;
   const custom = getStoredGatewayBaseUrl();
   if (custom) return `${custom}${clean}`;
-  if (activeConn.mode !== 'browser-local' && activeConn.hubOrigin) return `${activeConn.hubOrigin}${clean}`;
+  const conn = getActiveConnectionInfo();
+  if (conn.mode !== 'browser-local' && conn.hubOrigin) return `${conn.hubOrigin}${clean}`;
   if (isTauriOrigin() || isPreviewOrSandboxedOrigin()) return `${LOCAL_HUB_ORIGIN}${clean}`;
   return clean;
 }
 
 export function resolveAndroidNativeUrl(path: string): string | null {
   const clean = path.startsWith('/') ? path : `/${path}`;
-  if (activeConn.androidOrigin !== null) return `${activeConn.androidOrigin}${clean}`;
+  const { androidOrigin } = getActiveConnectionInfo();
+  if (androidOrigin !== null) return `${androidOrigin}${clean}`;
   if (isAndroidOrigin()) return clean;
   const custom = getStoredGatewayBaseUrl();
   return custom.endsWith(':4391') ? `${custom}${clean}` : null;
@@ -121,25 +119,12 @@ export async function fetchProductJson(url: string, init: RequestInit = {}, time
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const authedInit = withAndroidLoopbackAuth(url, init);
-    const signal = authedInit.signal ? AbortSignal.any([authedInit.signal, ctrl.signal]) : ctrl.signal;
-    const res = await fetch(url, { ...authedInit, signal });
+    const signal = init.signal ? AbortSignal.any([init.signal, ctrl.signal]) : ctrl.signal;
+    const res = await fetchWithLoopbackTokenRetry(url, { ...init, signal });
     if (!(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
       return { ok: false, status: res.status, data: null as Record<string, unknown> | null };
     }
-    const data = (await res.json()) as Record<string, unknown>;
-    if (isAndroidLoopbackTokenRequiredError(res.status, data, url)) {
-      const retryInit = tryBuildLoopbackTokenRetryInit(url, init, readLoopbackAuthTokenHeader(authedInit));
-      if (retryInit) {
-        const retrySignal = retryInit.signal ? AbortSignal.any([retryInit.signal, ctrl.signal]) : ctrl.signal;
-        const retryRes = await fetch(url, { ...retryInit, signal: retrySignal });
-        if (!(retryRes.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
-          return { ok: false, status: retryRes.status, data: null as Record<string, unknown> | null };
-        }
-        return { ok: retryRes.ok, status: retryRes.status, data: (await retryRes.json()) as Record<string, unknown> };
-      }
-    }
-    return { ok: res.ok, status: res.status, data };
+    return { ok: res.ok, status: res.status, data: (await res.json()) as Record<string, unknown> };
   } catch {
     return { ok: false, status: 0, data: null as Record<string, unknown> | null };
   } finally {
@@ -155,11 +140,14 @@ export const jsonPost = (method: string, body: unknown): RequestInit => ({
 
 export const persistLocalSessionTurn = (
   sessionId: string, incomingEntries: SessionTreeEntry[], todos?: TodoChecklistItem[], autoTitle?: string,
-) => saveStandaloneSessionTurn(activeConn.mode, sessionId, incomingEntries, todos, autoTitle);
+) => saveStandaloneSessionTurn(getActiveConnectionInfo().mode, sessionId, incomingEntries, todos, autoTitle);
 
 async function probeDirectModelsIfConfigured(
   settings: ProductSettingsState,
-  androidOrigin: string | null = activeConn.mode === 'android-standalone' ? activeConn.hubOrigin : null,
+  androidOrigin: string | null = (() => {
+    const conn = getActiveConnectionInfo();
+    return conn.mode === 'android-standalone' ? conn.hubOrigin : null;
+  })(),
 ): Promise<ModelDescriptor[]> {
   if (androidOrigin !== null) {
     const probeUrl = androidOrigin ? `${androidOrigin}/v1/models/probe` : resolveHubApiUrl('/v1/models/probe');
@@ -181,11 +169,13 @@ async function probeDirectModelsIfConfigured(
 }
 
 export function readCachedProductBootstrap(): ProductBootstrapPayload | null {
-  return readBootstrapSwrSnapshot({
+  const cached = readBootstrapSwrSnapshot({
     normalizeSettings: normalizeProductSettings,
     defaultCaps: DEFAULT_HOST_CAPABILITIES,
     defaultAgents: DEFAULT_BUILTIN_AGENTS,
   });
+  if (cached) primeActiveConnectionFromBootstrap(cached);
+  return cached;
 }
 
 function writeCachedProductBootstrap(payload: ProductBootstrapPayload, expectedScope?: string, expectedEpoch?: number): void {
@@ -222,7 +212,7 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
   if (isPlatformGatewayBuild()) {
     const [mem, skills] = await Promise.all([getStandaloneMemoryStore(), getStandaloneSkillsRegistry()]);
     if (isScopeCurrent()) {
-      activeConn = { mode: 'platform-gateway', hubOrigin: '', androidOrigin: null };
+      setActiveConnectionInfo({ mode: 'platform-gateway', hubOrigin: '', androidOrigin: null });
     }
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
     return {
@@ -280,6 +270,7 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
         const androidPayload: ProductBootstrapPayload = {
           serverVersion: typeof st.data.version === 'string' ? st.data.version : '',
           connectionMode: 'android-standalone', connectionLabel: '手机本地运行中',
+          hubOrigin: origin, androidOrigin: origin,
           sessions: rawList ? sortSessionsList(rawList.map(record => mapAndroidRecordToSession(record, overlay))) : [],
           sessionsUnavailable: rawList === null,
           memory: memStore.getState(), skills: mergedAndroidSkills,
@@ -290,7 +281,7 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
           workspaces: wsRoot ? [{ id: 'ws-android', path: wsRoot, label: wsRoot.split('/').pop() || 'workspace', exists: true }] : [],
         };
         if (isScopeCurrent()) {
-          activeConn = { mode: 'android-standalone', hubOrigin: origin, androidOrigin: origin };
+          setActiveConnectionInfo({ mode: 'android-standalone', hubOrigin: origin, androidOrigin: origin });
           writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(settings));
           if (rawList) writeCachedProductBootstrap(androidPayload, requestScope, requestEpoch);
         }
@@ -332,6 +323,7 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
         serverVersion: typeof res.data.version === 'string' ? res.data.version : '',
         connectionMode: 'server-hub',
         connectionLabel: onAndroid ? '电脑服务已连接' : customBase ? '远程服务已连接' : '本机服务已就绪',
+        hubOrigin: origin, androidOrigin: onAndroid ? '' : null,
         sessions: sortSessionsList(res.data.sessions as PersistentChatSession[]),
         memory: memoryState,
         skills: skillsList,
@@ -343,7 +335,7 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
         osmatHome: (res.data.osmatHome as OsmatHomeMetadata | undefined) ?? null,
       };
       if (isScopeCurrent()) {
-        activeConn = { mode: 'server-hub', hubOrigin: origin, androidOrigin: onAndroid ? '' : null };
+        setActiveConnectionInfo({ mode: 'server-hub', hubOrigin: origin, androidOrigin: onAndroid ? '' : null });
         writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(settings));
         writeCachedProductBootstrap(hubPayload, requestScope, requestEpoch);
       }
@@ -363,7 +355,7 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
     getStandaloneSkillsRegistry(),
   ]);
   if (isScopeCurrent()) {
-    activeConn = { mode: 'browser-local', hubOrigin: '', androidOrigin: null };
+    resetActiveConnectionInfo();
   }
   return {
     serverVersion: '',
@@ -383,7 +375,7 @@ export async function fetchAgentHubOverview(force = false): Promise<{
   workspaces: WorkspaceDirectoryEntry[];
   osmatHome?: OsmatHomeMetadata | null;
 } | null> {
-  if (activeConn.mode !== 'server-hub') return null;
+  if (getActiveConnectionInfo().mode !== 'server-hub') return null;
   const res = await fetchJson(resolveHubApiUrl(`/v1/agenthub/overview${force ? '?refresh=1' : ''}`), {}, 4_000);
   if (!res.ok || !res.data) return null;
   return {
@@ -445,7 +437,8 @@ export async function updateProductSettings(
     ...(clearAgentHubToken || clearAgentHubCookie ? { agentHubToken: '', hasAgentHubAuth: false, agentHubTokenMasked: '', agentHubAuthFingerprint: '' } : {}),
   });
 
-  if (activeConn.mode === 'server-hub') {
+  const mode = getActiveConnectionInfo().mode;
+  if (mode === 'server-hub') {
     const serverPayload: Record<string, unknown> = { ...restPatch };
     if (clearUpstreamApiKey) {
       serverPayload.clearUpstreamApiKey = true;
@@ -469,7 +462,7 @@ export async function updateProductSettings(
     return { ok: false, settings: base, error: String(res.data?.message ?? res.data?.error ?? '保存设置失败') };
   }
 
-  if (activeConn.mode === 'android-standalone') {
+  if (mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl('/v1/config'), jsonPost('POST', buildAndroidConfigUpdatePayload(patch, nextLocal)));
     if (res.ok && res.data) {
       const cfgObj = (res.data.config as Record<string, unknown> | undefined) ?? res.data;
@@ -499,11 +492,12 @@ export async function fetchHubSessionSummaries(): Promise<PersistentChatSession[
 }
 
 export async function fetchProductSession(sessionId: string, signal?: AbortSignal): Promise<PersistentChatSession | null> {
-  if (activeConn.mode === 'server-hub') {
+  const mode = getActiveConnectionInfo().mode;
+  if (mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), { signal }, 12_000);
     return res.ok && res.data?.session ? (res.data.session as PersistentChatSession) : null;
   }
-  if (activeConn.mode === 'android-standalone') {
+  if (mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), { signal }, 12_000);
     if (!res.ok || !res.data?.session) return null;
     return mapAndroidRecordToSession(res.data.session as Record<string, unknown>, readLocalJson(LS_PRODUCT_KEYS.androidOverlay, {}));
@@ -528,12 +522,13 @@ export async function createProductSession(opts?: {
   const strengthProfile = opts?.strengthProfile ?? 'auto';
   const effort = opts?.effort ?? '';
 
-  if (activeConn.mode === 'server-hub') {
+  const mode = getActiveConnectionInfo().mode;
+  if (mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl('/v1/sessions'), jsonPost('POST', {
       sessionId, title, workspacePath, agentId, strengthProfile, modelId, effort, harnessMode, executionPlane,
     }));
     if (res.ok && res.data?.session) return res.data.session as PersistentChatSession;
-  } else if (activeConn.mode === 'android-standalone') {
+  } else if (mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl('/v1/sessions'), jsonPost('POST', {
       id: sessionId, title, modelId, effort, harnessMode, executionPlane, strengthProfile,
     }));
@@ -560,7 +555,9 @@ export async function createProductSession(opts?: {
     ...(opts?.activeLeafId !== undefined ? { activeLeafId: opts.activeLeafId } : {}),
     ...(allowedTools.length > 0 ? { allowedTools } : {}),
   };
-  writeLocalJson(LS_PRODUCT_KEYS.sessions, [created, ...readLocalJson<PersistentChatSession[]>(LS_PRODUCT_KEYS.sessions, []).filter((s) => s.sessionId !== sessionId)]);
+  if (mode === 'browser-local') {
+    writeLocalJson(LS_PRODUCT_KEYS.sessions, [created, ...readLocalJson<PersistentChatSession[]>(LS_PRODUCT_KEYS.sessions, []).filter((s) => s.sessionId !== sessionId)]);
+  }
   return created;
 }
 
@@ -568,11 +565,12 @@ export async function updateProductSession(
   sessionId: string,
   patch: Partial<Pick<PersistentChatSession, 'title' | 'pinned' | 'archived' | 'workspacePath' | 'workspaceLabel' | 'agentId' | 'strengthProfile' | 'modelId' | 'effort' | 'harnessMode' | 'executionPlane' | 'todos' | 'activeLeafId' | 'allowedTools'>>,
 ): Promise<PersistentChatSession | null> {
-  if (activeConn.mode === 'server-hub') {
+  const mode = getActiveConnectionInfo().mode;
+  if (mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), jsonPost('PATCH', patch));
     return res.ok && res.data?.session ? (res.data.session as PersistentChatSession) : null;
   }
-  if (activeConn.mode === 'android-standalone') {
+  if (mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), jsonPost('PATCH', patch));
     if (!res.ok || !res.data?.session) return null;
     const { activeLeafId, ...overlayPatch } = patch;
@@ -591,9 +589,10 @@ export async function updateProductSession(
 }
 
 export async function deleteProductSession(sessionId: string): Promise<boolean> {
-  if (activeConn.mode === 'server-hub' || activeConn.mode === 'android-standalone') {
+  const mode = getActiveConnectionInfo().mode;
+  if (mode === 'server-hub' || mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), { method: 'DELETE' });
-    if (res.ok && activeConn.mode === 'android-standalone') removeAndroidSessionOverlay(sessionId);
+    if (res.ok && mode === 'android-standalone') removeAndroidSessionOverlay(sessionId);
     return res.ok;
   }
   writeLocalJson(LS_PRODUCT_KEYS.sessions, readLocalJson<PersistentChatSession[]>(LS_PRODUCT_KEYS.sessions, []).filter((s) => s.sessionId !== sessionId));
@@ -601,11 +600,12 @@ export async function deleteProductSession(sessionId: string): Promise<boolean> 
 }
 
 export async function branchProductSession(sessionId: string, entryId: string, fallbackSource?: PersistentChatSession | null): Promise<PersistentChatSession | null> {
-  if (activeConn.mode === 'server-hub') {
+  const mode = getActiveConnectionInfo().mode;
+  if (mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}/branch`), jsonPost('POST', { entryId }));
     return res.ok && res.data?.session ? (res.data.session as PersistentChatSession) : null;
   }
-  if (activeConn.mode === 'android-standalone') {
+  if (mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}/branch`), jsonPost('POST', { entryId }));
     if (res.ok && res.data?.session) {
       const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, readLocalJson(LS_PRODUCT_KEYS.androidOverlay, {}));
@@ -636,7 +636,8 @@ export async function branchProductSession(sessionId: string, entryId: string, f
 }
 
 export async function exportProductSessionMarkdown(sessionId: string, fallbackSession?: PersistentChatSession | null): Promise<{ markdown: string; filename: string } | null> {
-  if (activeConn.mode === 'server-hub' || activeConn.mode === 'android-standalone') {
+  const mode = getActiveConnectionInfo().mode;
+  if (mode === 'server-hub' || mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}/export`));
     if (res.ok && typeof res.data?.markdown === 'string' && typeof res.data?.filename === 'string') {
       return { markdown: res.data.markdown, filename: res.data.filename };
@@ -647,7 +648,7 @@ export async function exportProductSessionMarkdown(sessionId: string, fallbackSe
 }
 
 export async function fetchCheckpointDiffs(sessionId: string, signal: AbortSignal) {
-  if (activeConn.mode !== 'server-hub') return null;
+  if (getActiveConnectionInfo().mode !== 'server-hub') return null;
   const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
   const res = await fetchJson(resolveHubApiUrl(`/v1/checkpoints${query}`), { signal }, 8_000);
   if (!res.ok || signal.aborted || !Array.isArray(res.data?.checkpoints)) return null;
@@ -657,7 +658,7 @@ export async function fetchCheckpointDiffs(sessionId: string, signal: AbortSigna
 }
 
 export async function rollbackProductCheckpoint(checkpointId: string): Promise<{ ok: boolean; checkpoint?: FileCheckpointRecord; error?: string }> {
-  if (activeConn.mode === 'server-hub') {
+  if (getActiveConnectionInfo().mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/checkpoints/${encodeURIComponent(checkpointId)}/rollback`), { method: 'POST' });
     if (res.ok && res.data?.checkpoint) return { ok: true, checkpoint: res.data.checkpoint as FileCheckpointRecord };
     return { ok: false, error: String(res.data?.message ?? res.data?.error ?? '回滚失败') };
@@ -668,12 +669,13 @@ export async function rollbackProductCheckpoint(checkpointId: string): Promise<{
 export async function mutateProductMemory(params: {
   action: 'add' | 'patch' | 'remove'; target: MemoryTargetFile; content?: string; oldText?: string;
 }): Promise<MemoryMutationResult> {
-  if (activeConn.mode === 'server-hub') {
+  const mode = getActiveConnectionInfo().mode;
+  if (mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl('/v1/memory'), jsonPost('POST', params));
     if (res.data && typeof res.data.ok === 'boolean' && res.data.state) return res.data as unknown as MemoryMutationResult;
   }
   const { result, memoryMd, userMd } = await mutateStandaloneMemory(params);
-  if (result.ok && activeConn.mode === 'android-standalone') {
+  if (result.ok && mode === 'android-standalone') {
     await fetchJson(resolveHubApiUrl('/v1/memory'), jsonPost('POST', params.target === 'USER.md' ? { userMd } : { memoryMd }));
   }
   return result;
@@ -681,7 +683,7 @@ export async function mutateProductMemory(params: {
 
 export async function loadSkillForEdit(skill: SkillDocument, signal: AbortSignal): Promise<SkillDocument | null> {
   if (skill.content?.trim()) return skill;
-  if (activeConn.mode !== 'server-hub') return null;
+  if (getActiveConnectionInfo().mode !== 'server-hub') return null;
   const res = await fetchJson(resolveHubApiUrl('/v1/skills'), { signal }, 8_000);
   if (!res.ok || signal.aborted || !Array.isArray(res.data?.skills)) return null;
   return (res.data.skills as SkillDocument[]).find(item =>
@@ -689,10 +691,11 @@ export async function loadSkillForEdit(skill: SkillDocument, signal: AbortSignal
 }
 
 async function sendHubSkillMutation(path: string, init: RequestInit): Promise<{ ok: boolean; skills: SkillDocument[]; error?: string } | null> {
-  if (activeConn.mode !== 'server-hub' && activeConn.mode !== 'android-standalone') return null;
+  const mode = getActiveConnectionInfo().mode;
+  if (mode !== 'server-hub' && mode !== 'android-standalone') return null;
   const res = await fetchJson(resolveHubApiUrl(path), init);
   if (!res.data || !Array.isArray(res.data.skills)) {
-    if (activeConn.mode !== 'server-hub') return null;
+    if (mode !== 'server-hub') return null;
     return { ok: false, error: '技能更新失败，请检查服务连接', skills: [] };
   }
   return { ok: res.ok && res.data.ok === true, skills: res.data.skills as SkillDocument[], ...(typeof res.data.error === 'string' ? { error: res.data.error } : {}) };
@@ -713,7 +716,7 @@ export async function compileProductPrompt(params: {
   memory: DeclarativeMemoryState; skills: SkillDocument[]; hostCapabilities: ProductHostCapabilities;
   models: ModelDescriptor[]; invalidate?: boolean;
 }): Promise<CompiledSystemPrompt | null> {
-  if (activeConn.mode === 'server-hub') {
+  if (getActiveConnectionInfo().mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl('/v1/prompt/compile'), jsonPost('POST', {
       sessionId: params.sessionId, ...(params.activeLeafId !== undefined ? { activeLeafId: params.activeLeafId } : {}),
       modelId: params.modelId, strengthProfile: params.strengthProfile,
@@ -731,7 +734,7 @@ export async function compileProductPrompt(params: {
 }
 
 export const execProductTerminal = (params: ProductTerminalExecParams): Promise<TerminalExecResult> =>
-  runProductTerminalExec(params, { mode: activeConn.mode, resolveHubApiUrl, resolveAndroidNativeUrl, fetchJson, jsonPost });
+  runProductTerminalExec(params, { mode: getActiveConnectionInfo().mode, resolveHubApiUrl, resolveAndroidNativeUrl, fetchJson, jsonPost });
 
 export async function fetchProductAndroidStatus(): Promise<Record<string, unknown> | null> {
   const nativeUrl = resolveAndroidNativeUrl('/v1/android/status');
@@ -739,7 +742,7 @@ export async function fetchProductAndroidStatus(): Promise<Record<string, unknow
     const res = await fetchJson(nativeUrl, {}, 2_000);
     if (res.ok && res.data) return res.data;
   }
-  if (activeConn.mode === 'server-hub') {
+  if (getActiveConnectionInfo().mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl('/v1/mobile/apk-status'), {}, 2_500);
     if (res.ok && res.data) return res.data;
   }
@@ -757,8 +760,6 @@ export const invokeProductShizuku = (action: ShizukuControlAction, payload?: Rec
   callAndroidNative(`/v1/android/shizuku/${action}`, jsonPost('POST', payload ?? {}), 12_000);
 export const invokeProductTermux = (action: TermuxControlAction, payload?: Record<string, unknown>) =>
   callAndroidNative(`/v1/android/termux/${action}`, action === 'status' ? { method: 'GET' } : jsonPost('POST', payload ?? {}), 20_000);
-export const bootstrapProductEmbeddedTermux = () =>
-  callAndroidNative('/v1/android/termux/bootstrap', { method: 'POST' }, 30_000);
 export const invokeProductMedia = (action: string) =>
   callAndroidNative(action === 'status' ? '/v1/android/media/status' : '/v1/android/media/action', action === 'status' ? { method: 'GET' } : jsonPost('POST', { action }), 5_000);
 
@@ -769,7 +770,8 @@ export async function resolveProductApprovalDetailed(
   scope?: { sessionId?: string; runId?: string },
 ): Promise<{ ok: boolean; status: number }> {
   const cleanId = approvalId.trim();
-  if (!cleanId || (activeConn.mode !== 'server-hub' && activeConn.mode !== 'android-standalone')) {
+  const mode = getActiveConnectionInfo().mode;
+  if (!cleanId || (mode !== 'server-hub' && mode !== 'android-standalone')) {
     return { ok: false, status: 0 };
   }
   const payload: Record<string, unknown> = {
