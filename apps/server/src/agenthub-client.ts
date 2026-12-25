@@ -562,7 +562,12 @@ export class AgentHubGatewayClient {
         } catch (err) {
           if (upstreamSignal?.aborted) return this.fail(499, 'CLIENT_ABORTED', 'Client disconnected.');
           const info = describeGatewayFetchError(err, timeoutMs);
-          if (method === 'GET' && info.retryable && attempt < maxRetries && (!info.timedOut || attempt === 0)) {
+          if (
+            method === 'GET' &&
+            (info.retryable || isRetryableBodyError(err, false)) &&
+            attempt < maxRetries &&
+            (!info.timedOut || attempt === 0)
+          ) {
             const waitMs = computeRetryDelayMs(attempt, baseDelayMs);
             if (waitMs > 0) {
               try { await delayWithAbort(waitMs, upstreamSignal); }

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复服务端 `GET /v3/remote/sessions` 本地兜底云端超时过长、聚合 `GET` 路由未透传客户端中止信号以及公网 `proxyJson` 遇到截断 gzip 响应未重试的问题：`apps/server/src/routes-agenthub-v3.ts` 为 `/v3/remote/sessions` 补齐 `withClientAbort`、`timeoutMs: LOCAL_FALLBACK_CLOUD_TIMEOUT_MS`（2500ms）与 `maxRetries: 0`，并在 `enriched.status === 429 || proxied.status === 429` 时保留 `Retry-After` 响应头；为 `/v3/remote/runners/:id/hello` 补齐 `withClientAbort` 并移除通用分支的 `isCoalescedGet` 中止排除（复用 `agenthub-client-helpers.ts` 既有等待者引用计数，单方断连不中断其他并发调用）；`packages/plugins/src/http-resilience.ts` 保持纯同构 ESM 并将 `Z_BUF_ERROR`、`ERR_STREAM_PREMATURE_CLOSE`、`"premature close"` 与 `"unexpected end"` 纳入可重试错误，`apps/server/src/agenthub-client.ts` 的 `proxyJson` 仅在幂等 `GET` 时对 `isRetryableBodyError` 执行重试（非幂等 `POST` 零重放），新增双端点回归测试 `apps/server/test/agenthub-sessions-abort-gzip-retry.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
