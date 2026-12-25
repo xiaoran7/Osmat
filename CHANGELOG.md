@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Web 网关模式通知深链在 `<Suspense>` 加载窗口及非根路径 URL 下丢失会话目标的问题：在 `apps/web/src/lib/remoteDeepLink.ts` 新增消费者所有权注册表（`claimWebPushDeepLinkConsumer`/`isWebPushDeepLinkConsumerActive`）并抽离应用挂载前 Service Worker 监听辅助 `attachPreAppWebPushDeepLinkSync`，`PlatformGatewayShell` 在非认证路由下保持监听直至 `useWebPushDeepLink` 挂载认领所有权并复查一次查询参数（登出卸载后自动交还）；同步更新 `apps/web/public/sw.js` 的 `buildNotificationDeepLink`，对任意同源路径合并 `runner`/`session` 查询参数并保留原有路径、其余查询项与哈希，补充回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

@@ -8,6 +8,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { isPlatformGatewayBuild, usePlatformGateway } from '../lib/platformGateway';
 import {
+  claimWebPushDeepLinkConsumer,
   parseRemoteDeepLinkSearch,
   parseServiceWorkerDeepLinkMessage,
   resolveRemoteDeepLinkTarget,
@@ -43,6 +44,12 @@ interface PendingDeepLinkState {
   awaitingRefresh: boolean;
 }
 
+function sameRemoteDeepLinkTarget(a: RemoteDeepLinkTarget | null, b: RemoteDeepLinkTarget | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.runnerId === b.runnerId && a.sessionId === b.sessionId;
+}
+
 export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
   const {
     connectionMode,
@@ -62,10 +69,12 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
   const workspaceOwnerId = account?.workspace?.workspace_owner_id ?? '';
   const prevWorkspaceOwnerIdRef = useRef<string>(workspaceOwnerId);
 
+  const initialTargetRef = useRef<RemoteDeepLinkTarget | null>(null);
   const [pending, setPending] = useState<PendingDeepLinkState | null>(() => {
     if (typeof window === 'undefined') return null;
     if (!isGateway && !isPlatformGatewayBuild()) return null;
     const initial = parseRemoteDeepLinkSearch(window.location.search);
+    initialTargetRef.current = initial;
     return initial ? { target: initial, source: 'query', awaitingRefresh: false } : null;
   });
 
@@ -95,8 +104,22 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
   };
 
   useEffect(() => {
-    if (typeof window === 'undefined' || typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
-      return;
+    if (typeof window === 'undefined') return;
+    const releaseConsumer = claimWebPushDeepLinkConsumer();
+    if (latestRef.current.isGateway || isPlatformGatewayBuild()) {
+      const committed = parseRemoteDeepLinkSearch(window.location.search);
+      if (committed && !sameRemoteDeepLinkTarget(committed, initialTargetRef.current)) {
+        initialTargetRef.current = committed;
+        setPending((prev) =>
+          prev && sameRemoteDeepLinkTarget(prev.target, committed)
+            ? prev
+            : { target: committed, source: 'query', awaitingRefresh: false },
+        );
+      }
+    }
+    const sw = typeof navigator !== 'undefined' && 'serviceWorker' in navigator ? navigator.serviceWorker : undefined;
+    if (!sw) {
+      return () => releaseConsumer();
     }
     const onMessage = (event: MessageEvent) => {
       const target = parseServiceWorkerDeepLinkMessage(event.data, window.location.origin);
@@ -128,8 +151,11 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
       }
       setPending({ target, source: 'sw', awaitingRefresh: false });
     };
-    navigator.serviceWorker.addEventListener('message', onMessage);
-    return () => navigator.serviceWorker.removeEventListener('message', onMessage);
+    sw.addEventListener('message', onMessage);
+    return () => {
+      releaseConsumer();
+      sw.removeEventListener('message', onMessage);
+    };
   }, []);
 
   useEffect(() => {

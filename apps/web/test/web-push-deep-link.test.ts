@@ -11,6 +11,8 @@ const harness = vi.hoisted(() => ({
   refIdx: 0,
   effects: [] as Array<{ deps?: unknown[]; cleanup?: () => void }>,
   effIdx: 0,
+  deferEffects: false,
+  queuedEffects: [] as Array<() => void>,
   rerender: () => {},
 }));
 
@@ -47,17 +49,37 @@ vi.mock('react', () => ({
       deps.length !== prev.deps.length ||
       deps.some((d, i) => !Object.is(d, prev.deps![i]));
     if (changed) {
-      prev?.cleanup?.();
-      const cleanup = fn();
-      harness.effects[idx] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined };
+      const run = () => {
+        prev?.cleanup?.();
+        const cleanup = fn();
+        harness.effects[idx] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined };
+      };
+      if (harness.deferEffects) {
+        harness.queuedEffects.push(run);
+      } else {
+        run();
+      }
     }
   },
 }));
 
-import { OSMAT_OPEN_REMOTE_SESSION_MESSAGE } from '../src/lib/remoteDeepLink';
+import {
+  OSMAT_OPEN_REMOTE_SESSION_MESSAGE,
+  attachPreAppWebPushDeepLinkSync,
+  isWebPushDeepLinkConsumerActive,
+} from '../src/lib/remoteDeepLink';
 import { useWebPushDeepLink, type UseWebPushDeepLinkParams } from '../src/state/useWebPushDeepLink';
 
+function flushEffects() {
+  while (harness.queuedEffects.length > 0) {
+    const fn = harness.queuedEffects.shift()!;
+    fn();
+  }
+}
+
 function resetHarness() {
+  harness.queuedEffects.length = 0;
+  harness.deferEffects = false;
   for (const eff of harness.effects) eff.cleanup?.();
   harness.effects.length = 0;
   harness.states.length = 0;
@@ -196,5 +218,190 @@ describe('useWebPushDeepLink review guards', () => {
     expect(onClearRemoteTarget).not.toHaveBeenCalled();
     expect(onCloseSettings).toHaveBeenCalledTimes(1);
     expect(onOpenRemoteSession).toHaveBeenCalledWith('pc-1', 'hub-brand-new');
+  });
+
+  it('hands off warm clicks from pre-app Suspense sync to useWebPushDeepLink without duplicate handling and resumes after sign-out', () => {
+    const swListeners = new Set<(event: MessageEvent) => void>();
+    const location = {
+      origin: 'https://gateway.osmat.example',
+      pathname: '/',
+      search: '',
+      hash: '',
+    };
+    const replaceState = vi.fn((_state: unknown, _title: string, url: string) => {
+      const parsed = new URL(url, location.origin);
+      location.pathname = parsed.pathname;
+      location.search = parsed.search;
+      location.hash = parsed.hash;
+    });
+    vi.stubGlobal('window', {
+      location,
+      history: { state: null, replaceState },
+    });
+    vi.stubGlobal('navigator', {
+      serviceWorker: {
+        addEventListener: (_type: string, fn: (event: MessageEvent) => void) => swListeners.add(fn),
+        removeEventListener: (_type: string, fn: (event: MessageEvent) => void) => swListeners.delete(fn),
+      },
+    });
+
+    const detachPreApp = attachPreAppWebPushDeepLinkSync();
+    try {
+      // 1. Warm click during authenticated Suspense window before useWebPushDeepLink mounts
+      expect(isWebPushDeepLinkConsumerActive()).toBe(false);
+      for (const fn of swListeners) {
+        fn({
+          data: {
+            type: OSMAT_OPEN_REMOTE_SESSION_MESSAGE,
+            runnerId: 'pc-1',
+            sessionId: 'hub-suspense',
+          },
+        } as MessageEvent);
+      }
+      expect(location.search).toBe('?runner=pc-1&session=hub-suspense');
+
+      // 2. LazyApp finishes loading and useWebPushDeepLink mounts
+      const onOpenRemoteSession = vi.fn();
+      const onClearRemoteTarget = vi.fn();
+      const onCloseSettings = vi.fn();
+      let currentParams: UseWebPushDeepLinkParams = {
+        connectionMode: 'platform-gateway',
+        primaryStage: 'local',
+        activeTarget: null,
+        configured: true,
+        fromCache: true,
+        lastSyncedAt: null,
+        sessions: [],
+        onOpenRemoteSession,
+        onClearRemoteTarget,
+        onCloseSettings,
+      };
+      const render = () => {
+        harness.stateIdx = 0;
+        harness.refIdx = 0;
+        harness.effIdx = 0;
+        useWebPushDeepLink(currentParams);
+      };
+      harness.rerender = render;
+      render();
+
+      expect(isWebPushDeepLinkConsumerActive()).toBe(true);
+      expect(onOpenRemoteSession).not.toHaveBeenCalled();
+
+      // Snapshot hydration completes: opens the Suspense-window target exactly once
+      currentParams = {
+        ...currentParams,
+        fromCache: false,
+        lastSyncedAt: 1000,
+        sessions: [
+          { runnerId: 'pc-1', hubSessionId: 'hub-suspense' },
+          { runnerId: 'pc-1', hubSessionId: 'hub-next' },
+        ],
+      };
+      render();
+      expect(onOpenRemoteSession).toHaveBeenCalledTimes(1);
+      expect(onOpenRemoteSession).toHaveBeenCalledWith('pc-1', 'hub-suspense');
+
+      // 3. Subsequent warm click while mounted: handled only by useWebPushDeepLink, shell does not call replaceState
+      currentParams = {
+        ...currentParams,
+        activeTarget: { runnerId: 'pc-1', hubSessionId: 'hub-suspense' },
+      };
+      render();
+      replaceState.mockClear();
+
+      for (const fn of swListeners) {
+        fn({
+          data: {
+            type: OSMAT_OPEN_REMOTE_SESSION_MESSAGE,
+            runnerId: 'pc-1',
+            sessionId: 'hub-next',
+          },
+        } as MessageEvent);
+      }
+      expect(onOpenRemoteSession).toHaveBeenCalledTimes(2);
+      expect(onOpenRemoteSession).toHaveBeenLastCalledWith('pc-1', 'hub-next');
+      expect(replaceState).not.toHaveBeenCalled();
+
+      // 4. Sign out unmounts useWebPushDeepLink: ownership released, shell resumes syncing
+      resetHarness();
+      expect(isWebPushDeepLinkConsumerActive()).toBe(false);
+      for (const fn of swListeners) {
+        fn({
+          data: {
+            type: OSMAT_OPEN_REMOTE_SESSION_MESSAGE,
+            runnerId: 'pc-2',
+            sessionId: 'hub-signed-out',
+          },
+        } as MessageEvent);
+      }
+      expect(location.search).toBe('?runner=pc-2&session=hub-signed-out');
+    } finally {
+      detachPreApp();
+    }
+  });
+
+  it('picks up a deep-link target arriving between initial render and effect commit while deduplicating initial targets', () => {
+    const location = {
+      origin: 'https://gateway.osmat.example',
+      pathname: '/',
+      search: '',
+      hash: '',
+    };
+    const replaceState = vi.fn((_state: unknown, _title: string, url: string) => {
+      const parsed = new URL(url, location.origin);
+      location.pathname = parsed.pathname;
+      location.search = parsed.search;
+      location.hash = parsed.hash;
+    });
+    vi.stubGlobal('window', {
+      location,
+      history: { state: null, replaceState },
+    });
+    vi.stubGlobal('navigator', {
+      serviceWorker: {
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+
+    const onOpenRemoteSession = vi.fn();
+    const params: UseWebPushDeepLinkParams = {
+      connectionMode: 'platform-gateway',
+      primaryStage: 'local',
+      activeTarget: null,
+      configured: true,
+      fromCache: false,
+      lastSyncedAt: 1000,
+      sessions: [{ runnerId: 'pc-1', hubSessionId: 'hub-late' }],
+      onOpenRemoteSession,
+      onClearRemoteTarget: vi.fn(),
+      onCloseSettings: vi.fn(),
+    };
+    const render = () => {
+      harness.stateIdx = 0;
+      harness.refIdx = 0;
+      harness.effIdx = 0;
+      useWebPushDeepLink(params);
+    };
+    harness.rerender = render;
+    harness.deferEffects = true;
+
+    // Initial render sees empty search; a warm click arrives before effect commit
+    render();
+    location.search = '?runner=pc-1&session=hub-late';
+    harness.deferEffects = false;
+    flushEffects();
+
+    expect(onOpenRemoteSession).toHaveBeenCalledTimes(1);
+    expect(onOpenRemoteSession).toHaveBeenCalledWith('pc-1', 'hub-late');
+
+    // Deduplication check: initial target present at render time still opens only once
+    resetHarness();
+    onOpenRemoteSession.mockClear();
+    location.search = '?runner=pc-1&session=hub-late';
+    harness.rerender = render;
+    render();
+    expect(onOpenRemoteSession).toHaveBeenCalledTimes(1);
   });
 });
