@@ -7,6 +7,10 @@
 ## [Unreleased]
 
 - 新增本机 MCP 配置只读发现与选择性一键导入能力（`apps/server/src/local-mcp-discovery.ts`、`apps/server/src/routes-local-mcp.ts`、`apps/web/src/state/localMcpApi.ts`、`apps/web/src/components/LocalMcpDialogs.tsx`、`apps/web/src/components/SettingsLocalMcpPanel.tsx`）：支持按平台扫描 Claude Desktop、Claude Code（`~/.claude.json` 与 `~/.claude/mcp.json`）、Cursor、Windsurf、VS Code、Gemini CLI、Codex、OpenCode 与 Qwen Code 的 10 处本机配置并按指纹去重；发现阶段严格脱敏仅返回 `envKeys`/`headerKeys` 键名，导入阶段仅按服务端白名单 `sourceId` 读取并经 `validateLocalMcpJsonText` 与 `saveLocalMcpConfigAndReload` 原子落盘，支持按项选择跳过或覆盖同名冲突并在编辑器存在未保存改动时阻止覆盖，补充服务端与前端单元测试（`local-mcp-discovery.test.ts`、`local-mcp-import.test.ts`）。
+
+## [2.11.1] - 2026-12-25
+
+- 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
 - 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
