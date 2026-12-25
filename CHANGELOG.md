@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+- 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
+- 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报、发给其他成员的留言或显式 `@coordinator` 才算已汇报，收件人随后停止也不影响。
+- 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
+- Android 会话检索摘要继续折叠不换行空格、全角空格等 Unicode 空白，长串空白不再把命中附近的文字挤出预览。
 - 修复只读协作模式下 `bg_process(action="start" | "stop")` 缺少完整只读守卫导致只读会话可拉起非变异长驻进程占满后台槽位或终止同工作区写会话后台进程的问题（`apps/server/src/bg-process-manager.ts`）：在 `buildBgProcessToolsRuntime` 的 `start`（`shellError` 之后）与 `stop` 分支补齐 `options.readonly` 校验，返回与 `write_stdin` 一致的 `BLOCKED (READONLY_MODE)` 错误并保留只读 `list`/`logs`、写会话 `start`/`stop`、破坏性 Git 优先拦截及服务端关闭回收语义；在 `apps/server/test/collab-shell.test.ts` 补齐运行时、HTTP `/v1/runs/stream` 与 ACP `session/prompt` 回归测试。
 - 加固 Android 端侧 Agent 插件工具调度门控与严格模式审批：抽离 `OnDevicePluginToolDispatch`（保持 `OnDeviceAgentHelpers.kt` 低于 800 行门禁），在执行 `dovet_deliver`、`dovet_inbox`、`dovet_list_inbox`、`dovet_pull`、`dovet_pull_file` 与 `dovet_rooms` 前统一复核 `dovetClient` 存在性、`enabled` 与 `enableAgentTools`（关闭 Agent 工具时失败闭合并返回 `DOVET_AGENT_TOOLS_DISABLED`，插件关闭或不可用时返回 `DOVET_PLUGIN_DISABLED`，同时保持 `LoopbackDovetRoutes` 手动界面互传不受 `enableAgentTools` 影响）；将 `dovet_deliver`、`dovet_pull`、`dovet_pull_file` 与 `magpie_mcp` 纳入 `STRICT_APPROVAL_TOOLS`，并在 `evaluateToolApproval` 审批提示中附带房间、路径、消息 ID 或 Magpie 服务/工具名等目标上下文，补充 JVM 单元测试 `AndroidDovetToolGateAndStrictApprovalTest.kt`。
 - 加固 Android 端 `web_fetch` 与 `web_search` 的防 SSRF 与运行取消能力（`OnDeviceWebAndSearchTools.kt`、`OnDeviceAgentHelpers.kt`、`OnDeviceAgentRunner.kt`）：`validateSafePublicUrl` 保留并返回已校验的公网 `InetAddress` 列表，`readBoundedHttp` 在统一超时预算与取消检查内按顺序逐个尝试全部已校验公网 IP，强制通过 `Proxy.NO_PROXY` 直连（IPv6 自动加方括号）、保留原始 `Host` 请求头（含非默认端口）、对 HTTPS 注入自定义 `SSLSocketFactory` 透传原始域名 TLS SNI 并按原始域名校验服务端证书，且在每次重定向跳转前重新校验并固定目标 IP，阻断二次 DNS 重绑定与系统代理绕过且不回退到未验证 DNS；同时将 `isCancelled` 与 `runControl?.onAbortableConnection` 透传至 `executeWebFetch`/`executeWebSearch`，在建连后即时注册并在 `finally` 清理 `conn.disconnect()` 中止钩子，取消运行时毫秒级中断在途慢请求并跳过后续重定向，新增回归测试 `OnDeviceWebToolsSecurityAndAbortTest.kt`。

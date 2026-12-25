@@ -4,6 +4,7 @@ import dev.tanner.osmat.privilege.ProcessTreeReaper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -286,7 +287,7 @@ class AndroidRunRegistry(
         runCatching { onRunStarted?.invoke(cleanRunId, cleanSessionId) }
 
         val handle = RunHandle(entry)
-        val job = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             onWakeAcquire?.invoke()
             try {
                 for (pj in priorJobs) {
@@ -337,6 +338,7 @@ class AndroidRunRegistry(
         }
         entry.job = job
         job.invokeOnCompletion { finishRun(entry) }
+        job.start()
         return cleanRunId
     }
 
