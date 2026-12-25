@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 抽离 Android 会话检索与摘要裁剪至 `SessionSearchSupport.kt`（`apps/android-edge/app/src/main/kotlin/dev/tanner/osmat/security/SessionSearchSupport.kt`），保持 `SessionStoreSupport.kt` 低于 800 行门禁：`searchSessions` 改为默认过滤 `archived` 会话（`GET /v1/sessions/search` 支持 `includeArchived=1|true`）、按 `pinned DESC, updatedAt DESC, id ASC` 确定性排序、每个会话最多返回 1 条最新命中并在分页窗口外跳过 `projectEntries` 提前终止；`extractSearchSnippet` 复用预编译空白正则、将前后 `…` 纳入 `maxLen` 预算，并通过字素/代理对与 ZWJ 边界对齐避免截断四字节与组合 Emoji，补充 `SessionSearchSupportTest.kt` 与 `LoopbackSessionSearchTest.kt` JVM 回归测试。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
