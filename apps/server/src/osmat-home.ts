@@ -453,6 +453,7 @@ export function extractFrontmatterSkillId(raw: string, fallbackId: string): stri
     const endIdx = lf.indexOf('\n---', 4);
     if (endIdx !== -1) {
       for (const line of lf.slice(4, endIdx).split('\n')) {
+        if (/^\s/.test(line)) continue;
         const colon = line.indexOf(':');
         if (colon <= 0) continue;
         if (line.slice(0, colon).trim().toLowerCase() === 'id') {
@@ -481,6 +482,8 @@ export function parseSkillMarkdownFile(
       body = lf.slice(endIdx + 4).trim();
       const lines = fm.split('\n');
       for (const [index, line] of lines.entries()) {
+        // Indented lines belong to the key above them.
+        if (/^\s/.test(line)) continue;
         const colon = line.indexOf(':');
         if (colon <= 0) continue;
         const k = line.slice(0, colon).trim().toLowerCase();

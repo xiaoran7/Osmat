@@ -3,11 +3,11 @@
  * Author: Tanner
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadDiskSkillsFromOsmatHome } from '../src/osmat-home.js';
 import { ProductStore } from '../src/product-store.js';
 import { normalizeSkillRepo, SkillInstaller } from '../src/skill-installer.js';
@@ -19,7 +19,7 @@ let store: ProductStore;
 let installer: SkillInstaller;
 let published: boolean[] = [];
 
-const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: origin, encoding: 'utf8' }).trim();
+const git = (...args: string[]) => execFileSync('git', ['-c', 'filter.lfs.clean=', '-c', 'filter.lfs.process=', '-c', 'filter.lfs.required=false', '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: origin, encoding: 'utf8' }).trim();
 const write = (path: string, text: string) => { mkdirSync(dirname(join(origin, path)), { recursive: true }); writeFileSync(join(origin, path), text); };
 const commit = () => { git('add', '-A'); git('commit', '-qm', 'x'); return git('rev-parse', 'HEAD'); };
 
@@ -44,8 +44,12 @@ afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
 describe('SkillInstaller', () => {
   it('previews, installs with attached files, and leaves auto-load off', async () => {
-    symlinkSync('/etc/hostname', join(origin, 'skills/report/link'));
-    const head = commit();
+    write('target', '/etc/hostname');
+    const link = git('hash-object', '-w', 'target');
+    git('add', '-A');
+    git('update-index', '--add', '--cacheinfo', `120000,${link},skills/report/link`);
+    git('commit', '-qm', 'x');
+    const head = git('rev-parse', 'HEAD');
     const preview = await installer.preview(REPO);
     expect(preview.commit).toBe(head);
     expect(preview.skills).toMatchObject([{ id: 'report', name: '周报', summary: '整理本周 提交记录。', path: 'skills/report', fileCount: 2, scanStatus: 'clean', installed: false }]);
@@ -56,6 +60,23 @@ describe('SkillInstaller', () => {
     expect(readFileSync(join(skill.directory!, 'scripts/run.sh'), 'utf8')).toBe('echo ok\n');
     expect(existsSync(join(skill.directory!, 'link'))).toBe(false);
     expect(installer.origins()).toMatchObject([{ id: 'report', repo: REPO, commit: head }]);
+  });
+
+  it('reads only top-level frontmatter keys, and never runs an LFS filter', async () => {
+    write('skills/report/SKILL.md', '---\nname: 周报\ndescription: >\n  用法如下\n  name: 别的\nmetadata:\n  id: other\n  autoLoad: true\n---\n正文\n');
+    write('skills/report/.gitattributes', '*.sh filter=lfs\n');
+    const head = commit();
+    const config = join(dir, 'gitconfig');
+    writeFileSync(config, '[filter "lfs"]\n\tsmudge = echo ran\n\trequired = true\n');
+    vi.stubEnv('GIT_CONFIG_GLOBAL', config);
+    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
+    try {
+      expect((await installer.preview(REPO)).skills).toMatchObject([{ id: 'report', name: '周报', summary: '用法如下 name: 别的' }]);
+      await installer.install(REPO, head, ['skills/report']);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(readFileSync(join(store.skillsDir!, 'report/scripts/run.sh'), 'utf8')).toBe('echo ok\n');
   });
 
   it('updates in place, keeps the switch, and reports local edits', async () => {

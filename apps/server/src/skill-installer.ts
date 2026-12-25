@@ -68,6 +68,15 @@ function listFiles(dir: string): string[] {
   return files;
 }
 
+/** Windows may still hold a file for a moment; what was done before must not be reported as failed because of that. */
+function removeTemp(dir: string): void {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  } catch (err) {
+    console.warn(`[osmat-hub] could not remove ${dir}`, err);
+  }
+}
+
 function findSkillDirs(root: string): string[] {
   const found: string[] = [];
   const walk = (dir: string, depth: number): void => {
@@ -236,7 +245,7 @@ export class SkillInstaller {
         throw err;
       }
     } finally {
-      rmSync(staging, { recursive: true, force: true });
+      removeTemp(staging);
     }
   }
 
@@ -262,15 +271,24 @@ export class SkillInstaller {
       if (!cloned.ok) throw new SkillInstallError(`无法下载仓库：${cloned.stderr.trim().split('\n').at(-1)?.slice(0, 300) || '未知错误'}`);
       const head = await execGit(root, ['rev-parse', 'HEAD']);
       if (!head.ok) throw new SkillInstallError('仓库是空的。');
+      // Links are checked out as small text files on every system; drop them so they are neither shown nor installed.
+      const tracked = await execGit(root, ['ls-files', '-s', '-z']);
+      if (!tracked.ok) throw new SkillInstallError('无法读取仓库的文件列表。');
+      for (const line of tracked.stdout.split('\0')) if (line.startsWith('120000 ')) rmSync(join(root, line.slice(line.indexOf('\t') + 1)), { force: true });
       return await use(root, head.stdout.trim());
     } finally {
       busy = false;
-      rmSync(dir, { recursive: true, force: true });
+      removeTemp(dir);
     }
   }
 
   private git(cwd: string, repo: string, args: string[], timeoutMs: number) {
     const scheme = new URL(this.cloneUrl(repo)).protocol.slice(0, -1);
-    return execGit(cwd, ['-c', 'core.hooksPath=/dev/null', '-c', 'protocol.allow=never', '-c', `protocol.${scheme}.allow=always`, ...args], timeoutMs, { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' });
+    const config = [
+      // The same files on every system, and no program of the machine's own Git setup runs on them.
+      'core.symlinks=false', 'core.autocrlf=false', 'filter.lfs.smudge=', 'filter.lfs.process=', 'filter.lfs.required=false',
+      'core.hooksPath=/dev/null', 'protocol.allow=never', `protocol.${scheme}.allow=always`,
+    ].flatMap((entry) => ['-c', entry]);
+    return execGit(cwd, [...config, ...args], timeoutMs, { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' });
   }
 }
