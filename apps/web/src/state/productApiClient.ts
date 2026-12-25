@@ -2,7 +2,7 @@
  * Osmat v2.1.1 Dual-Backend Product & Embedded AgentHub API Client (Zero Hardcoded Catalogs or Mock Paths).
  * Author: Tanner
  */
-import { classifyMagpieModel, resolveModelListUrl, type RawMagpieModel } from '@osmat/plugins';
+import { classifyMagpieModel, isAnthropicEndpointBase, resolveModelListUrl, type RawMagpieModel } from '@osmat/plugins';
 import type {
   CompiledSystemPrompt, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
   FileCheckpointRecord, HarnessMode, MemoryMutationResult, MemoryTargetFile,
@@ -140,7 +140,7 @@ export const persistLocalSessionTurn = (
   sessionId: string, incomingEntries: SessionTreeEntry[], todos?: TodoChecklistItem[], autoTitle?: string,
 ) => saveStandaloneSessionTurn(activeConn.mode, sessionId, incomingEntries, todos, autoTitle);
 
-async function probeDirectModelsIfConfigured(
+export async function probeDirectModelsIfConfigured(
   settings: ProductSettingsState,
   androidOrigin: string | null = activeConn.mode === 'android-standalone' ? activeConn.hubOrigin : null,
 ): Promise<ModelDescriptor[]> {
@@ -152,11 +152,26 @@ async function probeDirectModelsIfConfigured(
   }
   const base = settings.upstreamBaseUrl.trim();
   if (!base) return [];
-  const headers: Record<string, string> = { 'X-Magpie-Prices': '1', 'X-Magpie-Drawers': '1' };
-  if (settings.upstreamApiKey.trim()) headers.Authorization = `Bearer ${settings.upstreamApiKey.trim()}`;
+  const isAnthropic = isAnthropicEndpointBase(base);
+  const headers: Record<string, string> = isAnthropic
+    ? { Accept: 'application/json' }
+    : { 'X-Magpie-Prices': '1', 'X-Magpie-Drawers': '1' };
+  const apiKey = settings.upstreamApiKey.trim();
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+    if (isAnthropic) {
+      headers['x-api-key'] = apiKey;
+      headers['anthropic-version'] = '2023-06-01';
+    }
+  }
   const res = await fetchJson(resolveModelListUrl(base), { headers }, 3_500);
-  if (res.ok && Array.isArray(res.data?.data)) {
-    return (res.data.data as RawMagpieModel[])
+  const rawModels = Array.isArray(res.data?.models)
+    ? res.data.models
+    : Array.isArray(res.data?.data)
+      ? res.data.data
+      : null;
+  if (res.ok && rawModels) {
+    return (rawModels as RawMagpieModel[])
       .filter((m) => m && typeof m.id === 'string' && m.id.trim())
       .map((m) => classifyMagpieModel(m));
   }

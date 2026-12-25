@@ -5,7 +5,13 @@
  * - `.Osmat` standard local agent directory reveal action
  * Author: Tanner
  */
-import { classifyMagpieModel, resolveModelListUrl, type RawMagpieModel } from '@osmat/plugins';
+import {
+  classifyMagpieModel,
+  isAnthropicEndpointBase,
+  redactUrlSecretsInMessage,
+  resolveModelListUrl,
+  type RawMagpieModel,
+} from '@osmat/plugins';
 import type {
   FcmPushSendResult,
   FcmPushStatusResponse,
@@ -149,6 +155,7 @@ function extractProbeErrorDetail(
     (typeof nested?.message === 'string' && nested.message.trim()) ||
     (typeof data.error === 'string' && data.error.trim()) ||
     '';
+  detail = redactUrlSecretsInMessage(detail);
   if (secretToRedact && secretToRedact.length >= 6) {
     detail = detail.split(secretToRedact).join('***');
   }
@@ -307,7 +314,13 @@ export async function probeEndpointModels(params: {
     return { ok: false, models: [], error: '请先填写模型接口地址' };
   }
   const headers: Record<string, string> = { Accept: 'application/json' };
-  if (cleanKey) headers.Authorization = `Bearer ${cleanKey}`;
+  if (cleanKey) {
+    headers.Authorization = `Bearer ${cleanKey}`;
+    if (isAnthropicEndpointBase(cleanBase)) {
+      headers['x-api-key'] = cleanKey;
+      headers['anthropic-version'] = '2023-06-01';
+    }
+  }
   const res = await fetchJsonWithTimeout(resolveModelListUrl(cleanBase), { headers, signal: params.signal }, 8_000);
   if (res.aborted) return { ok: false, models: [], aborted: true };
   if (res.ok) {

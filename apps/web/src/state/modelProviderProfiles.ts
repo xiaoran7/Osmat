@@ -36,6 +36,7 @@ export interface ModelProviderProfilePatch {
 }
 
 export const MIGRATED_PROFILE_ID = 'profile_migrated_default';
+export const MAX_MODEL_PROFILES = 32;
 
 /** Drops `user:pass@` from an endpoint: profile URLs are returned and cached in clear text. */
 export function cleanBaseUrl(value: string | undefined): string {
@@ -263,6 +264,9 @@ export function duplicateModelProfile(
   sourceId: string,
   isEn: boolean,
 ): { profiles: ModelProviderProfile[]; duplicated: ModelProviderProfile | null } {
+  if (profiles.length >= MAX_MODEL_PROFILES) {
+    return { profiles: [...profiles], duplicated: null };
+  }
   const source = profiles.find((p) => p.id === sourceId);
   if (!source) return { profiles: [...profiles], duplicated: null };
   const suffix = isEn ? `${source.name} (Copy)` : `${source.name}（副本）`;

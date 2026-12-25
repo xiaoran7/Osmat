@@ -13,6 +13,7 @@ import {
 } from '../constants/modelProviderPresets';
 import { testModelProviderConnection, type ConnectionTestResult } from '../state/modelConnectionTest';
 import {
+  MAX_MODEL_PROFILES,
   checkProfileSaveOriginBinding,
   createProfileFromPreset,
   duplicateModelProfile,
@@ -205,13 +206,25 @@ export function SettingsModelConfigSubView({
     }
   };
 
+  const profileLimitNotice = isEn
+    ? `Up to ${MAX_MODEL_PROFILES} provider profiles are supported. Delete an unused profile first.`
+    : `最多保存 ${MAX_MODEL_PROFILES} 个模型服务商配置，请先删除不用的配置。`;
+
   const handleNewProfile = () => {
+    if (savedProfiles.length >= MAX_MODEL_PROFILES) {
+      pushUniqueToast(profileLimitNotice);
+      return;
+    }
     const draft = createProfileFromPreset('openai', savedProfiles, isEn);
     loadProfileIntoForm(draft, true);
   };
 
   const handleDuplicateProfile = async (sourceId: string) => {
     if (busyRef.current) return;
+    if (savedProfiles.length >= MAX_MODEL_PROFILES) {
+      pushUniqueToast(profileLimitNotice);
+      return;
+    }
     const { profiles: nextList, duplicated } = duplicateModelProfile(savedProfiles, sourceId, isEn);
     if (!duplicated) return;
     busyRef.current = true;
@@ -382,10 +395,16 @@ export function SettingsModelConfigSubView({
       return;
     }
 
+    const targetId = editingProfileId || createProfileFromPreset(presetId, savedProfiles, isEn).id;
+    const exists = savedProfiles.some((p) => p.id === targetId);
+    if (!exists && savedProfiles.length >= MAX_MODEL_PROFILES) {
+      pushUniqueToast(profileLimitNotice);
+      return;
+    }
+
     busyRef.current = true;
     setBusy(true);
     try {
-      const targetId = editingProfileId || createProfileFromPreset(presetId, savedProfiles, isEn).id;
       const keepStoredKey = !clearStoredKey && !shouldSaveKey && originIssue !== 'origin_changed_key_not_reused';
       const updatedEntry: ModelProviderProfile = {
         id: targetId,
@@ -398,7 +417,6 @@ export function SettingsModelConfigSubView({
         defaultModelId: trimmedModel,
       };
 
-      const exists = savedProfiles.some((p) => p.id === targetId);
       const nextList = exists
         ? savedProfiles.map((p) => (p.id === targetId ? updatedEntry : p))
         : [...savedProfiles, updatedEntry];

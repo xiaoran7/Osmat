@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Web 端浏览器直连模型探测、连接测试错误分类与 32 配置上限校验：在 `productConfigActions.ts` 与 `productApiClient.ts` 复用 `@osmat/plugins` 的 `isAnthropicEndpointBase`，仅对 Anthropic 端点附加 `x-api-key` 与 `anthropic-version: 2023-06-01` 请求头（保持非 Anthropic 及 `/openai` 兼容路径跨域安全），并在 `probeDirectModelsIfConfigured` 中同时解析 `models[]` 与 `data[]` 列表；在 `modelConnectionTest.ts` 与 `extractProbeErrorDetail` 中复用 `redactUrlSecretsInMessage` 脱敏 URL 凭据与查询参数密钥，并将 `401`/`403`/`404` 原始子串匹配替换为有界正则以避免 `:4010`/`:4030`/`:4040`/`:404` 本地端口错误被误判为鉴权失败或 HTTP 404；在 `modelProviderProfiles.ts` 导出 `MAX_MODEL_PROFILES = 32` 并在 `duplicateModelProfile`、`SettingsModelConfigSubView.tsx` 与 `ModelProviderProfileBar.tsx` 强制执行 32 配置上限（达上限时禁用新建与复制并给出双语提示，同时保留编辑与删除既有配置），补充回归单测。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
