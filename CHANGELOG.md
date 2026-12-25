@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复云端自托管 Web 网关 Nginx 模板（`deploy/nginx/osmat-platform-web.conf.template`）中 `GET /v3/remote/runners/:id/desktop/stream` 落入通用 60s `location ^~ /v3/remote/` 导致流式缓冲与空闲断连的问题：在 `location ^~ /v3/remote/` 内嵌套 `location ~ ^/v3/remote/runners/[^/]+/desktop/stream$` 配置 1h 读写超时、关闭代理缓冲/缓存/gzip、开启分块传输并完整重复 6 项安全与流式响应头（含 `X-Accel-Buffering no always`），同时以末尾 `$` 锚点保持 `.../desktop/stream/:streamId` 控制面 POST 留在父块；更新 `apps/web/test/nginx-csp-contract.test.ts` 支持嵌套花括号解析并补齐契约回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
