@@ -486,4 +486,74 @@ describe('SettingsLocalMcpPanel Cross-Scope Save Fencing', () => {
     expect(view.textarea?.props.value).toBe(file);
     expect(view.saveButton?.props.disabled).toBe(false);
   });
+
+  it('never writes to a new workspace from rows or dialogs opened for the previous one', async () => {
+    const entry = '{"mcpServers":{"same":{"command":"node"}}}';
+    const files: Record<string, string> = { '/repo/ws-a': entry, '/repo/ws-b': entry };
+    const probeB = createDeferred<LocalMcpStatusResponse>();
+    const status = (ok: boolean): LocalMcpStatusResponse => ({
+      ok,
+      servers: ok ? [{ name: 'same', scope: 'workspace', source: 'project', transport: 'stdio', status: 'connected', toolCount: 0, tools: [], error: null, checkedAt: '' }] : [],
+      configPaths: { global: '', workspace: '' }, configErrors: [], checkedAt: '', ...(ok ? {} : { error: 'probe failed' }),
+    });
+    const harness = await mountLocalMcpPanelHarness({
+      workspacePath: '/repo/ws-a',
+      fetchStatus: async (ws) => (ws === '/repo/ws-a' ? status(true) : probeB.promise),
+      fetchConfig: async (scope, ws) => ({ ok: true, scope, path: `${ws}/${scope}`, exists: true, content: scope === 'workspace' ? files[ws!]! : '{"mcpServers":{}}', valid: true }),
+      saveConfig: async (_scope, content, ws) => { files[ws!] = content; return { ok: true, content, servers: [], configErrors: [] }; },
+    });
+    activeCleanup = harness.cleanup;
+    const { ModernSwitch } = await import('../src/components/Primitives');
+    const { LocalMcpAddDialog, LocalMcpRemoveDialog } = await import('../src/components/LocalMcpDialogs');
+    const has = (type: unknown) => harness.render().elements.some((el) => el.type === type);
+    const click = (match: (props: Record<string, unknown>) => boolean) =>
+      (harness.render().elements.find((el) => el.type === 'button' && match(el.props))!.props.onClick as () => void)();
+
+    harness.render();
+    await flushMicrotasks();
+    click((props) => props['aria-label'] === 'Delete same');
+    click((props) => collectElements(props.children as ReactNode).some((el) => el.props.children === 'Add'));
+    const inA = harness.render().elements;
+    expect(inA.some((el) => el.type === LocalMcpAddDialog)).toBe(true);
+    expect(inA.some((el) => el.type === LocalMcpRemoveDialog)).toBe(true);
+    const staleToggle = inA.find((el) => el.type === ModernSwitch)!;
+
+    (harness.store as { selectedWorkspacePath: string }).selectedWorkspacePath = '/repo/ws-b';
+    for (const type of [ModernSwitch, LocalMcpAddDialog, LocalMcpRemoveDialog]) expect(has(type)).toBe(false);
+    probeB.resolve(status(false));
+    await flushMicrotasks();
+    for (const type of [ModernSwitch, LocalMcpAddDialog, LocalMcpRemoveDialog]) expect(has(type)).toBe(false);
+
+    // A click already on its way still lands in the workspace the row came from.
+    (staleToggle.props.onChange as (next: boolean) => void)(false);
+    await flushMicrotasks(20);
+    expect(files['/repo/ws-b']).toBe(entry);
+    expect(JSON.parse(files['/repo/ws-a']!).mcpServers.same.disabled).toBe(true);
+  });
+
+  it('drops the old rows when a refresh of the same workspace fails', async () => {
+    let ok = true;
+    const harness = await mountLocalMcpPanelHarness({
+      fetchStatus: async () => ({
+        ok,
+        servers: ok ? [{ name: 'g', scope: 'global', source: 'home', transport: 'stdio', status: 'connected', toolCount: 0, tools: [], error: null, checkedAt: '' }] : [],
+        configPaths: { global: '', workspace: '' }, configErrors: [], checkedAt: '', ...(ok ? {} : { error: 'probe failed' }),
+      }),
+      fetchConfig: async (scope) => ({ ok: true, scope, path: scope, exists: true, content: '{"mcpServers":{}}', valid: true }),
+      saveConfig: async () => ({ ok: true }),
+    });
+    activeCleanup = harness.cleanup;
+    const { ModernSwitch } = await import('../src/components/Primitives');
+    harness.render();
+    await flushMicrotasks();
+    const view = harness.render();
+    expect(view.elements.some((el) => el.type === ModernSwitch)).toBe(true);
+    ok = false;
+    const refresh = view.elements.find((el) => el.type === 'button' && collectElements(el.props.children as ReactNode).some((c) => c.props.children === 'Refresh'))!;
+    (refresh.props.onClick as () => void)();
+    await flushMicrotasks();
+    const failed = harness.render().elements;
+    expect(failed.some((el) => el.type === ModernSwitch)).toBe(false);
+    expect(failed.some((el) => el.props.children === 'probe failed')).toBe(true);
+  });
 });
