@@ -7,6 +7,7 @@
  */
 import { useEffect } from 'react';
 import type { ConnectionRuntimeMode } from '../types/product';
+import { registerPreReleaseFlushHandler } from '../utils/experienceContinuity';
 import { isTauriDesktopHost } from '../utils/tauriHostBridge';
 import { hasAndroidNotificationBridge } from './notificationsBridge';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from './productApiClient';
@@ -69,10 +70,10 @@ export function useDesktopActivityReporter(connectionMode: ConnectionRuntimeMode
       void reportDesktopActivitySignal({ active: true, clientId, focused: true, visible: true });
     };
 
-    const sendInactive = (keepalive = false): void => {
+    const sendInactive = async (keepalive = false): Promise<void> => {
       if (!reportedActive) return;
       reportedActive = false;
-      void reportDesktopActivitySignal({
+      await reportDesktopActivitySignal({
         active: false,
         clientId,
         focused: false,
@@ -82,16 +83,21 @@ export function useDesktopActivityReporter(connectionMode: ConnectionRuntimeMode
     };
 
     const onFocus = (): void => sendActive(true);
-    const onBlur = (): void => sendInactive(false);
+    const onBlur = (): void => {
+      void sendInactive(false);
+    };
     const onVisibilityChange = (): void => {
       if (isFocusedVisible()) sendActive(true);
-      else sendInactive(false);
+      else void sendInactive(false);
     };
     const onInteraction = (): void => sendActive(false);
-    const onPageHide = (): void => sendInactive(true);
+    const onPageHide = (): void => {
+      void sendInactive(true);
+    };
 
     if (isFocusedVisible()) sendActive(true);
 
+    const unregisterPreRelease = registerPreReleaseFlushHandler(() => sendInactive(true));
     window.addEventListener('focus', onFocus);
     window.addEventListener('blur', onBlur);
     window.addEventListener('pagehide', onPageHide);
@@ -101,6 +107,7 @@ export function useDesktopActivityReporter(connectionMode: ConnectionRuntimeMode
     document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
+      unregisterPreRelease();
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('pagehide', onPageHide);
@@ -108,7 +115,7 @@ export function useDesktopActivityReporter(connectionMode: ConnectionRuntimeMode
       window.removeEventListener('keydown', onInteraction);
       window.removeEventListener('wheel', onInteraction);
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      sendInactive(true);
+      void sendInactive(true);
     };
   }, [connectionMode]);
 }

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Windows 桌面端关闭到系统托盘后 90 秒内仍被服务端视为桌面活跃并抑制移动端推送通知的问题（`apps/web/src/state/useDesktopActivityReporter.ts`）：将 `sendInactive` 改为返回 `Promise<void>` 并在 `server-hub` 非 Android 桌面端注册至 `registerPreReleaseFlushHandler`（保留 `keepalive: true`、`reportedActive` 幂等去重与 `useEffect` 卸载反注册），确保 `runPreReleaseFlush(180)` 在 WebView2 销毁前等待非活跃状态上报完成，补充前端与服务端路由回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
