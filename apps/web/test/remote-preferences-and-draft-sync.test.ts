@@ -25,7 +25,7 @@ import {
   syncSessionChoice,
 } from '../src/state/remoteSessionPreferences';
 import { DEFAULT_UI_PREFS } from '../src/state/uiPreferences';
-import { computeRemoteEndpointScope } from '../src/state/useAgentHubEndpoint';
+import { computeRemoteEndpointScope, resetRemoteConnectionCaches } from '../src/state/useAgentHubEndpoint';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import { readRemoteChoice } from '../src/state/useRemoteComposerPreferences';
 import {
@@ -570,5 +570,71 @@ describe('Shared draft sync (#94) — scoped isolation, single-POST writes & 404
     unsub();
     setDraftEndpointCapability(endpoint, 'unsupported');
     expect(listener).toHaveBeenCalledTimes(2);
+  });
+
+  it('clears unsupported draft capability on resetRemoteConnectionCaches() so upgraded gateways resume sync on reconnect', async () => {
+    vi.useFakeTimers();
+    const endpoint = 'https://upgraded-gw.example.com';
+    const path = '/sessions/pc/hub-reconnect/queue';
+    const scope = { endpoint, account: 'user:alice', explicitAccount: true };
+    const storageKey = buildDraftStorageKey(path, scope);
+    let serverUpgraded = false;
+    let text = 'draft before upgrade';
+    let lastStatus: SharedDraftStatus = 'idle';
+    let serverDraft: SharedDraftSnapshot = { revision: 0, text: '' };
+    const calls: object[] = [];
+
+    const requestFn = async (_p: string, body: object): Promise<SharedDraftSnapshot> => {
+      calls.push(body);
+      if (!serverUpgraded) {
+        throw Object.assign(new Error('HTTP_404'), { status: 404, code: 'HTTP_404' });
+      }
+      const req = body as { action: string; text?: string; revision?: number };
+      if (req.action === 'draft') return { ...serverDraft };
+      serverDraft = { revision: serverDraft.revision + 1, text: req.text ?? '' };
+      return { ...serverDraft };
+    };
+
+    const legacyEngine = createSharedDraftSync({
+      path,
+      storageKey,
+      endpoint,
+      getText: () => text,
+      setText: (v) => { text = v; },
+      onConflict: () => {},
+      onStatus: (s) => { lastStatus = s; },
+      requestFn,
+    });
+    legacyEngine.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getDraftEndpointCapability(endpoint)).toBe('unsupported');
+    expect(lastStatus).toBe('unsupported');
+    legacyEngine.stop();
+
+    // Gateway upgrades and client reconnects via resetConnection() -> resetRemoteConnectionCaches()
+    serverUpgraded = true;
+    resetRemoteConnectionCaches();
+    expect(getDraftEndpointCapability(endpoint)).toBe('unknown');
+
+    calls.length = 0;
+    const reconnectedEngine = createSharedDraftSync({
+      path,
+      storageKey,
+      endpoint,
+      getText: () => text,
+      setText: (v) => { text = v; },
+      onConflict: () => {},
+      onStatus: (s) => { lastStatus = s; },
+      requestFn,
+    });
+    reconnectedEngine.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getDraftEndpointCapability(endpoint)).toBe('supported');
+    expect(lastStatus).toBe('synced');
+    expect(calls).toEqual([
+      { action: 'draft' },
+      { action: 'save_draft', text: 'draft before upgrade', revision: 0 },
+    ]);
+    reconnectedEngine.stop();
   });
 });
