@@ -242,14 +242,14 @@ describe('LocalMcpImportDialog & SettingsLocalMcpPanel Import Flow', () => {
     const fetchLocalMcpStatus = vi.fn(async (): Promise<LocalMcpStatusResponse> => ({
       ok: true,
       servers: [],
-      configPaths: { global: '/home/tanner/.Osmat/mcp.json', workspace: '/repo/app/.Osmat/mcp.json' },
+      configPaths: { global: '/home/example/.Osmat/mcp.json', workspace: '/repo/app/.Osmat/mcp.json' },
       configErrors: [],
       checkedAt: '2026-12-25T00:00:00.000Z',
     }));
     const fetchLocalMcpConfig = vi.fn(async (scope: LocalMcpScope): Promise<LocalMcpConfigResponse> => ({
       ok: true,
       scope,
-      path: scope === 'global' ? '/home/tanner/.Osmat/mcp.json' : '/repo/app/.Osmat/mcp.json',
+      path: scope === 'global' ? '/home/example/.Osmat/mcp.json' : '/repo/app/.Osmat/mcp.json',
       exists: true,
       content: initialJson,
       valid: true,
@@ -257,7 +257,7 @@ describe('LocalMcpImportDialog & SettingsLocalMcpPanel Import Flow', () => {
     const importLocalMcpServers = vi.fn(async (): Promise<LocalMcpImportResponse> => ({
       ok: true,
       scope: 'global',
-      path: '/home/tanner/.Osmat/mcp.json',
+      path: '/home/example/.Osmat/mcp.json',
       saved: true,
       imported: ['filesystem'],
       overwritten: [],

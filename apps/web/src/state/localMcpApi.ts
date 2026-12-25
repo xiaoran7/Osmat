@@ -82,68 +82,6 @@ export interface LocalMcpReconnectResponse {
   message?: string;
 }
 
-export type LocalMcpConflictAction = 'skip' | 'overwrite';
-
-export interface LocalMcpDiscoveredSourceSummary {
-  sourceId: string;
-  sourceLabel: string;
-  found: boolean;
-  serverCount: number;
-  skippedMalformed?: boolean;
-}
-
-export interface LocalMcpDiscoveredCandidate {
-  sourceId: string;
-  sourceLabel: string;
-  name: string;
-  transport: 'stdio' | 'http';
-  command?: string;
-  args?: string[];
-  cwd?: string;
-  url?: string;
-  envKeys: string[];
-  headerKeys: string[];
-  disabled: boolean;
-  conflict: {
-    global: boolean;
-    workspace: boolean;
-  };
-}
-
-export interface LocalMcpDiscoverResponse {
-  ok: boolean;
-  sources: LocalMcpDiscoveredSourceSummary[];
-  candidates: LocalMcpDiscoveredCandidate[];
-  checkedAt: string;
-  error?: string;
-  message?: string;
-  messageZh?: string;
-}
-
-export interface LocalMcpImportSelection {
-  sourceId: string;
-  serverName: string;
-  conflictAction?: LocalMcpConflictAction;
-}
-
-export interface LocalMcpImportResponse {
-  ok: boolean;
-  scope?: LocalMcpScope;
-  path?: string;
-  saved?: boolean;
-  imported?: string[];
-  overwritten?: string[];
-  skipped?: string[];
-  content?: string;
-  servers?: LocalMcpServerStatus[];
-  configPaths?: { global: string; workspace: string | null };
-  configErrors?: LocalMcpConfigError[];
-  checkedAt?: string;
-  error?: string;
-  message?: string;
-  messageZh?: string;
-}
-
 export interface LocalMcpClientValidationResult {
   ok: boolean;
   code?: string;
@@ -475,6 +413,68 @@ export async function saveLocalMcpConfig(
     line: typeof res.data?.line === 'number' ? res.data.line : undefined,
     column: typeof res.data?.column === 'number' ? res.data.column : undefined,
   };
+}
+
+export type LocalMcpConflictAction = 'skip' | 'overwrite';
+
+export interface LocalMcpDiscoveredSourceSummary {
+  sourceId: string;
+  sourceLabel: string;
+  found: boolean;
+  serverCount: number;
+  skippedMalformed?: boolean;
+}
+
+export interface LocalMcpDiscoveredCandidate {
+  sourceId: string;
+  sourceLabel: string;
+  name: string;
+  transport: 'stdio' | 'http';
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  url?: string;
+  envKeys: string[];
+  headerKeys: string[];
+  disabled: boolean;
+  conflict: {
+    global: boolean;
+    workspace: boolean;
+  };
+}
+
+export interface LocalMcpDiscoverResponse {
+  ok: boolean;
+  sources: LocalMcpDiscoveredSourceSummary[];
+  candidates: LocalMcpDiscoveredCandidate[];
+  checkedAt: string;
+  error?: string;
+  message?: string;
+  messageZh?: string;
+}
+
+export interface LocalMcpImportSelection {
+  sourceId: string;
+  serverName: string;
+  conflictAction?: LocalMcpConflictAction;
+}
+
+export interface LocalMcpImportResponse {
+  ok: boolean;
+  scope?: LocalMcpScope;
+  path?: string;
+  saved?: boolean;
+  imported?: string[];
+  overwritten?: string[];
+  skipped?: string[];
+  content?: string;
+  servers?: LocalMcpServerStatus[];
+  configPaths?: { global: string; workspace: string | null };
+  configErrors?: LocalMcpConfigError[];
+  checkedAt?: string;
+  error?: string;
+  message?: string;
+  messageZh?: string;
 }
 
 export async function discoverLocalMcpConfigs(

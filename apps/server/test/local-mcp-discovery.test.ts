@@ -39,26 +39,26 @@ afterEach(async () => {
 describe('buildLocalMcpSourceDescriptors', () => {
   it('resolves all 10 config paths across macOS, Windows, and Linux', () => {
     const darwin = buildLocalMcpSourceDescriptors({
-      homeDir: '/Users/tanner',
+      homeDir: '/Users/example',
       env: {},
       platform: 'darwin',
     });
     expect(darwin).toHaveLength(10);
     const darwinById = new Map(darwin.map((d) => [d.id, d.path]));
-    expect(darwinById.get('claude-desktop')).toBe('/Users/tanner/Library/Application Support/Claude/claude_desktop_config.json');
-    expect(darwinById.get('vscode')).toBe('/Users/tanner/Library/Application Support/Code/User/mcp.json');
-    expect(darwinById.get('claude-code-user')).toBe('/Users/tanner/.claude.json');
-    expect(darwinById.get('claude-code-mcp')).toBe('/Users/tanner/.claude/mcp.json');
-    expect(darwinById.get('cursor')).toBe('/Users/tanner/.cursor/mcp.json');
-    expect(darwinById.get('windsurf')).toBe('/Users/tanner/.codeium/windsurf/mcp_config.json');
-    expect(darwinById.get('gemini-cli')).toBe('/Users/tanner/.gemini/settings.json');
-    expect(darwinById.get('codex')).toBe('/Users/tanner/.codex/config.toml');
-    expect(darwinById.get('opencode')).toBe('/Users/tanner/.config/opencode/opencode.json');
-    expect(darwinById.get('qwen-code')).toBe('/Users/tanner/.qwen/settings.json');
+    expect(darwinById.get('claude-desktop')).toBe('/Users/example/Library/Application Support/Claude/claude_desktop_config.json');
+    expect(darwinById.get('vscode')).toBe('/Users/example/Library/Application Support/Code/User/mcp.json');
+    expect(darwinById.get('claude-code-user')).toBe('/Users/example/.claude.json');
+    expect(darwinById.get('claude-code-mcp')).toBe('/Users/example/.claude/mcp.json');
+    expect(darwinById.get('cursor')).toBe('/Users/example/.cursor/mcp.json');
+    expect(darwinById.get('windsurf')).toBe('/Users/example/.codeium/windsurf/mcp_config.json');
+    expect(darwinById.get('gemini-cli')).toBe('/Users/example/.gemini/settings.json');
+    expect(darwinById.get('codex')).toBe('/Users/example/.codex/config.toml');
+    expect(darwinById.get('opencode')).toBe('/Users/example/.config/opencode/opencode.json');
+    expect(darwinById.get('qwen-code')).toBe('/Users/example/.qwen/settings.json');
 
     const win = buildLocalMcpSourceDescriptors({
-      homeDir: 'C:\\Users\\tanner',
-      env: { APPDATA: 'C:\\Users\\tanner\\AppData\\Roaming' },
+      homeDir: 'C:\\Users\\example',
+      env: { APPDATA: 'C:\\Users\\example\\AppData\\Roaming' },
       platform: 'win32',
     });
     const winById = new Map(win.map((d) => [d.id, d.path]));
@@ -68,15 +68,15 @@ describe('buildLocalMcpSourceDescriptors', () => {
     expect(winById.get('vscode')).toContain('mcp.json');
 
     const linux = buildLocalMcpSourceDescriptors({
-      homeDir: '/home/tanner',
-      env: { XDG_CONFIG_HOME: '/home/tanner/.xdg', CODEX_HOME: '/home/tanner/.custom-codex' },
+      homeDir: '/home/example',
+      env: { XDG_CONFIG_HOME: '/home/example/.xdg', CODEX_HOME: '/home/example/.custom-codex' },
       platform: 'linux',
     });
     const linuxById = new Map(linux.map((d) => [d.id, d.path]));
-    expect(linuxById.get('claude-desktop')).toBe('/home/tanner/.xdg/Claude/claude_desktop_config.json');
-    expect(linuxById.get('vscode')).toBe('/home/tanner/.xdg/Code/User/mcp.json');
-    expect(linuxById.get('opencode')).toBe('/home/tanner/.xdg/opencode/opencode.json');
-    expect(linuxById.get('codex')).toBe('/home/tanner/.custom-codex/config.toml');
+    expect(linuxById.get('claude-desktop')).toBe('/home/example/.xdg/Claude/claude_desktop_config.json');
+    expect(linuxById.get('vscode')).toBe('/home/example/.xdg/Code/User/mcp.json');
+    expect(linuxById.get('opencode')).toBe('/home/example/.xdg/opencode/opencode.json');
+    expect(linuxById.get('codex')).toBe('/home/example/.custom-codex/config.toml');
   });
 });
 
