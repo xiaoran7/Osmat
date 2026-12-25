@@ -258,6 +258,22 @@ describe('ComposerContextRing fold/compaction math and usage separation', () => 
     expect(afterFold.segments.find((s) => s.id === 'tools')!.tokens).toBe(20);
     expect(afterFold.segments.find((s) => s.id === 'messages')!.tokens).toBe(200);
 
+    // When foldOnly lacks a valid tokensAfter, metering stays anchored at C1 and deducts post-C1 fold savings from compactedBaseTokens
+    const foldWithoutTokensAfterEntries: SessionTreeEntry[] = [
+      ...chainedEntries.slice(0, -1),
+      {
+        ...chainedEntries.at(-1)!,
+        compaction: { ...foldOnlyCompaction, tokensAfter: 0 },
+      },
+    ];
+    const afterFoldFallback = computeContextUsageBreakdown(makeStore({
+      compiledPrompt,
+      activeSession: { sessionId: 'sess-full-fold-fallback', title: 'Full->Fold(0)', entries: foldWithoutTokensAfterEntries, activeLeafId: 'c_fold', todos: [] } as never,
+    }), '');
+    expect(afterFoldFallback.usedTokens).toBe(2220);
+    expect(afterFoldFallback.segments.find((s) => s.id === 'tools')!.tokens).toBe(20);
+    expect(afterFoldFallback.segments.find((s) => s.id === 'messages')!.tokens).toBe(200);
+
     // Entries appended between full and foldOnly, and after foldOnly, are counted accurately without double counting
     const withIntermediateAndTrailing: SessionTreeEntry[] = [
       ...fullEntries,
