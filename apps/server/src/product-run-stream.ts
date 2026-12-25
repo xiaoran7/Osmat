@@ -101,7 +101,7 @@ export function dispatchRunOutcomeFcmPush(
     .sendNotification({
       title: `Osmat · ${params.sessionTitle || '任务'} 执行异常`,
       body: params.errMsg.slice(0, 200) || '本轮任务执行失败，请打开 Osmat 查看。',
-      type: 'alert',
+      type: 'error',
       sessionId: params.sessionId,
       runId: params.runId,
       suppressWhenPcActive,

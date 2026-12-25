@@ -60,9 +60,12 @@ class EmbeddedTermuxBootstrap(
     val expectedArchiveName: String = "bootstrap-$abiName.zip"
 
     internal var directoryRenamer: (File, File) -> Boolean = File::renameTo
+    internal var secondStageRunner: ((File, File, Map<String, String>) -> String?)? = null
 
     private val installLock = Any()
     private val installingFlag = AtomicBoolean(false)
+    private val freshInstallInProgress = AtomicBoolean(false)
+    private val secondStageInProgress = AtomicBoolean(false)
 
     @Volatile
     private var lastErrorMessage: String? = null
@@ -110,7 +113,9 @@ class EmbeddedTermuxBootstrap(
 
     fun status(): BootstrapStatus {
         val shell = resolveShellBinary()
-        if (shell != null) {
+        val freshInstallActive = freshInstallInProgress.get()
+        val pendingSecondStage = shell != null && hasPendingSecondStage()
+        if (shell != null && !freshInstallActive && !pendingSecondStage) {
             return BootstrapStatus(
                 ready = true,
                 state = STATE_READY,
@@ -123,8 +128,8 @@ class EmbeddedTermuxBootstrap(
             )
         }
         val state = when {
-            installingFlag.get() -> STATE_INSTALLING
-            !hasBundledArchive() -> STATE_ARCHIVE_MISSING
+            freshInstallActive || installingFlag.get() || secondStageInProgress.get() -> STATE_INSTALLING
+            shell == null && !hasBundledArchive() -> STATE_ARCHIVE_MISSING
             !lastErrorMessage.isNullOrBlank() -> STATE_FAILED
             else -> STATE_NOT_EXTRACTED
         }
@@ -211,6 +216,7 @@ class EmbeddedTermuxBootstrap(
             null
         }
 
+        freshInstallInProgress.set(true)
         try {
             if (stagingDir.exists()) stagingDir.deleteRecursively()
             if (backupDir.exists()) backupDir.deleteRecursively()
@@ -310,18 +316,19 @@ class EmbeddedTermuxBootstrap(
                 runCatching { stagingDir.deleteRecursively() }
                 lastErrorMessage =
                     "Extracted $expectedArchiveName ($abiName) into ${prefixDir.absolutePath} without an executable bin/bash or bin/sh."
-                return@synchronized status()
+            } else {
+                swapStagingIntoPrefix()
+                ensureHomeAndTmp()
+                lastErrorMessage = runSecondStageIfPresent()
             }
-            swapStagingIntoPrefix()
-            ensureHomeAndTmp()
-            runSecondStageIfPresent()
-            lastErrorMessage = null
         } catch (e: Exception) {
             if (!prefixDir.exists() && backupDir.exists()) {
                 runCatching { directoryRenamer(backupDir, prefixDir) }
             }
             runCatching { stagingDir.deleteRecursively() }
             lastErrorMessage = "Termux bootstrap extraction failed: ${e.message ?: e::class.java.simpleName}"
+        } finally {
+            freshInstallInProgress.set(false)
         }
         return@synchronized status()
     }
@@ -351,11 +358,21 @@ class EmbeddedTermuxBootstrap(
 
     private fun prepareInstalledPrefix(): BootstrapStatus {
         ensureHomeAndTmp()
-        lastErrorMessage = try {
+        val scriptError = try {
             repairPackageScripts(prefixDir)
             null
         } catch (e: IOException) {
             "Termux package script update failed: ${e.message}"
+        }
+        if (scriptError != null) {
+            lastErrorMessage = scriptError
+            return status()
+        }
+        secondStageInProgress.set(true)
+        try {
+            lastErrorMessage = runSecondStageIfPresent()
+        } finally {
+            secondStageInProgress.set(false)
         }
         return status()
     }
@@ -418,27 +435,66 @@ class EmbeddedTermuxBootstrap(
         return env
     }
 
-    private fun runSecondStageIfPresent() {
-        val secondStage = File(prefixDir, "etc/termux/termux-bootstrap/second-stage/termux-bootstrap-second-stage.sh")
-        val lockFile = File(prefixDir, "etc/termux/termux-bootstrap/second-stage/termux-bootstrap-second-stage.sh.lock")
-        if (!secondStage.isFile || lockFile.exists()) return
-        if (File.separatorChar != '/' || !File("/system/bin/sh").exists()) return
+    private fun isSecondStageHostSupported(): Boolean =
+        secondStageRunner != null || (File.separatorChar == '/' && File("/system/bin/sh").exists())
+
+    private fun hasPendingSecondStage(root: File = prefixDir): Boolean =
+        isSecondStageHostSupported() &&
+            File(root, SECOND_STAGE_REL_PATH).isFile &&
+            !File(root, SECOND_STAGE_LOCK_REL_PATH).exists()
+
+    private fun runSecondStageIfPresent(): String? {
+        val secondStage = File(prefixDir, SECOND_STAGE_REL_PATH)
+        val lockFile = File(prefixDir, SECOND_STAGE_LOCK_REL_PATH)
+        if (!secondStage.isFile || lockFile.exists()) return null
+        if (!isSecondStageHostSupported()) return null
         applyExecutablePermissions(secondStage)
-        val bash = resolveShellBinary() ?: return
-        runCatching {
-            val pb = ProcessBuilder(bash.absolutePath, secondStage.absolutePath)
-            pb.directory(homeDir)
-            pb.redirectErrorStream(true)
-            val devNull = File("/dev/null")
-            if (devNull.exists()) pb.redirectOutput(devNull)
-            pb.environment().putAll(buildEnvironment())
-            val proc = pb.start()
-            if (!devNull.exists()) {
-                runCatching { proc.inputStream.use { it.readBytes() } }
+        val bash = resolveShellBinary()
+            ?: return "Termux second-stage setup failed: executable bash/sh not found in ${prefixDir.absolutePath}."
+        val env = buildEnvironment()
+        val runner = secondStageRunner
+        val runnerError = if (runner != null) {
+            try {
+                runner(bash, secondStage, env)
+            } catch (e: Exception) {
+                "Termux second-stage setup failed: ${e.message ?: e::class.java.simpleName}"
             }
-            val finished = proc.waitFor(90, java.util.concurrent.TimeUnit.SECONDS)
-            if (!finished) proc.destroyForcibly()
+        } else {
+            runSecondStageProcess(bash, secondStage, env)
         }
+        if (runnerError != null) return runnerError
+        if (!lockFile.exists()) {
+            return "Termux second-stage setup exited without creating ${lockFile.name}."
+        }
+        return null
+    }
+
+    internal fun runSecondStageProcess(
+        bash: File,
+        secondStage: File,
+        env: Map<String, String>,
+        timeoutSeconds: Long = SECOND_STAGE_TIMEOUT_SECONDS,
+    ): String? = try {
+        val pb = ProcessBuilder(bash.absolutePath, secondStage.absolutePath)
+        pb.directory(homeDir)
+        pb.redirectErrorStream(true)
+        val devNull = File("/dev/null")
+        if (devNull.exists()) pb.redirectOutput(devNull)
+        pb.environment().putAll(env)
+        val proc = pb.start()
+        if (!devNull.exists()) {
+            runCatching { proc.inputStream.use { it.readBytes() } }
+        }
+        val finished = proc.waitFor(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)
+        if (!finished) {
+            proc.destroyForcibly()
+            "Termux second-stage setup timed out after ${timeoutSeconds}s."
+        } else {
+            val exitCode = proc.exitValue()
+            if (exitCode != 0) "Termux second-stage setup failed with exit code $exitCode." else null
+        }
+    } catch (e: Exception) {
+        "Termux second-stage setup failed: ${e.message ?: e::class.java.simpleName}"
     }
 
     private fun ensureHomeAndTmp() {
@@ -460,7 +516,7 @@ class EmbeddedTermuxBootstrap(
             relPath.startsWith("lib/apt/apt-helper") ||
             relPath.startsWith("lib/apt/methods/") ||
             relPath.startsWith("lib/node_modules/.bin/") ||
-            relPath == "etc/termux/termux-bootstrap/second-stage/termux-bootstrap-second-stage.sh" ||
+            relPath == SECOND_STAGE_REL_PATH ||
             (relPath.startsWith("var/lib/dpkg/info/") &&
                 (relPath.endsWith(".postinst") || relPath.endsWith(".preinst") ||
                     relPath.endsWith(".prerm") || relPath.endsWith(".postrm")))
@@ -514,6 +570,9 @@ class EmbeddedTermuxBootstrap(
         const val STATE_ARCHIVE_MISSING = "BOOTSTRAP_ARCHIVE_MISSING"
         const val STATE_FAILED = "FAILED"
 
+        private const val SECOND_STAGE_REL_PATH = "etc/termux/termux-bootstrap/second-stage/termux-bootstrap-second-stage.sh"
+        private const val SECOND_STAGE_LOCK_REL_PATH = "$SECOND_STAGE_REL_PATH.lock"
+        private const val SECOND_STAGE_TIMEOUT_SECONDS = 90L
         private const val STOCK_TERMUX_USR_PREFIX = "/data/data/com.termux/files/usr/"
         private const val STOCK_TERMUX_CACHE_PREFIX = "/data/data/com.termux/cache/"
         private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")

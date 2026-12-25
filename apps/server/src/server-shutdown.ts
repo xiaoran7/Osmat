@@ -1,10 +1,3 @@
-/**
- * Osmat Server Shutdown Teardown (`server-shutdown.ts`).
- * Settles sidecar/background/MCP cleanups and store flushes via `Promise.allSettled`,
- * isolates close hooks so every handle closes even on flush failure, and rethrows
- * the first error in deterministic precedence order.
- * Author: Tanner
- */
 import type { Server } from 'node:http';
 import { stopAllBackgroundProcesses } from './bg-process-manager.js';
 import { disposeLocalMcpPool } from './mcp-client.js';

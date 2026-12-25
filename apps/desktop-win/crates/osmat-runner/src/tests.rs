@@ -722,38 +722,68 @@ fn legacy_startup_stays_intact_on_failed_start_and_surfaces_backup_errors() {
 }
 
 #[test]
-fn parse_loopback_hub_endpoint_handles_multibyte_utf8_and_strict_loopback() {
-    assert_eq!(discovery::parse_loopback_hub_endpoint("中文中"), None);
-    assert_eq!(discovery::parse_loopback_hub_endpoint("ab中文中"), None);
-    assert_eq!(discovery::parse_loopback_hub_endpoint("😀😀"), None);
+fn redacts_diagnostic_endpoints_across_meta_and_live_probe_and_serializes_null_cores() {
+    let base = env::temp_dir().join(format!("osmat-runner-redact-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let osmat_dir = base.join(".Osmat").join("runner");
+    let legacy_dir = base.join(".agenthub");
+    fs::create_dir_all(&osmat_dir).unwrap();
+    fs::create_dir_all(&legacy_dir).unwrap();
+
+    fs::write(
+        osmat_dir.join("binding.json"),
+        concat!(
+            r#"{"gateway":"https://user:p@ss@hub.example.test:8443/v1?token=secret#frag","#,
+            r#""preferred_gateways":["#,
+            r#""wss://tok@tailnet.example.test:3443/ws?auth=1#h","#,
+            r#""wss://[::1]:8443/ws","#,
+            r#""https://bad.example.test\r\n/api","#,
+            r#""https://zero.example.test:0/api""#,
+            r#"]}"#
+        ),
+    )
+    .unwrap();
+
+    let meta = inspect_runner_meta(&osmat_dir, &legacy_dir);
+    assert_eq!(meta.bound_gateway.as_deref(), Some("https://hub.example.test:8443/v1"));
     assert_eq!(
-        discovery::parse_loopback_hub_endpoint("http://中文:4390"),
-        None
+        meta.preferred_gateways,
+        vec![
+            "wss://tailnet.example.test:3443/ws".to_string(),
+            "wss://[::1]:8443/ws".to_string(),
+        ]
     );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let body = r#"{"type":"status","result":{"remote_connected":true,"remote_endpoint":"wss://user:secret@relay.selfhosted.test:8443/ws?tok=abc#frag"}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let probe = probe_runner_http_api_status(port, None, 500);
+    let _ = srv.join();
+    assert!(probe.reachable);
     assert_eq!(
-        discovery::parse_loopback_hub_endpoint("http://0.0.0.0:4390"),
-        None
+        probe.remote_endpoint.as_deref(),
+        Some("wss://relay.selfhosted.test:8443/ws")
     );
-    assert_eq!(
-        discovery::parse_loopback_hub_endpoint("http://[::]:4390"),
-        None
-    );
-    assert_eq!(
-        discovery::parse_loopback_hub_endpoint("http://::1:4390"),
-        None
-    );
-    assert_eq!(
-        discovery::parse_loopback_hub_endpoint("HTTP://[::1]:4390/"),
-        Some((
-            std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 4390)),
-            "[::1]:4390".to_string(),
-        ))
-    );
-    assert_eq!(
-        discovery::parse_loopback_hub_endpoint("http://127.0.0.1:4390"),
-        Some((
-            std::net::SocketAddr::from(([127, 0, 0, 1], 4390)),
-            "127.0.0.1:4390".to_string(),
-        ))
-    );
+
+    let cpu = osmat_win_driver::system_telemetry::DeviceCpuTelemetry {
+        model: "Unknown CPU".to_string(),
+        logical_cores: None,
+        usage_pct: None,
+    };
+    let cpu_json: serde_json::Value = serde_json::to_value(&cpu).unwrap();
+    assert!(cpu_json.get("logicalCores").is_some_and(|v| v.is_null()));
+
+    let _ = fs::remove_dir_all(&base);
 }

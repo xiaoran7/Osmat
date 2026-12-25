@@ -63,22 +63,22 @@ describe('hub-lifecycle helpers', () => {
   it('compares CLI entry paths case-insensitively on win32 and case-sensitively on POSIX', () => {
     expect(
       isMatchingEntryPath(
-        'c:\\Users\\Tanner\\Osmat\\apps\\server\\dist\\index.js',
-        'C:\\Users\\tanner\\Osmat\\apps\\server\\dist\\INDEX.JS',
+        'c:\\Users\\example\\Osmat\\apps\\server\\dist\\index.js',
+        'C:\\Users\\Example\\Osmat\\apps\\server\\dist\\INDEX.JS',
         'win32',
       ),
     ).toBe(true);
     expect(
       isMatchingEntryPath(
-        'c:/Users/Tanner/Osmat/apps/server/dist/index.js',
-        'C:\\Users\\Tanner\\Osmat\\apps\\server\\dist\\index.js',
+        'c:/Users/example/Osmat/apps/server/dist/index.js',
+        'C:\\Users\\example\\Osmat\\apps\\server\\dist\\index.js',
         'win32',
       ),
     ).toBe(true);
     expect(
       isMatchingEntryPath(
-        'c:\\Users\\Tanner\\Osmat\\apps\\server\\dist\\other.js',
-        'C:\\Users\\Tanner\\Osmat\\apps\\server\\dist\\index.js',
+        'c:\\Users\\example\\Osmat\\apps\\server\\dist\\other.js',
+        'C:\\Users\\example\\Osmat\\apps\\server\\dist\\index.js',
         'win32',
       ),
     ).toBe(false);
