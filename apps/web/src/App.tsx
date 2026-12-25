@@ -745,7 +745,7 @@ export function App() {
 
       {shortcutsModalOpen ? (
         <LazyStageSlot scope="keyboard-shortcuts" locale={prefs.locale} fallbackVariant="modal" onDismiss={() => setShortcutsModalOpen(false)}>
-          <KeyboardShortcutsModal open={shortcutsModalOpen} onClose={() => setShortcutsModalOpen(false)} />
+          <KeyboardShortcutsModal open={shortcutsModalOpen} onClose={() => setShortcutsModalOpen(false)} dovetEnabled={dovetPlugin.config.enabled} hasLocalChat={Boolean(localChatId)} />
         </LazyStageSlot>
       ) : null}
 

@@ -18,12 +18,16 @@ export interface KeyboardShortcutsModalProps {
   open: boolean;
   onClose: () => void;
   platform?: ShortcutPlatform;
+  dovetEnabled?: boolean;
+  hasLocalChat?: boolean;
 }
 
 export function KeyboardShortcutsModal({
   open,
   onClose,
   platform,
+  dovetEnabled = true,
+  hasLocalChat = true,
 }: KeyboardShortcutsModalProps) {
   const { locale, t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -37,8 +41,8 @@ export function KeyboardShortcutsModal({
     [platform],
   );
   const filteredGroups = useMemo(
-    () => filterShortcutGroups(query),
-    [query],
+    () => filterShortcutGroups(query, { dovetEnabled, hasLocalChat }),
+    [query, dovetEnabled, hasLocalChat],
   );
 
   useEffect(() => {

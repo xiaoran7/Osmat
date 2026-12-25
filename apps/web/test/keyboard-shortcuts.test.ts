@@ -285,6 +285,27 @@ describe('Keyboard shortcuts registry & platform formatting', () => {
 
     expect(filterShortcutGroups('nonexistent-shortcut-xyz')).toEqual([]);
   });
+
+  it('filters out unavailable mode shortcuts when dovetEnabled or hasLocalChat is false', () => {
+    const allIds = filterShortcutGroups('').flatMap((g) => g.entries).map((e) => e.id);
+    expect(allIds).toContain('nav-open-dovet');
+    expect(allIds).toContain('chat-find');
+
+    const noDovetIds = filterShortcutGroups('', { dovetEnabled: false }).flatMap((g) => g.entries).map((e) => e.id);
+    expect(noDovetIds).not.toContain('nav-open-dovet');
+    expect(noDovetIds).toContain('nav-sidebar-search');
+    expect(noDovetIds).toContain('chat-find');
+    expect(filterShortcutGroups('dovet', { dovetEnabled: false })).toEqual([]);
+
+    const noLocalChatIds = filterShortcutGroups('', { hasLocalChat: false }).flatMap((g) => g.entries).map((e) => e.id);
+    expect(noLocalChatIds).toContain('nav-open-dovet');
+    expect(noLocalChatIds).not.toContain('chat-find');
+    expect(filterShortcutGroups('Ctrl+F', { hasLocalChat: false })).toEqual([]);
+
+    const neitherIds = filterShortcutGroups('', { dovetEnabled: false, hasLocalChat: false }).flatMap((g) => g.entries).map((e) => e.id);
+    expect(neitherIds).not.toContain('nav-open-dovet');
+    expect(neitherIds).not.toContain('chat-find');
+  });
 });
 
 describe('Ctrl/Cmd+/ global shortcut guard and priority', () => {
@@ -499,6 +520,107 @@ describe('KeyboardShortcutsModal & CommandPaletteModal behavior', () => {
       expect(setCommandPaletteOpen).toHaveBeenCalledWith(false);
       expect(onOpenShortcuts).toHaveBeenCalledTimes(1);
     } finally {
+      harness.cleanup();
+    }
+  });
+
+  it('hides unavailable Dovet and Find-in-Chat shortcuts in KeyboardShortcutsModal based on capability props', async () => {
+    const harness = await createReactMockHarness('en');
+    try {
+      const { KeyboardShortcutsModal } = await import('../src/components/KeyboardShortcutsModal');
+      const onClose = vi.fn();
+
+      harness.resetIndices();
+      const fullTree = KeyboardShortcutsModal({ open: true, onClose, platform: 'other' });
+      const fullText = collectText(fullTree);
+      expect(fullText).toContain('Open Dovet transfer stage');
+      expect(fullText).toContain('Find in current conversation');
+
+      harness.resetIndices();
+      const filteredTree = KeyboardShortcutsModal({
+        open: true,
+        onClose,
+        platform: 'other',
+        dovetEnabled: false,
+        hasLocalChat: false,
+      });
+      const filteredText = collectText(filteredTree);
+      expect(filteredText).not.toContain('Open Dovet transfer stage');
+      expect(filteredText).not.toContain('Find in current conversation');
+      expect(filteredText).toContain('Focus sidebar search & all conversations');
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it('renders platform-aware shortcut badges in CommandPaletteModal on macOS vs Windows/Linux', async () => {
+    const harness = await createReactMockHarness('en');
+    const origNavDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const setMockPlatform = (platform: string) => {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: { platform, userAgent: platform },
+      });
+    };
+    try {
+      const { CommandPaletteModal } = await import('../src/components/CommandPaletteAndCheckpoints');
+      const store = {
+        commandPaletteOpen: true,
+        setCommandPaletteOpen: vi.fn(),
+        connectionMode: 'server-hub',
+        hostCapabilities: { platform: 'desktop' },
+        skills: [],
+        checkpoints: [],
+        sessions: [],
+        openContextSidebar: vi.fn(),
+        openWelcome: vi.fn(),
+        setStrengthProfile: vi.fn(),
+        setCheckpointsModalOpen: vi.fn(),
+        refreshBootstrap: vi.fn(),
+        setSettingsOpen: vi.fn(),
+        setFindInChatOpen: vi.fn(),
+        exportSessionMarkdown: vi.fn(),
+        selectSession: vi.fn(),
+        setActivePage: vi.fn(),
+        toggleSkill: vi.fn(),
+      } as unknown as OsmatProductStore;
+
+      const renderBadges = (platform: string) => {
+        setMockPlatform(platform);
+        harness.resetIndices();
+        const tree = CommandPaletteModal({
+          store,
+          localChatId: 'sess-1',
+          themeMode: 'dark',
+          onOpenAgentHubSidebar: vi.fn(),
+          onToggleQuickTheme: vi.fn(),
+          onOpenShortcuts: vi.fn(),
+        });
+        return collectElements(tree)
+          .filter((el) => el.type === 'span' && typeof el.props.className === 'string' && el.props.className.includes('pill'))
+          .map((el) => collectText(el));
+      };
+
+      const macBadges = renderBadges('MacIntel');
+      expect(macBadges).toContain('Option+1');
+      expect(macBadges).toContain('Cmd+I');
+      expect(macBadges).toContain('Cmd+F');
+      expect(macBadges).toContain('Cmd+/');
+      expect(macBadges).not.toContain('Alt+1');
+      expect(macBadges).not.toContain('Ctrl+I');
+      expect(macBadges).not.toContain('Ctrl+F');
+
+      const winBadges = renderBadges('Win32');
+      expect(winBadges).toContain('Alt+1');
+      expect(winBadges).toContain('Ctrl+I');
+      expect(winBadges).toContain('Ctrl+F');
+      expect(winBadges).toContain('Ctrl+/');
+    } finally {
+      if (origNavDescriptor) {
+        Object.defineProperty(globalThis, 'navigator', origNavDescriptor);
+      } else {
+        delete (globalThis as Record<string, unknown>).navigator;
+      }
       harness.cleanup();
     }
   });
