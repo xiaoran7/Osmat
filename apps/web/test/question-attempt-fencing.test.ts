@@ -229,7 +229,7 @@ describe('remote question attempt fencing, command projection, and reset cleanup
     expect(getQuestionDraft(turn2DraftKey)).toBeUndefined();
   });
 
-  it('projects pending, failed, and rejected answerState onto GlobalRemoteQuestion when fences match', () => {
+  it('projects pending, failed, and rejected answerState onto GlobalRemoteQuestion when fences are confirmed', () => {
     const target = { runnerId: 'r1', hubSessionId: 'hub-1' };
     const q = makeQuestion({ hostGeneration: 'g1', turnId: 't2' });
     const qKey = questionKey('r1', q);
@@ -246,6 +246,9 @@ describe('remote question attempt fencing, command projection, and reset cleanup
       online: true,
     };
 
+    rememberQuestionCommandAttempt('cmd-indet', {
+      runnerId: 'r1', hubSessionId: 'hub-1', questionId: 'q-1', hostGeneration: 'g1', turnId: 't2',
+    });
     const pendingCmd: RemoteCommandRecord = {
       command: {
         hub_session_id: 'hub-1',
@@ -258,6 +261,9 @@ describe('remote question attempt fencing, command projection, and reset cleanup
     const projectedPending = mergeGlobalPendingQuestions({ [qKey]: q }, target, [q], new Map(), [pendingCmd], [liveSession]);
     expect(projectedPending[0]?.answerState).toEqual({ status: 'pending', clientCmdId: 'cmd-indet' });
 
+    rememberQuestionCommandAttempt('cmd-rej', {
+      runnerId: 'r1', hubSessionId: 'hub-1', questionId: 'q-1', hostGeneration: 'g1', turnId: 't2',
+    });
     const rejectedCmd = {
       command: {
         hub_session_id: 'hub-1',
@@ -270,6 +276,7 @@ describe('remote question attempt fencing, command projection, and reset cleanup
     const projectedRejected = mergeGlobalPendingQuestions({ [qKey]: q }, target, [q], new Map(), [rejectedCmd], [liveSession]);
     expect(projectedRejected[0]?.answerState).toEqual({ status: 'rejected', clientCmdId: 'cmd-rej', error: 'Invalid option' });
 
+    // Explicit turn_id on command/receipt also confirms fence without a local attempt entry.
     const failedCmd = {
       command: {
         hub_session_id: 'hub-1',
@@ -277,7 +284,7 @@ describe('remote question attempt fencing, command projection, and reset cleanup
         client_cmd_id: 'cmd-fail',
         command: { action: 'answer_question', question_id: 'q-1', answer: 'Yes' },
       },
-      receipt: { status: 'failed', error: 'Transport timeout' },
+      receipt: { status: 'failed', error: 'Transport timeout', result: { turn: { id: 't2' } } },
     } as unknown as RemoteCommandRecord;
     const projectedFailed = mergeGlobalPendingQuestions({ [qKey]: q }, target, [q], new Map(), [failedCmd], [liveSession]);
     expect(projectedFailed[0]?.answerState).toEqual({ status: 'failed', clientCmdId: 'cmd-fail', error: 'Transport timeout' });
@@ -289,6 +296,86 @@ describe('remote question attempt fencing, command projection, and reset cleanup
     } as RemoteCommandRecord;
     const afterStaleGen = mergeGlobalPendingQuestions({ [qKey]: q }, target, [q], new Map(), [staleGenRejected], [liveSession]);
     expect(afterStaleGen[0]?.answerState).toBeUndefined();
+  });
+
+  it('does not project stale turn-less pending, rejected, or failed commands onto a reused questionId after reload/reset', () => {
+    const target = { runnerId: 'r1', hubSessionId: 'hub-1' };
+    const newQ = makeQuestion({ questionId: 'same', hostGeneration: 'g1', turnId: 'new' });
+    const qKey = questionKey('r1', newQ);
+
+    // Simulate reload / connection reset where local attempt map is empty.
+    clearQuestionCommandAttempts();
+
+    const oldPendingNoReceipt = {
+      command: {
+        hub_session_id: 'hub-1',
+        host_generation: 'g1',
+        client_cmd_id: 'old-pending',
+        command: { action: 'answer_question', question_id: 'same', answer: 'Old' },
+      },
+      receipt: null,
+    } as unknown as RemoteCommandRecord;
+    const oldIndeterminate: RemoteCommandRecord = {
+      command: {
+        hub_session_id: 'hub-1',
+        host_generation: 'g1',
+        client_cmd_id: 'old-indet',
+        command: { action: 'answer_question', question_id: 'same', answer: 'Old' },
+      },
+      receipt: { status: 'indeterminate' },
+    };
+    const oldRejected = {
+      command: {
+        hub_session_id: 'hub-1',
+        host_generation: 'g1',
+        client_cmd_id: 'old-rej',
+        command: { action: 'answer_question', question_id: 'same', answer: 'Old' },
+      },
+      receipt: { status: 'rejected', code: 'command_rejected', message: 'Stale rejected' },
+    } as unknown as RemoteCommandRecord;
+    const oldFailed = {
+      command: {
+        hub_session_id: 'hub-1',
+        host_generation: 'g1',
+        client_cmd_id: 'old-fail',
+        command: { action: 'answer_question', question_id: 'same', answer: 'Old' },
+      },
+      receipt: { status: 'failed', error: 'Stale failed' },
+    } as unknown as RemoteCommandRecord;
+    const missingGenWithMatchingTurn = {
+      command: {
+        hub_session_id: 'hub-1',
+        client_cmd_id: 'missing-gen',
+        command: { action: 'answer_question', question_id: 'same', answer: 'Old' },
+      },
+      receipt: { status: 'rejected', result: { turn: { id: 'new' } } },
+    } as unknown as RemoteCommandRecord;
+
+    for (const staleCmd of [oldPendingNoReceipt, oldIndeterminate, oldRejected, oldFailed, missingGenWithMatchingTurn]) {
+      const merged = mergeGlobalPendingQuestions({ [qKey]: newQ }, target, [newQ], new Map(), [staleCmd]);
+      expect(merged).toHaveLength(1);
+      expect(merged[0]?.turnId).toBe('new');
+      expect(merged[0]?.answerState).toBeUndefined();
+    }
+
+    // Confirmed new-turn attempt still projects and is not clobbered by trailing unconfirmed old commands.
+    rememberQuestionCommandAttempt('cmd-new', {
+      runnerId: 'r1', hubSessionId: 'hub-1', questionId: 'same', hostGeneration: 'g1', turnId: 'new',
+    });
+    const confirmedNewRejected = {
+      command: {
+        hub_session_id: 'hub-1',
+        host_generation: 'g1',
+        client_cmd_id: 'cmd-new',
+        command: { action: 'answer_question', question_id: 'same', answer: 'New' },
+      },
+      receipt: { status: 'rejected', message: 'Rejected on new turn' },
+    } as unknown as RemoteCommandRecord;
+    const combined = mergeGlobalPendingQuestions(
+      { [qKey]: newQ }, target, [newQ], new Map(), [oldPendingNoReceipt, confirmedNewRejected, oldIndeterminate],
+    );
+    expect(combined).toHaveLength(1);
+    expect(combined[0]?.answerState).toEqual({ status: 'rejected', clientCmdId: 'cmd-new', error: 'Rejected on new turn' });
   });
 
   it('clears both approval and question command-attempt maps on clearPlatformTenantCaches and resetRemoteConnectionCaches', () => {

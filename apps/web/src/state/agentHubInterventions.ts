@@ -593,11 +593,9 @@ export function mergeGlobalPendingQuestions(
         (receipt?.result?.binding as { host_generation?: string } | undefined)?.host_generation ||
         (receipt?.result as { host_generation?: string } | undefined)?.host_generation;
       const cmdTurn = recorded?.turnId || extractCommandTurnId(command, receipt);
-      if (!sameOptionalFence(cmdGen, current.hostGeneration) || !sameOptionalFence(cmdTurn, current.turnId)) continue;
+      if (!isFenceConfirmed(cmdGen, current.hostGeneration) || !isFenceConfirmed(cmdTurn, current.turnId)) continue;
       if (deliveredQuestionId(receipt?.status, receipt?.result) === action.question_id) {
-        if (isFenceConfirmed(cmdGen, current.hostGeneration) && isFenceConfirmed(cmdTurn, current.turnId)) {
-          merged.delete(key);
-        }
+        merged.delete(key);
       } else {
         const nextStatus: 'pending' | 'failed' | 'rejected' =
           !receipt || receipt.status === 'indeterminate' || receipt.status === 'accepted'
