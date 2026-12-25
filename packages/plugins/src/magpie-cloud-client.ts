@@ -30,6 +30,7 @@ import {
   describeFetchError,
   fetchWithIdempotentRetry,
   redactSecretsInErrorText,
+  redactSecretsInValue,
   sanitizeUrlForError,
 } from './http-resilience.js';
 import {
@@ -170,6 +171,10 @@ export class MagpieCloudClient {
 
   private redactErrorText(raw: string): string {
     return redactSecretsInErrorText(raw, [this.apiKey, this.cfClientSecret]);
+  }
+
+  private redactValue(raw: unknown): unknown {
+    return redactSecretsInValue(raw, [this.apiKey, this.cfClientSecret]);
   }
 
   private buildHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -644,7 +649,7 @@ export class MagpieCloudClient {
         tool: toolName,
         contentText: '',
         error: this.redactErrorText(extractMcpRpcError(rpcObj.error, 'MCP error')),
-        raw: rpcObj,
+        raw: this.redactValue(rpcObj),
       };
     }
     const resultObj = asObj(rpcObj.result);
@@ -659,7 +664,7 @@ export class MagpieCloudClient {
         tool: toolName,
         contentText: safeContent,
         error: safeContent || 'MCP tool returned isError=true',
-        raw: rpcObj.result ?? rpcObj,
+        raw: this.redactValue(rpcObj.result ?? rpcObj),
       };
     }
     return { ok: true, server: cleanServer, tool: toolName, contentText, raw: rpcObj.result ?? rpcObj };

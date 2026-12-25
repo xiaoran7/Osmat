@@ -12,15 +12,14 @@ import { resolve } from 'node:path';
 import { classifyRunError, deriveBranchPromptKey, isReasoningEffort, parseContextPolicy, resolveBranchTodos } from '@osmat/protocol';
 import type {
   ExecutionPlane, HarnessMode, ModelDescriptor, ModelStrengthProfile, PermissionPolicy, ProductHostCapabilities,
-  TerminalEngineKind, WireToolSchema,
+  TerminalEngineKind,
 } from '@osmat/protocol';
 import {
   analyzeTaskPrompt, formatShanghaiDate, initializeLoopToolSurface,
   parseManualCompactSlashCommand, routeTaskAndModel, runAdaptiveAgentLoop,
 } from '@osmat/harness';
-import { MagpieCloudClient, getBuiltinModelCatalog } from '@osmat/plugins';
+import { getBuiltinModelCatalog, validateMagpieEndpoint } from '@osmat/plugins';
 import { listConnectedAdbDevicesFast } from './android-apk-inspector.js';
-import { createProxyAwareServerFetch } from './outbound-http.js';
 import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
 import {
   createDetachedRunEventSink,
@@ -40,6 +39,7 @@ import { composeExtraToolRuntimes } from './dovet-agent-tools.js';
 import { sessionToolRuntimes } from './session-tool-runtimes.js';
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
 import { magpieToolSchema } from './magpie-plugin-store.js';
+import { createMagpieMcpToolRuntime } from './magpie-runtime-tools.js';
 import { isRealUserTurnEntry } from './workspace-dreams.js';
 import { dreamSummarizer } from './routes-workspace-dreams.js';
 import { maskSecretKey } from './product-store.js';
@@ -506,6 +506,19 @@ export async function handleProductRuntimeRoute(
       const configuredStoredBase = settings.upstreamBaseUrl || options.magpieUrl;
       const configuredBase = requestedBaseOverride || configuredStoredBase;
       const endpointBase = resolveEffectiveUpstreamBase(configuredBase);
+      if (endpointBase) {
+        const endpointValidation = validateMagpieEndpoint(endpointBase);
+        if (!endpointValidation.ok) {
+          writeSse({
+            type: 'run_error',
+            sessionId: session.sessionId,
+            turn: 0,
+            code: endpointValidation.code,
+            message: endpointValidation.message,
+          });
+          return true;
+        }
+      }
       const allowStoredKey =
         !requestedBaseOverride ||
         hasSameUrlOrigin(endpointBase, configuredStoredBase ? resolveEffectiveUpstreamBase(configuredStoredBase) : undefined);
@@ -577,61 +590,15 @@ export async function handleProductRuntimeRoute(
       });
 
       const baseStreamTurn = createMultiProtocolWireStreamer(options.streamTurnOverride, options.fetchImpl);
-      let magpieExtraTools: WireToolSchema[] | undefined;
-      let magpieExtraToolExecutor:
-        | ((call: { name: string; input: Record<string, unknown> }) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>)
-        | undefined;
-      if (options.magpiePluginStore?.getRawConfig().enabled) {
-        const rawMp = options.magpiePluginStore.getRawConfig();
-        const effMp = options.magpiePluginStore.resolveEffectiveConnection();
-        if (effMp.baseUrl && rawMp.enabledMcpServers.length > 0) {
-          const allowedServers = rawMp.enabledMcpServers;
-          magpieExtraTools = [magpieToolSchema(allowedServers)];
-          magpieExtraToolExecutor = async (call) => {
-            if (call.name !== 'magpie_mcp') return null;
-            const server = typeof call.input.server === 'string' ? call.input.server.trim() : '';
-            if (!allowedServers.includes(server)) {
-              return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: `MCP server "${server}" is not enabled in Magpie plugin settings.` }) };
-            }
-            try {
-              const mpClient = new MagpieCloudClient({
-                baseUrl: effMp.baseUrl,
-                apiKey: effMp.apiKey,
-                cfClientId: effMp.cfClientId,
-                cfClientSecret: effMp.cfClientSecret,
-                fetchImpl: createProxyAwareServerFetch(options.fetchImpl),
-              });
-              const action = typeof call.input.action === 'string' ? call.input.action : 'call_tool';
-              if (action === 'list_tools') {
-                const listed = await mpClient.listMcpTools(server);
-                return { ok: listed.ok, isError: !listed.ok, content: JSON.stringify(listed).slice(0, 12_000) };
-              }
-              const tool = typeof call.input.tool === 'string' ? call.input.tool.trim() : '';
-              if (!tool) {
-                return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: 'tool name is required for action=call_tool' }) };
-              }
-              const args = call.input.arguments && typeof call.input.arguments === 'object' && !Array.isArray(call.input.arguments)
-                ? (call.input.arguments as Record<string, unknown>)
-                : {};
-              const out = await mpClient.callMcpTool(server, tool, args);
-              return { ok: out.ok, isError: !out.ok, content: (out.ok ? out.contentText : JSON.stringify(out)).slice(0, 16_000) };
-            } catch (err) {
-              return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }) };
-            }
-          };
-        }
-      }
       const streamTurnWithMagpie = magpieExtraHeaders
         ? (wireReq: Parameters<typeof baseStreamTurn>[0]) =>
             baseStreamTurn({ ...wireReq, extraHeaders: { ...magpieExtraHeaders, ...wireReq.extraHeaders } })
         : baseStreamTurn;
 
-    const composedExtras = composeExtraToolRuntimes([
-      magpieExtraTools && magpieExtraToolExecutor
-        ? { runtimeId: 'magpie_mcp', tools: magpieExtraTools, execute: magpieExtraToolExecutor }
-        : null,
-      ...sessionToolRuntimes(options, effectiveWsRoot, session.sessionId, runCtrl.abortController.signal, collabPrep),
-    ]);
+      const composedExtras = composeExtraToolRuntimes([
+        createMagpieMcpToolRuntime(options.magpiePluginStore, options.fetchImpl),
+        ...sessionToolRuntimes(options, effectiveWsRoot, session.sessionId, runCtrl.abortController.signal, collabPrep),
+      ]);
 
       const useTieredTools = body.tieredTools !== false;
       const priorCount = session.entries.length;
