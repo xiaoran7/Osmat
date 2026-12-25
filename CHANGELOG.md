@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Android 同会话新运行偶尔不等待被取代的旧运行写完就开始的竞态（`AndroidRunRegistry.startDetachedRun`）：运行任务先登记再启动。
 - 修复团队成员只发普通进度留言后，最终回复不再上报协调者的问题（`team-service.ts`）：只有 `[done]` 汇报或显式 `@` 提及才算已汇报。
 - 加固 Android `web_fetch`/`web_search`：读取响应正文时也检查 12 秒总时限；取消与读响应竞态触发的运行时异常统一返回取消错误。
 - Android 会话检索摘要继续折叠不换行空格、全角空格等 Unicode 空白，长串空白不再把命中附近的文字挤出预览。
