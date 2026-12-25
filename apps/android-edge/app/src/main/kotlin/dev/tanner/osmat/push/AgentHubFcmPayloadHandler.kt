@@ -4,7 +4,6 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.Bundle
 import androidx.core.app.NotificationCompat
 import dev.tanner.osmat.MainActivity
@@ -100,12 +99,10 @@ internal object AgentHubFcmPayloadHandler {
         for (id in trackedIds) {
             runCatching { nm.cancel(id) }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            runCatching {
-                nm.activeNotifications?.forEach { sbn ->
-                    if (sbn.notification?.extras?.getBoolean(EXTRA_AGENTHUB_INTERVENTION, false) == true) {
-                        nm.cancel(sbn.tag, sbn.id)
-                    }
+        runCatching {
+            nm.activeNotifications?.forEach { sbn ->
+                if (sbn.notification?.extras?.getBoolean(EXTRA_AGENTHUB_INTERVENTION, false) == true) {
+                    nm.cancel(sbn.tag, sbn.id)
                 }
             }
         }
