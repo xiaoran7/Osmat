@@ -7,6 +7,7 @@ import {
   isGeminiEndpointBase,
   isOpenAiCompatEndpointBase,
   redactUrlSecretsInMessage,
+  resolveModelListUrl,
   sanitizeUrlForError,
   validateMagpieEndpoint,
   type RawMagpieModel,
@@ -246,7 +247,7 @@ export async function discoverMagpieModelsReadOnly(
   }
   const endpointValidation = validateMagpieEndpoint(magpieBase);
   if (!endpointValidation.ok) {
-    const safeEndpoint = redactUrlSecretsInMessage(sanitizeUrlForError(`${magpieBase}/v1/models`));
+    const safeEndpoint = redactUrlSecretsInMessage(sanitizeUrlForError(resolveModelListUrl(magpieBase)));
     return {
       connected: false,
       endpoint: safeEndpoint,
@@ -258,7 +259,7 @@ export async function discoverMagpieModelsReadOnly(
       models: [],
     };
   }
-  const endpoint = `${endpointValidation.normalizedBaseUrl}/v1/models`;
+  const endpoint = resolveModelListUrl(endpointValidation.normalizedBaseUrl);
   const safeEndpoint = redactUrlSecretsInMessage(sanitizeUrlForError(endpoint));
   const diyProfile = store.getDiyProfile();
   const explicitKey = (configuredApiKey ?? '').replace(/[\r\n]+/g, '').trim();

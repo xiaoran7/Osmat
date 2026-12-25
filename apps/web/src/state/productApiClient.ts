@@ -2,7 +2,7 @@
  * Osmat v2.1.1 Dual-Backend Product & Embedded AgentHub API Client (Zero Hardcoded Catalogs or Mock Paths).
  * Author: Tanner
  */
-import { classifyMagpieModel, type RawMagpieModel } from '@osmat/plugins';
+import { classifyMagpieModel, resolveModelListUrl, type RawMagpieModel } from '@osmat/plugins';
 import type {
   CompiledSystemPrompt, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
   FileCheckpointRecord, HarnessMode, MemoryMutationResult, MemoryTargetFile,
@@ -154,7 +154,7 @@ async function probeDirectModelsIfConfigured(
   if (!base) return [];
   const headers: Record<string, string> = { 'X-Magpie-Prices': '1', 'X-Magpie-Drawers': '1' };
   if (settings.upstreamApiKey.trim()) headers.Authorization = `Bearer ${settings.upstreamApiKey.trim()}`;
-  const res = await fetchJson(`${base}/v1/models`, { headers }, 3_500);
+  const res = await fetchJson(resolveModelListUrl(base), { headers }, 3_500);
   if (res.ok && Array.isArray(res.data?.data)) {
     return (res.data.data as RawMagpieModel[])
       .filter((m) => m && typeof m.id === 'string' && m.id.trim())

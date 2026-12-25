@@ -77,6 +77,12 @@ export function resolveWireEndpointUrl(endpointBase: string, protocol: WireProto
   }
 }
 
+/** Google's OpenAI-compatible base (`/v1beta/openai`) already carries its version and serves `/models` directly. */
+export function resolveModelListUrl(endpointBase: string): string {
+  const base = endpointBase.trim().replace(/\/+$/, '');
+  return /\/openai$/i.test(base) ? `${base}/models` : `${base}/v1/models`;
+}
+
 export function buildWireRequestHeaders(params: {
   apiKey: string;
   sessionId: string;
