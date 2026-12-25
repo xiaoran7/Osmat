@@ -62,12 +62,14 @@ describe('SkillInstaller', () => {
     expect(installer.origins()).toMatchObject([{ id: 'report', repo: REPO, commit: head }]);
   });
 
-  it('reads only top-level frontmatter keys, and never runs an LFS filter', async () => {
+  it('reads only top-level frontmatter keys, and runs no content filter of this machine', async () => {
     write('skills/report/SKILL.md', '---\nname: 周报\ndescription: >\n  用法如下\n  name: 别的\nmetadata:\n  id: other\n  autoLoad: true\n---\n正文\n');
-    write('skills/report/.gitattributes', '*.sh filter=lfs\n');
+    write('skills/report/.gitattributes', '*.sh filter=lfs\n*.txt filter=other\n');
+    write('skills/report/note.txt', '原文\n');
     const head = commit();
     const config = join(dir, 'gitconfig');
-    writeFileSync(config, '[filter "lfs"]\n\tsmudge = echo ran\n\trequired = true\n');
+    const ran = join(dir, 'ran');
+    writeFileSync(config, `[filter "lfs"]\n\tsmudge = echo ran\n\trequired = true\n[filter "other"]\n\tprocess = touch '${ran}'\n\trequired = true\n`);
     vi.stubEnv('GIT_CONFIG_GLOBAL', config);
     vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
     try {
@@ -77,6 +79,8 @@ describe('SkillInstaller', () => {
       vi.unstubAllEnvs();
     }
     expect(readFileSync(join(store.skillsDir!, 'report/scripts/run.sh'), 'utf8')).toBe('echo ok\n');
+    expect(readFileSync(join(store.skillsDir!, 'report/note.txt'), 'utf8')).toBe('原文\n');
+    expect(existsSync(ran)).toBe(false);
   });
 
   it('refuses a skill whose files are kept in Git LFS instead of installing pointers', async () => {
