@@ -259,4 +259,69 @@ class CashierFenceMultiWindowAndUnicodeTest {
         assertNull(safeBrowse.reasonCode)
         assertFalse(safeBrowse.requiresMainScreenHandoff)
     }
+
+    @Test
+    fun cashierHardFence_scopesWeChatTokensToWeChatActivitiesOnly() = runTest {
+        // Non-WeChat split-screen activity containing "pay" must not be false-positively blocked
+        // when WeChat chat is open in the other pane.
+        val newsPaywallWithWeChatChat = CashierHardFence.evaluateScreen(
+            packageName = "com.example.news",
+            activityName = "com.example.news/com.example.news.PaywallActivity",
+            visibleTexts = listOf("订阅会员"),
+            hasPasswordNode = false,
+            additionalPackages = listOf("com.example.news", "com.tencent.mm"),
+            additionalActivities = listOf(
+                "com.example.news/com.example.news.PaywallActivity",
+                "com.tencent.mm/com.tencent.mm.ui.LauncherUI",
+            ),
+        )
+        assertFalse(newsPaywallWithWeChatChat.blocked)
+        assertNull(newsPaywallWithWeChatChat.reasonCode)
+        assertFalse(newsPaywallWithWeChatChat.requiresMainScreenHandoff)
+
+        // End-to-end ShizukuStepExecutor split-screen check: WeChat chat + non-WeChat PaywallActivity.
+        val splitDump = """
+            Display #0 (activities from top to bottom):
+              topResumedActivity=ActivityRecord{n1 u0 com.example.news/.PaywallActivity t80}
+              ResumedActivity: ActivityRecord{w1 u0 com.tencent.mm/.ui.LauncherUI t81}
+        """.trimIndent()
+        val ctrl = armedController()
+        val exec = ShizukuStepExecutor(
+            context = null,
+            backend = fakeBackend(
+                ctrl,
+                dumpsysOutput = splitDump,
+                xml = """<hierarchy><node text="阅读全文" package="com.example.news" class="android.widget.Button" clickable="true" enabled="true" bounds="[40,120][300,220]" /></hierarchy>""",
+            ),
+            controller = ctrl,
+            settleDelayMs = 0L,
+        )
+        val obs = exec.observeScreen()
+        assertEquals(true, obs["ok"]?.jsonPrimitive?.booleanOrNull)
+
+        // WeChat pay activity passed only in additionalActivities (without com.tencent.mm in packages)
+        // must still be blocked.
+        val weChatActivityOnly = CashierHardFence.evaluateScreen(
+            packageName = "com.taobao.taobao",
+            activityName = "com.taobao.taobao/com.taobao.tao.TBMainActivity",
+            visibleTexts = listOf("搜索商品"),
+            hasPasswordNode = false,
+            additionalPackages = emptyList(),
+            additionalActivities = listOf("com.tencent.mm/com.tencent.mm.plugin.pay.PayUI"),
+        )
+        assertTrue(weChatActivityOnly.blocked)
+        assertEquals("WECHAT_PAY_ACTIVITY_BLOCKED", weChatActivityOnly.reasonCode)
+        assertEquals("com.tencent.mm/pay", weChatActivityOnly.matchedSignal)
+
+        // Bare WeChat activity class name (without package prefix) still matches when packageName is WeChat.
+        val bareWeChatActivity = CashierHardFence.evaluateScreen(
+            packageName = "com.tencent.mm",
+            activityName = ".plugin.pay.PayUI",
+            visibleTexts = emptyList(),
+            hasPasswordNode = false,
+        )
+        assertTrue(bareWeChatActivity.blocked)
+        assertEquals("WECHAT_PAY_ACTIVITY_BLOCKED", bareWeChatActivity.reasonCode)
+        assertEquals("com.tencent.mm/pay", bareWeChatActivity.matchedSignal)
+    }
 }

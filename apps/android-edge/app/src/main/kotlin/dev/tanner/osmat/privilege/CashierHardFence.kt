@@ -135,8 +135,11 @@ object CashierHardFence {
             if (norm.isNotEmpty()) normalizedActivities.add(norm)
         }
         if (normalizedActivities.isNotEmpty()) {
-            if (hasWeChat) {
-                for (act in normalizedActivities) {
+            for (act in normalizedActivities) {
+                val actPkg = act.substringBefore('/', missingDelimiterValue = "")
+                val isWeChatActivity = (actPkg.isNotEmpty() && actPkg == WECHAT_PACKAGE) ||
+                    (actPkg.isEmpty() && hasWeChat)
+                if (isWeChatActivity) {
                     val matchedWeChatToken = WECHAT_FINANCE_ACTIVITY_TOKENS.firstOrNull { token ->
                         act.contains(token)
                     }
