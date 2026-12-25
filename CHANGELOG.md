@@ -7,6 +7,11 @@
 ## [Unreleased]
 
 - 修复 `AgentHubGatewayClient.sendUpstream`（`apps/server/src/agenthub-client.ts`）在 `fetchImpl` 分支为 SSE 请求注入 `Connection: close` 导致 Node 24 undici 将 Tailnet SSE 流中意外断连静默转为正常 EOF 而跳过路由冷却的问题：改为仅在 `forceFreshSocket && !isSse` 时附加 `Connection: close`（保持 `requestViaFreshNodeHttp` 与 `proxySseStream` 错误驱动冷却逻辑不变），并在 `apps/server/test/agenthub-tailnet-sse-failover.test.ts` 补齐不发送 `Connection: close` 的回归断言。
+- **集成 62 个已审查 PR（2026-12-25）**：
+  - **Harness / 安全与工具执行（#598、#599、#600、#608、#610、#644、#669）**：工作区越狱路径与 `ELOOP`/`ENOTDIR` 脱敏及 POSIX 权限保留；Windows 桌面操作 `hwnd` 校验与未附着显式报错；动作超时引入 `ACTION_RECEIPT_INDETERMINATE` 防重放；ACP `awaitToolApproval` 失败闭合与 `HIGH_RISK_SHELL_RE` 修正；`grep_search` 正则与 `code_outline` 二进制/8MiB 上限快速失败；CodeMode 崩溃回放安全前缀与稳定参数键；移动端桥接 `Bearer`/`Basic`/`Token` 行内脱敏。
+  - **服务端 / 协作 / MCP / 插件与命令（#596、#601、#603、#604、#605、#606、#613、#615、#616、#618、#649、#651、#655、#656、#671）**：`osmat-home` 配置诊断与 `:3430` 阻断；清理 13 个死导出；MCP 响应归一化收拢至 `mcp-pool.ts` 并修复 HTTP MCP 404 并发重建竞态；Worktree 探测隔离、异常合并对账、`RD`/`D+??` 复合状态与 RepoArbiter 租约活性清理；技能仓库 SSRF 校验与禁重定向；Magpie 发现链路 CF Access 头透传、强刷写穿与同源键修复，以及 `@osmat/plugins` 脱敏/中止/`30d`/`all` 归一化；抽离 `cross-device-local-phone-adapter.ts` 与 `server-shutdown.ts`；活跃分支条目投影；新增 `.Osmat/commands/*.md` 文件驱动斜杠命令。
+  - **Android 端与桌面端（#592、#594、#597、#623、#626、#627、#629、#630、#633、#645、#653、#658、#664、#667）**：新增 GitHub Issue 模板与 CI 桌面端路径过滤；Windows 自启路径归一化、电源唤醒 `osmat:power-resumed` 离线门控与 URL 脱敏/可空核数；Android 端 SSE 陈旧游标重置、FCM `error` 类型归一化、切号清理 `ah:` 通知、Termux 二阶段 `.lock` 就绪门控、听写冲洗看门狗、PATCH 404 与已删会话过滤、Kotlin Magpie 只读对等解析、可选保活息屏退避与共享 `AtomicFileSupport.quarantineCorruptFile`。
+  - **Web 端状态、交互与样式（#595、#602、#607、#609、#614、#619、#620、#621、#624、#625、#631、#632、#634、#636、#637、#640、#641、#642、#647、#650、#657、#660、#661、#666、#668、#670）**：抽离 `useHostTelemetry`、`useAbortableProbe`、`productBootstrapConn`、`productRunDisconnectReconciler` 与 `productSseReplayRecovery`；修复 `sendPrompt` 断连对账、Android HTTP 410 `replay_gap` 恢复、冷启动 SWR 预热、`/hello` 游标围栏与尾随重试守卫、多级子代理树展开、无回合快照角色守卫、远端草稿作用域与 LRU、乐观重试锁与原子替换、运行态暂停防抖提示词预览；新增运行错误分类与行内恢复操作、输入框服务商配置切换条、统一原生与远端 `MessageActionRow` 与行内时间戳；完善抽屉遮罩标题栏命中抑制、`Alt+1/2/3` 与快捷键弹窗无障碍、扩展 IME 组合输入守卫、远控流中止与横屏卸载收尾、以及 reduced-motion/自定义背景/`--osmat-css-zoom`/浅色超玻璃对比度样式修复。
 
 ## [2.11.1] - 2026-12-25
 
