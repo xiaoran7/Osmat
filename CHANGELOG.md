@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复委派子代理异常拒绝导致父会话崩溃及可写子代理读缓存未清理的问题（`packages/harness/src/agent-loop-subagents.ts`）：在 `runIsolatedDelegatedSubagent` 内统一用 `try`/`catch` 捕获 `runLoop` 拒绝并返回结构化失败结果 `failedSubagent(error)`，移除 `executeLiveOmoDagPrelude` 与 `planConcurrentReadonlySubagents` 中的冗余 `.catch(failedSubagent)`；在 `executeDelegatedSubagentForLoop` 中通过 `try`/`finally` 确保 `readonly: false` 子代理退出时始终清空 `lastKnownContentByPath` 与 `readTokensByPath`，同时保留父级 `signal.aborted` 经 `finishAborted` 干净中止语义，并在 `packages/harness/test/subagent-approval.test.ts` 补齐单只读子代理拒绝、可写子代理读缓存清理、直接调用拒绝转换与用户中止回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
