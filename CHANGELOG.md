@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Dovet 实时 SSE 桥接（`apps/server/src/routes-dovet-plugin.ts`）中已替换旧 WebSocket 干扰活跃连接的问题：`scheduleReconnect` 先校验 `closed || authFailed || activeWs !== ws` 再清理 `connectTimer`，`open` 监听遇到陈旧连接时关闭旧套接字并直接返回，`message` 监听补齐 `authFailed || activeWs !== ws` 守卫，防止迟到事件取消新连接超时定时器、重复推送或误置鉴权失败状态，并在 `apps/server/test/dovet-plugin-routes.test.ts` 补充回归测试。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
