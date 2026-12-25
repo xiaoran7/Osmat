@@ -371,6 +371,53 @@ describe('@osmat/server /v1/desktop/system-status & OpenUU non-secret discovery'
     }
   });
 
+  it('returns null for cpu.logicalCores when os.cpus() is empty or win-driver omits/invalidates core count', async () => {
+    const svc = new DesktopSystemTelemetryService({
+      serverVersion: '2.10.9',
+      probes: {
+        cpus: () => [],
+        totalmem: () => 8 * 1024 ** 3,
+        freemem: () => 4 * 1024 ** 3,
+        statfsSync: () => ({ type: 0, bsize: 4096, blocks: 1000, bfree: 500, bavail: 500, files: 0, ffree: 0 }),
+      },
+    });
+    const nodeSnap = await svc.getSnapshot(true);
+    expect(nodeSnap.cpu.logicalCores).toBeNull();
+
+    const dir = makeDir('osmat-driver-null-cores-');
+    const fakeBin = join(dir, 'osmat-win-driver.exe');
+    writeFileSync(fakeBin, 'stub', 'utf8');
+    for (const rawCores of [undefined, null, 0, -4, 'bad']) {
+      const bridge = new DesktopNativeBridge({
+        driverBinPath: fakeBin,
+        runnerOverride: async () => ({
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            ok: true,
+            source: 'osmat-win-driver',
+            hostname: 'WIN-NULL-CORES',
+            osName: 'Windows',
+            osVersion: '10.0.26100',
+            arch: 'x86_64',
+            activityState: 'active',
+            idleSeconds: 0,
+            power: { source: 'ac', batteryPct: null, charging: null },
+            cpu: { model: 'Ryzen 9', ...(rawCores !== undefined ? { logicalCores: rawCores } : {}), usagePct: 10 },
+            memory: { totalBytes: 16 * 1024 ** 3, availableBytes: 8 * 1024 ** 3, usedBytes: 8 * 1024 ** 3, usedPct: 50 },
+            disk: { mount: 'C:\\', totalBytes: 500 * 1024 ** 3, freeBytes: 250 * 1024 ** 3, usedBytes: 250 * 1024 ** 3, usedPct: 50 },
+            version: { component: 'osmat-desktop', currentVersion: '2.10.9' },
+            remoteDesktop: { openuu: { installed: false, running: false, serviceInstalled: false }, sunshineDetected: false, rdpEnabled: false },
+            sampledAt: '2026-12-24T10:00:00Z',
+          }),
+        }),
+      });
+      const driverSnap = await bridge.systemStatus();
+      expect(driverSnap).not.toBeNull();
+      expect(driverSnap?.cpu.logicalCores).toBeNull();
+    }
+  });
+
   it('blocks trailing-dot, multi-dot, and dot-only public relay hosts across normalizeHttpUrl and sanitizeRemoteControlUrl', () => {
     const blockedUrls = [
       'https://relay.1kb.ren./',

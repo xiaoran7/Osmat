@@ -389,7 +389,7 @@ export class DesktopSystemTelemetryService {
       power,
       cpu: {
         model: cpuList[0]?.model?.trim() || `${friendlyOsName()} Processor`,
-        logicalCores: Math.max(1, cpuList.length),
+        logicalCores: cpuList.length > 0 ? cpuList.length : null,
         usagePct: cpuUsagePct,
       },
       memory,

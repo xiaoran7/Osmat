@@ -247,13 +247,13 @@ describe('Hardware telemetry behavioral regressions (#76 + #109 + #107-pick)', (
     await Promise.resolve();
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    // Also verify partial nullable snapshot rendered honestly (no 0 B, no low-value driver source label in compact card)
+    // Also verify partial nullable snapshot rendered honestly (no 0 B, displays snapshot source)
     const rendered = collectText(tree);
     expect(rendered).toContain('37%');
     expect(rendered).toContain('16.0 GB / 32.0 GB (50%)');
     expect(rendered).toContain('暂不可用');
     expect(rendered).not.toContain('0 B');
-    expect(rendered).not.toContain('osmat-win-driver');
+    expect(rendered).toContain('osmat-win-driver');
   });
 
   it('skips auto-probe on offline target (force=false) but fires /system?force=1 when user clicks Retry (force=true)', async () => {
