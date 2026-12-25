@@ -6,6 +6,7 @@
  * Author: Tanner
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import type {
   CompiledSystemPrompt, ExecutionPlane, FileCheckpointRecord,
   HarnessMode, ModelDescriptor, ModelStrengthProfile,
@@ -392,7 +393,7 @@ export function useProductStore(options?: {
         bootstrappedOnceRef.current = true;
         setBootstrapped(true);
       }
-      pushToast('初始化连接失败，已切换到本地模式');
+      pushToast(getActiveStoreMessages().toastBootstrapFallbackLocal);
     }
   }, [applyRestoredSessionConfig, connectionModeRef, loadHistory, pushToast, reconcileSkills, restoreComposer, setActiveSessionId, setPendingRestoreSessionId, skillsSyncSeqRef]);
   useEffect(() => { void refreshBootstrap(); }, [refreshBootstrap]);
@@ -561,7 +562,8 @@ export function useProductStore(options?: {
       setAndroidStatus, hydratedSessionLruRef, deletedSessionIdsRef, setGatewayBaseUrl,
     }, url);
     await refreshBootstrap();
-    pushToast(url.trim() ? '已保存服务地址并重新连接' : '已恢复默认本机自动连接');
+    const m = getActiveStoreMessages();
+    pushToast(url.trim() ? m.toastGatewayUrlSaved : m.toastGatewayUrlReset);
   }, [clearAllApprovals, refreshBootstrap, pushToast, setActiveSessionId, setAgents, setAndroidStatus, setMemory, setSkills, setWorkspaces]);
 
   const promoteQueuedPromptToSteer = useCallback(async (itemId: string) => {
@@ -627,19 +629,21 @@ export function useProductStore(options?: {
 
   const rollbackCheckpoint = useCallback(async (checkpointId: string) => {
     const res = await rollbackProductCheckpoint(checkpointId);
-    if (!res.ok || !res.checkpoint) { pushToast(res.error ?? '回滚失败'); return; }
+    const m = getActiveStoreMessages();
+    if (!res.ok || !res.checkpoint) { pushToast(res.error ?? m.toastRollbackFailed); return; }
     setCheckpoints((prev) => prev.map((c) => (c.checkpointId === checkpointId ? res.checkpoint! : c)));
-    pushToast(`已恢复文件 ${res.checkpoint.filePath}`);
+    pushToast(m.toastCheckpointRestored(res.checkpoint.filePath));
   }, [pushToast]);
 
   const updateSettings = useCallback(async (patch: ProductSettingsPatch): Promise<boolean> => {
     const outcome = await updateProductSettings(patch, settingsRef.current);
     setSettings(outcome.settings);
+    const m = getActiveStoreMessages();
     if (outcome.ok) {
-      pushToast('设置已保存');
+      pushToast(m.toastSettingsSaved);
       return true;
     }
-    pushToast(outcome.error ?? '保存设置失败，请检查服务连接');
+    pushToast(outcome.error ?? m.toastSettingsSaveFailed);
     return false;
   }, [pushToast]);
 
