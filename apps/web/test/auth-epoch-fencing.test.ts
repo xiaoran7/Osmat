@@ -69,7 +69,7 @@ vi.mock('../src/utils/interactionPhysics', () => ({
 }));
 
 import * as ReactMod from 'react';
-import { interventionKey, questionAttemptKey } from '../src/state/agentHubFsm';
+import { approvalAttemptKey, questionAttemptKey } from '../src/state/agentHubFsm';
 import { useAgentHubActions } from '../src/state/useAgentHubActions';
 import { createTimerBag } from '../src/state/ephemeralStores';
 import { createIdempotencyGuard } from '../src/utils/experienceContinuity';
@@ -156,7 +156,7 @@ describe('Web connection-epoch fencing & lock clearing', () => {
 
     const approvalA = { approvalId: 'ap-1', hubSessionId: 'hub-1', turnId: 't-1', hostGeneration: 'gen-1', kind: 'exec', commandPreview: 'ls' };
     const questionA = { questionId: 'q-1', hubSessionId: 'hub-1', turnId: 't-1', hostGeneration: 'gen-1', prompt: 'Continue?' };
-    const keyApprovalA = interventionKey('runner-1', 'hub-1', 'ap-1');
+    const keyApprovalA = approvalAttemptKey('runner-1', approvalA);
     const keyQuestionA = questionAttemptKey('runner-1', questionA as never);
 
     const actions = renderActions();
@@ -185,7 +185,7 @@ describe('Web connection-epoch fencing & lock clearing', () => {
 
     // Account B starts a new approval with its own busy command and resolving lock
     const approvalB = { approvalId: 'ap-b', hubSessionId: 'hub-b', turnId: 't-b', hostGeneration: 'gen-1', kind: 'exec', commandPreview: 'pwd' };
-    const keyApprovalB = interventionKey('runner-1', 'hub-b', 'ap-b');
+    const keyApprovalB = approvalAttemptKey('runner-1', approvalB);
     const acctBDeferred = deferred<{ ok: boolean; data?: { receipt?: { status: string } } }>();
     mockDispatchRemoteCommand.mockReturnValueOnce(acctBDeferred.promise);
     const acctBPromise = snap.resolveApproval(approvalB as never, true, 'runner-1');

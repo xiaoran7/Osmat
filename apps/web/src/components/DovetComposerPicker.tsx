@@ -4,7 +4,7 @@
  * directly into the current chat prompt in 1 click without leaving the conversation.
  * Author: Tanner
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import type { DovetMessageItem } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
@@ -18,6 +18,11 @@ export interface DovetComposerPickerProps {
   onClose: () => void;
   onOpenDovetStage?: () => void;
 }
+
+const PICKER_ROOMS: ReadonlyArray<{ id: string; key: string; zh: string; en: string }> = [
+  { id: 'osmat', key: 'osmat', zh: 'Osmat', en: 'Osmat' },
+  { id: '', key: 'pair', zh: '设备互传', en: 'Device Pair' },
+];
 
 function fmtSize(bytes = 0): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -34,9 +39,30 @@ export function DovetComposerPicker({
 }: DovetComposerPickerProps) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
+  const pickerId = useId().replace(/:/g, '');
   const [room, setRoom] = useState<string>('osmat');
   const [pullingId, setPullingId] = useState<string | null>(null);
   const messageKey = (item: DovetMessageItem) => `${dovetPlugin.serviceRevision}:${item.room}:${item.id}`;
+  const tabId = (key: string) => `${pickerId}-tab-${key}`;
+  const panelId = `${pickerId}-panel`;
+  const activeRoomIdx = PICKER_ROOMS.findIndex((item) => item.id === room);
+  const rovingRoomIdx = activeRoomIdx >= 0 ? activeRoomIdx : 0;
+  const activeTabId = tabId(PICKER_ROOMS[rovingRoomIdx]!.key);
+
+  const handleRoomKeyDown = (idx: number, e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % PICKER_ROOMS.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + PICKER_ROOMS.length) % PICKER_ROOMS.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = PICKER_ROOMS.length - 1;
+    if (nextIdx < 0) return;
+    const next = PICKER_ROOMS[nextIdx];
+    if (next) {
+      e.preventDefault();
+      setRoom(next.id);
+      document.getElementById(tabId(next.key))?.focus();
+    }
+  };
 
   useEffect(() => {
     void dovetPlugin.refreshRoom(room, { silent: true });
@@ -94,24 +120,29 @@ export function DovetComposerPicker({
         </div>
       </div>
 
-      <div className="dovet-picker-rooms">
-        <button
-          type="button"
-          className={`dovet-picker-tab${room === 'osmat' ? ' active' : ''}`}
-          onClick={() => setRoom('osmat')}
-        >
-          <span>Osmat</span>
-        </button>
-        <button
-          type="button"
-          className={`dovet-picker-tab${room === '' ? ' active' : ''}`}
-          onClick={() => setRoom('')}
-        >
-          <span>{isEn ? 'Device Pair' : '设备互传'}</span>
-        </button>
+      <div className="dovet-picker-rooms" role="tablist" aria-label={isEn ? 'Dovet channels' : 'Dovet 频道'}>
+        {PICKER_ROOMS.map((item, idx) => {
+          const selected = room === item.id;
+          return (
+            <button
+              key={item.key}
+              id={tabId(item.key)}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              aria-controls={panelId}
+              tabIndex={idx === rovingRoomIdx ? 0 : -1}
+              className={`dovet-picker-tab${selected ? ' active' : ''}`}
+              onClick={() => setRoom(item.id)}
+              onKeyDown={(e) => handleRoomKeyDown(idx, e)}
+            >
+              <span>{isEn ? item.en : item.zh}</span>
+            </button>
+          );
+        })}
       </div>
 
-      <div className="composer-ws-list">
+      <div id={panelId} role="tabpanel" aria-labelledby={activeTabId} className="composer-ws-list">
         {items.length === 0 ? (
           <div className="dovet-picker-empty">
             {isEn ? 'No recent items in this channel yet.' : '该频道暂无最近文件或文本。'}

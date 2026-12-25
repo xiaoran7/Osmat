@@ -78,6 +78,7 @@ export interface SystemPromptDelta {
 
 export interface CompactionPayload {
   trigger: 'model-self-checkpoint' | 'threshold-78pct' | 'threshold' | 'overflow-recovery' | 'manual';
+  foldOnly?: boolean;
   goal: string;
   constraints: string[];
   /** Standing user rules in their original wording, oldest first. */
@@ -92,6 +93,8 @@ export interface CompactionPayload {
   modifiedFiles: string[];
   tokensBefore: number;
   tokensAfter: number;
+  /** Tool JSON schema tokens included in `tokensBefore`/`tokensAfter` (undefined on legacy records). */
+  toolSchemaTokens?: number;
   firstKeptEntryId: string | null;
 }
 

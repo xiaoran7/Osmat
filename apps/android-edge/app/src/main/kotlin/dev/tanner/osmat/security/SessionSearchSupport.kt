@@ -114,6 +114,7 @@ internal object SessionSearchSupport {
         limit: Int = 20,
         offset: Int = 0,
         includeArchived: Boolean = false,
+        activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
     ): List<SessionSearchHit> {
         val clean = query.trim()
         if (clean.isEmpty()) return emptyList()
@@ -134,10 +135,20 @@ internal object SessionSearchSupport {
         for (record in ordered) {
             var matchedIdx = -1
             var matchedBody: String? = null
+            val toolCallNames = if (activeAccount != null) {
+                PcSessionContextSupport.buildToolCallNameIndex(record.messages)
+            } else {
+                emptyMap()
+            }
             for (idx in record.messages.indices.reversed()) {
                 val msg = record.messages[idx]
+                val visibleContent = PcSessionContextSupport.visibleToolContentForAccount(
+                    msg,
+                    activeAccount,
+                    toolCallNames,
+                ) ?: continue
                 val body = when {
-                    msg.content.contains(clean, ignoreCase = true) -> msg.content
+                    visibleContent.contains(clean, ignoreCase = true) -> visibleContent
                     else -> {
                         val thinking = SessionStoreSupport.extractEffectiveThinking(msg)
                         if (thinking.contains(clean, ignoreCase = true)) thinking else null

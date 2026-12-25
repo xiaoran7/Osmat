@@ -370,8 +370,8 @@ class AndroidAgentV265ParityTest {
 
         val mode = AtomicReference("steer")
         val turnGate = CountDownLatch(1)
-        val abortHookReady = CountDownLatch(1)
         val allowTurn2 = CountDownLatch(1)
+        val abortHookRegistered = CountDownLatch(1)
         val abortHookCalled = AtomicBoolean(false)
         val turnCount = AtomicInteger(0)
 
@@ -401,7 +401,7 @@ class AndroidAgentV265ParityTest {
                             abortHookCalled.set(true)
                             abortLatch.countDown()
                         }
-                        abortHookReady.countDown()
+                        abortHookRegistered.countDown()
                         abortLatch.await(5, TimeUnit.SECONDS)
                         AgentWireOutcome(ok = false, statusCode = 0, protocol = request.protocol, errorMessage = "aborted")
                     }
@@ -491,14 +491,10 @@ class AndroidAgentV265ParityTest {
                 mode.set("abort")
                 turnCount.set(0)
                 val (abortRunId, _) = startDetachedAndDisconnect(port, """{"prompt":"Hang","sessionId":"s_abort"}""")
-                assertTrue("Abort run must register connection abort hook before aborting", abortHookReady.await(5, TimeUnit.SECONDS))
-                val abortDeadline = System.currentTimeMillis() + 3_000
-                while (!abortHookCalled.get() && System.currentTimeMillis() < abortDeadline) {
-                    val (abCode, abBody) = httpReq(port, "POST", "/v1/runs/$abortRunId/abort", "{}")
-                    if (abCode == 200 && abBody.contains("\"aborted\":true")) break
-                    Thread.sleep(20)
-                }
-                Thread.sleep(80)
+                assertTrue("Run must register its abort hook", abortHookRegistered.await(5, TimeUnit.SECONDS))
+                val (abCode, abBody) = httpReq(port, "POST", "/v1/runs/$abortRunId/abort", "{}")
+                assertEquals(200, abCode)
+                assertTrue(abBody.contains("\"aborted\":true"))
                 assertTrue("POST /v1/runs/:id/abort must fire connection abort hook", abortHookCalled.get())
             }
         } finally {

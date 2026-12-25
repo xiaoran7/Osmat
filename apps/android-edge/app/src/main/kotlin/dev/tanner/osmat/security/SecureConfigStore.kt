@@ -293,35 +293,22 @@ class SecureConfigStore private constructor(
         GatewayModelProfiles.resolveProfileApiKeyForProbe(getGatewayConfig().modelProfiles, profileId, effectiveBase)
 
     fun getAgentHubConfig(): AgentHubGatewayConfig = synchronized(configLock) {
-        AgentHubGatewayConfig(
-            baseUrl = getSecret(KEY_AGENTHUB_BASE_URL)?.trim().orEmpty(),
-            token = getSecret(KEY_AGENTHUB_TOKEN)?.trim().orEmpty(),
-            cookie = getSecret(KEY_AGENTHUB_COOKIE)?.trim().orEmpty(),
-            cfClientId = getSecret(KEY_AGENTHUB_CF_ID)?.trim().orEmpty(),
-            cfClientSecret = getSecret(KEY_AGENTHUB_CF_SECRET)?.trim().orEmpty(),
-        )
+        AgentHubConfigSupport.read(::getSecret)
     }
 
     fun saveAgentHubConfig(
-        baseUrl: String? = null, token: String? = null, cookie: String? = null,
-        cfClientId: String? = null, cfClientSecret: String? = null,
-        clearAuth: Boolean = false, clearCfSecret: Boolean = false,
+        baseUrl: String? = null,
+        token: String? = null,
+        cookie: String? = null,
+        cfClientId: String? = null,
+        cfClientSecret: String? = null,
+        clearAuth: Boolean = false,
+        clearCfSecret: Boolean = false,
     ): AgentHubGatewayConfig = synchronized(configLock) {
-        val originChanged = hasOriginChanged(KEY_AGENTHUB_BASE_URL, baseUrl)
-        val effToken = unmaskedSecret(token); val effCookie = unmaskedSecret(cookie); val effCf = unmaskedSecret(cfClientSecret)
-        baseUrl?.let { putSecret(KEY_AGENTHUB_BASE_URL, it.trim()) }
-        if (clearAuth || (originChanged && effToken.isNullOrBlank() && effCookie.isNullOrBlank())) {
-            removeSecret(KEY_AGENTHUB_TOKEN); removeSecret(KEY_AGENTHUB_COOKIE)
-        } else if (!effToken.isNullOrBlank()) {
-            putSecret(KEY_AGENTHUB_TOKEN, effToken.trim())
-            removeSecret(KEY_AGENTHUB_COOKIE)
-        } else if (!effCookie.isNullOrBlank()) {
-            putSecret(KEY_AGENTHUB_COOKIE, effCookie.trim())
-            removeSecret(KEY_AGENTHUB_TOKEN)
-        }
-        cfClientId?.let { putSecret(KEY_AGENTHUB_CF_ID, it.trim()) }
-        updateSecretField(KEY_AGENTHUB_CF_SECRET, effCf, clearCfSecret || (originChanged && effCf.isNullOrBlank()))
-        getAgentHubConfig()
+        AgentHubConfigSupport.save(
+            ::getSecret, ::putSecret, ::removeSecret,
+            baseUrl, token, cookie, cfClientId, cfClientSecret, clearAuth, clearCfSecret,
+        )
     }
 
     private val magpieKeys = MagpiePluginConfigSupport.SecretKeys(
@@ -446,8 +433,9 @@ class SecureConfigStore private constructor(
         limit: Int = 20,
         offset: Int = 0,
         includeArchived: Boolean = false,
+        activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
     ): List<SessionSearchSupport.SessionSearchHit> =
-        SessionSearchSupport.searchSessions(listSessions(), query, limit, offset, includeArchived)
+        SessionSearchSupport.searchSessions(listSessions(), query, limit, offset, includeArchived, activeAccount)
 
     fun upsertSession(session: StoredSessionRecord): StoredSessionRecord = synchronized(sessionIoLock) {
         val previous = ensureSessionsLoaded()
@@ -654,11 +642,6 @@ class SecureConfigStore private constructor(
         private const val KEY_START_INSTRUCTION = "gateway_start_instruction"
         private const val KEY_MODEL_PROFILES = "gateway_model_profiles_v1"
         private const val KEY_ACTIVE_MODEL_PROFILE_ID = "gateway_active_model_profile_id"
-        private const val KEY_AGENTHUB_BASE_URL = "agenthub_base_url"
-        private const val KEY_AGENTHUB_TOKEN = "agenthub_token"
-        private const val KEY_AGENTHUB_COOKIE = "agenthub_cookie"
-        private const val KEY_AGENTHUB_CF_ID = "agenthub_cf_id"
-        private const val KEY_AGENTHUB_CF_SECRET = "agenthub_cf_secret"
         private const val KEY_MAGPIE_ENABLED = "magpie_plugin_enabled"
         private const val KEY_MAGPIE_REUSE_PRIMARY = "magpie_plugin_reuse_primary"
         private const val KEY_MAGPIE_BASE_URL = "magpie_plugin_base_url"

@@ -248,16 +248,23 @@ export function humanizeToolStatusLabel(rawLabel: string, isEn: boolean): string
 }
 
 export const REMOTE_TURN_IDLE_FLICKER_GRACE_MS = 5_000;
+export const REMOTE_TURN_EMPTY_KEY_FLICKER_GRACE_MS = 1_500;
 export const MAX_REMOTE_TURN_ANCHORS = 256;
 
 interface RemoteTurnAnchorEntry {
   turnKey: string;
   startedAtMs: number;
   wasRunning: boolean;
+  wasWaiting: boolean;
   idleSinceMs: number | null;
+  lastIdleActivityMs: number | null;
 }
 
 const REMOTE_TURN_ANCHORS = new Map<string, RemoteTurnAnchorEntry>();
+
+function normalizeActivityMs(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
 
 function setRemoteTurnAnchor(scopeKey: string, entry: RemoteTurnAnchorEntry): void {
   if (REMOTE_TURN_ANCHORS.has(scopeKey)) {
@@ -280,9 +287,11 @@ export function getRemoteTurnAnchorCountForTest(): number {
 /**
  * Shared monotonic start-time anchor for remote AgentHub turns across Header, Stage, and Android overlay.
  * - Never resets back to `0s` when `lastActivityAtMs` updates mid-turn.
- * - Immediately returns `null` when `isRunning` is `false` so genuine completions converge with zero delay,
- *   while preserving the prior `startedAtMs` for a brief grace window if the same non-empty `turnKey` resumes.
- * - On a genuine `idle -> running` transition (new `turnKey` or resume after grace), anchors cleanly to `nowMs`.
+ * - Immediately returns `null` when `isRunning` is `false` so genuine completions converge with zero delay.
+ * - Preserves `startedAtMs` across approval/input waiting pauses (`options.isWaiting`) regardless of pause duration,
+ *   and across brief idle flickers (5s for matching `turnKey`, 1.5s when both `prev.turnKey` and `turnKey` are empty).
+ * - On an `idle -> running` revisit, honors recent `fallbackLastActivityMs` (`< 1h`) when it is strictly newer than
+ *   the last recorded same-host `lastIdleActivityMs`; otherwise anchors cleanly to `nowMs`.
  * - On first observation of an ALREADY-running session, honors recent `fallbackLastActivityMs` (`< 1h`) so resumed progress stays truthful.
  */
 export function resolveAnchoredRemoteTurnStart(
@@ -291,68 +300,140 @@ export function resolveAnchoredRemoteTurnStart(
   isRunning: boolean,
   fallbackLastActivityMs: number | null | undefined,
   nowMs = Date.now(),
+  options?: { isWaiting?: boolean },
 ): number | null {
   if (!scopeKey) return null;
   const prev = REMOTE_TURN_ANCHORS.get(scopeKey);
+  const isWaiting = Boolean(options?.isWaiting);
+  const activityMs = normalizeActivityMs(fallbackLastActivityMs);
+
   if (!isRunning) {
-    if (prev && prev.wasRunning && prev.startedAtMs > 0) {
+    if (isWaiting) {
+      if (prev && (prev.wasRunning || prev.wasWaiting) && prev.startedAtMs > 0) {
+        setRemoteTurnAnchor(scopeKey, {
+          turnKey: prev.turnKey || turnKey,
+          startedAtMs: prev.startedAtMs,
+          wasRunning: false,
+          wasWaiting: true,
+          idleSinceMs: null,
+          lastIdleActivityMs: prev.lastIdleActivityMs,
+        });
+      } else {
+        setRemoteTurnAnchor(scopeKey, {
+          turnKey,
+          startedAtMs: 0,
+          wasRunning: false,
+          wasWaiting: true,
+          idleSinceMs: null,
+          lastIdleActivityMs: prev?.lastIdleActivityMs ?? null,
+        });
+      }
+      return null;
+    }
+    if (prev && (prev.wasRunning || prev.wasWaiting) && prev.startedAtMs > 0) {
       setRemoteTurnAnchor(scopeKey, {
         turnKey: prev.turnKey || turnKey,
         startedAtMs: prev.startedAtMs,
         wasRunning: false,
+        wasWaiting: false,
         idleSinceMs: nowMs,
+        lastIdleActivityMs: activityMs,
       });
-    } else if (prev && !prev.wasRunning && prev.startedAtMs > 0 && prev.idleSinceMs !== null) {
-      setRemoteTurnAnchor(scopeKey, prev);
+    } else if (prev && !prev.wasRunning && !prev.wasWaiting && prev.startedAtMs > 0 && prev.idleSinceMs !== null) {
+      setRemoteTurnAnchor(scopeKey, {
+        ...prev,
+        lastIdleActivityMs: activityMs ?? prev.lastIdleActivityMs,
+      });
     } else {
       setRemoteTurnAnchor(scopeKey, {
         turnKey,
         startedAtMs: 0,
         wasRunning: false,
+        wasWaiting: false,
         idleSinceMs: nowMs,
+        lastIdleActivityMs: activityMs ?? prev?.lastIdleActivityMs ?? null,
       });
     }
     return null;
   }
+
   if (prev && prev.wasRunning && prev.startedAtMs > 0 && (prev.turnKey === turnKey || !turnKey || !prev.turnKey)) {
     const resolvedTurnKey = turnKey || prev.turnKey;
     setRemoteTurnAnchor(scopeKey, {
       turnKey: resolvedTurnKey,
       startedAtMs: prev.startedAtMs,
       wasRunning: true,
+      wasWaiting: false,
       idleSinceMs: null,
+      lastIdleActivityMs: null,
     });
     return prev.startedAtMs;
   }
+
+  if (prev && prev.wasWaiting && prev.startedAtMs > 0 && (prev.turnKey === turnKey || !turnKey)) {
+    setRemoteTurnAnchor(scopeKey, {
+      turnKey: prev.turnKey || turnKey,
+      startedAtMs: prev.startedAtMs,
+      wasRunning: true,
+      wasWaiting: false,
+      idleSinceMs: null,
+      lastIdleActivityMs: null,
+    });
+    return prev.startedAtMs;
+  }
+
   if (
     prev &&
     !prev.wasRunning &&
+    !prev.wasWaiting &&
     prev.startedAtMs > 0 &&
     prev.idleSinceMs !== null &&
-    Boolean(turnKey) &&
-    prev.turnKey === turnKey &&
-    nowMs >= prev.idleSinceMs &&
-    nowMs - prev.idleSinceMs <= REMOTE_TURN_IDLE_FLICKER_GRACE_MS
+    nowMs >= prev.idleSinceMs
   ) {
-    setRemoteTurnAnchor(scopeKey, {
-      turnKey,
-      startedAtMs: prev.startedAtMs,
-      wasRunning: true,
-      idleSinceMs: null,
-    });
-    return prev.startedAtMs;
+    const idleGapMs = nowMs - prev.idleSinceMs;
+    const sameTurnFlicker =
+      Boolean(turnKey) &&
+      prev.turnKey === turnKey &&
+      idleGapMs <= REMOTE_TURN_IDLE_FLICKER_GRACE_MS;
+    const emptyKeyFlicker =
+      !prev.turnKey &&
+      !turnKey &&
+      idleGapMs <= REMOTE_TURN_EMPTY_KEY_FLICKER_GRACE_MS;
+    if (sameTurnFlicker || emptyKeyFlicker) {
+      setRemoteTurnAnchor(scopeKey, {
+        turnKey,
+        startedAtMs: prev.startedAtMs,
+        wasRunning: true,
+        wasWaiting: false,
+        idleSinceMs: null,
+        lastIdleActivityMs: null,
+      });
+      return prev.startedAtMs;
+    }
   }
+
   const transitionedFromIdle = Boolean(prev && !prev.wasRunning);
-  const startedAtMs =
-    !transitionedFromIdle &&
-    typeof fallbackLastActivityMs === 'number' &&
-    Number.isFinite(fallbackLastActivityMs) &&
-    fallbackLastActivityMs > 0 &&
-    nowMs - fallbackLastActivityMs >= 0 &&
-    nowMs - fallbackLastActivityMs < 3_600_000
-      ? fallbackLastActivityMs
-      : nowMs;
-  setRemoteTurnAnchor(scopeKey, { turnKey, startedAtMs, wasRunning: true, idleSinceMs: null });
+  const hasRecentActivity =
+    activityMs !== null &&
+    nowMs - activityMs >= 0 &&
+    nowMs - activityMs < 3_600_000;
+  const hasNewerActivitySinceIdle =
+    transitionedFromIdle &&
+    prev?.lastIdleActivityMs !== null &&
+    prev?.lastIdleActivityMs !== undefined &&
+    activityMs !== null &&
+    activityMs > prev.lastIdleActivityMs;
+  const startedAtMs = hasRecentActivity && (!transitionedFromIdle || hasNewerActivitySinceIdle)
+    ? activityMs
+    : nowMs;
+  setRemoteTurnAnchor(scopeKey, {
+    turnKey,
+    startedAtMs,
+    wasRunning: true,
+    wasWaiting: false,
+    idleSinceMs: null,
+    lastIdleActivityMs: null,
+  });
   return startedAtMs;
 }
 
