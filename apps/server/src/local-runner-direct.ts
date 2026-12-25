@@ -21,8 +21,10 @@ import {
   mergeLocalRunnerHelloCapabilities,
   mergeModelCatalogs,
   mergeRunnerWorkspaces,
+  normalizeLocalSessionBinding,
   normalizeModelsPayload,
   normalizeProviderHint,
+  normalizeProviderSessionKey,
   projectLocalRunnerCapabilities,
   unwrapDaemonResult,
 } from './local-runner-merge.js';
@@ -632,11 +634,16 @@ export class LocalOsmatRunnerDirectClient {
       if (live) {
         liveCursor = live.cursor;
         const targetId = providerSessionId || cleanHub;
+        const targetKey = normalizeProviderSessionKey(targetId);
         const cand = live.candidates?.find(
-          (candidate) => typeof candidate.provider_session_id === 'string' && candidate.provider_session_id.trim() === targetId,
+          (candidate) => targetKey && normalizeProviderSessionKey(candidate.provider_session_id) === targetKey,
         );
         if (cand) {
-          if (!providerSessionId) providerSessionId = targetId;
+          if (!providerSessionId) {
+            providerSessionId = typeof cand.provider_session_id === 'string' && cand.provider_session_id.trim()
+              ? cand.provider_session_id.trim()
+              : targetId;
+          }
           if (!provider) provider = normalizeProviderHint(cand.provider);
         }
       }
@@ -692,8 +699,9 @@ export class LocalOsmatRunnerDirectClient {
     }
     const light = await this.fetchLocalSnapshotLight(true);
     if (!light) return { handled: false, status: 503, body: {} };
-    const binding = light.sessions.find((s) => String(s.hub_session_id ?? '') === hubSessionId) ?? null;
-    if (!binding) return { handled: false, status: 404, body: {} };
+    const rawBinding = light.sessions.find((s) => String(s.hub_session_id ?? '') === hubSessionId) ?? null;
+    if (!rawBinding) return { handled: false, status: 404, body: {} };
+    const binding = normalizeLocalSessionBinding(rawBinding, light.hostGeneration);
     return {
       handled: true,
       status: 200,

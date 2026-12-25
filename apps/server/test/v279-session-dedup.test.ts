@@ -572,7 +572,7 @@ describe('mergeDedupedRemoteSessions', () => {
       execution_state: 'idle',
       control_connected: false,
       current_turn_id: null,
-      host_generation: 'gen-new',
+      host_generation: 'gen-old',
     });
     expect(absent?.binding).toMatchObject({
       hub_session_id: 'hub-absent-running',
@@ -582,7 +582,7 @@ describe('mergeDedupedRemoteSessions', () => {
       execution_state: 'idle',
       control_connected: false,
       current_turn_id: null,
-      host_generation: 'gen-new',
+      host_generation: 'gen-old',
     });
 
     const absentFlat = merged.find(s => s.hub_session_id === 'hub-absent-flat');
@@ -590,7 +590,7 @@ describe('mergeDedupedRemoteSessions', () => {
       execution_state: 'idle',
       control_connected: false,
       current_turn_id: null,
-      host_generation: 'gen-new',
+      host_generation: 'gen-old',
     });
     expect(absentFlat?.binding).toBeUndefined();
 
@@ -718,7 +718,7 @@ describe('mergeDedupedRemoteSessions', () => {
       execution_state: 'idle',
       control_connected: false,
       current_turn_id: null,
-      host_generation: 'gen-new',
+      host_generation: 'gen-old',
     });
   });
 

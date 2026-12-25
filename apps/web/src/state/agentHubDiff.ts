@@ -37,7 +37,7 @@ import type {
   LaunchWorkspaceOptions,
   SendRemotePromptOptions,
 } from './useAgentHubActions';
-import { isAnyLiveExecutionState, isCodexNativeThreadId, preserveFinishedCodexTurn, resolveWireWorkspaceId, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
+import { isAnyLiveExecutionState, isCodexNativeThreadId, preserveFinishedCodexTurn, resolveWireWorkspaceId, sameProviderSessionId, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
 import { computeResumeStartCursor } from '../lib/agenthubRemoteClient';
 import { reconcileSessionSnapshot, resolveEffectiveBindingStateAtMs } from './sessionStateFence';
 
@@ -631,7 +631,7 @@ export function buildConnectingSessionPlaceholder(
 ): RemoteSessionInfo {
   const runner = runners.find((r) => r.id === target.runnerId);
   const candidate = runner?.candidates.find((entry) =>
-    entry.providerSessionId === target.hubSessionId && isCodexNativeThreadId(entry.providerSessionId, entry.provider),
+    sameProviderSessionId(entry.providerSessionId, target.hubSessionId) && isCodexNativeThreadId(entry.providerSessionId, entry.provider),
   );
   const online = Boolean(runner?.online);
   return {

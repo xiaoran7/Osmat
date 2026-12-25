@@ -12,7 +12,9 @@ import {
   inferFallbackConversationAgent,
   inferProviderFromBinding,
   mergeDedupedRemoteSessions,
+  normalizeLocalSessionBinding,
   normalizeProviderHint,
+  normalizeProviderSessionKey,
 } from '../src/local-runner-merge.js';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
@@ -175,6 +177,145 @@ describe('mergeDedupedRemoteSessions occupancy reconciliation', () => {
     expect(desktopOwned.control_connected).toBe(false);
     expect(desktopOwned.desktop_active).toBe(true);
     expect((desktopOwned.binding as Record<string, unknown>).desktop_active).toBe(true);
+  });
+
+  it('preserves prior host_generation on unmatched cloud sessions after runner restart (0/20 forged generations)', () => {
+    let forged = 0;
+    for (let i = 0; i < 20; i++) {
+      const hid = `hub-unmatched-${i}`;
+      const pid = `01950000-0000-7000-8000-${String(1000 + i).padStart(12, '0')}`;
+      const merged = mergeDedupedRemoteSessions(
+        [{
+          runner_id: 'dev_1',
+          hub_session_id: hid,
+          provider_session_id: pid,
+          provider: 'codex',
+          host_generation: 'gen-old-1',
+          online: true,
+          control_connected: true,
+          desktop_active: true,
+          execution_state: 'running',
+          current_turn_id: `turn-old-${i}`,
+          binding: {
+            hub_session_id: hid,
+            provider_session_id: pid,
+            host_generation: 'gen-old-1',
+            control_connected: true,
+            desktop_active: true,
+            execution_state: 'running',
+            current_turn_id: `turn-old-${i}`,
+          },
+        }],
+        'dev_1',
+        'gen-live-2',
+        [],
+        new Map(),
+      );
+      expect(merged).toHaveLength(1);
+      const row = merged[0]!;
+      const binding = row.binding as Record<string, unknown>;
+      if (row.host_generation === 'gen-live-2' || binding.host_generation === 'gen-live-2') {
+        forged += 1;
+      }
+      expect(row.host_generation).toBe('gen-old-1');
+      expect(binding.host_generation).toBe('gen-old-1');
+      expect(row.execution_state).toBe('idle');
+      expect(row.control_connected).toBe(false);
+      expect(row.desktop_active).toBe(false);
+      expect(row.current_turn_id).toBeNull();
+      expect(binding.execution_state).toBe('idle');
+      expect(binding.control_connected).toBe(false);
+      expect(binding.desktop_active).toBe(false);
+      expect(binding.current_turn_id).toBeNull();
+    }
+    expect(forged).toBe(0);
+  });
+
+  it('clears stale current_turn_id on sameHubId idle/terminal transitions while preserving running and stale snapshots (0/20 leaks)', () => {
+    const idleOrTerminalStates = ['idle', 'completed', 'done', 'failed', 'interrupted', 'stopped', 'cancelled'];
+    let leaked = 0;
+    for (let i = 0; i < 20; i++) {
+      const hid = `hub-same-${i}`;
+      const pid = `01950000-0000-7000-8000-${String(2000 + i).padStart(12, '0')}`;
+      const nextState = idleOrTerminalStates[i % idleOrTerminalStates.length]!;
+      const merged = mergeDedupedRemoteSessions(
+        [{
+          runner_id: 'dev_1',
+          hub_session_id: hid,
+          provider_session_id: pid,
+          provider: 'codex',
+          online: true,
+          control_connected: true,
+          execution_state: 'running',
+          current_turn_id: `turn-stale-${i}`,
+          last_activity_at_ms: 1_700_000_010_000 + i,
+          binding: {
+            hub_session_id: hid,
+            provider_session_id: pid,
+            control_connected: true,
+            execution_state: 'running',
+            current_turn_id: `turn-stale-${i}`,
+            last_activity_at_ms: 1_700_000_010_000 + i,
+          },
+        }],
+        'dev_1',
+        'gen-live-2',
+        [{
+          hub_session_id: hid,
+          provider_session_id: pid,
+          provider: 'codex',
+          control_connected: true,
+          execution_state: nextState,
+          last_activity_at_ms: 1_700_000_020_000 + i,
+        }],
+        new Map(),
+      );
+      const row = merged[0]!;
+      const binding = row.binding as Record<string, unknown>;
+      if (row.current_turn_id !== null || binding.current_turn_id !== null) {
+        leaked += 1;
+      }
+      expect(row.execution_state).toBe(nextState);
+      expect(row.current_turn_id).toBeNull();
+      expect(binding.current_turn_id).toBeNull();
+    }
+    expect(leaked).toBe(0);
+
+    // Stale local idle snapshot (older timestamp) must NOT clear a fresher running turn_id.
+    const staleMerged = mergeDedupedRemoteSessions(
+      [{
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-stale-keep',
+        provider_session_id: '01950000-0000-7000-8000-000000009901',
+        provider: 'codex',
+        online: true,
+        control_connected: true,
+        execution_state: 'running',
+        current_turn_id: 'turn-fresh',
+        last_activity_at_ms: 2_000_000,
+        binding: {
+          hub_session_id: 'hub-stale-keep',
+          provider_session_id: '01950000-0000-7000-8000-000000009901',
+          control_connected: true,
+          execution_state: 'running',
+          current_turn_id: 'turn-fresh',
+          last_activity_at_ms: 2_000_000,
+        },
+      }],
+      'dev_1',
+      'gen-live-2',
+      [{
+        hub_session_id: 'hub-stale-keep',
+        provider_session_id: '01950000-0000-7000-8000-000000009901',
+        provider: 'codex',
+        control_connected: true,
+        execution_state: 'idle',
+        last_activity_at_ms: 1_000_000,
+      }],
+      new Map(),
+    );
+    expect(staleMerged[0]?.current_turn_id).toBe('turn-fresh');
+    expect((staleMerged[0]?.binding as Record<string, unknown>).current_turn_id).toBe('turn-fresh');
   });
 });
 
@@ -435,5 +576,87 @@ describe('LocalOsmatRunnerDirectClient capability forwarding and Codex UUID conv
     expect(inferProviderFromBinding({ provider: 'agent', provider_session_id: codexUuidDirectFallback })).toBe('codex');
     expect(inferFallbackConversationAgent('', 'osmat_sess_1')).toBe('osmat');
     expect(inferFallbackConversationAgent('', 'conv-non-uuid')).toBe('antigravity');
+    expect(normalizeProviderSessionKey(' 01950000-0000-7000-8000-ABCDEF123456 ')).toBe('01950000-0000-7000-8000-abcdef123456');
+  });
+
+  it('normalizes binding in fetchLocalSessionDetailFallback (host_generation backfill & desktop_active clear) and matches mixed-case UUIDs in conversation fallback (0/20 failures)', async () => {
+    const runnerId = 'runner_detail_norm';
+    const lowerUuid = '01950000-0000-7000-8000-abcdef000777';
+    const upperUuid = lowerUuid.toUpperCase();
+    const convQueries: Array<{ agent: string | null; sessionId: string | null }> = [];
+
+    const port = await startMockRunner((url) => {
+      if (url.pathname === '/api/status') {
+        return { status: 200, body: { result: { host_generation: 'gen-detail-9', workspaces: [] } } };
+      }
+      if (url.pathname === '/api/snapshot') {
+        return {
+          status: 200,
+          body: {
+            cursor: 77,
+            sessions: [{
+              hub_session_id: 'hub-detail-1',
+              provider_session_id: lowerUuid,
+              provider: 'codex',
+              execution_state: 'idle',
+              control_connected: true,
+              desktop_active: true,
+            }],
+            pending_approvals: [],
+            pending_questions: [],
+          },
+        };
+      }
+      if (url.pathname === '/api/discover') {
+        return {
+          status: 200,
+          body: {
+            result: {
+              candidates: [{
+                provider: 'codex',
+                provider_session_id: lowerUuid,
+              }],
+            },
+          },
+        };
+      }
+      if (url.pathname === '/api/models') {
+        return { status: 200, body: { result: { agents: {} } } };
+      }
+      if (url.pathname === '/api/conversation') {
+        convQueries.push({ agent: url.searchParams.get('agent'), sessionId: url.searchParams.get('session_id') });
+        return { status: 200, body: { result: [{ id: 'm1', kind: 'assistant', text: 'ok' }] } };
+      }
+      return { status: 404, body: { error: 'not_found' } };
+    });
+
+    const client = createClient(port, runnerId);
+    let unnormalized = 0;
+    for (let i = 0; i < 20; i++) {
+      const detail = await client.fetchLocalSessionDetailFallback(runnerId, 'hub-detail-1');
+      expect(detail.handled).toBe(true);
+      expect(detail.status).toBe(200);
+      const b = detail.body.binding as Record<string, unknown>;
+      if (b.host_generation !== 'gen-local-1' || b.desktop_active !== false) {
+        unnormalized += 1;
+      }
+      expect(b.host_generation).toBe('gen-local-1');
+      expect(b.desktop_active).toBe(false);
+    }
+    expect(unnormalized).toBe(0);
+
+    // Direct helper check: preserves existing non-empty host_generation and unowned desktop_active.
+    expect(
+      normalizeLocalSessionBinding(
+        { hub_session_id: 'h', host_generation: 'gen-explicit', control_connected: false, desktop_active: true },
+        'gen-fallback',
+      ),
+    ).toMatchObject({ host_generation: 'gen-explicit', desktop_active: true });
+
+    // Mixed-case UUID lookup in fetchLocalConversationSnapshotFallback resolves candidate provider & canonical session_id.
+    const conv = await client.fetchLocalConversationSnapshotFallback(runnerId, upperUuid, '', '');
+    expect(conv.handled).toBe(true);
+    expect(conv.status).toBe(200);
+    expect(convQueries).toEqual([{ agent: 'codex', sessionId: lowerUuid }]);
   });
 });

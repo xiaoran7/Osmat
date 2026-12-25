@@ -9,7 +9,7 @@
 import type { RemoteEvent } from '@xiaoran7/agenthub-remote-core/fold';
 import { promptWithFiles, restorePromptImages, sentImages } from './remotePromptImages';
 import { codexDisplayItem } from '../lib/codexTranscript';
-import { preserveFinishedCodexTurn, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
+import { preserveFinishedCodexTurn, sameProviderSessionId, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
 import { isActiveSessionState, resolveEffectiveBindingStateAtMs } from './sessionStateFence';
 import type { ComposerPermission } from '../lib/composerPermissions';
 import { promptWithReceipt } from '../lib/remoteCommandRetry';
@@ -451,7 +451,7 @@ export function applyBindingUpdatesToSessions(
     const effectiveObservedAtMs = observedAtMs ?? (isActiveOwned || controlChanged ? Date.now() : undefined);
     const sameBindingIdentity =
       cur.hostGeneration === nextHostGen &&
-      (cur.providerSessionId === nextProviderSid || !nextProviderSid);
+      (sameProviderSessionId(cur.providerSessionId, nextProviderSid) || !nextProviderSid);
     if (effectiveObservedAtMs !== undefined && sameBindingIdentity && curBindingAt > effectiveObservedAtMs) {
       continue;
     }
