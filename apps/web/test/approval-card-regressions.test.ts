@@ -514,7 +514,7 @@ describe('Remote approval & question card submit guard, retry polling, cross-dev
     await Promise.resolve();
     await Promise.resolve();
     const treeDone = renderQuestion();
-    expect(findElements(treeDone, (el) => el.type === 'form')[0]?.props['aria-busy']).toBe(false);
+    expect(treeDone).toBeNull();
     unmountHarness(harness);
   });
 
