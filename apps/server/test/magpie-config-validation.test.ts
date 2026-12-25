@@ -209,4 +209,128 @@ describe('@osmat/server Magpie config validation and credential safety', () => {
     expect(httpsCfJson.config.hasCfSecret).toBe(true);
     expect(upstreamCalls).toBe(0);
   });
+
+  it('rejects switching to reusePrimaryEndpoint or enabling when primary URL embeds userinfo without echoing URL, while allowing disabling', async () => {
+    const dataDir = makeDir('osmat-mp-userinfo-data-');
+    const wsDir = makeDir('osmat-mp-userinfo-ws-');
+    let upstreamCalls = 0;
+
+    const mockFetch: typeof fetch = (async () => {
+      upstreamCalls += 1;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const srv = createOsmatServer({
+      port: 0,
+      dataDir,
+      workspaceDir: wsDir,
+      skipAdbProbe: true,
+      autoStartRunner: false,
+      fetchImpl: mockFetch,
+    });
+    servers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    // 1. Seed valid standalone config, then point primary gateway to URL with embedded userinfo
+    const standaloneRes = await fetch(`${url}/v1/plugins/magpie/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        enabled: true,
+        reusePrimaryEndpoint: false,
+        baseUrl: 'http://127.0.0.1:3425',
+      }),
+    });
+    expect(standaloneRes.status).toBe(200);
+
+    srv.productStore.updateSettings({
+      upstreamBaseUrl: 'https://demo:placeholder@relay.example/v1',
+      upstreamApiKey: 'sk-primary-userinfo',
+    });
+
+    // Switching standalone -> reusePrimaryEndpoint=true must be rejected with sanitized 400
+    const switchRes = await fetch(`${url}/v1/plugins/magpie/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ reusePrimaryEndpoint: true }),
+    });
+    expect(switchRes.status).toBe(400);
+    const switchText = await switchRes.text();
+    expect(switchText).not.toContain('demo');
+    expect(switchText).not.toContain('placeholder');
+    expect(switchText).not.toContain('relay.example');
+    const switchJson = JSON.parse(switchText) as { ok: boolean; error?: string; code?: string };
+    expect(switchJson.ok).toBe(false);
+    expect(switchJson.code ?? switchJson.error).toBe('MAGPIE_CREDENTIALS_IN_URL');
+
+    // Prior standalone config remains intact
+    const afterSwitchCfg = (await (await fetch(`${url}/v1/plugins/magpie/config`)).json()) as {
+      config: { enabled: boolean; reusePrimaryEndpoint: boolean; baseUrl: string };
+    };
+    expect(afterSwitchCfg.config.enabled).toBe(true);
+    expect(afterSwitchCfg.config.reusePrimaryEndpoint).toBe(false);
+    expect(afterSwitchCfg.config.baseUrl).toBe('http://127.0.0.1:3425');
+
+    // 2. When already reusing primary (disabled), enabling must be rejected with sanitized 400
+    srv.productStore.updateSettings({ upstreamBaseUrl: '' });
+    const resetReuseRes = await fetch(`${url}/v1/plugins/magpie/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ enabled: false, reusePrimaryEndpoint: true, baseUrl: '' }),
+    });
+    expect(resetReuseRes.status).toBe(200);
+
+    srv.productStore.updateSettings({ upstreamBaseUrl: 'https://demo:placeholder@relay.example/v1' });
+    const enableRes = await fetch(`${url}/v1/plugins/magpie/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ enabled: true }),
+    });
+    expect(enableRes.status).toBe(400);
+    const enableText = await enableRes.text();
+    expect(enableText).not.toContain('demo');
+    expect(enableText).not.toContain('placeholder');
+    expect(enableText).not.toContain('relay.example');
+    const enableJson = JSON.parse(enableText) as { ok: boolean; error?: string; code?: string };
+    expect(enableJson.ok).toBe(false);
+    expect(enableJson.code ?? enableJson.error).toBe('MAGPIE_CREDENTIALS_IN_URL');
+
+    const afterEnableCfg = (await (await fetch(`${url}/v1/plugins/magpie/config`)).json()) as {
+      config: { enabled: boolean; reusePrimaryEndpoint: boolean };
+    };
+    expect(afterEnableCfg.config.enabled).toBe(false);
+    expect(afterEnableCfg.config.reusePrimaryEndpoint).toBe(true);
+
+    // 3. Disabling while reusing a userinfo primary URL must still succeed
+    const disableRes = await fetch(`${url}/v1/plugins/magpie/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(disableRes.status).toBe(200);
+
+    // Also allow disabling when previously enabled on a valid primary URL that was later mutated to embed userinfo
+    srv.productStore.updateSettings({ upstreamBaseUrl: 'https://valid-relay.example/v1' });
+    expect(
+      (
+        await fetch(`${url}/v1/plugins/magpie/config`, {
+          method: 'PATCH',
+          headers: JSON_HEADERS,
+          body: JSON.stringify({ enabled: true }),
+        })
+      ).status,
+    ).toBe(200);
+    srv.productStore.updateSettings({ upstreamBaseUrl: 'https://demo:placeholder@relay.example/v1' });
+    const disableFromEnabledRes = await fetch(`${url}/v1/plugins/magpie/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(disableFromEnabledRes.status).toBe(200);
+    const afterDisableCfg = (await (await fetch(`${url}/v1/plugins/magpie/config`)).json()) as {
+      config: { enabled: boolean };
+    };
+    expect(afterDisableCfg.config.enabled).toBe(false);
+    expect(upstreamCalls).toBe(0);
+  });
 });

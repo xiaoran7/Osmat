@@ -270,9 +270,9 @@ export class MagpiePluginStore {
       baseUrl: nextBaseUrl,
     });
     const effectiveTargetChanged = prevTargetUrl !== effectiveTargetUrl;
-    if (effectiveTargetUrl && (hasEffectiveCfHeaders || effectiveTargetChanged)) {
-      const targetToValidate = nextReusePrimary ? stripEmbeddedUrlCredentials(effectiveTargetUrl) : effectiveTargetUrl;
-      const effectiveValidation = validateMagpieEndpoint(targetToValidate, hasEffectiveCfHeaders);
+    const enablingPlugin = patch.enabled === true && !this.config.enabled;
+    if (effectiveTargetUrl && (hasEffectiveCfHeaders || effectiveTargetChanged || enablingPlugin)) {
+      const effectiveValidation = validateMagpieEndpoint(effectiveTargetUrl, hasEffectiveCfHeaders);
       if (!effectiveValidation.ok) {
         throw new MagpieCloudError(400, effectiveValidation.code, effectiveValidation.message);
       }
