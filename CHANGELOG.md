@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复本地 MCP 服务变更后提示词缓存未失效与"重置免确认"按钮忽略失败回执的问题：在 `@osmat/harness` 的 `computePromptConfigurationHash` 中增加动态工具描述与参数枚举（`toolSchemas` / `registeredTools`，按键名排序保确定性且不含易变时间戳）指纹，确保 `local_mcp` 服务列表变化即触发缓存未命中、未变更时维持 KV-Cache 命中；在 `apps/server/src/routes-local-mcp.ts` 的 `PUT /v1/mcp/local/config` 与 `POST /v1/mcp/local/reconnect` 成功路径同步失效 `productStore.promptCache` 与 `previewPromptCache`；在 `apps/web/src/components/PromptSkillsMemoryPage.tsx` 为"重置免确认"补充在途防重入/禁用态（`aria-busy`），当 `updateProductSession` 返回 `null` 或异常时弹出中英错误提示且保留已有白名单，仅在服务端确认成功后刷新启动状态。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。

@@ -482,15 +482,52 @@ function computeActiveSkillsFingerprint(skills?: readonly SkillDocument[]): stri
   return computeDeterministicPrefixHash(JSON.stringify(active));
 }
 
+function computeToolSchemasFingerprint(
+  toolSchemas?: readonly WireToolSchema[],
+  registeredTools?: readonly CompiledPromptToolDescriptor[],
+): string {
+  const schemaEntries = toolSchemas?.length
+    ? toolSchemas
+        .map((tool) => {
+          const props = tool.inputSchema?.properties;
+          const enumEntries: Array<[string, string[]]> = [];
+          if (props && typeof props === 'object') {
+            const keys = Object.keys(props).sort();
+            for (let i = 0; i < keys.length; i += 1) {
+              const key = keys[i]!;
+              const rawProp = props[key];
+              if (rawProp && typeof rawProp === 'object' && !Array.isArray(rawProp)) {
+                const rawEnum = (rawProp as Record<string, unknown>).enum;
+                if (Array.isArray(rawEnum)) {
+                  enumEntries.push([key, rawEnum.map(String)]);
+                }
+              }
+            }
+          }
+          return [tool.name, tool.description.trim(), enumEntries] as const;
+        })
+        .sort((a, b) => a[0].localeCompare(b[0]))
+    : [];
+  const registeredEntries = registeredTools?.length
+    ? registeredTools
+        .map((tool) => [tool.name, tool.description.trim()] as const)
+        .sort((a, b) => a[0].localeCompare(b[0]))
+    : [];
+  if (schemaEntries.length === 0 && registeredEntries.length === 0) return '';
+  return computeDeterministicPrefixHash(JSON.stringify([schemaEntries, registeredEntries]));
+}
+
 export function computePromptConfigurationHash(params: CompileSystemPromptParams): string {
   const { model, decision, capabilities } = params;
   const activeSkillsFingerprint = computeActiveSkillsFingerprint(params.skills);
+  const toolSchemasFingerprint = computeToolSchemasFingerprint(params.toolSchemas, params.registeredTools);
   return computeDeterministicPrefixHash(JSON.stringify([
     model.id, model.provider, decision.resolvedMode, params.strengthProfile ?? 'auto',
     decision.hashlineEnabled, decision.selfCompactionEnabled,
     capabilities?.platform, capabilities?.workspaceRoot, capabilities?.gitBranch,
     params.agentsMdContent?.trim(), params.diy?.customSystemPreamble?.trim(), params.startInstruction?.trim(),
     params.activeToolNames ?? decision.activeTools, params.conversationDate, activeSkillsFingerprint,
+    toolSchemasFingerprint,
   ]));
 }
 
