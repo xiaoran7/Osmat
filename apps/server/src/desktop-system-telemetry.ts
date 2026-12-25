@@ -26,6 +26,7 @@ export interface SystemTelemetryProbes {
   statfsSync?: typeof statfsSync;
   totalmem?: typeof totalmem;
   freemem?: typeof freemem;
+  powerSupplyDir?: string;
 }
 
 export interface SystemTelemetryCollectorOptions {
@@ -73,7 +74,7 @@ export function sampleNodeDisk(readStatfs: typeof statfsSync = statfsSync): Devi
     if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
       return { mount, totalBytes: null, freeBytes: null, usedBytes: null, usedPct: null };
     }
-    const rawFree = Number(st.bavail || st.bfree || 0) * bsize;
+    const rawFree = Number(st.bavail ?? st.bfree ?? 0) * bsize;
     const freeBytes = Number.isFinite(rawFree) ? Math.max(0, Math.min(totalBytes, rawFree)) : null;
     const usedBytes = freeBytes !== null ? Math.max(0, totalBytes - freeBytes) : null;
     const usedPct = usedBytes !== null ? round1((usedBytes / totalBytes) * 100) : null;
@@ -98,26 +99,30 @@ function sampleNodeMemory(
   return { totalBytes: totalMem, availableBytes: availMem, usedBytes: usedMem, usedPct };
 }
 
-function sampleLinuxPower(): DevicePowerTelemetry {
+export function sampleLinuxPower(baseDir = '/sys/class/power_supply'): DevicePowerTelemetry {
   if (process.platform !== 'linux') {
     return { source: 'unknown', batteryPct: null, charging: null };
   }
-  const base = '/sys/class/power_supply';
-  if (!existsSync(base)) {
+  if (!existsSync(baseDir)) {
     return { source: 'unknown', batteryPct: null, charging: null };
   }
   let acOnline: boolean | null = null;
   let batteryPct: number | null = null;
   let charging: boolean | null = null;
   try {
-    for (const entry of readdirSync(base)) {
+    for (const entry of readdirSync(baseDir)) {
       try {
-        const dir = join(base, entry);
+        const dir = join(baseDir, entry);
+        const scopePath = join(dir, 'scope');
+        if (existsSync(scopePath) && readFileSync(scopePath, 'utf8').trim().toLowerCase() === 'device') {
+          continue;
+        }
         const typePath = join(dir, 'type');
         if (!existsSync(typePath)) continue;
         const type = readFileSync(typePath, 'utf8').trim().toLowerCase();
         if (type === 'mains' && existsSync(join(dir, 'online'))) {
-          acOnline = readFileSync(join(dir, 'online'), 'utf8').trim() === '1';
+          const isOnline = readFileSync(join(dir, 'online'), 'utf8').trim() === '1';
+          acOnline = acOnline === true || isOnline;
         } else if (type === 'battery') {
           if (existsSync(join(dir, 'capacity'))) {
             const cap = Number.parseInt(readFileSync(join(dir, 'capacity'), 'utf8').trim(), 10);
@@ -369,7 +374,7 @@ export class DesktopSystemTelemetryService {
     const cpuUsagePct = await sampleNodeCpuUsagePct(140, readCpus);
     const memory = sampleNodeMemory(this.probes?.totalmem ?? totalmem, this.probes?.freemem ?? freemem);
     const disk = sampleNodeDisk(this.probes?.statfsSync ?? statfsSync);
-    const power = sampleLinuxPower();
+    const power = sampleLinuxPower(this.probes?.powerSupplyDir);
     const openuu = probeOpenUuConfigMetadata(this.openUuConfigPaths);
 
     const snapshot: DeviceSystemSnapshot = {

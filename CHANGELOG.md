@@ -28,6 +28,8 @@
 - Osmat Hub 新增按工作区隔离的记忆摘要。可立即总结或开启空闲 2 分钟后的自动梦游，支持来源回看、编辑、清除和跨会话召回。只向已配置的模型发送筛选后的用户文字和已有摘要，默认关闭自动整理。
 - 视口回归在每个场景启动前清理上个场景保存的会话选择，确保欢迎页和已打开会话按顺序验收。
 
+- 修复服务端 Node 磁盘回退与 Linux 电源遥测失真（`apps/server/src/desktop-system-telemetry.ts`）：`sampleNodeDisk` 改用空值合并（`st.bavail ?? st.bfree ?? 0`），使满盘（`bavail === 0`）准确回报 `0` 可用字节与 `100%` 已用并保留 `null`/`undefined` 回退；导出 `sampleLinuxPower(baseDir)` 并在 `SystemTelemetryProbes` 新增可选 `powerSupplyDir`，跳过 `/sys/class/power_supply` 中 `scope=Device` 外设电池（缺失 `scope` 仍视为宿主电源），多个 `Mains` 电源改用逻辑或聚合在线状态，并补充回归单测。
+
 ### 2026-12-25 · 审查整合批次（Batch 10，共 4 项）
 
 - **切源凭据隔离与思考强度契约（`#475`）**：`applyOriginSafeSettingsPatch` 对历史凭据来源判定改为 fail-closed（切源/置空同步清理 `upstreamApiKey` 与全部 AgentHub 凭据，兼容无协议头 URL）；`GET /v1/product/bootstrap` 与 `resolveLiveOsmatModels` 接入 `hasSameUrlOrigin` 守卫；保留 `POST /v1/runs/stream` 显式 `effort: ""` 重置与回退模型 `supportedEfforts`。
