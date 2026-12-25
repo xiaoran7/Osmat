@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `archivedSessionsStore`（`apps/web/src/state/archivedSessionsStore.ts`）在同账号作用域（`scope`）下切换网关源（`activeGatewayOrigin`）且旧网关归档补丁仍在途时，因 `sending` 锁按裸 `scope` 键控导致新网关冲刷被阻塞并返回 `noop`、待同步归档滞留本地的问题：改为按 `capKey`（`origin::scope`）键控在途锁，防止同作用域旧源迟到响应误删新源待发队列，并在旧请求释锁后自动排空当前活跃源待发项（补充网关切换、快速回切 `A -> B -> A` 与旧源失败隔离回归测试）。
+
 ### 2026-12-25 · 审查整合批次（Batch 8，共 11 项）
 
 - **安全围栏与服务端稳健性（`#367`、`#368`、`#410`、`#415`）**：Android `shizuku-shell` 双层收紧 `cmd`/`dumpsys` 白名单、拒绝 `--skip` 并补齐 `isms` 拦截（同步修复 `NativeAgentHubKeepAliveStreamTest` RFC-1123 整秒余量）；统一搜索 `subPath` 前置归一化、嵌套花括号 Glob 与 `AbortSignal` 传播；托管 `osmat-runner` 增补有界 HTTP 探活、PID 锁内复核与 Windows `stop()` `intentionallyReaped` 防误报；ACP 释放改异步有界关闭并修复 Windows PowerShell 单测调用符与 `timer.unref` 退出码问题。

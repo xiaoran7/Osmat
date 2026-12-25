@@ -270,9 +270,10 @@ function applyShared(snapshot: ArchiveSnapshot) {
 }
 
 export async function flushArchiveChanges(): Promise<ArchiveFlushStatus> {
-  if (!shared || !sendPatch || sending.has(shared.scope)) return 'noop';
+  if (!shared || !sendPatch) return 'noop';
   const scope = shared.scope;
   const capKey = capabilityScopeKey(scope);
+  if (sending.has(capKey)) return 'noop';
   const keyForUpload = pendingKey();
   if (capabilityByScope.get(capKey)?.status === 'unsupported') {
     if (Object.keys(readPendingMap(keyForUpload)).length > 0) writeLocalJson(keyForUpload, {});
@@ -283,21 +284,31 @@ export async function flushArchiveChanges(): Promise<ArchiveFlushStatus> {
   if (!entries.length) return 'noop';
   const wireChanges: Changes = {};
   for (const [key, entry] of entries) wireChanges[key] = entry.archived;
-  sending.add(scope);
+  sending.add(capKey);
+  let stale = false;
   try {
     const result = await sendPatch(scope, wireChanges);
     if (result.scope !== scope || !Array.isArray(result.keys) || !Number.isSafeInteger(result.revision)) throw new Error('invalid_archive_response');
-    const remaining = readPendingMap(keyForUpload);
-    for (const [key, entry] of entries) {
-      if (remaining[key]?.seq === entry.seq) delete remaining[key];
-    }
-    writeLocalJson(keyForUpload, remaining);
     setScopeCapability(capKey, 'supported');
-    if (scope !== shared?.scope || capKey !== activeCapabilityKey()) return 'synced';
+    const sameActive = scope === shared?.scope && capKey === activeCapabilityKey();
+    if (sameActive || scope !== shared?.scope) {
+      const remaining = readPendingMap(keyForUpload);
+      for (const [key, entry] of entries) {
+        if (remaining[key]?.seq === entry.seq) delete remaining[key];
+      }
+      writeLocalJson(keyForUpload, remaining);
+    }
+    if (!sameActive) {
+      stale = true;
+      return 'synced';
+    }
     applyShared(result);
     failed = false;
   } catch (error) {
-    if (scope !== shared?.scope || capKey !== activeCapabilityKey()) return 'noop';
+    if (scope !== shared?.scope || capKey !== activeCapabilityKey()) {
+      stale = true;
+      return 'noop';
+    }
     if (isUnsupportedArchiveGatewayError(error)) {
       const { status, codes } = extractErrorCodes(error);
       const reason = codes[0] || (status ? `HTTP_${status}` : 'unsupported_endpoint');
@@ -313,7 +324,19 @@ export async function flushArchiveChanges(): Promise<ArchiveFlushStatus> {
     failed = true;
     return 'failed';
   } finally {
-    sending.delete(scope);
+    sending.delete(capKey);
+    if (stale) {
+      const activeCap = activeCapabilityKey();
+      if (
+        activeCap
+        && !sending.has(activeCap)
+        && !failed
+        && capabilityByScope.get(activeCap)?.status !== 'unsupported'
+        && Object.keys(readPendingMap()).length > 0
+      ) {
+        void flushArchiveChanges();
+      }
+    }
   }
   await flushArchiveChanges();
   return 'synced';
