@@ -515,6 +515,144 @@ describe('executeUnknownOutcomeRetry idempotency and terminal_failure ID rotatio
     });
   });
 
+  it('still rotates clientCmdId and converges when an in-flight SSE failure receipt for the old ID arrives during fetchDetail, while never overwriting an already-sent prompt', async () => {
+    const command = { action: 'send_prompt', text: '在途SSE竞态重试', acquire_control: true };
+
+    // Case 1: SSE delivers terminal rejected receipt for cmd_old_1 while fetchDetail is in flight
+    let prompts: OptimisticRemotePrompt[] = [{
+      id: 'opt_sse_race_1',
+      runnerId: 'pc',
+      hubSessionId: 'hub_race',
+      text: '在途SSE竞态重试',
+      clientCmdId: 'cmd_old_1',
+      createdAt: 100,
+      status: 'failed',
+      errorCode: 'command_outcome_unknown',
+      errorMessage: '未收到工作站回执，请核对会话。重试将沿用原指令。',
+      retryCommand: { hostGeneration: 'g1', command },
+    }];
+    let observedBeforeDispatch: OptimisticRemotePrompt | undefined;
+
+    const outcome = await executeUnknownOutcomeRetry({
+      prompt: prompts[0]!,
+      currentHostGeneration: 'g2',
+      inFlightIds: new Set(),
+      setOptimisticPrompts: (u) => { prompts = u(prompts); },
+      refreshActiveHistory: async () => {},
+      makeCmdId: () => 'cmd_new_2',
+      fetchDetail: async () => {
+        // Simulate SSE delivering old cmd_old_1 terminal failure while detail request is in flight
+        prompts = applyPromptReceipt(prompts, 'pc', {
+          client_cmd_id: 'cmd_old_1',
+          status: 'rejected',
+          code: 'turn_changed',
+          message: '旧回合已变更',
+        });
+        expect(prompts[0]?.status).toBe('failed');
+        expect(prompts[0]?.errorCode).toBe('turn_changed');
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            binding: null,
+            cursor: 40,
+            commands: [{
+              command: { client_cmd_id: 'cmd_old_1', hub_session_id: 'hub_race', host_generation: 'g1', command },
+              receipt: { client_cmd_id: 'cmd_old_1', status: 'rejected', code: 'turn_changed' },
+            }],
+          },
+        };
+      },
+      dispatchCommand: async (_r, _h, _g, _c, clientCmdId) => {
+        observedBeforeDispatch = prompts[0];
+        return {
+          ok: true,
+          status: 200,
+          data: { receipt: { client_cmd_id: clientCmdId, status: 'accepted', result: { turn: { id: 'turn_race_ok' } } } },
+          outcome: 'executed' as const,
+          clientCmdId: clientCmdId ?? '',
+        };
+      },
+    });
+
+    expect(outcome).toBe('resent_ok');
+    expect(observedBeforeDispatch).toMatchObject({
+      status: 'sending',
+      clientCmdId: 'cmd_new_2',
+      errorCode: undefined,
+      errorMessage: undefined,
+    });
+    expect(prompts[0]).toMatchObject({
+      status: 'sent',
+      clientCmdId: 'cmd_new_2',
+      turnId: 'turn_race_ok',
+      errorCode: undefined,
+      errorMessage: undefined,
+      retryCommand: undefined,
+    });
+
+    // Case 2: Prompt already converged to sent before terminal_failure rotation -> status !== 'sent' guard preserves sent state and cmd ID
+    let sentPrompts: OptimisticRemotePrompt[] = [{
+      id: 'opt_sse_sent_1',
+      runnerId: 'pc',
+      hubSessionId: 'hub_race',
+      text: '在途SSE已受理',
+      clientCmdId: 'cmd_old_sent',
+      createdAt: 101,
+      status: 'failed',
+      errorCode: 'command_outcome_unknown',
+      retryCommand: { hostGeneration: 'g1', command },
+    }];
+
+    await executeUnknownOutcomeRetry({
+      prompt: sentPrompts[0]!,
+      currentHostGeneration: 'g2',
+      inFlightIds: new Set(),
+      setOptimisticPrompts: (u) => { sentPrompts = u(sentPrompts); },
+      refreshActiveHistory: async () => {},
+      makeCmdId: () => 'cmd_should_not_overwrite_sent',
+      fetchDetail: async () => {
+        sentPrompts = applyPromptReceipt(sentPrompts, 'pc', {
+          client_cmd_id: 'cmd_old_sent',
+          status: 'accepted',
+          result: { turn: { id: 'turn_already_sent' } },
+        });
+        expect(sentPrompts[0]?.status).toBe('sent');
+        return {
+          ok: true,
+          status: 200,
+          data: {
+            binding: null,
+            cursor: 41,
+            commands: [{
+              command: { client_cmd_id: 'cmd_old_sent', hub_session_id: 'hub_race', host_generation: 'g1', command },
+              receipt: { client_cmd_id: 'cmd_old_sent', status: 'rejected', code: 'turn_changed' },
+            }],
+          },
+        };
+      },
+      dispatchCommand: async () => {
+        expect(sentPrompts[0]).toMatchObject({ status: 'sent', clientCmdId: 'cmd_old_sent' });
+        return {
+          ok: false,
+          status: 503,
+          data: null,
+          errorCode: 'runner_offline',
+          errorMessage: '工作站已离线',
+          outcome: 'not_delivered' as const,
+          clientCmdId: 'cmd_should_not_overwrite_sent',
+        };
+      },
+    });
+
+    expect(sentPrompts[0]).toMatchObject({
+      status: 'sent',
+      clientCmdId: 'cmd_old_sent',
+      turnId: 'turn_already_sent',
+      errorCode: undefined,
+    });
+  });
+
   it('maintains 0/20 duplicates on detail_unavailable + 503 runner_offline and 0/20 consumed-ID reuse on terminal_failure', async () => {
     const N = 20;
     let duplicates = 0;

@@ -613,8 +613,14 @@ export async function executeUnknownOutcomeRetry(
       activeClientCmdId = makeCmdId();
       setOptimisticPrompts((prev) =>
         prev.map((item) =>
-          item.id === prompt.id && item.status === 'sending'
-            ? { ...item, clientCmdId: activeClientCmdId }
+          item.id === prompt.id && item.clientCmdId === prompt.clientCmdId && item.status !== 'sent'
+            ? {
+                ...item,
+                status: 'sending',
+                clientCmdId: activeClientCmdId,
+                errorCode: undefined,
+                errorMessage: undefined,
+              }
             : item,
         ),
       );
