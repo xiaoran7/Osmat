@@ -27,6 +27,7 @@ import {
 } from '../lib/magpieStageHelpers';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
+import { useAbortableProbe } from '../utils/useAbortableProbe';
 import {
   IconAlertFence,
   IconArrowLeft,
@@ -68,10 +69,12 @@ export function MagpieStage({
   const [modelsRefreshSeq, setModelsRefreshSeq] = useState<number>(0);
   const loadedModelsKeyRef = useRef<string>('');
   const [modelSearch, setModelSearch] = useState<string>('');
-  const [mcpTestOutput, setMcpTestOutput] = useState<string>('');
-  const [testingServer, setTestingServer] = useState<string | null>(null);
-  const mcpProbeAbortRef = useRef<AbortController | null>(null);
-  const mcpProbeSeqRef = useRef<number>(0);
+  const {
+    activeKey: testingServer,
+    result: mcpTestOutput,
+    run: runMcpProbe,
+    invalidate: invalidateMcpProbe,
+  } = useAbortableProbe<string, string>();
 
   const { config, dashboard, loadingDashboard, refreshingQuotas, savingConfig, window: win } = magpiePlugin;
   const telemetryVersion = magpiePlugin.telemetryVersion ?? 0;
@@ -85,18 +88,8 @@ export function MagpieStage({
     setModels([]);
     setModelsError(null);
     loadedModelsKeyRef.current = '';
-    mcpProbeSeqRef.current += 1;
-    mcpProbeAbortRef.current?.abort();
-    mcpProbeAbortRef.current = null;
-    setTestingServer(null);
-    setMcpTestOutput('');
+    invalidateMcpProbe();
   }, [config.effectiveBaseUrl, config.enabled, telemetryVersion]);
-
-  useEffect(() => () => {
-    mcpProbeSeqRef.current += 1;
-    mcpProbeAbortRef.current?.abort();
-    mcpProbeAbortRef.current = null;
-  }, []);
 
   useEffect(() => {
     if (!visible || !config.enabled) return;
@@ -197,22 +190,10 @@ export function MagpieStage({
 
   const handleTestMcp = async (serverName: string) => {
     if (!config.enabled || !config.effectiveBaseUrl) return;
-    const seq = ++mcpProbeSeqRef.current;
-    mcpProbeAbortRef.current?.abort();
-    const controller = new AbortController();
-    mcpProbeAbortRef.current = controller;
-    setTestingServer(serverName);
-    setMcpTestOutput('');
-    try {
-      const res = await magpiePlugin.listMcpTools(serverName, { signal: controller.signal });
-      if (seq !== mcpProbeSeqRef.current || controller.signal.aborted) return;
-      setMcpTestOutput(formatMagpieMcpTestOutput(serverName, res, locale));
-    } finally {
-      if (seq === mcpProbeSeqRef.current) {
-        if (mcpProbeAbortRef.current === controller) mcpProbeAbortRef.current = null;
-        setTestingServer(null);
-      }
-    }
+    await runMcpProbe(async (signal) => {
+      const res = await magpiePlugin.listMcpTools(serverName, { signal });
+      return formatMagpieMcpTestOutput(serverName, res, locale);
+    }, serverName);
   };
 
   return (
