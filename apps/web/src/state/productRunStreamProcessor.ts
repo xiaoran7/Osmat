@@ -160,6 +160,7 @@ export function mergeCompiledPromptEvent(
 
 export interface StreamEventProcessorDeps {
   activeSessionIdRef?: MutableRefObject<string>;
+  promptCompileSeqRef?: MutableRefObject<number>;
   liveEntriesRef: MutableRefObject<SessionTreeEntry[]>;
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
   streamingRunRef: MutableRefObject<ActiveStreamingRun | null>;
@@ -192,7 +193,7 @@ export function createRunStreamEventProcessor(
   ctx: StreamEventProcessorContext,
 ) {
   const {
-    activeSessionIdRef, liveEntriesRef, sessionsRef, streamingRunRef, runEpochRef, manualAbortedRef,
+    activeSessionIdRef, promptCompileSeqRef, liveEntriesRef, sessionsRef, streamingRunRef, runEpochRef, manualAbortedRef,
     deletedSessionIdsRef, setSessions, setStreamingRun, setLastRunAborted,
     setCheckpoints, setCompiledPrompt, setPendingApprovals, pushToast, onOpenModelSettings, getLocale,
   } = deps;
@@ -303,6 +304,7 @@ export function createRunStreamEventProcessor(
       if (ev.turn > 1) flushCompletedAssistantSegment();
     } else if (ev.type === 'prompt_compiled') {
       if (!activeSessionIdRef || ctx.sid === activeSessionIdRef.current) {
+        if (promptCompileSeqRef) promptCompileSeqRef.current += 1;
         setCompiledPrompt((prev) =>
           mergeCompiledPromptEvent(prev, ev.prompt, {
             sessionId: ctx.sid,

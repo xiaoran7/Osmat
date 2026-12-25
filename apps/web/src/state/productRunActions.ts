@@ -91,6 +91,7 @@ export interface ProductRunActionsDeps {
   refreshAgentHub: (force?: boolean) => Promise<void>;
   refreshBootstrap: () => Promise<void>;
   activeSessionIdRef: MutableRefObject<string>;
+  promptCompileSeqRef?: MutableRefObject<number>;
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
   streamingRunRef: MutableRefObject<ActiveStreamingRun | null>;
   queuedBySessionRef: MutableRefObject<Record<string, QueuedFollowUpItem[]>>;
@@ -143,7 +144,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     pendingApproval, pendingApprovals, setPendingApprovals, setActivePageState,
     setSessions, setStreamingRun, setLastRunAborted, setQueuedBySession, setCheckpoints,
     setCompiledPrompt, setActiveSessionId, enqueuePrompt, removeQueuedPrompt, pushToast, onOpenModelSettings, refreshAgentHub,
-    refreshBootstrap, activeSessionIdRef, sessionsRef, streamingRunRef, queuedBySessionRef,
+    refreshBootstrap, activeSessionIdRef, promptCompileSeqRef, sessionsRef, streamingRunRef, queuedBySessionRef,
     runAbortRef, manualAbortedRef, startingRunRef, runEpochRef, activeRunSettledRef,
     deletedSessionIdsRef, sendPromptRef,
   } = deps;
@@ -164,13 +165,13 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     (ctx: StreamEventProcessorContext) =>
       createRunStreamEventProcessor(
         {
-          activeSessionIdRef, liveEntriesRef, sessionsRef, streamingRunRef, runEpochRef, manualAbortedRef,
+          activeSessionIdRef, promptCompileSeqRef, liveEntriesRef, sessionsRef, streamingRunRef, runEpochRef, manualAbortedRef,
           deletedSessionIdsRef, setSessions, setStreamingRun, setLastRunAborted,
           setCheckpoints, setCompiledPrompt, setPendingApprovals, pushToast, onOpenModelSettings,
         },
         ctx,
       ),
-    [activeSessionIdRef, deletedSessionIdsRef, manualAbortedRef, onOpenModelSettings, pushToast, runEpochRef, sessionsRef, setCheckpoints, setCompiledPrompt, setLastRunAborted, setPendingApprovals, setSessions, setStreamingRun, streamingRunRef],
+    [activeSessionIdRef, deletedSessionIdsRef, manualAbortedRef, onOpenModelSettings, promptCompileSeqRef, pushToast, runEpochRef, sessionsRef, setCheckpoints, setCompiledPrompt, setLastRunAborted, setPendingApprovals, setSessions, setStreamingRun, streamingRunRef],
   );
 
   const promoting = useRef<Promise<boolean> | null>(null);
