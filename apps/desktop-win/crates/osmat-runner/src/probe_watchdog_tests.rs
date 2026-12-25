@@ -219,3 +219,223 @@ fn auto_ensure_guard_respects_stop_requested_and_preserves_manual_override() {
         true,
     ));
 }
+
+#[test]
+fn auto_ensure_state_machine_aborts_when_manual_stop_arrives_during_status_probe() {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct MockStatus {
+        binary_found: bool,
+        running: bool,
+        state: &'static str,
+    }
+
+    for probed_running in [false, true] {
+        let lock = std::sync::Mutex::new(());
+        let shutting_down = AtomicBool::new(false);
+        let stop_requested = AtomicBool::new(false);
+        let watchdog_armed = AtomicBool::new(probed_running);
+        let mut probe_calls = 0usize;
+        let mut arm_calls = 0usize;
+        let mut start_calls = 0usize;
+
+        let (status, action) = run_auto_ensure_runner_online(
+            &lock,
+            || {
+                should_auto_ensure_runner_online(
+                    shutting_down.load(Ordering::SeqCst),
+                    stop_requested.load(Ordering::SeqCst),
+                    None,
+                    true,
+                )
+            },
+            || {
+                probe_calls += 1;
+                if probe_calls == 1 {
+                    // Simulate concurrent user `stop_osmat_runner_interactive()` completing
+                    // under `runner_lock` while `get_osmat_runner_status()` is in flight.
+                    let _stop_guard = lock.lock().unwrap();
+                    assert!(try_disarm_watchdog_for_stop(
+                        "managed_running",
+                        &stop_requested,
+                        &watchdog_armed,
+                    ));
+                    MockStatus {
+                        binary_found: true,
+                        running: probed_running,
+                        state: if probed_running { "managed_running" } else { "stopped" },
+                    }
+                } else {
+                    MockStatus {
+                        binary_found: true,
+                        running: false,
+                        state: "stopped",
+                    }
+                }
+            },
+            |s| (s.binary_found, s.running),
+            || {
+                arm_calls += 1;
+                let _ = try_arm_watchdog_if_not_stopped(
+                    &shutting_down,
+                    &stop_requested,
+                    &watchdog_armed,
+                );
+            },
+            || {
+                start_calls += 1;
+                MockStatus {
+                    binary_found: true,
+                    running: true,
+                    state: "managed_running",
+                }
+            },
+        );
+
+        assert_eq!(action, AutoEnsureAction::Skipped);
+        assert_eq!(status.state, "stopped");
+        assert!(!status.running);
+        assert_eq!(arm_calls, 0, "auto-ensure must not arm watchdog after concurrent stop");
+        assert_eq!(start_calls, 0, "auto-ensure must not start runner after concurrent stop");
+        assert!(stop_requested.load(Ordering::SeqCst), "auto path must never clear manual stop");
+        assert!(!watchdog_armed.load(Ordering::SeqCst), "watchdog must remain disarmed");
+    }
+
+    // Automatic arming helper must never clear `stop_requested` even if invoked directly
+    let shutting_down = AtomicBool::new(false);
+    let stop_requested = AtomicBool::new(true);
+    let watchdog_armed = AtomicBool::new(false);
+    assert!(!try_arm_watchdog_if_not_stopped(
+        &shutting_down,
+        &stop_requested,
+        &watchdog_armed
+    ));
+    assert!(stop_requested.load(Ordering::SeqCst));
+    assert!(!watchdog_armed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn auto_ensure_state_machine_aborts_when_pref_disabled_or_shutting_down_during_probe() {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct MockStatus {
+        binary_found: bool,
+        running: bool,
+    }
+
+    let lock = std::sync::Mutex::new(());
+    let shutting_down = AtomicBool::new(false);
+    let auto_start_pref = AtomicBool::new(true);
+    let mut probe_calls = 0usize;
+    let mut start_calls = 0usize;
+
+    let (_, action) = run_auto_ensure_runner_online(
+        &lock,
+        || {
+            should_auto_ensure_runner_online(
+                shutting_down.load(Ordering::SeqCst),
+                false,
+                None,
+                auto_start_pref.load(Ordering::SeqCst),
+            )
+        },
+        || {
+            probe_calls += 1;
+            if probe_calls == 1 {
+                auto_start_pref.store(false, Ordering::SeqCst);
+            }
+            MockStatus {
+                binary_found: true,
+                running: false,
+            }
+        },
+        |s| (s.binary_found, s.running),
+        || {},
+        || {
+            start_calls += 1;
+            MockStatus {
+                binary_found: true,
+                running: true,
+            }
+        },
+    );
+    assert_eq!(action, AutoEnsureAction::Skipped);
+    assert_eq!(start_calls, 0);
+
+    // Normal path when no stop/shutdown/disable happens during probe
+    auto_start_pref.store(true, Ordering::SeqCst);
+    let (_, started_action) = run_auto_ensure_runner_online(
+        &lock,
+        || {
+            should_auto_ensure_runner_online(
+                shutting_down.load(Ordering::SeqCst),
+                false,
+                None,
+                auto_start_pref.load(Ordering::SeqCst),
+            )
+        },
+        || MockStatus {
+            binary_found: true,
+            running: false,
+        },
+        |s| (s.binary_found, s.running),
+        || {},
+        || {
+            start_calls += 1;
+            MockStatus {
+                binary_found: true,
+                running: true,
+            }
+        },
+    );
+    assert_eq!(started_action, AutoEnsureAction::StartedRunner);
+    assert_eq!(start_calls, 1);
+}
+
+#[test]
+fn watchdog_starting_grace_allows_brief_startup_but_reaps_permanently_stuck_pid() {
+    let t0 = std::time::Instant::now();
+    let mut wd = RunnerWatchdogState::new(t0, 0);
+
+    // 1. Brief startup within grace does not accumulate probe failures or trigger reap
+    assert!(wd.record_managed_starting(100, t0));
+    assert_eq!(wd.managed_probe_failures(), 0);
+    assert_eq!(wd.poll_interval(), Duration::from_secs(5));
+
+    assert!(wd.record_managed_starting(
+        100,
+        t0 + Duration::from_secs(MANAGED_STARTING_GRACE_SECS - 1)
+    ));
+    assert_eq!(wd.managed_probe_failures(), 0);
+
+    // Becomes healthy -> clears starting grace tracking
+    let _ = wd.record_healthy(t0 + Duration::from_secs(MANAGED_STARTING_GRACE_SECS), true);
+
+    // 2. Previously healthy PID regresses into permanent `daemon_starting`:
+    // gets one fresh bounded grace window, then expires and reaches reap threshold.
+    let t_stuck = t0 + Duration::from_secs(120);
+    assert!(wd.record_managed_starting(100, t_stuck));
+    assert!(wd.record_managed_starting(100, t_stuck + Duration::from_secs(15)));
+    assert_eq!(wd.managed_probe_failures(), 0);
+
+    // Once grace expires (>= MANAGED_STARTING_GRACE_SECS), starting no longer suppresses failures
+    let t_expired = t_stuck + Duration::from_secs(MANAGED_STARTING_GRACE_SECS);
+    for step in 0..MANAGED_PROBE_FAILURE_THRESHOLD {
+        let now = t_expired + Duration::from_secs(u64::from(step) * 5);
+        assert!(
+            !wd.record_managed_starting(100, now),
+            "expired starting grace must fall through to probe failure"
+        );
+        let reached_threshold = wd.record_managed_probe_failure();
+        assert_eq!(reached_threshold, step + 1 == MANAGED_PROBE_FAILURE_THRESHOLD);
+    }
+
+    // Lock-held confirm still observing `starting` for the same PID must NOT suppress reap
+    let t_confirm = t_expired + Duration::from_secs(20);
+    assert!(
+        !wd.record_managed_starting(100, t_confirm),
+        "confirm.starting after grace expiry must not reset failure count or block reap"
+    );
+
+    // 3. A newly spawned PID gets its own fresh starting grace window
+    assert!(wd.record_managed_starting(200, t_confirm));
+    assert_eq!(wd.managed_probe_failures(), 0);
+}
