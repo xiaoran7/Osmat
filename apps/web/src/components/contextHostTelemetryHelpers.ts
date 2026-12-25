@@ -3,7 +3,7 @@
  * Author: Tanner
  */
 import type { DeviceSystemSnapshot } from '@osmat/protocol';
-import { collectDuplicateRunnerNames, shortRunnerDisambiguator } from '../lib/agenthubRunnerLabels';
+import { buildDeviceDisambiguatorMap } from '../lib/agenthubRunnerLabels';
 import { isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import type { ActiveDeviceDetailTarget } from '../state/useRemoteDesktopStore';
 
@@ -160,14 +160,13 @@ export function buildHostTelemetryTargets(params: {
     });
   }
 
-  const duplicateNames = collectDuplicateRunnerNames(list.map((item) => item.deviceName));
+  const disambiguators = buildDeviceDisambiguatorMap(
+    list.map((item) => ({ id: item.runnerId ?? item.deviceKey, name: item.deviceName, isLocalHost: item.isLocalHost })),
+    isEn,
+  );
   for (const item of list) {
-    const norm = item.deviceName.trim().toLowerCase();
-    if (duplicateNames.has(norm)) {
-      item.disambiguator = item.isLocalHost
-        ? (isEn ? 'Local' : '本机')
-        : shortRunnerDisambiguator(item.runnerId ?? item.deviceKey);
-    }
+    const disambiguator = disambiguators.get(item.runnerId ?? item.deviceKey);
+    if (disambiguator) item.disambiguator = disambiguator;
   }
   return list;
 }

@@ -1,6 +1,8 @@
 package dev.tanner.osmat
 
+import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
 import dev.tanner.osmat.magpie.MagpiePayloadNormalizer
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
@@ -10,6 +12,9 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Instant
@@ -236,5 +241,408 @@ class MagpiePayloadNormalizerTest {
         assertEquals(50L, summary["cacheWriteTokens"]!!.jsonPrimitive.longOrNull)
         // Day 1 (inclusive): 1000 + 200 = 1200; Day 2 (cache_write > 0): 300 + 100 + 200 + 50 = 650 => 1850
         assertEquals(1850L, summary["totalTokens"]!!.jsonPrimitive.longOrNull)
+    }
+
+    @Test
+    fun normalizeUsageSummary_aggregatesWindowedModelProviderAndAccountBucketsWithout30dLeak() {
+        val nowMs = Instant.parse("2026-12-23T12:00:00Z").toEpochMilli()
+        val raw = buildJsonObject {
+            put(
+                "by_account",
+                buildJsonObject {
+                    put(
+                        "stale-30d-acct",
+                        buildJsonObject {
+                            put("label", "Stale 30d Account")
+                            put("requests", 99)
+                            put("total_tokens", 999999)
+                            put("cost_usd", 42.0)
+                        },
+                    )
+                },
+            )
+            put(
+                "series",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("time", "2026-12-10T00:00:00Z")
+                            put("calls", 50)
+                            put("input", 50000)
+                            put("output", 5000)
+                            put(
+                                "by",
+                                buildJsonObject {
+                                    put(
+                                        "account",
+                                        buildJsonObject {
+                                            put(
+                                                "old-acct",
+                                                buildJsonObject {
+                                                    put("calls", 50)
+                                                    put("input", 50000)
+                                                    put("output", 5000)
+                                                },
+                                            )
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
+                    add(
+                        buildJsonObject {
+                            put("time", "2026-12-20T00:00:00Z")
+                            put("calls", 2)
+                            put("input", 1000)
+                            put("output", 200)
+                            put("cache_read", 400)
+                            put("cost", 0.5)
+                            put("errors", 1)
+                            put(
+                                "by",
+                                buildJsonObject {
+                                    put(
+                                        "model",
+                                        buildJsonObject {
+                                            put(
+                                                "gpt-5",
+                                                buildJsonObject {
+                                                    put("label", "GPT-5")
+                                                    put("calls", 2)
+                                                    put("input", 1000)
+                                                    put("output", 200)
+                                                    put("cache_read", 400)
+                                                    put("cost", 0.5)
+                                                    put("errors", 1)
+                                                },
+                                            )
+                                        },
+                                    )
+                                    put(
+                                        "provider",
+                                        buildJsonObject {
+                                            put(
+                                                "openai",
+                                                buildJsonObject {
+                                                    put("name", "OpenAI")
+                                                    put("requests", 2)
+                                                    put("input_tokens", 1000)
+                                                    put("output_tokens", 200)
+                                                    put("cache_read_tokens", 400)
+                                                    put("cost_usd", 0.5)
+                                                    put("errors", 1)
+                                                },
+                                            )
+                                        },
+                                    )
+                                    put(
+                                        "account",
+                                        buildJsonObject {
+                                            put(
+                                                "acct-main",
+                                                buildJsonObject {
+                                                    put("label", "Main Account")
+                                                    put("calls", 2)
+                                                    put("input", 1000)
+                                                    put("output", 200)
+                                                    put("cache_read", 400)
+                                                    put("cost", 0.5)
+                                                    put("errors", 1)
+                                                },
+                                            )
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
+                    add(
+                        buildJsonObject {
+                            put("time", "2026-12-23T00:00:00Z")
+                            put("calls", 3)
+                            put("input", 500)
+                            put("output", 300)
+                            put("cache_read", 250)
+                            put("cache_write", 50)
+                            put("cost", 0.75)
+                            put("errors", 2)
+                            put(
+                                "by",
+                                buildJsonObject {
+                                    put(
+                                        "model",
+                                        buildJsonObject {
+                                            put(
+                                                "gpt-5",
+                                                buildJsonObject {
+                                                    put("calls", 1)
+                                                    put("input", 200)
+                                                    put("output", 100)
+                                                    put("cache_read", 150)
+                                                    put("cache_write", 50)
+                                                    put("cost", 0.25)
+                                                    put("errors", 2)
+                                                },
+                                            )
+                                            put(
+                                                "claude-sonnet",
+                                                buildJsonObject {
+                                                    put("name", "Claude Sonnet")
+                                                    put("calls", 2)
+                                                    put("input", 300)
+                                                    put("output", 200)
+                                                    put("cache_read", 100)
+                                                    put("cost", 0.50)
+                                                },
+                                            )
+                                        },
+                                    )
+                                    put(
+                                        "provider",
+                                        buildJsonObject {
+                                            put(
+                                                "openai",
+                                                buildJsonObject {
+                                                    put("calls", 1)
+                                                    put("input", 200)
+                                                    put("output", 100)
+                                                    put("cache_read", 150)
+                                                    put("cache_write", 50)
+                                                    put("cost", 0.25)
+                                                    put("errors", 2)
+                                                },
+                                            )
+                                            put(
+                                                "anthropic",
+                                                buildJsonObject {
+                                                    put("calls", 2)
+                                                    put("input", 300)
+                                                    put("output", 200)
+                                                    put("cache_read", 100)
+                                                    put("cost", 0.50)
+                                                },
+                                            )
+                                        },
+                                    )
+                                    put(
+                                        "account",
+                                        buildJsonObject {
+                                            put(
+                                                "acct-main",
+                                                buildJsonObject {
+                                                    put("calls", 3)
+                                                    put("input", 500)
+                                                    put("output", 300)
+                                                    put("cache_read", 250)
+                                                    put("cache_write", 50)
+                                                    put("cost", 0.75)
+                                                    put("errors", 2)
+                                                },
+                                            )
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+        }
+
+        val summary7d = MagpiePayloadNormalizer.normalizeUsageSummary(raw, window = "7d", nowMs = nowMs)
+        val models7d = summary7d["byModel"]!!.jsonArray
+        assertEquals(2, models7d.size)
+        val gpt5 = models7d[0].jsonObject
+        assertEquals("gpt-5", gpt5["key"]!!.jsonPrimitive.content)
+        assertEquals("GPT-5", gpt5["label"]!!.jsonPrimitive.content)
+        assertEquals(3L, gpt5["requests"]!!.jsonPrimitive.longOrNull)
+        assertEquals(1200L, gpt5["inputTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(300L, gpt5["outputTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(550L, gpt5["cacheReadTokens"]!!.jsonPrimitive.longOrNull)
+        // Day1 inclusive: 1000+200=1200; Day2 cache_write>0: 200+100+150+50=500 => 1700
+        assertEquals(1700L, gpt5["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(0.75, gpt5["costUsd"]!!.jsonPrimitive.doubleOrNull!!, 0.0001)
+        assertEquals(3L, gpt5["errors"]!!.jsonPrimitive.longOrNull)
+
+        val claude = models7d[1].jsonObject
+        assertEquals("claude-sonnet", claude["key"]!!.jsonPrimitive.content)
+        assertEquals("Claude Sonnet", claude["label"]!!.jsonPrimitive.content)
+        assertEquals(500L, claude["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertNull(claude["errors"])
+
+        val providers7d = summary7d["byProvider"]!!.jsonArray
+        assertEquals(2, providers7d.size)
+        assertEquals("openai", providers7d[0].jsonObject["key"]!!.jsonPrimitive.content)
+        assertEquals("OpenAI", providers7d[0].jsonObject["label"]!!.jsonPrimitive.content)
+        assertEquals(1700L, providers7d[0].jsonObject["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(3L, providers7d[0].jsonObject["errors"]!!.jsonPrimitive.longOrNull)
+
+        val accounts7d = summary7d["byAccount"]!!.jsonArray
+        assertEquals(1, accounts7d.size)
+        val acct7d = accounts7d[0].jsonObject
+        assertEquals("acct-main", acct7d["key"]!!.jsonPrimitive.content)
+        assertEquals("Main Account", acct7d["label"]!!.jsonPrimitive.content)
+        assertEquals(5L, acct7d["requests"]!!.jsonPrimitive.longOrNull)
+        assertEquals(1500L, acct7d["inputTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(500L, acct7d["outputTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(650L, acct7d["cacheReadTokens"]!!.jsonPrimitive.longOrNull)
+        // Day1: 1200 + Day2: 500+300+250+50=1100 => 2300
+        assertEquals(2300L, acct7d["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(1.25, acct7d["costUsd"]!!.jsonPrimitive.doubleOrNull!!, 0.0001)
+        assertEquals(3L, acct7d["errors"]!!.jsonPrimitive.longOrNull)
+
+        val summary24h = MagpiePayloadNormalizer.normalizeUsageSummary(raw, window = "24h", nowMs = nowMs)
+        val accounts24h = summary24h["byAccount"]!!.jsonArray
+        assertEquals(1, accounts24h.size)
+        assertEquals("acct-main", accounts24h[0].jsonObject["key"]!!.jsonPrimitive.content)
+        assertEquals(1100L, accounts24h[0].jsonObject["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(2L, accounts24h[0].jsonObject["errors"]!!.jsonPrimitive.longOrNull)
+    }
+
+    @Test
+    fun normalizeUsageSummary_fallsBackToTotalsWhenSeriesTimestampsAreUnparseable() {
+        val nowMs = Instant.parse("2026-12-23T12:00:00Z").toEpochMilli()
+        val raw = buildJsonObject {
+            put(
+                "totals",
+                buildJsonObject {
+                    put("requests", 7)
+                    put("input_tokens", 2000)
+                    put("output_tokens", 500)
+                    put("cost_usd", 1.1)
+                },
+            )
+            put(
+                "by_account",
+                buildJsonObject {
+                    put(
+                        "fallback-acct",
+                        buildJsonObject {
+                            put("requests", 7)
+                            put("total_tokens", 2500)
+                        },
+                    )
+                },
+            )
+            put(
+                "series",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("time", "not-a-timestamp")
+                            put("calls", 1)
+                            put("input", 10)
+                        },
+                    )
+                    add(
+                        buildJsonObject {
+                            put("time", "")
+                            put("calls", 2)
+                            put("input", 20)
+                        },
+                    )
+                },
+            )
+        }
+
+        val summary = MagpiePayloadNormalizer.normalizeUsageSummary(raw, window = "24h", nowMs = nowMs)
+        assertEquals(7L, summary["requests"]!!.jsonPrimitive.longOrNull)
+        assertEquals(2500L, summary["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(1, summary["byAccount"]!!.jsonArray.size)
+        assertEquals("fallback-acct", summary["byAccount"]!!.jsonArray[0].jsonObject["key"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun parseMcpRpcEnvelope_joinsMultiLineSseAndFiltersByExpectedId() {
+        val json = Json { ignoreUnknownKeys = true }
+        val multiLineSse = listOf(
+            "event: message",
+            "data: {",
+            "data:   \"jsonrpc\": \"2.0\",",
+            "data:   \"method\": \"notifications/progress\",",
+            "data:   \"params\": {\"progress\": 1}",
+            "data: }",
+            "",
+            "event: message",
+            "data: {",
+            "data:   \"jsonrpc\": \"2.0\",",
+            "data:   \"id\": \"req_target\",",
+            "data:   \"result\": {",
+            "data:     \"tools\": [{\"name\": \"search_docs\"}]",
+            "data:   }",
+            "data: }",
+            "",
+            "event: message",
+            "data: {",
+            "data:   \"jsonrpc\": \"2.0\",",
+            "data:   \"id\": \"req_other\",",
+            "data:   \"result\": {",
+            "data:     \"tools\": [{\"name\": \"wrong_tool\"}]",
+            "data:   }",
+            "data: }",
+            "",
+            "event: message",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/done\"}",
+        ).joinToString("\r\n")
+
+        val matched = MagpiePayloadNormalizer.parseMcpRpcEnvelope(json, multiLineSse, expectedId = "req_target")
+        assertNotNull(matched)
+        assertEquals("req_target", matched!!["id"]!!.jsonPrimitive.content)
+        val matchedTools = matched["result"]!!.jsonObject["tools"]!!.jsonArray
+        assertEquals("search_docs", matchedTools[0].jsonObject["name"]!!.jsonPrimitive.content)
+
+        val mismatched = MagpiePayloadNormalizer.parseMcpRpcEnvelope(json, multiLineSse, expectedId = "req_missing")
+        assertNull(mismatched)
+
+        val compactSse = listOf(
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/log\"}",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":\"req_compact\",\"result\":{\"ok\":true}}",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":\"req_other\",\"result\":{\"ok\":false}}",
+        ).joinToString("\n")
+        val compactMatched = MagpiePayloadNormalizer.parseMcpRpcEnvelope(json, compactSse, expectedId = "req_compact")
+        assertNotNull(compactMatched)
+        assertEquals("req_compact", compactMatched!!["id"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun normalizeMcpToolsResult_validatesExpectedIdOnMultiLineSse() {
+        val json = Json { ignoreUnknownKeys = true }
+        val sseRaw = listOf(
+            "data: {",
+            "data:   \"jsonrpc\": \"2.0\",",
+            "data:   \"id\": \"osmat_list_123\",",
+            "data:   \"result\": {\"tools\": [{\"name\": \"read_file\"}]}",
+            "data: }",
+            "",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}",
+        ).joinToString("\n")
+
+        val okRes = MagpieCloudGatewayClient.GatewayCallResult(
+            ok = true,
+            status = 200,
+            bodyJson = sseRaw,
+            rawText = sseRaw,
+        )
+        val normalizedOk = MagpiePayloadNormalizer.normalizeMcpToolsResult(
+            json = json,
+            server = "docs",
+            res = okRes,
+            expectedId = "osmat_list_123",
+        )
+        assertTrue(normalizedOk.ok)
+        assertEquals(200, normalizedOk.status)
+        val okBody = json.parseToJsonElement(normalizedOk.bodyJson).jsonObject
+        assertEquals("read_file", okBody["tools"]!!.jsonArray[0].jsonObject["name"]!!.jsonPrimitive.content)
+
+        val normalizedMismatch = MagpiePayloadNormalizer.normalizeMcpToolsResult(
+            json = json,
+            server = "docs",
+            res = okRes,
+            expectedId = "osmat_list_999",
+        )
+        assertFalse(normalizedMismatch.ok)
+        assertEquals(502, normalizedMismatch.status)
+        assertEquals("MAGPIE_INVALID_RESPONSE", normalizedMismatch.errorCode)
     }
 }

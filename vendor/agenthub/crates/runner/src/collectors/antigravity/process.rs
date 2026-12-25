@@ -1,41 +1,21 @@
 use std::{
     collections::VecDeque,
-    io::{BufReader, BufWriter, Read, Write},
+    io::BufWriter,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Stdio},
-    sync::{
-        Arc, Mutex,
-        mpsc::{self, Receiver, TryRecvError},
-    },
-    thread::{self, JoinHandle},
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
 
 use super::super::{
-    BoundedLine, ChildJob, CollectorError, MAX_PROTOCOL_LINE_BYTES, ProtocolRead, TurnOptions,
-    configure_process_group, read_bounded_line,
+    ChildJob, CollectorError, MAX_PROTOCOL_LINE_BYTES, ProtocolRead, TurnOptions,
+    configure_process_group,
+    stdio_transport::{StderrCapture, spawn_json_line_reader, write_json_line},
 };
 use super::config::is_model_placeholder;
-
-const MAX_STDERR_CAPTURE_BYTES: usize = 8192;
-
-fn append_bounded_utf8(buf: &mut String, piece: &str, max_bytes: usize) {
-    let remaining = max_bytes.saturating_sub(buf.len());
-    if remaining == 0 {
-        return;
-    }
-    if piece.len() <= remaining {
-        buf.push_str(piece);
-        return;
-    }
-    let mut end = remaining;
-    while end > 0 && !piece.is_char_boundary(end) {
-        end -= 1;
-    }
-    buf.push_str(&piece[..end]);
-}
 
 fn take_child_stdio(
     child: &mut Child,
@@ -113,8 +93,7 @@ pub struct AntigravityProcessSession {
     stdin: BufWriter<ChildStdin>,
     receiver: Receiver<ProtocolRead>,
     _reader: Option<JoinHandle<()>>,
-    _stderr_reader: Option<JoinHandle<()>>,
-    stderr_buf: Arc<Mutex<String>>,
+    stderr: StderrCapture,
     job: Option<ChildJob>,
     session_id: String,
     cwd: PathBuf,
@@ -202,54 +181,8 @@ impl AntigravityProcessSession {
             let _ = child.wait();
         })?;
 
-        let stderr_buf = Arc::new(Mutex::new(String::new()));
-        let stderr_clone = stderr_buf.clone();
-        let stderr_reader = thread::spawn(move || {
-            let mut reader = BufReader::new(stderr);
-            let mut chunk = [0_u8; 1024];
-            while let Ok(n) = reader.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                let piece = String::from_utf8_lossy(&chunk[..n]);
-                if let Ok(mut guard) = stderr_clone.lock() {
-                    append_bounded_utf8(&mut guard, &piece, MAX_STDERR_CAPTURE_BYTES);
-                }
-            }
-        });
-
-        let (sender, receiver) = mpsc::channel();
-        let reader = thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                match read_bounded_line(&mut reader) {
-                    BoundedLine::Line(line) => match serde_json::from_str::<Value>(&line) {
-                        Ok(msg) => {
-                            if sender.send(ProtocolRead::Message(msg)).is_err() {
-                                break;
-                            }
-                            crate::remote_host::wake::notify();
-                        }
-                        Err(source) => {
-                            let _ = sender.send(ProtocolRead::InvalidJson(source));
-                            break;
-                        }
-                    },
-                    BoundedLine::TooLarge => {
-                        let _ = sender.send(ProtocolRead::LineTooLarge);
-                        break;
-                    }
-                    BoundedLine::Io(source) => {
-                        let _ = sender.send(ProtocolRead::Io(source));
-                        break;
-                    }
-                    BoundedLine::Eof => {
-                        let _ = sender.send(ProtocolRead::Eof);
-                        break;
-                    }
-                }
-            }
-        });
+        let stderr = StderrCapture::spawn(stderr);
+        let (receiver, reader) = spawn_json_line_reader(stdout, false);
 
         let mut session = Self {
             program: program.clone(),
@@ -257,8 +190,7 @@ impl AntigravityProcessSession {
             stdin: BufWriter::new(stdin),
             receiver,
             _reader: Some(reader),
-            _stderr_reader: Some(stderr_reader),
-            stderr_buf,
+            stderr,
             job,
             session_id: validated_resume_id.unwrap_or_default().to_string(),
             cwd: cwd_path,
@@ -359,19 +291,7 @@ impl AntigravityProcessSession {
     }
 
     pub fn last_stderr(&self) -> String {
-        let raw = self
-            .stderr_buf
-            .lock()
-            .ok()
-            .map(|g| g.trim().to_string())
-            .unwrap_or_default();
-        if raw.is_empty() {
-            return String::new();
-        }
-        crate::privacy::redact_paths_inside_text(&raw)
-            .chars()
-            .take(512)
-            .collect()
+        self.stderr.last_stderr()
     }
 
     pub fn send_prompt(&mut self, turn_id: &str, prompt: &str) -> Result<(), CollectorError> {
@@ -416,19 +336,7 @@ impl AntigravityProcessSession {
     }
 
     fn send_json(&mut self, message: &Value) -> Result<(), CollectorError> {
-        serde_json::to_writer(&mut self.stdin, message).map_err(|source| {
-            CollectorError::InvalidJson {
-                program: self.program.clone(),
-                source,
-            }
-        })?;
-        self.stdin
-            .write_all(b"\n")
-            .and_then(|_| self.stdin.flush())
-            .map_err(|source| CollectorError::Io {
-                program: self.program.clone(),
-                source,
-            })
+        write_json_line(&mut self.stdin, &self.program, message)
     }
 
     pub fn drain_messages(&mut self) -> Result<Vec<Value>, CollectorError> {

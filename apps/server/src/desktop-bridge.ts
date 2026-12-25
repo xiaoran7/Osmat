@@ -281,8 +281,19 @@ export class DesktopNativeBridge {
       return { ok: false, driverAvailable: false, windows: [], error: DRIVER_NOT_FOUND_MSG };
     }
     const { json, errorMessage } = await this.runDriverSubcommand(bin, 'list-windows');
-    if (json && Array.isArray(json.windows)) {
-      return { ok: Boolean(json.ok ?? true), driverAvailable: true, windows: json.windows as LiveDesktopWindowInfo[] };
+    if (json) {
+      const windows = Array.isArray(json.windows) ? (json.windows as LiveDesktopWindowInfo[]) : [];
+      const ok = Boolean(json.ok ?? Array.isArray(json.windows));
+      const rawError = optStr(json.error);
+      const error = rawError && rawError.trim().length > 0
+        ? rawError
+        : (ok ? undefined : errorMessage ?? 'Native list-windows failed.');
+      return {
+        ok,
+        driverAvailable: true,
+        windows,
+        ...(error ? { error } : {}),
+      };
     }
     return {
       ok: false,
@@ -444,6 +455,10 @@ export class DesktopNativeBridge {
       const n = optNum(v);
       return n === undefined || n < 1 ? null : Math.round(n);
     };
+    const optBatteryPct = (v: unknown): number | null => {
+      const n = optNum(v);
+      return n !== undefined && n >= 0 && n <= 100 ? n : null;
+    };
     const memTotal = optNonNeg(mem.totalBytes);
     const hasMemTotal = memTotal !== null && memTotal > 0;
     const diskTotal = optNonNeg(disk.totalBytes);
@@ -461,10 +476,10 @@ export class DesktopNativeBridge {
       arch: optStr(json.arch) ?? process.arch,
       activityState:
         json.activityState === 'active' || json.activityState === 'idle' ? json.activityState : 'unknown',
-      idleSeconds: optNum(json.idleSeconds) ?? null,
+      idleSeconds: optNonNeg(json.idleSeconds),
       power: {
         source: power.source === 'ac' || power.source === 'battery' ? power.source : 'unknown',
-        batteryPct: optNum(power.batteryPct) ?? null,
+        batteryPct: optBatteryPct(power.batteryPct),
         charging: typeof power.charging === 'boolean' ? power.charging : null,
       },
       cpu: {

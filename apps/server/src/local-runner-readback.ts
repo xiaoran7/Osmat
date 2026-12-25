@@ -422,6 +422,9 @@ export async function readSessionDirect(params: {
     };
   }
 
+  const isSnapshotReset =
+    eventsTranslated?.body.snapshot_required === true ||
+    eventsTranslated?.body.truncated === true;
   const eventsCursor =
     eventsTranslated?.body.truncated === true && typeof eventsTranslated.body.cursor === 'number' && Number.isSafeInteger(eventsTranslated.body.cursor)
       ? eventsTranslated.body.cursor
@@ -451,6 +454,7 @@ export async function readSessionDirect(params: {
     replies,
     has_more: hasMore,
     local: true,
+    ...(isSnapshotReset ? { reset: true } : {}),
     ...(receiptMatch
       ? {
           commandId: cleanCmdId,

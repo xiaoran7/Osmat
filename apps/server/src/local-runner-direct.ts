@@ -27,6 +27,7 @@ import {
 } from './local-runner-merge.js';
 import {
   detectBindingHostGenerationMismatch,
+  LOCAL_UNBOUND_RUNNER_ID,
   translateLocalEventsResponse,
   type LocalDirectHttpResult,
 } from './local-runner-protocol.js';
@@ -41,9 +42,7 @@ import {
 } from './local-runner-readback.js';
 import type { ProductStore } from './product-store.js';
 
-export { isRemoteWorkspaceId, type LocalDirectHttpResult };
-
-export const LOCAL_UNBOUND_RUNNER_ID = 'local-osmat-runner';
+export { isRemoteWorkspaceId, LOCAL_UNBOUND_RUNNER_ID, type LocalDirectHttpResult };
 
 export interface LocalRunnerDirectOptions {
   runnerSidecar: AgentHubRunnerSidecarManager;
@@ -181,7 +180,7 @@ export class LocalOsmatRunnerDirectClient {
     return {
       state: report.state, shared: report.shared === true,
       tools: Array.isArray(report.tools) ? report.tools.filter(name =>
-        ['control_status', 'browser', 'desktop_act', 'desktop_inspect'].includes(name)) : [],
+        ['control_status', 'browser', 'browser_upload', 'desktop_act', 'desktop_inspect'].includes(name)) : [],
     };
   }
 
@@ -405,7 +404,7 @@ export class LocalOsmatRunnerDirectClient {
     if (!status) return { handled: false, status: 503, body: {} };
     const localId = status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID;
     if (runnerId.trim() !== localId) return { handled: false, status: 404, body: {} };
-    return readLocalSessionDirect({
+    const result = await readLocalSessionDirect({
       requestLocalApi: this.requestLocalApi.bind(this),
       receiptBuffer: this.receiptBuffer,
       port: status.port,
@@ -415,6 +414,10 @@ export class LocalOsmatRunnerDirectClient {
       commandId,
       signal,
     });
+    if (result.status >= 200 && result.status < 300 && result.body.reset === true) {
+      this.invalidateSnapshotCaches();
+    }
+    return result;
   }
 
   public async systemStatusDirect(runnerId: string, signal?: AbortSignal): Promise<LocalDirectHttpResult> {
