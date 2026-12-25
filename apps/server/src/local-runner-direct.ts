@@ -670,15 +670,18 @@ export class LocalOsmatRunnerDirectClient {
     const cachedSnap = this.getFreshCachedLight(Date.now());
     const canParallelFastPreview = !cachedSnap && fastPreviewOnly && Boolean(provider && providerSessionId);
     let convRes: { ok: boolean; status: number; json: unknown } | null = null;
+    let fetchedAgent = '';
+    let fetchedSessionId = '';
     let light: LocalRunnerLightSnapshot | null = cachedSnap;
     if (canParallelFastPreview) {
-      const normalizedAgent = inferFallbackConversationAgent(provider, providerSessionId);
+      fetchedAgent = inferFallbackConversationAgent(provider, providerSessionId);
+      fetchedSessionId = providerSessionId;
       const [fetchedLight, fetchedConv] = await Promise.all([
         this.fetchLocalSnapshotLight(),
         this.requestLocalApi(
           status.port,
           'GET',
-          `/api/conversation?agent=${encodeURIComponent(normalizedAgent)}&session_id=${encodeURIComponent(providerSessionId)}`,
+          `/api/conversation?agent=${encodeURIComponent(fetchedAgent)}&session_id=${encodeURIComponent(fetchedSessionId)}`,
           undefined,
           6_000,
         ),
@@ -695,7 +698,9 @@ export class LocalOsmatRunnerDirectClient {
         if (typeof matchedBinding.provider_session_id === 'string' && matchedBinding.provider_session_id.trim()) {
           providerSessionId = matchedBinding.provider_session_id.trim();
         }
-        if (!provider) provider = inferProviderFromBinding(matchedBinding);
+        const bindingProvider = normalizeProviderHint(matchedBinding.provider) || normalizeProviderHint(matchedBinding.agent);
+        if (bindingProvider) provider = bindingProvider;
+        else if (!provider) provider = inferProviderFromBinding(matchedBinding);
       }
     }
     if (!providerSessionId || !provider) {
@@ -713,8 +718,8 @@ export class LocalOsmatRunnerDirectClient {
       }
     }
     if (!providerSessionId) return { handled: false, status: 404, body: {} };
-    if (!convRes) {
-      const normalizedAgent = inferFallbackConversationAgent(provider, providerSessionId);
+    const normalizedAgent = inferFallbackConversationAgent(provider, providerSessionId);
+    if (!convRes || fetchedSessionId !== providerSessionId || fetchedAgent !== normalizedAgent) {
       convRes = await this.requestLocalApi(
         status.port,
         'GET',

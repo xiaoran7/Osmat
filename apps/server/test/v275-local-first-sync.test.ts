@@ -761,4 +761,36 @@ describe('Osmat v2.7.5 — Local-First Sync & Snapshot Cache', () => {
     expect(degradedRes.status).toBe(200);
     expect(await degradedRes.json()).toMatchObject({ ok: true, local_direct: true, cursor: 0, server_cursor: 0 });
   });
+
+  it('refetches /api/conversation on cold fast-preview when matchedBinding overrides stale hint session_id or agent', async () => {
+    type SidecarArg = ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'];
+    type StoreArg = ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['productStore'];
+    const runCase = async (binding: Record<string, unknown>, staleStatus: number) => {
+      const convQueries: string[] = [];
+      const client = new LocalOsmatRunnerDirectClient({
+        runnerSidecar: {
+          getStatus: async () => ({ running: true, port: 4200, deviceId: 'runner', hostGeneration: 'gen' }),
+          getCandidateLocalWebTokens: () => [],
+        } as unknown as SidecarArg,
+        productStore: {} as StoreArg,
+        fetchImpl: async (url) => {
+          const u = new URL(String(url));
+          if (u.pathname === '/api/snapshot') return Response.json({ cursor: 5100, sessions: [binding] });
+          if (u.pathname !== '/api/conversation') return Response.json({}, { status: 404 });
+          convQueries.push(`${u.searchParams.get('agent')}:${u.searchParams.get('session_id')}`);
+          const matched = u.searchParams.get('session_id') === binding.provider_session_id && u.searchParams.get('agent') === binding.agent;
+          if (matched) return Response.json({ result: [{ id: 'auth', text: 'authoritative' }] });
+          return Response.json(staleStatus === 200 ? { result: [{ id: 'stale', text: 'wrong' }] } : { error: 'not_found' }, { status: staleStatus });
+        },
+      });
+      const res = await client.fetchLocalConversationSnapshotFallback('runner', 'hub_rebound', 'codex', 'sid_stale', true);
+      expect(res).toMatchObject({
+        status: 200,
+        body: { ok: true, cursor: 5100, server_cursor: 5100, events: [{ payload: { event: { raw: { params: { items: [{ id: 'auth', text: 'authoritative' }] } } } } }] },
+      });
+      return convQueries;
+    };
+    expect(await runCase({ hub_session_id: 'hub_rebound', provider_session_id: 'sid_new', agent: 'codex' }, 200)).toEqual(['codex:sid_stale', 'codex:sid_new']);
+    expect(await runCase({ hub_session_id: 'hub_rebound', provider_session_id: 'sid_stale', agent: 'claude_code' }, 404)).toEqual(['codex:sid_stale', 'claude_code:sid_stale']);
+  });
 });
