@@ -186,3 +186,129 @@ export function writeSseJsonError(
   });
   res.end(buf);
 }
+
+export interface InFlightGetEntry {
+  promise: Promise<AgentHubProxyResponse>;
+  controller: AbortController;
+  waiters: number;
+}
+
+export function failProxyResponse(
+  status: number,
+  code: string,
+  message: string,
+  extra?: Record<string, unknown>,
+): AgentHubProxyResponse {
+  return { ok: false, status, code, body: { ok: false, error: code, ...(extra ?? {}), message } };
+}
+
+export function resolveProxyGetCoalescePolicy(
+  method: string,
+  safePath: string,
+  querySuffix: string,
+): { isSystemPath: boolean; isCoalescablePath: boolean } {
+  const isSystemPath = method === 'GET' && /^\/v3\/remote\/runners\/[^/]+\/system$/i.test(safePath);
+  const forceParam = querySuffix ? new URLSearchParams(querySuffix.slice(1)).get('force') : null;
+  const isForcedSystem = isSystemPath && (forceParam === '1' || forceParam === 'true');
+  const isCoalescablePath =
+    method === 'GET' &&
+    (safePath === '/v3/remote/sessions' ||
+      /^\/v3\/remote\/runners\/[^/]+\/hello$/i.test(safePath) ||
+      (isSystemPath && !isForcedSystem));
+  return { isSystemPath, isCoalescablePath };
+}
+
+export async function awaitSharedInFlightGet(
+  inFlightGets: Map<string, InFlightGetEntry>,
+  sharedKey: string,
+  entry: InFlightGetEntry,
+  host: string,
+  safePath: string,
+  options: { timeoutMs?: number; signal?: AbortSignal },
+): Promise<AgentHubProxyResponse> {
+  if (options.signal?.aborted) {
+    return failProxyResponse(499, 'CLIENT_ABORTED', 'Client disconnected before upstream response.');
+  }
+  const boundedTimeoutMs =
+    typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
+      ? Math.max(1_000, Math.min(60_000, Math.round(options.timeoutMs)))
+      : undefined;
+  if (!options.signal && boundedTimeoutMs === undefined) {
+    entry.waiters += 1;
+    try {
+      const shared = await entry.promise;
+      return { ...shared, body: { ...shared.body } };
+    } finally {
+      entry.waiters -= 1;
+    }
+  }
+  entry.waiters += 1;
+  return new Promise<AgentHubProxyResponse>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (result: AgentHubProxyResponse, callerDropped = false): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
+      entry.waiters -= 1;
+      if (callerDropped && entry.waiters <= 0) {
+        if (inFlightGets.get(sharedKey) === entry) inFlightGets.delete(sharedKey);
+        entry.controller.abort();
+      }
+      resolve(result);
+    };
+    const onAbort = (): void => {
+      finish(failProxyResponse(499, 'CLIENT_ABORTED', 'Client disconnected.'), true);
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    if (boundedTimeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        finish(failProxyResponse(
+          502,
+          'AGENTHUB_UNREACHABLE',
+          `AgentHub Gateway unreachable (${host}${safePath}): request timed out after ${boundedTimeoutMs}ms`,
+          { causeCode: 'AGENTHUB_TIMEOUT', host, path: safePath, attempts: 1 },
+        ), true);
+      }, boundedTimeoutMs);
+      timer.unref?.();
+    }
+    void entry.promise.then(
+      (shared) => finish({ ...shared, body: { ...shared.body } }),
+      (err) => {
+        const info = describeGatewayFetchError(err, boundedTimeoutMs);
+        finish(failProxyResponse(502, 'AGENTHUB_UNREACHABLE', `AgentHub Gateway unreachable (${host}${safePath}): ${info.detail}`, {
+          causeCode: info.code, host, path: safePath, attempts: 1,
+        }));
+      },
+    );
+  });
+}
+
+export function runWithInFlightGetCoalescing(
+  inFlightGets: Map<string, InFlightGetEntry>,
+  sharedKey: string,
+  canCoalesce: boolean,
+  host: string,
+  safePath: string,
+  options: { timeoutMs?: number; signal?: AbortSignal },
+  run: (upstreamSignal?: AbortSignal) => Promise<AgentHubProxyResponse>,
+): Promise<AgentHubProxyResponse> {
+  const existing = sharedKey ? inFlightGets.get(sharedKey) : undefined;
+  if (existing) {
+    return awaitSharedInFlightGet(inFlightGets, sharedKey, existing, host, safePath, options);
+  }
+  if (!canCoalesce || !sharedKey) return run(options.signal);
+  if (options.signal?.aborted) {
+    return Promise.resolve(failProxyResponse(499, 'CLIENT_ABORTED', 'Client disconnected before upstream response.'));
+  }
+  const controller = new AbortController();
+  const promise = run(controller.signal);
+  const entry: InFlightGetEntry = { promise, controller, waiters: 0 };
+  inFlightGets.set(sharedKey, entry);
+  const cleanup = (): void => {
+    if (inFlightGets.get(sharedKey) === entry) inFlightGets.delete(sharedKey);
+  };
+  void promise.then(cleanup, cleanup);
+  return awaitSharedInFlightGet(inFlightGets, sharedKey, entry, host, safePath, options);
+}

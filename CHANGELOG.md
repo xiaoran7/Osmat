@@ -20,6 +20,8 @@
 
 - 修复远端会话接管迁移、悬停预热合并与在途预载采纳中的三处状态一致性缺陷（`agentHubPreload.ts`、`agentHubHistory.ts`、`useAgentHubStore.ts`）：`rewriteMigratedEvent` 对 `cursor !== 0` 的迁移事件统一克隆置零并在 `migrateCachedRemoteSessionEvents` 清空目标条目的 `bindingSnapshot`，避免源会话高游标污染合并记录并保持后续轮询的快速路径跳过；`createRemotePreloader.load()` 在 `inFlight.has(key)` 命中在途 `warm()` 时无条件置位 `refreshPending`，不再丢弃非补洞指纹变更刷新；`fetchAndCommit` 在请求前捕获客户端 `detailRequestedAt` 并持久化 `bindingSnapshot`，经抽离至 `agentHubHistory.ts` 的纯函数 `resolvePreloadedAdoption` 按 `resolveEffectiveBindingStateAtMs(currentSession) <= requestedAt` 围栏校验后于 `waitInFlight` 早退前调用 `applyBindings` 即时同步会话状态，补充回归测试（`apps/web/test/remote-preload-migration.test.ts`）。
 
+- 修复本机 `GET /v3/remote/runners/:id/system` 在网关故障时绕过本机遥测触发 3 次网关重试、远端并发 `/system` 探测未去重且默认 20s×3 次重试以及 5 条服务端路由未透传客户端 `AbortSignal` 的问题：抽离 `apps/server/src/routes-agenthub-v3-helpers.ts`（`createClientAbort`/`withClientAbort`、跨设备/远控与本机/远端 `/system` 遥测路由）并将 `inFlightGets` 并发合并辅助下沉至 `apps/server/src/agenthub-client-helpers.ts`，为本机 Runner 优先直读 `ctx.systemTelemetry.getSnapshot(force)`（缺失遥测服务时回退有界网关代理），为 `/v1/desktop/system-status`、`/v1/cross-device/peers`、`/v1/cross-device/invoke`、`/v1/remote-control/session` 与 `/v1/agenthub/status` 补齐 `AbortSignal` 透传与响应可写守卫（POST 路由在读取请求体后绑定），在 `agenthub-client.ts` 将非强制 `/system` 纳入 `inFlightGets` 并发合并（默认 `timeoutMs=10_000`、`maxRetries=0` 且不绑定首个调用方信号，`?force=1`/`?force=true` 跳过合并），并将 `crossDeviceToolErrorStatus` 的 `CLIENT_ABORTED` 映射为 HTTP `499`。
+
 ### 2026-12-25 · 工作区记忆与手机梦游
 
 - 收紧梦游证据边界：剔除含结构化凭据的片段、守卫/控制提醒等非真实用户文字；提交前校验来源会话仍存在且活动分支未变；兼容 Markdown 代码围栏返回与损坏 `workspace-summaries.json` 隔离恢复。修复 `acp-stdio-shutdown` 真信号测试在临时目录脱离 workspace 找不到 `@osmat/protocol` 导致的 CI 失败。
