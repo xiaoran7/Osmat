@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import ts from 'typescript';
+import { build as esbuild } from 'esbuild';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { OsmatAcpServer } from '../src/acp-server.js';
@@ -430,36 +430,39 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
     async ({ signal, expectedCode }) => {
       const root = makeTempDir('osmat-acp-real-signal-');
       const srcDir = resolve(dirname(fileURLToPath(import.meta.url)), '../src');
-      writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
-      for (const file of ['acp-memory-redaction.ts', 'acp-session-helpers.ts']) {
-        const compiled = ts.transpileModule(readFileSync(join(srcDir, file), 'utf8'), {
-          compilerOptions: {
-            module: ts.ModuleKind.ESNext,
-            target: ts.ScriptTarget.ES2023,
-          },
-        });
-        writeFileSync(join(root, file.replace(/\.ts$/, '.js')), compiled.outputText, 'utf8');
-      }
-
+      const repoRoot = resolve(srcDir, '../../..');
       const runnerScript = join(root, 'runner.mjs');
-      writeFileSync(
-        runnerScript,
-        [
-          "import { attachAcpStdioServer } from './acp-session-helpers.js';",
-          'attachAcpStdioServer(',
-          '  {',
-          '    handleRpcLine: async () => [],',
-          '    abortAllActiveRuns: () => 0,',
-          '    dispose: () => new Promise(() => {}),',
-          '  },',
-          '  process.stdin,',
-          '  process.stdout,',
-          '  { registerSignals: true, shutdownTimeoutMs: 250 },',
-          ');',
-          "process.stdout.write('READY\\n');",
-        ].join('\n'),
-        'utf8',
-      );
+      await esbuild({
+        stdin: {
+          contents: [
+            "import { attachAcpStdioServer } from './acp-session-helpers.js';",
+            'attachAcpStdioServer(',
+            '  {',
+            '    handleRpcLine: async () => [],',
+            '    abortAllActiveRuns: () => 0,',
+            '    dispose: () => new Promise(() => {}),',
+            '  },',
+            '  process.stdin,',
+            '  process.stdout,',
+            '  { registerSignals: true, shutdownTimeoutMs: 250 },',
+            ');',
+            "process.stdout.write('READY\\n');",
+          ].join('\n'),
+          resolveDir: srcDir,
+          loader: 'ts',
+        },
+        bundle: true,
+        format: 'esm',
+        platform: 'node',
+        target: 'node22',
+        outfile: runnerScript,
+        alias: {
+          '@osmat/protocol': resolve(repoRoot, 'packages/protocol/src/index.ts'),
+          '@osmat/harness': resolve(repoRoot, 'packages/harness/src/index.ts'),
+          '@osmat/mobile-bridge': resolve(repoRoot, 'packages/mobile-bridge/src/index.ts'),
+          '@osmat/plugins': resolve(repoRoot, 'packages/plugins/src/index.ts'),
+        },
+      });
 
       const child = spawn(process.execPath, [runnerScript], {
         stdio: ['pipe', 'pipe', 'pipe'],
