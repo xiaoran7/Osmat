@@ -151,11 +151,19 @@ export function useMagpiePluginStore(params: {
     setDashboardError(null);
   }, []);
 
-  const reloadConfig = useCallback(async () => {
+  const abortPendingConfigLoad = useCallback(() => {
     configGenRef.current += 1;
     configAbortRef.current?.abort();
     configAbortRef.current = null;
+  }, []);
+
+  const reloadConfig = useCallback(async () => {
+    abortPendingConfigLoad();
     if (isMagpieModeBlocked(connectionMode)) {
+      configRef.current = DEFAULT_MAGPIE_PUBLIC_CONFIG;
+      enabledRef.current = DEFAULT_MAGPIE_PUBLIC_CONFIG.enabled;
+      effectiveBaseUrlRef.current = DEFAULT_MAGPIE_PUBLIC_CONFIG.effectiveBaseUrl;
+      setConfig(DEFAULT_MAGPIE_PUBLIC_CONFIG);
       if (connectionMode === 'platform-gateway') setConfigLoaded(true);
       return;
     }
@@ -168,7 +176,7 @@ export function useMagpiePluginStore(params: {
       setConfig(cfg);
       setConfigLoaded(true);
     }
-  }, [connectionMode]);
+  }, [connectionMode, abortPendingConfigLoad]);
 
   useEffect(() => {
     void reloadConfig();
@@ -179,7 +187,7 @@ export function useMagpiePluginStore(params: {
     abortAndInvalidateTelemetry();
     setDashboard(null);
     setStatusline(null);
-    if (!config.enabled) setSheetOpen(false);
+    if (!config.enabled || isMagpieModeBlocked(connectionMode)) setSheetOpen(false);
   }, [config.enabled, config.effectiveBaseUrl, connectionMode, abortAndInvalidateTelemetry]);
 
   // Abort everything on unmount
@@ -287,9 +295,7 @@ export function useMagpiePluginStore(params: {
   const saveConfig = useCallback(async (patch: MagpiePluginConfigPatch) => {
     const seq = ++saveSeqRef.current;
     setSavingConfig(true);
-    configGenRef.current += 1;
-    configAbortRef.current?.abort();
-    configAbortRef.current = null;
+    abortPendingConfigLoad();
     try {
       const prevConfig = configRef.current;
       const updated = await updateMagpiePluginConfig(patch);
@@ -300,6 +306,7 @@ export function useMagpiePluginStore(params: {
         onToastRef.current('保存 Magpie 插件配置失败');
         return false;
       }
+      abortPendingConfigLoad();
       configRef.current = updated;
       setConfig(updated);
       setConfigLoaded(true);
@@ -326,7 +333,7 @@ export function useMagpiePluginStore(params: {
         setSavingConfig(false);
       }
     }
-  }, [abortAndInvalidateTelemetry]);
+  }, [abortPendingConfigLoad, abortAndInvalidateTelemetry]);
 
   const probeConnection = useCallback(
     (draft?: MagpieProbeDraft, options?: MagpieRequestOptions) => probeMagpiePlugin(draft, options),
@@ -337,6 +344,10 @@ export function useMagpiePluginStore(params: {
     if (!enabledRef.current || !effectiveBaseUrlRef.current || isMagpieModeBlocked(connectionModeRef.current)) {
       return;
     }
+    dashboardGenRef.current += 1;
+    dashboardAbortRef.current?.abort();
+    dashboardAbortRef.current = null;
+    setLoadingDashboard(false);
     quotasGenRef.current += 1;
     quotasAbortRef.current?.abort();
     const gen = quotasGenRef.current;
