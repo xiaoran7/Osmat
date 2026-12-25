@@ -160,6 +160,7 @@ export function clearScopedSessionDraft(
 
 const endpointCapabilities = new Map<string, DraftEndpointCapability>();
 const capabilityListeners = new Set<() => void>();
+let capabilityResetGen = 0;
 const draftEditGenerations = new Map<string, number>();
 let nextDraftEditGeneration = 0;
 
@@ -189,6 +190,7 @@ export function setDraftEndpointCapability(endpoint: string | undefined, capabil
 }
 
 export function resetDraftEndpointCapabilities(): void {
+  capabilityResetGen += 1;
   if (endpointCapabilities.size === 0) return;
   endpointCapabilities.clear();
   notifyDraftCapabilityListeners();
@@ -368,11 +370,13 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
     onStatus('syncing', null);
     const initial = getText();
     const editGen = getDraftEditGeneration(storageKey);
+    const resetGen = capabilityResetGen;
     const currentSync = refreshFromStorage();
     let deferPull = false;
     try {
       if (currentSync !== null && currentSync.dirty) {
         const saved = await request(path, { action: 'save_draft', text: initial, revision: currentSync.revision });
+        if (resetGen !== capabilityResetGen) return;
         const matched = persistSavedRevision(saved, initial, editGen);
         if (!active) return;
         setDraftEndpointCapability(endpoint, 'supported');
@@ -387,7 +391,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       }
 
       const remote = await request(path, { action: 'draft' });
-      if (!active) return;
+      if (!active || resetGen !== capabilityResetGen) return;
       setDraftEndpointCapability(endpoint, 'supported');
       if (initial !== getText()) return;
       const action = draftAction(initial, remote, refreshFromStorage());
@@ -411,6 +415,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       }
       if (action === 'push') {
         const saved = await request(path, { action: 'save_draft', text: initial, revision: remote.revision });
+        if (resetGen !== capabilityResetGen) return;
         const matched = persistSavedRevision(saved, initial, editGen);
         if (!active) return;
         if (!matched) {
@@ -425,7 +430,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       onConflict(null);
       onStatus('synced', null);
     } catch (error) {
-      if (!active) return;
+      if (!active || resetGen !== capabilityResetGen) return;
       const classified = classifyDraftError(error);
       if (classified.kind === 'unsupported') {
         setDraftEndpointCapability(endpoint, 'unsupported');
@@ -442,10 +447,10 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
         }
         try {
           const remote = await request(path, { action: 'draft' });
-          if (!active) return;
+          if (!active || resetGen !== capabilityResetGen) return;
           handleConflictSnapshot(remote, initial);
         } catch (followUp) {
-          if (!active) return;
+          if (!active || resetGen !== capabilityResetGen) return;
           const next = classifyDraftError(followUp);
           onStatus(next.kind === 'unsupported' ? 'unsupported' : 'error', next.kind);
         }
@@ -454,7 +459,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       onStatus('error', classified.kind);
     } finally {
       busy = false;
-      if (active && !blocked) {
+      if (active && !blocked && resetGen === capabilityResetGen) {
         if (initial !== getText()) schedule();
         else if (deferPull) scheduleDeferredPull();
       }

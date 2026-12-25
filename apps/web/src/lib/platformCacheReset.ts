@@ -9,9 +9,11 @@
  */
 import { clearAgentHubInsightsCache } from './agenthubInsightsCache';
 import { clearCachedRemoteSessionEvents } from '../state/agentHubPreload';
-import { disconnectArchiveSync } from '../state/archivedSessionsStore';
+import { disconnectArchiveSync, resetArchiveCapabilities } from '../state/archivedSessionsStore';
 import { clearBootstrapSwrSnapshot, LS_PRODUCT_KEYS } from '../state/productAndroidBridge';
 import { clearAllQuestionDrafts } from '../state/questionDraftStore';
+import { resetRemoteComposerCapabilities } from '../state/remoteSessionPreferences';
+import { resetDraftEndpointCapabilities } from '../state/useSharedDraft';
 import { invalidateSessionDraftMirror, resetScrollPositionMemory } from '../utils/experienceContinuity';
 
 const TENANT_LOCAL_STORAGE_KEYS: readonly string[] = [
@@ -85,6 +87,9 @@ export function clearPlatformTenantCaches(): void {
   clearAllQuestionDrafts();
   if (typeof window === 'undefined') {
     disconnectArchiveSync();
+    resetArchiveCapabilities();
+    resetDraftEndpointCapabilities();
+    resetRemoteComposerCapabilities();
     return;
   }
   const local = (() => {
@@ -98,5 +103,8 @@ export function clearPlatformTenantCaches(): void {
   safeRemoveStorageKeys(session, TENANT_SESSION_STORAGE_KEYS);
   safeRemoveStorageKeys(session, collectTenantDynamicKeys(session));
   disconnectArchiveSync();
+  resetArchiveCapabilities();
+  resetDraftEndpointCapabilities();
+  resetRemoteComposerCapabilities();
   safeRemoveStorageKeys(local, [ARCHIVED_REMOTE_SCOPE_KEY]);
 }
