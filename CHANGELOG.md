@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复本机控制自检（`apps/server/src/control-entry.ts`、`apps/server/src/routes-m2.ts`）未校验 MCP `isError` / 非法 JSON 并强耦合桌面与浏览器可用性的问题：抽离纯函数 `parseControlStatusReply` 在 `JSON.parse` 前优先处理 `data?.isError`（兼容纯文本与 JSON 错误载荷）并对畸形或非对象响应返回结构化 `error`；将组件健康拆分为 `desktopOk`、`browserOk`、`ok = desktopOk || browserOk` 与 `partial`，在桌面锁屏但隔离浏览器与会话就绪时 `POST /v1/desktop/control-status` 返回 HTTP `200`（`partial: true`），双组件不可用或会话未就绪时仍返回 HTTP `503` 并完整保留双组件错误明细（新增 `apps/server/test/control-entry-status.test.ts`）。
 - 新增三端 GitHub Actions PR 验证工作流 `.github/workflows/ci.yml`（`#399`）：全部使用 40 位 SHA 固定的 GitHub 官方动作（`actions/*`），常驻运行 `verify-node`，按路径触发 `test-android-jvm` 与 `test-desktop-rust`（Windows 原生环境，规范化 `TEMP`/`TMP` 并预构建 Tauri `resources/hub/`），在合入 `main` 时全量执行并由 `ci-gate` 汇总校验，同步更新 `AGENTS.md` 门禁说明。
 ### 2026-12-25 · 审查整合批次（Batch 7，共 19 项）
 
