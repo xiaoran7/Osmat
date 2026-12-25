@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createOsmatServer } from '../src/index.js';
 import { hasSameUrlOrigin } from '../src/http-security.js';
 import {
+  MAX_PROFILES,
   extractValidProfileOrigin,
   mergeModelProfilesPatch,
   normalizeStoredProfiles,
@@ -393,6 +394,32 @@ describe('Server model provider profiles persistence, migration & probe', () => 
       expect(afterDup.modelProfiles?.find((p) => p.id === 'prof_dup')?.apiKey).toBe('sk-server-source-key-556677');
       // Origin-safe guard: cross-origin copyKeyFromProfileId must NOT leak the key
       expect(afterDup.modelProfiles?.find((p) => p.id === 'prof_cross_origin')?.apiKey).toBe('');
+    } finally {
+      await srv.shutdown();
+    }
+  });
+
+  it('rejects a save above the profile limit instead of dropping the new profile', async () => {
+    const srv = createOsmatServer({
+      workspaceRoot: makeTempDir('osmat-profiles-limit-'),
+      autoStartRunner: false,
+      skipAdbProbe: true,
+    });
+    try {
+      const { url } = await srv.start(0, '127.0.0.1');
+      const save = (count: number) => fetch(`${url}/v1/product/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          modelProfiles: Array.from({ length: count }, (_, i) => ({ id: `prof_${i}`, baseUrl: 'https://api.openai.com' })),
+          activeModelProfileId: `prof_${count - 1}`,
+        }),
+      });
+      expect((await save(MAX_PROFILES)).status).toBe(200);
+      const over = await save(MAX_PROFILES + 1);
+      expect(over.status).toBe(400);
+      expect(await over.json()).toMatchObject({ error: 'too_many_model_profiles' });
+      expect(srv.productStore.getSettings().activeModelProfileId).toBe(`prof_${MAX_PROFILES - 1}`);
     } finally {
       await srv.shutdown();
     }

@@ -461,6 +461,11 @@ internal class LoopbackV2Routes(
                     respond(400, """{"ok":false,"error":"invalid_json"}""")
                     return true
                 }
+                val profilePatches = GatewayModelProfiles.parsePatchesFromJson(body["modelProfiles"])
+                if (profilePatches != null && profilePatches.size > GatewayModelProfiles.MAX_PROFILES) {
+                    respond(400, """{"ok":false,"error":"too_many_model_profiles","message":"最多保存 ${GatewayModelProfiles.MAX_PROFILES} 个模型服务商配置，请先删除不用的配置"}""")
+                    return true
+                }
                 if (body.containsKey("agentHubBaseUrl") ||
                     body.containsKey("agentHubToken") ||
                     body.containsKey("agentHubCookie") ||
@@ -493,7 +498,7 @@ internal class LoopbackV2Routes(
                     defaultModel = body["defaultModel"].strOrNull(),
                     startInstruction = body["startInstruction"].strOrNull(),
                     clearApiKey = body["clearApiKey"].boolOrNull() == true,
-                    modelProfiles = GatewayModelProfiles.parsePatchesFromJson(body["modelProfiles"]),
+                    modelProfiles = profilePatches,
                     activeModelProfileId = body["activeModelProfileId"].strOrNull(),
                 ).toPublicJson()
                 magpieClient?.clearDashboardCache()

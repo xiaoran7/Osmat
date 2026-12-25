@@ -48,7 +48,7 @@ data class ModelProfilePatch(
 
 object GatewayModelProfiles {
     const val MIGRATED_PROFILE_ID = "profile_migrated_default"
-    private const val MAX_PROFILES = 32
+    const val MAX_PROFILES = 32
     private val VALID_PRESETS = setOf(
         "openai", "anthropic", "gemini", "deepseek", "openrouter", "ollama", "lmstudio", "custom",
     )
@@ -232,7 +232,6 @@ object GatewayModelProfiles {
                     updatedAt = cleanLine(item.updatedAt).ifEmpty { prev?.updatedAt.orEmpty().ifEmpty { nowIso } },
                 ),
             )
-            if (next.size >= MAX_PROFILES) break
         }
         return next
     }

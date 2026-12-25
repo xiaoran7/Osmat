@@ -51,7 +51,7 @@ const VALID_PRESETS = new Set([
 ]);
 
 const MIGRATED_PROFILE_ID = 'profile_migrated_default';
-const MAX_PROFILES = 32;
+export const MAX_PROFILES = 32;
 
 function cleanLine(value: unknown): string {
   return typeof value === 'string' ? value.replace(/[\r\n]+/g, '').trim() : '';
@@ -255,7 +255,6 @@ export function mergeModelProfilesPatch(params: {
       defaultModelId,
       updatedAt: cleanLine(item.updatedAt) || prev?.updatedAt || nowIso,
     });
-    if (next.length >= MAX_PROFILES) break;
   }
 
   return next;

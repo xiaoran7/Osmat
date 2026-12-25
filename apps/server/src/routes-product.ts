@@ -24,7 +24,7 @@ import type { FcmPushService } from './fcm-push.js';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { invalidateMagpieDashboardCache } from './routes-magpie-plugin.js';
 import { maskSecretKey, type ProductSettings, type ProductStore } from './product-store.js';
-import { parseModelProfilesPatchFromBody } from './model-provider-profiles.js';
+import { MAX_PROFILES, parseModelProfilesPatchFromBody } from './model-provider-profiles.js';
 import { handleModelProbeRoute } from './routes-product-models.js';
 import { handleWorkspaceDreams } from './routes-workspace-dreams.js';
 import { handleProductSkillsRoute } from './routes-skills.js';
@@ -303,6 +303,14 @@ export async function handleOsmatProductRoute(
         ? rawHubCfSecret
         : '';
     const profilesPatch = parseModelProfilesPatchFromBody(body);
+    if ((profilesPatch.modelProfiles?.length ?? 0) > MAX_PROFILES) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'too_many_model_profiles',
+        message: `最多保存 ${MAX_PROFILES} 个模型服务商配置，请先删除不用的配置`,
+      });
+      return true;
+    }
     const patch: Partial<ProductSettings> & { modelProfilePatches?: ReturnType<typeof parseModelProfilesPatchFromBody>['modelProfiles'] } = {
       ...(typeof body.startInstruction === 'string' ? { startInstruction: body.startInstruction } : {}),
       ...(typeof body.defaultModelId === 'string' ? { defaultModelId: body.defaultModelId } : {}),
