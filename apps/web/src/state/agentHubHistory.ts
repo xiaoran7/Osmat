@@ -1,6 +1,6 @@
 import {
   dispatchRemoteCommand, fetchRemoteEvents, fetchRemoteEventsPage, fetchRemoteSessionDetail, foldRemoteEvents, mergeTranscriptEvents,
-  type RemoteCommandRecord, type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionInfo,
+  type RemoteCommandRecord, type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionInfo, type SnapshotBindingUpdate,
 } from '../lib/agenthubRemoteClient';
 import { isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { extractEventTurnId, latestContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
@@ -730,4 +730,41 @@ export function reconcileHistoryRefresh(params: {
       ? merged
       : null;
   return { bindingUpdate, nextEvents };
+}
+
+export interface PreloadedAdoptionResult {
+  events: RemoteEventEnvelope[];
+  commands: RemoteCommandRecord[];
+  bindingUpdate: SnapshotBindingUpdate | null;
+  requestedAt: number | undefined;
+}
+
+export function resolvePreloadedAdoption(params: {
+  cachedHit: CachedRemoteSessionEntry | null;
+  currentSession: RemoteSessionInfo | undefined;
+  now?: number;
+}): PreloadedAdoptionResult | null {
+  const { cachedHit, currentSession, now = Date.now() } = params;
+  if (
+    !cachedHit ||
+    !hasLoadedHistory(cachedHit.events) ||
+    cachedHit.direct ||
+    cachedHit.cursorMeta.lastPolledGlobalCursor < 0 ||
+    cachedHit.commands.some(c => !c.receipt) ||
+    !currentSession?.providerSessionId ||
+    now - cachedHit.fetchedAt >= 2_500
+  ) {
+    return null;
+  }
+  const snapshot = cachedHit.bindingSnapshot;
+  const bindingUpdate =
+    snapshot && resolveEffectiveBindingStateAtMs(currentSession) <= snapshot.requestedAt
+      ? { runnerId: snapshot.runnerId, binding: snapshot.binding, provider: snapshot.provider }
+      : null;
+  return {
+    events: cachedHit.events,
+    commands: cachedHit.commands,
+    bindingUpdate,
+    requestedAt: bindingUpdate ? snapshot!.requestedAt : undefined,
+  };
 }
