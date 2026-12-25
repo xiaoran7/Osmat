@@ -16,8 +16,8 @@ import {
 
 export type InsightsChartMetric = 'cost' | 'tokens' | 'calls';
 
-const MAX_TREND_BUCKETS = 28;
-const MAX_HEATMAP_DAYS = 90;
+export const MAX_TREND_BUCKETS = 28;
+export const MAX_HEATMAP_DAYS = 90;
 
 function getMetricLabel(metric: InsightsChartMetric, locale: OsmatLocale): string {
   const m = getMessages(locale);
@@ -369,7 +369,7 @@ export function InsightsActivityHeatmap({
       aria-describedby={summaryId}
     >
       <div className="ah-insights-chart-head">
-        <h4 id={headingId} className="ah-insights-chart-title">{m.ahInsightsHeatmapTitle(heat.length)}</h4>
+        <h4 id={headingId} className="ah-insights-chart-title">{m.ahInsightsHeatmapTitle(days.length)}</h4>
       </div>
       <p id={summaryId} className="visually-hidden">{summaryText}</p>
       <div ref={gridRef} className="ah-heatmap-grid" role="group" aria-label={m.ahInsightsHeatmapGridAria}>

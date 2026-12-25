@@ -316,27 +316,30 @@ export async function fetchRemoteSessionDetail(runnerId: string, hubSessionId: s
   );
 }
 
-export async function fetchRemoteUsageSummary(period: UsagePeriod, force = false) {
+export async function fetchRemoteUsageSummary(period: UsagePeriod, force = false, signal?: AbortSignal) {
   return fetchRemoteJson<RemoteUsageSummaryResponse>(
     `/v3/remote/usage/summary?period=${encodeURIComponent(period)}${force ? '&force=1' : ''}`,
+    signal ? { signal } : undefined,
   );
 }
 
-export async function fetchRemoteRunnerUsage(runnerId: string, period: UsagePeriod, force = false) {
+export async function fetchRemoteRunnerUsage(runnerId: string, period: UsagePeriod, force = false, signal?: AbortSignal) {
   return fetchRemoteJson<RemoteRunnerUsageResponse>(
     `/v3/remote/runners/${encodeURIComponent(runnerId)}/usage?period=${encodeURIComponent(period)}${force ? '&force=1' : ''}`,
+    signal ? { signal } : undefined,
   );
 }
 
-export async function fetchRemoteRunnerCapabilities(runnerId: string, force = false) {
+export async function fetchRemoteRunnerCapabilities(runnerId: string, force = false, signal?: AbortSignal) {
   return fetchRemoteJson<RemoteCapabilitiesResponse>(
     `/v3/remote/runners/${encodeURIComponent(runnerId)}/capabilities${force ? '?force=1' : ''}`,
+    signal ? { signal } : undefined,
   );
 }
 
-export async function fetchRemotePlugins(runnerId?: string, force = false) {
+export async function fetchRemotePlugins(runnerId?: string, force = false, signal?: AbortSignal) {
   const qs = [runnerId ? `runner=${encodeURIComponent(runnerId)}` : '', force ? 'force=1' : ''].filter(Boolean).join('&');
-  return fetchRemoteJson<RemotePluginsResponse>(`/v3/remote/plugins${qs ? `?${qs}` : ''}`);
+  return fetchRemoteJson<RemotePluginsResponse>(`/v3/remote/plugins${qs ? `?${qs}` : ''}`, signal ? { signal } : undefined);
 }
 
 export async function toggleRemotePlugin(pluginId: string, enabled: boolean) {

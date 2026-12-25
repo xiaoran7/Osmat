@@ -449,4 +449,116 @@ class MagpieParityValidationTest {
         assertEquals("", afterReused.cfClientSecret)
         assertEquals("", afterReused.credentialOrigin)
     }
+
+    @Test
+    fun `accepts plain-text statusline, counts accounts-only dashboard as reachable, and rejects messageless MCP errors with 502`() {
+        val statuslineHtml = AtomicBoolean(false)
+        val accountsOnly = AtomicBoolean(false)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            server.createContext("/v1/magpie/statusline") { ex ->
+                if (accountsOnly.get()) {
+                    ex.sendResponseHeaders(503, -1); ex.close(); return@createContext
+                }
+                if (statuslineHtml.get()) {
+                    val b = "<!DOCTYPE html><html><body>Login</body></html>".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
+                    ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
+                } else {
+                    val b = "claude-opus 12% | \$0.42".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "text/plain; charset=utf-8")
+                    ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
+                }
+            }
+            server.createContext("/v1/magpie/accounts") { ex ->
+                val b = """[{"id":"acc-1","provider":"openai"}]""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
+            }
+            server.createContext("/v1/magpie/mcp/err-field") { ex ->
+                val b = """{"jsonrpc":"2.0","error":{"code":-32601,"error":"Method not found"}}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
+            }
+            server.createContext("/v1/magpie/mcp/code-only") { ex ->
+                val b = """{"jsonrpc":"2.0","error":{"code":-32000}}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
+            }
+            server.createContext("/") { ex ->
+                if (accountsOnly.get()) {
+                    ex.sendResponseHeaders(503, -1); ex.close(); return@createContext
+                }
+                val b = """{"ok":true}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
+            }
+            server.start()
+            val base = "http://127.0.0.1:${server.address.port}"
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey())
+            store.saveGatewayConfig(apiBaseUrl = base, apiKey = "mp-test")
+            store.saveMagpiePluginConfig(
+                enabled = true,
+                reusePrimaryEndpoint = true,
+                enabledMcpServers = listOf("err-field", "code-only"),
+            )
+            val client = MagpieCloudGatewayClient(store)
+
+            LoopbackControlServer(requestedPort = 0, configStore = store).use { loopback ->
+                val port = loopback.start()
+
+                // 1. Plain-text statusline succeeds on /v1/plugins/magpie/statusline, /probe, and /dashboard
+                val (slCode, slBody) = httpRequest(port, "GET", "/v1/plugins/magpie/statusline")
+                assertEquals(200, slCode)
+                val slObj = Json.parseToJsonElement(slBody).jsonObject["statusline"]!!.jsonObject
+                assertEquals(true, slObj["ok"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals("claude-opus 12% | \$0.42", slObj["text"]?.jsonPrimitive?.content)
+                assertEquals("claude-opus 12% | \$0.42", slObj["compact"]?.jsonPrimitive?.content)
+
+                val probeRes = client.probe()
+                assertTrue(probeRes.ok)
+                val probeSl = Json.parseToJsonElement(probeRes.bodyJson).jsonObject["statusline"]!!.jsonObject
+                assertEquals("claude-opus 12% | \$0.42", probeSl["text"]?.jsonPrimitive?.content)
+
+                val dashRes = client.dashboard("24h", forceRefresh = true)
+                assertTrue(dashRes.ok)
+                val dashSl = Json.parseToJsonElement(dashRes.bodyJson).jsonObject["statusline"]!!.jsonObject
+                assertEquals("claude-opus 12% | \$0.42", dashSl["text"]?.jsonPrimitive?.content)
+
+                // 2. HTML error page on statusline still fails with 502 MAGPIE_INVALID_RESPONSE
+                statuslineHtml.set(true)
+                val (htmlCode, htmlBody) = httpRequest(port, "GET", "/v1/plugins/magpie/statusline")
+                assertEquals(502, htmlCode)
+                assertEquals("MAGPIE_INVALID_RESPONSE", Json.parseToJsonElement(htmlBody).jsonObject["error"]?.jsonPrimitive?.content)
+                statuslineHtml.set(false)
+
+                // 3. Accounts-only dashboard returns ok=true with 9 degraded endpoints
+                accountsOnly.set(true)
+                val partialDash = client.dashboard("24h", forceRefresh = true)
+                assertEquals(200, partialDash.status)
+                val partialObj = Json.parseToJsonElement(partialDash.bodyJson).jsonObject
+                assertEquals(true, partialObj["ok"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals(9, partialObj["degradedEndpoints"]!!.jsonArray.size)
+                assertFalse(partialObj["degradedEndpoints"]!!.jsonArray.any { it.jsonPrimitive.content == "accounts" })
+                accountsOnly.set(false)
+
+                // 4. Messageless MCP JSON-RPC errors return HTTP 502 ok=false MCP_RPC_ERROR
+                for (res in listOf(
+                    client.listMcpTools("err-field"),
+                    client.callMcpTool("err-field", "ping"),
+                    client.listMcpTools("code-only"),
+                    client.callMcpTool("code-only", "ping"),
+                )) {
+                    assertFalse(res.ok)
+                    assertEquals(502, res.status)
+                    assertEquals("MCP_RPC_ERROR", res.errorCode)
+                    val bodyObj = Json.parseToJsonElement(res.bodyJson).jsonObject
+                    assertEquals(false, bodyObj["ok"]?.jsonPrimitive?.booleanOrNull)
+                    assertTrue(bodyObj["error"]?.jsonPrimitive?.content.orEmpty().isNotBlank())
+                }
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
 }

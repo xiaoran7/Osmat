@@ -30,6 +30,7 @@ const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(MODULE_DIR, '../../..');
 
 export const DRIVER_NOT_FOUND_CODE = 'DRIVER_BINARY_NOT_FOUND';
+export const ACTION_RECEIPT_INDETERMINATE_CODE = 'ACTION_RECEIPT_INDETERMINATE';
 const DRIVER_NOT_FOUND_MSG =
   'DRIVER_BINARY_NOT_FOUND: Native osmat-win-driver.exe is not built or unavailable on this host. Build apps/desktop-win/crates/win-driver with `cargo build --release -p osmat-win-driver`.';
 
@@ -49,7 +50,7 @@ export interface DriverExecInvocation {
 
 export type DesktopDriverRunner = (
   invocation: DriverExecInvocation,
-) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
+) => Promise<{ stdout: string; stderr: string; exitCode: number; timedOut?: boolean }>;
 
 export interface DesktopNativeBridgeOptions {
   driverBinPath?: string;
@@ -148,7 +149,7 @@ export class DesktopNativeBridge {
     binPath: string,
     subcommand: string,
     subArgs: string[] = [],
-  ): Promise<{ json: Record<string, unknown> | null; errorMessage?: string }> {
+  ): Promise<{ json: Record<string, unknown> | null; errorMessage?: string; timedOut?: boolean }> {
     const ext = extname(binPath).toLowerCase();
     let command = binPath;
     let args = [subcommand, ...subArgs];
@@ -181,6 +182,7 @@ export class DesktopNativeBridge {
       return {
         json: tryParseDriverJson(res.stdout),
         errorMessage: res.exitCode === 0 ? undefined : (res.stderr.trim() || `Driver exited with ${res.exitCode}`),
+        ...(res.timedOut ? { timedOut: true } : {}),
       };
     }
 
@@ -197,9 +199,11 @@ export class DesktopNativeBridge {
         (err, stdout, stderr) => {
           const outStr = typeof stdout === 'string' ? stdout : String(stdout ?? '');
           const errStr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
+          const timedOut = Boolean(err && (err.killed === true || err.signal === 'SIGTERM' || err.code === 'ETIMEDOUT'));
           resolveRun({
             json: tryParseDriverJson(outStr),
             errorMessage: err ? (errStr.trim() || err.message) : undefined,
+            ...(timedOut ? { timedOut: true } : {}),
           });
         },
       );
@@ -445,7 +449,7 @@ export class DesktopNativeBridge {
     const openuu = (rd.openuu ?? {}) as Record<string, unknown>;
     const optPct = (v: unknown): number | null => {
       const n = optNum(v);
-      return n === undefined ? null : Math.max(0, Math.min(100, n));
+      return n !== undefined && n >= 0 && n <= 100 ? n : null;
     };
     const optNonNeg = (v: unknown): number | null => {
       const n = optNum(v);
@@ -590,8 +594,21 @@ export class DesktopNativeBridge {
     } else {
       return { ok: false, error: 'Unsupported desktop action.' };
     }
-    const { json, errorMessage } = await this.runDriverSubcommand(bin, subcmd, args);
+    const { json, errorMessage, timedOut } = await this.runDriverSubcommand(bin, subcmd, args);
     if (json) return { ...json, driverAvailable: true };
+    if (timedOut) {
+      return {
+        ok: false,
+        action: params.action,
+        hwnd: params.hwnd,
+        driverAvailable: true,
+        code: ACTION_RECEIPT_INDETERMINATE_CODE,
+        actionDispatched: true,
+        doNotReplay: true,
+        nextStep: 'desktop_inspect',
+        error: `${ACTION_RECEIPT_INDETERMINATE_CODE}: osmat-win-driver ${subcmd} timed out after ${this.timeoutMs}ms; inspect the target window with desktop_inspect before retrying.`,
+      };
+    }
     return { ok: false, action: params.action, hwnd: params.hwnd, driverAvailable: true, error: errorMessage ?? `osmat-win-driver ${subcmd} failed.` };
   }
 }

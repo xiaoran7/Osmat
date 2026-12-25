@@ -440,6 +440,9 @@ describe('composite approval attempt fencing and value-based retry guard', () =>
       },
       receipt: { status: 'rejected', code: 'command_rejected' },
     };
+    rememberApprovalCommandAttempt('cmd-fail-1', {
+      runnerId: 'r1', hubSessionId: 'hub-1', approvalId: 'ap-1', hostGeneration: 'g1', turnId: 't1',
+    });
 
     const snap1 = mergeGlobalPendingApprovals({ [mapKey]: baseApproval }, target, [baseApproval], new Map(), [failedCmd1]);
     expect(snap1[0]?.decision).toEqual({ approved: true, status: 'failed', clientCmdId: 'cmd-fail-1' });
@@ -492,6 +495,9 @@ describe('composite approval attempt fencing and value-based retry guard', () =>
       },
       receipt: { status: 'rejected', code: 'command_rejected' },
     };
+    rememberApprovalCommandAttempt('cmd-fail-2', {
+      runnerId: 'r1', hubSessionId: 'hub-1', approvalId: 'ap-1', hostGeneration: 'g1', turnId: 't1',
+    });
     const afterNewFailure = mergeGlobalPendingApprovals({ [mapKey]: baseApproval }, target, [baseApproval], new Map(), [failedCmd1, failedCmd2]);
     props = { ...props, approval: afterNewFailure[0]! };
     const failedAgainTree = renderCard();
