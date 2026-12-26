@@ -12,6 +12,56 @@ export function isActiveSessionState(
 }
 
 /**
+ * Returns true when a session involves Osmat ownership (`controlConnected`), a concrete active turn
+ * (`currentTurnId`), or an in-flight `releasing_control` transition. Only owned/turn-bearing/releasing
+ * transitions receive client-clock `bindingStateAtMs` stamps; unowned idle and desktop-preview
+ * sessions stay unstamped across disconnect/wake cycles so `desktopActive` indicators recover.
+ */
+export function isOwnedOrTurnBearingSession(
+  session: Pick<RemoteSessionInfo, 'executionState' | 'currentTurnId' | 'controlConnected'>,
+): boolean {
+  return (
+    session.controlConnected ||
+    Boolean(session.currentTurnId?.trim()) ||
+    session.executionState === 'releasing_control'
+  );
+}
+
+/**
+ * Returns true when both sides represent an unowned desktop preview transition (no control, no turn,
+ * unstamped, and at least one side marked `desktopActive`), which must remain unstamped so
+ * single-clock workstation timestamps govern settlement.
+ */
+function isUnownedDesktopPreviewTransition(
+  old: Pick<RemoteSessionInfo, 'controlConnected' | 'currentTurnId' | 'bindingStateAtMs' | 'desktopActive'>,
+  next: Pick<RemoteSessionInfo, 'controlConnected' | 'currentTurnId' | 'desktopActive'>,
+): boolean {
+  return (
+    !old.controlConnected &&
+    !next.controlConnected &&
+    !old.currentTurnId?.trim() &&
+    !next.currentTurnId?.trim() &&
+    old.bindingStateAtMs === undefined &&
+    (Boolean(old.desktopActive) || Boolean(next.desktopActive))
+  );
+}
+
+/**
+ * Returns true when a state transition should stamp client-clock `bindingStateAtMs`:
+ * owned (`controlConnected`), turn-bearing (`currentTurnId`), `releasing_control`, or a live
+ * non-preview gateway execution state settling to idle. Unowned idle disconnect/wake transitions
+ * and unowned desktop previews stay unstamped so `desktopActive` badges recover immediately.
+ */
+export function isFenceableStateTransition(
+  old: Pick<RemoteSessionInfo, 'executionState' | 'currentTurnId' | 'controlConnected' | 'bindingStateAtMs' | 'desktopActive'>,
+  next: Pick<RemoteSessionInfo, 'executionState' | 'currentTurnId' | 'controlConnected' | 'desktopActive'>,
+): boolean {
+  if (isUnownedDesktopPreviewTransition(old, next)) return false;
+  if (isOwnedOrTurnBearingSession(old) || isOwnedOrTurnBearingSession(next)) return true;
+  return isActiveSessionState(old) && !isActiveSessionState(next);
+}
+
+/**
  * Only sessions owned by Osmat (`controlConnected`) or tracking a concrete `currentTurnId`
  * receive client-clock fencing stamps; unowned desktop previews stay unstamped so discovery
  * timestamps remain on a single workstation clock and `desktopActive` badges are preserved.
@@ -20,6 +70,55 @@ export function isFenceableActiveSession(
   session: Pick<RemoteSessionInfo, 'executionState' | 'currentTurnId' | 'controlConnected'>,
 ): boolean {
   return isActiveSessionState(session) && (session.controlConnected || Boolean(session.currentTurnId?.trim()));
+}
+
+export function normalizePositiveCursor(cursor: number | null | undefined): number | undefined {
+  return typeof cursor === 'number' && Number.isSafeInteger(cursor) && cursor > 0 ? cursor : undefined;
+}
+
+export function resolveEffectiveBindingCursor(
+  session: Pick<RemoteSessionInfo, 'bindingCursor'> | null | undefined,
+): number | undefined {
+  return session ? normalizePositiveCursor(session.bindingCursor) : undefined;
+}
+
+export function maxPositiveCursor(a: number | undefined, b: number | undefined): number | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return Math.max(a, b);
+}
+
+/**
+ * Decides whether a same-identity SSE or history binding update should be rejected as stale.
+ * When causal gateway cursors exist, delayed passive downgrades (`running` -> `idle`/`unknown`)
+ * whose cursor does not strictly advance past `cur.bindingCursor` — or whose cursor is missing
+ * while a cursor-tracked active turn is running — are rejected before touching client timestamps.
+ */
+export function shouldRejectBindingUpdate(
+  cur: Pick<RemoteSessionInfo, 'executionState' | 'currentTurnId' | 'bindingStateAtMs' | 'bindingCursor'>,
+  next: Pick<RemoteSessionInfo, 'executionState' | 'currentTurnId'>,
+  observedAtMs: number | undefined,
+  incomingCursor: number | undefined,
+): boolean {
+  const curCursor = resolveEffectiveBindingCursor(cur);
+  const curBindingAt = resolveEffectiveBindingStateAtMs(cur);
+  const isPassiveDowngrade =
+    isActiveSessionState(cur) &&
+    !isActiveSessionState(next) &&
+    next.executionState !== 'releasing_control';
+
+  if (curCursor !== undefined && incomingCursor !== undefined) {
+    if (incomingCursor < curCursor) return true;
+    if (incomingCursor === curCursor) {
+      if (isPassiveDowngrade) return true;
+      return observedAtMs !== undefined && curBindingAt > observedAtMs;
+    }
+    return false;
+  }
+  if (curCursor !== undefined && incomingCursor === undefined && isPassiveDowngrade) {
+    return true;
+  }
+  return observedAtMs !== undefined && curBindingAt > observedAtMs;
 }
 
 /**
@@ -51,48 +150,70 @@ export function stampActiveSessionTimestamp(
 
 /**
  * Reconciles an incoming snapshot session against the previously stored record, fencing out
- * stale snapshots that predate client-observed state while preserving legitimate transitions
- * and unowned `desktopActive` indicators.
+ * stale snapshots using causal gateway `bindingCursor` order when both cursors exist and falling
+ * back to client-clock `bindingStateAtMs`, while keeping unowned idle and desktop-preview
+ * sessions unstamped across disconnect/wake cycles.
  */
 export function reconcileSessionSnapshot(
   old: RemoteSessionInfo | undefined,
   incoming: RemoteSessionInfo,
   snapshotStartedAt?: number,
+  snapshotCursor?: number,
 ): RemoteSessionInfo {
-  if (snapshotStartedAt === undefined) return incoming;
+  const snapCursor = normalizePositiveCursor(snapshotCursor);
+  if (snapshotStartedAt === undefined && snapCursor === undefined) return incoming;
   if (
     old &&
     old.hostGeneration === incoming.hostGeneration &&
     (sameProviderSessionId(old.providerSessionId, incoming.providerSessionId) || !incoming.providerSessionId?.trim())
   ) {
     const oldAtMs = resolveEffectiveBindingStateAtMs(old);
+    const oldCursor = resolveEffectiveBindingCursor(old);
     const goingOffline = old.online && !incoming.online;
-    if (!goingOffline && oldAtMs > snapshotStartedAt) {
-      return old;
+    if (!goingOffline) {
+      if (oldCursor !== undefined && snapCursor !== undefined) {
+        if (snapCursor < oldCursor) return old;
+        if (snapCursor === oldCursor && snapshotStartedAt !== undefined && oldAtMs > snapshotStartedAt) {
+          return old;
+        }
+      } else if (snapshotStartedAt !== undefined && oldAtMs > snapshotStartedAt) {
+        return old;
+      }
     }
     const changed =
       old.online !== incoming.online ||
       old.controlConnected !== incoming.controlConnected ||
       old.executionState !== incoming.executionState ||
       (old.currentTurnId ?? null) !== (incoming.currentTurnId ?? null);
-    const isUnownedDesktopPreview =
-      !old.controlConnected &&
-      !incoming.controlConnected &&
-      !old.currentTurnId?.trim() &&
-      !incoming.currentTurnId?.trim() &&
-      old.bindingStateAtMs === undefined &&
-      (Boolean(old.desktopActive) || Boolean(incoming.desktopActive));
-    if (isUnownedDesktopPreview) {
-      return incoming;
-    }
-    if (changed || old.bindingStateAtMs !== undefined) {
+    const fenceableTransition = isFenceableStateTransition(old, incoming);
+    const nextBindingCursor =
+      snapCursor === undefined && changed
+        ? undefined
+        : fenceableTransition || oldCursor !== undefined
+          ? (changed || isFenceableActiveSession(incoming)
+              ? maxPositiveCursor(oldCursor, snapCursor)
+              : oldCursor)
+          : undefined;
+    if (old.bindingStateAtMs !== undefined || (changed && fenceableTransition)) {
+      const nextAtMs =
+        changed && snapshotStartedAt !== undefined
+          ? Math.max(snapshotStartedAt, oldAtMs)
+          : old.bindingStateAtMs;
       return {
         ...incoming,
-        bindingStateAtMs: changed ? Math.max(snapshotStartedAt, oldAtMs) : old.bindingStateAtMs,
+        ...(nextAtMs !== undefined ? { bindingStateAtMs: nextAtMs } : {}),
+        ...(nextBindingCursor !== undefined ? { bindingCursor: nextBindingCursor } : {}),
         ...(incoming.controlConnected ? { desktopActive: false } : {}),
       };
     }
-    return stampActiveSessionTimestamp(incoming, snapshotStartedAt);
+    const stamped = stampActiveSessionTimestamp(incoming, snapshotStartedAt);
+    return nextBindingCursor !== undefined && stamped.bindingCursor !== nextBindingCursor
+      ? { ...stamped, bindingCursor: nextBindingCursor }
+      : stamped;
   }
-  return stampActiveSessionTimestamp(incoming, snapshotStartedAt);
+  const stamped = stampActiveSessionTimestamp(incoming, snapshotStartedAt);
+  if (snapCursor !== undefined && isOwnedOrTurnBearingSession(incoming)) {
+    return { ...stamped, bindingCursor: snapCursor };
+  }
+  return stamped;
 }

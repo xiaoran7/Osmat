@@ -399,33 +399,9 @@ function frontmatterLines(frontmatter: string): string[] {
   return frontmatter.split('\n').map((line) => (line.startsWith(indent) ? line.slice(indent.length) : line));
 }
 
-export function extractFrontmatterSkillId(raw: string, fallbackId: string): string {
+function parseSkillFrontmatter(raw: string): { meta: Record<string, string>; body: string } {
   const lf = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  if (lf.startsWith('---\n')) {
-    const endIdx = lf.indexOf('\n---', 4);
-    if (endIdx !== -1) {
-      for (const line of frontmatterLines(lf.slice(4, endIdx))) {
-        if (/^\s/.test(line)) continue;
-        const colon = line.indexOf(':');
-        if (colon <= 0) continue;
-        if (line.slice(0, colon).trim().toLowerCase() === 'id') {
-          const val = line.slice(colon + 1).trim().replace(/^["']|["']$/g, '');
-          if (val) return sanitizeSkillSlug(val);
-        }
-      }
-    }
-  }
-  return sanitizeSkillSlug(fallbackId);
-}
-
-export function parseSkillMarkdownFile(
-  raw: string,
-  fallbackId: string,
-  updatedAt: string,
-  source: 'global' | 'project' = 'global',
-): SkillDocument | null {
-  const lf = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  let meta: Record<string, string> = {};
+  const meta: Record<string, string> = {};
   let body = lf.trim();
   if (lf.startsWith('---\n')) {
     const endIdx = lf.indexOf('\n---', 4);
@@ -448,6 +424,21 @@ export function parseSkillMarkdownFile(
       }
     }
   }
+  return { meta, body };
+}
+
+export function extractFrontmatterSkillId(raw: string, fallbackId: string): string {
+  const { meta } = parseSkillFrontmatter(raw);
+  return sanitizeSkillSlug(meta.id || fallbackId);
+}
+
+export function parseSkillMarkdownFile(
+  raw: string,
+  fallbackId: string,
+  updatedAt: string,
+  source: 'global' | 'project' = 'global',
+): SkillDocument | null {
+  const { meta, body } = parseSkillFrontmatter(raw);
   if (!body) return null;
   const headingMatch = /^#\s+(.+)$/m.exec(body);
   const id = sanitizeSkillSlug(meta.id || fallbackId);
@@ -583,6 +574,24 @@ export async function computeDiskSkillsSignatureAsync(skillsDir: string): Promis
   return parts.length > 0 ? parts.join('\n') : 'empty';
 }
 
+function matchesSkillFileId(filePath: string, fallbackId: string, slug: string): boolean {
+  try {
+    return extractFrontmatterSkillId(readFileSync(filePath, 'utf8'), fallbackId) === slug;
+  } catch {
+    return false;
+  }
+}
+
+function allocateSkillFilePath(skillsDir: string, slug: string): string {
+  const directFlat = join(skillsDir, `${slug}.md`);
+  if (!existsSync(directFlat)) return directFlat;
+  for (let i = 2; i < 10_000; i += 1) {
+    const candidate = join(skillsDir, `${slug}-${i}.md`);
+    if (!existsSync(candidate)) return candidate;
+  }
+  return join(skillsDir, `${slug}-${Date.now()}.md`);
+}
+
 function resolveExistingSkillFilePath(skillsDir: string, skillId: string): string | null {
   if (!skillsDir || !existsSync(skillsDir)) return null;
   let rootReal: string;
@@ -593,19 +602,21 @@ function resolveExistingSkillFilePath(skillsDir: string, skillId: string): strin
   }
   const slug = sanitizeSkillSlug(skillId);
   const directNested = join(skillsDir, slug, 'SKILL.md');
-  if (existsSync(directNested) && isWithinSkillsRoot(rootReal, directNested)) return directNested;
+  if (existsSync(directNested) && isWithinSkillsRoot(rootReal, directNested) && matchesSkillFileId(directNested, slug, slug)) {
+    return directNested;
+  }
   const directFlat = join(skillsDir, `${slug}.md`);
-  if (existsSync(directFlat) && isWithinSkillsRoot(rootReal, directFlat)) return directFlat;
+  if (existsSync(directFlat) && isWithinSkillsRoot(rootReal, directFlat) && matchesSkillFileId(directFlat, slug, slug)) {
+    return directFlat;
+  }
 
   const collected = collectDiskSkillCandidates(skillsDir);
   if (!collected) return null;
   let flatFallback: string | null = null;
   for (const cand of collected.candidates) {
-    try {
-      if (extractFrontmatterSkillId(readFileSync(cand.filePath, 'utf8'), cand.fallbackId) !== slug) continue;
-      if (cand.isNested) return cand.filePath;
-      if (!flatFallback) flatFallback = cand.filePath;
-    } catch { /* ignore unreadable skill file */ }
+    if (!matchesSkillFileId(cand.filePath, cand.fallbackId, slug)) continue;
+    if (cand.isNested) return cand.filePath;
+    if (!flatFallback) flatFallback = cand.filePath;
   }
   return flatFallback;
 }
@@ -677,43 +688,41 @@ export function writeCustomSkillToOsmatHome(skillsDir: string, skill: SkillDocum
       '',
     ].join('\n');
     const existingTarget = resolveExistingSkillFilePath(skillsDir, skill.id);
-    writeAtomicUtf8Sync(existingTarget ?? join(skillsDir, `${slug}.md`), fm, false);
+    writeAtomicUtf8Sync(existingTarget ?? allocateSkillFilePath(skillsDir, slug), fm, false);
   } catch { /* non-fatal disk mirror */ }
 }
 
 export function removeCustomSkillFromOsmatHome(skillsDir: string, skillId: string): void {
-  if (!skillsDir || !existsSync(skillsDir)) return;
+  const collected = collectDiskSkillCandidates(skillsDir);
+  if (!collected) return;
   const slug = sanitizeSkillSlug(skillId);
-  try {
-    if (existsSync(join(skillsDir, slug, SKILL_ORIGIN_FILE)) && existsSync(join(skillsDir, slug, 'SKILL.md'))) {
-      rmSync(join(skillsDir, slug), { recursive: true, force: true });
+  const bundledDir = join(skillsDir, slug);
+  const bundledSkill = join(bundledDir, 'SKILL.md');
+  if (
+    existsSync(join(bundledDir, SKILL_ORIGIN_FILE)) &&
+    existsSync(bundledSkill) &&
+    isWithinSkillsRoot(collected.rootReal, bundledSkill) &&
+    matchesSkillFileId(bundledSkill, slug, slug)
+  ) {
+    try {
+      rmSync(bundledDir, { recursive: true, force: true });
       return;
-    }
-    const flatFile = join(skillsDir, `${slug}.md`);
-    if (existsSync(flatFile)) rmSync(flatFile, { force: true });
-    for (const ent of readdirSync(skillsDir, { withFileTypes: true })) {
-      if (ent.isSymbolicLink() || ent.name.startsWith('.')) continue;
-      if (ent.isFile() && ent.name.toLowerCase().endsWith('.md') && ent.name.toLowerCase() !== 'readme.md') {
-        const full = join(skillsDir, ent.name);
-        const byName = sanitizeSkillSlug(basename(ent.name, '.md')) === slug;
-        if (byName || extractFrontmatterSkillId(readFileSync(full, 'utf8'), basename(ent.name, '.md')) === slug) {
-          rmSync(full, { force: true });
+    } catch { /* non-fatal; continue scanning other matches */ }
+  }
+  for (const cand of collected.candidates) {
+    if (!matchesSkillFileId(cand.filePath, cand.fallbackId, slug)) continue;
+    try {
+      rmSync(cand.filePath, { force: true });
+    } catch { /* isolate per-entry delete failure */ }
+    if (cand.isNested) {
+      const parentDir = dirname(cand.filePath);
+      try {
+        if (readdirSync(parentDir).length === 0) {
+          rmSync(parentDir, { recursive: true, force: true });
         }
-      } else if (ent.isDirectory()) {
-        const nested = join(skillsDir, ent.name, 'SKILL.md');
-        if (!existsSync(nested)) continue;
-        const byName = sanitizeSkillSlug(ent.name) === slug;
-        if (byName || extractFrontmatterSkillId(readFileSync(nested, 'utf8'), ent.name) === slug) {
-          rmSync(nested, { force: true });
-          try {
-            if (readdirSync(join(skillsDir, ent.name)).length === 0) {
-              rmSync(join(skillsDir, ent.name), { recursive: true, force: true });
-            }
-          } catch { /* keep non-empty user folder */ }
-        }
-      }
+      } catch { /* keep non-empty user folder */ }
     }
-  } catch { /* non-fatal */ }
+  }
 }
 
 export function syncCustomSkillsWithOsmatHome(skillsDir: string, skills: readonly SkillDocument[]): void {

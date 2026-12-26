@@ -162,4 +162,76 @@ describe('Case-insensitive providerSessionId matching across web sites', () => {
     expect(preserveFinishedCodexTurn(prev, differentThread).executionState).toBe('running');
     expect(reconcileSessionSnapshot(prev, differentThread, 400).providerSessionId).toBe(differentThread.providerSessionId);
   });
+
+  it('enforces bindingCursor gating when stale snapshots or delayed SSE downgrades arrive with mixed-case UUIDs', () => {
+    const active: RemoteSessionInfo = {
+      ...baseSession,
+      providerSessionId: upperUuid,
+      executionState: 'running',
+      currentTurnId: 'turn-2',
+      bindingStateAtMs: 500,
+      bindingCursor: 20,
+    };
+    const staleIdleSnapshot: RemoteSessionInfo = {
+      ...baseSession,
+      providerSessionId: lowerUuid,
+      executionState: 'idle',
+      currentTurnId: null,
+      bindingStateAtMs: undefined,
+      bindingCursor: undefined,
+    };
+
+    // Older snapshot cursor must be rejected even with a newer client clock and different UUID casing.
+    expect(reconcileSessionSnapshot(active, staleIdleSnapshot, 700, 15)).toBe(active);
+
+    // Newer snapshot cursor with mixed-case UUID advances state and bindingCursor.
+    const newerSnapshot = reconcileSessionSnapshot(active, staleIdleSnapshot, 700, 25);
+    expect(newerSnapshot.executionState).toBe('idle');
+    expect(newerSnapshot.currentTurnId).toBeNull();
+    expect(newerSnapshot.bindingCursor).toBe(25);
+
+    // Delayed passive downgrades (older cursor, equal cursor, or cursorless) with mixed-case UUID are rejected by FSM.
+    for (const staleCursor of [15, 20, undefined] as const) {
+      const fenced = applyBindingUpdatesToSessions(
+        [active],
+        [{
+          runnerId: 'pc',
+          cursor: staleCursor,
+          binding: {
+            hub_session_id: 'hub-1',
+            provider_session_id: lowerUuid,
+            host_generation: 'gen-1',
+            execution_state: 'idle',
+            control_connected: true,
+            current_turn_id: null,
+          },
+        }],
+        [baseRunner],
+        700,
+      );
+      expect(fenced[0]).toBe(active);
+    }
+
+    // Strictly advancing cursor with mixed-case UUID is accepted by FSM.
+    const advanced = applyBindingUpdatesToSessions(
+      [active],
+      [{
+        runnerId: 'pc',
+        cursor: 25,
+        binding: {
+          hub_session_id: 'hub-1',
+          provider_session_id: lowerUuid,
+          host_generation: 'gen-1',
+          execution_state: 'idle',
+          control_connected: true,
+          current_turn_id: null,
+        },
+      }],
+      [baseRunner],
+      700,
+    );
+    expect(advanced[0]?.executionState).toBe('idle');
+    expect(advanced[0]?.currentTurnId).toBeNull();
+    expect(advanced[0]?.bindingCursor).toBe(25);
+  });
 });
