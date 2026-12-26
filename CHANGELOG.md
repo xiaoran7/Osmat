@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复远端 AgentHub 会话中自定义斜杠命令（如 `.Osmat/commands/goal.md`、`init.md`）在补全列表重复展示并在提交时劫持 Codex `/goal` 或远端原生斜杠命令，以及 `useSlashCommands` 冷启动长期返回空数组且变更后未自动刷新的问题（`packages/harness/src/slash-commands.ts`、`apps/web/src/lib/agentSlashCommands.ts`、`apps/web/src/lib/composerAutocompleteEngine.ts`、`apps/web/src/components/AgentHubComposer.tsx`、`apps/web/src/lib/composerSubmitPreflight.ts`、`apps/web/src/state/productBootstrapConn.ts`、`apps/web/src/state/productCommandsApi.ts`）：为 `expandSlashCommandPrompt` 增加可选 `reservedIds` 参数跳过远端保留命令，在远端补全中排除 `seenRemoteCommands`（保持本地 Osmat 模式自定义命令可用），在 `AgentHubComposer` 与 `submitRemoteWorkspaceLaunch` 传入由 `codexGoal` 与 `nativeCommands` 构造的保留集合，并为 `productBootstrapConn` 与 `productCommandsApi` 增加轻量连接状态及命令变更订阅通知使 `useSlashCommands` 在进入 `server-hub` 或增改删命令后自动刷新，补充回归单测。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
