@@ -40,6 +40,12 @@ import type {
 import { isAnyLiveExecutionState, isCodexNativeThreadId, preserveFinishedCodexTurn, resolveWireWorkspaceId, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
 import { computeResumeStartCursor } from '../lib/agenthubRemoteClient';
 import { reconcileSessionSnapshot, resolveEffectiveBindingStateAtMs } from './sessionStateFence';
+import {
+  normalizeRunnerInterventions,
+  pendingApprovalsEqual,
+  pendingQuestionsEqual,
+  reconcileRunnerInterventionEntries,
+} from './agentHubInterventionOrder';
 
 export { resolveEffectiveBindingStateAtMs };
 
@@ -244,8 +250,8 @@ function runnerEqual(a: RemoteRunnerInfo, b: RemoteRunnerInfo): boolean {
     a.attachRunning === b.attachRunning &&
     a.hasFullDiscovery === b.hasFullDiscovery &&
     Boolean(a.discoveryPending) === Boolean(b.discoveryPending) &&
-    JSON.stringify(a.pendingApprovals) === JSON.stringify(b.pendingApprovals) &&
-    JSON.stringify(a.pendingQuestions) === JSON.stringify(b.pendingQuestions) &&
+    pendingApprovalsEqual(a.pendingApprovals, b.pendingApprovals) &&
+    pendingQuestionsEqual(a.pendingQuestions, b.pendingQuestions) &&
     stringArraysEqual(a.workspaces, b.workspaces) &&
     stringRecordsEqual(a.workspaceLabels, b.workspaceLabels) &&
     availableAgentsEqual(a.availableAgents, b.availableAgents) &&
@@ -325,7 +331,7 @@ export function stabilizeRunners(
       return old;
     }
     allSame = false;
-    return r;
+    return normalizeRunnerInterventions(r);
   });
   return allSame ? prev : stabilized;
 }
@@ -560,34 +566,15 @@ export function mergeHelloRunners(
 /**
  * Reconciles pending approvals or questions for refreshed runners while keeping reference stability.
  */
-export function reconcileRunnerInterventions<T extends { runnerId: string; hostGeneration?: string }>(
+export function reconcileRunnerInterventions<
+  T extends { runnerId: string; hostGeneration?: string; turnId?: string; firstSeenAtMs?: number },
+>(
   prev: Record<string, T>,
   updatedById: ReadonlyMap<string, RemoteRunnerInfo>,
   extractItems: (runner: RemoteRunnerInfo) => Array<[string, T]>,
   opts?: { stale?: boolean; prevGenById?: ReadonlyMap<string, string> },
 ): Record<string, T> {
-  const stale = Boolean(opts?.stale);
-  const next: Record<string, T> = {};
-  for (const [id, item] of Object.entries(prev)) {
-    const fresh = updatedById.get(item.runnerId);
-    if (!fresh) {
-      next[id] = item;
-      continue;
-    }
-    if (!stale) continue;
-    const prevGen = opts?.prevGenById?.get(fresh.id);
-    const genChanged = Boolean(prevGen && fresh.hostGeneration && prevGen !== fresh.hostGeneration);
-    const keepPrev = genChanged
-      ? Boolean(item.hostGeneration && item.hostGeneration === fresh.hostGeneration)
-      : !(item.hostGeneration && fresh.hostGeneration && item.hostGeneration !== fresh.hostGeneration);
-    if (keepPrev) next[id] = item;
-  }
-  for (const fresh of updatedById.values()) {
-    for (const [id, entry] of extractItems(fresh)) {
-      if (!stale || !(id in next)) next[id] = entry;
-    }
-  }
-  return stabilizeRecordMap(prev, next);
+  return stabilizeRecordMap(prev, reconcileRunnerInterventionEntries(prev, updatedById, extractItems, opts));
 }
 
 /** Exponential backoff schedule (3s -> 6s -> 12s -> 24s -> 30s) for silent background recovery. */
