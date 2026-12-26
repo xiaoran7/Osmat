@@ -7,6 +7,7 @@
 ## [Unreleased]
 
 - 修复 Dovet 房间前台刷新（`loadingRoom`）与后台静默刷新共用 `refreshSeqByRoomRef` 导致刷新图标持续旋转及空房间卡在加载骨架，以及 `channelRemoved` 移除当前活跃房间切换到 `osmat` 时未清除 `loadingRoom` 的问题（`apps/web/src/state/useDovetPluginStore.ts`）：新增独立单调序号 `loadingRoomSeqRef` 专门跟踪前台刷新加载态（保持 `refreshSeqByRoomRef` 原有页面与错误响应新鲜度排序不变），在 `applyConfig` 重置与 `channelRemoved` 移出活跃房间时推进序号并清除 `loadingRoom`，并在 `apps/web/test/dovet-mode-reset-and-room-errors.test.ts` 补充前后台重叠刷新、连续前台刷新及活跃房间移除回归测试。
+- README 改用默认纯色工作台的桌面和手机视口截图，随阅读主题切换浅色和深色。
 
 - 中英文首页新增桌面与手机实景、选包指引和首个任务示例。GitHub 增加双语故障、功能、文档表单及 PR 模板。移除旧桂花标识和内联单色图案，启动页与 README 统一使用 Osma 头像。
 

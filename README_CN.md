@@ -16,8 +16,14 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/osmat-desktop.webp" width="76%" alt="Osmat 桌面工作台">
-  <img src="docs/images/osmat-mobile.webp" width="22%" alt="Osmat 手机工作台">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/osmat-desktop-dark.webp">
+    <img src="docs/images/osmat-desktop.webp" width="76%" alt="Osmat 桌面工作台">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/osmat-mobile-dark.webp">
+    <img src="docs/images/osmat-mobile.webp" width="22%" alt="Osmat 手机工作台">
+  </picture>
 </p>
 
 ## 快速上手
