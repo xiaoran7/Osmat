@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复磁盘重试测试偶发读取空文件的问题，等到 JSONL 事件行写完再检查恢复顺序。
 - 为 Windows 桌面端 Rust 工作区（`apps/desktop-win`）补齐全量 `rustfmt` 与 `clippy` 门禁：在 `.github/workflows/ci.yml` 的 `test-desktop-rust` 安装原生 `rustfmt`/`clippy` 组件并接入 `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings`；在 `apps/desktop-win/package.json` 新增 `fmt:rust`、`fmt:rust:check`、`lint:rust` 脚本，更新 `.githooks/pre-commit` 对暂存区 `apps/desktop-win/**/*.rs` 执行 `rustfmt --edition 2021 --check` 并同步更新 `AGENTS.md`；完成工作区全量基线格式化，将接近或超过 800 行的 `actuation.rs`、`runner_runtime.rs`、`tests.rs`、`process_probe.rs`、`host_runtime.rs`、`lib.rs` 与 `window_lifecycle.rs` 分别拆出高内聚子模块（`actuation_keys.rs`、`runner_watchdog.rs`、`tests_http_probe.rs`、`process_probe_tests.rs`、`host_health_probe.rs`、`host_commands.rs`、`window_lifecycle_tests.rs`），将测试夹具中的个人用户路径替换为 `C:\Users\example` 中性占位，并清零三 crate 全部 `clippy` 告警（不触碰 `vendor/agenthub`）。
 - 修复 ACP 会话持久化后的 Windows 测试清理，审批、协作 Shell、工作树和历史脱敏用例在删除临时目录前关闭 SQLite 会话库。
 - 整合 HTTP 410 恢复、鉴权暂停和目录浏览。恢复后保留工具事件原始 ID 和活动分支，在鉴权暂停期间拦截历史重试，沿用 429 冷却时间。

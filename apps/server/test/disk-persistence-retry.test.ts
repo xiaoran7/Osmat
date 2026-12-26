@@ -30,6 +30,12 @@ function makeEvent(seq: number, payload: string): OsmatHubEvent {
   };
 }
 
+function hasWrittenEvents(path: string, count: number): boolean {
+  if (!existsSync(path)) return false;
+  const content = readFileSync(path, 'utf8');
+  return content.endsWith('\n') && content.trimEnd().split('\n').length >= count;
+}
+
 async function waitForCondition(predicate: () => boolean, timeoutMs = 2_000, intervalMs = 15): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -108,15 +114,7 @@ describe('OsmatDiskPersistence directory init, retry backoff, and events rotatio
     // Clear the transient fault without calling flush() or triggering another write.
     rmSync(persistence.statePath, { recursive: true, force: true });
 
-    await waitForCondition(() => {
-      if (!existsSync(persistence.statePath) || !existsSync(persistence.eventsPath)) return false;
-      try {
-        const stat = statSync(persistence.statePath);
-        return stat.isFile() && stat.size > 0;
-      } catch {
-        return false;
-      }
-    });
+    await waitForCondition(() => existsSync(persistence.statePath) && hasWrittenEvents(persistence.eventsPath, 1));
 
     const persisted = JSON.parse(readFileSync(persistence.statePath, 'utf8')) as PersistedHubSnapshot;
     expect(persisted.nextSeq).toBe(42);
@@ -142,7 +140,7 @@ describe('OsmatDiskPersistence directory init, retry backoff, and events rotatio
     await waitForCondition(() => warnSpy.mock.calls.length >= 1);
 
     rmSync(persistence.eventsPath, { recursive: true, force: true });
-    await waitForCondition(() => existsSync(persistence.eventsPath) && statSync(persistence.eventsPath).isFile());
+    await waitForCondition(() => hasWrittenEvents(persistence.eventsPath, 2));
 
     const recoveredEvents = readFileSync(persistence.eventsPath, 'utf8')
       .trim()
@@ -167,7 +165,7 @@ describe('OsmatDiskPersistence directory init, retry backoff, and events rotatio
     enoentPersistence.appendEvent(makeEvent(9, 'after-dir-removed'));
 
     await waitForCondition(
-      () => existsSync(enoentPersistence.statePath) && existsSync(enoentPersistence.eventsPath),
+      () => existsSync(enoentPersistence.statePath) && hasWrittenEvents(enoentPersistence.eventsPath, 1),
     );
     const snapshot = JSON.parse(readFileSync(enoentPersistence.statePath, 'utf8')) as PersistedHubSnapshot;
     expect(snapshot.nextSeq).toBe(99);
