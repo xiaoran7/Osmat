@@ -32,6 +32,7 @@ import {
   approveProjectMcpConfig,
   isProjectMcpApproved,
   isSameCanonicalPath,
+  resolveSafeWorkspaceMcpConfigPath,
   revokeProjectMcpConfig,
 } from './mcp-trust.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
@@ -70,26 +71,32 @@ export function resolveGlobalMcpConfigPath(osmatHomeDir?: string | null): string
 }
 
 export function resolveWorkspaceMcpConfigPath(workspaceRoot?: string | null): string | null {
-  const ws = workspaceRoot?.trim();
-  if (!ws) return null;
-  return join(resolve(ws), '.Osmat', 'mcp.json');
+  const safe = resolveSafeWorkspaceMcpConfigPath(workspaceRoot);
+  return safe.ok ? safe.configPath : null;
 }
 
 export function readLocalMcpConfigFile(
   scope: LocalMcpScope,
   options: LocalMcpManagementOptions = {},
-): LocalMcpConfigReadResult | { ok: false; error: string; message: string } {
-  const targetPath =
-    scope === 'global'
-      ? resolveGlobalMcpConfigPath(options.osmatHomeDir)
-      : resolveWorkspaceMcpConfigPath(options.workspaceRoot);
-
-  if (!targetPath) {
-    return {
-      ok: false,
-      error: 'workspace_unavailable',
-      message: 'No active workspace directory is available for workspace mcp.json.',
-    };
+):
+  | LocalMcpConfigReadResult
+  | { ok: false; error: string; message: string; messageZh?: string; path?: string; status?: number } {
+  let targetPath: string;
+  if (scope === 'global') {
+    targetPath = resolveGlobalMcpConfigPath(options.osmatHomeDir);
+  } else {
+    const safe = resolveSafeWorkspaceMcpConfigPath(options.workspaceRoot);
+    if (!safe.ok) {
+      return {
+        ok: false,
+        error: safe.error,
+        message: safe.message,
+        messageZh: safe.messageZh,
+        ...(safe.path ? { path: safe.path } : {}),
+        status: safe.error === 'workspace_symlink_escape' ? 403 : 400,
+      };
+    }
+    targetPath = safe.configPath;
   }
 
   if (!existsSync(targetPath)) {
@@ -138,8 +145,18 @@ interface ParsedConfigInventory {
 
 function collectConfigErrorsAndDisabled(options: LocalMcpManagementOptions): ParsedConfigInventory {
   const globalPath = resolveGlobalMcpConfigPath(options.osmatHomeDir);
-  const workspacePath = resolveWorkspaceMcpConfigPath(options.workspaceRoot);
+  const trimmedWs = options.workspaceRoot?.trim();
+  const safeWs = trimmedWs ? resolveSafeWorkspaceMcpConfigPath(trimmedWs) : null;
+  const workspacePath = safeWs?.ok ? safeWs.configPath : null;
   const configErrors: LocalMcpConfigError[] = [];
+  if (safeWs && !safeWs.ok && safeWs.error === 'workspace_symlink_escape') {
+    configErrors.push({
+      scope: 'workspace',
+      path: safeWs.path ?? join(resolve(trimmedWs!), '.Osmat', 'mcp.json'),
+      message: safeWs.message,
+      messageZh: safeWs.messageZh,
+    });
+  }
   const disabledMap = new Map<string, InactiveConfigEntry>();
   const unapprovedMap = new Map<string, InactiveConfigEntry>();
   const hasDistinctWorkspaceFile = Boolean(
@@ -379,7 +396,7 @@ export async function trustWorkspaceLocalMcpConfig(
   options: LocalMcpManagementOptions = {},
 ): Promise<
   | ({ ok: true; approved: boolean; sha256: string | null } & LocalMcpStatusSnapshot)
-  | { ok: false; error: string; message: string; status: number }
+  | { ok: false; error: string; message: string; messageZh?: string; path?: string; status: number }
 > {
   const wsRoot = options.workspaceRoot?.trim();
   if (!wsRoot) {
@@ -387,10 +404,22 @@ export async function trustWorkspaceLocalMcpConfig(
       ok: false,
       error: 'workspace_unavailable',
       message: 'No active workspace directory is available.',
+      messageZh: '当前没有可用的工作区目录。',
       status: 400,
     };
   }
   if (approved) {
+    const safe = resolveSafeWorkspaceMcpConfigPath(wsRoot);
+    if (!safe.ok) {
+      return {
+        ok: false,
+        error: safe.error,
+        message: safe.message,
+        messageZh: safe.messageZh,
+        ...(safe.path ? { path: safe.path } : {}),
+        status: safe.error === 'workspace_symlink_escape' ? 403 : 400,
+      };
+    }
     const res = approveProjectMcpConfig(wsRoot, options.osmatHomeDir);
     if (!res.ok) {
       return {
@@ -400,7 +429,11 @@ export async function trustWorkspaceLocalMcpConfig(
           res.error === 'project_mcp_config_missing'
             ? 'Workspace .Osmat/mcp.json does not exist.'
             : 'Workspace directory is unavailable.',
-        status: res.error === 'project_mcp_config_missing' ? 404 : 400,
+        messageZh:
+          res.error === 'project_mcp_config_missing'
+            ? '工作区 .Osmat/mcp.json 不存在。'
+            : '工作区目录不可用。',
+        status: res.error === 'project_mcp_config_missing' ? 404 : res.error === 'workspace_symlink_escape' ? 403 : 400,
       };
     }
     const snapshot = await probeLocalMcpServersStatus(options);
@@ -418,21 +451,24 @@ export async function saveLocalMcpConfigAndReload(
 ): Promise<
   | ({ ok: true; scope: LocalMcpScope; path: string; saved: true; content: string } & LocalMcpStatusSnapshot)
   | (LocalMcpValidationError & { status: number })
-  | { ok: false; code: string; message: string; messageZh: string; status: number }
+  | { ok: false; code: string; path?: string; message: string; messageZh: string; status: number }
 > {
-  const targetPath =
-    scope === 'global'
-      ? resolveGlobalMcpConfigPath(options.osmatHomeDir)
-      : resolveWorkspaceMcpConfigPath(options.workspaceRoot);
-
-  if (!targetPath) {
-    return {
-      ok: false,
-      code: 'workspace_unavailable',
-      message: 'No active workspace directory is available for workspace mcp.json.',
-      messageZh: '当前没有可用的工作区目录来保存工作区级 mcp.json。',
-      status: 400,
-    };
+  let targetPath: string;
+  if (scope === 'global') {
+    targetPath = resolveGlobalMcpConfigPath(options.osmatHomeDir);
+  } else {
+    const safe = resolveSafeWorkspaceMcpConfigPath(options.workspaceRoot);
+    if (!safe.ok) {
+      return {
+        ok: false,
+        code: safe.error,
+        ...(safe.path ? { path: safe.path } : {}),
+        message: safe.message,
+        messageZh: safe.messageZh,
+        status: safe.error === 'workspace_symlink_escape' ? 403 : 400,
+      };
+    }
+    targetPath = safe.configPath;
   }
 
   const validation = validateLocalMcpJsonText(rawContent);
