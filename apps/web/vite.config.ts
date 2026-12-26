@@ -105,12 +105,19 @@ export default defineConfig({
           if (
             normalized.includes('/node_modules/react/') ||
             normalized.includes('/node_modules/react-dom/') ||
-            normalized.includes('/node_modules/scheduler/')
+            normalized.includes('/node_modules/scheduler/') ||
+            normalized.includes('vite/preload-helper')
           ) {
             return 'vendor-react';
           }
           if (normalized.includes('/node_modules/katex/')) {
             return 'vendor-katex';
+          }
+          if (
+            normalized.includes('/node_modules/mermaid/') ||
+            normalized.includes('/node_modules/@mermaid-js/')
+          ) {
+            return 'vendor-mermaid';
           }
           if (
             normalized.includes('/vendor/agenthub/packages/remote-core/') ||
