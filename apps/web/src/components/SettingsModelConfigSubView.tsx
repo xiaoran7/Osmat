@@ -18,6 +18,7 @@ import {
   duplicateModelProfile,
   hasSameProfileOrigin,
   removeModelProfile,
+  resolveDraftProfileModels,
   toProfilePatches,
   type ModelProviderProfile,
 } from '../state/modelProviderProfiles';
@@ -165,7 +166,19 @@ export function SettingsModelConfigSubView({
     ? ''
     : (editingSavedProfile?.apiKeyMasked ?? store.settings.upstreamApiKeyMasked ?? '');
 
-  const effectiveModels = probedModels ?? store.models;
+  const effectiveModels = useMemo(
+    () =>
+      resolveDraftProfileModels({
+        isNewDraft,
+        editingProfileId,
+        activeProfileId,
+        editingProfileBaseUrl: editingSavedProfile?.baseUrl,
+        draftBaseUrl: upstreamUrlDraft,
+        probedModels,
+        storeModels: store.models,
+      }),
+    [isNewDraft, editingProfileId, activeProfileId, editingSavedProfile?.baseUrl, upstreamUrlDraft, probedModels, store.models],
+  );
   const modelOptions = useMemo<ReadonlyArray<CdsSelectOption>>(
     () =>
       effectiveModels.map((m) => ({
@@ -279,6 +292,11 @@ export function SettingsModelConfigSubView({
     const nextPreset = getModelProviderPreset(nextPresetId);
     invalidateProbe();
     setPresetId(nextPresetId);
+    setUpstreamKeyDraft('');
+    setApiKeyDirty(true);
+    setShowDraftKey(false);
+    setDefaultModelDraft('');
+    setDefaultModelDirty(true);
     if (nextPreset.defaultBaseUrl) {
       setUpstreamUrlDraft(nextPreset.defaultBaseUrl);
       setUpstreamUrlDirty(true);

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentHubGatewayClient } from '../src/agenthub-client.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
+import { makeSyntheticRunnerIdentity } from './helpers/synthetic-identity.js';
 import {
   applyOriginSafeSettingsPatch,
   buildDefaultProductSettings,
@@ -369,7 +370,8 @@ describe('AgentHub same-gateway credential isolation & SHA-256 auth fingerprint'
     const runnerDir = join(root, 'data', 'runner');
     mkdirSync(runnerDir, { recursive: true });
     mkdirSync(join(root, 'ws'), { recursive: true });
-    writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify({ device_id: 'desk-local' }));
+    const localIdentity = makeSyntheticRunnerIdentity();
+    writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify(localIdentity));
 
     const seenModelAuthHeaders: string[] = [];
     const fallbackMagpieUrl = 'http://127.0.0.1:43430';
@@ -409,7 +411,7 @@ describe('AgentHub same-gateway credential isolation & SHA-256 auth fingerprint'
 
     // 2. GET /v3/remote/runners/:id/hello?osmat_local=1 must return live Osmat models with supported_reasoning_levels
     // and still never leak settings.upstreamApiKey to fallback ctx.magpieUrl
-    const helloRes = await fetch(`${started.url}/v3/remote/runners/desk-local/hello?osmat_local=1`);
+    const helloRes = await fetch(`${started.url}/v3/remote/runners/${localIdentity.device_id}/hello?osmat_local=1`);
     expect(helloRes.status).toBe(200);
     const helloJson = (await helloRes.json()) as {
       gateway_pending?: boolean;

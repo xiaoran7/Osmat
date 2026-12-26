@@ -30,6 +30,18 @@ import java.time.Instant
 class MagpiePayloadNormalizerTest {
 
     @Test
+    fun explicitlyInclusiveCacheAccountingPreservesReportedInput() {
+        val inclusive = buildJsonObject { put("separate_cache", false) }
+        val camel = buildJsonObject { put("separateCache", false) }
+        val exclusive = buildJsonObject { put("separate_cache", true) }
+        val explicitTotal = buildJsonObject { put("separate_cache", false); put("total_tokens", 123) }
+        assertEquals(120.0, MagpiePayloadNormalizer.resolveUsageTotalTokens(inclusive, 100.0, 20.0, 40.0, 30.0), 0.0001)
+        assertEquals(60.0, MagpiePayloadNormalizer.resolveUsageTotalTokens(camel, 0.0, 20.0, 40.0, 30.0), 0.0001)
+        assertEquals(190.0, MagpiePayloadNormalizer.resolveUsageTotalTokens(exclusive, 100.0, 20.0, 40.0, 30.0), 0.0001)
+        assertEquals(123.0, MagpiePayloadNormalizer.resolveUsageTotalTokens(explicitTotal, 100.0, 20.0, 40.0, 30.0), 0.0001)
+    }
+
+    @Test
     fun resolveUsageTotalTokens_handlesInclusiveSeparateAndExplicitTotals() {
         val inclusiveRaw = buildJsonObject {
             put("input_tokens", 1000)

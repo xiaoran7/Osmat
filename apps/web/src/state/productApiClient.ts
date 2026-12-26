@@ -31,6 +31,7 @@ import {
   normalizeProductSettings, sanitizeSettingsForStorage,
   saveStandaloneSessionTurn, sliceEntriesForBranch,
 } from './productSseClient';
+import { fetchWithLoopbackTokenRetry } from './productSseReplayRecovery';
 import {
   getActiveConnectionInfo, primeActiveConnectionFromBootstrap,
   resetActiveConnectionInfo, setActiveConnectionInfo,
@@ -120,9 +121,8 @@ export async function fetchProductJson(url: string, init: RequestInit = {}, time
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const authedInit = withAndroidLoopbackAuth(url, init);
-    const signal = authedInit.signal ? AbortSignal.any([authedInit.signal, ctrl.signal]) : ctrl.signal;
-    const res = await fetch(url, { ...authedInit, signal });
+    const signal = init.signal ? AbortSignal.any([init.signal, ctrl.signal]) : ctrl.signal;
+    const res = await fetchWithLoopbackTokenRetry(url, { ...init, signal });
     if (!(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
       return { ok: false, status: res.status, data: null as Record<string, unknown> | null };
     }
@@ -312,7 +312,7 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
         ? { ...baseCaps, ...(androidStatus.shizuku ? { shizuku: androidStatus.shizuku as NativeShizukuLiveStatus } : {}), ...(androidStatus.termux ? { termux: androidStatus.termux as NativeTermuxLiveStatus } : {}) }
         : baseCaps;
       const settings = normalizeProductSettings(res.data.settings as Record<string, unknown>);
-      const discoveryObj = (res.data.magpieDiscovery as { fallbackUsed?: boolean } | undefined) ?? {};
+      const discoveryObj = (res.data.magpieDiscovery as { fallbackUsed?: boolean; errorCode?: string } | undefined) ?? {};
       const rawModels = Array.isArray(res.data.models) && !discoveryObj.fallbackUsed
         ? (res.data.models as ModelDescriptor[])
         : [];
@@ -330,7 +330,9 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
         skills: skillsList,
         checkpoints: Array.isArray(res.data.checkpoints) ? (res.data.checkpoints as FileCheckpointRecord[]) : [],
         settings, hostCapabilities, models: rawModels,
-        magpieConnected: Boolean(res.data.magpieConnected), androidStatus,
+        magpieConnected: Boolean(res.data.magpieConnected),
+        ...(typeof discoveryObj.errorCode === 'string' && discoveryObj.errorCode ? { discoveryErrorCode: discoveryObj.errorCode } : {}),
+        androidStatus,
         agents: rawAgents.length > 0 ? rawAgents : DEFAULT_BUILTIN_AGENTS,
         workspaces: rawWorkspaces,
         osmatHome: (res.data.osmatHome as OsmatHomeMetadata | undefined) ?? null,

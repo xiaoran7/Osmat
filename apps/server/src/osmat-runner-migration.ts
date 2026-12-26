@@ -9,6 +9,7 @@ import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { readJsonFileSafe, writeAtomicUtf8Sync } from './product-store-io.js';
+import { isValidRunnerIdentityFile } from './runner-status-probe.js';
 
 export interface LegacyRunnerMigrationResult {
   ok: true;
@@ -57,13 +58,13 @@ export function readValidRunnerJson(
 ): { raw: string; data: Record<string, unknown> } | null {
   if (!existsSync(filePath)) return null;
   try {
-    const raw = readFileSync(filePath, 'utf8');
+    const raw = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
     const trimmed = raw.trim();
     if (!trimmed) return null;
     const parsed: unknown = JSON.parse(trimmed);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const data = parsed as Record<string, unknown>;
-    if (requireDeviceId && (typeof data.device_id !== 'string' || !data.device_id.trim())) {
+    if (requireDeviceId && !isValidRunnerIdentityFile(filePath)) {
       return null;
     }
     return { raw, data };
