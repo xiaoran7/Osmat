@@ -53,6 +53,7 @@ export interface DesktopSnapshotBundle {
 
 interface ControlProbe {
   ok: boolean;
+  aborted?: boolean;
   error?: string;
   desktop?: { ok: boolean; error?: string };
   browser?: { ok: boolean; error?: string };
@@ -62,10 +63,21 @@ interface ControlProbe {
 export async function probeDesktopControl(
   target?: { runnerId: string; hubSessionId: string } | null,
   locale: OsmatLocale = 'zh',
+  signal?: AbortSignal,
 ): Promise<ControlProbe> {
+  if (signal?.aborted) {
+    return { ok: false, aborted: true };
+  }
   const base = isTauriDesktopHost() ? LOCAL_HUB_ORIGIN : '';
   const query = target ? '?' + new URLSearchParams({ runnerId: target.runnerId, hubSessionId: target.hubSessionId }) : '';
-  const { data: report } = await fetchDesktopJson(base + '/v1/desktop/control-status' + query, { method: 'POST' }, 22_000);
+  const { data: report, aborted } = await fetchDesktopJson(
+    base + '/v1/desktop/control-status' + query,
+    { method: 'POST', ...(signal ? { signal } : {}) },
+    22_000,
+  );
+  if (aborted || signal?.aborted) {
+    return { ok: false, aborted: true };
+  }
   if (report && !Array.isArray(report) && typeof report.ok === 'boolean') {
     return { ...report, ok: report.ok };
   }
