@@ -47,7 +47,7 @@ function readJsonLines<T = Record<string, unknown>>(logPath: string): T[] {
 function writeAbortTestStdioServer(
   dir: string,
   options: {
-    mode: 'serial-cancellable' | 'serial-wedged' | 'concurrent';
+    mode: 'serial-cancellable' | 'serial-wedged' | 'concurrent' | 'wedged-noisy-cancel';
     initDelayMs?: number;
     logPath?: string;
   },
@@ -77,13 +77,26 @@ function writeAbortTestStdioServer(
       '}',
       'function respondTool(msg) {',
       '  const args = msg.params?.arguments ?? {};',
+      '  if (args.malformedResponse) {',
+      "    send({ jsonrpc: '2.0', id: msg.id });",
+      '    return;',
+      '  }',
       '  const payload = {',
       '    pid: process.pid,',
       '    initCount,',
       '    tag: args.tag ?? null,',
+      '    text: args.text ?? null,',
       '    cancelledIds: [...cancelledIds],',
       '  };',
-      "  send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify(payload) }] } });",
+      "  const frame = JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify(payload) }] } }) + '\\n';",
+      '  if (args.splitUtf8) {',
+      "    const raw = Buffer.from(frame, 'utf8');",
+      '    const splitAt = Math.max(1, raw.indexOf(0xe4) + 1);',
+      '    process.stdout.write(raw.subarray(0, splitAt));',
+      '    setTimeout(() => process.stdout.write(raw.subarray(splitAt)), 10);',
+      '    return;',
+      '  }',
+      '  process.stdout.write(frame);',
       '}',
       'function runNextSerial() {',
       '  if (busy || queue.length === 0) return;',
@@ -117,6 +130,11 @@ function writeAbortTestStdioServer(
       "  if (msg.method === 'notifications/cancelled') {",
       '    const reqId = msg.params?.requestId;',
       '    cancelledIds.push(reqId);',
+      "    if (MODE === 'wedged-noisy-cancel') {",
+      "      send({ jsonrpc: '2.0', id: reqId, method: 'ping', params: {} });",
+      "      send({ jsonrpc: '2.0', id: (typeof reqId === 'number' ? reqId + 99 : 999) });",
+      '      return;',
+      '    }',
       "    if (MODE === 'serial-cancellable' && activeTask && activeTask.id === reqId) {",
       '      clearTimeout(activeTask.timer);',
       '      activeTask = null;',
@@ -378,6 +396,144 @@ describe('PooledStdioConnection abort cancellation and liveness eviction', () =>
     expect(aborted.ok).toBe(false);
     expect(aborted.error).toContain('aborted');
     expect(getLocalMcpPoolStats().stdioCount).toBe(0);
+    await expect.poll(() => isPidAlive(pid1), { timeout: 2_000 }).toBe(false);
+  });
+
+  it('does not clear abort grace eviction on server-initiated requests or malformed frames lacking result/error', async () => {
+    const dir = makeTempDir('osmat-mcp-cancel-noisy-');
+    const script = writeAbortTestStdioServer(dir, { mode: 'wedged-noisy-cancel' });
+    const cfg: LocalMcpServerConfig = {
+      name: 'wedged-noisy-cancel',
+      transport: 'stdio',
+      command: process.execPath,
+      args: [script],
+      timeoutMs: 250,
+    };
+
+    const warm = await invokeLocalMcpServer(cfg, 'tools/call', { name: 'probe', arguments: { tag: 'warm' } });
+    expect(warm.ok).toBe(true);
+    const pid1 = parseToolPayload<{ pid: number }>(warm).pid;
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 40);
+    const aborted = await invokeLocalMcpServer(
+      cfg,
+      'tools/call',
+      { name: 'slow_tool', arguments: { tag: 'slow', delayMs: 10_000 } },
+      { signal: ac.signal },
+    );
+    expect(aborted.ok).toBe(false);
+    expect(aborted.error).toContain('aborted');
+
+    // Server emits a server-initiated request (with method) and a malformed frame (no result/error),
+    // neither of which is a valid JSON-RPC response -> worker must still be evicted after grace window.
+    await expect.poll(() => getLocalMcpPoolStats().stdioCount, { timeout: 2_000 }).toBe(0);
+    await expect.poll(() => isPidAlive(pid1), { timeout: 2_000 }).toBe(false);
+
+    const recovered = await invokeLocalMcpServer(
+      { ...cfg, timeoutMs: 2_000 },
+      'tools/call',
+      { name: 'fast_tool', arguments: { tag: 'recovered' } },
+    );
+    expect(recovered.ok).toBe(true);
+    expect(parseToolPayload<{ pid: number; tag: string }>(recovered).pid).not.toBe(pid1);
+  });
+
+  it('clears the abort grace timer when another in-flight request completes with a split UTF-8 valid response before grace expiry', async () => {
+    const dir = makeTempDir('osmat-mcp-cancel-utf8-conc-');
+    const script = writeAbortTestStdioServer(dir, { mode: 'concurrent' });
+    const cfg: LocalMcpServerConfig = {
+      name: 'concurrent-utf8-clear',
+      transport: 'stdio',
+      command: process.execPath,
+      args: [script],
+      timeoutMs: 220,
+    };
+
+    const warm = await invokeLocalMcpServer(cfg, 'tools/call', { name: 'probe', arguments: { tag: 'warm' } });
+    expect(warm.ok).toBe(true);
+    const pid1 = parseToolPayload<{ pid: number }>(warm).pid;
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 30);
+
+    // Call 2 completes at ~100ms (before the 220ms grace timer) with multi-byte UTF-8 split across stdout chunks.
+    const [aborted, survivor] = await Promise.all([
+      invokeLocalMcpServer(
+        cfg,
+        'tools/call',
+        { name: 'slow_tool', arguments: { tag: 'aborted', delayMs: 5_000 } },
+        { signal: ac.signal },
+      ),
+      invokeLocalMcpServer(
+        { ...cfg, timeoutMs: 2_000 },
+        'tools/call',
+        { name: 'probe', arguments: { tag: 'utf8-survivor', delayMs: 90, splitUtf8: true, text: '中文分片恢复成功' } },
+      ),
+    ]);
+
+    expect(aborted.ok).toBe(false);
+    expect(aborted.error).toContain('aborted');
+    expect(survivor.ok).toBe(true);
+    expect(parseToolPayload<{ pid: number; tag: string; text: string }>(survivor)).toMatchObject({
+      pid: pid1,
+      tag: 'utf8-survivor',
+      text: '中文分片恢复成功',
+    });
+
+    // Wait past the original 220ms grace window while idle (inFlight === 0) to confirm the grace timer was cleared.
+    await new Promise((r) => setTimeout(r, 320));
+    expect(getLocalMcpPoolStats().stdioCount).toBe(1);
+    expect(isPidAlive(pid1)).toBe(true);
+
+    const followUp = await invokeLocalMcpServer(
+      { ...cfg, timeoutMs: 2_000 },
+      'tools/call',
+      { name: 'probe', arguments: { tag: 'after-idle' } },
+    );
+    expect(followUp.ok).toBe(true);
+    expect(parseToolPayload<{ pid: number }>(followUp).pid).toBe(pid1);
+  });
+
+  it('re-arms eviction once idle if another in-flight request finishes with a malformed response after grace expiry', async () => {
+    const dir = makeTempDir('osmat-mcp-cancel-malformed-conc-');
+    const script = writeAbortTestStdioServer(dir, { mode: 'concurrent' });
+    const cfg: LocalMcpServerConfig = {
+      name: 'concurrent-malformed-after-abort',
+      transport: 'stdio',
+      command: process.execPath,
+      args: [script],
+      timeoutMs: 160,
+    };
+
+    const warm = await invokeLocalMcpServer(cfg, 'tools/call', { name: 'probe', arguments: { tag: 'warm' } });
+    expect(warm.ok).toBe(true);
+    const pid1 = parseToolPayload<{ pid: number }>(warm).pid;
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 30);
+
+    // Call 1 aborts at 30ms (grace=160ms -> fires at ~190ms while Call 2 is still in flight).
+    // Call 2 finishes at 260ms with a malformed frame (missing result/error) -> does not verify liveness -> re-arms grace once idle.
+    const [aborted, malformed] = await Promise.all([
+      invokeLocalMcpServer(
+        cfg,
+        'tools/call',
+        { name: 'slow_tool', arguments: { tag: 'aborted', delayMs: 5_000 } },
+        { signal: ac.signal },
+      ),
+      invokeLocalMcpServer(
+        { ...cfg, timeoutMs: 500 },
+        'tools/call',
+        { name: 'probe', arguments: { tag: 'malformed', delayMs: 260, malformedResponse: true } },
+      ),
+    ]);
+
+    expect(aborted.ok).toBe(false);
+    expect(malformed.ok).toBe(false);
+    expect(malformed.error).toContain('missing result');
+
+    await expect.poll(() => getLocalMcpPoolStats().stdioCount, { timeout: 2_000 }).toBe(0);
     await expect.poll(() => isPidAlive(pid1), { timeout: 2_000 }).toBe(false);
   });
 });

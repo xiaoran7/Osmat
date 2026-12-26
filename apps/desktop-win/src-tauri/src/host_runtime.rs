@@ -21,7 +21,16 @@ pub(crate) use crate::single_instance::generate_csprng_hex_token;
 
 const LOCAL_HUB_PORT: u16 = 4390;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const HUB_TOKEN_MISMATCH_ERROR: &str =
+    "Existing local hub on :4390 rejected this desktop session token (possible orphaned hub).";
 static HUB_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HubProbeState {
+    Unhealthy,
+    TokenMismatch,
+    Ready,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -139,16 +148,16 @@ fn is_valid_osmat_health_http_response(raw: &[u8]) -> bool {
     body_lower.contains("osmat") && body_lower.contains("\"ok\"") && body_lower.contains("true")
 }
 
-pub(crate) fn is_local_hub_healthy(timeout_ms: u64) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], LOCAL_HUB_PORT));
+fn is_local_hub_healthy_on_port(port: u16, timeout_ms: u64) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let timeout = Duration::from_millis(timeout_ms);
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let req = b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:4390\r\nConnection: close\r\n\r\n";
-    if stream.write_all(req).is_err() {
+    let req = format!("GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
         return false;
     }
     let _ = stream.flush();
@@ -157,6 +166,47 @@ pub(crate) fn is_local_hub_healthy(timeout_ms: u64) -> bool {
         return false;
     }
     is_valid_osmat_health_http_response(&buf)
+}
+
+pub(crate) fn is_local_hub_healthy(timeout_ms: u64) -> bool {
+    is_local_hub_healthy_on_port(LOCAL_HUB_PORT, timeout_ms)
+}
+
+fn probe_hub_readiness_on_port(
+    port: u16,
+    hub_token: &str,
+    health_timeout_ms: u64,
+    token_timeout_ms: u64,
+) -> HubProbeState {
+    if !is_local_hub_healthy_on_port(port, health_timeout_ms) {
+        return HubProbeState::Unhealthy;
+    }
+    match crate::hub_auth::probe_local_hub_token(port, hub_token, token_timeout_ms) {
+        crate::hub_auth::HubTokenProbeOutcome::Accepted => HubProbeState::Ready,
+        crate::hub_auth::HubTokenProbeOutcome::Rejected => HubProbeState::TokenMismatch,
+        crate::hub_auth::HubTokenProbeOutcome::TransientError => HubProbeState::Unhealthy,
+    }
+}
+
+fn hub_token_mismatch_status(
+    node_path: Option<String>,
+    entry_path: Option<String>,
+) -> LocalHubBootStatus {
+    if should_arm_hub_watchdog_after_failed_boot(
+        HUB_STOP_REQUESTED.load(Ordering::SeqCst),
+        false,
+    ) {
+        crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
+    }
+    LocalHubBootStatus {
+        ok: false,
+        healthy: true,
+        port: LOCAL_HUB_PORT,
+        node_path,
+        entry_path,
+        api_token: None,
+        error: Some(HUB_TOKEN_MISMATCH_ERROR.to_string()),
+    }
 }
 
 pub(crate) fn discover_dev_hub_entry(start: &Path) -> Option<(PathBuf, PathBuf)> {
@@ -301,26 +351,23 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
     if HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
         return LocalHubBootStatus { ok: false, healthy: false, port: LOCAL_HUB_PORT, node_path: None, entry_path: None, api_token: None, error: Some("Hub stop requested".to_string()) };
     }
-    if is_local_hub_healthy(1200) {
-        if !crate::hub_auth::verify_local_hub_token_accepted(LOCAL_HUB_PORT, &hub_token, 800) {
-            if should_arm_hub_watchdog_after_failed_boot(
-                HUB_STOP_REQUESTED.load(Ordering::SeqCst),
-                false,
-            ) {
-                crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
-            }
+    match probe_hub_readiness_on_port(LOCAL_HUB_PORT, &hub_token, 1200, 800) {
+        HubProbeState::TokenMismatch => {
+            return hub_token_mismatch_status(None, None);
+        }
+        HubProbeState::Ready => {
+            crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
             return LocalHubBootStatus {
-                ok: false,
+                ok: true,
                 healthy: true,
                 port: LOCAL_HUB_PORT,
                 node_path: None,
                 entry_path: None,
-                api_token: None,
-                error: Some("Existing local hub on :4390 rejected this desktop session token (possible orphaned hub).".to_string()),
+                api_token: Some(hub_token),
+                error: None,
             };
         }
-        crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
-        return LocalHubBootStatus { ok: true, healthy: true, port: LOCAL_HUB_PORT, node_path: None, entry_path: None, api_token: Some(hub_token), error: None };
+        HubProbeState::Unhealthy => {}
     }
 
     let existing_alive = managed_hub_child()
@@ -331,9 +378,23 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
     if existing_alive {
         let wait_until = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < wait_until && !HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
-            if is_local_hub_healthy(400) {
-                crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
-                return LocalHubBootStatus { ok: true, healthy: true, port: LOCAL_HUB_PORT, node_path: None, entry_path: None, api_token: Some(hub_token), error: None };
+            match probe_hub_readiness_on_port(LOCAL_HUB_PORT, &hub_token, 400, 600) {
+                HubProbeState::Ready => {
+                    crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
+                    return LocalHubBootStatus {
+                        ok: true,
+                        healthy: true,
+                        port: LOCAL_HUB_PORT,
+                        node_path: None,
+                        entry_path: None,
+                        api_token: Some(hub_token),
+                        error: None,
+                    };
+                }
+                HubProbeState::TokenMismatch => {
+                    return hub_token_mismatch_status(None, None);
+                }
+                HubProbeState::Unhealthy => {}
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -461,12 +522,19 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
         }
 
         let deadline = Instant::now() + Duration::from_millis(8000);
-        let mut online = false;
+        let mut probe_state = HubProbeState::Unhealthy;
         let mut poll_ms = 25u64;
         while Instant::now() < deadline && !HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
-            if is_local_hub_healthy(350) {
-                online = true;
-                break;
+            match probe_hub_readiness_on_port(LOCAL_HUB_PORT, &hub_token, 350, 800) {
+                HubProbeState::Ready => {
+                    probe_state = HubProbeState::Ready;
+                    break;
+                }
+                HubProbeState::TokenMismatch => {
+                    probe_state = HubProbeState::TokenMismatch;
+                    break;
+                }
+                HubProbeState::Unhealthy => {}
             }
             let still_running = managed_hub_child()
                 .lock()
@@ -480,7 +548,7 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
             poll_ms = (poll_ms + 10).min(50);
         }
 
-        if online && !HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
+        if probe_state == HubProbeState::Ready && !HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
             crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
             return LocalHubBootStatus {
                 ok: true,
@@ -494,6 +562,13 @@ pub fn ensure_local_hub_online() -> LocalHubBootStatus {
         }
 
         reap_registered_hub_child();
+        if probe_state == HubProbeState::TokenMismatch && !HUB_STOP_REQUESTED.load(Ordering::SeqCst)
+        {
+            return hub_token_mismatch_status(
+                Some(node_bin.display().to_string()),
+                Some(entry.display().to_string()),
+            );
+        }
         let tail = fs::read_to_string(&boot_log_path)
             .ok()
             .and_then(|s| summarize_hub_boot_log(&s));
@@ -575,5 +650,68 @@ mod tests {
         assert!(!should_arm_hub_watchdog_after_failed_boot(true, false));
         assert!(!should_arm_hub_watchdog_after_failed_boot(false, true));
         assert!(!should_arm_hub_watchdog_after_failed_boot(true, true));
+    }
+
+    #[test]
+    fn hub_readiness_probe_distinguishes_auth_rejection_from_transient_errors() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = thread::spawn(move || {
+            for _ in 0..10 {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let n = conn.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if req.starts_with("GET /v1/health ") {
+                    let _ = conn.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"service\":\"osmat-hub\"}",
+                    );
+                    continue;
+                }
+                assert!(
+                    req.starts_with("GET /v1/sessions?summary=1 "),
+                    "expected lightweight summary probe, got: {req}"
+                );
+                if req.contains("X-Osmat-Token: expected-tok") {
+                    let _ = conn.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"sessions\":[]}",
+                    );
+                } else if req.contains("X-Osmat-Token: forbidden-tok") {
+                    let _ = conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                } else if req.contains("X-Osmat-Token: transient-503") {
+                    let _ = conn.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+                } else if req.contains("X-Osmat-Token: transient-timeout") {
+                    thread::sleep(Duration::from_millis(180));
+                } else {
+                    let _ = conn.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+                }
+            }
+        });
+
+        assert_eq!(
+            probe_hub_readiness_on_port(port, "wrong-tok", 500, 500),
+            HubProbeState::TokenMismatch
+        );
+        assert_eq!(
+            probe_hub_readiness_on_port(port, "forbidden-tok", 500, 500),
+            HubProbeState::TokenMismatch
+        );
+        assert_eq!(
+            probe_hub_readiness_on_port(port, "transient-503", 500, 500),
+            HubProbeState::Unhealthy
+        );
+        assert_eq!(
+            probe_hub_readiness_on_port(port, "transient-timeout", 500, 80),
+            HubProbeState::Unhealthy
+        );
+        assert_eq!(
+            probe_hub_readiness_on_port(port, "expected-tok", 500, 500),
+            HubProbeState::Ready
+        );
+        let _ = srv.join();
     }
 }
