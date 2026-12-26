@@ -88,6 +88,12 @@ export function maxPositiveCursor(a: number | undefined, b: number | undefined):
   return Math.max(a, b);
 }
 
+export function clearSessionBindingCursor(session: RemoteSessionInfo): RemoteSessionInfo {
+  if (session.bindingCursor === undefined) return session;
+  const { bindingCursor: _dropped, ...rest } = session;
+  return rest;
+}
+
 /**
  * Decides whether a same-identity SSE or history binding update should be rejected as stale.
  * When causal gateway cursors exist, delayed passive downgrades (`running` -> `idle`/`unknown`)
@@ -159,6 +165,7 @@ export function reconcileSessionSnapshot(
   incoming: RemoteSessionInfo,
   snapshotStartedAt?: number,
   snapshotCursor?: number,
+  cursorReset = false,
 ): RemoteSessionInfo {
   const snapCursor = normalizePositiveCursor(snapshotCursor);
   if (snapshotStartedAt === undefined && snapCursor === undefined) return incoming;
@@ -168,7 +175,7 @@ export function reconcileSessionSnapshot(
     (sameProviderSessionId(old.providerSessionId, incoming.providerSessionId) || !incoming.providerSessionId?.trim())
   ) {
     const oldAtMs = resolveEffectiveBindingStateAtMs(old);
-    const oldCursor = resolveEffectiveBindingCursor(old);
+    const oldCursor = cursorReset ? undefined : resolveEffectiveBindingCursor(old);
     const goingOffline = old.online && !incoming.online;
     if (!goingOffline) {
       if (oldCursor !== undefined && snapCursor !== undefined) {

@@ -39,7 +39,7 @@ import type {
 } from './useAgentHubActions';
 import { isAnyLiveExecutionState, isCodexNativeThreadId, preserveFinishedCodexTurn, resolveWireWorkspaceId, sameProviderSessionId, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
 import { computeResumeStartCursor } from '../lib/agenthubRemoteClient';
-import { reconcileSessionSnapshot, resolveEffectiveBindingStateAtMs } from './sessionStateFence';
+import { clearSessionBindingCursor, reconcileSessionSnapshot, resolveEffectiveBindingStateAtMs } from './sessionStateFence';
 import {
   normalizeRunnerInterventions,
   pendingApprovalsEqual,
@@ -369,13 +369,14 @@ export function stabilizeSessions(
   next: RemoteSessionInfo[],
   snapshotStartedAt?: number,
   snapshotCursor?: number,
+  cursorReset?: boolean,
 ): RemoteSessionInfo[] {
   if (prev === next) return prev;
   const prevByKey = new Map(prev.map((s) => [`${s.runnerId}::${s.hubSessionId}`, s]));
   let allSame = prev.length === next.length;
   const stabilized = next.map((incoming, idx) => {
     const old = prevByKey.get(`${incoming.runnerId}::${incoming.hubSessionId}`);
-    const session = preserveFinishedCodexTurn(old, reconcileSessionSnapshot(old, incoming, snapshotStartedAt, snapshotCursor));
+    const session = preserveFinishedCodexTurn(old, reconcileSessionSnapshot(old, incoming, snapshotStartedAt, snapshotCursor, cursorReset));
     if (old && sessionEqual(old, session)) {
       if (prev[idx] !== old) allSame = false;
       return old;
@@ -734,12 +735,16 @@ export function sanitizeColdCachedSessions(
   nowMs = Date.now(),
 ): RemoteSessionInfo[] {
   if (!sessions || sessions.length === 0) return [];
-  if (cachedAt && nowMs - cachedAt <= COLD_CACHE_LIVE_BADGE_TTL_MS) return [...sessions];
-  return sessions.map((s) =>
-    s.desktopActive || isAnyLiveExecutionState(s.executionState)
-      ? { ...s, executionState: 'idle', desktopActive: false, currentTurnId: null }
-      : s,
-  );
+  const ageMs = cachedAt ? nowMs - cachedAt : Number.POSITIVE_INFINITY;
+  if (ageMs <= STREAM_COLD_CACHE_MAX_AGE_MS) return [...sessions];
+  const clearLiveBadge = ageMs > COLD_CACHE_LIVE_BADGE_TTL_MS;
+  return sessions.map((s) => {
+    const base = clearSessionBindingCursor(s);
+    if (!clearLiveBadge) return base;
+    return base.desktopActive || isAnyLiveExecutionState(base.executionState)
+      ? { ...base, executionState: 'idle', desktopActive: false, currentTurnId: null }
+      : base;
+  });
 }
 
 /**

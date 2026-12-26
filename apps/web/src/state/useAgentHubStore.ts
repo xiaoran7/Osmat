@@ -277,7 +277,7 @@ export function useAgentHubStore(params: {
       const merged = mergeSlimRunnersWithoutFlash(prevRunners, snap.runners);
       const nextRunners = stabilizeRunners(prevRunners, merged);
       const prevSessions = sessionsRef.current;
-      const previewSessions = stabilizeSessions(prevSessions, snap.sessions, snapshotStartedAt, snap.cursor);
+      const previewSessions = stabilizeSessions(prevSessions, snap.sessions, snapshotStartedAt, snap.cursor, feedback.cursorReset);
       const runnersChanged = nextRunners !== prevRunners;
       let sessionsChanged = previewSessions !== prevSessions;
       let committedSessions = previewSessions;
@@ -287,7 +287,7 @@ export function useAgentHubStore(params: {
         pruneQuestionDraftsForRunners(nextRunners);
       }
       setSessions((prev) => {
-        const next = prev === prevSessions ? previewSessions : stabilizeSessions(prev, snap.sessions, snapshotStartedAt, snap.cursor);
+        const next = prev === prevSessions ? previewSessions : stabilizeSessions(prev, snap.sessions, snapshotStartedAt, snap.cursor, feedback.cursorReset);
         if (next !== prev) sessionsChanged = true;
         committedSessions = next;
         sessionsRef.current = next;
