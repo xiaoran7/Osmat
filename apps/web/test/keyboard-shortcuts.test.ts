@@ -401,6 +401,22 @@ describe('Ctrl/Cmd+/ global shortcut guard and priority', () => {
       ),
     ).toBeNull();
   });
+
+  it('ignores repeat and IME-composing keydowns on Ctrl/Cmd+/ and Ctrl/Cmd+K', () => {
+    const ctx = makeContext();
+    const doc = makeDoc([]);
+    expect(resolveGlobalShortcutAction(makeKeyEvent({ key: '/', code: 'Slash', ctrlKey: true, repeat: true }), ctx, doc)).toBeNull();
+    expect(resolveGlobalShortcutAction(makeKeyEvent({ key: '/', code: 'Slash', metaKey: true, isComposing: true }), ctx, doc)).toBeNull();
+    expect(
+      resolveGlobalShortcutAction(
+        makeKeyEvent({ key: '/', code: 'Slash', ctrlKey: true, repeat: true }),
+        makeContext({ shortcutsModalOpen: true }),
+        makeDoc([{ kind: 'shortcuts' }]),
+      ),
+    ).toBeNull();
+    expect(resolveGlobalShortcutAction(makeKeyEvent({ key: 'k', ctrlKey: true, repeat: true }), ctx, doc)).toBeNull();
+    expect(resolveGlobalShortcutAction(makeKeyEvent({ key: 'k', metaKey: true, isComposing: true }), ctx, doc)).toBeNull();
+  });
 });
 
 describe('KeyboardShortcutsModal & CommandPaletteModal behavior', () => {

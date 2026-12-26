@@ -525,7 +525,24 @@ internal object OnDeviceAgentHelpers {
             else -> false
         }
         if (!supportsBudget) return 0
-        return when (cleanEffort) { "low" -> 2048; "medium" -> 4096; "xhigh" -> 16384; "high" -> 8192; else -> 0 }
+        return if (protocol == PhoneDirectWireClient.WireProtocol.GEMINI) {
+            when (cleanEffort) {
+                "minimal" -> 512
+                "low" -> 1024
+                "medium" -> 4096
+                "xhigh" -> 16384
+                "high" -> 8192
+                else -> 0
+            }
+        } else {
+            when (cleanEffort) {
+                "low" -> 2048
+                "medium" -> 4096
+                "xhigh" -> 16384
+                "high" -> 8192
+                else -> 0
+            }
+        }
     }
 
     fun toStoredTodos(todosJson: JsonArray): List<SecureConfigStore.StoredTodoItem> = buildList(todosJson.size) {
