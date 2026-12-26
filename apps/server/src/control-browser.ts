@@ -194,18 +194,20 @@ function isNavigationContextError(error: unknown): boolean {
   return /execution context was destroyed|cannot find context|frame was detached/i.test(message);
 }
 
-function indeterminateReceipt(action: string, page: Page, error: unknown): ControlBrowserError {
-  const retryAction: ControlBrowserRetryAction = isPageClosedOrUnavailable(page, error) ? 'tabs' : 'snapshot';
-  return new ControlBrowserError(
-    `ACTION_RECEIPT_INDETERMINATE: ${action} 已派发，但页面仍在导航或状态读取失败，请先用 ${retryAction} 检查页面结果，切勿重复提交。`,
-    {
-      code: 'ACTION_RECEIPT_INDETERMINATE',
-      actionDispatched: true,
-      doNotReplay: true,
-      retryAction,
-      cause: error,
-    },
-  );
+function indeterminateReceipt(action: string, page: Page, error: unknown, disconnected: boolean): ControlBrowserError {
+  const retryAction: ControlBrowserRetryAction = disconnected
+    ? 'control_status'
+    : (isPageClosedOrUnavailable(page, error) ? 'tabs' : 'snapshot');
+  const message = disconnected
+    ? `ACTION_RECEIPT_INDETERMINATE: ${action} 已派发，但浏览器连接已断开，请先用 control_status 检查状态并用 open 重新连接，切勿重复提交。`
+    : `ACTION_RECEIPT_INDETERMINATE: ${action} 已派发，但页面仍在导航或状态读取失败，请先用 ${retryAction} 检查页面结果，切勿重复提交。`;
+  return new ControlBrowserError(message, {
+    code: 'ACTION_RECEIPT_INDETERMINATE',
+    actionDispatched: true,
+    doNotReplay: true,
+    retryAction,
+    cause: error,
+  });
 }
 
 function fillText(text: unknown, points: unknown): string {
@@ -511,7 +513,7 @@ export class ControlBrowser {
     const value = action === 'fill' ? fillText(text, input.codePoints) : undefined;
     let exactMatch: boolean | undefined;
     const url = action === 'open' || action === 'navigate' ? pageUrl(input.url) : undefined;
-    if (action === 'tabs' || action === 'open') await this.connect();
+    if (action === 'open') await this.connect();
     if (!this.context?.browser()?.isConnected()) {
       throw new ControlBrowserError('BROWSER_DISCONNECTED: 请用 open 重新连接。', {
         code: 'BROWSER_DISCONNECTED',
@@ -631,7 +633,7 @@ export class ControlBrowser {
         await (action === 'back' ? page.goBack({ waitUntil: 'domcontentloaded' }) : page.goForward({ waitUntil: 'domcontentloaded' }));
       } catch (error) {
         // The history entry may already have changed; going again would skip one.
-        if (actionDispatched && this.context?.browser()?.isConnected()) throw indeterminateReceipt(action, page, error);
+        if (actionDispatched) throw indeterminateReceipt(action, page, error, !this.context?.browser()?.isConnected());
         this.rethrowActionError(action, page, error);
       }
     } else if (action === 'wait') {
@@ -681,7 +683,7 @@ export class ControlBrowser {
       } catch (error) {
         if (error instanceof ControlBrowserError) throw error;
         if (actionDispatched || hasPostDispatchSignal(error, action)) {
-          throw indeterminateReceipt(action, page, error);
+          throw indeterminateReceipt(action, page, error, !this.context?.browser()?.isConnected());
         }
         if (isTimeoutError(error)) {
           throw new ControlBrowserError(`ACTION_TIMEOUT: ${action} 在派发前超时，请重新获取快照后重试。`, {
@@ -735,7 +737,7 @@ export class ControlBrowser {
     } catch (error) {
       if (error instanceof ControlBrowserError) throw error;
       if (actionDispatched) {
-        throw indeterminateReceipt(String(action), page, error);
+        throw indeterminateReceipt(String(action), page, error, !this.context?.browser()?.isConnected());
       }
       this.rethrowSessionError(page, error);
     }

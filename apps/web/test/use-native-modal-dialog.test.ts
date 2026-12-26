@@ -248,10 +248,11 @@ describe('useNativeModalDialog', () => {
 
     renderHook(h, ref, true, firstClose, { resetReturnValue: true });
     expect(dialog.addEventListener).toHaveBeenCalledWith('close', expect.any(Function));
+    const initialListenerCount = dialog.addEventListener.mock.calls.length;
 
     // Update onClose callback without re-registering listeners
     renderHook(h, ref, true, secondClose, { resetReturnValue: true });
-    expect(dialog.addEventListener).toHaveBeenCalledTimes(1);
+    expect(dialog.addEventListener).toHaveBeenCalledTimes(initialListenerCount);
 
     dialog.returnValue = 'confirm';
     dialog.dispatch('close', { target: dialog });
@@ -362,5 +363,62 @@ describe('useNativeModalDialog', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
 
     unmountHook(h);
+  });
+
+  it('prevents native cancel during active IME composition and allows normal dismissal after compositionend', () => {
+    const h = createHarness();
+    const dialog = createFakeDialog();
+    const ref = { current: dialog as unknown as HTMLDialogElement };
+    const onClose = vi.fn();
+
+    renderHook(h, ref, true, onClose);
+
+    // 1. Active compositionstart..compositionend prevents cancel
+    dialog.dispatch('compositionstart', {});
+    const duringCompCancel = { preventDefault: vi.fn() };
+    dialog.dispatch('cancel', duringCompCancel);
+    expect(duringCompCancel.preventDefault).toHaveBeenCalledTimes(1);
+
+    // 2. After compositionend, cancel is not prevented and dialog closes normally
+    dialog.dispatch('compositionend', {});
+    const afterCompCancel = { preventDefault: vi.fn() };
+    dialog.dispatch('cancel', afterCompCancel);
+    expect(afterCompCancel.preventDefault).not.toHaveBeenCalled();
+
+    // 3. keydown with isComposing: true prevents the paired cancel event
+    dialog.dispatch('keydown', { key: 'Escape', isComposing: true, keyCode: 27 });
+    const composingKeyCancel = { preventDefault: vi.fn() };
+    dialog.dispatch('cancel', composingKeyCancel);
+    expect(composingKeyCancel.preventDefault).toHaveBeenCalledTimes(1);
+
+    // Subsequent normal cancel without composing keydown is not prevented
+    const normalCancel = { preventDefault: vi.fn() };
+    dialog.dispatch('cancel', normalCancel);
+    expect(normalCancel.preventDefault).not.toHaveBeenCalled();
+
+    // 4. keydown with keyCode === 229 (IME Process key) prevents the paired cancel event
+    dialog.dispatch('keydown', { key: 'Process', isComposing: false, keyCode: 229 });
+    const keyCode229Cancel = { preventDefault: vi.fn() };
+    dialog.dispatch('cancel', keyCode229Cancel);
+    expect(keyCode229Cancel.preventDefault).toHaveBeenCalledTimes(1);
+
+    // Normal keydown resets composing flag before cancel
+    dialog.dispatch('keydown', { key: 'Process', isComposing: false, keyCode: 229 });
+    dialog.dispatch('keydown', { key: 'Escape', isComposing: false, keyCode: 27 });
+    const postNormalKeyCancel = { preventDefault: vi.fn() };
+    dialog.dispatch('cancel', postNormalKeyCancel);
+    expect(postNormalKeyCancel.preventDefault).not.toHaveBeenCalled();
+
+    // Android overlay back-stack still dismisses normally
+    expect(consumeTopOverlayBack()).toBe(true);
+    expect(dialog.close).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    unmountHook(h);
+    expect(dialog.listeners.get('compositionstart')?.size ?? 0).toBe(0);
+    expect(dialog.listeners.get('compositionend')?.size ?? 0).toBe(0);
+    expect(dialog.listeners.get('keydown')?.size ?? 0).toBe(0);
+    expect(dialog.listeners.get('cancel')?.size ?? 0).toBe(0);
+    expect(dialog.listeners.get('close')?.size ?? 0).toBe(0);
   });
 });

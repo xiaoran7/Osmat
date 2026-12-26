@@ -714,3 +714,58 @@ export function applySlotProbeUpdates(
   }
   return results;
 }
+
+const IN_PROGRESS_GIT_MARKERS = [
+  'MERGE_HEAD',
+  'CHERRY_PICK_HEAD',
+  'REVERT_HEAD',
+  'rebase-merge',
+  'rebase-apply',
+  'BISECT_LOG',
+] as const;
+
+export type WorktreeGitStateCheck =
+  | { ok: true }
+  | { ok: false; code: 'SLOT_BRANCH_MISMATCH' | 'SLOT_GIT_OPERATION_IN_PROGRESS'; error: string };
+
+export async function verifyWorktreeGitState(
+  worktreePath: string,
+  expectedBranchName: string,
+): Promise<WorktreeGitStateCheck> {
+  const [gitDirRes, headRes] = await Promise.all([
+    execGit(worktreePath, ['rev-parse', '--git-dir']),
+    execGit(worktreePath, ['rev-parse', '--symbolic-full-name', 'HEAD']),
+  ]);
+  if (!gitDirRes.ok || !gitDirRes.stdout.trim()) {
+    throw new Error(gitDirRes.stderr.trim() || 'Failed to resolve worktree gitdir.');
+  }
+  const gitDir = resolve(worktreePath, gitDirRes.stdout.trim());
+  for (const marker of IN_PROGRESS_GIT_MARKERS) {
+    if (existsSync(join(gitDir, marker))) {
+      return {
+        ok: false,
+        code: 'SLOT_GIT_OPERATION_IN_PROGRESS',
+        error: `Worktree has an in-progress Git operation (${marker}). Finish or abort it before merging.`,
+      };
+    }
+  }
+  if (!headRes.ok) {
+    throw new Error(headRes.stderr.trim() || 'Failed to resolve worktree HEAD.');
+  }
+  const headRef = headRes.stdout.trim();
+  const expectedRef = `refs/heads/${expectedBranchName}`;
+  if (headRef !== expectedRef) {
+    const actualDesc =
+      headRef === 'HEAD' || !headRef
+        ? 'detached HEAD'
+        : headRef.startsWith('refs/heads/')
+          ? `branch "${headRef.slice('refs/heads/'.length)}"`
+          : `"${headRef}"`;
+    return {
+      ok: false,
+      code: 'SLOT_BRANCH_MISMATCH',
+      error: `Worktree is currently on ${actualDesc} instead of "${expectedBranchName}". Switch back to "${expectedBranchName}" before merging.`,
+    };
+  }
+  return { ok: true };
+}

@@ -9,11 +9,13 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { useI18n } from '../i18n/messages';
 import {
+  prepareTestPushNotification,
   resolveNotificationChannelStatus,
   resolveNtfyInvalidUrlToast,
   resolveNtfySaveToast,
-  resolveTestAlertFallbackToast,
+  resolveTestPushToast,
   validateNtfyServerUrl,
+  type TestPushMode,
 } from '../state/notificationValidation';
 import {
   dispatchOsmatNotification,
@@ -273,26 +275,32 @@ export function SettingsNotificationsPanel({
     }
   };
 
+  const resetNtfyDrafts = () => {
+    setNtfyServerDraft(prefs.notifications.ntfyServer);
+    setNtfyTopicDraft(prefs.notifications.ntfyTopic);
+    setNtfyTokenDraft(prefs.notifications.ntfyToken);
+    setNtfyDirty(false);
+  };
+
   useEffect(() => {
     const justOpened = settingsOpen && !prevOpenRef.current;
     const justClosed = !settingsOpen && prevOpenRef.current;
     prevOpenRef.current = settingsOpen;
     if (justClosed) {
+      resetNtfyDrafts();
       setSubView('main');
       return;
     }
-    if (justOpened || !ntfyDirty) {
-      setNtfyServerDraft(prefs.notifications.ntfyServer);
-      setNtfyTopicDraft(prefs.notifications.ntfyTopic);
-      setNtfyTokenDraft(prefs.notifications.ntfyToken);
-      if (justOpened) setNtfyDirty(false);
-    }
+    if (justOpened || !ntfyDirty) resetNtfyDrafts();
   }, [ntfyDirty, prefs.notifications.ntfyServer, prefs.notifications.ntfyTopic, prefs.notifications.ntfyToken, settingsOpen]);
 
   useEffect(() => {
     if (!settingsOpen || subView === 'main') return;
-    return registerOverlayBackHandler(() => setSubView('main'));
-  }, [settingsOpen, subView]);
+    return registerOverlayBackHandler(() => {
+      if (subView === 'ntfy') resetNtfyDrafts();
+      setSubView('main');
+    });
+  }, [settingsOpen, subView, prefs.notifications.ntfyServer, prefs.notifications.ntfyTopic, prefs.notifications.ntfyToken]);
 
   const handleSaveNtfy = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -318,38 +326,27 @@ export function SettingsNotificationsPanel({
     store.pushToast(resolveNtfySaveToast({ cleanTopic, nextEnabled, isEn }));
   };
 
-  const handleSendTestPush = async () => {
+  const handleSendTestPush = async (mode: TestPushMode) => {
     if (busyRef.current) return;
-    const cleanTopic = ntfyTopicDraft.trim();
-    const shouldTestNtfy = Boolean(prefs.notifications.ntfyEnabled && cleanTopic);
-    const validatedServer = shouldTestNtfy ? validateNtfyServerUrl(ntfyServerDraft) : null;
-    if (validatedServer && !validatedServer.ok) {
-      store.pushToast(resolveNtfyInvalidUrlToast(isEn));
+    const drafts = mode === 'ntfy'
+      ? { ntfyServer: ntfyServerDraft, ntfyTopic: ntfyTopicDraft, ntfyToken: ntfyTokenDraft }
+      : undefined;
+    const prepared = prepareTestPushNotification({ mode, savedNotif: prefs.notifications, drafts, isEn });
+    if (!prepared.ok) {
+      store.pushToast(prepared.errorToast);
       return;
     }
     busyRef.current = true;
     setBusy(true);
     try {
-      await ensureNotificationPermission();
-      const nextNotif = {
-        ...prefs.notifications,
-        ntfyServer: validatedServer && validatedServer.ok ? validatedServer.normalizedUrl : prefs.notifications.ntfyServer,
-        ntfyTopic: cleanTopic,
-        ntfyToken: ntfyTokenDraft.trim(),
-        ntfyEnabled: prefs.notifications.ntfyEnabled,
-      };
+      if (mode === 'main') await ensureNotificationPermission();
       const res = await dispatchOsmatNotification(
         isEn ? 'Osmat Test Alert' : 'Osmat 测试提醒',
         isEn ? 'Alerts & push channel are working properly.' : '提醒与推送通道工作正常。',
-        nextNotif,
+        prepared.nextNotif,
         true,
       );
-      if (res.ntfySent && res.localShown) store.pushToast(isEn ? 'Local & ntfy test alerts sent' : '本机提醒与 ntfy 远程推送均已送达');
-      else if (res.ntfySent) store.pushToast(isEn ? 'ntfy push delivered' : 'ntfy 远程推送已送达');
-      else if (res.localShown && res.ntfyError) store.pushToast(isEn ? `Local shown, ntfy failed (${res.ntfyError})` : `本机提醒已送达，但 ntfy 失败（${res.ntfyError}）`);
-      else if (res.localShown) store.pushToast(isEn ? 'Test alert delivered' : '已发送测试提醒');
-      else if (res.ntfyError) store.pushToast(isEn ? `ntfy failed: ${res.ntfyError}` : `ntfy 推送失败：${res.ntfyError}`);
-      else store.pushToast(resolveTestAlertFallbackToast({ inTauriDesktop, showMobileOnly, isEn }));
+      store.pushToast(resolveTestPushToast({ mode, res, inTauriDesktop, showMobileOnly, isEn }));
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -441,7 +438,10 @@ export function SettingsNotificationsPanel({
         ntfyTopicDraft={ntfyTopicDraft}
         ntfyTokenDraft={ntfyTokenDraft}
         busy={busy}
-        onBack={() => setSubView('main')}
+        onBack={() => {
+          resetNtfyDrafts();
+          setSubView('main');
+        }}
         onToggleEnabled={(on) => {
           if (!on) {
             updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, ntfyEnabled: false } }));
@@ -473,7 +473,7 @@ export function SettingsNotificationsPanel({
         onChangeTopic={(v) => { setNtfyTopicDraft(v); setNtfyDirty(true); }}
         onChangeToken={(v) => { setNtfyTokenDraft(v); setNtfyDirty(true); }}
         onSave={handleSaveNtfy}
-        onSendTest={() => void handleSendTestPush()}
+        onSendTest={() => void handleSendTestPush('ntfy')}
       />
     );
   }
@@ -573,7 +573,7 @@ export function SettingsNotificationsPanel({
                     type="button"
                     className="btn btn-compact btn-subtle"
                     disabled={busy}
-                    onClick={() => void handleSendTestPush()}
+                    onClick={() => void handleSendTestPush('main')}
                   >
                     <IconSend size={13} />
                     <span>{inTauriDesktop ? (isEn ? 'Test Alert' : '发送测试提醒') : (isEn ? 'Test Alert' : '发送测试通知')}</span>

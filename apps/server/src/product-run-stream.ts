@@ -415,7 +415,8 @@ export async function handleDetachedRunControlRoute(
     const runId = decodeURIComponent(eventsMatch[1]!);
     const reqUrl = new URL(req.url || pathname, 'http://127.0.0.1');
     const afterRaw = reqUrl.searchParams.get('after') ?? req.headers['last-event-id'];
-    const afterSeq = typeof afterRaw === 'string' ? Number.parseInt(afterRaw, 10) || 0 : 0;
+    const parsedAfter = typeof afterRaw === 'string' ? Number.parseInt(afterRaw, 10) : 0;
+    const afterSeq = Number.isFinite(parsedAfter) && parsedAfter > 0 ? parsedAfter : 0;
 
     let ended = false;
     let unsub = () => {};
@@ -432,6 +433,20 @@ export async function handleDetachedRunControlRoute(
     });
     if (!sub.found) {
       sendJson(res, 404, { ok: false, error: 'run_not_found', message: `Run "${runId}" not found or expired.` });
+      return true;
+    }
+    if (sub.replayGap) {
+      sub.unsubscribe();
+      sendJson(res, 410, {
+        ok: false,
+        error: 'replay_gap',
+        resyncRequired: true,
+        runId,
+        afterSeq,
+        ...(sub.oldestRetainedSeq !== undefined ? { oldestRetainedSeq: sub.oldestRetainedSeq } : {}),
+        latestSeq: sub.latestSeq,
+        message: `Requested cursor ${afterSeq} was evicted from run replay buffer; resync session state.`,
+      });
       return true;
     }
     unsub = sub.unsubscribe;

@@ -37,8 +37,9 @@ export function AgentHubApprovalCard({ approval, session, agentHub, isEn, busy: 
   const status = resolveApprovalCardStatus(feedback, decision);
   const supersededFailure = feedback?.status === 'pending' && status === 'failed';
   const choice = (supersededFailure ? undefined : feedback?.choice) ?? (decision?.approved ? 'allow' : 'decline');
+  const attemptKey = approvalAttemptKey(session.runnerId, approval);
   const busy = externalBusy || status === 'submitting' || agentHub.cmdBusy ||
-    agentHub.resolvingIds.has(approvalAttemptKey(session.runnerId, approval));
+    agentHub.resolvingIds.has(attemptKey);
   const offline = !agentHub.browserOnline || !session.online;
   const stale = Boolean((session.currentTurnId && approval.turnId && session.currentTurnId !== approval.turnId) ||
     (approval.hostGeneration && session.hostGeneration && approval.hostGeneration !== session.hostGeneration));
@@ -88,7 +89,14 @@ export function AgentHubApprovalCard({ approval, session, agentHub, isEn, busy: 
   const positive = isEn ? 'Allow once' : '允许一次';
   const action = choice === 'allow' ? positive : negative;
   return (
-    <section className="ah-approval-card" aria-label={isEn ? 'Action approval' : '远端操作审批'} aria-busy={status === 'submitting'}>
+    <section
+      className="ah-approval-card"
+      tabIndex={-1}
+      data-osmat-intervention="approval"
+      data-intervention-key={attemptKey}
+      aria-label={isEn ? 'Action approval' : '远端操作审批'}
+      aria-busy={status === 'submitting'}
+    >
       <div className="ah-approval-head">
         <span className="ah-approval-title">
           <IconShieldKey size={16} />
