@@ -398,7 +398,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   };
 
   const submit = (alternate = false) => {
-    if (voice.active || submitting.current || queueMutating) return;
+    if (voice.active || submitting.current || queueMutating || turnTransition) return;
     const queueIntent = runningSendIntent(runningSend, alternate) === 'queue';
     const canDirectNow = canDeliverNow || (canSendGoalNow && isGoalDraft) || (allowSteer && !queueIntent);
     if (desktopOccupied || controlPending || (!canDirectNow && !canEnqueuePrompt)) {
@@ -622,13 +622,15 @@ export const AgentHubComposer = memo(function AgentHubComposer({
             rows={1}
             {...slashCombobox.comboboxProps}
             placeholder={
-              desktopOccupied && writeBlockedReason
+              writeBlocked && writeBlockedReason
                 ? writeBlockedReason
                 : isRemoteRunning
                   ? allowSteer && !queueDefault ? copy.remoteSteerPlaceholder : copy.remoteQueuePlaceholder
                   : !browserOnline || !session.online
                     ? copy.remoteOfflinePlaceholder
-                    : copy.composerPlaceholder
+                    : !willSendNow && canEnqueuePrompt
+                      ? copy.remoteQueuePlaceholder
+                      : copy.composerPlaceholder
             }
             title={runnerLabel}
             value={promptDraft}

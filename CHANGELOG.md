@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 AgentHub 远端输入框（`apps/web/src/components/AgentHubComposer.tsx`）在轮次过渡态（`turnTransition` 为 `starting`/`stopping`）下按 `Enter`、`Ctrl/Cmd+Enter` 或触发表单提交仍会绕过禁用态发送按钮触发提交的问题，并在过渡态按键时保持 `preventDefault()` 以防插入多余换行（保留 `Shift+Enter`、IME 组合输入守卫与语音听写行为）；同步将输入框占位文案对齐为优先检查 `writeBlocked && writeBlockedReason`（覆盖 `desktopOccupied`/`controlPending`/`releasing_control`）、保留运行中 steer/queue 与离线优先级，并在 `!willSendNow && canEnqueuePrompt`（如审批或提问等待态）下展示队列提示 `remoteQueuePlaceholder`，新增独立回归测试 `apps/web/test/agenthub-composer-transition-and-placeholder.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
