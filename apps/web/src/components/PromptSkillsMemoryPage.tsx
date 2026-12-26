@@ -16,15 +16,7 @@ import { useI18n } from '../i18n/messages';
 import { loadSkillForEdit, updateProductSession } from '../state/productApiClient';
 import type { OsmatProductStore } from '../types/product';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
-import {
-  IconAlertFence,
-  IconArrowLeft,
-  IconChevronRight,
-  IconClose,
-  IconCodeLab,
-  IconFileText,
-  IconPlus,
-} from './Icons';
+import { IconAlertFence, IconArrowLeft, IconChevronRight, IconClose, IconCodeLab, IconFileText, IconPlus } from './Icons';
 import { SkillInstallPanel } from './SkillInstallPanel';
 import { InlineConfirmDelete } from './InlineConfirmDelete';
 import { ModernSwitch, ZeroShiftTabs, registerOverlayBackHandler, type TabSpec } from './Primitives';
