@@ -296,33 +296,28 @@ class MainActivity : FragmentActivity() {
         }
         lastKnownNotifPermState = permStateNow
         if (OsmatNotificationHelper.shouldDispatchPermissionChange(prevPermState, permStateNow)) pushNotifPermissionToWebView()
-        val pausedAt = lastPausedAtMs
-        lastPausedAtMs = 0L
-        val wv = webView
-        if (wv != null) {
-            runCatching {
-                wv.onResume()
-                wv.resumeTimers()
-                wv.invalidate()
-                wv.postInvalidateOnAnimation()
-                wv.scrollBy(0, 0)
-                rootContainer?.requestLayout()
-            }
-            if (pausedAt > 0L && initialPageLoaded) {
-                val bgMs = (System.currentTimeMillis() - pausedAt).coerceAtLeast(0L)
-                val currentProbe = { webView === wv && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) }
-                WebViewRecoveryHelper.probeAfterResume(
-                    webView = wv,
-                    backgroundDurationMs = bgMs,
-                    onHealthy = {
-                        if (currentProbe()) {
-                            consecutiveRecoveries = 0
-                            pushSafeAreaInsetsToWebView()
-                        }
-                    },
-                    onNeedsRecovery = { if (currentProbe()) recoverWebViewSurface(recreate = true) },
-                )
-            }
+        val pausedAt = lastPausedAtMs.also { lastPausedAtMs = 0L }
+        val wv = webView ?: return
+        runCatching {
+            wv.onResume()
+            wv.resumeTimers()
+            wv.invalidate()
+            wv.postInvalidateOnAnimation()
+            wv.scrollBy(0, 0)
+            rootContainer?.requestLayout()
+        }
+        if (pausedAt > 0L && initialPageLoaded) {
+            val currentProbe = { webView === wv && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) }
+            WebViewRecoveryHelper.probeAfterResume(
+                webView = wv,
+                backgroundDurationMs = (System.currentTimeMillis() - pausedAt).coerceAtLeast(0L),
+                onHealthy = {
+                    if (!currentProbe()) return@probeAfterResume
+                    consecutiveRecoveries = 0
+                    pushSafeAreaInsetsToWebView()
+                },
+                onNeedsRecovery = { if (currentProbe()) recoverWebViewSurface(recreate = true) },
+            )
         }
     }
 

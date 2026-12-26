@@ -50,9 +50,7 @@ import {
 import { ComposerRemoteAgentPopover, type RemoteLaunchTarget } from './ComposerRemoteTargetPicker';
 import { ComposerInput, ComposerPermissionButton, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
 import { ComposerAddMenuPopover, ComposerPermissionPopover } from './ComposerToolsPopovers';
-import {
-  ComposerSlashAndFileMenu, useComposerAutocompleteController,
-} from './ComposerSlashAndFileMenu';
+import { ComposerSlashAndFileMenu, useComposerAutocompleteController } from './ComposerSlashAndFileMenu';
 import { ComposerWorkspaceMenu } from './ComposerWorkspaceMenu';
 import { AgentHubRemoteFolderModal } from './AgentHubRemoteFolderModal';
 import { IconBranch, IconChevronDown, IconFolder, IconMonitor, IconPlus } from './Icons';
