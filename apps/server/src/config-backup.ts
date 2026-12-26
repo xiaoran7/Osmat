@@ -29,6 +29,9 @@ import type { ProductStore } from './product-store.js';
 import {
   isPlainRecord,
   isRedactedOrEmpty,
+  isSameMcpHttpTarget,
+  isSameMcpStdioTarget,
+  mergeMcpSecretMap,
   OSMAT_BACKUP_SCHEMA,
   OSMAT_BACKUP_SCHEMA_VERSION,
   REDACTED_SECRET_PLACEHOLDER,
@@ -37,7 +40,6 @@ import {
   resolveRedactedCliArgs,
   resolveRedactedUrl,
   sanitizeMcpServerEntryForBackup,
-  SENSITIVE_KEY_RE,
   validateConfigBackupBundle,
   type ConfigBackupCommandEntry,
   type ConfigBackupMcpServerEntry,
@@ -160,40 +162,6 @@ interface ComputedRestorePlan {
   nextMcpServers: Record<string, ConfigBackupMcpServerEntry>;
   commandsToWrite: ConfigBackupCommandEntry[];
   commandIdsToRemove: string[];
-}
-
-function mergeMcpSecretMap(
-  incoming: Record<string, string> | undefined,
-  existing: Record<string, string> | undefined,
-  mode: ConfigRestoreMode,
-  basePath: string,
-  redactedFields: string[],
-  warnings: ConfigRestorePreview['warnings'],
-): Record<string, string> | undefined {
-  if (!incoming) return undefined;
-  const out: Record<string, string> = {};
-  for (const [k, rawVal] of Object.entries(incoming)) {
-    const fieldPath = `${basePath}.${k}`;
-    if (rawVal.trim() === REDACTED_SECRET_PLACEHOLDER) {
-      redactedFields.push(fieldPath);
-      if (mode === 'merge' && existing && typeof existing[k] === 'string' && existing[k]!.trim()) {
-        out[k] = existing[k]!;
-      } else {
-        out[k] = '';
-        warnings.push({
-          code: 'REDACTED_CREDENTIAL_EMPTY',
-          path: fieldPath,
-          message: `Redacted secret "${fieldPath}" has no local value to preserve and will be left empty.`,
-          messageZh: `已脱敏凭据 "${fieldPath}" 无本地值可保留，将置为空。`,
-        });
-      }
-    } else if (mode === 'merge' && !rawVal.trim() && existing && typeof existing[k] === 'string' && existing[k]!.trim() && SENSITIVE_KEY_RE.test(k)) {
-      out[k] = existing[k]!;
-    } else {
-      out[k] = rawVal;
-    }
-  }
-  return out;
 }
 
 async function computeRestorePlan(
@@ -452,14 +420,15 @@ async function computeRestorePlan(
   for (const [name, incomingEntry] of Object.entries(bundle.mcpServers)) {
     const prevEntry = existingMcp[name];
     const resolvedEntry: ConfigBackupMcpServerEntry = sanitizeMcpServerEntryForBackup(incomingEntry, true);
-    if (incomingEntry.env) resolvedEntry.env = mergeMcpSecretMap(incomingEntry.env, prevEntry?.env, mode, `mcpServers.${name}.env`, redactedFields, warnings);
-    if (incomingEntry.headers) resolvedEntry.headers = mergeMcpSecretMap(incomingEntry.headers, prevEntry?.headers, mode, `mcpServers.${name}.headers`, redactedFields, warnings);
+    let urlTargetOk = true;
+    let argsTargetOk = true;
     if (typeof incomingEntry.url === 'string') {
       const resolvedUrl = resolveRedactedUrl(incomingEntry.url, prevEntry?.url, mode);
       if (resolvedUrl.hadRedacted) redactedFields.push(`mcpServers.${name}.url`);
       if (resolvedUrl.ok) {
         resolvedEntry.url = resolvedUrl.value;
       } else {
+        urlTargetOk = false;
         reconfigureIssues.push({
           code: 'REDACTED_MCP_URL_REQUIRES_RECONFIGURE',
           path: `mcpServers.${name}.url`,
@@ -474,6 +443,7 @@ async function computeRestorePlan(
       if (resolvedArgs.ok) {
         resolvedEntry.args = resolvedArgs.value;
       } else {
+        argsTargetOk = false;
         reconfigureIssues.push({
           code: 'REDACTED_MCP_ARGS_REQUIRES_RECONFIGURE',
           path: `mcpServers.${name}.args`,
@@ -481,6 +451,36 @@ async function computeRestorePlan(
           messageZh: `MCP 服务 "${name}" 的启动参数包含已脱敏凭据且无法安全匹配本机目标，请重新配置该服务或导入含凭据的备份。`,
         });
       }
+    }
+    const sameHttpTarget = urlTargetOk && isSameMcpHttpTarget(resolvedEntry.url, prevEntry?.url);
+    const sameStdioTarget = argsTargetOk && isSameMcpStdioTarget(resolvedEntry, prevEntry);
+    if (incomingEntry.env) {
+      resolvedEntry.env = mergeMcpSecretMap({
+        incoming: incomingEntry.env,
+        existing: prevEntry?.env,
+        mode,
+        serverName: name,
+        kind: 'env',
+        hasPrevEntry: Boolean(prevEntry),
+        sameTarget: sameStdioTarget,
+        redactedFields,
+        warnings,
+        reconfigureIssues,
+      });
+    }
+    if (incomingEntry.headers) {
+      resolvedEntry.headers = mergeMcpSecretMap({
+        incoming: incomingEntry.headers,
+        existing: prevEntry?.headers,
+        mode,
+        serverName: name,
+        kind: 'headers',
+        hasPrevEntry: Boolean(prevEntry),
+        sameTarget: sameHttpTarget,
+        redactedFields,
+        warnings,
+        reconfigureIssues,
+      });
     }
     nextMcpServers[name] = resolvedEntry;
     if (!prevEntry) mcpAdded += 1;

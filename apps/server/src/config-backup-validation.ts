@@ -407,6 +407,119 @@ export function resolveRedactedCliArgs(
   return { ok: true, value: resolved, hadRedacted: true };
 }
 
+export function isSameMcpHttpTarget(
+  incomingUrl: string | undefined,
+  prevUrl: string | undefined,
+): boolean {
+  if (!incomingUrl?.trim() || !prevUrl?.trim()) return false;
+  try {
+    const incParsed = new URL(incomingUrl.trim());
+    const prevParsed = new URL(prevUrl.trim());
+    return (
+      incParsed.origin === prevParsed.origin &&
+      incParsed.pathname === prevParsed.pathname &&
+      incParsed.search === prevParsed.search &&
+      incParsed.hash === prevParsed.hash
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isSameMcpStdioTarget(
+  incomingEntry: ConfigBackupMcpServerEntry,
+  prevEntry: ConfigBackupMcpServerEntry | undefined,
+): boolean {
+  if (!prevEntry) return false;
+  const sameCommand =
+    typeof incomingEntry.command === 'string' &&
+    incomingEntry.command.trim() !== '' &&
+    prevEntry.command === incomingEntry.command;
+  if (!sameCommand) return false;
+  if ((prevEntry.cwd ?? '') !== (incomingEntry.cwd ?? '')) return false;
+  const incArgs = incomingEntry.args ?? [];
+  const prevArgs = prevEntry.args ?? [];
+  return incArgs.length === prevArgs.length && incArgs.every((v, i) => v === prevArgs[i]);
+}
+
+export function mergeMcpSecretMap(options: {
+  incoming: Record<string, string> | undefined;
+  existing: Record<string, string> | undefined;
+  mode: ConfigRestoreMode;
+  serverName: string;
+  kind: 'env' | 'headers';
+  hasPrevEntry: boolean;
+  sameTarget: boolean;
+  redactedFields: string[];
+  warnings: ConfigRestorePreview['warnings'];
+  reconfigureIssues: ConfigBackupValidationIssue[];
+}): Record<string, string> | undefined {
+  const {
+    incoming,
+    existing,
+    mode,
+    serverName,
+    kind,
+    hasPrevEntry,
+    sameTarget,
+    redactedFields,
+    warnings,
+    reconfigureIssues,
+  } = options;
+  if (!incoming) return undefined;
+  const basePath = `mcpServers.${serverName}.${kind}`;
+  const out: Record<string, string> = {};
+  for (const [k, rawVal] of Object.entries(incoming)) {
+    const fieldPath = `${basePath}.${k}`;
+    const isRedacted = rawVal.trim() === REDACTED_SECRET_PLACEHOLDER || hasRedactedPlaceholder(rawVal);
+    if (isRedacted) {
+      redactedFields.push(fieldPath);
+      const canInherit =
+        mode === 'merge' &&
+        sameTarget &&
+        rawVal.trim() === REDACTED_SECRET_PLACEHOLDER &&
+        existing &&
+        typeof existing[k] === 'string' &&
+        existing[k]!.trim() !== '';
+      if (canInherit) {
+        out[k] = existing[k]!;
+      } else if (mode === 'merge' && hasPrevEntry && !sameTarget) {
+        out[k] = '';
+        const code = kind === 'headers' ? 'REDACTED_MCP_HEADER_REQUIRES_RECONFIGURE' : 'REDACTED_MCP_ENV_REQUIRES_RECONFIGURE';
+        const targetDesc = kind === 'headers' ? 'URL target' : 'command/cwd/args target';
+        const targetDescZh = kind === 'headers' ? 'URL 目标' : '命令、目录或启动参数目标';
+        reconfigureIssues.push({
+          code,
+          path: fieldPath,
+          message: `MCP server "${serverName}" changed its ${targetDesc}; redacted credential "${fieldPath}" cannot inherit the local value and must be reconfigured.`,
+          messageZh: `MCP 服务 "${serverName}" 的${targetDescZh}已变更，已脱敏凭据 "${fieldPath}" 不能继承本机旧值，请重新配置或导入含凭据的备份。`,
+        });
+      } else {
+        out[k] = '';
+        warnings.push({
+          code: 'REDACTED_CREDENTIAL_EMPTY',
+          path: fieldPath,
+          message: `Redacted secret "${fieldPath}" has no local value to preserve and will be left empty.`,
+          messageZh: `已脱敏凭据 "${fieldPath}" 无本地值可保留，将置为空。`,
+        });
+      }
+    } else if (
+      mode === 'merge' &&
+      sameTarget &&
+      !rawVal.trim() &&
+      existing &&
+      typeof existing[k] === 'string' &&
+      existing[k]!.trim() !== '' &&
+      SENSITIVE_KEY_RE.test(k)
+    ) {
+      out[k] = existing[k]!;
+    } else {
+      out[k] = rawVal;
+    }
+  }
+  return out;
+}
+
 function pushUrlDiagnostics(path: string, value: unknown, issues: ConfigBackupValidationIssue[]): void {
   const diags: OsmatConfigDiagnostic[] = [];
   validateConfigBaseUrl(path, value, diags);
