@@ -27,6 +27,7 @@ import {
   applyAutocompleteSelectionWithCursor,
   ComposerSlashAndFileMenu,
   createWorkspaceFilesCacheController,
+  extractActiveAtToken,
   hasAvailableSlashCommands,
   resolveComposerAutocomplete,
   type WorkspaceFilesState,
@@ -241,6 +242,169 @@ describe('Composer autocomplete boundaries, cache invalidation & target picker f
       isEn: true,
     });
     expect(upperDrillMatch?.items.some((item) => item.id === 'dir:src')).toBe(false);
+  });
+
+  it('supports quoted tokens for spaced directory drill-down, nested spaced paths, mid-token replacement, closed-quote dismissal, and lazy subdir loading', async () => {
+    const files: WorkspaceTreeFileItem[] = [
+      { path: 'My Docs', name: 'My Docs', isDir: true, sizeBytes: 0, updatedAt: '' },
+      { path: 'My Docs/Sub Folder', name: 'Sub Folder', isDir: true, sizeBytes: 0, updatedAt: '' },
+      { path: 'My Docs/spec v1.md', name: 'spec v1.md', isDir: false, sizeBytes: 120, updatedAt: '' },
+      { path: 'My Docs/Sub Folder/final notes.md', name: 'final notes.md', isDir: false, sizeBytes: 80, updatedAt: '' },
+      { path: 'src', name: 'src', isDir: true, sizeBytes: 0, updatedAt: '' },
+      { path: 'src/index.ts', name: 'index.ts', isDir: false, sizeBytes: 60, updatedAt: '' },
+    ];
+
+    // 1. Spaced directory drill-down: selecting `My Docs` inserts open quoted `@"My Docs/` and keeps menu open
+    const initialMatch = resolveComposerAutocomplete({
+      text: 'Inspect @My',
+      cursorIndex: 11,
+      skills: [],
+      workspaceFiles: files,
+      isEn: true,
+    });
+    const myDocsItem = initialMatch?.items.find((item) => item.id === 'dir:My Docs');
+    expect(myDocsItem?.insertText).toBe('@"My Docs/');
+    const afterDir = applyAutocompleteSelectionWithCursor('Inspect @My', initialMatch!, myDocsItem!);
+    expect(afterDir).toEqual({ nextText: 'Inspect @"My Docs/', nextCursor: 'Inspect @"My Docs/'.length });
+
+    const drillMatch = resolveComposerAutocomplete({
+      text: afterDir.nextText,
+      cursorIndex: afterDir.nextCursor,
+      skills: [],
+      workspaceFiles: files,
+      isEn: true,
+    });
+    expect(drillMatch).not.toBeNull();
+    expect(drillMatch!.query).toBe('My Docs/');
+    expect(drillMatch!.items.some((item) => item.id === 'dir:My Docs')).toBe(false);
+    expect(drillMatch!.items.some((item) => item.id === 'file:My Docs/spec v1.md')).toBe(true);
+    expect(drillMatch!.items.some((item) => item.id === 'dir:My Docs/Sub Folder')).toBe(true);
+
+    // 2. Nested spaced paths drill-down and file completion closes quote with trailing space
+    const subDirItem = drillMatch!.items.find((item) => item.id === 'dir:My Docs/Sub Folder')!;
+    expect(subDirItem.insertText).toBe('@"My Docs/Sub Folder/');
+    const afterSubDir = applyAutocompleteSelectionWithCursor(afterDir.nextText, drillMatch!, subDirItem);
+    expect(afterSubDir).toEqual({
+      nextText: 'Inspect @"My Docs/Sub Folder/',
+      nextCursor: 'Inspect @"My Docs/Sub Folder/'.length,
+    });
+
+    const nestedMatch = resolveComposerAutocomplete({
+      text: afterSubDir.nextText,
+      cursorIndex: afterSubDir.nextCursor,
+      skills: [],
+      workspaceFiles: files,
+      isEn: true,
+    });
+    expect(nestedMatch?.query).toBe('My Docs/Sub Folder/');
+    const nestedFile = nestedMatch!.items.find((item) => item.id === 'file:My Docs/Sub Folder/final notes.md')!;
+    expect(nestedFile.insertText).toBe('@"My Docs/Sub Folder/final notes.md" ');
+    const afterFile = applyAutocompleteSelectionWithCursor(afterSubDir.nextText, nestedMatch!, nestedFile);
+    expect(afterFile).toEqual({
+      nextText: 'Inspect @"My Docs/Sub Folder/final notes.md" ',
+      nextCursor: 'Inspect @"My Docs/Sub Folder/final notes.md" '.length,
+    });
+
+    // 3. Closed-quote dismissal & single-line boundary
+    expect(extractActiveAtToken('Inspect @"My Docs/spec v1.md"')).toBeNull();
+    expect(extractActiveAtToken('Inspect @"src/index.ts"')).toBeNull();
+    expect(extractActiveAtToken('Inspect @"My Docs\nnext line')).toBeNull();
+    expect(resolveComposerAutocomplete({
+      text: 'Inspect @"My Docs/spec v1.md"',
+      cursorIndex: 'Inspect @"My Docs/spec v1.md"'.length,
+      skills: [],
+      workspaceFiles: files,
+      isEn: true,
+    })).toBeNull();
+
+    // 4. Quoted mid-token replacement replaces through closing quote without double space & stops at newline
+    const midDraft = 'Check @"My Docs/old file.md" please';
+    const midMatch = resolveComposerAutocomplete({
+      text: midDraft,
+      cursorIndex: 'Check @"My Docs/'.length,
+      skills: [],
+      workspaceFiles: files,
+      isEn: true,
+    });
+    expect(midMatch?.tokenStart).toBe(6);
+    expect(midMatch?.tokenEnd).toBe('Check @"My Docs/old file.md"'.length);
+    const specItem = midMatch!.items.find((item) => item.id === 'file:My Docs/spec v1.md')!;
+    const midApplied = applyAutocompleteSelectionWithCursor(midDraft, midMatch!, specItem);
+    expect(midApplied).toEqual({
+      nextText: 'Check @"My Docs/spec v1.md" please',
+      nextCursor: 'Check @"My Docs/spec v1.md" '.length,
+    });
+
+    const multilineDraft = 'Check @"My Docs/old\nsecond line';
+    const multilineMatch = resolveComposerAutocomplete({
+      text: multilineDraft,
+      cursorIndex: 'Check @"My Docs/'.length,
+      skills: [],
+      workspaceFiles: files,
+      isEn: true,
+    });
+    expect(multilineMatch?.tokenEnd).toBe('Check @"My Docs/old'.length);
+    const multilineApplied = applyAutocompleteSelectionWithCursor(multilineDraft, multilineMatch!, specItem);
+    expect(multilineApplied.nextText).toBe('Check @"My Docs/spec v1.md" \nsecond line');
+
+    // 5. Unquoted non-spaced paths remain unquoted; explicitly quoted non-spaced token stays quoted
+    const unquotedNonSpaced = resolveComposerAutocomplete({
+      text: 'Check @sr',
+      cursorIndex: 9,
+      skills: [],
+      workspaceFiles: files,
+      isEn: true,
+    });
+    expect(unquotedNonSpaced?.items.find((item) => item.id === 'dir:src')?.insertText).toBe('@src/');
+    expect(unquotedNonSpaced?.items.find((item) => item.id === 'file:src/index.ts')?.insertText).toBe('@src/index.ts ');
+
+    const quotedNonSpaced = resolveComposerAutocomplete({
+      text: 'Check @"src/',
+      cursorIndex: 12,
+      skills: [],
+      workspaceFiles: files,
+      isEn: true,
+    });
+    expect(quotedNonSpaced?.items.find((item) => item.id === 'file:src/index.ts')?.insertText).toBe('@"src/index.ts" ');
+
+    // 6. Lazy subdirectory loading receives clean unquoted spaced subDir paths
+    let latestState: WorkspaceFilesState = { path: '/ws', files: [] };
+    const cache = createWorkspaceFilesCacheController('/ws', (next) => { latestState = next; });
+    const listWorkspaceTree = vi.fn<OsmatProductStore['listWorkspaceTree']>(async (subPath) => {
+      if (!subPath) return [{ path: 'My Docs', name: 'My Docs', isDir: true, sizeBytes: 0, updatedAt: '' }];
+      if (subPath === 'My Docs') {
+        return [
+          { path: 'My Docs/Sub Folder', name: 'Sub Folder', isDir: true, sizeBytes: 0, updatedAt: '' },
+          { path: 'My Docs/spec v1.md', name: 'spec v1.md', isDir: false, sizeBytes: 120, updatedAt: '' },
+        ];
+      }
+      if (subPath === 'My Docs/Sub Folder') {
+        return [{ path: 'My Docs/Sub Folder/final notes.md', name: 'final notes.md', isDir: false, sizeBytes: 80, updatedAt: '' }];
+      }
+      return [];
+    });
+
+    const firstToken = extractActiveAtToken('Inspect @"My Docs/');
+    expect(firstToken).toEqual({ tokenStart: 8, query: 'My Docs/', quoted: true });
+    await cache.ensureLoaded({
+      workspacePath: '/ws',
+      cacheKey: '/ws|server-hub|0',
+      activeAtQuery: firstToken!.query,
+      listWorkspaceTree,
+    });
+    expect(listWorkspaceTree).toHaveBeenCalledWith('My Docs', { recursive: false, workspacePath: '/ws', throwOnError: true });
+    expect(latestState.files.map((f) => f.path)).toEqual(['My Docs', 'My Docs/Sub Folder', 'My Docs/spec v1.md']);
+
+    const nestedToken = extractActiveAtToken('Inspect @"My Docs/Sub Folder/');
+    expect(nestedToken).toEqual({ tokenStart: 8, query: 'My Docs/Sub Folder/', quoted: true });
+    await cache.ensureLoaded({
+      workspacePath: '/ws',
+      cacheKey: '/ws|server-hub|0',
+      activeAtQuery: nestedToken!.query,
+      listWorkspaceTree,
+    });
+    expect(listWorkspaceTree).toHaveBeenCalledWith('My Docs/Sub Folder', { recursive: false, workspacePath: '/ws', throwOnError: true });
+    expect(latestState.files.map((f) => f.path)).toContain('My Docs/Sub Folder/final notes.md');
   });
 
   it('gates remote attach popover slash shortcut via hasAvailableSlashCommands', () => {

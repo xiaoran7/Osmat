@@ -12,6 +12,7 @@ import {
   computeAcceptedSlashDismissKey,
   computeOpenSlashDraft,
   createWorkspaceFilesCacheController,
+  extractActiveAtToken,
   hasAvailableSlashCommands,
   resolveComposerAutocomplete,
   type ComposerAutocompleteItem,
@@ -28,6 +29,7 @@ export {
   computeAcceptedSlashDismissKey,
   computeOpenSlashDraft,
   createWorkspaceFilesCacheController,
+  extractActiveAtToken,
   hasAvailableSlashCommands,
   resolveComposerAutocomplete,
   type ComposerAutocompleteItem,
@@ -119,8 +121,7 @@ export function useComposerAutocompleteController(params: {
   }, [slashActive, store.refreshCommands]);
   const activeAtQuery = useMemo(() => {
     if (disabled || disableFileMention) return null;
-    const m = /(^|\s)@([^\s@]*)$/.exec(composerText.slice(0, effectiveCursor));
-    return m ? (m[2] ?? '') : null;
+    return extractActiveAtToken(composerText.slice(0, effectiveCursor))?.query ?? null;
   }, [disabled, disableFileMention, composerText, effectiveCursor]);
 
   const cacheKey = `${currentWsPath}|${store.connectionMode ?? ''}|${store.checkpoints?.length ?? 0}`;
