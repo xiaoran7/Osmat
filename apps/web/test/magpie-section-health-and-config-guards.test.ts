@@ -108,8 +108,11 @@ import * as magpiePluginClient from '../src/lib/magpiePluginClient';
 import { DEFAULT_MAGPIE_PUBLIC_CONFIG } from '../src/lib/magpiePluginClient';
 import {
   canRefreshMagpie,
+  deriveMagpieTelemetryViewState,
   getMagpieSectionAvailabilities,
   getMagpieSectionAvailability,
+  probeMagpieMcpServer,
+  resolveRovingTabIndex,
 } from '../src/lib/magpieStageHelpers';
 import { MagpieStage } from '../src/components/MagpieStage';
 import { MagpieTelemetrySheet } from '../src/components/MagpieTelemetrySheet';
@@ -557,5 +560,104 @@ describe('Magpie section health and empty-config guards', () => {
     expect(renderSheet(heldKeyStore, 'en', 'quotas')).toContain(
       'Restricted keys do not expose global quota cards.',
     );
+  });
+
+  it('derives shared Magpie telemetry view state, roving tab index, and MCP probe output consistently', async () => {
+    const healthy = deriveMagpieTelemetryViewState({
+      config: makeConfig(),
+      dashboard: makeDashboard({
+        quotas: {
+          ok: true,
+          cards: [
+            makeQuotaCard({ id: 'active-1' }),
+            makeQuotaCard({ id: 'unread-1', notReadYet: true, windows: [], remainingPct: undefined }),
+            makeQuotaCard({ id: 'issue-1', windows: [], remainingPct: undefined, error: 'quota fetch error' }),
+          ],
+        },
+        usage: { ...makeDashboard().usage!, window: '7d' },
+      }),
+      loadingDashboard: false,
+      window: '24h',
+      telemetryVersion: 3,
+      dashboardError: null,
+      statuslineError: null,
+    });
+    expect(healthy.telemetryVersion).toBe(3);
+    expect(healthy.canRefresh).toBe(true);
+    expect(healthy.hasHealthySnapshot).toBe(true);
+    expect(healthy.errorMessage).toBeNull();
+    expect(healthy.isConnected).toBe(true);
+    expect(healthy.hasErrorState).toBe(false);
+    expect(healthy.activeQuotaCards.map((c) => c.id)).toEqual(['active-1']);
+    expect(healthy.unreadCards.map((c) => c.id)).toEqual(['unread-1']);
+    expect(healthy.issueCards.map((c) => c.id)).toEqual(['issue-1']);
+    expect(healthy.quotasHealthy).toBe(true);
+    expect(healthy.usageHealthy).toBe(true);
+    expect(healthy.concurrencyHealthy).toBe(true);
+    expect(healthy.accountsHealthy).toBe(true);
+    expect(healthy.usageWindowMismatch).toBe(true);
+
+    const errored = deriveMagpieTelemetryViewState({
+      config: makeConfig(),
+      dashboard: makeDashboard({
+        ok: false,
+        error: 'gateway timeout',
+        degradedEndpoints: ['quotas', 'usage', 'concurrency', 'accounts', 'mcp'],
+      }),
+      loadingDashboard: false,
+      window: '24h',
+      statuslineError: 'statusline 503',
+    });
+    expect(errored.telemetryVersion).toBe(0);
+    expect(errored.refreshError).toBe('statusline 503');
+    expect(errored.errorMessage).toBe('statusline 503');
+    expect(errored.isConnected).toBe(false);
+    expect(errored.hasErrorState).toBe(true);
+    expect(errored.degradedSet.has('mcp')).toBe(true);
+    expect(errored.sectionAvailability.mcp).toBe('degraded');
+    expect(errored.quotasHealthy).toBe(false);
+    expect(errored.usageHealthy).toBe(false);
+    expect(errored.concurrencyHealthy).toBe(false);
+    expect(errored.accountsHealthy).toBe(false);
+
+    expect(resolveRovingTabIndex('ArrowRight', 3, 4)).toBe(0);
+    expect(resolveRovingTabIndex('ArrowLeft', 0, 4)).toBe(3);
+    expect(resolveRovingTabIndex('Home', 2, 4)).toBe(0);
+    expect(resolveRovingTabIndex('End', 1, 4)).toBe(3);
+    expect(resolveRovingTabIndex('Enter', 1, 4)).toBeNull();
+    expect(resolveRovingTabIndex('ArrowRight', 0, 0)).toBeNull();
+
+    const skippedRun = vi.fn();
+    const skippedList = vi.fn();
+    expect(
+      await probeMagpieMcpServer({
+        canRefresh: false,
+        serverName: 'web-search',
+        locale: 'en',
+        runMcpProbe: skippedRun,
+        listMcpTools: skippedList,
+      }),
+    ).toBeUndefined();
+    expect(skippedRun).not.toHaveBeenCalled();
+    expect(skippedList).not.toHaveBeenCalled();
+
+    const ac = new AbortController();
+    const runMcpProbe = vi.fn(async (task: (signal: AbortSignal) => Promise<string>, key?: string) => {
+      expect(key).toBe('web-search');
+      return task(ac.signal);
+    });
+    const listMcpTools = vi.fn(async (server: string, opts?: { signal?: AbortSignal }) => {
+      expect(server).toBe('web-search');
+      expect(opts?.signal).toBe(ac.signal);
+      return { ok: true, tools: [{ name: 'search' }] };
+    });
+    const output = await probeMagpieMcpServer({
+      canRefresh: true,
+      serverName: 'web-search',
+      locale: 'en',
+      runMcpProbe,
+      listMcpTools,
+    });
+    expect(output).toBe('[web-search] found 1 tool: search');
   });
 });
