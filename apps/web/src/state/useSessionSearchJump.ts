@@ -9,6 +9,11 @@ import type { PersistentChatSession } from '@osmat/protocol';
 import type { ActiveStreamingRun, SearchJumpTarget } from '../types/product';
 import { resolveLeafIdContainingEntry } from './productSessionTree';
 
+type PendingBranchSwitch = {
+  targetLeafId: string;
+  settled: Promise<void>;
+};
+
 export function useSessionSearchJump(deps: {
   applySessionSelection: (sessionId: string) => void;
   loadHistory: (sessionId: string) => Promise<PersistentChatSession | null>;
@@ -26,6 +31,7 @@ export function useSessionSearchJump(deps: {
     streamingRunRef,
   } = deps;
   const jumpSeqRef = useRef(0);
+  const pendingBranchSwitchRef = useRef(new Map<string, PendingBranchSwitch>());
   const [searchJumpTarget, setSearchJumpTarget] = useState<SearchJumpTarget | null>(null);
   const clearSearchJumpTarget = useCallback(() => {
     jumpSeqRef.current += 1;
@@ -42,11 +48,42 @@ export function useSessionSearchJump(deps: {
     applySessionSelection(sid);
     const history = await loadHistory(sid);
     if (jumpSeqRef.current !== seq || activeSessionIdRef.current !== sid) return;
-    const loaded = history ?? sessionsRef.current.find((s) => s.sessionId === sid) ?? null;
+    let loaded = history ?? sessionsRef.current.find((s) => s.sessionId === sid) ?? null;
     if (!cleanEntryId || !loaded) return;
-    const resolved = resolveLeafIdContainingEntry(loaded.entries, cleanEntryId, loaded.activeLeafId);
+
+    let waitedTargetLeafId: string | null = null;
+    while (true) {
+      const pending = pendingBranchSwitchRef.current.get(sid);
+      if (!pending) break;
+      waitedTargetLeafId = pending.targetLeafId;
+      await pending.settled;
+      if (jumpSeqRef.current !== seq || activeSessionIdRef.current !== sid) return;
+    }
+
+    if (waitedTargetLeafId) {
+      const latest = sessionsRef.current.find((s) => s.sessionId === sid);
+      if (latest) loaded = { ...loaded, activeLeafId: latest.activeLeafId };
+    }
+
+    let resolved = resolveLeafIdContainingEntry(loaded.entries, cleanEntryId, loaded.activeLeafId);
+    if (resolved.found && resolved.onActiveBranch && waitedTargetLeafId && waitedTargetLeafId !== loaded.activeLeafId) {
+      resolved = resolveLeafIdContainingEntry(loaded.entries, cleanEntryId, waitedTargetLeafId);
+    }
     if (resolved.found && !resolved.onActiveBranch && resolved.targetLeafId && streamingRunRef.current?.sessionId !== sid) {
-      await switchSessionBranchLeaf(sid, resolved.targetLeafId);
+      const targetLeafId = resolved.targetLeafId;
+      const switchPromise = switchSessionBranchLeaf(sid, targetLeafId);
+      const pendingEntry: PendingBranchSwitch = {
+        targetLeafId,
+        settled: Promise.resolve(),
+      };
+      const cleanup = () => {
+        if (pendingBranchSwitchRef.current.get(sid) === pendingEntry) {
+          pendingBranchSwitchRef.current.delete(sid);
+        }
+      };
+      pendingEntry.settled = switchPromise.then(cleanup, cleanup);
+      pendingBranchSwitchRef.current.set(sid, pendingEntry);
+      await switchPromise;
     }
     if (jumpSeqRef.current === seq && activeSessionIdRef.current === sid) {
       setSearchJumpTarget({ sessionId: sid, entryId: cleanEntryId, ...(cleanQuery ? { query: cleanQuery } : {}) });

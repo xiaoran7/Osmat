@@ -552,17 +552,109 @@ describe('useSessionSearchJump monotonic sequence guard', () => {
     });
   });
 
-  it('prevents a slow branch switch from overwriting a newer jump target', async () => {
-    const session = makeBranchedSession('sess-1');
+  it('waits for an in-flight branch switch and re-confirms the newer target branch when activeLeafId changes', async () => {
+    let currentSession = makeBranchedSession('sess-1');
     const activeSessionIdRef = { current: 'sess-1' };
-    const sessionsRef = { current: [session] };
+    const sessionsRef = { current: [currentSession] };
     const streamingRunRef = { current: null as ActiveStreamingRun | null };
 
     const switch1 = createDeferred<void>();
+    const switch2Started = createDeferred<void>();
+    const switch2 = createDeferred<void>();
     const switchSessionBranchLeaf = vi.fn<(_sid: string, _leafId: string) => Promise<void>>()
-      .mockReturnValueOnce(switch1.promise)
-      .mockResolvedValueOnce(undefined);
-    const loadHistory = vi.fn(async () => session);
+      .mockImplementationOnce(async (_sid, leafId) => {
+        await switch1.promise;
+        currentSession = { ...currentSession, activeLeafId: leafId };
+        sessionsRef.current = [currentSession];
+      })
+      .mockImplementationOnce(async (_sid, leafId) => {
+        switch2Started.resolve(undefined);
+        await switch2.promise;
+        currentSession = { ...currentSession, activeLeafId: leafId };
+        sessionsRef.current = [currentSession];
+      });
+    const loadHistory = vi.fn(async () => currentSession);
+    const applySessionSelection = vi.fn((sid: string) => {
+      activeSessionIdRef.current = sid;
+    });
+
+    const { render } = mountSearchJumpHook({
+      applySessionSelection,
+      loadHistory,
+      switchSessionBranchLeaf,
+      sessionsRef,
+      activeSessionIdRef,
+      streamingRunRef,
+    });
+
+    // Initial active branch is C (a2_c). First jump targets branch A (a1_a -> a2_a) and stays in flight.
+    const firstJump = render().jumpToSessionEntry('sess-1', 'a1_a', 'first');
+    await Promise.resolve();
+    expect(switchSessionBranchLeaf).toHaveBeenCalledTimes(1);
+    expect(switchSessionBranchLeaf).toHaveBeenCalledWith('sess-1', 'a2_a');
+
+    // Second jump targets branch C (a1_c) while first branch switch is still in flight.
+    // loadHistory still sees activeLeafId=a2_c, so without coordination it would skip switching.
+    const secondJump = render().jumpToSessionEntry('sess-1', 'a1_c', 'second');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(switchSessionBranchLeaf).toHaveBeenCalledTimes(1);
+    expect(render().searchJumpTarget).toBeNull();
+
+    // First branch switch finishes and mutates activeLeafId to a2_a.
+    switch1.resolve(undefined);
+    await firstJump;
+    expect(sessionsRef.current[0]!.activeLeafId).toBe('a2_a');
+
+    // Second jump detects the branch moved to a2_a and switches back to a2_c.
+    await switch2Started.promise;
+    expect(switchSessionBranchLeaf).toHaveBeenCalledTimes(2);
+    expect(switchSessionBranchLeaf).toHaveBeenNthCalledWith(2, 'sess-1', 'a2_c');
+
+    switch2.resolve(undefined);
+    await secondJump;
+
+    expect(sessionsRef.current[0]!.activeLeafId).toBe('a2_c');
+    expect(resolveLeafIdContainingEntry(
+      sessionsRef.current[0]!.entries,
+      'a1_c',
+      sessionsRef.current[0]!.activeLeafId,
+    ).onActiveBranch).toBe(true);
+    expect(render().searchJumpTarget).toEqual({
+      sessionId: 'sess-1',
+      entryId: 'a1_c',
+      query: 'second',
+    });
+  });
+
+  it('still restores target branch C when React-batched sessionsRef has not flushed the in-flight switch to A yet', async () => {
+    let currentSession = makeBranchedSession('sess-1');
+    const activeSessionIdRef = { current: 'sess-1' };
+    const sessionsRef = { current: [currentSession] };
+    const streamingRunRef = { current: null as ActiveStreamingRun | null };
+
+    const switch1 = createDeferred<void>();
+    const switch2Started = createDeferred<void>();
+    const switch2 = createDeferred<void>();
+    const pendingCommits: Array<() => void> = [];
+    const switchSessionBranchLeaf = vi.fn<(_sid: string, _leafId: string) => Promise<void>>()
+      .mockImplementationOnce(async (_sid, leafId) => {
+        await switch1.promise;
+        // Simulate React state batching: switch1 resolves before sessionsRef reflects a2_a.
+        pendingCommits.push(() => {
+          currentSession = { ...currentSession, activeLeafId: leafId };
+          sessionsRef.current = [currentSession];
+        });
+      })
+      .mockImplementationOnce(async (_sid, leafId) => {
+        switch2Started.resolve(undefined);
+        await switch2.promise;
+        pendingCommits.push(() => {
+          currentSession = { ...currentSession, activeLeafId: leafId };
+          sessionsRef.current = [currentSession];
+        });
+      });
+    const loadHistory = vi.fn(async () => currentSession);
     const applySessionSelection = vi.fn((sid: string) => {
       activeSessionIdRef.current = sid;
     });
@@ -578,24 +670,25 @@ describe('useSessionSearchJump monotonic sequence guard', () => {
 
     const firstJump = render().jumpToSessionEntry('sess-1', 'a1_a', 'first');
     await Promise.resolve();
-    expect(switchSessionBranchLeaf).toHaveBeenCalledWith('sess-1', 'a2_a');
+    const secondJump = render().jumpToSessionEntry('sess-1', 'a1_c', 'batched');
+    await Promise.resolve();
 
-    // Newer jump completes while first branch switch is still pending
-    const secondJump = render().jumpToSessionEntry('sess-1', 'a1_c', 'second');
-    await secondJump;
-    expect(render().searchJumpTarget).toEqual({
-      sessionId: 'sess-1',
-      entryId: 'a1_c',
-      query: 'second',
-    });
-
-    // Slow branch switch from first jump finishes afterward — must not overwrite target
     switch1.resolve(undefined);
     await firstJump;
+    await switch2Started.promise;
+
+    // Even with stale sessionsRef (still a2_c), secondJump re-confirms a2_c after waited switch to a2_a.
+    expect(switchSessionBranchLeaf).toHaveBeenNthCalledWith(2, 'sess-1', 'a2_c');
+    switch2.resolve(undefined);
+    await secondJump;
+
+    // Flush batched React commits in order: a2_a then a2_c.
+    for (const commit of pendingCommits) commit();
+    expect(sessionsRef.current[0]!.activeLeafId).toBe('a2_c');
     expect(render().searchJumpTarget).toEqual({
       sessionId: 'sess-1',
       entryId: 'a1_c',
-      query: 'second',
+      query: 'batched',
     });
   });
 
