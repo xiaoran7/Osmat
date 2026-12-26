@@ -70,6 +70,7 @@ const VISIBLE_SYNC_INTERVAL_MS = 20_000;
 
 export function useAgentHubStore(params: {
   native?: Pick<OsmatProductStore, 'sessions' | 'selectSession'>;
+  fallbackOsmatModels?: OsmatProductStore['models'];
   gatewayBaseUrl?: string;
   agentHubBaseUrl?: string;
   hasAgentHubAuth?: boolean;
@@ -694,7 +695,7 @@ export function useAgentHubStore(params: {
   const actions = useAgentHubActions({
     runners, sessionsRef, navigationEpochRef, connectionEpochRef, activeTargetRef, activeSession, activeRunner, canonicalItems: activeFolded.items, optimisticPrompts, setOptimisticPrompts,
     setSessions, setActiveTarget, setControlPhase, setGlobalApprovals, setGlobalQuestions,
-    refreshSnapshot, refreshActiveHistory, idempotencyRef, timersRef, onToastRef, migrateAttachments: queue.migrateAttachments, draftScope,
+    refreshSnapshot, refreshActiveHistory, idempotencyRef, timersRef, onToastRef, migrateAttachments: queue.migrateAttachments, draftScope, fallbackOsmatModels: params.fallbackOsmatModels,
   });
   resetActionsRef.current = actions.resetActionState;
 
