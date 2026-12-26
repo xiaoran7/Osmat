@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复云端网关游标重置（`feedback.cursorReset`）与冷缓存重载（超过 30 秒或缺失 `cachedAt`）后，远端会话因残留旧 `bindingCursor` 围栏拒绝低游标快照与后续 SSE 更新而长期冻结在陈旧运行态/空闲态的问题（`apps/web/src/state/sessionStateFence.ts`、`apps/web/src/state/agentHubDiff.ts`、`apps/web/src/state/useAgentHubStore.ts`）：为 `reconcileSessionSnapshot` 与 `stabilizeSessions` 增加可选 `cursorReset` 参数并在 `useAgentHubStore` 的两处快照对账调用中透传 `feedback.cursorReset`，在 `cursorReset` 为真时绕过旧 `bindingCursor` 比较并替换新游标水位；新增 `clearSessionBindingCursor` 并在 `sanitizeColdCachedSessions` 中于缓存超过 30 秒或缺失 `cachedAt` 时清除 `bindingCursor`（同时维持 60 秒后清除运行态徽章与 30 秒内/稳态单调防闪烁围栏），新增回归测试 `apps/web/test/session-cursor-reset.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
