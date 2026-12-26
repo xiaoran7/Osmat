@@ -188,6 +188,8 @@ vi.mock('../src/state/agentHubWake', () => ({
 const streamSpy = vi.hoisted(() => ({
   onEvent: null as ((env: Record<string, unknown>) => void) | null,
   onReady: null as ((runnerIds: readonly string[]) => void) | null,
+  revive: vi.fn(() => true),
+  resetAuthBlocks: vi.fn(),
 }));
 
 vi.mock('../src/lib/agenthubRemoteClient', async (importOriginal) => {
@@ -209,7 +211,8 @@ vi.mock('../src/lib/agenthubRemoteClient', async (importOriginal) => {
         if (streamSpy.onReady === onReady) streamSpy.onReady = null;
       };
     },
-    reviveRemoteStreams: vi.fn(() => true),
+    reviveRemoteStreams: streamSpy.revive,
+    resetRemoteStreamAuthBlocks: streamSpy.resetAuthBlocks,
   };
 });
 
@@ -273,6 +276,8 @@ describe('useAgentHubStore auth-expired polling pause', () => {
     preloaderSpy.update.mockReset();
     wakeSpy.trigger = null;
     streamSpy.onReady = null;
+    streamSpy.revive.mockClear();
+    streamSpy.resetAuthBlocks.mockClear();
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -557,12 +562,14 @@ describe('useAgentHubStore auth-expired polling pause', () => {
     expect(oldSignal?.aborted).toBe(false);
 
     // Switch to new gateway while old gateway snapshot is still in flight
+    streamSpy.resetAuthBlocks.mockClear();
     currentHub = 'https://hub-new.example.test';
     mounted.rerender();
     await vi.advanceTimersByTimeAsync(0);
 
-    // Old gateway request signal must be aborted by createSnapshotRequestRunner
+    // Old gateway request signal must be aborted and SSE auth blocks reset on endpoint switch
     expect(oldSignal?.aborted).toBe(true);
+    expect(streamSpy.resetAuthBlocks).toHaveBeenCalled();
     expect(mounted.get().runners.map((r) => r.id)).toEqual(['runner-new']);
     expect(mounted.get().error).toBe('');
 
@@ -653,6 +660,68 @@ describe('useAgentHubStore auth-expired polling pause', () => {
     mockWin.dispatchEvent(new Event('osmat:hub-token-ready'));
     await vi.advanceTimersByTimeAsync(0);
     expect(cloudHelloUrls).toContain('/v3/remote/runners/cloud-1/hello');
+
+    mounted.unmount();
+  });
+
+  it('unblocks SSE immediately on manual HTTP 200 cookie recovery without osmat:hub-token-ready, but not on 503', async () => {
+    vi.useFakeTimers();
+    setupBrowserGlobals();
+
+    let mode: '401' | '503' | '200' = '401';
+    let sessionFetchCount = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/v3/remote/sessions')) {
+        sessionFetchCount += 1;
+        if (mode === '401') return Response.json({ error: 'unauthorized' }, { status: 401 });
+        if (mode === '503') return Response.json({ error: 'service_unavailable' }, { status: 503 });
+        return Response.json({ ok: true, cursor: 99, runners: [], sessions: [] }, { status: 200 });
+      }
+      return Response.json({ ok: true }, { status: 200 });
+    }));
+
+    const mounted = reactHarness.mount(() => useAgentHubStore({
+      agentHubBaseUrl: 'https://hub-cookie-200.example.test',
+      hasAgentHubAuth: true,
+      onToast: () => {},
+    }));
+
+    // Initial mount hits 401 -> authPaused becomes true
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionFetchCount).toBe(1);
+    expect(mounted.get().error).toContain('401');
+    streamSpy.resetAuthBlocks.mockClear();
+    streamSpy.revive.mockClear();
+
+    // Transitioning 401 -> 503 (offline: true) must NOT falsely unblock SSE as auth recovery
+    mode = '503';
+    await mounted.get().refreshSnapshot();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(streamSpy.resetAuthBlocks).not.toHaveBeenCalled();
+    expect(streamSpy.revive).not.toHaveBeenCalled();
+
+    // Back to 401 -> authPaused is true again
+    mode = '401';
+    await mounted.get().refreshSnapshot();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mounted.get().error).toContain('401');
+    streamSpy.resetAuthBlocks.mockClear();
+    streamSpy.revive.mockClear();
+
+    // Manual HTTP 200 snapshot recovery immediately resets SSE auth blocks and revives SSE
+    mode = '200';
+    await mounted.get().refreshSnapshot();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mounted.get().error).toBe('');
+    expect(streamSpy.resetAuthBlocks).toHaveBeenCalledTimes(1);
+    expect(streamSpy.revive).toHaveBeenCalledTimes(1);
+    expect(streamSpy.revive).toHaveBeenCalledWith(0);
+
+    // Subsequent HTTP 200 refreshes while already unpaused do not redundantly reset/revive
+    await mounted.get().refreshSnapshot();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(streamSpy.resetAuthBlocks).toHaveBeenCalledTimes(1);
+    expect(streamSpy.revive).toHaveBeenCalledTimes(1);
 
     mounted.unmount();
   });

@@ -1,0 +1,225 @@
+/**
+ * AgentHub SSE stream subscription and foreground wake-resync coordinator (`agentHubStreamSync.ts`).
+ * Gates duplicate replayable-reconnect resyncs (`meta?.replayableReconnect === true`) during a short
+ * post-wake window while keeping non-replayable resyncs (e.g. `after === 0`, HTTP 400, cursor rollback)
+ * unconditional.
+ * Author: Tanner
+ */
+import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
+import {
+  parseDirectSseBatch,
+  reviveRemoteStreams,
+  subscribeRemoteStream,
+  type RemoteEventEnvelope,
+  type SnapshotBindingUpdate,
+  type StreamChangeMeta,
+} from '../lib/agenthubRemoteClient';
+import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
+import type { RateLimitCooldownTracker } from '../lib/rateLimitCooldown';
+import type { AuthPauseGuard } from '../lib/remoteStreamGuard';
+import { triggerTactileFeedback } from '../utils/interactionPhysics';
+import {
+  applyGlobalStreamFrameToInterventions,
+  applyPromptReceipt,
+  isRemoteFrameForSession,
+  type GlobalRemoteApproval,
+  type GlobalRemoteQuestion,
+  type OptimisticRemotePrompt,
+} from './agentHubFsm';
+import type { GatewayCursorRegressionState } from './agentHubGatewayFeedback';
+import { isAcceptedReceiptForTarget } from './agentHubHistory';
+import {
+  enqueueTaggedRemoteFrames,
+  flushTaggedRemoteFrames,
+  remoteTargetCacheKey,
+  type createRemotePreloader,
+  type TaggedRemoteFrame,
+} from './agentHubPreload';
+import { createAgentHubWakeController } from './agentHubWake';
+import { createRafBatcher, type createTimerBag } from './ephemeralStores';
+import { isAppInBackground } from './notificationsBridge';
+import type { ActiveRemoteTarget } from './useAgentHubActions';
+
+export const WAKE_RESYNC_GATE_WINDOW_MS = 5_000;
+
+export interface AgentHubStreamSyncDeps {
+  endpointKey: string;
+  globalCursorRef: MutableRefObject<number>;
+  snapshotCursorRef: MutableRefObject<number>;
+  cursorRegressionRef: MutableRefObject<GatewayCursorRegressionState>;
+  activeTargetRef: MutableRefObject<ActiveRemoteTarget | null>;
+  activeEventsRef: MutableRefObject<RemoteEventEnvelope[]>;
+  activeEventsOwnerKeyRef: MutableRefObject<string | null>;
+  streamStateRef: MutableRefObject<'connected' | 'disconnected'>;
+  backoffAttemptRef: MutableRefObject<number>;
+  authGuardRef: MutableRefObject<AuthPauseGuard>;
+  rateLimitRef: MutableRefObject<RateLimitCooldownTracker>;
+  timersRef: MutableRefObject<ReturnType<typeof createTimerBag>>;
+  preloader: ReturnType<typeof createRemotePreloader>;
+  applyBindings: (updates: SnapshotBindingUpdate[], observedAtMs?: number) => void;
+  commitActiveEvents: (events: RemoteEventEnvelope[], ownerKey: string | null) => void;
+  hydrateRunnerHello: (runnerIds: readonly string[], force?: boolean, localOnly?: boolean) => void;
+  refreshSnapshot: (opts?: { silent?: boolean; forceHello?: boolean }) => Promise<void>;
+  refreshActiveHistory: (
+    forceFull?: boolean,
+    opts?: { background?: boolean; preferLocal?: boolean; reconcileGap?: boolean },
+  ) => Promise<void>;
+  setStreamState: Dispatch<SetStateAction<'connected' | 'disconnected'>>;
+  setOptimisticPrompts: Dispatch<SetStateAction<OptimisticRemotePrompt[]>>;
+  setGlobalApprovals: Dispatch<SetStateAction<Record<string, GlobalRemoteApproval>>>;
+  setGlobalQuestions: Dispatch<SetStateAction<Record<string, GlobalRemoteQuestion>>>;
+  now?: () => number;
+}
+
+export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => void {
+  const {
+    endpointKey,
+    globalCursorRef,
+    snapshotCursorRef,
+    cursorRegressionRef,
+    activeTargetRef,
+    activeEventsRef,
+    activeEventsOwnerKeyRef,
+    streamStateRef,
+    backoffAttemptRef,
+    authGuardRef,
+    rateLimitRef,
+    timersRef,
+    preloader,
+    applyBindings,
+    commitActiveEvents,
+    hydrateRunnerHello,
+    refreshSnapshot,
+    refreshActiveHistory,
+    setStreamState,
+    setOptimisticPrompts,
+    setGlobalApprovals,
+    setGlobalQuestions,
+  } = deps;
+  const now = deps.now ?? Date.now;
+  let disposed = false;
+  let wakeResyncWindowUntilMs = 0;
+
+  const frameBatcher = createRafBatcher<TaggedRemoteFrame>((batch) => {
+    if (disposed || batch.length === 0) return;
+    const target = activeTargetRef.current;
+    const next = flushTaggedRemoteFrames(
+      batch,
+      target,
+      activeEventsRef.current,
+      globalCursorRef.current,
+      activeEventsOwnerKeyRef.current,
+    );
+    if (next) commitActiveEvents(next, remoteTargetCacheKey(target));
+  });
+
+  const unsub = subscribeRemoteStream(
+    globalCursorRef.current,
+    (frame) => {
+      if (disposed) return;
+      if (frame.cursor > globalCursorRef.current) globalCursorRef.current = frame.cursor;
+      const receipt = frame.payload.receipt ? toCoreRemoteEvent(frame).payload.receipt : undefined;
+      if (receipt) setOptimisticPrompts((prev) => applyPromptReceipt(prev, frame.runner_id, receipt));
+      if (frame.cursor > 0 && frame.cursor <= snapshotCursorRef.current) return;
+      if (receipt?.result?.binding) {
+        applyBindings(
+          [{ runnerId: frame.runner_id, binding: receipt.result.binding, cursor: frame.cursor > 0 ? frame.cursor : undefined }],
+          now(),
+        );
+      }
+      if (receipt && isAcceptedReceiptForTarget(activeTargetRef.current, frame.runner_id, receipt)) {
+        void refreshActiveHistory(false, { background: true });
+      }
+      applyGlobalStreamFrameToInterventions(
+        frame,
+        setGlobalApprovals,
+        setGlobalQuestions,
+        () => triggerTactileFeedback('warning'),
+      );
+    },
+    (nextState) => {
+      if (disposed) return;
+      streamStateRef.current = nextState;
+      setStreamState((prev) => (prev === nextState ? prev : nextState));
+      if (nextState === 'connected') {
+        backoffAttemptRef.current = 0;
+      }
+    },
+    (meta?: StreamChangeMeta) => {
+      if (disposed || rateLimitRef.current.isCoolingDown(endpointKey)) return;
+      if (meta?.replayableReconnect === true && now() <= wakeResyncWindowUntilMs) return;
+      cursorRegressionRef.current.armed = true;
+      preloader.resync();
+      void refreshSnapshot({ silent: true, forceHello: true });
+      if (activeTargetRef.current) {
+        void refreshActiveHistory(false, { background: true, reconcileGap: true });
+      }
+    },
+    (bindingUpdates) => {
+      if (disposed) return;
+      applyBindings(bindingUpdates, now());
+      const affectedRunners = Array.from(new Set(bindingUpdates.map((u) => u.runnerId).filter(Boolean)));
+      if (affectedRunners.length > 0) {
+        timersRef.current.schedule(
+          `hello-bind:${affectedRunners.join(',')}`,
+          () => { void hydrateRunnerHello(affectedRunners, false); },
+          1_200,
+        );
+      }
+    },
+    (readyRunnerIds) => {
+      if (disposed) return;
+      timersRef.current.schedule(
+        `hello:${readyRunnerIds.join(',')}`,
+        () => { void hydrateRunnerHello(readyRunnerIds, false); },
+        150,
+      );
+    },
+    (rawFrames) => {
+      if (disposed) return;
+      preloader.accept(rawFrames);
+      const curTarget = activeTargetRef.current;
+      if (!curTarget) return;
+      const batch = parseDirectSseBatch(rawFrames, curTarget.runnerId, curTarget.hubSessionId);
+      if (!batch.relevant) return;
+      enqueueTaggedRemoteFrames(batch.events, curTarget, frameBatcher.push);
+      if (batch.events.some((event) => event.payload.event?.kind === 'turn/completed' && isRemoteFrameForSession(event, curTarget))) {
+        void refreshActiveHistory(false, { background: true, preferLocal: true, reconcileGap: batch.needsDetailReconcile });
+      } else if (batch.needsDetailReconcile) {
+        timersRef.current.schedule(
+          `reconcile:${curTarget.runnerId}::${curTarget.hubSessionId}`,
+          () => {
+            if (activeTargetRef.current === curTarget) {
+              void refreshActiveHistory(false, { background: true, reconcileGap: true });
+            }
+          },
+          120,
+        );
+      }
+    },
+    () => snapshotCursorRef.current,
+  );
+
+  const detachWake = createAgentHubWakeController({
+    isHidden: isAppInBackground,
+    now,
+    onWake: ({ staleThresholdMs }) => {
+      if (disposed || authGuardRef.current.isPaused() || rateLimitRef.current.isCoolingDown(endpointKey)) return;
+      wakeResyncWindowUntilMs = now() + WAKE_RESYNC_GATE_WINDOW_MS;
+      backoffAttemptRef.current = 0;
+      reviveRemoteStreams(staleThresholdMs);
+      preloader.resync();
+      void refreshSnapshot({ silent: true, forceHello: true });
+      if (activeTargetRef.current) {
+        void refreshActiveHistory(false, { background: true, reconcileGap: true });
+      }
+    },
+  }).attach();
+
+  return () => {
+    disposed = true;
+    frameBatcher.cancel();
+    detachWake();
+    unsub();
+  };
+}
