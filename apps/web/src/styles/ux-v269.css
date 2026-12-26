@@ -341,6 +341,40 @@
 
 .msg-more-meta + .msg-more-item { border-top: 1px solid var(--remote-line); }
 
+.msg-more-item-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.msg-more-chevron {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: var(--remote-muted);
+}
+
+.msg-more-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: 2px;
+  padding: 3px 0 2px 10px;
+  border-top: 1px solid var(--remote-line);
+  max-height: 180px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.msg-more-model-item {
+  font-size: 0.8125rem;
+  font-weight: 400;
+  min-block-size: 28px;
+  padding: 3px 8px;
+}
+
 .ah-activity-progressive-bar {
   display: flex;
   flex-wrap: wrap;

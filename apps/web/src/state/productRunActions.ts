@@ -46,16 +46,13 @@ import {
 import {
   reconcileDetachedRunDisconnect, resyncSessionSnapshotOnReplayGap,
 } from './productRunDisconnectReconciler';
+import {
+  useProductRunBranchActions,
+  type SendPromptOptions,
+} from './productRunBranchActions';
 
 export { tagCompiledPromptPreview };
-
-export interface SendPromptOptions {
-  queuedId?: string;
-  images?: WireImageAttachment[];
-  truncateBeforeEntryId?: string;
-  branchParentId?: string | null;
-  onAccepted?: () => void;
-}
+export type { SendPromptOptions };
 
 export interface SteerActiveRunOptions {
   queuedId?: string;
@@ -113,35 +110,6 @@ export interface ProductRunActionsDeps {
     (overrideText?: string, targetSessionId?: string, opts?: SendPromptOptions) => Promise<boolean>
   >;
   commandsRef?: MutableRefObject<ReadonlyArray<{ id: string; body: string }>>;
-}
-
-function dispatchPromptAndWaitForAcceptance(
-  sendPromptFn: ProductRunActionsDeps['sendPromptRef']['current'],
-  text: string,
-  sid: string,
-  opts: Omit<SendPromptOptions, 'onAccepted'>,
-): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    let settled = false;
-    const finish = (accepted: boolean) => {
-      if (settled) return;
-      settled = true;
-      resolve(accepted);
-    };
-    try {
-      Promise.resolve(
-        sendPromptFn(text, sid, {
-          ...opts,
-          onAccepted: () => finish(true),
-        }),
-      ).then(
-        (result) => finish(result === true),
-        () => finish(false),
-      );
-    } catch {
-      finish(false);
-    }
-  });
 }
 
 export function useProductRunActions(deps: ProductRunActionsDeps) {
@@ -379,7 +347,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     }
 
     const targetSession = sessionsRef.current.find((s) => s.sessionId === sid);
-    const runModelId = targetSession?.modelId || selectedModelId;
+    const runModelId = opts?.modelId?.trim() || targetSession?.modelId || selectedModelId;
     const runEffort = supportedReasoningEffort(targetSession?.effort ?? effortLevel, models.find(model => model.id === runModelId)?.supportedEfforts);
     const runAgentId = targetSession?.agentId || selectedAgentId || 'osmat';
     const runWsPath = targetSession?.workspacePath || selectedWorkspacePath || undefined;
@@ -407,7 +375,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       await streamProductRun({
         connectionMode, streamUrl: resolveHubApiUrl('/v1/runs/stream'), runId, sessionId: sid,
         prompt: fullPrompt, ...(useImages.length > 0 ? { images: useImages } : {}),
-        modelId: runModelId, agentId: runAgentId, workspacePath: runWsPath, strengthProfile: runProfile,
+        modelId: runModelId, ...(opts?.persistModel !== undefined ? { persistModel: opts.persistModel } : {}),
+        agentId: runAgentId, workspacePath: runWsPath, strengthProfile: runProfile,
         harnessMode: runHarness, permissionPolicy, executionPlane: runPlane, effort: runEffort,
         ...(!backendAlreadyTruncated && opts?.truncateBeforeEntryId ? { truncateBeforeEntryId: opts.truncateBeforeEntryId } : {}),
         ...(opts?.branchParentId !== undefined ? { branchParentId: opts.branchParentId } : {}),
@@ -711,76 +680,15 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     }
   }, [approvalSnapshotRef, pendingApproval, pendingApprovals, runEpochRef, setPendingApprovals, submittingApprovalIdsRef]);
 
-  const regenerateFromEntry = useCallback(async (assistantEntryId: string): Promise<boolean> => {
-    const sid = activeSessionIdRef.current;
-    if (!sid) return false;
-    if (streamingRunRef.current || startingRunRef.current) {
-      pushToast(getActiveStoreMessages().toastRunAlreadyActive);
-      return false;
-    }
-    const sess = sessionsRef.current.find((s) => s.sessionId === sid);
-    if (!sess) return false;
-    const branch = getSessionActiveBranchEntries(sess.entries, sess.activeLeafId);
-    const idx = branch.findIndex((e) => e.id === assistantEntryId);
-    if (idx === -1) return false;
-    let userEntry: SessionTreeEntry | null = null;
-    for (let i = idx; i >= 0; i -= 1) {
-      if (branch[i]?.kind === 'user') { userEntry = branch[i]!; break; }
-    }
-    if (!userEntry) return false;
-    const branchOpts = connectionMode === 'server-hub'
-      ? { branchParentId: userEntry.parentId ?? null }
-      : { truncateBeforeEntryId: userEntry.id };
-    return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, userEntry.content ?? '', sid, {
-      ...(userEntry.images && userEntry.images.length > 0 ? { images: userEntry.images } : {}),
-      ...branchOpts,
-    });
-  }, [activeSessionIdRef, connectionMode, pushToast, sendPromptRef, sessionsRef, startingRunRef, streamingRunRef]);
-
-  const editUserEntryAndRerun = useCallback(async (userEntryId: string, nextText: string): Promise<boolean> => {
-    const clean = nextText.trim();
-    const sid = activeSessionIdRef.current;
-    if (!clean || !sid) return false;
-    if (streamingRunRef.current || startingRunRef.current) {
-      pushToast(getActiveStoreMessages().toastRunAlreadyActive);
-      return false;
-    }
-    const sess = sessionsRef.current.find((s) => s.sessionId === sid);
-    const target = sess?.entries.find((e) => e.id === userEntryId && e.kind === 'user');
-    if (!target) return false;
-    const branchOpts = connectionMode === 'server-hub'
-      ? { branchParentId: target.parentId ?? null }
-      : { truncateBeforeEntryId: target.id };
-    return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, clean, sid, {
-      ...(target.images && target.images.length > 0 ? { images: target.images } : {}),
-      ...branchOpts,
-    });
-  }, [activeSessionIdRef, connectionMode, pushToast, sendPromptRef, sessionsRef, startingRunRef, streamingRunRef]);
-
-  const retryLastTurn = useCallback(async (): Promise<boolean> => {
-    const sid = activeSessionIdRef.current;
-    if (!sid) return false;
-    if (streamingRunRef.current || startingRunRef.current) {
-      pushToast(getActiveStoreMessages().toastRunAlreadyActive);
-      return false;
-    }
-    const sess = sessionsRef.current.find((s) => s.sessionId === sid);
-    if (!sess) return false;
-    const branch = getSessionActiveBranchEntries(sess.entries, sess.activeLeafId);
-    for (let i = branch.length - 1; i >= 0; i -= 1) {
-      const e = branch[i];
-      if (e?.kind === 'user') {
-        const branchOpts = connectionMode === 'server-hub'
-          ? { branchParentId: e.parentId ?? null }
-          : { truncateBeforeEntryId: e.id };
-        return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, e.content ?? '', sid, {
-          ...(e.images && e.images.length > 0 ? { images: e.images } : {}),
-          ...branchOpts,
-        });
-      }
-    }
-    return false;
-  }, [activeSessionIdRef, connectionMode, pushToast, sendPromptRef, sessionsRef, startingRunRef, streamingRunRef]);
+  const { regenerateFromEntry, editUserEntryAndRerun, retryLastTurn } = useProductRunBranchActions({
+    connectionMode,
+    activeSessionIdRef,
+    sessionsRef,
+    streamingRunRef,
+    startingRunRef,
+    sendPromptRef,
+    pushToast,
+  });
 
   return {
     liveEntriesRef,

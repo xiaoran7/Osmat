@@ -263,6 +263,8 @@ export interface OsmatProductStore {
       images?: WireImageAttachment[];
       truncateBeforeEntryId?: string;
       branchParentId?: string | null;
+      modelId?: string;
+      persistModel?: boolean;
       onAccepted?: () => void;
     },
   ) => Promise<boolean>;
@@ -279,7 +281,7 @@ export interface OsmatProductStore {
   pendingApprovals: PendingRuntimeApproval[];
   resolvePendingApproval: (approved: boolean, allowInSession?: boolean, targetApprovalId?: string) => Promise<void>;
   retryLastTurn?: () => Promise<boolean>;
-  regenerateFromEntry?: (assistantEntryId: string) => Promise<boolean>;
+  regenerateFromEntry?: (assistantEntryId: string, opts?: { modelId?: string }) => Promise<boolean>;
   editUserEntryAndRerun?: (userEntryId: string, nextText: string) => Promise<boolean>;
 
   // Checkpoints
