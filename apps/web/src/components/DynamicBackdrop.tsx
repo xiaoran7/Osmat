@@ -55,7 +55,7 @@ export const DynamicBackdrop = memo(function DynamicBackdrop({
 
   useEffect(() => {
     setFailedMediaSrc('');
-  }, [mediaSrc]);
+  }, [mediaSrc, background.mediaRevision]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;

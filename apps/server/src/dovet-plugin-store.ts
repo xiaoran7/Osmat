@@ -28,7 +28,7 @@ import {
 import { maskSecretKey } from './product-store.js';
 import { extractNormalizedOrigin, stripCredentialCrLf } from './product-store-helpers.js';
 import { readJsonFileSafe, writeAtomicUtf8Sync } from './product-store-io.js';
-import { hasSameUrlOrigin } from './routes-v2.js';
+import { hasSameUrlOrigin, isMaskedApiKeyPlaceholder } from './routes-v2.js';
 
 type StoredDovetPluginConfig = DovetPluginConfig & {
   credentialOrigin: string;
@@ -306,7 +306,13 @@ export class DovetPluginStore {
     const originChanged = prevOrigin !== nextOrigin;
     const credOriginMismatch = Boolean(this.config.authCode && this.config.credentialOrigin !== nextOrigin);
     const clearStaleAuth = originChanged || credOriginMismatch;
-    const cleanPatchAuth = typeof patch.authCode === 'string' ? stripCredentialCrLf(patch.authCode) : '';
+    const prevEffectiveAuth = this.resolveEffectiveConnection().authCode;
+    const rawPatchAuth = typeof patch.authCode === 'string' ? stripCredentialCrLf(patch.authCode) : '';
+    const isMaskedPatchAuth =
+      Boolean(rawPatchAuth) &&
+      (isMaskedApiKeyPlaceholder(rawPatchAuth, maskSecretKey(this.config.authCode)) ||
+        isMaskedApiKeyPlaceholder(rawPatchAuth, maskSecretKey(prevEffectiveAuth)));
+    const cleanPatchAuth = isMaskedPatchAuth ? '' : rawPatchAuth;
 
     let nextAuthCode = this.config.authCode;
     if (patch.clearAuthCode === true) {
