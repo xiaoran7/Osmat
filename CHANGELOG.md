@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 端原生 AgentHub SSE 保活流代次围栏、强制门户能力恢复与网络切换在途 `GET` 套接字中止问题（`NativeAgentHubStreamPolicy.kt`、`NativeAgentHubKeepAliveStream.kt`、`OsmatKeepAliveService.kt`、`AgentHubHttpCancelSupport.kt`、`AgentHubGatewayClient.kt`、`LoopbackControlServer.kt`、`LoopbackV2Routes.kt`）：将非 2xx 与非 SSE 响应的 `sessionGeneration` 围栏判定下沉至 `NativeAgentHubStreamPolicy.applyFencedNon2xxDirective`/`applyFencedInvalidSse`，并在 `activeConnection` 赋值前校验代次，丢弃陈旧账号的 401/403/3xx/400/429/HTML 响应而不污染新账号的 `authPaused`、`redirectPaused`、环形游标或退避周期（保留严格 401/403 不绕过语义）；在 `OsmatKeepAliveService.registerNetworkRecoveryCallback` 覆写 `onCapabilitiesChanged`，通过纯函数 `evaluateNetworkCapabilityTransition` 仅在 `NET_CAPABILITY_VALIDATED`（`false -> true`）或 `NET_CAPABILITY_CAPTIVE_PORTAL`（`true -> false`）时触发 `notifyNetworkAvailability(available = true, networkChanged = true)` 解除 `redirectPaused` 并忽略无关信号强度抖动；在 `AgentHubGatewayClient` 引入仅跟踪幂等 `GET` 的活跃连接注册表与 `accountGeneration` 原子代次，新增 `invalidateActiveTransport(accountSwitch)` 供网络切换、服务关闭、登录、登出与 `/v1/config` 切换统一断开 SSE 与在途 `GET` 套接字并立即以 `CLIENT_ABORTED` 唤醒合并等待的 `inFlightGets`（严禁登记 `POST`/`PUT`/`DELETE` 写入请求，`duplicateWriteCount = 0`），同时按 `accountGeneration` 围栏 `onFcmSyncStateChanged` 防止旧账号迟到响应串台，新增本地双模拟端点 JVM 回归测试 `AgentHubTransportFencingAndRecoveryTest.kt`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

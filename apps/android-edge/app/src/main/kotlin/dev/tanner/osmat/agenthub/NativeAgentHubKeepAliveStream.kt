@@ -6,7 +6,6 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.HttpURLConnection
-import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.LinkedBlockingQueue
@@ -178,16 +177,16 @@ class NativeAgentHubKeepAliveStream(
      * and disconnects all attached loopback WebView streams so they reconnect with fresh state.
      */
     fun refreshConnection(clearBuffer: Boolean = false) {
-        authPaused.set(false)
-        redirectPaused.set(false)
-        if (clearBuffer) {
-            upstreamConnected.set(false)
-            synchronized(ringLock) {
+        if (clearBuffer) upstreamConnected.set(false)
+        synchronized(ringLock) {
+            authPaused.set(false)
+            redirectPaused.set(false)
+            if (clearBuffer) {
                 clearRingAndCursorsLocked()
                 sessionGeneration.incrementAndGet()
             }
-            disconnectClients()
         }
+        if (clearBuffer) disconnectClients()
         if (running.get() && networkAvailable.get()) {
             initialConnectPending.set(true)
         }
@@ -208,14 +207,10 @@ class NativeAgentHubKeepAliveStream(
             signalConnectWaiters()
             return
         }
-        if (!prev) {
-            redirectPaused.set(false)
+        if (!prev || forceRefresh) {
+            synchronized(ringLock) { redirectPaused.set(false) }
             if (running.get() && !authPaused.get()) initialConnectPending.set(true)
-            signalWake()
-        } else if (forceRefresh) {
-            redirectPaused.set(false)
-            if (running.get() && !authPaused.get()) initialConnectPending.set(true)
-            interruptUpstream()
+            if (!prev) signalWake() else interruptUpstream()
         }
     }
 
@@ -345,25 +340,15 @@ class NativeAgentHubKeepAliveStream(
                 return false
             }
 
-            val headerBytes = NativeAgentHubStreamPolicy.buildLoopbackSseResponseHeader(
+            var lastSentSeq = NativeAgentHubStreamPolicy.writeLoopbackSseSnapshot(
+                clientOutput = clientOutput,
                 replayEpoch = snapshot.replayEpoch,
                 loopbackHost = loopbackHost,
                 boundPort = boundPort,
+                events = snapshot.events,
+                afterCursor = afterCursor,
+                currentCursor = snapshot.currentCursor,
             )
-            clientOutput.write(headerBytes)
-
-            var lastSentSeq = 0L
-            for (evt in snapshot.events) {
-                clientOutput.write(evt.wireBytes)
-                if (evt.localSeq > lastSentSeq) lastSentSeq = evt.localSeq
-            }
-            if (snapshot.events.isEmpty() && afterCursor.isNullOrBlank()) {
-                val cur = snapshot.currentCursor
-                if (!cur.isNullOrBlank() && cur.toLongOrNull() != null) {
-                    clientOutput.write(": cursor $cur\n\n".toByteArray(StandardCharsets.UTF_8))
-                }
-            }
-            clientOutput.flush()
 
             val myGen = snapshot.generation
             while (running.get() && sessionGeneration.get() == myGen && !pending.isOverflowed) {
@@ -481,29 +466,18 @@ class NativeAgentHubKeepAliveStream(
                     lastNumericCursor = cursorVal
                 }
             }
-            if (wireBytes.size > maxSingleFrameBytes) {
-                // Frame exceeds single-frame cache limit: do not retain in ring; mark gap so
-                // reconnecting clients with older cursors fall back to upstream instead of dropping it.
-                clearRingOnlyLocked()
-                ringEvicted = true
-            } else {
-                while (
-                    ring.isNotEmpty() &&
-                    (ring.size >= maxRingCapacity || ringTotalBytes + wireBytes.size > maxRingBytes)
-                ) {
-                    val evicted = ring.removeFirst()
-                    ringTotalBytes = (ringTotalBytes - evicted.wireBytes.size).coerceAtLeast(0)
-                    ringEvicted = true
-                }
-                if (wireBytes.size <= maxRingBytes && maxRingCapacity > 0) {
-                    ring.addLast(created)
-                    ringTotalBytes += wireBytes.size
-                    oldestRetainedCursor = ring.firstOrNull { it.cursorValue != null }?.cursorValue
-                } else {
-                    clearRingOnlyLocked()
-                    ringEvicted = true
-                }
-            }
+            val (nextBytes, nextEvicted, nextOldest) = NativeAgentHubStreamPolicy.appendToRingBuffer(
+                ring = ring,
+                created = created,
+                currentTotalBytes = ringTotalBytes,
+                currentlyEvicted = ringEvicted,
+                maxRingCapacity = maxRingCapacity,
+                maxRingBytes = maxRingBytes,
+                maxSingleFrameBytes = maxSingleFrameBytes,
+            )
+            ringTotalBytes = nextBytes
+            ringEvicted = nextEvicted
+            oldestRetainedCursor = nextOldest
             created
         }
         if (sessionGeneration.get() != expectedGeneration) return false
@@ -557,66 +531,54 @@ class NativeAgentHubKeepAliveStream(
             var connectedAtMs = 0L
             upstreamConnecting.set(true)
             try {
-                conn = (URI(targetUrl).toURL().openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    instanceFollowRedirects = false
-                    connectTimeout = CONNECT_TIMEOUT_MS
-                    readTimeout = AgentHubGatewayClient.SSE_READ_TIMEOUT_MS
-                    setRequestProperty("Accept", "text/event-stream")
-                    setRequestProperty("Accept-Encoding", "identity")
-                    setRequestProperty("Cache-Control", "no-cache")
-                    if (!sentCursor.isNullOrBlank()) {
-                        setRequestProperty("Last-Event-ID", sentCursor)
-                    }
-                    agentHubClient.attachCredentials(this, validated.isHttps, cfg)
+                conn = NativeAgentHubStreamPolicy.openUpstreamSseConnection(
+                    targetUrl = targetUrl,
+                    connectTimeoutMs = CONNECT_TIMEOUT_MS,
+                    readTimeoutMs = AgentHubGatewayClient.SSE_READ_TIMEOUT_MS,
+                    sentCursor = sentCursor,
+                ) { c -> agentHubClient.attachCredentials(c, validated.isHttps, cfg) }
+                if (!assignActiveConnectionIfCurrent(conn, loopGeneration)) {
+                    backoffMs = backoffPolicy.initialBackoffMs
+                    continue
                 }
-                activeConnection = conn
                 val code = LoopbackHttpSupport.readResponseCodeSafely(conn)
                 if (code < 100) {
                     throw java.io.IOException("Upstream closed before HTTP status (code=$code)")
                 }
                 if (code !in 200..299) {
                     val retryAfterHeader = runCatching { conn.getHeaderField("Retry-After") }.getOrNull()
-                    resetFailedConnectState(conn)
+                    resetFailedConnectState(conn, loopGeneration)
                     transientFailedRetries = 0
                     val maxRetryAfterMs = backoffPolicy.maxBackoffMs(screenInteractive.get())
-                    when (val directive = NativeAgentHubStreamPolicy.classifyNon2xx(code, retryAfterHeader, maxRetryAfterMs = maxRetryAfterMs)) {
-                        UpstreamHttpDirective.PauseAuth -> {
-                            authPaused.set(true)
-                            bumpGenerationAndDisconnectClients()
-                            signalConnectWaiters()
+                    val result = NativeAgentHubStreamPolicy.applyFencedNon2xxDirective(
+                        code = code,
+                        retryAfterHeader = retryAfterHeader,
+                        maxRetryAfterMs = maxRetryAfterMs,
+                        hadCursorOrEpoch = hadCursorOrEpoch,
+                        isCurrentGeneration = { sessionGeneration.get() == loopGeneration },
+                        withStateLock = { block -> synchronized(ringLock) { block() } },
+                        onPauseAuth = { authPaused.set(true) },
+                        onPauseRedirect = { redirectPaused.set(true) },
+                        onClearRingAndCursors = { clearRingAndCursorsLocked() },
+                        onBumpGenerationLocked = { sessionGeneration.incrementAndGet() },
+                        onDisconnectClients = { disconnectClients() },
+                        onSignalConnectWaiters = { signalConnectWaiters() },
+                    )
+                    when (result.action) {
+                        Non2xxLoopAction.STALE_DISCARDED -> {
+                            backoffMs = backoffPolicy.initialBackoffMs
                             continue
                         }
-                        UpstreamHttpDirective.PauseRedirect -> {
-                            redirectPaused.set(true)
-                            bumpGenerationAndDisconnectClients()
-                            signalConnectWaiters()
-                            continue
-                        }
-                        UpstreamHttpDirective.ResetCursorAndRetry -> {
-                            synchronized(ringLock) { clearRingAndCursorsLocked() }
-                            bumpGenerationAndDisconnectClients()
-                            signalConnectWaiters()
+                        Non2xxLoopAction.PAUSED -> continue
+                        Non2xxLoopAction.RETRY_IMMEDIATE -> {
                             if (!running.get()) break
-                            if (hadCursorOrEpoch) {
-                                reconnectCount.incrementAndGet()
-                                backoffMs = backoffPolicy.initialBackoffMs
-                                continue
-                            }
-                            backoffMs = recordAndWaitBackoff(backoffMs, null, seqBefore)
+                            reconnectCount.incrementAndGet()
+                            backoffMs = backoffPolicy.initialBackoffMs
                             continue
                         }
-                        is UpstreamHttpDirective.DisconnectAndBackoff -> {
-                            bumpGenerationAndDisconnectClients()
-                            signalConnectWaiters()
+                        Non2xxLoopAction.BACKOFF_WAIT -> {
                             if (!running.get()) break
-                            backoffMs = recordAndWaitBackoff(backoffMs, directive.retryAfterMs, seqBefore)
-                            continue
-                        }
-                        UpstreamHttpDirective.BackoffOnly -> {
-                            signalConnectWaiters()
-                            if (!running.get()) break
-                            backoffMs = recordAndWaitBackoff(backoffMs, null, seqBefore)
+                            backoffMs = recordAndWaitBackoff(backoffMs, result.retryAfterMs, seqBefore)
                             continue
                         }
                     }
@@ -624,10 +586,19 @@ class NativeAgentHubKeepAliveStream(
 
                 val invalidSseErr = AgentHubResponseValidator.validateSseContentTypeErrorJson(conn.contentType)
                 if (invalidSseErr != null) {
-                    resetFailedConnectState(conn)
+                    resetFailedConnectState(conn, loopGeneration)
                     transientFailedRetries = 0
-                    bumpGenerationAndDisconnectClients()
-                    signalConnectWaiters()
+                    val applied = NativeAgentHubStreamPolicy.applyFencedInvalidSse(
+                        isCurrentGeneration = { sessionGeneration.get() == loopGeneration },
+                        withStateLock = { block -> synchronized(ringLock) { block() } },
+                        onBumpGenerationLocked = { sessionGeneration.incrementAndGet() },
+                        onDisconnectClients = { disconnectClients() },
+                        onSignalConnectWaiters = { signalConnectWaiters() },
+                    )
+                    if (!applied) {
+                        backoffMs = backoffPolicy.initialBackoffMs
+                        continue
+                    }
                     if (!running.get()) break
                     backoffMs = recordAndWaitBackoff(backoffMs, null, seqBefore)
                     continue
@@ -702,20 +673,25 @@ class NativeAgentHubKeepAliveStream(
             } catch (_: Exception) {
                 // Socket timeout, network switch, or refresh interruption -> reconnect cleanly
             } finally {
-                if (connectedAtMs > 0L && running.get() && networkAvailable.get() && !isPaused() &&
-                    sessionGeneration.get() == loopGeneration
-                ) {
+                val stillCurrent = sessionGeneration.get() == loopGeneration
+                if (connectedAtMs > 0L && running.get() && networkAvailable.get() && !isPaused() && stillCurrent) {
                     transientDisconnectedSinceNanos = System.nanoTime()
                 }
-                upstreamConnected.set(false)
+                if (stillCurrent || !running.get() || !networkAvailable.get()) {
+                    upstreamConnected.set(false)
+                    initialConnectPending.set(false)
+                }
                 upstreamConnecting.set(false)
-                initialConnectPending.set(false)
-                activeConnection = null
+                if (activeConnection === conn) activeConnection = null
                 runCatching { conn?.disconnect() }
                 signalConnectWaiters()
             }
 
             if (!running.get()) break
+            if (sessionGeneration.get() != loopGeneration) {
+                backoffMs = backoffPolicy.initialBackoffMs
+                continue
+            }
             reconnectCount.incrementAndGet()
             if (networkAvailable.get() && !isPaused()) {
                 val nowNanos = System.nanoTime()
@@ -755,13 +731,30 @@ class NativeAgentHubKeepAliveStream(
         }
     }
 
-    private fun resetFailedConnectState(conn: HttpURLConnection) {
-        upstreamConnected.set(false)
+    private fun assignActiveConnectionIfCurrent(conn: HttpURLConnection, expectedGeneration: Long): Boolean {
+        if (!running.get() || sessionGeneration.get() != expectedGeneration) {
+            runCatching { conn.disconnect() }
+            return false
+        }
+        activeConnection = conn
+        if (!running.get() || sessionGeneration.get() != expectedGeneration) {
+            if (activeConnection === conn) activeConnection = null
+            runCatching { conn.disconnect() }
+            return false
+        }
+        return true
+    }
+
+    private fun resetFailedConnectState(conn: HttpURLConnection, expectedGeneration: Long) {
+        val stillCurrent = sessionGeneration.get() == expectedGeneration
+        if (stillCurrent || !running.get() || !networkAvailable.get()) {
+            upstreamConnected.set(false)
+            initialConnectPending.set(false)
+            transientDisconnectedSinceNanos = null
+        }
         upstreamConnecting.set(false)
-        initialConnectPending.set(false)
         runCatching { conn.disconnect() }
-        activeConnection = null
-        transientDisconnectedSinceNanos = null
+        if (activeConnection === conn) activeConnection = null
     }
 
     private fun recordAndWaitBackoff(currentBackoffMs: Long, retryAfterMs: Long?, seqBefore: Long): Long {
