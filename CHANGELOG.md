@@ -35,6 +35,9 @@
   - **Android 端与桌面端（#592、#594、#597、#623、#626、#627、#629、#630、#633、#645、#653、#658、#664、#667）**：新增 GitHub Issue 模板与 CI 桌面端路径过滤；Windows 自启路径归一化、电源唤醒 `osmat:power-resumed` 离线门控与 URL 脱敏/可空核数；Android 端 SSE 陈旧游标重置、FCM `error` 类型归一化、切号清理 `ah:` 通知、Termux 二阶段 `.lock` 就绪门控、听写冲洗看门狗、PATCH 404 与已删会话过滤、Kotlin Magpie 只读对等解析、可选保活息屏退避与共享 `AtomicFileSupport.quarantineCorruptFile`。
   - **Web 端状态、交互与样式（#595、#602、#607、#609、#614、#619、#620、#621、#624、#625、#631、#632、#634、#636、#637、#640、#641、#642、#647、#650、#657、#660、#661、#666、#668、#670）**：抽离 `useHostTelemetry`、`useAbortableProbe`、`productBootstrapConn`、`productRunDisconnectReconciler` 与 `productSseReplayRecovery`；修复 `sendPrompt` 断连对账、Android HTTP 410 `replay_gap` 恢复、冷启动 SWR 预热、`/hello` 游标围栏与尾随重试守卫、多级子代理树展开、无回合快照角色守卫、远端草稿作用域与 LRU、乐观重试锁与原子替换、运行态暂停防抖提示词预览；新增运行错误分类与行内恢复操作、输入框服务商配置切换条、统一原生与远端 `MessageActionRow` 与行内时间戳；完善抽屉遮罩标题栏命中抑制、`Alt+1/2/3` 与快捷键弹窗无障碍、扩展 IME 组合输入守卫、远控流中止与横屏卸载收尾、以及 reduced-motion/自定义背景/`--osmat-css-zoom`/浅色超玻璃对比度样式修复。
 
+### Changed
+- 修复多设备硬件遥测解析校验、离线本机状态误报、缓存错误前台恢复及 Windows 诊断面板折叠生命周期（`remoteDesktopClient.ts`、`useHostTelemetry.ts`、`DeviceDetailSheet.tsx`、`contextHostTelemetryHelpers.ts`、`RemoteDesktopOverlayHost.tsx`、`DevicesAndNodesPage.tsx`、`WindowsLiveDriverCard.tsx`）：在 `sanitizeDeviceSystemSnapshot` 解析边界校验 `power` 字段（`source` 限定 `'ac'|'battery'|'unknown'`、`batteryPct` 走 `optPct`、`charging` 归一为 `boolean | null`）；移除 `formatPowerLabel`/`formatActivityLabel`/`formatCompactPower`/`formatCompactActivity` 中缺失电量显示 `undefined%` 与 `idleSeconds` 为空伪造 `Idle 5m` 的兜底逻辑；在 `buildHostTelemetryTargets` 与 `resolveLiveDeviceDetailTarget` 中如实透传 `matchedLocalRunner.online`（保留 `targetIsLocalHost` 本机探测能力）；调整 `useHostTelemetry` 的 `handleResume` 在存在缓存快照且处于 `errorMsg` 时切回前台/恢复联网即自动重试；将 `winDisclosureOpen` 透传至 `WindowsLiveDriverCard` 在折叠时递增强制代次并中止在途 `/v1/desktop/*` 探测，同时对截图回执 `outputPath` 仅展示脱敏文件名并补充回归测试 `apps/web/test/telemetry-sanitization-and-lifecycles.test.ts`。
+
 ## [2.11.1] - 2026-12-25
 
 - 网关流中止的服务端测试改为等待连接关闭，不再依赖固定 80ms。
