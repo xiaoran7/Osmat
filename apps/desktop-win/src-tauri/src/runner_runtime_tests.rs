@@ -2,6 +2,7 @@
 // Unit tests for `runner_runtime` lifecycle guards and loopback probe wrapper.
 
 use super::*;
+use osmat_runner::{save_runner_prefs_to, try_clear_stop_on_auto_start};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 
