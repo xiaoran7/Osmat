@@ -47,6 +47,7 @@ import {
   executeProgressiveToolSearch,
   gateAndActivateToolCall,
   initializeLoopToolSurface,
+  settleAbortedToolCall,
 } from './agent-loop-tool-surface.js';
 import {
   consumePrefetchedToolEntry,
@@ -603,7 +604,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       const call = turnRes.toolCalls[callIdx]!;
 
       const prefetch = {
-        callIdx, toolCalls: turnRes.toolCalls, toolSchemaMap, deferredToolPool, decision, permissionPolicy, sessionAllowedTools,
+        callIdx, toolCalls: turnRes.toolCalls, toolSchemaMap, deferredToolPool, decision, permissionPolicy,
+        autoApprove: options.autoApprove, sessionAllowedTools,
         lastCallName, lastCallSig, lastCallInput, consecutiveRepeats, signal: batchAbort.signal,
       };
       planConcurrentReadonlyPrefetch({
@@ -671,7 +673,13 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
           recordModified, recordGuard, checkpoints, appendEntry,
         });
         pauseForApproval = sub.pauseForApproval;
-        if (signal?.aborted) break;
+        if (signal?.aborted) {
+          settleAbortedToolCall({
+            call, content: sub.outcome.content, diffStat: sub.outcome.diffStat,
+            emitToolExchange, emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
+          });
+          break;
+        }
         const st = pauseForApproval ? 'blocked' : sub.outcome.ok ? 'completed' : 'failed';
         emitToolExchange(call, st, sub.outcome.content, !sub.outcome.ok, sub.outcome.diffStat);
         emitToolEnd(turn, call, st, !sub.outcome.ok, sub.outcome.content, toolStartMs);

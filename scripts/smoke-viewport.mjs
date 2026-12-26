@@ -136,21 +136,25 @@ class CdpClient {
 }
 
 async function launchChromeCdp(browserBin, profileDir) {
+  const chromeArgs = [
+    '--headless=new',
+    '--disable-gpu',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-background-networking',
+    '--disable-extensions',
+    '--disable-sync',
+    '--mute-audio',
+    ...(process.platform === 'linux' && Boolean(process.env.CI)
+      ? ['--no-sandbox', '--disable-dev-shm-usage']
+      : []),
+    `--user-data-dir=${profileDir}`,
+    '--remote-debugging-port=0',
+    'about:blank',
+  ];
   const child = spawn(
     browserBin,
-    [
-      '--headless=new',
-      '--disable-gpu',
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-background-networking',
-      '--disable-extensions',
-      '--disable-sync',
-      '--mute-audio',
-      `--user-data-dir=${profileDir}`,
-      '--remote-debugging-port=0',
-      'about:blank',
-    ],
+    chromeArgs,
     { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
   );
 
@@ -361,9 +365,14 @@ async function runScenario(cdp, baseUrl, spec, failures) {
       await wait();
       const modes = document.querySelectorAll('[data-composer-popover="permission"] .composer-tier-option');
       const selected = Array.from(modes).filter(mode => mode.getAttribute('aria-pressed') === 'true');
-      const permissionsOk = modes.length === 2 && selected.length === 1 && selected[0].dataset.permission === 'bypassPermissions';
-      permission.click();
+      const autoModeBtn = document.querySelector('[data-composer-popover="permission"] [data-permission="auto"]');
+      autoModeBtn?.click();
       await wait();
+      const categoryToggles = document.querySelectorAll('[data-composer-popover="permission"] [data-auto-approve-toggle]');
+      const bypassModeBtn = document.querySelector('[data-composer-popover="permission"] [data-permission="bypassPermissions"]');
+      bypassModeBtn?.click();
+      await wait();
+      const permissionsOk = modes.length === 3 && selected.length === 1 && selected[0].dataset.permission === 'bypassPermissions' && categoryToggles.length === 5;
       const input = form.querySelector(mobile ? 'input[accept="image/*"]' : 'input[type=file]');
       const canvas = document.createElement('canvas');
       canvas.width = canvas.height = 32;

@@ -101,9 +101,13 @@ export function isTerminalExecutionState(state: string | undefined): boolean {
   return TERMINAL_EXECUTION_STATE_RE.test((state ?? '').trim());
 }
 
+export function sameProviderSessionId(a: string | null | undefined, b: string | null | undefined): boolean {
+  return (a?.trim().toLowerCase() ?? '') === (b?.trim().toLowerCase() ?? '');
+}
+
 export function preserveFinishedCodexTurn(previous: RemoteSessionInfo | undefined, incoming: RemoteSessionInfo) {
   if (!previous || !previous.controlConnected || !incoming.controlConnected ||
-      previous.hostGeneration !== incoming.hostGeneration || previous.providerSessionId !== incoming.providerSessionId ||
+      previous.hostGeneration !== incoming.hostGeneration || !sameProviderSessionId(previous.providerSessionId, incoming.providerSessionId) ||
       (previous.currentTurnId ?? null) !== null || (incoming.currentTurnId ?? null) !== null ||
       !isTerminalExecutionState(previous.executionState) || !isLiveRunningExecutionState(incoming.executionState)) return incoming;
   return { ...incoming, executionState: previous.executionState, bindingStateAtMs: previous.bindingStateAtMs };

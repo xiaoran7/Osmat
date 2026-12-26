@@ -127,6 +127,12 @@
   gap: 8px;
   min-width: 0;
   flex: 1;
+}
+.welcome-urgent-inline-copy > svg {
+  flex-shrink: 0;
+}
+.welcome-urgent-inline-copy > span {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -430,4 +436,143 @@
 
 @media (max-width: 700px) {
   .remote-scroll-area.is-welcome-centered { padding-bottom: 4dvh; }
+}
+
+/* Composer Permission Badge, Auto-Approve Matrix & Session Allowed-Tool Chips */
+.composer-perm-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--remote-hover);
+  color: var(--remote-secondary);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  line-height: 1.3;
+}
+@container composer-options (max-width: 19em) {
+  .composer-tool-btn.is-permission .composer-perm-badge { display: none; }
+}
+.composer-auto-approve-section {
+  border-top: 1px solid var(--remote-line);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.composer-auto-approve-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.composer-auto-approve-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 36px;
+  padding: 4px 8px;
+  border-radius: 10px;
+}
+.composer-auto-approve-row:hover {
+  background: var(--remote-hover);
+}
+.composer-auto-approve-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.composer-auto-approve-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--remote-secondary);
+  flex: none;
+}
+.composer-auto-approve-label {
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--remote-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer-auto-approve-switch {
+  position: relative;
+  flex: none;
+  width: 34px;
+  height: 20px;
+  padding: 2px;
+  border: 1px solid var(--remote-line);
+  border-radius: 999px;
+  background: var(--cds-surface-0);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+.composer-auto-approve-switch.is-on {
+  background: var(--cds-clay);
+  border-color: var(--cds-clay);
+}
+.composer-auto-approve-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--remote-secondary);
+  transition: transform 0.16s ease, background-color 0.16s ease;
+}
+.composer-auto-approve-switch.is-on .composer-auto-approve-thumb {
+  transform: translateX(14px);
+  background: var(--cds-on-accent, #ffffff);
+}
+.session-allowed-tools-bar {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.session-allowed-tools-content {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.session-allowed-tools-chips {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.session-allowed-tool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--remote-line);
+  background: var(--cds-surface-0);
+  font-size: 0.75rem;
+  color: var(--cds-clay-ink);
+}
+.session-allowed-tool-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--remote-secondary);
+  cursor: pointer;
+}
+.session-allowed-tool-remove:hover {
+  background: var(--remote-hover);
+  color: var(--remote-ink);
 }

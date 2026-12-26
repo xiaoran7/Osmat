@@ -60,6 +60,45 @@ export interface WireImageAttachment {
 
 export type PermissionPolicy = 'auto' | 'full' | 'strict';
 
+export type AutoApproveCategory =
+  | 'readOnlyFiles'
+  | 'workspaceEdits'
+  | 'safeShellCommands'
+  | 'webAccess'
+  | 'mcpTools';
+
+export interface AutoApproveSettings {
+  readOnlyFiles: boolean;
+  workspaceEdits: boolean;
+  safeShellCommands: boolean;
+  webAccess: boolean;
+  mcpTools: boolean;
+}
+
+export const DEFAULT_AUTO_APPROVE_SETTINGS: Readonly<AutoApproveSettings> = {
+  readOnlyFiles: true,
+  workspaceEdits: true,
+  safeShellCommands: true,
+  webAccess: true,
+  mcpTools: true,
+};
+
+export function normalizeAutoApproveSettings(
+  raw: unknown,
+  fallback: Readonly<AutoApproveSettings> = DEFAULT_AUTO_APPROVE_SETTINGS,
+): AutoApproveSettings {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
+  return {
+    readOnlyFiles: typeof src.readOnlyFiles === 'boolean' ? src.readOnlyFiles : fallback.readOnlyFiles,
+    workspaceEdits: typeof src.workspaceEdits === 'boolean' ? src.workspaceEdits : fallback.workspaceEdits,
+    safeShellCommands: typeof src.safeShellCommands === 'boolean' ? src.safeShellCommands : fallback.safeShellCommands,
+    webAccess: typeof src.webAccess === 'boolean' ? src.webAccess : fallback.webAccess,
+    mcpTools: typeof src.mcpTools === 'boolean' ? src.mcpTools : fallback.mcpTools,
+  };
+}
+
 export interface ToolApprovalRequest {
   toolCallId: string;
   toolName: string;
@@ -328,6 +367,7 @@ export interface LiveAgentLoopOptions extends ExtendedHostToolHandlers {
   maxTurns?: number;
   priorEntries?: SessionTreeEntry[];
   permissionPolicy?: PermissionPolicy;
+  autoApprove?: AutoApproveSettings;
   subagentDepth?: number;
   readonlySubagent?: boolean;
   /** Limits the run to these tools; everything else is neither offered nor executed. */
