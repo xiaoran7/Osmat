@@ -11,6 +11,7 @@ import { buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';
 import { getAgentBrandMeta, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { humanizeToolStatusLabel } from '../lib/liveTurnProgress';
 import { reconnectLabel } from '../lib/remoteTurnRetry';
+import { runRemoteSessionExport, type SessionExportAction } from '../lib/sessionExport';
 import { bindHeaderScrolledHost } from '../state/ephemeralStores';
 import { approvalAttemptKey, questionAttemptKey } from '../state/agentHubFsm';
 import { getNativeApprovalsList, selectPrimaryNativeApproval } from '../state/nativeApprovalStore';
@@ -29,7 +30,6 @@ import { DesktopWindowControls } from './DesktopWindowControls';
 import {
   IconArrowLeft,
   IconDovet,
-  IconDownload,
   IconLayers,
   IconMagpie,
   IconMenu,
@@ -42,6 +42,7 @@ import {
 } from './Icons';
 import { useRealElapsedLabel, useStabilizedStatusLabel } from './LiveTurnProgress';
 import { resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
+import { SessionExportMenu } from './SessionExportMenu';
 
 export interface OsmatRemoteHeaderProps {
   store: OsmatProductStore;
@@ -185,6 +186,34 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
     ? (buildRunnerDeviceLabelMap(agentHub?.runners ?? [], isEn, agentHub?.verifiedLocalRunnerId).get(remoteSession.runnerId) || remoteSession.runnerId)
     : '';
   const showHeaderNewChat = isMobile || store.sidebarCollapsed;
+
+  const handleHeaderExport = (action: SessionExportAction) => {
+    if (activeSession) {
+      if (store.exportSession) {
+        void store.exportSession(activeSession.sessionId, action);
+      } else if (action === 'markdown') {
+        void store.exportSessionMarkdown(activeSession.sessionId);
+      }
+      return;
+    }
+    if (remoteSession && agentHub) {
+      const runner = agentHub.runners.find((r) => r.id === remoteSession.runnerId);
+      void runRemoteSessionExport(action, {
+        session: remoteSession,
+        runnerId: remoteSession.runnerId,
+        runnerOnline: Boolean(runner?.online ?? remoteSession.online),
+        runners: agentHub.runners,
+        sessions: agentHub.sessions,
+        verifiedLocalRunnerId: agentHub.verifiedLocalRunnerId,
+        activeTarget: agentHub.activeTarget,
+        activeItems: agentHub.activeItems,
+        activePlanSteps: agentHub.activePlanSteps,
+        streamConnected: agentHub.streamState === 'connected',
+        pushToast: store.pushToast,
+        isEn,
+      });
+    }
+  };
 
   return (
     <>
@@ -373,18 +402,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
                 <span>{t.findInChat}</span>
               </button>
 
-              {activeSession ? (
-                <button
-                  type="button"
-                  className="header-action-pill"
-                  onClick={() => void store.exportSessionMarkdown(activeSession.sessionId)}
-                  aria-label={t.exportMd}
-                  title={t.exportMd}
-                >
-                  <IconDownload size={15} />
-                  <span>{t.exportShort}</span>
-                </button>
-              ) : null}
+              <SessionExportMenu variant="pill" onSelectAction={handleHeaderExport} />
             </>
           ) : null}
 
@@ -400,16 +418,19 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
             </button>
 
             {isMobile && hasActiveChat ? (
-              <button
-                type="button"
-                className={`remote-icon-btn ${store.findInChatOpen ? 'active' : ''}`}
-                aria-label={t.findInChat}
-                aria-pressed={store.findInChatOpen}
-                title={t.findInChat}
-                onClick={() => store.setFindInChatOpen(!store.findInChatOpen)}
-              >
-                <IconSearch size={16} />
-              </button>
+              <>
+                <button
+                  type="button"
+                  className={`remote-icon-btn ${store.findInChatOpen ? 'active' : ''}`}
+                  aria-label={t.findInChat}
+                  aria-pressed={store.findInChatOpen}
+                  title={t.findInChat}
+                  onClick={() => store.setFindInChatOpen(!store.findInChatOpen)}
+                >
+                  <IconSearch size={16} />
+                </button>
+                <SessionExportMenu variant="icon" onSelectAction={handleHeaderExport} />
+              </>
             ) : null}
 
             {showHeaderNewChat ? (

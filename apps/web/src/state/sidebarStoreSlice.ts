@@ -45,6 +45,7 @@ export interface SidebarProductSlice {
   renameSession: (id: string, title: string) => Promise<void>;
   togglePinSession: (id: string) => Promise<void>;
   exportSessionMarkdown: (sessionId: string) => Promise<void>;
+  exportSession: (sessionId: string, action: 'markdown' | 'json' | 'copy-markdown') => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
   refreshBootstrap: () => Promise<void>;
   jumpToSessionEntry: (sessionId: string, entryId?: string, query?: string) => Promise<void>;
@@ -61,6 +62,12 @@ export interface SidebarAgentHubSlice {
   activeTarget: ActiveRemoteTarget | null;
   activeSessionProviderId?: string;
   activeSessionAgent?: string;
+  streamConnected?: boolean;
+  getActiveRemoteExportContext?: () => {
+    activeTarget: ActiveRemoteTarget | null;
+    activeItems: AgentHubGlobalStore['activeItems'];
+    activePlanSteps: AgentHubGlobalStore['activePlanSteps'];
+  };
   hasActiveRetry: boolean;
   allPendingApprovals: readonly GlobalRemoteApproval[];
   allPendingQuestions: readonly GlobalRemoteQuestion[];
@@ -94,6 +101,7 @@ export function extractSidebarProductSlice(store: OsmatProductStore): SidebarPro
     renameSession: store.renameSession ?? ASYNC_NOOP,
     togglePinSession: store.togglePinSession ?? ASYNC_NOOP,
     exportSessionMarkdown: store.exportSessionMarkdown ?? ASYNC_NOOP,
+    exportSession: store.exportSession ?? ((id) => (store.exportSessionMarkdown ?? ASYNC_NOOP)(id)),
     deleteSession: store.deleteSession ?? ASYNC_NOOP,
     refreshBootstrap: store.refreshBootstrap ?? ASYNC_NOOP,
     jumpToSessionEntry: store.jumpToSessionEntry ?? (async (id: string) => { store.selectSession?.(id); }),
@@ -112,6 +120,12 @@ export function extractSidebarAgentHubSlice(agentHub: AgentHubGlobalStore): Side
     activeTarget: agentHub.activeTarget ?? null,
     activeSessionProviderId: agentHub.activeSession?.providerSessionId,
     activeSessionAgent: agentHub.activeSession?.agent,
+    streamConnected: agentHub.streamState === 'connected',
+    getActiveRemoteExportContext: () => ({
+      activeTarget: agentHub.activeTarget ?? null,
+      activeItems: agentHub.activeItems ?? [],
+      activePlanSteps: agentHub.activePlanSteps ?? [],
+    }),
     hasActiveRetry: agentHub.activeRetry?.sinceMs !== undefined,
     allPendingApprovals: agentHub.allPendingApprovals ?? EMPTY_REMOTE_APPROVALS,
     allPendingQuestions: agentHub.allPendingQuestions ?? EMPTY_REMOTE_QUESTIONS,
@@ -148,6 +162,12 @@ export function useSidebarStoreSlice(
         storeRef.current.togglePinSession ? storeRef.current.togglePinSession(id) : Promise.resolve(),
       exportSessionMarkdown: (sessionId: string) =>
         storeRef.current.exportSessionMarkdown ? storeRef.current.exportSessionMarkdown(sessionId) : Promise.resolve(),
+      exportSession: (sessionId: string, action: 'markdown' | 'json' | 'copy-markdown') =>
+        storeRef.current.exportSession
+          ? storeRef.current.exportSession(sessionId, action)
+          : storeRef.current.exportSessionMarkdown
+            ? storeRef.current.exportSessionMarkdown(sessionId)
+            : Promise.resolve(),
       deleteSession: (id: string) =>
         storeRef.current.deleteSession ? storeRef.current.deleteSession(id) : Promise.resolve(),
       refreshBootstrap: () =>
@@ -171,6 +191,11 @@ export function useSidebarStoreSlice(
           ? agentHubRef.current.resumeCandidate(...args)
           : Promise.resolve(null)) as AgentHubGlobalStore['resumeCandidate'],
       clearRemoteTarget: () => agentHubRef.current.clearRemoteTarget?.(),
+      getActiveRemoteExportContext: () => ({
+        activeTarget: agentHubRef.current.activeTarget ?? null,
+        activeItems: agentHubRef.current.activeItems ?? [],
+        activePlanSteps: agentHubRef.current.activePlanSteps ?? [],
+      }),
     }),
     [],
   );
@@ -231,6 +256,7 @@ export function useSidebarStoreSlice(
   const activeTarget = agentHub.activeTarget ?? null;
   const activeSessionProviderId = agentHub.activeSession?.providerSessionId;
   const activeSessionAgent = agentHub.activeSession?.agent;
+  const streamConnected = agentHub.streamState === 'connected';
   const hasActiveRetry = agentHub.activeRetry?.sinceMs !== undefined;
   const allPendingApprovals = agentHub.allPendingApprovals ?? EMPTY_REMOTE_APPROVALS;
   const allPendingQuestions = agentHub.allPendingQuestions ?? EMPTY_REMOTE_QUESTIONS;
@@ -248,6 +274,7 @@ export function useSidebarStoreSlice(
       activeTarget,
       activeSessionProviderId,
       activeSessionAgent,
+      streamConnected,
       hasActiveRetry,
       allPendingApprovals,
       allPendingQuestions,
@@ -265,6 +292,7 @@ export function useSidebarStoreSlice(
       activeTarget,
       activeSessionProviderId,
       activeSessionAgent,
+      streamConnected,
       hasActiveRetry,
       allPendingApprovals,
       allPendingQuestions,

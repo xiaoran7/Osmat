@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 新增客户端统一会话导出模块与双轨导出菜单（`apps/web/src/lib/sessionExport.ts`、`apps/web/src/components/SessionExportMenu.tsx`、`OsmatRemoteHeader.tsx`、`LocalSessionActions.tsx`、`SidebarSessionRow.tsx`、`CommandPaletteAndCheckpoints.tsx`、`useProductSessionActions.ts`、`sidebarStoreSlice.ts`、`SidebarAgentHubPanel.tsx`）：为本机 Osmat 与远端 AgentHub 会话在桌面/移动端顶栏、侧边栏会话行与命令面板统一提供下载 Markdown（`.md`）、下载版本化 JSON（`.json`）与复制为 Markdown（复用 `copyTextUniversal`），包含元数据、模型/智能体、工作区路径、活跃分支/折叠转录、工具调用、差异补丁与清单/计划步骤；非活跃本机行按需经 `fetchProductSession` 拉取完整记录，远端行复用缓存或按需经 `agentHubHistory.ts` 读取历史，工作站离线且无缓存时快速失败并给出明确错误提示（不生成空/合成记录），保持服务端 `GET /v1/sessions/:id/export` 不变，新增单测 `apps/web/test/session-export.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
