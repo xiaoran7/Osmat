@@ -173,6 +173,7 @@ const SLASH_INVOCATION_RE = /^\/([A-Za-z0-9][A-Za-z0-9-_]*)(?:\s+([\s\S]*))?$/;
 export function expandSlashCommandPrompt(
   prompt: string,
   commands: ReadonlyArray<Pick<SlashCommandDocument, 'id' | 'body'>>,
+  reservedIds?: ReadonlySet<string>,
 ): SlashCommandExpansionResult {
   const trimmed = prompt.trim();
   if (!trimmed.startsWith('/') || commands.length === 0) {
@@ -183,7 +184,7 @@ export function expandSlashCommandPrompt(
     return { expanded: false, text: prompt };
   }
   const slug = match[1]!.toLowerCase();
-  if (BUILTIN_SLASH_COMMAND_IDS.has(slug)) {
+  if (BUILTIN_SLASH_COMMAND_IDS.has(slug) || reservedIds?.has(slug)) {
     return { expanded: false, text: prompt };
   }
   const found = commands.find((cmd) => cmd.id === slug);

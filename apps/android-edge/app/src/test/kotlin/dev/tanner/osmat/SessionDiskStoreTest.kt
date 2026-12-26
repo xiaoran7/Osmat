@@ -677,4 +677,97 @@ class SessionDiskStoreTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun legacyMigrationSkipsPendingEvictionIdsAndMigratesNonEvictedSessions() {
+        val dir = newTempDir()
+        try {
+            val evicted = sampleSession("evicted_legacy", 9_000L, "should-stay-deleted")
+            val kept = sampleSession("keep_legacy", 2_000L, "should-migrate")
+            val sessionsDir = File(dir, SessionDiskStore.SESSIONS_DIR_NAME).apply { mkdirs() }
+            File(sessionsDir, SessionDiskStore.sessionFileName(evicted.id))
+                .writeText(json.encodeToString(evicted), StandardCharsets.UTF_8)
+            File(dir, SessionDiskStore.LEGACY_SESSIONS_FILE)
+                .writeText(json.encodeToString(listOf(evicted, kept)), StandardCharsets.UTF_8)
+            File(dir, SessionDiskStore.PENDING_EVICTIONS_FILE)
+                .writeText(json.encodeToString(listOf(evicted.id)), StandardCharsets.UTF_8)
+
+            val loaded = SessionDiskStore(dir, json).loadAll()
+            assertEquals(listOf("keep_legacy"), loaded.map { it.id })
+            assertTrue(File(sessionsDir, SessionDiskStore.sessionFileName(kept.id)).isFile)
+            assertFalse(File(sessionsDir, SessionDiskStore.sessionFileName(evicted.id)).exists())
+            assertFalse(File(dir, SessionDiskStore.LEGACY_SESSIONS_FILE).exists())
+            assertFalse(File(dir, SessionDiskStore.PENDING_EVICTIONS_FILE).exists())
+
+            val restarted = SessionDiskStore(dir, json).loadAll()
+            assertEquals(listOf("keep_legacy"), restarted.map { it.id })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun partialLegacyMigrationFailurePreservesPendingEvictionsAcrossRestart() {
+        val dir = newTempDir()
+        try {
+            val evicted = sampleSession("evicted_partial", 8_000L, "evicted")
+            val kept = sampleSession("keep_partial", 3_000L, "kept")
+            val sessionsDir = File(dir, SessionDiskStore.SESSIONS_DIR_NAME).apply { mkdirs() }
+            File(dir, SessionDiskStore.LEGACY_SESSIONS_FILE)
+                .writeText(json.encodeToString(listOf(evicted, kept)), StandardCharsets.UTF_8)
+            val pendingFile = File(dir, SessionDiskStore.PENDING_EVICTIONS_FILE)
+            pendingFile.writeText(json.encodeToString(listOf(evicted.id)), StandardCharsets.UTF_8)
+            val blockingTmp = File(sessionsDir, "${SessionDiskStore.sessionFileName(kept.id)}.tmp")
+            assertTrue(blockingTmp.mkdirs())
+
+            val firstLoad = SessionDiskStore(dir, json).loadAll()
+            assertEquals(listOf("keep_partial"), firstLoad.map { it.id })
+            assertFalse(File(sessionsDir, SessionDiskStore.sessionFileName(evicted.id)).exists())
+            assertTrue(File(dir, SessionDiskStore.LEGACY_SESSIONS_FILE).isFile)
+            assertTrue("Pending evictions must stay on disk while legacy file remains", pendingFile.isFile)
+            assertEquals(listOf("evicted_partial"), json.decodeFromString<List<String>>(pendingFile.readText(StandardCharsets.UTF_8)))
+
+            assertTrue(blockingTmp.delete())
+            val recovered = SessionDiskStore(dir, json).loadAll()
+            assertEquals(listOf("keep_partial"), recovered.map { it.id })
+            assertTrue(File(sessionsDir, SessionDiskStore.sessionFileName(kept.id)).isFile)
+            assertFalse(File(sessionsDir, SessionDiskStore.sessionFileName(evicted.id)).exists())
+            assertFalse(File(dir, SessionDiskStore.LEGACY_SESSIONS_FILE).exists())
+            assertFalse(pendingFile.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun legacyMigrationThrowsIOExceptionWhenLegacyFileDeleteFails() {
+        val dir = newTempDir()
+        try {
+            val kept = sampleSession("keep_del_fail", 4_000L, "kept")
+            File(dir, SessionDiskStore.LEGACY_SESSIONS_FILE)
+                .writeText(json.encodeToString(listOf(kept)), StandardCharsets.UTF_8)
+            val pendingFile = File(dir, SessionDiskStore.PENDING_EVICTIONS_FILE)
+            pendingFile.writeText(json.encodeToString(listOf("evicted_del_fail")), StandardCharsets.UTF_8)
+
+            val store = SessionDiskStore(
+                storageDir = dir,
+                json = json,
+                deleteFile = { file ->
+                    if (file.name == SessionDiskStore.LEGACY_SESSIONS_FILE) false
+                    else Files.deleteIfExists(file.toPath())
+                },
+            )
+            var thrown: IOException? = null
+            try {
+                store.loadAll()
+            } catch (err: IOException) {
+                thrown = err
+            }
+            assertNotNull("Expected IOException when legacy sessions.json delete fails", thrown)
+            assertTrue(File(dir, SessionDiskStore.LEGACY_SESSIONS_FILE).isFile)
+            assertTrue(pendingFile.isFile)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

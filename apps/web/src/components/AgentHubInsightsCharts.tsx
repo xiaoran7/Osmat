@@ -86,9 +86,13 @@ export function summarizeTrendSeries(
   let peakVal = -1;
   let errorBuckets = 0;
   let totalErrors = 0;
+  let missingMetric = false;
+  let missingErrors = false;
   for (let i = 0; i < points.length; i += 1) {
     const pt = points[i]!;
     const val = seriesMetricValue(pt, metric);
+    missingMetric ||= asFiniteNonNegative(pt[metric]) === null;
+    missingErrors ||= asFiniteNonNegative(pt.errors) === null;
     if (val > peakVal) {
       peakVal = val;
       peakIdx = i;
@@ -99,12 +103,15 @@ export function summarizeTrendSeries(
       totalErrors += errs;
     }
   }
-  const errorText =
-    errorBuckets > 0 ? m.ahInsightsTrendErrorBuckets(errorBuckets, totalErrors) : m.ahInsightsTrendNoErrors;
-  const peakText =
+  let errorText =
+    errorBuckets > 0 ? m.ahInsightsTrendErrorBuckets(errorBuckets, totalErrors)
+      : missingErrors ? m.ahInsightsTrendUnknownErrors : m.ahInsightsTrendNoErrors;
+  if (errorBuckets > 0 && missingErrors) errorText = m.ahInsightsKnownOnly(errorText);
+  let peakText =
     peakVal > 0
       ? m.ahInsightsTrendPeak(formatTrendBucketTime(points[peakIdx]!.t, peakIdx), formatMetricPrimary(points[peakIdx]!, metric, locale))
-      : m.ahInsightsTrendNoUsage;
+      : missingMetric ? m.ahInsightsTrendUnknownUsage : m.ahInsightsTrendNoUsage;
+  if (peakVal > 0 && missingMetric) peakText = m.ahInsightsKnownOnly(peakText);
   return m.ahInsightsTrendSummary(points.length, getMetricLabel(metric, locale), peakText, errorText);
 }
 
@@ -127,22 +134,28 @@ export function summarizeHeatmapDays(
   const m = getMessages(locale);
   if (days.length === 0) return m.ahInsightsHeatmapSummaryEmpty;
   let activeDays = 0;
+  let unknownDays = 0;
+  let missingTokens = false;
   let peakIdx = -1;
   let peakTokens = 0;
   for (let i = 0; i < days.length; i += 1) {
     const day = days[i]!;
-    const tokens = safeNonNegative(day.tokens);
-    const calls = safeNonNegative(day.calls);
-    if (tokens > 0 || calls > 0) activeDays += 1;
-    if (tokens > peakTokens) {
+    const tokens = asFiniteNonNegative(day.tokens);
+    const calls = asFiniteNonNegative(day.calls);
+    missingTokens ||= tokens === null;
+    if ((tokens ?? 0) > 0 || (calls ?? 0) > 0) activeDays += 1;
+    else if (tokens === null || calls === null) unknownDays += 1;
+    if (tokens !== null && tokens > peakTokens) {
       peakTokens = tokens;
       peakIdx = i;
     }
   }
-  const peakText =
+  let peakText =
     peakIdx >= 0
       ? m.ahInsightsHeatmapPeak(formatHeatmapDayLabel(days[peakIdx]!, peakIdx, locale).split(':')[0]!, formatCompactTokens(peakTokens))
-      : m.ahInsightsHeatmapNoActivity;
+      : activeDays > 0 || unknownDays > 0 ? m.ahInsightsHeatmapNoTokenPeak : m.ahInsightsHeatmapNoActivity;
+  if (peakIdx >= 0 && missingTokens) peakText = m.ahInsightsKnownOnly(peakText);
+  if (unknownDays > 0) peakText += ` · ${m.ahInsightsHeatmapUnknownDays(unknownDays)}`;
   return m.ahInsightsHeatmapSummary(days.length, activeDays, peakText);
 }
 

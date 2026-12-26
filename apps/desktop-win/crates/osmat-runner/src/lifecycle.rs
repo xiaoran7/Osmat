@@ -5,6 +5,7 @@ use crate::config::{is_ephemeral_workspace_path, load_runner_prefs_from, save_ru
 use crate::watchdog::{try_arm_watchdog_after_failed_boot, try_clear_stop_on_auto_start};
 use serde::Serialize;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,9 +62,61 @@ pub struct LegacyMigrationOutcome {
     pub ok: bool,
     pub migrated_files: Vec<String>,
     pub skipped_files: Vec<String>,
+    pub errors: Vec<String>,
     pub target_dir: String,
     pub status: OsmatRunnerStatus,
     pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliCommand {
+    CodexControl { action: String },
+    Doctor,
+    LiveStatus,
+    LaunchSpec { workspaces: Vec<PathBuf> },
+    SystemStatus,
+    RemoteControlStatus,
+    Discover,
+    MigrateLegacy { include_db: bool },
+    Version,
+    Usage,
+}
+
+/// Parses `osmat-runner-native` CLI arguments from raw `OsString`s without panicking on
+/// non-UTF-8 arguments (such as workspace paths passed to `launch-spec`).
+pub fn parse_cli_args<I>(args: I) -> CliCommand
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut iter = args.into_iter().skip(1);
+    let Some(cmd_os) = iter.next() else {
+        return CliCommand::Doctor;
+    };
+    let Some(cmd) = cmd_os.to_str() else {
+        return CliCommand::Usage;
+    };
+    match cmd {
+        "codex-control" => {
+            let action = iter
+                .next()
+                .map(|a| a.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "status".to_string());
+            CliCommand::CodexControl { action }
+        }
+        "doctor" => CliCommand::Doctor,
+        "live-status" => CliCommand::LiveStatus,
+        "launch-spec" => CliCommand::LaunchSpec {
+            workspaces: iter.map(PathBuf::from).collect(),
+        },
+        "system-status" => CliCommand::SystemStatus,
+        "remote-control-status" => CliCommand::RemoteControlStatus,
+        "discover" => CliCommand::Discover,
+        "migrate-legacy" => CliCommand::MigrateLegacy {
+            include_db: iter.any(|a| a == "--include-db"),
+        },
+        "--version" | "-V" | "version" => CliCommand::Version,
+        _ => CliCommand::Usage,
+    }
 }
 
 pub fn collect_requested_workspaces(workspace_path: Option<String>) -> Vec<PathBuf> {

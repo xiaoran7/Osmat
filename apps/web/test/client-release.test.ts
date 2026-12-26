@@ -82,6 +82,35 @@ describe('manual client updates', () => {
     expect(() => readRelease({}, 'windowsDesktop')).toThrow();
   });
 
+  it('rejects swapped Android ABIs, stale version filenames, and typo target keys', async () => {
+    const swappedAbis = {
+      version: 'v2.10.0',
+      assets: {
+        windowsDesktop: asset('windows-x64.zip', 'v2.10.0'),
+        androidArm64: asset('android-x86_64-release.apk', 'v2.10.0'),
+        androidX86_64: asset('android-arm64-release.apk', 'v2.10.0'),
+      },
+    };
+    await expectReleaseErrorCode(() => readRelease(swappedAbis, 'androidArm64', '2.9.9'), 'release_unavailable');
+    await expectReleaseErrorCode(() => readRelease(swappedAbis, 'androidX86_64', '2.9.9'), 'release_unavailable');
+
+    const staleFilename = {
+      version: 'v2.10.0',
+      assets: {
+        windowsDesktop: asset('windows-x64.zip', 'v2.9.9'),
+      },
+    };
+    await expectReleaseErrorCode(() => readRelease(staleFilename, 'windowsDesktop', '2.9.8'), 'release_unavailable');
+
+    const typoTargetKey = {
+      version: 'v2.10.0',
+      assets: {
+        androidArm64Typo: asset('android-arm64-release.apk', 'v2.10.0'),
+      },
+    };
+    await expectReleaseErrorCode(() => readRelease(typoTargetKey, 'androidArm64', '2.9.9'), 'release_unavailable');
+  });
+
   it('resolves Android bridge ABIs strictly and rejects unsupported ABIs', async () => {
     stubBrowserEnv({ bridgeAbi: 'arm64' });
     expect(clientTarget()).toBe('androidArm64');

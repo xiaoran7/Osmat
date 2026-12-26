@@ -102,7 +102,9 @@ export function isPermanentVerificationTokenError(error: unknown): boolean {
 export interface PlatformGatewayContextValue {
   enabled: boolean;
   account: PlatformAccountView | null;
-  setAccount: (next: PlatformAccountView | null) => void;
+  setAccount: (
+    next: PlatformAccountView | null | ((prev: PlatformAccountView | null) => PlatformAccountView | null),
+  ) => void;
   refreshAccount: () => Promise<PlatformAccountView | null>;
   signOut: () => Promise<void>;
   notifyAuthExpired: () => void;

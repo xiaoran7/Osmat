@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import dev.tanner.osmat.agenthub.AndroidCrossDeviceBridge
 import dev.tanner.osmat.dovet.DovetGatewayClient
+import dev.tanner.osmat.keepalive.AndroidRunRegistry.SteerBoundary
 import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.privilege.NowPlayingController
@@ -75,7 +76,7 @@ class OnDeviceAgentRunner(
         val isCancelled: () -> Boolean = { false },
         val onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
         val onActiveProcess: ((Process?) -> Unit)? = null,
-        val drainSteer: () -> List<PhoneDirectWireClient.AgentMessage.User> = { emptyList() },
+        val drainSteer: (SteerBoundary) -> List<PhoneDirectWireClient.AgentMessage.User> = { emptyList() },
         val awaitApproval: (suspend (
             turn: Int,
             toolCallId: String,
@@ -251,31 +252,54 @@ class OnDeviceAgentRunner(
         fun buildPrompt() = OnDeviceAgentHelpers.buildSystemPrompt(configStore, storedCfg.startInstruction, resolvedMode, params.permissionPolicy)
         var systemPrompt = buildPrompt()
         var checkpointNumber = 0
-        fun checkpoint(trigger: String, note: String, keep: Int, foldOnly: Boolean = false): OnDeviceAgentHelpers.CompactionOutcome {
+        fun stageCheckpoint(note: String, keep: Int, foldOnly: Boolean = false): OnDeviceCompactionSupport.StagedCompaction {
             sanitizeLiveConversation()
             val accountScope = activeAgentHubAccount()
             val snapshot = sessionContext(
                 configStore.getSession(params.sessionId)?.messages.orEmpty() + pendingPersist,
                 activeAccount = accountScope,
             )
-            val result = OnDeviceAgentHelpers.compactConversation(systemPrompt, conversation, keep, !foldOnly,
-                focus = note, onlyIfSmaller = trigger == "threshold" || trigger == "overflow-recovery",
-                protocol = resolvedProtocol, context = snapshot, activeAgentHubAccount = accountScope)
-            if (result.compacted) {
-                pendingPersist.add(SecureConfigStore.StoredSessionMessage(
-                    role = "compaction", content = result.summary, entryId = "${params.runId}_cp${++checkpointNumber}",
-                    keepRecentTurns = keep, foldOnly = foldOnly, checkpointContext = snapshot,
-                    retainedTokens = (result.tokensAfter - systemPrompt.length / 4).coerceAtLeast(0),
-                ))
-                systemPrompt = buildPrompt()
-                OnDeviceAgentEventSupport.emitCompaction(emit, params.runId, params.sessionId, trigger, result)
-            }
-            return result
+            return OnDeviceCompactionSupport.stageCompaction(
+                systemPrompt = systemPrompt,
+                messages = conversation,
+                preserveRecentTurns = keep,
+                aggressive = !foldOnly,
+                focus = note,
+                protocol = resolvedProtocol,
+                context = snapshot,
+                activeAgentHubAccount = accountScope,
+            )
+        }
+        fun commitCheckpoint(
+            trigger: String,
+            staged: OnDeviceCompactionSupport.StagedCompaction,
+        ): OnDeviceAgentHelpers.CompactionOutcome? {
+            val committed = OnDeviceCompactionSupport.commitStagedCompaction(
+                staged = staged,
+                conversation = conversation,
+                pendingPersist = pendingPersist,
+                entryId = "${params.runId}_cp${checkpointNumber + 1}",
+                systemPrompt = systemPrompt,
+                isCancelled = isWireCancelled,
+            ) ?: return null
+            checkpointNumber += 1
+            systemPrompt = buildPrompt()
+            OnDeviceAgentEventSupport.emitCompaction(emit, params.runId, params.sessionId, trigger, committed)
+            return committed
+        }
+        fun checkpoint(trigger: String, note: String, keep: Int, foldOnly: Boolean = false): OnDeviceAgentHelpers.CompactionOutcome {
+            val staged = stageCheckpoint(note, keep, foldOnly)
+            return commitCheckpoint(trigger, staged) ?: staged.toOutcome(compacted = false)
         }
         if (compactFocus != null) {
-            val comp = checkpoint("manual", compactFocus.ifEmpty { "Manual checkpoint" }, params.keepRecentTurns + 1)
+            val staged = stageCheckpoint(compactFocus.ifEmpty { "Manual checkpoint" }, params.keepRecentTurns + 1)
+            val committed = commitCheckpoint("manual", staged)
             val focusNote = if (compactFocus.isNotEmpty()) "（聚焦：$compactFocus）" else ""
-            val reply = "已保存上下文检查点$focusNote，估算用量 ${comp.tokensBefore} → ${comp.tokensAfter} Token。"
+            val reply = if (committed != null) {
+                "已保存上下文检查点$focusNote，估算用量 ${committed.tokensBefore} → ${committed.tokensAfter} Token。"
+            } else {
+                "已跳过上下文压缩$focusNote，估算用量未降低（${staged.tokensBefore} → ${staged.tokensAfter} Token），保留现有历史不变。"
+            }
             pendingPersist.add(SecureConfigStore.StoredSessionMessage(
                 role = "assistant", content = reply, timestampMs = System.currentTimeMillis(), entryId = "${params.runId}_assistant",
             ))
@@ -347,19 +371,15 @@ class OnDeviceAgentRunner(
             })
         }
 
-        fun drainPendingSteer() = runControl?.drainSteer?.invoke().orEmpty()
-
-        fun drainAndInjectSteer(turn: Int): Boolean {
-            val msgs = drainPendingSteer()
-            if (msgs.isEmpty()) return false
-            applySteerMessages(turn, msgs)
-            return true
-        }
+        fun drainPendingSteer(boundary: SteerBoundary) = runControl?.drainSteer?.invoke(boundary).orEmpty()
 
         try {
             for (turn in 1..boundedTurns) {
                 checkCancelled()
-                if (turn > 1) drainAndInjectSteer(turn)
+                if (turn > 1) {
+                    val pending = drainPendingSteer(if (turn == boundedTurns) SteerBoundary.LAST_TURN else SteerBoundary.NEXT_TURN)
+                    if (pending.isNotEmpty()) applySteerMessages(turn, pending)
+                }
                 completedTurns = turn
                 emit("turn_start", buildJsonObject { put("type", "turn_start"); put("runId", params.runId); put("sessionId", params.sessionId); put("turn", turn) })
 
@@ -370,10 +390,12 @@ class OnDeviceAgentRunner(
                         lastCheckSize = estimateTokens()
                     }
                 }
-                fun invokeTurn(): PhoneDirectWireClient.AgentWireOutcome = wireClient.streamAgentTurn(
+                fun invokeTurn(
+                    overrideMessages: List<PhoneDirectWireClient.AgentMessage>? = null,
+                ): PhoneDirectWireClient.AgentWireOutcome = wireClient.streamAgentTurn(
                     request = PhoneDirectWireClient.AgentWireRequest(
                         baseUrl = resolvedBaseUrl, apiKey = resolvedApiKey, modelId = resolvedModel,
-                        systemPrompt = systemPrompt, messages = sanitizeLiveConversation(), tools = contextTools.active.toList(),
+                        systemPrompt = systemPrompt, messages = overrideMessages ?: sanitizeLiveConversation(), tools = contextTools.active.toList(),
                         protocol = resolvedProtocol, sessionId = params.sessionId, extraHeaders = mpExtraHeaders,
                         reasoningEffort = params.effort, thinkingBudgetTokens = thinkingBudget,
                         isCancelled = isWireCancelled, onAbortableConnection = runControl?.onAbortableConnection,
@@ -389,8 +411,14 @@ class OnDeviceAgentRunner(
                 var turnOutcome = invokeTurn()
                 checkCancelled()
                 if (!turnOutcome.ok && OnDeviceAgentHelpers.isContextOverflowError(turnOutcome.statusCode, turnOutcome.errorMessage)) {
-                    if (checkpoint("overflow-recovery", "Context limit", 1).compacted) turnOutcome = invokeTurn()
-                    checkCancelled()
+                    val staged = stageCheckpoint("Context limit", 1)
+                    if (OnDeviceCompactionSupport.canCommitStagedCompaction(staged, isWireCancelled)) {
+                        turnOutcome = invokeTurn(staged.projected)
+                        checkCancelled()
+                        if (turnOutcome.ok && !isWireCancelled()) {
+                            commitCheckpoint("overflow-recovery", staged)
+                        }
+                    }
                 }
 
                 totalInputTokens = addOpt(totalInputTokens, turnOutcome.usage.inputTokens)
@@ -422,10 +450,12 @@ class OnDeviceAgentRunner(
                     content = turnOutcome.text, toolCalls = normalizedCalls,
                     thinkingBlocks = turnOutcome.thinkingBlocks, reasoningContent = turnOutcome.reasoningContent,
                 ))
-                val pendingSteer = if (normalizedCalls.isEmpty() && turn < boundedTurns) drainPendingSteer() else emptyList()
-                val boulderEligible = resolvedMode != "pi-sovereign"
-                val boulderRemaining = if (normalizedCalls.isEmpty() && pendingSteer.isEmpty() && boulderEligible && !boulderNudgeSent && turn < boundedTurns) {
+                val canContinueText = normalizedCalls.isEmpty() && turn < boundedTurns
+                val boulderRemaining = if (canContinueText && resolvedMode != "pi-sovereign" && !boulderNudgeSent) {
                     OnDeviceAgentHelpers.toStoredTodos(currentTodos).filter { it.status == "pending" || it.status == "in_progress" }
+                } else emptyList()
+                val pendingSteer = if (canContinueText) {
+                    drainPendingSteer(if (boulderRemaining.isEmpty()) SteerBoundary.FINISH_IF_EMPTY else SteerBoundary.NEXT_TURN)
                 } else emptyList()
                 val willContinue = normalizedCalls.isNotEmpty() || pendingSteer.isNotEmpty() || boulderRemaining.isNotEmpty()
                 val hasVisibleSegment = turnOutcome.text.trim().isNotEmpty() || turnOutcome.thinking.trim().isNotEmpty()

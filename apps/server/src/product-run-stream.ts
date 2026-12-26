@@ -154,21 +154,50 @@ export function createDetachedRunEventSink(params: {
 
   let pendingDelta: PendingDeltaBuffer | null = null;
   let deltaTimer: ReturnType<typeof setTimeout> | null = null;
+  let initialClosed = false;
+  let unsubscribeInitial = () => {};
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
 
-  const unsubscribeInitial = productStore.subscribeRunEvents(runId, 0, (seq, ev) => {
-    writeSseFrameWithId(res, seq, ev);
-  }).unsubscribe;
+  const detachInitialStream = (): void => {
+    initialClosed = true;
+    if (heartbeat !== undefined) {
+      clearInterval(heartbeat);
+      heartbeat = undefined;
+    }
+    res.off('close', onInitialClose);
+    unsubscribeInitial();
+  };
 
-  const heartbeat = setInterval(() => {
-    if (!res.writableEnded) res.write(': ping\n\n');
-  }, 15_000);
-  heartbeat.unref?.();
+  const closeInitialStream = (): void => {
+    if (initialClosed) return;
+    detachInitialStream();
+    if (!res.writableEnded && !res.destroyed) res.end();
+  };
 
   const onInitialClose = (): void => {
     // Decoupled from run abort! Closing WebView2 to tray only detaches this SSE subscriber.
-    clearInterval(heartbeat);
-    unsubscribeInitial();
+    if (initialClosed) return;
+    detachInitialStream();
   };
+
+  unsubscribeInitial = productStore.subscribeRunEvents(
+    runId,
+    0,
+    (seq, ev) => {
+      if (initialClosed || res.writableEnded || res.destroyed) return;
+      writeSseFrameWithId(res, seq, ev);
+      if (ev.type === 'run_done' || ev.type === 'run_error') {
+        closeInitialStream();
+      }
+    },
+    closeInitialStream,
+  ).unsubscribe;
+
+  heartbeat = setInterval(() => {
+    if (!initialClosed && !res.writableEnded && !res.destroyed) res.write(': ping\n\n');
+  }, 15_000);
+  heartbeat.unref?.();
+
   res.on('close', onInitialClose);
 
   const flushPendingDelta = (): void => {
@@ -375,10 +404,7 @@ export function createDetachedRunEventSink(params: {
 
   const cleanup = (): void => {
     flushPendingDelta();
-    clearInterval(heartbeat);
-    res.off('close', onInitialClose);
-    unsubscribeInitial();
-    if (!res.writableEnded) res.end();
+    closeInitialStream();
   };
 
   return { publishEvent, flushPendingDelta, createApprovalWaiter, cleanup };
@@ -421,16 +447,36 @@ export async function handleDetachedRunControlRoute(
     let ended = false;
     let unsub = () => {};
     let heartbeat: ReturnType<typeof setInterval> | undefined;
-    const sub = productStore.subscribeRunEvents(runId, afterSeq, (seq, ev) => {
-      if (ended || res.writableEnded || res.destroyed) return;
-      writeSseFrameWithId(res, seq, ev);
-      if (ev.type === 'run_done' || ev.type === 'run_error') {
-        ended = true;
-        if (heartbeat) clearInterval(heartbeat);
-        unsub();
-        if (!res.writableEnded && !res.destroyed) res.end();
+    const detachStream = (): void => {
+      ended = true;
+      if (heartbeat !== undefined) {
+        clearInterval(heartbeat);
+        heartbeat = undefined;
       }
-    });
+      res.off('close', onClose);
+      unsub();
+    };
+    const closeStream = (): void => {
+      if (ended) return;
+      detachStream();
+      if (!res.writableEnded && !res.destroyed) res.end();
+    };
+    const onClose = (): void => {
+      if (ended) return;
+      detachStream();
+    };
+    const sub = productStore.subscribeRunEvents(
+      runId,
+      afterSeq,
+      (seq, ev) => {
+        if (ended || res.writableEnded || res.destroyed) return;
+        writeSseFrameWithId(res, seq, ev);
+        if (ev.type === 'run_done' || ev.type === 'run_error') {
+          closeStream();
+        }
+      },
+      closeStream,
+    );
     if (!sub.found) {
       sendJson(res, 404, { ok: false, error: 'run_not_found', message: `Run "${runId}" not found or expired.` });
       return true;
@@ -466,20 +512,14 @@ export async function handleDetachedRunControlRoute(
       if (item.event.type === 'run_done' || item.event.type === 'run_error') sawTerminal = true;
     }
     if (sub.finished || sawTerminal || ended) {
-      ended = true;
-      unsub();
-      if (!res.writableEnded && !res.destroyed) res.end();
+      closeStream();
       return true;
     }
     heartbeat = setInterval(() => {
       if (!ended && !res.writableEnded && !res.destroyed) res.write(': ping\n\n');
     }, 15_000);
     heartbeat.unref?.();
-    res.on('close', () => {
-      ended = true;
-      if (heartbeat) clearInterval(heartbeat);
-      unsub();
-    });
+    res.on('close', onClose);
     return true;
   }
 

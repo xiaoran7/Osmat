@@ -443,4 +443,271 @@ describe('Gateway switch state reset and run epoch fencing', () => {
     expect(store.sessions.map((s) => s.sessionId)).toEqual(['sess_b']);
     expect(gatewayBRequests.some((r) => r.includes('/v1/runs/stream'))).toBe(false);
   });
+
+  it('clears Welcome and per-session staged images and quotes across gateway switch without retaining prior scopes', async () => {
+    stubBrowserWindow('http://127.0.0.1:4390');
+    vi.stubGlobal('fetch', (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://gateway-b.example.com/v1/product/bootstrap')) {
+        return Promise.resolve(makeRichBootstrapJson('B', [makeSession('sess_shared', 'Gateway B Session')]));
+      }
+      if (url.startsWith('https://gateway-a.example.com/v1/product/bootstrap')) {
+        return Promise.resolve(makeRichBootstrapJson('A', [makeSession('sess_shared', 'Gateway A Session')]));
+      }
+      if (url.includes('/v1/sessions/sess_shared')) {
+        const label = url.startsWith('https://gateway-b.example.com') ? 'Gateway B Session' : 'Gateway A Session';
+        return Promise.resolve(Response.json({ session: makeSession('sess_shared', label) }));
+      }
+      return Promise.resolve(Response.json({ ok: true, runs: [] }));
+    });
+
+    const { renderStore, apiMod } = await mountTestStore();
+    apiMod.setStoredGatewayBaseUrl('https://gateway-a.example.com');
+
+    let store = renderStore();
+    await store.refreshBootstrap();
+    store = renderStore();
+
+    // Stage Welcome-scope image and quote on Gateway A
+    store.addImageAttachments([{
+      id: 'img_welcome_a',
+      name: 'welcome-secret.png',
+      mimeType: 'image/png',
+      dataBase64: 'AAAA',
+      previewUrl: 'data:image/png;base64,AAAA',
+      sizeBytes: 4,
+    }]);
+    store.addQuote('welcome.ts', 'const secretWelcome = true;');
+    store = renderStore();
+    expect(store.attachedImages.map((img) => img.id)).toEqual(['img_welcome_a']);
+    expect(store.quotes.map((q) => q.text)).toEqual(['const secretWelcome = true;']);
+
+    // Stage per-session image and quote on Gateway A under sess_shared
+    store.selectSession('sess_shared');
+    store = renderStore();
+    store.addImageAttachments([{
+      id: 'img_session_a',
+      name: 'session-secret.png',
+      mimeType: 'image/png',
+      dataBase64: 'BBBB',
+      previewUrl: 'data:image/png;base64,BBBB',
+      sizeBytes: 4,
+    }]);
+    store.addQuote('session.ts', 'const secretSession = true;');
+    store = renderStore();
+    expect(store.attachedImages.map((img) => img.id)).toEqual(['img_session_a']);
+    expect(store.quotes.map((q) => q.text)).toEqual(['const secretSession = true;']);
+
+    // Switch to Gateway B
+    await store.saveGatewayBaseUrl('https://gateway-b.example.com');
+    store = renderStore();
+
+    // Welcome scope on Gateway B must have zero leaked attachments
+    expect(store.activeSessionId).toBe('');
+    expect(store.attachedImages).toEqual([]);
+    expect(store.quotes).toEqual([]);
+
+    // Selecting sess_shared on Gateway B must also have zero retained Gateway A buffers or quotes
+    store.selectSession('sess_shared');
+    store = renderStore();
+    expect(store.attachedImages).toEqual([]);
+    expect(store.quotes).toEqual([]);
+  });
+
+  it('resets bootstrappedOnceRef and reconciles all six composer fields to Gateway B defaults before sendPrompt', async () => {
+    stubBrowserWindow('http://127.0.0.1:4390');
+    const capturedStreamBodies: Array<Record<string, unknown>> = [];
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('https://gateway-a.example.com/v1/product/bootstrap')) {
+        return Response.json({
+          ok: true,
+          version: '2.11.2-A',
+          sessions: [],
+          models: [{
+            id: 'model-A',
+            label: 'Model A',
+            provider: 'A',
+            supportedEfforts: ['low', 'high'],
+            modalities: { input: ['text', 'image'], output: ['text'] },
+          }],
+          settings: {
+            defaultModelId: 'model-A',
+            defaultHarnessMode: 'auto',
+            defaultExecutionPlane: 'cloud-hub',
+          },
+          workspaces: [{ id: 'ws-A', path: '/repo-A', label: 'A', exists: true }],
+          agents: [
+            { id: 'osmat', label: 'Osmat', kind: 'builtin', available: true, launchable: true, description: 'osmat' },
+            { id: 'agent-A', label: 'Agent A', kind: 'builtin', available: true, launchable: true, description: 'agent A' },
+          ],
+        });
+      }
+      if (url.startsWith('https://gateway-b.example.com/v1/product/bootstrap')) {
+        return Response.json({
+          ok: true,
+          version: '2.11.2-B',
+          sessions: [],
+          models: [{
+            id: 'model-B',
+            label: 'Model B',
+            provider: 'B',
+            supportedEfforts: ['medium'],
+            modalities: { input: ['text'], output: ['text'] },
+          }],
+          settings: {
+            defaultModelId: 'model-B',
+            defaultHarnessMode: 'omo-guarded',
+            defaultExecutionPlane: 'cloud-hub',
+          },
+          workspaces: [{ id: 'ws-B', path: '/repo-B', label: 'B', exists: true }],
+          agents: [
+            { id: 'osmat', label: 'Osmat', kind: 'builtin', available: true, launchable: true, description: 'osmat' },
+            { id: 'agent-B', label: 'Agent B', kind: 'builtin', available: true, launchable: true, description: 'agent B' },
+          ],
+        });
+      }
+      if (url.startsWith('https://gateway-b.example.com/v1/sessions') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        return Response.json({
+          ok: true,
+          session: {
+            ...makeSession('sess_b_new', 'New B Session'),
+            agentId: String(body.agentId ?? 'osmat'),
+            modelId: String(body.modelId ?? 'model-B'),
+            effort: String(body.effort ?? ''),
+            harnessMode: (body.harnessMode as PersistentChatSession['harnessMode']) ?? 'omo-guarded',
+            strengthProfile: (body.strengthProfile as PersistentChatSession['strengthProfile']) ?? 'auto',
+            executionPlane: (body.executionPlane as PersistentChatSession['executionPlane']) ?? 'cloud-hub',
+          },
+        });
+      }
+      if (url.startsWith('https://gateway-b.example.com/v1/runs/stream') && init?.method === 'POST') {
+        capturedStreamBodies.push(JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>);
+        const sse = createControlledSseStream();
+        sse.push({ type: 'run_done', runId: 'run_b1', turnsExecuted: 1, finalText: 'ok' });
+        sse.close();
+        return sse.response;
+      }
+      return Response.json({ ok: true, runs: [] });
+    });
+
+    const { renderStore, apiMod } = await mountTestStore();
+    apiMod.setStoredGatewayBaseUrl('https://gateway-a.example.com');
+
+    let store = renderStore();
+    await store.refreshBootstrap();
+    store = renderStore();
+
+    // Select custom Gateway A agent, model, effort, harness mode, strength profile, and execution plane
+    store.setSelectedAgentId('agent-A');
+    store = renderStore();
+    store.setSelectedModelId('model-A');
+    store = renderStore();
+    store.setEffortLevel('high');
+    store = renderStore();
+    store.setStrengthProfile('strong-pi');
+    store = renderStore();
+    store.setExecutionPlane('android-edge');
+    store = renderStore();
+
+    expect(store.selectedAgentId).toBe('agent-A');
+    expect(store.selectedModelId).toBe('model-A');
+    expect(store.effortLevel).toBe('high');
+    expect(store.harnessMode).toBe('pi-sovereign');
+    expect(store.strengthProfile).toBe('strong-pi');
+    expect(store.executionPlane).toBe('android-edge');
+
+    // Switch to Gateway B; firstBootstrap must run and reconcile all six fields to Gateway B defaults
+    await store.saveGatewayBaseUrl('https://gateway-b.example.com');
+    store = renderStore();
+
+    expect(store.selectedAgentId).toBe('osmat');
+    expect(store.selectedModelId).toBe('model-B');
+    expect(store.effortLevel).toBe('');
+    expect(store.harnessMode).toBe('omo-guarded');
+    expect(store.strengthProfile).toBe('auto');
+    expect(store.executionPlane).toBe('cloud-hub');
+
+    // Dispatching a prompt on Gateway B must use Gateway B reconciled defaults, never Gateway A values
+    await store.sendPrompt('Hello Gateway B');
+    expect(capturedStreamBodies).toHaveLength(1);
+    expect(capturedStreamBodies[0]?.agentId).toBe('osmat');
+    expect(capturedStreamBodies[0]?.modelId).toBe('model-B');
+    expect(capturedStreamBodies[0]?.effort).toBe('');
+    expect(capturedStreamBodies[0]?.harnessMode).toBe('omo-guarded');
+    expect(capturedStreamBodies[0]?.strengthProfile).toBe('auto');
+    expect(capturedStreamBodies[0]?.executionPlane).toBe('cloud-hub');
+    expect(capturedStreamBodies[0]?.images).toBeUndefined();
+  });
+
+  it('clears attachments and resets composer selections to DEFAULT_PRODUCT_SETTINGS when switching to an unreachable gateway', async () => {
+    stubBrowserWindow('http://127.0.0.1:4390');
+    vi.stubGlobal('fetch', (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://gateway-a.example.com/v1/product/bootstrap')) {
+        return Promise.resolve(Response.json({
+          ok: true,
+          version: '2.11.2-A',
+          sessions: [],
+          models: [{
+            id: 'model-A',
+            label: 'Model A',
+            provider: 'A',
+            supportedEfforts: ['high'],
+            modalities: { input: ['text', 'image'], output: ['text'] },
+          }],
+          settings: { defaultModelId: 'model-A', defaultHarnessMode: 'auto', defaultExecutionPlane: 'cloud-hub' },
+          workspaces: [{ id: 'ws-A', path: '/repo-A', label: 'A', exists: true }],
+          agents: [
+            { id: 'osmat', label: 'Osmat', kind: 'builtin', available: true, launchable: true, description: 'osmat' },
+            { id: 'agent-A', label: 'Agent A', kind: 'builtin', available: true, launchable: true, description: 'agent A' },
+          ],
+        }));
+      }
+      return Promise.reject(new Error('ECONNREFUSED'));
+    });
+
+    const { renderStore, apiMod } = await mountTestStore();
+    apiMod.setStoredGatewayBaseUrl('https://gateway-a.example.com');
+
+    let store = renderStore();
+    await store.refreshBootstrap();
+    store = renderStore();
+
+    store.addImageAttachments([{
+      id: 'img_offline_a',
+      name: 'offline-leak.png',
+      mimeType: 'image/png',
+      dataBase64: 'CCCC',
+      previewUrl: 'data:image/png;base64,CCCC',
+      sizeBytes: 4,
+    }]);
+    store.addQuote('secret.ts', 'gateway A quote');
+    store.setSelectedAgentId('agent-A');
+    store = renderStore();
+    store.setSelectedModelId('model-A');
+    store = renderStore();
+    store.setEffortLevel('high');
+    store = renderStore();
+    store.setStrengthProfile('strong-pi');
+    store = renderStore();
+    store.setExecutionPlane('android-edge');
+    store = renderStore();
+
+    vi.spyOn(apiMod, 'fetchProductBootstrap').mockRejectedValueOnce(new Error('Gateway B unreachable'));
+    await store.saveGatewayBaseUrl('https://gateway-unreachable.example.com');
+    store = renderStore();
+
+    expect(store.connectionMode).toBe('browser-local');
+    expect(store.attachedImages).toEqual([]);
+    expect(store.quotes).toEqual([]);
+    expect(store.selectedAgentId).toBe('osmat');
+    expect(store.selectedModelId).toBe(apiMod.DEFAULT_PRODUCT_SETTINGS.defaultModelId);
+    expect(store.effortLevel).toBe('');
+    expect(store.harnessMode).toBe(apiMod.DEFAULT_PRODUCT_SETTINGS.defaultHarnessMode);
+    expect(store.strengthProfile).toBe('auto');
+    expect(store.executionPlane).toBe(apiMod.DEFAULT_PRODUCT_SETTINGS.defaultExecutionPlane);
+  });
 });

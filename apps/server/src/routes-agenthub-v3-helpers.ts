@@ -4,9 +4,29 @@
  * Author: Tanner
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { DEFAULT_CROSS_DEVICE_CONFIG } from './cross-device-bridge.js';
 import { crossDeviceToolErrorStatus } from './cross-device-session-helpers.js';
+import { isSyntheticLocalRunnerId, syntheticRunnerUnavailableResult } from './local-runner-protocol.js';
 import type { AgentHubRouteContext } from './routes-agenthub-v3.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
+
+function decodePathSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
+export function extractRemoteV3RunnerId(safePath: string, reqUrl: URL): string | null {
+  const pathMatch = /^\/v3\/remote\/(?:runners|sessions)\/([^/]+)(?:\/|$)/.exec(safePath);
+  if (pathMatch?.[1]) {
+    const decoded = decodePathSegment(pathMatch[1]).trim();
+    if (decoded) return decoded;
+  }
+  const queryRunner = reqUrl.searchParams.get('runner')?.trim() || reqUrl.searchParams.get('runner_id')?.trim() || '';
+  return queryRunner || null;
+}
 
 export function mergeProxyHeaders(
   proxied: { retryAfter?: string },
@@ -64,12 +84,7 @@ export async function handleCrossDeviceRoute(
   ctx: AgentHubRouteContext,
 ): Promise<boolean> {
   if (method === 'GET' && pathname === '/v1/cross-device/config') {
-    const cfg = ctx.crossDeviceBridge?.getConfig() ?? {
-      enablePcControlTools: true,
-      enablePhoneControlTools: true,
-      allowRemoteDeviceControl: true,
-      reuseRunnerForRemoteControl: true,
-    };
+    const cfg = ctx.crossDeviceBridge?.getConfig() ?? { ...DEFAULT_CROSS_DEVICE_CONFIG };
     sendJson(res, 200, { ok: true, config: cfg });
     return true;
   }
@@ -165,6 +180,13 @@ export async function handleRemoteRunnerSystemRoute(
       return true;
     }
     if (signal.aborted) return true;
+    if (isSyntheticLocalRunnerId(targetRunnerId)) {
+      const unavailable = syntheticRunnerUnavailableResult();
+      if (!res.writableEnded && !res.destroyed && !signal.aborted) {
+        sendJson(res, unavailable.status, unavailable.body);
+      }
+      return true;
+    }
     const proxied = await ctx.agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`, undefined, { signal });
     if (!res.writableEnded && !res.destroyed && !signal.aborted) {
       sendJson(res, proxied.status, proxied.body, mergeProxyHeaders(proxied));

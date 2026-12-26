@@ -79,6 +79,7 @@ fn authenticated_probe_detects_deadlocked_daemon_and_unauthenticated_401() {
     let unauthed = probe_runner_http_api_status(port, None, 150);
     assert!(!unauthed.reachable);
     assert!(!unauthed.starting);
+    assert!(unauthed.unauthorized);
     assert!(!unauthed.port_occupied_by_other);
     assert_eq!(unauthed.status_code, Some(401));
 
@@ -438,4 +439,214 @@ fn watchdog_starting_grace_allows_brief_startup_but_reaps_permanently_stuck_pid(
     // 3. A newly spawned PID gets its own fresh starting grace window
     assert!(wd.record_managed_starting(200, t_confirm));
     assert_eq!(wd.managed_probe_failures(), 0);
+}
+
+fn serve_raw_http_once(response: &'static str) -> RunnerHttpStatusProbe {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req = [0u8; 512];
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let probe = probe_runner_http_api_status(port, None, 300);
+    let _ = srv.join();
+    probe
+}
+
+#[test]
+fn runner_auth_error_401_and_403_sets_unauthorized_and_non_runner_401_marks_occupied() {
+    let p401 = serve_raw_http_once(
+        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 24\r\n\r\n{\"error\":\"unauthorized\"}",
+    );
+    assert!(p401.unauthorized);
+    assert!(!p401.reachable);
+    assert!(!p401.starting);
+    assert!(!p401.port_occupied_by_other);
+    assert_eq!(p401.status_code, Some(401));
+
+    let p403 = serve_raw_http_once(
+        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 25\r\n\r\n{\"error\":\"csrf_required\"}",
+    );
+    assert!(p403.unauthorized);
+    assert!(!p403.reachable);
+    assert!(!p403.port_occupied_by_other);
+    assert_eq!(p403.status_code, Some(403));
+
+    let foreign_401 = serve_raw_http_once(
+        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 21\r\n\r\n{\"error\":\"other_app\"}",
+    );
+    assert!(!foreign_401.unauthorized);
+    assert!(foreign_401.port_occupied_by_other);
+}
+
+#[test]
+fn live_probe_unmasks_port_conflict_with_other_runner_pid_and_classifies_401() {
+    let other_runner = DetectedRunnerProcess {
+        pid: 4242,
+        name: "osmat-runner.exe".to_string(),
+        exe_path: "C:\\Osmat\\osmat-runner.exe".to_string(),
+        kind: "osmat-runner".to_string(),
+    };
+    let live_conflict = build_local_runner_live_probe(
+        4200,
+        RunnerHttpStatusProbe {
+            port_occupied_by_other: true,
+            ..RunnerHttpStatusProbe::default()
+        },
+        vec![other_runner],
+        Vec::new(),
+    );
+    assert!(live_conflict.port_occupied_by_other);
+    assert_eq!(live_conflict.running_pid, Some(4242));
+    assert_eq!(
+        classify_runner_lifecycle_state(
+            None,
+            live_conflict.http_reachable,
+            live_conflict.http_unauthorized,
+            live_conflict.running_pid,
+            live_conflict.port_occupied_by_other,
+            true,
+        ),
+        "stopped"
+    );
+    assert_eq!(
+        classify_runner_lifecycle_state(None, false, false, Some(4242), true, false),
+        "binary_missing"
+    );
+
+    let live_401 = build_local_runner_live_probe(
+        4200,
+        RunnerHttpStatusProbe {
+            unauthorized: true,
+            status_code: Some(401),
+            ..RunnerHttpStatusProbe::default()
+        },
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(live_401.http_unauthorized);
+    assert!(!live_401.port_occupied_by_other);
+    assert_eq!(live_401.running_kind, "unknown");
+    assert_eq!(
+        classify_runner_lifecycle_state(
+            None,
+            live_401.http_reachable,
+            live_401.http_unauthorized,
+            live_401.running_pid,
+            live_401.port_occupied_by_other,
+            true,
+        ),
+        "external_running"
+    );
+}
+
+#[test]
+fn takeover_preconditions_abort_on_port_conflict_and_non_legacy_occupants() {
+    let legacy = DetectedRunnerProcess {
+        pid: 1001,
+        name: "agenthub-runner.exe".to_string(),
+        exe_path: "C:\\Legacy\\agenthub-runner.exe".to_string(),
+        kind: "legacy-agenthub-runner".to_string(),
+    };
+    let modern = DetectedRunnerProcess {
+        pid: 2002,
+        name: "osmat-runner.exe".to_string(),
+        exe_path: "C:\\Osmat\\osmat-runner.exe".to_string(),
+        kind: "osmat-runner".to_string(),
+    };
+
+    let conflict_live = build_local_runner_live_probe(
+        4200,
+        RunnerHttpStatusProbe {
+            port_occupied_by_other: true,
+            ..RunnerHttpStatusProbe::default()
+        },
+        vec![legacy.clone()],
+        Vec::new(),
+    );
+    let err = validate_legacy_takeover_preconditions(&conflict_live).unwrap_err();
+    assert_eq!(err.0, "RUNNER_PORT_CONFLICT");
+
+    let mixed_live = build_local_runner_live_probe(
+        4200,
+        RunnerHttpStatusProbe {
+            reachable: true,
+            ..RunnerHttpStatusProbe::default()
+        },
+        vec![legacy.clone(), modern],
+        Vec::new(),
+    );
+    let err_mixed = validate_legacy_takeover_preconditions(&mixed_live).unwrap_err();
+    assert_eq!(err_mixed.0, "NON_LEGACY_PORT_OCCUPANT");
+
+    for http in [
+        RunnerHttpStatusProbe { reachable: true, ..RunnerHttpStatusProbe::default() },
+        RunnerHttpStatusProbe { starting: true, ..RunnerHttpStatusProbe::default() },
+        RunnerHttpStatusProbe { unauthorized: true, ..RunnerHttpStatusProbe::default() },
+    ] {
+        let unseen = build_local_runner_live_probe(4200, http, Vec::new(), Vec::new());
+        let err_unseen = validate_legacy_takeover_preconditions(&unseen).unwrap_err();
+        assert_eq!(err_unseen.0, "NON_LEGACY_PORT_OCCUPANT");
+    }
+
+    let ok_live = build_local_runner_live_probe(
+        4200,
+        RunnerHttpStatusProbe {
+            reachable: true,
+            ..RunnerHttpStatusProbe::default()
+        },
+        vec![legacy.clone()],
+        Vec::new(),
+    );
+    assert_eq!(validate_legacy_takeover_preconditions(&ok_live).unwrap(), vec![legacy]);
+}
+
+#[test]
+fn doctor_ok_turns_false_on_port_conflict_or_duplicate_runners() {
+    let clean = build_local_runner_live_probe(
+        4200,
+        RunnerHttpStatusProbe::default(),
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(compute_osmat_runner_doctor_ok(true, true, &clean));
+
+    let conflict = build_local_runner_live_probe(
+        4200,
+        RunnerHttpStatusProbe {
+            port_occupied_by_other: true,
+            ..RunnerHttpStatusProbe::default()
+        },
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(!compute_osmat_runner_doctor_ok(true, true, &conflict));
+
+    let dup_procs = vec![
+        DetectedRunnerProcess {
+            pid: 10,
+            name: "osmat-runner.exe".to_string(),
+            exe_path: "C:\\a\\osmat-runner.exe".to_string(),
+            kind: "osmat-runner".to_string(),
+        },
+        DetectedRunnerProcess {
+            pid: 20,
+            name: "agenthub-runner.exe".to_string(),
+            exe_path: "C:\\b\\agenthub-runner.exe".to_string(),
+            kind: "legacy-agenthub-runner".to_string(),
+        },
+    ];
+    let duplicate = build_local_runner_live_probe(
+        4200,
+        RunnerHttpStatusProbe::default(),
+        dup_procs,
+        Vec::new(),
+    );
+    assert!(duplicate.duplicate_runners_detected);
+    assert!(!compute_osmat_runner_doctor_ok(true, true, &duplicate));
 }

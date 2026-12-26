@@ -377,10 +377,15 @@ object OsmatWorkOverlayManager {
         mainHandler?.post { if (activity.get() === owner) updateHandle() }
     }
 
+    internal fun resolveActiveSessionKey(
+        activeSessionKey: String,
+        floatingSessionKey: String,
+    ): String = activeSessionKey.trim().ifEmpty { floatingSessionKey.trim() }
+
     private fun updateHandle() {
         val window = sessionWindow ?: return
         val owner = activity.get() ?: return
-        val key = owner.floatingSessionKey
+        val key = resolveActiveSessionKey(OsmatNotificationHelper.activeSessionKey, owner.floatingSessionKey)
         val local = localRuns.values.lastOrNull { it.sessionId == key }
         val work = remote.visibleWork().firstOrNull { it.key == key }
         val status = when {
@@ -508,8 +513,22 @@ object OsmatWorkOverlayManager {
         mainHandler?.post { remote.update(work) }
     }
 
-    fun isRemoteWorkVisible(runnerId: String, hubSessionId: String) =
-        showingSession && activity.get()?.floatingSessionKey == "ah:$runnerId::$hubSessionId"
+    internal fun isRemoteWorkVisible(
+        showingSession: Boolean,
+        activeSessionKey: String,
+        floatingSessionKey: String,
+        runnerId: String,
+        hubSessionId: String,
+    ): Boolean = showingSession &&
+        resolveActiveSessionKey(activeSessionKey, floatingSessionKey) == "ah:$runnerId::$hubSessionId"
+
+    fun isRemoteWorkVisible(runnerId: String, hubSessionId: String): Boolean = isRemoteWorkVisible(
+        showingSession = showingSession,
+        activeSessionKey = OsmatNotificationHelper.activeSessionKey,
+        floatingSessionKey = activity.get()?.floatingSessionKey.orEmpty(),
+        runnerId = runnerId,
+        hubSessionId = hubSessionId,
+    )
 
     fun onRemotePushFinished(key: String, turnId: String, sentAtMs: Long) {
         mainHandler?.post { remote.finishFromPush(key, turnId, sentAtMs) }

@@ -678,4 +678,106 @@ describe('Branch prompt-slot detachment and subagent skill isolation', () => {
     expect(promptCache.has(sessionId, branchBKey)).toBe(true);
     expect(parentCompiledEvents).toEqual([{ fromCache: true }]);
   });
+
+  it('retains pre-turn ancestor slot after normal memory_manage turn so sibling forks hit cache without leaking memory', async () => {
+    const decision = makePiDecision();
+    const workspace = makeWorkspace();
+    const promptCache = new SessionPromptCache();
+    const memoryStore = new DeclarativeMemoryStore({ memoryRaw: 'ROOT_MEMORY_V1', userRaw: 'ROOT_USER_V1' });
+    const sessionId = 'sess-ancestor-slot-retain';
+    const base = {
+      sessionId, model: FRONTIER_MODEL, decision, diy: DIY, tieredTools: false,
+      workspace, promptCache, memoryStore, conversationDate: '2026-12-25',
+    };
+
+    const rootRes = await runAdaptiveAgentLoop({ ...base, prompt: 'Turn 1 root', streamTurn: async (req) => okTurn(req, 'Root ok.') });
+    const rootLeafId = rootRes.entries.at(-1)!.id;
+    const rootKey = deriveBranchPromptKey(rootRes.entries, rootLeafId);
+    const rootCachedPrompt = promptCache.get(sessionId, rootKey);
+    expect(rootCachedPrompt).toBeDefined();
+
+    // Normal Turn 2 (Branch A) mutates MEMORY.md and USER.md without compaction or prompt change
+    let step = 0;
+    const branchA = await runAdaptiveAgentLoop({
+      ...base, prompt: 'Turn 2 branch A', priorEntries: rootRes.entries, activeLeafId: rootLeafId,
+      streamTurn: async (req) => {
+        step += 1;
+        if (step === 1) {
+          return okTurn(req, 'Saving memory.', [
+            toolCall('tc-mem-a', 'memory_manage', { action: 'add', target: 'MEMORY.md', content: 'BRANCH_A_UNCOMPACTED_MEMORY' }),
+            toolCall('tc-usr-a', 'memory_manage', { action: 'add', target: 'USER.md', content: 'BRANCH_A_UNCOMPACTED_USER' }),
+          ]);
+        }
+        return okTurn(req, 'Branch A finished.');
+      },
+    });
+    const branchAKey = deriveBranchPromptKey(branchA.entries, branchA.entries.at(-1)!.id);
+    expect(promptCache.has(sessionId, rootKey)).toBe(true);
+    expect(promptCache.get(sessionId, branchAKey)).toBe(rootCachedPrompt);
+
+    // Sibling fork (Edit & Resend / Regenerate / Retry Last Turn) from rootLeafId
+    const branchBEvents: Array<{ fromCache: boolean }> = [];
+    const branchB = await runAdaptiveAgentLoop({
+      ...base, prompt: 'Turn 2 branch B retry', priorEntries: branchA.entries, activeLeafId: rootLeafId,
+      onLoopEvent: (ev) => { if (ev.type === 'prompt_compiled') branchBEvents.push({ fromCache: ev.fromCache }); },
+      streamTurn: async (req) => okTurn(req, 'Branch B finished.'),
+    });
+    expect(branchBEvents).toEqual([{ fromCache: true }]);
+    expect(branchB.compiledPrompt?.stablePrefixHash).toBe(rootRes.compiledPrompt?.stablePrefixHash);
+    expect(branchB.compiledPrompt).toBe(rootCachedPrompt);
+    expect(branchB.compiledPrompt?.combinedText).toContain('ROOT_MEMORY_V1');
+    expect(branchB.compiledPrompt?.combinedText).toContain('ROOT_USER_V1');
+    expect(branchB.compiledPrompt?.combinedText).not.toContain('BRANCH_A_UNCOMPACTED_MEMORY');
+    expect(branchB.compiledPrompt?.combinedText).not.toContain('BRANCH_A_UNCOMPACTED_USER');
+    expect(promptCache.has(sessionId, rootKey)).toBe(true);
+  });
+
+  it('bounds retained ancestor slots to maxBranchesPerSession via LRU eviction across 52 sequential turns', async () => {
+    const decision = makePiDecision();
+    const workspace = makeWorkspace();
+    const promptCache = new SessionPromptCache(); // default maxBranchesPerSession = 16
+    const memoryStore = new DeclarativeMemoryStore({ memoryRaw: 'LINEAR_CHAIN_ROOT_MEM' });
+    const sessionId = 'sess-lru-52-turns';
+    let entries: Awaited<ReturnType<typeof runAdaptiveAgentLoop>>['entries'] = [];
+    let activeLeafId: string | undefined;
+    const leafIds: string[] = [];
+    const leafKeys: string[] = [];
+    let firstPromptRef: Awaited<ReturnType<typeof runAdaptiveAgentLoop>>['compiledPrompt'];
+
+    for (let turn = 1; turn <= 52; turn += 1) {
+      const res = await runAdaptiveAgentLoop({
+        prompt: `Linear turn ${turn}`, sessionId, model: FRONTIER_MODEL, decision, diy: DIY,
+        tieredTools: false, workspace, promptCache, memoryStore, conversationDate: '2026-12-25',
+        ...(entries.length > 0 ? { priorEntries: entries, activeLeafId } : {}),
+        streamTurn: async (req) => okTurn(req, `Reply ${turn}`),
+      });
+      entries = res.entries;
+      activeLeafId = entries.at(-1)!.id;
+      leafIds.push(activeLeafId);
+      leafKeys.push(deriveBranchPromptKey(entries, activeLeafId));
+      if (turn === 1) firstPromptRef = res.compiledPrompt;
+    }
+
+    const retainedKeys = leafKeys.filter((k) => promptCache.has(sessionId, k));
+    expect(retainedKeys).toHaveLength(16);
+    expect(retainedKeys).toEqual(leafKeys.slice(-16));
+    expect(promptCache.has(sessionId, '__root__')).toBe(false);
+    for (const key of retainedKeys) {
+      expect(promptCache.get(sessionId, key)).toBe(firstPromptRef);
+    }
+
+    // Forking from a retained recent ancestor hits cache without leaking post-turn memory edits
+    memoryStore.add('MEMORY.md', 'POST_TURN_52_UNCOMPACTED_MEM');
+    const recentAncestorLeafId = leafIds[leafIds.length - 5]!;
+    const forkEvents: Array<{ fromCache: boolean }> = [];
+    const forkRes = await runAdaptiveAgentLoop({
+      prompt: 'Fork from retained ancestor', sessionId, model: FRONTIER_MODEL, decision, diy: DIY,
+      tieredTools: false, workspace, promptCache, memoryStore, priorEntries: entries,
+      activeLeafId: recentAncestorLeafId, conversationDate: '2026-12-25',
+      onLoopEvent: (ev) => { if (ev.type === 'prompt_compiled') forkEvents.push({ fromCache: ev.fromCache }); },
+      streamTurn: async (req) => okTurn(req, 'Fork reply.'),
+    });
+    expect(forkEvents).toEqual([{ fromCache: true }]);
+    expect(forkRes.compiledPrompt?.combinedText).not.toContain('POST_TURN_52_UNCOMPACTED_MEM');
+  });
 });

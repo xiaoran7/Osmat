@@ -9,6 +9,7 @@ import {
   findFirstKeptEntryId,
   isContextOverflowError,
   isCountedUserTurnEntry,
+  isCuttableAssistantEntry,
   MAX_SUMMARY_READ_FILES,
   isManualCompactMetaEntry,
   messagesFromProjection,
@@ -360,7 +361,7 @@ export function prepareCheckpoint(params: {
     let protectedStart = kept.length;
     let batches = 0;
     for (let i = kept.length - 1; i >= 0; i--) {
-      if (kept[i]!.kind === 'assistant' && ++batches === request.keepRecentTurns) {
+      if (isCuttableAssistantEntry(kept[i]!) && ++batches === request.keepRecentTurns) {
         protectedStart = i;
         break;
       }
@@ -414,7 +415,6 @@ export function prepareCheckpoint(params: {
   let candidateCutId = firstKeptEntryId;
   let staged = stageForCut(firstKeptEntryId);
   if (
-    (request.trigger === 'overflow-recovery' || request.trigger === 'threshold') &&
     !request.foldOnly &&
     staged.compaction.tokensAfter >= staged.compaction.tokensBefore
   ) {

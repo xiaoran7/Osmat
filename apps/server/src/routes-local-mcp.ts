@@ -148,7 +148,13 @@ export async function handleLocalMcpRoute(
       }
       if (!res.writableEnded && !res.destroyed) {
         if (!result.ok) {
-          sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
+          sendJson(res, result.status, {
+            ok: false,
+            error: result.error,
+            message: result.message,
+            ...(result.messageZh ? { messageZh: result.messageZh } : {}),
+            ...(result.path ? { path: result.path } : {}),
+          });
         } else {
           sendJson(res, 200, result);
         }
@@ -175,7 +181,7 @@ export async function handleLocalMcpRoute(
       workspaceRoot: ws.workspaceRoot,
     });
     if ('ok' in result && result.ok === false) {
-      sendJson(res, 400, result);
+      sendJson(res, result.status ?? 400, result);
       return true;
     }
     sendJson(res, 200, { ok: true, ...result });

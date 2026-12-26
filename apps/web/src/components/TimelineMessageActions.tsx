@@ -17,7 +17,10 @@ import {
   IconArrowDown,
   IconBranch,
   IconCheck,
+  IconChevronDown,
+  IconChevronRight,
   IconCopy,
+  IconCpu,
   IconEdit,
   IconMoreHorizontal,
   IconQuote,
@@ -57,21 +60,33 @@ function messageMenuStyle(anchor: DOMRect, align: 'start' | 'end') {
   };
 }
 
+export interface RetryModelOption {
+  id: string;
+  displayName?: string;
+}
+
 export function MessageMoreMenu({
-  isEn, align, buttonClass, timestampLabel, modelLabel, quote, quoteLabel, edit, editDisabled, branch, branchDisabled, branchLabel, retry, retryDisabled, children,
+  isEn, align, buttonClass, timestampLabel, modelLabel, quote, quoteLabel, edit, editDisabled, branch, branchDisabled, branchLabel, retry, retryDisabled, retryModels, onRetryWithModel, children,
 }: {
   isEn: boolean; align: 'start' | 'end'; buttonClass: string; timestampLabel?: string; modelLabel?: string;
   quote?: () => void; quoteLabel?: string;
   edit?: () => void; editDisabled?: boolean;
   branch?: () => void; branchDisabled?: boolean; branchLabel?: string;
   retry?: () => void; retryDisabled?: boolean;
+  retryModels?: ReadonlyArray<RetryModelOption>;
+  onRetryWithModel?: (modelId: string) => void;
   children?: ReactNode;
 }) {
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
+  const [showModelPicker, setShowModelPicker] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
+  const canRetryWithModel = Boolean(onRetryWithModel && retryModels && retryModels.length >= 2);
   useEffect(() => {
-    if (!anchor) return;
+    if (!anchor) {
+      setShowModelPicker(false);
+      return;
+    }
     menu.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
     const close = () => setAnchor(null);
     const outside = (event: Event) => {
@@ -135,6 +150,46 @@ export function MessageMoreMenu({
               <IconRefresh size={13} /><span>{isEn ? 'Retry' : '重试'}</span>
             </button>
           ) : null}
+          {canRetryWithModel && retryModels && onRetryWithModel ? (
+            <>
+              <button
+                type="button"
+                className={`msg-more-item msg-more-subtrigger${showModelPicker ? ' is-open' : ''}`}
+                disabled={retryDisabled}
+                aria-expanded={showModelPicker}
+                onClick={() => setShowModelPicker((open) => !open)}
+              >
+                <IconCpu size={13} />
+                <span className="msg-more-item-label">{isEn ? 'Retry with model…' : '换模型重试…'}</span>
+                <span className="msg-more-chevron" aria-hidden="true">
+                  {showModelPicker ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
+                </span>
+              </button>
+              {showModelPicker ? (
+                <div className="msg-more-model-list" role="group" aria-label={isEn ? 'Choose model to retry' : '选择重试模型'}>
+                  {retryModels.map((model) => {
+                    const label = model.displayName?.trim() || model.id;
+                    return (
+                      <button
+                        key={model.id}
+                        type="button"
+                        className="msg-more-item msg-more-model-item"
+                        disabled={retryDisabled}
+                        title={model.id}
+                        onClick={() => {
+                          setAnchor(null);
+                          setShowModelPicker(false);
+                          onRetryWithModel(model.id);
+                        }}
+                      >
+                        <span className="msg-more-item-label">{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </>
+          ) : null}
         </div>, document.body)}
     </div>
   );
@@ -151,6 +206,8 @@ interface MessageActionRowProps {
   onEditResend?: (entryId: string, content: string) => void;
   onRetry?: () => void;
   onRetryEntry?: (entryId: string, content: string) => void;
+  retryModels?: ReadonlyArray<RetryModelOption>;
+  onRetryWithModel?: (entryId: string, modelId: string) => void;
   branchSiblingInfo?: BranchSiblingInfo | null;
   onSwitchBranch?: (leafId: string, forkEntryId?: string, targetEntryId?: string) => void;
   align?: 'start' | 'end';
@@ -180,6 +237,8 @@ function areMessageActionRowPropsEqual(prev: MessageActionRowProps, next: Messag
     prev.onEditResend === next.onEditResend &&
     prev.onRetry === next.onRetry &&
     prev.onRetryEntry === next.onRetryEntry &&
+    prev.retryModels === next.retryModels &&
+    prev.onRetryWithModel === next.onRetryWithModel &&
     prev.onSwitchBranch === next.onSwitchBranch &&
     prev.align === next.align &&
     prev.compact === next.compact &&
@@ -194,7 +253,7 @@ function areMessageActionRowPropsEqual(prev: MessageActionRowProps, next: Messag
 
 export const MessageActionRow = memo(function MessageActionRow({
   content, quoteLabel, entryId, onQuote, onBranchEntry,
-  onSendToDovet: _onSendToDovet, onRegenerate, onEditResend, onRetry, onRetryEntry,
+  onSendToDovet: _onSendToDovet, onRegenerate, onEditResend, onRetry, onRetryEntry, retryModels, onRetryWithModel,
   branchSiblingInfo, onSwitchBranch, align = 'start', timestampLabel, modelLabel, retryDisabled = false, compact = false,
   isEn: isEnProp, copyAriaLabel,
 }: MessageActionRowProps) {
@@ -241,8 +300,14 @@ export const MessageActionRow = memo(function MessageActionRow({
     if (onRetryEntry) return () => onRetryEntry(entryId, content);
     return onRetry ?? onRegenerate;
   }, [onRetryEntry, onRetry, onRegenerate, entryId, content]);
+  const retryWithModelHandler = useMemo(() => {
+    if (!onRetryWithModel) return undefined;
+    return (modelId: string) => onRetryWithModel(entryId, modelId);
+  }, [onRetryWithModel, entryId]);
   const hasMeta = Boolean(timestampLabel || modelLabel);
-  const showMoreMenu = Boolean(retryHandler || branchHandler || (compact && editHandler) || hasMeta || compact);
+  const showMoreMenu = Boolean(
+    retryHandler || (retryWithModelHandler && retryModels && retryModels.length >= 2) || branchHandler || (compact && editHandler) || hasMeta || compact,
+  );
   const actions = (
     <>
       {branchSiblingInfo && branchSiblingInfo.total > 1 && onSwitchBranch ? (
@@ -339,6 +404,8 @@ export const MessageActionRow = memo(function MessageActionRow({
           branchLabel={branchBtnText}
           retry={retryHandler}
           retryDisabled={retryDisabled}
+          retryModels={retryModels}
+          onRetryWithModel={retryWithModelHandler}
         >
           {compact && actions}
         </MessageMoreMenu>

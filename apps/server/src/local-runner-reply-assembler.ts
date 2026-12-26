@@ -196,8 +196,16 @@ export function collectRepliesAndLatestState(
     if (kind === 'turn/started') inferredState = 'running';
     else if (kind === 'turn/completed') inferredState = 'idle';
     else if (kind === 'turn/failed' || kind === 'error') inferredState = 'error';
-    else if (kind === 'approval/requested') inferredState = 'waiting_approval';
-    else if (kind === 'question/requested') inferredState = 'waiting_question';
+    else if (kind === 'approval_requested' || kind === 'approval/requested') inferredState = 'waiting_approval';
+    else if (kind === 'question_requested' || kind === 'question/requested') inferredState = 'waiting_question';
+    else if (
+      kind === 'approval_resolved' ||
+      kind === 'approval/resolved' ||
+      kind === 'question_resolved' ||
+      kind === 'question/resolved'
+    ) {
+      inferredState = 'running';
+    }
 
     const extracted = extractReplyFromEventFrame(frame.cursor, event);
     if (!extracted) continue;

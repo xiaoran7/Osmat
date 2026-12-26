@@ -232,6 +232,10 @@ export function useAndroidPushAndDeepLink(params: {
   };
 
   useLayoutEffect(() => {
+    androidWorkBridge()?.setActiveSessionKey?.(observedSessionKey);
+  }, [observedSessionKey]);
+
+  useLayoutEffect(() => {
     androidWorkBridge()?.setFloatingSessionKey?.(params.floatingSessionKey);
   }, [params.floatingSessionKey]);
 

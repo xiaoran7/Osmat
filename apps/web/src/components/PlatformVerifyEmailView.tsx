@@ -12,7 +12,7 @@ import {
   readUrlHashToken,
   scrubUrlHashToken,
 } from '../lib/platformGateway';
-import { resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
+import { resolveOsmatTheme, type OsmatThemeMode } from '../utils/osmatTheme';
 import { BrandLogo } from './BrandLogo';
 import { IconGlobe, IconMoon, IconRefresh, IconSun } from './Icons';
 import { resolveGatewayDocumentTitle, useDocumentMetadata } from '../utils/useDocumentMetadata';

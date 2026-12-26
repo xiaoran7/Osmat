@@ -134,7 +134,10 @@ class AndroidAgentAuditUpgradesTest {
         val (store, dir) = newStore()
         try {
             store.saveGatewayConfig(apiBaseUrl = "https://api.example.test/v1", apiKey = "sk-test", defaultModel = "gpt-5.4")
-            val old = (1..3).map { SecureConfigStore.StoredSessionMessage("user", "unique-message-$it", entryId = "u$it") }
+            val old = (1..3).map {
+                val body = if (it == 1) "unique-message-1" else "unique-message-$it " + "prior context detail ".repeat(18)
+                SecureConfigStore.StoredSessionMessage("user", body, entryId = "u$it")
+            }
             store.appendStructuredMessages("ctx", "gpt-5.4", old, emptyList())
             var step = 0
             val wire = object : PhoneDirectWireClient() {
@@ -340,6 +343,16 @@ data: [DONE]
                 nowPlayingController = null,
             )
             val events = mutableListOf<String>()
+            store.appendStructuredMessages(
+                "sess_cmp",
+                "test/m1",
+                (1..4).flatMap { i ->
+                    listOf(
+                        StoredSessionMessage("user", "turn-$i user details ".repeat(16), entryId = "cmp_u$i"),
+                        StoredSessionMessage("assistant", "turn-$i assistant details ".repeat(16), entryId = "cmp_a$i"),
+                    )
+                },
+            )
             val summary = runner.runStreaming(
                 OnDeviceAgentRunner.AgentRunParams(runId = "run_cmp", sessionId = "sess_cmp", prompt = "/compact keep decisions"),
             ) { ev, _ -> events.add(ev) }

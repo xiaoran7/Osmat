@@ -79,7 +79,7 @@ internal class LoopbackV2Routes(
         previousHubConfig: SecureConfigStore.AgentHubGatewayConfig? = null,
     ) {
         crossDeviceBridge?.suspendRelayForAccountChange()
-        agentHubClient.disconnectActiveSseStreams()
+        agentHubClient.invalidateActiveTransport(accountSwitch = true)
         OsmatPushManager.resetAgentHubSyncState()
         OsmatWorkOverlayManager.resetRemoteAccountState()
         AgentHubFcmPayloadHandler.resetForAccountSwitch(context)
@@ -541,6 +541,7 @@ internal class LoopbackV2Routes(
                             quiesceAgentHubAccountState(prevHub)
                             crossDeviceBridge?.resumeRelayAfterAccountChange()
                         } else {
+                            agentHubClient.invalidateActiveTransport(accountSwitch = false)
                             crossDeviceBridge?.wakeRelay()
                         }
                     }

@@ -462,7 +462,7 @@ export class PooledStdioConnection {
     const waiters = [...this.pending.values()];
     this.pending.clear();
     for (const w of waiters) w.reject(err);
-    this.disposePromise = terminateMcpChildTree(this.child);
+    this.disposePromise = trackStdioDisposal(terminateMcpChildTree(this.child));
     return this.disposePromise;
   }
 
@@ -485,8 +485,17 @@ export interface McpPoolScopeProvenance {
 }
 
 const stdioPool = new Map<string, PooledStdioConnection>();
+const pendingStdioDisposals = new Set<Promise<void>>();
 const scopeSignatures = new Map<string, ScopeSignatureRecord>();
 let exitHookRegistered = false;
+
+function trackStdioDisposal(disposal: Promise<void>): Promise<void> {
+  const tracked = disposal.finally(() => {
+    pendingStdioDisposals.delete(tracked);
+  });
+  pendingStdioDisposals.add(tracked);
+  return disposal;
+}
 
 function ensureProcessExitCleanup(): void {
   if (exitHookRegistered) return;
@@ -720,8 +729,8 @@ export function reconcileMcpPoolScope(
 
 export function disposeLocalMcpPool(): Promise<void> {
   scopeSignatures.clear();
-  const disposals: Promise<void>[] = [];
-  for (const conn of [...stdioPool.values()]) disposals.push(conn.dispose());
+  const disposals = new Set<Promise<void>>(pendingStdioDisposals);
+  for (const conn of [...stdioPool.values()]) disposals.add(conn.dispose());
   stdioPool.clear();
   clearHttpPool(defaultHttpSessionPool);
   for (const ref of [...activeCustomPoolRefs]) {
@@ -730,7 +739,7 @@ export function disposeLocalMcpPool(): Promise<void> {
   }
   activeCustomPoolRefs.clear();
   customHttpSessionPools = new WeakMap<typeof fetch, HttpSessionPool>();
-  return Promise.allSettled(disposals).then(() => undefined);
+  return Promise.allSettled([...disposals]).then(() => undefined);
 }
 
 export function configureLocalMcpPool(options?: {

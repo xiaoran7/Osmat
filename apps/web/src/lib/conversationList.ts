@@ -155,6 +155,35 @@ export function pickVisibleBatchItems(
   return visibleItems.filter((item) => selectedKeys.has(conversationSelectionKey(item)));
 }
 
+export interface CrossSessionSearchScope {
+  enabled: boolean;
+  allowedSessionIds: ReadonlySet<string> | null;
+}
+
+export function resolveCrossSessionSearchScope(params: {
+  device: string;
+  localRunnerId?: string;
+  selectedAgentId: string;
+  tabPool: readonly Conversation[];
+}): CrossSessionSearchScope {
+  const { device, localRunnerId, selectedAgentId, tabPool } = params;
+  const isLocalDevice = device === 'all' || device === LOCAL_DEVICE || (Boolean(localRunnerId) && device === localRunnerId);
+  if (!isLocalDevice) {
+    return { enabled: false, allowedSessionIds: null };
+  }
+  const targetAgent = selectedAgentId === 'all' ? 'all' : normalizeAgentProviderId(selectedAgentId);
+  const allowed = new Set<string>();
+  for (const item of tabPool) {
+    if (item.kind !== 'local') continue;
+    if (targetAgent !== 'all' && item.normalizedAgent !== targetAgent) continue;
+    allowed.add(item.session.sessionId);
+  }
+  if (allowed.size === 0) {
+    return { enabled: false, allowedSessionIds: null };
+  }
+  return { enabled: true, allowedSessionIds: allowed };
+}
+
 export function filterConversations(items: readonly Conversation[], device: string, agent: string, query: string, isEn: boolean) {
   const pool = device === 'all' ? items : items.filter(item => item.runnerId === device);
   const counts = new Map<string, number>();

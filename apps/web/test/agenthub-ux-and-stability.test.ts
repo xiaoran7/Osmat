@@ -580,8 +580,9 @@ describe('AgentHub UX, Multi-Device, Anti-Flash & Issue #1/#4/#5/#7/#8/#9 Regres
         createElement(SidebarAgentHubPanel, { store: createStubStore(), agentHub: stubHub, isMobile: false }),
       ),
     );
-    expect(sidebarHtml).toContain('demo-pc');
-    expect(sidebarHtml).not.toContain('dev_68f670f32263c1ca7dfcef21ca50793a');
+    const sidebarVisibleText = sidebarHtml.replace(/<[^>]+>/g, ' ');
+    expect(sidebarVisibleText).toContain('demo-pc');
+    expect(sidebarVisibleText).not.toContain('dev_68f670f32263c1ca7dfcef21ca50793a');
 
     // Verify AgentHubRemoteCard renders deviceName (zero raw dev_... in visible text)
     const cardHtml = renderToStaticMarkup(

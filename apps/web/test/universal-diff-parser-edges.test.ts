@@ -393,3 +393,38 @@ describe('UnifiedDiffViewer line numbers for Codex context-anchored hunks', () =
     ]);
   });
 });
+
+describe('passive unified diff preview preserves final hunk whitespace', () => {
+  it.each(['\n', '\r\n'])('keeps spaces, tabs and blank context across entry paths (%j)', (eol) => {
+    const tails = [
+      ['@@ -1 +1 @@', '-old', '+new  \t'],
+      ['@@ -1,2 +1,2 @@', '-old', '+new  \t', ' '],
+      ['@@ -1,2 +1,2 @@', '-old', '+new', ' \t'],
+    ];
+    for (const tail of tails) for (const suffix of ['', eol, eol + eol]) {
+      const lines = ['--- a/sample.txt', '+++ b/sample.txt', ...tail];
+      const patch = lines.join(eol) + suffix;
+      const results = [
+        parseAllUnifiedDiffs(patch),
+        parseJsonToolDiff({ patch }),
+        parseJsonToolDiff(JSON.stringify({ patch })),
+        extractAllToolDiffs({ output: patch })?.diffs,
+        extractAllToolDiffs({ diff: patch })?.diffs,
+      ];
+      for (const diffs of results) {
+        expect(diffs).toHaveLength(1);
+        expect(diffs?.[0]?.patch).toBe(lines.join('\n'));
+        expect(diffs?.[0]?.lines.at(-1)?.text).toBe(lines.at(-1));
+        expect(diffs?.[0]).toMatchObject({ added: 1, removed: 1 });
+      }
+    }
+  });
+
+  it('retains content whitespace in both sections of a multi-file preview', () => {
+    const first = ['--- a/one.txt', '+++ b/one.txt', '@@ -1 +1 @@', '-old', '+new  '].join('\n');
+    const second = ['--- a/two.txt', '+++ b/two.txt', '@@ -1,2 +1,2 @@', '-old', '+new', ' '].join('\n');
+    const result = parseAllUnifiedDiffs(first + '\n' + second + '\n');
+    expect(result.map((entry) => entry.patch)).toEqual([first, second]);
+    expect(result[1]?.lines.at(-1)).toEqual({ kind: 'ctx', text: ' ', oldLine: 2, newLine: 2 });
+  });
+});

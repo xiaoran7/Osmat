@@ -46,7 +46,7 @@ import {
   IconShieldKey,
   IconSliders,
 } from './Icons';
-import { formatPlatformShortTime, PlatformInlineErrorBanner } from './PlatformAccountPanel';
+import { formatPlatformShortTime, PlatformInlineErrorBanner, useBusyKeys } from './PlatformAccountPanel';
 import {
   SegmentedControl,
   SettingsDivider,
@@ -112,7 +112,7 @@ export function PlatformDevicesPanel({
   const [binding, setBinding] = useState<ActiveDeviceBinding | null>(null);
   const [nowMonoMs, setNowMonoMs] = useState(() => performance.now());
   const [copied, setCopied] = useState(false);
-  const [busy, setBusy] = useState('');
+  const { isBusy, runWithBusyKey } = useBusyKeys();
   const [pendingRevoke, setPendingRevoke] = useState<PlatformDeviceRecord | null>(null);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const storeRef = useRef(store);
@@ -177,25 +177,24 @@ export function PlatformDevicesPanel({
   useNativeModalDialog(dialogRef, pendingRevoke !== null, closeRevokeDialog);
 
   const handleGenerateBinding = async () => {
-    setBusy('bind');
     setCopied(false);
-    try {
-      const nextBinding = await createPlatformDeviceBinding();
-      const receivedMonoMs = performance.now();
-      const receivedWallMs = Date.now();
-      setNowMonoMs(receivedMonoMs);
-      setBinding({
-        binding_code: nextBinding.binding_code,
-        deadlineMonoMs: nextBinding.ttlMs !== null ? receivedMonoMs + nextBinding.ttlMs : null,
-        displayExpiresAt: nextBinding.ttlMs !== null
-          ? new Date(receivedWallMs + nextBinding.ttlMs).toISOString()
-          : nextBinding.expires_at,
-      });
-    } catch (err) {
-      store.pushToast(platformAccountErrorMessage(err, isEn));
-    } finally {
-      setBusy('');
-    }
+    await runWithBusyKey('bind', async () => {
+      try {
+        const nextBinding = await createPlatformDeviceBinding();
+        const receivedMonoMs = performance.now();
+        const receivedWallMs = Date.now();
+        setNowMonoMs(receivedMonoMs);
+        setBinding({
+          binding_code: nextBinding.binding_code,
+          deadlineMonoMs: nextBinding.ttlMs !== null ? receivedMonoMs + nextBinding.ttlMs : null,
+          displayExpiresAt: nextBinding.ttlMs !== null
+            ? new Date(receivedWallMs + nextBinding.ttlMs).toISOString()
+            : nextBinding.expires_at,
+        });
+      } catch (err) {
+        store.pushToast(platformAccountErrorMessage(err, isEn));
+      }
+    });
   };
 
   const handleCopyCode = async () => {
@@ -218,17 +217,16 @@ export function PlatformDevicesPanel({
     if (!pendingRevoke) return;
     const target = pendingRevoke;
     setPendingRevoke(null);
-    setBusy(target.device_id);
-    try {
-      await revokePlatformDevice(target.device_id);
-      store.pushToast(isEn ? 'Device revoked' : '设备已撤销');
-      void loadDevices();
-      void agentHub?.refreshSnapshot({ silent: true, forceHello: true });
-    } catch (err) {
-      store.pushToast(platformAccountErrorMessage(err, isEn));
-    } finally {
-      setBusy('');
-    }
+    await runWithBusyKey(target.device_id, async () => {
+      try {
+        await revokePlatformDevice(target.device_id);
+        store.pushToast(isEn ? 'Device revoked' : '设备已撤销');
+        void loadDevices();
+        void agentHub?.refreshSnapshot({ silent: true, forceHello: true });
+      } catch (err) {
+        store.pushToast(platformAccountErrorMessage(err, isEn));
+      }
+    });
   };
 
   return (
@@ -250,10 +248,10 @@ export function PlatformDevicesPanel({
             <button
               type="button"
               className="btn btn-compact btn-primary"
-              disabled={busy === 'bind'}
+              disabled={isBusy('bind')}
               onClick={() => void handleGenerateBinding()}
             >
-              {busy === 'bind' ? (isEn ? 'Generating…' : '生成中…') : (isEn ? 'Generate code' : '生成绑定码')}
+              {isBusy('bind') ? (isEn ? 'Generating…' : '生成中…') : (isEn ? 'Generate code' : '生成绑定码')}
             </button>
             <button
               type="button"
@@ -290,10 +288,10 @@ export function PlatformDevicesPanel({
                 <button
                   type="button"
                   className="btn btn-compact btn-primary"
-                  disabled={busy === 'bind'}
+                  disabled={isBusy('bind')}
                   onClick={() => void handleGenerateBinding()}
                 >
-                  {busy === 'bind' ? (isEn ? 'Generating…' : '生成中…') : (isEn ? 'Regenerate' : '重新生成')}
+                  {isBusy('bind') ? (isEn ? 'Generating…' : '生成中…') : (isEn ? 'Regenerate' : '重新生成')}
                 </button>
               ) : null}
             </div>
@@ -374,10 +372,10 @@ export function PlatformDevicesPanel({
                   <button
                     type="button"
                     className="btn btn-compact btn-subtle"
-                    disabled={dev.revoked || busy === dev.device_id}
+                    disabled={dev.revoked || isBusy(dev.device_id)}
                     onClick={() => setPendingRevoke(dev)}
                   >
-                    {dev.revoked ? (isEn ? 'Revoked' : '已撤销') : busy === dev.device_id ? (isEn ? 'Revoking…' : '撤销中…') : (isEn ? 'Revoke' : '撤销')}
+                    {dev.revoked ? (isEn ? 'Revoked' : '已撤销') : isBusy(dev.device_id) ? (isEn ? 'Revoking…' : '撤销中…') : (isEn ? 'Revoke' : '撤销')}
                   </button>
                 </div>
               </div>

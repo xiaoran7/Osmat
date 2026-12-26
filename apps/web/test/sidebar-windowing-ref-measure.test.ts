@@ -77,16 +77,27 @@ vi.mock('react', async (importOriginal) => {
         h.memos[idx] = { value: null, deps };
       }
     },
+    useDeferredValue<T>(value: T): T {
+      const h = harnessBox.current;
+      if (!h) return actual.useDeferredValue(value);
+      return value;
+    },
   };
 });
 
 import { createElement, type ReactElement, type ReactNode } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import type { PersistentChatSession } from '@osmat/protocol';
+import { I18nProvider } from '../src/i18n/messages';
 import {
   computeScrollAnchorAdjustment,
   computeSidebarWindowRange,
+  SIDEBAR_WINDOW_THRESHOLD,
   useSidebarWindowing,
 } from '../src/hooks/useSidebarWindowing';
+import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
 import { SidebarVirtualList } from '../src/components/SidebarVirtualList';
+import type { SidebarAgentHubSlice, SidebarProductSlice } from '../src/state/sidebarStoreSlice';
 
 function createHarness(): HookHarness {
   return { refs: [], memos: [], states: [], refIdx: 0, memoIdx: 0, stateIdx: 0 };
@@ -441,6 +452,242 @@ describe('useSidebarWindowing ref measurement recomputation', () => {
         {} as ResizeObserver,
       );
       expect(scrollEl.scrollTop).toBe(318);
+    } finally {
+      stubs.restore();
+    }
+  });
+
+  it('keeps uniform row wrappers, zero row unmounts, focusedKey tracking, and rename state across 48->49->48 transitions', () => {
+    const stubs = installDomStubs();
+    try {
+      const scrollEl = {
+        scrollTop: 0,
+        clientHeight: 600,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      } as unknown as HTMLElement;
+      const scrollContainerRef = { current: scrollEl };
+      const listHarness = createHarness();
+
+      type RowEl = ReactElement<{
+        className?: string;
+        'data-row-key'?: string;
+        'data-virtual-spacer'?: string;
+        ref?: unknown;
+        onFocusCapture?: () => void;
+        children?: ReactElement<{ isRenaming?: boolean; draftTitle?: string }>;
+      }>;
+
+      const makeItems = (count: number) => Array.from({ length: count }, (_, i) => ({ id: `row-${i}` }));
+      const renderList = (items: Array<{ id: string }>, renamingKey: string | null) =>
+        runWithHarness(listHarness, () =>
+          SidebarVirtualList({
+            items,
+            getKey: (it) => it.id,
+            renderItem: (it, key) =>
+              createElement('article', {
+                key,
+                isRenaming: renamingKey === key,
+                draftTitle: renamingKey === key ? 'Draft rename' : undefined,
+              }),
+            scrollContainerRef,
+          }),
+        ) as ReactElement<{ children?: RowEl[] }>;
+
+      const getChildren = (tree: ReactElement<{ children?: RowEl[] }>) =>
+        (Array.isArray(tree.props.children) ? tree.props.children : []) as RowEl[];
+
+      const countWrapperRemounts = (prev: RowEl[], next: RowEl[]): number => {
+        const prevByKey = new Map<string, RowEl>();
+        for (const el of prev) {
+          if (el.key != null) prevByKey.set(String(el.key), el);
+        }
+        let remounts = 0;
+        for (const el of next) {
+          if (el.key == null) continue;
+          const before = prevByKey.get(String(el.key));
+          if (!before) continue;
+          if (before.type !== el.type || before.props.className !== el.props.className) {
+            remounts += 1;
+          }
+        }
+        return remounts;
+      };
+
+      // 1. Mount at exactly threshold (48 items): uniform div.ah-sb-virtual-row wrappers, zero spacers
+      const items48 = makeItems(SIDEBAR_WINDOW_THRESHOLD);
+      const tree48 = renderList(items48, 'row-0');
+      const children48 = getChildren(tree48);
+      expect(children48).toHaveLength(SIDEBAR_WINDOW_THRESHOLD);
+      expect(children48.every((el) => el.type === 'div' && el.props.className === 'ah-sb-virtual-row')).toBe(true);
+      expect(children48.some((el) => Boolean(el.props['data-virtual-spacer']))).toBe(false);
+
+      // Focus the last row (row-47) while still at 48 items (non-windowed)
+      const row47At48 = children48.find((el) => el.props['data-row-key'] === 'row-47');
+      expect(row47At48).toBeDefined();
+      const row0RefAt48 = children48[0]?.props.ref;
+      const row47RefAt48 = row47At48!.props.ref;
+      row47At48!.props.onFocusCapture?.();
+
+      // 2. Cross threshold 48 -> 49 items: zero remounts for kept rows, focused row-47 pinned, row-0 rename intact
+      const items49 = makeItems(SIDEBAR_WINDOW_THRESHOLD + 1);
+      renderList(items49, 'row-0');
+      const tree49 = renderList(items49, 'row-0');
+      const children49 = getChildren(tree49);
+      const rows49 = children49.filter((el) => Boolean(el.props['data-row-key']));
+      expect(countWrapperRemounts(children48, rows49)).toBe(0);
+      expect(rows49.every((el) => el.type === 'div' && el.props.className === 'ah-sb-virtual-row')).toBe(true);
+      // row-47 was focused before crossing 48 -> 49, so it stays pinned and keeps its exact wrapper key & ref
+      const row47At49 = rows49.find((el) => el.props['data-row-key'] === 'row-47');
+      expect(row47At49).toBeDefined();
+      expect(row47At49!.key).toBe('row-47');
+      expect(Object.is(row47At49!.props.ref, row47RefAt48)).toBe(true);
+      // row-0 keeps its wrapper key, ref, and rename state
+      const row0At49 = rows49.find((el) => el.props['data-row-key'] === 'row-0');
+      expect(row0At49?.key).toBe('row-0');
+      expect(Object.is(row0At49?.props.ref, row0RefAt48)).toBe(true);
+      expect(row0At49?.props.children?.props.isRenaming).toBe(true);
+      expect(row0At49?.props.children?.props.draftTitle).toBe('Draft rename');
+
+      // 3. Cross back 49 -> 48 items: zero remounts, zero spacers, row-0 rename & row-47 ref still intact
+      const treeBack48 = renderList(items48, 'row-0');
+      const childrenBack48 = getChildren(treeBack48);
+      expect(childrenBack48).toHaveLength(SIDEBAR_WINDOW_THRESHOLD);
+      expect(childrenBack48.some((el) => Boolean(el.props['data-virtual-spacer']))).toBe(false);
+      expect(countWrapperRemounts(rows49, childrenBack48)).toBe(0);
+      expect(Object.is(childrenBack48[0]?.props.ref, row0RefAt48)).toBe(true);
+      expect(Object.is(childrenBack48[47]?.props.ref, row47RefAt48)).toBe(true);
+      expect(childrenBack48[0]?.props.children?.props.isRenaming).toBe(true);
+
+      // 4. SidebarAgentHubPanel always mounts SidebarVirtualList across 48 -> 49 -> 48 without swapping list root type
+      const PanelInner = (SidebarAgentHubPanel as unknown as { type: (p: Record<string, unknown>) => ReactNode }).type;
+      const panelHarness = createHarness();
+      const makeLocalSessions = (count: number): PersistentChatSession[] =>
+        Array.from({ length: count }, (_, i) => ({
+          sessionId: `loc-${i}`,
+          title: `Local ${i}`,
+          createdAt: new Date(1_700_000_000_000 - i * 1_000).toISOString(),
+          updatedAt: new Date(1_700_000_000_000 - i * 1_000).toISOString(),
+          entries: [],
+          archived: false,
+          pinned: false,
+        })) as unknown as PersistentChatSession[];
+      const makeSlices = (count: number): { productSlice: SidebarProductSlice; agentHubSlice: SidebarAgentHubSlice } => ({
+        productSlice: {
+          sessions: makeLocalSessions(count),
+          activeSessionId: 'loc-0',
+          streamingSessionIds: new Set<string>(),
+          connectionMode: 'server-hub',
+          sessionSearchQuery: '',
+          setSessionSearchQuery: vi.fn(),
+          sessionFilter: 'all',
+          setSessionFilter: vi.fn(),
+          searchJumpEntryId: null,
+          workspaceCwd: '/repo',
+          gatewayBaseUrl: 'http://127.0.0.1:4390',
+          runningSessionIds: new Set<string>(),
+          hasSessionsLoaded: true,
+          openSession: vi.fn(),
+          openSessionEntry: vi.fn(),
+          renameSession: vi.fn(async () => true),
+          deleteSession: vi.fn(async () => true),
+          setSessionPinned: vi.fn(async () => true),
+          setSessionArchived: vi.fn(async () => true),
+        } as unknown as SidebarProductSlice,
+        agentHubSlice: {
+          enabled: false,
+          onlineRunners: [],
+          runners: [],
+          sessions: [],
+          activeTarget: null,
+          activeSessionProviderId: null,
+          activeSessionAgent: null,
+          hasActiveRetry: false,
+          verifiedLocalRunnerId: null,
+          endpointKey: 'ep-1',
+          bannerError: null,
+          refreshSessions: vi.fn(async () => {}),
+          openRemoteSession: vi.fn(),
+          closeRemoteSession: vi.fn(),
+        } as unknown as SidebarAgentHubSlice,
+      });
+
+      const renderPanel = (count: number) => {
+        let tree: ReactNode = null;
+        const slices = makeSlices(count);
+        function Capture() {
+          tree = runWithHarness(panelHarness, () => PanelInner(slices));
+          return null;
+        }
+        renderToStaticMarkup(createElement(I18nProvider, { locale: 'en', setLocale: () => {}, children: createElement(Capture) }));
+        return tree;
+      };
+
+      const findByType = (node: ReactNode, target: unknown): ReactElement<Record<string, unknown>> | null => {
+        if (!node || typeof node !== 'object') return null;
+        if (Array.isArray(node)) {
+          for (const child of node) {
+            const hit = findByType(child, target);
+            if (hit) return hit;
+          }
+          return null;
+        }
+        const el = node as ReactElement<Record<string, unknown>>;
+        if (el.type === target) return el;
+        return findByType(el.props?.children as ReactNode, target);
+      };
+
+      const findButtonByClass = (node: ReactNode, cls: string): ReactElement<{ onClick?: () => void }> | null => {
+        if (!node || typeof node !== 'object') return null;
+        if (Array.isArray(node)) {
+          for (const child of node) {
+            const hit = findButtonByClass(child, cls);
+            if (hit) return hit;
+          }
+          return null;
+        }
+        const el = node as ReactElement<{ className?: string; onClick?: () => void; children?: ReactNode }>;
+        if (el.type === 'button' && el.props?.className === cls) return el;
+        return findButtonByClass(el.props?.children, cls);
+      };
+
+      // Expand visibleCount so all 48 -> 49 -> 48 items are rendered
+      let panelTree = renderPanel(SIDEBAR_WINDOW_THRESHOLD);
+      findButtonByClass(panelTree, 'ah-sb-more-btn')?.props.onClick?.();
+      panelTree = renderPanel(SIDEBAR_WINDOW_THRESHOLD);
+      const vlAt48 = findByType(panelTree, SidebarVirtualList);
+      expect(vlAt48).not.toBeNull();
+      expect((vlAt48!.props.items as unknown[]).length).toBe(SIDEBAR_WINDOW_THRESHOLD);
+
+      // Start renaming loc-0 before crossing 48 -> 49
+      const renderItemAt48 = vlAt48!.props.renderItem as (item: unknown) => ReactElement<{
+        isRenaming?: boolean;
+        onStartRename?: (id: string) => void;
+      }>;
+      renderItemAt48((vlAt48!.props.items as unknown[])[0]!).props.onStartRename?.('loc-0');
+
+      // Re-render with 49 items (expand all to show all 49)
+      let panelTree49 = renderPanel(SIDEBAR_WINDOW_THRESHOLD + 1);
+      findButtonByClass(panelTree49, 'ah-sb-more-btn')?.props.onClick?.();
+      panelTree49 = renderPanel(SIDEBAR_WINDOW_THRESHOLD + 1);
+      const vlAt49 = findByType(panelTree49, SidebarVirtualList);
+      expect(vlAt49).not.toBeNull();
+      expect((vlAt49!.props.items as unknown[]).length).toBe(SIDEBAR_WINDOW_THRESHOLD + 1);
+      const renderItemAt49 = vlAt49!.props.renderItem as (item: unknown) => ReactElement<{ isRenaming?: boolean }>;
+      const items49Panel = vlAt49!.props.items as Array<{ key: string }>;
+      const loc0At49 = items49Panel.find((it) => it.key === 'local:loc-0');
+      expect(loc0At49).toBeDefined();
+      expect(renderItemAt49(loc0At49!).props.isRenaming).toBe(true);
+
+      // Transition back to 48 items
+      const panelTreeBack48 = renderPanel(SIDEBAR_WINDOW_THRESHOLD);
+      const vlBack48 = findByType(panelTreeBack48, SidebarVirtualList);
+      expect(vlBack48).not.toBeNull();
+      expect((vlBack48!.props.items as unknown[]).length).toBe(SIDEBAR_WINDOW_THRESHOLD);
+      const renderItemBack48 = vlBack48!.props.renderItem as (item: unknown) => ReactElement<{ isRenaming?: boolean }>;
+      const loc0Back48 = (vlBack48!.props.items as Array<{ key: string }>).find((it) => it.key === 'local:loc-0');
+      expect(loc0Back48).toBeDefined();
+      expect(renderItemBack48(loc0Back48!).props.isRenaming).toBe(true);
     } finally {
       stubs.restore();
     }

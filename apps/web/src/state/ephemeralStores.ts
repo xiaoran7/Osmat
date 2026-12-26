@@ -9,6 +9,7 @@ import type {
   CompactionPayload, ContextEditPayload, ResolvedHarnessMode, SessionTreeEntry, WireTokenUsage,
 } from '@osmat/protocol';
 import { useSyncExternalStore } from 'react';
+import { registerPlatformTenantCacheResetHook } from '../lib/platformCacheReset';
 import { createRafBatcher as createCoreRafBatcher } from '@xiaoran7/agenthub-remote-core/transport';
 
 type Listener = () => void;
@@ -273,3 +274,5 @@ export function createTimerBag(): {
     },
   };
 }
+
+registerPlatformTenantCacheResetHook(resetEphemeralTenantStores);

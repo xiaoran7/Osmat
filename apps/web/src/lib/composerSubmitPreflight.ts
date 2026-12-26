@@ -8,7 +8,7 @@ import type { MutableRefObject } from 'react';
 import { expandSlashCommandPrompt } from '@osmat/harness';
 import { MAX_REMOTE_ATTACHMENT_BYTES, MAX_REMOTE_COMMAND_BYTES } from '@osmat/protocol';
 import { DEFAULT_PERMISSION, remotePermissionSettings, type ComposerPermission } from './composerPermissions';
-import { isCodexGoalCommand } from './agentSlashCommands';
+import { buildRemoteReservedSlashCommandIds, isCodexGoalCommand } from './agentSlashCommands';
 import { resolveWireWorkspaceId } from './agenthubSessionTree';
 import { resolveRunnerRemoteAgents } from './agenthubWorkspaceFormat';
 import { exceedsUtf8Bytes, type RemoteRunnerInfo } from './agenthubRemoteClient';
@@ -478,8 +478,17 @@ export function submitRemoteWorkspaceLaunch(params: {
     setOpenMenu('workspace');
     return;
   }
+  const remoteNativeCommands =
+    agentHub?.activeSession?.runnerId === activeRemoteLaunch.runnerId
+    && agentHub.activeSession.agent === activeRemoteAgentId
+      ? agentHub.activeNativeCommands
+      : undefined;
+  const reservedSlashCommandIds = buildRemoteReservedSlashCommandIds(
+    Boolean(runner.codexGoal && activeRemoteAgentId === 'codex'),
+    remoteNativeCommands,
+  );
   const expandedText = composerText.trim()
-    ? expandSlashCommandPrompt(composerText, store.commands ?? []).text
+    ? expandSlashCommandPrompt(composerText, store.commands ?? [], reservedSlashCommandIds).text
     : composerText;
   const preflight = preflightRemoteLaunch({
     runner,

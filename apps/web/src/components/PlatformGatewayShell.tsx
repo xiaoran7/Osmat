@@ -26,6 +26,7 @@ import {
 import { clearPlatformTenantCaches } from '../lib/platformCacheReset';
 import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT } from '../utils/experienceContinuity';
 import { attachPreAppWebPushDeepLinkSync, syncRemoteDeepLinkTargetToWindow } from '../lib/remoteDeepLink';
+import { attachPlatformWebPushSubscriptionSync } from '../lib/platformPush';
 import {
   applyFetchedPlatformAccount,
   performPlatformSignOut,
@@ -33,7 +34,7 @@ import {
   resolvePlatformTenantScope,
   usePlatformTenantScope,
 } from '../lib/platformAccountScope';
-import { readStoredOsmatTheme, applyOsmatTheme, resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
+import { readStoredOsmatTheme, applyOsmatTheme, resolveOsmatTheme, type OsmatThemeMode } from '../utils/osmatTheme';
 import { BrandLogo } from './BrandLogo';
 import { IconExternalLink, IconEye, IconEyeOff, IconRefresh } from './Icons';
 import { AuthTopBar, VerifyEmailView } from './PlatformVerifyEmailView';
@@ -588,6 +589,12 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
     return attachPreAppWebPushDeepLinkSync();
   }, [shouldSyncPreAppDeepLink]);
 
+  const signedInPushUserId = shouldSyncPreAppDeepLink ? account?.user.user_id : undefined;
+  useEffect(() => {
+    if (!signedInPushUserId) return;
+    return attachPlatformWebPushSubscriptionSync(signedInPushUserId);
+  }, [signedInPushUserId]);
+
   useDocumentMetadata({
     locale,
     title: resolveGatewayDocumentTitle('gateway-error', locale),
@@ -679,7 +686,13 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
     () => ({
       enabled,
       account: account ?? null,
-      setAccount: (next: PlatformAccountView | null) => {
+      setAccount: (
+        next: PlatformAccountView | null | ((prev: PlatformAccountView | null) => PlatformAccountView | null),
+      ) => {
+        if (typeof next === 'function') {
+          setAccount((prev) => next(prev ?? null));
+          return;
+        }
         applyAccountScope(next);
         setAccount(next);
       },

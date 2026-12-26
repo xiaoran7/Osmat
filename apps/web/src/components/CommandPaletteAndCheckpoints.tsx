@@ -10,6 +10,7 @@ import {
 import { formatShortcutLabel } from '../constants/keyboardShortcuts';
 import { useI18n } from '../i18n/messages';
 import { getAgentBrandMeta } from '../lib/agenthubSessionTree';
+import { runRemoteSessionExport, type SessionExportAction } from '../lib/sessionExport';
 import { annotateUnifiedLines, parseAllUnifiedDiffs } from '../lib/universalDiffParser';
 import {
   DEFAULT_SESSION_SEARCH_LIMIT,
@@ -119,7 +120,8 @@ export function CommandPaletteModal({
   onToggleQuickTheme: () => void;
   onOpenShortcuts?: () => void;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const isEn = locale === 'en';
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -317,11 +319,47 @@ export function CommandPaletteModal({
         run: () => { close(); store.setFindInChatOpen(true); },
       });
     }
-    if (localChatId) {
-      list.push({
-        id: 'act-export', group: 'actions', label: t.cmdkExportMarkdown, keywords: 'export markdown md 导出',
-        run: () => { close(); void store.exportSessionMarkdown(localChatId); },
-      });
+    const activeRemote = agentHub?.activeSession ?? null;
+    if (localChatId || activeRemote) {
+      const runExport = (action: SessionExportAction) => {
+        close();
+        if (localChatId) {
+          if (store.exportSession) void store.exportSession(localChatId, action);
+          else if (action === 'markdown') void store.exportSessionMarkdown(localChatId);
+          return;
+        }
+        if (activeRemote && agentHub) {
+          const runner = agentHub.runners.find((r) => r.id === activeRemote.runnerId);
+          void runRemoteSessionExport(action, {
+            session: activeRemote,
+            runnerId: activeRemote.runnerId,
+            runnerOnline: Boolean(runner?.online ?? activeRemote.online),
+            runners: agentHub.runners,
+            sessions: agentHub.sessions,
+            verifiedLocalRunnerId: agentHub.verifiedLocalRunnerId,
+            activeTarget: agentHub.activeTarget,
+            activeItems: agentHub.activeItems,
+            activePlanSteps: agentHub.activePlanSteps,
+            streamConnected: agentHub.streamState === 'connected',
+            pushToast: store.pushToast,
+            isEn,
+          });
+        }
+      };
+      list.push(
+        {
+          id: 'act-export', group: 'actions', label: t.cmdkExportMarkdown, keywords: 'export markdown md 导出',
+          run: () => runExport('markdown'),
+        },
+        {
+          id: 'act-export-json', group: 'actions', label: t.cmdkExportJson, keywords: 'export json backup archive 导出 备份',
+          run: () => runExport('json'),
+        },
+        {
+          id: 'act-export-copy', group: 'actions', label: t.cmdkCopyMarkdown, keywords: 'copy markdown clipboard export 复制 剪贴板 导出',
+          run: () => runExport('copy-markdown'),
+        },
+      );
     }
 
     for (const sess of store.sessions) {
@@ -342,7 +380,7 @@ export function CommandPaletteModal({
       });
     }
     return list;
-  }, [store, localChatId, hasActiveChat, agentHub, resolvedTheme, isPlatformGateway, showMobileOnly, t, onOpenAgentHubSidebar, onOpenSettingsUsage, onOpenSettingsRunner, onOpenRemoteSession, onToggleQuickTheme, onOpenShortcuts, onSwitchStage]);
+  }, [store, localChatId, hasActiveChat, agentHub, resolvedTheme, isPlatformGateway, showMobileOnly, isEn, t, onOpenAgentHubSidebar, onOpenSettingsUsage, onOpenSettingsRunner, onOpenRemoteSession, onToggleQuickTheme, onOpenShortcuts, onSwitchStage]);
 
   const messageEntries = useMemo<PaletteEntry[]>(() => {
     const clean = query.trim();

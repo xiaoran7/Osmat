@@ -5,7 +5,6 @@ import { fileURLToPath } from 'node:url';
 import type {
   HarnessMode,
   OsmatDiyProfile,
-  ResolvedHarnessMode,
   SessionTreeEntry,
   SkillsRegistryPort,
   WireStreamFn,
@@ -18,10 +17,21 @@ import {
   cloneDiyProfile,
   getBuiltinModelCatalog,
 } from '@osmat/plugins';
+import {
+  AcpSessionStore,
+  formatDiscoverSessionRow,
+  hydratePersistedAcpSession,
+  recoverCaughtAcpTurn,
+  settleCompletedAcpTurn,
+  toAcpSessionMetadata,
+  type AcpHistoryItem,
+  type AcpHistoryKind,
+  type AcpTurnPreSnapshot,
+  type AcpUpdateKind,
+} from './acp-session-store.js';
 import { createAcpLoopStreamGuard } from './acp-stream-guard.js';
 import {
   DEFAULT_ACP_IMAGE_PROMPT,
-  appendLoopEntriesToAcpHistory,
   asObject,
   attachAcpStdioServer,
   extractPromptPayload,
@@ -52,29 +62,7 @@ export interface OsmatAcpServerOptions {
   dataDir?: string;
 }
 
-export type AcpUpdateKind =
-  | 'agent_thought_chunk'
-  | 'tool_call'
-  | 'tool_call_update'
-  | 'agent_message_chunk'
-  | 'usage_update';
-
-export type AcpHistoryKind = 'thinking' | 'message' | 'tool';
-
-export interface AcpHistoryItem {
-  id: string;
-  role: 'user' | 'assistant' | 'tool';
-  kind: AcpHistoryKind | 'user_message' | AcpUpdateKind;
-  text?: string;
-  content: string;
-  timestamp: string;
-  label?: string;
-  toolName?: string;
-  toolCallId?: string;
-  status?: string;
-  harnessMode?: ResolvedHarnessMode;
-  modelId?: string;
-}
+export type { AcpHistoryItem, AcpHistoryKind, AcpUpdateKind };
 
 export interface AcpSessionState {
   sessionId: string;
@@ -137,6 +125,7 @@ export class OsmatAcpServer {
   private readonly sessionCwds = new Map<string, string>();
   private readonly protectedDataDir: string;
   private readonly dataDir?: string;
+  private readonly sessionStore: AcpSessionStore | null;
   private readonly desktopBridge = new DesktopNativeBridge();
   private readonly diyProfile: OsmatDiyProfile;
   private readonly apiBaseUrl: string;
@@ -158,6 +147,7 @@ export class OsmatAcpServer {
     this.streamTurn = options.streamTurn ?? createMultiProtocolWireStreamer();
     this.dataDir = options.dataDir?.trim() ? resolve(options.dataDir.trim()) : undefined;
     this.protectedDataDir = this.dataDir ?? resolveDefaultOsmatHomeDir();
+    this.sessionStore = this.dataDir ? new AcpSessionStore(this.dataDir) : null;
   }
 
   private resolveWorkspace(cwd: string, protectedDataDir = this.protectedDataDir): NodeWorkspaceOperations {
@@ -190,6 +180,40 @@ export class OsmatAcpServer {
     }
   }
 
+  private touchCachedSession(sessionId: string, session: AcpSessionState): void {
+    this.sessions.delete(sessionId);
+    this.sessions.set(sessionId, session);
+  }
+
+  private evictIdleLruIfFull(): void {
+    if (this.sessions.size < MAX_ACP_SESSIONS) return;
+    for (const existingKey of this.sessions.keys()) {
+      if (this.activeAborts.has(existingKey) || this.sessionLocks.has(existingKey)) continue;
+      this.cancelGenerations.delete(existingKey);
+      this.sessionCwds.delete(existingKey);
+      this.sessions.delete(existingKey);
+      this.promptCache.invalidate(existingKey);
+      break;
+    }
+  }
+
+  private resolveOrLoadSession(rawSessionId: string): { sessionId: string; session: AcpSessionState } | undefined {
+    const cached = resolveAcpSession(this.sessions, rawSessionId);
+    if (cached) {
+      this.touchCachedSession(cached.sessionId, cached.session);
+      this.sessionStore?.touchSession(cached.sessionId, new Date().toISOString());
+      return cached;
+    }
+    if (!this.sessionStore) return undefined;
+    const persisted = this.sessionStore.loadSession(rawSessionId);
+    if (!persisted) return undefined;
+    const session = hydratePersistedAcpSession(persisted, this.protectedDataDir);
+    this.evictIdleLruIfFull();
+    this.sessions.set(session.sessionId, session);
+    this.sessionStore.touchSession(session.sessionId, new Date().toISOString());
+    return { sessionId: session.sessionId, session };
+  }
+
   getSession(sessionId: string): AcpSessionState | undefined {
     return resolveAcpSession(this.sessions, sessionId)?.session;
   }
@@ -204,6 +228,7 @@ export class OsmatAcpServer {
       if (session) {
         session.cancelled = true;
         session.updatedAt = now;
+        this.sessionStore?.updateSessionStatus(sessionId, { cancelled: true, updatedAt: now });
       }
       const controller = this.activeAborts.get(sessionId);
       if (controller) {
@@ -222,7 +247,9 @@ export class OsmatAcpServer {
       stopAllBackgroundProcesses(),
       disposeLocalMcpPool(),
       ...activeLocks,
-    ]).then(() => undefined);
+    ]).then(() => {
+      this.sessionStore?.close();
+    });
     return this.disposePromise;
   }
 
@@ -285,26 +312,18 @@ export class OsmatAcpServer {
       }
 
       if (method === 'agenthub/discover') {
-        const sessions = [...this.sessions.values()]
-          .filter((s) => s.sessionId.startsWith('osmat_'))
-          .map((s) => ({
-            sessionId: s.sessionId,
-            session_id: s.sessionId,
-            title: s.title,
-            cwd: s.cwd,
-            modelId: s.modelId,
-            cancelled: s.cancelled,
-            createdAt: s.createdAt,
-            updatedAt: s.updatedAt,
-            historyCount: s.history.length,
-          }));
+        const sessions = this.sessionStore
+          ? this.sessionStore.listSessions().map(formatDiscoverSessionRow)
+          : [...this.sessions.values()]
+              .filter((s) => s.sessionId.startsWith('osmat_'))
+              .map(formatDiscoverSessionRow);
         emit(formatRpcResult(reqId, { sessions }));
         return out;
       }
 
       if (method === 'agenthub/history') {
         const sid = readStringParam(params, 'sessionId', 'session_id');
-        const session = resolveAcpSession(this.sessions, sid)?.session;
+        const session = this.resolveOrLoadSession(sid)?.session;
         if (!session) {
           emit(formatRpcError(reqId, -32004, `ACP session not found: ${sid}`));
           return out;
@@ -327,7 +346,7 @@ export class OsmatAcpServer {
         const sessionId = `osmat_${randomUUID()}`;
         const sessionCwd = explicitCwd ? resolve(explicitCwd) : process.cwd();
         const scopedContext = bootstrapScopedAgentContext({
-          osmatHomeDir: this.dataDir ?? resolveDefaultOsmatHomeDir(),
+          osmatHomeDir: this.protectedDataDir,
           workspaceDir: sessionCwd,
         });
         const session: AcpSessionState = {
@@ -345,32 +364,16 @@ export class OsmatAcpServer {
           skillsRegistry: scopedContext.skillsRegistry,
           context: scopedContext,
         };
-        if (this.sessions.size >= MAX_ACP_SESSIONS) {
-          let evictId: string | undefined;
-          for (const existingKey of this.sessions.keys()) {
-            if (!this.activeAborts.has(existingKey)) {
-              evictId = existingKey;
-              break;
-            }
-          }
-          if (evictId === undefined) evictId = this.sessions.keys().next().value;
-          if (evictId !== undefined) {
-            this.activeAborts.get(evictId)?.abort();
-            this.activeAborts.delete(evictId);
-            this.cancelGenerations.delete(evictId);
-            this.sessionCwds.delete(evictId);
-            this.sessions.delete(evictId);
-            this.promptCache.invalidate(evictId);
-          }
-        }
+        this.evictIdleLruIfFull();
         this.sessions.set(sessionId, session);
+        this.sessionStore?.createSession(toAcpSessionMetadata(session, now));
         emit(formatRpcResult(reqId, { sessionId, cwd: session.cwd, modelId: session.modelId, createdAt: now }));
         return out;
       }
 
       if (method === 'session/load') {
         const sid = readStringParam(params, 'sessionId', 'session_id');
-        const session = resolveAcpSession(this.sessions, sid)?.session;
+        const session = this.resolveOrLoadSession(sid)?.session;
         if (!session) {
           emit(formatRpcError(reqId, -32004, `ACP session not found: ${sid}`));
           return out;
@@ -390,7 +393,7 @@ export class OsmatAcpServer {
 
       if (method === 'session/cancel') {
         const sid = readStringParam(params, 'sessionId', 'session_id');
-        const resolved = resolveAcpSession(this.sessions, sid);
+        const resolved = this.resolveOrLoadSession(sid);
         if (!resolved) {
           if (hasId) emit(formatRpcError(reqId, -32004, `ACP session not found: ${sid}`));
           return out;
@@ -399,7 +402,9 @@ export class OsmatAcpServer {
         this.cancelGenerations.set(session.sessionId, (this.cancelGenerations.get(session.sessionId) ?? 0) + 1);
         session.cancelled = true;
         this.activeAborts.get(session.sessionId)?.abort();
-        session.updatedAt = new Date().toISOString();
+        const now = new Date().toISOString();
+        session.updatedAt = now;
+        this.sessionStore?.updateSessionStatus(session.sessionId, { cancelled: true, updatedAt: now, lastAccessedAt: now });
         if (hasId) {
           emit(formatRpcResult(reqId, { sessionId: session.sessionId, cancelled: true, stopReason: 'cancelled' }));
         }
@@ -433,7 +438,7 @@ export class OsmatAcpServer {
     expectedCancelGen: number,
   ): Promise<string[]> {
     const sid = readStringParam(params, 'sessionId', 'session_id');
-    const session = resolveAcpSession(this.sessions, sid)?.session;
+    const session = this.resolveOrLoadSession(sid)?.session;
     if (!session) {
       emit(formatRpcError(reqId, -32004, `ACP session not found: ${sid}`));
       return out;
@@ -475,12 +480,20 @@ export class OsmatAcpServer {
     const allowStoredKey = !requestedBaseUrl || hasSameUrlOrigin(effectiveBaseUrl, this.apiBaseUrl);
     const effectiveApiKey = explicitApiKey || (allowStoredKey ? this.apiKey : '');
 
-    session.cancelled = false;
     const nextTitle = session.title === 'Osmat ACP Session' ? promptText.slice(0, 72) : session.title;
     const requestedModelId =
       readStringParam(params, 'modelId', 'model') || readAcpMetaString(params, 'model') || session.modelId;
     const requestedEffort = readStringParam(params, 'effort') || readAcpMetaString(params, 'effort');
-    session.modelId = requestedModelId;
+    const preTurnSnap: AcpTurnPreSnapshot = {
+      prevTitle: session.title,
+      prevModelId: session.modelId,
+      prevCancelled: session.cancelled,
+      prevUpdatedAt: session.updatedAt,
+      priorEntryCount: session.entries.length,
+      priorHistoryCount: session.history.length,
+      nextTitle,
+      requestedModelId,
+    };
 
     const catalog = getBuiltinModelCatalog(this.diyProfile.tierOverrides);
     const model =
@@ -568,18 +581,19 @@ export class OsmatAcpServer {
         return out;
       }
       release = prep.release;
-      session.title = nextTitle;
-      session.history.push({
+      session.cancelled = false;
+      const userTimestamp = nowIso();
+      const userHistoryItem: AcpHistoryItem = {
         id: `usr_${randomUUID().slice(0, 8)}`,
         role: 'user',
         kind: 'message',
         text: promptText,
         content: promptText,
         status: 'completed',
-        timestamp: nowIso(),
+        timestamp: userTimestamp,
         harnessMode: decision.resolvedMode,
         modelId: model.id,
-      });
+      };
       session.memoryStore = session.context.reloadMemoryFromDisk();
       session.context.refreshDiskSkills(prep.workspace.rootDir);
       const refreshed = session.context.refreshWorkspaceContext(prep.workspace.rootDir);
@@ -594,7 +608,6 @@ export class OsmatAcpServer {
         onSkillMutated: () => { session.context.persistSkills(); },
       });
 
-      const priorCount = session.entries.length;
       const acpExtras = composeExtraToolRuntimes([
         buildLocalMcpToolsRuntime({
           osmatHomeDir: session.context.osmatHomeDir,
@@ -648,40 +661,24 @@ export class OsmatAcpServer {
       });
 
       const { currentTurn, pendingTurnText, pendingTurnThinking } = streamGuard.getTurnProgress();
-
       const wasCancelled =
         session.cancelled ||
         abort.signal.aborted ||
         (this.cancelGenerations.get(session.sessionId) ?? 0) !== expectedCancelGen;
-      if (loopRes.entries.length > priorCount) {
-        session.entries = loopRes.entries;
-      }
-      const newEntries = session.entries.slice(priorCount);
-      if (wasCancelled && (pendingTurnText || pendingTurnThinking)) {
-        const recordedAssistantCount = newEntries.filter((e) => e.kind === 'assistant').length;
-        if (recordedAssistantCount < Math.max(1, currentTurn)) {
-          const partialEntry: SessionTreeEntry = {
-            id: `${session.sessionId}-aborted-${randomUUID().slice(0, 8)}`,
-            parentId: session.entries.at(-1)?.id ?? null,
-            timestamp: nowIso(),
-            harnessMode: decision.resolvedMode,
-            modelId: loopRes.resolvedModel || model.id,
-            kind: 'assistant',
-            title: 'Cancelled Partial Assistant Reply',
-            content: pendingTurnText,
-            ...(pendingTurnThinking ? { thinking: pendingTurnThinking } : {}),
-          };
-          session.entries = [...session.entries, partialEntry];
-          newEntries.push(partialEntry);
-        }
-      }
-      appendLoopEntriesToAcpHistory({
-        history: session.history,
-        entries: newEntries,
+      settleCompletedAcpTurn({
+        session,
+        store: this.sessionStore,
+        snap: preTurnSnap,
+        loopEntries: loopRes.entries,
         resolvedMode: decision.resolvedMode,
         fallbackModelId: loopRes.resolvedModel || model.id,
+        userHistoryItem,
+        wasCancelled,
+        currentTurn,
+        pendingTurnText,
+        pendingTurnThinking,
+        settledAt: nowIso(),
       });
-      session.updatedAt = nowIso();
       if (!wasCancelled && !loopRes.ok) {
         emit(formatRpcError(reqId, -32010, loopRes.errorMessage || 'Live model turn failed.'));
         return out;
@@ -713,7 +710,6 @@ export class OsmatAcpServer {
         },
       });
 
-      session.updatedAt = nowIso();
       if (wasCancelled) {
         emit(formatRpcResult(reqId, { stopReason: 'cancelled', sessionId: session.sessionId }));
         return out;
@@ -742,6 +738,20 @@ export class OsmatAcpServer {
         session.cancelled ||
         abort.signal.aborted ||
         (this.cancelGenerations.get(session.sessionId) ?? 0) !== expectedCancelGen;
+      const { pendingTurnText, pendingTurnThinking } = streamGuard.getTurnProgress();
+      recoverCaughtAcpTurn({
+        session,
+        store: this.sessionStore,
+        snap: preTurnSnap,
+        promptText,
+        promptImages,
+        resolvedMode: decision.resolvedMode,
+        modelId: model.id,
+        wasCancelled,
+        pendingTurnText,
+        pendingTurnThinking,
+        caughtAt: nowIso(),
+      });
       if (wasCancelled) {
         emit(formatRpcResult(reqId, { stopReason: 'cancelled', sessionId: session.sessionId }));
       } else {

@@ -458,3 +458,33 @@ it('separates whole-day bucket overlap from exact event-timestamp cutoffs and pr
   expect(unknownReq.requests).toBeNull();
   expect(unknownReq.totalTokens).toBe(250);
 });
+
+it('falls back from empty aggregate objects without overriding explicit zero totals', () => {
+  for (const win of ['24h', '7d', '30d', 'all']) {
+    const summary = { requests: 5, input_tokens: 100, output_tokens: 20 };
+    const root = { requests: 7, input_tokens: 90, output_tokens: 10 };
+    expect(normalizeUsageSummary({ totals: {}, summary }, win)).toMatchObject({ requests: 5, totalTokens: 120 });
+    expect(normalizeUsageSummary({ totals: {}, summary: {}, ...root }, win)).toMatchObject({ requests: 7, totalTokens: 100 });
+    expect(normalizeUsageSummary({ totals: { requests: 0, total_tokens: 0 }, summary }, win)).toMatchObject({ requests: 0, totalTokens: 0 });
+    expect(normalizeUsageSummary({ totals: {}, summary: {} }, win)).toMatchObject({ requests: null, totalTokens: null });
+  }
+});
+
+it('uses the first valid summary alias while retaining explicit zeros', () => {
+  for (const win of ['24h', '7d', '30d', 'all']) {
+    const payload = { totals: {}, summary: {
+      requests: '', calls: 5, total_tokens: 'invalid', tokens: 120,
+      input_tokens: ' ', inputTokens: '10', output_tokens: false, output: 2,
+      cache_read_tokens: '', cacheReadTokens: 3, cache_write_tokens: 'bad', cache_write: 4,
+      cost_usd: '', cost: 0.5,
+    } };
+    expect(normalizeUsageSummary(payload, win)).toMatchObject({
+      requests: 5, totalTokens: 120, inputTokens: 10, outputTokens: 2,
+      cacheReadTokens: 3, cacheWriteTokens: 4, costUsd: 0.5,
+    });
+    expect(normalizeUsageSummary({ totals: { requests: 0, calls: 5, total_tokens: 0, tokens: 120 } }, win))
+      .toMatchObject({ requests: 0, totalTokens: 0 });
+    expect(normalizeUsageSummary({ summary: { requests: '', calls: 'bad', total_tokens: '', tokens: 'bad' } }, win))
+      .toMatchObject({ requests: null, totalTokens: null });
+  }
+});

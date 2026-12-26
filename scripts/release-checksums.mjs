@@ -11,6 +11,13 @@ import { join, resolve } from 'node:path';
 
 export const SEMVER_CORE_RE = /^(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})$/;
 export const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+export const RELEASE_ASSET_SUFFIXES = Object.freeze({
+  windowsDesktop: 'windows-x64.zip',
+  windowsDesktopApp: 'windows-x64-desktop.exe',
+  windowsDriver: 'windows-x64-win-driver.exe',
+  androidArm64: 'android-arm64-release.apk',
+  androidX86_64: 'android-x86_64-release.apk',
+});
 const SAFE_ASSET_NAME_RE = /^[A-Za-z0-9._-]+$/;
 const CHECKSUM_LINE_RE = /^([a-f0-9]{64})  ([A-Za-z0-9._-]+)$/;
 
@@ -139,8 +146,8 @@ export function verifyReleaseChecksums(options = {}) {
   if (!manifest.assets || typeof manifest.assets !== 'object' || Array.isArray(manifest.assets)) {
     throw new Error('Invalid latest.json: missing assets object.');
   }
-  const manifestAssets = Object.values(manifest.assets);
-  if (manifestAssets.length === 0) {
+  const manifestAssetEntries = Object.entries(manifest.assets);
+  if (manifestAssetEntries.length === 0) {
     throw new Error('Invalid latest.json: assets object is empty.');
   }
 
@@ -152,10 +159,15 @@ export function verifyReleaseChecksums(options = {}) {
   const parsedEntries = parseChecksumManifest(readFileSync(checksumPath, 'utf8'));
 
   const manifestByFile = new Map();
-  for (const asset of manifestAssets) {
+  for (const [target, asset] of manifestAssetEntries) {
+    if (!Object.hasOwn(RELEASE_ASSET_SUFFIXES, target)) {
+      throw new Error(`Unexpected asset target in latest.json: "${target}".`);
+    }
+    const expectedFile = `Osmat-${expectedTag}-${RELEASE_ASSET_SUFFIXES[target]}`;
     if (
       !asset ||
       typeof asset !== 'object' ||
+      Array.isArray(asset) ||
       typeof asset.file !== 'string' ||
       !SAFE_ASSET_NAME_RE.test(asset.file) ||
       asset.file === '.' ||
@@ -166,10 +178,10 @@ export function verifyReleaseChecksums(options = {}) {
       typeof asset.sha256 !== 'string' ||
       !SHA256_HEX_RE.test(asset.sha256)
     ) {
-      throw new Error(`Invalid asset entry in latest.json for "${asset?.file ?? 'unknown'}".`);
+      throw new Error(`Invalid asset entry in latest.json for "${target}".`);
     }
-    if (manifestByFile.has(asset.file)) {
-      throw new Error(`Duplicate asset filename in latest.json: "${asset.file}".`);
+    if (asset.file !== expectedFile) {
+      throw new Error(`Asset filename mismatch in latest.json for "${target}": expected "${expectedFile}", got "${asset.file}".`);
     }
     manifestByFile.set(asset.file, asset);
   }

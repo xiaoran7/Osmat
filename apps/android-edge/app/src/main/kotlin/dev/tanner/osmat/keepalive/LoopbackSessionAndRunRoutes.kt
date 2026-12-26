@@ -4,6 +4,7 @@ import dev.tanner.osmat.agenthub.FailFastSseQueue
 import dev.tanner.osmat.agenthub.NativeAgentHubStreamPolicy
 import dev.tanner.osmat.security.BranchSessionResult
 import dev.tanner.osmat.security.SecureConfigStore
+import dev.tanner.osmat.security.SessionCapacityExceededException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -86,18 +87,23 @@ internal class LoopbackSessionAndRunRoutes(
                     ?.mapNotNull { it.strOrNull()?.trim()?.takeIf(String::isNotEmpty) }
                     ?.distinct()
                     .orEmpty()
-                val saved = configStore.createSessionIfAbsent(
-                    SecureConfigStore.StoredSessionRecord(
-                        id = id,
-                        title = title,
-                        modelId = modelId,
-                        harnessMode = body["harnessMode"].strOrNull()?.trim()?.ifEmpty { "auto" } ?: "auto",
-                        executionPlane = body["executionPlane"].strOrNull()?.trim()?.ifEmpty { "phone-direct-api" } ?: "phone-direct-api",
-                        strengthProfile = body["strengthProfile"].strOrNull()?.trim().orEmpty(),
-                        effort = body["effort"].strOrNull()?.trim().orEmpty(),
-                        allowedTools = allowedToolsList,
-                    ),
-                )
+                val saved = try {
+                    configStore.createSessionIfAbsent(
+                        SecureConfigStore.StoredSessionRecord(
+                            id = id,
+                            title = title,
+                            modelId = modelId,
+                            harnessMode = body["harnessMode"].strOrNull()?.trim()?.ifEmpty { "auto" } ?: "auto",
+                            executionPlane = body["executionPlane"].strOrNull()?.trim()?.ifEmpty { "phone-direct-api" } ?: "phone-direct-api",
+                            strengthProfile = body["strengthProfile"].strOrNull()?.trim().orEmpty(),
+                            effort = body["effort"].strOrNull()?.trim().orEmpty(),
+                            allowedTools = allowedToolsList,
+                        ),
+                    )
+                } catch (err: SessionCapacityExceededException) {
+                    respondSessionCapacityExceeded(respond, err)
+                    return true
+                }
                 if (saved == null) {
                     respond(
                         409,
@@ -256,19 +262,24 @@ internal class LoopbackSessionAndRunRoutes(
                     val allowedToolsList = body["allowedTools"].arrOrNull()
                         ?.mapNotNull { it.strOrNull()?.trim()?.takeIf(String::isNotEmpty) }
                         ?.distinct()
-                    val updated = configStore.patchSessionMetadata(
-                        sessionId = sessionId,
-                        title = body["title"].strOrNull(),
-                        pinned = body["pinned"].boolOrNull(),
-                        archived = body["archived"].boolOrNull(),
-                        modelId = body["modelId"].strOrNull(),
-                        harnessMode = body["harnessMode"].strOrNull(),
-                        executionPlane = body["executionPlane"].strOrNull(),
-                        strengthProfile = body["strengthProfile"].strOrNull(),
-                        effort = body["effort"].strOrNull()?.trim(),
-                        todos = todosList,
-                        allowedTools = allowedToolsList,
-                    )
+                    val updated = try {
+                        configStore.patchSessionMetadata(
+                            sessionId = sessionId,
+                            title = body["title"].strOrNull(),
+                            pinned = body["pinned"].boolOrNull(),
+                            archived = body["archived"].boolOrNull(),
+                            modelId = body["modelId"].strOrNull(),
+                            harnessMode = body["harnessMode"].strOrNull(),
+                            executionPlane = body["executionPlane"].strOrNull(),
+                            strengthProfile = body["strengthProfile"].strOrNull(),
+                            effort = body["effort"].strOrNull()?.trim(),
+                            todos = todosList,
+                            allowedTools = allowedToolsList,
+                        )
+                    } catch (err: SessionCapacityExceededException) {
+                        respondSessionCapacityExceeded(respond, err)
+                        return true
+                    }
                     if (updated == null) respond(404, """{"ok":false,"error":"session_not_found"}""")
                     else respond(200, buildJsonObject { put("ok", true); put("session", updated.toJson()) }.toString())
                     return true
@@ -327,7 +338,13 @@ internal class LoopbackSessionAndRunRoutes(
                 val entryId = body["entryId"].strOrNull().orEmpty()
                 val newSessionId = body["newSessionId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
                 val newTitle = body["newTitle"].strOrNull() ?: body["title"].strOrNull()
-                when (val result = configStore.branchSessionWithResult(sessionId, entryId, newSessionId, newTitle)) {
+                val result = try {
+                    configStore.branchSessionWithResult(sessionId, entryId, newSessionId, newTitle)
+                } catch (err: SessionCapacityExceededException) {
+                    respondSessionCapacityExceeded(respond, err)
+                    return true
+                }
+                when (result) {
                     is BranchSessionResult.NotFound -> {
                         respond(404, """{"ok":false,"error":"not_found","message":"Session or entry not found."}""")
                     }
@@ -370,6 +387,21 @@ internal class LoopbackSessionAndRunRoutes(
         }
     }
 
+    private fun respondSessionCapacityExceeded(
+        respond: (Int, String) -> Unit,
+        err: SessionCapacityExceededException,
+    ) {
+        respond(
+            409,
+            buildJsonObject {
+                put("ok", false)
+                put("code", "SESSION_CAPACITY_EXCEEDED")
+                put("error", "session_capacity_exceeded")
+                put("message", err.message ?: "Pinned sessions have reached the limit. Unpin a session first.")
+            }.toString(),
+        )
+    }
+
     private fun handleRunSubRoute(
         sock: Socket,
         method: String,
@@ -397,7 +429,7 @@ internal class LoopbackSessionAndRunRoutes(
                     ArrayBlockingQueue(RUN_EVENT_QUEUE_CAPACITY),
                     RunStreamSignal.Close,
                 )
-                val sub = runRegistry.subscribe(runId, afterSeq) { frame ->
+                val sub = runRegistry.subscribe(runId, afterSeq, onClose = { pendingFrames.close() }) { frame ->
                     pendingFrames.offerEvent(RunStreamSignal.Frame(frame))
                 }
                 if (!sub.found) {
@@ -451,13 +483,12 @@ internal class LoopbackSessionAndRunRoutes(
                     respond(400, """{"ok":false,"error":"message_required"}""")
                     return true
                 }
-                val (queued, count) = runRegistry.enqueueSteer(runId, PhoneDirectWireClient.AgentMessage.User(text, images))
-                if (!queued && count > 0) {
-                    respond(409, """{"ok":false,"error":"queue_full"}""")
-                } else if (!queued) {
-                    respond(404, """{"ok":false,"error":"run_not_active"}""")
-                } else {
-                    respond(200, buildJsonObject { put("ok", true); put("queuedCount", count) }.toString())
+                val (status, count) = runRegistry.enqueueSteer(runId, PhoneDirectWireClient.AgentMessage.User(text, images))
+                when (status) {
+                    AndroidRunRegistry.SteerStatus.FULL -> respond(409, """{"ok":false,"error":"queue_full"}""")
+                    AndroidRunRegistry.SteerStatus.CLOSED -> respond(409, """{"ok":false,"error":"steer_closed"}""")
+                    AndroidRunRegistry.SteerStatus.INACTIVE -> respond(404, """{"ok":false,"error":"run_not_active"}""")
+                    AndroidRunRegistry.SteerStatus.QUEUED -> respond(200, buildJsonObject { put("ok", true); put("queuedCount", count) }.toString())
                 }
                 true
             }
@@ -514,7 +545,6 @@ internal class LoopbackSessionAndRunRoutes(
         val wireProtocol = body["wireProtocol"].strOrNull()
         val policy = body["contextPolicy"].objOrNull()
 
-        val initialSessionEpoch = configStore.getSessionEpoch(sessionId)
         val params = OnDeviceAgentRunner.AgentRunParams(
             runId = requestedRunId,
             sessionId = sessionId,
@@ -532,7 +562,6 @@ internal class LoopbackSessionAndRunRoutes(
             effort = effort,
             truncateBeforeEntryId = truncateBeforeEntryId,
             enableApprovals = enableApprovals,
-            initialSessionEpoch = initialSessionEpoch,
         )
 
         val runId = runRegistry.startDetachedRun(
@@ -540,12 +569,20 @@ internal class LoopbackSessionAndRunRoutes(
             sessionId = sessionId,
             onWakeAcquire = onRunWakeAcquire,
             onWakeRelease = onRunWakeRelease,
+            resolveSessionEpoch = { supersededSameSession ->
+                if (supersededSameSession) {
+                    configStore.bumpSessionEpoch(sessionId)
+                } else {
+                    configStore.getSessionEpoch(sessionId)
+                }
+            },
+            acceptsSteer = maxTurns > 1 && OnDeviceFileAndSkillTools.parseManualCompactCommand(effectivePrompt) == null,
         ) { handle ->
             val control = OnDeviceAgentRunner.AgentRunControl(
                 isCancelled = { handle.isCancelled() },
                 onAbortableConnection = { hook -> handle.setAbortConnectionHook(hook) },
                 onActiveProcess = { proc -> handle.setActiveProcess(proc) },
-                drainSteer = { handle.drainSteer() },
+                drainSteer = handle::drainSteer,
                 awaitApproval = if (enableApprovals) {
                     { turn, toolCallId, toolName, input, code, reason, risk ->
                         handle.awaitApproval(
@@ -565,7 +602,7 @@ internal class LoopbackSessionAndRunRoutes(
                     null
                 },
             )
-            agentRunner.runStreaming(params, control) { event, dataJson ->
+            agentRunner.runStreaming(params.copy(initialSessionEpoch = handle.sessionEpoch), control) { event, dataJson ->
                 handle.publishEvent(event, dataJson)
             }
         }
@@ -574,7 +611,7 @@ internal class LoopbackSessionAndRunRoutes(
             ArrayBlockingQueue(RUN_EVENT_QUEUE_CAPACITY),
             RunStreamSignal.Close,
         )
-        val sub = runRegistry.subscribe(runId, 0L) { frame ->
+        val sub = runRegistry.subscribe(runId, 0L, onClose = { pendingFrames.close() }) { frame ->
             pendingFrames.offerEvent(RunStreamSignal.Frame(frame))
         }
         if (sub.replayGap) {
@@ -629,8 +666,9 @@ internal class LoopbackSessionAndRunRoutes(
             while (true) {
                 if (pendingFrames.isOverflowed) return
                 val first = pendingFrames.poll(15, TimeUnit.SECONDS)
+                    ?: if (pendingFrames.isClosed) pendingFrames.poll() else null
                 if (first == null) {
-                    if (pendingFrames.isOverflowed) return
+                    if (pendingFrames.isOverflowed || pendingFrames.isClosed) return
                     output.write(SSE_PING_BYTES)
                     output.flush()
                     continue
@@ -653,7 +691,18 @@ internal class LoopbackSessionAndRunRoutes(
                         closed = true
                         break
                     }
-                    val next = pendingFrames.poll() ?: break
+                    var next = pendingFrames.poll()
+                    if (next == null) {
+                        if (pendingFrames.isClosed) {
+                            next = pendingFrames.poll()
+                            if (next == null) {
+                                closed = true
+                                break
+                            }
+                        } else {
+                            break
+                        }
+                    }
                     if (next is RunStreamSignal.Close || pendingFrames.isOverflowed) {
                         closed = true
                         break

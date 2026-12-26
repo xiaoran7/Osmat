@@ -4,6 +4,8 @@
 // NEVER reads or emits plaintext remote-desktop PINs, passwords, or private keys.
 
 use crate::safety_gate::take_process_snapshot;
+use crate::system_telemetry_helpers::compute_activity_from_ticks;
+pub use crate::system_telemetry_helpers::sanitize_openuu_endpoint_url;
 use serde::Serialize;
 use std::env;
 use std::fs;
@@ -340,17 +342,7 @@ fn sample_activity() -> (String, Option<u64>) {
         if !GetLastInputInfo(&mut lii).as_bool() {
             return ("unknown".to_string(), None);
         }
-        let now_ms = GetTickCount64();
-        let last_ms = lii.dwTime as u64;
-        // Handle 32-bit dwTime wrap cleanly against low 32 bits of GetTickCount64.
-        let now_low32 = now_ms & 0xFFFF_FFFF;
-        let delta_ms = if now_low32 >= last_ms {
-            now_low32 - last_ms
-        } else {
-            (0x1_0000_0000u64 - last_ms) + now_low32
-        };
-        let idle_secs = delta_ms / 1000;
-        let state = if idle_secs < 300 { "active" } else { "idle" };
+        let (state, idle_secs) = compute_activity_from_ticks(GetTickCount64(), lii.dwTime);
         (state.to_string(), Some(idle_secs))
     }
 }
@@ -388,68 +380,6 @@ fn find_openuu_binary() -> Option<PathBuf> {
         );
     }
     candidates.into_iter().find(|p| p.is_file())
-}
-
-const BLOCKED_PUBLIC_RELAY_SUFFIXES: &[&str] = &[
-    "1kb.ren",
-    "openuu.org",
-    "iroh.network",
-    "iroh.link",
-    "iroh.computer",
-    "n0.computer",
-    "stun.l.google.com",
-    "stun.cloudflare.com",
-];
-
-pub fn sanitize_openuu_endpoint_url(raw: Option<&str>) -> Option<String> {
-    let raw = raw?;
-    if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
-        return None;
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 256
-        || trimmed.chars().any(char::is_whitespace)
-    {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let scheme_end = if lower.starts_with("https://") {
-        8
-    } else if lower.starts_with("http://") {
-        7
-    } else if lower.starts_with("wss://") {
-        6
-    } else if lower.starts_with("ws://") {
-        5
-    } else {
-        return None;
-    };
-    let no_query = trimmed.split(&['?', '#'][..]).next().unwrap_or(trimmed);
-    let rest = &no_query[scheme_end..];
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
-        return None;
-    }
-    let host_only = if let Some(inner) = authority.strip_prefix('[') {
-        let (host, after) = inner.split_once(']')?;
-        if !after.is_empty() && !after.starts_with(':') {
-            return None;
-        }
-        host
-    } else {
-        authority.split(':').next().unwrap_or("")
-    }
-    .to_ascii_lowercase();
-    let host_clean = host_only.trim_end_matches('.');
-    if host_clean.is_empty()
-        || BLOCKED_PUBLIC_RELAY_SUFFIXES
-            .iter()
-            .any(|b| host_clean == *b || host_clean.ends_with(&format!(".{b}")))
-    {
-        return None;
-    }
-    Some(no_query.trim_end_matches('/').to_string())
 }
 
 fn read_non_secret_openuu_meta(paths: &[PathBuf]) -> (Option<String>, Option<String>, Option<String>) {
@@ -659,49 +589,6 @@ mod tests {
         assert!(!serialized.contains("SUPER_SECRET_999"));
         assert!(!serialized.contains("binaryPath"));
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn sanitize_openuu_endpoint_url_enforces_blocklist_credentials_and_formats() {
-        assert_eq!(
-            sanitize_openuu_endpoint_url(Some("https://coord.example.com/")),
-            Some("https://coord.example.com".to_string())
-        );
-        assert_eq!(
-            sanitize_openuu_endpoint_url(Some("http://100.64.0.42:3340/?token=leak#frag")),
-            Some("http://100.64.0.42:3340".to_string())
-        );
-        assert_eq!(
-            sanitize_openuu_endpoint_url(Some("WSS://[::1]:8443/ws/")),
-            Some("WSS://[::1]:8443/ws".to_string())
-        );
-        for blocked in [
-            "https://1kb.ren",
-            "https://relay.1kb.ren:443/",
-            "https://openuu.org",
-            "https://sub.openuu.org/api",
-            "https://iroh.network",
-            "https://n1.iroh.link",
-            "https://node.iroh.computer",
-            "https://relay.n0.computer",
-            "https://stun.l.google.com:19302",
-            "https://edge.stun.cloudflare.com",
-            "HTTPS://RELAY.1KB.REN.",
-            "https://user:pass@coord.example.com",
-            "http://token@100.64.0.42:3340",
-            "file:///C:/Windows/System32",
-            "http://[::1",
-            "https://relay.1kb.ren\t/api",
-            "https://1kb.\tren/",
-            "https://openuu.org\r\n/coord",
-            "https://coord.example.com/a b",
-            "https://coord.example.com/\x00",
-            "https://coord.example.com/\x7f",
-        ] {
-            assert_eq!(sanitize_openuu_endpoint_url(Some(blocked)), None, "should reject {blocked}");
-        }
-        let too_long = format!("https://coord.example.com/{}", "a".repeat(240));
-        assert_eq!(sanitize_openuu_endpoint_url(Some(&too_long)), None);
     }
 
     #[test]

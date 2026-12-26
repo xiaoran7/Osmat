@@ -25,10 +25,18 @@ const HUB_TOKEN_MISMATCH_ERROR: &str =
     "Existing local hub on :4390 rejected this desktop session token (possible orphaned hub).";
 static HUB_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HubHealthProbe {
+    Healthy,
+    VersionMismatch { found: Option<String> },
+    Unhealthy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum HubProbeState {
     Unhealthy,
     TokenMismatch,
+    VersionMismatch(Option<String>),
     Ready,
 }
 
@@ -130,42 +138,86 @@ pub fn stop_managed_hub_child() {
     reap_registered_hub_child();
 }
 
-fn is_valid_osmat_health_http_response(raw: &[u8]) -> bool {
+fn parse_osmat_health_http_response_for_version(
+    raw: &[u8],
+    expected_version: &str,
+) -> HubHealthProbe {
     if raw.len() < 16 {
-        return false;
+        return HubHealthProbe::Unhealthy;
     }
     let text = String::from_utf8_lossy(raw);
     let status_line = text.lines().next().unwrap_or("");
     if !status_line.starts_with("HTTP/1.") || status_line.split_whitespace().nth(1) != Some("200") {
-        return false;
+        return HubHealthProbe::Unhealthy;
     }
     let body = text
         .split_once("\r\n\r\n")
         .map(|(_, b)| b)
         .or_else(|| text.split_once("\n\n").map(|(_, b)| b))
         .unwrap_or("");
-    let body_lower = body.to_ascii_lowercase();
-    body_lower.contains("osmat") && body_lower.contains("\"ok\"") && body_lower.contains("true")
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return HubHealthProbe::Unhealthy;
+    };
+    if val.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        return HubHealthProbe::Unhealthy;
+    }
+    let is_osmat_service = val
+        .get("service")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.to_ascii_lowercase().contains("osmat"))
+        .unwrap_or(false);
+    if !is_osmat_service {
+        return HubHealthProbe::Unhealthy;
+    }
+    let found = val
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if found == Some(expected_version) {
+        HubHealthProbe::Healthy
+    } else {
+        HubHealthProbe::VersionMismatch {
+            found: found.map(ToOwned::to_owned),
+        }
+    }
 }
 
-fn is_local_hub_healthy_on_port(port: u16, timeout_ms: u64) -> bool {
+#[cfg(test)]
+fn is_valid_osmat_health_http_response_for_version(raw: &[u8], expected_version: &str) -> bool {
+    matches!(
+        parse_osmat_health_http_response_for_version(raw, expected_version),
+        HubHealthProbe::Healthy
+    )
+}
+
+#[cfg(test)]
+fn is_valid_osmat_health_http_response(raw: &[u8]) -> bool {
+    is_valid_osmat_health_http_response_for_version(raw, env!("CARGO_PKG_VERSION"))
+}
+
+fn probe_local_hub_health_on_port(port: u16, timeout_ms: u64) -> HubHealthProbe {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let timeout = Duration::from_millis(timeout_ms);
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
-        return false;
+        return HubHealthProbe::Unhealthy;
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let req = format!("GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     if stream.write_all(req.as_bytes()).is_err() {
-        return false;
+        return HubHealthProbe::Unhealthy;
     }
     let _ = stream.flush();
     let mut buf = Vec::with_capacity(512);
     if (&mut stream).take(2048).read_to_end(&mut buf).is_err() {
-        return false;
+        return HubHealthProbe::Unhealthy;
     }
-    is_valid_osmat_health_http_response(&buf)
+    parse_osmat_health_http_response_for_version(&buf, env!("CARGO_PKG_VERSION"))
+}
+
+fn is_local_hub_healthy_on_port(port: u16, timeout_ms: u64) -> bool {
+    probe_local_hub_health_on_port(port, timeout_ms) == HubHealthProbe::Healthy
 }
 
 pub(crate) fn is_local_hub_healthy(timeout_ms: u64) -> bool {
@@ -178,13 +230,53 @@ fn probe_hub_readiness_on_port(
     health_timeout_ms: u64,
     token_timeout_ms: u64,
 ) -> HubProbeState {
-    if !is_local_hub_healthy_on_port(port, health_timeout_ms) {
-        return HubProbeState::Unhealthy;
+    match probe_local_hub_health_on_port(port, health_timeout_ms) {
+        HubHealthProbe::Healthy => {}
+        HubHealthProbe::VersionMismatch { found } => {
+            return HubProbeState::VersionMismatch(found);
+        }
+        HubHealthProbe::Unhealthy => return HubProbeState::Unhealthy,
     }
     match crate::hub_auth::probe_local_hub_token(port, hub_token, token_timeout_ms) {
         crate::hub_auth::HubTokenProbeOutcome::Accepted => HubProbeState::Ready,
         crate::hub_auth::HubTokenProbeOutcome::Rejected => HubProbeState::TokenMismatch,
         crate::hub_auth::HubTokenProbeOutcome::TransientError => HubProbeState::Unhealthy,
+    }
+}
+
+fn format_hub_version_mismatch_error(found: Option<&str>, expected: &str) -> String {
+    match found {
+        Some(v) => format!(
+            "Existing local hub on :4390 reported version {v}, expected {expected} (possible outdated orphaned hub)."
+        ),
+        None => format!(
+            "Existing local hub on :4390 did not report a version, expected {expected} (possible outdated orphaned hub)."
+        ),
+    }
+}
+
+fn hub_version_mismatch_status(
+    found: Option<String>,
+    node_path: Option<String>,
+    entry_path: Option<String>,
+) -> LocalHubBootStatus {
+    if should_arm_hub_watchdog_after_failed_boot(
+        HUB_STOP_REQUESTED.load(Ordering::SeqCst),
+        false,
+    ) {
+        crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
+    }
+    LocalHubBootStatus {
+        ok: false,
+        healthy: false,
+        port: LOCAL_HUB_PORT,
+        node_path,
+        entry_path,
+        api_token: None,
+        error: Some(format_hub_version_mismatch_error(
+            found.as_deref(),
+            env!("CARGO_PKG_VERSION"),
+        )),
     }
 }
 
@@ -310,6 +402,47 @@ fn push_unique_candidate(candidates: &mut Vec<(PathBuf, PathBuf)>, entry: PathBu
     }
 }
 
+fn resolve_hub_entry_candidates(
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    data_root: &Path,
+    env_hub_entry: Option<&Path>,
+    is_debug: bool,
+) -> Vec<(PathBuf, PathBuf)> {
+    let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if let Some(p) = env_hub_entry.filter(|p| p.is_file()) {
+        let wd = p
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_root.to_path_buf());
+        push_unique_candidate(&mut candidates, p.to_path_buf(), wd);
+    }
+    if let Some(dir) = exe_dir {
+        for bundled in [
+            dir.join("hub").join("osmat-hub.mjs"),
+            dir.join("resources").join("hub").join("osmat-hub.mjs"),
+        ] {
+            if bundled.is_file() {
+                push_unique_candidate(&mut candidates, bundled, data_root.to_path_buf());
+            }
+        }
+    }
+    if is_debug && candidates.is_empty() {
+        if let Some(dir) = exe_dir {
+            if let Some((entry, wd)) = discover_dev_hub_entry(dir) {
+                push_unique_candidate(&mut candidates, entry, wd);
+            }
+        }
+        if let Some(dir) = cwd {
+            if let Some((entry, wd)) = discover_dev_hub_entry(dir) {
+                push_unique_candidate(&mut candidates, entry, wd);
+            }
+        }
+    }
+    candidates
+}
+
 fn summarize_hub_boot_log(raw: &str) -> Option<String> {
     let meaningful: Vec<&str> = raw
         .lines()
@@ -362,6 +495,9 @@ pub(crate) fn ensure_local_hub_online_for_watchdog() -> LocalHubBootStatus {
         HubProbeState::TokenMismatch => {
             return hub_token_mismatch_status(None, None);
         }
+        HubProbeState::VersionMismatch(found) => {
+            return hub_version_mismatch_status(found, None, None);
+        }
         HubProbeState::Ready => {
             crate::hub_auth::spawn_hub_watchdog_once(&HUB_STOP_REQUESTED);
             return LocalHubBootStatus {
@@ -401,6 +537,9 @@ pub(crate) fn ensure_local_hub_online_for_watchdog() -> LocalHubBootStatus {
                 HubProbeState::TokenMismatch => {
                     return hub_token_mismatch_status(None, None);
                 }
+                HubProbeState::VersionMismatch(found) => {
+                    return hub_version_mismatch_status(found, None, None);
+                }
                 HubProbeState::Unhealthy => {}
             }
             thread::sleep(Duration::from_millis(50));
@@ -418,34 +557,17 @@ pub(crate) fn ensure_local_hub_online_for_watchdog() -> LocalHubBootStatus {
 
     let data_root = osmat_local_data_dir();
     let _ = fs::create_dir_all(&data_root);
-    let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
-    if let Some(env_entry) = env::var_os("OSMAT_HUB_ENTRY") {
-        let p = PathBuf::from(env_entry);
-        if p.is_file() {
-            let wd = p.parent().map(PathBuf::from).unwrap_or_else(|| data_root.clone());
-            push_unique_candidate(&mut candidates, p, wd);
-        }
-    }
-    if let Some(ref dir) = exe_dir {
-        for rel in ["hub\\osmat-hub.mjs", "resources\\hub\\osmat-hub.mjs"] {
-            let bundled = dir.join(rel);
-            if bundled.is_file() {
-                push_unique_candidate(&mut candidates, bundled, data_root.clone());
-            }
-        }
-        if let Some((entry, wd)) = discover_dev_hub_entry(dir) {
-            push_unique_candidate(&mut candidates, entry, wd);
-        }
-    }
-    let local_cached_hub = data_root.join("hub").join("osmat-hub.mjs");
-    if local_cached_hub.is_file() {
-        push_unique_candidate(&mut candidates, local_cached_hub, data_root.clone());
-    }
-    if let Ok(cwd) = env::current_dir() {
-        if let Some((entry, wd)) = discover_dev_hub_entry(&cwd) {
-            push_unique_candidate(&mut candidates, entry, wd);
-        }
-    }
+    let env_hub_entry = env::var_os("OSMAT_HUB_ENTRY")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let cwd = env::current_dir().ok();
+    let candidates = resolve_hub_entry_candidates(
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+        &data_root,
+        env_hub_entry.as_deref(),
+        cfg!(debug_assertions),
+    );
 
     if candidates.is_empty() {
         return LocalHubBootStatus { ok: false, healthy: false, port: LOCAL_HUB_PORT, node_path: Some(node_bin.display().to_string()), entry_path: None, api_token: None, error: Some("Bundled hub/osmat-hub.mjs not found alongside osmat-desktop.exe".to_string()) };
@@ -541,6 +663,10 @@ pub(crate) fn ensure_local_hub_online_for_watchdog() -> LocalHubBootStatus {
                     probe_state = HubProbeState::TokenMismatch;
                     break;
                 }
+                HubProbeState::VersionMismatch(found) => {
+                    probe_state = HubProbeState::VersionMismatch(found);
+                    break;
+                }
                 HubProbeState::Unhealthy => {}
             }
             let still_running = managed_hub_child()
@@ -569,12 +695,23 @@ pub(crate) fn ensure_local_hub_online_for_watchdog() -> LocalHubBootStatus {
         }
 
         reap_registered_hub_child();
-        if probe_state == HubProbeState::TokenMismatch && !HUB_STOP_REQUESTED.load(Ordering::SeqCst)
-        {
-            return hub_token_mismatch_status(
-                Some(node_bin.display().to_string()),
-                Some(entry.display().to_string()),
-            );
+        if !HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
+            match probe_state {
+                HubProbeState::TokenMismatch => {
+                    return hub_token_mismatch_status(
+                        Some(node_bin.display().to_string()),
+                        Some(entry.display().to_string()),
+                    );
+                }
+                HubProbeState::VersionMismatch(found) => {
+                    return hub_version_mismatch_status(
+                        found,
+                        Some(node_bin.display().to_string()),
+                        Some(entry.display().to_string()),
+                    );
+                }
+                HubProbeState::Ready | HubProbeState::Unhealthy => {}
+            }
         }
         let tail = fs::read_to_string(&boot_log_path)
             .ok()
@@ -616,109 +753,5 @@ pub fn cached_verify_floor_job() -> FloorJobVerificationResult {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn health_probe_verifies_osmat_and_ok_in_response_body() {
-        let valid = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"service\":\"osmat-hub\",\"version\":\"2.6.2\"}";
-        assert!(is_valid_osmat_health_http_response(valid));
-
-        let foreign_200 = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"healthy\",\"service\":\"other-app\"}";
-        assert!(!is_valid_osmat_health_http_response(foreign_200));
-
-        let non_200 = b"HTTP/1.1 503 Service Unavailable\r\n\r\n{\"ok\":false,\"service\":\"osmat-hub\"}";
-        assert!(!is_valid_osmat_health_http_response(non_200));
-    }
-
-    #[test]
-    fn candidate_dedup_and_boot_log_tail_filter_experimental_warnings() {
-        let mut list = Vec::new();
-        let entry = PathBuf::from("hub\\osmat-hub.mjs");
-        push_unique_candidate(&mut list, entry.clone(), PathBuf::from("wd1"));
-        push_unique_candidate(&mut list, entry, PathBuf::from("wd2"));
-        assert_eq!(list.len(), 1);
-
-        let noisy = "(node:1234) ExperimentalWarning: SQLite is an experimental feature and might change at any time\n\
-            (Use `node --trace-warnings ...` to show where the warning was created)\n\
-            Error: listen EADDRINUSE: address already in use 127.0.0.1:4390\n";
-        let summary = summarize_hub_boot_log(noisy).expect("should extract error tail");
-        assert!(!summary.contains("ExperimentalWarning"));
-        assert!(summary.contains("EADDRINUSE"));
-        assert!(parse_node_version_supports_use_env_proxy("v24.14.1\n"));
-        assert!(parse_node_version_supports_use_env_proxy("v22.16.0"));
-        assert!(!parse_node_version_supports_use_env_proxy("v22.13.0"));
-        assert!(!parse_node_version_supports_use_env_proxy("v20.18.1"));
-    }
-
-    #[test]
-    fn failed_boot_watchdog_guard_arms_only_for_transient_failures() {
-        assert!(should_arm_hub_watchdog_after_failed_boot(false, false));
-        assert!(!should_arm_hub_watchdog_after_failed_boot(true, false));
-        assert!(!should_arm_hub_watchdog_after_failed_boot(false, true));
-        assert!(!should_arm_hub_watchdog_after_failed_boot(true, true));
-    }
-
-    #[test]
-    fn hub_readiness_probe_distinguishes_auth_rejection_from_transient_errors() {
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        let srv = thread::spawn(move || {
-            for _ in 0..10 {
-                let Ok((mut conn, _)) = listener.accept() else {
-                    break;
-                };
-                let mut req_buf = [0u8; 1024];
-                let n = conn.read(&mut req_buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&req_buf[..n]);
-                if req.starts_with("GET /v1/health ") {
-                    let _ = conn.write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"service\":\"osmat-hub\"}",
-                    );
-                    continue;
-                }
-                assert!(
-                    req.starts_with("GET /v1/sessions?summary=1 "),
-                    "expected lightweight summary probe, got: {req}"
-                );
-                if req.contains("X-Osmat-Token: expected-tok") {
-                    let _ = conn.write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"sessions\":[]}",
-                    );
-                } else if req.contains("X-Osmat-Token: forbidden-tok") {
-                    let _ = conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
-                } else if req.contains("X-Osmat-Token: transient-503") {
-                    let _ = conn.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
-                } else if req.contains("X-Osmat-Token: transient-timeout") {
-                    thread::sleep(Duration::from_millis(180));
-                } else {
-                    let _ = conn.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
-                }
-            }
-        });
-
-        assert_eq!(
-            probe_hub_readiness_on_port(port, "wrong-tok", 500, 500),
-            HubProbeState::TokenMismatch
-        );
-        assert_eq!(
-            probe_hub_readiness_on_port(port, "forbidden-tok", 500, 500),
-            HubProbeState::TokenMismatch
-        );
-        assert_eq!(
-            probe_hub_readiness_on_port(port, "transient-503", 500, 500),
-            HubProbeState::Unhealthy
-        );
-        assert_eq!(
-            probe_hub_readiness_on_port(port, "transient-timeout", 500, 80),
-            HubProbeState::Unhealthy
-        );
-        assert_eq!(
-            probe_hub_readiness_on_port(port, "expected-tok", 500, 500),
-            HubProbeState::Ready
-        );
-        let _ = srv.join();
-    }
-}
+#[path = "host_runtime_tests.rs"]
+mod tests;

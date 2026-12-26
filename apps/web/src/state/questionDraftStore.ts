@@ -5,6 +5,7 @@
  * Author: Tanner
  */
 import { useEffect, useState } from 'react';
+import { registerPlatformTenantCacheResetHook } from '../lib/platformCacheReset';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
 
 export interface QuestionDraft {
@@ -286,3 +287,5 @@ export function settleQuestionDispatch(
     toast: res.errorMessage ?? '工作站尚未确认回复送达',
   };
 }
+
+registerPlatformTenantCacheResetHook(clearAllQuestionDrafts);

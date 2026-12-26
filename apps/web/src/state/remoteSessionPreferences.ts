@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { registerPlatformTenantCacheResetHook } from '../lib/platformCacheReset';
 import {
   parseSharedComposer, requestRemoteV3Json, type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
@@ -455,3 +456,5 @@ export function syncPendingChoices(sessions: readonly RemoteSessionInfo[], scope
     }
   }
 }
+
+registerPlatformTenantCacheResetHook(resetRemoteComposerCapabilities);

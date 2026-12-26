@@ -11,7 +11,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import type { WireToolSchema } from '@osmat/protocol';
+import type { LocalMcpConfigSource, WireToolSchema } from '@osmat/protocol';
 import {
   acquireStdioConnection,
   armHttpSessionIdleTimer,
@@ -35,13 +35,18 @@ import {
   type CachedHttpSession,
   type McpInvokeResult,
 } from './mcp-pool.js';
-import { canonicalizePath, isProjectMcpApproved } from './mcp-trust.js';
+import {
+  canonicalizePath,
+  canonicalizeWorkspaceMcpConfigPath,
+  isProjectMcpApproved,
+  resolveSafeWorkspaceMcpConfigPath,
+} from './mcp-trust.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
 
 export { configureLocalMcpPool, disposeLocalMcpPool, getLocalMcpPoolStats };
 
-export type LocalMcpConfigSource = 'env' | 'home' | 'project';
+export type { LocalMcpConfigSource };
 
 export interface LocalMcpLoadOptions {
   configPath?: string;
@@ -91,8 +96,8 @@ export function resolveLocalMcpConfigPath(input?: string | LocalMcpLoadOptions):
   if (envPath) return envPath;
   const wsRoot = opts.workspaceRoot?.trim();
   if (wsRoot) {
-    const projectPath = join(wsRoot, '.Osmat', 'mcp.json');
-    if (existsSync(projectPath)) return projectPath;
+    const safeWs = resolveSafeWorkspaceMcpConfigPath(wsRoot);
+    if (safeWs.ok && safeWs.exists) return safeWs.configPath;
   }
   const homeDir = opts.osmatHomeDir?.trim();
   if (homeDir) return join(homeDir, 'mcp.json');
@@ -204,8 +209,9 @@ export function loadLocalMcpServers(input?: string | LocalMcpLoadOptions): Local
   const baseFileSignatures = Array.from(merged.values(), (s) => buildMcpServerSignature(s));
 
   const wsRoot = opts.workspaceRoot?.trim();
-  const projectFile = wsRoot ? join(wsRoot, '.Osmat', 'mcp.json') : '';
-  const canonicalProjectFile = projectFile ? canonicalizePath(projectFile) : '';
+  const safeWs = wsRoot ? resolveSafeWorkspaceMcpConfigPath(wsRoot) : null;
+  const projectFile = safeWs?.ok && safeWs.exists ? safeWs.configPath : '';
+  const canonicalProjectFile = wsRoot ? canonicalizeWorkspaceMcpConfigPath(wsRoot) : '';
   const hasDistinctProjectFile = Boolean(projectFile && (!canonicalBaseFile || canonicalProjectFile !== canonicalBaseFile));
   if (hasDistinctProjectFile && isProjectMcpApproved(wsRoot, effectiveHomeDir)) {
     mergeMcpConfigLayer(merged, projectFile, 'project', wsRoot, opts.allowProjectOverride === true);

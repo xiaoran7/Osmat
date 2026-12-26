@@ -436,4 +436,90 @@ describe('workspace file autocomplete cache sequences and error propagation', ()
     });
     expect(latestState.files.map((f) => f.path)).toEqual(['README.md']);
   });
+  it('discards a late root response when the requested cache key returns to a previous value', async () => {
+    const cache = createWorkspaceFilesCacheController('/ws', () => {});
+    const params = { workspacePath: '/ws', cacheKey: 'K0', activeAtQuery: '' };
+    const first = vi.fn<OsmatProductStore['listWorkspaceTree']>(async () => [mkFile('old.md')]);
+    await cache.ensureLoaded({ ...params, listWorkspaceTree: first });
+    let resolveStale!: (items: WorkspaceTreeFileItem[]) => void;
+    const pending = cache.ensureLoaded({
+      ...params,
+      cacheKey: 'K1',
+      listWorkspaceTree: () => new Promise((resolve) => { resolveStale = resolve; }),
+    });
+    const current = vi.fn<OsmatProductStore['listWorkspaceTree']>(async () => [mkFile('current.md')]);
+    await cache.ensureLoaded({ ...params, listWorkspaceTree: current });
+    expect(current).toHaveBeenCalledTimes(1);
+    resolveStale([mkFile('stale.md')]);
+    await pending;
+    expect(cache.getFiles('/ws').map((f) => f.path)).toEqual(['current.md']);
+  });
+
+  it('does not use a stale directory entry to suppress the existing lazy lookup after refresh', async () => {
+    const cache = createWorkspaceFilesCacheController('/ws', () => {});
+    const params = { workspacePath: '/ws', cacheKey: 'K0', activeAtQuery: '' };
+    await cache.ensureLoaded({ ...params, listWorkspaceTree: async () => [mkFile('src/old.ts')] });
+    const current = vi.fn<OsmatProductStore['listWorkspaceTree']>(async (path) =>
+      path ? [mkFile('src/new.ts')] : [mkFile('root.md')],
+    );
+    await cache.ensureLoaded({ ...params, cacheKey: 'K1', activeAtQuery: 'src/', listWorkspaceTree: current });
+    expect(current).toHaveBeenNthCalledWith(1, '', { recursive: true, workspacePath: '/ws', throwOnError: true });
+    expect(current).toHaveBeenNthCalledWith(2, 'src', { recursive: false, workspacePath: '/ws', throwOnError: true });
+    expect(cache.getFiles('/ws').map((f) => f.path)).toEqual(['root.md', 'src/new.ts']);
+  });
+
+  it('triggers lazy subdirectory loading for quoted spaced @dir/ queries in useComposerAutocompleteController', async () => {
+    const h = createHarness();
+    const listWorkspaceTree = vi.fn<OsmatProductStore['listWorkspaceTree']>(async (subPath) => {
+      if (!subPath) return [mkFile('My Docs', true)];
+      if (subPath === 'My Docs') return [mkFile('My Docs/spec v1.md')];
+      return [];
+    });
+
+    const store = {
+      connectionMode: 'server-hub' as const,
+      skills: [],
+      checkpoints: [],
+      listWorkspaceTree,
+      setComposerText: vi.fn(),
+      openWelcome: vi.fn(),
+      openContextSidebar: vi.fn(),
+      pushToast: vi.fn(),
+      sendPrompt: vi.fn(async () => true),
+    };
+
+    const draft = 'Check @"My Docs/';
+    const controller = renderWithHarness(h, () => useComposerAutocompleteController({
+      composerText: draft,
+      composerTextRef: { current: draft },
+      textareaRef: { current: null },
+      draftScopeKey: 'scope-spaced',
+      currentWsPath: '/ws',
+      disabled: false,
+      isCurrentSessionRunning: false,
+      isEn: true,
+      writeDraft: vi.fn(),
+      store,
+    }));
+    await Promise.resolve();
+    expect(listWorkspaceTree).toHaveBeenCalledWith('', { recursive: true, workspacePath: '/ws', throwOnError: true });
+    expect(listWorkspaceTree).toHaveBeenCalledWith('My Docs', { recursive: false, workspacePath: '/ws', throwOnError: true });
+
+    const atDraft = 'Check @"My Docs/Meeting @Notes/';
+    controller.syncCursorFromTextarea({ selectionStart: atDraft.length, value: atDraft } as HTMLTextAreaElement);
+    renderWithHarness(h, () => useComposerAutocompleteController({
+      composerText: atDraft,
+      composerTextRef: { current: atDraft },
+      textareaRef: { current: null },
+      draftScopeKey: 'scope-spaced',
+      currentWsPath: '/ws',
+      disabled: false,
+      isCurrentSessionRunning: false,
+      isEn: true,
+      writeDraft: vi.fn(),
+      store,
+    }));
+    await Promise.resolve();
+    expect(listWorkspaceTree).toHaveBeenCalledWith('My Docs/Meeting @Notes', { recursive: false, workspacePath: '/ws', throwOnError: true });
+  });
 });
