@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 将 Windows 桌面端 `osmat_notify_desktop`、`osmat_get_launch_at_login` 与 `osmat_set_launch_at_login` 三个 Tauri IPC 命令迁移至 `tauri::async_runtime::spawn_blocking` 异步阻塞线程池执行（`apps/desktop-win/src-tauri/src/host_commands.rs`），避免通知图标落盘、HKCU 注册表读写与 WinRT Toast IPC 阻塞 WebView2 UI 线程，保持既有 IPC 返回契约并补充 Rust 单元测试。
+
 - 中英文首页新增桌面与手机实景、选包指引和首个任务示例。GitHub 增加双语故障、功能、文档表单及 PR 模板。移除旧桂花标识和内联单色图案，启动页与 README 统一使用 Osma 头像。
 
 - 优化 Web 端工作台 CSS 拆分、非首屏浮层/可选插件运行时/页内查找懒加载与双语/阶段词典按需拆分（`main.tsx`、`styles/workbenchStyles.ts`、`App.tsx`、`AppEntry.tsx`、`AppEntryGateway.tsx`、`OsmatErrorBoundary.tsx`、`AppDeferredOverlays.tsx`、`DeferredPluginRuntimes.tsx`、`OsmatRemoteTimeline.tsx`、`TimelineFindController.tsx`、`OsmatRemoteComposer.tsx`、`i18n/messages.ts`）：将 18 份工作台 CSS 迁入 `workbenchStyles.ts` 使未登录网关入口仅保留 `cds-tokens.css` 与 `platform-gateway.css`；`OsmatErrorBoundary` 解除对 `i18n/messages.ts` 静态依赖；按需懒加载 `LocalIntegrationPromptDialog`、`RemoteDesktopOverlayHost`、`AgentHubRemoteFolderModal`、`TimelineFindBar`/`timelineFindIndex` 与 `Dovet`/`Magpie` 插件运行时；将中英文核心词典与 5 组懒加载阶段子词典拆分为按活跃语言及模块注册加载，并保留 #923 各模块租户缓存注册与账号切换清理回归。
