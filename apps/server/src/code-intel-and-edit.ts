@@ -6,7 +6,7 @@
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { extname, join } from 'node:path';
+import { extname, resolve } from 'node:path';
 import {
   extractRegexCodeOutline,
   isCodeOutlinePath,
@@ -367,6 +367,31 @@ export function extractCodeOutlineFromText(relPath: string, rawContent: string):
   return extractRegexCodeOutline(relPath, rawContent);
 }
 
+const SYMBOL_OUTLINE_CACHE_MAX_ENTRIES = 2_000;
+const SYMBOL_OUTLINE_CACHE = new Map<string, { size: number; mtimeMs: number; symbols: CodeOutlineSymbol[] }>();
+
+function getCachedOutlineSymbols(absPath: string, size: number, mtimeMs: number): CodeOutlineSymbol[] | null {
+  const cached = SYMBOL_OUTLINE_CACHE.get(absPath);
+  if (!cached) return null;
+  if (cached.size !== size || cached.mtimeMs !== mtimeMs) {
+    SYMBOL_OUTLINE_CACHE.delete(absPath);
+    return null;
+  }
+  SYMBOL_OUTLINE_CACHE.delete(absPath);
+  SYMBOL_OUTLINE_CACHE.set(absPath, cached);
+  return cached.symbols;
+}
+
+function setCachedOutlineSymbols(absPath: string, size: number, mtimeMs: number, symbols: CodeOutlineSymbol[]): void {
+  if (SYMBOL_OUTLINE_CACHE.has(absPath)) {
+    SYMBOL_OUTLINE_CACHE.delete(absPath);
+  } else if (SYMBOL_OUTLINE_CACHE.size >= SYMBOL_OUTLINE_CACHE_MAX_ENTRIES) {
+    const oldest = SYMBOL_OUTLINE_CACHE.keys().next().value;
+    if (oldest !== undefined) SYMBOL_OUTLINE_CACHE.delete(oldest);
+  }
+  SYMBOL_OUTLINE_CACHE.set(absPath, { size, mtimeMs, symbols });
+}
+
 export async function searchWorkspaceSymbols(params: {
   rootDir: string;
   relPaths: string[];
@@ -390,14 +415,22 @@ export async function searchWorkspaceSymbols(params: {
     const loaded = await Promise.all(
       slice.map(async (relPath) => {
         if (params.signal?.aborted) return null;
-        const full = join(params.rootDir, relPath);
+        const full = resolve(params.rootDir, relPath);
         try {
           const st = await stat(full);
-          if (!st.isFile() || st.size === 0 || st.size > 512 * 1024) return null;
+          if (!st.isFile() || st.size === 0 || st.size > 512 * 1024) {
+            SYMBOL_OUTLINE_CACHE.delete(full);
+            return null;
+          }
+          const cachedSymbols = getCachedOutlineSymbols(full, st.size, st.mtimeMs);
+          if (cachedSymbols) {
+            return { relPath, symbols: cachedSymbols };
+          }
           const raw = await readFile(full, { encoding: 'utf8', signal: params.signal });
           if (!matchesSymbolQueryPrefilter(raw, queryTokens)) return null;
-          return { relPath, raw };
+          return { relPath, full, size: st.size, mtimeMs: st.mtimeMs, raw };
         } catch {
+          SYMBOL_OUTLINE_CACHE.delete(full);
           return null;
         }
       }),
@@ -405,8 +438,14 @@ export async function searchWorkspaceSymbols(params: {
     for (const item of loaded) {
       if (params.signal?.aborted) break;
       if (!item) continue;
-      const outline = extractCodeOutlineFromText(item.relPath, item.raw);
-      for (const sym of outline.symbols) {
+      let symbols: CodeOutlineSymbol[];
+      if (item.symbols) {
+        symbols = item.symbols;
+      } else {
+        symbols = extractCodeOutlineFromText(item.relPath, item.raw).symbols;
+        setCachedOutlineSymbols(item.full, item.size, item.mtimeMs, symbols);
+      }
+      for (const sym of symbols) {
         if (sym.name.toLowerCase().includes(lowerQ)) {
           hits.push({
             path: item.relPath,
