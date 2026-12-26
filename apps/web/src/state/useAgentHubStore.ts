@@ -395,10 +395,19 @@ export function useAgentHubStore(params: {
       });
       if (request.signal.aborted || activeTargetRef.current !== target) return;
       const applyRetry = (decision: HistoryRetryDecision) => {
-        if (localOnly || rateLimitRef.current.isCoolingDown(endpointKey)) return;
-        const res = applyHistoryRetryDecision(decision, pendingHistoryRetryRef, timersRef.current, targetKey, () => {
-          if (activeTargetRef.current === target) void refreshActiveHistory(false, { background: true });
-        });
+        if (localOnly) return;
+        const onRetry = () => {
+          if (activeTargetRef.current !== target) return;
+          const remainingMs = rateLimitRef.current.getRemainingMs(endpointKey);
+          if (remainingMs > 0) {
+            timersRef.current.schedule(`pending-hist:${targetKey}`, onRetry, remainingMs);
+            return;
+          }
+          void refreshActiveHistory(false, { background: true });
+        };
+        const res = applyHistoryRetryDecision(
+          decision, pendingHistoryRetryRef, timersRef.current, targetKey, onRetry, rateLimitRef.current.getRemainingMs(endpointKey),
+        );
         if (res.outcome) outcome = res.outcome;
         if (res.failureReason) failureReason = res.failureReason;
       };
