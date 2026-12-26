@@ -615,6 +615,9 @@ export function useProductStore(options?: {
       selectSessionAbortRef, selectSessionSeqRef, promptCompileSeqRef, setActiveSessionId, sessionsRef,
       setSessions, setSessionsUnavailable, settingsRef, setSettings, setWorkspaces, setSelectedWorkspacePathState,
       workspaceExplicitlyClearedRef, setHistory, setCheckpoints, setMemory, setSkills, setModels, composerRef,
+      imagesByScopeRef, setImagesByScope, quotesByScopeRef, setQuotesByScope, bootstrappedOnceRef,
+      setSelectedAgentIdState, setSelectedModelIdState, setEffortLevelState, setHarnessModeState,
+      setStrengthProfileState, setExecutionPlaneState,
       setOsmatHome, setCompiledPrompt, setServerVersion, setHostCapabilities, setMagpieConnected, setAgents,
       setAndroidStatus, hydratedSessionLruRef, deletedSessionIdsRef, setGatewayBaseUrl,
     }, url);
