@@ -106,6 +106,8 @@ function makeGatewaySwitchDeps(): GatewaySwitchResetDeps {
     queuedBySessionRef: { current: {} },
     setQueuedBySession: noop,
     clearAllApprovals: noop,
+    submittingApprovalIdsRef: { current: new Set() },
+    approvalSnapshotRef: { current: { issued: 0, settled: new Map() } },
     selectSessionAbortRef: { current: null },
     selectSessionSeqRef: { current: 0 },
     promptCompileSeqRef: { current: 0 },

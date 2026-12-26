@@ -101,14 +101,33 @@ function mergeToolRun(run: SessionTreeEntry[]): MergedToolItem[] {
   return items;
 }
 
+export function isAssistantEntryVisible(
+  entry: SessionTreeEntry,
+  options?: { showInlineThinking?: boolean; isFailedEntry?: boolean },
+): boolean {
+  if (entry.kind !== 'assistant') return true;
+  const hasBody = Boolean((entry.content ?? '').trim());
+  const hasThinking = options?.showInlineThinking ?? Boolean((entry.thinking ?? '').trim());
+  const isFailed = options?.isFailedEntry ?? Boolean(entry.isError || entry.toolStatus === 'failed');
+  const hasDagSnapshot = Boolean(entry.dagSnapshot && entry.dagSnapshot.length > 0);
+  return hasBody || hasThinking || isFailed || hasDagSnapshot;
+}
+
 function isTransparentSeparator(entry: SessionTreeEntry): boolean {
   if (entry.kind === 'system_delta' || entry.kind === 'mode_handoff' || entry.kind === 'context_edit') return true;
-  if (entry.kind === 'assistant' && !(entry.content ?? '').trim() && !(entry.thinking ?? '').trim()) return true;
+  if (entry.kind === 'assistant') return !isAssistantEntryVisible(entry);
   return false;
 }
 
 function isThinkingOnlyAssistant(entry: SessionTreeEntry): boolean {
-  return entry.kind === 'assistant' && !(entry.content ?? '').trim() && Boolean((entry.thinking ?? '').trim());
+  return (
+    entry.kind === 'assistant' &&
+    !(entry.content ?? '').trim() &&
+    Boolean((entry.thinking ?? '').trim()) &&
+    !entry.isError &&
+    entry.toolStatus !== 'failed' &&
+    !(entry.dagSnapshot && entry.dagSnapshot.length > 0)
+  );
 }
 
 const EMPTY_TOOL_ITEMS: MergedToolItem[] = [];
@@ -221,7 +240,7 @@ export function buildTimelineBlocks(
           idx += 1;
           continue;
         }
-        if (mergeAdjacentTools && isTransparentSeparator(next)) {
+        if (isTransparentSeparator(next)) {
           idx += 1;
           continue;
         }
@@ -397,6 +416,8 @@ function NativeToolRowBody({
 const NativeToolRow = memo(function NativeToolRow({
   item,
   isEn,
+  compact = true,
+  blockId,
   copyBtn,
   copiedBtn,
   quoteBtn,
@@ -406,6 +427,8 @@ const NativeToolRow = memo(function NativeToolRow({
 }: {
   item: MergedToolItem;
   isEn: boolean;
+  compact?: boolean;
+  blockId?: string;
   copyBtn: string;
   copiedBtn: string;
   quoteBtn: string;
@@ -432,7 +455,8 @@ const NativeToolRow = memo(function NativeToolRow({
   return (
     <div
       data-message-id={`tool:${item.id}`}
-      className={`remote-tool ah-tool-card is-compact status-${isFailed ? 'failed' : item.status}`}
+      data-find-block-id={blockId}
+      className={`remote-tool ah-tool-card${compact ? ' is-compact' : ''} status-${isFailed ? 'failed' : item.status}`}
     >
       <button
         type="button"
@@ -508,6 +532,7 @@ export const ToolGroupCard = memo(function ToolGroupCard({
   showReasoning = true,
   showToolActivity = true,
   defaultExpanded = false,
+  unwrapSingle = false,
   anchorId,
   findQuery = '',
   revealTarget,
@@ -519,6 +544,7 @@ export const ToolGroupCard = memo(function ToolGroupCard({
   showReasoning?: boolean;
   showToolActivity?: boolean;
   defaultExpanded?: boolean;
+  unwrapSingle?: boolean;
   anchorId?: string;
   findQuery?: string;
   revealTarget?: ToolGroupRevealTarget;
@@ -530,12 +556,16 @@ export const ToolGroupCard = memo(function ToolGroupCard({
     () => (showReasoning ? thinkingSegments.map((s) => s.trim()).filter(Boolean) : EMPTY_THINKING_SEGMENTS),
     [showReasoning, thinkingSegments],
   );
+  const visibleTools = showToolActivity ? items : EMPTY_TOOL_ITEMS;
+  const isStandalone = unwrapSingle && visibleTools.length === 1 && visibleThinking.length === 0;
   const renderTool = useCallback(
     (item: MergedToolItem) => (
       <NativeToolRow
         key={item.id}
         item={item}
         isEn={isEn}
+        compact={!isStandalone}
+        blockId={isStandalone ? blockId : undefined}
         copyBtn={t.copyBtn}
         copiedBtn={t.copiedBtn}
         quoteBtn={t.quoteBtn}
@@ -544,17 +574,18 @@ export const ToolGroupCard = memo(function ToolGroupCard({
         onQuote={onQuote}
       />
     ),
-    [isEn, t.copyBtn, t.copiedBtn, t.quoteBtn, findQuery, revealTarget, onQuote],
+    [isEn, isStandalone, blockId, t.copyBtn, t.copiedBtn, t.quoteBtn, findQuery, revealTarget, onQuote],
   );
   return (
     <ToolActivityGroup
       blockId={blockId}
-      tools={showToolActivity ? items : EMPTY_TOOL_ITEMS}
+      tools={visibleTools}
       thoughts={visibleThinking}
       isEn={isEn}
       includeBlocked
       anchorId={anchorId}
       defaultExpanded={defaultExpanded}
+      unwrapSingle={unwrapSingle}
       findQuery={findQuery}
       revealToken={revealTarget?.token}
       revealThinking={Boolean(revealTarget?.inThinking)}

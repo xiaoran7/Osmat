@@ -787,4 +787,13 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
     for (const id of useIds) expect(id).toMatch(/^[a-zA-Z0-9_-]+$/);
   });
 
+  it('strips image_url for explicit text-only completions models but keeps images when modalitiesUnknown is true', () => {
+    const img = { mediaType: 'image/png' as const, dataBase64: 'iVBORw0KGgo=', name: 's.png' };
+    const model = (modalitiesUnknown: boolean) => ({ ...getBuiltinModelCatalog()[0]!, id: 'deepseek-chat', modalities: { input: ['text'] as Array<'text' | 'image'>, output: ['text'] as Array<'text'> }, modalitiesUnknown });
+    const build = (u: boolean) => buildOpenAiCompletionsBody({ endpointBase: 'https://api.deepseek.com/v1', apiKey: 'k', sessionId: 's', model: model(u), systemBlocks: [], tools: [], messages: [{ role: 'user', content: '', images: [img] }] });
+    const stripped = build(false);
+    expect(JSON.stringify(stripped)).not.toContain('image_url');
+    expect(((stripped.messages as Array<{ content: string }>)[0]!.content).length).toBeGreaterThan(0);
+    expect(JSON.stringify(build(true))).toContain('image_url');
+  });
 });

@@ -103,13 +103,13 @@ class MagpieCloudGatewayClient(
         val storedCredsMatchOrigin = currentOrigin.isNotEmpty() &&
             pluginCfg.credentialOrigin.isNotEmpty() &&
             pluginCfg.credentialOrigin == currentOrigin
-        var apiKey = if (reusePrimaryEndpointOverride == true || !storedCredsMatchOrigin) "" else pluginCfg.apiKey.trim()
+        var apiKey = if (effectiveReusePrimary || !storedCredsMatchOrigin) "" else pluginCfg.apiKey.trim()
         if (apiKey.isEmpty() && effectiveReusePrimary && baseUrl.isNotEmpty() && primaryBase.isNotEmpty() &&
             HttpOriginGuard.isSameOrigin(baseUrl, primaryBase)
         ) {
             apiKey = primary.apiKey.trim()
         }
-        if (apiKey.isEmpty() && reusePrimaryEndpointOverride == true && storedCredsMatchOrigin) {
+        if (apiKey.isEmpty() && effectiveReusePrimary && storedCredsMatchOrigin) {
             apiKey = pluginCfg.apiKey.trim()
         }
         return ResolvedConnection(

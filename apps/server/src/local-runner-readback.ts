@@ -10,18 +10,19 @@
 import { validateAndEnrichReadSessionPage } from './cross-device-session-helpers.js';
 import { asObj, unwrapDaemonResult } from './local-runner-merge.js';
 import {
-  extractFrameHubSessionId,
+  extractReceiptsFromRawEvents,
   translateLocalEventsResponse,
   translateLocalExecuteResponse,
   type LocalDirectHttpResult,
   type LocalExecuteTranslation,
+  type LocalReceiptStatus,
 } from './local-runner-protocol.js';
 import {
   collectRepliesAndLatestState,
   type LocalReplyDeltaCache,
 } from './local-runner-reply-assembler.js';
 
-export type LocalReceiptStatus = 'accepted' | 'rejected' | 'indeterminate';
+export type { LocalReceiptStatus };
 
 export interface LocalCommandReceiptRecord {
   client_cmd_id: string;
@@ -32,6 +33,7 @@ export interface LocalCommandReceiptRecord {
   command?: Record<string, unknown>;
   code?: string;
   message?: string;
+  error?: string;
   recorded_at: number;
   receipt?: Record<string, unknown>;
 }
@@ -89,7 +91,7 @@ export class LocalCommandReceiptBuffer {
     const normalized: LocalCommandReceiptRecord = {
       ...entry,
       client_cmd_id: cmdId,
-      hub_session_id: entry.hub_session_id.trim(),
+      hub_session_id: entry.hub_session_id.trim() || existing?.hub_session_id || '',
       runner_id: entry.runner_id.trim(),
       ...(entry.host_generation !== undefined
         ? { host_generation: entry.host_generation }
@@ -133,6 +135,13 @@ export class LocalCommandReceiptBuffer {
       const receiptCode =
         rec.code ??
         (typeof receiptObj?.code === 'string' && receiptObj.code.trim() ? receiptObj.code.trim() : undefined);
+      const receiptMessage =
+        rec.message ??
+        (typeof receiptObj?.message === 'string' && receiptObj.message.trim() ? receiptObj.message.trim() : undefined);
+      const receiptError =
+        rec.error ??
+        (typeof receiptObj?.error === 'string' && receiptObj.error.trim() ? receiptObj.error.trim() : undefined) ??
+        (rec.status !== 'accepted' ? receiptCode : undefined);
       out.push({
         command: {
           client_cmd_id: rec.client_cmd_id,
@@ -141,13 +150,57 @@ export class LocalCommandReceiptBuffer {
           command: rec.command ? { ...rec.command } : { action: 'unknown' },
         },
         receipt: {
+          client_cmd_id: rec.client_cmd_id,
           status: rec.status,
           ...(receiptCode ? { code: receiptCode } : {}),
+          ...(receiptMessage ? { message: receiptMessage } : {}),
+          ...(receiptError ? { error: receiptError } : {}),
           ...(receiptResult ? { result: receiptResult } : {}),
         },
       });
     }
     return out;
+  }
+
+  public hasPendingIndeterminate(runnerId: string, hubSessionId: string): boolean {
+    const cleanRunner = runnerId.trim();
+    const cleanHub = hubSessionId.trim();
+    if (!cleanHub) return false;
+    for (const rec of this.byCmdId.values()) {
+      if (rec.status !== 'indeterminate') continue;
+      if (rec.hub_session_id !== cleanHub) continue;
+      if (cleanRunner && rec.runner_id && rec.runner_id !== cleanRunner) continue;
+      return true;
+    }
+    return false;
+  }
+
+  public ingestRawEventReceipts(
+    runnerId: string,
+    rawEvents: unknown[],
+    fallbackHubSessionId?: string,
+  ): number {
+    const cleanRunner = runnerId.trim();
+    const extracted = extractReceiptsFromRawEvents(rawEvents, fallbackHubSessionId);
+    let ingested = 0;
+    for (const item of extracted) {
+      const existing = this.byCmdId.get(item.client_cmd_id);
+      if (existing && existing.status !== 'indeterminate' && item.status === 'indeterminate') {
+        continue;
+      }
+      this.record({
+        client_cmd_id: item.client_cmd_id,
+        hub_session_id: item.hub_session_id,
+        runner_id: cleanRunner,
+        status: item.status,
+        ...(item.code ? { code: item.code } : {}),
+        ...(item.message ? { message: item.message } : {}),
+        ...(item.error ? { error: item.error } : {}),
+        receipt: item.receipt,
+      });
+      ingested += 1;
+    }
+    return ingested;
   }
 
   public clear(): void {
@@ -210,7 +263,18 @@ export function recordTranslatedLocalExecuteReceipt(params: {
       : typeof body.error === 'string' && body.error.trim()
         ? body.error.trim()
         : undefined;
-  const message = typeof body.message === 'string' && body.message.trim() ? body.message.trim() : undefined;
+  const message =
+    typeof body.message === 'string' && body.message.trim()
+      ? body.message.trim()
+      : typeof receiptObj?.message === 'string' && receiptObj.message.trim()
+        ? receiptObj.message.trim()
+        : undefined;
+  const error =
+    typeof receiptObj?.error === 'string' && receiptObj.error.trim()
+      ? receiptObj.error.trim()
+      : typeof body.error === 'string' && body.error.trim()
+        ? body.error.trim()
+        : undefined;
 
   params.buffer.record({
     client_cmd_id: cmdId,
@@ -220,37 +284,9 @@ export function recordTranslatedLocalExecuteReceipt(params: {
     ...meta,
     ...(code ? { code } : {}),
     ...(message ? { message } : {}),
+    ...(error ? { error } : {}),
     ...(receiptObj ? { receipt: receiptObj } : {}),
   });
-}
-
-function normalizeReceiptStatus(raw: unknown): LocalReceiptStatus | null {
-  if (raw === 'accepted' || raw === 'rejected' || raw === 'indeterminate') return raw;
-  return null;
-}
-
-function findReceiptInRawEvents(
-  rawEvents: unknown[],
-  commandId: string,
-  hubSessionId: string,
-): { status: LocalReceiptStatus; code?: string; receipt: Record<string, unknown>; hubSessionId: string } | null {
-  let matched: { status: LocalReceiptStatus; code?: string; receipt: Record<string, unknown>; hubSessionId: string } | null = null;
-  for (const raw of rawEvents) {
-    const item = asObj(raw);
-    const payload = asObj(item?.payload);
-    if (!payload || payload.type !== 'receipt') continue;
-    const receipt = asObj(payload.receipt);
-    if (!receipt) continue;
-    const recCmdId = typeof receipt.client_cmd_id === 'string' ? receipt.client_cmd_id.trim() : '';
-    if (recCmdId !== commandId) continue;
-    const recHub = extractFrameHubSessionId(payload);
-    if (hubSessionId && recHub && recHub !== hubSessionId) continue;
-    const status = normalizeReceiptStatus(receipt.status);
-    if (!status) continue;
-    const code = typeof receipt.code === 'string' && receipt.code.trim() ? receipt.code.trim() : undefined;
-    matched = { status, ...(code ? { code } : {}), receipt, hubSessionId: recHub || hubSessionId };
-  }
-  return matched;
 }
 
 function resolveBindingState(binding: Record<string, unknown> | null, inferredState: string | null): string {
@@ -341,24 +377,13 @@ export async function readSessionDirect(params: {
     after,
   });
 
+  receiptBuffer.ingestRawEventReceipts(runnerId, rawEvents, cleanHub);
+
   let receiptMatch: { status: LocalReceiptStatus; code?: string } | null = null;
   if (cleanCmdId) {
-    const eventReceipt = findReceiptInRawEvents(rawEvents, cleanCmdId, cleanHub);
-    if (eventReceipt) {
-      receiptBuffer.record({
-        client_cmd_id: cleanCmdId,
-        hub_session_id: eventReceipt.hubSessionId,
-        runner_id: runnerId,
-        status: eventReceipt.status,
-        ...(eventReceipt.code ? { code: eventReceipt.code } : {}),
-        receipt: eventReceipt.receipt,
-      });
-      receiptMatch = { status: eventReceipt.status, ...(eventReceipt.code ? { code: eventReceipt.code } : {}) };
-    } else {
-      const buffered = receiptBuffer.get(cleanCmdId);
-      if (buffered && (!buffered.hub_session_id || buffered.hub_session_id === cleanHub)) {
-        receiptMatch = { status: buffered.status, ...(buffered.code ? { code: buffered.code } : {}) };
-      }
+    const buffered = receiptBuffer.get(cleanCmdId);
+    if (buffered && (!buffered.hub_session_id || buffered.hub_session_id === cleanHub)) {
+      receiptMatch = { status: buffered.status, ...(buffered.code ? { code: buffered.code } : {}) };
     }
   }
 

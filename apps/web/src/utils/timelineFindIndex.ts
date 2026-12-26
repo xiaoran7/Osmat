@@ -7,6 +7,7 @@ import type { MergedToolItem, TimelineBlock } from '../components/TimelineToolGr
 import { toolPreview } from '../components/ToolActivitySummary';
 import { visitMarkdownHighlightSegments } from '../components/markdownInlineParser';
 import { extractAllToolDiffs } from '../lib/universalDiffParser';
+import { countChatFindMatches } from './chatFindMatch';
 
 export interface TimelineFindMatch {
   blockId: string;
@@ -37,34 +38,23 @@ export const EMPTY_TIMELINE_FIND_INDEX: TimelineFindIndex = {
   matchingToolItemIds: EMPTY_SET,
 };
 
-export function countCaseInsensitiveOccurrences(text: string, lowerQuery: string): number {
-  if (!text || !lowerQuery) return 0;
-  const haystack = text.toLowerCase();
-  const step = lowerQuery.length;
-  let count = 0;
-  let pos = 0;
-  while (pos <= haystack.length - step) {
-    const found = haystack.indexOf(lowerQuery, pos);
-    if (found === -1) break;
-    count += 1;
-    pos = found + step;
-  }
-  return count;
+export function countCaseInsensitiveOccurrences(text: string, query: string): number {
+  return countChatFindMatches(text, query);
 }
 
-export function countMarkdownOccurrences(markdown: string, lowerQuery: string): number {
-  if (!markdown || !lowerQuery) return 0;
+export function countMarkdownOccurrences(markdown: string, query: string): number {
+  if (!markdown || !query.trim()) return 0;
   let count = 0;
   visitMarkdownHighlightSegments(markdown, (segment) => {
-    count += countCaseInsensitiveOccurrences(segment, lowerQuery);
+    count += countCaseInsensitiveOccurrences(segment, query);
   });
   return count;
 }
 
-function collectToolItemOccurrenceCount(item: MergedToolItem, lowerQuery: string): number {
+function collectToolItemOccurrenceCount(item: MergedToolItem, query: string): number {
   let count = 0;
   if (item.argSummary) {
-    count += countCaseInsensitiveOccurrences(toolPreview(item.toolName, item.argSummary), lowerQuery);
+    count += countCaseInsensitiveOccurrences(toolPreview(item.toolName, item.argSummary), query);
   }
   const hasDiff = Boolean(extractAllToolDiffs(item)?.diffs[0]);
   const rawInput = item.rawInput;
@@ -74,18 +64,18 @@ function collectToolItemOccurrenceCount(item: MergedToolItem, lowerQuery: string
       ? (rawInput[commandKey] as string)
       : undefined;
     if (typeof shell === 'string') {
-      count += countCaseInsensitiveOccurrences(shell, lowerQuery);
+      count += countCaseInsensitiveOccurrences(shell, query);
     }
     if (!hasDiff) {
       const rest: Record<string, unknown> = { ...rawInput };
       if (typeof shell === 'string') delete rest[commandKey];
       if (Object.keys(rest).length > 0) {
-        count += countCaseInsensitiveOccurrences(JSON.stringify(rest, null, 2), lowerQuery);
+        count += countCaseInsensitiveOccurrences(JSON.stringify(rest, null, 2), query);
       }
     }
   }
   if (!hasDiff && item.outputText) {
-    count += countCaseInsensitiveOccurrences(item.outputText, lowerQuery);
+    count += countCaseInsensitiveOccurrences(item.outputText, query);
   }
   return count;
 }
@@ -98,7 +88,6 @@ export function buildTimelineFindIndex(
   const query = rawQuery.trim();
   if (!query) return EMPTY_TIMELINE_FIND_INDEX;
 
-  const lowerQuery = query.toLowerCase();
   const matches: TimelineFindMatch[] = [];
   const matchingBlockIds = new Set<string>();
   const matchingToolItemIds = new Set<string>();
@@ -127,7 +116,7 @@ export function buildTimelineFindIndex(
       const entryId = block.items[0]?.id ?? block.id;
       if (showReasoning && block.thinkingSegments && block.thinkingSegments.length > 0) {
         const joinedThinking = block.thinkingSegments.map((s) => s.trim()).filter(Boolean).join('\n\n---\n\n');
-        pushMatches(countMarkdownOccurrences(joinedThinking, lowerQuery), {
+        pushMatches(countMarkdownOccurrences(joinedThinking, query), {
           blockId: block.id,
           blockIndex,
           blockKind: 'tool_group',
@@ -136,7 +125,7 @@ export function buildTimelineFindIndex(
         });
       }
       for (const item of block.items) {
-        const count = collectToolItemOccurrenceCount(item, lowerQuery);
+        const count = collectToolItemOccurrenceCount(item, query);
         pushMatches(count, {
           blockId: block.id,
           blockIndex,
@@ -161,7 +150,7 @@ export function buildTimelineFindIndex(
 
     if (entry.kind === 'user') {
       const text = entry.content ?? '';
-      pushMatches(countCaseInsensitiveOccurrences(text, lowerQuery), {
+      pushMatches(countCaseInsensitiveOccurrences(text, query), {
         blockId: entry.id,
         blockIndex,
         blockKind: 'entry',
@@ -178,7 +167,7 @@ export function buildTimelineFindIndex(
     }
 
     if (showInlineThinking && entry.thinking) {
-      pushMatches(countMarkdownOccurrences(entry.thinking.trim(), lowerQuery), {
+      pushMatches(countMarkdownOccurrences(entry.thinking.trim(), query), {
         blockId: entry.id,
         blockIndex,
         blockKind: 'entry',
@@ -188,7 +177,7 @@ export function buildTimelineFindIndex(
     }
 
     if (bodyText.trim()) {
-      pushMatches(countMarkdownOccurrences(bodyText, lowerQuery), {
+      pushMatches(countMarkdownOccurrences(bodyText, query), {
         blockId: entry.id,
         blockIndex,
         blockKind: 'entry',
