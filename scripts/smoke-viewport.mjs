@@ -136,21 +136,25 @@ class CdpClient {
 }
 
 async function launchChromeCdp(browserBin, profileDir) {
+  const chromeArgs = [
+    '--headless=new',
+    '--disable-gpu',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-background-networking',
+    '--disable-extensions',
+    '--disable-sync',
+    '--mute-audio',
+    ...(process.platform === 'linux' && Boolean(process.env.CI)
+      ? ['--no-sandbox', '--disable-dev-shm-usage']
+      : []),
+    `--user-data-dir=${profileDir}`,
+    '--remote-debugging-port=0',
+    'about:blank',
+  ];
   const child = spawn(
     browserBin,
-    [
-      '--headless=new',
-      '--disable-gpu',
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-background-networking',
-      '--disable-extensions',
-      '--disable-sync',
-      '--mute-audio',
-      `--user-data-dir=${profileDir}`,
-      '--remote-debugging-port=0',
-      'about:blank',
-    ],
+    chromeArgs,
     { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
   );
 
