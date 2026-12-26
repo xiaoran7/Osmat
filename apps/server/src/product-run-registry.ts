@@ -66,8 +66,7 @@ export class ProductRunRegistry {
   }
 
   private appendBufferedEvent(ctrl: ActiveRunController, seq: number, event: RunStreamSseEvent): void {
-    ctrl.events.push({ seq, event });
-    while (ctrl.events.length > MAX_BUFFERED_EVENTS_PER_RUN) {
+    while (ctrl.events.length >= MAX_BUFFERED_EVENTS_PER_RUN) {
       const deltaIdx = ctrl.events.findIndex(
         (item) =>
           item.event.type === 'tool_output_delta' ||
@@ -79,6 +78,7 @@ export class ProductRunRegistry {
         ctrl.maxEvictedSeq = Math.max(ctrl.maxEvictedSeq, evicted.seq);
       }
     }
+    ctrl.events.push({ seq, event });
   }
 
   private notifyFinishListeners(ctrl: ActiveRunController): void {

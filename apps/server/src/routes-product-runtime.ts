@@ -591,13 +591,19 @@ export async function handleProductRuntimeRoute(
       // Resolve layered builtin + global + project skills without persisting project skills globally
       const scopedSkills = await waitSetup(resolveWorkspaceSkillsAsync(productStore, effectiveWsRoot));
 
+      const isRunStillAuthoritative = (): boolean =>
+        productStore.getSessionEpoch(session!.sessionId) === runEpoch &&
+        productStore.getActiveRun(session!.sessionId) === runCtrl;
+
       const hostHandlers = createServerHostToolHandlers({
         workspace: effectiveWorkspace, desktopBridge, sessionId: session.sessionId, sessionCwds: options.sessionCwds,
         skipAdbProbe: options.skipAdbProbe, adbBinPath: options.adbBinPath, adbRunner: options.adbRunner,
         signal: runCtrl.abortController.signal, fetchImpl: options.fetchImpl,
         shellError: collabPrep?.shellError,
         onCheckpointCreated: (cp) => { cp.checkpointId = productStore.addCheckpoint({ ...cp, workspacePath: effectiveWsRoot }).checkpointId; },
-        onTodoUpdate: (todos) => { productStore.updateSessionTodosFast(session!.sessionId, todos); },
+        onTodoUpdate: (todos) => {
+          if (isRunStillAuthoritative()) productStore.updateSessionTodosFast(session!.sessionId, todos, runEpoch);
+        },
         onMemoryMutated: () => { productStore.persistMemoryFiles(); },
         drainSteerMessages: () => productStore.drainSteer(runCtrl.runId, runCtrl),
       });
@@ -634,9 +640,6 @@ export async function handleProductRuntimeRoute(
         writeSse({ type: 'run_error', sessionId: session.sessionId, turn: 0, message: PRE_LOOP_ABORT_MESSAGE, aborted: true });
         return true;
       }
-      const isRunStillAuthoritative = (): boolean =>
-        productStore.getSessionEpoch(session!.sessionId) === runEpoch &&
-        productStore.getActiveRun(session!.sessionId) === runCtrl;
 
       const useDreams = !manual && endpointBase === resolveEffectiveUpstreamBase(configuredStoredBase) && !hasExplicitRunKey
         && !requestedSlotId && (!session.workspacePath || !!requestedWsPath);
@@ -648,7 +651,9 @@ export async function handleProductRuntimeRoute(
         strengthProfile, tieredTools: useTieredTools, contextPolicy: parseContextPolicy(body.contextPolicy),
         permissionPolicy: effectivePermissionPolicy, autoApprove: settings.autoApprove,
         sessionAllowedTools: session.allowedTools,
-        onAllowToolInSession: (toolName) => { productStore.allowToolInSession(session!.sessionId, toolName); },
+        onAllowToolInSession: (toolName) => {
+          if (isRunStillAuthoritative()) productStore.allowToolInSession(session!.sessionId, toolName, runEpoch);
+        },
         ...(availableModels ? { availableModels } : {}),
         ...(effectiveActiveLeafId !== undefined ? { activeLeafId: effectiveActiveLeafId } : {}),
         ...(enableLiveApprovals ? { awaitToolApproval: sink.createApprovalWaiter(() => currentTurnNum, runCtrl.abortController.signal) } : {}),

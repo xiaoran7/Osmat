@@ -218,11 +218,12 @@ export class ProductStore {
     return next;
   }
 
-  allowToolInSession(sessionId: string, toolName: string): string[] {
+  allowToolInSession(sessionId: string, toolName: string, expectedEpoch?: number): string[] {
     const cleanId = sessionId.trim();
     const cleanTool = toolName.trim();
     const meta = this.sessionMeta.get(cleanId);
     if (!meta || !cleanTool) return [];
+    if (expectedEpoch !== undefined && this.getSessionEpoch(cleanId) !== expectedEpoch) return [...(meta.allowedTools ?? [])];
     const current = new Set(meta.allowedTools ?? []);
     if (!current.has(cleanTool)) {
       current.add(cleanTool);
@@ -441,10 +442,10 @@ export class ProductStore {
   }
 
   /** Zero-copy hot-path todos update for streaming tool callbacks. */
-  updateSessionTodosFast(id: string, todos: TodoChecklistItem[]): void {
+  updateSessionTodosFast(id: string, todos: TodoChecklistItem[], expectedEpoch?: number): void {
     const cleanId = id.trim();
     const meta = this.sessionMeta.get(cleanId);
-    if (!meta) return;
+    if (!meta || (expectedEpoch !== undefined && this.getSessionEpoch(cleanId) !== expectedEpoch)) return;
     meta.todos = todos.map((t) => ({ ...t }));
     meta.updatedAt = new Date().toISOString();
     const hot = this.hotSessions.get(cleanId);
