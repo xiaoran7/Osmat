@@ -179,6 +179,7 @@ export function buildHarnessToolSchemas(
         properties: {
           path: { type: 'string', description: 'Relative workspace file path.' },
           offsetLine: { type: 'number', description: 'Optional 1-indexed starting line.' },
+          offsetByte: { type: 'number', description: 'For a split line, resume at the returned zero-based UTF-8 byte offset within offsetLine.' },
           limitLines: { type: 'number', description: 'Optional maximum number of lines.' },
         },
         required: ['path'],
@@ -369,22 +370,29 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       const res = await workspace.readFile({
         path: rawPath,
         offsetLine: typeof input.offsetLine === 'number' ? input.offsetLine : undefined,
+        offsetByte: typeof input.offsetByte === 'number' ? input.offsetByte : undefined,
         limitLines: typeof input.limitLines === 'number' ? input.limitLines : undefined,
         withHashlines: decision.hashlineEnabled,
       });
       if (!res.ok) return { toolStatus: 'failed', isError: true, content: res.error ?? `Failed to read "${rawPath}".` };
       if (res.readToken) readTokensByPath.set(normPath, res.readToken);
-      if (res.startLine === 1 && !res.truncated && res.content.length <= MAX_CHECKPOINT_CACHE_CHARS) {
+      const partialLine = res.nextOffsetByte !== undefined || (typeof input.offsetByte === 'number' && input.offsetByte > 0);
+      if (!partialLine && res.startLine === 1 && !res.truncated && res.content.length <= MAX_CHECKPOINT_CACHE_CHARS) {
         lastKnownContentByPath?.set(normPath, res.content);
       } else {
         // Invalidate cached full snapshot on partial/truncated/oversized slices so checkpoints never reuse stale content.
         lastKnownContentByPath?.delete(normPath);
       }
-      const body = decision.hashlineEnabled
+      const body = decision.hashlineEnabled && !partialLine
         ? (res.hashlineFormatted ?? formatHashlinesText(res.content))
         : res.content;
-      const header = `[${res.path} lines ${res.startLine}-${res.endLine}/${res.totalLines} ${res.lineEnding}]`;
-      const footer = res.truncated && res.nextOffsetLine !== undefined ? `\n[Truncated: call read_file with offsetLine=${res.nextOffsetLine} to continue]` : '';
+      const fragment = partialLine ? ` partial line at byte ${input.offsetByte ?? 0}` : '';
+      const header = `[${res.path} lines ${res.startLine}-${res.endLine}/${res.totalLines} ${res.lineEnding}${fragment}]`;
+      const footer = res.nextOffsetByte !== undefined
+        ? `\n[Truncated: call read_file with offsetLine=${res.startLine}, offsetByte=${res.nextOffsetByte} to continue]`
+        : res.truncated && res.nextOffsetLine !== undefined
+          ? `\n[Truncated: call read_file with offsetLine=${res.nextOffsetLine} to continue]`
+          : res.truncated ? '\n[Truncated]' : '';
       return { toolStatus: 'completed', isError: false, content: `${header}\n${body}${footer}`, readPath: normPath };
     }
 

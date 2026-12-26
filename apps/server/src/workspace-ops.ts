@@ -298,7 +298,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
     return results.filter((x): x is WorkspaceFileEntry => x !== null);
   }
 
-  async readFile(params: { path: string; offsetLine?: number; limitLines?: number; withHashlines?: boolean; forCheckpoint?: boolean }): Promise<WorkspaceReadResult> {
+  async readFile(params: Parameters<WorkspaceOperations['readFile']>[0]): Promise<WorkspaceReadResult> {
     let resolved: { absPath: string; relPath: string };
     try { resolved = this.resolveJailedPath(params.path); } catch (err) { return failRead(params.path, errMsg(err)); }
     try {
@@ -348,37 +348,49 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
       const startLine = Math.max(1, Math.floor(params.offsetLine ?? 1));
       const maxLines = Math.max(1, Math.min(Math.floor(params.limitLines ?? MAX_READ_LINES), MAX_READ_LINES));
 
+      const offsetByte = params.offsetByte ?? 0;
+      if (!Number.isSafeInteger(offsetByte) || offsetByte < 0 || (offsetByte > 0 && startLine > totalLines)) {
+        return failRead(resolved.relPath, 'Invalid offsetByte for the requested line.');
+      }
       const picked: string[] = [];
       let usedBytes = 0;
-      let byteTruncated = false;
+      let nextOffsetByte: number | undefined;
       for (let idx = startLine - 1; idx < allLines.length && picked.length < maxLines; idx += 1) {
         const line = allLines[idx]!;
         const lineBytes = Buffer.byteLength(line, 'utf8') + (picked.length > 0 ? 1 : 0);
-        if (usedBytes + lineBytes > MAX_SLICE_BYTES) {
-          if (picked.length === 0) picked.push(Buffer.from(line, 'utf8').subarray(0, MAX_SLICE_BYTES).toString('utf8'));
-          byteTruncated = true;
+        if (picked.length === 0 && (offsetByte > 0 || lineBytes > MAX_SLICE_BYTES)) {
+          const bytes = Buffer.from(line, 'utf8');
+          if (offsetByte >= bytes.length || (bytes[offsetByte]! & 0xc0) === 0x80) {
+            return failRead(resolved.relPath, 'Invalid offsetByte: expected a UTF-8 character boundary in the requested line.');
+          }
+          // Keep a split character on the following page. Never mix a fragment with other lines.
+          let end = Math.min(bytes.length, offsetByte + MAX_SLICE_BYTES);
+          while (end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end -= 1;
+          picked.push(bytes.toString('utf8', offsetByte, end));
+          if (end < bytes.length) nextOffsetByte = end;
           break;
         }
+        if (usedBytes + lineBytes > MAX_SLICE_BYTES) break;
         picked.push(line);
         usedBytes += lineBytes;
       }
 
       const returnedLines = picked.length;
       const endLine = returnedLines > 0 ? startLine + returnedLines - 1 : startLine - 1;
-      const truncated = byteTruncated || endLine < totalLines;
+      const truncated = nextOffsetByte !== undefined || endLine < totalLines;
       const content = picked.join('\n');
       const readToken = computeContentReadToken(rawBuf);
       this.setReadToken(resolved.relPath, readToken);
-      const hashlineFormatted = params.withHashlines
+      const hashlineFormatted = params.withHashlines && !offsetByte && nextOffsetByte === undefined
         ? startLine === 1 && content.length > 0
           ? formatHashlinesText(content)
           : picked.map((t, i) => `${startLine + i}#${computeLineHash2(t)}|${t}`).join('\n')
         : undefined;
-      const nextOffsetLine = truncated && endLine < totalLines ? Math.min(totalLines, Math.max(startLine + 1, endLine + 1)) : undefined;
+      const nextOffsetLine = nextOffsetByte === undefined && endLine < totalLines ? endLine + 1 : undefined;
 
       return {
         ok: true, path: resolved.relPath, content, totalLines, returnedLines, startLine, endLine,
-        truncated, nextOffsetLine,
+        truncated, nextOffsetLine, nextOffsetByte,
         lineEnding, readToken, hashlineFormatted,
       };
     } catch (err) {
