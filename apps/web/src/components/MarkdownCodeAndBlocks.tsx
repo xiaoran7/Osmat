@@ -25,6 +25,7 @@ import {
 import { NestedMarkdownBody } from './NestedMarkdownBody';
 import {
   extractDisplayMathBody,
+  extractInlineMathBody,
   INLINE_MATH_TOKEN_SOURCE,
   MathFormula,
 } from './MarkdownMath';
@@ -224,9 +225,9 @@ export function renderInlineMarkdown(
       const escapedChar = match[3];
       const k = `${keyPrefix}-esc-${seq++}`;
       nodes.push(findQuery ? <span key={k}>{highlightFind(escapedChar, findQuery, `${k}-f`)}</span> : escapedChar);
-    } else if (raw.startsWith('$') && raw.endsWith('$') && raw.length >= 3) {
-      const tex = raw.slice(1, -1).trim();
-      if (tex && !/^\d[\d,.\s]*$/.test(tex)) {
+    } else if (raw.startsWith('$') && raw.endsWith('$') && raw.length >= 2) {
+      const tex = extractInlineMathBody(raw);
+      if (tex) {
         nodes.push(<MathFormula key={`${keyPrefix}-math-${seq++}`} tex={tex} />);
       } else {
         const k = `${keyPrefix}-mt-${seq++}`;
