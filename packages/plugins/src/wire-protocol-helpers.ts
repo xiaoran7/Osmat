@@ -141,6 +141,20 @@ export function supportsOpenAiReasoningContentField(
   return true;
 }
 
+export function requiresOpenAiReasoningContentOnToolTurn(
+  modelId: string,
+  endpointBase: string,
+  defaultEndpointBase: string,
+): boolean {
+  if (/(?:^|\/)deepseek-(?:reasoner|r1)(?:$|[-._])/i.test(modelId.trim())) return true;
+  try {
+    const host = new URL(endpointBase.trim() || defaultEndpointBase).hostname.toLowerCase();
+    return host === 'api.deepseek.com' || host.endsWith('.deepseek.com');
+  } catch {
+    return false;
+  }
+}
+
 export function isOpenAiReasoningModel(modelId: string): boolean {
   const slash = modelId.lastIndexOf('/');
   const bare = slash >= 0 ? modelId.slice(slash + 1) : modelId;

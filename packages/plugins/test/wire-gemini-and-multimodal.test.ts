@@ -692,5 +692,72 @@ describe('@osmat/plugins Gemini thoughtSignature, multimodal batching & Anthropi
     expect(JSON.stringify(buildOpenAiResponsesBody(makeReq(OPENAI_MODEL)))).toContain('input_image');
     expect(JSON.stringify(buildOpenAiCompletionsBody(makeReq(OPENAI_MODEL)))).toContain('image_url');
     expect(JSON.stringify(buildGeminiGenerateContentBody(makeReq(GEMINI_MODEL)))).toContain('inlineData');
+
+    // 4. DeepSeek reasoning text-only model strips images while preserving empty-thinking reasoning_content on tool turns
+    const deepseekReasonerBody = buildOpenAiCompletionsBody(makeReq({ ...textOnlyModel, id: 'deepseek-reasoner', reasoning: true }));
+    expect(JSON.stringify(deepseekReasonerBody)).not.toContain('image_url');
+    expect(JSON.stringify(deepseekReasonerBody)).not.toContain('[Visual output from tool');
+    const dsMsgs = deepseekReasonerBody.messages as Array<{ role: string; reasoning_content?: string; tool_calls?: unknown[] }>;
+    const dsToolTurn = dsMsgs.find((m) => m.role === 'assistant' && Array.isArray(m.tool_calls));
+    expect(dsToolTurn?.reasoning_content).toBe('');
+  });
+
+  it('defers Gemini cacheInputTokens until promptTokenCount arrives on partial usageMetadata chunks', async () => {
+    const partialOnlyEvents: Array<{ cacheInputTokens?: number; cacheReadTokens: number; inputTokens: number }> = [];
+    const partialOnly = await parseGeminiGenerateContentSse(
+      sseStreamFromChunks([
+        `data: ${JSON.stringify({
+          candidates: [{ content: { parts: [{ text: 'Cached reply' }] }, finishReason: 'STOP' }],
+          usageMetadata: { cachedContentTokenCount: 400, candidatesTokenCount: 12 },
+        })}\n\n`,
+      ]),
+      {
+        markFirstDelta: () => {},
+        onEvent: (ev) => {
+          if (ev.type === 'usage') {
+            partialOnlyEvents.push({
+              cacheInputTokens: ev.usage.cacheInputTokens,
+              cacheReadTokens: ev.usage.cacheReadTokens,
+              inputTokens: ev.usage.inputTokens,
+            });
+          }
+        },
+      },
+    );
+    expect(partialOnly.usage.reported).toBe(true);
+    expect(partialOnly.usage.cacheReadTokens).toBe(400);
+    expect(partialOnly.usage.cacheInputTokens).toBeUndefined();
+    expect(partialOnlyEvents).toEqual([{ cacheInputTokens: undefined, cacheReadTokens: 400, inputTokens: 0 }]);
+
+    // When promptTokenCount arrives in a later chunk, cacheInputTokens is populated accurately
+    const twoChunkEvents: Array<number | undefined> = [];
+    const twoChunk = await parseGeminiGenerateContentSse(
+      sseStreamFromChunks([
+        `data: ${JSON.stringify({
+          candidates: [{ content: { parts: [{ text: 'Part 1 ' }] } }],
+          usageMetadata: { cachedContentTokenCount: 400 },
+        })}\n\n`,
+        `data: ${JSON.stringify({
+          candidates: [{ content: { parts: [{ text: 'Part 2' }] }, finishReason: 'STOP' }],
+          usageMetadata: { promptTokenCount: 1000, candidatesTokenCount: 25 },
+        })}\n\n`,
+      ]),
+      {
+        markFirstDelta: () => {},
+        onEvent: (ev) => {
+          if (ev.type === 'usage') twoChunkEvents.push(ev.usage.cacheInputTokens);
+        },
+      },
+    );
+    expect(twoChunkEvents).toEqual([undefined, 1000]);
+    expect(twoChunk.usage).toEqual({
+      inputTokens: 1000,
+      outputTokens: 25,
+      totalInputTokens: 1000,
+      cacheInputTokens: 1000,
+      cacheReadTokens: 400,
+      cacheWriteTokens: 0,
+      reported: true,
+    });
   });
 });

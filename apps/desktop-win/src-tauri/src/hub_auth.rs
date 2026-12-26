@@ -23,30 +23,54 @@ pub fn local_hub_shutdown_token() -> &'static str {
     SHUTDOWN_TOKEN.get_or_init(generate_csprng_hex_token).as_str()
 }
 
-fn http_status_is_200(raw: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(raw);
-    let status_line = text.lines().next().unwrap_or("");
-    status_line.starts_with("HTTP/1.") && status_line.split_whitespace().nth(1) == Some("200")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HubTokenProbeOutcome {
+    Accepted,
+    Rejected,
+    TransientError,
 }
 
-/// Verifies an existing local hub on `port` accepts `api_token` on an auth-gated endpoint.
-pub fn verify_local_hub_token_accepted(port: u16, api_token: &str, timeout_ms: u64) -> bool {
+fn parse_http_status_code(raw: &[u8]) -> Option<u16> {
+    let text = String::from_utf8_lossy(raw);
+    let status_line = text.lines().next()?;
+    if !status_line.starts_with("HTTP/1.") {
+        return None;
+    }
+    status_line.split_whitespace().nth(1)?.parse::<u16>().ok()
+}
+
+fn http_status_is_200(raw: &[u8]) -> bool {
+    parse_http_status_code(raw) == Some(200)
+}
+
+/// Probes whether a local hub on `port` accepts `api_token` on a lightweight auth-gated endpoint,
+/// distinguishing explicit auth rejection (401/403) from transient I/O, timeout, or 5xx errors.
+pub fn probe_local_hub_token(port: u16, api_token: &str, timeout_ms: u64) -> HubTokenProbeOutcome {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let timeout = Duration::from_millis(timeout_ms);
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
-        return false;
+        return HubTokenProbeOutcome::TransientError;
     };
     let _ = stream.set_write_timeout(Some(timeout));
     let _ = stream.set_read_timeout(Some(timeout));
     let req = format!(
-        "GET /v1/sessions?limit=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Osmat-Token: {api_token}\r\nConnection: close\r\n\r\n"
+        "GET /v1/sessions?summary=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Osmat-Token: {api_token}\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
-        return false;
+        return HubTokenProbeOutcome::TransientError;
     }
     let mut buf = Vec::with_capacity(256);
     let _ = (&mut stream).take(512).read_to_end(&mut buf);
-    http_status_is_200(&buf)
+    match parse_http_status_code(&buf) {
+        Some(200) => HubTokenProbeOutcome::Accepted,
+        Some(401 | 403) => HubTokenProbeOutcome::Rejected,
+        _ => HubTokenProbeOutcome::TransientError,
+    }
+}
+
+/// Verifies an existing local hub on `port` accepts `api_token` on a lightweight auth-gated endpoint.
+pub fn verify_local_hub_token_accepted(port: u16, api_token: &str, timeout_ms: u64) -> bool {
+    probe_local_hub_token(port, api_token, timeout_ms) == HubTokenProbeOutcome::Accepted
 }
 
 pub fn resolve_control_mcp(dir: &Path) -> Option<PathBuf> {
@@ -233,6 +257,54 @@ mod tests {
         });
         assert!(!verify_local_hub_token_accepted(port2, "wrong", 500));
         let _ = handle2.join();
+    }
+
+    #[test]
+    fn token_probe_distinguishes_accepted_rejected_and_transient_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = thread::spawn(move || {
+            for idx in 0..6 {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 1024];
+                let n = conn.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                assert!(
+                    req.starts_with("GET /v1/sessions?summary=1 HTTP/1.1\r\n"),
+                    "expected lightweight summary probe, got: {req}"
+                );
+                match idx {
+                    0 => {
+                        let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                    }
+                    1 => {
+                        let _ = conn.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+                    }
+                    2 => {
+                        let _ = conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                    }
+                    3 => {
+                        let _ = conn.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+                    }
+                    4 => {
+                        thread::sleep(Duration::from_millis(180));
+                    }
+                    _ => {
+                        // Immediate EOF without response
+                    }
+                }
+            }
+        });
+
+        assert_eq!(probe_local_hub_token(port, "tok", 500), HubTokenProbeOutcome::Accepted);
+        assert_eq!(probe_local_hub_token(port, "tok", 500), HubTokenProbeOutcome::Rejected);
+        assert_eq!(probe_local_hub_token(port, "tok", 500), HubTokenProbeOutcome::Rejected);
+        assert_eq!(probe_local_hub_token(port, "tok", 500), HubTokenProbeOutcome::TransientError);
+        assert_eq!(probe_local_hub_token(port, "tok", 80), HubTokenProbeOutcome::TransientError);
+        assert_eq!(probe_local_hub_token(port, "tok", 500), HubTokenProbeOutcome::TransientError);
+        let _ = handle.join();
     }
 
     #[test]
