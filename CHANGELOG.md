@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复远端会话输入栏（`apps/web/src/components/AgentHubComposerDock.tsx`）在提交在途期间切走会话再切回后，新挂载实例残留已发草稿与引用并可能触发重复派发的问题：按 `sessionScopeKey` 新增模块级活跃实例同步句柄表 `activeDockByScope`（卸载时仅注销自身句柄以防旧实例延迟卸载覆盖新实例）与在途提交锁 `inFlightSubmitScopes`（提交前加锁、`finally` 释放并拦截同作用域重入提交）；在 `handleComposerSubmit` 收到 `accepted = true` 后同步通知当前活跃实例按原文精确匹配清空草稿及持久化/共享草稿，并仅按已提交 ID 集合移除对应引用（保留切回后的新编辑与新增引用，失败时释放锁且不丢字），新增回归测试 `apps/web/test/composer-dock-inflight-switch.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
