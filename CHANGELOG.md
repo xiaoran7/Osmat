@@ -6,12 +6,11 @@
 
 ## [Unreleased]
 
+- 修复 Node 22 下 Web 端假时钟单测微任务冲刷不足的问题（`apps/web/test/diagnostic-cards-body-abort.test.ts`、`apps/web/test/platform-binding-clock-skew.test.ts`）：提高 `flushMicrotasks` 与 `clickButton` 的 `await Promise.resolve()` 轮次至 24 次，以完整排空 Undici `Response.prototype.json()` 与 React 状态提交微任务链，保持假时钟与业务断言不变。
 - 修复 Windows 本机工作站在 Runner 初始化期间反复离线、会话无法加载的问题（#756）。启动时最多回收 512 个 SQLite 空闲页，余量由运行中的 Runner 分批回收。仅当进程明确报告 "daemon_starting" 时才延长等待，总计最多 30 秒，无响应仍按 8 秒处理。
 - 修复会话读写繁忙时状态探测阻塞导致工作站反复离线的问题。主循环会更新健康状态，超过 25 秒无进展时报告异常。
 - 修复本机 Hub 和 Windows 宿主将 Runner 心跳过期误报为端口冲突的问题。心跳过期时暂停绑定，保护外部进程，恢复后重新识别在线状态。
-
 - README 改用默认纯色工作台的桌面和手机视口截图，随阅读主题切换浅色和深色。
-
 - 中英文首页新增桌面与手机实景、选包指引和首个任务示例。GitHub 增加双语故障、功能、文档表单及 PR 模板。移除旧桂花标识和内联单色图案，启动页与 README 统一使用 Osma 头像。
 
 - 优化 Web 端工作台 CSS 拆分、非首屏浮层/可选插件运行时/页内查找懒加载与双语/阶段词典按需拆分（`main.tsx`、`styles/workbenchStyles.ts`、`App.tsx`、`AppEntry.tsx`、`AppEntryGateway.tsx`、`OsmatErrorBoundary.tsx`、`AppDeferredOverlays.tsx`、`DeferredPluginRuntimes.tsx`、`OsmatRemoteTimeline.tsx`、`TimelineFindController.tsx`、`OsmatRemoteComposer.tsx`、`i18n/messages.ts`）：将 18 份工作台 CSS 迁入 `workbenchStyles.ts` 使未登录网关入口仅保留 `cds-tokens.css` 与 `platform-gateway.css`；`OsmatErrorBoundary` 解除对 `i18n/messages.ts` 静态依赖；按需懒加载 `LocalIntegrationPromptDialog`、`RemoteDesktopOverlayHost`、`AgentHubRemoteFolderModal`、`TimelineFindBar`/`timelineFindIndex` 与 `Dovet`/`Magpie` 插件运行时；将中英文核心词典与 5 组懒加载阶段子词典拆分为按活跃语言及模块注册加载，并保留 #923 各模块租户缓存注册与账号切换清理回归。

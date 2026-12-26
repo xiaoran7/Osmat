@@ -164,7 +164,7 @@ function unmountHarness(): void {
   h.effects = [];
 }
 
-async function flushMicrotasks(turns = 8): Promise<void> {
+async function flushMicrotasks(turns = 24): Promise<void> {
   for (let i = 0; i < turns; i += 1) {
     await Promise.resolve();
   }
@@ -367,7 +367,7 @@ describe('HTTP headers received with slow/hanging JSON body', () => {
     await flushMicrotasks();
 
     vi.advanceTimersByTime(8_000);
-    await flushMicrotasks(12);
+    await flushMicrotasks(24);
 
     view = renderWithHarness(() => AgentHubRunnerSidecarCard({ store }));
     expect(view.html).toContain('role="alert"');
@@ -393,7 +393,7 @@ describe('HTTP headers received with slow/hanging JSON body', () => {
     const render = () => renderWithHarness(() => WindowsLiveDriverCard({ hostPlatform: 'win32' }));
     render();
     flushEffects();
-    await flushMicrotasks(12);
+    await flushMicrotasks(24);
     let view = render();
     expect(view.html).not.toContain(DEVICES_TERMINAL_MESSAGES_EN.winDisconnectedCached);
 
@@ -402,7 +402,7 @@ describe('HTTP headers received with slow/hanging JSON body', () => {
       .props.onClick?.();
     await flushMicrotasks();
     vi.advanceTimersByTime(2_400);
-    await flushMicrotasks(12);
+    await flushMicrotasks(24);
 
     view = render();
     expect(view.html).toContain(DEVICES_TERMINAL_MESSAGES_EN.winDisconnectedCached);
