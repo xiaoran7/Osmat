@@ -117,16 +117,23 @@ const RETRYABLE_NET_CODES = new Set([
 export function sanitizeUrlForError(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
-    const cleanPath = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '';
-    return `${parsed.host}${cleanPath}` || rawUrl;
+    if (parsed.host) {
+      const cleanPath = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '';
+      return `${parsed.host}${cleanPath}`;
+    }
   } catch {
-    return rawUrl.split(/[?#]/, 1)[0] ?? rawUrl;
+    // Fall through to strip credentials and query/hash on unparseable or opaque URLs.
   }
+  const base = rawUrl.split(/[?#]/, 1)[0] ?? rawUrl;
+  return base.replace(/^([a-z][a-z0-9+.-]*:\/+)?[^/]*@/i, '$1');
 }
 
 export function redactUrlSecretsInMessage(rawMessage: string): string {
   return rawMessage
-    .replace(/([?&](?:auth|token|osmat_token|api_key|key|password|secret)=)[^&\s)'"]+/gi, '$1***')
+    .replace(
+      /([?&](?:auth|token|access_token|osmat_token|api_key|apikey|x-goog-api-key|key|password|secret)=)[^&\s)'"]+/gi,
+      '$1***',
+    )
     .replace(/(https?:\/\/|wss?:\/\/)[^@\s/]+@/gi, '$1***@');
 }
 
@@ -156,7 +163,11 @@ export function redactSecretsInErrorText(
   return redacted;
 }
 
-export function describeFetchError(err: unknown, timeoutMs?: number): FetchErrorInfo {
+export function describeFetchError(
+  err: unknown,
+  timeoutMs?: number,
+  secretToRedact?: string | null,
+): FetchErrorInfo {
   const visited = new Set<unknown>();
   const queue: Array<{ value: unknown; depth: number }> = [{ value: err, depth: 0 }];
   let sawTimeoutName = false;
@@ -179,7 +190,7 @@ export function describeFetchError(err: unknown, timeoutMs?: number): FetchError
     if (rec.name === 'TimeoutError' || rec.name === 'AbortError') sawTimeoutName = true;
     if (!code && typeof rec.code === 'string' && rec.code) code = rec.code;
     if (typeof rec.message === 'string' && rec.message.trim()) {
-      const m = redactUrlSecretsInMessage(rec.message.trim());
+      const m = redactSecretInErrorText(rec.message.trim(), secretToRedact);
       if (!rootMsg) rootMsg = m;
       if (m.toLowerCase() !== 'fetch failed') specificMsg = m;
     }
