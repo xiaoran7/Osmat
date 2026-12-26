@@ -44,23 +44,27 @@ function formatActivityLabel(snap: DeviceSystemSnapshot | null, online: boolean,
   if (!snap) return isEn ? 'Online' : '在线';
   if (snap.activityState === 'active') return isEn ? 'In Use' : '正在使用';
   if (snap.activityState === 'idle') {
-    const mins = Math.max(1, Math.floor((snap.idleSeconds ?? 300) / 60));
-    return isEn ? `Idle ${mins}m` : `空闲 ${mins} 分钟`;
+    if (typeof snap.idleSeconds === 'number' && Number.isFinite(snap.idleSeconds) && snap.idleSeconds >= 0) {
+      const mins = Math.max(1, Math.floor(snap.idleSeconds / 60));
+      return isEn ? `Idle ${mins}m` : `空闲 ${mins} 分钟`;
+    }
+    return isEn ? 'Idle' : '空闲';
   }
   return isEn ? 'Online' : '在线';
 }
 
 function formatPowerLabel(snap: DeviceSystemSnapshot | null, isEn: boolean): string | null {
-  if (!snap) return null;
+  if (!snap?.power) return null;
   const { source, batteryPct, charging } = snap.power;
+  const hasBatteryPct = typeof batteryPct === 'number' && Number.isFinite(batteryPct);
   if (source === 'ac') {
-    if (batteryPct !== null && batteryPct < 100 && charging) {
+    if (hasBatteryPct && batteryPct < 100 && charging) {
       return isEn ? `Charging ${batteryPct}%` : `充电中 ${batteryPct}%`;
     }
     return isEn ? 'Plugged in' : '已接电源';
   }
   if (source === 'battery') {
-    return batteryPct !== null
+    return hasBatteryPct
       ? (isEn ? `Battery ${batteryPct}%` : `电池 ${batteryPct}%`)
       : (isEn ? 'On Battery' : '电池供电');
   }

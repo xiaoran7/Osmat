@@ -727,7 +727,9 @@ export async function parseOpenAiCompletionsSse(
 
     const u = asRecord(payload.usage);
     if (u) {
-      const hit = asRecord(u.prompt_tokens_details)?.cached_tokens ?? u.prompt_cache_hit_tokens;
+      const promptDetails = asRecord(u.prompt_tokens_details);
+      const hit = promptDetails?.cached_tokens ?? u.prompt_cache_hit_tokens;
+      const write = promptDetails?.cache_write_tokens ?? u.cache_write_tokens ?? u.prompt_cache_write_tokens;
       const miss = typeof u.prompt_cache_miss_tokens === 'number' ? u.prompt_cache_miss_tokens : undefined;
       const total = u.prompt_tokens ?? (
         typeof hit === 'number' && miss !== undefined
@@ -738,7 +740,7 @@ export async function parseOpenAiCompletionsSse(
               ? hit
               : undefined
       );
-      col.updateUsage(total, u.completion_tokens, hit);
+      col.updateUsage(total, u.completion_tokens, hit, write);
     }
       },
       () => {
