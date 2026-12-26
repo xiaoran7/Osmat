@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentHubGatewayClient } from '../src/agenthub-client.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
+import { makeSyntheticRunnerIdentity } from './helpers/synthetic-identity.js';
 
 const gateway = 'https://gateway.example.org';
 const tailnet = 'https://station.example.ts.net:3443';
@@ -83,9 +84,10 @@ describe('AgentHub Tailnet SSE failover and cold single-flight probing', () => {
     const runner = join(root, 'data', 'runner');
     mkdirSync(runner, { recursive: true });
     mkdirSync(join(root, 'ws'));
-    writeFileSync(join(runner, 'identity.json'), JSON.stringify({ device_id: 'desk' }));
+    const deskIdentity = makeSyntheticRunnerIdentity();
+    writeFileSync(join(runner, 'identity.json'), JSON.stringify(deskIdentity));
     writeFileSync(join(runner, 'binding.json'), JSON.stringify({
-      device_id: 'desk',
+      device_id: deskIdentity.device_id,
       registered: true,
       gateway,
       preferred_gateways: [

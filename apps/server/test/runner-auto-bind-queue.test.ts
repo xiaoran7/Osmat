@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AgentHubRunnerSidecarManager } from '../src/agenthub-runner-sidecar.js';
 import { readRunnerGatewayHintFromDir } from '../src/osmat-home.js';
+import { makeSyntheticRunnerIdentity } from './helpers/synthetic-identity.js';
 import {
   buildRunnerBindKey,
   doesBindOutcomeMatchTarget,
@@ -321,10 +322,11 @@ describe('AgentHubRunnerSidecarManager keyed autoBindToGateway queue', () => {
     });
 
     sidecar.syncGatewayHint('https://hub.example.test', 'fp_existing');
-    writeFileSync(join(osmatRunnerDir, 'identity.json'), JSON.stringify({ device_id: 'dev-existing' }));
+    const existingIdentity = makeSyntheticRunnerIdentity();
+    writeFileSync(join(osmatRunnerDir, 'identity.json'), JSON.stringify(existingIdentity));
     writeFileSync(
       join(osmatRunnerDir, 'binding.json'),
-      JSON.stringify({ gateway: 'https://hub.example.test', device_id: 'dev-existing', registered: true }),
+      JSON.stringify({ gateway: 'https://hub.example.test', device_id: existingIdentity.device_id, registered: true }),
     );
 
     const res = await sidecar.autoBindToGateway('https://hub.example.test', 'UNUSED_CODE', {

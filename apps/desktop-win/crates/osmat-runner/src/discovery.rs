@@ -1,7 +1,7 @@
 // Author: Tanner
 // Osmat Native Runner Core — Local Session Discovery Across Osmat Native + Multi-CLI Roots
 
-use crate::config::is_ephemeral_workspace_path;
+use crate::config::{is_ephemeral_workspace_path, strip_utf8_bom};
 use crate::process_probe::decode_http_body;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -228,7 +228,7 @@ pub(crate) fn parse_loopback_hub_endpoint(raw: &str) -> Option<(SocketAddr, Stri
 
 fn read_runtime_hub_file(path: &Path) -> Option<((SocketAddr, String), Option<String>)> {
     let raw = fs::read_to_string(path).ok()?;
-    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(strip_utf8_bom(&raw)).ok()?;
     let url = val.get("url").and_then(|v| v.as_str())?;
     let parsed_endpoint = parse_loopback_hub_endpoint(url)?;
     let token = sanitize_header_token(val.get("token").and_then(|v| v.as_str()));
