@@ -13,14 +13,17 @@ import {
 } from './productApiClient';
 import { mutateStandaloneSkills } from './productSseClient';
 
+function withWorkspacePath(basePath: string, workspacePath?: string): string {
+  const trimmed = workspacePath?.trim();
+  return trimmed ? `${basePath}?workspacePath=${encodeURIComponent(trimmed)}` : basePath;
+}
+
 export async function fetchProductSkills(
   workspacePath?: string,
   signal?: AbortSignal,
 ): Promise<SkillDocument[] | null> {
   if (getActiveConnectionInfo().mode !== 'server-hub') return null;
-  const trimmed = workspacePath?.trim();
-  const path = trimmed ? `/v1/skills?workspacePath=${encodeURIComponent(trimmed)}` : '/v1/skills';
-  const url = resolveHubApiUrl(path);
+  const url = resolveHubApiUrl(withWorkspacePath('/v1/skills', workspacePath));
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 8_000);
   try {
@@ -39,10 +42,14 @@ export async function fetchProductSkills(
   }
 }
 
-export async function loadSkillForEdit(skill: SkillDocument, signal: AbortSignal): Promise<SkillDocument | null> {
+export async function loadSkillForEdit(
+  skill: SkillDocument,
+  signal: AbortSignal,
+  workspacePath?: string,
+): Promise<SkillDocument | null> {
   if (skill.content?.trim()) return skill;
   if (getActiveConnectionInfo().mode !== 'server-hub') return null;
-  const res = await fetchProductJson(resolveHubApiUrl('/v1/skills'), { signal }, 8_000);
+  const res = await fetchProductJson(resolveHubApiUrl(withWorkspacePath('/v1/skills', workspacePath)), { signal }, 8_000);
   if (!res.ok || signal.aborted || !Array.isArray(res.data?.skills)) return null;
   return (res.data.skills as SkillDocument[]).find(item =>
     item?.id === skill.id && !item.builtin && typeof item.content === 'string' && item.content.trim()) ?? null;
@@ -52,18 +59,27 @@ async function sendHubSkillMutation(path: string, init: RequestInit): Promise<{ 
   const mode = getActiveConnectionInfo().mode;
   if (mode !== 'server-hub' && mode !== 'android-standalone') return null;
   const res = await fetchProductJson(resolveHubApiUrl(path), init);
+  const serverError = typeof res.data?.message === 'string' && res.data.message.trim()
+    ? res.data.message.trim()
+    : typeof res.data?.error === 'string' && res.data.error.trim()
+      ? res.data.error.trim()
+      : undefined;
   if (!res.data || !Array.isArray(res.data.skills)) {
     if (mode !== 'server-hub') return null;
-    return { ok: false, error: '技能更新失败，请检查服务连接', skills: [] };
+    return { ok: false, error: serverError ?? '技能更新失败，请检查服务连接', skills: [] };
   }
-  return { ok: res.ok && res.data.ok === true, skills: res.data.skills as SkillDocument[], ...(typeof res.data.error === 'string' ? { error: res.data.error } : {}) };
+  return {
+    ok: res.ok && res.data.ok === true,
+    skills: res.data.skills as SkillDocument[],
+    ...(serverError ? { error: serverError } : {}),
+  };
 }
 
-export const toggleProductSkill = async (id: string, enabled: boolean) =>
-  (await sendHubSkillMutation(`/v1/skills/${encodeURIComponent(id)}`, jsonPost('PATCH', { enabled }))) ?? (await mutateStandaloneSkills({ kind: 'toggle', id, enabled }));
-export const createProductSkill = async (input: { name: string; category: SkillCategory; summary: string; content: string; autoLoad?: boolean }) =>
-  (await sendHubSkillMutation('/v1/skills', jsonPost('POST', input))) ?? (await mutateStandaloneSkills({ kind: 'create', input }));
-export const patchProductSkill = async (id: string, patch: Partial<SkillDocument>) =>
-  (await sendHubSkillMutation(`/v1/skills/${encodeURIComponent(id)}`, jsonPost('PATCH', patch))) ?? (await mutateStandaloneSkills({ kind: 'patch', id, patch }));
-export const deleteProductSkill = async (id: string) =>
-  (await sendHubSkillMutation(`/v1/skills/${encodeURIComponent(id)}`, { method: 'DELETE' })) ?? (await mutateStandaloneSkills({ kind: 'delete', id }));
+export const toggleProductSkill = async (id: string, enabled: boolean, workspacePath?: string) =>
+  (await sendHubSkillMutation(withWorkspacePath(`/v1/skills/${encodeURIComponent(id)}`, workspacePath), jsonPost('PATCH', { enabled }))) ?? (await mutateStandaloneSkills({ kind: 'toggle', id, enabled }));
+export const createProductSkill = async (input: { name: string; category: SkillCategory; summary: string; content: string; autoLoad?: boolean }, workspacePath?: string) =>
+  (await sendHubSkillMutation(withWorkspacePath('/v1/skills', workspacePath), jsonPost('POST', input))) ?? (await mutateStandaloneSkills({ kind: 'create', input }));
+export const patchProductSkill = async (id: string, patch: Partial<SkillDocument>, workspacePath?: string) =>
+  (await sendHubSkillMutation(withWorkspacePath(`/v1/skills/${encodeURIComponent(id)}`, workspacePath), jsonPost('PATCH', patch))) ?? (await mutateStandaloneSkills({ kind: 'patch', id, patch }));
+export const deleteProductSkill = async (id: string, workspacePath?: string) =>
+  (await sendHubSkillMutation(withWorkspacePath(`/v1/skills/${encodeURIComponent(id)}`, workspacePath), { method: 'DELETE' })) ?? (await mutateStandaloneSkills({ kind: 'delete', id }));

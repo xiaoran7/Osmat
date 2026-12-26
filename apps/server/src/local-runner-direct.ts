@@ -381,6 +381,11 @@ export class LocalOsmatRunnerDirectClient {
       signal,
     });
     if (result.status >= 200 && result.status < 300 && result.body.reset === true) {
+      const resetCursor =
+        typeof result.body.cursor === 'number' && Number.isSafeInteger(result.body.cursor)
+          ? result.body.cursor
+          : undefined;
+      this.replyDeltaCache.clearSession(localId, hubSessionId.trim(), resetCursor);
       this.invalidateSnapshotCaches();
     }
     return result;

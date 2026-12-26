@@ -95,8 +95,13 @@ async function fetchDovetJson<T>(path: string, init: RequestInit = {}): Promise<
   }
 }
 
-export async function fetchDovetPluginConfig(): Promise<PublicDovetPluginConfig | null> {
-  const res = await fetchDovetJson<{ ok: boolean; config: PublicDovetPluginConfig }>('/v1/plugins/dovet/config');
+export async function fetchDovetPluginConfig(
+  options?: DovetRequestOptions,
+): Promise<PublicDovetPluginConfig | null> {
+  const res = await fetchDovetJson<{ ok: boolean; config: PublicDovetPluginConfig }>(
+    '/v1/plugins/dovet/config',
+    options?.signal ? { signal: options.signal } : {},
+  );
   return res.ok && res.data?.config ? res.data.config : null;
 }
 

@@ -12,7 +12,7 @@ import type {
 } from '@osmat/protocol';
 import type { ActiveStreamingRun, PendingRuntimeApproval } from '../types/product';
 import { MESSAGES, type OsmatLocale } from '../i18n/messages';
-import { readStoredLocale } from '../utils/useDocumentMetadata';
+import { getActiveStoreMessages, resolveActiveLocale } from '../i18n/storeToastMessages';
 import {
   buildLiveCompactionEntries, recordSessionRunUsage, setStreamingDeltaSnapshot,
 } from './ephemeralStores';
@@ -39,14 +39,7 @@ function extractLastOutputLine(raw: string): string {
 
 const MISSING_MODEL_ERROR_RE = /no model selected or discovered|configure an api endpoint or select a model/i;
 
-export function resolveActiveLocale(): OsmatLocale {
-  if (typeof document !== 'undefined') {
-    const lang = document.documentElement?.lang?.toLowerCase() ?? '';
-    if (lang.startsWith('en')) return 'en';
-    if (lang.startsWith('zh')) return 'zh';
-  }
-  return readStoredLocale();
-}
+export { resolveActiveLocale };
 
 export function isMissingModelRunError(ev: { code?: string; message?: string }): boolean {
   return classifyRunError(ev) === 'no_model';
@@ -385,7 +378,7 @@ export function createRunStreamEventProcessor(
         trigger: ev.trigger, tokensBefore: ev.tokensBefore, tokensAfter: ev.tokensAfter,
         summary: ev.summary, compaction: ev.compaction, edits: ev.edits,
       })) pushEntry(entry);
-      pushToast('已保存上下文检查点');
+      pushToast(getActiveStoreMessages(getLocale).toastContextCheckpointSaved);
     } else if (ev.type === 'approval_needed') {
       flushStreamDelta();
       const nextApproval: PendingRuntimeApproval = {
@@ -404,7 +397,7 @@ export function createRunStreamEventProcessor(
     } else if (ev.type === 'approval_resolved') {
       setPendingApprovals((prev) => removeNativeApprovalByResolvedEvent(prev, ev));
     } else if (ev.type === 'steer_applied') {
-      pushToast('已按你的补充要求调整方向');
+      pushToast(getActiveStoreMessages(getLocale).toastSteerApplied);
     } else if (ev.type === 'dag_update') {
       updateRun((p) => ({ ...p, liveDagNodes: ev.nodes }));
     } else if (ev.type === 'run_done') {
