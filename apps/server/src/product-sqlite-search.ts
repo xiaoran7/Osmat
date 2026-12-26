@@ -129,7 +129,7 @@ export function escapeLikePattern(raw: string): string {
 
 export function requiresLikeFallback(raw: string): boolean {
   if (!/[\p{L}\p{N}]/u.test(raw)) return true;
-  return /[^\p{L}\p{N}\s]/u.test(raw);
+  return /[^\p{L}\p{N}\p{M}\s]/u.test(raw);
 }
 
 const GUARANTEED_FTS_BOUNDARY_RE = /^[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f\u3400-\u9fff\uf900-\ufaff]$/;

@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复本地 SQLite 会话搜索的三处边界缺陷（`apps/server/src/product-sqlite-search.ts`、`apps/server/src/product-sqlite.ts`、`apps/server/src/product-sqlite-schema.ts`）：将含非 Unicode 字母/数字/空白字符的标点查询（如 `C++`、`!=`、`node:sqlite`）统一经 LIKE 校验（保留锚定查询的 `fts-like` 预过滤与无锚定查询的 `like` 回退），以 `ROW_NUMBER()` 窗口 CTE 替换 `SQL_SEARCH_SESSIONS_FTS` 裸 `GROUP BY f.session_id` 以优先命中最新正文条目（纯标题命中保持无 `entryId` 语义），并在 `ProductSqliteEngine` 注册确定性 `unicode_lower` UDF（缺失 `db.function` 时安全回退 `lower`）修复 `CAFÉ_MENU` 等非 ASCII 大小写折叠查询漏检，补充回归单测。
+- 修复本地 SQLite 会话搜索的三处边界缺陷（`apps/server/src/product-sqlite-search.ts`、`apps/server/src/product-sqlite.ts`、`apps/server/src/product-sqlite-schema.ts`）：将含非 Unicode 字母/数字/组合标记/空白字符的标点查询（如 `C++`、`!=`、`node:sqlite`）统一经 LIKE 校验（保留普通词含 `\p{M}` 组合标记的 FTS 路径、锚定标点查询的 `fts-like` 预过滤与无锚定查询的 `like` 回退），以 `ROW_NUMBER()` 窗口 CTE 替换 `SQL_SEARCH_SESSIONS_FTS` 裸 `GROUP BY f.session_id` 以优先命中最新正文条目（纯标题命中保持无 `entryId` 语义），并在 `ProductSqliteEngine` 注册确定性 `unicode_lower` UDF（缺失 `db.function` 时安全回退 `lower`）修复 `CAFÉ_MENU` 等非 ASCII 大小写折叠查询漏检，补充含 NFC/NFD 对照在内的回归单测。
 
 ## [2.11.2] - 2026-12-26
 
