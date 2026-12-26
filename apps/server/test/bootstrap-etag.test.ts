@@ -35,7 +35,7 @@ async function initGitRepo(dir: string, branch = 'main'): Promise<void> {
 
 interface BootstrapPayload {
   ok: boolean;
-  models: Array<{ id: string }>;
+  models: Array<{ id: string; displayName?: string }>;
   workspaces: WorkspaceDirectoryEntry[];
   memory: DeclarativeMemoryState;
 }
@@ -57,7 +57,7 @@ describe('GET /v1/product/bootstrap ETag invalidation', () => {
 
   it('invalidates bootstrap ETag on equal-count model swaps across conditional 304 and ?refresh=1 200 requests', async () => {
     const workspaceDir = await makeDir('osmat-etag-models-ws-');
-    let upstreamModels = [
+    let upstreamModels: Array<{ id: string; display_name?: string }> = [
       { id: 'openai/gpt-5-mini' },
       { id: 'anthropic/claude-sonnet-4-6' },
     ];
@@ -121,6 +121,16 @@ describe('GET /v1/product/bootstrap ETag invalidation', () => {
     // Subsequent unchanged conditional request hits 304 again with the latest ETag.
     const res304After = await fetch(`${url}/v1/product/bootstrap`, { headers: { 'If-None-Match': etag3! } });
     expect(res304After.status).toBe(304);
+
+    // Equal IDs with changed display metadata are different response bodies.
+    upstreamModels = [
+      { id: 'deepseek/deepseek-reasoner', display_name: 'Renamed Model' },
+      { id: 'google/gemini-2.5-pro' },
+    ];
+    const renamed = await fetch(`${url}/v1/product/bootstrap?refresh=1`, { headers: { 'If-None-Match': etag3! } });
+    expect(renamed.status).toBe(200);
+    expect(renamed.headers.get('etag')).not.toBe(etag3);
+    expect(((await renamed.json()) as BootstrapPayload).models[0]?.displayName).toBe('Renamed Model');
 
     // Empty models list produces a deterministic ETag as well.
     upstreamModels = [];
