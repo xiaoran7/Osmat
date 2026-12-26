@@ -18,6 +18,8 @@ internal object AgentHubConfigSupport {
     private const val KEY_CF_ID = "agenthub_cf_id"
     private const val KEY_CF_SECRET = "agenthub_cf_secret"
 
+    val ALL_KEYS = arrayOf(KEY_BASE_URL, KEY_TOKEN, KEY_COOKIE, KEY_CF_ID, KEY_CF_SECRET)
+
     fun read(getSecret: (String) -> String?): SecureConfigStore.AgentHubGatewayConfig =
         SecureConfigStore.AgentHubGatewayConfig(
             baseUrl = getSecret(KEY_BASE_URL)?.trim().orEmpty(),
