@@ -554,10 +554,10 @@ describe('Async start interrupt helpers', () => {
     expect(canInterruptAfterStart({ ...baseSession, currentTurnId: 'turn-sse' }, 'gen-old', 1000, { ok: false, status: 504, data: null })).toBe(false);
     // releasing_control rejected even on HTTP 202 or active turn
     expect(canInterruptAfterStart({ ...baseSession, executionState: 'releasing_control', currentTurnId: 'turn-sse' }, 'gen-1', 1000, http202)).toBe(false);
-    // Synchronous stale receipt rejected by canApplyTurnStart delegation
+    // Synchronous stale receipt rejected on different active turn, while interim null-turn heartbeat preserves Stop
     const syncOld = { ok: true, status: 200, data: { receipt: { status: 'accepted', result: { turn: { id: 'turn-old' } } } } };
     expect(canInterruptAfterStart({ ...baseSession, currentTurnId: 'turn-new' }, 'gen-1', 1000, syncOld)).toBe(false);
-    expect(canInterruptAfterStart({ ...baseSession, bindingStateAtMs: 2000 }, 'gen-1', 1000, syncOld)).toBe(false);
+    expect(canInterruptAfterStart({ ...baseSession, bindingStateAtMs: 2000 }, 'gen-1', 1000, syncOld)).toBe(true);
     // Synchronous matching receipt allowed
     expect(canInterruptAfterStart({ ...baseSession, currentTurnId: 'turn-old' }, 'gen-1', 1000, syncOld)).toBe(true);
     // Undefined live session falls back to started.ok

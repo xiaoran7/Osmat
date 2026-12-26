@@ -15,8 +15,44 @@ import {
   type RemoteSessionInfo,
 } from './agenthubRemoteClient';
 import type { AgentHubControlPhase, ControlFsmEvent, OptimisticRemotePrompt } from '../state/agentHubFsm';
-import { resolveEffectiveBindingStateAtMs } from '../state/sessionStateFence';
 import { readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
+import {
+  applyAcceptedTurnStartToSessions,
+  applyDispatchOutcomeToOptimisticPrompt,
+  buildSendPromptCommand,
+  canApplyTurnStart,
+  canInterruptAfterStart,
+  canReconcileOptimisticPrompt,
+  getSendPromptBlockReason,
+  hasPendingAsyncStart,
+  isTerminalTurnMismatchResult,
+  isUnknownOutcomeError,
+  promptWithReceipt,
+  refreshSteerRetryCommand,
+  resolveRemoteCommandRetryStatus,
+  resolveRetryPromptOptions,
+  retainUnreconciled,
+  type RemoteCommandRetryDecision,
+} from './remoteCommandReconcile';
+
+export {
+  applyAcceptedTurnStartToSessions,
+  applyDispatchOutcomeToOptimisticPrompt,
+  buildSendPromptCommand,
+  canApplyTurnStart,
+  canInterruptAfterStart,
+  canReconcileOptimisticPrompt,
+  getSendPromptBlockReason,
+  hasPendingAsyncStart,
+  isTerminalTurnMismatchResult,
+  isUnknownOutcomeError,
+  promptWithReceipt,
+  refreshSteerRetryCommand,
+  resolveRemoteCommandRetryStatus,
+  resolveRetryPromptOptions,
+  retainUnreconciled,
+  type RemoteCommandRetryDecision,
+};
 
 export type RemoteCommandDeliveryOutcome = 'executed' | 'not_delivered' | 'indeterminate' | 'failed';
 
@@ -139,129 +175,6 @@ export function classifyRemoteCommandResult<TData extends {
   return { ...result, ok: true, outcome: 'executed', clientCmdId };
 }
 
-export type RemoteCommandRetryDecision =
-  | { action: 'reconcile'; reason: 'in_flight' | 'committed'; status: string; turnId?: string }
-  | { action: 'resend'; reason: 'detail_unavailable' | 'not_found' | 'terminal_failure' | 'indeterminate'; status?: string; errorCode?: string };
-
-export function retainUnreconciled(prompts: OptimisticRemotePrompt[], excludeId?: string): OptimisticRemotePrompt[] {
-  return prompts.filter(
-    (prompt, index) =>
-      prompt.id !== excludeId && (index >= prompts.length - 15 || prompt.status !== 'sent' || !prompt.turnId),
-  );
-}
-
-export function getSendPromptBlockReason(
-  executionState: string | undefined,
-  hostGen: string,
-  sessionLocked: boolean,
-): string | null {
-  if (executionState === 'releasing_control') {
-    return '会话正在释放控制权，请稍候重试';
-  }
-  if (!hostGen) {
-    return '该 Runner 尚未就绪（缺少 host_generation），请稍候自动同步';
-  }
-  if (sessionLocked) {
-    return '当前会话正在发送指令，请稍候重试';
-  }
-  return null;
-}
-
-export function canApplyTurnStart(
-  session: RemoteSessionInfo,
-  generation: string,
-  startedAt: number,
-  turnId?: string,
-): boolean {
-  if (session.hostGeneration && session.hostGeneration !== generation) return false;
-  if (session.currentTurnId) return session.currentTurnId === turnId;
-  return (session.bindingStateAtMs ?? 0) <= startedAt;
-}
-
-export function canInterruptAfterStart(
-  session: RemoteSessionInfo | undefined,
-  generation: string,
-  requestedAt: number,
-  started: Pick<Awaited<ReturnType<typeof dispatchRemoteCommand>>, 'ok' | 'status' | 'data'>,
-): boolean {
-  if (!session) return started.ok;
-  if (session.hostGeneration && session.hostGeneration !== generation) return false;
-  if (session.executionState === 'releasing_control') return false;
-  if (!started.ok) return Boolean(session.currentTurnId?.trim());
-  const turnId = started.data?.receipt?.result?.turn?.id;
-  if (started.status === 202 && !turnId) return true;
-  return canApplyTurnStart(session, generation, requestedAt, turnId);
-}
-
-export function hasPendingAsyncStart(
-  session: Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId' | 'executionState'>,
-  prompts: ReadonlyArray<Pick<OptimisticRemotePrompt, 'runnerId' | 'hubSessionId' | 'status' | 'turnId'>>,
-): boolean {
-  if (session.executionState === 'releasing_control') return false;
-  return prompts.some(
-    (p) =>
-      p.runnerId === session.runnerId &&
-      p.hubSessionId === session.hubSessionId &&
-      p.status === 'sent' &&
-      (!p.turnId || session.executionState === 'connecting'),
-  );
-}
-
-export function applyDispatchOutcomeToOptimisticPrompt(
-  prompts: OptimisticRemotePrompt[],
-  match: (item: OptimisticRemotePrompt) => boolean,
-  result: Pick<Awaited<ReturnType<typeof dispatchRemoteCommand>>, 'ok' | 'status' | 'data' | 'errorCode' | 'errorMessage'>,
-  retryCommandIfUnknown: OptimisticRemotePrompt['retryCommand'],
-  fallbackErrorMessage?: string,
-): OptimisticRemotePrompt[] {
-  return prompts.map((item) => {
-    if (!match(item) || item.status !== 'sending') return item;
-    if (result.ok) {
-      return {
-        ...item,
-        status: 'sent',
-        turnId: result.data?.receipt?.result?.turn?.id ?? item.turnId,
-        retryCommand: result.status === 202 ? item.retryCommand : undefined,
-      };
-    }
-    return {
-      ...item,
-      status: 'failed',
-      errorCode: result.errorCode,
-      errorMessage: result.errorMessage ?? fallbackErrorMessage,
-      retryCommand: isUnknownOutcomeError(result.errorCode) ? retryCommandIfUnknown : undefined,
-    };
-  });
-}
-
-export function applyAcceptedTurnStartToSessions(
-  sessions: RemoteSessionInfo[],
-  runnerId: string,
-  hubSessionId: string,
-  hostGen: string,
-  startedAt: number,
-  turnId: string | undefined,
-  canApply: (session: RemoteSessionInfo, generation: string, startedAt: number, turnId?: string) => boolean,
-): RemoteSessionInfo[] {
-  return sessions.map((s) => {
-    if (s.runnerId !== runnerId || s.hubSessionId !== hubSessionId || !canApply(s, hostGen, startedAt, turnId)) {
-      return s;
-    }
-    const nextTurn = Boolean(turnId && !s.currentTurnId);
-    const shouldStamp = !s.controlConnected || Boolean(turnId);
-    const nextBindingStateAtMs = shouldStamp
-      ? Math.max(resolveEffectiveBindingStateAtMs(s), Date.now())
-      : s.bindingStateAtMs;
-    return {
-      ...s,
-      controlConnected: true,
-      ...(nextTurn ? { executionState: 'running', currentTurnId: turnId } : {}),
-      ...(nextBindingStateAtMs !== undefined ? { bindingStateAtMs: nextBindingStateAtMs } : {}),
-      ...(shouldStamp ? { bindingCursor: undefined } : {}),
-    };
-  });
-}
-
 export function buildLaunchWorkspaceCommands(opts: {
   workspacePath: string;
   permissions: Record<string, unknown> & { permission_mode: string };
@@ -295,61 +208,6 @@ export function buildLaunchWorkspaceCommands(opts: {
     ? { action: 'send_prompt', acquire_control: true, ...firstPrompt }
     : command;
   return { firstPrompt, command, initialPromptCommand };
-}
-
-export function buildSendPromptCommand(opts: {
-  text: string;
-  acquireControl: boolean;
-  expectedTurnId?: string;
-  permissionMode: string;
-  model?: string;
-  effort?: string;
-  attachments?: unknown[];
-}): Record<string, unknown> {
-  return {
-    action: 'send_prompt',
-    text: opts.text,
-    acquire_control: opts.acquireControl,
-    ...(opts.expectedTurnId
-      ? { expected_turn_id: opts.expectedTurnId }
-      : {
-          permission_mode: opts.permissionMode,
-          ...(opts.model ? { model: opts.model } : {}),
-          ...(opts.effort ? { effort: opts.effort } : {}),
-        }),
-    ...(opts.attachments && opts.attachments.length > 0 ? { attachments: opts.attachments } : {}),
-  };
-}
-
-export function resolveRetryPromptOptions(
-  prompt: Pick<
-    OptimisticRemotePrompt,
-    'acquireControl' | 'expectedTurnId' | 'permissionMode' | 'model' | 'effort' | 'attachments'
-  >,
-  liveSession?: Pick<RemoteSessionInfo, 'currentTurnId'> | null,
-): {
-  acquireControl: boolean;
-  expectedTurnId?: string;
-  permissionMode?: OptimisticRemotePrompt['permissionMode'];
-  model?: string;
-  effort?: string;
-  attachments?: OptimisticRemotePrompt['attachments'];
-} {
-  const expectedTurnId = prompt.expectedTurnId?.trim() || undefined;
-  const liveTurnId = liveSession?.currentTurnId?.trim() || undefined;
-  const staleExpectedTurn = Boolean(expectedTurnId && expectedTurnId !== liveTurnId);
-  return {
-    acquireControl: staleExpectedTurn ? true : (prompt.acquireControl ?? true),
-    expectedTurnId: staleExpectedTurn ? undefined : expectedTurnId,
-    ...(prompt.permissionMode ? { permissionMode: prompt.permissionMode } : {}),
-    ...(prompt.model ? { model: prompt.model } : {}),
-    ...(prompt.effort ? { effort: prompt.effort } : {}),
-    ...(prompt.attachments && prompt.attachments.length > 0 ? { attachments: prompt.attachments } : {}),
-  };
-}
-
-export function isUnknownOutcomeError(errorCode?: string): boolean {
-  return errorCode === 'command_outcome_unknown' || errorCode === 'indeterminate';
 }
 
 export function resolveLiveRetryHostGeneration(
@@ -441,74 +299,6 @@ export function settleApprovalDispatch(
   return { outcome: false, succeeded: false, tactile: 'reject', removeApproval: false };
 }
 
-export function promptWithReceipt(
-  item: OptimisticRemotePrompt,
-  receipt: NonNullable<RemoteCommandRecord['receipt']>,
-): OptimisticRemotePrompt {
-  const status = receipt.status.trim().toLowerCase();
-  if (status === 'accepted' || status === 'running' || status === 'succeeded') {
-    const turnId = receipt.result?.turn?.id ?? item.turnId;
-    const nextRetry = status === 'running' ? item.retryCommand : undefined;
-    return item.status === 'sent' && item.turnId === turnId && !item.errorCode && item.retryCommand === nextRetry ? item : {
-      ...item, status: 'sent', turnId, errorCode: undefined, errorMessage: undefined, retryCommand: nextRetry,
-    };
-  }
-  if (!['failed', 'rejected', 'indeterminate'].includes(status)) return item;
-  // Stale receipts from an earlier interrupted attempt must never overwrite a prompt already bound to a turn.
-  if (item.status === 'sent' && Boolean(item.turnId)) return item;
-  const isIndeterminate = status === 'indeterminate';
-  const errorCode = isIndeterminate ? 'indeterminate' : receipt.code ?? undefined;
-  const nextRetry = isIndeterminate ? item.retryCommand : undefined;
-  if (item.status === 'failed' && item.errorCode === errorCode && item.retryCommand === nextRetry) return item;
-  return {
-    ...item,
-    status: 'failed',
-    errorCode,
-    retryCommand: nextRetry,
-    errorMessage: formatRemoteErrorCode(errorCode, '远端工作站拒绝了消息'),
-  };
-}
-
-export function resolveRemoteCommandRetryStatus(
-  detail: Pick<RemoteSessionDetail, 'commands'> | null | undefined,
-  clientCmdId: string,
-  hubSessionId?: string,
-): RemoteCommandRetryDecision {
-  if (!detail || !Array.isArray(detail.commands)) {
-    return { action: 'resend', reason: 'detail_unavailable' };
-  }
-  const match = detail.commands.find(
-    (record) =>
-      record?.command?.client_cmd_id === clientCmdId &&
-      (!hubSessionId || !record.command.hub_session_id || record.command.hub_session_id === hubSessionId),
-  );
-  if (!match) {
-    return { action: 'resend', reason: 'not_found' };
-  }
-  if (!match.receipt) {
-    return { action: 'reconcile', reason: 'in_flight', status: 'running' };
-  }
-  const status = typeof match.receipt.status === 'string' ? match.receipt.status.trim().toLowerCase() : '';
-  const turnId = match.receipt.result?.turn?.id;
-  if (status === 'accepted' || status === 'running' || status === 'succeeded' || Boolean(turnId)) {
-    return { action: 'reconcile', reason: 'committed', status, ...(turnId ? { turnId } : {}) };
-  }
-  if (status === 'failed' || status === 'rejected') {
-    return {
-      action: 'resend',
-      reason: 'terminal_failure',
-      status,
-      ...(match.receipt.code ? { errorCode: match.receipt.code } : {}),
-    };
-  }
-  return {
-    action: 'resend',
-    reason: 'indeterminate',
-    status,
-    errorCode: match.receipt.code ?? 'indeterminate',
-  };
-}
-
 export interface ExecuteUnknownOutcomeRetryParams {
   prompt: OptimisticRemotePrompt;
   currentHostGeneration?: string;
@@ -597,7 +387,7 @@ export async function executeUnknownOutcomeRetry(
     if (decision.action === 'reconcile') {
       setOptimisticPrompts((prev) =>
         prev.map((item) =>
-          item.id === prompt.id && item.status === 'sending'
+          item.id === prompt.id && canReconcileOptimisticPrompt(item, activeClientCmdId)
             ? {
                 ...item,
                 status: 'sent',
@@ -655,7 +445,11 @@ export async function executeUnknownOutcomeRetry(
     }
 
     const hostGeneration = currentHostGeneration || prompt.retryCommand.hostGeneration;
-    const { command } = prompt.retryCommand;
+    const shouldRefreshSteer = decision.reason === 'not_found' || decision.reason === 'terminal_failure';
+    const command = shouldRefreshSteer
+      ? refreshSteerRetryCommand(prompt, prompt.retryCommand.command, detail.ok ? detail.data?.binding?.current_turn_id : undefined)
+      : prompt.retryCommand.command;
+    const refreshedSteer = command !== prompt.retryCommand.command;
     nextRetryCommand = { hostGeneration, command };
     const result = await dispatchCommand(prompt.runnerId, prompt.hubSessionId, hostGeneration, command, activeClientCmdId);
     if (!isConnectionCurrent()) return 'resent_failed';
@@ -665,15 +459,18 @@ export async function executeUnknownOutcomeRetry(
     const hasTerminalReceipt =
       (receiptStatus === 'failed' || receiptStatus === 'rejected') &&
       (!receipt?.client_cmd_id || receipt.client_cmd_id === activeClientCmdId);
+    const hasTerminalTurnMismatch = isTerminalTurnMismatchResult(result);
     const preserveUnknownOutcome =
       isUnknownOutcomeError(result.errorCode) ||
-      (unreconciledPriorAttempt && !hasTerminalReceipt);
+      (unreconciledPriorAttempt && !hasTerminalReceipt && !hasTerminalTurnMismatch);
     setOptimisticPrompts((prev) =>
       prev.map((item) => {
-        if (item.id !== prompt.id || item.status !== 'sending') return item;
+        if (item.id !== prompt.id || !canReconcileOptimisticPrompt(item, activeClientCmdId)) return item;
+        const steerFields = refreshedSteer ? { expectedTurnId: undefined, acquireControl: true } : {};
         if (result.ok) {
           return {
             ...item,
+            ...steerFields,
             clientCmdId: activeClientCmdId,
             status: 'sent',
             turnId: turnId ?? item.turnId,
@@ -684,6 +481,7 @@ export async function executeUnknownOutcomeRetry(
         }
         return {
           ...item,
+          ...steerFields,
           clientCmdId: activeClientCmdId,
           status: 'failed',
           errorCode: isUnknownOutcomeError(result.errorCode)
@@ -710,7 +508,7 @@ export async function executeUnknownOutcomeRetry(
     if (!isConnectionCurrent()) return 'resent_failed';
     setOptimisticPrompts((prev) =>
       prev.map((item) =>
-        item.id === prompt.id && item.status === 'sending'
+        item.id === prompt.id && canReconcileOptimisticPrompt(item, activeClientCmdId)
           ? {
               ...item,
               clientCmdId: activeClientCmdId,
