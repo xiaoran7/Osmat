@@ -16,6 +16,7 @@ import { clearAllQuestionDrafts } from '../state/questionDraftStore';
 import { resetRemoteComposerCapabilities } from '../state/remoteSessionPreferences';
 import { resetDraftEndpointCapabilities } from '../state/useSharedDraft';
 import { invalidateSessionDraftMirror, resetScrollPositionMemory } from '../utils/experienceContinuity';
+import { resetEphemeralTenantStores } from '../state/ephemeralStores';
 
 const TENANT_LOCAL_STORAGE_KEYS: readonly string[] = [
   'osmat.v25.agenthub-snapshot-cache',
@@ -82,6 +83,7 @@ function collectTenantDynamicKeys(storage: Storage | undefined): string[] {
 export function clearPlatformTenantCaches(): void {
   resetScrollPositionMemory();
   invalidateSessionDraftMirror();
+  resetEphemeralTenantStores();
   clearBootstrapSwrSnapshot();
   clearAgentHubInsightsCache();
   clearCachedRemoteSessionEvents();

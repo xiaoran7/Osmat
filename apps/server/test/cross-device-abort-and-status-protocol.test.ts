@@ -282,8 +282,9 @@ describe('cross-device abort propagation, 404/501 split, and HTTP 499 translatio
     expect(enrichCalls).toBe(0);
     expect(isAvailableCalls).toBe(0);
 
-    // Mid-flight abort during proxyJson skips enrichRemoteSessionsResponse and localPhoneAdapter.isAvailable
+    // Mid-flight abort during proxyJson skips enrichRemoteSessionsResponse and any post-abort localPhoneAdapter.isAvailable call
     const midAc = new AbortController();
+    let isAvailableAfterAbort = 0;
     const midBridge = new CrossDeviceBridge(
       {
         getStatusSummary: () => ({ configured: true, hasAuth: true }),
@@ -296,6 +297,7 @@ describe('cross-device abort propagation, 404/501 split, and HTTP 499 translatio
       {
         isAvailable: async () => {
           isAvailableCalls += 1;
+          if (midAc.signal.aborted) isAvailableAfterAbort += 1;
           return true;
         },
         invoke: async () => ({ ok: true }),
@@ -314,7 +316,8 @@ describe('cross-device abort propagation, 404/501 split, and HTTP 499 translatio
       status: 499,
     });
     expect(enrichCalls).toBe(0);
-    expect(isAvailableCalls).toBe(0);
+    expect(isAvailableCalls).toBe(1);
+    expect(isAvailableAfterAbort).toBe(0);
 
     // Non-aborted call forwards signal into localPhoneAdapter.isAvailable
     const liveAc = new AbortController();

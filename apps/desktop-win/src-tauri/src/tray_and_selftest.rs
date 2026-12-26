@@ -172,8 +172,17 @@ pub(crate) fn setup_tray_icon(app: &AppHandle) -> tauri::Result<()> {
                 spawn_release_main_webview(app_handle.clone());
             }
             "restart_runner" => {
-                thread::spawn(|| {
-                    let _ = restart_osmat_runner();
+                let app_for_restart = app_handle.clone();
+                thread::spawn(move || {
+                    let outcome = restart_osmat_runner();
+                    if !outcome.ok {
+                        let _ = crate::desktop_actions::notify(
+                            &app_for_restart,
+                            "重启本机 osmat-runner 失败",
+                            &outcome.message,
+                            None,
+                        );
+                    }
                 });
             }
             "quit_osmat" => {

@@ -16,6 +16,9 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.time.Instant
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 internal fun computeAgentHubFcmSyncFingerprint(
     enabled: Boolean,
@@ -59,6 +62,9 @@ internal object OsmatPushManager {
     internal const val UNREGISTER_READ_TIMEOUT_MS = 1_500
 
     private val syncLock = Any()
+    private val fcmSyncExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "osmat-ah-fcm-ops").apply { isDaemon = true }
+    }
     @Volatile private var lastSyncedAgentHubFingerprint: String? = null
     private var agentHubSyncGeneration: Long = 0L
     private var agentHubSyncAttemptSeq: Long = 0L
@@ -117,6 +123,38 @@ internal object OsmatPushManager {
         val cachedToken = context?.let(::getCachedToken).orEmpty()
         if (cachedToken.isEmpty()) return false
         return unregisterTokenFromAgentHubBestEffort(previousConfig, cachedToken)
+    }
+
+    internal fun enqueueAgentHubFcmOp(task: () -> Unit) {
+        fcmSyncExecutor.execute {
+            runCatching(task).onFailure { err ->
+                Log.w(TAG, "Queued AgentHub FCM operation failed: ${err.message}")
+            }
+        }
+    }
+
+    fun unregisterCachedTokenAsync(
+        context: Context?,
+        previousConfig: SecureConfigStore.AgentHubGatewayConfig?,
+    ) {
+        if (context == null || previousConfig == null) return
+        if (previousConfig.baseUrl.isBlank() ||
+            (previousConfig.token.isBlank() && previousConfig.cookie.isBlank())
+        ) {
+            return
+        }
+        val appCtx = context.applicationContext
+        enqueueAgentHubFcmOp {
+            unregisterCachedTokenBestEffort(appCtx, previousConfig)
+        }
+    }
+
+    fun awaitPendingFcmOps(
+        timeoutMs: Long = UNREGISTER_CONNECT_TIMEOUT_MS.toLong() + UNREGISTER_READ_TIMEOUT_MS.toLong() + 500L,
+    ) {
+        runCatching {
+            fcmSyncExecutor.submit {}.get(timeoutMs.coerceAtLeast(100L), TimeUnit.MILLISECONDS)
+        }
     }
 
     internal fun unregisterTokenFromAgentHubBestEffort(
@@ -320,25 +358,19 @@ internal object OsmatPushManager {
     }
 
     private fun syncTokenToAgentHubAsync(context: Context, token: String, force: Boolean = false) {
-        Thread(
-            {
-                runCatching {
-                    val store = SecureConfigStore.getInstance(context)
-                    val cfg = store.getAgentHubConfig()
-                    syncTokenToAgentHubNow(
-                        enabled = isAgentHubFcmSyncEnabled(context),
-                        cfg = cfg,
-                        token = token,
-                        force = force,
-                    ) { body ->
-                        AgentHubGatewayClient(store).proxyJson("POST", "/v3/remote/push/fcm/register", body)
-                    }
-                }.onFailure { err ->
-                    Log.w(TAG, "AgentHub FCM token re-sync skipped: ${err.message}")
-                }
-            },
-            "osmat-ah-fcm-sync",
-        ).apply { isDaemon = true }.start()
+        val appCtx = context.applicationContext
+        enqueueAgentHubFcmOp {
+            val store = SecureConfigStore.getInstance(appCtx)
+            val cfg = store.getAgentHubConfig()
+            syncTokenToAgentHubNow(
+                enabled = isAgentHubFcmSyncEnabled(appCtx),
+                cfg = cfg,
+                token = token,
+                force = force,
+            ) { body ->
+                AgentHubGatewayClient(store).proxyJson("POST", "/v3/remote/push/fcm/register", body)
+            }
+        }
     }
 
     private fun saveToken(context: Context, token: String) {

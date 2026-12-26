@@ -227,7 +227,8 @@ export function buildManagedRunnerRunningResult(status: DesktopRunnerStatus): Ru
 export function readPlainJsonFile(filePath: string): Record<string, unknown> | null {
   try {
     if (!existsSync(filePath)) return null;
-    const raw = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
+    const text = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    const raw = JSON.parse(text) as unknown;
     return isPlainObject(raw) ? raw : null;
   } catch {
     return null;
