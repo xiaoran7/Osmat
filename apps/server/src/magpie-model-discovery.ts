@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { MagpieDiscoveryResult, ModelDescriptor, WireProtocol } from '@osmat/protocol';
 import {
+  MagpieCloudError,
   classifyMagpieModel,
   getBuiltinModelCatalog,
   isAnthropicEndpointBase,
@@ -584,6 +585,13 @@ export async function resolveModelDescriptor(params: {
       params.fetchImpl,
       params.extraHeaders ? { extraHeaders: params.extraHeaders } : undefined,
     );
+    if (discovered.invalidEndpoint) {
+      throw new MagpieCloudError(
+        400,
+        discovered.errorCode || 'MAGPIE_INVALID_URL',
+        discovered.note || 'Invalid Magpie Gateway URL.',
+      );
+    }
     const liveHit = discovered.models.find((m) => m.id === params.requestedModelId);
     if (liveHit) {
       return builtin ? backfillModelDescriptorFromBuiltin(liveHit, builtin) : liveHit;
