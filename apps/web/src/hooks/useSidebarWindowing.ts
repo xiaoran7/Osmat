@@ -134,7 +134,9 @@ export function computeSidebarWindowRange(params: ComputeSidebarWindowParams): S
 
 /**
  * Computes the `scrollTop` delta required to keep the reading anchor stable when a row
- * changes height. Only rows strictly above the current `scrollTop` shift the anchor.
+ * changes height. Only rows completely above the current `scrollTop` (`rowTop + prevHeight <= scrollTop`)
+ * shift the anchor; a partially visible row straddling `scrollTop` expands or collapses below its
+ * visible header without jumping `scrollTop`.
  */
 export function computeScrollAnchorAdjustment(
   rowTop: number,
@@ -144,7 +146,7 @@ export function computeScrollAnchorAdjustment(
 ): number {
   const delta = nextHeight - prevHeight;
   if (Math.abs(delta) < 0.5) return 0;
-  return rowTop < scrollTop ? delta : 0;
+  return rowTop + prevHeight <= scrollTop ? delta : 0;
 }
 
 export interface UseSidebarWindowingParams {
@@ -268,7 +270,12 @@ export function useSidebarWindowing(params: UseSidebarWindowingParams): UseSideb
             if (keys[i] === key) break;
             rowTop += (heightCacheRef.current.get(keys[i]!) ?? defaultRowHeight) + gap;
           }
-          scrollDelta += computeScrollAnchorAdjustment(rowTop, scrollEl.scrollTop, prevHeight, nextHeight);
+          scrollDelta += computeScrollAnchorAdjustment(
+            rowTop,
+            scrollEl.scrollTop + scrollDelta,
+            prevHeight,
+            nextHeight,
+          );
         }
 
         heightCacheRef.current.set(key, nextHeight);

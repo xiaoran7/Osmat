@@ -81,7 +81,11 @@ vi.mock('react', async (importOriginal) => {
 });
 
 import { createElement, type ReactElement, type ReactNode } from 'react';
-import { computeSidebarWindowRange, useSidebarWindowing } from '../src/hooks/useSidebarWindowing';
+import {
+  computeScrollAnchorAdjustment,
+  computeSidebarWindowRange,
+  useSidebarWindowing,
+} from '../src/hooks/useSidebarWindowing';
 import { SidebarVirtualList } from '../src/components/SidebarVirtualList';
 
 function createHarness(): HookHarness {
@@ -369,6 +373,74 @@ describe('useSidebarWindowing ref measurement recomputation', () => {
       expect(afterBlurKeys).not.toContain('row-0');
       expect(afterBlurKeys).toContain('row-999');
       expect(afterBlurKeys.length).toBeLessThan(35);
+    } finally {
+      stubs.restore();
+    }
+  });
+
+  it('does not jump scrollTop when expanding or collapsing the first partially visible row, while still compensating rows completely above scrollTop', () => {
+    // 1. Direct contract checks for computeScrollAnchorAdjustment
+    // Partially visible row straddling scrollTop (10px clipped at top, 34px visible): expanding below header keeps anchor at 210
+    expect(computeScrollAnchorAdjustment(200, 210, 44, 164)).toBe(0);
+    // Partially visible expanded row collapsing back to 44px: keeps anchor at 210
+    expect(computeScrollAnchorAdjustment(200, 210, 164, 44)).toBe(0);
+    // Boundary case: row whose previous bottom sits exactly at scrollTop (200 + 44 === 244) is completely above viewport
+    expect(computeScrollAnchorAdjustment(200, 244, 44, 164)).toBe(120);
+    // Strictly above viewport (200 + 44 < 300): full delta applied on expand and collapse
+    expect(computeScrollAnchorAdjustment(200, 300, 44, 164)).toBe(120);
+    expect(computeScrollAnchorAdjustment(200, 420, 164, 44)).toBe(-120);
+    // Inside/below viewport: 0 adjustment
+    expect(computeScrollAnchorAdjustment(210, 210, 44, 164)).toBe(0);
+
+    // 2. End-to-end useSidebarWindowing ResizeObserver check:
+    // 100 rows (default 44px + 3px gap = 47px stride).
+    // Row 4 sits at rowTop = 4 * 47 = 188, rowBottom = 232.
+    // With scrollTop = 198 (row 4 clipped by 10px at top, partially visible in viewport):
+    // expanding row 4 from 44 -> 164 must keep scrollTop at 198 (not 318).
+    // Expanding row 2 (rowTop = 94, rowBottom = 138 <= 198, completely above viewport) from 44 -> 164
+    // must shift scrollTop by +120 to 318.
+    const stubs = installDomStubs();
+    try {
+      const itemKeys = Array.from({ length: 100 }, (_, i) => `k-${i}`);
+      const scrollEl = {
+        scrollTop: 198,
+        clientHeight: 600,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      } as unknown as HTMLElement;
+      const scrollContainerRef = { current: scrollEl };
+      const hookHarness = createHarness();
+      const renderHook = () => runWithHarness(hookHarness, () => useSidebarWindowing({ itemKeys, scrollContainerRef }));
+
+      renderHook();
+      const settled = renderHook();
+      const elRow4 = makeRowEl('k-4', 44);
+      const elRow2 = makeRowEl('k-2', 44);
+      settled.measureRowRef('k-4', elRow4);
+      settled.measureRowRef('k-2', elRow2);
+
+      const rowObserver = stubs.observers[stubs.observers.length - 1]!;
+
+      // Expand partially visible row 4 (44 -> 164): scrollTop stays anchored at 198
+      rowObserver.cb(
+        [{ target: elRow4, contentRect: { height: 164 } } as unknown as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
+      expect(scrollEl.scrollTop).toBe(198);
+
+      // Collapse partially visible row 4 (164 -> 44): scrollTop still stays at 198
+      rowObserver.cb(
+        [{ target: elRow4, contentRect: { height: 44 } } as unknown as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
+      expect(scrollEl.scrollTop).toBe(198);
+
+      // Expand row 2 completely above scrollTop (44 -> 164): scrollTop shifts by +120 to 318
+      rowObserver.cb(
+        [{ target: elRow2, contentRect: { height: 164 } } as unknown as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
+      expect(scrollEl.scrollTop).toBe(318);
     } finally {
       stubs.restore();
     }
