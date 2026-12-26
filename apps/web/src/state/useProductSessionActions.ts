@@ -253,11 +253,12 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
 
   const exportSession = useCallback(async (sessionId: string, action: SessionExportAction) => {
     const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
+    const hasLocalRecord = sessionsRef.current.some((s) => s.sessionId === sessionId);
     const full = await resolveFullLocalSession(sessionId, sessionsRef.current);
     if (!scopeGuard.isCurrent()) return;
     const m = getActiveStoreMessages();
     if (!full) {
-      pushToast(m.toastExportSessionNotFound);
+      pushToast(hasLocalRecord ? m.toastExportSessionLoadFailed : m.toastExportSessionNotFound);
       return;
     }
     const formatted = formatLocalSessionExport(full);
@@ -267,7 +268,7 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
       pushToast(delivered.ok ? m.toastSessionCopiedMarkdown : m.toastSessionCopyFailed);
       return;
     }
-    if (delivered.filename) pushToast(m.toastSessionExported(delivered.filename));
+    if (delivered.ok && delivered.filename) pushToast(m.toastSessionExported(delivered.filename));
   }, [gatewayScopeSeqRef, sessionsRef, pushToast]);
 
   return {

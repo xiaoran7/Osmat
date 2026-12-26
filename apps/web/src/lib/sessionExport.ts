@@ -11,7 +11,8 @@ import type {
 } from '@osmat/protocol';
 import { copyTextUniversal } from '../components/MarkdownCodeAndBlocks';
 import { getActiveStoreMessages } from '../i18n/storeToastMessages';
-import { getSessionActiveBranchEntries } from '../state/productSessionTree';
+import { getSessionActiveBranchEntries, knownSessionEntryCount } from '../state/productSessionTree';
+import { isHydratedEntriesStale } from '../state/sessionPatchMerge';
 import {
   foldRemoteEvents,
   type PlanStepEntry,
@@ -437,6 +438,25 @@ export async function deliverSessionExport(
   return { ok, filename: payload.mdFilename };
 }
 
+export function isLocalSessionHistoryComplete(session: PersistentChatSession): boolean {
+  if (!Array.isArray(session.entries)) return false;
+  const meta = session as PersistentChatSession & { summaryOnly?: unknown };
+  if (meta.summaryOnly === true) return false;
+  if (isHydratedEntriesStale(session.entries)) return false;
+  if (knownSessionEntryCount(session) > session.entries.length) return false;
+  if (session.activeLeafId && !session.entries.some((entry) => entry.id === session.activeLeafId)) {
+    return false;
+  }
+  return true;
+}
+
+function isFetchedLocalSessionUsable(session: PersistentChatSession): boolean {
+  if (!Array.isArray(session.entries)) return false;
+  const meta = session as PersistentChatSession & { summaryOnly?: unknown };
+  if (meta.summaryOnly === true) return false;
+  return knownSessionEntryCount(session) <= session.entries.length;
+}
+
 export async function resolveFullLocalSession(
   sessionId: string,
   sessions: readonly PersistentChatSession[],
@@ -447,12 +467,17 @@ export async function resolveFullLocalSession(
     (activeSession?.sessionId === sessionId ? activeSession : null) ??
     sessions.find((s) => s.sessionId === sessionId) ??
     null;
-  if (inMemory && Array.isArray(inMemory.entries) && inMemory.entries.length > 0) {
+  if (inMemory && isLocalSessionHistoryComplete(inMemory) && inMemory.entries.length > 0) {
     return inMemory;
   }
   const fetched = await fetcher(sessionId).catch(() => null);
-  if (fetched) return fetched;
-  return inMemory;
+  if (fetched && isFetchedLocalSessionUsable(fetched)) {
+    return fetched;
+  }
+  if (inMemory && isLocalSessionHistoryComplete(inMemory)) {
+    return inMemory;
+  }
+  return null;
 }
 
 export type RemoteTranscriptResolveResult =
@@ -601,7 +626,7 @@ export async function runRemoteSessionExport(
     params.pushToast(delivered.ok ? m.toastSessionCopiedMarkdown : m.toastSessionCopyFailed);
     return delivered.ok;
   }
-  if (delivered.filename) {
+  if (delivered.ok && delivered.filename) {
     params.pushToast(m.toastSessionExported(delivered.filename));
   }
   return delivered.ok;

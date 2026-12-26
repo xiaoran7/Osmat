@@ -20,11 +20,13 @@ import {
   deliverSessionExport,
   formatLocalSessionExport,
   formatRemoteSessionExport,
+  isLocalSessionHistoryComplete,
   resolveFullLocalSession,
   runRemoteSessionExport,
   sanitizeExportSlug,
   SESSION_EXPORT_SCHEMA_VERSION,
 } from '../src/lib/sessionExport';
+import { mergeBootstrapSessionsPreservingEntries } from '../src/state/sessionPatchMerge';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import type { OsmatProductStore } from '../src/types/product';
 
@@ -317,6 +319,95 @@ describe('sessionExport delivery, local hydration & remote offline fail-fast', (
     const resolved = await resolveFullLocalSession(summary.sessionId, [summary], null, fetcher);
     expect(fetcher).toHaveBeenCalledWith(summary.sessionId);
     expect(resolved?.entries).toHaveLength(full.entries.length);
+  });
+
+  it('refreshes incomplete non-empty local cache when entryCount exceeds cached entries', async () => {
+    const base = makeLocalSession();
+    const twoEntries = base.entries.slice(0, 2);
+    const partialCached = {
+      ...base,
+      activeLeafId: twoEntries[0]!.id,
+      entries: [twoEntries[0]!],
+      entryCount: 2,
+    } as PersistentChatSession & { entryCount: number };
+    const fullFromServer = {
+      ...base,
+      activeLeafId: twoEntries[1]!.id,
+      entries: twoEntries,
+      entryCount: 2,
+    } as PersistentChatSession & { entryCount: number };
+    const fetcher = vi.fn(async () => fullFromServer);
+
+    expect(isLocalSessionHistoryComplete(partialCached)).toBe(false);
+    const resolved = await resolveFullLocalSession(partialCached.sessionId, [partialCached], partialCached, fetcher);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher).toHaveBeenCalledWith(partialCached.sessionId);
+    expect(resolved?.entries).toHaveLength(2);
+  });
+
+  it('fails closed instead of returning empty summary when entryCount > 0 and fetcher fails', async () => {
+    const summary = {
+      ...makeLocalSession({ entries: [], activeLeafId: null }),
+      entryCount: 2,
+    } as PersistentChatSession & { entryCount: number };
+    const fetcher = vi.fn(async () => {
+      throw new Error('network error');
+    });
+
+    expect(isLocalSessionHistoryComplete(summary)).toBe(false);
+    const resolved = await resolveFullLocalSession(summary.sessionId, [summary], null, fetcher);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(resolved).toBeNull();
+  });
+
+  it('refreshes wake-preserved stale active entries and fails closed when refresh fails', async () => {
+    const prev = makeLocalSession({ updatedAt: '2026-12-25T10:05:00.000Z' });
+    const incomingSummary = makeLocalSession({
+      entries: [],
+      updatedAt: '2026-12-25T10:06:00.000Z',
+    });
+    const merged = mergeBootstrapSessionsPreservingEntries([prev], [incomingSummary], {
+      preserveEntriesSessionId: prev.sessionId,
+    });
+    const staleActive = merged[0]!;
+    expect(staleActive.entries.length).toBeGreaterThan(0);
+    expect(isLocalSessionHistoryComplete(staleActive)).toBe(false);
+
+    const fresh = makeLocalSession({ updatedAt: '2026-12-25T10:06:00.000Z' });
+    const okFetcher = vi.fn(async () => fresh);
+    const refreshed = await resolveFullLocalSession(staleActive.sessionId, merged, staleActive, okFetcher);
+    expect(okFetcher).toHaveBeenCalledTimes(1);
+    expect(refreshed).toBe(fresh);
+
+    const failFetcher = vi.fn(async () => null);
+    const failed = await resolveFullLocalSession(staleActive.sessionId, merged, staleActive, failFetcher);
+    expect(failFetcher).toHaveBeenCalledTimes(1);
+    expect(failed).toBeNull();
+  });
+
+  it('distinguishes a truly empty local session from a summaryOnly load failure', async () => {
+    const trulyEmpty = {
+      ...makeLocalSession({ entries: [], activeLeafId: null }),
+      entryCount: 0,
+    } as PersistentChatSession & { entryCount: number };
+    const nullFetcher = vi.fn(async () => null);
+    expect(isLocalSessionHistoryComplete(trulyEmpty)).toBe(true);
+    const resolvedEmpty = await resolveFullLocalSession(trulyEmpty.sessionId, [trulyEmpty], trulyEmpty, nullFetcher);
+    expect(nullFetcher).toHaveBeenCalledTimes(1);
+    expect(resolvedEmpty).toBe(trulyEmpty);
+
+    const summaryOnlyZero = {
+      ...trulyEmpty,
+      summaryOnly: true,
+    } as PersistentChatSession & { entryCount: number; summaryOnly: boolean };
+    expect(isLocalSessionHistoryComplete(summaryOnlyZero)).toBe(false);
+    const resolvedSummaryFail = await resolveFullLocalSession(
+      summaryOnlyZero.sessionId,
+      [summaryOnlyZero],
+      null,
+      nullFetcher,
+    );
+    expect(resolvedSummaryFail).toBeNull();
   });
 
   it('fails fast with a clear error toast when remote session has no cached history and runner is offline', async () => {
