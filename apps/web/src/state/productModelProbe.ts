@@ -3,7 +3,13 @@
  * Extracted from `productApiClient.ts` to keep modules cohesive and under 800 lines.
  * Author: Tanner
  */
-import { classifyMagpieModel, isAnthropicEndpointBase, resolveModelListUrl, type RawMagpieModel } from '@osmat/plugins';
+import {
+  classifyMagpieModel,
+  isAnthropicEndpointBase,
+  isGeminiEndpointBase,
+  resolveModelListUrl,
+  type RawMagpieModel,
+} from '@osmat/plugins';
 import type { ModelDescriptor } from '@osmat/protocol';
 import type { ProductSettingsState } from '../types/product';
 import { parseAndroidProbedModels } from './productAndroidBridge';
@@ -19,20 +25,49 @@ export function buildDirectModelProbeHeaders(
   apiKey: string,
   includeMagpieHeaders = false,
 ): Record<string, string> {
-  const isAnthropic = isAnthropicEndpointBase(baseUrl);
+  const isGemini = isGeminiEndpointBase(baseUrl);
+  const isAnthropic = !isGemini && isAnthropicEndpointBase(baseUrl);
   const headers: Record<string, string> =
-    isAnthropic || !includeMagpieHeaders
+    isGemini || isAnthropic || !includeMagpieHeaders
       ? { Accept: 'application/json' }
       : { 'X-Magpie-Prices': '1', 'X-Magpie-Drawers': '1' };
   const cleanKey = apiKey.trim();
   if (cleanKey) {
-    headers.Authorization = `Bearer ${cleanKey}`;
-    if (isAnthropic) {
-      headers['x-api-key'] = cleanKey;
-      headers['anthropic-version'] = '2023-06-01';
+    if (isGemini) {
+      headers['x-goog-api-key'] = cleanKey;
+    } else {
+      headers.Authorization = `Bearer ${cleanKey}`;
+      if (isAnthropic) {
+        headers['x-api-key'] = cleanKey;
+        headers['anthropic-version'] = '2023-06-01';
+      }
     }
   }
   return headers;
+}
+
+function normalizeDirectProbeRawModel(item: unknown): RawMagpieModel | null {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+  const rec = item as Record<string, unknown>;
+  const id =
+    typeof rec.id === 'string' && rec.id.trim()
+      ? rec.id.trim()
+      : typeof rec.model === 'string' && rec.model.trim()
+        ? rec.model.trim()
+        : typeof rec.name === 'string' && rec.name.trim()
+          ? rec.name.trim().replace(/^models\//i, '')
+          : '';
+  if (!id) return null;
+  return {
+    ...(rec as unknown as RawMagpieModel),
+    id,
+    ...(rec.display_name === undefined && typeof rec.displayName === 'string'
+      ? { display_name: rec.displayName }
+      : {}),
+    ...(rec.owned_by === undefined && typeof rec.provider === 'string'
+      ? { owned_by: rec.provider }
+      : {}),
+  };
 }
 
 export async function probeDirectModels(
@@ -61,8 +96,9 @@ export async function probeDirectModels(
       ? res.data.data
       : null;
   if (res.ok && rawModels) {
-    return (rawModels as RawMagpieModel[])
-      .filter((m) => m && typeof m.id === 'string' && m.id.trim())
+    return rawModels
+      .map(normalizeDirectProbeRawModel)
+      .filter((m): m is RawMagpieModel => m !== null)
       .map((m) => classifyMagpieModel(m));
   }
   return [];

@@ -5,9 +5,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fetchProductBootstrap, probeDirectModelsIfConfigured } from '../src/state/productApiClient';
 import { probeEndpointModels } from '../src/state/productConfigActions';
+import { buildDirectModelProbeHeaders } from '../src/state/productModelProbe';
 import { DEFAULT_PRODUCT_SETTINGS } from '../src/state/productSseClient';
 
-describe('Browser-local direct model probe & Anthropic header isolation', () => {
+describe('Browser-local direct model probe & Anthropic/Gemini header isolation', () => {
   const originalFetch = globalThis.fetch;
   const originalWindow = (globalThis as { window?: unknown }).window;
 
@@ -141,5 +142,111 @@ describe('Browser-local direct model probe & Anthropic header isolation', () => 
     expect(requests[4]?.headers['x-api-key']).toBeUndefined();
     expect(requests[4]?.headers['anthropic-version']).toBeUndefined();
     expect(requests[4]?.headers.authorization).toBe('Bearer sk-openai-direct-003');
+  });
+
+  it('separates Gemini, Anthropic, OpenAI-compat, and Magpie headers in buildDirectModelProbeHeaders', () => {
+    const geminiHeaders = buildDirectModelProbeHeaders(
+      'https://generativelanguage.googleapis.com/v1beta',
+      'AIza-gemini-key',
+      true,
+    );
+    expect(geminiHeaders).toEqual({
+      Accept: 'application/json',
+      'x-goog-api-key': 'AIza-gemini-key',
+    });
+
+    const geminiOpenAiCompat = buildDirectModelProbeHeaders(
+      'https://generativelanguage.googleapis.com/v1beta/openai',
+      'AIza-gemini-key',
+      false,
+    );
+    expect(geminiOpenAiCompat).toEqual({
+      Accept: 'application/json',
+      Authorization: 'Bearer AIza-gemini-key',
+    });
+
+    const anthropicHeaders = buildDirectModelProbeHeaders(
+      'https://api.anthropic.com',
+      'sk-ant-key',
+      true,
+    );
+    expect(anthropicHeaders).toEqual({
+      Accept: 'application/json',
+      Authorization: 'Bearer sk-ant-key',
+      'x-api-key': 'sk-ant-key',
+      'anthropic-version': '2023-06-01',
+    });
+
+    const magpieHeaders = buildDirectModelProbeHeaders(
+      'https://magpie.example.com',
+      'mp-key-1',
+      true,
+    );
+    expect(magpieHeaders).toEqual({
+      'X-Magpie-Prices': '1',
+      'X-Magpie-Drawers': '1',
+      Authorization: 'Bearer mp-key-1',
+    });
+
+    expect(
+      buildDirectModelProbeHeaders('https://generativelanguage.googleapis.com/v1beta', '   ', true),
+    ).toEqual({ Accept: 'application/json' });
+  });
+
+  it('sends x-goog-api-key without Bearer/Anthropic/Magpie headers and parses Gemini models[] in browser-local probes', async () => {
+    mockBrowserLocalWindow();
+    const requests: Array<{ url: string; headers: Record<string, string> }> = [];
+
+    globalThis.fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/v1/product/bootstrap')) {
+        throw new Error('local hub offline');
+      }
+      const hdrs = new Headers(init?.headers);
+      const flat: Record<string, string> = {};
+      hdrs.forEach((v, k) => { flat[k] = v; });
+      requests.push({ url, headers: flat });
+      return new Response(
+        JSON.stringify({
+          models: [
+            {
+              name: 'models/gemini-2.5-pro',
+              displayName: 'Gemini 2.5 Pro',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    await fetchProductBootstrap();
+    requests.length = 0;
+
+    const endpointRes = await probeEndpointModels({
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'AIza-browser-probe-1',
+    });
+    expect(endpointRes.ok).toBe(true);
+    expect(endpointRes.models[0]?.id).toBe('gemini-2.5-pro');
+    expect(requests[0]?.headers['x-goog-api-key']).toBe('AIza-browser-probe-1');
+    expect(requests[0]?.headers.authorization).toBeUndefined();
+    expect(requests[0]?.headers['x-api-key']).toBeUndefined();
+    expect(requests[0]?.headers['anthropic-version']).toBeUndefined();
+
+    const directRes = await probeDirectModelsIfConfigured(
+      {
+        ...DEFAULT_PRODUCT_SETTINGS,
+        upstreamBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        upstreamApiKey: 'AIza-browser-probe-2',
+      },
+      null,
+    );
+    expect(directRes[0]?.id).toBe('gemini-2.5-pro');
+    expect(requests[1]?.headers['x-goog-api-key']).toBe('AIza-browser-probe-2');
+    expect(requests[1]?.headers.authorization).toBeUndefined();
+    expect(requests[1]?.headers['x-api-key']).toBeUndefined();
+    expect(requests[1]?.headers['anthropic-version']).toBeUndefined();
+    expect(requests[1]?.headers['x-magpie-prices']).toBeUndefined();
+    expect(requests[1]?.headers['x-magpie-drawers']).toBeUndefined();
   });
 });
