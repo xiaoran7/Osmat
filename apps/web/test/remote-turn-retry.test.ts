@@ -312,7 +312,7 @@ describe('Remote prompt queue conflict refresh and keepalive', () => {
     actions.length = 0;
     const full = await enqueueRemoteQueueDraft({ prompt: 'third' }, key, retryMap, submit, () => 'fifo-3');
     expect(full.ok).toBe(false);
-    expect(actions).toEqual(['enqueue']);
+    expect(actions).toEqual(['enqueue', 'list']);
     expect(toasts).toEqual(['队列已满，请先处理排队消息']);
 
     expect(draftAction('unsent draft', { revision: 1, text: 'remote draft' }, { revision: 1, dirty: true })).toBe('push');

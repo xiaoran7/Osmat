@@ -70,6 +70,7 @@ export function useAgentHubStore(params: {
   hasAgentHubAuth?: boolean;
   agentHubTokenMasked?: string; agentHubAuthFingerprint?: string;
   initialTarget?: ActiveRemoteTarget | null;
+  isEn?: boolean;
   onToast: (message: string) => void;
 }): AgentHubGlobalStore {
   const { agentHubBaseUrl, initialTarget = null, onToast } = params;
@@ -626,7 +627,7 @@ export function useAgentHubStore(params: {
   const pushToast = useCallback((message: string) => { onToastRef.current(message); }, []);
 
   const queue = useRemotePromptQueue(endpointKey, configured && !fromCache && !error && network.online,
-    activeSession, optimisticPrompts, pushToast);
+    activeSession, optimisticPrompts, pushToast, params.isEn);
   const actions = useAgentHubActions({
     runners, sessionsRef, navigationEpochRef, connectionEpochRef, activeTargetRef, activeSession, activeRunner, canonicalItems: activeFolded.items, optimisticPrompts, setOptimisticPrompts,
     setSessions, setActiveTarget, setControlPhase, setGlobalApprovals, setGlobalQuestions,
