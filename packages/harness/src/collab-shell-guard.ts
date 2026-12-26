@@ -180,8 +180,26 @@ function inspectCommandMutation(
     return NO_MUTATION;
   }
 
-  if (cmd === 'node' || cmd === 'python' || cmd === 'python3' || cmd === 'ruby') {
-    const re = cmd === 'node' ? NODE_WRITE_RE : cmd === 'ruby' ? PERL_RUBY_WRITE_RE : PYTHON_WRITE_RE;
+  if (cmd === 'python' || cmd === 'python3') {
+    for (let i = 0; i < args.length; i += 1) {
+      const v = args[i]!.value;
+      if (v === '--' || v === '-' || !v.startsWith('-')) break;
+      const match = matchInlineScriptFlag(cmd, v);
+      if (match) {
+        const code = match.attachedCode !== undefined ? match.attachedCode : i + 1 < args.length ? args[i + 1]!.value : undefined;
+        if (code !== undefined && PYTHON_WRITE_RE.test(code)) {
+          return makeMutation('inline_script_write', [], `Inline ${cmd} script performs file mutation.`);
+        }
+        break;
+      }
+      if (/^-[bBdEiIOqsSuvx]*m/.test(v)) break;
+      if (v === '--check-hash-based-pycs' || /^-[bBdEiIOqsSuvx]*[WX]$/.test(v)) i += 1;
+    }
+    return NO_MUTATION;
+  }
+
+  if (cmd === 'node' || cmd === 'ruby') {
+    const re = cmd === 'node' ? NODE_WRITE_RE : PERL_RUBY_WRITE_RE;
     for (let i = 0; i < args.length; i += 1) {
       const v = args[i]!.value;
       if (v === '--') break;

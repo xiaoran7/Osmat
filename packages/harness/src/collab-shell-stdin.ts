@@ -135,6 +135,7 @@ export function matchInlineScriptFlag(cmd: string, v: string): InlineScriptFlagM
 }
 
 function scriptInterpreterReadsStdin(cmd: string, args: ShellToken[]): boolean {
+  const isPython = cmd === 'python' || cmd === 'python3';
   const valueFlags =
     cmd === 'node'
       ? new Set(['-e', '--eval', '-p', '--print', '-r', '--require', '--import', '--loader', '-C', '--conditions', '--env-file'])
@@ -142,7 +143,7 @@ function scriptInterpreterReadsStdin(cmd: string, args: ShellToken[]): boolean {
         ? new Set(['-e', '-I', '-r', '-C', '-E', '-K', '-F'])
         : cmd === 'perl'
           ? new Set(['-e', '-E', '-I', '-M', '-m', '-f'])
-          : new Set(['-c', '-m', '-W', '-X']);
+          : new Set(['-c', '-m', '-W', '-X', '--check-hash-based-pycs']);
   let endOpts = false;
   for (let i = 0; i < args.length; i += 1) {
     const v = args[i]!.value;
@@ -151,12 +152,13 @@ function scriptInterpreterReadsStdin(cmd: string, args: ShellToken[]): boolean {
       continue;
     }
     if (!endOpts && v.startsWith('-') && v.length > 1) {
-      if (matchInlineScriptFlag(cmd, v) !== null || ((cmd === 'python' || cmd === 'python3') && v.startsWith('-m'))) {
+      if (matchInlineScriptFlag(cmd, v) !== null || (isPython && /^-[bBdEiIOqsSuvx]*m/.test(v))) {
         return false;
       }
-      if (valueFlags.has(v) && i + 1 < args.length) i += 1;
+      if ((valueFlags.has(v) || (isPython && /^-[bBdEiIOqsSuvx]*[WX]$/.test(v))) && i + 1 < args.length) i += 1;
       continue;
     }
+    if (v === '-' && isPython) return true;
     if (v !== '-') return false;
   }
   return true;
