@@ -35,12 +35,12 @@ import {
   type SqliteStatementLike,
 } from './product-sqlite-schema.js';
 import {
+  buildSearchSessionsFtsLikeSql,
+  buildSearchSessionsLikeSql,
   buildSessionSearchPlan,
   rowToFtsSearchHit,
   rowToLikeSearchHit,
   SQL_SEARCH_SESSIONS_FTS,
-  SQL_SEARCH_SESSIONS_FTS_LIKE,
-  SQL_SEARCH_SESSIONS_LIKE,
   tokenizeForFts,
   type SessionSearchHit,
 } from './product-sqlite-search.js';
@@ -99,6 +99,7 @@ export class ProductSqliteEngine {
   private db!: SqliteDatabaseLike;
   private closed = false;
   private ftsMode: 'trigram' | 'unicode61' | 'none' = 'none';
+  private hasUnicodeLower = false;
 
   // Prepared statements (compiled once, reused O(1))
   private stUpsertSession!: SqliteStatementLike;
@@ -158,6 +159,7 @@ export class ProductSqliteEngine {
           chmodSync(this.dbPath, 0o600);
         } catch { /* ignore on platforms without POSIX chmod */ }
         this.initSchema();
+        this.hasUnicodeLower = this.registerUnicodeLower();
         this.prepareStatements();
         this.migrateLegacyJsonIfNeeded(maxCheckpoints, skipLegacyMigration);
         if (recoveryPending) clearSqliteRecoveryPendingIfConfirmed(this.dbPath, this.db, this.stGetKv);
@@ -181,6 +183,14 @@ export class ProductSqliteEngine {
 
   private initSchema(): void {
     this.ftsMode = initProductSqliteSchema(this.db);
+  }
+
+  private registerUnicodeLower(): boolean {
+    if (typeof this.db.function !== 'function') return false;
+    this.db.function('unicode_lower', { deterministic: true }, (value: unknown) =>
+      typeof value === 'string' ? value.toLowerCase() : '',
+    );
+    return true;
   }
 
   private prepareStatements(): void {
@@ -220,6 +230,7 @@ export class ProductSqliteEngine {
     this.stUpdateSessionTodos = this.db.prepare(`UPDATE sessions SET updated_at = ?, todos_json = ? WHERE session_id = ?`);
     this.stUpdateSessionAllowedTools = this.db.prepare(`UPDATE sessions SET allowed_tools_json = ? WHERE session_id = ?`);
 
+    const lowerFn = this.hasUnicodeLower ? 'unicode_lower' : 'lower';
     if (this.ftsMode !== 'none') {
       this.stDeleteFtsByRowId = this.db.prepare(`DELETE FROM session_fts WHERE rowid = ?`);
       this.stInsertFtsWithRowId = this.db.prepare(`INSERT INTO session_fts (rowid, session_id, entry_id, body) VALUES (?, ?, ?, ?)`);
@@ -229,9 +240,9 @@ export class ProductSqliteEngine {
       this.stDeleteFtsTitleMap = this.db.prepare(`DELETE FROM session_title_fts_map WHERE session_id = ?`);
       this.stAllocFtsTitleSeq = this.db.prepare(`INSERT INTO session_title_fts_seq DEFAULT VALUES`);
       this.stSearchFts = this.db.prepare(SQL_SEARCH_SESSIONS_FTS);
-      this.stSearchFtsLike = this.db.prepare(SQL_SEARCH_SESSIONS_FTS_LIKE);
+      this.stSearchFtsLike = this.db.prepare(buildSearchSessionsFtsLikeSql(lowerFn));
     }
-    this.stSearchLike = this.db.prepare(SQL_SEARCH_SESSIONS_LIKE);
+    this.stSearchLike = this.db.prepare(buildSearchSessionsLikeSql(lowerFn));
 
     this.stInsertCheckpoint = this.db.prepare(`
       INSERT OR REPLACE INTO checkpoints (

@@ -56,6 +56,11 @@ export interface SqliteDatabaseLike {
   exec: (sql: string) => void;
   prepare: (sql: string) => SqliteStatementLike;
   close: () => void;
+  function?: (
+    name: string,
+    optionsOrFn: { deterministic?: boolean } | ((...args: unknown[]) => unknown),
+    fn?: (...args: unknown[]) => unknown,
+  ) => void;
 }
 
 export interface NodeSqliteModule {
