@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 发版前复审修复 Markdown 表格吞掉紧邻引用、列表内容，、表头与分隔行列数不符时丢失原文，以及文件补全缓存代次切换后延迟响应覆盖当前结果的问题；上下文用量按模型实际声明的容量展示。
+- 发版前复审修复 Markdown 表格吞掉紧邻引用、列表内容，、表头与分隔行列数不符时丢失原文，以及文件补全缓存代次切换后延迟响应覆盖当前结果的问题；上下文用量按模型实际声明的容量展示，侧栏保留超出祖先遍历上限的已存在会话。
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
 - 发版前复审修复工作站尚未完整同步时欢迎页错误提示未绑定或全部离线的问题。
 - 修复 Web 端浏览器直连模型探测、连接测试错误分类与 32 配置上限校验：抽离 `apps/web/src/state/productModelProbe.ts`（保持 `productApiClient.ts` 低于 800 行门禁），在共用的 `buildDirectModelProbeHeaders` 中复用 `@osmat/plugins` 的 `isGeminiEndpointBase` 与 `isAnthropicEndpointBase`，分别为原生 Gemini 端点发送 `x-goog-api-key`（省略 `Authorization`、Anthropic 与 Magpie 请求头）、为原生 Anthropic 端点附加 `x-api-key` 与 `anthropic-version: 2023-06-01`（保持非原生主机及 `/openai` 兼容路径跨域安全），并在 `probeDirectModelsIfConfigured` 中复用 `normalizeRawMagpieModel` 同时解析 `models[]`（含 Gemini `models/` 名称规范化与令牌/思考元数据）与 `data[]` 列表；在 `modelConnectionTest.ts` 与 `extractProbeErrorDetail` 中复用 `redactUrlSecretsInMessage` 脱敏 URL 凭据与查询参数密钥，并将 `401`/`403`/`404` 原始子串匹配替换为有界正则以避免 `:4010`/`:4030`/`:4040`/`:404` 本地端口错误被误判为鉴权失败或 HTTP 404；在 `modelProviderProfiles.ts` 导出 `MAX_MODEL_PROFILES = 32` 并在 `duplicateModelProfile`、`SettingsModelConfigSubView.tsx` 与 `ModelProviderProfileBar.tsx` 强制执行 32 配置上限（达上限时禁用新建与复制并给出双语提示，同时保留编辑与删除既有配置），补充回归单测（`product-model-probe.test.ts`、`model-connection-test.test.ts`、`model-profile-cap.test.ts`）。
