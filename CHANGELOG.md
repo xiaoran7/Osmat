@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 解耦 Android 活动会话身份（`activeSessionKey`）与浮窗准入资格（`floatingSessionKey`），避免在会话中打开设置页、抽屉或弹窗时清空贴边浮窗句柄状态、暂停远端历史同步、失效前台通知抑制或丢失 WebView 崩溃恢复会话：在 `NativeNotifyBridge` 与 `useAndroidPushAndDeepLink`（`notificationsBridge.ts`、`androidPushSync.ts`）新增独立 `setActiveSessionKey` 通道同步 `observedSessionKey`（保持 `App.tsx` 未改动且兼容旧版 APK）；在 `OsmatAndroidBridge.kt` 新增 `@JavascriptInterface fun setActiveSessionKey` 并保留旧版 Web 包仅调用 `setFloatingSessionKey` 时的回退镜像；在 `OsmatWorkOverlayManager.kt`（`updateHandle` 与 `isRemoteWorkVisible`）及 `MainActivity.onResume` 优先读取 `OsmatNotificationHelper.activeSessionKey`（空时回退 `floatingSessionKey`），同时保持 `shouldOpenSessionWindow` 仅按 `floatingSessionKey.isNotBlank()` 准入（"只从活动会话进入"），补充 Web Vitest 与 Android JVM 回归单测。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
