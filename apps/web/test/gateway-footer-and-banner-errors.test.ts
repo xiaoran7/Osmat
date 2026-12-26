@@ -10,7 +10,7 @@ import { OsmatRemoteSidebar } from '../src/components/OsmatRemoteSidebar';
 import { I18nProvider, MESSAGES, type OsmatLocale } from '../src/i18n/messages';
 import type { RemoteRunnerInfo } from '../src/lib/agenthubRemoteFold';
 import { formatAgentHubBannerError } from '../src/lib/agenthubWorkspaceFormat';
-import type { AgentHubGatewayPhase } from '../src/state/agentHubFsm';
+import { deriveGatewayPhase, type AgentHubGatewayPhase } from '../src/state/agentHubFsm';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import type { ConnectionRuntimeMode, OsmatProductStore } from '../src/types/product';
 import { formatGatewayPhaseLabel } from '../src/utils/copyLabels';
@@ -113,6 +113,7 @@ function renderSidebarFooter(
 describe('OsmatRemoteSidebar platform-gateway footer status', () => {
   const nonLivePhases: ReadonlyArray<Exclude<AgentHubGatewayPhase, 'live'>> = [
     'offline_cached',
+    'auth_required',
     'error',
     'connecting',
     'reconnecting',
@@ -161,6 +162,32 @@ describe('OsmatRemoteSidebar platform-gateway footer status', () => {
         expect(labelText).not.toContain('1 台工作站在线');
       }
     }
+  });
+
+  it('renders localized zh/en sign-in required labels for auth_required and preserves offline_cached precedence over authPaused', () => {
+    expect(formatGatewayPhaseLabel('auth_required', 'zh')).toBe('需要重新登录');
+    expect(formatGatewayPhaseLabel('auth_required', 'en')).toBe('Sign-in required');
+    expect(CJK_RE.test(formatGatewayPhaseLabel('auth_required', 'en'))).toBe(false);
+
+    expect(deriveGatewayPhase({
+      configured: true,
+      browserOnline: true,
+      loading: false,
+      error: 'AgentHub 登录已失效 (HTTP 401)',
+      streamState: 'disconnected',
+      hasCachedData: true,
+      authPaused: true,
+    })).toBe('auth_required');
+
+    expect(deriveGatewayPhase({
+      configured: true,
+      browserOnline: false,
+      loading: false,
+      error: 'AgentHub 登录已失效 (HTTP 401)',
+      streamState: 'disconnected',
+      hasCachedData: true,
+      authPaused: true,
+    })).toBe('offline_cached');
   });
 
   it('renders green online dot and runner count or connected label only when gatewayPhase is "live"', () => {
