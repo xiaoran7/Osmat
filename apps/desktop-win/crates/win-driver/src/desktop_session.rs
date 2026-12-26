@@ -36,14 +36,19 @@ impl DesktopSession {
                 &mut buffer,
                 &mut bytes,
             )
-            .is_err() || buffer.is_null()
+            .is_err()
+                || buffer.is_null()
             {
                 return Self::Unknown;
             }
             let info = buffer.0.cast::<WTSINFOEXW>();
-            let state = if bytes as usize >= std::mem::size_of::<WTSINFOEXW>() && (*info).Level == 1 {
+            let state = if bytes as usize >= std::mem::size_of::<WTSINFOEXW>() && (*info).Level == 1
+            {
                 let session = &(*info).Data.WTSInfoExLevel1;
-                Self::classify(session.SessionState == WTSActive, session.SessionFlags as u32)
+                Self::classify(
+                    session.SessionState == WTSActive,
+                    session.SessionFlags as u32,
+                )
             } else {
                 Self::Unknown
             };

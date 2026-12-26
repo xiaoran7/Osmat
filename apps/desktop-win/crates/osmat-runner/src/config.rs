@@ -179,9 +179,7 @@ pub fn redact_diagnostic_endpoint_url(raw: &str) -> Option<String> {
         }
         if !after.is_empty() {
             let port_str = after.strip_prefix(':')?;
-            if port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
-                return None;
-            }
+            port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
         }
     } else if let Some((host, port_str)) = host_port.split_once(':') {
         if host.is_empty() || port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
@@ -242,7 +240,8 @@ pub(crate) fn is_legacy_runner_file_compatible(
     legacy_obj: &serde_json::Map<String, serde_json::Value>,
 ) -> bool {
     let osmat_identity = read_valid_runner_json(&osmat_dir.join("identity.json"), true);
-    let Some(osmat_id) = read_non_empty_str(osmat_identity.as_ref(), &["device_id", "deviceId"]) else {
+    let Some(osmat_id) = read_non_empty_str(osmat_identity.as_ref(), &["device_id", "deviceId"])
+    else {
         return true;
     };
     let file_id = read_non_empty_str(Some(legacy_obj), &["device_id", "deviceId"]);
@@ -254,8 +253,7 @@ pub(crate) fn is_legacy_runner_file_compatible(
     if legacy_id.as_deref().is_some_and(|id| id != osmat_id) {
         return false;
     }
-    file_id.as_deref() == Some(osmat_id.as_str())
-        || legacy_id.as_deref() == Some(osmat_id.as_str())
+    file_id.as_deref() == Some(osmat_id.as_str()) || legacy_id.as_deref() == Some(osmat_id.as_str())
 }
 
 fn read_freshest_json(
@@ -272,7 +270,10 @@ fn read_freshest_json(
     let osmat_obj = read_json_object(&osmat_path);
     let legacy_obj = read_json_object(&legacy_path)
         .filter(|obj| is_legacy_runner_file_compatible(osmat_dir, legacy_dir, obj));
-    if osmat_obj.is_some() && legacy_obj.is_some() && is_file_strictly_newer(&legacy_path, &osmat_path) {
+    if osmat_obj.is_some()
+        && legacy_obj.is_some()
+        && is_file_strictly_newer(&legacy_path, &osmat_path)
+    {
         return legacy_obj;
     }
     osmat_obj.or(legacy_obj)
@@ -307,15 +308,21 @@ pub fn read_candidate_local_web_tokens(osmat_dir: &Path, legacy_dir: &Path) -> V
 /// Reads the freshest local loopback auth token (`local-web.token`) strictly for
 /// loopback `127.0.0.1:<port>` probing. Never serialize this token into public metadata.
 pub fn read_freshest_local_web_token(osmat_dir: &Path, legacy_dir: &Path) -> Option<String> {
-    read_candidate_local_web_tokens(osmat_dir, legacy_dir).into_iter().next()
+    read_candidate_local_web_tokens(osmat_dir, legacy_dir)
+        .into_iter()
+        .next()
 }
 
 /// Strictly inspects ONLY non-secret public metadata (`device_id`, `device_name`, `bound_gateway`,
 /// `preferred_gateways`) comparing `~/.Osmat/runner/` and legacy `~/.agenthub/` by mtime so
 /// transitional writes in `~/.agenthub/` never appear stale after a prior migration.
 pub fn inspect_runner_meta(osmat_dir: &Path, legacy_dir: &Path) -> RunnerPublicMeta {
-    let osmat_has_any = TRACKED_RUNNER_FILES.iter().any(|f| osmat_dir.join(f).is_file());
-    let legacy_has_any = TRACKED_RUNNER_FILES.iter().any(|f| legacy_dir.join(f).is_file());
+    let osmat_has_any = TRACKED_RUNNER_FILES
+        .iter()
+        .any(|f| osmat_dir.join(f).is_file());
+    let legacy_has_any = TRACKED_RUNNER_FILES
+        .iter()
+        .any(|f| legacy_dir.join(f).is_file());
     let legacy_migration_available = TRACKED_RUNNER_FILES.iter().any(|f| {
         let legacy_path = legacy_dir.join(f);
         let osmat_path = osmat_dir.join(f);
@@ -347,9 +354,11 @@ pub fn inspect_runner_meta(osmat_dir: &Path, legacy_dir: &Path) -> RunnerPublicM
 
     let device_id = read_non_empty_str(identity.as_ref(), &["device_id", "deviceId"]);
     let device_name = read_non_empty_str(device.as_ref(), &["device_name", "name", "deviceName"]);
-    let bound_gateway =
-        read_non_empty_str(binding.as_ref(), &["gateway", "server", "gateway_url", "gatewayUrl"])
-            .and_then(|s| redact_diagnostic_endpoint_url(&s));
+    let bound_gateway = read_non_empty_str(
+        binding.as_ref(),
+        &["gateway", "server", "gateway_url", "gatewayUrl"],
+    )
+    .and_then(|s| redact_diagnostic_endpoint_url(&s));
     let preferred_gateways = read_string_array(binding.as_ref(), "preferred_gateways")
         .into_iter()
         .filter_map(|s| redact_diagnostic_endpoint_url(&s))
@@ -371,7 +380,10 @@ pub fn inspect_runner_meta(osmat_dir: &Path, legacy_dir: &Path) -> RunnerPublicM
 /// Returns true when a directory path looks like an ephemeral temp/test/worktree folder
 /// that should not clutter advertised workstation workspaces.
 pub fn is_ephemeral_workspace_path(path: &Path) -> bool {
-    let normalized = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     if normalized.is_empty() {
         return true;
     }

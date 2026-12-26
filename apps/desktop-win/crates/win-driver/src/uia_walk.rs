@@ -100,8 +100,16 @@ where
         walk_bfs_tree(
             root,
             cap,
-            |parent| walker.GetFirstChildElementBuildCache(parent, cache_req).ok(),
-            |sibling| walker.GetNextSiblingElementBuildCache(sibling, cache_req).ok(),
+            |parent| {
+                walker
+                    .GetFirstChildElementBuildCache(parent, cache_req)
+                    .ok()
+            },
+            |sibling| {
+                walker
+                    .GetNextSiblingElementBuildCache(sibling, cache_req)
+                    .ok()
+            },
             |child| {
                 let child_pid_res = child.CachedProcessId();
                 if let Err(ref e) = child_pid_res {
@@ -137,7 +145,9 @@ mod tests {
         }
 
         fn first_child(&self, parent: &usize) -> Option<usize> {
-            self.children.get(parent).and_then(|kids| kids.first().copied())
+            self.children
+                .get(parent)
+                .and_then(|kids| kids.first().copied())
         }
 
         fn next_sibling(&self, node: &usize) -> Option<usize> {

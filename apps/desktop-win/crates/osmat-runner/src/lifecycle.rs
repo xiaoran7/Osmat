@@ -121,7 +121,10 @@ where
 
 pub fn collect_requested_workspaces(workspace_path: Option<String>) -> Vec<PathBuf> {
     let mut requested_workspaces: Vec<PathBuf> = Vec::new();
-    if let Some(ws) = workspace_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+    if let Some(ws) = workspace_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
         requested_workspaces.push(PathBuf::from(ws));
     }
     if let Ok(cwd) = env::current_dir() {

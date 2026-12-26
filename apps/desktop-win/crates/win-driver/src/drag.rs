@@ -16,10 +16,8 @@ pub(crate) fn drag_waypoints(x: i32, y: i32, to_x: i32, to_y: i32) -> [(i32, i32
 }
 
 pub(crate) fn run_guarded_drag<FVerify, FMove, FDown, FUp, FSleep>(
-    x: i32,
-    y: i32,
-    to_x: i32,
-    to_y: i32,
+    from: (i32, i32),
+    to: (i32, i32),
     mut verify_point: FVerify,
     mut set_cursor: FMove,
     mut press_left: FDown,
@@ -33,6 +31,8 @@ where
     FUp: FnMut() -> bool,
     FSleep: FnMut(),
 {
+    let (x, y) = from;
+    let (to_x, to_y) = to;
     let waypoints = drag_waypoints(x, y, to_x, to_y);
 
     // Pre-flight check start, intermediate, and end waypoints before pressing LEFTDOWN.
@@ -132,10 +132,8 @@ mod tests {
         let mut sleeps = 0;
 
         run_guarded_drag(
-            10,
-            20,
-            90,
-            100,
+            (10, 20),
+            (90, 100),
             |px, py| {
                 verified.push((px, py));
                 Ok(())
@@ -168,10 +166,8 @@ mod tests {
         let mut zero_verified = 0;
         let mut zero_up = 0;
         run_guarded_drag(
-            50,
-            60,
-            50,
-            60,
+            (50, 60),
+            (50, 60),
             |_, _| {
                 zero_verified += 1;
                 Ok(())
@@ -196,10 +192,8 @@ mod tests {
         let mut up = 0;
 
         let err = run_guarded_drag(
-            0,
-            0,
-            80,
-            80,
+            (0, 0),
+            (80, 80),
             |px, _| {
                 if px == 40 {
                     Err("WINDOW_OCCLUDED: intermediate waypoint blocked".to_string())
@@ -233,10 +227,8 @@ mod tests {
     fn start_cursor_or_leftdown_failure_does_not_send_leftup() {
         let mut up = 0;
         let err = run_guarded_drag(
-            0,
-            0,
-            80,
-            80,
+            (0, 0),
+            (80, 80),
             |_, _| Ok(()),
             |_, _| false,
             || true,
@@ -251,10 +243,8 @@ mod tests {
         assert_eq!(up, 0);
 
         let err = run_guarded_drag(
-            0,
-            0,
-            80,
-            80,
+            (0, 0),
+            (80, 80),
             |_, _| Ok(()),
             |_, _| true,
             || false,
@@ -278,10 +268,8 @@ mod tests {
 
         // Pre-flight makes 9 verify calls (start + 8 distinct waypoints); fail on loop step 3 (call 12).
         let err = run_guarded_drag(
-            0,
-            0,
-            80,
-            80,
+            (0, 0),
+            (80, 80),
             |_, _| {
                 verify_calls += 1;
                 if verify_calls == 12 {
@@ -312,10 +300,8 @@ mod tests {
         // If compensating LEFTUP also fails, error string reports the release failure.
         let mut calls = 0usize;
         let err = run_guarded_drag(
-            0,
-            0,
-            80,
-            80,
+            (0, 0),
+            (80, 80),
             |_, _| {
                 calls += 1;
                 if calls == 10 {
@@ -341,10 +327,8 @@ mod tests {
         let mut sleeps = 0;
 
         let err = run_guarded_drag(
-            0,
-            0,
-            80,
-            80,
+            (0, 0),
+            (80, 80),
             |_, _| Ok(()),
             |px, _| px != 50,
             || true,
@@ -361,10 +345,8 @@ mod tests {
         assert_eq!(up_count, 1);
 
         let err_stuck = run_guarded_drag(
-            0,
-            0,
-            80,
-            80,
+            (0, 0),
+            (80, 80),
             |_, _| Ok(()),
             |px, _| px != 20,
             || true,
@@ -380,10 +362,8 @@ mod tests {
     #[test]
     fn final_leftup_failure_fails_closed() {
         let err = run_guarded_drag(
-            10,
-            10,
-            10,
-            10,
+            (10, 10),
+            (10, 10),
             |_, _| Ok(()),
             |_, _| true,
             || true,

@@ -319,24 +319,36 @@ mod tests {
         assert_eq!(callback_hits.load(Ordering::SeqCst), 0);
 
         // First resume event wakes signal and invokes callback.
-        assert!(handle_power_event_with(PBT_APMRESUMEAUTOMATIC, &signal, || {
-            callback_hits.fetch_add(1, Ordering::SeqCst);
-        }));
+        assert!(handle_power_event_with(
+            PBT_APMRESUMEAUTOMATIC,
+            &signal,
+            || {
+                callback_hits.fetch_add(1, Ordering::SeqCst);
+            }
+        ));
         assert_eq!(signal.generation(), 1);
         assert_eq!(callback_hits.load(Ordering::SeqCst), 1);
 
         // Back-to-back PBT_APMRESUMESUSPEND inside debounce window is coalesced.
-        assert!(!handle_power_event_with(PBT_APMRESUMESUSPEND, &signal, || {
-            callback_hits.fetch_add(1, Ordering::SeqCst);
-        }));
+        assert!(!handle_power_event_with(
+            PBT_APMRESUMESUSPEND,
+            &signal,
+            || {
+                callback_hits.fetch_add(1, Ordering::SeqCst);
+            }
+        ));
         assert_eq!(signal.generation(), 1);
         assert_eq!(callback_hits.load(Ordering::SeqCst), 1);
 
         // After debounce window elapses, next resume event fires again.
         thread::sleep(Duration::from_millis(95));
-        assert!(handle_power_event_with(PBT_APMRESUMESUSPEND, &signal, || {
-            callback_hits.fetch_add(1, Ordering::SeqCst);
-        }));
+        assert!(handle_power_event_with(
+            PBT_APMRESUMESUSPEND,
+            &signal,
+            || {
+                callback_hits.fetch_add(1, Ordering::SeqCst);
+            }
+        ));
         assert_eq!(signal.generation(), 2);
         assert_eq!(callback_hits.load(Ordering::SeqCst), 2);
     }
@@ -442,11 +454,17 @@ mod tests {
         let signal = PowerWakeSignal::new(Duration::from_millis(80));
         assert!(signal.notify_resume());
         let gen1 = signal.generation();
-        assert!(!signal.notify_resume(), "second broadcast inside debounce should coalesce");
+        assert!(
+            !signal.notify_resume(),
+            "second broadcast inside debounce should coalesce"
+        );
         assert_eq!(signal.generation(), gen1);
 
         thread::sleep(Duration::from_millis(95));
-        assert!(signal.notify_resume(), "broadcast after debounce window should fire");
+        assert!(
+            signal.notify_resume(),
+            "broadcast after debounce window should fire"
+        );
         assert_eq!(signal.generation(), gen1 + 1);
     }
 

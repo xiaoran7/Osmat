@@ -19,10 +19,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, GetClientRect, IsIconic, IsZoomed,
-    SetForegroundWindow, ShowWindow, ASFW_ANY, HTCAPTION, HTCLIENT, SHOW_WINDOW_CMD, SW_RESTORE,
-    SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNORMAL, WM_DPICHANGED, LoadIconW, SendMessageW,
-    ICON_BIG, IDI_APPLICATION, WM_SETICON, WM_ERASEBKGND, WM_NCDESTROY, WM_NCHITTEST,
+    AllowSetForegroundWindow, BringWindowToTop, GetClientRect, IsIconic, IsZoomed, LoadIconW,
+    SendMessageW, SetForegroundWindow, ShowWindow, ASFW_ANY, HTCAPTION, HTCLIENT, ICON_BIG,
+    IDI_APPLICATION, SHOW_WINDOW_CMD, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNORMAL,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_NCDESTROY, WM_NCHITTEST, WM_SETICON,
 };
 
 const OSMAT_SUBCLASS_ID: usize = 0x054D_4154;
@@ -39,8 +39,7 @@ const fn win32_rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
-const OSMAT_MINT_BG_COLORREF: COLORREF =
-    win32_rgb(LIGHT_BG_RGB.0, LIGHT_BG_RGB.1, LIGHT_BG_RGB.2);
+const OSMAT_MINT_BG_COLORREF: COLORREF = win32_rgb(LIGHT_BG_RGB.0, LIGHT_BG_RGB.1, LIGHT_BG_RGB.2);
 const OSMAT_FOREST_DARK_BG_COLORREF: COLORREF =
     win32_rgb(DARK_BG_RGB.0, DARK_BG_RGB.1, DARK_BG_RGB.2);
 
@@ -79,7 +78,9 @@ pub fn sanitize_zoom_factor(raw: f64) -> f64 {
 }
 
 fn zoom_factor_to_millis(factor: f64) -> u32 {
-    (sanitize_zoom_factor(factor) * 1000.0).round().clamp(750.0, 1350.0) as u32
+    (sanitize_zoom_factor(factor) * 1000.0)
+        .round()
+        .clamp(750.0, 1350.0) as u32
 }
 
 fn sanitize_top_bar_height(raw: f64) -> f64 {
@@ -387,7 +388,10 @@ unsafe extern "system" fn osmat_subclass_proc(
                                 recompute_physical_rects(&mut guard, cur_dpi, cur_zoom);
                             }
                             let on_interactive = guard.interactive_px_rects.iter().any(|r| {
-                                pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom
+                                pt.x >= r.left
+                                    && pt.x <= r.right
+                                    && pt.y >= r.top
+                                    && pt.y <= r.bottom
                             });
                             if !on_interactive {
                                 return LRESULT(HTCAPTION as isize);
@@ -397,11 +401,9 @@ unsafe extern "system" fn osmat_subclass_proc(
                 }
                 return base;
             }
-            WM_NCDESTROY => {
-                unsafe {
-                    let _ = RemoveWindowSubclass(hwnd, Some(osmat_subclass_proc), uidsubclass);
-                }
-            }
+            WM_NCDESTROY => unsafe {
+                let _ = RemoveWindowSubclass(hwnd, Some(osmat_subclass_proc), uidsubclass);
+            },
             _ => {}
         }
 
@@ -533,8 +535,14 @@ mod tests {
 
     #[test]
     fn select_show_window_cmd_preserves_focus_and_avoids_activating_unfocused_reveals() {
-        assert_eq!(select_show_window_cmd(false, false, true), Some(SW_SHOWNORMAL));
-        assert_eq!(select_show_window_cmd(false, true, true), Some(SW_SHOWMAXIMIZED));
+        assert_eq!(
+            select_show_window_cmd(false, false, true),
+            Some(SW_SHOWNORMAL)
+        );
+        assert_eq!(
+            select_show_window_cmd(false, true, true),
+            Some(SW_SHOWMAXIMIZED)
+        );
         assert_eq!(select_show_window_cmd(true, false, true), Some(SW_RESTORE));
         assert_eq!(select_show_window_cmd(true, true, true), Some(SW_RESTORE));
 

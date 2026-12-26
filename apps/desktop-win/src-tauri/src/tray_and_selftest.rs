@@ -88,9 +88,9 @@ pub(crate) fn dismiss_embedded_runner_tray_window(child_pid: u32) -> bool {
     let mut after: Option<HWND> = None;
     let mut dismissed = false;
     for _ in 0..16 {
-        let Ok(hwnd) = (unsafe {
-            FindWindowExW(None, after, PCWSTR(class_wide.as_ptr()), PCWSTR::null())
-        }) else {
+        let Ok(hwnd) =
+            (unsafe { FindWindowExW(None, after, PCWSTR(class_wide.as_ptr()), PCWSTR::null()) })
+        else {
             break;
         };
         if hwnd.0.is_null() {
@@ -149,7 +149,13 @@ pub(crate) fn wake_workbench_and_hub(app_handle: AppHandle) {
 }
 
 pub(crate) fn setup_tray_icon(app: &AppHandle) -> tauri::Result<()> {
-    let open_item = MenuItem::with_id(app, "open_workbench", "打开 Osmat 工作台", true, None::<&str>)?;
+    let open_item = MenuItem::with_id(
+        app,
+        "open_workbench",
+        "打开 Osmat 工作台",
+        true,
+        None::<&str>,
+    )?;
     let release_item = MenuItem::with_id(
         app,
         "release_webview",
@@ -165,7 +171,10 @@ pub(crate) fn setup_tray_icon(app: &AppHandle) -> tauri::Result<()> {
         None::<&str>,
     )?;
     let quit_item = MenuItem::with_id(app, "quit_osmat", "退出 Osmat", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open_item, &release_item, &restart_runner_item, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[&open_item, &release_item, &restart_runner_item, &quit_item],
+    )?;
 
     let mut builder = TrayIconBuilder::with_id("osmat-tray")
         .tooltip("Osmat — 跨端智能体工作台 (含 osmat-runner)")

@@ -79,7 +79,11 @@ fn validate_capture_dimensions(rect: RECT) -> Result<(i32, i32, usize), (i32, i3
     let rep_w = clamp_i32(width_i64);
     let rep_h = clamp_i32(height_i64);
 
-    if width_i64 <= 0 || height_i64 <= 0 || width_i64 > MAX_CAPTURE_DIM || height_i64 > MAX_CAPTURE_DIM {
+    if width_i64 <= 0
+        || height_i64 <= 0
+        || width_i64 > MAX_CAPTURE_DIM
+        || height_i64 > MAX_CAPTURE_DIM
+    {
         return Err((
             rep_w,
             rep_h,
@@ -99,7 +103,9 @@ fn validate_capture_dimensions(rect: RECT) -> Result<(i32, i32, usize), (i32, i3
         return Err((
             width,
             height,
-            format!("Capture pixel buffer exceeds {MAX_CAPTURE_BYTES} byte limit for {width}x{height}"),
+            format!(
+                "Capture pixel buffer exceeds {MAX_CAPTURE_BYTES} byte limit for {width}x{height}"
+            ),
         ));
     };
 

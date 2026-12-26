@@ -94,15 +94,12 @@ pub(crate) fn discover_osmat_runner_binary_in_for_triple(
             return Some(dev_bin);
         }
     }
-    for candidate in [
+    [
         osmat_runner_dir.join("agenthub-runner.exe"),
         legacy_dir.join("agenthub-runner.exe"),
-    ] {
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
 }
 
 pub fn discover_osmat_runner_binary_in(

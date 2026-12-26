@@ -151,14 +151,18 @@ fn read_hklm_sz(subkey: &str, value_name: &str) -> Option<String> {
         }
         let u16_count = (len as usize) / 2;
         let mut wide = Vec::with_capacity(u16_count);
-        for chunk in buf_bytes[..u16_count * 2].chunks_exact(2) {
+        for chunk in buf_bytes[..u16_count * 2].as_chunks::<2>().0 {
             wide.push(u16::from_le_bytes([chunk[0], chunk[1]]));
         }
         while wide.last() == Some(&0) {
             wide.pop();
         }
         let s = String::from_utf16_lossy(&wide).trim().to_string();
-        if s.is_empty() { None } else { Some(s) }
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
     }
 }
 
@@ -205,12 +209,20 @@ fn filetime_to_u64(ft: FILETIME) -> u64 {
 
 fn sample_cpu_usage_pct() -> Option<f64> {
     unsafe {
-        let (mut idle1, mut kernel1, mut user1) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let (mut idle1, mut kernel1, mut user1) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
         if GetSystemTimes(Some(&mut idle1), Some(&mut kernel1), Some(&mut user1)).is_err() {
             return None;
         }
         thread::sleep(Duration::from_millis(180));
-        let (mut idle2, mut kernel2, mut user2) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let (mut idle2, mut kernel2, mut user2) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
         if GetSystemTimes(Some(&mut idle2), Some(&mut kernel2), Some(&mut user2)).is_err() {
             return None;
         }
@@ -351,8 +363,8 @@ fn sample_windows_version() -> String {
     let subkey = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
     let major = read_hklm_dword(subkey, "CurrentMajorVersionNumber");
     let minor = read_hklm_dword(subkey, "CurrentMinorVersionNumber");
-    let build = read_hklm_sz(subkey, "CurrentBuildNumber")
-        .or_else(|| read_hklm_sz(subkey, "CurrentBuild"));
+    let build =
+        read_hklm_sz(subkey, "CurrentBuildNumber").or_else(|| read_hklm_sz(subkey, "CurrentBuild"));
     match (major, minor, build) {
         (Some(maj), Some(min), Some(b)) => format!("{maj}.{min}.{b}"),
         (_, _, Some(b)) => format!("10.0.{b}"),
@@ -382,7 +394,9 @@ fn find_openuu_binary() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn read_non_secret_openuu_meta(paths: &[PathBuf]) -> (Option<String>, Option<String>, Option<String>) {
+fn read_non_secret_openuu_meta(
+    paths: &[PathBuf],
+) -> (Option<String>, Option<String>, Option<String>) {
     let mut device_code = None;
     let mut coord_url = None;
     let mut relay_url = None;
@@ -428,8 +442,11 @@ fn probe_remote_desktop_hosts() -> DeviceRemoteDesktopHostInfo {
         p.exe_name.eq_ignore_ascii_case("sunshine.exe")
             || p.exe_name.eq_ignore_ascii_case("apollo.exe")
     });
-    let service_installed =
-        read_hklm_sz(r"SYSTEM\CurrentControlSet\Services\OpenUUService", "ImagePath").is_some();
+    let service_installed = read_hklm_sz(
+        r"SYSTEM\CurrentControlSet\Services\OpenUUService",
+        "ImagePath",
+    )
+    .is_some();
     let rdp_enabled = read_hklm_dword(
         r"SYSTEM\CurrentControlSet\Control\Terminal Server",
         "fDenyTSConnections",
@@ -547,9 +564,24 @@ mod tests {
 
     #[test]
     fn nullable_metrics_serialize_as_json_null() {
-        let cpu = DeviceCpuTelemetry { model: "Test CPU".to_string(), logical_cores: None, usage_pct: None };
-        let mem = DeviceMemoryTelemetry { total_bytes: None, available_bytes: None, used_bytes: None, used_pct: None };
-        let disk = DeviceDiskTelemetry { mount: "C:\\".to_string(), total_bytes: None, free_bytes: None, used_bytes: None, used_pct: None };
+        let cpu = DeviceCpuTelemetry {
+            model: "Test CPU".to_string(),
+            logical_cores: None,
+            usage_pct: None,
+        };
+        let mem = DeviceMemoryTelemetry {
+            total_bytes: None,
+            available_bytes: None,
+            used_bytes: None,
+            used_pct: None,
+        };
+        let disk = DeviceDiskTelemetry {
+            mount: "C:\\".to_string(),
+            total_bytes: None,
+            free_bytes: None,
+            used_bytes: None,
+            used_pct: None,
+        };
         let cpu_json: serde_json::Value = serde_json::to_value(&cpu).unwrap();
         let mem_json: serde_json::Value = serde_json::to_value(&mem).unwrap();
         let disk_json: serde_json::Value = serde_json::to_value(&disk).unwrap();
@@ -571,7 +603,7 @@ mod tests {
             &cfg,
             r#"{"device_code":"123456789","host_pin":"SUPER_SECRET_999","coord_url":"https://coord.example.com","relay_url":"https://relay.example.com"}"#,
         );
-        let (code, coord, relay) = read_non_secret_openuu_meta(&[cfg.clone()]);
+        let (code, coord, relay) = read_non_secret_openuu_meta(std::slice::from_ref(&cfg));
         assert_eq!(code.as_deref(), Some("123456789"));
         assert_eq!(coord.as_deref(), Some("https://coord.example.com"));
         assert_eq!(relay.as_deref(), Some("https://relay.example.com"));

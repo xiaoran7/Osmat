@@ -2,6 +2,7 @@
 // Unit tests for host_runtime hub candidate gating and /v1/health version validation.
 
 use super::*;
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -78,11 +79,19 @@ fn health_probe_verifies_osmat_ok_and_matching_version() {
 fn resolve_hub_entry_candidates_gates_release_and_debug_fallbacks() {
     let root = make_temp_test_dir("candidates");
     let repo_dir = root.join("repo");
-    let exe_dir = repo_dir.join("apps").join("desktop-win").join("target").join("release");
+    let exe_dir = repo_dir
+        .join("apps")
+        .join("desktop-win")
+        .join("target")
+        .join("release");
     let data_root = root.join("local-app-data");
     let bundled = exe_dir.join("hub").join("osmat-hub.mjs");
     let cached = data_root.join("hub").join("osmat-hub.mjs");
-    let dev_entry = repo_dir.join("apps").join("server").join("dist").join("index.js");
+    let dev_entry = repo_dir
+        .join("apps")
+        .join("server")
+        .join("dist")
+        .join("index.js");
     let override_entry = root.join("custom").join("override-hub.mjs");
 
     write_stub_file(&bundled);
@@ -91,13 +100,8 @@ fn resolve_hub_entry_candidates_gates_release_and_debug_fallbacks() {
     write_stub_file(&override_entry);
 
     // Release build with bundled hub: ONLY bundled hub is returned (no LocalAppData cache, no dev entry).
-    let release_with_bundled = resolve_hub_entry_candidates(
-        Some(&exe_dir),
-        Some(&repo_dir),
-        &data_root,
-        None,
-        false,
-    );
+    let release_with_bundled =
+        resolve_hub_entry_candidates(Some(&exe_dir), Some(&repo_dir), &data_root, None, false);
     assert_eq!(
         release_with_bundled,
         vec![(bundled.clone(), data_root.clone())]
@@ -114,19 +118,17 @@ fn resolve_hub_entry_candidates_gates_release_and_debug_fallbacks() {
     assert_eq!(
         release_with_override,
         vec![
-            (override_entry.clone(), override_entry.parent().unwrap().to_path_buf()),
+            (
+                override_entry.clone(),
+                override_entry.parent().unwrap().to_path_buf()
+            ),
             (bundled.clone(), data_root.clone()),
         ]
     );
 
     // Debug build with bundled hub: still prefers bundled and does NOT append dev or LocalAppData cache.
-    let debug_with_bundled = resolve_hub_entry_candidates(
-        Some(&exe_dir),
-        Some(&repo_dir),
-        &data_root,
-        None,
-        true,
-    );
+    let debug_with_bundled =
+        resolve_hub_entry_candidates(Some(&exe_dir), Some(&repo_dir), &data_root, None, true);
     assert_eq!(
         debug_with_bundled,
         vec![(bundled.clone(), data_root.clone())]
@@ -136,23 +138,13 @@ fn resolve_hub_entry_candidates_gates_release_and_debug_fallbacks() {
     fs::remove_file(&bundled).expect("remove bundled");
 
     // Release build without bundled hub: fails fast with empty candidates (never falls back to cache or dev).
-    let release_missing_bundled = resolve_hub_entry_candidates(
-        Some(&exe_dir),
-        Some(&repo_dir),
-        &data_root,
-        None,
-        false,
-    );
+    let release_missing_bundled =
+        resolve_hub_entry_candidates(Some(&exe_dir), Some(&repo_dir), &data_root, None, false);
     assert!(release_missing_bundled.is_empty());
 
     // Debug build without bundled hub: falls back to discover_dev_hub_entry (never LocalAppData cache).
-    let debug_missing_bundled = resolve_hub_entry_candidates(
-        Some(&exe_dir),
-        Some(&repo_dir),
-        &data_root,
-        None,
-        true,
-    );
+    let debug_missing_bundled =
+        resolve_hub_entry_candidates(Some(&exe_dir), Some(&repo_dir), &data_root, None, true);
     assert_eq!(debug_missing_bundled, vec![(dev_entry, repo_dir)]);
 
     let _ = fs::remove_dir_all(&root);
@@ -218,7 +210,8 @@ fn hub_readiness_probe_distinguishes_auth_rejection_from_transient_errors() {
             } else if req.contains("X-Osmat-Token: forbidden-tok") {
                 let _ = conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
             } else if req.contains("X-Osmat-Token: transient-503") {
-                let _ = conn.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+                let _ = conn
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
             } else if req.contains("X-Osmat-Token: transient-timeout") {
                 thread::sleep(Duration::from_millis(180));
             } else {
@@ -282,5 +275,7 @@ fn hub_readiness_probe_rejects_outdated_and_unversioned_hubs() {
     let msg_with_ver = format_hub_version_mismatch_error(Some("2.8.0"), "2.11.2");
     assert!(msg_with_ver.contains("2.8.0") && msg_with_ver.contains("2.11.2"));
     let msg_without_ver = format_hub_version_mismatch_error(None, "2.11.2");
-    assert!(msg_without_ver.contains("did not report a version") && msg_without_ver.contains("2.11.2"));
+    assert!(
+        msg_without_ver.contains("did not report a version") && msg_without_ver.contains("2.11.2")
+    );
 }

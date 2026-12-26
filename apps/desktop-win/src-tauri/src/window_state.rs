@@ -128,7 +128,10 @@ pub fn load_window_placement_from_path(path: &Path) -> Option<WindowPlacement> {
     }
 }
 
-pub fn save_window_placement_atomic(path: &Path, placement: &WindowPlacement) -> Result<(), String> {
+pub fn save_window_placement_atomic(
+    path: &Path,
+    placement: &WindowPlacement,
+) -> Result<(), String> {
     if !placement.is_valid() {
         return Err("Refusing to persist invalid window placement".to_string());
     }
@@ -187,7 +190,9 @@ fn center_distance_sq(placement: &WindowPlacement, monitor: &MonitorWorkArea) ->
 fn scale_dimension(size: u32, from_scale: f64, to_scale: f64) -> u32 {
     let from = from_scale.clamp(0.5, 8.0);
     let to = to_scale.clamp(0.5, 8.0);
-    (f64::from(size) * (to / from)).round().clamp(1.0, f64::from(u32::MAX)) as u32
+    (f64::from(size) * (to / from))
+        .round()
+        .clamp(1.0, f64::from(u32::MAX)) as u32
 }
 
 /// Clamps a saved `WindowPlacement` onto an attached monitor's work area, honoring minimum size.
@@ -201,29 +206,30 @@ pub fn clamp_placement_to_monitors(
     }
     let valid_monitors: Vec<&MonitorWorkArea> = monitors
         .iter()
-        .filter(|m| m.width > 0 && m.height > 0 && m.scale_factor.is_finite() && m.scale_factor > 0.0)
+        .filter(|m| {
+            m.width > 0 && m.height > 0 && m.scale_factor.is_finite() && m.scale_factor > 0.0
+        })
         .collect();
     if valid_monitors.is_empty() {
         return None;
     }
 
-    let target = valid_monitors
-        .iter()
-        .copied()
-        .max_by(|a, b| {
-            let area_a = intersection_area(placement, a);
-            let area_b = intersection_area(placement, b);
-            area_a
-                .cmp(&area_b)
-                .then_with(|| center_distance_sq(placement, b).cmp(&center_distance_sq(placement, a)))
-        })?;
+    let target = valid_monitors.iter().copied().max_by(|a, b| {
+        let area_a = intersection_area(placement, a);
+        let area_b = intersection_area(placement, b);
+        area_a
+            .cmp(&area_b)
+            .then_with(|| center_distance_sq(placement, b).cmp(&center_distance_sq(placement, a)))
+    })?;
 
     let scale = target.scale_factor.clamp(0.5, 8.0);
     let min_w = ((MIN_INNER_WIDTH * scale).round().max(1.0) as u32).min(target.width);
     let min_h = ((MIN_INNER_HEIGHT * scale).round().max(1.0) as u32).min(target.height);
 
-    let width = scale_dimension(placement.width, placement.scale_factor, scale).clamp(min_w, target.width);
-    let height = scale_dimension(placement.height, placement.scale_factor, scale).clamp(min_h, target.height);
+    let width =
+        scale_dimension(placement.width, placement.scale_factor, scale).clamp(min_w, target.width);
+    let height = scale_dimension(placement.height, placement.scale_factor, scale)
+        .clamp(min_h, target.height);
 
     let max_x = i64::from(target.x) + i64::from(target.width) - i64::from(width);
     let max_y = i64::from(target.y) + i64::from(target.height) - i64::from(height);
@@ -252,43 +258,61 @@ struct PlacementTracker {
 impl PlacementTracker {
     fn update(
         &mut self,
-        x: i32,
-        y: i32,
-        width: u32,
-        height: u32,
+        bounds: MonitorWorkArea,
         maximized: bool,
         minimized: bool,
-        scale_factor: f64,
     ) -> Option<WindowPlacement> {
-        if minimized || width == 0 || height == 0 || !scale_factor.is_finite() || scale_factor <= 0.0 {
+        let MonitorWorkArea {
+            x,
+            y,
+            width,
+            height,
+            scale_factor,
+        } = bounds;
+        if minimized
+            || width == 0
+            || height == 0
+            || !scale_factor.is_finite()
+            || scale_factor <= 0.0
+        {
             return None;
         }
         let next = if maximized {
             match &self.current {
                 Some(prev) if prev.is_valid() => {
-                    let bounds = MonitorWorkArea { x, y, width, height, scale_factor };
                     let overlaps = intersection_area(prev, &bounds) > 0;
                     let prev_scale = prev.scale_factor.clamp(0.5, 8.0);
                     let next_scale = scale_factor.clamp(0.5, 8.0);
                     let scale_changed = (next_scale - prev_scale).abs() > 1e-6;
                     if overlaps && !scale_changed {
-                        WindowPlacement { maximized: true, scale_factor, ..prev.clone() }
+                        WindowPlacement {
+                            maximized: true,
+                            scale_factor,
+                            ..prev.clone()
+                        }
                     } else {
-                        let min_w = ((MIN_INNER_WIDTH * next_scale).round().max(1.0) as u32).min(width);
-                        let min_h = ((MIN_INNER_HEIGHT * next_scale).round().max(1.0) as u32).min(height);
-                        let next_w = scale_dimension(prev.width, prev.scale_factor, next_scale).clamp(min_w, width);
-                        let next_h = scale_dimension(prev.height, prev.scale_factor, next_scale).clamp(min_h, height);
+                        let min_w =
+                            ((MIN_INNER_WIDTH * next_scale).round().max(1.0) as u32).min(width);
+                        let min_h =
+                            ((MIN_INNER_HEIGHT * next_scale).round().max(1.0) as u32).min(height);
+                        let next_w = scale_dimension(prev.width, prev.scale_factor, next_scale)
+                            .clamp(min_w, width);
+                        let next_h = scale_dimension(prev.height, prev.scale_factor, next_scale)
+                            .clamp(min_h, height);
                         let (next_x, next_y) = if overlaps {
                             let max_x = i64::from(x) + i64::from(width) - i64::from(next_w);
                             let max_y = i64::from(y) + i64::from(height) - i64::from(next_h);
                             (
-                                i64::from(prev.x).clamp(i64::from(x), max_x.max(i64::from(x))) as i32,
-                                i64::from(prev.y).clamp(i64::from(y), max_y.max(i64::from(y))) as i32,
+                                i64::from(prev.x).clamp(i64::from(x), max_x.max(i64::from(x)))
+                                    as i32,
+                                i64::from(prev.y).clamp(i64::from(y), max_y.max(i64::from(y)))
+                                    as i32,
                             )
                         } else {
                             (
                                 (i64::from(x) + i64::from(width.saturating_sub(next_w)) / 2) as i32,
-                                (i64::from(y) + i64::from(height.saturating_sub(next_h)) / 2) as i32,
+                                (i64::from(y) + i64::from(height.saturating_sub(next_h)) / 2)
+                                    as i32,
                             )
                         };
                         WindowPlacement {
@@ -573,8 +597,20 @@ fn record_window_event_override(
     let scale = scale_override
         .filter(|s| s.is_finite() && *s > 0.0)
         .unwrap_or_else(|| window.scale_factor().unwrap_or(1.0));
-    let mut tracker = placement_tracker().lock().unwrap_or_else(|e| e.into_inner());
-    let _ = tracker.update(pos.x, pos.y, size.width, size.height, maximized, false, scale);
+    let mut tracker = placement_tracker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _ = tracker.update(
+        MonitorWorkArea {
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+            scale_factor: scale,
+        },
+        maximized,
+        false,
+    );
 }
 
 /// Captures final window placement off the UI thread (during tray release or quit) and persists atomically.
@@ -589,9 +625,21 @@ pub fn capture_and_persist_window_placement(win: &WebviewWindow) {
     let to_persist = if !minimized && !skip_update {
         if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
             let scale = win.scale_factor().unwrap_or(1.0);
-            let mut tracker = placement_tracker().lock().unwrap_or_else(|e| e.into_inner());
+            let mut tracker = placement_tracker()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             tracker
-                .update(pos.x, pos.y, size.width, size.height, maximized, false, scale)
+                .update(
+                    MonitorWorkArea {
+                        x: pos.x,
+                        y: pos.y,
+                        width: size.width,
+                        height: size.height,
+                        scale_factor: scale,
+                    },
+                    maximized,
+                    false,
+                )
                 .or_else(|| tracker.current.clone())
         } else {
             placement_tracker()
@@ -692,6 +740,12 @@ impl PreReleaseFlushGate {
                 return false;
             }
         }
+    }
+}
+
+impl Default for PreReleaseFlushGate {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
