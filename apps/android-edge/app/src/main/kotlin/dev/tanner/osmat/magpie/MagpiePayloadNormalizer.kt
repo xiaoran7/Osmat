@@ -35,6 +35,7 @@ import kotlin.math.abs
 internal object MagpiePayloadNormalizer {
 
     private const val DAY_MS = 86_400_000L
+    private val DATE_ONLY_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}$")
     private const val UTF8_BOM = '\uFEFF'
     private val HTML_PREFIX_REGEX = Regex("^<(?:!doctype\\s+html|html\\b)", RegexOption.IGNORE_CASE)
     private val SSE_BLOCK_SPLIT_REGEX = Regex("\\r?\\n\\r?\\n")
@@ -243,12 +244,15 @@ internal object MagpiePayloadNormalizer {
     ): JsonObject {
         val o = raw ?: buildJsonObject {}
         val cleanWin = window.trim().ifEmpty { "24h" }
-        val windowed = summarizeUsageWindowFromSeries(o, cleanWin, nowMs)
-        if (windowed != null) {
-            return buildJsonObject {
-                put("ok", true)
-                put("window", cleanWin)
-                for ((k, v) in windowed) put(k, v)
+        val lowerWin = cleanWin.lowercase()
+        val preferTopLevelTotals = lowerWin == "30d" || lowerWin == "all"
+        if (!preferTopLevelTotals) {
+            summarizeUsageWindowFromSeries(o, cleanWin, nowMs)?.let { windowed ->
+                return buildJsonObject {
+                    put("ok", true)
+                    put("window", cleanWin)
+                    for ((k, v) in windowed) put(k, v)
+                }
             }
         }
         val totals = o["totals"].objOrNull() ?: o["summary"].objOrNull() ?: o
@@ -258,21 +262,38 @@ internal object MagpiePayloadNormalizer {
         val cacheWrite = firstOptNum(totals, "cache_write_tokens", "cacheWriteTokens", "cache_write")
         val summaryHint = firstNonEmptyStr(totals, "provider", "providerName", "model")
             ?: firstNonEmptyStr(o, "provider", "providerName", "model")
+        val requests = firstOptNum(totals, "requests", "calls", "count")
         val totalTokens = resolveOptionalUsageTotalTokens(totals, input, output, cacheRead, cacheWrite, summaryHint)
+        val costUsd = firstOptNum(totals, "cost_usd", "costUsd", "cost")
+        val errors = firstOptNum(totals, "errors")
+        val hasExplicitTotals = (o["totals"].objOrNull()?.isNotEmpty() == true) ||
+            (o["summary"].objOrNull()?.isNotEmpty() == true) ||
+            requests != null || input != null || output != null ||
+            cacheRead != null || cacheWrite != null || totalTokens != null ||
+            costUsd != null || errors != null
+        if (preferTopLevelTotals && !hasExplicitTotals) {
+            summarizeUsageWindowFromSeries(o, cleanWin, nowMs)?.let { windowed ->
+                return buildJsonObject {
+                    put("ok", true)
+                    put("window", cleanWin)
+                    for ((k, v) in windowed) put(k, v)
+                }
+            }
+        }
         val byModel = normalizeBucketList(o["by_model"] ?: o["byModel"] ?: o["models"]).take(24)
         val byProvider = normalizeBucketList(o["by_provider"] ?: o["byProvider"] ?: o["providers"]).take(24)
         val byAccount = normalizeBucketList(o["by_account"] ?: o["byAccount"] ?: o["accounts"]).take(24)
         return buildJsonObject {
             put("ok", true)
             put("window", cleanWin)
-            putOptionalNumber("requests", firstOptNum(totals, "requests", "calls", "count"))
+            putOptionalNumber("requests", requests)
             putOptionalNumber("inputTokens", input)
             putOptionalNumber("outputTokens", output)
             putOptionalNumber("cacheReadTokens", cacheRead)
             putOptionalNumber("cacheWriteTokens", cacheWrite)
             putOptionalNumber("totalTokens", totalTokens)
-            putOptionalNumber("costUsd", firstOptNum(totals, "cost_usd", "costUsd", "cost"))
-            putOptionalNumber("errors", firstOptNum(totals, "errors"))
+            putOptionalNumber("costUsd", costUsd)
+            putOptionalNumber("errors", errors)
             put("byModel", JsonArray(byModel))
             put("byProvider", JsonArray(byProvider))
             put("byAccount", JsonArray(byAccount))
@@ -553,21 +574,24 @@ internal object MagpiePayloadNormalizer {
         val series = rawUsage["series"].arrOrNull()
         if (series == null || series.isEmpty()) return null
         val win = window.trim().lowercase()
-        if (win == "30d" || win == "all") return null
+        val isAll = win == "all"
         val daysBack = when (win) {
             "24h", "1d" -> 1
             "7d" -> 7
+            "30d" -> 30
             else -> 0
         }
-        if (daysBack == 0) return null
+        if (!isAll && daysBack == 0) return null
 
-        val cutoffMs = nowMs - daysBack * DAY_MS
+        val cutoffMs = if (isAll) Long.MIN_VALUE else nowMs - daysBack * DAY_MS
         var parseableCount = 0
         val selected = series.filter { entry ->
-            val ts = parseIsoTimestampMs(entry.objOrNull()?.get("time").strOrNull())
+            val rawTime = entry.objOrNull()?.get("time").strOrNull()?.trim().orEmpty()
+            val ts = parseIsoTimestampMs(rawTime)
             if (ts == null) return@filter false
             parseableCount += 1
-            ts >= cutoffMs
+            if (isAll) return@filter true
+            if (DATE_ONLY_REGEX.matches(rawTime)) ts + DAY_MS > cutoffMs else ts >= cutoffMs
         }
         if (parseableCount == 0) return null
         if (selected.isEmpty()) {
