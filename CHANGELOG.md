@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复协作仲裁库（`osmat-collab.db`）与工作树槽位库（`osmat-worktrees.db`）损坏时导致服务端启动崩溃的问题（`apps/server/src/product-sqlite-schema.ts`、`apps/server/src/repo-arbiter.ts`、`apps/server/src/worktree-slot-manager.ts`）：抽离共享的 `openSqliteWithCorruptRecovery` 辅助函数复用 `isCorruptSqliteError` 与 `quarantineCorruptSqliteFiles`，在首轮打开或初始化检测到数据库损坏时关闭句柄、隔离损坏主库及 `-wal`/`-shm` 伴生文件、打印脱敏告警并重试初始化干净数据库（不创建 `ProductSqliteEngine` 专用的 `.recovery-pending` 标记），对 `:memory:` 直连打开不执行 `chmodSync` 或隔离，对 `SQLITE_BUSY`/`SQLITE_LOCKED`/`SQLITE_FULL`/`EACCES` 等非损坏错误或二次失败直接关闭句柄并原样抛出，新增回归测试 `apps/server/test/collab-sqlite-recovery.test.ts`。
+- 修复协作仲裁库（`osmat-collab.db`）与工作树槽位库（`osmat-worktrees.db`）损坏时导致服务端启动崩溃的问题（`apps/server/src/product-sqlite-schema.ts`、`apps/server/src/repo-arbiter.ts`、`apps/server/src/worktree-slot-manager.ts`）：抽离共享的 `openSqliteWithCorruptRecovery` 辅助函数复用 `isCorruptSqliteError` 与 `quarantineCorruptSqliteFiles`，在首轮打开或初始化检测到数据库损坏时关闭句柄、隔离损坏主库及 `-wal`/`-shm` 伴生文件、打印脱敏告警并重试初始化干净数据库（不创建 `ProductSqliteEngine` 专用的 `.recovery-pending` 标记），对 `:memory:` 直连打开不执行 `chmodSync` 或隔离，对 `SQLITE_BUSY`/`SQLITE_LOCKED`/`SQLITE_FULL`/`EACCES` 等非损坏错误或二次失败直接关闭句柄并原样抛出；同时加固 `quarantineCorruptSqliteFiles` 在 Windows 上遇到阶段一 `-wal`/`-shm` 重命名 `EBUSY`/`EPERM` 时先做关闭前快照拷贝并在失败时完整回滚，避免 `db.close()` 自动删除伴生文件导致损坏文件组缺失，新增回归测试 `apps/server/test/collab-sqlite-recovery.test.ts`。
 - 发版前复审修复 JSON 写入失败时旧批次覆盖重试数据、相同 ID 模型描述变更遗漏 Bootstrap 缓存失效、Markdown 注释/公式流式状态优先级错误、趋势指标空态判断及双端明确包含缓存字段的用量重复计算。
 
 - 发版前复审修复摘要与 LRU 驱逐导致的本机会话消息统计漏计、旧版平铺会话待办投影丢失、纯空行文件差异计数错误，以及相对路径大小写敏感文件的差异视图错误合并。补充独立合成回归测试。

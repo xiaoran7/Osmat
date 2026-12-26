@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,8 +7,10 @@ import { createOsmatServer } from '../src/index.js';
 import {
   getSqliteRecoveryMarkerPath,
   openSqliteWithCorruptRecovery,
+  quarantineCorruptSqliteFiles,
   tryLoadNodeSqlite,
   type NodeSqliteModule,
+  type QuarantineFsOps,
   type SqliteDatabaseLike,
 } from '../src/product-sqlite-schema.js';
 import { RepoArbiter } from '../src/repo-arbiter.js';
@@ -324,5 +326,166 @@ describe('Collab & Worktree SQLite corruption quarantine and recovery', () => {
     expect(opens).toBe(2);
     expect(closes).toEqual([1, 2]);
     expect(readdirSync(dataDir).filter((f) => f.startsWith('osmat-collab.db.corrupt.'))).toHaveLength(1);
+  });
+
+  it('preserves -wal and -shm as one quarantine group when stage-1 rename hits Windows EBUSY and db.close() unlinks sidecars', async () => {
+    const sqlite = tryLoadNodeSqlite();
+    if (!sqlite) return;
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-collab-win-ebusy-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const dbPath = join(dataDir, 'osmat-collab.db');
+    const walPath = `${dbPath}-wal`;
+    const shmPath = `${dbPath}-shm`;
+    const garbage = Buffer.from('not-a-valid-collab-sqlite-database-win-ebusy');
+    writeFileSync(dbPath, garbage);
+    writeFileSync(walPath, Buffer.from('corrupt-win-wal'));
+    writeFileSync(shmPath, Buffer.from('corrupt-win-shm'));
+
+    const db = new sqlite.DatabaseSync(dbPath);
+    let closed = false;
+    cleanups.push(() => { if (!closed) db.close(); });
+    expect(() => db.exec('PRAGMA journal_mode = WAL;')).toThrow(/file is not a database/i);
+
+    const winFsOps: QuarantineFsOps = {
+      existsSync,
+      copyFileSync,
+      unlinkSync,
+      renameSync: (from, to) => {
+        if (!closed && (from === walPath || from === shmPath)) {
+          throw Object.assign(new Error(`EBUSY: resource busy or locked, rename '${from}'`), { code: 'EBUSY' });
+        }
+        renameSync(from, to);
+      },
+    };
+
+    const { backupPath } = quarantineCorruptSqliteFiles(
+      dbPath,
+      () => {
+        closed = true;
+        db.close();
+      },
+      winFsOps,
+    );
+
+    const suffix = backupPath.slice(`${dbPath}.corrupt.`.length);
+    expect(existsSync(dbPath)).toBe(false);
+    expect(existsSync(walPath)).toBe(false);
+    expect(existsSync(shmPath)).toBe(false);
+    expect(readFileSync(backupPath)).toEqual(garbage);
+    expect(readFileSync(`${walPath}.corrupt.${suffix}`, 'utf8')).toBe('corrupt-win-wal');
+    expect(existsSync(`${shmPath}.corrupt.${suffix}`)).toBe(true);
+    expect(readFileSync(`${shmPath}.corrupt.${suffix}`).length).toBeGreaterThan(0);
+  });
+
+  it('restores unlinked -wal/-shm sidecars from staged snapshots if main DB rename fails after db.close()', async () => {
+    const sqlite = tryLoadNodeSqlite();
+    if (!sqlite) return;
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-collab-win-rollback-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const dbPath = join(dataDir, 'osmat-collab.db');
+    const walPath = `${dbPath}-wal`;
+    const shmPath = `${dbPath}-shm`;
+    const garbage = Buffer.from('not-a-valid-collab-sqlite-database-win-rollback');
+    writeFileSync(dbPath, garbage);
+    writeFileSync(walPath, Buffer.from('rollback-win-wal'));
+    writeFileSync(shmPath, Buffer.from('rollback-win-shm'));
+
+    const db = new sqlite.DatabaseSync(dbPath);
+    let closed = false;
+    cleanups.push(() => { if (!closed) db.close(); });
+    expect(() => db.exec('PRAGMA journal_mode = WAL;')).toThrow(/file is not a database/i);
+
+    const winFsOps: QuarantineFsOps = {
+      existsSync,
+      copyFileSync,
+      unlinkSync,
+      renameSync: (from, to) => {
+        if (!closed && (from === walPath || from === shmPath)) {
+          throw Object.assign(new Error(`EBUSY: locked '${from}'`), { code: 'EBUSY' });
+        }
+        if (from === dbPath) {
+          throw Object.assign(new Error('EPERM: main db locked in stage 2'), { code: 'EPERM' });
+        }
+        renameSync(from, to);
+      },
+    };
+
+    expect(() =>
+      quarantineCorruptSqliteFiles(
+        dbPath,
+        () => {
+          closed = true;
+          db.close();
+        },
+        winFsOps,
+      ),
+    ).toThrow(/EPERM: main db locked in stage 2/);
+
+    expect(readFileSync(dbPath)).toEqual(garbage);
+    expect(readFileSync(walPath, 'utf8')).toBe('rollback-win-wal');
+    expect(existsSync(shmPath)).toBe(true);
+    expect(readFileSync(shmPath).length).toBeGreaterThan(0);
+    expect(readdirSync(dataDir).filter((f) => f.includes('.corrupt.'))).toHaveLength(0);
+  });
+
+  it('cleans up staged sidecar snapshots without losing originals if sidecar survives close and remains locked', () => {
+    const dbPath = '/mock/osmat-collab.db';
+    const walPath = `${dbPath}-wal`;
+    const files = new Map<string, string>([
+      [dbPath, 'corrupt-main'],
+      [walPath, 'pre-close-wal'],
+    ]);
+    let closed = false;
+    let blockStage2Unlink = true;
+
+    const mockFs: QuarantineFsOps = {
+      existsSync: (p) => files.has(p),
+      copyFileSync: (src, dest) => {
+        const data = files.get(src);
+        if (data === undefined) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        files.set(dest, data);
+      },
+      unlinkSync: (p) => {
+        if (blockStage2Unlink && p === walPath) {
+          throw Object.assign(new Error('EPERM: wal still locked after close'), { code: 'EPERM' });
+        }
+        if (!files.delete(p)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+      renameSync: (from, to) => {
+        if (!closed && from === walPath) {
+          throw Object.assign(new Error('EBUSY: wal locked before close'), { code: 'EBUSY' });
+        }
+        const data = files.get(from);
+        if (data === undefined) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        files.delete(from);
+        files.set(to, data);
+      },
+    };
+
+    expect(() =>
+      quarantineCorruptSqliteFiles(dbPath, () => { closed = true; }, mockFs),
+    ).toThrow(/EPERM: wal still locked after close/);
+    expect([...files.keys()].sort()).toEqual([dbPath, walPath].sort());
+    expect(files.get(walPath)).toBe('pre-close-wal');
+
+    // Once the stage-2 lock clears, original sidecar is unlinked and pre-close snapshot is preserved
+    // even if close mutated the live sidecar bytes.
+    closed = false;
+    blockStage2Unlink = false;
+    const { backupPath } = quarantineCorruptSqliteFiles(
+      dbPath,
+      () => {
+        closed = true;
+        files.set(walPath, 'post-close-mutated-wal');
+      },
+      mockFs,
+    );
+    const suffix = backupPath.slice(`${dbPath}.corrupt.`.length);
+    expect(files.has(dbPath)).toBe(false);
+    expect(files.has(walPath)).toBe(false);
+    expect(files.get(`${walPath}.corrupt.${suffix}`)).toBe('pre-close-wal');
+    expect(files.get(backupPath)).toBe('corrupt-main');
   });
 });

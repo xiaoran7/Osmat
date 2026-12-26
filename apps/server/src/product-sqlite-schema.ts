@@ -3,7 +3,7 @@
  * Extracted from `product-sqlite.ts` to keep every module focused and comfortably below line limits.
  * Author: Tanner
  */
-import { chmodSync, closeSync, existsSync, fsyncSync, openSync, renameSync, rmSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, openSync, renameSync, rmSync, unlinkSync, writeSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
@@ -387,12 +387,14 @@ export function isCorruptSqliteError(err: unknown): boolean {
 export interface QuarantineFsOps {
   existsSync: (path: string) => boolean;
   renameSync: (oldPath: string, newPath: string) => void;
+  copyFileSync?: (src: string, dest: string) => void;
+  unlinkSync?: (path: string) => void;
 }
 
 export function quarantineCorruptSqliteFiles(
   dbPath: string,
   onBeforeMainRename?: () => void,
-  fsOps: QuarantineFsOps = { existsSync, renameSync },
+  fsOps: QuarantineFsOps = { existsSync, renameSync, copyFileSync, unlinkSync },
 ): { backupPath: string; quarantinedFiles: string[] } {
   const baseTs = Date.now();
   let suffix = String(baseTs);
@@ -408,7 +410,26 @@ export function quarantineCorruptSqliteFiles(
   const backupPath = `${dbPath}.corrupt.${suffix}`;
   const moved: Array<{ from: string; to: string }> = [];
   const movedSources = new Set<string>();
+  const stagedCopies = new Map<string, string>();
+  const safeUnlink = (targetPath: string): void => {
+    if (!fsOps.unlinkSync) return;
+    try {
+      fsOps.unlinkSync(targetPath);
+    } catch { /* best-effort cleanup */ }
+  };
   const rollbackMoved = (): void => {
+    for (const [from, to] of stagedCopies) {
+      try {
+        if (fsOps.existsSync(to)) {
+          if (!fsOps.existsSync(from)) {
+            fsOps.renameSync(to, from);
+          } else {
+            safeUnlink(to);
+          }
+        }
+      } catch { /* best-effort rollback; preserve original error */ }
+    }
+    stagedCopies.clear();
     for (let i = moved.length - 1; i >= 0; i -= 1) {
       const { from, to } = moved[i]!;
       try {
@@ -421,7 +442,33 @@ export function quarantineCorruptSqliteFiles(
   const moveSidecars = (ignoreBusy: boolean): void => {
     for (const ext of ['-wal', '-shm']) {
       const sidecarPath = `${dbPath}${ext}`;
-      if (movedSources.has(sidecarPath) || !fsOps.existsSync(sidecarPath)) continue;
+      if (movedSources.has(sidecarPath)) continue;
+      const stagedTarget = stagedCopies.get(sidecarPath);
+      if (!fsOps.existsSync(sidecarPath)) {
+        if (stagedTarget && fsOps.existsSync(stagedTarget)) {
+          stagedCopies.delete(sidecarPath);
+          moved.push({ from: sidecarPath, to: stagedTarget });
+          movedSources.add(sidecarPath);
+        }
+        continue;
+      }
+      if (!ignoreBusy && stagedTarget && fsOps.existsSync(stagedTarget)) {
+        // Sidecar survived handle close; remove original while keeping the pre-close snapshot.
+        try {
+          if (fsOps.unlinkSync) {
+            fsOps.unlinkSync(sidecarPath);
+          } else {
+            fsOps.renameSync(sidecarPath, stagedTarget);
+          }
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code !== 'ENOENT') throw err;
+        }
+        stagedCopies.delete(sidecarPath);
+        moved.push({ from: sidecarPath, to: stagedTarget });
+        movedSources.add(sidecarPath);
+        continue;
+      }
       const targetPath = `${sidecarPath}.corrupt.${suffix}`;
       try {
         fsOps.renameSync(sidecarPath, targetPath);
@@ -429,7 +476,25 @@ export function quarantineCorruptSqliteFiles(
         movedSources.add(sidecarPath);
       } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code;
-        if (code === 'ENOENT' || (ignoreBusy && (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES'))) continue;
+        if (code === 'ENOENT') continue;
+        if (ignoreBusy && (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES')) {
+          // On Windows, SQLite holds -wal/-shm without FILE_SHARE_DELETE so renameSync fails
+          // while the handle is open, and db.close() subsequently unlinks both sidecars.
+          // Snapshot-copy before close so the corrupt sidecars are preserved as part of the group.
+          if (fsOps.copyFileSync) {
+            try {
+              fsOps.copyFileSync(sidecarPath, targetPath);
+              stagedCopies.set(sidecarPath, targetPath);
+            } catch (copyErr) {
+              safeUnlink(targetPath);
+              const copyCode = (copyErr as NodeJS.ErrnoException)?.code;
+              if (copyCode !== 'ENOENT' && copyCode !== 'EBUSY' && copyCode !== 'EPERM' && copyCode !== 'EACCES') {
+                throw copyErr;
+              }
+            }
+          }
+          continue;
+        }
         throw err;
       }
     }
