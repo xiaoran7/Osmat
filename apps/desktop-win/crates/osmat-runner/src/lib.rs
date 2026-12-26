@@ -2,6 +2,7 @@
 // Osmat Native Runner Core — Library Surface, In-Process Win32 Telemetry, Live Probe & Doctor Report
 // Upstream protocol attribution: xiaoran7/agenthub (MIT)
 
+mod binary_discovery;
 pub mod config;
 pub mod control_cli;
 pub mod discovery;
