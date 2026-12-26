@@ -2,7 +2,7 @@
  * Shared workstation hardware telemetry lifecycle hook (`useHostTelemetry.ts`).
  * Manages per-call isolated keyed snapshot state, sequence-fenced AbortController
  * cancellation, local vs. remote RPC dispatch, freshness expiration timers, and
- * visibilitychange / online resume auto-refresh across sidebar and modal views.
+ * visibilitychange / online / power-resume auto-refresh across sidebar and modal views.
  * Author: Tanner
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -12,6 +12,7 @@ import {
   fetchRemoteRunnerSystemStatus,
   getTelemetryFreshness,
 } from '../lib/remoteDesktopClient';
+import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT } from '../utils/experienceContinuity';
 
 export interface HostTelemetryMessages {
   runnerNotBound?: string;
@@ -225,20 +226,23 @@ export function useHostTelemetry({
     const win = typeof window !== 'undefined' ? window : null;
     const handleResume = () => {
       if (doc && doc.visibilityState !== 'visible') return;
+      const stale = syncFreshness();
       if (
-        (syncFreshness() || Boolean(errorMsg)) &&
+        (stale || Boolean(errorMsg)) &&
         !loading &&
-        (isLocalHost || (Boolean(fetchRunnerId) && fetchOnline))
+        (isLocalHost || (Boolean(fetchRunnerId) && fetchOnline && isBrowserOnline()))
       ) {
         void loadSnapshot(false);
       }
     };
     doc?.addEventListener?.('visibilitychange', handleResume);
     win?.addEventListener?.('online', handleResume);
+    win?.addEventListener?.(OSMAT_POWER_RESUMED_EVENT, handleResume);
     return () => {
       if (timer !== undefined) window.clearTimeout(timer);
       doc?.removeEventListener?.('visibilitychange', handleResume);
       win?.removeEventListener?.('online', handleResume);
+      win?.removeEventListener?.(OSMAT_POWER_RESUMED_EVENT, handleResume);
     };
   }, [
     activeReceivedAtMs,

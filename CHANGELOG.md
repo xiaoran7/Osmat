@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复主机硬件遥测（`apps/web/src/state/useHostTelemetry.ts`）在设备休眠唤醒后忽略 `OSMAT_POWER_RESUMED_EVENT` 导致已打开视图长期滞留陈旧快照的问题：在新鲜度副作用中订阅并在清理时移除 `OSMAT_POWER_RESUMED_EVENT`，可见唤醒时始终执行 `syncFreshness()` 并将远端刷新门控于 `isBrowserOnline()`，保持隐藏/关闭零请求、`seqRef` + `AbortController` 陈旧响应拒绝与失败时诚实可空指标语义，补充行为回归测试 `apps/web/test/use-host-telemetry.test.ts`。
 - 修复 `deploy/platform-web.Dockerfile` 默认绑定回环地址（`WEB_HOST=127.0.0.1`）导致标准 Docker 桥接网络端口映射不可达及 `ENVSUBST_FILTER` 变量名未被官方 `nginx:1.29-alpine` 入口脚本识别的问题：改为 `ENV NGINX_ENVSUBST_FILTER=^(GATEWAY_|WEB_)` 与 `ENV WEB_HOST=0.0.0.0`（保留 `127.0.0.1` 回环健康检查与运行时 `-e WEB_HOST=...` 覆盖能力），并新增契约测试 `apps/web/test/platform-web-dockerfile-contract.test.ts`。
 - 修复欢迎页首条消息在 `createProductSession` 请求在途期间切换至已有会话后，新建会话返回无条件抢占焦点并中止目标会话历史加载的问题（`apps/web/src/state/productRunActions.ts`）：保留新会话加入会话列表并在后台继续运行，仅在 `activeSessionIdRef.current === initialSid` 时调用 `setActiveSessionId(sid)`，并将 `setActivePageState('chat')` 收窄至 `!targetSessionId && activeSessionIdRef.current === sid`，补充回归测试 `apps/web/test/create-session-focus-guard.test.ts`。
 - 修复 `mergeHistoryWithLiveEvents`（`apps/web/src/state/agentHubHistory.ts`）将非唯一哨兵游标 `cursor === 0` 写入 `preservedCursors` 导致误剔除本地直连/迁移会话中所有 `cursor === 0` 实时事件、放行陈旧 HTTP 快照覆盖新回复的问题：仅将严格正游标（`cursor > 0`）写入 `preservedCursors`，对非正游标尾部事件按对象引用精确匹配（保留精确引用不误拒、同时保留其他未持久化 `cursor === 0` 实时内容供 `missingStreamContent` 校验），补充回归测试 `apps/web/test/preserved-cursors-zero-guard.test.ts`。
