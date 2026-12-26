@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `deploy/platform-web.Dockerfile` 默认绑定回环地址（`WEB_HOST=127.0.0.1`）导致标准 Docker 桥接网络端口映射不可达及 `ENVSUBST_FILTER` 变量名未被官方 `nginx:1.29-alpine` 入口脚本识别的问题：改为 `ENV NGINX_ENVSUBST_FILTER=^(GATEWAY_|WEB_)` 与 `ENV WEB_HOST=0.0.0.0`（保留 `127.0.0.1` 回环健康检查与运行时 `-e WEB_HOST=...` 覆盖能力），并新增契约测试 `apps/web/test/platform-web-dockerfile-contract.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
