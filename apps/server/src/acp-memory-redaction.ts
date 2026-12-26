@@ -51,7 +51,7 @@ function resolveDefaultMemoryName(toolName: string | undefined): string {
     : 'MEMORY.md';
 }
 
-function normalizeKnownMemoryTarget(raw: unknown): 'MEMORY.md' | 'USER.md' | undefined {
+export function normalizeKnownMemoryTarget(raw: unknown): 'MEMORY.md' | 'USER.md' | undefined {
   if (typeof raw !== 'string') return undefined;
   const lower = raw.trim().toLowerCase();
   if (lower === 'memory.md' || lower === 'memory') return 'MEMORY.md';
@@ -332,75 +332,6 @@ export function redactMemoryToolInput(
     return input;
   }
   return buildRedactedMemoryEnvelope(toolName, memRec ?? topRec ?? undefined);
-}
-
-export interface AcpToolOutputStreamRedactor {
-  processDelta(toolCallId: string, toolName: string | undefined, delta: string): string | null;
-  formatToolEnd(toolCallId: string, toolName: string | undefined, outputPreview: string | undefined): string;
-  finishToolCall(toolCallId: string): void;
-  clear(): void;
-}
-
-const DEFAULT_STREAM_TAIL_BUFFER_CHARS = 64;
-
-/**
- * Per-run stateful redactor for `tool_output_delta` streams. Tracks which `toolCallId`s have
- * already triggered redaction and keeps a bounded sliding tail buffer per active `toolCallId`
- * so markers split across chunk boundaries are caught and subsequent raw chunks are suppressed.
- */
-export function createAcpToolOutputStreamRedactor(
-  tailBufferChars = DEFAULT_STREAM_TAIL_BUFFER_CHARS,
-): AcpToolOutputStreamRedactor {
-  const tailLimit = Math.max(16, Math.floor(tailBufferChars));
-  const redactedToolCalls = new Set<string>();
-  const tailBuffers = new Map<string, string>();
-
-  const finishToolCall = (toolCallId: string): void => {
-    redactedToolCalls.delete(toolCallId);
-    tailBuffers.delete(toolCallId);
-  };
-
-  return {
-    processDelta(toolCallId, toolName, delta) {
-      if (isMemoryToolName(toolName) || redactedToolCalls.has(toolCallId)) {
-        return null;
-      }
-      const prevTail = tailBuffers.get(toolCallId) ?? '';
-      const defaultName = resolveDefaultMemoryName(toolName);
-      const { topRecord, memoryRecord } = findMemoryBearingRecordFromRaw(delta, defaultName);
-      if (topRecord && isRedactedEnvelopeRecord(topRecord, defaultName)) {
-        redactedToolCalls.add(toolCallId);
-        tailBuffers.delete(toolCallId);
-        return JSON.stringify(rebuildTrustedRedactedEnvelope(topRecord, defaultName));
-      }
-      if (memoryRecord) {
-        redactedToolCalls.add(toolCallId);
-        tailBuffers.delete(toolCallId);
-        return JSON.stringify(buildRedactedMemoryEnvelope(toolName, delta));
-      }
-      const combined = prevTail ? prevTail + delta : delta;
-      if (prevTail && findMemoryBearingRecordFromRaw(combined, defaultName).memoryRecord !== null) {
-        redactedToolCalls.add(toolCallId);
-        tailBuffers.delete(toolCallId);
-        return JSON.stringify(buildRedactedMemoryEnvelope(toolName, combined));
-      }
-      tailBuffers.set(toolCallId, combined.slice(-tailLimit));
-      return delta;
-    },
-    formatToolEnd(toolCallId, toolName, outputPreview) {
-      const wasRedacted = redactedToolCalls.has(toolCallId);
-      finishToolCall(toolCallId);
-      if (wasRedacted) {
-        return JSON.stringify(buildRedactedMemoryEnvelope(toolName, outputPreview));
-      }
-      return formatToolContentForAcp(toolName, outputPreview);
-    },
-    finishToolCall,
-    clear() {
-      redactedToolCalls.clear();
-      tailBuffers.clear();
-    },
-  };
 }
 
 /**

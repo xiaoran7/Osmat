@@ -13,12 +13,12 @@ import { DeclarativeMemoryStore, dispatchExtendedProductionTool } from '@osmat/h
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import {
   buildAcpBridgeRedactionSnippet,
-  createAcpToolOutputStreamRedactor,
   formatToolContentForAcp,
   isMemoryBearingPayload,
   redactMemoryToolInput,
 } from '../src/acp-memory-redaction.js';
 import { OsmatAcpServer } from '../src/acp-server.js';
+import { createAcpLoopStreamGuard } from '../src/acp-stream-guard.js';
 import { bootstrapScopedAgentContext } from '../src/context-bootstrap.js';
 import { disposeLocalMcpPool } from '../src/mcp-client.js';
 import { WorktreeSlotManager } from '../src/worktree-slot-manager.js';
@@ -569,45 +569,76 @@ describe('ACP redaction, disk memory reload, and worktree refresh hardening', ()
     expect(redactMemoryToolInput('status_probe', benignInput)).toEqual(benignInput);
   });
 
-  it('tracks per-toolCallId stream redaction with sliding tail buffer, suppresses continuation chunks, and cleans up on tool_end/clear', async () => {
-    const redactor = createAcpToolOutputStreamRedactor(64);
+  it('guards per-toolCallId lowercase/alias/cross-chunk streams via acp-stream-guard, suppresses continuations, redacts tool_end previews, and cleans up', async () => {
+    const emitted: Array<{ kind: string; extra: Record<string, unknown> }> = [];
+    const guard = createAcpLoopStreamGuard((kind, extra) => emitted.push({ kind, extra }));
+    const deltaTexts = (id: string) =>
+      emitted
+        .filter((e) => e.kind === 'tool_call_update' && e.extra.toolCallId === id && Array.isArray(e.extra.content))
+        .map((e) => ((e.extra.content as Array<{ content?: { text?: string } }>)[0]?.content?.text) ?? '');
+    const endRaw = (id: string) => {
+      const found = [...emitted].reverse().find((e) => e.kind === 'tool_call_update' && e.extra.toolCallId === id && e.extra.rawOutput !== undefined);
+      return String(found?.extra.rawOutput ?? '');
+    };
+    const emitDelta = (toolCallId: string, delta: string) =>
+      guard.onLoopEvent({ type: 'tool_output_delta', sessionId: 's1', turn: 1, toolCallId, toolName: 'exec_shell', stream: 'stdout', delta });
+    const emitEnd = (toolCallId: string, outputPreview: string) =>
+      guard.onLoopEvent({ type: 'tool_end', sessionId: 's1', turn: 1, toolCallId, toolName: 'exec_shell', status: 'completed', isError: false, outputPreview, durationMs: 5 });
 
-    // 1. Chunk 1 triggers redaction -> single placeholder emitted, chunk 2..3 suppressed
-    const c1 = redactor.processDelta('tc-1', 'exec_shell', '{"target":"memory.md","entries":["SECRET_PART_1');
-    expect(c1).not.toBeNull();
-    expect(c1).not.toContain('SECRET_PART_1');
-    expect(JSON.parse(c1!) as Record<string, unknown>).toMatchObject({ redacted: true, name: 'MEMORY.md', view: 'GET /v1/memory' });
-    expect(redactor.processDelta('tc-1', 'exec_shell', '_SECRET_PART_2"]}')).toBeNull();
-    expect(redactor.processDelta('tc-1', 'exec_shell', 'TRAILING_SECRET_3')).toBeNull();
+    // 1. Lowercase target in chunk 1 -> single placeholder emitted, continuation chunks suppressed, plain tool_end preview redacted with MEMORY.md
+    emitDelta('tc-1', '{"target":"memory.md","entries":["SECRET_PART_1');
+    emitDelta('tc-1', '_SECRET_PART_2"]}');
+    emitDelta('tc-1', 'TRAILING_SECRET_3');
+    emitEnd('tc-1', 'tail without marker');
+    expect(deltaTexts('tc-1')).toHaveLength(1);
+    expect(JSON.parse(deltaTexts('tc-1')[0]!) as Record<string, unknown>).toMatchObject({ redacted: true, name: 'MEMORY.md', view: 'GET /v1/memory' });
+    expect(JSON.parse(endRaw('tc-1')) as Record<string, unknown>).toMatchObject({ redacted: true, name: 'MEMORY.md', view: 'GET /v1/memory' });
 
     // Another toolCallId in the same run stays unaffected
-    expect(redactor.processDelta('tc-benign', 'exec_shell', 'hello benign')).toBe('hello benign');
+    emitDelta('tc-benign', 'hello benign');
+    emitEnd('tc-benign', 'hello benign');
+    expect(deltaTexts('tc-benign')).toEqual(['hello benign']);
+    expect(endRaw('tc-benign')).toBe('hello benign');
 
-    // 2. Marker split across chunk boundary ({"tar + get":"user.md","entries":["BOUNDARY_SECRET"]})
-    expect(redactor.processDelta('tc-split', 'exec_shell', '{"tar')).toBe('{"tar');
-    const splitHit = redactor.processDelta('tc-split', 'exec_shell', 'get":"user.md","entries":["BOUNDARY_SECRET"]}');
-    expect(splitHit).not.toBeNull();
-    expect(splitHit).not.toContain('BOUNDARY_SECRET');
-    expect(JSON.parse(splitHit!) as Record<string, unknown>).toMatchObject({ redacted: true, name: 'USER.md', view: 'GET /v1/memory' });
-    expect(redactor.processDelta('tc-split', 'exec_shell', 'AFTER_SPLIT_SECRET')).toBeNull();
+    // 2. Lowercase marker split across chunk boundary ({"tar + get":"user.md",...)
+    emitDelta('tc-split', '{"tar');
+    emitDelta('tc-split', 'get":"user.md","entries":["BOUNDARY_SECRET"]}');
+    emitDelta('tc-split', 'AFTER_SPLIT_SECRET');
+    emitEnd('tc-split', 'plain trailing preview');
+    expect(deltaTexts('tc-split')).toHaveLength(2);
+    expect(deltaTexts('tc-split')[0]).toBe('{"tar');
+    expect(JSON.parse(deltaTexts('tc-split')[1]!) as Record<string, unknown>).toMatchObject({ redacted: true, name: 'USER.md', view: 'GET /v1/memory' });
+    expect(JSON.parse(endRaw('tc-split')) as Record<string, unknown>).toMatchObject({ redacted: true, name: 'USER.md', view: 'GET /v1/memory' });
 
-    // 3. Bare alias split across chunks ({"target":"user", + "entries":["ALIAS_SPLIT_SECRET"]})
-    expect(redactor.processDelta('tc-alias', 'exec_shell', '{"target":"user",')).toBe('{"target":"user",');
-    const aliasHit = redactor.processDelta('tc-alias', 'exec_shell', '"entries":["ALIAS_SPLIT_SECRET"]}');
-    expect(aliasHit).not.toBeNull();
-    expect(aliasHit).not.toContain('ALIAS_SPLIT_SECRET');
-    expect(JSON.parse(aliasHit!) as Record<string, unknown>).toMatchObject({ redacted: true, name: 'USER.md', view: 'GET /v1/memory' });
-    expect(redactor.processDelta('tc-alias', 'exec_shell', 'EXTRA_ALIAS_SECRET')).toBeNull();
+    // 3. Bare alias split across chunks ({"target":"user", + "entries":[...]) preserves USER.md on both delta and plain tool_end preview
+    emitDelta('tc-alias', '{"target":"user",');
+    emitDelta('tc-alias', '"entries":["ALIAS_SPLIT_SECRET"]}');
+    emitDelta('tc-alias', 'EXTRA_ALIAS_SECRET');
+    emitEnd('tc-alias', 'plain alias end preview');
+    expect(deltaTexts('tc-alias')).toHaveLength(2);
+    expect(deltaTexts('tc-alias')[0]).toBe('{"target":"user",');
+    expect(JSON.parse(deltaTexts('tc-alias')[1]!) as Record<string, unknown>).toMatchObject({ redacted: true, name: 'USER.md', view: 'GET /v1/memory' });
+    expect(JSON.parse(endRaw('tc-alias')) as Record<string, unknown>).toMatchObject({ redacted: true, name: 'USER.md', view: 'GET /v1/memory' });
 
-    // 4. formatToolEnd clears per-toolCallId state (and forces redaction if stream already triggered)
-    const endOut = redactor.formatToolEnd('tc-1', 'exec_shell', 'tail without marker');
-    expect(JSON.parse(endOut) as Record<string, unknown>).toMatchObject({ redacted: true, view: 'GET /v1/memory' });
-    // Reusing the same toolCallId after tool_end starts fresh
-    expect(redactor.processDelta('tc-1', 'exec_shell', 'fresh benign after tool_end')).toBe('fresh benign after tool_end');
+    // 4. Bare alias in tool_start input taints stream and preserves USER.md on plain tool_end preview
+    guard.onLoopEvent({ type: 'tool_start', sessionId: 's1', turn: 1, toolCallId: 'tc-input', toolName: 'probe_tool', input: { target: 'user', content: 'INPUT_ALIAS_SECRET' } });
+    emitDelta('tc-input', 'RAW_DELTA_AFTER_ALIAS_INPUT');
+    emitEnd('tc-input', 'plain output after alias input');
+    expect(deltaTexts('tc-input')).toHaveLength(0);
+    expect(JSON.parse(endRaw('tc-input')) as Record<string, unknown>).toMatchObject({ redacted: true, name: 'USER.md', view: 'GET /v1/memory' });
 
-    // 5. clear() resets state on run abort/error
-    redactor.clear();
-    expect(redactor.processDelta('tc-split', 'exec_shell', 'fresh benign after clear')).toBe('fresh benign after clear');
+    const serialized = JSON.stringify(emitted);
+    for (const leaked of ['SECRET_PART_1', 'SECRET_PART_2', 'TRAILING_SECRET_3', 'BOUNDARY_SECRET', 'AFTER_SPLIT_SECRET', 'ALIAS_SPLIT_SECRET', 'EXTRA_ALIAS_SECRET', 'INPUT_ALIAS_SECRET', 'RAW_DELTA_AFTER_ALIAS_INPUT']) {
+      expect(serialized).not.toContain(leaked);
+    }
+
+    // 5. Reusing a toolCallId after tool_end starts fresh, and clear() resets unfinished calls
+    emitDelta('tc-1', 'fresh benign after tool_end');
+    expect(deltaTexts('tc-1').at(-1)).toBe('fresh benign after tool_end');
+    emitDelta('tc-abort', '{"target":"memory.md","entries":["ABORT_SECRET');
+    guard.clear();
+    emitDelta('tc-abort', 'fresh benign after clear');
+    expect(deltaTexts('tc-abort').at(-1)).toBe('fresh benign after clear');
 
     // 6. End-to-end OsmatAcpServer multi-chunk split tool_output_delta stream
     const homeDir = makeTempDir('osmat-stream-home-');
@@ -644,14 +675,21 @@ describe('ACP redaction, disk memory reload, and worktree refresh hardening', ()
     const joined = promptLines.join('\n');
     expect(joined).not.toContain(secretA);
     expect(joined).not.toContain(secretB);
-    const deltaUpdates = promptLines
+    const toolUpdates = promptLines
       .map((line) => JSON.parse(line) as { method?: string; params?: { update?: Record<string, unknown> } })
       .filter((msg) => msg.method === 'session/update' && msg.params?.update?.sessionUpdate === 'tool_call_update')
       .map((msg) => msg.params!.update!)
-      .filter((u) => u.toolCallId === 'tc-multi-chunk' && u.status === 'in_progress' && Array.isArray(u.content));
+      .filter((u) => u.toolCallId === 'tc-multi-chunk');
+    const deltaUpdates = toolUpdates.filter((u) => u.status === 'in_progress' && Array.isArray(u.content));
     expect(deltaUpdates.length).toBe(1);
     const placeholderText = ((deltaUpdates[0]!.content as Array<{ content?: { text?: string } }>)[0]?.content?.text) ?? '';
     expect(JSON.parse(placeholderText) as Record<string, unknown>).toMatchObject({
+      redacted: true,
+      name: 'MEMORY.md',
+      view: 'GET /v1/memory',
+    });
+    const completedUpdate = toolUpdates.find((u) => u.status === 'completed');
+    expect(JSON.parse(String(completedUpdate?.rawOutput ?? '{}')) as Record<string, unknown>).toMatchObject({
       redacted: true,
       name: 'MEMORY.md',
       view: 'GET /v1/memory',

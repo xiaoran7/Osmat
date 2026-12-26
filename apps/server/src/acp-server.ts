@@ -526,10 +526,6 @@ export class OsmatAcpServer {
     }
     const streamGuard = createAcpLoopStreamGuard(pushUpdate);
     let release: (() => void) | undefined;
-    const isCancelled = (): boolean =>
-      session.cancelled ||
-      abort.signal.aborted ||
-      (this.cancelGenerations.get(session.sessionId) ?? 0) !== expectedCancelGen;
     try {
       const requestedSlotId = typeof params.slotId === 'string' && params.slotId.trim() ? params.slotId.trim() : undefined;
       const requestedCollabMode = parseDispatchMode(params.collabMode);
@@ -642,7 +638,10 @@ export class OsmatAcpServer {
 
       const { currentTurn, pendingTurnText, pendingTurnThinking } = streamGuard.getTurnProgress();
 
-      const wasCancelled = isCancelled();
+      const wasCancelled =
+        session.cancelled ||
+        abort.signal.aborted ||
+        (this.cancelGenerations.get(session.sessionId) ?? 0) !== expectedCancelGen;
       if (loopRes.entries.length > priorCount) {
         session.entries = loopRes.entries;
       }
@@ -728,7 +727,11 @@ export class OsmatAcpServer {
       );
       return out;
     } catch (err) {
-      if (isCancelled()) {
+      const wasCancelled =
+        session.cancelled ||
+        abort.signal.aborted ||
+        (this.cancelGenerations.get(session.sessionId) ?? 0) !== expectedCancelGen;
+      if (wasCancelled) {
         emit(formatRpcResult(reqId, { stopReason: 'cancelled', sessionId: session.sessionId }));
       } else {
         emit(formatRpcError(reqId, -32603, err instanceof Error ? err.message : String(err)));
