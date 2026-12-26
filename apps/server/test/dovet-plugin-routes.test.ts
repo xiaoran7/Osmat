@@ -693,11 +693,11 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
           data: JSON.stringify({ event: 'receive', data: { id: 202, room: 'default', type: 'text', content: 'live-payload' } }),
         }),
       );
-      await flushIo();
+      // Fake timers drive WebSocket reconnects, but the HTTP response still arrives over real TCP.
+      await vi.waitFor(() => expect(stream2.chunks.join('')).toContain('live-payload'), { interval: 10, timeout: 2_000 });
 
       const afterLive = stream2.chunks.join('');
       expect(afterLive).toContain('"type":"connected","mode":"ws"');
-      expect(afterLive).toContain('live-payload');
       expect(afterLive).not.toContain('stale-payload');
       expect(afterLive).not.toContain('Dovet 实时通道鉴权失败');
       stream2.destroy();
