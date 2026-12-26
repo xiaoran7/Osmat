@@ -84,7 +84,7 @@ export function makeRunner(overrides: Partial<RemoteRunnerInfo> = {}): RemoteRun
       'ws-Agent-Nexus-c3fb77078ae87450': 'D: Demospace/Project/Agent-Nexus',
       'ws-AgentHub-QA-20261202-a432d5c895bccc4c': '~/Desktop/AgentHub-QA-20261202',
       'ws-AgentHub-QA-20261202_-21f6b74536abcdef': '~/Desktop/AgentHub-QA-20261202',
-      'ws-TempDir-1122334455': 'C:/Users/tanner/AppData/Local/Temp/qa-run',
+      'ws-TempDir-1122334455': 'C:/Users/demo/AppData/Local/Temp/qa-run',
     },
     candidates: [
       {
