@@ -97,6 +97,7 @@ vi.mock('../src/state/archivedSessionsStore', async (importOriginal) => {
 import { OsmatRemoteSidebar } from '../src/components/OsmatRemoteSidebar';
 import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
 import { SidebarSessionRow } from '../src/components/SidebarSessionRow';
+import { SidebarVirtualList } from '../src/components/SidebarVirtualList';
 import { LOCAL_DEVICE, resolveDeviceFilter } from '../src/lib/conversationList';
 import type { RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
@@ -573,7 +574,13 @@ describe('SidebarAgentHubPanel endpoint key & scope state reset', () => {
     const tree = PanelFn({ store, agentHub: hubA, isMobile: false });
     flushEffects(h);
 
-    const row = findElementByType(tree, SidebarSessionRow);
+    let row = findElementByType(tree, SidebarSessionRow);
+    if (!row) {
+      const vl = findElementByType(tree, SidebarVirtualList);
+      expect(vl).not.toBeNull();
+      const vlProps = vl!.props as { items: unknown[]; renderItem: (item: unknown) => ReactNode };
+      row = findElementByType(vlProps.renderItem(vlProps.items[0]), SidebarSessionRow);
+    }
     expect(row).not.toBeNull();
     const props = row!.props as { item: unknown; onWarm: (item: unknown, immediate?: boolean) => void };
     props.onWarm(props.item, false);

@@ -5,6 +5,7 @@ import type {
   HarnessDecision,
   LiveAgentLoopOptions,
   PermissionPolicy,
+  RunStreamSseEvent,
   SessionTreeEntry,
   SkillsRegistryPort,
   TodoChecklistItem,
@@ -515,4 +516,36 @@ export function recordAssistantTurn(params: {
     ...optionalFields,
   });
   return assistantEntry;
+}
+
+export function buildToolEndSseEvent(params: {
+  sessionId: string;
+  turn: number;
+  call: WireToolCall;
+  status: 'completed' | 'blocked' | 'failed';
+  isError: boolean;
+  content: string;
+  startedMs: number;
+  recoverable?: boolean;
+  meta?: { entryId: string; tokenEstimate?: number };
+}): Extract<RunStreamSseEvent, { type: 'tool_end' }> {
+  const { sessionId, turn, call, status, isError, content, startedMs, recoverable, meta } = params;
+  return {
+    type: 'tool_end',
+    sessionId,
+    turn,
+    ...(meta
+      ? {
+          entryId: meta.entryId,
+          ...(typeof meta.tokenEstimate === 'number' ? { tokenEstimate: meta.tokenEstimate } : {}),
+        }
+      : {}),
+    toolCallId: call.id,
+    toolName: call.name,
+    status,
+    isError,
+    ...(recoverable !== undefined ? { recoverable } : {}),
+    outputPreview: content.slice(0, 600),
+    durationMs: Math.max(0, Date.now() - startedMs),
+  };
 }

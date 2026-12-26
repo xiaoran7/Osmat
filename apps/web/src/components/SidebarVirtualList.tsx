@@ -1,8 +1,8 @@
 /**
  * Zero-dependency windowed list wrapper for `SidebarAgentHubPanel` (`SidebarVirtualList.tsx`).
- * Renders all rows directly below the windowing threshold (48 items) and switches to
- * top/bottom flow spacers with `ResizeObserver` row height caching when expanded beyond
- * the threshold, keeping focus, hover, subagent expansion, and batch selection intact.
+ * Always wraps rows in uniform keyed `div.ah-sb-virtual-row` containers across all item counts
+ * and activates top/bottom flow spacers with `ResizeObserver` row height caching beyond the
+ * threshold (48 items), keeping focus, menus, rename state, subagent expansion, and batch selection intact.
  * Author: Tanner
  */
 import { useCallback, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
@@ -40,7 +40,6 @@ export function SidebarVirtualList<T>({
   );
 
   const {
-    windowed,
     startIndex,
     endIndex,
     pinnedBeforeIndex,
@@ -81,14 +80,6 @@ export function SidebarVirtualList<T>({
     if (typeof Node !== 'undefined' && relatedTarget instanceof Node && currentTarget.contains(relatedTarget)) return;
     setFocusedKey((prev) => (prev === key ? null : prev));
   }, []);
-
-  if (!windowed) {
-    return (
-      <>
-        {items.map((item, idx) => renderItem(item, itemKeys[idx]!))}
-      </>
-    );
-  }
 
   const renderVirtualRow = (item: T, key: string) => (
     <div

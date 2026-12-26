@@ -4,6 +4,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import java.io.IOException
 import java.util.UUID
 
 /**
@@ -57,6 +58,17 @@ sealed interface BranchSessionResult {
 
     data class AlreadyExists(val sessionId: String) : BranchSessionResult
 }
+
+/**
+ * Thrown when a session write cannot be retained because pinned sessions already fill
+ * [SessionStoreSupport.MAX_SESSIONS].
+ *
+ * Author: Tanner
+ */
+class SessionCapacityExceededException(
+    val maxSessions: Int = SessionStoreSupport.MAX_SESSIONS,
+    message: String = "Pinned sessions have reached the limit ($maxSessions). Unpin a session first.",
+) : IOException(message)
 
 /**
  * Pure branching ID resolution and conflict validation helpers extracted from [SessionStoreSupport]

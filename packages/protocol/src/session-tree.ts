@@ -66,10 +66,16 @@ export function projectActiveBranchEntries(
   chain.reverse();
 
   const head = chain[0];
-  if (head && !hasNonEmptyParentId(head) && head.kind !== 'user') {
+  if (head && !hasNonEmptyParentId(head)) {
     const headIdx = entries.findIndex((e) => e.id === head.id);
-    if (headIdx > 0 && entries.slice(0, headIdx).every((e) => !hasNonEmptyParentId(e))) {
-      return [...entries.slice(0, headIdx), ...chain];
+    if (headIdx > 0) {
+      const prefix = entries.slice(0, headIdx);
+      const isFlatPrefix =
+        prefix.every((e) => !hasNonEmptyParentId(e)) &&
+        (head.kind !== 'user' || prefix.some((e) => e.kind !== 'user'));
+      if (isFlatPrefix) {
+        return [...prefix, ...chain];
+      }
     }
   }
   return chain;

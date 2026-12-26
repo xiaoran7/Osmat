@@ -484,24 +484,17 @@ pub fn verify_floor_job_kernel_reap() -> FloorJobVerificationResult {
     }
 }
 
-pub fn exec_jailed_command(
-    program: &str,
-    args: &[String],
-    cwd: Option<&Path>,
+pub fn exec_jailed_prepared_command(
+    cmd: &mut Command,
     timeout_ms: u64,
 ) -> Result<JailedCommandResult, String> {
     let started = Instant::now();
     let cage = FloorJobCage::new()?;
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
 
-    let mut child = cage.spawn_command(&mut cmd)?;
+    let mut child = cage.spawn_command(cmd)?;
     let spawned_pid = child.id();
 
     const MAX_PIPE_BYTES: usize = 2 * 1024 * 1024;
@@ -526,11 +519,19 @@ pub fn exec_jailed_command(
     } else {
         match child.wait() {
             Ok(status) => status.code().unwrap_or(-1),
-            Err(e) => return Err(format!("child.wait failed: {e}")),
+            Err(e) => {
+                let _ = cage.terminate(1);
+                drop(child);
+                drop(cage);
+                return Err(format!("child.wait failed: {e}"));
+            }
         }
     };
 
     tracked.track_pids(&cage.active_pids());
+    if exit_code != 0 && !timed_out {
+        let _ = cage.terminate(1);
+    }
 
     drop(child);
     drop(cage);
@@ -553,6 +554,20 @@ pub fn exec_jailed_command(
         stdout,
         stderr,
     })
+}
+
+pub fn exec_jailed_command(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    timeout_ms: u64,
+) -> Result<JailedCommandResult, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    exec_jailed_prepared_command(&mut cmd, timeout_ms)
 }
 
 #[cfg(test)]
@@ -725,5 +740,17 @@ mod tests {
             _ => unreachable!(),
         })
         .is_err());
+    }
+
+    #[test]
+    fn exec_jailed_prepared_command_applies_env_and_reaps_timeout() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/d", "/c", "echo %OSMAT_JAIL_TEST_VAR%"])
+            .env("OSMAT_JAIL_TEST_VAR", "jailed-ok");
+        let res = exec_jailed_prepared_command(&mut cmd, 5_000)
+            .expect("prepared command should execute inside FloorJobCage");
+        assert!(res.ok, "expected ok=true, got {res:?}");
+        assert_eq!(res.stdout.trim(), "jailed-ok");
+        assert_eq!(res.surviving_processes_after_close, 0);
     }
 }

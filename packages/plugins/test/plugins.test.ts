@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_DIY_PROFILE,
   classifyMagpieModel,
+  cloneDiyProfile,
   getBuiltinModelCatalog,
   getDefaultPluginManifests,
   getUnconnectedAgentHubFleet,
   parseAndPruneDiyJsonc,
   stripJsoncToCleanJson,
+  validateAndPruneDiyProfile,
 } from '../src/index.js';
 
 describe('@osmat/plugins', () => {
@@ -521,5 +523,81 @@ describe('@osmat/plugins', () => {
     expect(vllmTextOnly.modalitiesUnknown).toBeUndefined();
     expect(vllmTextOnly.reasoning).toBe(true);
     expect(vllmTextOnly.supportedEfforts).toEqual([]);
+  });
+
+  it('guards cloneDiyProfile against non-array collections and non-object tierOverrides', () => {
+    const malformed = {
+      ...DEFAULT_DIY_PROFILE,
+      forcedGuards: 'not-an-array',
+      enabledPlugins: null,
+      tierOverrides: ['not-an-object'],
+    } as unknown as typeof DEFAULT_DIY_PROFILE;
+
+    const cloned = cloneDiyProfile(malformed);
+    expect(cloned.forcedGuards).toEqual(DEFAULT_DIY_PROFILE.forcedGuards);
+    expect(cloned.enabledPlugins).toEqual(DEFAULT_DIY_PROFILE.enabledPlugins);
+    expect(cloned.tierOverrides).toEqual(DEFAULT_DIY_PROFILE.tierOverrides);
+
+    const validated = validateAndPruneDiyProfile(malformed);
+    expect(validated.profile.forcedGuards).toEqual(DEFAULT_DIY_PROFILE.forcedGuards);
+    expect(validated.diagnostics.map((d) => d.path)).toEqual(
+      expect.arrayContaining(['forcedGuards', 'enabledPlugins', 'tierOverrides']),
+    );
+  });
+
+  it('terminates // line comments on CR-only line endings while preserving // inside string literals', () => {
+    const crOnlyJsonc = [
+      '{',
+      '  // classic Mac CR-only comment',
+      '  "profileName": "CR Safe",',
+      '  "selfHostedSiteUrl": "https://hub.example.com//keep-slashes", // inline comment',
+      '  "forcedGuards": [',
+      '    "truncated-tool-reject", // trailing comma comment',
+      '  ],',
+      '}',
+    ].join('\r');
+
+    const cleaned = stripJsoncToCleanJson(crOnlyJsonc);
+    const parsed = JSON.parse(cleaned) as {
+      profileName: string;
+      selfHostedSiteUrl: string;
+      forcedGuards: string[];
+    };
+    expect(parsed.profileName).toBe('CR Safe');
+    expect(parsed.selfHostedSiteUrl).toBe('https://hub.example.com//keep-slashes');
+    expect(parsed.forcedGuards).toEqual(['truncated-tool-reject']);
+
+    const { profile, diagnostics } = parseAndPruneDiyJsonc(crOnlyJsonc);
+    expect(diagnostics).toEqual([]);
+    expect(profile.profileName).toBe('CR Safe');
+    expect(profile.selfHostedSiteUrl).toBe('https://hub.example.com//keep-slashes');
+    expect(profile.forcedGuards).toEqual(['truncated-tool-reject']);
+  });
+
+  it('rejects ASCII control characters in profileName and liveApiKey while allowing multiline customSystemPreamble', () => {
+    const raw = JSON.stringify({
+      profileName: 'Bad\r\nName',
+      liveApiKey: 'sk-test\r\nX-Header: injected',
+      customSystemPreamble: 'Line 1\nLine 2\r\n\tIndented',
+    });
+
+    const { profile, diagnostics } = parseAndPruneDiyJsonc(raw);
+    expect(profile.profileName).toBe(DEFAULT_DIY_PROFILE.profileName);
+    expect(profile.liveApiKey).toBe(DEFAULT_DIY_PROFILE.liveApiKey);
+    expect(profile.customSystemPreamble).toBe('Line 1\nLine 2\r\n\tIndented');
+    expect(diagnostics).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: 'profileName', action: 'pruned_invalid_leaf' }),
+        expect.objectContaining({ path: 'liveApiKey', action: 'pruned_invalid_leaf' }),
+      ]),
+    );
+
+    const nulAndDel = parseAndPruneDiyJsonc(JSON.stringify({
+      profileName: 'Has\u0000Nul',
+      liveApiKey: 'Has\u007FDel',
+    }));
+    expect(nulAndDel.profile.profileName).toBe(DEFAULT_DIY_PROFILE.profileName);
+    expect(nulAndDel.profile.liveApiKey).toBe(DEFAULT_DIY_PROFILE.liveApiKey);
+    expect(nulAndDel.diagnostics.map((d) => d.path)).toEqual(['profileName', 'liveApiKey']);
   });
 });

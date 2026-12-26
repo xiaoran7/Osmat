@@ -49,6 +49,7 @@ export interface DesktopLegacyMigrationOutcome {
   ok: boolean;
   migratedFiles: string[];
   skippedFiles: string[];
+  errors?: string[];
   targetDir: string;
   status: DesktopOsmatRunnerStatus;
   message: string;

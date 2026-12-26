@@ -9,10 +9,12 @@ mod floor_job_pipe;
 mod l2_safety_gate;
 pub mod safety_gate;
 pub mod system_telemetry;
+mod system_telemetry_helpers;
 pub mod uia_and_capture;
 mod uia_pid_gate;
 pub mod uia_selector;
 mod uia_session;
+mod uia_walk;
 pub mod window_capture;
 
 pub use actuation::{
@@ -21,8 +23,8 @@ pub use actuation::{
     DesktopActuationResult, UiaElementSelector,
 };
 pub use floor_job::{
-    exec_jailed_command, is_pid_running, verify_floor_job_kernel_reap, FloorJobCage,
-    FloorJobVerificationResult, JailedCommandResult,
+    exec_jailed_command, exec_jailed_prepared_command, is_pid_running,
+    verify_floor_job_kernel_reap, FloorJobCage, FloorJobVerificationResult, JailedCommandResult,
 };
 pub use safety_gate::{
     collect_self_set_pids, count_descendant_processes_by_name, evaluate_window_gate,

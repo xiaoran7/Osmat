@@ -109,13 +109,17 @@ pub(super) fn spawn_runner_watchdog_once() {
                 &osmat_runner_home_dir(),
                 &legacy_agenthub_home_dir(),
             );
-            if live_now.http_reachable || live_now.running_pid.is_some() {
+            let conflict_now = live_now.port_occupied_by_other;
+            if !conflict_now && live_now.http_unauthorized {
+                wd.record_idle();
+                continue;
+            }
+            if !conflict_now && (live_now.http_reachable || live_now.running_pid.is_some()) {
                 if wd.record_healthy(Instant::now(), false) {
                     set_last_error(None);
                 }
                 continue;
             }
-            let conflict_now = live_now.port_occupied_by_other && live_now.running_pid.is_none();
             if conflict_now {
                 set_last_error(Some(format_port_conflict_message(port)));
             }
@@ -145,7 +149,13 @@ pub(super) fn spawn_runner_watchdog_once() {
                 &osmat_runner_home_dir(),
                 &legacy_agenthub_home_dir(),
             );
-            if live_after.http_reachable || live_after.running_pid.is_some() {
+            if !live_after.port_occupied_by_other && live_after.http_unauthorized {
+                wd.record_idle();
+                continue;
+            }
+            if !live_after.port_occupied_by_other
+                && (live_after.http_reachable || live_after.running_pid.is_some())
+            {
                 if wd.record_healthy(Instant::now(), false) {
                     set_last_error(None);
                 }

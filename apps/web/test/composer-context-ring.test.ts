@@ -52,6 +52,24 @@ describe('ComposerContextRing fold/compaction math and usage separation', () => 
     touchedSessions.clear();
   });
 
+  it('uses the actual declared small context window instead of overstating available capacity', () => {
+    const compiledPrompt = {
+      layers: [], combinedText: '', systemBlocks: [], totalTokens: 4000, stablePrefixHash: 'abc',
+      cachePrefixPreserved: true, compiledAt: '2026-12-22T00:00:00Z', activeSkillIds: [], activeToolNames: [],
+    };
+    const summaryFor = (contextWindow: number | undefined) => computeContextUsageBreakdown(makeStore({
+      models: [{ id: 'small', displayName: 'Small', provider: 'openai', contextWindow }] as never,
+      selectedModelId: 'small',
+      compiledPrompt,
+    }), '');
+    const small = summaryFor(4096);
+    expect(small).toMatchObject({ maxTokens: 4096, usedTokens: 4000, freeTokens: 96 });
+    expect(small.pct).toBeCloseTo(97.65625);
+    for (const invalid of [undefined, 0, -1, 0.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(summaryFor(invalid).maxTokens).toBe(200_000);
+    }
+  });
+
   it('applies context_edit fold and omit entries with zero raw-output drift', () => {
     const rawToolOutput = 'X'.repeat(4000);
     const foldedSummary = '[Folded by context_checkpoint: large tool output]';

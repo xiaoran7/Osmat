@@ -19,6 +19,7 @@ export interface DisablePlatformWebPushOptions {
 }
 
 export const PLATFORM_PUSH_OWNER_STORAGE_KEY = 'osmat.v26.platform-push-owner';
+export const OSMAT_PUSH_SUBSCRIPTION_CHANGED_MESSAGE = 'osmat:push-subscription-changed';
 
 interface StoredPushOwnerRecord {
   userId: string;
@@ -222,4 +223,35 @@ export async function disablePlatformWebPush(
     await sub.unsubscribe().catch(() => {});
   }
   return Notification.permission === 'denied' ? 'denied' : 'unsubscribed';
+}
+
+function syncRotatedPlatformPushOwner(data: unknown, currentUserId: string): boolean {
+  const cleanUserId = currentUserId.trim();
+  if (!cleanUserId || !data || typeof data !== 'object') return false;
+  const record = data as Record<string, unknown>;
+  if (record.type !== OSMAT_PUSH_SUBSCRIPTION_CHANGED_MESSAGE) return false;
+  const endpoint = typeof record.endpoint === 'string' ? record.endpoint.trim() : '';
+  if (!endpoint) return false;
+  const oldEndpoint = typeof record.oldEndpoint === 'string' ? record.oldEndpoint.trim() : '';
+  const owner = readStoredPushOwner();
+  if (!owner || owner.userId !== cleanUserId) return false;
+  if (oldEndpoint && owner.endpoint !== oldEndpoint) return false;
+  writeStoredPushOwner(cleanUserId, endpoint);
+  return true;
+}
+
+export function attachPlatformWebPushSubscriptionSync(
+  currentUserId: string | null | undefined,
+  nav: Partial<Pick<Navigator, 'serviceWorker'>> | undefined = typeof navigator !== 'undefined' ? navigator : undefined,
+): () => void {
+  const cleanUserId = currentUserId?.trim() ?? '';
+  const sw = nav && 'serviceWorker' in nav ? nav.serviceWorker : undefined;
+  if (!cleanUserId || !sw || typeof sw.addEventListener !== 'function') {
+    return () => {};
+  }
+  const onMessage = (event: MessageEvent) => {
+    syncRotatedPlatformPushOwner(event.data, cleanUserId);
+  };
+  sw.addEventListener('message', onMessage);
+  return () => sw.removeEventListener('message', onMessage);
 }

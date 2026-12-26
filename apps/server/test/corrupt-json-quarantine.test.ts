@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OsmatDiskPersistence } from '../src/persistence.js';
 import { OsmatHubStore } from '../src/store.js';
 import { ProductSqliteEngine, tryLoadNodeSqlite } from '../src/product-sqlite.js';
+import { ProductStore } from '../src/product-store.js';
 import { CorruptJsonFileError, readJsonFileSafe } from '../src/product-store-io.js';
 
 function readLegacyMigratedFlag(dataDir: string): string | null {
@@ -327,6 +328,122 @@ describe('Corrupt JSON backup preservation & fail-fast boot / legacy migration p
     const badBackups = readdirSync(badSessionsDir).filter((f) => f.startsWith('bad.json.corrupt.') && f.endsWith('.bak'));
     expect(badBackups).toHaveLength(1);
     expect(readFileSync(join(badSessionsDir, badBackups[0]!), 'utf8')).toBe(badPayload);
+  });
+
+  it('keeps corrupt, empty, or non-array legacy product-sessions.json pending across restarts and migrates cleanly after repair or removal', () => {
+    if (!tryLoadNodeSqlite()) return;
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    cleanups.push(() => warnSpy.mockRestore());
+
+    // 1. Malformed JSON in product-sessions.json -> repeated boots fail fast with one 0o600 backup,
+    //    never set legacy_json_migrated, never quarantine SQLite DB, and migrate cleanly once repaired.
+    const malformedDir = makeTempDir('osmat-corrupt-legacy-sessions-');
+    const malformedPath = join(malformedDir, 'product-sessions.json');
+    const malformedPayload = '[{"sessionId":"sess_cn_01","title":"受损会话"';
+    writeFileSync(malformedPath, malformedPayload, 'utf8');
+
+    let firstErr: unknown;
+    try {
+      new ProductStore({ dataDir: malformedDir });
+    } catch (err) {
+      firstErr = err;
+    }
+    expect(firstErr).toBeInstanceOf(CorruptJsonFileError);
+    const corruptErr1 = firstErr as CorruptJsonFileError;
+    expect(corruptErr1.filePath).toBe(malformedPath);
+    expect(existsSync(malformedPath)).toBe(true);
+    expect(readFileSync(malformedPath, 'utf8')).toBe(malformedPayload);
+    expect(readLegacyMigratedFlag(malformedDir)).toBeNull();
+    expect(readdirSync(malformedDir).filter((f) => f.includes('osmat-product.db.corrupt') || f.includes('recovery-pending'))).toEqual([]);
+
+    let secondErr: unknown;
+    try {
+      new ProductSqliteEngine(malformedDir, { debounceMs: 0 });
+    } catch (err) {
+      secondErr = err;
+    }
+    expect(secondErr).toBeInstanceOf(CorruptJsonFileError);
+    expect((secondErr as CorruptJsonFileError).backupPath).toBe(corruptErr1.backupPath);
+    expect(readLegacyMigratedFlag(malformedDir)).toBeNull();
+
+    const malformedBackups = readdirSync(malformedDir).filter((f) => f.startsWith('product-sessions.json.corrupt.') && f.endsWith('.bak'));
+    expect(malformedBackups).toHaveLength(1);
+    const backupFile = join(malformedDir, malformedBackups[0]!);
+    expect(readFileSync(backupFile, 'utf8')).toBe(malformedPayload);
+    if (process.platform !== 'win32') {
+      expect(statSync(backupFile).mode & 0o777).toBe(0o600);
+    }
+
+    // Repair product-sessions.json with Chinese text, emoji, and long tool output -> migrates cleanly
+    const longToolOutput = `日志开始：${'中文输出_🚀_'.repeat(600)}结束`;
+    writeFileSync(
+      malformedPath,
+      JSON.stringify([
+        {
+          sessionId: 'sess_cn_01',
+          title: '中文会话恢复 🚀',
+          pinned: true,
+          archived: false,
+          workspaceLabel: 'ws',
+          modelId: 'openai/gpt-5.4',
+          harnessMode: 'pi-sovereign',
+          executionPlane: 'hybrid-auto',
+          createdAt: '2026-12-20T00:00:00.000Z',
+          updatedAt: '2026-12-20T00:01:00.000Z',
+          entries: [
+            { id: 'e_1', kind: 'user', text: '请检查构建日志 🔍', createdAt: '2026-12-20T00:00:10.000Z' },
+            { id: 'e_2', kind: 'tool_result', toolName: 'shell', text: longToolOutput, createdAt: '2026-12-20T00:00:20.000Z' },
+          ],
+          todos: [],
+        },
+      ]),
+      'utf8',
+    );
+    const repairedStore = new ProductStore({ dataDir: malformedDir });
+    cleanups.push(() => repairedStore.close());
+    expect(readLegacyMigratedFlag(malformedDir)).toBe('1');
+    expect(existsSync(malformedPath)).toBe(false);
+    expect(existsSync(backupFile)).toBe(true);
+    const recovered = repairedStore.getSession('sess_cn_01');
+    expect(recovered?.title).toBe('中文会话恢复 🚀');
+    expect(recovered?.entries).toHaveLength(2);
+    expect(recovered?.entries[1]?.text).toBe(longToolOutput);
+
+    // 2. Empty product-sessions.json -> repeated boots fail fast with one 0o600 backup, no migration committed
+    const emptyDir = makeTempDir('osmat-empty-legacy-sessions-');
+    const emptyPath = join(emptyDir, 'product-sessions.json');
+    writeFileSync(emptyPath, '   \n', 'utf8');
+
+    expect(() => new ProductSqliteEngine(emptyDir, { debounceMs: 0 })).toThrow(CorruptJsonFileError);
+    expect(() => new ProductSqliteEngine(emptyDir, { debounceMs: 0 })).toThrow(CorruptJsonFileError);
+    expect(existsSync(emptyPath)).toBe(true);
+    expect(readLegacyMigratedFlag(emptyDir)).toBeNull();
+    const emptyBackups = readdirSync(emptyDir).filter((f) => f.startsWith('product-sessions.json.corrupt.') && f.endsWith('.bak'));
+    expect(emptyBackups).toHaveLength(1);
+    if (process.platform !== 'win32') {
+      expect(statSync(join(emptyDir, emptyBackups[0]!)).mode & 0o777).toBe(0o600);
+    }
+
+    // 3. Non-array JSON in product-sessions.json -> repeated boots fail fast; explicit removal allows clean empty start
+    const nonArrayDir = makeTempDir('osmat-nonarray-legacy-sessions-');
+    const nonArrayPath = join(nonArrayDir, 'product-sessions.json');
+    const nonArrayPayload = '{"sessions":[]}';
+    writeFileSync(nonArrayPath, nonArrayPayload, 'utf8');
+
+    expect(() => new ProductSqliteEngine(nonArrayDir, { debounceMs: 0 })).toThrow(CorruptJsonFileError);
+    expect(() => new ProductSqliteEngine(nonArrayDir, { debounceMs: 0 })).toThrow(CorruptJsonFileError);
+    expect(existsSync(nonArrayPath)).toBe(true);
+    expect(readLegacyMigratedFlag(nonArrayDir)).toBeNull();
+    const nonArrayBackups = readdirSync(nonArrayDir).filter((f) => f.startsWith('product-sessions.json.corrupt.') && f.endsWith('.bak'));
+    expect(nonArrayBackups).toHaveLength(1);
+    expect(readFileSync(join(nonArrayDir, nonArrayBackups[0]!), 'utf8')).toBe(nonArrayPayload);
+
+    rmSync(nonArrayPath);
+    const resetEngine = new ProductSqliteEngine(nonArrayDir, { debounceMs: 0 });
+    cleanups.push(() => resetEngine.close());
+    expect(readLegacyMigratedFlag(nonArrayDir)).toBe('1');
+    expect(resetEngine.listSessionMeta(true)).toEqual([]);
+    expect(existsSync(join(nonArrayDir, nonArrayBackups[0]!))).toBe(true);
   });
 
   it('keeps readJsonFileSafe non-mutating for external JSON files', () => {

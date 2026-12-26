@@ -297,10 +297,7 @@ class ShizukuBinderManager(
         return snap
     }
 
-    fun armWithSignature(
-        ecdsaSignatureHex: String,
-        challengeBytes: ByteArray? = null,
-    ): ShizukuArmResult {
+    fun armWithSignature(ecdsaSignatureHex: String): ShizukuArmResult {
         fun reject(snap: ShizukuStatusSnapshot, code: String, error: String) = ShizukuArmResult(
             ok = false,
             armed = snap.armed,
@@ -320,10 +317,7 @@ class ShizukuBinderManager(
         if (controller.isKeyguardLocked()) {
             return reject(preSnap, "USER_UNLOCK_REQUIRED", "Unlock device keyguard before arming Shizuku screen actuation.")
         }
-        val verified = controller.armWithSignature(
-            ecdsaSignatureHex = ecdsaSignatureHex,
-            challengeBytes = challengeBytes,
-        )
+        val verified = controller.armWithSignature(ecdsaSignatureHex = ecdsaSignatureHex)
         if (!verified) {
             return reject(
                 refreshState(),
@@ -382,8 +376,15 @@ class ShizukuBinderManager(
                         deferred.complete(null)
                         return
                     }
-                    val deathRecipient = IBinder.DeathRecipient {
-                        disarmOnPrivilegeLoss("Shizuku UserService binder died.", unbind = true)
+                    val deathRecipient = object : IBinder.DeathRecipient {
+                        override fun binderDied() {
+                            val isActive = synchronized(stateLock) {
+                                activeBinder === service && activeDeathRecipient === this
+                            }
+                            if (isActive) {
+                                disarmOnPrivilegeLoss("Shizuku UserService binder died.", unbind = true)
+                            }
+                        }
                     }
                     val linked = runCatching {
                         service.linkToDeath(deathRecipient, 0)
@@ -428,7 +429,20 @@ class ShizukuBinderManager(
                 }
 
                 override fun onServiceDisconnected(name: ComponentName?) {
-                    disarmOnPrivilegeLoss("Shizuku UserService disconnected.", unbind = true)
+                    val wasActive = synchronized(stateLock) {
+                        when {
+                            activeConnection === this -> true
+                            pendingConnection === this -> {
+                                pendingBind = null
+                                pendingConnection = null
+                                false
+                            }
+                            else -> false
+                        }
+                    }
+                    if (wasActive) {
+                        disarmOnPrivilegeLoss("Shizuku UserService disconnected.", unbind = true)
+                    }
                     deferred.complete(null)
                 }
             }

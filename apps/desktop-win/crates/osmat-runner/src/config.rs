@@ -7,19 +7,14 @@ use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 pub const DEFAULT_RUNNER_PORT: u16 = 4200;
 const RUNNER_PREFS_FILE: &str = "runner-prefs.json";
-const TRACKED_RUNNER_FILES: [&str; 3] = ["identity.json", "device.json", "binding.json"];
-const LOCAL_WEB_TOKEN_FILE: &str = "local-web.token";
-const RUNNER_DB_FILE: &str = "agenthub.db";
+pub(crate) const TRACKED_RUNNER_FILES: [&str; 3] = ["identity.json", "device.json", "binding.json"];
+pub(crate) const LOCAL_WEB_TOKEN_FILE: &str = "local-web.token";
+pub(crate) const RUNNER_DB_FILE: &str = "agenthub.db";
 const MTIME_FRESHNESS_TOLERANCE: Duration = Duration::from_millis(50);
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -133,7 +128,7 @@ fn read_json_object(path: &Path) -> Option<serde_json::Map<String, serde_json::V
     val.as_object().cloned()
 }
 
-fn read_valid_runner_json(
+pub(crate) fn read_valid_runner_json(
     path: &Path,
     require_device_id: bool,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
@@ -146,32 +141,6 @@ fn read_valid_runner_json(
 
 pub fn has_valid_runner_identity(osmat_dir: &Path) -> bool {
     read_valid_runner_json(&osmat_dir.join("identity.json"), true).is_some()
-}
-
-fn write_atomic_bytes(dst: &Path, content: &[u8]) -> std::io::Result<()> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = dst.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
-    if let Err(err) = fs::write(&tmp, content) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn align_mtime_if_newer(src: &Path, dst: &Path) {
-    if let (Some(src_mtime), Some(dst_mtime)) = (file_mtime(src), file_mtime(dst)) {
-        if src_mtime > dst_mtime {
-            if let Ok(file) = fs::File::options().write(true).open(dst) {
-                let _ = file.set_modified(src_mtime);
-            }
-        }
-    }
 }
 
 /// Redacts embedded `user:pass@` credentials, `?query`, and `#fragment` from diagnostic
@@ -221,7 +190,7 @@ pub fn redact_diagnostic_endpoint_url(raw: &str) -> Option<String> {
     Some(format!("{scheme}://{host_port}{clean_path}"))
 }
 
-fn read_non_empty_str(
+pub(crate) fn read_non_empty_str(
     map: Option<&serde_json::Map<String, serde_json::Value>>,
     keys: &[&str],
 ) -> Option<String> {
@@ -252,11 +221,11 @@ fn read_string_array(
         .collect()
 }
 
-fn file_mtime(path: &Path) -> Option<SystemTime> {
+pub(crate) fn file_mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok()?.modified().ok()
 }
 
-fn is_file_strictly_newer(candidate: &Path, baseline: &Path) -> bool {
+pub(crate) fn is_file_strictly_newer(candidate: &Path, baseline: &Path) -> bool {
     let (Some(cand), Some(base)) = (file_mtime(candidate), file_mtime(baseline)) else {
         return false;
     };
@@ -265,7 +234,7 @@ fn is_file_strictly_newer(candidate: &Path, baseline: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn is_legacy_runner_file_compatible(
+pub(crate) fn is_legacy_runner_file_compatible(
     osmat_dir: &Path,
     legacy_dir: &Path,
     legacy_obj: &serde_json::Map<String, serde_json::Value>,
@@ -408,128 +377,6 @@ pub fn inspect_runner_meta(osmat_dir: &Path, legacy_dir: &Path) -> RunnerPublicM
     }
 }
 
-/// Losslessly copies missing or newer runner files from `~/.agenthub/` into `~/.Osmat/runner/`
-/// preserving `device_id`, never overwriting strictly newer Osmat config or deleting legacy files.
-pub fn migrate_legacy_config_between(
-    osmat_dir: &Path,
-    legacy_dir: &Path,
-) -> (Vec<String>, Vec<String>) {
-    let _ = fs::create_dir_all(osmat_dir);
-    let mut migrated = Vec::new();
-    let mut skipped = Vec::new();
-    for file in TRACKED_RUNNER_FILES {
-        let src = legacy_dir.join(file);
-        let dst = osmat_dir.join(file);
-        if !src.is_file() {
-            continue;
-        }
-        if src == dst {
-            skipped.push(file.to_string());
-            continue;
-        }
-        let is_identity = file == "identity.json";
-        let Some(src_obj) = read_valid_runner_json(&src, is_identity) else {
-            skipped.push(file.to_string());
-            continue;
-        };
-        let dst_valid = read_valid_runner_json(&dst, is_identity).is_some();
-        if is_identity && dst_valid {
-            skipped.push(file.to_string());
-            continue;
-        }
-        if !is_identity && !is_legacy_runner_file_compatible(osmat_dir, legacy_dir, &src_obj) {
-            skipped.push(file.to_string());
-            continue;
-        }
-        if !is_identity && dst_valid && !is_file_strictly_newer(&src, &dst) {
-            skipped.push(file.to_string());
-            continue;
-        }
-        match fs::read(&src).and_then(|bytes| {
-            let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-            write_atomic_bytes(&dst, clean)
-        }) {
-            Ok(()) => {
-                align_mtime_if_newer(&src, &dst);
-                migrated.push(file.to_string());
-            }
-            Err(_) => skipped.push(file.to_string()),
-        }
-    }
-    (migrated, skipped)
-}
-
-fn is_legacy_runtime_state_compatible(osmat_dir: &Path, legacy_dir: &Path) -> bool {
-    let osmat_identity = read_valid_runner_json(&osmat_dir.join("identity.json"), true);
-    let Some(osmat_id) = read_non_empty_str(osmat_identity.as_ref(), &["device_id", "deviceId"])
-    else {
-        return true;
-    };
-    let legacy_identity = read_valid_runner_json(&legacy_dir.join("identity.json"), true);
-    let legacy_id = read_non_empty_str(legacy_identity.as_ref(), &["device_id", "deviceId"]);
-    legacy_id.as_deref() == Some(osmat_id.as_str())
-}
-
-/// Extends lossless migration with `local-web.token` and optional one-time `agenthub.db` copy
-/// (safe to copy DB only when no legacy runner process is actively writing its SQLite WAL).
-pub fn migrate_legacy_runtime_state_between(
-    osmat_dir: &Path,
-    legacy_dir: &Path,
-    include_db: bool,
-) -> (Vec<String>, Vec<String>) {
-    let (mut migrated, mut skipped) = migrate_legacy_config_between(osmat_dir, legacy_dir);
-    let runtime_compatible = is_legacy_runtime_state_compatible(osmat_dir, legacy_dir);
-
-    let token_src = legacy_dir.join(LOCAL_WEB_TOKEN_FILE);
-    let token_dst = osmat_dir.join(LOCAL_WEB_TOKEN_FILE);
-    if token_src.is_file() && token_src != token_dst {
-        if !runtime_compatible {
-            skipped.push(LOCAL_WEB_TOKEN_FILE.to_string());
-        } else if let Ok(raw) = fs::read_to_string(&token_src) {
-            let clean = strip_utf8_bom(&raw);
-            if !clean.trim().is_empty() {
-                let dst_has_token = fs::read_to_string(&token_dst)
-                    .map(|s| !strip_utf8_bom(&s).trim().is_empty())
-                    .unwrap_or(false);
-                if (!dst_has_token || is_file_strictly_newer(&token_src, &token_dst))
-                    && write_atomic_bytes(&token_dst, clean.as_bytes()).is_ok()
-                {
-                    align_mtime_if_newer(&token_src, &token_dst);
-                    migrated.push(LOCAL_WEB_TOKEN_FILE.to_string());
-                }
-            }
-        }
-    }
-
-    if include_db {
-        let db_src = legacy_dir.join(RUNNER_DB_FILE);
-        let db_dst = osmat_dir.join(RUNNER_DB_FILE);
-        if !runtime_compatible {
-            if db_src.is_file() && db_src != db_dst {
-                skipped.push(RUNNER_DB_FILE.to_string());
-            }
-        } else if db_src.is_file() && !db_dst.is_file() {
-            if fs::copy(&db_src, &db_dst).is_ok() {
-                migrated.push(RUNNER_DB_FILE.to_string());
-                for suffix in ["-wal", "-shm"] {
-                    let side_name = format!("{RUNNER_DB_FILE}{suffix}");
-                    let side_src = legacy_dir.join(&side_name);
-                    let side_dst = osmat_dir.join(&side_name);
-                    if side_src.is_file() && !side_dst.is_file() {
-                        let _ = fs::copy(&side_src, &side_dst);
-                    }
-                }
-            } else {
-                skipped.push(RUNNER_DB_FILE.to_string());
-            }
-        } else if db_dst.is_file() {
-            skipped.push(RUNNER_DB_FILE.to_string());
-        }
-    }
-
-    (migrated, skipped)
-}
-
 /// Returns true when a directory path looks like an ephemeral temp/test/worktree folder
 /// that should not clutter advertised workstation workspaces.
 pub fn is_ephemeral_workspace_path(path: &Path) -> bool {
@@ -569,45 +416,6 @@ pub fn is_ephemeral_workspace_path(path: &Path) -> bool {
         }
     }
     false
-}
-
-/// Initializes a real Ed25519 device identity directly inside `~/.Osmat/runner/identity.json`
-/// for first-time installs that have no legacy `~/.agenthub/identity.json` to migrate.
-pub fn ensure_runner_identity_initialized(
-    binary_path: &Path,
-    osmat_dir: &Path,
-) -> Result<PathBuf, String> {
-    let identity_path = osmat_dir.join("identity.json");
-    if read_valid_runner_json(&identity_path, true).is_some() {
-        return Ok(identity_path);
-    }
-    fs::create_dir_all(osmat_dir).map_err(|e| format!("Failed to create runner dir: {e}"))?;
-    let mut cmd = Command::new(binary_path);
-    cmd.args(["device", "init", "--identity"])
-        .arg(&identity_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed to run osmat-runner device init: {e}"))?;
-    if !output.status.success() || read_valid_runner_json(&identity_path, true).is_none() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            format!(
-                "osmat-runner device init exited with {:?}",
-                output.status.code()
-            )
-        } else {
-            err
-        });
-    }
-    Ok(identity_path)
 }
 
 fn live_codex_endpoint() -> Option<String> {
@@ -705,3 +513,4 @@ pub(crate) use crate::binary_discovery::discover_osmat_runner_binary_in_for_trip
 pub use crate::binary_discovery::{
     discover_osmat_runner_binary_full, discover_osmat_runner_binary_in,
 };
+pub use crate::identity_init::ensure_runner_identity_initialized;

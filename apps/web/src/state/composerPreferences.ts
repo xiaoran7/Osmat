@@ -83,9 +83,11 @@ export function applyBootstrapModelReconciliation(params: {
   preserveOnEmptyCatalog?: boolean;
   composerRef: { current: { agentId: string; modelId: string; effort: ProductEffortLevel } };
   activeSessionId: string;
+  activeSession?: { modelId: string; effort?: ProductEffortLevel } | null;
   lastUsageBySession: Map<string, unknown>;
   setSelectedModelIdState: (modelId: string) => void;
   setEffortLevelState: (effort: ProductEffortLevel) => void;
+  syncActiveSessionConfig?: (patch: { modelId: string; effort: ProductEffortLevel }) => void;
 }): void {
   const rec = reconcileModelAndEffort({
     models: params.models,
@@ -94,12 +96,93 @@ export function applyBootstrapModelReconciliation(params: {
     fallbackModelId: params.fallbackModelId,
     preserveOnEmptyCatalog: params.preserveOnEmptyCatalog,
   });
-  if (!rec.modelChanged && !rec.effortChanged) return;
-  if (rec.modelChanged && params.activeSessionId) params.lastUsageBySession.delete(params.activeSessionId);
-  Object.assign(params.composerRef.current, { modelId: rec.modelId, effort: rec.effort });
-  params.setSelectedModelIdState(rec.modelId);
-  params.setEffortLevelState(rec.effort);
-  rememberLocalModel(params.composerRef.current.agentId, rec.modelId, rec.effort);
+  const sessionRec = params.activeSession
+    ? reconcileModelAndEffort({
+        models: params.models,
+        selectedModelId: params.activeSession.modelId,
+        effortLevel: params.activeSession.effort ?? '',
+        fallbackModelId: rec.modelId,
+        preserveOnEmptyCatalog: params.preserveOnEmptyCatalog,
+      })
+    : null;
+  const sessionChanged = Boolean(sessionRec && (sessionRec.modelChanged || sessionRec.effortChanged));
+  if (!rec.modelChanged && !rec.effortChanged && !sessionChanged) return;
+  if ((rec.modelChanged || sessionRec?.modelChanged) && params.activeSessionId) {
+    params.lastUsageBySession.delete(params.activeSessionId);
+  }
+  if (rec.modelChanged || rec.effortChanged) {
+    Object.assign(params.composerRef.current, { modelId: rec.modelId, effort: rec.effort });
+    params.setSelectedModelIdState(rec.modelId);
+    params.setEffortLevelState(rec.effort);
+    rememberLocalModel(params.composerRef.current.agentId, rec.modelId, rec.effort);
+  }
+  if (params.activeSessionId && params.syncActiveSessionConfig) {
+    params.syncActiveSessionConfig({ modelId: rec.modelId, effort: rec.effort });
+  }
+}
+
+export function resolveRestoredSessionModelAndEffort(params: {
+  models: readonly ModelDescriptor[];
+  sessionModelId: string;
+  sessionEffort?: ProductEffortLevel;
+  currentModelId: string;
+  defaultModelId: string;
+  trackClearedWorkspace: boolean;
+}): { modelId: string; effort: ProductEffortLevel; shouldUpdateSelectedModel: boolean } {
+  const rawModelId = (params.sessionModelId || params.trackClearedWorkspace)
+    ? params.sessionModelId
+    : params.currentModelId;
+  if (params.models.length === 0) {
+    return {
+      modelId: rawModelId,
+      effort: resolveSelectedModelEffort(params.models, rawModelId, params.sessionEffort ?? '', {
+        preserveOnEmptyCatalog: true,
+      }),
+      shouldUpdateSelectedModel: Boolean(params.sessionModelId || params.trackClearedWorkspace),
+    };
+  }
+  const rec = reconcileModelAndEffort({
+    models: params.models,
+    selectedModelId: rawModelId,
+    effortLevel: params.sessionEffort ?? '',
+    fallbackModelId: params.defaultModelId || params.currentModelId,
+  });
+  return {
+    modelId: rec.modelId,
+    effort: rec.effort,
+    shouldUpdateSelectedModel: Boolean(params.sessionModelId || params.trackClearedWorkspace || rec.modelChanged),
+  };
+}
+
+export function resolveRunModelAndEffort(params: {
+  models: readonly ModelDescriptor[];
+  sessionModelId?: string;
+  sessionEffort?: ProductEffortLevel;
+  selectedModelId: string;
+  effortLevel: ProductEffortLevel;
+  fallbackModelId: string;
+}): { modelId: string; effort: ProductEffortLevel } {
+  const rawModelId = params.sessionModelId || params.selectedModelId;
+  const rawEffort = params.sessionEffort ?? params.effortLevel;
+  if (params.models.length === 0) {
+    return { modelId: rawModelId, effort: supportedReasoningEffort(rawEffort, undefined) };
+  }
+  const matched = params.sessionModelId
+    ? params.models.find((item) => item.id === params.sessionModelId)
+    : undefined;
+  if (matched) {
+    return { modelId: matched.id, effort: supportedReasoningEffort(rawEffort, matched.supportedEfforts) };
+  }
+  const fallbackModelId = params.models.some((item) => item.id === params.selectedModelId)
+    ? params.selectedModelId
+    : params.fallbackModelId;
+  const rec = reconcileModelAndEffort({
+    models: params.models,
+    selectedModelId: rawModelId,
+    effortLevel: rawEffort,
+    fallbackModelId,
+  });
+  return { modelId: rec.modelId, effort: rec.effort };
 }
 
 type LocalCatalog = Pick<OsmatProductStore, 'models' | 'agents' | 'settings' | 'workspaces' | 'hostCapabilities'>;

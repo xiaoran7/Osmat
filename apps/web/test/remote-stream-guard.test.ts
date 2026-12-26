@@ -6,7 +6,12 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { openContentStream } from '@xiaoran7/agenthub-remote-core/transport';
-import { subscribeRemoteStream } from '../src/lib/agenthubRemoteClient';
+import {
+  resetRemoteStreamAuthBlocks,
+  reviveRemoteStreams,
+  subscribeRemoteStream,
+  type StreamChangeMeta,
+} from '../src/lib/agenthubRemoteClient';
 import { createGuardedStreamFetch } from '../src/lib/remoteStreamGuard';
 import { PLATFORM_AUTH_EXPIRED_EVENT } from '../src/lib/platformGateway';
 
@@ -340,5 +345,194 @@ describe('createGuardedStreamFetch', () => {
 
     unsub();
     expect(mockWin.listenerCount('osmat:hub-token-ready')).toBe(0);
+  });
+
+  it('preserves blockedAuthUntilMs wall-clock deadline across n=5 revives spaced 20s apart and reconnects within 45,000ms', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const mockWin = createMockWindow();
+    vi.stubGlobal('window', mockWin);
+
+    let authRestored = false;
+    let reconnectsAfterRecovery = 0;
+    let connected = false;
+    const reconnectTimesMs: number[] = [];
+    const baseFetch = vi.fn<typeof fetch>(async () => {
+      if (!authRestored) return new Response('Unauthorized', { status: 401 });
+      reconnectsAfterRecovery += 1;
+      reconnectTimesMs.push(Date.now());
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('id: 19\nevent: message\ndata: {"cursor":19}\n\n'));
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    });
+
+    const t0 = Date.now();
+    const handle = openContentStream({
+      gatewayBase: '',
+      event: '*',
+      fetchImpl: createGuardedStreamFetch(baseFetch),
+      onConnected: (c) => { connected = c; },
+      onChange: () => {},
+    });
+
+    // Initial 401 sets blockedAuthUntilMs = t0 + 45_000; attempt 2 enters waitForAuthChangeOrAbort after 1s backoff
+    await vi.advanceTimersByTimeAsync(2_100);
+    expect(baseFetch).toHaveBeenCalledTimes(1);
+    expect(connected).toBe(false);
+
+    // Cookie auth restores without osmat:hub-token-ready; 5 revives spaced 20s apart must NOT restart the 45s wait
+    authRestored = true;
+    for (let i = 0; i < 5; i += 1) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      handle.revive({ force: true });
+      await vi.advanceTimersByTimeAsync(0);
+    }
+
+    expect(reconnectsAfterRecovery).toBeGreaterThanOrEqual(1);
+    expect(reconnectTimesMs[0] - t0).toBeLessThanOrEqual(45_000);
+    expect(connected).toBe(true);
+    handle.close();
+  });
+
+  it('unblocks cookie-auth SSE in < 100ms via resetRemoteStreamAuthBlocks() + reviveRemoteStreams(0) and deregisters on cleanup', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const mockWin = {
+      ...createMockWindow(),
+      location: { hostname: 'osmat.example.test', protocol: 'https:', origin: 'https://osmat.example.test', port: '', pathname: '/' },
+    };
+    vi.stubGlobal('window', mockWin);
+
+    let authRestored = false;
+    let fetchCalls = 0;
+    let streamState: 'connected' | 'disconnected' = 'disconnected';
+    const receivedCursors: number[] = [];
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => {
+      fetchCalls += 1;
+      if (!authRestored) return new Response('Unauthorized', { status: 401 });
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode('id: 24\nevent: message\ndata: {"cursor":24,"runner_id":"r1","payload":{"ok":true}}\n\n'),
+          );
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }));
+
+    const unsub = subscribeRemoteStream(
+      0,
+      (env) => { receivedCursors.push(env.cursor); },
+      (state) => { streamState = state; },
+    );
+
+    await vi.advanceTimersByTimeAsync(2_100);
+    expect(fetchCalls).toBe(1);
+    expect(streamState).toBe('disconnected');
+
+    // Simulate HTTP 200 cookie recovery across n=3 wake cycles: recovery completes in < 100ms on first trigger
+    authRestored = true;
+    const startedAt = Date.now();
+    resetRemoteStreamAuthBlocks();
+    reviveRemoteStreams(0);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(Date.now() - startedAt).toBeLessThan(100);
+    expect(fetchCalls).toBe(2);
+    expect(streamState).toBe('connected');
+    expect(receivedCursors).toEqual([24]);
+
+    unsub();
+    expect(() => resetRemoteStreamAuthBlocks()).not.toThrow();
+  });
+
+  it('bounds idle auth-paused SSE probes to <= 1 per 45,000ms over 300,000ms', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    vi.stubGlobal('window', createMockWindow());
+
+    let sseFetches = 0;
+    const baseFetch = vi.fn<typeof fetch>(async () => {
+      sseFetches += 1;
+      return new Response('Forbidden', { status: 403 });
+    });
+
+    const handle = openContentStream({
+      gatewayBase: '',
+      event: '*',
+      fetchImpl: createGuardedStreamFetch(baseFetch),
+      onChange: () => {},
+    });
+
+    await vi.advanceTimersByTimeAsync(300_000);
+    // Initial attempt + at most floor(300_000 / 45_000) = 6 bounded probes -> <= 7 total
+    expect(sseFetches).toBeGreaterThanOrEqual(6);
+    expect(sseFetches).toBeLessThanOrEqual(7);
+    handle.close();
+  });
+
+  it('forwards StreamChangeMeta to onResync and preserves Last-Event-ID / after cursor continuity vs non-replayable HTTP 400 reset', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const mockWin = {
+      ...createMockWindow(),
+      location: { hostname: 'osmat.example.test', protocol: 'https:', origin: 'https://osmat.example.test', port: '', pathname: '/' },
+    };
+    vi.stubGlobal('window', mockWin);
+
+    const requestedUrls: string[] = [];
+    const resyncMetas: Array<StreamChangeMeta | undefined> = [];
+    const receivedCursors: number[] = [];
+    let attempt = 0;
+    const controllers: Array<ReadableStreamDefaultController<Uint8Array>> = [];
+
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input) => {
+      attempt += 1;
+      requestedUrls.push(String(input));
+      if (attempt === 3) {
+        return new Response('cursor_expired', { status: 400 });
+      }
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controllers.push(controller);
+          if (attempt === 1) {
+            controller.enqueue(new TextEncoder().encode('id: 15\nevent: message\ndata: {"cursor":15,"runner_id":"r1","payload":{"ok":true}}\n\n'));
+          } else if (attempt === 2) {
+            controller.enqueue(new TextEncoder().encode('id: 16\nevent: message\ndata: {"cursor":16,"runner_id":"r1","payload":{"ok":true}}\n\n'));
+          }
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }));
+
+    const unsub = subscribeRemoteStream(
+      0,
+      (env) => { receivedCursors.push(env.cursor); },
+      undefined,
+      (meta) => { resyncMetas.push(meta); },
+    );
+
+    // Attempt 1 connects at after=0 and advances cursor to 15
+    await vi.advanceTimersByTimeAsync(10);
+    expect(receivedCursors).toEqual([15]);
+    expect(resyncMetas).toEqual([]);
+
+    // Drop stream -> Attempt 2 reconnects with ?after=15 and emits replayableReconnect: true
+    controllers[0]?.close();
+    await vi.advanceTimersByTimeAsync(1_200);
+    expect(requestedUrls[1]).toContain('after=15');
+    expect(resyncMetas).toEqual([{ replayableReconnect: true }]);
+    expect(receivedCursors).toEqual([15, 16]);
+
+    // Drop stream -> Attempt 3 hits HTTP 400 -> non-replayable reset (meta === undefined) -> Attempt 4 reconnects without ?after=
+    controllers[1]?.close();
+    await vi.advanceTimersByTimeAsync(1_200);
+    expect(requestedUrls[2]).toContain('after=16');
+    expect(requestedUrls[3]).not.toContain('after=');
+    expect(resyncMetas[1]).toBeUndefined();
+
+    unsub();
   });
 });

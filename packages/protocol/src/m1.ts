@@ -239,6 +239,8 @@ export interface WorkspaceReadResult {
   endLine: number;
   truncated: boolean;
   nextOffsetLine?: number;
+  /** Resume on startLine at this zero-based UTF-8 byte offset instead of skipping to the next line. */
+  nextOffsetByte?: number;
   lineEnding: 'LF' | 'CRLF';
   readToken: string;
   hashlineFormatted?: string;
@@ -307,6 +309,8 @@ export interface WorkspaceOperations {
   readFile(params: {
     path: string;
     offsetLine?: number;
+    /** Zero-based UTF-8 byte offset within offsetLine for long-line continuations. */
+    offsetByte?: number;
     limitLines?: number;
     withHashlines?: boolean;
     forCheckpoint?: boolean;

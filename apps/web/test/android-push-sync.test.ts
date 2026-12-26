@@ -320,6 +320,23 @@ describe('androidPushSync cold-start deep-link retention', () => {
     win.dispatch('osmat-open-session', { sessionKey: 'ah:pc-2::hub-77' });
     expect(onOpenRemoteSession).toHaveBeenCalledWith('pc-2', 'hub-77');
   });
+
+  it('decouples activeSessionKey from blanked floatingSessionKey and stays safe on older APKs', () => {
+    const win = createAndroidWindow(null);
+    const setActive = vi.fn();
+    const setFloating = vi.fn();
+    Object.assign(win.OsmatAndroidBridge, { setActiveSessionKey: setActive, setFloatingSessionKey: setFloating });
+    renderHook({ activeSessionKey: 'sess_1', floatingSessionKey: 'sess_1' });
+    renderHook({ activeSessionKey: 'sess_1', floatingSessionKey: '' });
+    expect(setActive).toHaveBeenCalledWith('sess_1');
+    expect(setActive).not.toHaveBeenCalledWith('');
+    expect(setFloating).toHaveBeenLastCalledWith('');
+    resetHookState();
+    const legacyFloating = vi.fn();
+    Object.assign(createAndroidWindow(null).OsmatAndroidBridge, { setFloatingSessionKey: legacyFloating });
+    expect(() => renderHook({ activeSessionKey: 'sess_1', floatingSessionKey: '' })).not.toThrow();
+    expect(legacyFloating).toHaveBeenCalledWith('');
+  });
 });
 
 describe('androidPushSync account-scoped FCM sync', () => {

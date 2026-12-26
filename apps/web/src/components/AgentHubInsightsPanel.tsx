@@ -130,6 +130,11 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
   const [isStale, setIsStale] = useState<boolean>(() => (initialSummary ? !initialSummary.fresh : false));
   const loadSeqRef = useRef<number>(0);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef<boolean>(true);
+  const activeSubTabRef = useRef<InsightsSubTab>(subTab);
+  const activeScopeRunnerIdRef = useRef<string>(scopeRunnerId);
+  activeSubTabRef.current = subTab;
+  activeScopeRunnerIdRef.current = scopeRunnerId;
 
   const scopeRunnerExists = useMemo(
     () => scopeRunnerId === 'all' || runners.some((r) => r.id === scopeRunnerId),
@@ -305,10 +310,14 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
     };
   }, [lastFetchedAt, isStale]);
 
-  useEffect(() => () => {
-    loadSeqRef.current += 1;
-    loadAbortRef.current?.abort();
-    loadAbortRef.current = null;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+    };
   }, []);
 
   useEffect(() => {
@@ -318,42 +327,58 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
   }, [scopeRunnerExists]);
 
   const handleTogglePlugin = async (plugin: RemotePluginItem) => {
+    const originScopeRunnerId = scopeRunnerId;
+    const mutatedRunnerId = plugin.runner_id ?? (originScopeRunnerId !== 'all' ? originScopeRunnerId : undefined);
     setPluginBusyId(plugin.id);
     try {
       const nextEnabled = plugin.enabled === false;
       const res = await toggleRemotePlugin(plugin.id, nextEnabled);
       if (res.ok) {
-        invalidateRemotePluginsCache();
-        onToast(m.ahInsightsPluginToggled(plugin.label || plugin.name || plugin.id, nextEnabled));
-        await loadData(true);
-      } else {
+        invalidateRemotePluginsCache(mutatedRunnerId);
+        if (mountedRef.current) {
+          onToast(m.ahInsightsPluginToggled(plugin.label || plugin.name || plugin.id, nextEnabled));
+        }
+        if (mountedRef.current && activeSubTabRef.current === 'plugins' && activeScopeRunnerIdRef.current === originScopeRunnerId) {
+          await loadData(true);
+        }
+      } else if (mountedRef.current) {
         onToast(res.errorMessage ?? m.ahInsightsPluginToggleErr);
       }
     } catch (err) {
-      const message = err instanceof Error && err.message.trim() ? err.message.trim() : m.ahInsightsPluginToggleErr;
-      onToast(message);
+      if (mountedRef.current) {
+        const message = err instanceof Error && err.message.trim() ? err.message.trim() : m.ahInsightsPluginToggleErr;
+        onToast(message);
+      }
     } finally {
-      setPluginBusyId(null);
+      if (mountedRef.current) setPluginBusyId(null);
     }
   };
 
   const handleRefreshRunnerPlugins = async () => {
     if (!selectedCapRunner) return;
+    const originScopeRunnerId = scopeRunnerId;
+    const mutatedRunnerId = selectedCapRunner;
     setPluginBusyId('__sync__');
     try {
-      const res = await runRemotePluginAction(selectedCapRunner, { action: 'refresh' });
+      const res = await runRemotePluginAction(mutatedRunnerId, { action: 'refresh' });
       if (res.ok) {
-        invalidateRemotePluginsCache();
-        onToast(m.ahInsightsPluginSynced);
-        await loadData(true);
-      } else {
+        invalidateRemotePluginsCache(mutatedRunnerId);
+        if (mountedRef.current) {
+          onToast(m.ahInsightsPluginSynced);
+        }
+        if (mountedRef.current && activeSubTabRef.current === 'plugins' && activeScopeRunnerIdRef.current === originScopeRunnerId) {
+          await loadData(true);
+        }
+      } else if (mountedRef.current) {
         onToast(res.errorMessage ?? m.ahInsightsPluginSyncErr);
       }
     } catch (err) {
-      const message = err instanceof Error && err.message.trim() ? err.message.trim() : m.ahInsightsPluginSyncErr;
-      onToast(message);
+      if (mountedRef.current) {
+        const message = err instanceof Error && err.message.trim() ? err.message.trim() : m.ahInsightsPluginSyncErr;
+        onToast(message);
+      }
     } finally {
-      setPluginBusyId(null);
+      if (mountedRef.current) setPluginBusyId(null);
     }
   };
 

@@ -245,13 +245,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
     return this.inner.listFilePaths(subPath);
   }
 
-  async readFile(params: {
-    path: string;
-    offsetLine?: number;
-    limitLines?: number;
-    withHashlines?: boolean;
-    forCheckpoint?: boolean;
-  }): Promise<WorkspaceReadResult> {
+  async readFile(params: Parameters<WorkspaceOperations['readFile']>[0]): Promise<WorkspaceReadResult> {
     const res = await this.inner.readFile(params);
     if (res.ok && res.readToken && !params.forCheckpoint) {
       this.opts.arbiter.recordReadSnapshot({

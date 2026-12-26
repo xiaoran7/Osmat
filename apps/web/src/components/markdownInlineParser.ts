@@ -7,7 +7,7 @@
  */
 import {
   buildListTree,
-  isGfmSeparatorRow,
+  isGfmTableHeader,
   splitMarkdownBlocks,
   splitTableCells,
   type NestedListItemNode,
@@ -280,7 +280,7 @@ function visitMarkdownBlockHighlightSegments(
 
   const lines = block.split('\n');
 
-  if (lines.length >= 2 && lines[0]!.includes('|') && isGfmSeparatorRow(lines[1]!)) {
+  if (lines.length >= 2 && isGfmTableHeader(lines[0]!, lines[1]!)) {
     const headers = splitTableCells(lines[0]!);
     for (const h of headers) {
       visitInlineHighlightSegments(h, onSegment);

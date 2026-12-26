@@ -96,6 +96,18 @@ export function App() {
     onOpenModelSettings: () => openModelSettingsRef.current(),
     initialLocalSessionId: initialStage.lastLocalSessionId,
   });
+  const [themeMode, setThemeMode] = useState<OsmatThemeMode>(readStoredOsmatTheme);
+  const themeModeRef = useRef<OsmatThemeMode>(themeMode);
+  themeModeRef.current = themeMode;
+  const {
+    prefs,
+    updateUiPrefs,
+    resetAppearance,
+    customMediaObjectUrl,
+    setCustomMediaObjectUrl,
+  } = useUiPreferences(themeMode, setThemeMode);
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
   const inTauriHost = isTauriDesktopHost();
   const agentHub = useAgentHubStore({
     native: inTauriHost && localPageUrl(new URL(resolveHubApiUrl('/'), window.location.href).href) ? store : undefined,
@@ -104,7 +116,7 @@ export function App() {
     hasAgentHubAuth: store.settings.hasAgentHubAuth,
     agentHubTokenMasked: store.settings.agentHubTokenMasked, agentHubAuthFingerprint: store.settings.agentHubAuthFingerprint,
     initialTarget: hasInitialRemoteDeepLink() ? null : initialStage.lastRemoteTarget,
-    onToast: store.pushToast,
+    isEn: prefs.locale === 'en', onToast: store.pushToast,
   });
   const magpiePlugin = useMagpiePluginStore({
     connectionMode: store.connectionMode,
@@ -142,9 +154,6 @@ export function App() {
   const isArtifactEmbed =
     typeof window !== 'undefined' &&
     (window.location.origin === 'null' || window.location.pathname.startsWith('/a/'));
-  const [themeMode, setThemeMode] = useState<OsmatThemeMode>(readStoredOsmatTheme);
-  const themeModeRef = useRef<OsmatThemeMode>(themeMode);
-  themeModeRef.current = themeMode;
   const [composerFolded, setComposerFolded] = useState<boolean>(false);
   const [shortcutsModalOpen, setShortcutsModalOpen] = useState<boolean>(false);
   const [settingsWarmed, setSettingsWarmed] = useState<boolean>(isSettingsChunkReady);
@@ -152,16 +161,6 @@ export function App() {
   const [magpieStageMounted, setMagpieStageMounted] = useState<boolean>(() => initialStage.stage === 'magpie');
   const lastScrollTopRef = useRef<number>(0);
   const headerLatchRef = useRef(createHysteresisLatch(12, 4, false));
-
-  const {
-    prefs,
-    updateUiPrefs,
-    resetAppearance,
-    customMediaObjectUrl,
-    setCustomMediaObjectUrl,
-  } = useUiPreferences(themeMode, setThemeMode);
-  const prefsRef = useRef(prefs);
-  prefsRef.current = prefs;
 
   const setLocale = useCallback(
     (next: OsmatLocale) => updateUiPrefs((p) => ({ ...p, locale: next })),

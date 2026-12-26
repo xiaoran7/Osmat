@@ -276,7 +276,7 @@ class MainActivity : FragmentActivity() {
         super.onResume()
         OsmatNotificationHelper.isForegroundVisible = true
         fileChooser.onActivityResumed()
-        floatingSessionKey.trim().takeIf { it.isNotEmpty() }?.let {
+        OsmatNotificationHelper.activeSessionKey.trim().ifEmpty { floatingSessionKey.trim() }.takeIf { it.isNotEmpty() }?.let {
             OsmatNotificationHelper.cancelSessionNotifications(applicationContext, it)
         }
         OsmatWorkOverlayManager.onAppForegroundChanged(applicationContext, true)
@@ -398,8 +398,8 @@ class MainActivity : FragmentActivity() {
             window.isNavigationBarContrastEnforced = false
         }
         WindowInsetsControllerCompat(window, window.decorView).apply {
-            isAppearanceLightStatusBars = true
-            isAppearanceLightNavigationBars = true
+            isAppearanceLightStatusBars = useDarkInitialSystemBarIcons(resources.configuration.uiMode)
+            isAppearanceLightNavigationBars = useDarkInitialSystemBarIcons(resources.configuration.uiMode)
         }
     }
 
@@ -734,7 +734,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun initialSurfaceBgColor(): Int {
-        val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val isNight = !useDarkInitialSystemBarIcons(resources.configuration.uiMode)
         return if (isNight) OSMAT_DARK_BG_COLOR else OSMAT_MINT_BG_COLOR
     }
 

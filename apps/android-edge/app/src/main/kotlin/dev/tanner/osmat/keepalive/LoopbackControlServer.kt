@@ -237,7 +237,7 @@ class LoopbackControlServer(
     fun notifyNetworkAvailability(available: Boolean, networkChanged: Boolean = false) {
         if (context != null) OsmatWorkOverlayManager.onNetworkChanged(available)
         if (!available || networkChanged) {
-            agentHubClient.disconnectActiveSseStreams()
+            agentHubClient.invalidateActiveTransport(accountSwitch = false)
         }
         nativeAgentHubStream.setNetworkAvailable(available, forceRefresh = networkChanged)
         crossDeviceBridge.setNetworkAvailable(available, networkChanged = networkChanged)
@@ -255,7 +255,7 @@ class LoopbackControlServer(
         runRegistry.close()
         crossDeviceBridge.close()
         nativeAgentHubStream.close()
-        agentHubClient.disconnectActiveSseStreams()
+        agentHubClient.invalidateActiveTransport(accountSwitch = false)
         stop()
         connectionPool.shutdownNow()
         runWorkerPool.shutdownNow()

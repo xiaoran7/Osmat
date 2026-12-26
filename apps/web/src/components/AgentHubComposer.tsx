@@ -32,7 +32,11 @@ import { RemoteContextButton } from './RemoteContextButton';
 import { useRemoteComposerPreferences } from '../state/useRemoteComposerPreferences';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import { isRasterImageAttachment } from '@xiaoran7/agenthub-remote-core/fold';
-import { isCodexGoalCommand, type NativeSlashCommand } from '../lib/agentSlashCommands';
+import {
+  buildRemoteReservedSlashCommandIds,
+  isCodexGoalCommand,
+  type NativeSlashCommand,
+} from '../lib/agentSlashCommands';
 import {
   resolveRemoteAgentModelOptions,
   type RemoteAgentModelChoice,
@@ -50,6 +54,7 @@ import {
   type SerializedAttachmentQueue,
 } from '../lib/composerAttachmentIntake';
 import {
+  commitAgentHubAttachmentsWithBudget,
   enqueueAgentHubAttachments,
   readFileAsRemoteAttachment,
   validateRemoteAttachmentSize,
@@ -218,6 +223,12 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const sessionScopeKeyRef = useRef<string>(sessionScopeKey);
   sessionScopeKeyRef.current = sessionScopeKey;
+  useEffect(() => {
+    sessionScopeKeyRef.current = sessionScopeKey;
+    return () => {
+      sessionScopeKeyRef.current = '';
+    };
+  }, [sessionScopeKey]);
   const attachmentsRef = useRef<RemoteAttachmentPayload[]>(attachments);
   attachmentsRef.current = attachments;
   const promptDraftRef = useRef<string>(promptDraft);
@@ -255,6 +266,10 @@ export const AgentHubComposer = memo(function AgentHubComposer({
     session, modelOptions.length > 0
       ? modelOptions : resolveRemoteAgentModelOptions(null, session.agent, { isEn, currentModelId: session.model }),
     stageVisible, () => onToast?.(isEn ? 'Saved here. Sync will retry later.' : '已保存在本机，稍后重试同步'),
+  );
+  const reservedSlashCommandIds = useMemo(
+    () => buildRemoteReservedSlashCommandIds(codexGoal, nativeCommands),
+    [codexGoal, nativeCommands],
   );
   const isGoalDraft = Boolean(codexGoal && isCodexGoalCommand(promptDraft));
   const allowSteer = canSteer && !promptDraft.trimStart().startsWith('/');
@@ -360,24 +375,34 @@ export const AgentHubComposer = memo(function AgentHubComposer({
 
   const addFiles = (files: FileList | File[]) => {
     const expectedScopeKey = sessionScopeKeyRef.current;
+    if (!expectedScopeKey) return Promise.resolve(false);
     const resolvedModel = selectedModel || (session.agent === 'codex' ? session.model : undefined);
+    const commandExtra = {
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+      permission_mode: permissionMode,
+    };
     return enqueueAgentHubAttachments(files, {
       queue: intakeQueueRef.current!,
       expectedScopeKey,
       getCurrentScopeKey: () => sessionScopeKeyRef.current,
       getAttachments: () => attachmentsRef.current,
       getPromptDraft: () => promptDraftRef.current,
-      commitAttachments: (next) => {
-        attachmentsRef.current = [...attachmentsRef.current, ...next];
-        setAttachments((prev) => [...prev, ...next]);
-        triggerTactileFeedback('tick');
-      },
+      commitAttachments: (next) =>
+        commitAgentHubAttachmentsWithBudget({
+          attachmentsRef,
+          setAttachments,
+          incoming: next,
+          getPromptDraft: () => promptDraftRef.current,
+          session,
+          commandExtra,
+          isEn,
+          onToast,
+          onCommitted: () => triggerTactileFeedback('tick'),
+          isScopeStale: () => sessionScopeKeyRef.current !== expectedScopeKey,
+        }),
       session,
-      commandExtra: {
-        ...(resolvedModel ? { model: resolvedModel } : {}),
-        ...(effectiveEffort ? { effort: effectiveEffort } : {}),
-        permission_mode: permissionMode,
-      },
+      commandExtra,
       isEn,
       onToast,
     });
@@ -398,7 +423,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   };
 
   const submit = (alternate = false) => {
-    if (voice.active || submitting.current || queueMutating) return;
+    if (voice.active || submitting.current || queueMutating || turnTransition) return;
     const queueIntent = runningSendIntent(runningSend, alternate) === 'queue';
     const canDirectNow = canDeliverNow || (canSendGoalNow && isGoalDraft) || (allowSteer && !queueIntent);
     if (desktopOccupied || controlPending || (!canDirectNow && !canEnqueuePrompt)) {
@@ -413,7 +438,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
     const text = promptDraft.trim();
     if (!text && attachments.length === 0 && !hasQuotes) return;
     const prompt = text
-      ? expandSlashCommandPrompt(text, customCommands ?? []).text
+      ? expandSlashCommandPrompt(text, customCommands ?? [], reservedSlashCommandIds).text
       : (hasQuotes ? '' : (isEn ? 'Inspect the attached file(s).' : '请查看附件内容。'));
     if ((isGoalDraft || (codexGoal && isCodexGoalCommand(prompt))) && (attachments.length > 0 || hasQuotes)) {
       onToast?.(
@@ -622,13 +647,15 @@ export const AgentHubComposer = memo(function AgentHubComposer({
             rows={1}
             {...slashCombobox.comboboxProps}
             placeholder={
-              desktopOccupied && writeBlockedReason
+              writeBlocked && writeBlockedReason
                 ? writeBlockedReason
                 : isRemoteRunning
                   ? allowSteer && !queueDefault ? copy.remoteSteerPlaceholder : copy.remoteQueuePlaceholder
                   : !browserOnline || !session.online
                     ? copy.remoteOfflinePlaceholder
-                    : copy.composerPlaceholder
+                    : !willSendNow && canEnqueuePrompt
+                      ? copy.remoteQueuePlaceholder
+                      : copy.composerPlaceholder
             }
             title={runnerLabel}
             value={promptDraft}

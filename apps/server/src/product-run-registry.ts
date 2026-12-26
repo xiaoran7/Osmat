@@ -66,8 +66,7 @@ export class ProductRunRegistry {
   }
 
   private appendBufferedEvent(ctrl: ActiveRunController, seq: number, event: RunStreamSseEvent): void {
-    ctrl.events.push({ seq, event });
-    while (ctrl.events.length > MAX_BUFFERED_EVENTS_PER_RUN) {
+    while (ctrl.events.length >= MAX_BUFFERED_EVENTS_PER_RUN) {
       const deltaIdx = ctrl.events.findIndex(
         (item) =>
           item.event.type === 'tool_output_delta' ||
@@ -79,6 +78,17 @@ export class ProductRunRegistry {
         ctrl.maxEvictedSeq = Math.max(ctrl.maxEvictedSeq, evicted.seq);
       }
     }
+    ctrl.events.push({ seq, event });
+  }
+
+  private notifyFinishListeners(ctrl: ActiveRunController): void {
+    if (!ctrl.finishListeners || ctrl.finishListeners.size === 0) return;
+    for (const onFinish of [...ctrl.finishListeners]) {
+      try {
+        onFinish();
+      } catch { /* isolate bad subscriber */ }
+    }
+    ctrl.finishListeners.clear();
   }
 
   private terminateRunWithError(ctrl: ActiveRunController, reason: string): void {
@@ -101,6 +111,7 @@ export class ProductRunRegistry {
         sub(seq, errEv);
       } catch { /* isolate bad subscriber */ }
     }
+    this.notifyFinishListeners(ctrl);
     ctrl.subscribers.clear();
     if (this.activeRuns.get(ctrl.runId) === ctrl) this.activeRuns.delete(ctrl.runId);
     if (this.activeRunsBySession.get(ctrl.sessionId) === ctrl) this.activeRunsBySession.delete(ctrl.sessionId);
@@ -129,6 +140,7 @@ export class ProductRunRegistry {
       lastSeq: 0,
       maxEvictedSeq: 0,
       subscribers: new Set(),
+      finishListeners: new Set(),
     };
     this.recentFinished.delete(cleanRunId);
     this.activeRuns.set(cleanRunId, ctrl);
@@ -156,6 +168,7 @@ export class ProductRunRegistry {
     runId: string,
     afterSeq: number,
     listener: (seq: number, event: RunStreamSseEvent) => void,
+    onFinish?: () => void,
   ): {
     found: boolean;
     finished: boolean;
@@ -178,9 +191,13 @@ export class ProductRunRegistry {
         ? ctrl.events.find((item) => item.seq > ctrl.maxEvictedSeq)?.seq
         : ctrl.events[0]?.seq;
     const replay = ctrl.events.filter((item) => item.seq > normalizedAfter);
-    const finished = !this.activeRuns.has(key);
+    const finished = !this.activeRuns.has(key) || ctrl.status === 'completed' || ctrl.status === 'failed';
     if (!finished && !replayGap) {
       ctrl.subscribers.add(listener);
+      if (onFinish) {
+        if (!ctrl.finishListeners) ctrl.finishListeners = new Set();
+        ctrl.finishListeners.add(onFinish);
+      }
     }
     return {
       found: true,
@@ -191,6 +208,7 @@ export class ProductRunRegistry {
       latestSeq: ctrl.lastSeq,
       unsubscribe: () => {
         ctrl.subscribers.delete(listener);
+        if (onFinish) ctrl.finishListeners?.delete(onFinish);
       },
     };
   }
@@ -284,6 +302,7 @@ export class ProductRunRegistry {
     }
     ctrl.steerQueue.length = 0;
     ctrl.finishedAtMs = Date.now();
+    this.notifyFinishListeners(ctrl);
     ctrl.subscribers.clear();
     this.recentFinished.set(key, ctrl);
     this.pruneRecentFinished();
@@ -299,6 +318,7 @@ export class ProductRunRegistry {
     if (!ctrl || ctrl.abortController.signal.aborted || ctrl.status === 'completed' || ctrl.status === 'failed') {
       return { error: 'run_not_active', status: 404 } as const;
     }
+    if (ctrl.steerClosed) return { error: 'steer_closed', status: 409 } as const;
     if (message.images?.length && !ctrl.acceptsSteerImages) {
       return { error: 'steer_images_unavailable', status: 409 } as const;
     }

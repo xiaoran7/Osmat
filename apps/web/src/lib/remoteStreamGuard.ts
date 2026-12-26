@@ -209,20 +209,32 @@ export function createGuardedStreamFetch(
   baseFetch: typeof fetch = (...args) => globalThis.fetch(...args),
 ): GuardedStreamFetch {
   let blockedAuthSig: string | null = null;
+  let blockedAuthUntilMs = 0;
   let rateLimitUntilMs = 0;
   let rateLimitAuthSig: string | null = null;
   let lastAttemptAt = 0;
 
   const guardedFetch = (async (input, init) => {
     const sig = authHeaderSignature(init?.headers);
-    if (blockedAuthSig !== null && blockedAuthSig === sig) {
-      const outcome = await waitForAuthChangeOrAbort(init?.signal);
-      if (outcome === 'abort') {
-        throw createAbortError(init?.signal);
-      }
+    if (blockedAuthSig !== null && blockedAuthSig !== sig) {
       blockedAuthSig = null;
-      if (outcome === 'token-ready') {
-        throw init?.signal?.aborted ? createAbortError(init.signal) : new DOMException('Stream auth refreshed', 'AbortError');
+      blockedAuthUntilMs = 0;
+    }
+    if (blockedAuthSig !== null && blockedAuthSig === sig) {
+      const remainingMs = Math.max(0, blockedAuthUntilMs - Date.now());
+      if (remainingMs > 0) {
+        const outcome = await waitForAuthChangeOrAbort(init?.signal, remainingMs);
+        if (outcome === 'abort') {
+          throw createAbortError(init?.signal);
+        }
+        blockedAuthSig = null;
+        blockedAuthUntilMs = 0;
+        if (outcome === 'token-ready') {
+          throw init?.signal?.aborted ? createAbortError(init.signal) : new DOMException('Stream auth refreshed', 'AbortError');
+        }
+      } else {
+        blockedAuthSig = null;
+        blockedAuthUntilMs = 0;
       }
     }
     if (rateLimitAuthSig !== null && rateLimitAuthSig !== sig) {
@@ -271,11 +283,13 @@ export function createGuardedStreamFetch(
       const res = await baseFetch(input, { ...init, credentials: init?.credentials ?? 'same-origin', signal: mergedSignal });
       if (res.status === 401 || res.status === 403) {
         blockedAuthSig = sig;
+        blockedAuthUntilMs = Date.now() + AUTH_RETRY_WAIT_MS;
         rateLimitUntilMs = 0;
         rateLimitAuthSig = null;
         if (res.status === 401 && isPlatformGatewayBuild()) dispatchPlatformAuthExpired();
       } else if (res.status === 429) {
         blockedAuthSig = null;
+        blockedAuthUntilMs = 0;
         const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
         if (retryAfterMs !== null && retryAfterMs > 0) {
           rateLimitUntilMs = Date.now() + retryAfterMs;
@@ -286,6 +300,7 @@ export function createGuardedStreamFetch(
         }
       } else {
         blockedAuthSig = null;
+        blockedAuthUntilMs = 0;
         rateLimitUntilMs = 0;
         rateLimitAuthSig = null;
       }
@@ -297,6 +312,7 @@ export function createGuardedStreamFetch(
 
   guardedFetch.resetAuthBlock = () => {
     blockedAuthSig = null;
+    blockedAuthUntilMs = 0;
     rateLimitUntilMs = 0;
     rateLimitAuthSig = null;
     lastAttemptAt = 0;

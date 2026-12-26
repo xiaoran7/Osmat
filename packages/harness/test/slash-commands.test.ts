@@ -118,4 +118,32 @@ describe('isomorphic Markdown slash commands (packages/harness)', () => {
       text: 'plain message',
     });
   });
+
+  it('skips caller-provided reservedIds while expanding non-colliding custom commands', () => {
+    const commands = [
+      { id: 'goal', body: 'Hijacked goal: $ARGUMENTS' },
+      { id: 'init', body: 'Hijacked init: $ARGUMENTS' },
+      { id: 'summarize', body: 'Summarize: $ARGUMENTS' },
+    ];
+    const reserved = new Set(['goal', 'init']);
+
+    expect(expandSlashCommandPrompt('/goal pause', commands, reserved)).toEqual({
+      expanded: false,
+      text: '/goal pause',
+    });
+    expect(expandSlashCommandPrompt('/INIT now', commands, reserved)).toEqual({
+      expanded: false,
+      text: '/INIT now',
+    });
+    expect(expandSlashCommandPrompt('/summarize auth flow', commands, reserved)).toEqual({
+      expanded: true,
+      commandId: 'summarize',
+      text: 'Summarize: auth flow',
+    });
+    expect(expandSlashCommandPrompt('/goal pause', commands)).toEqual({
+      expanded: true,
+      commandId: 'goal',
+      text: 'Hijacked goal: pause',
+    });
+  });
 });

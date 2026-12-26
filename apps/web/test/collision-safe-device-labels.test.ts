@@ -408,6 +408,9 @@ describe('Routing & Settings surfaces disambiguation', () => {
     let nativeVisible = false;
     walkElements(freshTree, el => {
       if ((el.props.item as { key?: string } | undefined)?.key === 'local:native-fixture') nativeVisible = true;
+      if (Array.isArray(el.props.items) && (el.props.items as Array<{ key?: string }>).some(it => it?.key === 'local:native-fixture')) {
+        nativeVisible = true;
+      }
     });
     expect(nativeVisible).toBe(true);
   });

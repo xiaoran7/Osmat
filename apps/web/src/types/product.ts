@@ -5,7 +5,7 @@
 import type {
   AutoApproveSettings, CompiledSystemPrompt, DagNodeState, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
   FileCheckpointRecord, HarnessMode, MemoryMutationResult, MemoryTargetFile,
-  ModelDescriptor, ModelStrengthProfile, PersistentChatSession, ProductHostCapabilities, ReasoningEffort,
+  ModelDescriptor, ModelStrengthProfile, NativeShizukuLiveStatus, PersistentChatSession, ProductHostCapabilities, ReasoningEffort,
   SkillCategory, SkillDocument, SlashCommandDocument, TerminalEngineKind, TerminalExecResult, TodoChecklistItem,
   WireImageAttachment, WorkspaceBrowseResult, WorkspaceDirectoryEntry, WorkspaceTreeFileItem,
 } from '@osmat/protocol';
@@ -142,6 +142,11 @@ export interface SearchJumpTarget {
   query?: string;
 }
 
+export interface BootstrapRefreshResult {
+  ok: boolean;
+  models: readonly ModelDescriptor[];
+}
+
 export interface OsmatProductStore {
   // Navigation & Chrome
   activePage: MainPageId;
@@ -183,7 +188,7 @@ export interface OsmatProductStore {
   models: ModelDescriptor[];
   magpieConnected: boolean;
   bootstrapped?: boolean;
-  refreshBootstrap: () => Promise<void>;
+  refreshBootstrap: () => Promise<BootstrapRefreshResult | void>;
   agents: EmbeddedAgentDescriptor[];
   selectedAgentId: string;
   setSelectedAgentId: (agentId: string) => void;
@@ -222,13 +227,14 @@ export interface OsmatProductStore {
   renameSession: (id: string, title: string) => Promise<void>;
   togglePinSession: (id: string) => Promise<void>;
   archiveSession: (id: string, archived?: boolean, fromMirror?: boolean) => Promise<boolean>;
-  deleteSession: (id: string) => Promise<void>;
+  deleteSession: (id: string, opts?: { silent?: boolean }) => Promise<boolean>;
   branchFromEntry: (sessionId: string, entryId: string) => Promise<void>;
   switchSessionBranchLeaf?: (sessionId: string, leafId: string) => Promise<void>;
   searchJumpTarget?: SearchJumpTarget | null;
   clearSearchJumpTarget?: () => void;
   jumpToSessionEntry?: (sessionId: string, entryId?: string, query?: string) => Promise<void>;
   exportSessionMarkdown: (sessionId: string) => Promise<void>;
+  exportSession?: (sessionId: string, action: 'markdown' | 'json' | 'copy-markdown') => Promise<void>;
 
   // Composer, Tiering, Streaming, Steer & Quotes
   selectedModelId: string;
@@ -263,6 +269,8 @@ export interface OsmatProductStore {
       images?: WireImageAttachment[];
       truncateBeforeEntryId?: string;
       branchParentId?: string | null;
+      modelId?: string;
+      persistModel?: boolean;
       onAccepted?: () => void;
     },
   ) => Promise<boolean>;
@@ -279,7 +287,7 @@ export interface OsmatProductStore {
   pendingApprovals: PendingRuntimeApproval[];
   resolvePendingApproval: (approved: boolean, allowInSession?: boolean, targetApprovalId?: string) => Promise<void>;
   retryLastTurn?: () => Promise<boolean>;
-  regenerateFromEntry?: (assistantEntryId: string) => Promise<boolean>;
+  regenerateFromEntry?: (assistantEntryId: string, opts?: { modelId?: string }) => Promise<boolean>;
   editUserEntryAndRerun?: (userEntryId: string, nextText: string) => Promise<boolean>;
 
   // Checkpoints
@@ -327,6 +335,7 @@ export interface OsmatProductStore {
   clearTerminalHistory: () => void;
   sendTerminalToChat: (item: TerminalHistoryItem) => void;
   androidStatus: Record<string, unknown> | null;
+  applyShizukuSnapshot?: (snapshot: NativeShizukuLiveStatus) => void;
   refreshAndroidStatus: () => Promise<void>;
   invokeShizukuAction: (action: ShizukuControlAction, payload?: Record<string, unknown>) => Promise<Record<string, unknown>>;
   invokeTermuxAction: (action: TermuxControlAction, payload?: Record<string, unknown>) => Promise<Record<string, unknown>>;

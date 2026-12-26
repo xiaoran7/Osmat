@@ -610,8 +610,8 @@ export async function importDiscoveredLocalMcpServers(
       ok: false,
       code: targetRead.error,
       message: targetRead.message,
-      messageZh: '当前没有可用的工作区目录来保存工作区级 mcp.json。',
-      status: 400,
+      messageZh: targetRead.messageZh ?? '当前没有可用的工作区目录来保存工作区级 mcp.json。',
+      status: targetRead.status ?? 400,
     };
   }
   if (!targetRead.valid) {

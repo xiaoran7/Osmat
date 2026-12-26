@@ -5,21 +5,25 @@ use osmat_runner::{
     build_osmat_runner_doctor, build_unified_runner_launch_spec, collect_remote_control_status,
     collect_system_snapshot, configured_runner_port, default_user_home_dir,
     discover_local_agent_providers, discover_osmat_runner_binary_full, legacy_agenthub_home_dir,
-    migrate_legacy_runtime_state_between, osmat_home_root, osmat_runner_home_dir,
-    probe_local_runner_live,
+    migrate_legacy_runtime_state_between, osmat_home_root, osmat_runner_home_dir, parse_cli_args,
+    probe_local_runner_live, CliCommand,
 };
 use std::env;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-fn print_json<T: serde::Serialize>(value: &T) -> ExitCode {
+fn print_json_with_ok<T: serde::Serialize>(value: &T, ok: bool) -> ExitCode {
     match serde_json::to_string_pretty(value) {
         Ok(mut text) => {
             text.push('\n');
             let _ = io::stdout().write_all(text.as_bytes());
             let _ = io::stdout().flush();
-            ExitCode::SUCCESS
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Err(err) => {
             let _ = writeln!(io::stderr(), "Failed to serialize JSON output: {err}");
@@ -28,21 +32,24 @@ fn print_json<T: serde::Serialize>(value: &T) -> ExitCode {
     }
 }
 
+fn print_json<T: serde::Serialize>(value: &T) -> ExitCode {
+    print_json_with_ok(value, true)
+}
+
 fn main() -> ExitCode {
-    let cmd = env::args().nth(1).unwrap_or_else(|| "doctor".to_string());
-    match cmd.as_str() {
-        "codex-control" => {
-            let action = env::args().nth(2).unwrap_or_else(|| "status".to_string());
-            match osmat_runner::control_cli::manage(&action) {
-                Ok(state) => print_json(&state),
-                Err(error) => {
-                    let _ = writeln!(io::stderr(), "{error}");
-                    ExitCode::FAILURE
-                }
+    match parse_cli_args(env::args_os()) {
+        CliCommand::CodexControl { action } => match osmat_runner::control_cli::manage(&action) {
+            Ok(state) => print_json(&state),
+            Err(error) => {
+                let _ = writeln!(io::stderr(), "{error}");
+                ExitCode::FAILURE
             }
+        },
+        CliCommand::Doctor => {
+            let report = build_osmat_runner_doctor();
+            print_json_with_ok(&report, report.ok)
         }
-        "doctor" => print_json(&build_osmat_runner_doctor()),
-        "live-status" => {
+        CliCommand::LiveStatus => {
             let port = configured_runner_port();
             let probe = probe_local_runner_live(
                 port,
@@ -51,7 +58,7 @@ fn main() -> ExitCode {
             );
             print_json(&probe)
         }
-        "launch-spec" => {
+        CliCommand::LaunchSpec { workspaces } => {
             let osmat_dir = osmat_runner_home_dir();
             let legacy_dir = legacy_agenthub_home_dir();
             let exe_dir = env::current_exe()
@@ -60,40 +67,48 @@ fn main() -> ExitCode {
             let bin =
                 discover_osmat_runner_binary_full(exe_dir.as_deref(), &osmat_dir, &legacy_dir)
                     .unwrap_or_else(|| osmat_dir.join("osmat-runner.exe"));
-            let ws_arg: Vec<PathBuf> = env::args().skip(2).map(PathBuf::from).collect();
             let spec = build_unified_runner_launch_spec(
                 &bin,
                 &osmat_dir,
                 configured_runner_port(),
-                &ws_arg,
+                &workspaces,
             );
             print_json(&spec)
         }
-        "system-status" => print_json(&collect_system_snapshot()),
-        "remote-control-status" => print_json(&collect_remote_control_status()),
-        "discover" => {
+        CliCommand::SystemStatus => {
+            let snap = collect_system_snapshot();
+            print_json_with_ok(&snap, snap.ok)
+        }
+        CliCommand::RemoteControlStatus => {
+            let rc = collect_remote_control_status();
+            print_json_with_ok(&rc, rc.ok)
+        }
+        CliCommand::Discover => {
             let report =
                 discover_local_agent_providers(&default_user_home_dir(), &osmat_home_root());
             print_json(&report)
         }
-        "migrate-legacy" => {
-            let include_db = env::args().skip(2).any(|a| a == "--include-db");
+        CliCommand::MigrateLegacy { include_db } => {
             let osmat_dir = osmat_runner_home_dir();
             let legacy_dir = legacy_agenthub_home_dir();
-            let (migrated, skipped) =
-                migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, include_db);
-            print_json(&serde_json::json!({
-                "ok": true,
-                "targetDir": osmat_dir.display().to_string(),
-                "migratedFiles": migrated,
-                "skippedFiles": skipped,
-            }))
+            let report = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, include_db);
+            let ok = report.errors.is_empty();
+            print_json_with_ok(
+                &serde_json::json!({
+                    "ok": ok,
+                    "targetDir": osmat_dir.display().to_string(),
+                    "migratedFiles": report.migrated,
+                    "skippedFiles": report.skipped,
+                    "errors": report.errors,
+                }),
+                ok,
+            )
         }
-        "--version" | "-V" | "version" => {
+        CliCommand::Version => {
             println!("osmat-runner-native {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        _ => {
+        CliCommand::Usage => {
             let _ = writeln!(
                 io::stderr(),
                 "Usage: osmat-runner-native [doctor|live-status|launch-spec|system-status|remote-control-status|codex-control [status|enable|repair|remove]|discover|migrate-legacy [--include-db]|version]"

@@ -1,6 +1,9 @@
 // Author: Tanner
 // Pure cooldown-and-reset watchdog state machine for Osmat desktop `osmat-runner` supervision.
 
+use crate::process_probe::{
+    format_port_conflict_message, DetectedRunnerProcess, LocalRunnerLiveProbe,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -23,7 +26,9 @@ pub const MANAGED_UNRESPONSIVE_LAST_ERROR_MSG: &str =
 pub fn classify_runner_lifecycle_state(
     managed_pid: Option<u32>,
     http_reachable: bool,
+    http_unauthorized: bool,
     external_pid: Option<u32>,
+    port_conflict: bool,
     binary_found: bool,
 ) -> &'static str {
     if managed_pid.is_some() {
@@ -32,13 +37,51 @@ pub fn classify_runner_lifecycle_state(
         } else {
             "stopped"
         }
-    } else if http_reachable || external_pid.is_some() {
+    } else if !port_conflict && (http_reachable || http_unauthorized || external_pid.is_some()) {
         "external_running"
     } else if binary_found {
         "stopped"
     } else {
         "binary_missing"
     }
+}
+
+/// Validates preconditions before `takeover_legacy_runner` terminates any legacy process.
+/// Returns the verified legacy processes to stop, or `(error_code, message)` if takeover must abort.
+pub fn validate_legacy_takeover_preconditions(
+    live: &LocalRunnerLiveProbe,
+) -> Result<Vec<DetectedRunnerProcess>, (&'static str, String)> {
+    if live.port_occupied_by_other {
+        return Err((
+            "RUNNER_PORT_CONFLICT",
+            format_port_conflict_message(live.port),
+        ));
+    }
+    if live
+        .running_processes
+        .iter()
+        .any(|p| p.kind != "legacy-agenthub-runner")
+    {
+        return Err((
+            "NON_LEGACY_PORT_OCCUPANT",
+            "检测到非旧版 agenthub-runner 进程正在运行，为安全起见未自动终止".to_string(),
+        ));
+    }
+    let legacy_procs: Vec<DetectedRunnerProcess> = live
+        .running_processes
+        .iter()
+        .filter(|p| p.kind == "legacy-agenthub-runner")
+        .cloned()
+        .collect();
+    if legacy_procs.is_empty()
+        && (live.http_reachable || live.http_starting || live.http_unauthorized)
+    {
+        return Err((
+            "NON_LEGACY_PORT_OCCUPANT",
+            "端口被非旧版 agenthub-runner 进程占用，为安全起见未自动终止".to_string(),
+        ));
+    }
+    Ok(legacy_procs)
 }
 
 /// Resolves `last_error` for desktop runner status, returning `(effective_last_error, should_clear_stored)`.

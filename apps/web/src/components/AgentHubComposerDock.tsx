@@ -28,6 +28,13 @@ import { ComposerQuotesTray } from './ComposerAuxiliaryBars';
 const MAX_REMOTE_QUOTE_SCOPES = 24;
 const remoteQuotesByScope = new Map<string, QuotedSnippet[]>();
 
+interface ActiveDockHandle {
+  syncAcceptedSubmit: (originalDraft: string, submittedQuoteIds: ReadonlySet<string> | null) => void;
+}
+
+const activeDockByScope = new Map<string, ActiveDockHandle>();
+const inFlightSubmitScopes = new Set<string>();
+
 function readRemoteSessionQuotes(scopeKey: string): QuotedSnippet[] {
   return remoteQuotesByScope.get(scopeKey) ?? [];
 }
@@ -194,6 +201,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     : (isEn
       ? 'Wait for the current turn to finish before retrying so queued order is preserved.'
       : '请等待当前轮次结束后再重试，以保持队列发送顺序');
+  const editingQueuedRef = useRef(false);
   const retryingQueuedRef = useRef(false);
   const lastItem = agentHub.activeItems.at(-1);
   const starting = agentHub.startingTurn || (!cmdBusy && session.executionState !== 'releasing_control' &&
@@ -207,6 +215,31 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   );
   const clearSharedDraft = sharedDraft.clear;
   useDraftPersistence(sessionScopeKey, promptDraft, draftRef);
+  useEffect(() => {
+    const handle: ActiveDockHandle = {
+      syncAcceptedSubmit: (originalDraft, submittedQuoteIds) => {
+        if (activeScopeKeyRef.current !== sessionScopeKey) return;
+        if (submittedQuoteIds && submittedQuoteIds.size > 0) {
+          const remaining = readRemoteSessionQuotes(sessionScopeKey).filter((q) => !submittedQuoteIds.has(q.id));
+          quotesRef.current = remaining;
+          setQuoteState({ scopeKey: sessionScopeKey, items: remaining });
+        }
+        if (draftRef.current === originalDraft) {
+          draftRef.current = '';
+          setPromptDraft('');
+          clearScopedSessionDraft({ runnerId: session.runnerId, hubSessionId: session.hubSessionId }, draftScope, originalDraft);
+          if (readSessionDraft(sessionScopeKey) === originalDraft) writeSessionDraft(sessionScopeKey, '');
+          clearSharedDraft();
+        }
+      },
+    };
+    activeDockByScope.set(sessionScopeKey, handle);
+    return () => {
+      if (activeDockByScope.get(sessionScopeKey) === handle) {
+        activeDockByScope.delete(sessionScopeKey);
+      }
+    };
+  }, [clearSharedDraft, draftScope, session.hubSessionId, session.runnerId, sessionScopeKey]);
   useEffect(() => {
     if (!draftHandoffRef) return;
     draftHandoffRef.current = {
@@ -242,6 +275,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     async (payload: AgentHubComposerSubmitPayload, queue = true) => {
       const original = draftRef.current;
       const capturedScopeKey = sessionScopeKey;
+      if (inFlightSubmitScopes.has(capturedScopeKey)) return;
       const currentQuotes = quotesRef.current;
       const rawIsGoal = (codexGoal || canSendGoalNow) && isCodexGoalCommand(payload.prompt);
       if (rawIsGoal && (currentQuotes.length > 0 || (payload.attachments?.length ?? 0) > 0)) {
@@ -280,23 +314,26 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
         return;
       }
       const defer = !goal && !canDeliverNow && !allowSteerNow;
-      const accepted = defer ? await agentHub.queue.enqueue(nextPayload) : await onDispatchPayload(nextPayload, !goal && canSteer);
+      inFlightSubmitScopes.add(capturedScopeKey);
+      let accepted = false;
+      try {
+        accepted = defer ? await agentHub.queue.enqueue(nextPayload) : await onDispatchPayload(nextPayload, !goal && canSteer);
+      } finally {
+        inFlightSubmitScopes.delete(capturedScopeKey);
+      }
       if (!accepted) return;
       if (defer) triggerTactileFeedback('confirm');
-      if (currentQuotes.length > 0) {
-        const submittedIds = new Set(currentQuotes.map((q) => q.id));
+      const submittedIds = currentQuotes.length > 0 ? new Set(currentQuotes.map((q) => q.id)) : null;
+      if (submittedIds) {
         const remaining = readRemoteSessionQuotes(capturedScopeKey).filter((q) => !submittedIds.has(q.id));
         writeRemoteSessionQuotes(capturedScopeKey, remaining);
-        if (mountedRef.current && activeScopeKeyRef.current === capturedScopeKey) {
-          quotesRef.current = remaining;
-          setQuoteState({ scopeKey: capturedScopeKey, items: remaining });
-        }
       }
-      if (draftRef.current === original) {
-        draftRef.current = '';
-        setPromptDraft('');
+      const activeDock = activeDockByScope.get(capturedScopeKey);
+      if (activeDock) {
+        activeDock.syncAcceptedSubmit(original, submittedIds);
+      } else {
         clearScopedSessionDraft(session, draftScope, original);
-        if (readSessionDraft(sessionScopeKey) === original) writeSessionDraft(sessionScopeKey, '');
+        if (readSessionDraft(capturedScopeKey) === original) writeSessionDraft(capturedScopeKey, '');
         sharedDraft.clear();
       }
       if (payload.attachments) agentHub.queue.setAttachments(files => files.filter(file => !payload.attachments?.includes(file)));
@@ -345,13 +382,18 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     if (bufferedPayload && canSteer && session.currentTurnId) void agentHub.queue.steer(bufferedPayload.id, session.currentTurnId);
   }, [agentHub.queue, bufferedPayload, canSteer, session.currentTurnId]);
   const handleEditQueued = useCallback(async () => {
-    if (!bufferedPayload) return;
+    if (!bufferedPayload || editingQueuedRef.current) return;
     const target = bufferedPayload;
     const capturedScopeKey = sessionScopeKey;
     const capturedTarget = { runnerId: session.runnerId, hubSessionId: session.hubSessionId };
     const capturedDraftScope = draftScope;
-    if (!await agentHub.queue.remove(target.id)) return;
-    appendQueuedToDraft(target.command.text, target.command.attachments, capturedScopeKey, capturedTarget, capturedDraftScope);
+    editingQueuedRef.current = true;
+    try {
+      if (!await agentHub.queue.remove(target.id)) return;
+      appendQueuedToDraft(target.command.text, target.command.attachments, capturedScopeKey, capturedTarget, capturedDraftScope);
+    } finally {
+      editingQueuedRef.current = false;
+    }
   }, [agentHub.queue, appendQueuedToDraft, bufferedPayload, draftScope, session.hubSessionId, session.runnerId, sessionScopeKey]);
   const handleRetryQueued = useCallback(async () => {
     if (!bufferedPayload || bufferedPayload.state !== 'failed' || retryingQueuedRef.current) return;

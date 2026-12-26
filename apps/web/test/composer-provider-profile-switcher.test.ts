@@ -279,6 +279,10 @@ describe('ComposerModelList saved provider profile switcher', () => {
       makeProfile({ id: 'p-deepseek', name: 'DeepSeek', presetId: 'deepseek', defaultModelId: 'deepseek-reasoner' }),
     ];
     const store = makeStore({
+      refreshBootstrap: vi.fn().mockResolvedValue({
+        ok: true,
+        models: [{ id: 'deepseek-reasoner', displayName: 'DeepSeek Reasoner', provider: 'deepseek', supportedEfforts: ['high'] }],
+      }),
       settings: { ...makeStore().settings, modelProfiles: profiles, activeModelProfileId: 'p-openai' },
     });
 
@@ -310,6 +314,10 @@ describe('ComposerModelList saved provider profile switcher', () => {
     const store = makeStore({
       selectedModelId: '',
       models: [{ id: 'llama3.3', displayName: 'Llama 3.3', provider: 'ollama', supportedEfforts: [] }],
+      refreshBootstrap: vi.fn().mockResolvedValue({
+        ok: true,
+        models: [{ id: 'llama3.3', displayName: 'Llama 3.3', provider: 'ollama', supportedEfforts: [] }],
+      }),
       settings: { ...makeStore().settings, modelProfiles: profiles, activeModelProfileId: 'p-openai' },
     });
 
@@ -363,6 +371,10 @@ describe('ComposerModelList saved provider profile switcher', () => {
     ];
     const store = makeStore({
       updateSettings,
+      refreshBootstrap: vi.fn().mockResolvedValue({
+        ok: true,
+        models: [{ id: 'claude-sonnet-4', displayName: 'Claude Sonnet 4', provider: 'anthropic', supportedEfforts: [] }],
+      }),
       settings: { ...makeStore().settings, modelProfiles: profiles, activeModelProfileId: 'p-openai' },
     });
 

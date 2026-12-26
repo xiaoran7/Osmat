@@ -61,13 +61,14 @@ fn prefers_osmat_runner_and_migrates_legacy_config_losslessly() {
         vec!["https://tailnet.example.test:3443"]
     );
 
-    let (migrated, skipped) = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
-    assert!(migrated.contains(&"identity.json".to_string()));
-    assert!(migrated.contains(&"device.json".to_string()));
-    assert!(migrated.contains(&"binding.json".to_string()));
-    assert!(migrated.contains(&"local-web.token".to_string()));
-    assert!(migrated.contains(&"agenthub.db".to_string()));
-    assert!(skipped.is_empty());
+    let report = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
+    assert!(report.migrated.contains(&"identity.json".to_string()));
+    assert!(report.migrated.contains(&"device.json".to_string()));
+    assert!(report.migrated.contains(&"binding.json".to_string()));
+    assert!(report.migrated.contains(&"local-web.token".to_string()));
+    assert!(report.migrated.contains(&"agenthub.db".to_string()));
+    assert!(report.skipped.is_empty());
+    assert!(report.errors.is_empty());
 
     let after = inspect_runner_meta(&osmat_dir, &legacy_dir);
     assert_eq!(after.config_source, "osmat-home");
@@ -94,9 +95,10 @@ fn prefers_osmat_runner_and_migrates_legacy_config_losslessly() {
     assert_eq!(drifted.device_name.as_deref(), Some("Tanner-PC-Renamed"));
     assert!(drifted.legacy_migration_available);
 
-    let (refreshed, kept) = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
-    assert_eq!(refreshed, vec!["device.json".to_string()]);
-    assert_eq!(kept.len(), 2);
+    let refreshed_report = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
+    assert_eq!(refreshed_report.migrated, vec!["device.json".to_string()]);
+    assert_eq!(refreshed_report.skipped.len(), 2);
+    assert!(refreshed_report.errors.is_empty());
 
     let synced = inspect_runner_meta(&osmat_dir, &legacy_dir);
     assert_eq!(synced.device_name.as_deref(), Some("Tanner-PC-Renamed"));
@@ -125,7 +127,7 @@ fn builds_unified_launch_spec_and_probes_live_status_and_legacy_startup() {
     .unwrap();
     fs::write(
         startup_dir.join("AgentHub Runner.vbs"),
-        r#"sh.Run """C:\Users\example\Desktop\agenthub-runner.exe"" web --port 4200", 0, False"#,
+        r#"sh.Run """C:\Users\tanner\Desktop\agenthub-runner.exe"" web --port 4200", 0, False"#,
     )
     .unwrap();
 
@@ -137,7 +139,7 @@ fn builds_unified_launch_spec_and_probes_live_status_and_legacy_startup() {
     assert!(!is_ephemeral_workspace_path(&real_ws));
     assert!(is_ephemeral_workspace_path(&tmp_ws));
     assert!(is_ephemeral_workspace_path(Path::new(
-        "C:\\Users\\example\\AppData\\Local\\Temp\\foo"
+        "C:\\Users\\tanner\\AppData\\Local\\Temp\\foo"
     )));
     let spec = build_unified_runner_launch_spec(
         &bin,
@@ -158,9 +160,7 @@ fn builds_unified_launch_spec_and_probes_live_status_and_legacy_startup() {
         "osmat-runner"
     );
     assert_eq!(
-        classify_runner_executable(Path::new(
-            "C:\\Users\\example\\Desktop\\agenthub-runner.exe"
-        )),
+        classify_runner_executable(Path::new("C:\\Users\\tanner\\Desktop\\agenthub-runner.exe")),
         "legacy-agenthub-runner"
     );
     assert_eq!(
@@ -456,10 +456,11 @@ fn rejects_corrupt_legacy_json_preserves_valid_identity_and_honors_osmat_runner_
     assert!(!meta_corrupt.legacy_migration_available);
     assert!(meta_corrupt.unified_home_active);
 
-    let (migrated, skipped) = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, false);
-    assert!(migrated.is_empty());
-    assert!(skipped.contains(&"identity.json".to_string()));
-    assert!(skipped.contains(&"device.json".to_string()));
+    let report = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, false);
+    assert!(report.migrated.is_empty());
+    assert!(report.skipped.contains(&"identity.json".to_string()));
+    assert!(report.skipped.contains(&"device.json".to_string()));
+    assert!(report.errors.is_empty());
     assert_eq!(
         fs::read_to_string(osmat_dir.join("identity.json")).unwrap(),
         r#"{"device_id":"dev-canonical-1"}"#
@@ -478,10 +479,12 @@ fn rejects_corrupt_legacy_json_preserves_valid_identity_and_honors_osmat_runner_
     assert_eq!(meta_conflict.device_id.as_deref(), Some("dev-canonical-1"));
     assert!(!meta_conflict.legacy_migration_available);
 
-    let (migrated_conflict, skipped_conflict) =
-        migrate_legacy_config_between(&osmat_dir, &legacy_dir);
-    assert!(migrated_conflict.is_empty());
-    assert!(skipped_conflict.contains(&"identity.json".to_string()));
+    let conflict_report = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
+    assert!(conflict_report.migrated.is_empty());
+    assert!(conflict_report
+        .skipped
+        .contains(&"identity.json".to_string()));
+    assert!(conflict_report.errors.is_empty());
     assert_eq!(
         fs::read_to_string(osmat_dir.join("identity.json")).unwrap(),
         r#"{"device_id":"dev-canonical-1"}"#
@@ -496,8 +499,9 @@ fn rejects_corrupt_legacy_json_preserves_valid_identity_and_honors_osmat_runner_
         &legacy_dir.join("device.json"),
         r#"{"device_name":"Updated-PC"}"#,
     );
-    let (migrated_dev, _) = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
-    assert_eq!(migrated_dev, vec!["device.json".to_string()]);
+    let dev_report = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
+    assert_eq!(dev_report.migrated, vec!["device.json".to_string()]);
+    assert!(dev_report.errors.is_empty());
     assert_eq!(
         fs::read_to_string(osmat_dir.join("device.json")).unwrap(),
         r#"{"device_name":"Updated-PC"}"#
