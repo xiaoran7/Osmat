@@ -10,6 +10,7 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { makeSyntheticRunnerIdentity } from './helpers/synthetic-identity.js';
 import { AgentHubGatewayClient } from '../src/agenthub-client.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 
@@ -198,9 +199,10 @@ describe('AgentHub server proxy HTTP 429 Retry-After propagation', () => {
     const runnerDir = join(root, 'data', 'runner');
     mkdirSync(runnerDir, { recursive: true });
     mkdirSync(join(root, 'ws'), { recursive: true });
-    writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify({ device_id: 'desk-local' }));
+    const localIdentity = makeSyntheticRunnerIdentity();
+    writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify(localIdentity));
     writeFileSync(join(runnerDir, 'binding.json'), JSON.stringify({
-      device_id: 'desk-local',
+      device_id: localIdentity.device_id,
       registered: true,
       gateway: 'https://cloud.example.org',
     }));
@@ -260,9 +262,10 @@ describe('AgentHub server proxy HTTP 429 Retry-After propagation', () => {
     const runnerDir = join(root, 'data', 'runner');
     mkdirSync(runnerDir, { recursive: true });
     mkdirSync(join(root, 'ws'), { recursive: true });
-    writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify({ device_id: 'desk-tn' }));
+    const tnIdentity = makeSyntheticRunnerIdentity();
+    writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify(tnIdentity));
     writeFileSync(join(runnerDir, 'binding.json'), JSON.stringify({
-      device_id: 'desk-tn',
+      device_id: tnIdentity.device_id,
       registered: true,
       gateway,
       preferred_gateways: [tailnetA, tailnetB],

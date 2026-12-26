@@ -116,7 +116,10 @@ export function dispatchSkillTool(params: {
       const nextEnabled = typeof input.enabled === 'boolean' ? input.enabled : !(existing?.enabled ?? true);
       const res = skillsRegistry.toggle(skillId, nextEnabled);
       if (res.ok) hostHandlers?.onSkillMutated?.(skillsRegistry.list());
-      return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(res) };
+      const payload = res.skill?.scanStatus === 'blocked'
+        ? { ...res, skill: toSkillMetadataSummary(res.skill) }
+        : res;
+      return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(payload) };
     }
     if (action === 'delete') {
       const res = skillsRegistry.delete(String(input.id ?? ''));

@@ -611,7 +611,7 @@ export class OsmatAcpServer {
         sessionId: session.sessionId,
         model,
         decision,
-        availableModels: getBuiltinModelCatalog(this.diyProfile.tierOverrides),
+        availableModels: [model],
         diy: this.diyProfile,
         streamTurn: this.streamTurn,
         tieredTools: true,
