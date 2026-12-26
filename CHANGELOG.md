@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复外部直接修改 `document.documentElement.style.zoom` 时移动端 `--vvh` 与 `--osmat-css-zoom` 未同步导致聊天输入区溢出裁切的问题（`apps/web/src/utils/useMobileGesturesAndViewport.ts` 新增根元素 `style` 属性 `MutationObserver` 并缓存上次写入值防止重入循环、卸载时 `disconnect()`，同时保持桌面端 `.remote-console` `height: 100%` 与软键盘抬升语义不变），并为 `.ctx-collab-dialog`、`.host-telemetry-dialog`、`.host-telemetry-dialog-inner`（`context-sidebar.css`）及 `.osmat-auth-page`、`.osmat-boot-shell`、`.platform-confirm-dialog`（`platform-gateway.css`）补齐 `/ var(--osmat-css-zoom, 1)` 缩放补偿，补充回归单测（`apps/web/test/viewport-zoom-scaling.test.ts`）。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

@@ -550,7 +550,7 @@
   background: var(--well-bg, var(--cds-surface-0)); color: var(--remote-ink);
 }
 .ctx-collab-dialog {
-  width: min(380px, calc(100vw - 32px)); padding: 18px 20px; border-radius: 16px;
+  width: min(380px, calc(100vw / var(--osmat-css-zoom, 1) - 32px)); padding: 18px 20px; border-radius: 16px;
   border: 1px solid var(--remote-line); background: var(--remote-surface); color: var(--remote-ink);
 }
 .ctx-collab-dialog:modal { overscroll-behavior: contain; }
@@ -564,8 +564,8 @@
 
 /* Spacious Host & Workstation Telemetry Dialog (`HostTelemetryModal`) + Spacious Card Layout */
 .host-telemetry-dialog {
-  width: min(640px, calc(100vw - 32px));
-  max-height: min(84dvh, 720px);
+  width: min(640px, calc(100vw / var(--osmat-css-zoom, 1) - 32px));
+  max-height: min(calc(84dvh / var(--osmat-css-zoom, 1)), 720px);
   padding: 0;
   border: 1px solid var(--remote-line);
   border-radius: 18px;
@@ -584,7 +584,7 @@
 .host-telemetry-dialog-inner {
   display: flex;
   flex-direction: column;
-  max-height: min(84dvh, 720px);
+  max-height: min(calc(84dvh / var(--osmat-css-zoom, 1)), 720px);
 }
 .host-telemetry-dialog-head {
   display: flex;
