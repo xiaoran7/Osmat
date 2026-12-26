@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复本地项目目录浏览（`ComposerWorkspaceBrowser`）在慢磁盘、受限目录与离线模式下的请求生命周期与错误恢复问题：在 `apps/web/src/state/productWorkspaceApi.ts`、`useProductStoreAux.ts` 与 `types/product.ts` 中为 `browseProductDirectory`/`browseWorkspaceDir` 补齐可选 `signal?: AbortSignal` 透传并在非 `server-hub` 离线模式返回明确提示；从 `ComposerWorkspaceMenu.tsx` 抽离 `apps/web/src/components/ComposerWorkspaceBrowser.tsx`，以单次 `useEffect` `AbortController` + `retryCount` 计数在切目录、重试、切模式或卸载时立即中止在途 `/v1/workspaces/browse` 请求并忽略已中止响应；新增 `aria-busy` 稳定加载态、错误保留既有目录/根目录列表与行内 `role="alert"` 重试按钮，并将 `parentDir` 返回上一级按钮解耦于 `roots.length`；补充 `apps/web/test/workspace-browsing-regressions.test.ts` 行为回归测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

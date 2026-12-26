@@ -74,10 +74,17 @@ export async function selectProductWorkspace(
   return { ok: false, error: String(res.data?.message ?? '目录无法打开或自动创建') };
 }
 
-export async function browseProductDirectory(path?: string): Promise<WorkspaceBrowseResult> {
+export async function browseProductDirectory(
+  path?: string,
+  signal?: AbortSignal,
+): Promise<WorkspaceBrowseResult> {
   if (getActiveConnectionInfo().mode === 'server-hub') {
     const qs = path ? `?path=${encodeURIComponent(path)}` : '';
-    const res = await fetchProductJson(resolveHubApiUrl(`/v1/workspaces/browse${qs}`), {}, 8_000);
+    const res = await fetchProductJson(
+      resolveHubApiUrl(`/v1/workspaces/browse${qs}`),
+      signal ? { signal } : {},
+      8_000,
+    );
     if (res.ok && res.data?.ok) return res.data as unknown as WorkspaceBrowseResult;
     const currentPath = typeof res.data?.currentPath === 'string' && res.data.currentPath ? res.data.currentPath : (path || '');
     const parentPath = typeof res.data?.parentPath === 'string' && res.data.parentPath ? res.data.parentPath : null;
@@ -92,7 +99,14 @@ export async function browseProductDirectory(path?: string): Promise<WorkspaceBr
       roots: Array.isArray(res.data?.roots) ? (res.data.roots as string[]) : [],
     };
   }
-  return { ok: false, currentPath: path || '', parentPath: null, roots: [], entries: [] };
+  return {
+    ok: false,
+    currentPath: path || '',
+    parentPath: null,
+    roots: [],
+    entries: [],
+    message: '本机服务未连接，无法浏览本地目录',
+  };
 }
 
 export async function fetchProductWorkspaceFiles(

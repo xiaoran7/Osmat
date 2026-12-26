@@ -486,6 +486,10 @@ describe('Shared useImeCompositionGuard real component wiring (#69)', () => {
       browseTree = ComposerWorkspaceMenu({
         store: makeStubStore(), currentWsPath: 'D:/Projects/中文项目', currentWsLabel: '中文项目', initialMode: 'browse', onClose,
       });
+      const browserEl = findElement(browseTree, (el) => typeof el.type === 'function');
+      if (browserEl) {
+        browseTree = (browserEl.type as (p: Record<string, unknown>) => ReactNode)(browserEl.props);
+      }
       return null;
     }
     renderToStaticMarkup(createElement(I18nProvider, { locale: 'zh', setLocale: () => {} }, createElement(MenuInspector)));
