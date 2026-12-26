@@ -76,6 +76,14 @@ class FailFastSseQueue<T : Any>(
         queue.offer(signal)
     }
 
+    fun close() {
+        synchronized(writeLock) {
+            if (overflowed.get() || closed.get()) return
+            closed.set(true)
+            queue.offer(closeSignal)
+        }
+    }
+
     fun invalidate() {
         synchronized(writeLock) {
             closed.set(true)

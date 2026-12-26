@@ -97,6 +97,11 @@ class AndroidRunRegistry(
         val latestSeq: Long = 0L,
     )
 
+    internal class RunSubscriber(
+        val onEvent: (BufferedRunEvent) -> Unit,
+        val onClose: (() -> Unit)? = null,
+    )
+
     internal class ActiveRunEntry(
         val runId: String,
         val sessionId: String,
@@ -114,7 +119,7 @@ class AndroidRunRegistry(
         val events = ArrayDeque<BufferedRunEvent>(64)
         var lastSeq: Long = 0L
         val steerQueue = ArrayDeque<PhoneDirectWireClient.AgentMessage.User>(4)
-        val subscribers = CopyOnWriteArraySet<(BufferedRunEvent) -> Unit>()
+        val subscribers = CopyOnWriteArraySet<RunSubscriber>()
     }
 
     inner class RunHandle internal constructor(private val entry: ActiveRunEntry) {
@@ -345,6 +350,7 @@ class AndroidRunRegistry(
     fun subscribe(
         runId: String,
         afterSeq: Long,
+        onClose: (() -> Unit)? = null,
         listener: (BufferedRunEvent) -> Unit,
     ): SubscriptionResult {
         val key = runId.trim()
@@ -368,14 +374,15 @@ class AndroidRunRegistry(
                 )
             }
             val replay = entry.events.filter { it.seq > normalizedAfter }
+            val subscriber = RunSubscriber(onEvent = listener, onClose = onClose)
             if (!isFinished) {
-                entry.subscribers.add(listener)
+                entry.subscribers.add(subscriber)
             }
             return SubscriptionResult(
                 found = true,
                 finished = isFinished,
                 replay = replay,
-                unsubscribe = { entry.subscribers.remove(listener) },
+                unsubscribe = { entry.subscribers.remove(subscriber) },
                 replayGap = false,
                 oldestRetainedSeq = oldestRetainedSeq,
                 latestSeq = latestSeq,
@@ -510,16 +517,22 @@ class AndroidRunRegistry(
     }
 
     override fun close() {
-        val snapshot = synchronized(lock) {
-            val all = activeRuns.values.toList()
+        val snapshot: List<ActiveRunEntry>
+        val subscribersToClose = ArrayList<RunSubscriber>()
+        synchronized(lock) {
+            snapshot = activeRuns.values.toList()
+            for (entry in snapshot) {
+                subscribersToClose.addAll(entry.subscribers)
+                entry.subscribers.clear()
+            }
             activeRuns.clear()
             activeRunsBySession.clear()
             recentFinished.clear()
-            all
         }
         for (entry in snapshot) {
             cancelEntryExecution(entry, "Loopback server shutting down.")
         }
+        notifySubscribersClosed(subscribersToClose)
         scope.cancel()
     }
 
@@ -546,7 +559,7 @@ class AndroidRunRegistry(
             runCatching { onRunEvent?.invoke(entry.runId, event, dataJson) }
         }
         for (sub in entry.subscribers) {
-            runCatching { sub(frame) }
+            runCatching { sub.onEvent(frame) }
         }
         return frame.seq
     }
@@ -588,6 +601,7 @@ class AndroidRunRegistry(
 
     private fun finishRun(entry: ActiveRunEntry) {
         val pending: PendingApproval?
+        val subscribersToClose: List<RunSubscriber>
         synchronized(lock) {
             pending = entry.pendingApproval
             entry.pendingApproval = null
@@ -607,14 +621,22 @@ class AndroidRunRegistry(
             }
             if (entry.runId !in activeRuns) recentFinished[entry.runId] = entry
             pruneRecentFinishedLocked()
+            subscribersToClose = entry.subscribers.toList()
+            entry.subscribers.clear()
         }
         if (pending != null) {
             dismissApprovalNotification(pending.approvalId)
             pending.deferred.complete(ApprovalDecision(approved = false, reason = "Run finished."))
         }
-        entry.subscribers.clear()
+        notifySubscribersClosed(subscribersToClose)
         if (synchronized(lock) { entry.runId !in activeRuns }) {
             runCatching { onRunFinished?.invoke(entry.runId) }
+        }
+    }
+
+    private fun notifySubscribersClosed(subscribers: List<RunSubscriber>) {
+        for (sub in subscribers) {
+            sub.onClose?.let { cb -> runCatching { cb.invoke() } }
         }
     }
 
