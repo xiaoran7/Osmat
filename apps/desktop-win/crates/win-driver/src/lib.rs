@@ -13,6 +13,7 @@ pub mod uia_and_capture;
 mod uia_pid_gate;
 pub mod uia_selector;
 mod uia_session;
+mod uia_walk;
 pub mod window_capture;
 
 pub use actuation::{

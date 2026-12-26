@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 重构 Windows 驱动 `osmat-win-driver` 的 UIA 有界广度优先遍历：新增包内私有模块 `apps/desktop-win/crates/win-driver/src/uia_walk.rs` 导出 `walk_safe_uia_tree`（封装 `with_thread_uia`、`UiaPidGate` 根节点及子节点失败闭合校验、`UIA_E_ELEMENTNOTAVAILABLE` 失效兄弟跳过、1 起始 `@eN` 编号与 `cap` 队列上限），并将 `actuation.rs` 的 `find_safe_uia_element` 与 `uia_and_capture.rs` 的 `inspect_window_uia` 统一委托至共享遍历器，保持两处 `max_nodes` 归一化、密码字段脱敏/阻断及公开接口不变，补充遍历控制流单元测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
