@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 端 `ShizukuStepExecutor.executeActions` 在批量动作中途失败（`NOT_FOUND`、`SHIZUKU_DISARMED`、`USER_UNLOCK_REQUIRED` 或 `LiveScreenVerification.Blocked`）时丢弃已执行 `steps` 记录的问题，并在 `runSingleAction` 中对 `tap x y` 的 `NaN`/`Infinity`/`-Infinity` 非有限坐标前置校验返回可恢复的 `INVALID_ACTION` 错误（不抛出异常也不下发 `input`），新增 JVM 回归单测 `ShizukuBatchErrorAndCoordinateTest.kt`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

@@ -202,10 +202,16 @@ class ShizukuStepExecutor(
 
             for ((idx, rawAction) in actions.withIndex()) {
                 if (!controller.isArmed) {
-                    return@withLock errorJson("SHIZUKU_DISARMED", "Shizuku was disarmed mid-batch.", recoverable = true)
+                    return@withLock withSteps(
+                        errorJson("SHIZUKU_DISARMED", "Shizuku was disarmed mid-batch.", recoverable = true),
+                        stepLogs,
+                    )
                 }
                 if (controller.isKeyguardLocked()) {
-                    return@withLock errorJson("USER_UNLOCK_REQUIRED", "Device locked during action batch.", recoverable = true)
+                    return@withLock withSteps(
+                        errorJson("USER_UNLOCK_REQUIRED", "Device locked during action batch.", recoverable = true),
+                        stepLogs,
+                    )
                 }
                 val actionLine = rawAction.trim()
                 if (actionLine.isEmpty()) continue
@@ -214,7 +220,7 @@ class ShizukuStepExecutor(
                 if (needsLiveVerification && !isWaitAction) {
                     if (pendingSettle && settleDelayMs > 0) delay(settleDelayMs)
                     currentScreen = when (val verified = captureAndVerifyLiveScreen(displayId, modeLabel, "mid-batch")) {
-                        is LiveScreenVerification.Blocked -> return@withLock verified.error
+                        is LiveScreenVerification.Blocked -> return@withLock withSteps(verified.error, stepLogs)
                         is LiveScreenVerification.Verified -> verified.screen
                     }
                     needsLiveVerification = false
@@ -239,15 +245,12 @@ class ShizukuStepExecutor(
                         controller.touchArmedActivity()
                     },
                 )
-                if (stepErr != null) return@withLock stepErr
+                if (stepErr != null) return@withLock withSteps(stepErr, stepLogs)
             }
 
             if (pendingSettle && settleDelayMs > 0) delay(settleDelayMs)
             val postObs = observeInternal(displayId, modeLabel, includeScreenshot)
-            buildJsonObject {
-                for ((k, v) in postObs) put(k, v)
-                put("steps", JsonArray(stepLogs))
-            }
+            withSteps(postObs, stepLogs)
         } finally {
             backend.attachStepJob(null)
         }
@@ -312,8 +315,10 @@ class ShizukuStepExecutor(
                         if (parts.size != 2) {
                             return errorJson("INVALID_ACTION", "Expected `tap #id`, `tap \"text\"`, or `tap x y`: $actionLine", recoverable = true)
                         }
-                        val rawX = parts[0].toDoubleOrNull() ?: return errorJson("INVALID_ACTION", "Invalid X in $actionLine", recoverable = true)
-                        val rawY = parts[1].toDoubleOrNull() ?: return errorJson("INVALID_ACTION", "Invalid Y in $actionLine", recoverable = true)
+                        val rawX = parts[0].toDoubleOrNull()?.takeIf { it.isFinite() }
+                            ?: return errorJson("INVALID_ACTION", "Invalid X in $actionLine", recoverable = true)
+                        val rawY = parts[1].toDoubleOrNull()?.takeIf { it.isFinite() }
+                            ?: return errorJson("INVALID_ACTION", "Invalid Y in $actionLine", recoverable = true)
                         val screenW = currentScreen.width
                         val screenH = currentScreen.height
                         val px = if ('.' in parts[0] && rawX in 0.0..1.0) (rawX * screenW).roundToInt() else rawX.roundToInt()
@@ -692,6 +697,11 @@ class ShizukuStepExecutor(
         put("recoverable", recoverable)
         put("code", code)
         put("detail", detail)
+    }
+
+    private fun withSteps(payload: JsonObject, stepLogs: List<JsonObject>): JsonObject = buildJsonObject {
+        for ((k, v) in payload) put(k, v)
+        put("steps", JsonArray(stepLogs))
     }
 
     private fun stepLogJson(n: Int, action: String, ok: Boolean, x: Int? = null, y: Int? = null): JsonObject =
