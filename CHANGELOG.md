@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 发版前复审修复 Android 恢复探测的迟到界面回调、双端会话预览截断 UTF-16 字符、动态下拉焦点越界和搜索词切换时旧列表分页。仅调整展示与界面状态，不改变底层控制或选择操作。
 - 修复远程桌面 H.264 推流客户端（`apps/web/src/lib/remoteDesktopStream.ts`）中 `VideoDecoder` 构造、`configure()` 与 `decode()` 同步抛错未捕获导致回退 JPEG 失效并陷入重连循环、标签页隐藏断开时遗留待绘制 `VideoFrame` 与 `requestAnimationFrame` 句柄，以及解码队列溢出未先关闭解码器的问题：为 `VideoDecoder` 构造/配置/解码补齐 `try/catch` 并在异常时关闭解码器立即返回 `{ kind: 'unsupported', reason: 'h264_decoder_unavailable' }`；在 `connectOnce()` `finally` 统一取消 `paintHandle` 并释放 `frame`；解码队列超限（`decodeQueueSize > MAX_DECODE_QUEUE`）时先调用 `closeDecoder()` 再请求关键帧，并在 `apps/web/test/remote-desktop-stream-decoder.test.ts` 补齐对应回归测试。
 - 发版前复审修复 JSON 写入失败时旧批次覆盖重试数据、相同 ID 模型描述变更遗漏 Bootstrap 缓存失效、Markdown 注释/公式流式状态优先级错误、趋势指标空态判断及双端明确包含缓存字段的用量重复计算。
 - 发版前复审修复摘要与 LRU 驱逐导致的本机会话消息统计漏计、旧版平铺会话待办投影丢失、纯空行文件差异计数错误，以及相对路径大小写敏感文件的差异视图错误合并。补充独立合成回归测试。

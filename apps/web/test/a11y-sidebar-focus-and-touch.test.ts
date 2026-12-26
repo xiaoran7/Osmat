@@ -13,6 +13,8 @@
  * Author: Tanner
  */
 import { readFileSync } from 'node:fs';
+import { SidebarSearchHits } from '../src/components/SidebarSearchHits';
+import * as searchClient from '../src/state/sessionSearchClient';
 import { resolve } from 'node:path';
 import type { Context } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -725,4 +727,27 @@ describe('Coarse-pointer sidebar touch targets CSS cascade', () => {
     expect(shellCoarseBlock).toContain('.remote-search-clear { width: 34px; height: 34px; }');
     expect(shellCoarseBlock).not.toContain('!important');
   });
+});
+
+
+it('never shows old search hits or pagination while a new query is settling', async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('window', { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout });
+  const mock = vi.spyOn(searchClient, 'searchProductSessions').mockImplementation(async ({ query, offset = 0, limit = 20 }) => ({
+    ok: true, query, offset, limit, count: query === 'old' ? 20 : 1,
+    hits: Array.from({length: query === 'old' ? 20 : 1}, (_, i) => ({sessionId: `${query}${i}`,title: `${query}${i}`,updatedAt:'',snippet:query})),
+  }));
+  const h = createHarness();
+  const render = (query: string) => renderWithHarness(h, () => SidebarSearchHits({ query, connectionMode:'server-hub', activeSessionId:'', hasMetadataMatches:false, isEn:true, onSelectHit:vi.fn() }));
+  const hasClass = (tree: ReturnType<typeof render>, cls: string) => Boolean(findElement(tree, el => String(el.props.className ?? '').includes(cls)));
+  try {
+    render('old'); flushEffects(h); await vi.advanceTimersByTimeAsync(200);
+    expect(hasClass(render('old'), 'ah-sb-hit-load-more')).toBe(true);
+    expect(hasClass(render('new'), 'ah-sb-hit-card')).toBe(false);
+    flushEffects(h);
+    expect(hasClass(render('new'), 'ah-sb-hit-load-more')).toBe(false);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(hasClass(render('new'), 'ah-sb-hit-card')).toBe(true);
+    expect(mock.mock.calls.map(([arg]) => [arg.query, arg.offset])).toEqual([['old',0],['new',0]]);
+  } finally { unmountHarness(h); vi.useRealTimers(); }
 });
