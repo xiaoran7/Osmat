@@ -138,17 +138,19 @@ export async function resyncSessionSnapshotOnReplayGap(params: {
   deletedSessionIdsRef: MutableRefObject<Set<string>>;
   signal: AbortSignal;
   setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
-  cancelPendingDelta: () => void;
+  pausePendingDelta: () => void;
+  resyncFromSnapshot: (canonical: PersistentChatSession) => void;
 }): Promise<void> {
   const {
     connectionMode, sessionId, myEpoch, runEpochRef,
-    deletedSessionIdsRef, signal, setSessions, cancelPendingDelta,
+    deletedSessionIdsRef, signal, setSessions, pausePendingDelta, resyncFromSnapshot,
   } = params;
   if (myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(sessionId) || signal.aborted) return;
-  cancelPendingDelta();
+  pausePendingDelta();
   const canonical = await fetchProductSession(sessionId, signal);
   if (myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(sessionId) || signal.aborted) return;
   if (canonical && canonical.entries.length > 0) {
+    resyncFromSnapshot(canonical);
     if (connectionMode === 'android-standalone') syncAndroidSessionOverlay(canonical);
     setSessions((prev) => sortSessionsList(
       prev.some((s) => s.sessionId === sessionId)

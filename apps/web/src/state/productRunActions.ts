@@ -392,7 +392,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         settings, hostCapabilities, models, signal: abortCtrl.signal,
         onReplayGap: () => resyncSessionSnapshotOnReplayGap({
           connectionMode, sessionId: sid, myEpoch, runEpochRef, deletedSessionIdsRef,
-          signal: abortCtrl.signal, setSessions, cancelPendingDelta: processor.cancelPendingDelta,
+          signal: abortCtrl.signal, setSessions, pausePendingDelta: processor.pausePendingDelta, resyncFromSnapshot: processor.resyncFromSnapshot,
         }),
         onEvent: event => {
           if (myEpoch !== runEpochRef.current) return;
@@ -536,7 +536,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         signal: abortCtrl.signal,
         onReplayGap: () => resyncSessionSnapshotOnReplayGap({
           connectionMode, sessionId: cleanId, myEpoch, runEpochRef, deletedSessionIdsRef,
-          signal: abortCtrl.signal, setSessions, cancelPendingDelta: processor.cancelPendingDelta,
+          signal: abortCtrl.signal, setSessions, pausePendingDelta: processor.pausePendingDelta, resyncFromSnapshot: processor.resyncFromSnapshot,
         }),
         onEvent: (ev) => {
           if (ev.type === 'run_done' || ev.type === 'run_error') sawTerminal = true;
