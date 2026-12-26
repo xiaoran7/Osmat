@@ -253,7 +253,7 @@ export function InsightsTrendChart({
           const val = seriesMetricValue(pt, metric);
           const hPct = Math.max(6, Math.min(100, Math.round((val / safeMax) * 100)));
           const hasError = safeNonNegative(pt.errors) > 0;
-          const isEmpty = safeNonNegative(pt.tokens) <= 0;
+          const isEmpty = val <= 0;
           const label = formatTrendBucketLabel(pt, idx, locale);
           const isActive = idx === safeInspectedIndex;
           return (

@@ -245,6 +245,58 @@ describe('Markdown <details> block splitting and streaming settlement', () => {
     expect(fullCache1.settledRawLength).toBe(expectedSettledOffset);
     expect(fullCache5.settledRawLength).toBe(fullCache1.settledRawLength);
   });
+
+  it('tracks inline multi-line HTML comment boundaries inside <details> without swallowing following paragraphs', () => {
+    const inlineCommentDoc =
+      '<details>\n<summary>Outer</summary>\n\nText <!--\n<details>\n-->\nOuter body\n</details>\n\nFollowing\n';
+    const inlineRes = splitMarkdownBlocksWithSettleOffset(inlineCommentDoc);
+    const expectedInlineSettledOffset = inlineCommentDoc.indexOf('Following');
+    expect(inlineRes.blocks).toHaveLength(2);
+    expect(inlineRes.blocks[0]).toContain('Outer body');
+    expect(inlineRes.blocks[0]?.trim().endsWith('</details>')).toBe(true);
+    expect(inlineRes.blocks[1]).toBe('Following');
+    expect(inlineRes.settledCount).toBe(1);
+    expect(inlineRes.settledOffset).toBe(expectedInlineSettledOffset);
+
+    const inlineHtml = renderMd(inlineCommentDoc);
+    expect(inlineHtml).toContain('Outer body');
+    expect(inlineHtml).toContain('<p class="md-paragraph">Following</p>');
+    expect(inlineHtml).not.toContain('<p class="md-paragraph">&lt;/details&gt;</p>');
+
+    const inlineCache1 = assertStreamingParity(inlineCommentDoc, 1);
+    const inlineCache5 = assertStreamingParity(inlineCommentDoc, 5);
+    expect(inlineCache1.settledRawLength).toBe(expectedInlineSettledOffset);
+    expect(inlineCache5.settledRawLength).toBe(inlineCache1.settledRawLength);
+
+    const chainedAndCodeDoc = [
+      '<details>',
+      '<summary>Outer</summary>',
+      'Use `<!--` in inline code without opening a comment.',
+      '<details><summary>Real inner</summary>',
+      'Inner body',
+      '</details>',
+      'Text <!-- first --> mid <!--',
+      '<details>',
+      '--> bridge <!--',
+      '</details>',
+      '-->',
+      'Outer tail.',
+      '</details>',
+      '',
+      'After details paragraph.',
+      '',
+    ].join('\n');
+
+    const chainedRes = splitMarkdownBlocksWithSettleOffset(chainedAndCodeDoc);
+    const expectedChainedOffset = chainedAndCodeDoc.indexOf('After details paragraph.');
+    expect(chainedRes.blocks).toHaveLength(2);
+    expect(chainedRes.blocks[0]).toContain('Outer tail.');
+    expect(chainedRes.blocks[0]?.trim().endsWith('</details>')).toBe(true);
+    expect(chainedRes.blocks[1]).toBe('After details paragraph.');
+    expect(chainedRes.settledCount).toBe(1);
+    expect(chainedRes.settledOffset).toBe(expectedChainedOffset);
+    expect(assertStreamingParity(chainedAndCodeDoc, 1).settledRawLength).toBe(expectedChainedOffset);
+  });
 });
 
 describe('GFM table cell splitting (splitTableCells) and MarkdownView SSR', () => {

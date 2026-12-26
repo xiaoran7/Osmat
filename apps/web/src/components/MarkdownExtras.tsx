@@ -100,6 +100,54 @@ function findUnclosedBracketMathOffset(markdown: string): number {
   return -1;
 }
 
+function findClosingBackticksEnd(str: string, fromIndex: number, tickLen: number): number {
+  let j = fromIndex;
+  while (j < str.length) {
+    if (str[j] === '`') {
+      let k = j;
+      while (k < str.length && str[k] === '`') k += 1;
+      if (k - j === tickLen) return k;
+      j = k;
+    } else {
+      j += 1;
+    }
+  }
+  return -1;
+}
+
+function advanceHtmlCommentState(line: string, inComment: boolean): boolean {
+  if (!inComment && !line.includes('<!--')) return false;
+  let active = inComment;
+  let i = 0;
+  while (i < line.length) {
+    if (active) {
+      const closeIdx = line.indexOf('-->', i);
+      if (closeIdx === -1) return true;
+      active = false;
+      i = closeIdx + 3;
+      continue;
+    }
+    if (line[i] === '\\' && i + 1 < line.length) {
+      i += 2;
+      continue;
+    }
+    if (line[i] === '`') {
+      let run = 1;
+      while (i + run < line.length && line[i + run] === '`') run += 1;
+      const closeEnd = findClosingBackticksEnd(line, i + run, run);
+      i = closeEnd !== -1 ? closeEnd : i + run;
+      continue;
+    }
+    if (line.startsWith('<!--', i)) {
+      active = true;
+      i += 4;
+      continue;
+    }
+    i += 1;
+  }
+  return active;
+}
+
 /**
  * Splits Markdown into top-level blocks while tracking the exact character offset (`settledOffset`)
  * and block index (`settledCount`) of the last definitively closed top-level block.
@@ -183,18 +231,13 @@ export function splitMarkdownBlocksWithSettleOffset(
           detailsFenceMarker = null;
         }
       } else if (detailsInHtmlComment) {
-        if (lineTrimmed.includes('-->')) {
-          detailsInHtmlComment = false;
-        }
+        detailsInHtmlComment = advanceHtmlCommentState(lineTrimmed, true);
       } else if (fenceHit) {
         detailsFenceMarker = fenceHit[1]!;
-      } else if (lineTrimmed.startsWith('<!--')) {
-        if (!lineTrimmed.includes('-->')) {
-          detailsInHtmlComment = true;
-        }
       } else if (BLOCK_DETAILS_OPEN_RE.test(lineTrimmed)) {
         if (!BLOCK_DETAILS_INLINE_CLOSE_RE.test(lineTrimmed)) {
           detailsDepth += 1;
+          detailsInHtmlComment = advanceHtmlCommentState(lineTrimmed, false);
         }
       } else if (BLOCK_DETAILS_CLOSE_RE.test(lineTrimmed)) {
         detailsDepth -= 1;
@@ -202,6 +245,22 @@ export function splitMarkdownBlocksWithSettleOffset(
           flush();
           if (hasNewline) markSettled(nextCursor);
         }
+      } else {
+        detailsInHtmlComment = advanceHtmlCommentState(lineTrimmed, false);
+      }
+      cursor = nextCursor;
+      continue;
+    }
+
+    if (inMathBlock) {
+      buf.push(line);
+      if (
+        lineTrimmed === '$$' ||
+        (lineTrimmed.endsWith('$$') && lineTrimmed.length > 2 && !lineTrimmed.startsWith('$$'))
+      ) {
+        inMathBlock = false;
+        flush();
+        if (hasNewline) markSettled(nextCursor);
       }
       cursor = nextCursor;
       continue;
@@ -221,20 +280,6 @@ export function splitMarkdownBlocksWithSettleOffset(
       if (hasNewline && blocks.length > settledCount) markSettled(cursor);
       fenceMarker = fenceHit[1]!;
       buf.push(line);
-      cursor = nextCursor;
-      continue;
-    }
-
-    if (inMathBlock) {
-      buf.push(line);
-      if (
-        lineTrimmed === '$$' ||
-        (lineTrimmed.endsWith('$$') && lineTrimmed.length > 2 && !lineTrimmed.startsWith('$$'))
-      ) {
-        inMathBlock = false;
-        flush();
-        if (hasNewline) markSettled(nextCursor);
-      }
       cursor = nextCursor;
       continue;
     }
@@ -287,6 +332,7 @@ export function splitMarkdownBlocksWithSettleOffset(
         if (hasNewline) markSettled(nextCursor);
       } else {
         detailsDepth = 1;
+        detailsInHtmlComment = advanceHtmlCommentState(lineTrimmed, false);
       }
       cursor = nextCursor;
       continue;
@@ -370,21 +416,6 @@ export const EXTENDED_LANG_LABELS: Record<string, string> = {
   txt: 'Text', text: 'Text', plaintext: 'Text',
 };
 
-function hasMatchingClosingBackticks(str: string, fromIndex: number, tickLen: number): boolean {
-  let j = fromIndex;
-  while (j < str.length) {
-    if (str[j] === '`') {
-      let k = j;
-      while (k < str.length && str[k] === '`') k += 1;
-      if (k - j === tickLen) return true;
-      j = k;
-    } else {
-      j += 1;
-    }
-  }
-  return false;
-}
-
 /** Splits a GFM table row while preserving `\|` escapes and pipes inside inline backtick code spans. */
 export function splitTableCells(row: string): string[] {
   const trimmed = row.trim();
@@ -432,7 +463,7 @@ export function splitTableCells(row: string): string[] {
       let run = 1;
       while (i + run < clean.length && clean[i + run] === '`') run += 1;
       if (inTickLen === 0) {
-        if (hasMatchingClosingBackticks(clean, i + run, run)) {
+        if (findClosingBackticksEnd(clean, i + run, run) !== -1) {
           inTickLen = run;
         }
       } else if (inTickLen === run) {

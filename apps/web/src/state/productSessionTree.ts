@@ -428,6 +428,14 @@ export function recordHydratedSession(lruOrder: string[], sessionId: string): vo
   if (lruOrder.length > 64) lruOrder.splice(0, lruOrder.length - 64);
 }
 
+/** Count loaded messages or the authoritative summary count, whichever is greater. */
+export function knownSessionEntryCount(session: PersistentChatSession): number {
+  const reported = (session as PersistentChatSession & { entryCount?: unknown }).entryCount;
+  return typeof reported === 'number' && Number.isSafeInteger(reported) && reported >= 0
+    ? Math.max(reported, session.entries.length)
+    : session.entries.length;
+}
+
 /** Pure helper keeping full message arrays for the active, streaming, and 10 most recent hydrated sessions (metadata preserved). */
 export function pruneCachedSessionEntries(
   lruOrder: readonly string[],
@@ -456,7 +464,7 @@ export function pruneCachedSessionEntries(
   const pruned = sessions.map((s) => {
     if (s.entries.length === 0 || keep.has(s.sessionId)) return s;
     changed = true;
-    return { ...s, entries: [] };
+    return { ...s, entryCount: knownSessionEntryCount(s), entries: [] };
   });
   return changed ? pruned : sessions;
 }
