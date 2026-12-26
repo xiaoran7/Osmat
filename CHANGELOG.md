@@ -7,6 +7,7 @@
 ## [Unreleased]
 
 - 修复设置页（`apps/web/src/components/OsmatSettingsPage.tsx`）在视口跨 700px 断点缩放或 `magpiePlugin` 变化时重放陈旧快捷跳转目标、未重置子视图以及桌面端缩窄至移动端时卸载当前面板丢失未保存输入的问题：引入 `lastHandledNavSeqRef` 按单调 `seq` 幂等消费 `externalNavTarget`；每次应用新快捷跳转时为 `connection`/`plugins` 显式透传 `view: requestedSub ?? 'root'` 与新 `seq` 并清空非目标子视图；在打开态追踪上一次 `isMobile` 并在桌面切移动时保持当前面板挂载（置 `mobileDrillOpen = true` 与 `drillDir = 'none'`），保留移动端无快捷方式首次打开展示分类索引及关闭重置语义，新增回归测试 `apps/web/test/settings-nav-seq-and-resize.test.ts`。
+- 发版前复审修复摘要与 LRU 驱逐导致的本机会话消息统计漏计、旧版平铺会话待办投影丢失、纯空行文件差异计数错误，以及相对路径大小写敏感文件的差异视图错误合并。补充独立合成回归测试。
 
 - 修复 `GET /v1/product/bootstrap` 在等数量模型替换、副工作区 Git 状态变更及纯内存 `POST /v1/memory` 写入时 ETag 未失效导致返回陈旧 `304` 或缓存 `200` 的问题（`apps/server/src/routes-product.ts`、`apps/server/src/product-store.ts`）：将 `forceRefresh` 透传给 `workspaceBrowser.listWorkspaces(forceRefresh)`，在 `dynHash` 中纳入已发现模型 ID 与工作区元数据（`id`、`path`、`label`、`exists`、`isGitRepo`、`gitBranch`、`gitDirtyCount`、`gitAhead`、`gitBehind`、`gitRepoName`、`gitLastCommitHash`、`gitLastCommitSubject`），并使 `ProductStore.persistMemoryFiles` 在未配置 `dataDir` 的纯内存模式下同样递增修订号（保持写盘受 `dataDir` 门控与写盘失败快速抛错），新增回归测试 `apps/server/test/bootstrap-etag.test.ts`。
 - 修复快照守卫将陈旧中间轮次快照误判为更新轮次而覆盖最新实时消息的问题（`apps/web/src/state/agentHubSnapshotGuard.ts`）：收紧 `hasAdvancedToNewerTurn`、`hasSameTurnProgression`、`snapshotConfirmsStreamingTail` 与 `missingStreamContent`，要求全部未确认实时轮次（含多轮流式及完成+流式混合尾部）均在快照内得到确认或严格出现在更晚轮次之前才放行前进，保留无 `turn_id` 快照兜底及 `truncatedReset`/`replayEpoch` 强制替换语义，补充回归测试 `apps/web/test/snapshot-guard-intermediate-turn.test.ts`。
