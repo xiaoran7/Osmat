@@ -74,7 +74,10 @@ pub fn validate_legacy_takeover_preconditions(
         .cloned()
         .collect();
     if legacy_procs.is_empty()
-        && (live.http_reachable || live.http_starting || live.http_unauthorized)
+        && (live.http_reachable
+            || live.http_starting
+            || live.http_host_not_running
+            || live.http_unauthorized)
     {
         return Err((
             "NON_LEGACY_PORT_OCCUPANT",

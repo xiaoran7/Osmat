@@ -174,10 +174,6 @@ fn probe_runner_http_api(port: u16, timeout_ms: u64) -> RunnerHttpStatusProbe {
     )
 }
 
-pub fn probe_runner_http_status(port: u16, timeout_ms: u64) -> bool {
-    probe_runner_http_api(port, timeout_ms).reachable
-}
-
 fn is_managed_runner_alive() -> Option<u32> {
     poll_managed_child_or_reap_cage(managed_runner_child(), runner_job_cage())
 }
@@ -214,7 +210,7 @@ fn build_osmat_runner_status() -> (OsmatRunnerStatus, bool) {
         managed_pid,
         live.http_reachable,
         live.http_unauthorized,
-        live.running_pid,
+        live.running_pid.filter(|_| !live.http_host_not_running),
         port_conflict,
         bin.is_some(),
     );
@@ -237,6 +233,7 @@ fn build_osmat_runner_status() -> (OsmatRunnerStatus, bool) {
         managed_by_osmat: managed_pid.is_some(),
         supervised_by: "tauri-host".to_string(),
         port_occupied_by_other: port_conflict,
+        host_not_running: live.http_host_not_running,
         binary_found: bin.is_some(),
         binary_name: bin
             .as_ref()
@@ -261,7 +258,11 @@ fn build_osmat_runner_status() -> (OsmatRunnerStatus, bool) {
         auto_start_with_osmat: prefs.auto_start_with_osmat,
         launch_at_login: get_launch_at_login(),
         pid: managed_pid.or(live.running_pid),
-        last_error,
+        last_error: if live.http_host_not_running {
+            Some("osmat-runner 主循环未响应，请等待恢复后重试。".into())
+        } else {
+            last_error
+        },
     };
     (status, port_conflict)
 }
@@ -354,6 +355,13 @@ fn start_osmat_runner_locked(
         port_conflict,
         build_osmat_runner_status,
     );
+    if current.host_not_running && !current.managed_by_osmat {
+        return runner_err(
+            "EXTERNAL_RUNNER_PROTECTED",
+            "外部 Runner 主循环未响应，无法重复启动。".into(),
+            current,
+        );
+    }
     if port_conflict {
         let msg = format_port_conflict_message(current.port);
         set_last_error(Some(msg.clone()));
@@ -471,7 +479,7 @@ fn start_osmat_runner_locked(
         &APP_SHUTTING_DOWN,
         &RUNNER_STOP_REQUESTED,
         || is_managed_runner_alive().is_some(),
-        || probe_runner_http_status(current.port, 500),
+        || probe_runner_http_api(current.port, 500),
         thread::sleep,
     ) {
         RunnerStartWaitOutcome::Ready => {
@@ -587,7 +595,8 @@ pub fn takeover_legacy_runner(disable_legacy_autostart: bool) -> RunnerActionOut
         let release_deadline = Instant::now() + Duration::from_secs(4);
         loop {
             let http = probe_runner_http_api(port, 150);
-            let http_active = http.reachable || http.starting || http.unauthorized;
+            let http_active =
+                http.reachable || http.starting || http.host_not_running || http.unauthorized;
             let pid_alive = list_running_runner_processes()
                 .iter()
                 .any(|p| terminated_pids.contains(&p.pid));

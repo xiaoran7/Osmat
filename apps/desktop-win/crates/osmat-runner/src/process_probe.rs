@@ -27,6 +27,7 @@ pub struct DetectedRunnerProcess {
 pub struct RunnerHttpStatusProbe {
     pub reachable: bool,
     pub starting: bool,
+    pub host_not_running: bool,
     pub unauthorized: bool,
     pub port_occupied_by_other: bool,
     pub status_code: Option<u16>,
@@ -44,6 +45,7 @@ pub struct LocalRunnerLiveProbe {
     pub port: u16,
     pub http_reachable: bool,
     pub http_starting: bool,
+    pub http_host_not_running: bool,
     pub http_unauthorized: bool,
     pub port_occupied_by_other: bool,
     pub remote_connected: Option<bool>,
@@ -139,16 +141,6 @@ fn has_json_content_type(raw: &[u8]) -> bool {
             .map(|val| val.contains("application/json"))
             .unwrap_or(false)
     })
-}
-
-fn is_runner_daemon_starting_json(val: &serde_json::Value) -> bool {
-    val.get("type").and_then(|v| v.as_str()) == Some("error")
-        && val
-            .get("result")
-            .and_then(|v| v.as_object())
-            .and_then(|obj| obj.get("code"))
-            .and_then(|v| v.as_str())
-            == Some("daemon_starting")
 }
 
 fn is_runner_status_json(val: &serde_json::Value, result: &serde_json::Value) -> bool {
@@ -288,8 +280,12 @@ pub fn probe_runner_http_api_status(
                 probe.port_occupied_by_other = true;
                 return probe;
             }
-            if is_runner_daemon_starting_json(&val) {
-                probe.starting = true;
+            if val["type"] == "error" {
+                match val["result"]["code"].as_str() {
+                    Some("daemon_starting") => probe.starting = true,
+                    Some("host_not_running") => probe.host_not_running = true,
+                    _ => probe.port_occupied_by_other = true,
+                }
                 return probe;
             }
             let result = val.get("result").filter(|v| v.is_object()).unwrap_or(&val);
@@ -645,6 +641,7 @@ pub fn build_local_runner_live_probe(
         port,
         http_reachable: http.reachable,
         http_starting: http.starting,
+        http_host_not_running: http.host_not_running,
         http_unauthorized: http.unauthorized,
         port_occupied_by_other: http.port_occupied_by_other,
         remote_connected: http.remote_connected,
