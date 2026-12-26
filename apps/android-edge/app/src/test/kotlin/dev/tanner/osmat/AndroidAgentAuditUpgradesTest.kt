@@ -554,4 +554,72 @@ data: [DONE]
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun editFileEnforcesBinaryExtensionInputSizeAndWriteExpansionLimits() {
+        val root = Files.createTempDirectory("osmat-edit-guards-").toFile()
+        try {
+            val ws = File(root, "ws").apply { mkdirs() }
+
+            // 1. Binary extension rejection (including uppercase extension) leaves bytes untouched
+            val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 'a'.code.toByte())
+            val pngFile = File(ws, "image.PNG").apply { writeBytes(pngBytes) }
+            val (binOk, binJson) = OnDeviceFileAndSkillTools.executeEditFile(ws, buildJsonObject {
+                put("path", "image.PNG"); put("oldText", "a"); put("newText", "b")
+            })
+            assertFalse(binOk)
+            assertTrue(binJson.contains("Binary file cannot be edited"))
+            assertTrue(pngFile.readBytes().contentEquals(pngBytes))
+
+            // 2. Input file exceeding 256 KiB is rejected before reading and left untouched
+            val oversizedContent = "a".repeat(256 * 1024 + 1)
+            val oversizedFile = File(ws, "too-big.txt").apply { writeText(oversizedContent) }
+            val (bigOk, bigJson) = OnDeviceFileAndSkillTools.executeEditFile(ws, buildJsonObject {
+                put("path", "too-big.txt"); put("oldText", "a"); put("newText", "b"); put("replaceAll", true)
+            })
+            assertFalse(bigOk)
+            assertTrue(bigJson.contains("256 KiB"))
+            assertEquals(oversizedContent.length.toLong(), oversizedFile.length())
+
+            // 3. replaceAll=true expansion exceeding 512 KiB is rejected before replacing or creating temp files
+            val expandBase = "x".repeat(200 * 1024)
+            val expandFile = File(ws, "expand.txt").apply { writeText(expandBase) }
+            val (expOk, expJson) = OnDeviceFileAndSkillTools.executeEditFile(ws, buildJsonObject {
+                put("path", "expand.txt"); put("oldText", "x"); put("newText", "xxx"); put("replaceAll", true)
+            })
+            assertFalse(expOk)
+            assertTrue(expJson.contains("512 KiB"))
+            assertEquals(expandBase, expandFile.readText())
+            assertTrue(ws.listFiles().orEmpty().none { it.name.startsWith(".osmat-tmp-") })
+
+            // 4. Multi-byte UTF-8 expansion with equal char length exceeding 512 KiB bytes is rejected before write
+            val utf8File = File(ws, "utf8.txt").apply { writeText(expandBase) }
+            val (utf8Ok, utf8Json) = OnDeviceFileAndSkillTools.executeEditFile(ws, buildJsonObject {
+                put("path", "utf8.txt"); put("oldText", "x"); put("newText", "中"); put("replaceAll", true)
+            })
+            assertFalse(utf8Ok)
+            assertTrue(utf8Json.contains("512 KiB"))
+            assertEquals(expandBase, utf8File.readText())
+            assertTrue(ws.listFiles().orEmpty().none { it.name.startsWith(".osmat-tmp-") })
+
+            // 5. Valid edits at exact 256 KiB read / 512 KiB write boundaries and CRLF preservation succeed
+            val exactReadContent = "a".repeat(256 * 1024)
+            val exactFile = File(ws, "exact.txt").apply { writeText(exactReadContent) }
+            val (exactOk, exactJson) = OnDeviceFileAndSkillTools.executeEditFile(ws, buildJsonObject {
+                put("path", "exact.txt"); put("oldText", "a"); put("newText", "ab"); put("replaceAll", true)
+            })
+            assertTrue(exactOk)
+            assertTrue(exactJson.contains("\"bytesWritten\":${512 * 1024}"))
+            assertEquals(512 * 1024L, exactFile.length())
+
+            val crlfFile = File(ws, "crlf.txt").apply { writeText("line1\r\nold\r\nline3\r\n") }
+            val (crlfOk, _) = OnDeviceFileAndSkillTools.executeEditFile(ws, buildJsonObject {
+                put("path", "crlf.txt"); put("oldText", "old"); put("newText", "new")
+            })
+            assertTrue(crlfOk)
+            assertEquals("line1\r\nnew\r\nline3\r\n", crlfFile.readText())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
 }

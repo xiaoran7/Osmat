@@ -509,6 +509,13 @@ internal object OnDeviceFileAndSkillTools {
         if (file == null || !file.isFile) {
             return false to buildJsonObject { put("ok", false); put("error", err ?: "File not found: $relPath") }.toString()
         }
+        val ext = file.extension.lowercase(Locale.US)
+        if (ext in BINARY_EXTS) {
+            return false to buildJsonObject { put("ok", false); put("error", "Binary file cannot be edited as UTF-8 text: $relPath") }.toString()
+        }
+        if (file.length() > MAX_READ_BYTES) {
+            return false to buildJsonObject { put("ok", false); put("error", "File exceeds ${MAX_READ_BYTES / 1024} KiB limit; inspect slices with exec_shell.") }.toString()
+        }
         val raw = file.readText(StandardCharsets.UTF_8)
         val useCrlf = raw.contains("\r\n")
         val normalized = raw.replace("\r\n", "\n")
@@ -528,10 +535,27 @@ internal object OnDeviceFileAndSkillTools {
                 put("error", "oldText matched multiple locations in \"$relPath\". Include more surrounding context or set replaceAll=true.")
             }.toString()
         }
+        if (newNorm.length > oldNorm.length) {
+            val delta = (newNorm.length - oldNorm.length).toLong()
+            var projectedChars = normalized.length.toLong() + delta
+            if (replaceAll) {
+                var nextIdx = secondIdx
+                while (nextIdx >= 0 && projectedChars <= MAX_WRITE_BYTES) {
+                    projectedChars += delta
+                    nextIdx = normalized.indexOf(oldNorm, nextIdx + oldNorm.length)
+                }
+            }
+            if (projectedChars > MAX_WRITE_BYTES) {
+                return false to buildJsonObject { put("ok", false); put("error", "Content exceeds ${MAX_WRITE_BYTES / 1024} KiB write limit.") }.toString()
+            }
+        }
         val updatedLf = if (replaceAll) normalized.replace(oldNorm, newNorm)
         else normalized.substring(0, firstIdx) + newNorm + normalized.substring(firstIdx + oldNorm.length)
         val finalText = if (useCrlf) updatedLf.replace("\n", "\r\n") else updatedLf
         val bytes = finalText.toByteArray(StandardCharsets.UTF_8)
+        if (bytes.size > MAX_WRITE_BYTES) {
+            return false to buildJsonObject { put("ok", false); put("error", "Content exceeds ${MAX_WRITE_BYTES / 1024} KiB write limit.") }.toString()
+        }
         val tmp = File(file.parentFile, ".osmat-tmp-${System.nanoTime()}")
         FileOutputStream(tmp).use { fos -> fos.write(bytes); fos.flush(); runCatching { fos.fd.sync() } }
         if (!tmp.renameTo(file)) {
