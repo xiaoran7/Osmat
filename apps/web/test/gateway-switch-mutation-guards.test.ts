@@ -221,7 +221,7 @@ describe('Gateway-scope guard across async web store mutations', () => {
     await new Promise((r) => setTimeout(r, 10));
     store = renderStore();
 
-    expect(returnedId).toBe('');
+    expect(returnedId).toBeNull();
     expect(store.activeSessionId).toBe('');
     expect(store.sessions.map((s) => s.sessionId)).toEqual(['sess_b']);
     expect(gwBRequests.some((r) => r.includes('/v1/runs/stream'))).toBe(false);
@@ -701,12 +701,11 @@ describe('Gateway-scope guard across async web store mutations', () => {
     expect(JSON.parse(window.localStorage.getItem('osmat.v2.settings') ?? '{}').startInstruction).toBe('prompt-A');
   });
 
-  it('aborts Android branchProductSession fallback before createProductSession and persistLocalSessionTurn on mid-flight gateway switch', async () => {
+  it('fails fast on Android branchProductSession 404 and discards late branch success after mid-flight gateway switch', async () => {
     stubBrowserWindow();
-    const deferredFetchSrc = Promise.withResolvers<Response>();
-    const deferredCreate = Promise.withResolvers<Response>();
-    const gwARequests: string[] = [];
+    const deferredBranch = Promise.withResolvers<Response>();
     const gwBRequests: string[] = [];
+    let branchAttempt = 0;
 
     const sourceSession = makeSession('sess_android_src', 'Android Source', {
       entries: [
@@ -719,7 +718,6 @@ describe('Gateway-scope guard across async web store mutations', () => {
     vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const method = (init?.method ?? 'GET').toUpperCase();
-      if (url.startsWith(GW_A)) gwARequests.push(`${method} ${url}`);
       if (url.startsWith(GW_B)) gwBRequests.push(`${method} ${url}`);
       if (url.startsWith(`${GW_A}/v1/product/bootstrap`)) {
         return Promise.resolve(makeBootstrapJson('A', [makeSession('sess_a', 'Gateway A')]));
@@ -731,13 +729,10 @@ describe('Gateway-scope guard across async web store mutations', () => {
         return Promise.resolve(Response.json({ ok: true, version: '2.11.1', config: {} }));
       }
       if (url.startsWith(`${GW_B}/v1/sessions/sess_android_src/branch`) && method === 'POST') {
-        return Promise.resolve(Response.json({ ok: false }, { status: 404 }));
-      }
-      if (url.startsWith(`${GW_B}/v1/sessions/sess_android_src`) && method === 'GET') {
-        return deferredFetchSrc.promise;
-      }
-      if (url === `${GW_B}/v1/sessions` && method === 'POST') {
-        return deferredCreate.promise;
+        branchAttempt += 1;
+        return branchAttempt === 1
+          ? Promise.resolve(Response.json({ ok: false }, { status: 404 }))
+          : deferredBranch.promise;
       }
       if (url.startsWith(`${GW_B}/v1/sessions`) && method === 'GET') {
         return Promise.resolve(Response.json({ ok: true, sessions: [] }));
@@ -753,32 +748,24 @@ describe('Gateway-scope guard across async web store mutations', () => {
 
     const apiMod = await import('../src/state/productApiClient');
 
-    // Stage 1: switch gateway while Android fallback awaits fetchProductSession (no fallbackSource)
+    // Stage 1: Android branch 404 fails fast with null without falling through to GET/POST/localStorage
     apiMod.setStoredGatewayBaseUrl(GW_B);
     await apiMod.fetchProductBootstrap();
-    const pendingDuringFetch = apiMod.branchProductSession('sess_android_src', 'e2');
-    await vi.waitFor(() => expect(gwBRequests.some((r) => r === `GET ${GW_B}/v1/sessions/sess_android_src`)).toBe(true));
-
-    apiMod.setStoredGatewayBaseUrl(GW_A);
-    await apiMod.fetchProductBootstrap();
-    deferredFetchSrc.resolve(Response.json({ ok: true, session: { id: 'sess_android_src', title: 'Android Source', messages: sourceSession.entries } }));
-
-    expect(await pendingDuringFetch).toBeNull();
-    expect(gwARequests.some((r) => r === `POST ${GW_A}/v1/sessions`)).toBe(false);
+    expect(await apiMod.branchProductSession('sess_android_src', 'e2')).toBeNull();
+    expect(gwBRequests.some((r) => r === `GET ${GW_B}/v1/sessions/sess_android_src`)).toBe(false);
+    expect(gwBRequests.some((r) => r === `POST ${GW_B}/v1/sessions`)).toBe(false);
     expect(window.localStorage.getItem('osmat.v2.sessions')).toBeNull();
     expect(window.localStorage.getItem('osmat.v2.android-session-meta')).toBeNull();
 
-    // Stage 2: switch gateway while Android fallback awaits createProductSession (before persistLocalSessionTurn)
-    apiMod.setStoredGatewayBaseUrl(GW_B);
-    await apiMod.fetchProductBootstrap();
-    const pendingDuringCreate = apiMod.branchProductSession('sess_android_src', 'e2', sourceSession);
-    await vi.waitFor(() => expect(gwBRequests.some((r) => r === `POST ${GW_B}/v1/sessions`)).toBe(true));
+    // Stage 2: switch gateway while Android POST /branch is in flight; late success must return null and skip overlay write
+    const pendingBranch = apiMod.branchProductSession('sess_android_src', 'e2', sourceSession);
+    await vi.waitFor(() => expect(branchAttempt).toBe(2));
 
     apiMod.setStoredGatewayBaseUrl(GW_A);
     await apiMod.fetchProductBootstrap();
-    deferredCreate.resolve(Response.json({ ok: true, session: { id: 'sess_android_branch_late', title: 'Android Source (分支)', messages: [] } }));
+    deferredBranch.resolve(Response.json({ ok: true, session: { id: 'sess_android_branch_late', title: 'Android Source (分支)', messages: sourceSession.entries } }));
 
-    expect(await pendingDuringCreate).toBeNull();
+    expect(await pendingBranch).toBeNull();
     expect(window.localStorage.getItem('osmat.v2.sessions')).toBeNull();
     expect(window.localStorage.getItem('osmat.v2.android-session-meta')).toBeNull();
   });

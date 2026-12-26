@@ -152,11 +152,11 @@ export function ContextCollabPanel({ store }: { store: OsmatProductStore }) {
 
   const handleOpenSlotChat = async (slot: WorktreeSlotRecord) => {
     await store.selectWorkspacePath(slot.worktreePath);
-    await store.createNewSession({
+    const createdId = await store.createNewSession({
       title: slot.taskTitle,
       workspacePath: slot.worktreePath,
     });
-    store.pushToast(t.collabSwitchedToSlot(slot.taskTitle));
+    if (createdId) store.pushToast(t.collabSwitchedToSlot(slot.taskTitle));
   };
 
   const handleMergeSlot = async (slot: WorktreeSlotRecord) => {

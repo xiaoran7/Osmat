@@ -252,6 +252,10 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
           modelId: selectedModelId, effort: effortLevel, harnessMode, executionPlane,
         });
         if (runEpochRef.current !== entryEpoch) return false;
+        if (!created) {
+          pushToast('新建对话失败，请检查服务连接');
+          return false;
+        }
         sid = created.sessionId;
         deletedSessionIdsRef.current.delete(sid);
         setSessions((prev) => sortSessionsList([created, ...prev.filter((s) => s.sessionId !== sid)]));

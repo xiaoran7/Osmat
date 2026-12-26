@@ -525,7 +525,7 @@ export async function createProductSession(opts?: {
   effort?: PersistentChatSession['effort'];
   strengthProfile?: ModelStrengthProfile; modelId?: string; harnessMode?: HarnessMode; executionPlane?: ExecutionPlane;
   allowedTools?: string[]; activeLeafId?: string | null; parentSessionId?: string; branchedFromEntryId?: string;
-}): Promise<PersistentChatSession> {
+}): Promise<PersistentChatSession | null> {
   const canPersist = captureApiScopeCheck();
   const cfg = normalizeProductSettings(null);
   const sessionId = opts?.sessionId?.trim() || `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -543,20 +543,20 @@ export async function createProductSession(opts?: {
     const res = await fetchJson(resolveHubApiUrl('/v1/sessions'), jsonPost('POST', {
       sessionId, title, workspacePath, agentId, strengthProfile, modelId, effort, harnessMode, executionPlane,
     }));
-    if (res.ok && res.data?.session) return res.data.session as PersistentChatSession;
-  } else if (mode === 'android-standalone') {
+    return res.ok && res.data?.session ? (res.data.session as PersistentChatSession) : null;
+  }
+  if (mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl('/v1/sessions'), jsonPost('POST', {
       id: sessionId, title, modelId, effort, harnessMode, executionPlane, strengthProfile,
     }));
-    if (res.ok && res.data?.session) {
-      if (!canPersist()) return mapAndroidRecordToSession(res.data.session as Record<string, unknown>, {});
-      const overlay = patchAndroidSessionOverlay(sessionId, {
-        title, workspacePath, agentId, ...(modelId ? { modelId } : {}), harnessMode, executionPlane, strengthProfile,
-      });
-      const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, overlay);
-      syncAndroidSessionOverlay(mapped);
-      return mapped;
-    }
+    if (!res.ok || !res.data?.session) return null;
+    if (!canPersist()) return mapAndroidRecordToSession(res.data.session as Record<string, unknown>, {});
+    const overlay = patchAndroidSessionOverlay(sessionId, {
+      title, workspacePath, agentId, ...(modelId ? { modelId } : {}), harnessMode, executionPlane, strengthProfile,
+    });
+    const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, overlay);
+    syncAndroidSessionOverlay(mapped);
+    return mapped;
   }
   const now = new Date().toISOString();
   const wsLabel = workspacePath ? workspacePath.split(/[/\\]/).pop() || workspacePath : '';
@@ -629,12 +629,10 @@ export async function branchProductSession(sessionId: string, entryId: string, f
   }
   if (mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}/branch`), jsonPost('POST', { entryId }));
-    if (res.ok && res.data?.session) {
-      if (!canPersist()) return null;
-      const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, readLocalJson(LS_PRODUCT_KEYS.androidOverlay, {}));
-      syncAndroidSessionOverlay(mapped);
-      return mapped;
-    }
+    if (!res.ok || !res.data?.session || !canPersist()) return null;
+    const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, readLocalJson(LS_PRODUCT_KEYS.androidOverlay, {}));
+    syncAndroidSessionOverlay(mapped);
+    return mapped;
   }
   if (!canPersist()) return null;
   const src = fallbackSource ?? (await fetchProductSession(sessionId));
@@ -652,7 +650,7 @@ export async function branchProductSession(sessionId: string, entryId: string, f
     ...(resolvedEntryId ? { branchedFromEntryId: resolvedEntryId, activeLeafId: resolvedEntryId } : {}),
     ...(src.allowedTools && src.allowedTools.length > 0 ? { allowedTools: [...src.allowedTools] } : {}),
   });
-  if (!canPersist()) return null;
+  if (!created || !canPersist()) return null;
   return persistLocalSessionTurn(created.sessionId, sliced, src.todos) ?? {
     ...created,
     entries: sliced,
