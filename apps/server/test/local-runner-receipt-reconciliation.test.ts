@@ -456,4 +456,44 @@ describe('local-runner 4xx error preservation and receipt reconciliation', () =>
     expect(afterReconciledDetail.status).toBe(200);
     expect(requestedPaths).toEqual(['/api/snapshot']);
   });
+
+  it('preserves 404 on missing binding and normalizes valid binding via normalizeLocalSessionBinding', async () => {
+    const requestedPaths: string[] = [];
+    const client = makeDirectClient(async (url) => {
+      const u = new URL(String(url));
+      requestedPaths.push(`${u.pathname}${u.search}`);
+      if (u.pathname === '/api/snapshot') {
+        return new Response(JSON.stringify({
+          type: 'snapshot',
+          result: {
+            cursor: 12,
+            sessions: [{
+              hub_session_id: 'hub-norm-1',
+              agent: 'codex',
+              execution_state: 'idle',
+              control_connected: true,
+              desktop_active: true,
+            }],
+            pending_approvals: [],
+            pending_questions: [],
+          },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const missing = await client.fetchLocalSessionDetailFallback('runner-local-1', 'hub-missing');
+    expect(missing).toEqual({ handled: false, status: 404, body: {} });
+    expect(requestedPaths).toEqual(['/api/snapshot']);
+
+    requestedPaths.length = 0;
+    const detail = await client.fetchLocalSessionDetailFallback('runner-local-1', 'hub-norm-1');
+    expect(detail.handled).toBe(true);
+    expect(detail.status).toBe(200);
+    expect(requestedPaths).toEqual(['/api/snapshot']);
+    const binding = detail.body.binding as Record<string, unknown>;
+    expect(binding.host_generation).toBe('gen-local-1');
+    expect(binding.desktop_active).toBe(false);
+    expect(binding.control_connected).toBe(true);
+  });
 });

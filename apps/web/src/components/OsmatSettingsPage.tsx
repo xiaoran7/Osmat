@@ -130,6 +130,10 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
   const focusRafRef = useRef<number | null>(null);
   const wasOpenRef = useRef<boolean>(false);
   const prevFocusRef = useRef<HTMLElement | null>(null);
+  const lastHandledNavSeqRef = useRef<number>(0);
+  const prevLayoutRef = useRef<{ open: boolean; mobile: boolean }>({ open: isOpen, mobile: isMobile });
+  const enteringMobileWhileOpen = isOpen && prevLayoutRef.current.open && isMobile && !prevLayoutRef.current.mobile;
+  const effectiveMobileDrillOpen = mobileDrillOpen || enteringMobileWhileOpen;
 
   const scheduleFocus = useCallback((resolveTarget: () => HTMLElement | null) => {
     if (typeof window === 'undefined') return;
@@ -189,25 +193,45 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
   }, [isOpen]);
 
   useEffect(() => {
-    if (!externalNavTarget || externalNavTarget.seq <= 0) return;
+    if (!externalNavTarget || externalNavTarget.seq <= 0 || externalNavTarget.seq <= lastHandledNavSeqRef.current) return;
+    lastHandledNavSeqRef.current = externalNavTarget.seq;
     searchOrigin.current = '';
     setActiveCategory(externalNavTarget.category);
     setSearchQuery('');
     setDrillDir(isMobile ? 'forward' : 'none');
     if (isMobile) setMobileDrillOpen(true);
-    const requestedSub = externalNavTarget.subView ?? externalNavTarget.pluginSubView;
-    if (externalNavTarget.category === 'plugins' && requestedSub) {
-      setPluginSubTarget({ view: requestedSub as PluginSubView, seq: externalNavTarget.seq });
+    const requestedSub = (externalNavTarget.subView ?? externalNavTarget.pluginSubView)?.trim() || undefined;
+    if (externalNavTarget.category === 'plugins') {
+      setPluginSubTarget({ view: (requestedSub as PluginSubView | undefined) ?? 'root', seq: externalNavTarget.seq });
+      setConnSubTarget({ seq: 0 });
+      setUsageView('root');
     } else if (externalNavTarget.category === 'usage') {
       setUsageView(requestedSub === 'local' || requestedSub === 'workstations' || (requestedSub === 'magpie' && magpiePlugin) ? requestedSub : 'root');
-    } else if (externalNavTarget.category === 'connection' && requestedSub) {
-      setConnSubTarget({ view: requestedSub as 'root' | 'model' | 'agenthub' | 'gateway', seq: externalNavTarget.seq });
+      setConnSubTarget({ seq: 0 });
+      setPluginSubTarget({ seq: 0 });
+    } else if (externalNavTarget.category === 'connection') {
+      setConnSubTarget({ view: (requestedSub as 'root' | 'model' | 'agenthub' | 'gateway' | undefined) ?? 'root', seq: externalNavTarget.seq });
+      setPluginSubTarget({ seq: 0 });
+      setUsageView('root');
+    } else {
+      setConnSubTarget({ seq: 0 });
+      setPluginSubTarget({ seq: 0 });
+      setUsageView('root');
     }
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [externalNavTarget, isMobile, Boolean(magpiePlugin)]);
 
+  useEffect(() => {
+    const prev = prevLayoutRef.current;
+    prevLayoutRef.current = { open: isOpen, mobile: isMobile };
+    if (isOpen && prev.open && isMobile && !prev.mobile) {
+      setMobileDrillOpen(true);
+      setDrillDir('none');
+    }
+  }, [isOpen, isMobile]);
+
   const [drillDir, setDrillDir] = useState<'none' | 'forward' | 'back'>('none');
-  const usageDetail = activeCategory === 'usage' && usageView !== 'root' && !searchQuery.trim() && (!isMobile || mobileDrillOpen);
+  const usageDetail = activeCategory === 'usage' && usageView !== 'root' && !searchQuery.trim() && (!isMobile || effectiveMobileDrillOpen);
   const navigateUsage = useCallback((view: UsageSubView) => {
     setDrillDir(view === 'root' ? 'back' : 'forward');
     setUsageView(view);
@@ -231,7 +255,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
       setMobileDrillOpen(false);
       scheduleFocus(() => searchInputRef.current);
     }
-    else if (isMobile && mobileDrillOpen) {
+    else if (isMobile && effectiveMobileDrillOpen) {
       const catId = activeCategory;
       setDrillDir('back');
       setMobileDrillOpen(false);
@@ -406,7 +430,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
 
   const activeDef = categories.find((c) => c.id === activeCategory) ?? categories[0]!;
   const usageTitles = { root: activeDef.label, workstations: isEn ? 'Workstation Usage & Capabilities' : '工作站用量与能力', magpie: isEn ? 'Magpie Quotas & Ledger' : 'Magpie 配额与用量账本', local: isEn ? 'Local Osmat Activity' : '本机 Osmat 会话统计' };
-  const showMobileIndex = isMobile && !mobileDrillOpen && !q;
+  const showMobileIndex = isMobile && !effectiveMobileDrillOpen && !q;
 
   const renderActivePane = () => {
     if (isPlatformGateway) {
@@ -581,7 +605,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
               <IconArrowLeft size={18} />
             </button>
             <h1 id="osmat-settings-title">
-              {usageDetail ? usageTitles[usageView] : isMobile && mobileDrillOpen ? activeDef.label : t.settings}
+              {usageDetail ? usageTitles[usageView] : isMobile && effectiveMobileDrillOpen ? activeDef.label : t.settings}
             </h1>
           </div>
 
@@ -645,7 +669,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
             tabIndex={-1}
             key={showMobileIndex ? 'index' : q ? 'search' : `${activeCategory}:${usageView}`}
             className="settings-md-detail-inner"
-            data-dir={drillDir}
+            data-dir={enteringMobileWhileOpen ? 'none' : drillDir}
           >
             {q ? (
               <div className="ht-section-card">

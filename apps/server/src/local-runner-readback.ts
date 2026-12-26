@@ -330,27 +330,27 @@ export async function readSessionDirect(params: {
   if (eventsRes.status === 499 || snapRes.status === 499 || signal?.aborted) {
     return clientAbortedHttpResult(false);
   }
-  if (!eventsRes.ok && !snapRes.ok) {
+  if (!eventsRes.ok) {
     return {
       handled: true,
-      status: eventsRes.status || snapRes.status || 502,
+      status: eventsRes.status || 502,
       body: {
         ok: false,
         local_direct: true,
         code: 'LOCAL_RUNNER_UNAVAILABLE',
         error: 'local_runner_unavailable',
-        message: 'Failed to read local osmat-runner events and snapshot.',
+        message: snapRes.ok
+          ? 'Failed to read local osmat-runner events.'
+          : 'Failed to read local osmat-runner events and snapshot.',
       },
     };
   }
 
-  const eventsTranslated = eventsRes.ok
-    ? translateLocalEventsResponse(eventsRes.json, runnerId, after, limit, cleanHub)
-    : null;
-  const eventsObj = eventsRes.ok ? unwrapDaemonResult(eventsRes.json) : null;
+  const eventsTranslated = translateLocalEventsResponse(eventsRes.json, runnerId, after, limit, cleanHub);
+  const eventsObj = unwrapDaemonResult(eventsRes.json);
   const snapObj = snapRes.ok ? unwrapDaemonResult(snapRes.json) : null;
   const rawEvents = Array.isArray(eventsObj?.events) ? eventsObj.events : [];
-  const hasMore = eventsTranslated?.body.has_more === true;
+  const hasMore = eventsTranslated.body.has_more === true;
 
   const sessions = Array.isArray(snapObj?.sessions)
     ? snapObj.sessions.map(asObj).filter((s): s is Record<string, unknown> => Boolean(s))
@@ -358,9 +358,16 @@ export async function readSessionDirect(params: {
   const binding = sessions.find((s) => String(s.hub_session_id ?? '') === cleanHub) ?? null;
 
   const isSnapshotReset =
-    eventsTranslated?.body.snapshot_required === true ||
-    eventsTranslated?.body.truncated === true;
-  const frames = Array.isArray(eventsTranslated?.body.events)
+    eventsTranslated.body.snapshot_required === true ||
+    eventsTranslated.body.truncated === true;
+  if (isSnapshotReset) {
+    const resetCursor =
+      typeof eventsTranslated.body.cursor === 'number' && Number.isSafeInteger(eventsTranslated.body.cursor)
+        ? eventsTranslated.body.cursor
+        : undefined;
+    replyDeltaCache?.clearSession(runnerId, cleanHub, resetCursor);
+  }
+  const frames = Array.isArray(eventsTranslated.body.events)
     ? (eventsTranslated.body.events as Array<{ cursor: number; payload: Record<string, unknown> }>)
     : [];
   const { replies, inferredState } = collectRepliesAndLatestState(frames, {

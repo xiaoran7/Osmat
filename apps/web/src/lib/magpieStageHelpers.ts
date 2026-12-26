@@ -6,12 +6,28 @@ import type { MagpieDashboardSnapshot, MagpieQuotaCard, MagpieQuotaWindow } from
 import { formatCompactTokens, formatUsd } from './agenthubRemoteClient';
 
 export type MagpieStageTabId = 'quotas' | 'usage' | 'accounts' | 'models' | 'settings';
+export type MagpieSectionAvailability = 'unconfigured' | 'loading' | 'degraded' | 'unsynced' | 'ready';
+export type MagpieTelemetrySection = 'quotas' | 'requests' | 'traces' | 'mcp';
 
-export function isMagpieAccountsHealthy(
-  dashboard: MagpieDashboardSnapshot | null,
-  degradedSet: ReadonlySet<string>,
-): boolean {
-  if (!dashboard || degradedSet.has('accounts')) return false;
+export interface MagpieSectionAvailabilityInput {
+  config: { enabled: boolean; effectiveBaseUrl?: string | null };
+  dashboard: MagpieDashboardSnapshot | null;
+  loadingDashboard: boolean;
+  degradedSet?: ReadonlySet<string>;
+}
+
+export interface MagpieSectionAvailabilities {
+  quotas: MagpieSectionAvailability;
+  requests: MagpieSectionAvailability;
+  traces: MagpieSectionAvailability;
+  mcp: MagpieSectionAvailability;
+}
+
+export function canRefreshMagpie(config: { enabled: boolean; effectiveBaseUrl?: string | null }): boolean {
+  return config.enabled && Boolean(config.effectiveBaseUrl?.trim());
+}
+
+function hasDashboardTelemetry(dashboard: MagpieDashboardSnapshot): boolean {
   return Boolean(
     dashboard.hello != null ||
     dashboard.statusline != null ||
@@ -23,6 +39,75 @@ export function isMagpieAccountsHealthy(
     (dashboard.trace?.length ?? 0) > 0 ||
     (dashboard.mcpServers?.length ?? 0) > 0,
   );
+}
+
+export function getMagpieSectionAvailability(
+  section: MagpieTelemetrySection,
+  input: MagpieSectionAvailabilityInput,
+): MagpieSectionAvailability {
+  if (!input.config.enabled) return 'unconfigured';
+  if (!canRefreshMagpie(input.config) && !input.dashboard?.effectiveBaseUrl?.trim()) return 'unconfigured';
+  if (!input.dashboard) return input.loadingDashboard ? 'loading' : 'unsynced';
+  const degraded = input.degradedSet ?? new Set(input.dashboard.degradedEndpoints ?? []);
+
+  if (section === 'quotas') {
+    if (degraded.has('quotas') || input.dashboard.quotas?.ok === false) return 'degraded';
+    if (!input.dashboard.quotas) {
+      if (input.dashboard.ok === false) return 'unsynced';
+      return input.dashboard.heldKeyMode ? 'ready' : 'unsynced';
+    }
+    return 'ready';
+  }
+
+  if (section === 'requests') {
+    if (degraded.has('usage_requests') || degraded.has('requests')) return 'degraded';
+  } else if (section === 'traces') {
+    if (degraded.has('trace')) return 'degraded';
+  } else if (section === 'mcp') {
+    if (degraded.has('mcp')) return 'degraded';
+  }
+
+  if (input.dashboard.ok === false || !hasDashboardTelemetry(input.dashboard)) return 'unsynced';
+  return 'ready';
+}
+
+export function getMagpieSectionAvailabilities(
+  input: MagpieSectionAvailabilityInput,
+): MagpieSectionAvailabilities {
+  const degradedSet = input.degradedSet ?? new Set(input.dashboard?.degradedEndpoints ?? []);
+  const shared: MagpieSectionAvailabilityInput = { ...input, degradedSet };
+  return {
+    quotas: getMagpieSectionAvailability('quotas', shared),
+    requests: getMagpieSectionAvailability('requests', shared),
+    traces: getMagpieSectionAvailability('traces', shared),
+    mcp: getMagpieSectionAvailability('mcp', shared),
+  };
+}
+
+export function pickMagpieUnavailableMessage(
+  availability: Exclude<MagpieSectionAvailability, 'ready'>,
+  enabled: boolean,
+  copy: {
+    disabled: string;
+    unconfigured: string;
+    loading: string;
+    degraded: string;
+    unsynced: string;
+  },
+): string {
+  if (!enabled) return copy.disabled;
+  if (availability === 'unconfigured') return copy.unconfigured;
+  if (availability === 'loading') return copy.loading;
+  if (availability === 'degraded') return copy.degraded;
+  return copy.unsynced;
+}
+
+export function isMagpieAccountsHealthy(
+  dashboard: MagpieDashboardSnapshot | null,
+  degradedSet: ReadonlySet<string>,
+): boolean {
+  if (!dashboard || degradedSet.has('accounts')) return false;
+  return hasDashboardTelemetry(dashboard);
 }
 
 export function formatMagpieResetTime(iso?: string): string {

@@ -21,6 +21,7 @@ import {
   mergeLocalRunnerHelloCapabilities,
   mergeModelCatalogs,
   mergeRunnerWorkspaces,
+  normalizeLocalSessionBinding,
   normalizeModelsPayload,
   normalizeProviderHint,
   projectLocalRunnerCapabilities,
@@ -359,6 +360,11 @@ export class LocalOsmatRunnerDirectClient {
       signal,
     });
     if (result.status >= 200 && result.status < 300 && result.body.reset === true) {
+      const resetCursor =
+        typeof result.body.cursor === 'number' && Number.isSafeInteger(result.body.cursor)
+          ? result.body.cursor
+          : undefined;
+      this.replyDeltaCache.clearSession(localId, hubSessionId.trim(), resetCursor);
       this.invalidateSnapshotCaches();
     }
     return result;
@@ -701,8 +707,9 @@ export class LocalOsmatRunnerDirectClient {
     }
     const light = await this.fetchLocalSnapshotLight(true);
     if (!light) return { handled: false, status: 503, body: {} };
-    const binding = light.sessions.find((s) => String(s.hub_session_id ?? '') === hubSessionId) ?? null;
-    if (!binding) return { handled: false, status: 404, body: {} };
+    const rawBinding = light.sessions.find((s) => String(s.hub_session_id ?? '') === hubSessionId) ?? null;
+    if (!rawBinding) return { handled: false, status: 404, body: {} };
+    const binding = normalizeLocalSessionBinding(rawBinding, light.hostGeneration);
     if (this.receiptBuffer.hasPendingIndeterminate(light.runnerId, hubSessionId)) {
       const eventsRes = await this.requestLocalApi(
         light.port,

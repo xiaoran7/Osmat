@@ -21,8 +21,10 @@ import {
   formatMagpieResetTime,
   getMagpieQuotaScaleX,
   getMagpieQuotaTone,
+  pickMagpieUnavailableMessage,
   resolveMagpieQuotaRemainingPct,
   selectMagpieDisplayWindows,
+  type MagpieSectionAvailability,
 } from '../lib/magpieStageHelpers';
 import type { MagpieUsageWindow } from '../state/useMagpiePluginStore';
 import { IconChevronRight } from './Icons';
@@ -36,6 +38,8 @@ export interface MagpieStageQuotasTabProps {
   activeQuotaCards: MagpieQuotaCard[];
   issueCards: MagpieQuotaCard[];
   unreadCards: MagpieQuotaCard[];
+  quotasAvailability?: MagpieSectionAvailability;
+  heldKeyMode?: boolean;
 }
 
 export function MagpieStageQuotasTab({
@@ -46,8 +50,13 @@ export function MagpieStageQuotasTab({
   activeQuotaCards,
   issueCards,
   unreadCards,
+  quotasAvailability,
+  heldKeyMode = false,
 }: MagpieStageQuotasTabProps) {
   const m = getMessages(isEn ? 'en' : 'zh');
+  const availability: MagpieSectionAvailability =
+    quotasAvailability ?? (!enabled ? 'unconfigured' : loadingDashboard ? 'loading' : 'ready');
+  const isReady = availability === 'ready';
   return (
     <div className="mp-pane">
       {limit && (limit.dailyBudgetUsd !== undefined || limit.monthlyBudgetUsd !== undefined || limit.rpmLimit !== undefined || !limit.full) ? (
@@ -85,7 +94,7 @@ export function MagpieStageQuotasTab({
         </div>
       ) : null}
 
-      {activeQuotaCards.length > 0 ? (
+      {isReady && activeQuotaCards.length > 0 ? (
         <div className="mp-quota-grid">
           {activeQuotaCards.map((card) => {
             const wins = selectMagpieDisplayWindows(card);
@@ -143,15 +152,23 @@ export function MagpieStageQuotasTab({
         </div>
       ) : (
         <div className="mp-empty">
-          {loadingDashboard
-            ? m.mpLoadingQuotaSnap
-            : !enabled
-              ? m.mpEnableInSettingsHint
+          {!isReady
+            ? (heldKeyMode && availability === 'degraded'
+                ? m.mpHeldKeyNoGlobalQuotas
+                : pickMagpieUnavailableMessage(availability, enabled, {
+                    disabled: m.mpEnableInSettingsHint,
+                    unconfigured: m.mpUnconfiguredGatewayHint,
+                    loading: m.mpLoadingQuotaSnap,
+                    degraded: m.mpQuotasDegraded,
+                    unsynced: m.mpQuotasUnavailable,
+                  }))
+            : heldKeyMode
+              ? m.mpHeldKeyNoGlobalQuotas
               : m.mpNoActiveQuotaCardsHint}
         </div>
       )}
 
-      {issueCards.length > 0 ? (
+      {isReady && issueCards.length > 0 ? (
         <div className="mp-card">
           <div className="mp-card-head">
             <strong>{m.mpIssueAccountsTitle(issueCards.length)}</strong>
@@ -170,7 +187,7 @@ export function MagpieStageQuotasTab({
         </div>
       ) : null}
 
-      {unreadCards.length > 0 ? (
+      {isReady && unreadCards.length > 0 ? (
         <details className="mp-unread-details">
           <summary className="mp-unread-summary">
             <span>{m.mpUnreadAccountsStage(unreadCards.length)}</span>
@@ -197,6 +214,8 @@ export interface MagpieStageUsageTabProps {
   usageWindowMismatch?: boolean;
   usageWindowLabel?: string;
   requests: MagpieUsageRequestRow[];
+  requestsAvailability?: MagpieSectionAvailability;
+  enabled?: boolean;
 }
 
 export function MagpieStageUsageTab({
@@ -207,6 +226,8 @@ export function MagpieStageUsageTab({
   usageWindowMismatch,
   usageWindowLabel,
   requests,
+  requestsAvailability = 'ready',
+  enabled = true,
 }: MagpieStageUsageTabProps) {
   const { locale, m } = useI18n();
   const isEn = locale === 'en';
@@ -322,9 +343,19 @@ export function MagpieStageUsageTab({
 
       <div className="mp-card">
         <div className="mp-card-head">
-          <strong>{m.mpRecentRequestsTitle(requests.length)}</strong>
+          <strong>{m.mpRecentRequestsTitle(requestsAvailability === 'ready' ? requests.length : '--')}</strong>
         </div>
-        {requests.length === 0 ? (
+        {requestsAvailability !== 'ready' ? (
+          <div className="mp-empty">
+            {pickMagpieUnavailableMessage(requestsAvailability, enabled, {
+              disabled: m.mpEnableInSettingsHint,
+              unconfigured: m.mpUnconfiguredGatewayHint,
+              loading: m.mpLoadingSection,
+              degraded: m.mpRequestsDegraded,
+              unsynced: m.mpRequestsUnavailable,
+            })}
+          </div>
+        ) : requests.length === 0 ? (
           <div className="mp-empty">{m.mpNoRecentRequests}</div>
         ) : (
           <div className="mp-ledger-list">

@@ -495,19 +495,16 @@ function remoteSessionPriorityScore(entry: Record<string, unknown>): number {
   return (ctrl ? 4 : 0) + (running ? 2 : 0) + (entry.online === true ? 1 : 0);
 }
 
-export function buildLocalSessionEnvelope(
-  runnerId: string,
-  hostGeneration: string,
+export function normalizeLocalSessionBinding(
   binding: Record<string, unknown>,
-  pathToWsId: ReadonlyMap<string, string>,
+  hostGeneration: string,
+  pathToWsId?: ReadonlyMap<string, string>,
 ): Record<string, unknown> {
-  const trimmedRunnerId = runnerId.trim();
-  const liveHostGen = hostGeneration.trim();
   const bindingHostGen = typeof binding.host_generation === 'string' ? binding.host_generation.trim() : '';
-  const resolvedHostGen = bindingHostGen || liveHostGen;
-  const hid = typeof binding.hub_session_id === 'string' ? binding.hub_session_id : '';
-  const provider = inferProviderFromBinding(binding);
-  const safeWsPath = resolvePreferredWorkspacePath(undefined, binding.workspace_path, pathToWsId) ?? '';
+  const resolvedHostGen = bindingHostGen || hostGeneration.trim();
+  const safeWsPath = pathToWsId
+    ? (resolvePreferredWorkspacePath(undefined, binding.workspace_path, pathToWsId) ?? '')
+    : '';
   const controlConnected = Boolean(binding.control_connected);
   const desktopActive = controlConnected
     ? false
@@ -516,6 +513,30 @@ export function buildLocalSessionEnvelope(
       : undefined;
   const activityAtMs = readActivityAtMs(binding);
   return {
+    ...binding,
+    ...(desktopActive !== undefined ? { desktop_active: desktopActive } : {}),
+    ...(activityAtMs > 0 ? { last_activity_at_ms: activityAtMs } : {}),
+    ...(resolvedHostGen ? { host_generation: resolvedHostGen } : {}),
+    ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
+  };
+}
+
+export function buildLocalSessionEnvelope(
+  runnerId: string,
+  hostGeneration: string,
+  binding: Record<string, unknown>,
+  pathToWsId: ReadonlyMap<string, string>,
+): Record<string, unknown> {
+  const normalizedBinding = normalizeLocalSessionBinding(binding, hostGeneration, pathToWsId);
+  const trimmedRunnerId = runnerId.trim();
+  const resolvedHostGen = typeof normalizedBinding.host_generation === 'string' ? normalizedBinding.host_generation : '';
+  const hid = typeof normalizedBinding.hub_session_id === 'string' ? normalizedBinding.hub_session_id : '';
+  const provider = inferProviderFromBinding(normalizedBinding);
+  const safeWsPath = typeof normalizedBinding.workspace_path === 'string' ? normalizedBinding.workspace_path.trim() : '';
+  const controlConnected = Boolean(normalizedBinding.control_connected);
+  const desktopActive = typeof normalizedBinding.desktop_active === 'boolean' ? normalizedBinding.desktop_active : undefined;
+  const activityAtMs = readActivityAtMs(normalizedBinding);
+  return {
     runner_id: trimmedRunnerId,
     hub_session_id: hid,
     provider,
@@ -523,17 +544,11 @@ export function buildLocalSessionEnvelope(
     local_direct: true,
     host_generation: resolvedHostGen,
     workspace_path: safeWsPath,
-    execution_state: binding.execution_state ?? 'idle',
+    execution_state: normalizedBinding.execution_state ?? 'idle',
     control_connected: controlConnected,
     ...(desktopActive !== undefined ? { desktop_active: desktopActive } : {}),
     ...(activityAtMs > 0 ? { last_activity_at_ms: activityAtMs } : {}),
-    binding: {
-      ...binding,
-      ...(desktopActive !== undefined ? { desktop_active: desktopActive } : {}),
-      ...(activityAtMs > 0 ? { last_activity_at_ms: activityAtMs } : {}),
-      ...(resolvedHostGen ? { host_generation: resolvedHostGen } : {}),
-      ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
-    },
+    binding: normalizedBinding,
   };
 }
 
