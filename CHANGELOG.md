@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复多页远端会话历史在首页通过 `onPage` 渲染后、后续分页触发 HTTP 429 `Retry-After` 冷却时重试决策被静默丢弃导致页面长期停留在截断首页的问题（`apps/web/src/state/agentHubHistory.ts`、`apps/web/src/state/useAgentHubStore.ts`）：为 `applyHistoryRetryDecision` 新增可选 `minDelayMs` 冷却下限（`Math.max(decision.retry.delayMs, minDelayMs)`），并在 `useAgentHubStore` 的 `applyRetry` 中保留 `localOnly` 早退与 `planHistoryRetry` 最多 5 次重试上限，改为按 `rateLimitRef.current.getRemainingMs(endpointKey)` 延迟调度 `pending-hist:${targetKey}`；回调触发时复核 `activeTargetRef.current === target` 与冷却状态（若期间被二次 429 延长冷却则继续延迟），且切换会话、卸载或重置端点时取消待执行定时器，新增回归测试 `apps/web/test/history-retry-429-cooldown.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
