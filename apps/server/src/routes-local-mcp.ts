@@ -25,6 +25,7 @@ import {
   trustWorkspaceLocalMcpConfig,
   type LocalMcpScope,
 } from './local-mcp-management.js';
+import { invalidatePreviewPromptCache } from './prompt-preview.js';
 import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
 
@@ -48,6 +49,11 @@ function resolveRequestedWorkspace(
 
 function resolveOsmatHomeDir(options: OsmatProductRouteOptions): string | null | undefined {
   return options.productStore.osmatHome?.rootDir ?? options.productStore.dataDir;
+}
+
+function invalidateLocalMcpPromptCaches(options: OsmatProductRouteOptions): void {
+  options.productStore.promptCache.invalidateAll();
+  invalidatePreviewPromptCache(options.productStore.promptCache);
 }
 
 export async function handleLocalMcpRoute(
@@ -103,6 +109,9 @@ export async function handleLocalMcpRoute(
         fetchImpl: options.fetchImpl,
         signal: controller.signal,
       });
+      if (result.ok) {
+        invalidateLocalMcpPromptCaches(options);
+      }
       if (!res.writableEnded && !res.destroyed) {
         if (!result.ok) {
           sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
@@ -134,6 +143,9 @@ export async function handleLocalMcpRoute(
         fetchImpl: options.fetchImpl,
         signal: controller.signal,
       });
+      if (result.ok) {
+        invalidateLocalMcpPromptCaches(options);
+      }
       if (!res.writableEnded && !res.destroyed) {
         if (!result.ok) {
           sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
@@ -206,6 +218,9 @@ export async function handleLocalMcpRoute(
         fetchImpl: options.fetchImpl,
         signal: controller.signal,
       });
+      if (result.ok) {
+        invalidateLocalMcpPromptCaches(options);
+      }
       if (!res.writableEnded && !res.destroyed) {
         if (!result.ok) {
           sendJson(res, result.status, {
@@ -305,6 +320,9 @@ export async function handleLocalMcpRoute(
           signal: controller.signal,
         },
       );
+      if (result.ok) {
+        invalidateLocalMcpPromptCaches(options);
+      }
       if (!res.writableEnded && !res.destroyed) {
         if (!result.ok) {
           sendJson(res, result.status, {

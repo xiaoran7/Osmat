@@ -162,7 +162,7 @@ describe('Snapshot cursor starvation & monotonic clamping', () => {
     const src = readFileSync(resolve(import.meta.dirname, '../src/state/useAgentHubStore.ts'), 'utf8');
     expect(src).not.toContain('cursorAtStart');
     expect(src).not.toMatch(/globalCursorRef\.current\s*>\s*cursorAtStart/);
-    expect(src).toContain('stabilizeSessions(prev, snap.sessions, snapshotStartedAt)');
+    expect(src).toContain('stabilizeSessions(prev, snap.sessions, snapshotStartedAt, snap.cursor)');
     expect(src).toContain('const snapOpts = { snapshotStale: snap.cursor < globalCursorRef.current, gatewayPartial: Boolean(snap.gateway) };');
   });
 });

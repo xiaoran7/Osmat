@@ -256,4 +256,56 @@ describe('@osmat/server v0.5.0 M2 desktop bridge & routes', () => {
     expect(new DesktopNativeBridge({ repoRoot: fakeRepo }).resolveDriverBinaryPath()).toBe(envBin);
     expect(new DesktopNativeBridge({ repoRoot: fakeRepo, driverBinPath: mjsPath }).resolveDriverBinaryPath()).toBe(mjsPath);
   });
+
+  it('clears desktop UI presence and shouldSuppressMobilePush immediately when POST /v1/desktop/presence reports active: false', async () => {
+    const wsDir = await createTempDir('osmat-m2-presence-');
+    const missingBin = join(wsDir, 'nonexistent-osmat-win-driver.exe');
+    const server = createOsmatServer({ port: 0, workspaceDir: wsDir, winDriverBin: missingBin, skipAdbProbe: true });
+    activeServers.push(server);
+    const { url } = await server.start(0, '127.0.0.1');
+
+    const activeRes = await fetch(`${url}/v1/desktop/presence`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        active: true,
+        clientId: 'desktop-tray-test',
+        platform: 'tauri-desktop',
+        focused: true,
+        visible: true,
+      }),
+    });
+    expect(activeRes.status).toBe(200);
+
+    const duringActive = (await (await fetch(`${url}/v1/desktop/presence`)).json()) as {
+      activityState: string;
+      activitySource: string;
+      shouldSuppressMobilePush: boolean;
+    };
+    expect(duringActive.activityState).toBe('active');
+    expect(duringActive.activitySource).toBe('desktop-ui');
+    expect(duringActive.shouldSuppressMobilePush).toBe(true);
+
+    const inactiveRes = await fetch(`${url}/v1/desktop/presence`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        active: false,
+        clientId: 'desktop-tray-test',
+        platform: 'tauri-desktop',
+        focused: false,
+        visible: true,
+      }),
+    });
+    expect(inactiveRes.status).toBe(200);
+
+    const afterInactive = (await (await fetch(`${url}/v1/desktop/presence`)).json()) as {
+      activityState: string;
+      activitySource: string;
+      shouldSuppressMobilePush: boolean;
+    };
+    expect(afterInactive.activityState).toBe('unknown');
+    expect(afterInactive.activitySource).toBe('none');
+    expect(afterInactive.shouldSuppressMobilePush).toBe(false);
+  });
 });

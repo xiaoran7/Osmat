@@ -22,6 +22,8 @@ import {
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { readJsonFileSafe, writeAtomicUtf8Sync } from './product-store-io.js';
 
+const LOCAL_FALLBACK_CLOUD_TIMEOUT_MS = 2_500;
+
 export interface CrossDeviceConfig {
   enablePcControlTools: boolean;
   enablePhoneControlTools: boolean;
@@ -179,14 +181,31 @@ export class CrossDeviceBridge {
       return { ok: false, pcs, phones, warning: 'CLIENT_ABORTED' };
     }
     const status = this.agentHubClient.getStatusSummary();
-    const proxyOpts = options?.signal ? { signal: options.signal } : {};
+    const signalOpts = options?.signal ? { signal: options.signal } : {};
     let warning: string | undefined;
     let sessions: { status: number; body: Record<string, unknown> } = { status: 503, body: {} };
+    let localAdbAvailable: boolean | undefined;
 
     if (status.configured && status.hasAuth) {
+      const [localRunnerId, adbAvailable] = await Promise.all([
+        this.localRunnerDirect && typeof this.localRunnerDirect.resolveLocalRunnerId === 'function'
+          ? this.localRunnerDirect.resolveLocalRunnerId().catch(() => null)
+          : Promise.resolve(null),
+        this.localPhoneAdapter
+          ? this.localPhoneAdapter.isAvailable(signalOpts).catch(() => false)
+          : Promise.resolve(false),
+      ]);
+      localAdbAvailable = adbAvailable;
+      if (options?.signal?.aborted) {
+        return { ok: false, pcs, phones, warning: 'CLIENT_ABORTED' };
+      }
+      const hasLocalFallback = Boolean(localRunnerId) || adbAvailable;
+      const cloudProxyOpts = hasLocalFallback
+        ? { timeoutMs: LOCAL_FALLBACK_CLOUD_TIMEOUT_MS, maxRetries: 0, ...signalOpts }
+        : signalOpts;
       const [sessionsRes, mobileRes] = await Promise.all([
-        this.agentHubClient.proxyJson('GET', '/v3/remote/sessions', undefined, proxyOpts),
-        this.agentHubClient.proxyJson('GET', '/v3/remote/mobile-nodes', undefined, proxyOpts),
+        this.agentHubClient.proxyJson('GET', '/v3/remote/sessions', undefined, cloudProxyOpts),
+        this.agentHubClient.proxyJson('GET', '/v3/remote/mobile-nodes', undefined, cloudProxyOpts),
       ]);
       sessions = sessionsRes;
       if (!sessionsRes.ok) {
@@ -236,7 +255,10 @@ export class CrossDeviceBridge {
     if (options?.signal?.aborted) {
       return { ok: false, pcs, phones, warning: 'CLIENT_ABORTED' };
     }
-    if (this.localPhoneAdapter && (await this.localPhoneAdapter.isAvailable(proxyOpts).catch(() => false))) {
+    const hasLocalPhone = localAdbAvailable !== undefined
+      ? localAdbAvailable
+      : Boolean(this.localPhoneAdapter && (await this.localPhoneAdapter.isAvailable(signalOpts).catch(() => false)));
+    if (hasLocalPhone) {
       if (options?.signal?.aborted) {
         return { ok: false, pcs, phones, warning: 'CLIENT_ABORTED' };
       }

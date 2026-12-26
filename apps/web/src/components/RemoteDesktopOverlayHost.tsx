@@ -66,7 +66,7 @@ export function resolveLiveDeviceDetailTarget(
   const runningTaskCount = sessions.filter(
     (s) => s.runnerId === matchedRunner.id && isRemoteSessionRunning(s),
   ).length;
-  const nextOnline = detailTarget.isLocalHost ? true : matchedRunner.online;
+  const nextOnline = matchedRunner.online;
   const nextDeviceName = matchedRunner.deviceName || detailTarget.deviceName;
   const nextRunnerId = matchedRunner.id;
   const disambiguators = buildDeviceDisambiguatorMap(

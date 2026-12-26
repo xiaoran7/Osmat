@@ -370,6 +370,12 @@ export interface ProductStorePersistProviders {
   getSkills: () => SkillDocument[];
 }
 
+/** Do not permit a retry until every write in the failed batch has settled. */
+export async function waitForWrites(tasks: readonly Promise<void>[]): Promise<void> {
+  const failed = (await Promise.allSettled(tasks)).find(result => result.status === 'rejected');
+  if (failed?.status === 'rejected') throw failed.reason;
+}
+
 export class ProductStoreAsyncWriter {
   private readonly dirtySessionIds = new Set<string>();
   private readonly deletedSessionIds = new Set<string>();
@@ -538,7 +544,7 @@ export class ProductStoreAsyncWriter {
             );
           }
         }
-        if (blobTasks.length > 0) await Promise.all(blobTasks);
+        await waitForWrites(blobTasks);
 
         const tasks: Array<Promise<void>> = [];
 
@@ -596,7 +602,7 @@ export class ProductStoreAsyncWriter {
           tasks.push(writeAtomicAsync(join(dataDir, 'product-skills.json'), JSON.stringify(this.providers.getSkills())));
         }
 
-        if (tasks.length > 0) await Promise.all(tasks);
+        await waitForWrites(tasks);
       } catch (err) {
         for (const sid of batchDirtySessions) {
           if (!this.deletedSessionIds.has(sid)) this.dirtySessionIds.add(sid);
