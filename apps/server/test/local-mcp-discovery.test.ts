@@ -313,6 +313,121 @@ describe('discoverLocalMcpConfigs', () => {
     }
   });
 
+  it('never lets legacy Codex mcp.json override TOML MCP declarations (disabled table, unrecognized syntax, or incomplete entries) in discovery and import', async () => {
+    const home = makeTempDir('osmat-codex-decl-home-');
+    const osmatHome = makeTempDir('osmat-codex-decl-osmat-');
+    const env = { XDG_CONFIG_HOME: join(home, '.config') };
+    const codexDir = join(home, '.codex');
+    mkdirSync(codexDir, { recursive: true });
+
+    writeJson(join(codexDir, 'mcp.json'), {
+      mcpServers: {
+        docs: { command: 'old-server' },
+      },
+    });
+
+    const prevEnvMcp = process.env.OSMAT_MCP_CONFIG;
+    delete process.env.OSMAT_MCP_CONFIG;
+    try {
+      // 1. Unrecognized [mcp_servers] inline-table declaration must skip with skippedMalformed: true (no fallback to old-server)
+      writeFileSync(
+        join(codexDir, 'config.toml'),
+        ['[mcp_servers]', 'docs = { command = "new-server", enabled = false }', ''].join('\n'),
+        'utf8',
+      );
+      const inlineDisc = discoverLocalMcpConfigs({
+        homeDir: home,
+        env,
+        platform: 'linux',
+        osmatHomeDir: osmatHome,
+      });
+      const inlineSummary = inlineDisc.sources.find((s) => s.sourceId === 'codex');
+      expect(inlineSummary?.found).toBe(true);
+      expect(inlineSummary?.serverCount).toBe(0);
+      expect(inlineSummary?.skippedMalformed).toBe(true);
+      expect(inlineDisc.candidates.filter((c) => c.sourceId === 'codex')).toEqual([]);
+
+      const inlineImp = await importDiscoveredLocalMcpServers(
+        { scope: 'global', selections: [{ sourceId: 'codex', serverName: 'docs' }] },
+        { homeDir: home, env, platform: 'linux', osmatHomeDir: osmatHome },
+      );
+      expect(inlineImp.ok).toBe(false);
+      if (!inlineImp.ok) expect(inlineImp.code).toBe('source_unreadable');
+
+      // 2. Top-level unrecognized mcp_servers.* declaration also skips with skippedMalformed: true
+      writeFileSync(
+        join(codexDir, 'config.toml'),
+        'mcp_servers.docs = { command = "new-server", enabled = false }\n',
+        'utf8',
+      );
+      const topLevelDisc = discoverLocalMcpConfigs({
+        homeDir: home,
+        env,
+        platform: 'linux',
+        osmatHomeDir: osmatHome,
+      });
+      const topLevelSummary = topLevelDisc.sources.find((s) => s.sourceId === 'codex');
+      expect(topLevelSummary?.found).toBe(true);
+      expect(topLevelSummary?.serverCount).toBe(0);
+      expect(topLevelSummary?.skippedMalformed).toBe(true);
+      expect(topLevelDisc.candidates.filter((c) => c.sourceId === 'codex')).toEqual([]);
+
+      // 3. Recognized [mcp_servers.docs] with no command/url (normalizes to 0 entries) must not fall back to mcp.json
+      writeFileSync(
+        join(codexDir, 'config.toml'),
+        ['[mcp_servers.docs]', 'enabled = false', ''].join('\n'),
+        'utf8',
+      );
+      const incompleteDisc = discoverLocalMcpConfigs({
+        homeDir: home,
+        env,
+        platform: 'linux',
+        osmatHomeDir: osmatHome,
+      });
+      const incompleteSummary = incompleteDisc.sources.find((s) => s.sourceId === 'codex');
+      expect(incompleteSummary?.found).toBe(true);
+      expect(incompleteSummary?.serverCount).toBe(0);
+      expect(incompleteSummary?.skippedMalformed).toBeUndefined();
+      expect(incompleteDisc.candidates.filter((c) => c.sourceId === 'codex')).toEqual([]);
+
+      const incompleteImp = await importDiscoveredLocalMcpServers(
+        { scope: 'global', selections: [{ sourceId: 'codex', serverName: 'docs' }] },
+        { homeDir: home, env, platform: 'linux', osmatHomeDir: osmatHome },
+      );
+      expect(incompleteImp.ok).toBe(false);
+      if (!incompleteImp.ok) expect(incompleteImp.code).toBe('server_not_found');
+
+      // 4. Recognized [mcp_servers.docs] with disabled=true takes precedence over enabled old-server in both discovery and import
+      writeFileSync(
+        join(codexDir, 'config.toml'),
+        ['[mcp_servers.docs]', 'command = "new-server"', 'enabled = false', ''].join('\n'),
+        'utf8',
+      );
+      const tableDisc = discoverLocalMcpConfigs({
+        homeDir: home,
+        env,
+        platform: 'linux',
+        osmatHomeDir: osmatHome,
+      });
+      const docsCandidate = tableDisc.candidates.find((c) => c.sourceId === 'codex' && c.name === 'docs');
+      expect(docsCandidate?.command).toBe('new-server');
+      expect(docsCandidate?.disabled).toBe(true);
+
+      const tableImp = await importDiscoveredLocalMcpServers(
+        { scope: 'global', selections: [{ sourceId: 'codex', serverName: 'docs' }] },
+        { homeDir: home, env, platform: 'linux', osmatHomeDir: osmatHome },
+      );
+      expect(tableImp.ok).toBe(true);
+      if (tableImp.ok) expect(tableImp.imported).toEqual(['docs']);
+      const saved = JSON.parse(readFileSync(join(osmatHome, 'mcp.json'), 'utf8')) as {
+        mcpServers: Record<string, Record<string, unknown>>;
+      };
+      expect(saved.mcpServers.docs).toEqual({ command: 'new-server', disabled: true });
+    } finally {
+      if (prevEnvMcp !== undefined) process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
+    }
+  });
+
   it('reports conflict.workspace as false when workspaceRoot is omitted and true only when workspace mcp.json defines the server', () => {
     const home = makeTempDir('osmat-ws-conflict-home-');
     const osmatHome = makeTempDir('osmat-ws-conflict-osmat-');

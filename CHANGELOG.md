@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复本地 MCP 发现与导入的两处边界缺陷（`apps/server/src/local-mcp-discovery.ts`）：在 `readSourceServers` 抽离 `readSourceFile` 辅助函数，当 Codex 的 `config.toml` 不存在或不含任何有效 MCP 服务定义时回退读取 `~/.codex/mcp.json`（保留 `config.toml` 含有效 MCP 服务时的优先权及主/回退文件损坏时的 `skippedMalformed: true` 标记）；在 `discoverLocalMcpConfigs` 中当 `workspacePath` 为 `null` 时将 `workspaceNames` 置为空集合而非复用 `globalNames`，避免未传工作区根时对全局已存在服务误报 `conflict.workspace: true`，并在 `apps/server/test/local-mcp-discovery.test.ts` 补充回归单测。
+- 修复本地 MCP 发现与导入的两处边界缺陷（`apps/server/src/local-mcp-discovery.ts`）：在 `readSourceServers` 抽离 `readSourceFile` 辅助函数并扩展 `parseCodexTomlMcpServers` 识别 `mcp_servers` 声明状态，仅当 Codex 的 `config.toml` 缺失或不含任何 MCP 声明时回退读取 `~/.codex/mcp.json`；遇到 `[mcp_servers]` 内联表或顶层 `mcp_servers.*` 等轻量解析器无法识别的声明时标记 `skippedMalformed: true` 跳过而非回退旧 JSON，同时保留 `config.toml` 已声明服务（含禁用或未归一化条目）的优先权；在 `discoverLocalMcpConfigs` 中当 `workspacePath` 为 `null` 时将 `workspaceNames` 置为空集合而非复用 `globalNames`，避免未传工作区根时对全局已存在服务误报 `conflict.workspace: true`，并在 `apps/server/test/local-mcp-discovery.test.ts` 补充回归单测。
 - 修复 Windows 本机工作站在 Runner 初始化期间反复离线、会话无法加载的问题（#756）。启动时最多回收 512 个 SQLite 空闲页，余量由运行中的 Runner 分批回收。仅当进程明确报告 "daemon_starting" 时才延长等待，总计最多 30 秒，无响应仍按 8 秒处理。
 - 修复会话读写繁忙时状态探测阻塞导致工作站反复离线的问题。主循环会更新健康状态，超过 25 秒无进展时报告异常。
 - 修复本机 Hub 和 Windows 宿主将 Runner 心跳过期误报为端口冲突的问题。心跳过期时暂停绑定，保护外部进程，恢复后重新识别在线状态。
