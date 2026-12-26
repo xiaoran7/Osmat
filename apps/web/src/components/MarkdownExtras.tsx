@@ -126,6 +126,7 @@ export function splitMarkdownBlocksWithSettleOffset(
   let inHtmlComment = false;
   let detailsDepth = 0;
   let detailsFenceMarker: string | null = null;
+  let detailsInHtmlComment = false;
   let cursor = 0;
   let settledOffset = 0;
   let settledCount = 0;
@@ -181,8 +182,16 @@ export function splitMarkdownBlocksWithSettleOffset(
         ) {
           detailsFenceMarker = null;
         }
+      } else if (detailsInHtmlComment) {
+        if (lineTrimmed.includes('-->')) {
+          detailsInHtmlComment = false;
+        }
       } else if (fenceHit) {
         detailsFenceMarker = fenceHit[1]!;
+      } else if (lineTrimmed.startsWith('<!--')) {
+        if (!lineTrimmed.includes('-->')) {
+          detailsInHtmlComment = true;
+        }
       } else if (BLOCK_DETAILS_OPEN_RE.test(lineTrimmed)) {
         if (!BLOCK_DETAILS_INLINE_CLOSE_RE.test(lineTrimmed)) {
           detailsDepth += 1;
@@ -193,6 +202,15 @@ export function splitMarkdownBlocksWithSettleOffset(
           flush();
           if (hasNewline) markSettled(nextCursor);
         }
+      }
+      cursor = nextCursor;
+      continue;
+    }
+
+    if (inHtmlComment) {
+      if (lineTrimmed.includes('-->')) {
+        inHtmlComment = false;
+        if (hasNewline) markSettled(nextCursor);
       }
       cursor = nextCursor;
       continue;
@@ -242,15 +260,6 @@ export function splitMarkdownBlocksWithSettleOffset(
       if (hasNewline && blocks.length > settledCount) markSettled(cursor);
       inMathBlock = true;
       buf.push(line);
-      cursor = nextCursor;
-      continue;
-    }
-
-    if (inHtmlComment) {
-      if (lineTrimmed.includes('-->')) {
-        inHtmlComment = false;
-        if (hasNewline) markSettled(nextCursor);
-      }
       cursor = nextCursor;
       continue;
     }
