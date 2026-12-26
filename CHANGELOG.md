@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Web 端活跃会话历史轮询在 HTTP 401/403 鉴权暂停期间绕过守卫继续请求云端且侧栏误报重连中的问题（`apps/web/src/state/agentHubHistory.ts`、`apps/web/src/state/useAgentHubStore.ts`、`apps/web/src/state/agentHubFsm.ts`、`apps/web/src/utils/copyLabels.ts`）：抽离 `resolveBackgroundHistoryGate` 并在 `refreshActiveHistory`、`applyRetry`、`network.online` 副作用及 `startAuthGuardedInterval` 活跃轮询中统一遵循鉴权暂停与 429 冷却守卫（保留纯本机直连历史与用户手动刷新，并在 `osmat:hub-token-ready` 恢复时单飞刷新快照与当前会话历史）；新增 `AgentHubGatewayPhase` 的 `'auth_required'` 状态与中英文文案（`"需要重新登录"` / `"Sign-in required"`），离线有缓存时继续优先展示 `'offline_cached'`，并补充回归单测。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

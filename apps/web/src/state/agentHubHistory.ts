@@ -75,6 +75,21 @@ export function canReadPureLocalHistory(
   return Boolean(sessions.find(item => item.runnerId === target.runnerId && item.hubSessionId === target.hubSessionId)?.providerSessionId);
 }
 
+export function resolveBackgroundHistoryGate(params: {
+  background?: boolean;
+  forceFull?: boolean;
+  authPaused: boolean;
+  rateLimited: boolean;
+  target: ActiveRemoteTarget;
+  runners: readonly Pick<RemoteRunnerInfo, 'id' | 'localDirect'>[];
+  sessions: readonly Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId' | 'providerSessionId'>[];
+}): { blocked: boolean; localOnly: boolean } {
+  const cloudPaused = Boolean(params.background && !params.forceFull && (params.authPaused || params.rateLimited));
+  if (!cloudPaused) return { blocked: false, localOnly: false };
+  const localOnly = canReadPureLocalHistory(params.target, params.runners, params.sessions);
+  return { blocked: !localOnly, localOnly };
+}
+
 export function resolveActiveContextUsage(
   activeSession: RemoteSessionInfo | null,
   activeRunner: RemoteRunnerInfo | null,

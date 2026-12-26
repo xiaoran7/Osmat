@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { preloadRemoteUsageSummary } from '../lib/agenthubInsightsCache';
 import { enrichSessionsWithRunners, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { syncControlPhaseForSession } from '../lib/codexControlView';
@@ -36,7 +36,8 @@ import {
 } from './agentHubPreload';
 import {
   applyHistoryRetryDecision, canReadPureLocalHistory, hasLoadedHistory, isAcceptedReceiptForTarget, reconcileHistoryRefresh,
-  readRemoteHistory, resolveActiveContextUsage, resolveActiveFoldedTranscript, resolveFailedHistoryRetry, resolveLoadedHistoryRetry, resolvePreloadedAdoption, shouldPreferLocalBackgroundPoll,
+  readRemoteHistory, resolveActiveContextUsage, resolveActiveFoldedTranscript, resolveBackgroundHistoryGate,
+  resolveFailedHistoryRetry, resolveLoadedHistoryRetry, resolvePreloadedAdoption, shouldPreferLocalBackgroundPoll,
   type HistoryRetryDecision,
 } from './agentHubHistory';
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
@@ -84,6 +85,7 @@ export function useAgentHubStore(params: {
   const helloEpochRef = useRef<number>(0);
   const snapshotRunner = useRef(createSnapshotRequestRunner(() => connectionEpochRef.current));
   const authGuardRef = useRef(createAuthPauseGuard());
+  const authPaused = useSyncExternalStore(authGuardRef.current.subscribe, authGuardRef.current.isPaused);
   const rateLimitRef = useRef(createRateLimitCooldownTracker());
   const { initial, endpointKey, draftScope, writeCache } = useAgentHubEndpoint(params, () => {
     connectionEpochRef.current += 1;
@@ -337,9 +339,16 @@ export function useAgentHubStore(params: {
   const refreshActiveHistory = useCallback(async (forceFull = false, opts?: { background?: boolean; preferLocal?: boolean; reconcileGap?: boolean }) => {
     const target = activeTargetRef.current;
     if (!target) return;
-    const coolingDown = Boolean(opts?.background && !forceFull && rateLimitRef.current.isCoolingDown(endpointKey));
-    const localOnly = coolingDown && canReadPureLocalHistory(target, runnersRef.current, sessionsRef.current);
-    if (coolingDown && !localOnly) return;
+    const { blocked, localOnly } = resolveBackgroundHistoryGate({
+      background: opts?.background,
+      forceFull,
+      authPaused: authGuardRef.current.isPaused(),
+      rateLimited: rateLimitRef.current.isCoolingDown(endpointKey),
+      target,
+      runners: runnersRef.current,
+      sessions: sessionsRef.current,
+    });
+    if (blocked) return;
     if (opts?.background && historyRequest.current) {
       pendingRefresh.current = { background: true, preferLocal: opts.preferLocal || pendingRefresh.current?.preferLocal, reconcileGap: opts.reconcileGap || pendingRefresh.current?.reconcileGap };
       return;
@@ -394,7 +403,7 @@ export function useAgentHubStore(params: {
       });
       if (request.signal.aborted || activeTargetRef.current !== target) return;
       const applyRetry = (decision: HistoryRetryDecision) => {
-        if (localOnly || rateLimitRef.current.isCoolingDown(endpointKey)) return;
+        if (localOnly || authGuardRef.current.isPaused() || rateLimitRef.current.isCoolingDown(endpointKey)) return;
         const res = applyHistoryRetryDecision(decision, pendingHistoryRetryRef, timersRef.current, targetKey, () => {
           if (activeTargetRef.current === target) void refreshActiveHistory(false, { background: true });
         });
@@ -440,9 +449,15 @@ export function useAgentHubStore(params: {
 
   const prevEndpointKeyRef = useRef(initial.changed ? null : endpointKey);
   useEffect(() => {
-    if (prevEndpointKeyRef.current !== endpointKey) {
+    const endpointSwitched = prevEndpointKeyRef.current !== endpointKey;
+    if (endpointSwitched) {
       prevEndpointKeyRef.current = endpointKey;
       resetConnection();
+    } else if (!network.online || authGuardRef.current.isPaused() || rateLimitRef.current.isCoolingDown(endpointKey)) {
+      if (network.online && activeTargetRef.current) {
+        void refreshActiveHistory(false, { background: true });
+      }
+      return;
     }
     void refreshSnapshot({ forceHello: true });
     if (network.online && activeTargetRef.current) {
@@ -466,8 +481,11 @@ export function useAgentHubStore(params: {
       backoffAttemptRef.current = 0;
       rateLimitRef.current.clear();
       void refreshSnapshot({ silent: true, forceHello: true });
+      if (activeTargetRef.current) {
+        void refreshActiveHistory(false, { background: true });
+      }
     });
-  }, [configured, network.online, refreshSnapshot]);
+  }, [configured, network.online, refreshActiveHistory, refreshSnapshot]);
 
   // Global single-flight SSE listener powered by `@xiaoran7/agenthub-remote-core/transport`
   useEffect(() => {
@@ -514,7 +532,7 @@ export function useAgentHubStore(params: {
         }
       },
       () => {
-        if (disposed || rateLimitRef.current.isCoolingDown(endpointKey)) return;
+        if (disposed || authGuardRef.current.isPaused() || rateLimitRef.current.isCoolingDown(endpointKey)) return;
         cursorRegressionRef.current.armed = true;
         preloader.resync();
         void refreshSnapshot({ silent: true, forceHello: true });
@@ -643,15 +661,15 @@ export function useAgentHubStore(params: {
   useEffect(() => {
     if (!activeTarget || !activeSession?.online || !network.online) return;
     const needsCatchUp = activeSessionRunning && (!activeSession.controlConnected || streamState !== 'connected' || historyState === 'failed');
-    const id = window.setInterval(() => {
+    return startAuthGuardedInterval(authGuardRef.current, needsCatchUp ? 3_500 : VISIBLE_SYNC_INTERVAL_MS, () => {
       if (isAppInBackground() && !androidWorkBridge()?.isRemoteWorkVisible?.(activeTarget.runnerId, activeTarget.hubSessionId)) return;
+      if (rateLimitRef.current.isCoolingDown(endpointKey) && !canReadPureLocalHistory(activeTarget, runnersRef.current, sessionsRef.current)) return;
       const preferLocal = shouldPreferLocalBackgroundPoll({
         session: activeSession, runner: activeRunner, activeSessionRunning, events: activeEventsRef.current,
       });
       void refreshActiveHistory(false, { background: true, preferLocal });
-    }, needsCatchUp ? 3_500 : VISIBLE_SYNC_INTERVAL_MS);
-    return () => window.clearInterval(id);
-  }, [activeRunner?.localDirect, activeSession?.agent, activeSession?.controlConnected, activeSession?.online, activeSessionRunning, activeTarget, historyState, network.online, refreshActiveHistory, streamState]);
+    });
+  }, [activeRunner?.localDirect, activeSession?.agent, activeSession?.controlConnected, activeSession?.online, activeSessionRunning, activeTarget, endpointKey, historyState, network.online, refreshActiveHistory, streamState]);
 
   const activeContext = useMemo(
     () => resolveActiveContextUsage(activeSession, activeRunner, activeTarget, historyVisible, activeEvents),
@@ -719,8 +737,9 @@ export function useAgentHubStore(params: {
     () => deriveGatewayPhase({
       configured, browserOnline: network.online, loading, error, streamState,
       hasCachedData: runners.length > 0 || sessions.length > 0 || fromCache,
+      authPaused,
     }),
-    [configured, error, fromCache, loading, network.online, runners.length, sessions.length, streamState],
+    [authPaused, configured, error, fromCache, loading, network.online, runners.length, sessions.length, streamState],
   );
   const hasPendingOptimisticPrompt = useMemo(
     () => activeItems.some((it) => it.optimisticStatus === 'sending' || it.optimisticStatus === 'sent'),
