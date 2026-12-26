@@ -506,8 +506,7 @@ export async function handleOsmatProductRoute(
       const { cache: respCache } = getProductResponseCache(productStore);
       respCache.delete(`sess:${sid}`);
       respCache.delete(`sess:${sid}:active`);
-      if (!deleted) sendJson(res, 404, { ok: false, error: 'not_found', message: `Session "${sid}" not found.` });
-      else sendJson(res, 200, { ok: true, deleted: true, sessionId: sid });
+      sendJson(res, 200, { ok: true, deleted, sessionId: sid });
       return true;
     }
   }
