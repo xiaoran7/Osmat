@@ -15,8 +15,8 @@ import type {
 } from '@osmat/protocol';
 import { accumulateUsage } from './agent-context.js';
 import type { PrefetchedSubagentMap } from './agent-loop-subagents.js';
+import { evaluateToolApprovalRequirement } from './agent-loop-approval.js';
 import {
-  evaluateToolApprovalRequirement,
   resolveEffectiveLeafId,
   validateToolCallArguments,
 } from './agent-loop-helpers.js';

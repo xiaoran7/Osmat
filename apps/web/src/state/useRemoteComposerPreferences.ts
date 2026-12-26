@@ -206,11 +206,18 @@ export function resolveRemoteChoice(choice: RemoteChoice, options: readonly Remo
   return { selectedModel, supportedEfforts, effectiveEffort };
 }
 
-export function rememberedFolderLaunch(runner: RemoteRunnerInfo, workspacePath: string) {
+export function rememberedFolderLaunch(
+  runner: RemoteRunnerInfo,
+  workspacePath: string,
+  fallbackOsmatModels?: ReadonlyArray<{ id: string; displayName?: string; supportedEfforts?: ReadonlyArray<string> }>,
+) {
   const agentType = readRememberedRemoteAgent(runner.id);
   if (!agentType || !resolveRunnerRemoteAgents(runner).some(item => item.id === agentType)) return;
   const choice = readRemoteChoice({ runnerId: runner.id, agent: agentType, workspacePath });
-  const { selectedModel, effectiveEffort } = resolveRemoteChoice(choice, resolveRemoteAgentModelOptions(runner, agentType));
+  const { selectedModel, effectiveEffort } = resolveRemoteChoice(
+    choice,
+    resolveRemoteAgentModelOptions(runner, agentType, { fallbackOsmatModels }),
+  );
   return { agentType, model: selectedModel, effort: effectiveEffort, permissionMode: choice.permissionMode };
 }
 

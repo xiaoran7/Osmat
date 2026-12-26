@@ -7,13 +7,21 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   disposeLocalMcpPool,
+  getLocalMcpPoolStats,
   invokeLocalMcpServer,
   type LocalMcpServerConfig,
 } from '../src/mcp-client.js';
-import { extractMcpTextContent } from '../src/mcp-pool.js';
+import {
+  attachStdioJsonRpcReader,
+  extractMcpTextContent,
+  isMcpJsonRpcResponse,
+  normalizeMcpCallResponse,
+  validateMcpInitializeResponse,
+} from '../src/mcp-pool.js';
 
 const tempDirs: string[] = [];
 
@@ -250,5 +258,87 @@ describe('Stdio MCP UTF-8 chunk decoding and one-shot pipe error guards', () => 
     } finally {
       process.off('uncaughtException', onUncaught);
     }
+  });
+
+  it('preserves strict JSON-RPC response validation via shared attachStdioJsonRpcReader, initialize/call validators, and SSE filtering', async () => {
+    expect(isMcpJsonRpcResponse({ jsonrpc: '2.0', id: 2, result: {} }, 2)).toBe(true);
+    expect(isMcpJsonRpcResponse({ jsonrpc: '2.0', id: 2, method: 'ping', params: {} }, 2)).toBe(false);
+    expect(isMcpJsonRpcResponse({ jsonrpc: '2.0', id: '2', result: {} })).toBe(false);
+
+    expect(validateMcpInitializeResponse({ jsonrpc: '2.0', id: 1 })).toContain('missing result');
+    expect(validateMcpInitializeResponse({ jsonrpc: '2.0', id: 1, result: null })).toBeNull();
+    expect(normalizeMcpCallResponse({ jsonrpc: '2.0', id: 2 }).ok).toBe(false);
+    expect(normalizeMcpCallResponse({ jsonrpc: '2.0', id: 2, result: null })).toEqual({ ok: true, result: null });
+
+    const stream = new PassThrough();
+    const received: Array<Record<string, unknown> & { id: number }> = [];
+    attachStdioJsonRpcReader(stream, (msg) => received.push(msg));
+    const reqFrame = `${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping', params: {} })}\n`;
+    const resBytes = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 2, result: { text: '校验🚀' } }), 'utf8');
+    const splitAt = resBytes.indexOf(Buffer.from('校', 'utf8')) + 1;
+    stream.write(reqFrame);
+    stream.write(resBytes.subarray(0, splitAt));
+    stream.end(resBytes.subarray(splitAt));
+    await new Promise<void>((resolve) => stream.once('end', resolve));
+    expect(received).toEqual([{ jsonrpc: '2.0', id: 2, result: { text: '校验🚀' } }]);
+
+    const dir = makeTempDir('osmat-mcp-jsonrpc-');
+    const badInitScript = join(dir, 'bad-init.mjs');
+    writeFileSync(
+      badInitScript,
+      [
+        "import { createInterface } from 'node:readline';",
+        'const rl = createInterface({ input: process.stdin });',
+        "rl.on('line', (line) => {",
+        '  if (!line.trim()) return;',
+        '  const msg = JSON.parse(line);',
+        "  if (msg.method === 'initialize') {",
+        "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id }) + '\\n');",
+        '  }',
+        '});',
+      ].join('\n'),
+      'utf8',
+    );
+    const badInitCfg: LocalMcpServerConfig = {
+      name: 'bad-init-stdio',
+      transport: 'stdio',
+      command: process.execPath,
+      args: [badInitScript],
+    };
+    const pooledBadInit = await invokeLocalMcpServer(badInitCfg, 'tools/list', {}, { pooled: true });
+    expect(pooledBadInit.ok).toBe(false);
+    expect(pooledBadInit.error).toContain('missing result');
+    expect(getLocalMcpPoolStats().stdioCount).toBe(0);
+
+    const oneShotBadInit = await invokeLocalMcpServer(badInitCfg, 'tools/list', {}, { pooled: false });
+    expect(oneShotBadInit.ok).toBe(false);
+    expect(oneShotBadInit.error).toContain('missing result');
+
+    const mockFetch: typeof fetch = async (_url, init) => {
+      if (init?.method === 'DELETE') return new Response(null, { status: 204 });
+      const body = JSON.parse(String(init?.body ?? '{}')) as { id?: number; method?: string };
+      if (body.method === 'initialize') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'mcp-session-id': 'sse-guard-sid' },
+        });
+      }
+      if (body.method === 'notifications/initialized') return new Response(null, { status: 202 });
+      const sse = [
+        `data: ${JSON.stringify({ jsonrpc: '2.0', id: body.id, method: 'roots/list', params: {} })}`,
+        '',
+        `data: ${JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: 'ok' }] } })}`,
+        '',
+      ].join('\n');
+      return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+    const sseRes = await invokeLocalMcpServer(
+      { name: 'sse-guard', transport: 'http', url: 'https://mcp.sse-guard.test/rpc' },
+      'tools/call',
+      { name: 'echo', arguments: {} },
+      { fetchImpl: mockFetch },
+    );
+    expect(sseRes.ok).toBe(true);
+    expect(extractMcpTextContent(sseRes.result)).toBe('ok');
   });
 });
