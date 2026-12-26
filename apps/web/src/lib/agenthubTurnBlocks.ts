@@ -124,6 +124,11 @@ export function buildTurnRenderBlocks(
       if (mergedImages.length > 0) {
         prev.item = { ...prev.item, images: mergedImages };
       }
+      if (!prev.optimisticMeta?.timestamp && block.optimisticMeta?.timestamp) {
+        prev.optimisticMeta = prev.optimisticMeta
+          ? { ...prev.optimisticMeta, timestamp: block.optimisticMeta.timestamp }
+          : { ...prev.item, timestamp: block.optimisticMeta.timestamp };
+      }
       return;
     }
     // A streamed reply has a wire ID, while the same reply in an older history file may have none.
