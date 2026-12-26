@@ -605,6 +605,10 @@ fn takeover_preconditions_abort_on_port_conflict_and_non_legacy_occupants() {
 
     for http in [
         RunnerHttpStatusProbe {
+            host_not_running: true,
+            ..RunnerHttpStatusProbe::default()
+        },
+        RunnerHttpStatusProbe {
             reachable: true,
             ..RunnerHttpStatusProbe::default()
         },
