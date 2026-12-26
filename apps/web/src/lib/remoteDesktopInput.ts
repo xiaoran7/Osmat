@@ -81,7 +81,8 @@ export function buildCanvasKeyInputPayload(event: CanvasKeyEventLike): RunnerDes
   ) {
     return null;
   }
-  const isPrintable = event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey;
+  const isShiftSpace = event.shiftKey && (event.key === ' ' || event.code === 'Space');
+  const isPrintable = event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey && !isShiftSpace;
   if (isPrintable) {
     return { kind: 'text', text: event.key };
   }

@@ -707,4 +707,82 @@ describe('@osmat/server /v1/plugins/dovet/* & Osma native Dovet tools', () => {
       (globalThis as unknown as { WebSocket: unknown }).WebSocket = origWs;
     }
   });
+
+  it('filters masked authCodePreview in PATCH /config and POST /probe without Fetch ByteString errors', async () => {
+    const dataDir = makeDir('osmat-dovet-mask-route-data-');
+    const wsDir = makeDir('osmat-dovet-mask-route-ws-');
+    const seenAuths: Array<{ url: string; auth: string | null }> = [];
+    const srv = createOsmatServer({
+      port: 0,
+      dataDir,
+      workspaceDir: wsDir,
+      skipAdbProbe: true,
+      dovetLocalConfigPaths: [],
+      fetchImpl: (async (input, init) => {
+        // Real Fetch Headers rejects non-ByteString Unicode bullets (charCode 8226)
+        const headers = new Headers(init?.headers);
+        seenAuths.push({ url: String(input), auth: headers.get('Authorization') });
+        return new Response(
+          JSON.stringify({ auth: true, protocolVersion: 2, capabilities: ['rooms'] }),
+          { status: 200 },
+        );
+      }) as typeof fetch,
+    });
+    servers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    const initRes = await fetch(`${url}/v1/plugins/dovet/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        enabled: true,
+        serverUrl: 'https://relay-a.example.com',
+        authCode: 'real-secret-9999',
+      }),
+    });
+    expect(initRes.status).toBe(200);
+    const initJson = (await initRes.json()) as { config: { authCodePreview: string } };
+    const maskedPreview = initJson.config.authCodePreview;
+    expect(maskedPreview).toBe('real••••9999');
+
+    // PATCH with echoed masked preview preserves stored secret
+    const echoPatch = await fetch(`${url}/v1/plugins/dovet/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ senderName: 'MaskSafe', authCode: maskedPreview }),
+    });
+    expect(echoPatch.status).toBe(200);
+    expect(srv.dovetPluginStore.getRawConfig().authCode).toBe('real-secret-9999');
+
+    // Same-origin probe with masked preview falls back to eff.authCode without ByteString TypeError
+    seenAuths.length = 0;
+    const sameProbe = await fetch(`${url}/v1/plugins/dovet/probe`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ serverUrl: 'https://relay-a.example.com', authCode: maskedPreview }),
+    });
+    expect(sameProbe.status).toBe(200);
+    const sameProbeJson = (await sameProbe.json()) as { ok: boolean };
+    expect(sameProbeJson.ok).toBe(true);
+    expect(seenAuths.some((r) => r.auth === 'Bearer real-secret-9999')).toBe(true);
+
+    // Cross-origin probe with masked preview sends empty credentials (no leak, no ByteString error)
+    seenAuths.length = 0;
+    const crossProbe = await fetch(`${url}/v1/plugins/dovet/probe`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ serverUrl: 'https://relay-b.example.com', authCode: maskedPreview }),
+    });
+    expect(crossProbe.status).toBe(200);
+    expect(seenAuths.every((r) => r.auth === null)).toBe(true);
+
+    // Origin switch PATCH with echoed masked preview clears stale auth
+    const switchPatch = await fetch(`${url}/v1/plugins/dovet/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ serverUrl: 'https://relay-b.example.com', authCode: maskedPreview }),
+    });
+    expect(switchPatch.status).toBe(200);
+    expect(srv.dovetPluginStore.getRawConfig().authCode).toBe('');
+  });
 });

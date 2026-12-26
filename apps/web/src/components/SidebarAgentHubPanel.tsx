@@ -33,6 +33,11 @@ import {
   createSidebarArchiveController,
   type SidebarArchiveDeps,
 } from '../state/sidebarArchiveController';
+import {
+  openSidebarConversation,
+  openSidebarSubagent,
+  type SidebarOpenSessionDeps,
+} from '../state/sidebarSessionOpen';
 import { getNativeApprovalsList } from '../state/nativeApprovalStore';
 import {
   extractSidebarAgentHubSlice,
@@ -110,7 +115,6 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     () => agentHubSlice ?? extractSidebarAgentHubSlice(agentHub!),
     [agentHubSlice, agentHub],
   );
-  const treeRef = useRef<HTMLElement | null>(null);
   const [selectedRunnerId, setSelectedRunnerId] = useState('all');
   const [selectedAgentId, setSelectedAgentId] = useState<string>('all');
   const searchQuery = product.sessionSearchQuery;
@@ -137,10 +141,19 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
 
   const archiveStore = useArchivedRemoteSessions();
   const undoStackRef = useRef<ArchiveUndoEntry[]>([]);
+  const lastLocalRunnerIdRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     undoStackRef.current.length = 0;
+    lastLocalRunnerIdRef.current = undefined;
+    setSelectedRunnerId('all');
+    setSelectedAgentId('all');
+    setRenamingId(null);
+    setVisibleCount(PAGE_SIZE);
+    setExpandClicks(0);
+    setBatchMode(false);
+    setBatchSelectedKeys(new Set());
     setExpandedOverrides(new Map());
-  }, [archiveStore.scope, product.gatewayBaseUrl]);
+  }, [archiveStore.scope, hub.endpointKey, product.gatewayBaseUrl]);
 
   const sortedRunners = useMemo(
     () => sortSidebarRunners(hub.runners, hub.verifiedLocalRunnerId),
@@ -164,10 +177,10 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     [hub.pendingCountForSession, hub.sessions, isEn, sortedRunners],
   );
   const localRunner = sortedRunners.find(runner => runner.localDirect);
-  const lastLocalRunnerIdRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (localRunner?.id) lastLocalRunnerIdRef.current = localRunner.id;
-  }, [localRunner?.id]);
+  }, [localRunner?.id, archiveStore.scope, hub.endpointKey, product.gatewayBaseUrl]);
+  const treeRef = useRef<HTMLElement | null>(null);
   const nativeApprovalSessionIds = useMemo(() => {
     const ids = new Set<string>();
     for (const item of getNativeApprovalsList(product)) {
@@ -314,7 +327,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     });
   }, []);
 
-  const openDeps = {
+  const openDeps: SidebarOpenSessionDeps = {
     batchMode,
     isMobile,
     onOpenLocalSession,
@@ -337,52 +350,13 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     });
   }, []);
 
-  const openRemoteOrCandidate = useCallback((target: {
-    kind: string;
-    runnerId: string;
-    hubSessionId?: string;
-    candidate?: Parameters<typeof hub.resumeCandidate>[1];
-  }) => {
-    const deps = openDepsRef.current;
-    const openRemote = (rid: string, hid: string) => {
-      if (deps.onOpenRemoteSession) deps.onOpenRemoteSession(rid, hid);
-      else deps.selectRemoteSession(rid, hid);
-    };
-    if (target.kind === 'bound' && target.hubSessionId) {
-      openRemote(target.runnerId, target.hubSessionId);
-      if (deps.isMobile) deps.setDrawerOpen(false);
-      return;
-    }
-    if (target.candidate) {
-      const runner = deps.runners.find((r) => r.id === target.runnerId);
-      if (!runner) return;
-      if (deps.isMobile) deps.setDrawerOpen(false);
-      void deps.resumeCandidate(runner, target.candidate, { onOptimisticOpen: openRemote });
-    }
+  const handleOpenSubagent = useCallback((sub: AgentHubSidebarSubItem) => {
+    openSidebarSubagent(sub, openDepsRef.current);
   }, []);
 
-  const handleOpenSubagent = useCallback((sub: AgentHubSidebarSubItem) => {
-    if (!sub.canOpen) return;
-    triggerTactileFeedback('tick');
-    openRemoteOrCandidate(sub);
-  }, [openRemoteOrCandidate]);
-
   const handleOpenItem = useCallback((item: Conversation) => {
-    const deps = openDepsRef.current;
-    if (deps.batchMode) {
-      triggerTactileFeedback('tick');
-      toggleBatchKey(conversationSelectionKey(item));
-      return;
-    }
-    if (!item.canOpen) return;
-    triggerTactileFeedback('tick');
-    if (item.kind === 'local') {
-      if (deps.onOpenLocalSession) deps.onOpenLocalSession(item.session.sessionId);
-      else deps.selectLocalSession(item.session.sessionId);
-      return;
-    }
-    openRemoteOrCandidate(item);
-  }, [openRemoteOrCandidate, toggleBatchKey]);
+    openSidebarConversation(item, openDepsRef.current, toggleBatchKey);
+  }, [toggleBatchKey]);
 
   const archiveLocation = archiveStore.localOnly ? (isEn ? ' on this device' : '（本机）') : '';
   const archiveDeps: SidebarArchiveDeps = {

@@ -7,7 +7,7 @@
  * Author: Tanner
  */
 import { spawn } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { extname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -176,6 +176,7 @@ function clampCwdToWorkspace(workspaceRoot: string, candidateDir: string): strin
   try {
     if (!existsSync(candidateDir)) return workspaceRoot;
     const real = realpathSync(candidateDir);
+    if (!statSync(real).isDirectory()) return workspaceRoot;
     const rel = relative(workspaceRoot, real);
     if (rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel)) return workspaceRoot;
     if (rel) {
@@ -196,8 +197,8 @@ function resolveInitialSessionCwd(
   sessionKey: string,
   requestedCwd?: string,
 ): string {
-  const prior = sessionCwds.get(sessionKey) ?? workspaceRoot;
-  if (!requestedCwd?.trim()) return clampCwdToWorkspace(workspaceRoot, prior);
+  const prior = clampCwdToWorkspace(workspaceRoot, sessionCwds.get(sessionKey) ?? workspaceRoot);
+  if (!requestedCwd?.trim()) return prior;
   const raw = requestedCwd.trim();
   const target = isAbsolute(raw) || /^[a-zA-Z]:/.test(raw) ? resolve(raw) : resolve(prior, raw);
   return clampCwdToWorkspace(workspaceRoot, target);
@@ -323,11 +324,25 @@ export async function executeInteractiveTerminal(
     ? `$__u8 = [System.Text.UTF8Encoding]::new($false); [Console]::InputEncoding = $__u8; [Console]::OutputEncoding = $__u8; $OutputEncoding = $__u8; $global:LASTEXITCODE = 0\n${command}\n$__osmat_ec = if ($global:LASTEXITCODE -ne 0) { [int]$global:LASTEXITCODE } elseif ($?) { 0 } else { 1 }\n[Console]::Out.WriteLine("${PWD_SENTINEL}$((Get-Location).Path)")\nexit $__osmat_ec`
     : `${command}\n__osmat_ec=$?\nprintf '\\n${PWD_SENTINEL}%s\\n' "$(pwd)"\nexit $__osmat_ec`;
 
-  const child = spawn(
-    isWin ? 'powershell.exe' : '/bin/sh',
-    isWin ? ['-NoProfile', '-NonInteractive', '-Command', wrappedScript] : ['-lc', wrappedScript],
-    { cwd: activeCwd, windowsHide: true, detached: !isWin, stdio: ['ignore', 'pipe', 'pipe'] },
-  );
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawn(
+      isWin ? 'powershell.exe' : '/bin/sh',
+      isWin ? ['-NoProfile', '-NonInteractive', '-Command', wrappedScript] : ['-lc', wrappedScript],
+      { cwd: activeCwd, windowsHide: true, detached: !isWin, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+  } catch (err) {
+    return {
+      ok: false,
+      engine,
+      cwd: activeCwd,
+      exitCode: 1,
+      stdout: '',
+      stderr: err instanceof Error ? err.message : String(err),
+      durationMs: Math.round(performance.now() - startedAt),
+      timedOut: false,
+    };
+  }
 
   return new Promise<TerminalExecResult>((resolveExec) => {
     const stdoutRing = new Utf8TailRing(MAX_TERMINAL_OUTPUT_BYTES);

@@ -51,6 +51,7 @@ export interface SidebarProductSlice {
 }
 
 export interface SidebarAgentHubSlice {
+  endpointKey?: string;
   loading: boolean;
   hydratingRunnerIds?: ReadonlySet<string>;
   error: string;
@@ -101,6 +102,7 @@ export function extractSidebarProductSlice(store: OsmatProductStore): SidebarPro
 
 export function extractSidebarAgentHubSlice(agentHub: AgentHubGlobalStore): SidebarAgentHubSlice {
   return {
+    endpointKey: agentHub.endpointKey,
     loading: Boolean(agentHub.loading),
     hydratingRunnerIds: agentHub.hydratingRunnerIds,
     error: agentHub.error ?? '',
@@ -219,6 +221,7 @@ export function useSidebarStoreSlice(
     ],
   );
 
+  const endpointKey = agentHub.endpointKey;
   const loading = Boolean(agentHub.loading);
   const hydratingRunnerIds = agentHub.hydratingRunnerIds;
   const error = agentHub.error ?? '';
@@ -235,6 +238,7 @@ export function useSidebarStoreSlice(
 
   const agentHubSlice = useMemo<SidebarAgentHubSlice>(
     () => ({
+      endpointKey,
       loading,
       hydratingRunnerIds,
       error,
@@ -251,6 +255,7 @@ export function useSidebarStoreSlice(
       ...hubActions,
     }),
     [
+      endpointKey,
       loading,
       hydratingRunnerIds,
       error,

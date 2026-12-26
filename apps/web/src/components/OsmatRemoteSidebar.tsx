@@ -171,8 +171,15 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
             ))}
           </section>
         ) : null}
-        <SidebarAgentHubPanel productSlice={productSlice} agentHubSlice={agentHubSlice} isMobile={isMobile}
-          onOpenLocalSession={openLocal} onOpenLocalSessionEntry={openLocalEntry} onOpenRemoteSession={onOpenRemoteSession} />
+        <SidebarAgentHubPanel
+          key={agentHub.endpointKey ?? 'none'}
+          productSlice={productSlice}
+          agentHubSlice={agentHubSlice}
+          isMobile={isMobile}
+          onOpenLocalSession={openLocal}
+          onOpenLocalSessionEntry={openLocalEntry}
+          onOpenRemoteSession={onOpenRemoteSession}
+        />
         <div className="remote-sidebar-footer">
           <div className="sidebar-footer-row">
             <button type="button" className="sidebar-quiet-status"

@@ -62,6 +62,22 @@ export function isInsideHorizontalScroller(target: EventTarget | null): boolean 
   return false;
 }
 
+export function isEditableTouchTarget(target: EventTarget | null): boolean {
+  if (typeof Element === 'undefined' || !(target instanceof Element)) return false;
+  if (target.closest('input, textarea, select')) return true;
+  let node: Element | null = target.closest('[contenteditable]');
+  while (node) {
+    const attr = node.getAttribute?.('contenteditable');
+    if (attr !== null && attr !== undefined) {
+      const normalized = attr.trim().toLowerCase();
+      if (normalized === 'false') return false;
+      if (normalized === '' || normalized === 'true' || normalized === 'plaintext-only') return true;
+    }
+    node = node.parentElement?.closest('[contenteditable]') ?? null;
+  }
+  return (target as { isContentEditable?: boolean }).isContentEditable === true;
+}
+
 export function attachMobileEdgeSwipeListeners(
   getStore: () => OsmatProductStore,
   win: Pick<Window, 'innerWidth' | 'addEventListener' | 'removeEventListener'> = window,
@@ -84,6 +100,10 @@ export function attachMobileEdgeSwipeListeners(
     }
     const s = getStore();
     if (s.settingsOpen || s.commandPaletteOpen || s.checkpointsModalOpen || hasActiveOverlayBack()) {
+      resetGesture();
+      return;
+    }
+    if (isEditableTouchTarget(e.target)) {
       resetGesture();
       return;
     }

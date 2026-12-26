@@ -269,7 +269,7 @@ export function useAgentHubStore(params: {
       if (snap.archives !== undefined) {
         void syncRemoteArchives(snap.archives, snap.runners,
           (archiveScope, changes) => requestRemoteV3Json('/archives', { scope: archiveScope, changes }, undefined, undefined, AbortSignal.timeout(12_000)),
-          (kind) => onToastRef.current(formatArchiveSyncFailureToast(kind)), scope.endpoint);
+          (kind) => onToastRef.current(formatArchiveSyncFailureToast(kind)), scope.endpoint, scope.account);
       }
       if (!snap.gateway) syncPendingChoices(snap.sessions, scope);
       const prevRunners = runnersRef.current;
