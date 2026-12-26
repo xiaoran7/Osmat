@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 为 Android 端 `edit_file`（`apps/android-edge/app/src/main/kotlin/dev/tanner/osmat/keepalive/OnDeviceFileAndSkillTools.kt`）补齐二进制扩展名拦截（`BINARY_EXTS`）、256 KiB 输入文件上限（`MAX_READ_BYTES`）、替换前扩容预检及 512 KiB 写入字节上限（`MAX_WRITE_BYTES`），与 `read_file`/`write_file` 保持一致并避免大文件替换 OOM 或就地破坏二进制文件，同时在 `AndroidAgentAuditUpgradesTest.kt` 补充边界与回滚回归测试。
+
 - 中英文首页新增桌面与手机实景、选包指引和首个任务示例。GitHub 增加双语故障、功能、文档表单及 PR 模板。移除旧桂花标识和内联单色图案，启动页与 README 统一使用 Osma 头像。
 
 - 优化 Web 端工作台 CSS 拆分、非首屏浮层/可选插件运行时/页内查找懒加载与双语/阶段词典按需拆分（`main.tsx`、`styles/workbenchStyles.ts`、`App.tsx`、`AppEntry.tsx`、`AppEntryGateway.tsx`、`OsmatErrorBoundary.tsx`、`AppDeferredOverlays.tsx`、`DeferredPluginRuntimes.tsx`、`OsmatRemoteTimeline.tsx`、`TimelineFindController.tsx`、`OsmatRemoteComposer.tsx`、`i18n/messages.ts`）：将 18 份工作台 CSS 迁入 `workbenchStyles.ts` 使未登录网关入口仅保留 `cds-tokens.css` 与 `platform-gateway.css`；`OsmatErrorBoundary` 解除对 `i18n/messages.ts` 静态依赖；按需懒加载 `LocalIntegrationPromptDialog`、`RemoteDesktopOverlayHost`、`AgentHubRemoteFolderModal`、`TimelineFindBar`/`timelineFindIndex` 与 `Dovet`/`Magpie` 插件运行时；将中英文核心词典与 5 组懒加载阶段子词典拆分为按活跃语言及模块注册加载，并保留 #923 各模块租户缓存注册与账号切换清理回归。
