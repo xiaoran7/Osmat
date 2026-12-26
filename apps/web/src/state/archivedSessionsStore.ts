@@ -50,6 +50,7 @@ const capabilityByScope = new Map<string, { status: ArchiveSyncCapabilityStatus;
 const scopeOwnerCapKey = new Map<string, string>();
 const unsupportedNotifiedScopes = new Set<string>();
 const capabilityListeners = new Set<() => void>();
+let capabilityResetGen = 0;
 const pendingKey = () => storageKey + '.pending';
 const MAX_STORED_KEYS = 4000;
 const MAX_UNDO_STACK = 20;
@@ -285,10 +286,12 @@ export async function flushArchiveChanges(): Promise<ArchiveFlushStatus> {
   if (!entries.length) return 'noop';
   const wireChanges: Changes = {};
   for (const [key, entry] of entries) wireChanges[key] = entry.archived;
+  const resetGen = capabilityResetGen;
   sending.add(capKey);
   let stale = false;
   try {
     const result = await sendPatch(scope, wireChanges);
+    if (resetGen !== capabilityResetGen) return 'noop';
     if (result.scope !== scope || !Array.isArray(result.keys) || !Number.isSafeInteger(result.revision)) throw new Error('invalid_archive_response');
     setScopeCapability(capKey, 'supported');
     const sameActive = scope === shared?.scope && capKey === activeCapabilityKey();
@@ -306,6 +309,7 @@ export async function flushArchiveChanges(): Promise<ArchiveFlushStatus> {
     applyShared(result);
     failed = false;
   } catch (error) {
+    if (resetGen !== capabilityResetGen) return 'noop';
     if (scope !== shared?.scope || capKey !== activeCapabilityKey()) {
       stale = true;
       return 'noop';
@@ -325,17 +329,19 @@ export async function flushArchiveChanges(): Promise<ArchiveFlushStatus> {
     failed = true;
     return 'failed';
   } finally {
-    sending.delete(capKey);
-    if (stale) {
-      const activeCap = activeCapabilityKey();
-      if (
-        activeCap
-        && !sending.has(activeCap)
-        && !failed
-        && capabilityByScope.get(activeCap)?.status !== 'unsupported'
-        && Object.keys(readPendingMap()).length > 0
-      ) {
-        void flushArchiveChanges();
+    if (resetGen === capabilityResetGen) {
+      sending.delete(capKey);
+      if (stale) {
+        const activeCap = activeCapabilityKey();
+        if (
+          activeCap
+          && !sending.has(activeCap)
+          && !failed
+          && capabilityByScope.get(activeCap)?.status !== 'unsupported'
+          && Object.keys(readPendingMap()).length > 0
+        ) {
+          void flushArchiveChanges();
+        }
       }
     }
   }
@@ -397,6 +403,15 @@ export function syncRemoteArchives(
   return flushArchiveChanges();
 }
 
+export function resetArchiveCapabilities(): void {
+  capabilityResetGen += 1;
+  sending.clear();
+  if (capabilityByScope.size === 0 && unsupportedNotifiedScopes.size === 0) return;
+  capabilityByScope.clear();
+  unsupportedNotifiedScopes.clear();
+  refreshCapabilitySnapshot(true);
+}
+
 export function disconnectArchiveSync(): void {
   const prevCapKey = activeCapabilityKey();
   if (prevCapKey) {
@@ -423,6 +438,7 @@ export function disconnectArchiveSync(): void {
 }
 
 export function resetArchivedRemoteSessionCacheForTests(): void {
+  capabilityResetGen += 1;
   shared = undefined;
   sendPatch = undefined;
   onFailure = undefined;

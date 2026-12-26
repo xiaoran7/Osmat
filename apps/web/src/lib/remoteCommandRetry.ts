@@ -319,6 +319,33 @@ export function buildSendPromptCommand(opts: {
   };
 }
 
+export function resolveRetryPromptOptions(
+  prompt: Pick<
+    OptimisticRemotePrompt,
+    'acquireControl' | 'expectedTurnId' | 'permissionMode' | 'model' | 'effort' | 'attachments'
+  >,
+  liveSession?: Pick<RemoteSessionInfo, 'currentTurnId'> | null,
+): {
+  acquireControl: boolean;
+  expectedTurnId?: string;
+  permissionMode?: OptimisticRemotePrompt['permissionMode'];
+  model?: string;
+  effort?: string;
+  attachments?: OptimisticRemotePrompt['attachments'];
+} {
+  const expectedTurnId = prompt.expectedTurnId?.trim() || undefined;
+  const liveTurnId = liveSession?.currentTurnId?.trim() || undefined;
+  const staleExpectedTurn = Boolean(expectedTurnId && expectedTurnId !== liveTurnId);
+  return {
+    acquireControl: staleExpectedTurn ? true : (prompt.acquireControl ?? true),
+    expectedTurnId: staleExpectedTurn ? undefined : expectedTurnId,
+    ...(prompt.permissionMode ? { permissionMode: prompt.permissionMode } : {}),
+    ...(prompt.model ? { model: prompt.model } : {}),
+    ...(prompt.effort ? { effort: prompt.effort } : {}),
+    ...(prompt.attachments && prompt.attachments.length > 0 ? { attachments: prompt.attachments } : {}),
+  };
+}
+
 export function isUnknownOutcomeError(errorCode?: string): boolean {
   return errorCode === 'command_outcome_unknown' || errorCode === 'indeterminate';
 }
@@ -449,9 +476,9 @@ export function resolveRemoteCommandRetryStatus(
     return { action: 'resend', reason: 'detail_unavailable' };
   }
   const match = detail.commands.find(
-    ({ command }) =>
-      command.client_cmd_id === clientCmdId &&
-      (!hubSessionId || !command.hub_session_id || command.hub_session_id === hubSessionId),
+    (record) =>
+      record?.command?.client_cmd_id === clientCmdId &&
+      (!hubSessionId || !record.command.hub_session_id || record.command.hub_session_id === hubSessionId),
   );
   if (!match) {
     return { action: 'resend', reason: 'not_found' };
@@ -459,7 +486,7 @@ export function resolveRemoteCommandRetryStatus(
   if (!match.receipt) {
     return { action: 'reconcile', reason: 'in_flight', status: 'running' };
   }
-  const status = match.receipt.status.trim().toLowerCase();
+  const status = typeof match.receipt.status === 'string' ? match.receipt.status.trim().toLowerCase() : '';
   const turnId = match.receipt.result?.turn?.id;
   if (status === 'accepted' || status === 'running' || status === 'succeeded' || Boolean(turnId)) {
     return { action: 'reconcile', reason: 'committed', status, ...(turnId ? { turnId } : {}) };
@@ -555,7 +582,7 @@ export async function executeUnknownOutcomeRetry(
   );
 
   try {
-    const detail = await fetchDetail(prompt.runnerId, prompt.hubSessionId, undefined, true).catch(() => ({
+    const detail = await fetchDetail(prompt.runnerId, prompt.hubSessionId, undefined, false).catch(() => ({
       ok: false as const,
       status: 0,
       data: null,

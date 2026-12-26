@@ -164,11 +164,12 @@ function makeSession(
   };
 }
 
-function makeStore(): OsmatProductStore {
+function makeStore(overrides?: Partial<OsmatProductStore>): OsmatProductStore {
   return {
     sessions: [],
     sessionsUnavailable: false,
     activeSessionId: '',
+    gatewayBaseUrl: 'http://127.0.0.1:4391',
     sessionFilter: 'all',
     sessionSearchQuery: '',
     sidebarCollapsed: false,
@@ -192,6 +193,7 @@ function makeStore(): OsmatProductStore {
     exportSessionMarkdown: async () => {},
     deleteSession: async () => {},
     refreshBootstrap: async () => {},
+    ...overrides,
   } as unknown as OsmatProductStore;
 }
 
@@ -199,6 +201,7 @@ function makeHub(params: {
   endpointKey?: string;
   runners: RemoteRunnerInfo[];
   sessions: RemoteSessionInfo[];
+  verifiedLocalRunnerId?: string;
   warmRemoteSession?: (runnerId: string, hubSessionId: string) => void;
 }): AgentHubGlobalStore {
   return {
@@ -207,8 +210,10 @@ function makeHub(params: {
     loading: false,
     error: '',
     streamState: 'connected',
+    gatewayPhase: 'live',
     runners: params.runners,
     onlineRunners: params.runners.filter((r) => r.online),
+    verifiedLocalRunnerId: params.verifiedLocalRunnerId ?? params.runners.find((r) => r.localDirect)?.id,
     sessions: params.sessions,
     activeTarget: null,
     activeSession: null,
@@ -222,6 +227,9 @@ function makeHub(params: {
     warmRemoteSession: params.warmRemoteSession,
   } as unknown as AgentHubGlobalStore;
 }
+
+const UNDO_STACK_REF_IDX = 1;
+const LAST_LOCAL_RUNNER_REF_IDX = 2;
 
 const SidebarFn = (OsmatRemoteSidebar as unknown as { type: (p: Record<string, unknown>) => ReactNode }).type;
 const PanelFn = (SidebarAgentHubPanel as unknown as { type: (p: Record<string, unknown>) => ReactNode }).type;
@@ -291,7 +299,7 @@ describe('SidebarAgentHubPanel endpoint key & scope state reset', () => {
     const hubA = makeHub({ endpointKey: '0', runners: tenantARunners, sessions: tenantASessions });
     renderPanel(hubA);
     flushEffects(h);
-    expect(h.refs[1]!.current).toBe('runner-tenant-a');
+    expect(h.refs[LAST_LOCAL_RUNNER_REF_IDX]!.current).toBe('runner-tenant-a');
 
     // Simulate user selecting Tenant A runner/agent, renaming, paginating, batch selecting, expanding, and pushing undo entry
     h.states[0] = 'runner-tenant-a'; // selectedRunnerId
@@ -302,7 +310,7 @@ describe('SidebarAgentHubPanel endpoint key & scope state reset', () => {
     h.states[5] = true; // batchMode
     h.states[6] = new Set(['runner-tenant-a/hub-a1']); // batchSelectedKeys
     h.states[7] = new Map([['runner-tenant-a/hub-a1', true]]); // expandedOverrides
-    (h.refs[0]!.current as unknown[]).push({ kind: 'remote' }); // undoStackRef
+    (h.refs[UNDO_STACK_REF_IDX]!.current as unknown[]).push({ kind: 'remote' }); // undoStackRef
 
     renderPanel(hubA);
     flushEffects(h);
@@ -320,8 +328,8 @@ describe('SidebarAgentHubPanel endpoint key & scope state reset', () => {
     expect(h.states[5]).toBe(false);
     expect((h.states[6] as ReadonlySet<string>).size).toBe(0);
     expect((h.states[7] as ReadonlyMap<string, boolean>).size).toBe(0);
-    expect((h.refs[0]!.current as unknown[]).length).toBe(0);
-    expect(h.refs[1]!.current).toBeUndefined();
+    expect((h.refs[UNDO_STACK_REF_IDX]!.current as unknown[]).length).toBe(0);
+    expect(h.refs[LAST_LOCAL_RUNNER_REF_IDX]!.current).toBeUndefined();
 
     // Render after reset: Tenant B sessions appear and NO fallback Offline option for runner-tenant-a exists
     const html = renderToStaticMarkup(renderPanel(hubB));
@@ -360,7 +368,7 @@ describe('SidebarAgentHubPanel endpoint key & scope state reset', () => {
     h.states[5] = true;
     h.states[6] = new Set(['runner-a/hub-1']);
     h.states[7] = new Map([['runner-a/hub-1', true]]);
-    (h.refs[0]!.current as unknown[]).push({ kind: 'local' });
+    (h.refs[UNDO_STACK_REF_IDX]!.current as unknown[]).push({ kind: 'local' });
 
     renderPanel();
     flushEffects(h);
@@ -378,8 +386,57 @@ describe('SidebarAgentHubPanel endpoint key & scope state reset', () => {
     expect(h.states[5]).toBe(false);
     expect((h.states[6] as ReadonlySet<string>).size).toBe(0);
     expect((h.states[7] as ReadonlyMap<string, boolean>).size).toBe(0);
-    expect((h.refs[0]!.current as unknown[]).length).toBe(0);
-    expect(h.refs[1]!.current).toBeUndefined();
+    expect((h.refs[UNDO_STACK_REF_IDX]!.current as unknown[]).length).toBe(0);
+    expect(h.refs[LAST_LOCAL_RUNNER_REF_IDX]!.current).toBeUndefined();
+  });
+
+  it('resets local panel state when store.gatewayBaseUrl changes even if endpointKey and archiveStore.scope are unchanged', () => {
+    const hub = makeHub({
+      endpointKey: '0',
+      runners: [makeRunner('runner-gw-a', 'Gateway A Box', { localDirect: true })],
+      sessions: [makeSession({ runnerId: 'runner-gw-a', hubSessionId: 'hub-gw-1', title: 'Gateway A Session' })],
+    });
+    const h = createHarness();
+    harnessBox.current = h;
+
+    const renderPanel = (gatewayBaseUrl: string, currentHub: AgentHubGlobalStore) => {
+      h.stateIdx = 0;
+      h.refIdx = 0;
+      h.effectIdx = 0;
+      return PanelFn({ store: makeStore({ gatewayBaseUrl }), agentHub: currentHub, isMobile: false });
+    };
+
+    renderPanel('http://127.0.0.1:4391', hub);
+    flushEffects(h);
+    expect(h.refs[LAST_LOCAL_RUNNER_REF_IDX]!.current).toBe('runner-gw-a');
+
+    h.states[0] = 'runner-gw-a';
+    h.states[1] = 'codex';
+    h.states[2] = 'rename-gw';
+    h.states[3] = 48;
+    h.states[4] = 1;
+    h.states[5] = true;
+    h.states[6] = new Set(['runner-gw-a/hub-gw-1']);
+    h.states[7] = new Map([['runner-gw-a/hub-gw-1', true]]);
+    (h.refs[UNDO_STACK_REF_IDX]!.current as unknown[]).push({ kind: 'local' });
+
+    renderPanel('http://127.0.0.1:4391', hub);
+    flushEffects(h);
+
+    // Switch store.gatewayBaseUrl while endpointKey and archiveStore.scope stay unchanged
+    renderPanel('http://127.0.0.1:5391', makeHub({ endpointKey: '0', runners: [], sessions: [] }));
+    flushEffects(h);
+
+    expect(h.states[0]).toBe('all');
+    expect(h.states[1]).toBe('all');
+    expect(h.states[2]).toBeNull();
+    expect(h.states[3]).toBe(24);
+    expect(h.states[4]).toBe(0);
+    expect(h.states[5]).toBe(false);
+    expect((h.states[6] as ReadonlySet<string>).size).toBe(0);
+    expect((h.states[7] as ReadonlyMap<string, boolean>).size).toBe(0);
+    expect((h.refs[UNDO_STACK_REF_IDX]!.current as unknown[]).length).toBe(0);
+    expect(h.refs[LAST_LOCAL_RUNNER_REF_IDX]!.current).toBeUndefined();
   });
 
   it('restores lastLocalRunnerIdRef after same-endpoint archive scope hydration so brief disconnect keeps local history', () => {
@@ -414,13 +471,13 @@ describe('SidebarAgentHubPanel endpoint key & scope state reset', () => {
     archiveScopeBox.scope = 'osmat.archivedRemoteSessions.v1';
     renderPanel([localRunner], []);
     flushEffects(h);
-    expect(h.refs[1]!.current).toBe('runner-local-same');
+    expect(h.refs[LAST_LOCAL_RUNNER_REF_IDX]!.current).toBe('runner-local-same');
 
     // 2. Archive scope hydrates within the SAME endpoint while localRunner keeps the exact same id
     archiveScopeBox.scope = 'osmat.archivedRemoteSessions.v1:scope-tenant-a';
     renderPanel([localRunner], []);
     flushEffects(h);
-    expect(h.refs[1]!.current).toBe('runner-local-same');
+    expect(h.refs[LAST_LOCAL_RUNNER_REF_IDX]!.current).toBe('runner-local-same');
 
     // 3. User selects the local runner
     h.states[0] = 'runner-local-same';
@@ -432,7 +489,7 @@ describe('SidebarAgentHubPanel endpoint key & scope state reset', () => {
       selectedRunnerId: 'runner-local-same',
       runners: [],
       hasSeparateLocal: true,
-      lastLocalRunnerId: h.refs[1]!.current as string | undefined,
+      lastLocalRunnerId: h.refs[LAST_LOCAL_RUNNER_REF_IDX]!.current as string | undefined,
     })).toBe(LOCAL_DEVICE);
 
     const treeWhileDisconnected = renderPanel([], []);

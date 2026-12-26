@@ -494,6 +494,48 @@ function remoteSessionPriorityScore(entry: Record<string, unknown>): number {
   return (ctrl ? 4 : 0) + (running ? 2 : 0) + (entry.online === true ? 1 : 0);
 }
 
+export function buildLocalSessionEnvelope(
+  runnerId: string,
+  hostGeneration: string,
+  binding: Record<string, unknown>,
+  pathToWsId: ReadonlyMap<string, string>,
+): Record<string, unknown> {
+  const trimmedRunnerId = runnerId.trim();
+  const liveHostGen = hostGeneration.trim();
+  const bindingHostGen = typeof binding.host_generation === 'string' ? binding.host_generation.trim() : '';
+  const resolvedHostGen = bindingHostGen || liveHostGen;
+  const hid = typeof binding.hub_session_id === 'string' ? binding.hub_session_id : '';
+  const provider = inferProviderFromBinding(binding);
+  const safeWsPath = resolvePreferredWorkspacePath(undefined, binding.workspace_path, pathToWsId) ?? '';
+  const controlConnected = Boolean(binding.control_connected);
+  const desktopActive = controlConnected
+    ? false
+    : typeof binding.desktop_active === 'boolean'
+      ? binding.desktop_active
+      : undefined;
+  const activityAtMs = readActivityAtMs(binding);
+  return {
+    runner_id: trimmedRunnerId,
+    hub_session_id: hid,
+    provider,
+    online: true,
+    local_direct: true,
+    host_generation: resolvedHostGen,
+    workspace_path: safeWsPath,
+    execution_state: binding.execution_state ?? 'idle',
+    control_connected: controlConnected,
+    ...(desktopActive !== undefined ? { desktop_active: desktopActive } : {}),
+    ...(activityAtMs > 0 ? { last_activity_at_ms: activityAtMs } : {}),
+    binding: {
+      ...binding,
+      ...(desktopActive !== undefined ? { desktop_active: desktopActive } : {}),
+      ...(activityAtMs > 0 ? { last_activity_at_ms: activityAtMs } : {}),
+      ...(resolvedHostGen ? { host_generation: resolvedHostGen } : {}),
+      ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
+    },
+  };
+}
+
 /**
  * Deduplicates Cloud + Local bound remote sessions by BOTH `(runner_id, hub_session_id)` AND
  * `(runner_id, provider_session_id)` so a re-bound native session never produces two duplicate sidebar rows.
@@ -654,31 +696,9 @@ export function mergeDedupedRemoteSessions(
       sessionIdxByKey.set(hubKey, existingIdx);
       if (provKey) sessionIdxByProviderKey.set(provKey, existingIdx);
     } else {
-      const safeWsPath = resolvePreferredWorkspacePath(undefined, binding.workspace_path, pathToWsId) ?? '';
-      const localControlConnected = Boolean(binding.control_connected);
-      const localDesktopActive = localControlConnected
-        ? false
-        : typeof binding.desktop_active === 'boolean'
-          ? binding.desktop_active
-          : undefined;
-      const negIdx = -(prepended.push({
-        runner_id: trimmedRunnerId,
-        hub_session_id: hid,
-        provider,
-        online: true,
-        local_direct: true,
-        host_generation: liveHostGeneration,
-        workspace_path: safeWsPath,
-        execution_state: binding.execution_state ?? 'idle',
-        control_connected: localControlConnected,
-        ...(localDesktopActive !== undefined ? { desktop_active: localDesktopActive } : {}),
-        binding: {
-          ...binding,
-          ...(localDesktopActive !== undefined ? { desktop_active: localDesktopActive } : {}),
-          ...(liveHostGen ? { host_generation: liveHostGen } : {}),
-          ...(safeWsPath ? { workspace_path: safeWsPath } : {}),
-        },
-      }));
+      const negIdx = -(prepended.push(
+        buildLocalSessionEnvelope(trimmedRunnerId, liveHostGeneration, binding, pathToWsId),
+      ));
       sessionIdxByKey.set(hubKey, negIdx);
       if (provKey) sessionIdxByProviderKey.set(provKey, negIdx);
     }
@@ -688,6 +708,7 @@ export function mergeDedupedRemoteSessions(
     const reconciled = {
       execution_state: 'idle',
       control_connected: false,
+      desktop_active: false,
       current_turn_id: null,
       ...(liveHostGen ? { host_generation: liveHostGen } : {}),
     };

@@ -2,6 +2,7 @@ package dev.tanner.osmat
 
 import dev.tanner.osmat.agenthub.AgentHubGatewayClient
 import dev.tanner.osmat.agenthub.AndroidCrossDeviceBridge
+import dev.tanner.osmat.agenthub.AndroidCrossDevicePcClient
 import dev.tanner.osmat.keepalive.OnDeviceAgentRunner
 import dev.tanner.osmat.keepalive.compactPcControlForPersistence
 import dev.tanner.osmat.keepalive.sessionContext
@@ -23,8 +24,14 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
@@ -626,5 +633,121 @@ class AndroidCrossDeviceResilienceTest {
         assertEquals("pc-2", autoSession["runnerId"]?.jsonPrimitive?.contentOrNull)
         assertEquals("hub-auto", autoSession["hubSessionId"]?.jsonPrimitive?.contentOrNull)
         assertEquals("44", autoSession["after"]?.jsonPrimitive?.contentOrNull)
+    }
+
+    @Test
+    fun eofIndeterminateClassificationAndRemoteControlFallbackStatusGating() {
+        // 1. Direct isIndeterminateStatus check for status < 100
+        assertTrue(AndroidCrossDevicePcClient.isIndeterminateStatus(-1))
+        assertTrue(AndroidCrossDevicePcClient.isIndeterminateStatus(0))
+        assertTrue(AndroidCrossDevicePcClient.isIndeterminateStatus(99))
+        assertFalse(AndroidCrossDevicePcClient.isIndeterminateStatus(400))
+        assertFalse(AndroidCrossDevicePcClient.isIndeterminateStatus(404))
+
+        val rcStatus = AtomicInteger(404)
+        val systemCalls = AtomicInteger(0)
+        val (server, stopServer) = startMockHub { method, target, _ ->
+            when {
+                method == "GET" && target == "/v3/remote/sessions" -> 200 to """
+                    {
+                      "cursor": 9,
+                      "runners": [{"runner_id":"pc-eof","online":true,"hello":{"host_generation":"hg-eof","workspaces":["ws-1"]}}],
+                      "sessions": []
+                    }
+                """.trimIndent()
+                method == "POST" && target == "/v3/remote/runners/pc-rc/remote-control/session" -> {
+                    val st = rcStatus.get()
+                    st to """{"ok":false,"code":"RC_ERR_$st","message":"rc failed $st"}"""
+                }
+                method == "GET" && target == "/v3/remote/runners/pc-rc/system" -> {
+                    systemCalls.incrementAndGet()
+                    200 to """{"system":{"remoteDesktop":{"openuu":{"running":true,"deviceCode":"123456789","coordUrl":"http://100.64.0.9:8080/coord"}}}}"""
+                }
+                else -> 404 to """{"ok":false}"""
+            }
+        }
+        val tempDir = Files.createTempDirectory("osmat-xdev-eof-rc-").toFile()
+        try {
+            val secretKey = SecretKeySpec(ByteArray(32) { 0x38 }, "AES")
+            val configStore = SecureConfigStore(secretKey = secretKey, storageDir = tempDir)
+            configStore.saveAgentHubConfig(baseUrl = "http://127.0.0.1:${server.localPort}", token = "tok-eof")
+
+            // 2. Mock HttpURLConnection returning -1 on POST /commands -> indeterminate with original commandId
+            val postCount = AtomicInteger(0)
+            var sentCmdId = ""
+            val eofClient = AgentHubGatewayClient(configStore = configStore, json = json) { url ->
+                if (url.endsWith("/commands")) {
+                    postCount.incrementAndGet()
+                    object : HttpURLConnection(URI(url).toURL()) {
+                        private val bodyBuf = ByteArrayOutputStream()
+                        override fun connect() {}
+                        override fun disconnect() {}
+                        override fun usingProxy(): Boolean = false
+                        override fun getOutputStream(): OutputStream = bodyBuf
+                        override fun getResponseCode(): Int {
+                            val parsed = json.parseToJsonElement(bodyBuf.toString(StandardCharsets.UTF_8.name())).jsonObject
+                            sentCmdId = parsed["client_cmd_id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                            return -1
+                        }
+                        override fun getInputStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+                        override fun getErrorStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+                    }
+                } else {
+                    URI(url).toURL().openConnection() as HttpURLConnection
+                }
+            }
+            val bridge = AndroidCrossDeviceBridge(
+                context = null,
+                configStore = configStore,
+                agentHubClient = eofClient,
+                posixShell = EmbeddedPosixShell(workspaceRoot = tempDir),
+                shizukuExecutor = null,
+                nowPlayingController = null,
+            )
+
+            val (cmdOk, cmdRaw) = bridge.executePcTool(
+                "pc_control",
+                buildJsonObject {
+                    put("runnerId", "pc-eof")
+                    put("action", "dispatch_session")
+                    put("hubSessionId", "hub-eof-1")
+                    put("prompt", "eof write-once check")
+                },
+            )!!
+            assertFalse(cmdOk)
+            assertEquals(1, postCount.get())
+            val cmdObj = json.parseToJsonElement(cmdRaw).jsonObject
+            assertEquals(false, cmdObj["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("indeterminate", cmdObj["status"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("COMMAND_OUTCOME_UNKNOWN", cmdObj["code"]?.jsonPrimitive?.contentOrNull)
+            assertTrue(sentCmdId.isNotEmpty())
+            assertEquals(sentCmdId, cmdObj["commandId"]?.jsonPrimitive?.contentOrNull)
+
+            // 3. resolveRemoteControlSession falls back to /system ONLY on 404, 405, 501
+            for (fallbackCode in listOf(404, 405, 501)) {
+                systemCalls.set(0)
+                rcStatus.set(fallbackCode)
+                val plan = bridge.resolveRemoteControlSession("pc-rc", "PC-RC")
+                assertEquals("Fallback should succeed on HTTP $fallbackCode", true, plan["ok"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals("osmat-runner", plan["source"]?.jsonPrimitive?.contentOrNull)
+                assertEquals("123456789", plan["deviceCode"]?.jsonPrimitive?.contentOrNull)
+                assertEquals(1, systemCalls.get())
+            }
+
+            // 4. On 401, 403, 429, 499, 503: zero /system calls, structured ok=false with status/code/message
+            for (nonFallbackCode in listOf(401, 403, 429, 499, 503)) {
+                systemCalls.set(0)
+                rcStatus.set(nonFallbackCode)
+                val plan = bridge.resolveRemoteControlSession("pc-rc", "PC-RC")
+                assertEquals("Must not fallback on HTTP $nonFallbackCode", 0, systemCalls.get())
+                assertEquals(false, plan["ok"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals(nonFallbackCode.toString(), plan["status"]?.jsonPrimitive?.contentOrNull)
+                assertEquals("RC_ERR_$nonFallbackCode", plan["code"]?.jsonPrimitive?.contentOrNull)
+                assertEquals("rc failed $nonFallbackCode", plan["message"]?.jsonPrimitive?.contentOrNull)
+            }
+        } finally {
+            stopServer()
+            tempDir.deleteRecursively()
+        }
     }
 }

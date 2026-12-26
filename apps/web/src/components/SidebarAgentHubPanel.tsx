@@ -1,6 +1,6 @@
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
-import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
+import { buildRunnerDeviceLabelMap, uniqueRunnerDevices } from '../lib/agenthubRunnerLabels';
 import {
   buildAgentHubSidebarModel,
   type AgentHubSidebarItem,
@@ -37,6 +37,7 @@ import { getNativeApprovalsList } from '../state/nativeApprovalStore';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
+import { handleRovingTabKeyDown } from '../utils/useAccessibleOverlay';
 import { preloadAgentHubMain } from '../utils/viewPreloader';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
 import { CdsSelect, type CdsSelectOption } from './CdsSelect';
@@ -100,8 +101,15 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     setVisibleCount(PAGE_SIZE);
     setExpandClicks(0);
   };
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const showArchived = store.sessionFilter === 'archived';
   const showPinned = store.sessionFilter === 'pinned';
+  const activeArchiveTab: 'all' | 'pinned' | 'archived' = showArchived ? 'archived' : showPinned ? 'pinned' : 'all';
+  const selectArchiveTab = (next: 'all' | 'pinned' | 'archived') => {
+    store.setSessionFilter(next);
+    setBatchSelectedKeys(new Set());
+    resetPagination();
+  };
   const [batchMode, setBatchMode] = useState<boolean>(false);
   const [batchSelectedKeys, setBatchSelectedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [expandedOverrides, setExpandedOverrides] = useState<ReadonlyMap<string, boolean>>(() => new Map());
@@ -120,17 +128,21 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     setBatchMode(false);
     setBatchSelectedKeys(new Set());
     setExpandedOverrides(new Map());
-  }, [archiveStore.scope, agentHub.endpointKey]);
+  }, [archiveStore.scope, agentHub.endpointKey, store.gatewayBaseUrl]);
 
   const sortedRunners = useMemo(
     () =>
-      [...agentHub.runners].sort((a, b) => {
+      uniqueRunnerDevices(agentHub.runners, agentHub.verifiedLocalRunnerId)
+        .map(runner => runner.localDirect && runner.id !== agentHub.verifiedLocalRunnerId ? { ...runner, localDirect: false } : runner)
+        .sort((a, b) => {
         if (a.online !== b.online) return a.online ? -1 : 1;
         return (a.deviceName || a.id).localeCompare(b.deviceName || b.id);
       }),
-    [agentHub.runners],
+    [agentHub.runners, agentHub.verifiedLocalRunnerId],
   );
 
+  const runnerLabels = useMemo(() => buildRunnerDeviceLabelMap(sortedRunners, isEn, agentHub.verifiedLocalRunnerId),
+    [sortedRunners, isEn, agentHub.verifiedLocalRunnerId]);
   const remote = useMemo(
     () =>
       buildAgentHubSidebarModel({
@@ -147,7 +159,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   const localRunner = sortedRunners.find(runner => runner.localDirect);
   useEffect(() => {
     if (localRunner?.id) lastLocalRunnerIdRef.current = localRunner.id;
-  }, [localRunner?.id, archiveStore.scope, agentHub.endpointKey]);
+  }, [localRunner?.id, archiveStore.scope, agentHub.endpointKey, store.gatewayBaseUrl]);
   const nativeApprovalSessionIds = useMemo(() => {
     const ids = new Set<string>();
     for (const item of getNativeApprovalsList(store)) {
@@ -156,8 +168,10 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     return ids;
   }, [store.pendingApprovals, store.pendingApproval]);
   const conversations = useMemo(() => combineConversations(store.sessions ?? [], remote.items, localRunner,
-    store.streamingRun?.sessionId, nativeApprovalSessionIds, isEn),
-  [store.sessions, remote.items, localRunner, store.streamingRun?.sessionId, nativeApprovalSessionIds, isEn]);
+    store.streamingRun?.sessionId, nativeApprovalSessionIds, isEn).map(item => {
+      const label = runnerLabels.get(item.runnerId);
+      return label && label !== item.runnerLabel ? { ...item, runnerLabel: label } : item;
+    }), [store.sessions, remote.items, localRunner, store.streamingRun?.sessionId, nativeApprovalSessionIds, isEn, runnerLabels]);
   useEffect(() => {
     if (store.sessionsUnavailable !== false) return;
     syncMirroredArchives(conversations, archiveStore.archivedKeys, store.archiveSession);
@@ -222,7 +236,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   const deviceOptions = useMemo<CdsSelectOption[]>(() => {
     const opts: CdsSelectOption[] = [];
     if (deviceCount > 1 || device !== 'all') {
-      const onlineDeviceCount = agentHub.onlineRunners.length + Number(hasSeparateLocal);
+      const onlineDeviceCount = sortedRunners.filter(runner => runner.online).length + Number(hasSeparateLocal);
       const anyOnline = onlineDeviceCount > 0;
       opts.push({
         value: 'all',
@@ -232,7 +246,6 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
       });
     }
     if (hasSeparateLocal) opts.push({ value: LOCAL_DEVICE, label: isEn ? 'This device' : '本机', icon: <IconMonitor size={14} /> });
-    const runnerLabels = buildDeviceDisplayLabelMap(sortedRunners.map((r) => ({ id: r.id, name: r.deviceName })));
     for (const r of sortedRunners) {
       const name = runnerLabels.get(r.id) ?? (r.deviceName || r.id);
       const stateLabel = r.online ? (isEn ? 'Online' : '在线') : (isEn ? 'Offline' : '离线');
@@ -252,7 +265,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
       });
     }
     return opts;
-  }, [agentHub.onlineRunners.length, device, isEn, sortedRunners, hasSeparateLocal, deviceCount]);
+  }, [device, isEn, sortedRunners, hasSeparateLocal, deviceCount, runnerLabels]);
 
   const agentSelectOptions = useMemo<CdsSelectOption[]>(
     () =>
@@ -443,6 +456,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
             <IconSearch size={13} className="ah-sb-search-icon" />
           </span>
           <input
+            ref={searchInputRef}
             type="search"
             value={searchQuery}
             onChange={(e) => {
@@ -458,7 +472,12 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
               type="button"
               className="remote-search-clear"
               aria-label={isEn ? 'Clear search' : '清空搜索'}
-              onClick={() => { setSearchQuery(''); resetPagination(); setBatchSelectedKeys(new Set()); }}
+              onClick={() => {
+                setSearchQuery('');
+                resetPagination();
+                setBatchSelectedKeys(new Set());
+                searchInputRef.current?.focus({ preventScroll: true });
+              }}
             >
               <IconClose size={11} />
             </button>
@@ -467,38 +486,47 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
 
         {/* Archive Filter & Batch Archive Bar */}
         <div className="ah-sb-archive-bar">
-          <div className="ah-sb-archive-tabs" role="tablist" aria-label={isEn ? 'Session archive view' : '会话归档视图'}>
+          <div
+            className="ah-sb-archive-tabs"
+            role="tablist"
+            aria-label={isEn ? 'Session archive view' : '会话归档视图'}
+            onKeyDown={(e) => handleRovingTabKeyDown(
+              e,
+              hasPinnedItems || showPinned ? (['all', 'pinned', 'archived'] as const) : (['all', 'archived'] as const),
+              activeArchiveTab,
+              selectArchiveTab,
+            )}
+          >
             <button
               type="button"
               role="tab"
-              aria-selected={!showArchived && !showPinned}
-              className={`ah-sb-archive-tab${!showArchived && !showPinned ? ' active' : ''}`}
-              onClick={() => {
-                store.setSessionFilter('all');
-                setBatchSelectedKeys(new Set());
-                resetPagination();
-              }}
+              tabIndex={activeArchiveTab === 'all' ? 0 : -1}
+              aria-selected={activeArchiveTab === 'all'}
+              className={`ah-sb-archive-tab${activeArchiveTab === 'all' ? ' active' : ''}`}
+              onClick={() => selectArchiveTab('all')}
             >
               <span>{t.filterAll}</span>
               <span className="tabular">{activeFiltered.length}</span>
             </button>
             {hasPinnedItems || showPinned ? (
-              <button type="button" role="tab" aria-selected={showPinned}
-                className={`ah-sb-archive-tab${showPinned ? ' active' : ''}`}
-                onClick={() => { store.setSessionFilter('pinned'); resetPagination(); setBatchSelectedKeys(new Set()); }}>
+              <button
+                type="button"
+                role="tab"
+                tabIndex={activeArchiveTab === 'pinned' ? 0 : -1}
+                aria-selected={activeArchiveTab === 'pinned'}
+                className={`ah-sb-archive-tab${activeArchiveTab === 'pinned' ? ' active' : ''}`}
+                onClick={() => selectArchiveTab('pinned')}
+              >
                 <span>{t.filterPinned}</span>
               </button>
             ) : null}
             <button
               type="button"
               role="tab"
-              aria-selected={showArchived}
-              className={`ah-sb-archive-tab${showArchived ? ' active' : ''}`}
-              onClick={() => {
-                store.setSessionFilter('archived');
-                setBatchSelectedKeys(new Set());
-                resetPagination();
-              }}
+              tabIndex={activeArchiveTab === 'archived' ? 0 : -1}
+              aria-selected={activeArchiveTab === 'archived'}
+              className={`ah-sb-archive-tab${activeArchiveTab === 'archived' ? ' active' : ''}`}
+              onClick={() => selectArchiveTab('archived')}
             >
               <span>{t.filterArchived}</span>
             </button>
@@ -588,7 +616,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
           </button>
         ) : null}
         {visibleItems.length === 0 && !showCrossSessionSearch && scopeHydrating ? (
-          <div className="ah-sb-loading-hint">
+          <div className="ah-sb-loading-hint" role="status">
             <span className="remote-session-shimmer-label">
               {isEn ? 'Loading workstation sessions…' : '正在同步工作站会话…'}
             </span>

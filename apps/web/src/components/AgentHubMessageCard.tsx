@@ -79,6 +79,7 @@ export interface AgentHubMessageCardProps {
   retryPayload?: AgentHubComposerSubmitPayload;
   onRetryPrompt?: (payload?: AgentHubComposerSubmitPayload) => void;
   retryDisabled?: boolean;
+  onQuote?: (label: string, text: string) => void;
 }
 
 export const AgentHubMessageCard = memo(function AgentHubMessageCard({
@@ -109,6 +110,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
   retryPayload,
   onRetryPrompt,
   retryDisabled = false,
+  onQuote,
 }: AgentHubMessageCardProps) {
   const parsed = useMemo(() => {
     const raw = answerTextOverride !== undefined ? answerTextOverride : item.text;
@@ -187,6 +189,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
             compact={isMobile}
             isEn={isEn}
             timestampLabel={timestampLabel || undefined}
+            onQuote={onQuote}
             onRetry={handleRetryPrompt}
             retryDisabled={retryDisabled}
           />
@@ -210,6 +213,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
       isEn={isEn}
       timestampLabel={timestampLabel || undefined}
       modelLabel={brand.label}
+      onQuote={onQuote}
       onRetry={handleRetryPrompt}
       retryDisabled={retryDisabled}
     />
