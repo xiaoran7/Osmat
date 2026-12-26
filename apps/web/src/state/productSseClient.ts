@@ -370,7 +370,8 @@ export function normalizeIncomingFrame(
   const turn = typeof raw.turn === 'number' ? raw.turn : 1;
 
   if (type === 'run_start') {
-    emit({ type: 'run_start', runId, sessionId, modelId: String(raw.modelId ?? fallbackModel), resolvedMode: (raw.resolvedMode as 'pi-sovereign' | 'omo-guarded' | 'omo-dag') ?? 'pi-sovereign', executionPlane: (raw.executionPlane as ExecutionPlane) ?? 'hybrid-auto', timestamp: String(raw.timestamp ?? new Date().toISOString()) });
+    const userEntryId = typeof raw.userEntryId === 'string' && raw.userEntryId.trim() ? raw.userEntryId.trim() : undefined;
+    emit({ type: 'run_start', runId, sessionId, ...(userEntryId ? { userEntryId } : {}), modelId: String(raw.modelId ?? fallbackModel), resolvedMode: (raw.resolvedMode as 'pi-sovereign' | 'omo-guarded' | 'omo-dag') ?? 'pi-sovereign', executionPlane: (raw.executionPlane as ExecutionPlane) ?? 'hybrid-auto', timestamp: String(raw.timestamp ?? new Date().toISOString()) });
   } else if (type === 'turn_start') {
     emit({ type: 'turn_start', runId, sessionId, turn });
   } else if (type === 'prompt_compiled' && raw.prompt) {
@@ -378,7 +379,8 @@ export function normalizeIncomingFrame(
   } else if (type === 'thinking_delta' || type === 'text_delta') {
     emit({ type, runId, sessionId, turn, delta: String(raw.delta ?? '') });
   } else if (type === 'tool_start') {
-    emit({ type: 'tool_start', runId, sessionId, turn, toolCallId: String(raw.toolCallId ?? `tc_${Date.now()}`), toolName: String(raw.toolName ?? raw.name ?? 'tool'), input: raw.input && typeof raw.input === 'object' ? (raw.input as Record<string, unknown>) : {} });
+    const entryId = typeof raw.entryId === 'string' && raw.entryId.trim() ? raw.entryId.trim() : undefined;
+    emit({ type: 'tool_start', runId, sessionId, turn, ...(entryId ? { entryId } : {}), toolCallId: String(raw.toolCallId ?? `tc_${Date.now()}`), toolName: String(raw.toolName ?? raw.name ?? 'tool'), input: raw.input && typeof raw.input === 'object' ? (raw.input as Record<string, unknown>) : {} });
   } else if (type === 'tool_output_delta') {
     emit({
       type: 'tool_output_delta', runId, sessionId, turn,
@@ -390,13 +392,15 @@ export function normalizeIncomingFrame(
   } else if (type === 'tool_end') {
     const toolCallId = String(raw.toolCallId ?? `tc_${Date.now()}`);
     const toolName = String(raw.toolName ?? raw.name ?? 'tool');
+    const entryId = typeof raw.entryId === 'string' && raw.entryId.trim() ? raw.entryId.trim() : undefined;
+    const tokenEstimate = typeof raw.tokenEstimate === 'number' && Number.isFinite(raw.tokenEstimate) && raw.tokenEstimate >= 0 ? raw.tokenEstimate : undefined;
     const out = String(raw.outputPreview ?? raw.output ?? '');
     const cashier = out.includes('CASHIER_HARD_FENCE_BLOCKED');
     const blocked = cashier || out.includes('USER_UNLOCK_REQUIRED') || out.includes('SHIZUKU_DISARMED');
     const status: 'completed' | 'blocked' | 'failed' =
       raw.status === 'completed' || raw.status === 'blocked' || raw.status === 'failed'
         ? raw.status : blocked ? 'blocked' : raw.ok === false || raw.isError === true ? 'failed' : 'completed';
-    emit({ type: 'tool_end', runId, sessionId, turn, toolCallId, toolName, status, isError: status !== 'completed', recoverable: typeof raw.recoverable === 'boolean' ? raw.recoverable : undefined, outputPreview: out.slice(0, 600), durationMs: typeof raw.durationMs === 'number' ? raw.durationMs : 0 });
+    emit({ type: 'tool_end', runId, sessionId, turn, ...(entryId ? { entryId } : {}), ...(tokenEstimate !== undefined ? { tokenEstimate } : {}), toolCallId, toolName, status, isError: status !== 'completed', recoverable: typeof raw.recoverable === 'boolean' ? raw.recoverable : undefined, outputPreview: out.slice(0, 600), durationMs: typeof raw.durationMs === 'number' ? raw.durationMs : 0 });
   } else if (type === 'todo_update' && Array.isArray(raw.todos)) {
     const todos: TodoChecklistItem[] = (raw.todos as Array<Record<string, unknown>>).map((item, i) => {
       const st = String(item.status ?? 'pending');

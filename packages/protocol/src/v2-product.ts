@@ -508,6 +508,7 @@ export type RunStreamSseEvent =
       type: 'run_start';
       runId?: string;
       sessionId: string;
+      userEntryId?: string;
       modelId: string;
       resolvedMode: ResolvedHarnessMode;
       executionPlane: ExecutionPlane;
@@ -540,6 +541,7 @@ export type RunStreamSseEvent =
       type: 'tool_start';
       sessionId: string;
       turn: number;
+      entryId?: string;
       toolCallId: string;
       toolName: string;
       input: Record<string, unknown>;
@@ -557,6 +559,8 @@ export type RunStreamSseEvent =
       type: 'tool_end';
       sessionId: string;
       turn: number;
+      entryId?: string;
+      tokenEstimate?: number;
       toolCallId: string;
       toolName: string;
       status: 'completed' | 'blocked' | 'failed';
