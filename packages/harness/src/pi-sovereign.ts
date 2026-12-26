@@ -163,11 +163,13 @@ export function projectBranchEntries(branch: SessionTreeEntry[]) {
     }
   }
 
+  const latestCompactionEntry = latestCompactionIdx >= 0 ? branch[latestCompactionIdx]! : null;
   const activeEntries: SessionTreeEntry[] = [];
   let estimatedTokens = 0;
   for (let i = 0; i < workingSlice.length; i += 1) {
     const entry = workingSlice[i]!;
     if (entry.kind === 'context_edit') continue;
+    if (entry.kind === 'compaction' && (entry.compaction?.foldOnly || (latestCompactionEntry !== null && entry !== latestCompactionEntry))) continue;
     const edit = editsByTarget?.get(entry.id);
     if (!edit) {
       activeEntries.push(entry);
