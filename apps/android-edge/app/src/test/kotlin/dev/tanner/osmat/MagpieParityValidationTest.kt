@@ -748,4 +748,32 @@ class MagpieParityValidationTest {
         }
     }
 
+    @Test
+    fun `summary aliases skip invalid values and retain explicit zeros`() {
+        val payload = Json.parseToJsonElement(
+            """{"totals":{},"summary":{"requests":"","calls":5,"total_tokens":"invalid","tokens":120,
+                "input_tokens":" ","inputTokens":"10","output_tokens":false,"output":2,
+                "cache_read_tokens":"","cacheReadTokens":3,"cache_write_tokens":"bad","cache_write":4,
+                "cost_usd":"","cost":0.5}}""",
+        ).jsonObject
+        for (win in listOf("24h", "7d", "30d", "all")) {
+            val result = MagpiePayloadNormalizer.normalizeUsageSummary(payload, win)
+            for ((key, value) in mapOf("requests" to 5L, "totalTokens" to 120L, "inputTokens" to 10L,
+                "outputTokens" to 2L, "cacheReadTokens" to 3L, "cacheWriteTokens" to 4L)) {
+                assertEquals(value, result[key]?.jsonPrimitive?.longOrNull)
+            }
+            assertEquals(0.5, result["costUsd"]?.jsonPrimitive?.doubleOrNull ?: -1.0, 1e-6)
+            val zero = MagpiePayloadNormalizer.normalizeUsageSummary(
+                Json.parseToJsonElement("""{"totals":{"requests":0,"calls":5,"total_tokens":0,"tokens":120}}""").jsonObject, win,
+            )
+            assertEquals(0L, zero["requests"]?.jsonPrimitive?.longOrNull)
+            assertEquals(0L, zero["totalTokens"]?.jsonPrimitive?.longOrNull)
+            val unknown = MagpiePayloadNormalizer.normalizeUsageSummary(
+                Json.parseToJsonElement("""{"summary":{"requests":"","calls":"bad","total_tokens":"","tokens":"bad"}}""").jsonObject, win,
+            )
+            assertEquals(kotlinx.serialization.json.JsonNull, unknown["requests"])
+            assertEquals(kotlinx.serialization.json.JsonNull, unknown["totalTokens"])
+        }
+    }
+
 }

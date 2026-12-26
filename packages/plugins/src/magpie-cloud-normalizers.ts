@@ -179,7 +179,7 @@ export function resolveUsageTotalTokens(
   cacheWrite = 0,
   contextHint?: string,
 ): number {
-  const explicit = asOptNum(raw.total_tokens ?? raw.totalTokens ?? raw.tokens);
+  const explicit = asOptNum(raw.total_tokens) ?? asOptNum(raw.totalTokens) ?? asOptNum(raw.tokens);
   if (explicit !== undefined) return explicit;
   const mode = resolveCacheAccountingMode(raw, contextHint);
   if (mode === 'exclusive') {
@@ -202,7 +202,7 @@ export function resolveOptionalUsageTotalTokens(
   cacheWrite: number | null = null,
   contextHint?: string,
 ): number | null {
-  const explicit = asOptNum(raw.total_tokens ?? raw.totalTokens ?? raw.tokens);
+  const explicit = asOptNum(raw.total_tokens) ?? asOptNum(raw.totalTokens) ?? asOptNum(raw.tokens);
   if (explicit !== undefined) return explicit;
   if (input === null && output === null && cacheRead === null && cacheWrite === null) {
     return null;
@@ -526,14 +526,14 @@ export function normalizeUsageSummary(
   const totalsObject = asObj(o.totals);
   const summaryObject = asObj(o.summary);
   const totals = Object.keys(totalsObject).length ? totalsObject : Object.keys(summaryObject).length ? summaryObject : o;
-  const input = asOptNum(totals.input_tokens ?? totals.inputTokens ?? totals.input) ?? null;
-  const output = asOptNum(totals.output_tokens ?? totals.outputTokens ?? totals.output) ?? null;
-  const cacheRead = asOptNum(totals.cache_read_tokens ?? totals.cacheReadTokens ?? totals.cache_read) ?? null;
-  const cacheWrite = asOptNum(totals.cache_write_tokens ?? totals.cacheWriteTokens ?? totals.cache_write) ?? null;
+  const input = asOptNum(totals.input_tokens) ?? asOptNum(totals.inputTokens) ?? asOptNum(totals.input) ?? null;
+  const output = asOptNum(totals.output_tokens) ?? asOptNum(totals.outputTokens) ?? asOptNum(totals.output) ?? null;
+  const cacheRead = asOptNum(totals.cache_read_tokens) ?? asOptNum(totals.cacheReadTokens) ?? asOptNum(totals.cache_read) ?? null;
+  const cacheWrite = asOptNum(totals.cache_write_tokens) ?? asOptNum(totals.cacheWriteTokens) ?? asOptNum(totals.cache_write) ?? null;
   const summaryHint = nonEmptyStr(totals.provider ?? totals.providerName ?? totals.model ?? o.provider ?? o.providerName ?? o.model) || undefined;
-  const requests = asOptNum(totals.requests ?? totals.calls ?? totals.count) ?? null;
+  const requests = asOptNum(totals.requests) ?? asOptNum(totals.calls) ?? asOptNum(totals.count) ?? null;
   const totalTokens = resolveOptionalUsageTotalTokens(totals, input, output, cacheRead, cacheWrite, summaryHint);
-  const costUsd = asOptNum(totals.cost_usd ?? totals.costUsd ?? totals.cost) ?? null;
+  const costUsd = asOptNum(totals.cost_usd) ?? asOptNum(totals.costUsd) ?? asOptNum(totals.cost) ?? null;
   const errors = asOptNum(totals.errors) ?? null;
   const hasExplicitTotals =
     Object.keys(totalsObject).length > 0 ||
