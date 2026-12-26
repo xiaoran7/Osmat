@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type {
+  ArbiterWriteCheckResult,
   CollabDispatchMode,
   CollabWriteLease,
   FileChangeLedgerEntry,
@@ -14,6 +15,11 @@ import type {
   WorkspaceDecisionRecord,
   WriteScopeSpec,
 } from '@osmat/protocol';
+import {
+  DEFAULT_PROTECTED_HOTSPOTS,
+  detectDestructiveGitCommand,
+  evaluateWriteScope,
+} from '@osmat/harness';
 import type { SqliteDatabaseLike, SqliteStatementLike } from './product-sqlite-schema.js';
 
 const stmtCacheByDb = new WeakMap<SqliteDatabaseLike, Map<string, SqliteStatementLike>>();
@@ -129,6 +135,7 @@ export const COLLAB_DDL_SQL = `
     workspace_path TEXT NOT NULL,
     slot_id TEXT,
     mode TEXT NOT NULL,
+    is_implicit INTEGER NOT NULL DEFAULT 0,
     agent_label TEXT NOT NULL,
     task_title TEXT NOT NULL,
     intent_summary TEXT NOT NULL,
@@ -248,6 +255,10 @@ export function ensureCollabSchema(db: SqliteDatabaseLike): void {
   };
   ensureLivenessCols('write_leases');
   ensureLivenessCols('resource_locks');
+  const leaseCols = db.prepare('PRAGMA table_info(write_leases)').all();
+  if (!leaseCols.some((col) => String(col.name ?? '') === 'is_implicit')) {
+    db.exec('ALTER TABLE write_leases ADD COLUMN is_implicit INTEGER NOT NULL DEFAULT 0');
+  }
 }
 
 function parseJsonArrayStrings(raw: unknown): string[] {
@@ -285,6 +296,7 @@ export function rowToLease(row: Record<string, unknown>): CollabWriteLease {
     workspacePath: String(row.workspace_path),
     ...(typeof row.slot_id === 'string' && row.slot_id ? { slotId: row.slot_id } : {}),
     mode: String(row.mode) as CollabDispatchMode,
+    ...(Number(row.is_implicit ?? 0) === 1 ? { implicit: true } : {}),
     agentLabel: String(row.agent_label),
     taskTitle: String(row.task_title),
     intentSummary: String(row.intent_summary),
@@ -442,3 +454,163 @@ export function releaseInstanceOwnedRows(
     resourceLocks: Number(lockRes.changes ?? 0),
   };
 }
+
+export function isImplicitOrdinaryLease(lease: Pick<CollabWriteLease, 'mode' | 'implicit'>): boolean {
+  return lease.mode === 'scoped_shared' && lease.implicit === true;
+}
+
+export function matchesNormalizedWorkspace(leaseWorkspacePath: string, targetWorkspacePath: string): boolean {
+  if (!targetWorkspacePath) return true;
+  const leaseNorm = normalizeWorkspacePath(leaseWorkspacePath);
+  return !leaseNorm || leaseNorm === targetWorkspacePath;
+}
+
+export function listExplicitScopedSiblingsOnWorkspace(
+  leases: readonly CollabWriteLease[],
+  excludeRunId: string,
+  targetWorkspacePath: string,
+): CollabWriteLease[] {
+  return leases.filter(
+    (l) =>
+      l.runId !== excludeRunId &&
+      l.mode === 'scoped_shared' &&
+      !isImplicitOrdinaryLease(l) &&
+      matchesNormalizedWorkspace(l.workspacePath, targetWorkspacePath),
+  );
+}
+
+export function listSameTreeSiblingWriters(
+  leases: readonly CollabWriteLease[],
+  excludeRunId: string,
+  targetWorkspacePath: string,
+): CollabWriteLease[] {
+  return leases.filter(
+    (l) =>
+      l.runId !== excludeRunId &&
+      l.mode !== 'readonly' &&
+      matchesNormalizedWorkspace(l.workspacePath, targetWorkspacePath),
+  );
+}
+
+export function buildExplicitClaimOverlapResult(
+  normPath: string,
+  claiming: CollabWriteLease[],
+): ArbiterWriteCheckResult {
+  const holders = claiming.map((c) => `${c.agentLabel}("${c.taskTitle}")`).join(', ');
+  return {
+    allowed: false,
+    code: 'LEASE_SCOPE_OVERLAP',
+    reason: `File "${normPath}" is actively claimed by ${holders}.`,
+    conflictingLeases: claiming,
+    recoveryInstruction:
+      `File "${normPath}" is actively claimed by ${holders}. Wait for the claiming agent to finish or launch your task in an isolated Osmat worktree slot.`,
+  };
+}
+
+export function evaluateLeaseWriteGate(params: {
+  runId: string;
+  normPath: string;
+  lease: CollabWriteLease | null;
+  activeLeases: readonly CollabWriteLease[];
+  targetWorkspacePath: string;
+  caseInsensitive: boolean;
+}): ArbiterWriteCheckResult | null {
+  const { runId, normPath, lease, activeLeases, targetWorkspacePath, caseInsensitive } = params;
+  if (lease) {
+    if (lease.mode === 'readonly') {
+      return {
+        allowed: false,
+        code: 'READONLY_MODE',
+        reason: `Run "${runId}" is locked to readonly mode and cannot modify "${normPath}".`,
+        recoveryInstruction: 'Do not attempt file writes in readonly mode; return findings to the coordinator.',
+      };
+    }
+    if (lease.mode === 'scoped_shared') {
+      const implicit = isImplicitOrdinaryLease(lease);
+      if (implicit) {
+        const claiming = listExplicitScopedSiblingsOnWorkspace(activeLeases, runId, targetWorkspacePath).filter((l) =>
+          evaluateWriteScope(normPath, l.writeScope, [], caseInsensitive).allowed,
+        );
+        if (claiming.length > 0) return buildExplicitClaimOverlapResult(normPath, claiming);
+      }
+      const sameTreeWriters = implicit ? listSameTreeSiblingWriters(activeLeases, runId, targetWorkspacePath) : [];
+      const effectiveScope: WriteScopeSpec = implicit
+        ? { ...lease.writeScope, allowHotspots: sameTreeWriters.length === 0 }
+        : lease.writeScope;
+      const scopeEval = evaluateWriteScope(normPath, effectiveScope, DEFAULT_PROTECTED_HOTSPOTS, caseInsensitive);
+      if (!scopeEval.allowed) {
+        return {
+          allowed: false,
+          code: scopeEval.code,
+          reason: scopeEval.reason,
+          recoveryInstruction:
+            scopeEval.code === 'HOTSPOT_PROTECTED'
+              ? `Protected hotspot "${normPath}" cannot be directly edited by a shared-tree worker. Propose the patch summary to the integrator or switch to an isolated worktree slot.`
+              : `Restrict edits strictly to your assigned writeScope (${lease.writeScope.allowGlobs.join(', ')}).`,
+        };
+      }
+    }
+    return null;
+  }
+
+  const claiming = listExplicitScopedSiblingsOnWorkspace(activeLeases, runId, targetWorkspacePath).filter((l) =>
+    evaluateWriteScope(normPath, l.writeScope, [], caseInsensitive).allowed,
+  );
+  if (claiming.length > 0) return buildExplicitClaimOverlapResult(normPath, claiming);
+  return null;
+}
+
+export function evaluateLeaseShellGate(params: {
+  runId: string;
+  command: string;
+  cwd?: string;
+  lease: CollabWriteLease | null;
+  activeLeases: readonly CollabWriteLease[];
+  targetWorkspacePath: string;
+  caseInsensitive: boolean;
+}): ArbiterWriteCheckResult {
+  const { runId, command, cwd, lease, activeLeases, targetWorkspacePath, caseInsensitive } = params;
+  const sameTreeWriters = listSameTreeSiblingWriters(activeLeases, runId, targetWorkspacePath);
+  const explicitSiblings = listExplicitScopedSiblingsOnWorkspace(activeLeases, runId, targetWorkspacePath);
+  let effectiveMode: CollabDispatchMode | null = lease?.mode ?? null;
+  if (!effectiveMode && sameTreeWriters.length > 0) effectiveMode = 'scoped_shared';
+  if (!effectiveMode) return { allowed: true };
+
+  const implicit = lease ? isImplicitOrdinaryLease(lease) : false;
+  let effectiveScope: WriteScopeSpec | undefined = lease?.writeScope;
+  if (implicit && lease) {
+    effectiveScope = { ...lease.writeScope, allowHotspots: sameTreeWriters.length === 0 };
+  } else if (!lease && explicitSiblings.length > 0) {
+    effectiveScope = { allowGlobs: ['**'], allowHotspots: sameTreeWriters.length === 0 };
+  }
+
+  let matchedClaiming: CollabWriteLease[] | undefined;
+  let matchedOverlapRecovery: string | undefined;
+  const scopeEvaluator =
+    implicit || (!lease && explicitSiblings.length > 0)
+      ? (relPath: string, scope: WriteScopeSpec) => {
+          const claiming = explicitSiblings.filter((l) =>
+            evaluateWriteScope(relPath, l.writeScope, [], caseInsensitive).allowed,
+          );
+          if (claiming.length > 0) {
+            const overlap = buildExplicitClaimOverlapResult(relPath, claiming);
+            matchedClaiming = claiming;
+            matchedOverlapRecovery = overlap.recoveryInstruction;
+            return { allowed: false, code: overlap.code, reason: overlap.reason };
+          }
+          return evaluateWriteScope(relPath, scope, DEFAULT_PROTECTED_HOTSPOTS, caseInsensitive);
+        }
+      : (relPath: string, scope: WriteScopeSpec) =>
+          evaluateWriteScope(relPath, scope, DEFAULT_PROTECTED_HOTSPOTS, caseInsensitive);
+
+  const check = detectDestructiveGitCommand(command, effectiveMode, effectiveScope, cwd, scopeEvaluator);
+  if (!check.blocked) return { allowed: true };
+  return {
+    allowed: false,
+    code: check.code ?? 'DESTRUCTIVE_GIT_BLOCKED',
+    reason: check.reason,
+    recoveryInstruction: matchedOverlapRecovery ?? check.reason,
+    ...(matchedClaiming ? { conflictingLeases: matchedClaiming } : {}),
+  };
+}
+

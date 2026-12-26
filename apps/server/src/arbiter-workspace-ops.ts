@@ -373,6 +373,7 @@ export class ArbiterWorkspaceOps implements WorkspaceOperations {
     const gate = this.opts.arbiter.checkShellCommand({
       runId: this.opts.runId,
       repoKey: this.opts.repoKey,
+      workspacePath: this.rootDir,
       command,
       ...(relCwd ? { cwd: relCwd } : {}),
     });

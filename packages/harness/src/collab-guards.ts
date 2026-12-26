@@ -19,7 +19,7 @@ import type {
   WorkspaceDecisionRecord,
   WriteScopeSpec,
 } from '@osmat/protocol';
-import { detectGitPolicyGuard, detectShellMutationGuard } from './collab-shell-guard.js';
+import { detectGitPolicyGuard, detectShellMutationGuard, type ScopeEvaluator } from './collab-shell-guard.js';
 
 export const DEFAULT_PROTECTED_HOTSPOTS: readonly string[] = [
   'package.json',
@@ -196,6 +196,7 @@ export function detectDestructiveGitCommand(
   mode: CollabDispatchMode,
   writeScope?: WriteScopeSpec,
   cwd?: string,
+  scopeEvaluator: ScopeEvaluator = evaluateWriteScope,
 ): { blocked: boolean; code?: ArbiterConflictCode; matchedRule?: string; reason?: string } {
   const clean = (command ?? '').trim();
   if (!clean) return { blocked: false };
@@ -204,7 +205,7 @@ export function detectDestructiveGitCommand(
   if (gitCheck.blocked) return gitCheck;
 
   if (mode === 'isolated_worktree') return { blocked: false };
-  return detectShellMutationGuard(clean, mode, writeScope, evaluateWriteScope, 0, cwd);
+  return detectShellMutationGuard(clean, mode, writeScope, scopeEvaluator, 0, cwd);
 }
 
 export function formatStaleConflictFeedback(
@@ -289,9 +290,12 @@ export function recommendCollabDispatchMode(params: {
     };
   }
 
+  const explicitSharedWriters = writers.filter(
+    (w) => w.mode === 'scoped_shared' && w.implicit !== true,
+  );
   const overlapping = params.requestedScope
-    ? writers.filter((w) => w.mode === 'scoped_shared' && doWriteScopesOverlap(w.writeScope, params.requestedScope!))
-    : writers.filter((w) => w.mode === 'scoped_shared');
+    ? explicitSharedWriters.filter((w) => doWriteScopesOverlap(w.writeScope, params.requestedScope!))
+    : explicitSharedWriters;
 
   if (
     params.preferredMode === 'scoped_shared' &&

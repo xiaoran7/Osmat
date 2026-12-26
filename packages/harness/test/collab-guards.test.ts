@@ -740,6 +740,30 @@ describe('Multi-Agent Collaboration Guardrails (isomorphic)', () => {
         requestedScope: { allowGlobs: ['packages/harness/src/omo-dag.ts'] },
       }).recommendedMode,
     ).toBe('isolated_worktree');
+
+    const implicitLease: CollabWriteLease = {
+      ...activeLease,
+      leaseId: 'lease_implicit',
+      runId: 'run_implicit',
+      implicit: true,
+      writeScope: { allowGlobs: ['**'] },
+    };
+    expect(
+      recommendCollabDispatchMode({
+        isGitRepo: true,
+        activeWriteLeases: [implicitLease],
+        preferredMode: 'scoped_shared',
+        requestedScope: { allowGlobs: ['src/**'] },
+      }),
+    ).toMatchObject({ recommendedMode: 'scoped_shared', activeWriterCount: 1, conflictingRunIds: [] });
+    expect(
+      recommendCollabDispatchMode({
+        isGitRepo: true,
+        activeWriteLeases: [implicitLease, activeLease],
+        preferredMode: 'scoped_shared',
+        requestedScope: { allowGlobs: ['packages/harness/**'] },
+      }),
+    ).toMatchObject({ recommendedMode: 'isolated_worktree', activeWriterCount: 2, conflictingRunIds: ['run_1'] });
   });
 
   it('parses valid OSC 7501 Program Status Protocol frames and drops malformed ones fail-closed', () => {

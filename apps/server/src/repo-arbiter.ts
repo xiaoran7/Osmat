@@ -19,10 +19,7 @@ import type {
   WriteScopeSpec,
 } from '@osmat/protocol';
 import {
-  DEFAULT_PROTECTED_HOTSPOTS,
-  detectDestructiveGitCommand,
   doWriteScopesOverlap,
-  evaluateWriteScope,
   formatStaleConflictFeedback,
   normalizeCollabGlob,
   normalizeCollabRelPath,
@@ -31,6 +28,10 @@ import { openSqliteWithCorruptRecovery, tryLoadNodeSqlite, type SqliteDatabaseLi
 import {
   defaultIsPidAlive,
   ensureCollabSchema,
+  evaluateLeaseShellGate,
+  evaluateLeaseWriteGate,
+  isImplicitOrdinaryLease,
+  listExplicitScopedSiblingsOnWorkspace,
   normalizeWorkspacePath,
   prepareCachedStatement,
   pruneCollabLiveness,
@@ -64,6 +65,7 @@ export interface AcquireLeaseInput {
   workspacePath: string;
   slotId?: string;
   mode: CollabDispatchMode;
+  implicit?: boolean;
   agentLabel: string;
   taskTitle: string;
   intentSummary?: string;
@@ -234,9 +236,13 @@ export class RepoArbiter {
       };
     }
 
-    if (input.mode === 'scoped_shared' && !input.force) {
-      const siblingShared = this.listActiveLeasesRaw(input.repoKey).filter(
-        (l) => l.runId !== cleanRunId && l.mode === 'scoped_shared',
+    const isImplicit = input.mode === 'scoped_shared' && input.implicit === true;
+    const targetWorkspacePath = normalizeWorkspacePath(input.workspacePath);
+    if (input.mode === 'scoped_shared' && !input.force && !isImplicit) {
+      const siblingShared = listExplicitScopedSiblingsOnWorkspace(
+        this.listActiveLeasesRaw(input.repoKey),
+        cleanRunId,
+        targetWorkspacePath,
       );
       const conflicts = siblingShared.filter((l) => doWriteScopesOverlap(l.writeScope, scope));
       if (conflicts.length > 0) {
@@ -259,10 +265,10 @@ export class RepoArbiter {
 
     this.stmt(`
       INSERT INTO write_leases (
-        run_id, lease_id, session_id, repo_key, workspace_path, slot_id, mode,
+        run_id, lease_id, session_id, repo_key, workspace_path, slot_id, mode, is_implicit,
         agent_label, task_title, intent_summary, write_scope_json, created_at, updated_at, expires_at,
         owner_pid, owner_instance_id, heartbeat_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(run_id) DO UPDATE SET
         lease_id = excluded.lease_id,
         session_id = excluded.session_id,
@@ -270,6 +276,7 @@ export class RepoArbiter {
         workspace_path = excluded.workspace_path,
         slot_id = excluded.slot_id,
         mode = excluded.mode,
+        is_implicit = excluded.is_implicit,
         agent_label = excluded.agent_label,
         task_title = excluded.task_title,
         intent_summary = excluded.intent_summary,
@@ -287,6 +294,7 @@ export class RepoArbiter {
       input.workspacePath,
       cleanSlotId ?? null,
       input.mode,
+      isImplicit ? 1 : 0,
       input.agentLabel.trim() || 'osmat',
       taskTitle,
       intentSummary,
@@ -450,53 +458,21 @@ export class RepoArbiter {
     }
     const lease = this.getLeaseRaw(params.runId);
     const caseInsensitive = process.platform === 'win32';
-
-    if (lease) {
-      if (lease.mode === 'readonly') {
-        return {
-          allowed: false,
-          code: 'READONLY_MODE',
-          reason: `Run "${params.runId}" is locked to readonly mode and cannot modify "${normPath}".`,
-          recoveryInstruction: 'Do not attempt file writes in readonly mode; return findings to the coordinator.',
-        };
-      }
-      if (lease.mode === 'scoped_shared') {
-        const scopeEval = evaluateWriteScope(normPath, lease.writeScope, DEFAULT_PROTECTED_HOTSPOTS, caseInsensitive);
-        if (!scopeEval.allowed) {
-          return {
-            allowed: false,
-            code: scopeEval.code,
-            reason: scopeEval.reason,
-            recoveryInstruction:
-              scopeEval.code === 'HOTSPOT_PROTECTED'
-                ? `Protected hotspot "${normPath}" cannot be directly edited by a shared-tree worker. Propose the patch summary to the integrator or switch to an isolated worktree slot.`
-                : `Restrict edits strictly to your assigned writeScope (${lease.writeScope.allowGlobs.join(', ')}).`,
-          };
-        }
-      }
-    } else {
-      // Unregistered external run: block if an active shared-tree lease on this repo already claims this path
-      const activeShared = this.listActiveLeasesRaw(params.repoKey).filter(
-        (l) => l.runId !== params.runId && l.mode === 'scoped_shared',
-      );
-      const claiming = activeShared.filter((l) =>
-        evaluateWriteScope(normPath, l.writeScope, [], caseInsensitive).allowed,
-      );
-      if (claiming.length > 0) {
-        return {
-          allowed: false,
-          code: 'LEASE_SCOPE_OVERLAP',
-          reason: `File "${normPath}" is actively claimed by ${claiming.map((c) => `${c.agentLabel}("${c.taskTitle}")`).join(', ')}.`,
-          conflictingLeases: claiming,
-          recoveryInstruction: 'Wait for the claiming agent to finish or launch your task in an isolated Osmat worktree slot.',
-        };
-      }
-    }
-
-    // Intent-CAS stale-read detection scoped to the caller's normalized working tree
     const targetWorkspacePath = normalizeWorkspacePath(
       params.workspacePath?.trim() ? params.workspacePath : lease?.workspacePath,
     );
+    const activeLeases = !lease || isImplicitOrdinaryLease(lease) ? this.listActiveLeasesRaw(params.repoKey) : [];
+    const writeGate = evaluateLeaseWriteGate({
+      runId: params.runId,
+      normPath,
+      lease,
+      activeLeases,
+      targetWorkspacePath,
+      caseInsensitive,
+    });
+    if (writeGate) return writeGate;
+
+    // Intent-CAS stale-read detection scoped to the caller's normalized working tree
     const callerSessionId = params.sessionId?.trim() || lease?.sessionId?.trim() || '';
     const effectiveDiskHash = params.fileExists === false ? 'DELETED' : params.currentDiskHash;
     if (effectiveDiskHash) {
@@ -619,26 +595,27 @@ export class RepoArbiter {
     };
   }
 
-  checkShellCommand(params: { runId: string; repoKey: string; command: string; cwd?: string }): ArbiterWriteCheckResult {
+  checkShellCommand(params: {
+    runId: string;
+    repoKey: string;
+    command: string;
+    cwd?: string;
+    workspacePath?: string;
+  }): ArbiterWriteCheckResult {
     const lease = this.getLease(params.runId);
-    let effectiveMode: CollabDispatchMode | null = lease?.mode ?? null;
-    if (!effectiveMode) {
-      const siblingWriters = this.listActiveLeasesRaw(params.repoKey).filter(
-        (l) => l.runId !== params.runId && l.mode !== 'readonly',
-      );
-      if (siblingWriters.length > 0) effectiveMode = 'scoped_shared';
-    }
-    if (!effectiveMode) return { allowed: true };
-
-    // Only enforce shared-tree git guards when either readonly, isolated_worktree, or active concurrency/explicit scope
-    const check = detectDestructiveGitCommand(params.command, effectiveMode, lease?.writeScope, params.cwd);
-    if (!check.blocked) return { allowed: true };
-    return {
-      allowed: false,
-      code: check.code ?? 'DESTRUCTIVE_GIT_BLOCKED',
-      reason: check.reason,
-      recoveryInstruction: check.reason,
-    };
+    const targetWorkspacePath = normalizeWorkspacePath(
+      params.workspacePath?.trim() ? params.workspacePath : lease?.workspacePath,
+    );
+    const activeLeases = !lease || isImplicitOrdinaryLease(lease) ? this.listActiveLeasesRaw(params.repoKey) : [];
+    return evaluateLeaseShellGate({
+      runId: params.runId,
+      command: params.command,
+      cwd: params.cwd,
+      lease,
+      activeLeases,
+      targetWorkspacePath,
+      caseInsensitive: process.platform === 'win32',
+    });
   }
 
   addDecision(params: {

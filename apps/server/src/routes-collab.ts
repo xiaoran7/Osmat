@@ -262,6 +262,7 @@ export class CollabRuntime {
       mode === 'isolated_worktree' ||
       input.collabMode === 'scoped_shared' ||
       hasExplicitScope;
+    const isImplicitOrdinary = mode === 'scoped_shared' && !restricted;
     const effectiveScope: WriteScopeSpec =
       mode === 'readonly'
         ? { allowGlobs: [] }
@@ -269,7 +270,7 @@ export class CollabRuntime {
           ? { allowGlobs: ['**'], allowHotspots: true }
           : hasExplicitScope
             ? input.writeScope!
-            : { allowGlobs: ['**'], allowHotspots: activeLeases.length === 0 };
+            : { allowGlobs: ['**'] };
 
     const leaseOutcome = this.arbiter.acquireLease({
       runId: input.runId,
@@ -278,13 +279,14 @@ export class CollabRuntime {
       workspacePath: effectiveRoot,
       slotId: matchedSlot?.slotId,
       mode,
+      implicit: isImplicitOrdinary,
       agentLabel: input.agentLabel,
       taskTitle: input.taskTitle,
       intentSummary: input.intentSummary ?? input.taskTitle,
       writeScope: effectiveScope,
       // Only enforce hard overlap rejection on lease acquisition when caller explicitly declared collabMode/writeScope;
       // otherwise allow run to proceed under Intent-CAS + destructive git protection so normal chats never brick unexpectedly.
-      force: !(input.collabMode === 'scoped_shared' || hasExplicitScope),
+      force: isImplicitOrdinary,
       ownerInstanceId: this.arbiter.ownerInstanceId,
     });
 
@@ -663,7 +665,13 @@ export async function handleCollabRoute(
     }
     const id = resolveCanonicalRepoIdentity(authWs);
     const cwd = typeof body.cwd === 'string' ? body.cwd : undefined;
-    const result = runtime.arbiter.checkShellCommand({ runId, repoKey: id.repoKey, command, ...(cwd ? { cwd } : {}) });
+    const result = runtime.arbiter.checkShellCommand({
+      runId,
+      repoKey: id.repoKey,
+      workspacePath: authWs,
+      command,
+      ...(cwd ? { cwd } : {}),
+    });
     sendJson(res, result.allowed ? 200 : 409, { ok: result.allowed, ...result });
     return true;
   }

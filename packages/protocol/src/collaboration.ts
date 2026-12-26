@@ -23,6 +23,8 @@ export interface CollabWriteLease {
   workspacePath: string;
   slotId?: string;
   mode: CollabDispatchMode;
+  /** True when created automatically for an ordinary chat without explicit collabMode/writeScope/slotId. */
+  implicit?: boolean;
   agentLabel: string;
   taskTitle: string;
   intentSummary: string;

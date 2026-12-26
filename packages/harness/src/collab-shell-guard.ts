@@ -44,7 +44,7 @@ export interface ShellGuardResult {
 export type ScopeEvaluator = (
   relPath: string,
   scope: WriteScopeSpec,
-) => { allowed: boolean; code?: 'OUT_OF_SCOPE' | 'HOTSPOT_PROTECTED'; reason?: string };
+) => { allowed: boolean; code?: ArbiterConflictCode; reason?: string };
 
 const MAX_NESTED_DEPTH = 3;
 const NO_MUTATION: MutationExtraction = { mutating: false, rule: '', targets: [] };
