@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复弱网断连触发 HTTP 410 `replay_gap` 后流处理器残留陈旧工具运行态与已落盘增量文本的问题（`apps/web/src/state/productRunStreamProcessor.ts`、`apps/web/src/state/productRunDisconnectReconciler.ts`、`apps/web/src/state/productRunActions.ts`）：在 `createRunStreamEventProcessor` 新增 `reconcileCanonicalSnapshot(canonical)`，于 `resyncSessionSnapshotOnReplayGap` 拉取权威快照后原位取消待执行 RAF、清空瞬态 `accText`/`accThinking`/`accToolSummaries` 与增量快照、按 `canonical.entries` 重建 `liveEntries`/`knownEntryIds` 并推进 `assistantSegmentSeq`，同步将快照中已落盘终态的工具在 `streamingRun.activeTools` 收口（保留仍在运行的工具）并对齐 `canonical.todos`，在 `sendPrompt` 与 `reattachActiveSessionRun` 两处 `onReplayGap` 回调统一接入，补充回归测试 `apps/web/test/replay-gap-snapshot-reconcile.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

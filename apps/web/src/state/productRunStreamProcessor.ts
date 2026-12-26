@@ -444,8 +444,66 @@ export function createRunStreamEventProcessor(
     }
   };
 
+  const reconcileCanonicalSnapshot = (canonical: PersistentChatSession) => {
+    if (ctx.myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(ctx.sid)) return;
+    if (deltaRafId !== null) { window.cancelAnimationFrame(deltaRafId); deltaRafId = null; }
+    dirtyDelta = false;
+    accText = '';
+    accThinking = '';
+    accToolSummaries = {};
+    setStreamingDeltaSnapshot(buildDeltaSnapshot());
+
+    liveEntries.splice(0, liveEntries.length, ...canonical.entries);
+    liveEntriesRef.current = liveEntries;
+    knownEntryIds.clear();
+    const segmentPrefix = `${effectiveRunId}_assistant_t`;
+    const settledTools = new Map<string, { status: 'completed' | 'failed' | 'blocked'; summary?: string }>();
+    for (const entry of canonical.entries) {
+      knownEntryIds.add(entry.id);
+      if (entry.id.startsWith(segmentPrefix)) {
+        const suffix = entry.id.slice(segmentPrefix.length);
+        if (/^\d+$/.test(suffix)) {
+          const seq = Number(suffix);
+          if (Number.isSafeInteger(seq) && seq > assistantSegmentSeq) assistantSegmentSeq = seq;
+        }
+      }
+      if (entry.kind === 'tool_result' && entry.toolCallId) {
+        const status = entry.toolStatus && entry.toolStatus !== 'running'
+          ? entry.toolStatus
+          : entry.isError ? 'failed' : 'completed';
+        settledTools.set(entry.toolCallId, {
+          status,
+          ...(typeof entry.content === 'string' ? { summary: entry.content.slice(0, 120) } : {}),
+        });
+      } else if (entry.kind === 'tool_call' && entry.toolStatus && entry.toolStatus !== 'running') {
+        const callId = entry.toolCallId || entry.id;
+        if (callId && !settledTools.has(callId)) {
+          settledTools.set(callId, { status: entry.toolStatus });
+        }
+      }
+    }
+
+    accTodos = canonical.todos;
+    updateRun((p) => ({
+      ...p,
+      thinkingText: '',
+      assistantText: '',
+      activeTools: p.activeTools.map((t) => {
+        const settled = settledTools.get(t.id);
+        if (!settled) return t;
+        return {
+          ...t,
+          status: settled.status,
+          ...(settled.summary !== undefined ? { summary: settled.summary } : {}),
+        };
+      }),
+      todos: canonical.todos,
+    }));
+  };
+
   return {
     handleEvent,
+    reconcileCanonicalSnapshot,
     cancelPendingDelta: () => {
       if (deltaRafId !== null) { window.cancelAnimationFrame(deltaRafId); deltaRafId = null; }
       dirtyDelta = false;

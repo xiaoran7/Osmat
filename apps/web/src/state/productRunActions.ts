@@ -415,6 +415,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         onReplayGap: () => resyncSessionSnapshotOnReplayGap({
           connectionMode, sessionId: sid, myEpoch, runEpochRef, deletedSessionIdsRef,
           signal: abortCtrl.signal, setSessions, cancelPendingDelta: processor.cancelPendingDelta,
+          reconcileSnapshot: processor.reconcileCanonicalSnapshot,
         }),
         onEvent: event => {
           if (myEpoch !== runEpochRef.current) return;
@@ -584,6 +585,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         onReplayGap: () => resyncSessionSnapshotOnReplayGap({
           connectionMode, sessionId: cleanId, myEpoch, runEpochRef, deletedSessionIdsRef,
           signal: abortCtrl.signal, setSessions, cancelPendingDelta: processor.cancelPendingDelta,
+          reconcileSnapshot: processor.reconcileCanonicalSnapshot,
         }),
         onEvent: (ev) => {
           if (ev.type === 'run_done' || ev.type === 'run_error') sawTerminal = true;

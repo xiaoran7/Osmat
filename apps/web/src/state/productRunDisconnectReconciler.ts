@@ -139,21 +139,25 @@ export async function resyncSessionSnapshotOnReplayGap(params: {
   signal: AbortSignal;
   setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
   cancelPendingDelta: () => void;
+  reconcileSnapshot?: (canonical: PersistentChatSession) => void;
 }): Promise<void> {
   const {
     connectionMode, sessionId, myEpoch, runEpochRef,
-    deletedSessionIdsRef, signal, setSessions, cancelPendingDelta,
+    deletedSessionIdsRef, signal, setSessions, cancelPendingDelta, reconcileSnapshot,
   } = params;
   if (myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(sessionId) || signal.aborted) return;
   cancelPendingDelta();
   const canonical = await fetchProductSession(sessionId, signal);
   if (myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(sessionId) || signal.aborted) return;
-  if (canonical && canonical.entries.length > 0) {
-    if (connectionMode === 'android-standalone') syncAndroidSessionOverlay(canonical);
-    setSessions((prev) => sortSessionsList(
-      prev.some((s) => s.sessionId === sessionId)
-        ? prev.map((s) => (s.sessionId === sessionId ? canonical : s))
-        : [canonical, ...prev],
-    ));
+  if (canonical) {
+    if (canonical.entries.length > 0) {
+      if (connectionMode === 'android-standalone') syncAndroidSessionOverlay(canonical);
+      setSessions((prev) => sortSessionsList(
+        prev.some((s) => s.sessionId === sessionId)
+          ? prev.map((s) => (s.sessionId === sessionId ? canonical : s))
+          : [canonical, ...prev],
+      ));
+    }
+    reconcileSnapshot?.(canonical);
   }
 }
