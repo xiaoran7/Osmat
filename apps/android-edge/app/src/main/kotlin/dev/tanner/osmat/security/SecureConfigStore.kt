@@ -478,6 +478,10 @@ class SecureConfigStore private constructor(
         sessionEpochs.current(sessionId)
     }
 
+    internal fun bumpSessionEpoch(sessionId: String): Long = synchronized(sessionIoLock) {
+        sessionEpochs.bump(sessionId)
+    }
+
     fun appendSessionTurn(sessionId: String, modelId: String, userText: String, assistantText: String): StoredSessionRecord {
         val now = System.currentTimeMillis()
         return (appendStructuredMessages(

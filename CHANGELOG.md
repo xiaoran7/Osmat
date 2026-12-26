@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 端同会话新请求覆盖活跃运行（run supersession）时未递增会话代次，导致慢取消旧运行在 `finally` 刷盘残留过期消息/待办或迟到 `truncateSessionWithEpoch` 误中止新运行的问题（`SecureConfigStore.kt`、`AndroidRunRegistry.kt`、`LoopbackSessionAndRunRoutes.kt`）：在 `SecureConfigStore` 的 `sessionIoLock` 下暴露 `bumpSessionEpoch`，在 `AndroidRunRegistry.startDetachedRun` 注册新运行持锁期间通过 `resolveSessionEpoch` 原子递增并捕获替代运行的 `sessionEpoch`（维持单向锁序，未覆盖旧运行及独立 `POST /v1/runs/:id/abort` 不递增代次，且保留 1500 ms `priorJobs` 等待期间外部删除/截断对新运行的围栏保护），新增回归单测 `AndroidRunSupersessionFencingTest.kt`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
