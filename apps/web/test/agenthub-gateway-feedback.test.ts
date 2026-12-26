@@ -12,7 +12,13 @@ import { formatAgentHubBannerError } from '../src/lib/agenthubWorkspaceFormat';
 import {
   parseSnapshotGateway,
   resolveGatewaySnapshotFeedback,
+  type GatewayCursorRegressionState,
 } from '../src/state/agentHubGatewayFeedback';
+import {
+  interventionKey,
+  reconcileSnapshotInterventions,
+  type GlobalRemoteApproval,
+} from '../src/state/agentHubInterventions';
 import { readSessionSnapshots } from '../src/state/agentHubSnapshot';
 import * as productApiClient from '../src/state/productApiClient';
 import {
@@ -256,6 +262,307 @@ describe('AgentHub structured cloud error metadata & gateway feedback', () => {
       nextSnapshotCursor: 12,
       cacheCursor: 12,
     });
+  });
+
+  it('resets cursors immediately after SSE resync or gateway outage when a restarted gateway emits a lower cursor', () => {
+    // Post-resync restart: cursor drops from 500 to 10
+    const resyncRegression: GatewayCursorRegressionState = { armed: true, regressedWatermark: null };
+    const postResync = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: 500,
+      incomingCursor: 10,
+      regression: resyncRegression,
+    });
+    expect(postResync).toEqual({
+      pending: false,
+      offline: false,
+      authError: false,
+      nextBackoffAttempt: 0,
+      nextError: '',
+      nextGlobalCursor: 10,
+      nextSnapshotCursor: 10,
+      cacheCursor: 10,
+      cursorReset: true,
+    });
+    expect(resyncRegression).toEqual({ armed: false, regressedWatermark: null });
+
+    // Post-outage restart: unavailable arms detection, then healthy snapshot lowers cursor
+    const outageRegression: GatewayCursorRegressionState = { armed: false, regressedWatermark: null };
+    const offlineFeedback = resolveGatewaySnapshotFeedback({
+      gateway: { state: 'unavailable', status: 503 },
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: 500,
+      incomingCursor: 0,
+      regression: outageRegression,
+    });
+    expect(offlineFeedback.cursorReset).toBeUndefined();
+    expect(offlineFeedback.nextGlobalCursor).toBe(500);
+    expect(outageRegression.armed).toBe(true);
+
+    // Pending and partial snapshots never trigger a reset or disarm pending recovery
+    const pendingFeedback = resolveGatewaySnapshotFeedback({
+      gateway: { state: 'pending' },
+      currentBackoffAttempt: 1,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: 500,
+      incomingCursor: 0,
+      regression: outageRegression,
+    });
+    expect(pendingFeedback.cursorReset).toBeUndefined();
+    expect(outageRegression.armed).toBe(true);
+
+    const partialFeedback = resolveGatewaySnapshotFeedback({
+      gateway: { state: 'partial' },
+      currentBackoffAttempt: 1,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: 500,
+      incomingCursor: 10,
+      regression: outageRegression,
+    });
+    expect(partialFeedback.cursorReset).toBeUndefined();
+    expect(outageRegression.armed).toBe(true);
+
+    const recovered = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 1,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: 500,
+      incomingCursor: 10,
+      regression: outageRegression,
+    });
+    expect(recovered.cursorReset).toBe(true);
+    expect(recovered.nextGlobalCursor).toBe(10);
+    expect(recovered.nextSnapshotCursor).toBe(10);
+    expect(recovered.cacheCursor).toBe(10);
+
+    // End-to-end store contract: lowering globalCursor before computing snapshotStale
+    // clears stale approvals and allows subsequent live SSE frames (cursor 11 > floor 10).
+    let globalCursor = 500;
+    let snapshotCursor = 500;
+    const staleKey = interventionKey(remoteRunner.id, remoteSession.hubSessionId, 'app-stale');
+    const prevApprovals: Record<string, GlobalRemoteApproval> = {
+      [staleKey]: {
+        approvalId: 'app-stale',
+        runnerId: remoteRunner.id,
+        hubSessionId: remoteSession.hubSessionId,
+        turnId: 'turn-old',
+        hostGeneration: remoteRunner.hostGeneration,
+        toolName: 'exec',
+        summary: 'Old approval before restart',
+      },
+    };
+    const e2eRegression: GatewayCursorRegressionState = { armed: true, regressedWatermark: null };
+    const snapCursor = 10;
+    const snapFeedback = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: globalCursor,
+      currentSnapshotCursor: snapshotCursor,
+      incomingCursor: snapCursor,
+      regression: e2eRegression,
+    });
+    if (snapFeedback.cursorReset) globalCursor = snapFeedback.nextGlobalCursor;
+    const snapOpts = { snapshotStale: snapCursor < globalCursor, gatewayPartial: false };
+    expect(snapOpts.snapshotStale).toBe(false);
+    const authoritativeRunner = { ...remoteRunner, hasFullDiscovery: true, pendingApprovals: [] };
+    const nextApprovals = reconcileSnapshotInterventions(
+      prevApprovals,
+      [authoritativeRunner],
+      [authoritativeRunner],
+      [authoritativeRunner],
+      snapOpts,
+      (r) => (r.pendingApprovals ?? []).map((app) => [interventionKey(r.id, app.hubSessionId, app.approvalId), { ...app, runnerId: r.id }]),
+    );
+    expect(nextApprovals).toEqual({});
+    globalCursor = snapFeedback.nextGlobalCursor;
+    snapshotCursor = snapFeedback.nextSnapshotCursor;
+    const liveSseFrameCursor = 11;
+    expect(liveSseFrameCursor > snapshotCursor).toBe(true);
+  });
+
+  it('resets cursors on the second consecutive regressive snapshot without resync, including cold reload (snapshotCursor=0) and zero-cursor restart', () => {
+    // Silent restart without outage or resync
+    const silentRegression: GatewayCursorRegressionState = { armed: false, regressedWatermark: null };
+    const first = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: 500,
+      incomingCursor: 10,
+      regression: silentRegression,
+    });
+    expect(first.cursorReset).toBeUndefined();
+    expect(first.nextGlobalCursor).toBe(500);
+    expect(first.nextSnapshotCursor).toBe(500);
+    expect(silentRegression.regressedWatermark).toBe(500);
+
+    const second = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: first.nextGlobalCursor,
+      currentSnapshotCursor: first.nextSnapshotCursor,
+      incomingCursor: 12,
+      regression: silentRegression,
+    });
+    expect(second.cursorReset).toBe(true);
+    expect(second.nextGlobalCursor).toBe(12);
+    expect(second.nextSnapshotCursor).toBe(12);
+    expect(second.cacheCursor).toBe(12);
+    expect(silentRegression).toEqual({ armed: false, regressedWatermark: null });
+
+    // Cold reload within 30s cache TTL starts with snapshotCursor=0 and recovers on 2nd regressive snapshot
+    const coldRegression: GatewayCursorRegressionState = { armed: true, regressedWatermark: null };
+    const coldFirst = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: 0,
+      incomingCursor: 10,
+      regression: coldRegression,
+    });
+    expect(coldFirst.cursorReset).toBeUndefined();
+    expect(coldFirst.nextGlobalCursor).toBe(500);
+    expect(coldFirst.nextSnapshotCursor).toBe(10);
+    expect(coldRegression.regressedWatermark).toBe(500);
+
+    const coldSecond = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: coldFirst.nextGlobalCursor,
+      currentSnapshotCursor: coldFirst.nextSnapshotCursor,
+      incomingCursor: 10,
+      regression: coldRegression,
+    });
+    expect(coldSecond.cursorReset).toBe(true);
+    expect(coldSecond.nextGlobalCursor).toBe(10);
+    expect(coldSecond.nextSnapshotCursor).toBe(10);
+    expect(coldSecond.cacheCursor).toBe(10);
+
+    // Zero-cursor restart (fresh gateway with no events yet)
+    const zeroArmed: GatewayCursorRegressionState = { armed: true, regressedWatermark: null };
+    const zeroReset = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: 500,
+      incomingCursor: 0,
+      regression: zeroArmed,
+    });
+    expect(zeroReset.cursorReset).toBe(true);
+    expect(zeroReset.nextGlobalCursor).toBe(0);
+    expect(zeroReset.nextSnapshotCursor).toBe(0);
+    expect(zeroReset.cacheCursor).toBe(0);
+  });
+
+  it('retains monotonic cursors for a single stale snapshot and during continuous SSE bursts', () => {
+    // Single stale snapshot followed by normal healthy snapshot
+    const staleRegression: GatewayCursorRegressionState = { armed: false, regressedWatermark: null };
+    const staleSnap = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: 500,
+      incomingCursor: 480,
+      regression: staleRegression,
+    });
+    expect(staleSnap.cursorReset).toBeUndefined();
+    expect(staleSnap.nextGlobalCursor).toBe(500);
+    expect(staleSnap.nextSnapshotCursor).toBe(500);
+
+    const normalSnap = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: 500,
+      incomingCursor: 505,
+      regression: staleRegression,
+    });
+    expect(normalSnap.cursorReset).toBeUndefined();
+    expect(normalSnap.nextGlobalCursor).toBe(505);
+    expect(normalSnap.nextSnapshotCursor).toBe(505);
+    expect(staleRegression).toEqual({ armed: false, regressedWatermark: null });
+
+    // Steady-state SSE burst: incomingCursor >= currentSnapshotCursor never resets even if armed
+    const burstRegression: GatewayCursorRegressionState = { armed: true, regressedWatermark: null };
+    const burstSnap = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 150,
+      currentSnapshotCursor: 80,
+      incomingCursor: 100,
+      regression: burstRegression,
+    });
+    expect(burstSnap.cursorReset).toBeUndefined();
+    expect(burstSnap.nextGlobalCursor).toBe(150);
+    expect(burstSnap.nextSnapshotCursor).toBe(100);
+    expect(burstRegression).toEqual({ armed: false, regressedWatermark: null });
+
+    // SSE advances globalCursor above regressedWatermark between snapshots -> clears regression without reset
+    const advancingRegression: GatewayCursorRegressionState = { armed: false, regressedWatermark: null };
+    const firstLag = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: 0,
+      incomingCursor: 490,
+      regression: advancingRegression,
+    });
+    expect(firstLag.cursorReset).toBeUndefined();
+    expect(advancingRegression.regressedWatermark).toBe(500);
+
+    // Live SSE frame advances globalCursor from 500 -> 505 before the next snapshot arrives
+    const secondLag = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 505,
+      currentSnapshotCursor: firstLag.nextSnapshotCursor,
+      incomingCursor: 495,
+      regression: advancingRegression,
+    });
+    expect(secondLag.cursorReset).toBeUndefined();
+    expect(secondLag.nextGlobalCursor).toBe(505);
+    expect(secondLag.nextSnapshotCursor).toBe(495);
+    expect(advancingRegression).toEqual({ armed: false, regressedWatermark: null });
+
+    // Out-of-order snapshot 350 followed by normally advancing snapshot 450 (still behind SSE global=500)
+    // must cancel the regression candidate instead of misclassifying as a gateway restart.
+    const advancingAfterStale: GatewayCursorRegressionState = { armed: false, regressedWatermark: null };
+    const stale350 = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: 400,
+      incomingCursor: 350,
+      regression: advancingAfterStale,
+    });
+    expect(stale350.cursorReset).toBeUndefined();
+    expect(stale350.nextGlobalCursor).toBe(500);
+    expect(stale350.nextSnapshotCursor).toBe(400);
+    expect(advancingAfterStale.regressedWatermark).toBe(500);
+    expect(advancingAfterStale.regressedSnapshotWatermark).toBe(400);
+
+    const advancing450 = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: stale350.nextSnapshotCursor,
+      incomingCursor: 450,
+      regression: advancingAfterStale,
+    });
+    expect(advancing450.cursorReset).toBeUndefined();
+    expect(advancing450.nextGlobalCursor).toBe(500);
+    expect(advancing450.nextSnapshotCursor).toBe(450);
+    expect(advancing450.cacheCursor).toBe(500);
+    expect(advancingAfterStale).toEqual({ armed: false, regressedWatermark: null });
+
+    // Equal-to-watermark second snapshot (350 -> 400 with global=500, snapshot=400) also cancels candidate
+    const equalAfterStale: GatewayCursorRegressionState = { armed: false, regressedWatermark: null };
+    resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: 400,
+      incomingCursor: 350,
+      regression: equalAfterStale,
+    });
+    const recovered400 = resolveGatewaySnapshotFeedback({
+      currentBackoffAttempt: 0,
+      currentGlobalCursor: 500,
+      currentSnapshotCursor: 400,
+      incomingCursor: 400,
+      regression: equalAfterStale,
+    });
+    expect(recovered400.cursorReset).toBeUndefined();
+    expect(recovered400.nextGlobalCursor).toBe(500);
+    expect(recovered400.nextSnapshotCursor).toBe(400);
+    expect(equalAfterStale).toEqual({ armed: false, regressedWatermark: null });
   });
 
   it('wires resolveGatewaySnapshotFeedback into useAgentHubStore.ts', () => {

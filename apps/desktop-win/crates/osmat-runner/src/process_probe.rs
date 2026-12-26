@@ -2,7 +2,9 @@
 // Osmat Native Runner Core — Pure Win32 Process Probe, Live Loopback /api/status & Legacy Autostart Hygiene
 // Zero shell/PowerShell child processes; safe verified legacy runner termination & reversible startup backup.
 
-use crate::config::{read_candidate_local_web_tokens, redact_diagnostic_endpoint_url};
+use crate::config::{
+    read_candidate_local_web_tokens, redact_diagnostic_endpoint_url, strip_utf8_bom,
+};
 use serde::Serialize;
 use std::env;
 use std::fs;
@@ -204,8 +206,8 @@ pub fn probe_runner_http_api_status(
     let _ = stream.set_write_timeout(Some(timeout));
 
     let auth_header = local_web_token
-        .map(str::trim)
-        .filter(|t| !t.is_empty() && !t.contains('\r') && !t.contains('\n'))
+        .map(|raw| strip_utf8_bom(raw).trim())
+        .filter(|t| !t.is_empty() && t.is_ascii() && !t.bytes().any(|b| b.is_ascii_control()))
         .map(|t| format!("Authorization: Bearer {t}\r\n"))
         .unwrap_or_default();
     let req = format!(

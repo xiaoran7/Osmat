@@ -72,6 +72,8 @@ vi.mock('react', () => ({
 import {
   OSMAT_OPEN_REMOTE_SESSION_MESSAGE,
   buildRemoteDeepLinkTargetSearch,
+  claimWebPushDeepLinkConsumer,
+  isWebPushDeepLinkConsumerActive,
   syncRemoteDeepLinkTargetToWindow,
 } from '../src/lib/remoteDeepLink';
 import { PlatformGatewayShell } from '../src/components/PlatformGatewayShell';
@@ -107,6 +109,22 @@ function loadServiceWorker(origin = 'https://gateway.osmat.example') {
   };
   vm.runInNewContext(source, { self: selfObj, URL, URLSearchParams });
   return { listeners, showNotification, matchAll, openWindow };
+}
+
+async function dispatchPush(
+  sw: ReturnType<typeof loadServiceWorker>,
+  payload: Record<string, unknown>,
+) {
+  const pushHandler = sw.listeners.get('push')?.[0];
+  expect(pushHandler).toBeDefined();
+  let pending: Promise<unknown> | undefined;
+  pushHandler!({
+    data: { json: () => payload },
+    waitUntil: (promise: Promise<unknown>) => {
+      pending = promise;
+    },
+  });
+  await pending;
 }
 
 async function dispatchNotificationClick(
@@ -284,6 +302,61 @@ describe('sw.js workbench-first notificationclick routing', () => {
     expect(sw.openWindow).toHaveBeenLastCalledWith('/?runner=r3&session=s3');
     expect(sw.openWindow).toHaveBeenCalledTimes(3);
   });
+
+  it('merges runner and session onto non-root, parameterized, and hashed same-origin URLs while rejecting cross-origin URLs', async () => {
+    const sw = loadServiceWorker('https://gateway.osmat.example');
+
+    const cases = [
+      {
+        payload: { url: '/?lang=en', runnerId: 'r1', sessionId: 's1' },
+        expectedUrl: '/?lang=en&runner=r1&session=s1',
+      },
+      {
+        payload: { url: '/chat', runnerId: 'r1', sessionId: 's1' },
+        expectedUrl: '/chat?runner=r1&session=s1',
+      },
+      {
+        payload: { url: '/index.html#pane', runnerId: 'r1', sessionId: 's1' },
+        expectedUrl: '/index.html?runner=r1&session=s1#pane',
+      },
+      {
+        payload: { url: '/chat?lang=en#pane', sessionId: 's2' },
+        expectedUrl: '/chat?lang=en&session=s2#pane',
+      },
+      {
+        payload: { url: 'https://evil.example/phish?x=1', runnerId: 'r1', sessionId: 's1' },
+        expectedUrl: '/?runner=r1&session=s1',
+      },
+    ];
+
+    for (const { payload, expectedUrl } of cases) {
+      await dispatchPush(sw, payload);
+      const lastNotificationOpts = sw.showNotification.mock.calls.at(-1)?.[1] as { data?: { url?: string } };
+      expect(lastNotificationOpts?.data?.url).toBe(expectedUrl);
+
+      // Cold click opens merged URL
+      sw.matchAll.mockResolvedValueOnce([]);
+      await dispatchNotificationClick(sw, payload);
+      expect(sw.openWindow).toHaveBeenLastCalledWith(expectedUrl);
+
+      // Auth sub-route navigates to merged URL
+      const navigatedFocus = vi.fn(async () => undefined);
+      const authNavigate = vi.fn(async () => ({ focus: navigatedFocus }));
+      sw.matchAll.mockResolvedValueOnce([
+        {
+          url: 'https://gateway.osmat.example/verify-email?token=abc',
+          focused: true,
+          visibilityState: 'visible',
+          navigate: authNavigate,
+          postMessage: vi.fn(),
+          focus: vi.fn(),
+        },
+      ]);
+      await dispatchNotificationClick(sw, payload);
+      expect(authNavigate).toHaveBeenCalledWith(expectedUrl);
+      expect(navigatedFocus).toHaveBeenCalledTimes(1);
+    }
+  });
 });
 
 describe('remoteDeepLink target URL sync helpers', () => {
@@ -389,7 +462,7 @@ describe('PlatformGatewayShell pre-auth service worker message listener', () => 
     return { render, result: render() };
   }
 
-  it('syncs pre-auth messages during BootSkeleton and AccountGateView and cleans up after sign-in', async () => {
+  it('syncs messages across BootSkeleton, AccountGateView, and authenticated Suspense until consumer claims ownership, and resumes after sign-out', async () => {
     vi.stubEnv('VITE_OSMAT_PLATFORM_MODE', 'gateway');
     const env = setupBrowserEnv({ pathname: '/', search: '?theme=dark', hash: '#top' });
 
@@ -451,7 +524,8 @@ describe('PlatformGatewayShell pre-auth service worker message listener', () => 
     }
     expect(env.location.search).toBe('?theme=dark&session=s2');
 
-    // 3. Sign in completes (account becomes truthy): pre-auth listener is removed
+    // 3. Sign in completes (account becomes truthy) while LazyApp is still loading under Suspense:
+    //    pre-app listener stays active and syncs warm clicks into window.location.search.
     const signedInAccount = {
       user: { user_id: 'u1', email: 'tanner@example.com', display_name: 'Tanner', role: 'admin', status: 'active' },
       workspace: { workspace_owner_id: 'w1', name: 'Main' },
@@ -461,6 +535,55 @@ describe('PlatformGatewayShell pre-auth service worker message listener', () => 
     harness.states[accountStateIdx] = signedInAccount;
     harness.rerender();
 
+    expect(env.swListeners.size).toBe(1);
+    for (const fn of env.swListeners) {
+      fn({
+        data: {
+          type: OSMAT_OPEN_REMOTE_SESSION_MESSAGE,
+          runnerId: 'r3',
+          sessionId: 's3',
+        },
+      } as MessageEvent);
+    }
+    expect(env.location.search).toBe('?theme=dark&session=s3&runner=r3');
+
+    // 4. LazyApp mounts and useWebPushDeepLink claims ownership: shell listener yields immediately
+    const releaseConsumer = claimWebPushDeepLinkConsumer();
+    try {
+      expect(isWebPushDeepLinkConsumerActive()).toBe(true);
+      env.replaceState.mockClear();
+      for (const fn of env.swListeners) {
+        fn({
+          data: {
+            type: OSMAT_OPEN_REMOTE_SESSION_MESSAGE,
+            runnerId: 'r-ignored',
+            sessionId: 's-ignored',
+          },
+        } as MessageEvent);
+      }
+      expect(env.replaceState).not.toHaveBeenCalled();
+      expect(env.location.search).toBe('?theme=dark&session=s3&runner=r3');
+    } finally {
+      releaseConsumer();
+    }
+
+    // 5. Sign out unmounts LazyApp and releases ownership: shell listener resumes syncing
+    expect(isWebPushDeepLinkConsumerActive()).toBe(false);
+    harness.states[accountStateIdx] = null;
+    harness.rerender();
+    for (const fn of env.swListeners) {
+      fn({
+        data: {
+          type: OSMAT_OPEN_REMOTE_SESSION_MESSAGE,
+          runnerId: 'r4',
+          sessionId: 's4',
+        },
+      } as MessageEvent);
+    }
+    expect(env.location.search).toBe('?theme=dark&session=s4&runner=r4');
+
+    // 6. Shell unmount removes listener
+    resetHarness();
     expect(env.swListeners.size).toBe(0);
     expect(env.removeEventListener).toHaveBeenCalledWith('message', expect.any(Function));
   });

@@ -501,4 +501,122 @@ class DovetGatewayClientTest {
         assertEquals("https://relay-c.example.com", client.getConfig().effectiveServerUrl())
         assertEquals("", client.getConfig().authCode)
     }
+
+    @Test
+    fun `downloadFileBytes rejects over-32MiB declared and chunked responses with 413 and surfaces mid-stream IO and openHttpSink failures`() {
+        val declaredCache = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val chunkedCache = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val sinkErrCache = "cccccccccccccccccccccccccccccccc"
+        val okCache = "dddddddddddddddddddddddddddddddd"
+        val relay = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            relay.createContext("/file/$declaredCache") { ex ->
+                ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                ex.sendResponseHeaders(200, 33L * 1024L * 1024L)
+                runCatching {
+                    val buf = ByteArray(64 * 1024)
+                    ex.responseBody.use { out ->
+                        repeat(16) { out.write(buf) }
+                    }
+                }
+            }
+            relay.createContext("/file/$chunkedCache") { ex ->
+                ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                // responseLength == 0 enables chunked transfer encoding (Content-Length == -1 on client)
+                ex.sendResponseHeaders(200, 0)
+                runCatching {
+                    val buf = ByteArray(64 * 1024) { 0x2A }
+                    ex.responseBody.use { out ->
+                        // Stream 33 MiB in 64 KiB chunks until client disconnects at >32 MiB
+                        repeat(528) {
+                            out.write(buf)
+                        }
+                    }
+                }
+            }
+            relay.createContext("/file/$sinkErrCache") { ex ->
+                val body = "hello-sink".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "text/plain")
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            relay.createContext("/file/$okCache") { ex ->
+                val body = "small-ok-payload".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "text/plain")
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            relay.start()
+
+            val baseUrl = "http://127.0.0.1:${relay.address.port}"
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey())
+            val client = DovetGatewayClient(store, json)
+            client.saveConfig(enabled = true, serverUrl = baseUrl, defaultRoom = "osmat")
+
+            // 1. Small valid download still succeeds with 200
+            val okDl = client.downloadFileBytes(okCache, "small.txt")
+            assertTrue(okDl.ok)
+            assertEquals(200, okDl.status)
+            assertEquals("small-ok-payload", String(okDl.bytes, StandardCharsets.UTF_8))
+
+            // 2. Declared Content-Length > 32 MiB returns HTTP 413 DOVET_FILE_TOO_LARGE
+            val declaredTooLarge = client.downloadFileBytes(declaredCache, "huge-declared.bin")
+            assertFalse(declaredTooLarge.ok)
+            assertEquals(413, declaredTooLarge.status)
+            assertTrue(declaredTooLarge.errorJson.orEmpty().contains("DOVET_FILE_TOO_LARGE"))
+
+            // 3. Chunked (len == -1) response > 32 MiB returns HTTP 413 DOVET_FILE_TOO_LARGE
+            val chunkedTooLarge = client.downloadFileBytes(chunkedCache, "huge-chunked.bin")
+            assertFalse(chunkedTooLarge.ok)
+            assertEquals(413, chunkedTooLarge.status)
+            assertTrue(chunkedTooLarge.errorJson.orEmpty().contains("DOVET_FILE_TOO_LARGE"))
+
+            // 4. streamProxyFile does NOT mask openHttpSink exceptions as null (HTTP 200)
+            val sinkErr = client.streamProxyFile(sinkErrCache, "sink-fail.txt") { _, _, _ ->
+                throw IllegalStateException("sink open boom")
+            }
+            assertNotNull("Expected streamProxyFile to return error when openHttpSink throws", sinkErr)
+            assertFalse(sinkErr!!.ok)
+            assertEquals(502, sinkErr.status)
+        } finally {
+            relay.stop(0)
+        }
+
+        // 5. Mid-stream IO failure (truncated chunked stream) returns HTTP 502 instead of 200
+        val truncatedCache = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        val rawServer = java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            runCatching {
+                rawServer.accept().use { sock ->
+                    val input = sock.getInputStream().bufferedReader()
+                    while (true) {
+                        val line = input.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val out = sock.getOutputStream()
+                    val partial = "HTTP/1.1 200 OK\r\n" +
+                        "Content-Type: application/octet-stream\r\n" +
+                        "Transfer-Encoding: chunked\r\n" +
+                        "Connection: close\r\n\r\n" +
+                        "4\r\nPART\r\n"
+                    out.write(partial.toByteArray(StandardCharsets.US_ASCII))
+                    out.flush()
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+        try {
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey())
+            val client = DovetGatewayClient(store, json)
+            client.saveConfig(enabled = true, serverUrl = "http://127.0.0.1:${rawServer.localPort}", defaultRoom = "osmat")
+
+            val midFail = client.downloadFileBytes(truncatedCache, "truncated.bin")
+            assertFalse("Expected truncated stream to fail", midFail.ok)
+            assertEquals(502, midFail.status)
+        } finally {
+            runCatching { rawServer.close() }
+            serverThread.join(2000)
+        }
+    }
 }
