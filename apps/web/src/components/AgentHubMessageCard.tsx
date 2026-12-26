@@ -217,6 +217,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
       quoteLabel={isEn ? 'Reply' : '回复'}
       copyAriaLabel={isEn ? 'Copy reply' : '复制回复'}
       entryId={item.id}
+      compact={isMobile}
       isEn={isEn}
       timestampLabel={timestampLabel || undefined}
       modelLabel={brand.label}
