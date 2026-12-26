@@ -310,11 +310,17 @@ class MainActivity : FragmentActivity() {
             }
             if (pausedAt > 0L && initialPageLoaded) {
                 val bgMs = (System.currentTimeMillis() - pausedAt).coerceAtLeast(0L)
+                val currentProbe = { webView === wv && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) }
                 WebViewRecoveryHelper.probeAfterResume(
                     webView = wv,
                     backgroundDurationMs = bgMs,
-                    onHealthy = { consecutiveRecoveries = 0; pushSafeAreaInsetsToWebView() },
-                    onNeedsRecovery = { recoverWebViewSurface(recreate = true) },
+                    onHealthy = {
+                        if (currentProbe()) {
+                            consecutiveRecoveries = 0
+                            pushSafeAreaInsetsToWebView()
+                        }
+                    },
+                    onNeedsRecovery = { if (currentProbe()) recoverWebViewSurface(recreate = true) },
                 )
             }
         }
