@@ -729,4 +729,23 @@ class MagpieParityValidationTest {
         assertEquals(kotlinx.serialization.json.JsonNull, unknownSummary["requests"])
         assertEquals(250L, unknownSummary["totalTokens"]?.jsonPrimitive?.longOrNull)
     }
+    @Test
+    fun `empty aggregate objects fall back without overriding explicit zero totals`() {
+        val cases = listOf(
+            Triple("""{"totals":{},"summary":{"requests":5,"input_tokens":100,"output_tokens":20}}""", 5L, 120L),
+            Triple("""{"totals":{},"summary":{},"requests":7,"input_tokens":90,"output_tokens":10}""", 7L, 100L),
+            Triple("""{"totals":{"requests":0,"total_tokens":0},"summary":{"requests":5,"input_tokens":100,"output_tokens":20}}""", 0L, 0L),
+        )
+        for (win in listOf("24h", "7d", "30d", "all")) {
+            for ((payload, requests, tokens) in cases) {
+                val result = MagpiePayloadNormalizer.normalizeUsageSummary(Json.parseToJsonElement(payload).jsonObject, win)
+                assertEquals(requests, result["requests"]?.jsonPrimitive?.longOrNull)
+                assertEquals(tokens, result["totalTokens"]?.jsonPrimitive?.longOrNull)
+            }
+            val unknown = MagpiePayloadNormalizer.normalizeUsageSummary(Json.parseToJsonElement("""{"totals":{},"summary":{}}""").jsonObject, win)
+            assertEquals(kotlinx.serialization.json.JsonNull, unknown["requests"])
+            assertEquals(kotlinx.serialization.json.JsonNull, unknown["totalTokens"])
+        }
+    }
+
 }

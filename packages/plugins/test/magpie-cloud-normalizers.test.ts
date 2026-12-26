@@ -458,3 +458,14 @@ it('separates whole-day bucket overlap from exact event-timestamp cutoffs and pr
   expect(unknownReq.requests).toBeNull();
   expect(unknownReq.totalTokens).toBe(250);
 });
+
+it('falls back from empty aggregate objects without overriding explicit zero totals', () => {
+  for (const win of ['24h', '7d', '30d', 'all']) {
+    const summary = { requests: 5, input_tokens: 100, output_tokens: 20 };
+    const root = { requests: 7, input_tokens: 90, output_tokens: 10 };
+    expect(normalizeUsageSummary({ totals: {}, summary }, win)).toMatchObject({ requests: 5, totalTokens: 120 });
+    expect(normalizeUsageSummary({ totals: {}, summary: {}, ...root }, win)).toMatchObject({ requests: 7, totalTokens: 100 });
+    expect(normalizeUsageSummary({ totals: { requests: 0, total_tokens: 0 }, summary }, win)).toMatchObject({ requests: 0, totalTokens: 0 });
+    expect(normalizeUsageSummary({ totals: {}, summary: {} }, win)).toMatchObject({ requests: null, totalTokens: null });
+  }
+});

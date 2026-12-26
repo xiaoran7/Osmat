@@ -523,7 +523,9 @@ export function normalizeUsageSummary(
       };
     }
   }
-  const totals = asObj(o.totals ?? o.summary ?? o);
+  const totalsObject = asObj(o.totals);
+  const summaryObject = asObj(o.summary);
+  const totals = Object.keys(totalsObject).length ? totalsObject : Object.keys(summaryObject).length ? summaryObject : o;
   const input = asOptNum(totals.input_tokens ?? totals.inputTokens ?? totals.input) ?? null;
   const output = asOptNum(totals.output_tokens ?? totals.outputTokens ?? totals.output) ?? null;
   const cacheRead = asOptNum(totals.cache_read_tokens ?? totals.cacheReadTokens ?? totals.cache_read) ?? null;
@@ -534,8 +536,8 @@ export function normalizeUsageSummary(
   const costUsd = asOptNum(totals.cost_usd ?? totals.costUsd ?? totals.cost) ?? null;
   const errors = asOptNum(totals.errors) ?? null;
   const hasExplicitTotals =
-    Object.keys(asObj(o.totals)).length > 0 ||
-    Object.keys(asObj(o.summary)).length > 0 ||
+    Object.keys(totalsObject).length > 0 ||
+    Object.keys(summaryObject).length > 0 ||
     requests !== null ||
     input !== null ||
     output !== null ||
