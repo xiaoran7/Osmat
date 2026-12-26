@@ -252,22 +252,48 @@ function parseTomlValue(rawValue: string): unknown {
   return undefined;
 }
 
-function parseCodexTomlMcpServers(rawText: string): Record<string, Record<string, unknown>> {
+const MCP_SERVERS_ROOT_RE = /^(?:mcp_servers|"mcp_servers"|'mcp_servers')$/;
+const MCP_SERVERS_PREFIX_RE = /^(?:mcp_servers|"mcp_servers"|'mcp_servers')(?:\s*\.|$)/;
+const MCP_SERVERS_TOP_LEVEL_KEY_RE = /^(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*(?:=|\.)/;
+
+function parseCodexTomlMcpServers(rawText: string): {
+  servers: Record<string, Record<string, unknown>>;
+  hasMcpDeclaration: boolean;
+  malformed: boolean;
+} {
   const servers: Record<string, Record<string, unknown>> = {};
+  let hasMcpDeclaration = false;
+  let malformed = false;
   let currentServer: string | null = null;
   let currentSubtable: 'env' | 'http_headers' | 'headers' | null = null;
+  let inRootMcpTable = false;
+  let inOtherTable = false;
 
   for (const line of rawText.replace(/\r\n/g, '\n').split('\n')) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
-    const headerMatch = /^\[([^\]]+)\]\s*(?:#.*)?$/.exec(trimmed);
-    if (headerMatch) {
-      const pathRaw = headerMatch[1]!.trim();
-      const subMatch = /^mcp_servers\.(?:"([^"]+)"|'([^']+)'|([^.\s]+))(?:\.(env|http_headers|headers))?$/.exec(pathRaw);
+
+    const arrayHeaderMatch = /^\[\[\s*([^\]]+?)\s*\]\]\s*(?:#.*)?$/.exec(trimmed);
+    const headerMatch = !arrayHeaderMatch ? /^\[\s*([^\]]+?)\s*\]\s*(?:#.*)?$/.exec(trimmed) : null;
+    if (arrayHeaderMatch || headerMatch) {
+      const pathRaw = (arrayHeaderMatch ?? headerMatch)![1]!.trim();
+      currentServer = null;
+      currentSubtable = null;
+      inRootMcpTable = false;
+      inOtherTable = false;
+      if (headerMatch && MCP_SERVERS_ROOT_RE.test(pathRaw)) {
+        hasMcpDeclaration = true;
+        inRootMcpTable = true;
+        continue;
+      }
+      const subMatch = headerMatch
+        ? /^mcp_servers\.(?:"([^"]+)"|'([^']+)'|([^.\s]+))(?:\.(env|http_headers|headers))?$/.exec(pathRaw)
+        : null;
       if (subMatch) {
         const name = (subMatch[1] ?? subMatch[2] ?? subMatch[3] ?? '').trim();
         const sub = (subMatch[4] as 'env' | 'http_headers' | 'headers' | undefined) ?? null;
         if (name) {
+          hasMcpDeclaration = true;
           currentServer = name;
           currentSubtable = sub;
           servers[name] ??= {};
@@ -278,8 +304,27 @@ function parseCodexTomlMcpServers(rawText: string): Record<string, Record<string
           continue;
         }
       }
-      currentServer = null;
-      currentSubtable = null;
+      if (MCP_SERVERS_PREFIX_RE.test(pathRaw)) {
+        hasMcpDeclaration = true;
+        malformed = true;
+      } else {
+        inOtherTable = true;
+      }
+      continue;
+    }
+
+    if (inRootMcpTable) {
+      malformed = true;
+      continue;
+    }
+    if (!inOtherTable && !currentServer && MCP_SERVERS_TOP_LEVEL_KEY_RE.test(trimmed)) {
+      hasMcpDeclaration = true;
+      const eqIdx = trimmed.indexOf('=');
+      const lhs = eqIdx > 0 ? trimmed.slice(0, eqIdx).trim() : '';
+      const rhs = eqIdx > 0 ? stripTomlInlineComment(trimmed.slice(eqIdx + 1)) : '';
+      if (!MCP_SERVERS_ROOT_RE.test(lhs) || !/^\{\s*\}$/.test(rhs)) {
+        malformed = true;
+      }
       continue;
     }
     if (!currentServer) continue;
@@ -297,7 +342,7 @@ function parseCodexTomlMcpServers(rawText: string): Record<string, Record<string
       servers[currentServer]![key] = val;
     }
   }
-  return servers;
+  return { servers, hasMcpDeclaration, malformed };
 }
 
 function normalizeServerEntry(rawName: string, rawVal: unknown): NormalizedServerEntry | null {
@@ -390,43 +435,46 @@ function normalizeServerEntry(rawName: string, rawVal: unknown): NormalizedServe
   return null;
 }
 
-function readSourceServers(
-  source: LocalMcpSourceDescriptor,
-): { found: boolean; malformed: boolean; entries: NormalizedServerEntry[] } {
-  let filePath = source.path;
-  let format = source.format;
-  if (!existsSync(filePath) && source.fallbackJsonPath && existsSync(source.fallbackJsonPath)) {
-    filePath = source.fallbackJsonPath;
-    format = 'json';
-  }
+function readSourceFile(
+  filePath: string,
+  format: 'json' | 'toml',
+  sourceId: LocalMcpSourceId,
+): { found: boolean; malformed: boolean; hasMcpDeclaration: boolean; entries: NormalizedServerEntry[] } {
   if (!existsSync(filePath)) {
-    return { found: false, malformed: false, entries: [] };
+    return { found: false, malformed: false, hasMcpDeclaration: false, entries: [] };
   }
 
   let rawText: string;
   try {
     rawText = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
   } catch {
-    return { found: true, malformed: true, entries: [] };
+    return { found: true, malformed: true, hasMcpDeclaration: false, entries: [] };
   }
 
   let rawMap: Record<string, unknown> | null = null;
+  let hasMcpDeclaration = false;
   if (format === 'toml') {
-    rawMap = parseCodexTomlMcpServers(rawText);
+    const parsedToml = parseCodexTomlMcpServers(rawText);
+    hasMcpDeclaration = parsedToml.hasMcpDeclaration;
+    if (parsedToml.malformed) {
+      return { found: true, malformed: true, hasMcpDeclaration, entries: [] };
+    }
+    rawMap = parsedToml.servers;
   } else {
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawText);
     } catch {
-      return { found: true, malformed: true, entries: [] };
+      return { found: true, malformed: true, hasMcpDeclaration: false, entries: [] };
     }
     if (!isPlainRecord(parsed)) {
-      return { found: true, malformed: true, entries: [] };
+      return { found: true, malformed: true, hasMcpDeclaration: false, entries: [] };
     }
     if (isPlainRecord(parsed.mcpServers)) rawMap = parsed.mcpServers;
     else if (isPlainRecord(parsed.servers)) rawMap = parsed.servers;
-    else if (source.id === 'opencode' && isPlainRecord(parsed.mcp)) rawMap = parsed.mcp;
+    else if (sourceId === 'opencode' && isPlainRecord(parsed.mcp)) rawMap = parsed.mcp;
     else rawMap = {};
+    hasMcpDeclaration = Object.keys(rawMap).length > 0;
   }
 
   const entries: NormalizedServerEntry[] = [];
@@ -434,7 +482,18 @@ function readSourceServers(
     const normalized = normalizeServerEntry(rawName, rawVal);
     if (normalized) entries.push(normalized);
   }
-  return { found: true, malformed: false, entries };
+  return { found: true, malformed: false, hasMcpDeclaration, entries };
+}
+
+function readSourceServers(
+  source: LocalMcpSourceDescriptor,
+): { found: boolean; malformed: boolean; entries: NormalizedServerEntry[] } {
+  const primary = readSourceFile(source.path, source.format, source.id);
+  if (primary.malformed || primary.hasMcpDeclaration || !source.fallbackJsonPath) {
+    return primary;
+  }
+  const fallback = readSourceFile(source.fallbackJsonPath, 'json', source.id);
+  return fallback.found ? fallback : primary;
 }
 
 function readExistingServerNames(filePath: string | null): Set<string> {
@@ -459,10 +518,11 @@ export function discoverLocalMcpConfigs(options: LocalMcpDiscoveryOptions = {}):
   const globalPath = resolveGlobalMcpConfigPath(options.osmatHomeDir);
   const workspacePath = resolveWorkspaceMcpConfigPath(options.workspaceRoot);
   const globalNames = readExistingServerNames(globalPath);
-  const workspaceNames =
-    workspacePath && resolve(workspacePath) !== resolve(globalPath)
-      ? readExistingServerNames(workspacePath)
-      : globalNames;
+  const workspaceNames = !workspacePath
+    ? new Set<string>()
+    : resolve(workspacePath) === resolve(globalPath)
+      ? globalNames
+      : readExistingServerNames(workspacePath);
 
   const sources: LocalMcpDiscoveredSourceSummary[] = [];
   const candidates: LocalMcpDiscoveredCandidate[] = [];
