@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复本机直连回复组装器（`apps/server/src/local-runner-reply-assembler.ts`）中 `collectRepliesAndLatestState` 未识别规范下划线事件 `approval_requested`/`question_requested` 及已解决恢复事件 `approval_resolved`/`question_resolved` 导致 `/api/snapshot` 降级或缺失 `execution_state` 时状态卡在 `"running"` 的问题：补齐下划线与既有斜杠事件名（`approval/requested`、`question/requested`、`approval/resolved`、`question/resolved`）的状态推导分支，保持 `local-runner-readback.ts` 快照 `binding.execution_state` 优先语义不变，并新增独立单元测试 `apps/server/test/local-runner-reply-assembler.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
