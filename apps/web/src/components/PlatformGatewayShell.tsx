@@ -641,8 +641,10 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
 
   const signOut = useCallback(async () => {
     await performPlatformSignOut();
+    syncRemoteDeepLinkTargetToWindow(null);
     forgetAccountScope();
     setLocaleState(readStoredLocale());
+    setThemeMode(readStoredOsmatTheme());
     setAuthNoticeKey('');
     setBootError(null);
     setAccount(null);
@@ -656,6 +658,7 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
         if (expired) {
           forgetAccountScope();
           setLocaleState(readStoredLocale());
+          setThemeMode(readStoredOsmatTheme());
           setAuthNoticeKey('expired');
           setBootError(null);
           setAccount(null);
