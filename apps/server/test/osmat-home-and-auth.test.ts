@@ -7,7 +7,7 @@ import { bootstrapScopedAgentContext } from '../src/context-bootstrap.js';
 import { createOsmatServer, ProductStore } from '../src/index.js';
 import * as osmatHome from '../src/osmat-home.js';
 import { buildOsmatHomeLayout, readOsmatConfigOverrides } from '../src/osmat-home.js';
-import { loadPersistedSessions, safeFileSlug } from '../src/product-store-io.js';
+import { CorruptJsonFileError, loadPersistedSessions, safeFileSlug } from '../src/product-store-io.js';
 import { resolveEffectiveUpstreamBase } from '../src/routes-v2.js';
 
 describe('.Osmat agent home, un-hardcoded model probe, and AgentHub auth hardening', () => {
@@ -475,15 +475,14 @@ describe('.Osmat agent home, un-hardcoded model probe, and AgentHub auth hardeni
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     cleanups.push(() => warnSpy.mockRestore());
 
-    // 1. Malformed JSON in product-sessions.json -> moved to .corrupt.<ts>.bak
+    // 1. Malformed JSON in product-sessions.json during strict SQLite boot -> preserves 0o600 .corrupt.<ts>.bak and fails fast
     const corruptDir = join(tmpRoot, 'corrupt-sqlite');
     mkdirSync(corruptDir, { recursive: true });
     const corruptPayload = '[{"sessionId":"sess_lost"';
     writeFileSync(join(corruptDir, 'product-sessions.json'), corruptPayload, 'utf8');
-    const store = new ProductStore({ dataDir: corruptDir });
-    cleanups.push(() => store.close());
+    expect(() => new ProductStore({ dataDir: corruptDir })).toThrow(CorruptJsonFileError);
 
-    expect(existsSync(join(corruptDir, 'product-sessions.json'))).toBe(false);
+    expect(existsSync(join(corruptDir, 'product-sessions.json'))).toBe(true);
     const corruptBackups = readdirSync(corruptDir).filter((f) => f.startsWith('product-sessions.json.corrupt.') && f.endsWith('.bak'));
     expect(corruptBackups).toHaveLength(1);
     const backupFile = join(corruptDir, corruptBackups[0]!);
