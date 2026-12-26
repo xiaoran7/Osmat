@@ -3,7 +3,7 @@
  * Extracted from `SidebarAgentHubPanel.tsx` to keep every file well below the 800-line limit.
  * Author: Tanner
  */
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ConnectionRuntimeMode } from '../types/product';
 import {
   DEFAULT_SESSION_SEARCH_LIMIT,
@@ -50,6 +50,8 @@ export interface SidebarSearchHitsProps {
   activeSessionId: string;
   activeJumpEntryId?: string;
   hasMetadataMatches: boolean;
+  allowedSessionIds?: ReadonlySet<string>;
+  scopeHint?: string;
   isEn: boolean;
   onSelectHit: (hit: SessionSearchHit) => void;
 }
@@ -60,11 +62,15 @@ export const SidebarSearchHits = memo(function SidebarSearchHits({
   activeSessionId,
   activeJumpEntryId,
   hasMetadataMatches,
+  allowedSessionIds,
+  scopeHint,
   isEn,
   onSelectHit,
 }: SidebarSearchHitsProps) {
   const cleanQuery = query.trim();
-  const enabled = Boolean(cleanQuery) && supportsCrossSessionSearch(connectionMode);
+  const enabled = Boolean(cleanQuery)
+    && supportsCrossSessionSearch(connectionMode)
+    && (allowedSessionIds === undefined || allowedSessionIds.size > 0);
 
   const [hits, setHits] = useState<SessionSearchHit[]>([]);
   const [loading, setLoading] = useState(false);
@@ -148,11 +154,17 @@ export const SidebarSearchHits = memo(function SidebarSearchHits({
     });
   }, [cleanQuery, connectionMode, isSettled, hasMore, loadingMore, offset]);
 
+  const visibleHits = useMemo(
+    () => (allowedSessionIds ? hits.filter((hit) => allowedSessionIds.has(hit.sessionId)) : hits),
+    [allowedSessionIds, hits],
+  );
+
   if (!enabled) return null;
 
-  const heading = isSettled && hits.length > 0
-    ? (isEn ? `Message matches · ${hits.length}` : `消息匹配 · ${hits.length}`)
+  const baseHeading = isSettled && visibleHits.length > 0
+    ? (isEn ? `Message matches · ${visibleHits.length}` : `消息匹配 · ${visibleHits.length}`)
     : (isEn ? 'Message matches' : '消息匹配');
+  const heading = scopeHint ? `${baseHeading} · ${scopeHint}` : baseHeading;
 
   return (
     <section className="ah-sb-search-section" aria-label={isEn ? 'Message matches' : '消息匹配'}>
@@ -167,15 +179,15 @@ export const SidebarSearchHits = memo(function SidebarSearchHits({
         </div>
       ) : null}
 
-      {isSettled && hits.length === 0 && !hasMetadataMatches ? (
+      {isSettled && visibleHits.length === 0 && !hasMore && !hasMetadataMatches ? (
         <div className="remote-workspace-empty-hint ah-sb-search-empty" role="status">
           {isEn ? `No matching sessions or messages for "${cleanQuery}"` : `未找到与 "${cleanQuery}" 匹配的会话或消息`}
         </div>
       ) : null}
 
-      {isSettled && hits.length > 0 ? (
+      {isSettled && (visibleHits.length > 0 || hasMore) ? (
         <div className="ah-sb-hit-list">
-          {hits.map((hit) => {
+          {visibleHits.map((hit) => {
             const key = `${hit.sessionId}:${hit.entryId ?? ''}`;
             const isSelected = activeSessionId === hit.sessionId && (!hit.entryId || activeJumpEntryId === hit.entryId);
             const timeLabel = formatHitTime(hit.updatedAt, isEn);
