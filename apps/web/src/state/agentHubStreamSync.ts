@@ -184,6 +184,8 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
       if (!batch.relevant) return;
       enqueueTaggedRemoteFrames(batch.events, curTarget, frameBatcher.push);
       if (batch.events.some((event) => event.payload.event?.kind === 'turn/completed' && isRemoteFrameForSession(event, curTarget))) {
+        frameBatcher.flush();
+        if (disposed || activeTargetRef.current !== curTarget) return;
         void refreshActiveHistory(false, { background: true, preferLocal: true, reconcileGap: batch.needsDetailReconcile });
       } else if (batch.needsDetailReconcile) {
         timersRef.current.schedule(
