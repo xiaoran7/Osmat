@@ -375,7 +375,7 @@ export async function signInAgentHubGateway(params: {
   email: string;
   password: string;
   isEn?: boolean;
-  onRefreshConnection?: () => Promise<void>;
+  onRefreshConnection?: () => Promise<unknown>;
 }): Promise<{ ok: boolean; message: string }> {
   const { isEn = false } = params;
   const cleanUrl = params.baseUrl

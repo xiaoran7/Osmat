@@ -47,7 +47,7 @@ export interface SidebarProductSlice {
   exportSessionMarkdown: (sessionId: string) => Promise<void>;
   exportSession: (sessionId: string, action: 'markdown' | 'json' | 'copy-markdown') => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
-  refreshBootstrap: () => Promise<void>;
+  refreshBootstrap: () => Promise<unknown>;
   jumpToSessionEntry: (sessionId: string, entryId?: string, query?: string) => Promise<void>;
 }
 

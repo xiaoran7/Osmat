@@ -13,8 +13,8 @@ import type {
   PersistentChatSession, ProductHostCapabilities, WireImageAttachment,
 } from '@osmat/protocol';
 import type {
-  ActiveStreamingRun, ComposerImageAttachment, ConnectionRuntimeMode, MainPageId, OsmatHomeMetadata, OsmatProductStore,
-  ProductEffortLevel, ProductSettingsPatch, ProductSettingsState,
+  ActiveStreamingRun, BootstrapRefreshResult, ComposerImageAttachment, ConnectionRuntimeMode, MainPageId,
+  OsmatHomeMetadata, OsmatProductStore, ProductEffortLevel, ProductSettingsPatch, ProductSettingsState,
   QueuedFollowUpItem, QuotedSnippet, ScopedQueuedPrompt, SessionFilterKind,
 } from '../types/product';
 import {
@@ -39,7 +39,7 @@ import { useProductRunActions, type SendPromptOptions } from './productRunAction
 import { useProductSessionActions } from './useProductSessionActions';
 import {
   applyBootstrapModelReconciliation, applySelectedAgentChange, localComposerDefaults, readLocalMode,
-  rememberLocalMode, rememberLocalModel, resolveSelectedModelEffort,
+  rememberLocalMode, rememberLocalModel, resolveRestoredSessionModelAndEffort, resolveSelectedModelEffort,
 } from './composerPreferences';
 import { clearSessionRunUsage, lastUsageBySession, getComposerText, setComposerTextValue } from './ephemeralStores';
 import {
@@ -307,17 +307,32 @@ export function useProductStore(options?: {
     return resolvedSession;
   }, []);
 
+  const syncActiveSessionConfig = useCallback((patch: Partial<Pick<PersistentChatSession, 'modelId' | 'effort' | 'agentId' | 'strengthProfile' | 'harnessMode' | 'executionPlane'>>) => {
+    const sid = activeSessionIdRef.current;
+    if (!sid) return;
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
+    const token = sessionPatchSeqRef.current.next(sid);
+    setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, ...patch } : s)));
+    void updateProductSession(sid, patch)
+      .then((updated) => {
+        if (!updated || !scopeGuard.isCurrent() || !sessionPatchSeqRef.current.isCurrent(sid, token)) return;
+        setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated));
+      })
+      .catch(() => {});
+  }, []);
+
   const applyRestoredSessionConfig = useCallback((s: PersistentChatSession, trackClearedWorkspace = false) => {
-    const nextModelId = (s.modelId || trackClearedWorkspace) ? s.modelId : composerRef.current.modelId;
-    const nextEffort = resolveSelectedModelEffort(
-      composerRef.current.models,
-      nextModelId,
-      s.effort ?? '',
-      { preserveOnEmptyCatalog: true },
-    );
+    const { modelId: nextModelId, effort: nextEffort, shouldUpdateSelectedModel } = resolveRestoredSessionModelAndEffort({
+      models: composerRef.current.models,
+      sessionModelId: s.modelId,
+      sessionEffort: s.effort ?? '',
+      currentModelId: composerRef.current.modelId,
+      defaultModelId: settingsRef.current.defaultModelId,
+      trackClearedWorkspace,
+    });
     const nextAgentId = s.agentId || 'osmat';
     Object.assign(composerRef.current, { agentId: nextAgentId, modelId: nextModelId, effort: nextEffort });
-    if (s.modelId || trackClearedWorkspace) setSelectedModelIdState(s.modelId);
+    if (shouldUpdateSelectedModel) setSelectedModelIdState(nextModelId);
     setEffortLevelState(nextEffort);
     setHarnessModeState(s.harnessMode);
     setExecutionPlaneState(s.executionPlane);
@@ -333,7 +348,7 @@ export function useProductStore(options?: {
     }
   }, [setTerminalCwd]);
 
-  const refreshBootstrap = useCallback(async () => {
+  const refreshBootstrap = useCallback(async (): Promise<BootstrapRefreshResult> => {
     const seq = ++bootstrapSeqRef.current;
     const requestScope = resolveBootstrapSwrScopeKey();
     const requestEpoch = getBootstrapSwrScopeEpoch();
@@ -345,7 +360,7 @@ export function useProductStore(options?: {
       && getBootstrapSwrScopeEpoch() === requestEpoch;
     try {
       const boot = await fetchProductBootstrap();
-      if (!isCurrentBootstrap()) return;
+      if (!isCurrentBootstrap()) return { ok: false, models: [] };
     setServerVersion(boot.serverVersion);
     connectionModeRef.current = boot.connectionMode;
     setConnectionMode(boot.connectionMode); setConnectionLabel(boot.connectionLabel);
@@ -394,15 +409,19 @@ export function useProductStore(options?: {
       setSelectedWorkspacePathState(defaultWs);
       if (boot.hostCapabilities.platform === 'android') setTerminalEngine('builtin-shell');
     } else {
+      const activeId = activeSessionIdRef.current;
+      const activeSess = activeId ? (sessionsRef.current.find((s) => s.sessionId === activeId) ?? null) : null;
       applyBootstrapModelReconciliation({
         models: effectiveModels,
         fallbackModelId: defaults.modelId,
         preserveOnEmptyCatalog: isTransientTimeout,
         composerRef,
-        activeSessionId: activeSessionIdRef.current,
+        activeSessionId: activeId,
+        activeSession: activeSess,
         lastUsageBySession,
         setSelectedModelIdState,
         setEffortLevelState,
+        syncActiveSessionConfig,
       });
       if (defaultWs && !workspaceExplicitlyClearedRef.current) {
         setSelectedWorkspacePathState((prev) => prev || defaultWs);
@@ -463,8 +482,9 @@ export function useProductStore(options?: {
         }
       } catch { /* ignore */ }
     }
+    return { ok: true, models: effectiveModels };
     } catch (err) {
-      if (!isCurrentBootstrap()) return;
+      if (!isCurrentBootstrap()) return { ok: false, models: [] };
       console.warn('[osmat] Failed to refresh bootstrap:', err);
       resetActiveConnectionInfo();
       setConnectionMode('browser-local');
@@ -474,8 +494,9 @@ export function useProductStore(options?: {
         setBootstrapped(true);
       }
       pushToast(getActiveStoreMessages().toastBootstrapFallbackLocal);
+      return { ok: false, models: [] };
     }
-  }, [applyRestoredSessionConfig, connectionModeRef, loadHistory, pushToast, reconcileSkills, restoreComposer, setActiveSessionId, setPendingRestoreSessionId, skillsSyncSeqRef]);
+  }, [applyRestoredSessionConfig, connectionModeRef, loadHistory, pushToast, reconcileSkills, restoreComposer, setActiveSessionId, setPendingRestoreSessionId, skillsSyncSeqRef, syncActiveSessionConfig]);
   useEffect(() => { void refreshBootstrap(); }, [refreshBootstrap]);
   useDesktopLocalHubWakeup(connectionMode, refreshBootstrap);
 
@@ -542,20 +563,6 @@ export function useProductStore(options?: {
       window.requestAnimationFrame(() => { document.getElementById('osmat-remote-prompt')?.focus(); });
     }
   }, [agents, models, workspaces, hostCapabilities, settings, restoreComposer, setActiveSessionId, setDrawerOpen]);
-
-  const syncActiveSessionConfig = useCallback((patch: Partial<Pick<PersistentChatSession, 'modelId' | 'effort' | 'agentId' | 'strengthProfile' | 'harnessMode' | 'executionPlane'>>) => {
-    const sid = activeSessionIdRef.current;
-    if (!sid) return;
-    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
-    const token = sessionPatchSeqRef.current.next(sid);
-    setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, ...patch } : s)));
-    void updateProductSession(sid, patch)
-      .then((updated) => {
-        if (!updated || !scopeGuard.isCurrent() || !sessionPatchSeqRef.current.isCurrent(sid, token)) return;
-        setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated));
-      })
-      .catch(() => {});
-  }, []);
 
   const setEffortLevel = useCallback((effort: ProductEffortLevel) => {
     composerRef.current.effort = effort;

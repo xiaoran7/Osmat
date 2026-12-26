@@ -3,7 +3,7 @@
  * Author: Tanner
  */
 import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
-import { hasTodoWriteEntries, resolveBranchTodos, supportedReasoningEffort, truncateSessionTreeEntries } from '@osmat/protocol';
+import { hasTodoWriteEntries, resolveBranchTodos, truncateSessionTreeEntries } from '@osmat/protocol';
 import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import { firstPromptTitle } from '../lib/codexTranscript';
 import { formatQuotedPrompt, shouldClearSubmittedDraft } from '../lib/composerSubmitPreflight';
@@ -18,6 +18,7 @@ import type {
   PendingRuntimeApproval, ProductEffortLevel, ProductSettingsState, QueuedFollowUpItem,
   QuotedSnippet,
 } from '../types/product';
+import { resolveRunModelAndEffort } from './composerPreferences';
 import { clearSessionRunUsage, getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
   getSessionActiveBranchEntries, knownSessionEntryCount,
@@ -95,7 +96,7 @@ export interface ProductRunActionsDeps {
   pushToast: (message: string, actionLabel?: string, onAction?: () => void) => void;
   onOpenModelSettings?: () => void;
   refreshAgentHub: (force?: boolean) => Promise<void>;
-  refreshBootstrap: () => Promise<void>;
+  refreshBootstrap: () => Promise<unknown>;
   activeSessionIdRef: MutableRefObject<string>;
   promptCompileSeqRef?: MutableRefObject<number>;
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
@@ -353,8 +354,10 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     }
 
     const targetSession = sessionsRef.current.find((s) => s.sessionId === sid);
-    const runModelId = opts?.modelId?.trim() || targetSession?.modelId || selectedModelId;
-    const runEffort = supportedReasoningEffort(targetSession?.effort ?? effortLevel, models.find(model => model.id === runModelId)?.supportedEfforts);
+    const { modelId: runModelId, effort: runEffort } = resolveRunModelAndEffort({
+      models, sessionModelId: opts?.modelId?.trim() || targetSession?.modelId, sessionEffort: targetSession?.effort,
+      selectedModelId, effortLevel, fallbackModelId: settings.defaultModelId,
+    });
     const runAgentId = targetSession?.agentId || selectedAgentId || 'osmat';
     const runWsPath = targetSession?.workspacePath || selectedWorkspacePath || undefined;
     const runProfile = targetSession?.strengthProfile ?? strengthProfile;
