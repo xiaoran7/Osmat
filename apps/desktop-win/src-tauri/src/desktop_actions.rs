@@ -4,11 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager, Url, WebviewWindow};
+use tauri::{AppHandle, Url, WebviewWindow};
 use windows::{
-    core::{w, IInspectable, HSTRING, PCWSTR},
+    core::{w, HSTRING, PCWSTR},
     Data::Xml::Dom::XmlDocument,
-    Foundation::TypedEventHandler,
     Win32::{
         System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ},
         UI::{
@@ -59,11 +58,12 @@ fn register_notifications(app: &AppHandle) -> Result<(), Box<dyn std::error::Err
             .ok()?;
         }
     }
+    crate::toast_activation::register_toast_activator_registry(&app.config().identifier)?;
     let _ = REGISTERED.set(());
     Ok(())
 }
 
-fn toast_xml(title: &str, body: &str) -> String {
+fn toast_xml(title: &str, body: &str, target: Option<&DesktopNotificationTarget>) -> String {
     let escape = |value: &str, limit| {
         value
             .trim()
@@ -75,8 +75,17 @@ fn toast_xml(title: &str, body: &str) -> String {
             .replace('<', "&lt;")
             .replace('>', "&gt;")
     };
+    let launch_attr = target
+        .and_then(crate::toast_activation::encode_launch_payload)
+        .map(|payload| {
+            format!(
+                r#" launch="{}""#,
+                crate::toast_activation::escape_xml_attr(&payload)
+            )
+        })
+        .unwrap_or_default();
     format!(
-        r#"<toast><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual></toast>"#,
+        r#"<toast{launch_attr}><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual></toast>"#,
         escape(title, 80),
         escape(body, 220)
     )
@@ -146,7 +155,9 @@ pub fn take_pending_notification_target() -> Option<DesktopNotificationTarget> {
     slot.take()
 }
 
-fn desktop_notification_click_script(target: &DesktopNotificationTarget) -> Option<String> {
+pub(crate) fn desktop_notification_click_script(
+    target: &DesktopNotificationTarget,
+) -> Option<String> {
     let detail = serde_json::to_string(target).ok()?;
     Some(format!(
         "window.dispatchEvent(new CustomEvent('osmat-desktop-notification-click',{{detail:{detail}}}))"
@@ -169,25 +180,14 @@ pub fn notify(
     if notifier.Setting()? != NotificationSetting::Enabled {
         return Ok(false);
     }
-    let xml = XmlDocument::new()?;
-    xml.LoadXml(&HSTRING::from(toast_xml(title, body)))?;
-    let toast = ToastNotification::CreateToastNotification(&xml)?;
     let normalized_target = target.and_then(DesktopNotificationTarget::normalize);
-    let handle = app.clone();
-    toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
-        move |_, _| {
-            if let Some(ref deep_link) = normalized_target {
-                store_pending_notification_target(deep_link.clone());
-                if let Some(win) = handle.get_webview_window("main") {
-                    if let Some(script) = desktop_notification_click_script(deep_link) {
-                        let _ = win.eval(&script);
-                    }
-                }
-            }
-            crate::tray_and_selftest::wake_workbench_and_hub(handle.clone());
-            Ok(())
-        },
-    ))?;
+    let xml = XmlDocument::new()?;
+    xml.LoadXml(&HSTRING::from(toast_xml(
+        title,
+        body,
+        normalized_target.as_ref(),
+    )))?;
+    let toast = ToastNotification::CreateToastNotification(&xml)?;
     notifier.Show(&toast)?;
     Ok(true)
 }
@@ -545,9 +545,17 @@ mod tests {
 
     #[test]
     fn toast_treats_message_as_text() {
-        let content = toast_xml("A & B", "</text>\0\n<actions/>");
+        let target = DesktopNotificationTarget {
+            session_id: Some("ah:r1::s1".into()),
+            runner_id: Some("r1".into()),
+            hub_session_id: None,
+            question_id: Some("q&1".into()),
+        };
+        let content = toast_xml("A & B", "</text>\0\n<actions/>", Some(&target));
         assert!(content.contains("A &amp; B"));
         assert!(content.contains("&lt;/text&gt;  &lt;actions/&gt;"));
+        assert!(content.contains(r#"<toast launch=""#));
+        assert!(content.contains("&quot;sessionId&quot;:&quot;ah:r1::s1&quot;"));
         let xml = XmlDocument::new().unwrap();
         xml.LoadXml(&HSTRING::from(content)).unwrap();
         ToastNotification::CreateToastNotification(&xml).unwrap();

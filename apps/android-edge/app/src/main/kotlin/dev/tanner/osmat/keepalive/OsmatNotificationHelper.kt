@@ -291,6 +291,12 @@ internal object OsmatNotificationHelper {
         return if (!isPermanentlyDenied(activity) || canShowRationale) "prompt" else "blocked"
     }
 
+    fun shouldSyncPushOnPermissionTransition(previousState: String?, currentState: String): Boolean =
+        currentState == "granted" && previousState != "granted"
+
+    fun shouldDispatchPermissionChange(previousState: String?, currentState: String): Boolean =
+        previousState != currentState
+
     fun buildPermissionChangeJs(activity: Activity): String {
         val state = getNotificationPermissionState(activity)
         return "(function(){window.dispatchEvent(new CustomEvent('osmat-notif-permission-change',{detail:{state:'$state'}}));})();"

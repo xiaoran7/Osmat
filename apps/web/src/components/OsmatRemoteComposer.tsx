@@ -29,6 +29,7 @@ import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
 import { useDraftPersistence, writeSessionDraft } from '../utils/experienceContinuity';
+import { useInterventionFocusHandoff } from '../utils/interventionFocus';
 import { useComboboxAria } from '../utils/useAccessibleOverlay';
 import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { useTextareaAutoResize } from '../utils/useTextareaAutoResize';
@@ -49,9 +50,7 @@ import {
 import { ComposerRemoteAgentPopover, type RemoteLaunchTarget } from './ComposerRemoteTargetPicker';
 import { ComposerInput, ComposerPermissionButton, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
 import { ComposerAddMenuPopover, ComposerPermissionPopover } from './ComposerToolsPopovers';
-import {
-  ComposerSlashAndFileMenu, useComposerAutocompleteController,
-} from './ComposerSlashAndFileMenu';
+import { ComposerSlashAndFileMenu, useComposerAutocompleteController } from './ComposerSlashAndFileMenu';
 import { ComposerWorkspaceMenu } from './ComposerWorkspaceMenu';
 import { AgentHubRemoteFolderModal } from './AgentHubRemoteFolderModal';
 import { IconBranch, IconChevronDown, IconFolder, IconMonitor, IconPlus } from './Icons';
@@ -324,6 +323,11 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     store.activeSession?.sessionId,
     store.pendingApproval,
   );
+  useInterventionFocusHandoff({
+    activeKeys: visibleApproval ? [visibleApproval.id] : [],
+    getContainer: () => (typeof document !== 'undefined' ? document.getElementById('osmat-approval-banner')?.parentElement ?? null : null),
+    getFallbackTarget: () => textareaRef.current ?? (typeof document !== 'undefined' ? document.querySelector<HTMLElement>('.remote-composer-folded') : null),
+  });
 
   const remoteNativeCommands = activeRemoteLaunch
     && agentHub?.activeSession?.runnerId === activeRemoteLaunch.runnerId

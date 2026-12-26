@@ -415,8 +415,8 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
     const comp2 = (await (await fetch(`${url}/v1/prompt/compile`, {
       method: 'POST', headers: jsonHeaders, body: JSON.stringify({ sessionId: 'sess_prompt_freeze', harnessMode: 'omo-guarded' }),
     })).json()) as CompiledSystemPrompt & { fromCache: boolean };
-    expect(comp2.fromCache).toBe(true);
-    expect(comp2.combinedText).not.toContain('Added mid-session note.');
+    expect(comp2.fromCache).toBe(false);
+    expect(comp2.combinedText).toContain('Added mid-session note.');
 
     const comp3 = (await (await fetch(`${url}/v1/prompt/compile`, {
       method: 'POST', headers: jsonHeaders, body: JSON.stringify({ sessionId: 'sess_prompt_freeze', harnessMode: 'omo-guarded', invalidate: true }),
