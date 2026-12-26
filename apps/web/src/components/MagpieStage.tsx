@@ -15,14 +15,17 @@ import '../styles/magpie-stage.css';
 import { useI18n } from '../i18n/messages';
 import { fetchMagpieModelsResultRemote } from '../lib/magpiePluginClient';
 import {
+  canRefreshMagpie,
   formatMagpieHttpStatus,
   formatMagpieMcpTestOutput,
   formatMagpieOptionalCount,
   formatMagpieOptionalTokens,
   formatMagpieOptionalUsd,
   formatMagpieProbedAt,
+  getMagpieSectionAvailabilities,
   isMagpieAccountsHealthy,
   partitionMagpieQuotaCards,
+  pickMagpieUnavailableMessage,
   type MagpieStageTabId,
 } from '../lib/magpieStageHelpers';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
@@ -79,9 +82,10 @@ export function MagpieStage({
   const { config, dashboard, loadingDashboard, refreshingQuotas, savingConfig, window: win } = magpiePlugin;
   const telemetryVersion = magpiePlugin.telemetryVersion ?? 0;
   const refreshError = magpiePlugin.dashboardError || magpiePlugin.statuslineError || null;
+  const canRefresh = canRefreshMagpie(config);
   const hasHealthySnapshot = Boolean(dashboard?.ok);
   const errorMessage = refreshError || dashboard?.error || null;
-  const isConnected = hasHealthySnapshot && !errorMessage;
+  const isConnected = canRefresh && hasHealthySnapshot && !errorMessage;
   const hasErrorState = Boolean(errorMessage) || Boolean(dashboard && !dashboard.ok);
 
   useEffect(() => {
@@ -92,12 +96,12 @@ export function MagpieStage({
   }, [config.effectiveBaseUrl, config.enabled, telemetryVersion]);
 
   useEffect(() => {
-    if (!visible || !config.enabled) return;
+    if (!visible || !canRefresh) return;
     void magpiePlugin.refreshDashboard(win);
-  }, [visible, config.enabled, config.effectiveBaseUrl, win, telemetryVersion, magpiePlugin.refreshDashboard]);
+  }, [visible, canRefresh, config.effectiveBaseUrl, win, telemetryVersion, magpiePlugin.refreshDashboard]);
 
   useEffect(() => {
-    if (!visible || !config.enabled || activeTab !== 'models') {
+    if (!visible || !canRefresh || activeTab !== 'models') {
       setLoadingModels(false);
       return;
     }
@@ -122,10 +126,14 @@ export function MagpieStage({
         if (!controller.signal.aborted) setLoadingModels(false);
       });
     return () => { controller.abort(); };
-  }, [visible, activeTab, config.enabled, config.effectiveBaseUrl, telemetryVersion, modelsRefreshSeq, m.mpModelsLoadFailed]);
+  }, [visible, activeTab, canRefresh, config.effectiveBaseUrl, telemetryVersion, modelsRefreshSeq, m.mpModelsLoadFailed]);
 
   const { unreadCards, activeQuotaCards, issueCards } = partitionMagpieQuotaCards(dashboard?.quotas?.cards ?? []);
   const degradedSet = useMemo(() => new Set(dashboard?.degradedEndpoints ?? []), [dashboard?.degradedEndpoints]);
+  const sectionAvailability = useMemo(
+    () => getMagpieSectionAvailabilities({ config, dashboard, loadingDashboard, degradedSet }),
+    [config, dashboard, loadingDashboard, degradedSet],
+  );
   const usage = dashboard?.usage ?? null;
   const requests = dashboard?.recentRequests ?? [];
   const concurrency = dashboard?.concurrency ?? null;
@@ -189,7 +197,7 @@ export function MagpieStage({
   };
 
   const handleTestMcp = async (serverName: string) => {
-    if (!config.enabled || !config.effectiveBaseUrl) return;
+    if (!canRefresh) return;
     await runMcpProbe(async (signal) => {
       const res = await magpiePlugin.listMcpTools(serverName, { signal });
       return formatMagpieMcpTestOutput(serverName, res, locale);
@@ -217,11 +225,13 @@ export function MagpieStage({
                       <span>
                         {!config.enabled
                           ? (isEn ? 'Disabled' : '未启用')
-                          : isConnected
-                            ? (isEn ? 'Connected' : '已连通')
-                            : hasErrorState
-                              ? (hasHealthySnapshot ? m.mpStaleData : m.mpSyncFailed)
-                              : (isEn ? 'Pending sync' : '待同步')}
+                          : !canRefresh
+                            ? m.mpUnconfiguredStatus
+                            : isConnected
+                              ? (isEn ? 'Connected' : '已连通')
+                              : hasErrorState
+                                ? (hasHealthySnapshot ? m.mpStaleData : m.mpSyncFailed)
+                                : (isEn ? 'Pending sync' : '待同步')}
                       </span>
                     </span>
                     {dashboard?.hello?.version ? (
@@ -249,8 +259,9 @@ export function MagpieStage({
                     <button
                       type="button"
                       className="btn btn-compact btn-subtle"
-                      disabled={loadingDashboard || (activeTab === 'models' && loadingModels)}
+                      disabled={!canRefresh || loadingDashboard || (activeTab === 'models' && loadingModels)}
                       onClick={() => {
+                        if (!canRefresh) return;
                         void magpiePlugin.refreshDashboard(win, { forceRefresh: true });
                         if (activeTab === 'models' || loadedModelsKeyRef.current || modelsError) {
                           setModelsRefreshSeq((n) => n + 1);
@@ -264,8 +275,11 @@ export function MagpieStage({
                       <button
                         type="button"
                         className="btn btn-compact btn-primary"
-                        disabled={refreshingQuotas}
-                        onClick={() => void magpiePlugin.refreshQuotas()}
+                        disabled={!canRefresh || refreshingQuotas}
+                        onClick={() => {
+                          if (!canRefresh) return;
+                          void magpiePlugin.refreshQuotas();
+                        }}
                       >
                         <IconRefresh size={13} className={refreshingQuotas ? 'is-spinning' : undefined} />
                         <span>{refreshingQuotas ? (isEn ? 'Refreshing…' : '刷新配额中…') : (isEn ? 'Refresh Quotas' : '刷新配额')}</span>
@@ -369,6 +383,8 @@ export function MagpieStage({
               activeQuotaCards={activeQuotaCards}
               issueCards={issueCards}
               unreadCards={unreadCards}
+              quotasAvailability={sectionAvailability.quotas}
+              heldKeyMode={Boolean(dashboard?.heldKeyMode)}
             />
           ) : null}
 
@@ -382,6 +398,8 @@ export function MagpieStage({
               usageWindowMismatch={usageWindowMismatch}
               usageWindowLabel={usageWindowLabel}
               requests={requests}
+              requestsAvailability={sectionAvailability.requests}
+              enabled={config.enabled}
             />
           ) : null}
 
@@ -450,9 +468,19 @@ export function MagpieStage({
 
               <div className="mp-card">
                 <div className="mp-card-head">
-                  <strong>{m.mpLiveRouteTraceTitle(traces.length)}</strong>
+                  <strong>{m.mpLiveRouteTraceTitle(sectionAvailability.traces === 'ready' ? traces.length : '--')}</strong>
                 </div>
-                {traces.length === 0 ? (
+                {sectionAvailability.traces !== 'ready' ? (
+                  <div className="mp-empty">
+                    {pickMagpieUnavailableMessage(sectionAvailability.traces, config.enabled, {
+                      disabled: m.mpEnableInSettingsHint,
+                      unconfigured: m.mpUnconfiguredGatewayHint,
+                      loading: m.mpLoadingSection,
+                      degraded: m.mpTracesDegraded,
+                      unsynced: m.mpTracesUnavailable,
+                    })}
+                  </div>
+                ) : traces.length === 0 ? (
                   <div className="mp-empty">{m.mpNoTraces}</div>
                 ) : (
                   <div className="mp-ledger-list">
@@ -483,7 +511,7 @@ export function MagpieStage({
             <div className="mp-pane">
               <div className="mp-card">
                 <div className="mp-card-head">
-                  <strong>{m.mpAvailableModelsTitle(displayModels.length)}</strong>
+                  <strong>{m.mpAvailableModelsTitle(canRefresh && !modelsError ? displayModels.length : '--')}</strong>
                   <div className="mp-model-search">
                     <IconSearch size={13} />
                     <input
@@ -510,7 +538,7 @@ export function MagpieStage({
                       type="button"
                       className="btn btn-compact btn-subtle"
                       style={{ flexShrink: 0 }}
-                      disabled={loadingModels}
+                      disabled={!canRefresh || loadingModels}
                       onClick={() => setModelsRefreshSeq((n) => n + 1)}
                     >
                       <IconRefresh size={12} className={loadingModels ? 'is-spinning' : undefined} />
@@ -518,7 +546,9 @@ export function MagpieStage({
                     </button>
                   </div>
                 ) : null}
-                {loadingModels && displayModels.length === 0 ? (
+                {!canRefresh ? (
+                  <div className="mp-empty">{!config.enabled ? m.mpEnableInSettingsHint : m.mpUnconfiguredGatewayHint}</div>
+                ) : loadingModels && displayModels.length === 0 ? (
                   <div className="mp-empty">{isEn ? 'Loading gateway model catalog…' : '正在拉取网关模型目录…'}</div>
                 ) : !modelsError && displayModels.length === 0 ? (
                   <div className="mp-empty">
@@ -543,9 +573,19 @@ export function MagpieStage({
 
               <div className="mp-card">
                 <div className="mp-card-head">
-                  <strong>{m.mpCloudMcpServersTitle(mcpServers.length)}</strong>
+                  <strong>{m.mpCloudMcpServersTitle(sectionAvailability.mcp === 'ready' ? mcpServers.length : '--')}</strong>
                 </div>
-                {mcpServers.length === 0 ? (
+                {sectionAvailability.mcp !== 'ready' ? (
+                  <div className="mp-empty">
+                    {pickMagpieUnavailableMessage(sectionAvailability.mcp, config.enabled, {
+                      disabled: m.mpEnableInSettingsHint,
+                      unconfigured: m.mpUnconfiguredGatewayHint,
+                      loading: m.mpLoadingSection,
+                      degraded: m.mpMcpDegraded,
+                      unsynced: m.mpMcpUnavailable,
+                    })}
+                  </div>
+                ) : mcpServers.length === 0 ? (
                   <div className="mp-empty">{m.mpNoMcpServers}</div>
                 ) : (
                   <div className="mp-ledger-list">

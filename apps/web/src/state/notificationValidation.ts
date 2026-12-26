@@ -67,6 +67,111 @@ export function resolveTestAlertFallbackToast(opts: {
   return opts.isEn ? 'Allow browser notifications first' : '请先在浏览器权限中允许通知';
 }
 
+export interface NtfyDraftValues {
+  ntfyServer: string;
+  ntfyTopic: string;
+  ntfyToken: string;
+}
+
+export interface NtfyPrefsShape extends NtfyDraftValues {
+  ntfyEnabled: boolean;
+}
+
+export type TestPushMode = 'main' | 'ntfy';
+
+export type PreparedTestPush<T extends NtfyPrefsShape> =
+  | { ok: true; nextNotif: T }
+  | { ok: false; errorToast: string };
+
+export function prepareTestPushNotification<T extends NtfyPrefsShape>(opts: {
+  mode: TestPushMode;
+  savedNotif: T;
+  drafts?: NtfyDraftValues;
+  isEn: boolean;
+}): PreparedTestPush<T> {
+  const { mode, savedNotif, drafts, isEn } = opts;
+  if (mode === 'ntfy') {
+    const cleanTopic = (drafts?.ntfyTopic ?? '').trim();
+    if (!cleanTopic) {
+      return {
+        ok: false,
+        errorToast: isEn
+          ? 'Enter a topic name before testing ntfy push'
+          : '请先填写订阅频道 (Topic) 后再发送测试通知',
+      };
+    }
+    const validated = validateNtfyServerUrl(drafts?.ntfyServer ?? '');
+    if (!validated.ok) {
+      return { ok: false, errorToast: resolveNtfyInvalidUrlToast(isEn) };
+    }
+    return {
+      ok: true,
+      nextNotif: {
+        ...savedNotif,
+        ntfyServer: validated.normalizedUrl,
+        ntfyTopic: cleanTopic,
+        ntfyToken: (drafts?.ntfyToken ?? '').trim(),
+        ntfyEnabled: true,
+      },
+    };
+  }
+
+  const cleanTopic = savedNotif.ntfyTopic.trim();
+  const shouldTestNtfy = Boolean(savedNotif.ntfyEnabled && cleanTopic);
+  if (!shouldTestNtfy) {
+    return {
+      ok: true,
+      nextNotif: {
+        ...savedNotif,
+        ntfyTopic: cleanTopic,
+        ntfyToken: savedNotif.ntfyToken.trim(),
+        ntfyEnabled: false,
+      },
+    };
+  }
+  const validated = validateNtfyServerUrl(savedNotif.ntfyServer);
+  if (!validated.ok) {
+    return { ok: false, errorToast: resolveNtfyInvalidUrlToast(isEn) };
+  }
+  return {
+    ok: true,
+    nextNotif: {
+      ...savedNotif,
+      ntfyServer: validated.normalizedUrl,
+      ntfyTopic: cleanTopic,
+      ntfyToken: savedNotif.ntfyToken.trim(),
+      ntfyEnabled: true,
+    },
+  };
+}
+
+export function resolveTestPushToast(opts: {
+  mode: TestPushMode;
+  res: { localShown: boolean; ntfySent: boolean; ntfyError?: string };
+  inTauriDesktop: boolean;
+  showMobileOnly: boolean;
+  isEn: boolean;
+}): string {
+  const { mode, res, inTauriDesktop, showMobileOnly, isEn } = opts;
+  if (mode === 'ntfy') {
+    if (res.ntfySent) return isEn ? 'ntfy push delivered' : 'ntfy 远程推送已送达';
+    if (res.ntfyError) return isEn ? `ntfy failed: ${res.ntfyError}` : `ntfy 推送失败：${res.ntfyError}`;
+    return isEn ? 'ntfy push failed' : 'ntfy 推送失败';
+  }
+  if (res.ntfySent && res.localShown) {
+    return isEn ? 'Local & ntfy test alerts sent' : '本机提醒与 ntfy 远程推送均已送达';
+  }
+  if (res.ntfySent) return isEn ? 'ntfy push delivered' : 'ntfy 远程推送已送达';
+  if (res.localShown && res.ntfyError) {
+    return isEn
+      ? `Local shown, ntfy failed (${res.ntfyError})`
+      : `本机提醒已送达，但 ntfy 失败（${res.ntfyError}）`;
+  }
+  if (res.localShown) return isEn ? 'Test alert delivered' : '已发送测试提醒';
+  if (res.ntfyError) return isEn ? `ntfy failed: ${res.ntfyError}` : `ntfy 推送失败：${res.ntfyError}`;
+  return resolveTestAlertFallbackToast({ inTauriDesktop, showMobileOnly, isEn });
+}
+
 export interface NotificationChannelStatus {
   masterEnabled: boolean;
   ntfyConfigured: boolean;

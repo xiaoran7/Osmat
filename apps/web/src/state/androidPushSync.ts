@@ -11,6 +11,7 @@ import { computeDeterministicPrefixHash } from '@osmat/harness/prefix-hash';
 import { registerAgentHubFcmToken } from '../lib/agenthubRemoteClient';
 import type { ConnectionRuntimeMode } from '../types/product';
 import { androidWorkBridge } from './notificationsBridge';
+import { readNotificationPermissionState } from './uiPreferences';
 import { getActiveConnectionInfo } from './productApiClient';
 import {
   readAndroidFcmBridgeStatus,
@@ -219,6 +220,7 @@ export function useAndroidPushAndDeepLink(params: {
   const handlersRef = useRef(params);
   handlersRef.current = params;
   const pendingDeepLinkRef = useRef<PendingAgentHubDeepLink | null>(null);
+  const lastNotifPermStateRef = useRef<string | null>(null);
   const accountScopeKey = buildAgentHubFcmAccountScope(params.agentHubAccountScope);
   const observedSessionKey = params.activeSessionKey ?? params.floatingSessionKey;
 
@@ -234,6 +236,9 @@ export function useAndroidPushAndDeepLink(params: {
   }, [params.floatingSessionKey]);
 
   useEffect(() => {
+    if (lastNotifPermStateRef.current === null) {
+      lastNotifPermStateRef.current = readNotificationPermissionState();
+    }
     const syncAll = (force = false) => {
       if (params.connectionMode === 'server-hub') void syncAndroidFcmToHub(force);
       void syncAndroidAgentHubFcmIfEnabled(
@@ -246,7 +251,13 @@ export function useAndroidPushAndDeepLink(params: {
     syncAll(false);
     const onTokenReady = () => syncAll(false);
     const onPermChange = (evt: Event) => {
-      if ((evt as CustomEvent<{ state?: string }>).detail?.state === 'granted') syncAll(true);
+      const nextState = (evt as CustomEvent<{ state?: string }>).detail?.state;
+      if (!nextState) return;
+      const prevState = lastNotifPermStateRef.current;
+      lastNotifPermStateRef.current = nextState;
+      if (nextState === 'granted') {
+        syncAll(prevState !== 'granted');
+      }
     };
     window.addEventListener('osmat-fcm-token-ready', onTokenReady);
     window.addEventListener('osmat-notif-permission-change', onPermChange);

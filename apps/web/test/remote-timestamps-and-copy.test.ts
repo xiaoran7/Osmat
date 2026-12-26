@@ -15,6 +15,7 @@ import { formatEntryTime } from '../src/components/TimelineToolGroupCard';
 import type { OsmatProductStore } from '../src/types/product';
 import { I18nProvider } from '../src/i18n/messages';
 import { foldRemoteEvents, type RemoteSessionInfo } from '../src/lib/agenthubRemoteFold';
+import { buildTurnRenderBlocks } from '../src/lib/agenthubTurnBlocks';
 import { readRemoteTimestamp } from '../src/lib/remoteHistoryIds';
 import { mergeOptimisticTranscript } from '../src/state/agentHubFsm';
 import { DEFAULT_UI_PREFS } from '../src/state/uiPreferences';
@@ -267,7 +268,7 @@ describe('Remote message timestamps & universal clipboard feedback', () => {
       expect(optHtml).not.toContain('msg-action-row');
     }
 
-    // 3. AgentHub assistant footer shows MessageMoreMenu even without onRetryPrompt and suppresses duplicate continuation timestamp
+    // 3. AgentHub assistant footer shows MessageMoreMenu even without onRetryPrompt and continuation renders compact timestamp
     const assistantNoRetry = renderToStaticMarkup(createElement(AgentHubMessageCard, {
       item: { id: 'a-old', kind: 'assistant', text: 'Historical reply.' },
       agent: 'codex',
@@ -291,8 +292,29 @@ describe('Remote message timestamps & universal clipboard feedback', () => {
       showFooterActions: true,
     }));
     expect(assistantCont).not.toContain('ah-assistant-head');
-    expect(assistantCont).not.toContain(`<span class="tabular">${expectedTime}</span>`);
+    expect(assistantCont).toContain(`<div class="ah-assistant-continuation-time tabular">${expectedTime}</div>`);
     expect(assistantCont).toContain('msg-more-wrap');
+
+    const assistantContHidden = renderToStaticMarkup(createElement(AgentHubMessageCard, {
+      item: { id: 'a-cont-hidden', kind: 'assistant', text: 'Follow-up hidden time.' },
+      agent: 'codex',
+      runnerLabel: 'demo-pc',
+      timestampLabel: expectedTime,
+      showTimestamp: false,
+      isContinuation: true,
+    }));
+    expect(assistantContHidden).not.toContain('ah-assistant-head');
+    expect(assistantContHidden).not.toContain('ah-assistant-continuation-time');
+
+    const assistantContNoLabel = renderToStaticMarkup(createElement(AgentHubMessageCard, {
+      item: { id: 'a-cont-empty', kind: 'assistant', text: 'Follow-up without timestamp.' },
+      agent: 'codex',
+      runnerLabel: 'demo-pc',
+      showTimestamp: true,
+      isContinuation: true,
+    }));
+    expect(assistantContNoLabel).not.toContain('ah-assistant-head');
+    expect(assistantContNoLabel).not.toContain('ah-assistant-continuation-time');
 
     // 4. Osmat native timeline toggles inline tabular timestamps on both user and assistant messages
     const nativeStore = {
@@ -336,5 +358,74 @@ describe('Remote message timestamps & universal clipboard feedback', () => {
     const baseProps = { content: 'hi', quoteLabel: 'User', entryId: 'e1', isEn: false };
     expect(compare!(baseProps, { ...baseProps })).toBe(true);
     expect(compare!(baseProps, { ...baseProps, isEn: true })).toBe(false);
+  });
+
+  it('renders both commentary and continuation timestamps in multi-step AgentHubMainStage turns', () => {
+    const userTs = '2026-12-22T09:14:00.000Z';
+    const commentaryTs = '2026-12-22T09:15:00.000Z';
+    const finalTs = '2026-12-22T09:17:00.000Z';
+    const commentaryLabel = formatEntryTime(commentaryTs);
+    const finalLabel = formatEntryTime(finalTs);
+
+    const hub = {
+      configured: true, browserOnline: true, streamState: 'connected', controlPhase: 'controlled',
+      cmdBusy: false, loadingHistory: false, hasPendingOptimisticPrompt: false,
+      activeRunner: { id: 'r1', deviceName: 'demo-pc', online: true },
+      activeItems: [
+        { id: 'u1', kind: 'user', text: 'Run checks', turnId: 'turn-1', timestamp: userTs },
+        { id: 'a1', kind: 'assistant', text: 'Checking status first.', turnId: 'turn-1', phase: 'commentary', timestamp: commentaryTs },
+        { id: 't1', kind: 'tool', title: 'run_command', command: 'npm test', text: 'ok', status: 'completed', turnId: 'turn-1' },
+        { id: 'a2', kind: 'assistant', text: 'All checks passed.', turnId: 'turn-1', phase: 'final_answer', timestamp: finalTs },
+      ],
+      activePlanSteps: [], activePendingApprovals: [], activePendingQuestions: [],
+      queue: { items: [], attachments: [], setAttachments: () => {} },
+      resolvingIds: new Set<string>(), pendingCountForSession: () => 0,
+      runners: [{ id: 'r1', deviceName: 'demo-pc', online: true }], sessions: [],
+      refreshActiveHistory: async () => {}, sendOptimisticPrompt: async () => true, sendSessionCommand: async () => true,
+      resolveApproval: async () => true, answerQuestion: async () => true, retryOptimisticPrompt: async () => true, dismissOptimisticPrompt: () => {},
+    } as unknown as AgentHubGlobalStore;
+    const session: RemoteSessionInfo = {
+      runnerId: 'r1', hubSessionId: 's1', title: 'Multi-step Turn', agent: 'codex',
+      workspacePath: 'D:/DemoSpace', executionState: 'idle', controlConnected: true, hostGeneration: 'g1', online: true,
+    };
+
+    const renderStage = (showTimestamps: boolean) => renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh', setLocale: () => {} },
+        createElement(AgentHubMainStage, { agentHub: hub, session, isMobile: false, chatPrefs: { ...DEFAULT_UI_PREFS.chat, showTimestamps } })),
+    );
+
+    const stageOn = renderStage(true);
+    const stageOff = renderStage(false);
+
+    expect(stageOn.match(/class="ah-assistant-head"/g)).toHaveLength(1);
+    expect(stageOn).toContain(`<span class="tabular">${commentaryLabel}</span>`);
+    expect(stageOn).toContain(`<div class="ah-assistant-continuation-time tabular">${finalLabel}</div>`);
+    expect(stageOff).not.toContain(`<span class="tabular">${commentaryLabel}</span>`);
+    expect(stageOff).not.toContain('ah-assistant-continuation-time');
+  });
+
+  it('preserves timestamps when buildTurnRenderBlocks merges consecutive same-phase assistant blocks', () => {
+    const firstTs = '2026-12-22T09:15:00.000Z';
+    const secondTs = '2026-12-22T09:16:00.000Z';
+
+    const untimestampedFirst = { id: 'a1', kind: 'assistant' as const, text: 'Part 1.', turnId: 't1', phase: 'final_answer' as const };
+    const timestampedSecond = { id: 'a2', kind: 'assistant' as const, text: 'Part 2.', turnId: 't1', phase: 'final_answer' as const, timestamp: secondTs };
+    const mergedFromUntimestamped = buildTurnRenderBlocks([untimestampedFirst, timestampedSecond]);
+    expect(mergedFromUntimestamped).toHaveLength(1);
+    expect(mergedFromUntimestamped[0]?.kind).toBe('message');
+    if (mergedFromUntimestamped[0]?.kind === 'message') {
+      expect(mergedFromUntimestamped[0].optimisticMeta?.timestamp).toBe(secondTs);
+      expect(mergedFromUntimestamped[0].optimisticMeta).not.toBe(untimestampedFirst);
+    }
+    expect((untimestampedFirst as { timestamp?: string }).timestamp).toBeUndefined();
+
+    const timestampedFirst = { id: 'b1', kind: 'assistant' as const, text: 'Part 1.', turnId: 't2', phase: 'final_answer' as const, timestamp: firstTs };
+    const timestampedNext = { id: 'b2', kind: 'assistant' as const, text: 'Part 2.', turnId: 't2', phase: 'final_answer' as const, timestamp: secondTs };
+    const mergedBothTimestamped = buildTurnRenderBlocks([timestampedFirst, timestampedNext]);
+    expect(mergedBothTimestamped).toHaveLength(1);
+    if (mergedBothTimestamped[0]?.kind === 'message') {
+      expect(mergedBothTimestamped[0].optimisticMeta?.timestamp).toBe(firstTs);
+    }
+    expect(timestampedFirst.timestamp).toBe(firstTs);
   });
 });

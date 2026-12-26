@@ -40,16 +40,19 @@ export function canonicalizeWorkspaceRoot(workspaceRoot?: string | null, allowFa
   }
 }
 
+export function canonicalizePath(targetPath?: string | null): string {
+  const trimmed = targetPath?.trim();
+  if (!trimmed) return '';
+  const abs = resolve(trimmed);
+  try {
+    return normalizePathKey(realpathSync(abs));
+  } catch {
+    return normalizePathKey(abs);
+  }
+}
+
 export function isSameCanonicalPath(pathA: string, pathB: string): boolean {
-  const resolveCanonical = (p: string): string => {
-    const abs = resolve(p);
-    try {
-      return normalizePathKey(realpathSync(abs));
-    } catch {
-      return normalizePathKey(abs);
-    }
-  };
-  return resolveCanonical(pathA) === resolveCanonical(pathB);
+  return canonicalizePath(pathA) === canonicalizePath(pathB);
 }
 
 export function resolveProjectMcpTrustFilePath(osmatHomeDir?: string | null): string {
