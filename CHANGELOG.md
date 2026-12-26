@@ -7,6 +7,10 @@
 ## [Unreleased]
 
 - 修复跨会话搜索跳转（`apps/web/src/state/useSessionSearchJump.ts`）缺少单调序号围栏与在途分支切换协调导致并发同会话跳转或中途清零后陈旧跳转回退缓存、覆盖目标条目或使最新命中不可见的问题：引入 `jumpSeqRef` 在每次 `jumpToSessionEntry` 与 `clearSearchJumpTarget` 递增序号，在 `loadHistory` 返回后读取 `sessionsRef.current` 缓存回退前及 `switchSessionBranchLeaf` 完成后写入 `searchJumpTarget` 前同步校验 `jumpSeqRef.current === seq` 与 `activeSessionIdRef.current === sid`，并通过 `pendingBranchSwitchRef` 在等待 `loadHistory` 前即记录同会话在途分支切换目标并在历史返回后等待剩余切换落定、结合最新 `activeLeafId` 与已观测目标叶节点复核并确认目标分支；在 `apps/web/test/session-search-jump.test.ts` 补充并发跳转、真实变更 `activeLeafId` 的慢分支交错切换（含旧切换先完整落定清理 pending 后旧历史才返回且 React 批量提交的 `createBranchSwitcher` + `mergeLoadedSessionIntoList` 场景）、中途清零与单次离线缓存回退回归单测。
+- 修复 Windows 本机工作站在 Runner 初始化期间反复离线、会话无法加载的问题（#756）。启动时最多回收 512 个 SQLite 空闲页，余量由运行中的 Runner 分批回收。仅当进程明确报告 "daemon_starting" 时才延长等待，总计最多 30 秒，无响应仍按 8 秒处理。
+- 修复会话读写繁忙时状态探测阻塞导致工作站反复离线的问题。主循环会更新健康状态，超过 25 秒无进展时报告异常。
+- 修复本机 Hub 和 Windows 宿主将 Runner 心跳过期误报为端口冲突的问题。心跳过期时暂停绑定，保护外部进程，恢复后重新识别在线状态。
+
 - README 改用默认纯色工作台的桌面和手机视口截图，随阅读主题切换浅色和深色。
 
 - 中英文首页新增桌面与手机实景、选包指引和首个任务示例。GitHub 增加双语故障、功能、文档表单及 PR 模板。移除旧桂花标识和内联单色图案，启动页与 README 统一使用 Osma 头像。

@@ -2,7 +2,10 @@
 // Pure lifecycle helpers for managed `osmat-runner` startup wait, atomic restart, and preference persistence.
 
 use crate::config::{is_ephemeral_workspace_path, load_runner_prefs_from, save_runner_prefs_to};
-use crate::watchdog::{try_arm_watchdog_after_failed_boot, try_clear_stop_on_auto_start};
+use crate::process_probe::RunnerHttpStatusProbe;
+use crate::watchdog::{
+    try_arm_watchdog_after_failed_boot, try_clear_stop_on_auto_start, MANAGED_STARTING_GRACE_SECS,
+};
 use serde::Serialize;
 use std::env;
 use std::ffi::OsString;
@@ -22,6 +25,7 @@ pub struct OsmatRunnerStatus {
     pub managed_by_osmat: bool,
     pub supervised_by: String,
     pub port_occupied_by_other: bool,
+    pub host_not_running: bool,
     pub binary_found: bool,
     pub binary_name: Option<String>,
     pub binary_path: Option<String>,
@@ -166,10 +170,8 @@ pub enum RunnerStartWaitOutcome {
     TimedOut,
 }
 
-/// Polls managed runner liveness and HTTP readiness until `timeout` expires.
-/// Gates both in-loop and post-loop fallback readiness checks on `is_managed_alive()`
-/// so a dead child never reports managed success, and distinguishes `ShuttingDown` /
-/// `StopRequested` from `TimedOut`.
+/// Only a live daemon reporting initialization may exceed the normal timeout.
+/// The watchdog grace starts once, never renewed by a later probe.
 pub fn wait_for_managed_runner_ready<FAlive, FProbe, FSleep>(
     timeout: Duration,
     poll_interval: Duration,
@@ -181,66 +183,44 @@ pub fn wait_for_managed_runner_ready<FAlive, FProbe, FSleep>(
 ) -> RunnerStartWaitOutcome
 where
     FAlive: FnMut() -> bool,
-    FProbe: FnMut() -> bool,
+    FProbe: FnMut() -> RunnerHttpStatusProbe,
     FSleep: FnMut(Duration),
 {
-    let deadline = Instant::now() + timeout;
-    let mut child_alive = true;
-    while Instant::now() < deadline {
+    let start = Instant::now();
+    let grace = Duration::from_secs(MANAGED_STARTING_GRACE_SECS);
+    let mut check_child = || {
         if shutting_down.load(Ordering::SeqCst) {
-            return RunnerStartWaitOutcome::ShuttingDown;
+            Some(RunnerStartWaitOutcome::ShuttingDown)
+        } else if stop_requested.load(Ordering::SeqCst) {
+            Some(RunnerStartWaitOutcome::StopRequested)
+        } else if !is_managed_alive() {
+            Some(RunnerStartWaitOutcome::ChildExited)
+        } else {
+            None
         }
-        if stop_requested.load(Ordering::SeqCst) {
-            return RunnerStartWaitOutcome::StopRequested;
+    };
+    loop {
+        if let Some(outcome) = check_child() {
+            return outcome;
         }
-        if !is_managed_alive() {
-            child_alive = false;
-            break;
+        let probe = probe_http();
+        if let Some(outcome) = check_child() {
+            return outcome;
         }
-        if probe_http() {
-            if shutting_down.load(Ordering::SeqCst) {
-                return RunnerStartWaitOutcome::ShuttingDown;
-            }
-            if stop_requested.load(Ordering::SeqCst) {
-                return RunnerStartWaitOutcome::StopRequested;
-            }
-            if is_managed_alive() {
-                return RunnerStartWaitOutcome::Ready;
-            }
-            child_alive = false;
-            break;
-        }
-        sleep(poll_interval);
-    }
-
-    if shutting_down.load(Ordering::SeqCst) {
-        return RunnerStartWaitOutcome::ShuttingDown;
-    }
-    if stop_requested.load(Ordering::SeqCst) {
-        return RunnerStartWaitOutcome::StopRequested;
-    }
-    if !child_alive || !is_managed_alive() {
-        return RunnerStartWaitOutcome::ChildExited;
-    }
-    if probe_http() {
-        if shutting_down.load(Ordering::SeqCst) {
-            return RunnerStartWaitOutcome::ShuttingDown;
-        }
-        if stop_requested.load(Ordering::SeqCst) {
-            return RunnerStartWaitOutcome::StopRequested;
-        }
-        if is_managed_alive() {
+        if probe.reachable {
             return RunnerStartWaitOutcome::Ready;
         }
-        return RunnerStartWaitOutcome::ChildExited;
+        let budget = if probe.starting {
+            timeout.max(grace)
+        } else {
+            timeout
+        };
+        let remaining = budget.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return RunnerStartWaitOutcome::TimedOut;
+        }
+        sleep(poll_interval.min(remaining));
     }
-    if shutting_down.load(Ordering::SeqCst) {
-        return RunnerStartWaitOutcome::ShuttingDown;
-    }
-    if stop_requested.load(Ordering::SeqCst) {
-        return RunnerStartWaitOutcome::StopRequested;
-    }
-    RunnerStartWaitOutcome::TimedOut
 }
 
 /// Executes stop and start atomically under a single `lock` acquisition.
@@ -328,58 +308,81 @@ mod tests {
         std::env::temp_dir().join(format!("{name}-{}-{nanos}", std::process::id()))
     }
 
+    fn ready_probe() -> RunnerHttpStatusProbe {
+        RunnerHttpStatusProbe {
+            reachable: true,
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn wait_for_managed_runner_ready_rejects_dead_child_before_fallback_probe() {
+    fn only_a_starting_daemon_can_outlive_the_normal_timeout() {
+        for starting in [false, true] {
+            let mut polls = 0;
+            let outcome = wait_for_managed_runner_ready(
+                Duration::ZERO,
+                Duration::ZERO,
+                &AtomicBool::new(false),
+                &AtomicBool::new(false),
+                || true,
+                || {
+                    polls += 1;
+                    if polls == 1 {
+                        RunnerHttpStatusProbe {
+                            starting,
+                            ..Default::default()
+                        }
+                    } else {
+                        ready_probe()
+                    }
+                },
+                |_| {},
+            );
+            assert_eq!(
+                outcome,
+                if starting {
+                    RunnerStartWaitOutcome::Ready
+                } else {
+                    RunnerStartWaitOutcome::TimedOut
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn startup_requires_a_live_child_before_and_after_probing() {
         let shutting_down = AtomicBool::new(false);
         let stop_requested = AtomicBool::new(false);
-        let mut alive_checks = 0usize;
-        let mut probe_calls = 0usize;
+        for alive_at_start in [false, true] {
+            let mut checks = 0;
+            let mut probes = 0;
+            let outcome = wait_for_managed_runner_ready(
+                Duration::ZERO,
+                Duration::ZERO,
+                &shutting_down,
+                &stop_requested,
+                || {
+                    checks += 1;
+                    alive_at_start && checks == 1
+                },
+                || {
+                    probes += 1;
+                    ready_probe()
+                },
+                |_| {},
+            );
+            assert_eq!(outcome, RunnerStartWaitOutcome::ChildExited);
+            assert_eq!(probes, usize::from(alive_at_start));
+        }
 
-        // Child exits during loop while another process answers the port -> must NOT probe fallback or report Ready.
-        let outcome = wait_for_managed_runner_ready(
-            Duration::from_millis(50),
-            Duration::from_millis(5),
-            &shutting_down,
-            &stop_requested,
-            || {
-                alive_checks += 1;
-                false
-            },
-            || {
-                probe_calls += 1;
-                true
-            },
-            |_| {},
-        );
-        assert_eq!(outcome, RunnerStartWaitOutcome::ChildExited);
-        assert_eq!(alive_checks, 1);
-        assert_eq!(probe_calls, 0);
-
-        // Zero-duration timeout goes straight to post-loop fallback: dead child must skip fallback probe.
-        let mut fallback_probes = 0usize;
-        let fallback_outcome = wait_for_managed_runner_ready(
-            Duration::ZERO,
-            Duration::from_millis(5),
-            &shutting_down,
-            &stop_requested,
-            || false,
-            || {
-                fallback_probes += 1;
-                true
-            },
-            |_| {},
-        );
-        assert_eq!(fallback_outcome, RunnerStartWaitOutcome::ChildExited);
-        assert_eq!(fallback_probes, 0);
-
-        // Live child answering on post-loop fallback probe succeeds.
+        // A live child answering on the final probe succeeds.
         let ready_outcome = wait_for_managed_runner_ready(
             Duration::ZERO,
             Duration::from_millis(5),
             &shutting_down,
             &stop_requested,
             || true,
-            || true,
+            ready_probe,
             |_| {},
         );
         assert_eq!(ready_outcome, RunnerStartWaitOutcome::Ready);
@@ -402,7 +405,7 @@ mod tests {
                 if polls == 1 {
                     stop_requested.store(true, Ordering::SeqCst);
                 }
-                false
+                RunnerHttpStatusProbe::default()
             },
             |_| {},
         );

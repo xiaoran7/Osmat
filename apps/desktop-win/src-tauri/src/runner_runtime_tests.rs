@@ -23,7 +23,7 @@ fn probes_external_runner_status_and_formats_login_command() {
             let _ = stream.write_all(resp.as_bytes());
         }
     });
-    assert!(probe_runner_http_status(port, 400));
+    assert!(probe_runner_http_api(port, 400).reachable);
     let _ = srv.join();
 
     let base = env::temp_dir().join(format!("osmat-runner-prefs-{}", std::process::id()));
@@ -134,6 +134,7 @@ fn serializes_osmat_runner_status_with_port_conflict_and_extended_fields() {
         managed_by_osmat: false,
         supervised_by: "tauri-host".to_string(),
         port_occupied_by_other: true,
+        host_not_running: false,
         binary_found: true,
         binary_name: Some("osmat-runner.exe".to_string()),
         binary_path: Some("C:\\Osmat\\runner\\osmat-runner.exe".to_string()),
@@ -204,6 +205,7 @@ fn stub_runner_status(state: &str, port_conflict: bool) -> OsmatRunnerStatus {
         managed_by_osmat: state == "managed_running",
         supervised_by: "tauri-host".to_string(),
         port_occupied_by_other: port_conflict,
+        host_not_running: false,
         binary_found: true,
         binary_name: Some("osmat-runner.exe".to_string()),
         binary_path: Some("C:\\Osmat\\runner\\osmat-runner.exe".to_string()),
