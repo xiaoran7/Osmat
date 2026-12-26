@@ -125,6 +125,8 @@ describe('Harness unified session projection on legacy flat sessions', () => {
     const flat = makeLegacyFlatEntries();
     expect(sessionBranch(flat, 'f5').map((e) => e.id)).toEqual(['f1', 'f2', 'f3', 'f4', 'f5']);
     expect(sessionBranch(flat, 'f5')).toEqual(projectActiveBranchEntries(flat, 'f5'));
+    expect(sessionBranch(flat, 'f4').map((e) => e.id)).toEqual(['f1', 'f2', 'f3', 'f4']);
+    expect(sessionBranch(flat, 'f4')).toEqual(projectActiveBranchEntries(flat, 'f4'));
     expect(sessionBranch(flat, null)).toEqual([]);
     expect(sessionBranch(flat, 'missing-leaf')).toEqual([]);
 

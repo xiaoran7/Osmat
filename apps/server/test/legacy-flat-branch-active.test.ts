@@ -262,6 +262,36 @@ describe('Server active-branch reads via projectActiveBranchEntries', () => {
     expect(missingRes.status).toBe(404);
   });
 
+  it('preserves full prefix when branching pure flat [user1, assistant1, user2] at user2 and keeps branched active reads intact', async () => {
+    const { srv, url } = await startServer();
+    srv.productStore.createSession({
+      sessionId: 'sess_pure_flat_user_leaf',
+      title: 'Pure Flat User Leaf',
+      entries: [
+        makeEntry('user1', null, 'user', 'Turn 1 flat user'),
+        makeEntry('assistant1', null, 'assistant', 'Turn 1 flat assistant'),
+        makeEntry('user2', null, 'user', 'Turn 2 flat user'),
+      ],
+    });
+
+    const branchRes = await fetch(`${url}/v1/sessions/sess_pure_flat_user_leaf/branch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entryId: 'user2', newTitle: 'Forked Pure Flat User2' }),
+    });
+    expect(branchRes.status).toBe(200);
+    const branchBody = (await branchRes.json()) as SessionResponse;
+    expect(branchBody.ok).toBe(true);
+    expect(branchBody.session.entries.map((e) => e.id)).toEqual(['user1', 'assistant1', 'user2']);
+    expect(branchBody.session.activeLeafId).toBe('user2');
+
+    // Subsequent active-branch read on the forked session (with activeLeafId: 'user2') preserves the full prefix
+    const activeRes = await fetch(`${url}/v1/sessions/${branchBody.session.sessionId}?branch=active`);
+    expect(activeRes.status).toBe(200);
+    const activeBody = (await activeRes.json()) as SessionResponse;
+    expect(activeBody.session.entries.map((e) => e.id)).toEqual(['user1', 'assistant1', 'user2']);
+  });
+
   it('rejects unknown activeLeafId with HTTP 400 on PATCH /v1/sessions/:id while accepting null, empty reset, and valid entry IDs', async () => {
     const { srv, url } = await startServer();
     srv.productStore.createSession({

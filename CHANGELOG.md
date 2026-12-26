@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 统一协议、Harness、服务端与 Web 端会话活跃分支投影并在 `PATCH /v1/sessions/:id` 校验 `activeLeafId`：`packages/harness/src/pi-sovereign.ts` 的 `sessionBranch`、`apps/server/src/product-store-helpers.ts` 的 `sliceEntriesUpToBranch` 与 `apps/web/src/state/productSessionTree.ts` 的 `getSessionActiveBranchEntries` 全部委托至 `@osmat/protocol` 的 `projectActiveBranchEntries`，消除四套并行树遍历并保障旧扁平会话续写、`tool_search` 工具恢复、`recallSession` 与 `POST /v1/sessions/:id/branch` 保留完整前置扁平历史；在 `ProductStore.updateSession` 与 `PATCH /v1/sessions/:id` 新增 `assertValidPatchActiveLeafId` / `InvalidActiveLeafIdError`（保留 `activeLeafId: null` 与空串复位语义，拒绝不存在的条目 ID 并返回 HTTP 400 `invalid_active_leaf_id` 而不修改原会话），补充 Harness、服务端与 Web 回归测试。
+- 统一协议、Harness、服务端与 Web 端会话活跃分支投影并在 `PATCH /v1/sessions/:id` 校验 `activeLeafId`：`packages/harness/src/pi-sovereign.ts` 的 `sessionBranch`、`apps/server/src/product-store-helpers.ts` 的 `sliceEntriesUpToBranch` 与 `apps/web/src/state/productSessionTree.ts` 的 `getSessionActiveBranchEntries` 全部委托至 `@osmat/protocol` 的 `projectActiveBranchEntries`，修正 `projectActiveBranchEntries` 在纯扁平历史以 `user` 条目（如 `[user1, assistant1, user2]` 的 `user2`）分支或投影时保留前置扁平历史（同时保持纯 `user` 根同级分支隔离），消除四套并行树遍历并保障旧扁平会话续写、`tool_search` 工具恢复、`recallSession` 与 `POST /v1/sessions/:id/branch` 保留完整前置扁平历史；在 `ProductStore.updateSession` 与 `PATCH /v1/sessions/:id` 新增 `assertValidPatchActiveLeafId` / `InvalidActiveLeafIdError`（保留 `activeLeafId: null` 与空串复位语义，拒绝不存在的条目 ID 并返回 HTTP 400 `invalid_active_leaf_id` 而不修改原会话），补充 Harness、服务端与 Web 回归测试。
 
 ## [2.11.2] - 2026-12-26
 

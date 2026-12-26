@@ -481,6 +481,22 @@ describe('Branch allowedTools/activeLeafId persistence & tree-aware truncation (
     expect(projectActiveBranchEntries(mixedLegacy, 't1').map((e) => e.id)).toEqual(['u1', 'a1', 'u2', 't1']);
     expect(deriveBranchPreview(mixedLegacy, 't1')).toBe('tree follow-up');
 
+    // Pure flat legacy history ending on a user entry preserves prior flat prefix
+    const pureFlatUserLeaf = [
+      mk('user1', null, 'user', 'first question'),
+      mk('assistant1', null, 'assistant', 'first reply'),
+      mk('user2', null, 'user', 'second question'),
+    ];
+    expect(projectActiveBranchEntries(pureFlatUserLeaf, 'user2').map((e) => e.id)).toEqual([
+      'user1', 'assistant1', 'user2',
+    ]);
+    // Root-branched user siblings (no non-user entries in prefix) remain isolated
+    const rootUserSiblings = [
+      mk('ru1', null, 'user', 'root branch v1'),
+      mk('ru2', null, 'user', 'root branch v2'),
+    ];
+    expect(projectActiveBranchEntries(rootUserSiblings, 'ru2').map((e) => e.id)).toEqual(['ru2']);
+
     // Preview truncates normalized text to 140 chars and skips whitespace-only entries
     const longText = `  ${'a'.repeat(160)}  `;
     const previewEntries = [
