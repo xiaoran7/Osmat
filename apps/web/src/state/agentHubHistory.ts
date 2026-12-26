@@ -402,8 +402,13 @@ export function mergeHistoryWithLiveEvents(
     ? live
     : (() => {
       const preservedCursors = new Set<number>();
-      for (let i = lastSnapshotIndex + 1; i < merged.length; i++) preservedCursors.add(merged[i]!.cursor);
-      return live.filter(event => !preservedCursors.has(event.cursor));
+      const preservedEvents = new Set<RemoteEventEnvelope>();
+      for (let i = lastSnapshotIndex + 1; i < merged.length; i++) {
+        const trailing = merged[i]!;
+        if (trailing.cursor > 0) preservedCursors.add(trailing.cursor);
+        else preservedEvents.add(trailing);
+      }
+      return live.filter(event => !(event.cursor > 0 ? preservedCursors.has(event.cursor) : preservedEvents.has(event)));
     })();
   return missingStreamContent(liveForCheck, lastSnapshot) ? null : merged;
 }
