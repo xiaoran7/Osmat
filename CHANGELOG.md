@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 对齐桌面端 `osmat-runner` 状态字段与 Tauri IPC 结果封装（`osmat-runner/src/lifecycle.rs`、`runner_runtime.rs`、`tauriRunnerBridge.ts`、`AgentHubRunnerSidecarCard.tsx`）：Rust `OsmatRunnerStatus` 补齐 `portOccupiedByOther` 字段并同步至 TypeScript `DesktopOsmatRunnerStatus`（含 `runningBinaryPath`、`runningBinaryKind`、`unifiedHomeActive`、`legacyAutostartEntries`），抽离 `apps/web/src/utils/tauriRunnerBridge.ts` 返回类型化 `{ ok: true, data } | { ok: false, error }` 结果并保留后台非抛错 `getDesktopOsmatRunnerStatus()`；端口被非 Runner 进程占用时展示 `pill-warn` 告警徽章并禁用启动按钮，仅在 `runningBinaryKind === 'legacy-agenthub-runner'` 时显示旧版接管按钮，Tauri IPC 失败直接展示错误提示且不再回退至 Node Hub HTTP 路由。
 - 为自定义技能（`apps/web/src/components/PromptSkillsMemoryPage.tsx`）与全局斜杠命令（`apps/web/src/components/CommandsHubTab.tsx`）的删除操作增加行内两步确认与失败内联报错：抽离共享组件 `apps/web/src/components/InlineConfirmDelete.tsx`（复用 `btn-compact`/`btn-danger`/`btn-subtle` 与 `IconTrash`，支持中英文文案），点击取消、进入编辑、切换条目/页签或触发 `registerOverlayBackHandler` 时自动复位确认态；自定义技能详情页在编辑表单外新增 `role="alert"` 内联错误条展示 `store.deleteSkill` 失败原因（保留详情页打开），全局命令删除失败同样保持详情页打开并内联展示 `res.error`，内置技能与只读项目技能/命令保持无删除入口，新增回归测试 `apps/web/test/inline-delete-guard.test.ts`。
 - MCP 无换行尾帧测试在写入完成后结束子进程，保证 Windows 管道收到 EOF，验证尾帧解码。
 - 整合权限浮层和模型发现变更，合并同模块导入，并保留网关账号切换后的草稿写入保护。

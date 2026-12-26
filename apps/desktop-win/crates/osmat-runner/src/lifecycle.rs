@@ -20,6 +20,7 @@ pub struct OsmatRunnerStatus {
     pub running: bool,
     pub managed_by_osmat: bool,
     pub supervised_by: String,
+    pub port_occupied_by_other: bool,
     pub binary_found: bool,
     pub binary_name: Option<String>,
     pub binary_path: Option<String>,
