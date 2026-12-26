@@ -165,6 +165,126 @@ describe('@osmat/harness — tool approval policy & auto-approve matrix', () => 
     ).toMatchObject({ code: 'CATEGORY_APPROVAL_REQUIRED' });
   });
 
+  it('evaluates the complete auto/strict approval matrix with tool alias resolution', () => {
+    const customAliases = new Map<string, string>([
+      ['alias_read', 'read_file'],
+      ['alias_write', 'write_file'],
+      ['alias_shell', 'exec_shell'],
+      ['alias_web', 'web_fetch'],
+      ['alias_mcp', 'magpie_mcp'],
+    ]);
+
+    const matrix: Array<{
+      label: string;
+      call: WireToolCall;
+      category: keyof AutoApproveSettings;
+      autoWhenOn: string | null;
+      autoWhenOff: string;
+      strictWhenOn: string | null;
+      strictWhenOff: string;
+    }> = [
+      {
+        label: 'extra__read_file (readOnlyFiles)',
+        call: makeCall('extra__read_file', { path: 'src/index.ts' }),
+        category: 'readOnlyFiles',
+        autoWhenOn: null,
+        autoWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
+        strictWhenOn: null,
+        strictWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
+      },
+      {
+        label: 'alias_read via extraToolAliases (readOnlyFiles)',
+        call: makeCall('alias_read', { path: 'src/index.ts' }),
+        category: 'readOnlyFiles',
+        autoWhenOn: null,
+        autoWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
+        strictWhenOn: null,
+        strictWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
+      },
+      {
+        label: 'alias_write via extraToolAliases (workspaceEdits)',
+        call: makeCall('alias_write', { path: 'src/out.ts', content: 'ok' }),
+        category: 'workspaceEdits',
+        autoWhenOn: null,
+        autoWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
+        strictWhenOn: 'STRICT_MODE_APPROVAL',
+        strictWhenOff: 'STRICT_MODE_APPROVAL',
+      },
+      {
+        label: 'extra__exec_shell__2 benign command (safeShellCommands)',
+        call: makeCall('extra__exec_shell__2', { command: 'npm test' }),
+        category: 'safeShellCommands',
+        autoWhenOn: null,
+        autoWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
+        strictWhenOn: 'STRICT_MODE_APPROVAL',
+        strictWhenOff: 'STRICT_MODE_APPROVAL',
+      },
+      {
+        label: 'alias_shell benign command (safeShellCommands)',
+        call: makeCall('alias_shell', { command: 'echo ok' }),
+        category: 'safeShellCommands',
+        autoWhenOn: null,
+        autoWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
+        strictWhenOn: 'STRICT_MODE_APPROVAL',
+        strictWhenOff: 'STRICT_MODE_APPROVAL',
+      },
+      {
+        label: 'alias_web via extraToolAliases (webAccess)',
+        call: makeCall('alias_web', { url: 'https://example.com' }),
+        category: 'webAccess',
+        autoWhenOn: null,
+        autoWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
+        strictWhenOn: null,
+        strictWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
+      },
+      {
+        label: 'alias_mcp list_tools read-only action (mcpTools)',
+        call: makeCall('alias_mcp', { server: 'github', action: 'list_tools' }),
+        category: 'mcpTools',
+        autoWhenOn: null,
+        autoWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
+        strictWhenOn: null,
+        strictWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
+      },
+      {
+        label: 'alias_mcp call_tool mutating action (mcpTools)',
+        call: makeCall('alias_mcp', { server: 'github', action: 'call_tool', tool: 'create_issue' }),
+        category: 'mcpTools',
+        autoWhenOn: null,
+        autoWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
+        strictWhenOn: 'STRICT_MODE_APPROVAL',
+        strictWhenOff: 'STRICT_MODE_APPROVAL',
+      },
+    ];
+
+    for (const row of matrix) {
+      expect(classifyToolApprovalCategory(row.call, customAliases), row.label).toBe(row.category);
+
+      const offMatrix: AutoApproveSettings = { ...ALL_ENABLED, [row.category]: false };
+      const autoOn = evaluateToolApprovalRequirement({
+        call: row.call, policy: 'auto', autoApprove: ALL_ENABLED,
+        sessionAllowedTools: new Set(), extraToolAliases: customAliases,
+      });
+      const autoOff = evaluateToolApprovalRequirement({
+        call: row.call, policy: 'auto', autoApprove: offMatrix,
+        sessionAllowedTools: new Set(), extraToolAliases: customAliases,
+      });
+      const strictOn = evaluateToolApprovalRequirement({
+        call: row.call, policy: 'strict', autoApprove: ALL_ENABLED,
+        sessionAllowedTools: new Set(), extraToolAliases: customAliases,
+      });
+      const strictOff = evaluateToolApprovalRequirement({
+        call: row.call, policy: 'strict', autoApprove: offMatrix,
+        sessionAllowedTools: new Set(), extraToolAliases: customAliases,
+      });
+
+      expect(autoOn?.code ?? null, `${row.label} [auto/on]`).toBe(row.autoWhenOn);
+      expect(autoOff?.code ?? null, `${row.label} [auto/off]`).toBe(row.autoWhenOff);
+      expect(strictOn?.code ?? null, `${row.label} [strict/on]`).toBe(row.strictWhenOn);
+      expect(strictOff?.code ?? null, `${row.label} [strict/off]`).toBe(row.strictWhenOff);
+    }
+  });
+
   it('keeps CATASTROPHIC_SHELL_RE non-bypassable even with all categories enabled and sessionAllowedTools', () => {
     for (const policy of ['strict', 'auto', 'full'] as const) {
       const req = evaluateToolApprovalRequirement({
