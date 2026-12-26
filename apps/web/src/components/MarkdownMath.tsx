@@ -88,7 +88,7 @@ export function extractInlineMathBody(raw: string): string | null {
  * so unclosed `$$` cannot open a false `$...$` match while adjacent formulas (`$x$$y$`,
  * `$$x$$$$y$$`, `$$x$$$y$`) remain supported.
  * IMPORTANT: Must contain NO capturing groups so `INLINE_TOKEN_SOURCE` positional groups
- * in `MarkdownCodeAndBlocks.tsx` do not shift.
+ * in `markdownInlineParser.ts` do not shift.
  */
 const INLINE_MATH_RE =
   /(?:(?<!\\)\$\$(?!\$)(?:\\.|[^$\\\n])+?(?<!\\)\$\$|(?<!\\)\$(?!\$)(?!\s)(?!\d[\d,.]*(?:(?:\s*[-–—~～/]\s*\$)|(?:[-–~～]\d[\d,.]*)?(?:\/[\u3400-\u9fff]|(?:[kKmMbB]|USD|usd|\/[a-zA-Z]{2,})?[,.;:!?)}\]]?(?:\s*[\u3000-\u303f\u3400-\u9fff\uff00-\uffef\u2013\u2014\u2018\u2019\u201c\u201d\u2026]|\s+[a-zA-Z]|\s*$))))(?:\\.|[^$\\\n])+?(?<!\s)(?<!\\)\$(?!\d)|(?<!\\)\${2,})/g;

@@ -1,5 +1,5 @@
 //! User-scoped Codex CLI registration. Only manage our private Node + entry pair.
-use crate::{default_user_home_dir, osmat_home_root};
+use crate::{config::strip_utf8_bom, default_user_home_dir, osmat_home_root};
 use semver::Version;
 use serde::Serialize;
 use std::{
@@ -233,9 +233,24 @@ fn read_config(path: &Path) -> io::Result<String> {
     }
 }
 
+fn persist_config_if_unchanged(path: &Path, original: &str, updated: &str) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Codex 配置路径无效"))?;
+    fs::create_dir_all(parent)?;
+    let mut file = NamedTempFile::new_in(parent)?;
+    file.write_all(updated.as_bytes())?;
+    file.as_file().sync_all()?;
+    if read_config(path)? != original {
+        return Err(io::Error::other("Codex 配置已变化，请重新检测"));
+    }
+    file.persist(path).map_err(|err| err.error)?;
+    Ok(())
+}
+
 fn apply(action: &str, path: &Path, root: &Path, install: &Path) -> io::Result<State> {
     let original = read_config(path)?;
-    let mut doc = original
+    let mut doc = strip_utf8_bom(&original)
         .parse::<DocumentMut>()
         .map_err(|_| io::Error::other("无法解析 Codex config.toml，请检查 TOML 格式"))?;
     let (state, previous) = registration(&doc, root);
@@ -261,17 +276,7 @@ fn apply(action: &str, path: &Path, root: &Path, install: &Path) -> io::Result<S
     };
 
     // Codex may edit config.toml while the runtime is being copied.
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("Codex 配置路径无效"))?;
-    fs::create_dir_all(parent)?;
-    let mut file = NamedTempFile::new_in(parent)?;
-    file.write_all(doc.to_string().as_bytes())?;
-    file.as_file().sync_all()?;
-    if read_config(path)? != original {
-        return Err(io::Error::other("Codex 配置已变化，请重新检测"));
-    }
-    file.persist(path).map_err(|err| err.error)?;
+    persist_config_if_unchanged(path, &original, &doc.to_string())?;
     let active = runtime.map(|rt| rt.keep());
     // Only clean up the previous managed runtime explicitly replaced/removed by this config.toml
     // so sibling CODEX_HOME profiles sharing the same control root keep their own runtimes intact.
@@ -618,5 +623,42 @@ mod tests {
             State::Absent
         );
         assert!(!dir_b2.exists());
+    }
+
+    #[test]
+    fn parses_utf8_bom_config_toml_writes_bom_free_and_rejects_concurrent_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("control");
+        let path = temp.path().join("config.toml");
+        make_bundle(temp.path(), true);
+
+        let bom_original = "\u{feff}# powerShell saved\nmodel_provider = 'custom'\n";
+        fs::write(&path, bom_original).unwrap();
+
+        assert_eq!(
+            apply("status", &path, &root, temp.path()).unwrap(),
+            State::Absent
+        );
+        assert_eq!(
+            apply("enable", &path, &root, temp.path()).unwrap(),
+            State::Ready
+        );
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(!written.starts_with('\u{feff}'));
+        assert!(written.contains("model_provider = 'custom'"));
+        assert_eq!(
+            registration(&written.parse::<DocumentMut>().unwrap(), &root).0,
+            State::Ready
+        );
+
+        // Concurrent external edit on disk (even after BOM-prefixed read) must abort safely.
+        fs::write(&path, bom_original).unwrap();
+        let captured_original = read_config(&path).unwrap();
+        let concurrent_edit = "# external edit\nmodel_provider = 'changed'\n";
+        fs::write(&path, concurrent_edit).unwrap();
+        let err = persist_config_if_unchanged(&path, &captured_original, "model_provider = 'stale'\n")
+            .unwrap_err();
+        assert!(err.to_string().contains("Codex 配置已变化"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), concurrent_edit);
     }
 }

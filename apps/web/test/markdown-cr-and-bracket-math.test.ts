@@ -12,6 +12,7 @@ import {
   INLINE_MATH_TOKEN_SOURCE,
   splitInlineMathSegments,
 } from '../src/components/MarkdownMath';
+import { countMarkdownOccurrences } from '../src/utils/timelineFindIndex';
 import {
   MarkdownView,
   splitMarkdownBlocks,
@@ -167,6 +168,20 @@ describe('Markdown CR linebreak normalization & unclosed \\[ display math settle
     expect(finalHtml).toContain('x = 1');
     expect(finalHtml).toContain('y = 2');
   });
+});
+
+it('keeps open comments and math ahead of new fence or math openers during streaming', () => {
+  const comments = [
+    ['<!--', '$$x$$', 'inside comment', '-->', '', 'Visible'].join('\n'),
+    ['<!--', '```', 'hidden', '```', '-->', '', 'Visible'].join('\n'),
+  ];
+  for (const doc of comments) {
+    expect(splitMarkdownBlocks(doc)).toEqual(['Visible']);
+    expect(replayStreaming(doc, 1).blocks).toEqual(['Visible']);
+  }
+  const math = ['$$', '```', '| a | b |', '```', '## h'].join('\n');
+  expect(splitMarkdownBlocks(math)).toHaveLength(1);
+  expect(replayStreaming(math, 1).blocks).toEqual(splitMarkdownBlocks(math));
 });
 
 describe('CJK currency lookahead & inline double-dollar math', () => {
@@ -391,5 +406,13 @@ describe('CJK currency lookahead & inline double-dollar math', () => {
     const replay = replayStreaming(streamDoc, 7);
     expect(replay.invalidations).toBe(0);
     expect(replay.blocks).toEqual(splitMarkdownBlocks(streamDoc));
+    // Find-in-Chat indexing stays 1:1 with rendered <mark class="chat-find-mark"> on mixed CJK currency + $$...$$ + $$$$$
+    const findDoc = '价格$10元与 $$$$$ 以及公式 $$E=mc^2$$ 和 $10元 结尾。';
+    const findHtml = renderToStaticMarkup(
+      createElement(MarkdownView, { content: findDoc, isStreaming: false, findQuery: '$10元' }),
+    );
+    const markCount = (findHtml.match(/class="chat-find-mark"/g) ?? []).length;
+    expect(markCount).toBe(2);
+    expect(countMarkdownOccurrences(findDoc, '$10元')).toBe(markCount);
   });
 });

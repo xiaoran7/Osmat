@@ -260,6 +260,7 @@ describe('remote preload migration, warm refresh coalescing, and fenced binding 
       runnerId: runner.id,
       provider: 'codex',
       binding: cached.bindingSnapshot!.binding,
+      cursor: 30,
     });
     expect(adopted!.requestedAt).toBe(10_000);
 
