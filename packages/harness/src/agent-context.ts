@@ -1,12 +1,13 @@
 import type {
   CompactionPayload, ContextEditPayload, RunStreamSseEvent, SessionTreeEntry, TodoChecklistItem,
-  WireConversationMessage, WireProtocol, WireTokenUsage, WireToolSchema,
+  WireConversationMessage, WireProtocol, WireTokenUsage, WireToolSchema, WireTurnResult,
 } from '@osmat/protocol';
 import {
   buildStructuredCompactionSummary,
   estimateTranscriptTokens,
   findAssistantCutEntryId,
   findFirstKeptEntryId,
+  isContextOverflowError,
   isCountedUserTurnEntry,
   MAX_SUMMARY_READ_FILES,
   isManualCompactMetaEntry,
@@ -28,6 +29,7 @@ export interface CheckpointRequest {
   goal: string;
   keepRecentTurns: number;
   foldOnly?: boolean;
+  forceFoldAllToolResults?: boolean;
   nextSteps?: string[];
   keyDecisions?: string[];
 }
@@ -59,6 +61,32 @@ export function hasUsageMetrics(usage: WireTokenUsage): boolean {
     usage.inputTokens > 0 || usage.outputTokens > 0 || (usage.totalInputTokens ?? 0) > 0 ||
     (usage.cacheInputTokens ?? 0) > 0 || usage.cacheReadTokens > 0 || usage.cacheWriteTokens > 0
   );
+}
+
+export function resolveReportedPromptTokens(usage?: WireTokenUsage): number | undefined {
+  if (!usage || !hasUsageMetrics(usage)) return undefined;
+  const nonNeg = (value: number | undefined): number =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+  const totalInput = nonNeg(usage.totalInputTokens);
+  if (totalInput > 0) return totalInput;
+  const cacheInput = nonNeg(usage.cacheInputTokens);
+  const input = nonNeg(usage.inputTokens);
+  const cacheTotal = nonNeg(usage.cacheReadTokens) + nonNeg(usage.cacheWriteTokens);
+  const resolved = Math.max(input, cacheInput, cacheTotal);
+  return resolved > 0 ? resolved : undefined;
+}
+
+export function estimateThresholdContextTokens(params: {
+  currentEstimatedTokens: number;
+  lastTurnUsage?: WireTokenUsage;
+  lastUsageBaselineEstimated?: number;
+}): number {
+  const currentEstimated = Math.max(0, params.currentEstimatedTokens);
+  const reportedPromptTokens = resolveReportedPromptTokens(params.lastTurnUsage);
+  if (reportedPromptTokens === undefined) return currentEstimated;
+  const baseline = Math.max(0, params.lastUsageBaselineEstimated ?? currentEstimated);
+  const postTurnDelta = Math.max(0, currentEstimated - baseline);
+  return Math.max(currentEstimated, reportedPromptTokens + postTurnDelta);
 }
 
 export function accumulateUsage(total: WireTokenUsage, turn: WireTokenUsage) {
@@ -121,11 +149,13 @@ interface PcSessionState {
   status?: string;
   state?: string;
   code?: string;
+  hasMore?: boolean;
 }
 
 function isPriorityPcSession(session: PcSessionState): boolean {
   return (Boolean(session.commandId) && isUnresolvedCommandStatus(session.status)) ||
-    session.state?.toLowerCase() === 'running';
+    session.state?.toLowerCase() === 'running' ||
+    session.hasMore === true;
 }
 
 function selectRetainedPcSessions(all: PcSessionState[], cap = MAX_RETAINED_PC_SESSIONS): PcSessionState[] {
@@ -165,6 +195,7 @@ function pcSessionNotes(branch: SessionTreeEntry[]) {
     const isReset = data.reset === true;
     const cursor = prev && !isReset ? Math.max(prev.cursor, data.cursor) : data.cursor;
     const isLocal = data.local === true;
+    const hasMore = data.has_more === true ? true : undefined;
     const incomingCommandId = typeof data.commandId === 'string' && data.commandId.trim() ? data.commandId.trim() : undefined;
     const incomingStatus = typeof data.status === 'string' && data.status.trim() ? data.status.trim() : undefined;
     const incomingState = typeof data.state === 'string' && data.state.trim() ? data.state.trim() : undefined;
@@ -173,15 +204,11 @@ function pcSessionNotes(branch: SessionTreeEntry[]) {
     let commandId: string | undefined;
     let status: string | undefined;
     let code: string | undefined;
-    if (isLocal) {
-      commandId = undefined;
-      status = incomingStatus;
-      code = incomingCode;
-    } else if (incomingCommandId) {
-      commandId = incomingCommandId;
+    if (incomingCommandId) {
       const sameCmd = prev?.commandId === incomingCommandId;
       status = incomingStatus ?? (sameCmd ? prev?.status : undefined);
       code = incomingCode ?? (sameCmd && !incomingStatus ? prev?.code : undefined);
+      commandId = isLocal && !isUnresolvedCommandStatus(status) ? undefined : incomingCommandId;
     } else if (incomingStatus && !isUnresolvedCommandStatus(incomingStatus)) {
       commandId = undefined;
       status = incomingStatus;
@@ -205,10 +232,11 @@ function pcSessionNotes(branch: SessionTreeEntry[]) {
       status,
       state: incomingState ?? prev?.state,
       code,
+      hasMore,
     });
   }
-  return selectRetainedPcSessions(Array.from(sessions.values())).reverse().map(({ runnerId, hubSessionId, cursor, commandId, status, state, code }) =>
-    `pc_control read_session: ${JSON.stringify({ runnerId, hubSessionId, commandId, after: cursor, status, state, code })}`,
+  return selectRetainedPcSessions(Array.from(sessions.values())).reverse().map(({ runnerId, hubSessionId, cursor, commandId, status, state, code, hasMore }) =>
+    `pc_control read_session: ${JSON.stringify({ runnerId, hubSessionId, commandId, after: cursor, status, state, code, ...(hasMore ? { has_more: true } : {}) })}`,
   );
 }
 
@@ -262,6 +290,7 @@ export function prepareCheckpoint(params: {
 }) {
   const { request, entries, leaf, messages, system, protocol } = params;
   const branch = sessionBranch(entries, leaf);
+  const rawBranchById = new Map(branch.map((entry) => [entry.id, entry]));
   const { activeEntries } = projectBranchEntries(branch);
   const previous = activeEntries.findLast(entry => entry.kind === 'compaction');
   const previousFull = activeEntries.findLast(entry => entry.kind === 'compaction' && !entry.compaction?.foldOnly);
@@ -288,7 +317,7 @@ export function prepareCheckpoint(params: {
   const stageForCut = (cutEntryId: string | null, foldAllKeptToolResults = false) => {
     const cut = Math.max(0, history.findIndex(entry => entry.id === cutEntryId));
     const kept = history.slice(cut);
-    const old = history.slice(0, cut);
+    const old = history.slice(0, cut).map((entry) => rawBranchById.get(entry.id) ?? entry);
     const aged = extractAgedCheckpointSignals({ oldEntries: old, branch, firstUserId: first?.id });
     const done = selectBoundedDoneItems({
       priorDone,
@@ -371,6 +400,16 @@ export function prepareCheckpoint(params: {
     return { projected, edits, summary, compaction };
   };
 
+  const tightestAssistantCutId = () => {
+    const assistantCutId = findAssistantCutEntryId(history, request.keepRecentTurns, params.keepRecentTokens);
+    const initialCutIdx = Math.max(0, history.findIndex(entry => entry.id === firstKeptEntryId));
+    const assistantCutIdx = assistantCutId ? history.findIndex(entry => entry.id === assistantCutId) : -1;
+    return assistantCutId && assistantCutIdx > initialCutIdx ? assistantCutId : firstKeptEntryId;
+  };
+  if (request.trigger === 'overflow-recovery' && !request.foldOnly && request.forceFoldAllToolResults) {
+    return stageForCut(tightestAssistantCutId(), true);
+  }
+
   let candidateCutId = firstKeptEntryId;
   let staged = stageForCut(firstKeptEntryId);
   if (
@@ -378,10 +417,8 @@ export function prepareCheckpoint(params: {
     !request.foldOnly &&
     staged.compaction.tokensAfter >= staged.compaction.tokensBefore
   ) {
-    const assistantCutId = findAssistantCutEntryId(history, request.keepRecentTurns, params.keepRecentTokens);
-    const initialCutIdx = Math.max(0, history.findIndex(entry => entry.id === firstKeptEntryId));
-    const assistantCutIdx = assistantCutId ? history.findIndex(entry => entry.id === assistantCutId) : -1;
-    if (assistantCutId && assistantCutIdx > initialCutIdx) {
+    const assistantCutId = tightestAssistantCutId();
+    if (assistantCutId !== firstKeptEntryId) {
       candidateCutId = assistantCutId;
       staged = stageForCut(assistantCutId);
     }
@@ -407,7 +444,7 @@ export function evaluateContextCheckpointCall(params: {
   hasPending: boolean;
   meter: () => unknown;
 }): { content: string; queuedCheckpoint?: CheckpointRequest } {
-  const { input, entries, leaf, prompt, keepRecentTurns, hasPending, meter } = params;
+  const { input, entries, leaf, keepRecentTurns, hasPending, meter } = params;
   const { action, query, summary, goal, nextSteps, keyDecisions } = input;
   if (action === 'inspect') return { content: JSON.stringify(meter()) };
   if (action === 'recall') return { content: JSON.stringify(recallSession(entries, leaf, String(query))) };
@@ -420,7 +457,7 @@ export function evaluateContextCheckpointCall(params: {
     queuedCheckpoint: {
       trigger: 'model-self-checkpoint',
       summary: String(summary).trim(),
-      goal: String(goal || prompt),
+      goal: typeof goal === 'string' ? goal.trim() : '',
       foldOnly: action === 'fold_outputs',
       keepRecentTurns: Number(input.keepRecentTurns ?? (action === 'fold_outputs' ? 1 : keepRecentTurns)),
       nextSteps: Array.isArray(nextSteps) ? nextSteps.map(String) : [],
@@ -467,4 +504,59 @@ export function commitStagedCompaction(params: {
   });
   params.onCommitted(compaction);
   return compaction;
+}
+
+export async function recoverContextOverflow(params: {
+  initialResult: WireTurnResult;
+  goal: string;
+  overflowRecoveriesUsed: number;
+  signal?: AbortSignal;
+  onProtocolUsed?: (protocol: WireProtocol) => void;
+  stageCompaction: (request: CheckpointRequest) => StagedCheckpoint;
+  invokeWireTurn: (overrideMessages: WireConversationMessage[]) => Promise<WireTurnResult>;
+  commitCompaction: (staged: StagedCheckpoint) => CompactionPayload | undefined;
+}): Promise<{ turnRes: WireTurnResult; overflowRecoveriesUsed: number; committed: boolean }> {
+  const maxRecoveries = 2;
+  let turnRes = params.initialResult;
+  let used = params.overflowRecoveriesUsed;
+
+  if (turnRes.ok || !isContextOverflowError(turnRes.errorMessage) || params.signal?.aborted || used >= maxRecoveries) {
+    return { turnRes, overflowRecoveriesUsed: used, committed: false };
+  }
+
+  params.onProtocolUsed?.(turnRes.protocolUsed);
+  const baseRequest: CheckpointRequest = {
+    trigger: 'overflow-recovery',
+    summary: 'Context limit',
+    goal: params.goal,
+    keepRecentTurns: 1,
+  };
+
+  const stage1 = params.stageCompaction(baseRequest);
+  if (!canCommitStagedCompaction(stage1, params.signal)) {
+    return { turnRes, overflowRecoveriesUsed: used, committed: false };
+  }
+
+  used += 1;
+  turnRes = await params.invokeWireTurn(stage1.projected);
+  if (turnRes.ok && !params.signal?.aborted) {
+    return { turnRes, overflowRecoveriesUsed: used, committed: Boolean(params.commitCompaction(stage1)) };
+  }
+
+  if (!turnRes.ok && isContextOverflowError(turnRes.errorMessage) && !params.signal?.aborted && used < maxRecoveries) {
+    params.onProtocolUsed?.(turnRes.protocolUsed);
+    const stage2 = params.stageCompaction({ ...baseRequest, forceFoldAllToolResults: true });
+    if (
+      canCommitStagedCompaction(stage2, params.signal) &&
+      stage2.compaction.tokensAfter < stage1.compaction.tokensAfter
+    ) {
+      used += 1;
+      turnRes = await params.invokeWireTurn(stage2.projected);
+      if (turnRes.ok && !params.signal?.aborted) {
+        return { turnRes, overflowRecoveriesUsed: used, committed: Boolean(params.commitCompaction(stage2)) };
+      }
+    }
+  }
+
+  return { turnRes, overflowRecoveriesUsed: used, committed: false };
 }

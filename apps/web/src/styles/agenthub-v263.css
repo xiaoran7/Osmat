@@ -439,10 +439,6 @@
 .ah-tree-row:hover .ah-tree-copy-btn,
 .ah-tree-row:focus-within .ah-tree-copy-btn { opacity: 1; }
 .ah-tree-copy-btn:hover { background: var(--remote-surface); color: var(--remote-ink); }
-@media (pointer: coarse) {
-  .ah-tree-copy-btn { width: 34px; height: 34px; opacity: 1; }
-  .ah-tree-row-main { min-height: 34px; }
-}
 
 .ah-sb-more-btn {
   margin-top: 4px;
@@ -721,3 +717,9 @@
   white-space: nowrap;
 }
 .ah-tree-submeta { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+@media (pointer: coarse) {
+  .ah-tree-copy-btn { width: 34px; height: 34px; opacity: 1; }
+  .ah-tree-row-main { min-height: 34px; }
+  .ah-tree-sub-toggle { width: 34px; height: 34px; }
+  .ah-tree-subrow { min-height: 36px; }
+}

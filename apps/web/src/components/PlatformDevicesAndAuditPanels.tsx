@@ -7,6 +7,10 @@ import { useI18n } from '../i18n/messages';
 import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
 import { clientVersion } from '../lib/clientRelease';
 import {
+  buildPlatformAuditContextItems,
+  formatPlatformAuditMetadata,
+} from '../lib/platformAuditFormat';
+import {
   createPlatformDeviceBinding,
   fetchPlatformAudit,
   fetchPlatformDevices,
@@ -32,6 +36,8 @@ import { ContextHostTelemetryCard } from './ContextHostTelemetryCard';
 import { DetailHelpToggletip } from './DetailHelpTip';
 import {
   IconBell,
+  IconChevronDown,
+  IconChevronRight,
   IconCopy,
   IconExternalLink,
   IconHistory,
@@ -64,6 +70,23 @@ export function evaluateBindingExpiry(expiresAt: string, nowMs = Date.now()): Bi
   return { expired: remainingMs <= 0, remainingMs };
 }
 
+export function evaluateBindingDeadline(
+  deadlineMonoMs: number | null,
+  nowMonoMs = performance.now(),
+): BindingExpiryState {
+  if (deadlineMonoMs === null || !Number.isFinite(deadlineMonoMs) || !Number.isFinite(nowMonoMs)) {
+    return { expired: false, remainingMs: null };
+  }
+  const remainingMs = Math.max(0, deadlineMonoMs - nowMonoMs);
+  return { expired: remainingMs <= 0, remainingMs };
+}
+
+interface ActiveDeviceBinding {
+  binding_code: string;
+  deadlineMonoMs: number | null;
+  displayExpiresAt: string;
+}
+
 function formatLocalClockTime(ms: number): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -86,8 +109,8 @@ export function PlatformDevicesPanel({
   const [sampledAt, setSampledAt] = useState<number | null>(null);
   const [devicesError, setDevicesError] = useState('');
   const [devicesLoading, setDevicesLoading] = useState(false);
-  const [binding, setBinding] = useState<{ binding_code: string; expires_at: string } | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [binding, setBinding] = useState<ActiveDeviceBinding | null>(null);
+  const [nowMonoMs, setNowMonoMs] = useState(() => performance.now());
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState('');
   const [pendingRevoke, setPendingRevoke] = useState<PlatformDeviceRecord | null>(null);
@@ -98,7 +121,7 @@ export function PlatformDevicesPanel({
   const reqSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
-  const bindingExpiry = binding ? evaluateBindingExpiry(binding.expires_at, nowMs) : null;
+  const bindingExpiry = binding ? evaluateBindingDeadline(binding.deadlineMonoMs, nowMonoMs) : null;
   const bindingExpired = bindingExpiry?.expired ?? false;
   const deviceLabelById = useMemo(
     () => buildDeviceDisplayLabelMap((devices ?? []).map((dev) => ({ id: dev.device_id, name: dev.display_name }))),
@@ -143,12 +166,12 @@ export function PlatformDevicesPanel({
 
   useEffect(() => {
     if (!binding) return;
-    const { expired, remainingMs } = evaluateBindingExpiry(binding.expires_at, nowMs);
+    const { expired, remainingMs } = evaluateBindingDeadline(binding.deadlineMonoMs, nowMonoMs);
     if (expired || remainingMs === null) return;
-    const delay = Math.min(Math.max(1, remainingMs), 2_147_483_647);
-    const timer = window.setTimeout(() => setNowMs(Date.now()), delay);
+    const delay = Math.min(Math.max(1, Math.ceil(remainingMs)), 2_147_483_647);
+    const timer = window.setTimeout(() => setNowMonoMs(performance.now()), delay);
     return () => window.clearTimeout(timer);
-  }, [binding, nowMs]);
+  }, [binding, nowMonoMs]);
 
   const closeRevokeDialog = useCallback(() => setPendingRevoke(null), []);
   useNativeModalDialog(dialogRef, pendingRevoke !== null, closeRevokeDialog);
@@ -158,8 +181,16 @@ export function PlatformDevicesPanel({
     setCopied(false);
     try {
       const nextBinding = await createPlatformDeviceBinding();
-      setNowMs(Date.now());
-      setBinding(nextBinding);
+      const receivedMonoMs = performance.now();
+      const receivedWallMs = Date.now();
+      setNowMonoMs(receivedMonoMs);
+      setBinding({
+        binding_code: nextBinding.binding_code,
+        deadlineMonoMs: nextBinding.ttlMs !== null ? receivedMonoMs + nextBinding.ttlMs : null,
+        displayExpiresAt: nextBinding.ttlMs !== null
+          ? new Date(receivedWallMs + nextBinding.ttlMs).toISOString()
+          : nextBinding.expires_at,
+      });
     } catch (err) {
       store.pushToast(platformAccountErrorMessage(err, isEn));
     } finally {
@@ -169,9 +200,9 @@ export function PlatformDevicesPanel({
 
   const handleCopyCode = async () => {
     if (!binding) return;
-    const currentNow = Date.now();
-    if (evaluateBindingExpiry(binding.expires_at, currentNow).expired) {
-      setNowMs(currentNow);
+    const currentMonoMs = performance.now();
+    if (evaluateBindingDeadline(binding.deadlineMonoMs, currentMonoMs).expired) {
+      setNowMonoMs(currentMonoMs);
       return;
     }
     try {
@@ -275,8 +306,8 @@ export function PlatformDevicesPanel({
             ) : (
               <span className="platform-list-sub">
                 {isEn
-                  ? `Expires ${formatPlatformShortTime(binding.expires_at, true)}`
-                  : `有效期至 ${formatPlatformShortTime(binding.expires_at, false)}，仅在当前窗口显示`}
+                  ? `Expires ${formatPlatformShortTime(binding.displayExpiresAt, true)}`
+                  : `有效期至 ${formatPlatformShortTime(binding.displayExpiresAt, false)}，仅在当前窗口显示`}
               </span>
             )}
           </div>
@@ -485,6 +516,84 @@ export function PlatformNotificationsPanel({
   );
 }
 
+export function PlatformAuditEventRow({
+  ev,
+  activeScope,
+  isEn,
+  expanded,
+  detailId,
+  onToggle,
+}: {
+  ev: PlatformAuditEvent;
+  activeScope: PlatformAuditScope;
+  isEn: boolean;
+  expanded: boolean;
+  detailId: string;
+  onToggle: () => void;
+}) {
+  const contextItems = buildPlatformAuditContextItems(ev, activeScope, isEn);
+  const metadataEntries = formatPlatformAuditMetadata(ev.metadata);
+  const hasDetails = metadataEntries.length > 0;
+  const hasEventId = typeof ev.event_id === 'string' && ev.event_id.trim().length > 0;
+
+  return (
+    <div className="platform-audit-row">
+      <div className="platform-audit-head">
+        <span className="mono">{ev.action}</span>
+        <span className="platform-audit-time">{formatPlatformShortTime(ev.created_at, isEn)}</span>
+      </div>
+      {contextItems.length > 0 || hasDetails ? (
+        <div className="platform-audit-meta">
+          {contextItems.length > 0 ? (
+            <div className="platform-audit-context">
+              {contextItems.map((item) => (
+                <span key={item.kind} className="platform-audit-context-item">
+                  <span className="platform-audit-context-label">{item.label}</span>
+                  <span className="platform-audit-context-value mono">{item.value}</span>
+                </span>
+              ))}
+            </div>
+          ) : null}
+          {hasDetails ? (
+            <button
+              type="button"
+              className="platform-audit-toggle"
+              aria-expanded={expanded}
+              aria-controls={expanded ? detailId : undefined}
+              onClick={onToggle}
+            >
+              {expanded ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
+              <span>
+                {isEn
+                  ? (expanded ? 'Hide details' : `Details (${metadataEntries.length})`)
+                  : (expanded ? '收起详情' : `详情 (${metadataEntries.length})`)}
+              </span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      {hasDetails && expanded ? (
+        <dl id={detailId} className="platform-audit-details">
+          {hasEventId ? (
+            <div className="platform-audit-detail-row">
+              <dt className="platform-audit-detail-key mono">event_id</dt>
+              <dd className="platform-audit-detail-val mono">{ev.event_id}</dd>
+            </div>
+          ) : null}
+          {metadataEntries.map((entry) => (
+            <div key={entry.key} className="platform-audit-detail-row">
+              <dt className="platform-audit-detail-key mono">{entry.key}</dt>
+              <dd className={`platform-audit-detail-val mono${entry.redacted ? ' is-redacted' : ''}`}>
+                {entry.value}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      ) : null}
+    </div>
+  );
+}
+
 export function PlatformSystemAuditPanel({
   store,
   resetAppearance,
@@ -494,12 +603,14 @@ export function PlatformSystemAuditPanel({
 }) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
+  const detailIdPrefix = useId().replace(/:/g, '');
   const [scope, setScope] = useState<PlatformAuditScope>('account');
   const [events, setEvents] = useState<PlatformAuditEvent[]>([]);
   const [nextBefore, setNextBefore] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(true);
   const [auditError, setAuditError] = useState('');
   const [failedBefore, setFailedBefore] = useState<string | undefined>(undefined);
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const reqIdRef = useRef(0);
 
   const loadAudit = useCallback(async (targetScope: PlatformAuditScope, before?: string) => {
@@ -531,6 +642,11 @@ export function PlatformSystemAuditPanel({
     setNextBefore(undefined);
     setAuditError('');
     setFailedBefore(undefined);
+    setExpandedIds({});
+  };
+
+  const toggleExpanded = (eventId: string) => {
+    setExpandedIds((prev) => ({ ...prev, [eventId]: !prev[eventId] }));
   };
 
   useEffect(() => {
@@ -585,13 +701,17 @@ export function PlatformSystemAuditPanel({
             </>
           )
         ) : (
-          events.map((ev) => (
+          events.map((ev, index) => (
             <div key={ev.event_id}>
               <SettingsDivider />
-              <div className="platform-audit-row">
-                <span className="mono">{ev.action}</span>
-                <span className="platform-audit-time">{formatPlatformShortTime(ev.created_at, isEn)}</span>
-              </div>
+              <PlatformAuditEventRow
+                ev={ev}
+                activeScope={scope}
+                isEn={isEn}
+                expanded={Boolean(expandedIds[ev.event_id])}
+                detailId={`${detailIdPrefix}-audit-${index}`}
+                onToggle={() => toggleExpanded(ev.event_id)}
+              />
             </div>
           ))
         )}

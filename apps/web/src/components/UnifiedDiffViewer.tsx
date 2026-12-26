@@ -18,6 +18,7 @@ export interface UnifiedDiffViewerProps {
   isEn?: boolean;
   showCopy?: boolean;
   compact?: boolean;
+  ariaLabel?: string;
 }
 
 const DIFF_EXPAND_STEP = 200;
@@ -29,6 +30,7 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
   isEn = false,
   showCopy = false,
   compact = false,
+  ariaLabel,
 }: UnifiedDiffViewerProps) {
   const initialVisible = Math.max(1, maxInitialLines);
   const [visibleCount, setVisibleCount] = useState(initialVisible);
@@ -76,7 +78,7 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
       <ScrollableCodeRegion
         as="div"
         className="ah-diff-viewer mono"
-        aria-label={isEn ? 'Unified diff' : '代码差异'}
+        aria-label={ariaLabel ?? (isEn ? 'Unified diff' : '代码差异')}
       >
         {visibleLines.map((line, idx) => (
           <div key={idx} className={`ah-diff-line is-${line.kind}${hasLineNums ? ' has-gutter' : ''}`}>
