@@ -397,16 +397,26 @@ export function useDraftPersistence(
   latestRef.current = latest;
   const invalidationEpochRef = useRef(draftInvalidationEpoch);
   const scopeKeyRef = useRef(scopeKey);
-  const scopeSnapshotRef = useRef<{ scopeKey: string; text: string; revision: number }>({
+  const pendingScopeTransitionRef = useRef(false);
+  const scopeSnapshotRef = useRef<{
+    scopeKey: string;
+    text: string;
+    revision: number;
+    awaitingScopeEdit: boolean;
+  }>({
     scopeKey,
     text,
     revision: getDraftScopeRevision(scopeKey),
+    awaitingScopeEdit: false,
   });
-  if (scopeKeyRef.current === scopeKey && scopeSnapshotRef.current.text !== text) {
+  if (scopeKeyRef.current !== scopeKey) {
+    pendingScopeTransitionRef.current = true;
+  } else if (scopeSnapshotRef.current.text !== text) {
     scopeSnapshotRef.current = {
       scopeKey,
       text,
       revision: getDraftScopeRevision(scopeKey),
+      awaitingScopeEdit: false,
     };
   }
   scopeKeyRef.current = scopeKey;
@@ -426,6 +436,9 @@ export function useDraftPersistence(
     if (!targetScope || isInvalidated()) return;
     const snapshot = scopeSnapshotRef.current;
     if (snapshot.scopeKey !== targetScope) return;
+    if (snapshot.awaitingScopeEdit && snapshot.text === nextText) {
+      return;
+    }
     if (snapshot.revision !== getDraftScopeRevision(targetScope) && snapshot.text === nextText) {
       return;
     }
@@ -435,6 +448,7 @@ export function useDraftPersistence(
     if (writeSessionDraft(targetScope, nextText)) {
       snapshot.text = nextText;
       snapshot.revision = getDraftScopeRevision(targetScope);
+      snapshot.awaitingScopeEdit = false;
     }
   };
 
@@ -446,12 +460,15 @@ export function useDraftPersistence(
 
   useEffect(() => {
     if (!enabled || !scopeKey) return;
+    const transitionedWhileMounted = pendingScopeTransitionRef.current;
+    pendingScopeTransitionRef.current = false;
     invalidationEpochRef.current = draftInvalidationEpoch;
     readSessionDraft(scopeKey);
     scopeSnapshotRef.current = {
       scopeKey,
       text,
       revision: getDraftScopeRevision(scopeKey),
+      awaitingScopeEdit: transitionedWhileMounted,
     };
     const onVisibility = () => {
       if (document.hidden) flush();
@@ -479,6 +496,14 @@ export function useDraftPersistence(
     }
     if (isInvalidated()) {
       invalidationEpochRef.current = draftInvalidationEpoch;
+    }
+    if (
+      scopeSnapshotRef.current.scopeKey === scopeKey &&
+      scopeSnapshotRef.current.awaitingScopeEdit &&
+      scopeSnapshotRef.current.text === text
+    ) {
+      clearTimer();
+      return;
     }
     if (getMirroredSessionDraft(scopeKey) === text) {
       clearTimer();
