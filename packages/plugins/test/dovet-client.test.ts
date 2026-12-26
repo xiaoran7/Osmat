@@ -2,6 +2,8 @@
  * Unit tests for Isomorphic Dovet Relay v2 Client & Dual Outbound Guardrails (`dovet-client.ts`).
  * Author: Tanner
  */
+import { createServer, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import {
   DovetRelayClient,
@@ -663,5 +665,123 @@ describe('@osmat/plugins DovetRelayClient & guardrails', () => {
         expect(relayErr.causeCode).toBe('ETIMEDOUT');
       },
     );
+  });
+
+  it('classifies caller aborts during JSON body reading as 499 DOVET_ABORTED while keeping invalid JSON as 502', async () => {
+    const uuid = '0123456789abcdef0123456789abcdef';
+    const openResponses = new Set<ServerResponse>();
+    let mode: 'init' | 'chunk' | 'finish' | 'bad-json' = 'init';
+    let onPartialFlushed: (() => void) | null = null;
+
+    const server = createServer((req, res) => {
+      const path = (req.url ?? '').split('?')[0];
+      req.resume();
+      const sendPartialAndHold = (): void => {
+        openResponses.add(res);
+        res.on('close', () => openResponses.delete(res));
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.write('{"code":200,"result":', () => onPartialFlushed?.());
+      };
+
+      if (path === '/text') {
+        if (mode === 'bad-json') {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end('{"code":200,"result":');
+          return;
+        }
+        sendPartialAndHold();
+        return;
+      }
+      if (path === '/upload/chunk') {
+        if (mode === 'init') {
+          sendPartialAndHold();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 200, result: { uuid } }));
+        return;
+      }
+      if (path === `/upload/chunk/${uuid}`) {
+        if (mode === 'chunk') {
+          sendPartialAndHold();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 200, result: { ok: true } }));
+        return;
+      }
+      if (path === `/upload/finish/${uuid}`) {
+        if (mode === 'finish') {
+          sendPartialAndHold();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('<html>not-json</html>');
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as AddressInfo;
+    const client = new DovetRelayClient({
+      serverUrl: `http://127.0.0.1:${addr.port}`,
+      maxRetries: 0,
+      timeoutMs: 5_000,
+    });
+
+    try {
+      const textCtrl = new AbortController();
+      onPartialFlushed = () => setTimeout(() => textCtrl.abort(), 40);
+      await expect(client.sendText({ text: 'hello', signal: textCtrl.signal })).rejects.toMatchObject({
+        code: 'DOVET_ABORTED',
+        status: 499,
+        causeCode: 'ABORT_ERR',
+      });
+      expect(textCtrl.signal.aborted).toBe(true);
+
+      for (const stage of ['init', 'chunk', 'finish'] as const) {
+        mode = stage;
+        const uploadCtrl = new AbortController();
+        onPartialFlushed = () => setTimeout(() => uploadCtrl.abort(new Error(`cancel_${stage}`)), 20);
+        await expect(
+          client.uploadFileBytes({
+            fileName: 'sample.bin',
+            bytes: new Uint8Array([1, 2, 3, 4]),
+            signal: uploadCtrl.signal,
+          }),
+        ).rejects.toMatchObject({
+          code: 'DOVET_ABORTED',
+          status: 499,
+          causeCode: 'ABORT_ERR',
+          detail: `cancel_${stage}`,
+        });
+        expect(uploadCtrl.signal.aborted).toBe(true);
+      }
+
+      mode = 'bad-json';
+      onPartialFlushed = null;
+      const intactCtrl = new AbortController();
+      await expect(client.sendText({ text: 'bad-json', signal: intactCtrl.signal })).rejects.toMatchObject({
+        code: 'DOVET_INVALID_JSON',
+        status: 502,
+      });
+      await expect(
+        client.uploadFileBytes({
+          fileName: 'bad-finish.bin',
+          bytes: new Uint8Array([5, 6]),
+          signal: intactCtrl.signal,
+        }),
+      ).rejects.toMatchObject({
+        code: 'DOVET_INVALID_JSON',
+        status: 502,
+      });
+      expect(intactCtrl.signal.aborted).toBe(false);
+    } finally {
+      for (const res of openResponses) res.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
