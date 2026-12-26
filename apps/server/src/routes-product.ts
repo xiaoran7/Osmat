@@ -24,6 +24,7 @@ import type { FcmPushService } from './fcm-push.js';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { invalidateMagpieDashboardCache } from './routes-magpie-plugin.js';
 import { maskSecretKey, type ProductSettings, type ProductStore } from './product-store.js';
+import { invalidatePreviewPromptCache } from './prompt-preview.js';
 import { MAX_PROFILES, parseModelProfilesPatchFromBody } from './model-provider-profiles.js';
 import { handleModelProbeRoute } from './routes-product-models.js';
 import { handleWorkspaceDreams } from './routes-workspace-dreams.js';
@@ -581,6 +582,9 @@ export async function handleOsmatProductRoute(
       content: typeof body.content === 'string' ? body.content : undefined,
       oldText: typeof body.oldText === 'string' ? body.oldText : undefined,
     });
+    if (result.ok && action !== 'read') {
+      invalidatePreviewPromptCache(productStore.promptCache);
+    }
     sendJson(res, result.ok ? 200 : 400, {
       ...result, memory: result.state,
       memoryMd: productStore.serializeMemory('MEMORY.md'),

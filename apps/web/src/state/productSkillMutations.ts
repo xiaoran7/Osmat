@@ -32,10 +32,10 @@ export interface CreateSkillInput {
 
 export interface ProductSkillMutationsApi {
   fetchSkills: (workspacePath?: string, signal?: AbortSignal) => Promise<SkillDocument[] | null>;
-  toggleSkill: (id: string, enabled: boolean) => Promise<SkillMutationResult>;
-  createSkill: (input: CreateSkillInput) => Promise<SkillMutationResult>;
-  patchSkill: (id: string, patch: Partial<SkillDocument>) => Promise<SkillMutationResult>;
-  deleteSkill: (id: string) => Promise<SkillMutationResult>;
+  toggleSkill: (id: string, enabled: boolean, workspacePath?: string) => Promise<SkillMutationResult>;
+  createSkill: (input: CreateSkillInput, workspacePath?: string) => Promise<SkillMutationResult>;
+  patchSkill: (id: string, patch: Partial<SkillDocument>, workspacePath?: string) => Promise<SkillMutationResult>;
+  deleteSkill: (id: string, workspacePath?: string) => Promise<SkillMutationResult>;
 }
 
 export interface ProductSkillMutationsDeps {
@@ -208,9 +208,10 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
     return enqueue(async () => {
       if (!isScopeCurrent(capturedScope)) return;
       const startSeq = skillsSyncSeqRef.current;
+      const workspacePath = getSelectedWorkspacePath().trim() || undefined;
       let res: SkillMutationResult;
       try {
-        res = await api.toggleSkill(id, enabled);
+        res = await api.toggleSkill(id, enabled, workspacePath);
       } catch (err) {
         if (isScopeCurrent(capturedScope)) {
           rollbackToggle(id, token, toErrorMessage(err, DEFAULT_TOGGLE_ERROR));
@@ -233,9 +234,10 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
     return enqueue(async () => {
       if (!isScopeCurrent(capturedScope)) return { ok: false };
       const startSeq = skillsSyncSeqRef.current;
+      const workspacePath = getSelectedWorkspacePath().trim() || undefined;
       let res: SkillMutationResult;
       try {
-        res = await api.createSkill(input);
+        res = await api.createSkill(input, workspacePath);
       } catch (err) {
         const error = toErrorMessage(err, '技能内容未通过安全检查');
         if (isScopeCurrent(capturedScope)) pushToast(error);
@@ -253,9 +255,10 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
     return enqueue(async () => {
       if (!isScopeCurrent(capturedScope)) return { ok: false };
       const startSeq = skillsSyncSeqRef.current;
+      const workspacePath = getSelectedWorkspacePath().trim() || undefined;
       let res: SkillMutationResult;
       try {
-        res = await api.patchSkill(id, patch);
+        res = await api.patchSkill(id, patch, workspacePath);
       } catch (err) {
         const error = toErrorMessage(err, DEFAULT_TOGGLE_ERROR);
         if (isScopeCurrent(capturedScope)) pushToast(error);
@@ -273,9 +276,10 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
     return enqueue(async () => {
       if (!isScopeCurrent(capturedScope)) return { ok: false };
       const startSeq = skillsSyncSeqRef.current;
+      const workspacePath = getSelectedWorkspacePath().trim() || undefined;
       let res: SkillMutationResult;
       try {
-        res = await api.deleteSkill(id);
+        res = await api.deleteSkill(id, workspacePath);
       } catch (err) {
         const error = toErrorMessage(err, '删除失败');
         if (isScopeCurrent(capturedScope)) pushToast(error);
