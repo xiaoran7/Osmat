@@ -59,7 +59,8 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
     const osmatRunnerDir = join(osmatHome, 'runner');
     const legacyDir = join(root, '.agenthub');
     mkdirSync(legacyDir, { recursive: true });
-    writeFileSync(join(legacyDir, 'identity.json'), JSON.stringify({ device_id: 'dev-preserve-999' }), 'utf8');
+    const legacyIdentity = makeSyntheticRunnerIdentity();
+    writeFileSync(join(legacyDir, 'identity.json'), JSON.stringify(legacyIdentity), 'utf8');
     writeFileSync(join(legacyDir, 'device.json'), JSON.stringify({ device_name: 'Demo-Workstation' }), 'utf8');
     writeFileSync(join(legacyDir, 'binding.json'), JSON.stringify({ server: 'https://hub.example.test' }), 'utf8');
 
@@ -82,7 +83,7 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
     expect(before.binaryName).toContain('osmat-runner');
     expect(before.configSource).toBe('agenthub-legacy');
     expect(before.legacyMigrationAvailable).toBe(true);
-    expect(before.deviceId).toBe('dev-preserve-999');
+    expect(before.deviceId).toBe(legacyIdentity.device_id);
     expect(before.deviceName).toBe('Demo-Workstation');
 
     const migrated = sidecar.migrateLegacyConfig();
@@ -97,7 +98,7 @@ describe('@osmat/server v2.6.3 osmat-runner home, local session export & PC-acti
     const after = await sidecar.getStatus(true);
     expect(after.configSource).toBe('osmat-home');
     expect(after.legacyMigrationAvailable).toBe(false);
-    expect(after.deviceId).toBe('dev-preserve-999');
+    expect(after.deviceId).toBe(legacyIdentity.device_id);
     expect(after.boundGateway).toBe('https://hub.example.test');
 
     // Second migration is idempotent and skips already-present files

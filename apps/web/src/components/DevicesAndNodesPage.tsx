@@ -505,7 +505,7 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
               <span className="pill">{isWindowsDesktop ? m.devReadyBadge : m.devExpandOnDemand}</span>
             </summary>
             <div className="workspace-body" style={{ padding: 14 }}>
-              {winDisclosureOpened ? <WindowsLiveDriverCard hostPlatform={store.hostCapabilities.platform} /> : null}
+              {winDisclosureOpened ? <WindowsLiveDriverCard hostPlatform={store.hostCapabilities.platform} open={winDisclosureOpen} /> : null}
             </div>
           </details>
 
