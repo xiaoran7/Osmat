@@ -276,7 +276,7 @@ class MainActivity : FragmentActivity() {
         super.onResume()
         OsmatNotificationHelper.isForegroundVisible = true
         fileChooser.onActivityResumed()
-        floatingSessionKey.trim().takeIf { it.isNotEmpty() }?.let {
+        OsmatNotificationHelper.activeSessionKey.trim().ifEmpty { floatingSessionKey.trim() }.takeIf { it.isNotEmpty() }?.let {
             OsmatNotificationHelper.cancelSessionNotifications(applicationContext, it)
         }
         OsmatWorkOverlayManager.onAppForegroundChanged(applicationContext, true)

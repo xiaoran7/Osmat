@@ -29,6 +29,7 @@ class OsmatAndroidBridge(
 ) {
     private val appContext: Context
         get() = activity.applicationContext
+    @Volatile private var hasExplicitActiveSessionSync: Boolean = false
 
     @JavascriptInterface
     fun startDictation(id: String, language: String) {
@@ -291,12 +292,29 @@ class OsmatAndroidBridge(
     fun setOverlayToolActivity(enabled: Boolean) = OsmatWorkOverlayManager.setToolActivity(enabled)
 
     @JavascriptInterface
-    fun setFloatingSessionKey(key: String) {
+    fun setActiveSessionKey(key: String) {
+        hasExplicitActiveSessionSync = true
         val clean = key.trim()
-        activity.floatingSessionKey = key
         OsmatNotificationHelper.activeSessionKey = clean
         if (clean.isNotEmpty()) {
             OsmatNotificationHelper.cancelSessionNotifications(appContext, clean)
+        }
+        OsmatWorkOverlayManager.onSessionChanged(activity)
+    }
+
+    @JavascriptInterface
+    fun setFloatingSessionKey(key: String) {
+        activity.floatingSessionKey = key
+        val mirrored = resolveMirroredActiveSessionKey(
+            currentActiveSessionKey = OsmatNotificationHelper.activeSessionKey,
+            floatingSessionKey = key,
+            explicitActiveSessionSync = hasExplicitActiveSessionSync,
+        )
+        if (!hasExplicitActiveSessionSync) {
+            OsmatNotificationHelper.activeSessionKey = mirrored
+            if (mirrored.isNotEmpty()) {
+                OsmatNotificationHelper.cancelSessionNotifications(appContext, mirrored)
+            }
         }
         OsmatWorkOverlayManager.onSessionChanged(activity)
     }
@@ -316,4 +334,12 @@ class OsmatAndroidBridge(
 
     @JavascriptInterface
     fun retryWorkbenchLoad(): Boolean = activity.retryWorkbenchLoadFromBridge()
+
+    internal companion object {
+        internal fun resolveMirroredActiveSessionKey(
+            currentActiveSessionKey: String,
+            floatingSessionKey: String,
+            explicitActiveSessionSync: Boolean,
+        ): String = if (explicitActiveSessionSync) currentActiveSessionKey else floatingSessionKey.trim()
+    }
 }

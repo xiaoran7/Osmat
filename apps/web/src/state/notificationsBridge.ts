@@ -53,6 +53,7 @@ interface NativeNotifyBridge {
   isRemoteWorkVisible?: (runnerId: string, hubSessionId: string) => boolean;
   isAppInForeground?: () => boolean;
   setTaskAlerts?: (enabled: boolean, replies: boolean, approvals: boolean) => void;
+  setActiveSessionKey?: (key: string) => void;
   setFloatingSessionKey?: (key: string) => void;
   setOverlayToolActivity?: (enabled: boolean) => void;
 }

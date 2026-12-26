@@ -1,8 +1,10 @@
 package dev.tanner.osmat
 
+import dev.tanner.osmat.keepalive.OsmatNotificationHelper
 import dev.tanner.osmat.keepalive.OsmatWorkOverlayManager
 import dev.tanner.osmat.keepalive.OsmatWorkOverlayView
 import dev.tanner.osmat.keepalive.OsmatWorkOverlayView.Dock
+import dev.tanner.osmat.keepalive.WebViewRecoveryHelper
 import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -481,5 +483,104 @@ class WorkOverlayGesturesAndDockTest {
         assertEquals(Dock.LEFT, OsmatWorkOverlayManager.resolveInitialDockEdge(Dock.LEFT))
         assertEquals(Dock.RIGHT, OsmatWorkOverlayManager.resolveInitialDockEdge(Dock.RIGHT))
         assertEquals(Dock.RIGHT, OsmatWorkOverlayManager.resolveInitialDockEdge(Dock.NONE))
+    }
+
+    @Test
+    fun `decoupled activeSessionKey preserves handle, remote visibility, alert suppression, and recovery without bypassing floating gate`() {
+        val prevVisible = OsmatNotificationHelper.isForegroundVisible
+        val prevActive = OsmatNotificationHelper.activeSessionKey
+        val prevScreenProvider = OsmatNotificationHelper.screenInteractiveProvider
+        try {
+            OsmatNotificationHelper.isForegroundVisible = true
+            OsmatNotificationHelper.screenInteractiveProvider = { true }
+            OsmatNotificationHelper.activeSessionKey = "ah:pc-1::hub-9"
+
+            // (1) Floating window entry remains strictly gated on floatingSessionKey even when activeSessionKey is set.
+            assertFalse(
+                OsmatWorkOverlayManager.shouldOpenSessionWindow(
+                    hasExistingWindow = false,
+                    floatingSessionKey = "",
+                    enabled = true,
+                    overlayPermissionGranted = true,
+                    keyguardLocked = false,
+                ),
+            )
+
+            // (2) Handle key resolution and remote visibility use activeSessionKey when floatingSessionKey is blank.
+            assertEquals(
+                "ah:pc-1::hub-9",
+                OsmatWorkOverlayManager.resolveActiveSessionKey(
+                    activeSessionKey = "ah:pc-1::hub-9",
+                    floatingSessionKey = "",
+                ),
+            )
+            assertEquals(
+                "local:s2",
+                OsmatWorkOverlayManager.resolveActiveSessionKey(
+                    activeSessionKey = "   ",
+                    floatingSessionKey = "local:s2",
+                ),
+            )
+            assertTrue(
+                OsmatWorkOverlayManager.isRemoteWorkVisible(
+                    showingSession = true,
+                    activeSessionKey = "ah:pc-1::hub-9",
+                    floatingSessionKey = "",
+                    runnerId = "pc-1",
+                    hubSessionId = "hub-9",
+                ),
+            )
+            assertFalse(
+                OsmatWorkOverlayManager.isRemoteWorkVisible(
+                    showingSession = false,
+                    activeSessionKey = "ah:pc-1::hub-9",
+                    floatingSessionKey = "",
+                    runnerId = "pc-1",
+                    hubSessionId = "hub-9",
+                ),
+            )
+
+            // (3) Foreground notification suppression stays active when floatingSessionKey clears.
+            val activeAfterClear = OsmatAndroidBridge.resolveMirroredActiveSessionKey(
+                currentActiveSessionKey = OsmatNotificationHelper.activeSessionKey,
+                floatingSessionKey = "",
+                explicitActiveSessionSync = true,
+            )
+            assertEquals("ah:pc-1::hub-9", activeAfterClear)
+            OsmatNotificationHelper.activeSessionKey = activeAfterClear
+            assertTrue(OsmatNotificationHelper.isSessionInForeground("ah:pc-1::hub-9"))
+
+            // (4) WebView recovery restores activeSessionKey when floatingSessionKey is blank.
+            assertEquals(
+                "ah:pc-1::hub-9",
+                WebViewRecoveryHelper.resolveRecoverySessionKey(
+                    pendingDeepLinkSessionKey = null,
+                    floatingSessionKey = "",
+                    activeSessionKey = OsmatNotificationHelper.activeSessionKey,
+                ),
+            )
+
+            // (5) Legacy web bundles that only call setFloatingSessionKey still mirror into activeSessionKey.
+            assertEquals(
+                "local:legacy-1",
+                OsmatAndroidBridge.resolveMirroredActiveSessionKey(
+                    currentActiveSessionKey = "",
+                    floatingSessionKey = "  local:legacy-1  ",
+                    explicitActiveSessionSync = false,
+                ),
+            )
+            assertEquals(
+                "",
+                OsmatAndroidBridge.resolveMirroredActiveSessionKey(
+                    currentActiveSessionKey = "local:legacy-1",
+                    floatingSessionKey = "",
+                    explicitActiveSessionSync = false,
+                ),
+            )
+        } finally {
+            OsmatNotificationHelper.isForegroundVisible = prevVisible
+            OsmatNotificationHelper.activeSessionKey = prevActive
+            OsmatNotificationHelper.screenInteractiveProvider = prevScreenProvider
+        }
     }
 }
