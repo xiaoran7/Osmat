@@ -20,7 +20,11 @@ import { rejectUntrustedOrigin } from './http-security.js';
 import { isRemoteWorkspaceId, type LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
 import { tryHandleLocalRunnerFsRoute } from './local-runner-fs.js';
 import { listOsmatSessionCandidates, withLocalClaudeEfforts } from './local-runner-merge.js';
-import { isSyntheticLocalRunnerId, syntheticRunnerUnavailableResult } from './local-runner-protocol.js';
+import {
+  isSyntheticLocalRunnerId,
+  normalizeCommandReceiptResponse,
+  syntheticRunnerUnavailableResult,
+} from './local-runner-protocol.js';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import type { ProductStore } from './product-store.js';
 import { readJsonFileSafe } from './product-store-io.js';
@@ -516,7 +520,14 @@ export async function handleEmbeddedAgentHubRoute(
         return true;
       }
       const proxied = await agentHubClient.proxyJson('POST', `${safePath}${forwardSearch}`, body);
-      sendJson(res, proxied.status, proxied.body, mergeProxyHeaders(proxied));
+      const response = proxied.ok
+        ? normalizeCommandReceiptResponse(proxied.status, proxied.body, {
+          runnerId: targetRunnerId,
+          fallbackHubSessionId: body.hub_session_id,
+          fallbackCommandId: body.client_cmd_id,
+        })
+        : { status: proxied.status, body: proxied.body };
+      sendJson(res, response.status, response.body, mergeProxyHeaders(proxied));
       return true;
     }
 
