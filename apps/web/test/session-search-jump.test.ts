@@ -426,6 +426,119 @@ describe('useSessionSearchJump monotonic sequence guard', () => {
     });
   });
 
+  it('keeps searchJumpTarget null when switching back to target branch C fails with HTTP 503 under React batching', async () => {
+    // Establish server-hub mode so real createBranchSwitcher issues PATCH /v1/sessions/:id.
+    globalThis.fetch = vi.fn(async () =>
+      Response.json({ ok: true, sessions: [], memory: {}, skills: [], settings: {} }),
+    ) as typeof fetch;
+    const boot = await fetchProductBootstrap();
+    expect(boot.connectionMode).toBe('server-hub');
+
+    const initialSession = makeBranchedSession('sess-1');
+    let serverSession: PersistentChatSession = { ...initialSession };
+    let renderedSessions: PersistentChatSession[] = [initialSession];
+    const sessionsRef = { current: renderedSessions };
+    const activeSessionIdRef = { current: 'sess-1' };
+    const streamingRunRef = { current: null as ActiveStreamingRun | null };
+
+    const queuedSetSessions: Array<React.SetStateAction<PersistentChatSession[]>> = [];
+    const setSessions: React.Dispatch<React.SetStateAction<PersistentChatSession[]>> = (action) => {
+      queuedSetSessions.push(action);
+    };
+    const flushReactCommits = () => {
+      while (queuedSetSessions.length > 0) {
+        const next = queuedSetSessions.shift()!;
+        renderedSessions = typeof next === 'function' ? next(renderedSessions) : next;
+      }
+      sessionsRef.current = renderedSessions;
+    };
+
+    const patchLog: string[] = [];
+    const toasts: string[] = [];
+    const patchADeferred = createDeferred<Response>();
+    const patchCStarted = createDeferred<void>();
+    const patchCDeferred = createDeferred<Response>();
+    globalThis.fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/v1/sessions/sess-1') && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body ?? '{}')) as { activeLeafId: string };
+        patchLog.push(body.activeLeafId);
+        if (body.activeLeafId === 'a2_a') return patchADeferred.promise;
+        if (body.activeLeafId === 'a2_c') {
+          patchCStarted.resolve(undefined);
+          return patchCDeferred.promise;
+        }
+      }
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+
+    const switchSessionBranchLeaf = createBranchSwitcher(setSessions, (msg) => toasts.push(msg), { activeSessionIdRef });
+
+    const load1Deferred = createDeferred<PersistentChatSession>();
+    const load2Deferred = createDeferred<PersistentChatSession>();
+    let loadCount = 0;
+    const loadHistory = vi.fn(async (sid: string): Promise<PersistentChatSession | null> => {
+      loadCount += 1;
+      const before = sessionsRef.current.find((s) => s.sessionId === sid);
+      const fresh = await (loadCount === 1 ? load1Deferred.promise : load2Deferred.promise);
+      const resolved = mergeLoadedSessionIntoList(sessionsRef.current, fresh, before, null).resolved;
+      setSessions((previous) => mergeLoadedSessionIntoList(previous, fresh, before, null).sessions);
+      return resolved;
+    });
+    const applySessionSelection = vi.fn((sid: string) => {
+      activeSessionIdRef.current = sid;
+    });
+
+    const { render } = mountSearchJumpHook({
+      applySessionSelection,
+      loadHistory,
+      switchSessionBranchLeaf,
+      sessionsRef,
+      activeSessionIdRef,
+      streamingRunRef,
+    });
+
+    // 1. Initial branch is C (a2_c). Jump 1 targets A (a1_a -> PATCH a2_a in flight).
+    const jump1 = render().jumpToSessionEntry('sess-1', 'a1_a', 'to-a');
+    load1Deferred.resolve({ ...initialSession });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(patchLog).toEqual(['a2_a']);
+
+    // 2. Jump 2 targets C (a1_c) and starts awaiting history GET (snapshot still C).
+    const jump2 = render().jumpToSessionEntry('sess-1', 'a1_c', 'back-to-c-503');
+
+    // 3. Jump 1's PATCH to A succeeds before Jump 2's history GET resolves.
+    serverSession = { ...serverSession, activeLeafId: 'a2_a', updatedAt: '2026-12-23T10:02:00.000Z' };
+    patchADeferred.resolve(Response.json({ session: serverSession }));
+    await jump1;
+    await Promise.resolve();
+
+    // 4. Jump 2's stale history GET returns C, so Jump 2 issues PATCH back to C.
+    load2Deferred.resolve({ ...initialSession, activeLeafId: 'a2_c' });
+    await patchCStarted.promise;
+    expect(patchLog).toEqual(['a2_a', 'a2_c']);
+
+    // 5. PATCH back to C fails with HTTP 503.
+    patchCDeferred.resolve(new Response(JSON.stringify({ ok: false, error: 'unavailable' }), {
+      status: 503,
+      headers: { 'content-type': 'application/json' },
+    }));
+    await jump2;
+    flushReactCommits();
+
+    // Active branch remains A; searchJumpTarget must stay null instead of highlighting invisible a1_c.
+    expect(serverSession.activeLeafId).toBe('a2_a');
+    expect(sessionsRef.current[0]!.activeLeafId).toBe('a2_a');
+    expect(resolveLeafIdContainingEntry(
+      sessionsRef.current[0]!.entries,
+      'a1_c',
+      sessionsRef.current[0]!.activeLeafId,
+    ).onActiveBranch).toBe(false);
+    expect(toasts).toHaveLength(1);
+    expect(render().searchJumpTarget).toBeNull();
+  });
+
   it('invalidates in-flight jumps when clearSearchJumpTarget runs during loadHistory or branch switch', async () => {
     const session = makeBranchedSession('sess-1');
     const activeSessionIdRef = { current: 'sess-1' };

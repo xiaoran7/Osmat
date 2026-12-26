@@ -17,7 +17,7 @@ type PendingBranchSwitch = {
 export function useSessionSearchJump(deps: {
   applySessionSelection: (sessionId: string) => void;
   loadHistory: (sessionId: string) => Promise<PersistentChatSession | null>;
-  switchSessionBranchLeaf: (sessionId: string, leafId: string) => Promise<void>;
+  switchSessionBranchLeaf: (sessionId: string, leafId: string) => Promise<boolean | void>;
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
   activeSessionIdRef: MutableRefObject<string>;
   streamingRunRef: MutableRefObject<ActiveStreamingRun | null>;
@@ -83,7 +83,8 @@ export function useSessionSearchJump(deps: {
       };
       pendingEntry.settled = switchPromise.then(cleanup, cleanup);
       pendingBranchSwitchRef.current.set(sid, pendingEntry);
-      await switchPromise;
+      const switched = await switchPromise;
+      if (switched === false) return;
     }
     if (jumpSeqRef.current === seq && activeSessionIdRef.current === sid) {
       setSearchJumpTarget({ sessionId: sid, entryId: cleanEntryId, ...(cleanQuery ? { query: cleanQuery } : {}) });
