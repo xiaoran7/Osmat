@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Windows 桌面端发布版在本地 Hub 缺失或启动失败时静默回退至 `%LOCALAPPDATA%\dev.tanner.osmat.desktop\hub\osmat-hub.mjs` 或开发目录入口、以及 `:4390` `/v1/health` 探活未校验版本号导致误连旧版孤儿 Hub 的问题（`apps/desktop-win/src-tauri/src/host_runtime.rs`、`host_runtime_tests.rs`）：抽离纯函数 `resolve_hub_entry_candidates`，保留 `OSMAT_HUB_ENTRY` 显式覆盖与同目录 `hub\osmat-hub.mjs` / `resources\hub\osmat-hub.mjs`，移除 `%LOCALAPPDATA%` 缓存执行回退，仅在 `cfg!(debug_assertions)` 且无打包/覆盖入口时允许 `discover_dev_hub_entry`（与 `hub_auth.rs` 对齐）；改用 `serde_json::Value` 解析 `/v1/health` 并校验 `version == env!("CARGO_PKG_VERSION")`，遇到版本不匹配或缺失版本时快速失败并上报明确的版本失配诊断，补充对应 Rust 单元测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
