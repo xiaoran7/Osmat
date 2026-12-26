@@ -17,8 +17,8 @@ import {
   IconEdit,
   IconPlus,
   IconSlash,
-  IconTrash,
 } from './Icons';
+import { InlineConfirmDelete } from './InlineConfirmDelete';
 import { registerOverlayBackHandler } from './Primitives';
 
 export interface CommandsHubTabProps {
@@ -53,10 +53,15 @@ export function CommandsHubTab({ store, isEn }: CommandsHubTabProps) {
   const [editError, setEditError] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
     void store.refreshCommands?.();
   }, [store.refreshCommands, store.selectedWorkspacePath, store.connectionMode]);
+
+  useEffect(() => {
+    setConfirmDelete(false);
+  }, [selectedId, store.connectionMode, store.gatewayBaseUrl]);
 
   const selectedCommand = useMemo(
     () => (selectedId ? commands.find((cmd) => cmd.id === selectedId) ?? null : null),
@@ -66,6 +71,10 @@ export function CommandsHubTab({ store, isEn }: CommandsHubTabProps) {
   useEffect(() => {
     if (!creating && !selectedCommand) return;
     return registerOverlayBackHandler(() => {
+      if (confirmDelete) {
+        setConfirmDelete(false);
+        return;
+      }
       if (editing) {
         setEditing(false);
         setEditError('');
@@ -78,7 +87,7 @@ export function CommandsHubTab({ store, isEn }: CommandsHubTabProps) {
       }
       setSelectedId(null);
     });
-  }, [creating, editing, selectedCommand]);
+  }, [confirmDelete, creating, editing, selectedCommand]);
 
   const handleCreate = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -119,6 +128,7 @@ export function CommandsHubTab({ store, isEn }: CommandsHubTabProps) {
   };
 
   const handleStartEdit = (cmd: SlashCommandDocument) => {
+    setConfirmDelete(false);
     setEditDescription(cmd.description);
     setEditBody(cmd.body);
     setEditError('');
@@ -152,14 +162,15 @@ export function CommandsHubTab({ store, isEn }: CommandsHubTabProps) {
   const handleDelete = async (cmd: SlashCommandDocument) => {
     if (!store.deleteCommand || deleting) return;
     setDeleting(true);
+    setConfirmDelete(false);
     setEditError('');
     try {
       const res = await store.deleteCommand(cmd.id);
       if (res.ok) {
         setSelectedId(null);
         setEditing(false);
-      } else if (res.error) {
-        setEditError(res.error);
+      } else {
+        setEditError(res.error || (isEn ? 'Could not delete command. Try again.' : '删除命令失败，请重试'));
       }
     } finally {
       setDeleting(false);
@@ -243,7 +254,7 @@ export function CommandsHubTab({ store, isEn }: CommandsHubTabProps) {
           <button
             type="button"
             className="btn btn-compact btn-subtle"
-            onClick={() => { setSelectedId(null); setEditing(false); setEditError(''); }}
+            onClick={() => { setSelectedId(null); setEditing(false); setConfirmDelete(false); setEditError(''); }}
           >
             <IconArrowLeft size={14} />
             <span>{isEn ? 'Back to Commands' : '返回命令列表'}</span>
@@ -330,26 +341,32 @@ export function CommandsHubTab({ store, isEn }: CommandsHubTabProps) {
               {selectedCommand.body}
             </pre>
             {editError ? (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.78125rem', color: 'var(--danger-ink)' }}>
+              <div role="alert" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.78125rem', color: 'var(--danger-ink)' }}>
                 <IconAlertFence size={14} /><span>{editError}</span>
               </div>
             ) : null}
             {!isProject && canMutate ? (
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button type="button" className="btn btn-compact btn-subtle" onClick={() => handleStartEdit(selectedCommand)}>
-                  <IconEdit size={14} />
-                  <span>{isEn ? 'Edit' : '编辑'}</span>
-                </button>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 8 }}>
                 <button
                   type="button"
                   className="btn btn-compact btn-subtle"
-                  style={{ color: 'var(--danger-ink)' }}
                   disabled={deleting}
-                  onClick={() => void handleDelete(selectedCommand)}
+                  onClick={() => handleStartEdit(selectedCommand)}
                 >
-                  <IconTrash size={14} />
-                  <span>{deleting ? (isEn ? 'Deleting…' : '删除中…') : (isEn ? 'Delete' : '删除')}</span>
+                  <IconEdit size={14} />
+                  <span>{isEn ? 'Edit' : '编辑'}</span>
                 </button>
+                <InlineConfirmDelete
+                  confirming={confirmDelete}
+                  busy={deleting}
+                  isEn={isEn}
+                  onArm={() => {
+                    setEditError('');
+                    setConfirmDelete(true);
+                  }}
+                  onCancel={() => setConfirmDelete(false)}
+                  onConfirm={() => void handleDelete(selectedCommand)}
+                />
               </div>
             ) : null}
           </>
@@ -382,7 +399,7 @@ export function CommandsHubTab({ store, isEn }: CommandsHubTabProps) {
                   type="button"
                   className="ht-row ht-row-interactive"
                   style={{ width: '100%' }}
-                  onClick={() => { setSelectedId(cmd.id); setEditing(false); setEditError(''); }}
+                  onClick={() => { setSelectedId(cmd.id); setEditing(false); setConfirmDelete(false); setEditError(''); }}
                 >
                   <span className="ht-icon-tile">
                     <IconSlash size={15} />

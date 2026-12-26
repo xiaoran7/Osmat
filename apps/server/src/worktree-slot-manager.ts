@@ -8,7 +8,7 @@
  * Author: Tanner
  */
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type {
@@ -18,7 +18,7 @@ import type {
   WorktreeSlotDiffPayload,
   WorktreeSlotRecord,
 } from '@osmat/protocol';
-import { tryLoadNodeSqlite, type SqliteDatabaseLike } from './product-sqlite-schema.js';
+import { openSqliteWithCorruptRecovery, tryLoadNodeSqlite, type SqliteDatabaseLike } from './product-sqlite-schema.js';
 import { resolveCanonicalRepoIdentity, type RepoArbiter } from './repo-arbiter.js';
 import {
   applySlotProbeUpdates,
@@ -94,12 +94,15 @@ export class WorktreeSlotManager {
         process.env.OSMAT_WORKTREES_DIR?.trim() ||
         join(tmpdir(), 'osmat-worktrees');
     }
-    this.db = new sqlite.DatabaseSync(this.dbPath);
-    if (this.dbPath !== ':memory:') {
-      try { chmodSync(this.dbPath, 0o600); } catch { /* Windows */ }
-    }
-    ensureSlotsSchema(this.db);
-    reconcileInterruptedMerges(this.db);
+    this.db = openSqliteWithCorruptRecovery({
+      sqlite,
+      dbPath: this.dbPath,
+      label: 'WorktreeSlotManager',
+      init: (db) => {
+        ensureSlotsSchema(db);
+        reconcileInterruptedMerges(db);
+      },
+    });
   }
 
   close(): void {

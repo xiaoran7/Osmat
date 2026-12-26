@@ -87,7 +87,7 @@ class OsmatKeepAliveService : Service() {
             Log.w(TAG, "Loopback server failed on default port; retrying ephemeral", err)
         }
         val initialInteractive = runCatching { powerManager?.isInteractive }.getOrNull() ?: true
-        server.nativeAgentHubStream.setScreenInteractive(initialInteractive)
+        server.notifyScreenInteractive(initialInteractive)
         if (OsmatNotificationHelper.isPersistentKeepAliveEnabled(applicationContext)) {
             server.startNativeKeepAliveStream()
         }
@@ -260,16 +260,19 @@ class OsmatKeepAliveService : Service() {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 val interactive = when (intent?.action) {
-                    Intent.ACTION_SCREEN_ON -> true
+                    Intent.ACTION_SCREEN_ON,
+                    Intent.ACTION_USER_PRESENT,
+                    -> true
                     Intent.ACTION_SCREEN_OFF -> false
                     else -> return
                 }
-                loopbackServer?.nativeAgentHubStream?.setScreenInteractive(interactive)
+                loopbackServer?.notifyScreenInteractive(interactive)
             }
         }
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
         }
         runCatching {
             ContextCompat.registerReceiver(applicationContext, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)

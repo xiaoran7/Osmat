@@ -311,7 +311,7 @@ export function buildLiveOsmatCandidates(productStore: ProductStore): Array<Reco
   }));
 }
 
-function normalizeProviderSessionKey(value: unknown): string {
+export function normalizeProviderSessionKey(value: unknown): string {
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
 }
 
@@ -493,6 +493,13 @@ function remoteSessionPriorityScore(entry: Record<string, unknown>): number {
   const ctrl = Boolean(b?.control_connected ?? entry.control_connected);
   const running = state === 'running' || state === 'awaiting_permission' || state === 'awaiting_input';
   return (ctrl ? 4 : 0) + (running ? 2 : 0) + (entry.online === true ? 1 : 0);
+}
+
+const IDLE_OR_TERMINAL_EXECUTION_STATE_RE =
+  /^(?:idle|completed|done|failed|error|interrupted|stopped|cancelled|canceled|exited|terminated)$/i;
+
+function isIdleOrTerminalExecutionState(value: unknown): boolean {
+  return typeof value === 'string' && IDLE_OR_TERMINAL_EXECUTION_STATE_RE.test(value.trim());
 }
 
 export function normalizeLocalSessionBinding(
@@ -686,11 +693,15 @@ export function mergeDedupedRemoteSessions(
         effectiveIncomingStale,
         incomingNewer,
       );
+      const resolvedExecState = effectiveIncomingStale
+        ? (prev.execution_state ?? prevBinding.execution_state ?? binding.execution_state)
+        : (binding.execution_state ?? prev.execution_state);
       const clearStaleTurnId =
         !effectiveIncomingStale &&
-        !sameHubId &&
         binding.current_turn_id === undefined &&
-        (prev.current_turn_id !== undefined || prevBinding.current_turn_id !== undefined);
+        (sameHubId
+          ? isIdleOrTerminalExecutionState(resolvedExecState)
+          : (prev.current_turn_id !== undefined || prevBinding.current_turn_id !== undefined));
       setAt(existingIdx, {
         ...prev,
         gateway_history: prev.gateway_history === true && sameHubId,
@@ -698,9 +709,7 @@ export function mergeDedupedRemoteSessions(
         provider: typeof prev.provider === 'string' && prev.provider ? prev.provider : provider,
         online: true,
         ...(liveHostGen ? { host_generation: liveHostGen } : {}),
-        execution_state: effectiveIncomingStale
-          ? (prev.execution_state ?? prevBinding.execution_state ?? binding.execution_state)
-          : (binding.execution_state ?? prev.execution_state),
+        execution_state: resolvedExecState,
         control_connected: resolvedControlConnected,
         ...(resolvedDesktopActive !== undefined ? { desktop_active: resolvedDesktopActive } : {}),
         ...(effectiveIncomingStale && freshTurnId !== undefined
@@ -746,7 +755,6 @@ export function mergeDedupedRemoteSessions(
       control_connected: false,
       desktop_active: false,
       current_turn_id: null,
-      ...(liveHostGen ? { host_generation: liveHostGen } : {}),
     };
     for (let i = 0; i < merged.length; i++) {
       if (matchedBaseIndices.has(i)) continue;

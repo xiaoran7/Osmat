@@ -81,6 +81,9 @@ jobs:
       - name: Run workspace verification
         run: npm run verify
 
+      - name: Run viewport smoke suite
+        run: npm run smoke:viewport
+
   test-android-jvm:
     name: Test Android JVM
     runs-on: ubuntu-latest

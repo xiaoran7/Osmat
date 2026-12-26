@@ -593,6 +593,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                           return (
                             <AgentHubActivityGroup
                               key={block.key}
+                              anchorId={block.key}
                               entries={block.entries}
                               isEn={isEn}
                               showReasoning={showReasoning}

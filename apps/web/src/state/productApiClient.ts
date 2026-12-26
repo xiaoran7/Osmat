@@ -2,7 +2,9 @@
  * Osmat v2.1.1 Dual-Backend Product & Embedded AgentHub API Client (Zero Hardcoded Catalogs or Mock Paths).
  * Author: Tanner
  */
-import { classifyMagpieModel, resolveModelListUrl, type RawMagpieModel } from '@osmat/plugins';
+import {
+  classifyMagpieModel, isGeminiEndpointBase, normalizeRawMagpieModel, resolveModelListUrl, type RawMagpieModel,
+} from '@osmat/plugins';
 import type {
   CompiledSystemPrompt, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
   FileCheckpointRecord, HarnessMode, MemoryMutationResult, MemoryTargetFile,
@@ -24,15 +26,14 @@ import {
   withAndroidLoopbackAuth, writeBootstrapSwrSnapshot, writeLocalJson,
 } from './productAndroidBridge';
 import {
-  DEFAULT_PRODUCT_SETTINGS, compileStandalonePrompt, formatSessionMarkdown,
-  getStandaloneMemoryStore, getStandaloneSkillsRegistry, mutateStandaloneMemory,
+  DEFAULT_PRODUCT_SETTINGS, EMPTY_DECLARATIVE_MEMORY, clearStandaloneMemoryStorage, compileStandalonePrompt,
+  formatSessionMarkdown, getStandaloneMemoryStore, getStandaloneSkillsRegistry, mutateStandaloneMemory,
   normalizeProductSettings, sanitizeSettingsForStorage,
   saveStandaloneSessionTurn, sliceEntriesForBranch,
 } from './productSseClient';
 import { fetchWithLoopbackTokenRetry } from './productSseReplayRecovery';
 import {
-  getActiveConnectionInfo, primeActiveConnectionFromBootstrap,
-  resetActiveConnectionInfo, setActiveConnectionInfo,
+  getActiveConnectionInfo, primeActiveConnectionFromBootstrap, resetActiveConnectionInfo, setActiveConnectionInfo,
 } from './productBootstrapConn';
 import { getDesktopLocalHubToken, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import { isPlatformGatewayBuild } from '../lib/platformGateway';
@@ -157,15 +158,14 @@ async function probeDirectModelsIfConfigured(
   }
   const base = settings.upstreamBaseUrl.trim();
   if (!base) return [];
-  const headers: Record<string, string> = { 'X-Magpie-Prices': '1', 'X-Magpie-Drawers': '1' };
-  if (settings.upstreamApiKey.trim()) headers.Authorization = `Bearer ${settings.upstreamApiKey.trim()}`;
+  const gemini = isGeminiEndpointBase(base);
+  const headers: Record<string, string> = gemini ? {} : { 'X-Magpie-Prices': '1', 'X-Magpie-Drawers': '1' };
+  const key = settings.upstreamApiKey.trim();
+  if (key) headers[gemini ? 'x-goog-api-key' : 'Authorization'] = gemini ? key : `Bearer ${key}`;
   const res = await fetchJson(resolveModelListUrl(base), { headers }, 3_500);
-  if (res.ok && Array.isArray(res.data?.data)) {
-    return (res.data.data as RawMagpieModel[])
-      .filter((m) => m && typeof m.id === 'string' && m.id.trim())
-      .map((m) => classifyMagpieModel(m));
-  }
-  return [];
+  const rawList = res.ok ? (Array.isArray(res.data?.data) ? res.data.data : Array.isArray(res.data?.models) ? res.data.models : null) : null;
+  if (!rawList) return [];
+  return rawList.map(normalizeRawMagpieModel).filter((m): m is RawMagpieModel => m !== null).map((m) => classifyMagpieModel(m));
 }
 
 export function readCachedProductBootstrap(): ProductBootstrapPayload | null {
@@ -282,6 +282,7 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
         };
         if (isScopeCurrent()) {
           setActiveConnectionInfo({ mode: 'android-standalone', hubOrigin: origin, androidOrigin: origin });
+          clearStandaloneMemoryStorage();
           writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(settings));
           if (rawList) writeCachedProductBootstrap(androidPayload, requestScope, requestEpoch);
         }
@@ -317,7 +318,7 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
         : [];
       const rawAgents = Array.isArray(res.data.agents) ? (res.data.agents as EmbeddedAgentDescriptor[]) : DEFAULT_BUILTIN_AGENTS;
       const rawWorkspaces = Array.isArray(res.data.workspaces) ? (res.data.workspaces as WorkspaceDirectoryEntry[]) : [];
-      const memoryState = (res.data.memory as DeclarativeMemoryState | undefined) ?? (await getStandaloneMemoryStore()).getState();
+      const memoryState = (res.data.memory as DeclarativeMemoryState | undefined) ?? EMPTY_DECLARATIVE_MEMORY;
       const skillsList = Array.isArray(res.data.skills) ? (res.data.skills as SkillDocument[]) : (await getStandaloneSkillsRegistry()).list();
       const hubPayload: ProductBootstrapPayload = {
         serverVersion: typeof res.data.version === 'string' ? res.data.version : '',
@@ -338,6 +339,7 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
       };
       if (isScopeCurrent()) {
         setActiveConnectionInfo({ mode: 'server-hub', hubOrigin: origin, androidOrigin: onAndroid ? '' : null });
+        clearStandaloneMemoryStorage();
         writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(settings));
         writeCachedProductBootstrap(hubPayload, requestScope, requestEpoch);
       }
@@ -698,7 +700,7 @@ export async function mutateProductMemory(params: {
     const res = await fetchJson(resolveHubApiUrl('/v1/memory'), jsonPost('POST', params));
     if (res.data && typeof res.data.ok === 'boolean' && res.data.state) return res.data as unknown as MemoryMutationResult;
   }
-  const { result, memoryMd, userMd } = await mutateStandaloneMemory(params);
+  const { result, memoryMd, userMd } = await mutateStandaloneMemory(params, mode);
   if (result.ok && mode === 'android-standalone') {
     await fetchJson(resolveHubApiUrl('/v1/memory'), jsonPost('POST', params.target === 'USER.md' ? { userMd } : { memoryMd }));
   }
