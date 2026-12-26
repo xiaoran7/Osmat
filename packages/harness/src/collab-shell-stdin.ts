@@ -104,6 +104,36 @@ export function collectShellStdinScripts(
   return { scripts, opaque };
 }
 
+export interface InlineScriptFlagMatch {
+  attachedCode?: string;
+  perlInPlace?: boolean;
+}
+
+export function matchInlineScriptFlag(cmd: string, v: string): InlineScriptFlagMatch | null {
+  if (cmd === 'node') {
+    if (v === '-e' || v === '--eval' || v === '-p' || v === '--print' || v === '-pe' || v === '-ep') return {};
+    if (v.startsWith('--eval=')) return { attachedCode: v.slice('--eval='.length) };
+    if (v.startsWith('--print=')) return { attachedCode: v.slice('--print='.length) };
+    if ((v.startsWith('-e') || v.startsWith('-p')) && v.length > 2) return { attachedCode: v.slice(2) };
+    return null;
+  }
+  if (cmd === 'python' || cmd === 'python3') {
+    const pyMatch = /^-[bBdEiIOqsSuvx]*c(.*)$/s.exec(v);
+    return pyMatch ? (pyMatch[1] ? { attachedCode: pyMatch[1] } : {}) : null;
+  }
+  if (cmd === 'ruby') {
+    const rbMatch = /^-[alnpsvw]*e(.*)$/s.exec(v);
+    return rbMatch ? (rbMatch[1] ? { attachedCode: rbMatch[1] } : {}) : null;
+  }
+  if (cmd === 'perl') {
+    const perlMatch = /^-([aclnpstTuUwWi]*)[eE](.*)$/s.exec(v);
+    if (!perlMatch) return null;
+    const perlInPlace = perlMatch[1]!.includes('i');
+    return perlMatch[2] ? { attachedCode: perlMatch[2], perlInPlace } : { perlInPlace };
+  }
+  return null;
+}
+
 function scriptInterpreterReadsStdin(cmd: string, args: ShellToken[]): boolean {
   const valueFlags =
     cmd === 'node'
@@ -121,13 +151,7 @@ function scriptInterpreterReadsStdin(cmd: string, args: ShellToken[]): boolean {
       continue;
     }
     if (!endOpts && v.startsWith('-') && v.length > 1) {
-      if (
-        (cmd === 'node' &&
-          (v === '-e' || v === '--eval' || v === '-p' || v === '--print' || v.startsWith('--eval=') || v.startsWith('--print='))) ||
-        ((cmd === 'python' || cmd === 'python3') && (v === '-c' || v === '-m')) ||
-        (cmd === 'ruby' && v === '-e') ||
-        (cmd === 'perl' && (v === '-e' || v === '-E' || /^-[a-zA-Z]*[eE]$/.test(v)))
-      ) {
+      if (matchInlineScriptFlag(cmd, v) !== null || ((cmd === 'python' || cmd === 'python3') && v.startsWith('-m'))) {
         return false;
       }
       if (valueFlags.has(v) && i + 1 < args.length) i += 1;
