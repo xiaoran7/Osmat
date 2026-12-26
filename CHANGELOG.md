@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 重构 Web 端 Magpie 遥测视图共享逻辑：在 `apps/web/src/lib/magpieStageHelpers.ts` 抽离 `deriveMagpieTelemetryViewState`、`resolveRovingTabIndex` 与 `probeMagpieMcpServer`，新增无状态共享组件 `apps/web/src/components/MagpieMcpServerList.tsx`（支持 `stage`/`sheet` 双样式变体），并在 `MagpieStage.tsx` 与 `MagpieTelemetrySheet.tsx` 复用以消除连接/健康态推导、Tab 键盘导航与云端 MCP 列表渲染重复（保持 Hook 顺序、内联刷新守卫、样式类名与 ARIA 属性完全不变），补充辅助函数单元测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

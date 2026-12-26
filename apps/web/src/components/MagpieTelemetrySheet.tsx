@@ -14,11 +14,10 @@ import '../styles/magpie-plugin.css';
 import { useI18n } from '../i18n/messages';
 import { formatCompactTokens, formatUsd } from '../lib/agenthubRemoteClient';
 import {
-  canRefreshMagpie,
   cardAccountIdentity,
   cleanMagpieCardTitle,
+  deriveMagpieTelemetryViewState,
   formatMagpieHttpStatus,
-  formatMagpieMcpTestOutput,
   formatMagpieOptionalCount,
   formatMagpieOptionalTokens,
   formatMagpieOptionalUsd,
@@ -26,18 +25,17 @@ import {
   formatMagpieResetTime,
   getMagpieQuotaTone,
   getMagpieQuotaWidthPct,
-  getMagpieSectionAvailabilities,
-  isMagpieAccountsHealthy,
-  partitionMagpieQuotaCards,
   pickMagpieUnavailableMessage,
+  probeMagpieMcpServer,
   resolveMagpieQuotaRemainingPct,
+  resolveRovingTabIndex,
   selectMagpieDisplayWindows,
 } from '../lib/magpieStageHelpers';
 import type { MagpiePluginStore, MagpieUsageWindow } from '../state/useMagpiePluginStore';
 import { useAbortableProbe } from '../utils/useAbortableProbe';
-import { IconAlertFence, IconCheck, IconChevronRight, IconRefresh, IconSliders } from './Icons';
+import { IconAlertFence, IconChevronRight, IconRefresh, IconSliders } from './Icons';
+import { MagpieMcpServerList } from './MagpieMcpServerList';
 import { BottomSheet, SegmentedControl } from './Primitives';
-import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 
 type MagpieTabId = 'quotas' | 'usage' | 'trace' | 'mcp';
 
@@ -69,13 +67,30 @@ export function MagpieTelemetrySheet({
   } = useAbortableProbe<string, string>();
 
   const { config, dashboard, loadingDashboard, refreshingQuotas, savingConfig, window: win } = magpiePlugin;
-  const telemetryVersion = magpiePlugin.telemetryVersion ?? 0;
-  const refreshError = magpiePlugin.dashboardError || magpiePlugin.statuslineError || null;
-  const hasHealthySnapshot = Boolean(dashboard?.ok);
-  const errorMessage = refreshError || dashboard?.error || null;
-  const canRefresh = canRefreshMagpie(config);
-  const isConnected = canRefresh && hasHealthySnapshot && !errorMessage;
-  const hasErrorState = Boolean(errorMessage) || Boolean(dashboard && !dashboard.ok);
+  const {
+    telemetryVersion,
+    canRefresh,
+    hasHealthySnapshot,
+    errorMessage,
+    isConnected,
+    hasErrorState,
+    cards,
+    unreadCards,
+    activeQuotaCards,
+    issueCards,
+    sectionAvailability,
+    usage,
+    requests,
+    concurrency,
+    accounts,
+    traces,
+    mcpServers,
+    limit,
+    usageHealthy,
+    concurrencyHealthy,
+    accountsHealthy,
+    usageWindowMismatch,
+  } = deriveMagpieTelemetryViewState(magpiePlugin);
 
   useEffect(() => {
     invalidateMcpProbe();
@@ -88,11 +103,7 @@ export function MagpieTelemetrySheet({
   }, [inline, config.enabled, canRefresh, config.effectiveBaseUrl, win, telemetryVersion, magpiePlugin.refreshDashboard]);
 
   const handleTabKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, idx: number) => {
-    let nextIdx: number | null = null;
-    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
-    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
-    else if (e.key === 'Home') nextIdx = 0;
-    else if (e.key === 'End') nextIdx = tabs.length - 1;
+    const nextIdx = resolveRovingTabIndex(e.key, idx, tabs.length);
     if (nextIdx === null) return;
     e.preventDefault();
     const nextTab = tabs[nextIdx]!;
@@ -101,29 +112,16 @@ export function MagpieTelemetrySheet({
   };
 
   const handleQuickMcpPing = async (serverName: string) => {
-    if (!canRefresh) return;
-    await runMcpProbe(async (signal) => {
-      const res = await magpiePlugin.listMcpTools(serverName, { signal });
-      return formatMagpieMcpTestOutput(serverName, res, locale);
-    }, serverName);
+    await probeMagpieMcpServer({
+      canRefresh,
+      serverName,
+      locale,
+      runMcpProbe,
+      listMcpTools: magpiePlugin.listMcpTools,
+    });
   };
 
-  const cards = dashboard?.quotas?.cards ?? [];
-  const { unreadCards, activeQuotaCards, issueCards } = partitionMagpieQuotaCards(cards);
   const unreadProviders = Array.from(new Set(unreadCards.map((c) => c.provider)));
-  const degradedSet = new Set(dashboard?.degradedEndpoints ?? []);
-  const sectionAvailability = getMagpieSectionAvailabilities({ config, dashboard, loadingDashboard, degradedSet });
-  const usage = dashboard?.usage ?? null;
-  const requests = dashboard?.recentRequests ?? [];
-  const concurrency = dashboard?.concurrency ?? null;
-  const accounts = dashboard?.accounts ?? [];
-  const traces = dashboard?.trace ?? [];
-  const mcpServers = dashboard?.mcpServers ?? [];
-  const limit = dashboard?.limit ?? null;
-  const usageHealthy = Boolean(dashboard && usage && usage.ok !== false && !degradedSet.has('usage'));
-  const concurrencyHealthy = Boolean(dashboard && concurrency && concurrency.ok !== false && !degradedSet.has('concurrency'));
-  const accountsHealthy = isMagpieAccountsHealthy(dashboard, degradedSet);
-  const usageWindowMismatch = Boolean(usage?.window && usage.window !== win);
   const usageMismatchSuffix = usageWindowMismatch ? m.mpStaleSnapshotSuffix(usage!.window) : '';
 
   const telemetryBody = (
@@ -580,59 +578,18 @@ export function MagpieTelemetrySheet({
               <p className="muted-text" style={{ margin: 0, fontSize: 13, lineHeight: 1.55 }}>
                 {m.mpMcpIntro}
               </p>
-              {sectionAvailability.mcp !== 'ready' ? (
-                <div className="mp-empty">
-                  {pickMagpieUnavailableMessage(sectionAvailability.mcp, config.enabled, {
-                    disabled: m.mpEnableInSettingsHint,
-                    unconfigured: m.mpUnconfiguredGatewayHint,
-                    loading: m.mpLoadingSection,
-                    degraded: m.mpMcpDegraded,
-                    unsynced: m.mpMcpUnavailable,
-                  })}
-                </div>
-              ) : mcpServers.length === 0 ? (
-                <div className="mp-empty">{m.mpNoMcpServers}</div>
-              ) : (
-                <div className="mp-ledger-list">
-                  {mcpServers.map((srv) => {
-                    const enabled = config.enabledMcpServers.includes(srv.name);
-                    return (
-                      <div key={srv.name} className="mp-mcp-row">
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                            <strong className="mono" style={{ fontSize: 13 }}>{srv.name}</strong>
-                            {enabled ? <span className="pill pill-ok"><IconCheck size={10} /> {m.mpEnabledBadge}</span> : null}
-                          </div>
-                          <div className="muted-text" style={{ fontSize: 12 }}>
-                            {srv.description || srv.endpoint}
-                          </div>
-                        </div>
-                        <div style={{ display: 'inline-flex', gap: 6, flexShrink: 0 }}>
-                          {enabled ? (
-                            <button
-                              type="button"
-                              className="btn btn-compact btn-subtle"
-                              disabled={testingServer === srv.name}
-                              onClick={() => void handleQuickMcpPing(srv.name)}
-                            >
-                              <span>{testingServer === srv.name ? m.mpTestingShort : m.mpTestBtn}</span>
-                            </button>
-                          ) : null}
-                          <button
-                            type="button"
-                            className={`btn btn-compact ${enabled ? 'btn-subtle' : 'btn-primary'}`}
-                            disabled={savingConfig}
-                            onClick={() => void magpiePlugin.toggleMcpServer(srv.name)}
-                          >
-                            <span>{enabled ? m.mpDisableBtn : m.mpEnableBtn}</span>
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-              {mcpTestOutput ? <ScrollableCodeRegion className="ah-code-pre mono" aria-label={m.mpMcpTestOutputAria}>{mcpTestOutput}</ScrollableCodeRegion> : null}
+              <MagpieMcpServerList
+                variant="sheet"
+                availability={sectionAvailability.mcp}
+                enabled={config.enabled}
+                mcpServers={mcpServers}
+                enabledMcpServers={config.enabledMcpServers}
+                testingServer={testingServer}
+                mcpTestOutput={mcpTestOutput}
+                savingConfig={savingConfig}
+                onTestServer={handleQuickMcpPing}
+                onToggleServer={magpiePlugin.toggleMcpServer}
+              />
             </div>
           ) : null}
         </div>
