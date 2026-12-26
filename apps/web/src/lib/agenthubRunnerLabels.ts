@@ -85,6 +85,42 @@ export function buildDeviceDisplayLabelMap(
   return map;
 }
 
+/** Only a fresh local-direct record is evidence for local-device display/grouping. */
+export function verifiedLocalDeviceId(proof: { endpointKey: string; id: string | null } | null, endpointKey: string): string | null {
+  return proof?.endpointKey === endpointKey ? proof.id : null;
+}
+
+export interface RunnerLabelEntry {
+  id: string;
+  deviceName?: string | null;
+  localDirect?: boolean;
+}
+
+export function uniqueRunnerDevices<T extends RunnerLabelEntry>(runners: readonly T[], verifiedLocalRunnerId?: string | null): T[] {
+  const unique = new Map<string, T>();
+  for (const runner of runners) {
+    const previous = unique.get(runner.id);
+    if (!previous || (runner.id === verifiedLocalRunnerId && runner.localDirect && !previous.localDirect)) unique.set(runner.id, runner);
+  }
+  return [...unique.values()];
+}
+
+export function formatLocalDeviceLabel(name: string | null | undefined, isEn: boolean): string {
+  const clean = name?.trim();
+  return clean ? (isEn ? `${clean} (This device)` : `${clean}（本机）`) : (isEn ? 'This device' : '本机');
+}
+
+export function buildRunnerDeviceLabelMap(
+  runners: readonly RunnerLabelEntry[],
+  isEn: boolean,
+  verifiedLocalRunnerId?: string | null,
+): Map<string, string> {
+  return buildDeviceDisplayLabelMap(uniqueRunnerDevices(runners, verifiedLocalRunnerId).map(runner => ({
+    id: runner.id,
+    name: runner.id === verifiedLocalRunnerId ? formatLocalDeviceLabel(runner.deviceName, isEn) : runner.deviceName,
+  })));
+}
+
 export function buildDeviceDisambiguatorMap(
   entries: ReadonlyArray<DeviceDisambiguatorEntry>,
   isEn: boolean,

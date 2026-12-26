@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
-import type { RemotePendingQuestion, RemoteQuestionOption } from '../lib/agenthubRemoteFold';
+import type { RemotePendingQuestion, RemoteQuestionOption, RemoteSessionInfo } from '../lib/agenthubRemoteFold';
 import {
   EMPTY_QUESTION_DRAFT,
   type QuestionAnswerOutcome,
@@ -7,10 +7,13 @@ import {
 } from '../state/questionDraftStore';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 
-type QuestionCardStatus = 'submitting' | QuestionAnswerOutcome | null;
+type QuestionCardStatus = 'submitting' | 'rejected' | QuestionAnswerOutcome | null;
+type QuestionAnswerState = RemotePendingQuestion['answerState'];
+type Feedback = { status: QuestionCardStatus; baseAnswerState?: QuestionAnswerState };
 
 interface QuestionCardProps {
   question: RemotePendingQuestion;
+  session?: RemoteSessionInfo;
   busy: boolean;
   isEn: boolean;
   offline?: boolean;
@@ -19,6 +22,28 @@ interface QuestionCardProps {
   onAnswer: (answer: string | string[]) => Promise<QuestionAnswerOutcome | boolean>;
   refreshSnapshot?: (opts?: { silent?: boolean; forceHello?: boolean }) => Promise<void>;
   refreshActiveHistory?: (forceFull?: boolean, opts?: { background?: boolean }) => Promise<void>;
+}
+
+function isSameQuestionAnswerState(a: QuestionAnswerState, b: QuestionAnswerState): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.status !== b.status || a.error !== b.error) return false;
+  return Boolean(a.clientCmdId && b.clientCmdId && a.clientCmdId === b.clientCmdId);
+}
+
+function resolveQuestionCardStatus(
+  feedback: Feedback | null,
+  answerState: QuestionAnswerState,
+): QuestionCardStatus {
+  if (
+    feedback?.status === 'pending' &&
+    answerState &&
+    !isSameQuestionAnswerState(answerState, feedback.baseAnswerState) &&
+    (answerState.status === 'failed' || answerState.status === 'rejected')
+  ) {
+    return answerState.status;
+  }
+  return feedback?.status ?? answerState?.status ?? null;
 }
 
 // Some agents put the recommendation and path in the wire label. Keep that label
@@ -37,6 +62,7 @@ function optionText({ label: rawLabel, description }: RemoteQuestionOption) {
 
 export function AgentHubQuestionCard({
   question,
+  session,
   busy,
   isEn,
   offline = false,
@@ -48,14 +74,27 @@ export function AgentHubQuestionCard({
 }: QuestionCardProps) {
   const id = useId();
   const [localDraft, setLocalDraft] = useState<QuestionDraft>(EMPTY_QUESTION_DRAFT);
-  const [status, setStatus] = useState<QuestionCardStatus>(null);
+  const [feedback, setFeedback] = useState<Feedback | null>(null);
   const submittingRef = useRef(false);
   const mountedRef = useRef(true);
+  const answerState = question.answerState;
+  const status = resolveQuestionCardStatus(feedback, answerState);
+  const supersededFailure = feedback?.status === 'pending' && (status === 'failed' || status === 'rejected');
+  const stale = Boolean(
+    session && (
+      (session.currentTurnId && question.turnId && session.currentTurnId !== question.turnId) ||
+      (question.hostGeneration && session.hostGeneration && question.hostGeneration !== session.hostGeneration)
+    ),
+  );
 
   useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
+
+  useEffect(() => {
+    if (supersededFailure) setFeedback(null);
+  }, [supersededFailure]);
 
   useEffect(() => {
     if (offline || status !== 'pending') return;
@@ -64,13 +103,15 @@ export function AgentHubQuestionCard({
       void refreshActiveHistory?.(false, { background: true });
     }, 3000);
     const deadline = setTimeout(() => {
-      if (mountedRef.current) setStatus('failed');
+      if (mountedRef.current) setFeedback({ status: 'failed' });
     }, 15000);
     return () => {
       clearInterval(timer);
       clearTimeout(deadline);
     };
   }, [offline, status, refreshSnapshot, refreshActiveHistory]);
+
+  if (status === 'confirmed' || status === 'already_resolved' || stale) return null;
 
   const activeDraft = draft ?? localDraft;
   const { picked, custom, preferCustom } = activeDraft;
@@ -79,6 +120,9 @@ export function AgentHubQuestionCard({
   const effectiveBusy = busy || status === 'submitting';
   const controlsDisabled = offline || effectiveBusy || status === 'pending';
   const disabled = controlsDisabled || (!picked.length && !text);
+  const projectedError = (!feedback || supersededFailure) && (status === 'failed' || status === 'rejected')
+    ? answerState?.error
+    : undefined;
   let placeholder = isEn ? 'Your answer' : '输入回答';
   if (options.length) {
     placeholder = multiSelect ? (isEn ? 'Add details' : '补充说明') : (isEn ? 'Or type another answer' : '或输入其他回答');
@@ -109,7 +153,8 @@ export function AgentHubQuestionCard({
     event.preventDefault();
     if (submittingRef.current || disabled) return;
     submittingRef.current = true;
-    setStatus('submitting');
+    const baseAnswerState = question.answerState;
+    setFeedback({ status: 'submitting', baseAnswerState });
     const answer = multiSelect
       ? [...picked, ...(text ? [text] : [])]
       : (preferCustom && text) ? text : (picked[0] || text);
@@ -117,13 +162,13 @@ export function AgentHubQuestionCard({
       const raw = await onAnswer(answer);
       const outcome: QuestionAnswerOutcome = raw === true ? 'confirmed' : raw === false ? 'failed' : raw;
       if (mountedRef.current) {
-        setStatus(outcome);
+        setFeedback({ status: outcome, baseAnswerState });
         if ((outcome === 'confirmed' || outcome === 'already_resolved') && !onDraftChange) {
           setLocalDraft(EMPTY_QUESTION_DRAFT);
         }
       }
     } catch {
-      if (mountedRef.current) setStatus('failed');
+      if (mountedRef.current) setFeedback({ status: 'failed', baseAnswerState });
     } finally {
       submittingRef.current = false;
     }
@@ -160,9 +205,9 @@ export function AgentHubQuestionCard({
           </span>
         </div>
       ) : null}
-      {!offline && status === 'failed' ? (
+      {!offline && (status === 'failed' || status === 'rejected') ? (
         <span role="alert" className="ah-opt-failed">
-          {isEn ? 'Answer was not confirmed. Try again.' : '回复未获确认，可重试'}
+          {projectedError || (isEn ? 'Answer was not confirmed. Try again.' : '回复未获确认，可重试')}
         </span>
       ) : null}
       <div className="ah-question-input-row">

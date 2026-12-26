@@ -420,6 +420,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
               content={text}
               quoteLabel={locale === 'en' ? 'User' : '用户消息'}
               entryId={entry.id}
+              onQuote={store.addQuote}
               align="end"
               compact={isMobile || siblingBranches.has(entry.id)}
               timestampLabel={formatEntryTime(entry.timestamp)}
@@ -540,6 +541,8 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
                 content={bodyText}
                 quoteLabel={modelName}
                 entryId={entry.id}
+                onQuote={store.addQuote}
+                compact={isMobile}
                 timestampLabel={formatEntryTime(entry.timestamp)}
                 modelLabel={modelName}
                 retryDisabled={isAnySessionStreaming}
@@ -554,6 +557,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
                 content={bodyText}
                 quoteLabel={modelName}
                 entryId={entry.id}
+                onQuote={store.addQuote}
                 compact
                 timestampLabel={formatEntryTime(entry.timestamp)}
                 modelLabel={modelName}

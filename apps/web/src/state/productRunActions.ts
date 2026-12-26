@@ -19,7 +19,7 @@ import type {
 } from '../types/product';
 import { getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
-  getSessionActiveBranchEntries, mergeSessionEntriesPreservingLive,
+  getSessionActiveBranchEntries, knownSessionEntryCount, mergeSessionEntriesPreservingLive,
   resolveAttachmentScopeKey, resolveSubmittedUserParentId, settleSessionQueue,
 } from './productSessionTree';
 import {
@@ -75,8 +75,8 @@ export interface ProductRunActionsDeps {
   effortLevel: ProductEffortLevel;
   quotesByScopeRef: MutableRefObject<Record<string, QuotedSnippet[]>>;
   imagesByScopeRef: MutableRefObject<Record<string, ComposerImageAttachment[]>>;
-  clearQuotes: (scopeSessionId?: string) => void;
-  clearImageAttachments: (scopeSessionId?: string) => void;
+  clearQuotes: (scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => void;
+  clearImageAttachments: (scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => void;
   pendingApproval: PendingRuntimeApproval | null;
   pendingApprovals: PendingRuntimeApproval[];
   setPendingApprovals: Dispatch<SetStateAction<NativeApprovalMap>>;
@@ -217,8 +217,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       if (overrideText === undefined && shouldClearSubmittedDraft(getComposerText(), submittedDraft)) {
         setComposerTextValue('');
       }
-      if (!targetSessionId && scopedQuotes.length > 0) clearQuotes(initialSid);
-      if (!targetSessionId && scopedImages.length > 0) clearImageAttachments(initialSid);
+      if (!targetSessionId && scopedQuotes.length > 0) clearQuotes(initialSid, scopedQuotes.map((q) => q.id));
+      if (!targetSessionId && scopedImages.length > 0) clearImageAttachments(initialSid, scopedImages.map((i) => i.id));
       opts?.onAccepted?.();
     };
     if (streamingRunRef.current) {
@@ -274,7 +274,12 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
           prev.map((s) => {
             if (s.sessionId !== sid) return s;
             const pruned = truncateSessionTreeEntries(s.entries, { beforeEntryId: opts.truncateBeforeEntryId });
-            return pruned ? { ...s, entries: pruned.entries, activeLeafId: pruned.activeLeafId } : s;
+            return pruned ? {
+              ...s,
+              entries: pruned.entries,
+              entryCount: knownSessionEntryCount(s) - (s.entries.length - pruned.entries.length),
+              activeLeafId: pruned.activeLeafId,
+            } : s;
           }),
         );
       }
