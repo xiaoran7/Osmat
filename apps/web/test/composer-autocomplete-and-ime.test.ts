@@ -407,6 +407,114 @@ describe('Composer autocomplete boundaries, cache invalidation & target picker f
     expect(latestState.files.map((f) => f.path)).toContain('My Docs/Sub Folder/final notes.md');
   });
 
+  it('allows literal @ inside quoted paths during spaced directory drill-down and ignores @ inside closed quoted tokens', () => {
+    const files: WorkspaceTreeFileItem[] = [
+      { path: 'My Docs', name: 'My Docs', isDir: true, sizeBytes: 0, updatedAt: '' },
+      { path: 'My Docs/Meeting @Notes', name: 'Meeting @Notes', isDir: true, sizeBytes: 0, updatedAt: '' },
+      { path: 'My Docs/Meeting @Notes/agenda.md', name: 'agenda.md', isDir: false, sizeBytes: 64, updatedAt: '' },
+      { path: 'My Docs/Notes@Home', name: 'Notes@Home', isDir: true, sizeBytes: 0, updatedAt: '' },
+      { path: 'My Docs/Notes@Home/todo.md', name: 'todo.md', isDir: false, sizeBytes: 42, updatedAt: '' },
+      { path: 'src/index.ts', name: 'index.ts', isDir: false, sizeBytes: 60, updatedAt: '' },
+    ];
+
+    // 1. Open quoted paths containing literal @ (after space and mid-segment) preserve quoted=true and full path query
+    expect(extractActiveAtToken('Inspect @"My Docs/Meeting @Notes/')).toEqual({
+      tokenStart: 8,
+      query: 'My Docs/Meeting @Notes/',
+      quoted: true,
+    });
+    expect(extractActiveAtToken('Inspect @"My Docs/Notes@Home/')).toEqual({
+      tokenStart: 8,
+      query: 'My Docs/Notes@Home/',
+      quoted: true,
+    });
+
+    // 2. Step-by-step drill-down into spaced directory containing @
+    const parentMatch = resolveComposerAutocomplete({
+      text: 'Inspect @"My Docs/',
+      cursorIndex: 'Inspect @"My Docs/'.length,
+      skills: [],
+      workspaceFiles: files,
+      isEn: true,
+    });
+    const atDirItem = parentMatch!.items.find((item) => item.id === 'dir:My Docs/Meeting @Notes')!;
+    expect(atDirItem.insertText).toBe('@"My Docs/Meeting @Notes/');
+    const afterAtDir = applyAutocompleteSelectionWithCursor('Inspect @"My Docs/', parentMatch!, atDirItem);
+    expect(afterAtDir).toEqual({
+      nextText: 'Inspect @"My Docs/Meeting @Notes/',
+      nextCursor: 'Inspect @"My Docs/Meeting @Notes/'.length,
+    });
+
+    const childMatch = resolveComposerAutocomplete({
+      text: afterAtDir.nextText,
+      cursorIndex: afterAtDir.nextCursor,
+      skills: [],
+      workspaceFiles: files,
+      isEn: true,
+    });
+    expect(childMatch?.query).toBe('My Docs/Meeting @Notes/');
+    expect(childMatch?.items.some((item) => item.id === 'dir:My Docs/Meeting @Notes')).toBe(false);
+    const agendaItem = childMatch!.items.find((item) => item.id === 'file:My Docs/Meeting @Notes/agenda.md')!;
+    const afterAgenda = applyAutocompleteSelectionWithCursor(afterAtDir.nextText, childMatch!, agendaItem);
+    expect(afterAgenda).toEqual({
+      nextText: 'Inspect @"My Docs/Meeting @Notes/agenda.md" ',
+      nextCursor: 'Inspect @"My Docs/Meeting @Notes/agenda.md" '.length,
+    });
+
+    const midSegmentMatch = resolveComposerAutocomplete({
+      text: 'Inspect @"My Docs/Notes@Home/',
+      cursorIndex: 'Inspect @"My Docs/Notes@Home/'.length,
+      skills: [],
+      workspaceFiles: files,
+      isEn: true,
+    });
+    expect(midSegmentMatch?.query).toBe('My Docs/Notes@Home/');
+    expect(midSegmentMatch?.items.some((item) => item.id === 'file:My Docs/Notes@Home/todo.md')).toBe(true);
+
+    // 3. Closed quoted paths containing @ never leak internal @ as an unquoted fallback token
+    expect(extractActiveAtToken('Inspect @"My Docs/Meeting @Notes/file.md"')).toBeNull();
+    expect(extractActiveAtToken('Inspect @"My Docs/Meeting @Notes/file.md"foo')).toBeNull();
+    expect(extractActiveAtToken('Inspect @"My Docs/Meeting @Notes/file.md"@bar')).toBeNull();
+    expect(resolveComposerAutocomplete({
+      text: 'Inspect @"My Docs/Meeting @Notes/agenda.md"',
+      cursorIndex: 'Inspect @"My Docs/Meeting @Notes/agenda.md"'.length,
+      skills: [],
+      workspaceFiles: files,
+      isEn: true,
+    })).toBeNull();
+
+    // 4. Subsequent quoted/unquoted tokens after a closed quoted token with @ still parse cleanly
+    const prefix = 'Inspect @"My Docs/Meeting @Notes/file.md" ';
+    expect(extractActiveAtToken(`${prefix}@"My Docs/Notes@Home/`)).toEqual({
+      tokenStart: prefix.length,
+      query: 'My Docs/Notes@Home/',
+      quoted: true,
+    });
+    expect(extractActiveAtToken(`${prefix}@src/in`)).toEqual({
+      tokenStart: prefix.length,
+      query: 'src/in',
+      quoted: false,
+    });
+
+    // 5. Quoted mid-token replacement inside a path with @ replaces through closing quote
+    const midDraft = 'Check @"My Docs/Meeting @Notes/old.md" please';
+    const midMatch = resolveComposerAutocomplete({
+      text: midDraft,
+      cursorIndex: 'Check @"My Docs/Meeting @Notes/'.length,
+      skills: [],
+      workspaceFiles: files,
+      isEn: true,
+    });
+    expect(midMatch?.tokenStart).toBe(6);
+    expect(midMatch?.tokenEnd).toBe('Check @"My Docs/Meeting @Notes/old.md"'.length);
+    const midApplied = applyAutocompleteSelectionWithCursor(midDraft, midMatch!, agendaItem);
+    expect(midApplied.nextText).toBe('Check @"My Docs/Meeting @Notes/agenda.md" please');
+
+    // 6. Unquoted tokens with embedded @ remain rejected
+    expect(extractActiveAtToken('Check @foo@bar')).toBeNull();
+    expect(extractActiveAtToken('Check @@foo')).toBeNull();
+  });
+
   it('gates remote attach popover slash shortcut via hasAvailableSlashCommands', () => {
     expect(hasAvailableSlashCommands({ agentId: 'osmat' })).toBe(true);
     expect(hasAvailableSlashCommands({ agentId: 'codex', codexGoal: true, nativeCommands: [], disableFileMention: true })).toBe(true);
