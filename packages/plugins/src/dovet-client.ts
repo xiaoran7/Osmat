@@ -35,6 +35,20 @@ import { describeFetchError, fetchWithIdempotentRetry } from './http-resilience.
 
 export * from './dovet-guards.js';
 
+export interface DovetOpenFileStreamOptions {
+  headerTimeoutMs?: number;
+  idleTimeoutMs?: number;
+}
+
+export interface DovetFileStreamResult {
+  stream: ReadableStream<Uint8Array>;
+  contentType: string;
+  fileName: string;
+  contentLength: number | null;
+}
+
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 60_000;
+
 export interface DovetRelayClientOptions {
   serverUrl: string;
   authCode?: string;
@@ -105,6 +119,7 @@ export class DovetRelayClient {
     action: string,
     timeoutOverrideMs?: number,
     externalSignal?: AbortSignal,
+    clearTimeoutOnHeaders = false,
   ): Promise<Response> {
     const timeout = timeoutOverrideMs ?? this.timeoutMs;
     const callerSignal = externalSignal ?? init.signal ?? undefined;
@@ -120,6 +135,7 @@ export class DovetRelayClient {
         externalSignal: callerSignal,
         maxRetries: this.maxRetries,
         retryBaseDelayMs: this.retryBaseDelayMs,
+        clearTimeoutOnHeaders,
       });
     } catch (err) {
       const info = describeFetchError(err, timeout);
@@ -147,7 +163,11 @@ export class DovetRelayClient {
   private async readJsonEnvelope(resp: Response, action: string): Promise<Record<string, unknown>> {
     let parsed: Record<string, unknown>;
     try {
-      parsed = (await resp.json()) as Record<string, unknown>;
+      const raw = (await resp.json()) as unknown;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new Error('non-object JSON');
+      }
+      parsed = raw as Record<string, unknown>;
     } catch {
       throw new DovetRelayError('DOVET_INVALID_JSON', `${action} 返回了非 JSON 响应。`, 502);
     }
@@ -411,7 +431,7 @@ export class DovetRelayClient {
       const slice = params.bytes.subarray(offset, Math.min(params.bytes.byteLength, offset + DOVET_CHUNK_BYTES));
       const chunkBuf = new Uint8Array(slice.byteLength);
       chunkBuf.set(slice);
-      await this.request(
+      const chunkResp = await this.request(
         `${base}/upload/chunk/${uuid}`,
         {
           method: 'POST',
@@ -422,6 +442,7 @@ export class DovetRelayClient {
         60_000,
         params.signal,
       );
+      await this.readJsonEnvelope(chunkResp, '上传文件分片');
     }
 
     const finResp = await this.request(
@@ -449,41 +470,187 @@ export class DovetRelayClient {
     };
   }
 
-  public async downloadFileBytes(
+  public async openFileStream(
     cache: string,
     fileName?: string,
     signal?: AbortSignal,
-  ): Promise<{ bytes: Uint8Array; contentType: string; fileName: string }> {
+    options?: DovetOpenFileStreamOptions,
+  ): Promise<DovetFileStreamResult> {
     const base = this.ensureServerUrl();
     const cleanCache = String(cache ?? '').trim().toLowerCase();
     if (!DOVET_CACHE_UUID_RE.test(cleanCache)) {
       throw new DovetRelayError('DOVET_INVALID_CACHE_ID', '无效的文件缓存标识。', 400);
     }
     const safeName = sanitizeDovetFileName(fileName, `${cleanCache}.bin`);
+    const headerTimeoutMs = typeof options?.headerTimeoutMs === 'number' && Number.isFinite(options.headerTimeoutMs)
+      ? Math.max(10, Math.floor(options.headerTimeoutMs))
+      : this.timeoutMs;
+    const idleTimeoutMs = typeof options?.idleTimeoutMs === 'number' && Number.isFinite(options.idleTimeoutMs)
+      ? Math.max(10, Math.floor(options.idleTimeoutMs))
+      : DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+
+    const streamAbort = new AbortController();
+    const upstreamSignal = signal ? AbortSignal.any([signal, streamAbort.signal]) : streamAbort.signal;
     const resp = await this.request(
       `${base}/file/${encodeURIComponent(cleanCache)}/${encodeURIComponent(safeName)}`,
       { method: 'GET', headers: this.buildHeaders() },
       '下载 Dovet 文件',
-      60_000,
-      signal,
+      headerTimeoutMs,
+      upstreamSignal,
+      true,
     );
-    const declaredLen = Number(resp.headers.get('content-length') ?? '0');
-    if (Number.isFinite(declaredLen) && declaredLen > DOVET_MAX_FILE_BYTES) {
+
+    const rawContentLength = resp.headers.get('content-length');
+    let contentLength: number | null = null;
+    if (rawContentLength !== null && rawContentLength.trim() !== '') {
+      const parsedLen = Number(rawContentLength.trim());
+      if (Number.isInteger(parsedLen) && parsedLen >= 0) {
+        contentLength = parsedLen;
+      }
+    }
+    if (contentLength !== null && contentLength > DOVET_MAX_FILE_BYTES) {
       await resp.body?.cancel().catch(() => undefined);
+      streamAbort.abort();
       throw new DovetRelayError('DOVET_FILE_TOO_LARGE', `"${safeName}" 超过 256 MB 安全下载上限。`, 413);
     }
+
+    const contentType = resp.headers.get('content-type') ?? 'application/octet-stream';
     if (!resp.body || typeof resp.body.getReader !== 'function') {
       const arr = await resp.arrayBuffer();
       if (arr.byteLength > DOVET_MAX_FILE_BYTES) {
         throw new DovetRelayError('DOVET_FILE_TOO_LARGE', `"${safeName}" 超过 256 MB 安全下载上限。`, 413);
       }
-      return {
-        bytes: new Uint8Array(arr),
-        contentType: resp.headers.get('content-type') ?? 'application/octet-stream',
-        fileName: safeName,
-      };
+      const bytes = new Uint8Array(arr);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (bytes.byteLength > 0) controller.enqueue(bytes);
+          controller.close();
+        },
+      });
+      return { stream, contentType, fileName: safeName, contentLength: contentLength ?? bytes.byteLength };
     }
+
     const reader = resp.body.getReader();
+    let totalBytes = 0;
+    let closed = false;
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
+
+    const clearIdleTimer = (): void => {
+      if (idleTimer !== undefined) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
+    };
+
+    const cleanup = (): void => {
+      clearIdleTimer();
+      if (signal) signal.removeEventListener('abort', onCallerAbort);
+    };
+
+    const failStream = (err: unknown): void => {
+      if (closed) return;
+      closed = true;
+      cleanup();
+      streamAbort.abort(err);
+      void reader.cancel(err).catch(() => undefined);
+      try {
+        controllerRef?.error(err);
+      } catch {
+        // Controller already closed or errored.
+      }
+    };
+
+    const onCallerAbort = (): void => {
+      const reason = signal?.reason ?? new DOMException('Request aborted', 'AbortError');
+      const info = describeFetchError(reason, idleTimeoutMs);
+      failStream(new DovetRelayError('DOVET_ABORTED', `下载 Dovet 文件已取消: ${info.detail}`, 499, info.detail, info.code));
+    };
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controllerRef = controller;
+        if (signal) {
+          if (signal.aborted) {
+            onCallerAbort();
+            return;
+          }
+          signal.addEventListener('abort', onCallerAbort, { once: true });
+        }
+      },
+      async pull(controller) {
+        while (!closed) {
+          if (signal?.aborted) {
+            onCallerAbort();
+            return;
+          }
+          clearIdleTimer();
+          idleTimer = setTimeout(() => {
+            failStream(
+              new DovetRelayError(
+                'DOVET_STREAM_IDLE_TIMEOUT',
+                `下载 Dovet 文件流空闲超时 (${Math.max(1, Math.round(idleTimeoutMs / 1000))}s)`,
+                504,
+                `idle read timeout after ${idleTimeoutMs}ms`,
+                'ETIMEDOUT',
+              ),
+            );
+          }, idleTimeoutMs);
+          if (typeof (idleTimer as { unref?: () => void }).unref === 'function') {
+            (idleTimer as { unref: () => void }).unref();
+          }
+
+          let readResult: Awaited<ReturnType<typeof reader.read>>;
+          try {
+            readResult = await reader.read();
+          } catch (err) {
+            clearIdleTimer();
+            if (closed) return;
+            const info = describeFetchError(err, idleTimeoutMs);
+            failStream(new DovetRelayError('DOVET_UNREACHABLE', `下载 Dovet 文件流中断: ${info.detail}`, 502, info.detail, info.code));
+            return;
+          }
+          clearIdleTimer();
+          if (closed) return;
+
+          if (readResult.done) {
+            closed = true;
+            cleanup();
+            reader.releaseLock();
+            controller.close();
+            return;
+          }
+
+          const chunk = readResult.value;
+          if (!chunk || chunk.byteLength === 0) continue;
+          totalBytes += chunk.byteLength;
+          if (totalBytes > DOVET_MAX_FILE_BYTES) {
+            failStream(new DovetRelayError('DOVET_FILE_TOO_LARGE', `"${safeName}" 超过 256 MB 安全下载上限。`, 413));
+            return;
+          }
+          controller.enqueue(chunk);
+          return;
+        }
+      },
+      async cancel(reason) {
+        if (closed) return;
+        closed = true;
+        cleanup();
+        streamAbort.abort(reason);
+        await reader.cancel(reason).catch(() => undefined);
+      },
+    });
+
+    return { stream, contentType, fileName: safeName, contentLength };
+  }
+
+  public async downloadFileBytes(
+    cache: string,
+    fileName?: string,
+    signal?: AbortSignal,
+  ): Promise<{ bytes: Uint8Array; contentType: string; fileName: string }> {
+    const opened = await this.openFileStream(cache, fileName, signal);
+    const reader = opened.stream.getReader();
     const chunks: Uint8Array[] = [];
     let total = 0;
     try {
@@ -492,25 +659,28 @@ export class DovetRelayClient {
         if (done) break;
         if (!value || value.byteLength === 0) continue;
         total += value.byteLength;
-        if (total > DOVET_MAX_FILE_BYTES) {
-          await reader.cancel().catch(() => undefined);
-          throw new DovetRelayError('DOVET_FILE_TOO_LARGE', `"${safeName}" 超过 256 MB 安全下载上限。`, 413);
-        }
         chunks.push(value);
       }
     } finally {
       reader.releaseLock();
     }
-    const merged = new Uint8Array(total);
-    let offset = 0;
-    for (const c of chunks) {
-      merged.set(c, offset);
-      offset += c.byteLength;
+    let bytes: Uint8Array;
+    if (chunks.length === 0) {
+      bytes = new Uint8Array(0);
+    } else if (chunks.length === 1) {
+      bytes = chunks[0]!;
+    } else {
+      bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const c of chunks) {
+        bytes.set(c, offset);
+        offset += c.byteLength;
+      }
     }
     return {
-      bytes: merged,
-      contentType: resp.headers.get('content-type') ?? 'application/octet-stream',
-      fileName: safeName,
+      bytes,
+      contentType: opened.contentType,
+      fileName: opened.fileName,
     };
   }
 

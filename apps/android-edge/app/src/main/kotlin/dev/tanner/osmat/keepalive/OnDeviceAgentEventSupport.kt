@@ -64,7 +64,7 @@ internal object OnDeviceAgentEventSupport {
         call: PhoneDirectWireClient.AgentToolCall,
     ) {
         val safeInput = if (isMemoryManageToolName(call.name)) {
-            OnDeviceAgentRunner.buildRedactedMemoryEnvelope(call.arguments)
+            OnDeviceToolPersistenceSupport.buildRedactedMemoryEnvelope(call.arguments)
         } else {
             call.arguments
         }
@@ -85,8 +85,8 @@ internal object OnDeviceAgentEventSupport {
         durationMs: Long,
         output: String,
     ) {
-        val safeOutput = if (isMemoryManageToolName(call.name) && !OnDeviceAgentRunner.isRedactedMemoryEnvelopeJson(output)) {
-            OnDeviceAgentRunner.buildRedactedMemoryEnvelope(call.arguments, output, ok).toString()
+        val safeOutput = if (isMemoryManageToolName(call.name) && !OnDeviceToolPersistenceSupport.isRedactedMemoryEnvelopeJson(output)) {
+            OnDeviceToolPersistenceSupport.buildRedactedMemoryEnvelope(call.arguments, output, ok).toString()
         } else {
             output
         }

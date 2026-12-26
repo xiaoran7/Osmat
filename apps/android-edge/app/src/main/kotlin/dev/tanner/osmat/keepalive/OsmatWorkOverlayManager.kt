@@ -1,6 +1,7 @@
 package dev.tanner.osmat.keepalive
 
 import android.app.KeyguardManager
+import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -89,6 +90,13 @@ object OsmatWorkOverlayManager {
             val ctx = appContext
             ctx != null && handlePolledApproval(ctx, work, approval) != PolledApprovalResult.RETRY
         },
+        onQuestion = { work, questionId ->
+            val ctx = appContext
+            ctx != null && handlePolledQuestion(ctx, work, questionId) != PolledApprovalResult.RETRY
+        },
+        onRetractNotification = { notifId ->
+            retractInterventionNotification(appContext, notifId)
+        },
     )
 
     internal enum class PolledApprovalResult {
@@ -143,6 +151,69 @@ object OsmatWorkOverlayManager {
             return PolledApprovalResult.RETRY
         }
         return PolledApprovalResult.NOTIFIED
+    }
+
+    internal fun handlePolledQuestion(
+        ctx: Context,
+        work: RemoteWork,
+        questionId: String,
+        shouldNotify: (Context) -> Boolean = { OsmatNotificationHelper.shouldNotifyTask(it, approval = true) },
+        isForeground: (String?) -> Boolean = OsmatNotificationHelper::isSessionInForeground,
+        playSound: (Context) -> Boolean = OsmatNotificationHelper::playAlertSound,
+        postNotification: (Context, Int, String, String, String?) -> Boolean = { context, notifId, title, body, sessionKey ->
+            AgentHubFcmPayloadHandler.postNotification(
+                context = context,
+                notifId = notifId,
+                title = title,
+                body = body,
+                sessionKey = sessionKey,
+                isIntervention = true,
+                questionId = questionId,
+                turnId = work.turnId,
+            )
+        },
+    ): PolledApprovalResult {
+        val cleanId = questionId.trim()
+        if (cleanId.isEmpty()) return PolledApprovalResult.RETRY
+        if (AgentHubFcmPayloadHandler.isCanceledTombstone("question", cleanId, sessionKey = work.key, turnId = work.turnId)) {
+            return PolledApprovalResult.DEDUPED
+        }
+        if (!shouldNotify(ctx)) return PolledApprovalResult.RETRY
+        if (AgentHubFcmPayloadHandler.duplicateQuestion(cleanId, sessionKey = work.key, turnId = work.turnId)) {
+            return PolledApprovalResult.DEDUPED
+        }
+        val delivered = if (isForeground(work.key)) {
+            playSound(ctx)
+            true
+        } else {
+            val title = work.title.ifBlank {
+                runCatching { ctx.getString(R.string.work_remote) }.getOrNull().orEmpty().ifBlank { "AgentHub 等待你的回答" }
+            }
+            val body = runCatching { ctx.getString(R.string.work_waiting) }.getOrNull().orEmpty().ifBlank { "等待你回答" }
+            val notifId = AgentHubFcmPayloadHandler.questionNotificationId(cleanId, work.key, work.turnId)
+            postNotification(ctx, notifId, title, body, work.key)
+        }
+        if (!delivered) {
+            AgentHubFcmPayloadHandler.clearQuestionDedup(cleanId, sessionKey = work.key, turnId = work.turnId)
+            return PolledApprovalResult.RETRY
+        }
+        return PolledApprovalResult.NOTIFIED
+    }
+
+    internal fun retractInterventionNotification(
+        ctx: Context?,
+        notifId: Int,
+        cancelNotification: (Context, Int) -> Unit = { context, id ->
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(id)
+            }
+        },
+    ) {
+        AgentHubFcmPayloadHandler.untrackActiveInterventionNotification(notifId)
+        if (ctx != null) {
+            cancelNotification(ctx, notifId)
+        }
     }
 
     internal fun isScreenInteractiveNow(): Boolean {
@@ -458,7 +529,7 @@ object OsmatWorkOverlayManager {
     fun onRemoteQuestionCancelled(questionId: String, sessionKey: String? = null, turnId: String = "") {
         val cleanId = questionId.trim()
         val cleanSession = sessionKey?.trim().orEmpty()
-        if (cleanId.isEmpty() || cleanSession.isEmpty()) return
+        if (cleanId.isEmpty() && cleanSession.isEmpty()) return
         val handler = mainHandler
         if (handler != null) {
             handler.post { remote.cancelQuestionFromPush(cleanId, cleanSession, turnId) }
