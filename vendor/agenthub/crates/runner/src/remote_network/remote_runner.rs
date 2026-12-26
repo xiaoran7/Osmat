@@ -213,6 +213,10 @@ pub fn run_with_local_control_and_endpoints(
             .map(crate::collectors::json_sha256);
         durable.journal.enqueue_remote(&ready_payload)?;
     }
+    let publish_status = |host: &NativeSessionHost<_>, enabled| {
+        control.publish_status(host.generation(), host.workspaces(), enabled);
+    };
+    publish_status(&durable.host, url.is_some());
     control.ready.store(true, Ordering::Release);
     let command_seq = Arc::new(AtomicI64::new(durable.journal.received_command_seq()?));
     let (events_tx, events) = mpsc::sync_channel(1024);
@@ -274,6 +278,7 @@ pub fn run_with_local_control_and_endpoints(
     let host_rpc_pool = HostRpcWorkerPool::start(host_rpc_tx);
     let mut published_plugin_gen = crate::plugins::state_generation();
     while !control.stopped.load(Ordering::Acquire) {
+        publish_status(&durable.host, current_server.is_some());
         let polled_events = match durable.poll(current_server.is_some()) {
             Ok(events) => events,
             Err(error) => {
@@ -411,6 +416,7 @@ pub fn run_with_local_control_and_endpoints(
                             }
                             refresh_requested = true;
                         }
+                        publish_status(&durable.host, current_server.is_some());
                         let _ = respond_to.send(result);
                     }
                     Ok(LocalHostCommand::QueryGeneration { respond_to }) => {
@@ -506,15 +512,8 @@ pub fn run_with_local_control_and_endpoints(
                             pending_control.clear();
                             Ok(true)
                         })();
+                        publish_status(&durable.host, current_server.is_some());
                         let _ = respond_to.send(res.map_err(|e| e.to_string()));
-                    }
-                    Ok(LocalHostCommand::QueryStatus { respond_to }) => {
-                        let _ = respond_to.send((
-                            durable.host.generation().to_string(),
-                            durable.host.workspaces().to_vec(),
-                            current_server.is_some(),
-                            control.connected.load(Ordering::Acquire),
-                        ));
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => break,
@@ -592,6 +591,7 @@ pub fn run_with_local_control_and_endpoints(
             if let Some(canonical) = res.authorize_path {
                 let (payload, authorized) =
                     finalize_select_workspace(&mut durable, &res.request_id, canonical);
+                publish_status(&durable.host, current_server.is_some());
                 if authorized && current_server.is_some() {
                     let models_val = cached_models
                         .as_ref()

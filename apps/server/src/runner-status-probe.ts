@@ -4,6 +4,7 @@
  *   genuine `osmat-runner` / `agenthub-runner` status markers (never generic `{ ok: true }`).
  * - Accepts HTTP 401/403 only when `Content-Type` is `application/json` and the body matches
  *   the runner auth contract (`{"error":"unauthorized"}` or `{"error":"csrf_required"}`).
+ * - Recognizes daemon_starting and host_not_running as unavailable Runner states.
  * - Flags any other HTTP response on the configured port as `portOccupiedByOther: true`.
  * - Enforces single-supervisor ownership when Tauri manages `osmat-runner` under `FloorJobCage`.
  * Author: Tanner
@@ -40,6 +41,7 @@ export interface DesktopRunnerStatus {
   managedByOsmat: boolean;
   supervisedBy: 'tauri-host' | 'osmat-server';
   portOccupiedByOther?: boolean;
+  hostNotRunning?: boolean;
   binaryFound: boolean;
   binaryName: string | null;
   binaryPath: string | null;
@@ -64,6 +66,7 @@ export interface LocalStatusProbe {
   reachable: boolean;
   portOccupiedByOther: boolean;
   starting: boolean;
+  hostNotRunning?: boolean;
   remoteConnected: boolean | null;
   remoteTransport: string | null;
   remoteEndpoint: string | null;
@@ -102,6 +105,7 @@ export function formatRunnerPortConflictMessage(port: number): string {
   return `端口 127.0.0.1:${port} 已被其他非 Runner 服务占用，无法启动或复用 osmat-runner；请释放该端口或通过 OSMAT_RUNNER_PORT 指定其他端口。`;
 }
 
+const HOST_NOT_RUNNING_ERROR = 'osmat-runner 主循环未响应，请等待恢复后重试。';
 export const MANAGED_RUNNER_UNRESPONSIVE_ERROR = 'osmat-runner 进程存活但本地 HTTP 状态接口无响应';
 
 export interface DesktopRunnerPublicMeta {
@@ -153,6 +157,7 @@ export function buildDesktopRunnerStatus(input: {
     managedByOsmat: classified.managedByOsmat,
     supervisedBy: resolveRunnerSupervisor(),
     portOccupiedByOther: classified.portConflict,
+    hostNotRunning: liveProbe.hostNotRunning,
     binaryFound: Boolean(binaryPath),
     binaryName: binaryPath ? basename(binaryPath) : null,
     binaryPath,
@@ -170,7 +175,7 @@ export function buildDesktopRunnerStatus(input: {
     unifiedHomeActive: meta.unifiedHomeActive,
     legacyMigrationAvailable: meta.legacyMigrationAvailable,
     pid,
-    lastError,
+    lastError: liveProbe.hostNotRunning ? HOST_NOT_RUNNING_ERROR : lastError,
   };
 }
 
@@ -285,7 +290,8 @@ export function buildHostSupervisedNotRunningResult(status: DesktopRunnerStatus)
     statusCode: 409,
     status,
     error: 'RUNNER_NOT_RUNNING',
-    message: '本机 osmat-runner 由桌面宿主托管且当前未启动，请先在设置中启动后再绑定。',
+    message: status.hostNotRunning ? HOST_NOT_RUNNING_ERROR
+      : '本机 osmat-runner 由桌面宿主托管且当前未启动，请先在设置中启动后再绑定。',
   };
 }
 
@@ -535,10 +541,6 @@ function isJsonContentType(headers: Headers | undefined): boolean {
   return ct.includes('application/json');
 }
 
-function isRunnerDaemonStartingPayload(raw: Record<string, unknown>): boolean {
-  return raw.type === 'error' && isPlainObject(raw.result) && raw.result.code === 'daemon_starting';
-}
-
 function isRunnerStatusPayload(raw: Record<string, unknown>, body: Record<string, unknown>): boolean {
   return (
     raw.type === 'status' ||
@@ -596,8 +598,10 @@ export async function probeLocalRunnerStatus(
     if (res.status === 200) {
       const raw = await readJsonObject(res);
       if (!raw) return { ...EMPTY_PROBE, portOccupiedByOther: true };
-      if (isRunnerDaemonStartingPayload(raw)) {
-        return { ...EMPTY_PROBE, starting: true };
+      if (raw.type === 'error' && isPlainObject(raw.result)) {
+        if (raw.result.code === 'daemon_starting') return { ...EMPTY_PROBE, starting: true };
+        if (raw.result.code === 'host_not_running') return { ...EMPTY_PROBE, hostNotRunning: true };
+        return { ...EMPTY_PROBE, portOccupiedByOther: true };
       }
       const body = isPlainObject(raw.result) ? raw.result : raw;
       if (!isRunnerStatusPayload(raw, body)) {
