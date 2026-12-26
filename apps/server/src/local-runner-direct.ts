@@ -266,9 +266,11 @@ export class LocalOsmatRunnerDirectClient {
     if (this.inFlightLiveSnap) {
       return this.inFlightLiveSnap;
     }
-    const gen = this.snapGeneration;
-    const run = this.fetchLiveSnapshotUncached(verifiedStatus).then((snap) => {
-      if (snap && gen === this.snapGeneration) this.cachedLiveSnap = { at: Date.now(), snap };
+    let cacheGen = this.snapGeneration;
+    const run = this.fetchLiveSnapshotUncached(verifiedStatus, (beforeInv, afterInv) => {
+      if (cacheGen === beforeInv) cacheGen = afterInv;
+    }).then((snap) => {
+      if (snap && cacheGen === this.snapGeneration) this.cachedLiveSnap = { at: Date.now(), snap };
       return snap;
     }).finally(() => {
       if (this.inFlightLiveSnap === run) this.inFlightLiveSnap = null;
@@ -279,6 +281,7 @@ export class LocalOsmatRunnerDirectClient {
 
   private async fetchLiveSnapshotUncached(
     verifiedStatus?: VerifiedLocalRunnerStatus,
+    onSelfInvalidate?: (beforeInv: number, afterInv: number) => void,
   ): Promise<LocalRunnerLiveSnapshot | null> {
     const status = verifiedStatus ?? await this.getVerifiedLocalRunnerStatus();
     if (!status) return null;
@@ -291,7 +294,7 @@ export class LocalOsmatRunnerDirectClient {
     ]);
     if (!snapRes.ok) return null;
 
-    return parseLocalLiveSnapshot({
+    const parsed = parseLocalLiveSnapshot({
       status,
       statusResJson: statusRes.json,
       snapResJson: snapRes.json,
@@ -300,6 +303,25 @@ export class LocalOsmatRunnerDirectClient {
       modelsResJson: modelsRes.json,
       defaultRunnerId: LOCAL_UNBOUND_RUNNER_ID,
     });
+    if (!parsed) return null;
+
+    const statusDrifted = parsed.hostGeneration !== status.hostGeneration;
+    const bindingMismatch = detectBindingHostGenerationMismatch(parsed.hostGeneration, parsed.sessions);
+    if (statusDrifted || bindingMismatch) {
+      const beforeInv = this.snapGeneration;
+      this.invalidateRunnerStatusCache();
+      onSelfInvalidate?.(beforeInv, this.snapGeneration);
+      if (bindingMismatch) {
+        const refreshed = await this.getVerifiedLocalRunnerStatus();
+        if (refreshed) {
+          parsed.hostGeneration = refreshed.hostGeneration;
+          parsed.runnerId = refreshed.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID;
+          parsed.deviceName = refreshed.deviceName?.trim() || '本机 osmat-runner';
+          parsed.port = refreshed.port;
+        }
+      }
+    }
+    return parsed;
   }
 
   public async executeCommandDirect(
