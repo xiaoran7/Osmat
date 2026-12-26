@@ -30,6 +30,9 @@ class ShizukuStepExecutor(
     private val backend: StepBackend,
     internal val controller: ShizukuController,
     private val settleDelayMs: Long = 220L,
+    private val virtualDisplayFactory: () -> ShizukuController.VirtualDisplaySession? = {
+        context?.let { controller.createVirtualDisplaySession(it) }
+    },
 ) {
 
     constructor(context: Context, binderManager: ShizukuBinderManager = ShizukuBinderManager.getInstance(context)) : this(
@@ -69,13 +72,34 @@ class ShizukuStepExecutor(
     @Volatile
     private var virtualDisplaySession: ShizukuController.VirtualDisplaySession? = null
 
+    @Volatile
+    private var lastObservedDisplayId: Int? = null
+
+    private fun closeVirtualDisplaySession() {
+        runCatching { virtualDisplaySession?.close() }
+        virtualDisplaySession = null
+        if ((lastObservedDisplayId ?: 0) > 0) {
+            lastObservedDisplayId = null
+        }
+    }
+
+    private fun resolveActionDisplayId(): Int {
+        val activeVdId = (virtualDisplaySession?.displayId ?: backend.activeDisplayId())?.takeIf { it > 0 }
+        val observed = lastObservedDisplayId
+        return when {
+            observed == 0 -> 0
+            observed != null && observed > 0 && observed == activeVdId -> observed
+            else -> activeVdId ?: 0
+        }
+    }
+
     fun resetCachedState() {
         cachedScreen = null
+        lastObservedDisplayId = null
         lastScreenshotSha256 = null
         activePackage = ""
         activeActivity = ""
-        runCatching { virtualDisplaySession?.close() }
-        virtualDisplaySession = null
+        closeVirtualDisplaySession()
     }
 
     suspend fun launchApp(
@@ -107,9 +131,11 @@ class ShizukuStepExecutor(
             }
 
             val useVd = displayMode.equals(MODE_VIRTUAL_DISPLAY, ignoreCase = true)
+            var createdVdInCall = false
             val targetDisplayId = if (useVd) {
-                val vd = virtualDisplaySession ?: context?.let { controller.createVirtualDisplaySession(it) }?.also {
+                val vd = virtualDisplaySession ?: virtualDisplayFactory()?.also {
                     virtualDisplaySession = it
+                    createdVdInCall = true
                 }
                 vd?.displayId ?: return@withLock errorJson(
                     "VIRTUAL_DISPLAY_UNAVAILABLE",
@@ -117,8 +143,7 @@ class ShizukuStepExecutor(
                     recoverable = true,
                 )
             } else {
-                runCatching { virtualDisplaySession?.close() }
-                virtualDisplaySession = null
+                closeVirtualDisplaySession()
                 0
             }
 
@@ -129,6 +154,7 @@ class ShizukuStepExecutor(
             }
             val execRes = backend.exec(argv, timeoutMs = 12_000L, idempotent = false)
             if (!execRes.ok) {
+                if (createdVdInCall) closeVirtualDisplaySession()
                 return@withLock errorJson(
                     execRes.binderError ?: "LAUNCH_FAILED",
                     execRes.stderr.ifBlank { execRes.stdout }.ifBlank { "am start failed for $component" },
@@ -188,7 +214,7 @@ class ShizukuStepExecutor(
                 return@withLock errorJson("INVALID_ARGS", "actions list must not be empty.", recoverable = true)
             }
 
-            val displayId = virtualDisplaySession?.displayId ?: backend.activeDisplayId() ?: 0
+            val displayId = resolveActionDisplayId()
             val modeLabel = if (displayId > 0) MODE_VIRTUAL_DISPLAY else MODE_MAIN_SCREEN
 
             var currentScreen = when (val verified = captureAndVerifyLiveScreen(displayId, modeLabel, "before batch")) {
@@ -432,6 +458,10 @@ class ShizukuStepExecutor(
         val fence = evaluateFence(parsed)
         if (fence.blocked) {
             cachedScreen = null
+            lastObservedDisplayId = null
+            if (displayId > 0 && fence.requiresMainScreenHandoff) {
+                closeVirtualDisplaySession()
+            }
             val reason = fence.reasonCode ?: "CASHIER_FENCE"
             val redactedScreen = buildJsonObject {
                 if (parsed.packageName.isNotBlank()) {
@@ -465,6 +495,7 @@ class ShizukuStepExecutor(
         }
         if (displayId == 0 && parsed.uiTreeNote?.startsWith(NOTE_UI_DUMP_ERROR_PREFIX) == true) {
             cachedScreen = null
+            lastObservedDisplayId = null
             return buildJsonObject {
                 put("ok", false)
                 put("code", "UNVERIFIED_MAIN_DISPLAY_SURFACE")
@@ -478,6 +509,7 @@ class ShizukuStepExecutor(
             }
         }
         cachedScreen = parsed
+        lastObservedDisplayId = displayId
 
         var screenshotB64: String? = null
         var screenshotHash: String? = null
@@ -646,10 +678,15 @@ class ShizukuStepExecutor(
         val fence = evaluateFence(screen)
         if (fence.blocked) {
             cachedScreen = null
+            lastObservedDisplayId = null
+            if (displayId > 0 && fence.requiresMainScreenHandoff) {
+                closeVirtualDisplaySession()
+            }
             return LiveScreenVerification.Blocked(fenceBlockedJson(fence))
         }
         if (displayId == 0 && screen.uiTreeNote?.startsWith(NOTE_UI_DUMP_ERROR_PREFIX) == true) {
             cachedScreen = null
+            lastObservedDisplayId = null
             return LiveScreenVerification.Blocked(
                 errorJson(
                     "UNVERIFIED_MAIN_DISPLAY_SURFACE",
