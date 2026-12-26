@@ -17,6 +17,11 @@ import { toPendingRuntimeApproval } from './nativeApprovalStore';
 export const BACKGROUND_RUN_DISCONNECT_TOAST =
   STORE_TOAST_MESSAGES_ZH.toastDisconnectedBackgroundRunning;
 
+export interface ApprovalSnapshotFence {
+  issued: number;
+  settled: Map<string, number>;
+}
+
 export interface ReconcileDetachedRunParams {
   connectionMode: ConnectionRuntimeMode;
   baseUrl?: string;
@@ -39,6 +44,7 @@ export interface ReconcileDetachedRunParams {
   runAbortRef: MutableRefObject<AbortController | null>;
   setStreamingRun: Dispatch<SetStateAction<ActiveStreamingRun | null>>;
   setLastRunAborted?: Dispatch<SetStateAction<boolean>>;
+  approvalSnapshotRef?: MutableRefObject<ApprovalSnapshotFence>;
   upsertApproval: (approval: PendingRuntimeApproval) => void;
   clearRunApproval: (runIds: string[]) => void;
   pushToast: (message: string) => void;
@@ -57,7 +63,7 @@ export async function reconcileDetachedRunDisconnect(
     connectionMode, baseUrl, resolveBaseUrl, sessionId, runIds, myEpoch, runEpochRef,
     manualAbortedRef, deletedSessionIdsRef, signal, sawTerminal, streamError,
     processor, streamingRunRef, runAbortRef, setStreamingRun, setLastRunAborted,
-    upsertApproval, clearRunApproval, pushToast,
+    approvalSnapshotRef, upsertApproval, clearRunApproval, pushToast,
   } = params;
   const isRemoteMode = connectionMode === 'server-hub' || connectionMode === 'android-standalone';
   const wasDeleted = deletedSessionIdsRef.current.has(sessionId);
@@ -65,7 +71,10 @@ export async function reconcileDetachedRunDisconnect(
 
   let stillActive: ActiveRunDescriptor | undefined;
   let probeFailed = false;
+  let probeSnapshotId = 0;
+  const snapshots = approvalSnapshotRef?.current;
   if (isRemoteMode && myEpoch === runEpochRef.current && !sawTerminal && !wasAborted) {
+    if (snapshots) probeSnapshotId = ++snapshots.issued;
     try {
       const targetBase = baseUrl ?? resolveBaseUrl?.() ?? '';
       const runs = await fetchActiveProductRuns(targetBase, sessionId, true);
@@ -100,7 +109,8 @@ export async function reconcileDetachedRunDisconnect(
     setStreamingDeltaSnapshot(null);
     setStreamingRun(null);
     if (keepActiveState) {
-      if (stillActive) {
+      if (stillActive && (!snapshots || probeSnapshotId >= (snapshots.settled.get(sessionId) ?? 0))) {
+        snapshots?.settled.set(sessionId, probeSnapshotId);
         if (stillActive.pendingApproval) {
           upsertApproval(toPendingRuntimeApproval(stillActive.runId, sessionId, stillActive.pendingApproval));
         } else {

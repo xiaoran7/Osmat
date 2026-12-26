@@ -222,7 +222,7 @@ describe('Modal dialog headings, view heading outlines & lightweight live region
         }),
       ),
     );
-    expect(matchedEnHtml).toContain('<span class="pill tabular" aria-hidden="true">1</span>');
+    expect(matchedEnHtml).toContain('<span class="pill tabular timeline-find-count" aria-hidden="true">1 / 1</span>');
     expect(matchedEnHtml).toContain('<div role="status" aria-live="polite" aria-atomic="true" class="visually-hidden">1 match for &quot;accessibility&quot;</div>');
 
     const paletteHtml = renderToStaticMarkup(
