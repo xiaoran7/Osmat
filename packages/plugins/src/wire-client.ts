@@ -42,7 +42,7 @@ import {
 } from './http-resilience.js';
 
 /**
- * Multi-Protocol SSE Wire Client (`v2.11.1`):
+ * Multi-Protocol SSE Wire Client (`v2.11.2`):
  * Supports Anthropic `/v1/messages`, OpenAI `/v1/responses` (Codex / GPT-5+),
  * OpenAI `/v1/chat/completions`, and native Google Gemini `/v1beta/...:streamGenerateContent`
  * using pure Web-standard `fetch`, `ReadableStream`, and `TextDecoder` (zero `node:*` runtime imports).
@@ -52,7 +52,7 @@ import {
 
 const DEFAULT_ENDPOINT_BASE = 'http://127.0.0.1:3425';
 const DEFAULT_CALLER_KEY = 'magpie-osmat';
-const OSMAT_WIRE_USER_AGENT = 'osmat/2.11.1';
+const OSMAT_WIRE_USER_AGENT = 'osmat/2.11.2';
 const RETRYABLE_WIRE_STATUS = new Set([429, 502, 503, 504, 520, 522, 524, 529]);
 const WIRE_MAX_RETRIES = 2;
 const WIRE_RETRY_DELAYS_MS = [600, 1500];
