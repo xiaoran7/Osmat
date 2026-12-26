@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 端侧上下文压缩在溢出恢复重试失败/取消时破坏既有对话历史、非缩容检查点误提交，以及 `pc_control` 委派会话在 `local: true` 页丢弃未决 `commandId` 且遗漏 `has_more` 续读状态的问题：抽离纯逻辑 `OnDeviceCompactionSupport.kt`（保持 `OnDeviceAgentHelpers.kt` 与 `OnDeviceAgentRunner.kt` 低于 800 行门禁），将 `threshold`/`overflow-recovery`/`manual`/`model-self-checkpoint` 统一收紧为 `tokensAfter < tokensBefore` 缩容门控（`foldOnly` 且零折叠时跳过），手动 `/compact` 未缩容时诚实返回跳过提示，溢出恢复改用暂存投影重试并仅在重试成功且未取消时提交落盘与发送 `compaction_done`；在 `PcSessionContextSupport.kt` 补齐 `has_more` 恢复、8 会话上限优先级与序列化，并对齐桌面端在 `local: true` 页仅于终态清除 `commandId`（保留 `queued`/`indeterminate`/`pending` 未决指令），补充 JVM 回归单测 `AndroidCompactionStagingAndCarryoverTest.kt`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

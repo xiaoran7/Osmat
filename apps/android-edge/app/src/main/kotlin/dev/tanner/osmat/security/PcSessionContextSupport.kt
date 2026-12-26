@@ -64,6 +64,7 @@ internal object PcSessionContextSupport {
         val status: String? = null,
         val state: String? = null,
         val code: String? = null,
+        val hasMore: Boolean = false,
         val agentHubOrigin: String? = null,
         val agentHubAuthFingerprint: String? = null,
     )
@@ -281,7 +282,8 @@ internal object PcSessionContextSupport {
 
     private fun isPrioritySession(state: PcSessionMergeState): Boolean =
         (state.commandId != null && isUnresolvedCommandStatus(state.status)) ||
-            state.state.equals("running", ignoreCase = true)
+            state.state.equals("running", ignoreCase = true) ||
+            state.hasMore
 
     private fun JsonElement?.strOrNull(): String? {
         val prim = this as? JsonPrimitive ?: return null
@@ -348,6 +350,7 @@ internal object PcSessionContextSupport {
                 status = saved["status"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() },
                 state = saved["state"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() },
                 code = saved["code"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() },
+                hasMore = saved["has_more"].isStrictJsonTrue(),
                 agentHubOrigin = saved[PC_SESSION_ORIGIN_KEY].strOrNull()?.trim()?.takeIf { it.isNotEmpty() },
                 agentHubAuthFingerprint = saved[PC_SESSION_AUTH_FP_KEY].strOrNull()?.trim()?.takeIf { it.isNotEmpty() },
             )
@@ -366,6 +369,7 @@ internal object PcSessionContextSupport {
             val isReset = page["reset"].isStrictJsonTrue()
             val cursor = if (prev != null && !isReset) maxOf(prev.cursor, rawCursor) else rawCursor
             val isLocal = page["local"].isStrictJsonTrue()
+            val hasMore = page["has_more"].isStrictJsonTrue()
             val incomingCommandId = page["commandId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
             val incomingStatus = page["status"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
             val incomingState = page["state"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
@@ -377,16 +381,11 @@ internal object PcSessionContextSupport {
             val mergedStatus: String?
             val mergedCode: String?
             when {
-                isLocal -> {
-                    mergedCommandId = null
-                    mergedStatus = incomingStatus
-                    mergedCode = incomingCode
-                }
                 incomingCommandId != null -> {
-                    mergedCommandId = incomingCommandId
                     val sameCmd = prev != null && prev.commandId == incomingCommandId
                     mergedStatus = incomingStatus ?: if (sameCmd) prev.status else null
                     mergedCode = incomingCode ?: if (sameCmd && incomingStatus == null) prev.code else null
+                    mergedCommandId = if (isLocal && !isUnresolvedCommandStatus(mergedStatus)) null else incomingCommandId
                 }
                 incomingStatus != null && !isUnresolvedCommandStatus(incomingStatus) -> {
                     mergedCommandId = null
@@ -414,6 +413,7 @@ internal object PcSessionContextSupport {
                 status = mergedStatus,
                 state = incomingState ?: prev?.state,
                 code = mergedCode,
+                hasMore = hasMore,
                 agentHubOrigin = incomingOrigin ?: prev?.agentHubOrigin,
                 agentHubAuthFingerprint = incomingFp ?: prev?.agentHubAuthFingerprint,
             )
@@ -428,6 +428,7 @@ internal object PcSessionContextSupport {
                 s.status?.let { put("status", it) }
                 s.state?.let { put("state", it) }
                 s.code?.let { put("code", it) }
+                if (s.hasMore) put("has_more", true)
                 val outOrigin = if (activeAccount != null && activeAccount.isConfigured) activeAccount.origin else s.agentHubOrigin
                 val outFp = if (activeAccount != null && activeAccount.isConfigured) activeAccount.authFingerprint else s.agentHubAuthFingerprint
                 if (!outOrigin.isNullOrEmpty() && !outFp.isNullOrEmpty()) {
