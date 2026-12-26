@@ -112,6 +112,80 @@ describe('local-runner 4xx error preservation and receipt reconciliation', () =>
     expect(res.result.body.error).toBe('indeterminate');
     expect(res.result.body.indeterminate).toBe(true);
     expect(res.result.body.commandId).toBe('cmd-indet');
+    expect(res.invalidateRunnerStatus).toBe(false);
+    expect(res.invalidateSnapshots).toBe(true);
+  });
+
+  it('delegates success, rejected/failed receipts to normalizeCommandReceiptResponse and returns 502 for unknown outcomes', () => {
+    for (const status of ['accepted', 'running', 'succeeded'] as const) {
+      const okRes = translateLocalExecuteResponse(
+        {
+          ok: true,
+          status: 200,
+          json: {
+            type: 'receipt',
+            result: { status, client_cmd_id: `cmd-${status}`, hub_session_id: 'hub-1' },
+          },
+        },
+        'runner-1',
+        'hub-1',
+        `cmd-${status}`,
+      );
+      expect(okRes.result.status).toBe(200);
+      expect(okRes.result.body).toMatchObject({
+        ok: true,
+        local_direct: true,
+        runner_id: 'runner-1',
+        hub_session_id: 'hub-1',
+        receipt: { status, client_cmd_id: `cmd-${status}`, hub_session_id: 'hub-1' },
+      });
+      expect(okRes.invalidateRunnerStatus).toBe(false);
+      expect(okRes.invalidateSnapshots).toBe(true);
+    }
+
+    const rejectedMismatch = translateLocalExecuteResponse(
+      {
+        ok: true,
+        status: 200,
+        json: {
+          type: 'receipt',
+          result: {
+            status: 'rejected',
+            code: 'host_generation_mismatch',
+            message: 'Host generation changed',
+            client_cmd_id: 'cmd-rej-gen',
+          },
+        },
+      },
+      'runner-1',
+      'hub-1',
+      'cmd-rej-gen',
+    );
+    expect(rejectedMismatch.result.status).toBe(409);
+    expect(rejectedMismatch.result.body).toMatchObject({
+      ok: false,
+      local_direct: true,
+      error: 'host_generation_mismatch',
+      message: 'Host generation changed',
+    });
+    expect(rejectedMismatch.invalidateRunnerStatus).toBe(true);
+    expect(rejectedMismatch.invalidateSnapshots).toBe(true);
+
+    const unknownOutcome = translateLocalExecuteResponse(
+      { ok: false, status: 500, json: { error: 'internal_error' } },
+      'runner-1',
+      'hub-1',
+      'cmd-unknown-500',
+    );
+    expect(unknownOutcome.result.status).toBe(502);
+    expect(unknownOutcome.result.body).toMatchObject({
+      ok: false,
+      local_direct: true,
+      error: 'command_outcome_unknown',
+      commandId: 'cmd-unknown-500',
+    });
+    expect(unknownOutcome.invalidateRunnerStatus).toBe(false);
+    expect(unknownOutcome.invalidateSnapshots).toBe(false);
   });
 
   it('serializes client_cmd_id, message, and error in listForSession while keeping status/code/result', () => {

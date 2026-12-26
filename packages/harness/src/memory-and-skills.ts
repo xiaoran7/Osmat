@@ -623,6 +623,7 @@ export class SkillsRegistry implements SkillsRegistryPort {
     requiresTools?: string[];
   }): { ok: boolean; skill?: SkillDocument; scanStatus?: SkillScanStatus; scanFindings?: string[]; error?: string } {
     const id = slugifySkillId(input.id?.trim() || input.name);
+    if (!input.content.trim()) return { ok: false, error: `Skill "${id}" content must be non-empty.` };
     if (this.skills.has(id)) return { ok: false, error: `Skill "${id}" already exists; use action="patch" to update it.` };
     const scan = scanSkillContent(`${input.name ?? ''}\n${input.summary ?? ''}\n${input.content}`);
     if (scan.status === 'blocked') {
@@ -653,6 +654,9 @@ export class SkillsRegistry implements SkillsRegistryPort {
   ): { ok: boolean; skill?: SkillDocument; scanStatus?: SkillScanStatus; scanFindings?: string[]; error?: string } {
     const existing = this.skills.get(id.trim());
     if (!existing) return { ok: false, error: `Skill "${id}" not found.` };
+    if (patch.content !== undefined && !patch.content.trim()) {
+      return { ok: false, error: `Skill "${existing.id}" content must be non-empty.` };
+    }
     const nextName = patch.name !== undefined ? patch.name.trim() : existing.name;
     const nextSummary = patch.summary !== undefined ? patch.summary.trim() : existing.summary;
     const nextContent = patch.content !== undefined ? patch.content.replace(/\r\n/g, '\n') : existing.content;
