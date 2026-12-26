@@ -7,6 +7,7 @@
 ## [Unreleased]
 
 - 修复 `DovetRelayClient`（`packages/plugins/src/dovet-client.ts`）将调用方主动取消误报为超时或 502 不可达的问题：在 `request()` 与 `openFileStream()` 的 `onCallerAbort` 及 `reader.read()` 捕获分支先检查调用方 `AbortSignal` 状态并通过 `describeCallerAbort` 统一抛出 `499` `DOVET_ABORTED`（`causeCode: "ABORT_ERR"`），保持真实请求/响应头超时（`502` `DOVET_UNREACHABLE` / `FETCH_TIMEOUT`）与流空闲超时（`504` `DOVET_STREAM_IDLE_TIMEOUT` / `ETIMEDOUT`）语义不变，补充 `packages/plugins/test/dovet-client.test.ts` 回归测试。
+- README 改用默认纯色工作台的桌面和手机视口截图，随阅读主题切换浅色和深色。
 
 - 中英文首页新增桌面与手机实景、选包指引和首个任务示例。GitHub 增加双语故障、功能、文档表单及 PR 模板。移除旧桂花标识和内联单色图案，启动页与 README 统一使用 Osma 头像。
 
