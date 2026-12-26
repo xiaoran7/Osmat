@@ -362,6 +362,32 @@ class AndroidAgentV265ParityTest {
     }
 
     @Test
+    fun emptySteerDrainClosesAdmissionOnlyWhenTheRunCanFinish() = runBlocking {
+        AndroidRunRegistry().use { registry ->
+            val ready = kotlinx.coroutines.CompletableDeferred<AndroidRunRegistry.RunHandle>()
+            val finish = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val id = registry.startDetachedRun("r", "s") { handle ->
+                ready.complete(handle)
+                finish.await()
+            }
+            try {
+                val handle = kotlinx.coroutines.withTimeout(5_000L) { ready.await() }
+                val message = PhoneDirectWireClient.AgentMessage.User("follow-up")
+                val boundary = AndroidRunRegistry.SteerBoundary.FINISH_IF_EMPTY
+                assertTrue(handle.drainSteer(AndroidRunRegistry.SteerBoundary.NEXT_TURN).isEmpty())
+                assertEquals(AndroidRunRegistry.SteerStatus.QUEUED, registry.enqueueSteer(id, message).first)
+                assertEquals(listOf(message), handle.drainSteer(boundary))
+                assertEquals(AndroidRunRegistry.SteerStatus.QUEUED, registry.enqueueSteer(id, message).first)
+                assertEquals(listOf(message), handle.drainSteer(boundary))
+                assertTrue(handle.drainSteer(boundary).isEmpty())
+                assertEquals(AndroidRunRegistry.SteerStatus.CLOSED, registry.enqueueSteer(id, message).first)
+            } finally {
+                finish.complete(Unit)
+            }
+        }
+    }
+
+    @Test
     fun sessionRoutesDetachedReplayAbortSteerAndInteractiveApprovalFlow() {
         val tempRoot = Files.createTempDirectory("osmat-parity-http-").toFile()
         val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(tempRoot, "store"))
@@ -371,6 +397,8 @@ class AndroidAgentV265ParityTest {
         val mode = AtomicReference("steer")
         val turnGate = CountDownLatch(1)
         val allowTurn2 = CountDownLatch(1)
+        val finalTurnEntered = CountDownLatch(1)
+        val allowFinish = CountDownLatch(1)
         val abortHookRegistered = CountDownLatch(1)
         val abortHookCalled = AtomicBoolean(false)
         val turnCount = AtomicInteger(0)
@@ -391,6 +419,8 @@ class AndroidAgentV265ParityTest {
                             toolCalls = listOf(AgentToolCall("c1", "exec_shell", """{"command":"echo detached_ok"}""", buildJsonObject { put("command", "echo detached_ok") })),
                         )
                     } else {
+                        finalTurnEntered.countDown()
+                        allowFinish.await(5, TimeUnit.SECONDS)
                         val sawSteer = request.messages.filterIsInstance<AgentMessage.User>().singleOrNull { it.content == "STEER_NOW" }
                             ?.images?.singleOrNull()?.dataBase64 == "aW1n"
                         AgentWireOutcome(ok = true, statusCode = 200, protocol = request.protocol, text = if (sawSteer) "STEER_APPLIED_OK" else "NO_STEER")
@@ -423,7 +453,7 @@ class AndroidAgentV265ParityTest {
                 val port = server.start()
 
                 // 1. Detached run + GET /v1/runs/active + POST /steer + GET /v1/runs/:id/events?after=
-                val (runId, firstSeq) = startDetachedAndDisconnect(port, """{"prompt":"Start long task","sessionId":"s_det"}""")
+                val (runId, firstSeq) = startDetachedAndDisconnect(port, """{"prompt":"Start long task","sessionId":"s_det","maxTurns":2}""")
                 assertTrue(runId.isNotBlank())
                 assertTrue(turnGate.await(5, TimeUnit.SECONDS))
 
@@ -436,6 +466,14 @@ class AndroidAgentV265ParityTest {
                 val (steerCode, _) = httpReq(port, "POST", steerUrl, """{"text":"STEER_NOW","images":[{"mediaType":"image/png","dataBase64":"aW1n"}]}""")
                 assertEquals(200, steerCode)
                 allowTurn2.countDown()
+                try {
+                    assertTrue(finalTurnEntered.await(5, TimeUnit.SECONDS))
+                    val (lateCode, lateBody) = httpReq(port, "POST", steerUrl, """{"text":"STEER_TOO_LATE"}""")
+                    assertEquals(409, lateCode)
+                    assertTrue(lateBody.contains("steer_closed"))
+                } finally {
+                    allowFinish.countDown()
+                }
 
                 val (repCode, repSse) = httpReq(port, "GET", "/v1/runs/$runId/events?after=$firstSeq")
                 assertEquals(200, repCode)

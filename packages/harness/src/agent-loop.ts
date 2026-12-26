@@ -527,6 +527,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         streamResumesUsed += 1;
         recordGuard('stream-interruption-resume');
         injectGuardNudge('Stream Interruption Resume', STREAM_RESUME_NUDGE);
+        applyPendingSteerMessages(turn);
         continue;
       }
       const errMsg = describeTurnFailure(turnRes, streamResumesUsed);

@@ -483,13 +483,12 @@ internal class LoopbackSessionAndRunRoutes(
                     respond(400, """{"ok":false,"error":"message_required"}""")
                     return true
                 }
-                val (queued, count) = runRegistry.enqueueSteer(runId, PhoneDirectWireClient.AgentMessage.User(text, images))
-                if (!queued && count > 0) {
-                    respond(409, """{"ok":false,"error":"queue_full"}""")
-                } else if (!queued) {
-                    respond(404, """{"ok":false,"error":"run_not_active"}""")
-                } else {
-                    respond(200, buildJsonObject { put("ok", true); put("queuedCount", count) }.toString())
+                val (status, count) = runRegistry.enqueueSteer(runId, PhoneDirectWireClient.AgentMessage.User(text, images))
+                when (status) {
+                    AndroidRunRegistry.SteerStatus.FULL -> respond(409, """{"ok":false,"error":"queue_full"}""")
+                    AndroidRunRegistry.SteerStatus.CLOSED -> respond(409, """{"ok":false,"error":"steer_closed"}""")
+                    AndroidRunRegistry.SteerStatus.INACTIVE -> respond(404, """{"ok":false,"error":"run_not_active"}""")
+                    AndroidRunRegistry.SteerStatus.QUEUED -> respond(200, buildJsonObject { put("ok", true); put("queuedCount", count) }.toString())
                 }
                 true
             }
@@ -577,12 +576,13 @@ internal class LoopbackSessionAndRunRoutes(
                     configStore.getSessionEpoch(sessionId)
                 }
             },
+            acceptsSteer = maxTurns > 1 && OnDeviceFileAndSkillTools.parseManualCompactCommand(effectivePrompt) == null,
         ) { handle ->
             val control = OnDeviceAgentRunner.AgentRunControl(
                 isCancelled = { handle.isCancelled() },
                 onAbortableConnection = { hook -> handle.setAbortConnectionHook(hook) },
                 onActiveProcess = { proc -> handle.setActiveProcess(proc) },
-                drainSteer = { handle.drainSteer() },
+                drainSteer = handle::drainSteer,
                 awaitApproval = if (enableApprovals) {
                     { turn, toolCallId, toolName, input, code, reason, risk ->
                         handle.awaitApproval(

@@ -71,6 +71,7 @@ export interface ActiveRunController {
   status: 'running' | 'awaiting_approval' | 'completed' | 'failed';
   abortController: AbortController;
   steerQueue: WireUserMessage[];
+  steerClosed?: boolean;
   acceptsSteerImages?: boolean;
   events: Array<{ seq: number; event: RunStreamSseEvent }>;
   lastSeq: number;

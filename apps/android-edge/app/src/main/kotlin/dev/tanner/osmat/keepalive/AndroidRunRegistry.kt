@@ -37,6 +37,9 @@ class AndroidRunRegistry(
     private val onRunFinished: ((runId: String) -> Unit)? = null,
 ) : AutoCloseable {
 
+    enum class SteerBoundary { NEXT_TURN, LAST_TURN, FINISH_IF_EMPTY }
+    enum class SteerStatus { QUEUED, INACTIVE, CLOSED, FULL }
+
     data class BufferedRunEvent(
         val seq: Long,
         val event: String,
@@ -106,6 +109,7 @@ class AndroidRunRegistry(
         val runId: String,
         val sessionId: String,
         val startedAtIso: String,
+        var acceptsSteer: Boolean,
     ) {
         @Volatile var status: String = STATUS_RUNNING
         @Volatile var finished: Boolean = false
@@ -149,7 +153,11 @@ class AndroidRunRegistry(
             }
         }
 
-        fun drainSteer(): List<PhoneDirectWireClient.AgentMessage.User> = synchronized(lock) {
+        fun drainSteer(boundary: SteerBoundary): List<PhoneDirectWireClient.AgentMessage.User> = synchronized(lock) {
+            // The HTTP handler can enqueue concurrently, including while the final reply is persisted.
+            if (boundary == SteerBoundary.LAST_TURN ||
+                (boundary == SteerBoundary.FINISH_IF_EMPTY && entry.steerQueue.isEmpty())
+            ) entry.acceptsSteer = false
             entry.steerQueue.toList().also { entry.steerQueue.clear() }
         }
 
@@ -259,6 +267,7 @@ class AndroidRunRegistry(
         onWakeAcquire: (() -> Unit)? = null,
         onWakeRelease: (() -> Unit)? = null,
         resolveSessionEpoch: ((supersededSameSession: Boolean) -> Long)? = null,
+        acceptsSteer: Boolean = true,
         block: suspend (RunHandle) -> Unit,
     ): String {
         val cleanRunId = runId.trim().ifEmpty { "run_${UUID.randomUUID().toString().replace("-", "").take(12)}" }
@@ -267,6 +276,7 @@ class AndroidRunRegistry(
             runId = cleanRunId,
             sessionId = cleanSessionId,
             startedAtIso = Instant.now().toString(),
+            acceptsSteer = acceptsSteer,
         )
         val superseded = ArrayList<ActiveRunEntry>(2)
         synchronized(lock) {
@@ -418,16 +428,17 @@ class AndroidRunRegistry(
         }
     }
 
-    fun enqueueSteer(runIdOrSessionId: String, message: PhoneDirectWireClient.AgentMessage.User): Pair<Boolean, Int> {
+    fun enqueueSteer(runIdOrSessionId: String, message: PhoneDirectWireClient.AgentMessage.User): Pair<SteerStatus, Int> {
         synchronized(lock) {
-            val entry = findActiveEntryLocked(runIdOrSessionId) ?: return false to 0
-            if (entry.cancelled.get() || entry.status == STATUS_COMPLETED || entry.status == STATUS_FAILED) return false to 0
+            val entry = findActiveEntryLocked(runIdOrSessionId) ?: return SteerStatus.INACTIVE to 0
+            if (entry.cancelled.get() || entry.terminalEmitted) return SteerStatus.INACTIVE to 0
+            if (!entry.acceptsSteer) return SteerStatus.CLOSED to 0
             val bytes = (entry.steerQueue + message).sumOf { item -> item.images.sumOf { it.dataBase64.length } }
             if (entry.steerQueue.size >= MAX_STEER_QUEUE || bytes > LoopbackHttpCodec.MAX_RUN_STREAM_BODY_BYTES) {
-                return false to entry.steerQueue.size
+                return SteerStatus.FULL to entry.steerQueue.size
             }
             entry.steerQueue.addLast(message)
-            return true to entry.steerQueue.size
+            return SteerStatus.QUEUED to entry.steerQueue.size
         }
     }
 

@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import dev.tanner.osmat.agenthub.AndroidCrossDeviceBridge
 import dev.tanner.osmat.dovet.DovetGatewayClient
+import dev.tanner.osmat.keepalive.AndroidRunRegistry.SteerBoundary
 import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.privilege.NowPlayingController
@@ -75,7 +76,7 @@ class OnDeviceAgentRunner(
         val isCancelled: () -> Boolean = { false },
         val onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
         val onActiveProcess: ((Process?) -> Unit)? = null,
-        val drainSteer: () -> List<PhoneDirectWireClient.AgentMessage.User> = { emptyList() },
+        val drainSteer: (SteerBoundary) -> List<PhoneDirectWireClient.AgentMessage.User> = { emptyList() },
         val awaitApproval: (suspend (
             turn: Int,
             toolCallId: String,
@@ -370,19 +371,15 @@ class OnDeviceAgentRunner(
             })
         }
 
-        fun drainPendingSteer() = runControl?.drainSteer?.invoke().orEmpty()
-
-        fun drainAndInjectSteer(turn: Int): Boolean {
-            val msgs = drainPendingSteer()
-            if (msgs.isEmpty()) return false
-            applySteerMessages(turn, msgs)
-            return true
-        }
+        fun drainPendingSteer(boundary: SteerBoundary) = runControl?.drainSteer?.invoke(boundary).orEmpty()
 
         try {
             for (turn in 1..boundedTurns) {
                 checkCancelled()
-                if (turn > 1) drainAndInjectSteer(turn)
+                if (turn > 1) {
+                    val pending = drainPendingSteer(if (turn == boundedTurns) SteerBoundary.LAST_TURN else SteerBoundary.NEXT_TURN)
+                    if (pending.isNotEmpty()) applySteerMessages(turn, pending)
+                }
                 completedTurns = turn
                 emit("turn_start", buildJsonObject { put("type", "turn_start"); put("runId", params.runId); put("sessionId", params.sessionId); put("turn", turn) })
 
@@ -453,10 +450,12 @@ class OnDeviceAgentRunner(
                     content = turnOutcome.text, toolCalls = normalizedCalls,
                     thinkingBlocks = turnOutcome.thinkingBlocks, reasoningContent = turnOutcome.reasoningContent,
                 ))
-                val pendingSteer = if (normalizedCalls.isEmpty() && turn < boundedTurns) drainPendingSteer() else emptyList()
-                val boulderEligible = resolvedMode != "pi-sovereign"
-                val boulderRemaining = if (normalizedCalls.isEmpty() && pendingSteer.isEmpty() && boulderEligible && !boulderNudgeSent && turn < boundedTurns) {
+                val canContinueText = normalizedCalls.isEmpty() && turn < boundedTurns
+                val boulderRemaining = if (canContinueText && resolvedMode != "pi-sovereign" && !boulderNudgeSent) {
                     OnDeviceAgentHelpers.toStoredTodos(currentTodos).filter { it.status == "pending" || it.status == "in_progress" }
+                } else emptyList()
+                val pendingSteer = if (canContinueText) {
+                    drainPendingSteer(if (boulderRemaining.isEmpty()) SteerBoundary.FINISH_IF_EMPTY else SteerBoundary.NEXT_TURN)
                 } else emptyList()
                 val willContinue = normalizedCalls.isNotEmpty() || pendingSteer.isNotEmpty() || boulderRemaining.isNotEmpty()
                 val hasVisibleSegment = turnOutcome.text.trim().isNotEmpty() || turnOutcome.thinking.trim().isNotEmpty()
