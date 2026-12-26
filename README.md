@@ -1,42 +1,56 @@
-# Osmat — Open-source AI agent for Android, Windows and Web
+<p align="center">
+  <img src="assets/brand/osma-icon.png" width="100" height="100" alt="Osma">
+</p>
+<h1 align="center">Osmat</h1>
+<p align="center">
+  <strong>Run an AI agent on your phone or computer</strong><br>
+  Work with local files, or pick up a desktop coding session from your phone.
+</p>
+<p align="center">
+  <a href="https://github.com/xiaoran7/Osmat/releases/latest"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/xiaoran7/Osmat?label=Download&amp;color=e7ae5b&amp;labelColor=252430"></a>
+  <a href="https://github.com/xiaoran7/Osmat/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/xiaoran7/Osmat/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-a9cdb9?labelColor=252430"></a>
+</p>
+<p align="center">
+  <b>English</b> · <a href="README_CN.md">简体中文</a> · <a href="https://github.com/xiaoran7/Osmat/releases/latest">Download</a> · <a href="#quick-start">Quick start</a> · <a href="docs/00-INDEX.md">Docs</a> · <a href="#contribute">Contribute</a>
+</p>
 
-<img src="assets/brand/osmat-logo.svg" alt="Osmat logo" width="96">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/osmat-desktop-dark.webp">
+    <img src="docs/images/osmat-desktop.webp" width="76%" alt="Osmat desktop workspace">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/osmat-mobile-dark.webp">
+    <img src="docs/images/osmat-mobile.webp" width="22%" alt="Osmat on Android">
+  </picture>
+</p>
 
-Run an AI agent on your own devices, automate Android apps and continue coding sessions on your computer from your phone. Osmat combines a configurable agent harness with a native Android app, a Windows desktop app and a self-hosted web workspace.
+## Quick start
 
-[English](README.md) | [简体中文](README_CN.md) | **[Download](https://github.com/xiaoran7/Osmat/releases/latest)** | [All releases](https://github.com/xiaoran7/Osmat/releases) | [Documentation](docs/00-INDEX.md)
+| Platform | What to download | First step |
+| --- | --- | --- |
+| Android 8+ | [ARM64 APK](https://github.com/xiaoran7/Osmat/releases/latest) for phones, x86_64 APK for compatible emulators | [Connect a model and check permissions](docs/android.md) |
+| Windows 10 / 11 | [Windows x64 ZIP](https://github.com/xiaoran7/Osmat/releases/latest) | Extract the entire archive and launch the desktop app. The local hub and runner are bundled. |
+| Self-hosted web | [Source code](#run-from-source) | Start the hub and open the workspace in a browser. |
 
-## What can you do with Osmat?
+**Try a local task.** Open Settings → Connection & Models, add your model endpoint and API key, then choose a model in a new Osmat session. Open a project and try this prompt.
 
-- **Android phone-use agent:** use a configured model to read the screen, work with apps and run permitted shell commands on the phone. Shizuku and the embedded Termux environment provide device tools; permissions and device state determine which tools are available.
-- **Remote coding sessions:** connect to your own [AgentHub](https://github.com/xiaoran7/agenthub) workstation to follow supported Codex and Claude Code sessions, send follow-up requests and handle supported approvals. The coding agent runs on the workstation.
-- **Independent agent workspace:** work with files, shell tools, memory, skills and context checkpoints on Android or through the desktop hub. Choose your model service and use your own API endpoint and credentials.
-- **Configurable agent harness:** start with a Pi-inspired model-led loop and on-demand tool discovery. Desktop workflows can opt into guarded execution or multi-agent DAG orchestration. See [how the harness works](docs/harness.md).
+> Read the README and package scripts. How do I run the tests? Show me the commands and wait before running them.
 
-Osmat can run its own agent or connect to an existing coding agent. AgentHub focuses on remote access to coding runtimes; Osmat adds its own runtime and device-facing tools.
+**Continue from your phone.** Connect the Windows runner and the phone to the same [AgentHub](https://github.com/xiaoran7/agenthub) gateway. Pick the online workstation, open a supported Codex or Claude Code session and send a follow-up. The workstation runs the tools. You can read the output and handle approval requests on your phone.
 
-## Download and run
+## What runs where?
 
-| Platform | Get started |
-| --- | --- |
-| Android 8.0+ (ARM64) | Open the [latest release](https://github.com/xiaoran7/Osmat/releases/latest) and select the ARM64 APK if it is provided. See the [Android setup and permissions guide](docs/android.md). |
-| Windows 10/11 (x64) | Select the Windows installer from the [latest release](https://github.com/xiaoran7/Osmat/releases/latest) if available. The installer includes the desktop host and its local hub and runner. |
-| Self-hosted web | Build and run the local hub and web workspace from source using the commands below. |
+- **On Android** you can work with local files and the embedded Termux shell. Authorize Shizuku for supported app interactions. Payment and sign-in screens require you to take over. [Android guide](docs/android.md)
+- **On Windows** the agent can inspect a project, edit files and run commands. Use `/compact` to save a checkpoint in a long conversation. [Tools and context](docs/harness.md)
+- **On your server** a self-hosted hub stores sessions in SQLite and streams replies to the web workspace. Configure authentication before allowing connections from other machines. [Deployment files](deploy/)
 
-Release assets and capabilities may differ from the development branch. Check the release notes for the exact version and bundled components. Public builds do not include a preconfigured hosted gateway, model service credentials or private push settings.
+Local sessions live on the host that runs them. The selected model service receives the context needed to answer. Remote text draft sync is opt-in.
 
-### First task
+## Run from source
 
-1. Open Osmat and configure your model service in Settings → Connection & Models.
-2. Start a new session, choose a model and ask a small, read-only question about a file or app you control.
-3. On Android, enable only the permissions needed for the task. On Windows, start with a separate test workspace.
-4. To use a computer from your phone, set up a compatible AgentHub gateway and workstation, then add the gateway in Osmat. Native phone sessions can remain on the phone when the workstation is not connected.
-
-See the [Android guide](docs/android.md) for direct model access, permission boundaries and remote sessions.
-
-### Build the web workspace from source
-
-Requirements: Node.js 22.13+ and npm 10+. From a checkout of this repository:
+Install Node.js 22.13+ and npm 10+. From the repository root, start the hub.
 
 ```bash
 npm ci
@@ -44,46 +58,16 @@ npm run build
 npm run dev
 ```
 
-Open a second terminal in the same checkout and run:
+In a second terminal, run `npm run dev:web` and open the address Vite prints. The hub listens on `127.0.0.1:4390` by default.
 
-```bash
-npm run dev:web
-```
+[Architecture](docs/00-INDEX.md) · [Windows and Android builds (中文)](README_CN.md#快速起步quick-start) · [Changelog](CHANGELOG.md) · [Known limitations](TODO.md)
 
-Open the local web address printed by Vite. The development web workspace connects to the hub; configure a model service before starting an agent. Use an authenticated, trusted deployment if you expose your hub beyond your local machine. The version-specific Docker build files are in [deploy/](deploy/).
+## Contribute
 
-For the Windows desktop build, Android build prerequisites, ACP integration and update configuration, see [中文完整开发说明](README_CN.md#快速起步quick-start). The repository uses `npm run verify` as its standard Node workspace gate.
+[Report a bug](https://github.com/xiaoran7/Osmat/issues/new?template=bug_report.yml) · [Suggest a feature](https://github.com/xiaoran7/Osmat/issues/new?template=feature_request.yml) · [Correct the docs](https://github.com/xiaoran7/Osmat/issues/new?template=documentation.yml)
 
-## How it works
-
-| Component | Role |
-| --- | --- |
-| Android | Native host, direct model API calls, device permissions, embedded Termux and local session storage |
-| Windows | Tauri desktop host, local hub, runner and permission-bounded browser/desktop tools |
-| Web / Hub | React workspace, Node.js hub, SQLite session storage and streaming |
-| Agent core | Shared protocol, tool discovery, memory, context compaction and execution modes |
-
-The [architecture index](docs/00-INDEX.md) describes the monorepo and technical boundaries. In native sessions the agent uses the configured model service for inference; running the agent on your phone does not imply that model inference is offline or that data never leaves the device.
-
-### Privacy and control
-
-- Local sessions and workspace memory are stored on their respective hosts. Requests to configured model providers and opt-in remote features send the necessary data to those services.
-- Android device operations are permission-gated. Payment/password surfaces are blocked by the device layer, and sensitive interactions are handed back to the user.
-- Windows desktop and isolated browser tools are subject to host-side controls. Remote sessions and draft synchronization depend on gateway configuration; remote text draft sync is opt-in.
-- Use the [security and privilege documentation](docs/04-MOBILE-PRIVILEGE-TIERS.md) and [Windows design notes](docs/08-DEEP-DIVE-WINDOWS-DESKTOP-AND-MEMORY.md) to understand the restrictions before enabling tools.
-
-## Documentation
-
-- [Android AI agent with Shizuku and Termux](docs/android.md)
-- [Agent harness: model-led and guarded execution](docs/harness.md)
-- [Full architecture and engineering documentation](docs/00-INDEX.md)
-- [中文完整说明](README_CN.md)
-- [Changelog](CHANGELOG.md) and [known work / TODO](TODO.md)
-
-If you report an issue, include the Osmat version, platform, relevant gateway or runner version, and a minimal reproduction. Remove account details, credentials and private workspace information from any logs or screenshots.
+English and Chinese are welcome. For a pull request, describe the user-visible change, update the changelog and run `npm run verify`. Include steps to reproduce the result and remove private details from logs and screenshots. [PR template](.github/pull_request_template.md)
 
 ## License and credits
 
-Osmat is maintained by Tanner and released under the [MIT License](LICENSE). It independently implements its agent runtime and integrates open-source components including AgentHub, Shizuku and Termux. Pi and other projects inform the design; the Oh My OpenAgent mechanisms are studied through public architecture descriptions and independently implemented.
-
-See the [full attribution and licensing notes](README_CN.md#开源溯源与许可证) and the respective upstream license files.
+Tanner maintains Osmat under the [MIT License](LICENSE). The workstation uses [AgentHub](vendor/agenthub), and Android integrates Shizuku and Termux. Pi and Hermes inform the agent loop and memory design. See the [upstream projects and licenses](README_CN.md#开源溯源与许可证).

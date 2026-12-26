@@ -1,1 +1,8 @@
 blank_issues_enabled: true
+contact_links:
+  - name: Setup guides · 使用指南
+    url: https://github.com/xiaoran7/Osmat#quick-start
+    about: Install Osmat, connect a model or set up a workstation. 安装、配置模型和连接工作站。
+  - name: Releases · 下载与更新
+    url: https://github.com/xiaoran7/Osmat/releases/latest
+    about: Find packages, checksums and release notes. 获取安装包、校验文件和更新说明。
