@@ -53,6 +53,7 @@ describe('local-direct canonical RemoteCommandRecord envelopes', () => {
           command: { action: 'send_prompt', text: 'Inspect local build' },
         },
         receipt: {
+          client_cmd_id: 'cmd_ok_1',
           status: 'accepted',
           result: { turn: { id: 'turn_1' } },
         },
@@ -65,8 +66,11 @@ describe('local-direct canonical RemoteCommandRecord envelopes', () => {
           command: { action: 'interrupt' },
         },
         receipt: {
+          client_cmd_id: 'cmd_abort_2',
           status: 'indeterminate',
           code: 'command_outcome_unknown',
+          message: 'Client aborted while local command was in flight.',
+          error: 'command_outcome_unknown',
         },
       },
     ]);
@@ -155,6 +159,7 @@ describe('local-direct canonical RemoteCommandRecord envelopes', () => {
           command: { action: 'send_prompt', text: 'Resume after abort' },
         },
         receipt: {
+          client_cmd_id: 'cmd_reconcile_1',
           status: 'accepted',
           result: { turn: { id: 'turn_99' } },
         },
@@ -253,6 +258,7 @@ describe('local-direct canonical RemoteCommandRecord envelopes', () => {
           command: { action: 'send_prompt', text: 'Ship it' },
         },
         receipt: {
+          client_cmd_id: 'cmd_live_1',
           status: 'accepted',
           result: { turn: { id: 'turn_live_1' } },
         },
