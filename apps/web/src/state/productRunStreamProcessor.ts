@@ -395,7 +395,9 @@ export function createRunStreamEventProcessor(
       };
       setPendingApprovals((prev) => upsertNativeApproval(prev, nextApproval));
     } else if (ev.type === 'approval_resolved') {
-      setPendingApprovals((prev) => removeNativeApprovalByResolvedEvent(prev, ev));
+      setPendingApprovals((prev) =>
+        removeNativeApprovalByResolvedEvent(prev, { ...ev, sessionId: ctx.sid, runId: effectiveRunId }),
+      );
     } else if (ev.type === 'steer_applied') {
       pushToast(getActiveStoreMessages(getLocale).toastSteerApplied);
     } else if (ev.type === 'dag_update') {

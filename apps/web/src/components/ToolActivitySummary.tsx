@@ -113,11 +113,12 @@ interface ActivityProps<T extends ActivityItem> {
 }
 
 export function ToolActivityGroup<T extends ActivityItem>({
-  thoughts, isThinkingLive, defaultExpanded, describe, anchorId, blockId, findQuery = '', revealToken, revealThinking = false, revealToolItemId, ...props
+  thoughts, isThinkingLive, defaultExpanded, unwrapSingle = false, describe, anchorId, blockId, findQuery = '', revealToken, revealThinking = false, revealToolItemId, ...props
 }: ActivityProps<T> & {
   thoughts: readonly string[];
   isThinkingLive?: boolean;
   defaultExpanded: boolean;
+  unwrapSingle?: boolean;
   describe: (item: T) => { name: string; detail?: string };
   anchorId?: string;
   blockId?: string;
@@ -150,6 +151,9 @@ export function ToolActivityGroup<T extends ActivityItem>({
   ) : null;
   if (!tools.length) {
     return blockId && thinking ? <div data-find-block-id={blockId}>{thinking}</div> : thinking;
+  }
+  if (unwrapSingle && tools.length === 1 && thoughts.length === 0) {
+    return props.renderTool(tools[0]!);
   }
 
   return (

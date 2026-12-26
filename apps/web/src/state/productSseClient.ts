@@ -4,7 +4,10 @@
  */
 import { DEFAULT_DIY_PROFILE, classifyMagpieModel } from '@osmat/plugins';
 import { readStoredUiPrefs } from './uiPreferences';
-import { DEFAULT_AUTO_APPROVE_SETTINGS, isHarnessMode, normalizeAutoApproveSettings, parseContextPolicy, truncateSessionTreeEntries } from '@osmat/protocol';
+import {
+  DEFAULT_AUTO_APPROVE_SETTINGS, hasTodoWriteEntries, isHarnessMode, normalizeAutoApproveSettings,
+  parseContextPolicy, resolveBranchTodos, truncateSessionTreeEntries,
+} from '@osmat/protocol';
 import type {
   DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry,
 } from '@osmat/harness';
@@ -753,12 +756,14 @@ export async function truncateProductSessionEntries(
     const idx = sessions.findIndex((s) => s.sessionId === sessionId);
     if (idx === -1) return null;
     const cur = sessions[idx]!;
+    const hadTodoWrites = hasTodoWriteEntries(cur.entries);
     const pruned = truncateSessionTreeEntries(cur.entries, opts);
     if (!pruned) return null;
     const updated: PersistentChatSession & { entryCount: number } = {
       ...cur,
       entries: pruned.entries,
       entryCount: pruned.entries.length,
+      todos: hadTodoWrites ? resolveBranchTodos(pruned.entries, pruned.activeLeafId, []) : cur.todos,
       updatedAt: new Date().toISOString(),
     };
     if (pruned.activeLeafId !== undefined) updated.activeLeafId = pruned.activeLeafId;

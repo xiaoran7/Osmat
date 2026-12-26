@@ -5,12 +5,13 @@
 import {
   classifyMagpieModel, isGeminiEndpointBase, normalizeRawMagpieModel, resolveModelListUrl, type RawMagpieModel,
 } from '@osmat/plugins';
-import type {
-  CompiledSystemPrompt, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
-  FileCheckpointRecord, HarnessMode, MemoryMutationResult, MemoryTargetFile,
-  ModelDescriptor, ModelStrengthProfile, NativeShizukuLiveStatus, NativeTermuxLiveStatus,
-  PersistentChatSession, ProductHostCapabilities, SessionTreeEntry, SkillDocument,
-  TerminalExecResult, TodoChecklistItem, WorkspaceDirectoryEntry,
+import {
+  resolveBranchTodos,
+  type CompiledSystemPrompt, type DeclarativeMemoryState, type EmbeddedAgentDescriptor, type ExecutionPlane,
+  type FileCheckpointRecord, type HarnessMode, type MemoryMutationResult, type MemoryTargetFile,
+  type ModelDescriptor, type ModelStrengthProfile, type NativeShizukuLiveStatus, type NativeTermuxLiveStatus,
+  type PersistentChatSession, type ProductHostCapabilities, type SessionTreeEntry, type SkillDocument,
+  type TerminalExecResult, type TodoChecklistItem, type WorkspaceDirectoryEntry,
 } from '@osmat/protocol';
 import type {
   ConnectionRuntimeMode, OsmatHomeMetadata, ProductSettingsPatch, ProductSettingsState, ShizukuControlAction, TermuxControlAction,
@@ -40,18 +41,10 @@ import { isPlatformGatewayBuild } from '../lib/platformGateway';
 import { clientVersion } from '../lib/clientRelease';
 
 export {
-  DEFAULT_PRODUCT_SETTINGS,
-  getActiveConnectionInfo,
-  getAndroidLoopbackToken,
-  getDesktopHubToken,
-  isAndroidLoopbackHostRuntime,
-  isAndroidLoopbackRequestUrl,
-  isDesktopLocalHubRequestUrl,
-  resetAndroidLoopbackTokenCacheForTest,
-  resolveLoopbackStreamAuthHeaders,
-  sortSessionsList,
-  withAndroidLoopbackAuth,
-  type ProductBootstrapPayload,
+  DEFAULT_PRODUCT_SETTINGS, getActiveConnectionInfo, getAndroidLoopbackToken, getDesktopHubToken,
+  isAndroidLoopbackHostRuntime, isAndroidLoopbackRequestUrl, isDesktopLocalHubRequestUrl,
+  resetAndroidLoopbackTokenCacheForTest, resolveLoopbackStreamAuthHeaders, sortSessionsList,
+  withAndroidLoopbackAuth, type ProductBootstrapPayload,
 };
 export const GATEWAY_BASE_STORAGE_KEY = 'osmat-gateway-base';
 export const LOCAL_HUB_ORIGIN = 'http://127.0.0.1:4390';
@@ -642,6 +635,7 @@ export async function branchProductSession(sessionId: string, entryId: string, f
   const sliced = src ? sliceEntriesForBranch(src.entries, entryId) : null;
   if (!src || !sliced) return null;
   const resolvedEntryId = entryId?.trim() || sliced.at(-1)?.id;
+  const branchTodos = resolveBranchTodos(src.entries, resolvedEntryId ?? null, src.todos);
   const created = await createProductSession({
     title: `${src.title} (分支)`,
     modelId: src.modelId,
@@ -653,10 +647,10 @@ export async function branchProductSession(sessionId: string, entryId: string, f
     ...(src.allowedTools && src.allowedTools.length > 0 ? { allowedTools: [...src.allowedTools] } : {}),
   });
   if (!created || !canPersist()) return null;
-  return persistLocalSessionTurn(created.sessionId, sliced, src.todos) ?? {
+  return persistLocalSessionTurn(created.sessionId, sliced, branchTodos) ?? {
     ...created,
     entries: sliced,
-    todos: src.todos,
+    todos: branchTodos,
     ...(resolvedEntryId ? { activeLeafId: resolvedEntryId } : {}),
   };
 }
