@@ -2,13 +2,13 @@
  * Standing assistants with their own persona and memory (`SettingsBotsPanel.tsx`).
  * Author: Tanner
  */
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import type { BotView } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { fetchProductJson, jsonPost, resolveHubApiUrl } from '../state/productApiClient';
 import type { OsmatProductStore } from '../types/product';
 import { IconArrowLeft } from './Icons';
-import { SettingsDivider, SettingsFieldRow, SettingsSection } from './Primitives';
+import { InlineErrorBanner, ModalDialog, SettingsDivider, SettingsFieldRow, SettingsSection } from './Primitives';
 
 export function SettingsBotsPanel({ store, onBack, onOpenSession }: {
   store: OsmatProductStore;
@@ -17,9 +17,14 @@ export function SettingsBotsPanel({ store, onBack, onOpenSession }: {
 }) {
   const { locale } = useI18n();
   const isEn = locale === 'en';
+  const baseId = useId();
   const [bots, setBots] = useState<BotView[] | null>(null);
+  const [loadError, setLoadError] = useState('');
+  const [retryingLoad, setRetryingLoad] = useState(false);
+  const listReqSeqRef = useRef(0);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [deleting, setDeleting] = useState<BotView | null>(null);
   const [editing, setEditing] = useState<BotView | 'new' | null>(null);
   const [memoryOf, setMemoryOf] = useState('');
   const [name, setName] = useState('');
@@ -28,12 +33,23 @@ export function SettingsBotsPanel({ store, onBack, onOpenSession }: {
 
   const loadFailed = isEn ? 'Could not load assistants. Check the connection to the local service.' : '无法读取助手，请检查与本机服务的连接。';
   const refresh = useCallback(async (signal?: AbortSignal) => {
+    const seq = ++listReqSeqRef.current;
     const res = await fetchProductJson(resolveHubApiUrl('/v1/bots'), { signal });
-    if (signal?.aborted) return;
-    if (!res.ok || !Array.isArray(res.data?.bots)) return setError(loadFailed);
-    setError((prev) => (prev === loadFailed ? '' : prev));
+    if (signal?.aborted || seq !== listReqSeqRef.current) return;
+    if (!res.ok || !Array.isArray(res.data?.bots)) return setLoadError(loadFailed);
+    setLoadError('');
     setBots(res.data.bots as BotView[]);
   }, [loadFailed]);
+
+  const retryLoad = async () => {
+    if (retryingLoad) return;
+    setRetryingLoad(true);
+    try {
+      await refresh();
+    } finally {
+      setRetryingLoad(false);
+    }
+  };
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -53,6 +69,17 @@ export function SettingsBotsPanel({ store, onBack, onOpenSession }: {
     setError('');
     await refresh();
     return (res.data?.bot as BotView | undefined) ?? true;
+  };
+
+  const confirmDelete = async () => {
+    if (!deleting || busy) return;
+    const target = deleting;
+    try {
+      const removed = await send(`/${target.id}`, { method: 'DELETE' });
+      if (removed && memoryOf === target.id) setMemoryOf('');
+    } finally {
+      setDeleting(null);
+    }
   };
 
   const openForm = (bot: BotView | 'new') => {
@@ -91,35 +118,56 @@ export function SettingsBotsPanel({ store, onBack, onOpenSession }: {
         </button>
         <strong>{isEn ? 'Assistants' : '常驻助手'}</strong>
       </div>
-      {error ? <p className="settings-form-error" role="alert">{error}</p> : null}
-
       {editing ? (
-        <form className="settings-pane-stack" onSubmit={(event) => { void submit(event); }}>
-          <SettingsSection title={editing === 'new' ? (isEn ? 'New assistant' : '新建助手') : (isEn ? 'Edit assistant' : '编辑助手')}>
-            <SettingsFieldRow title={label.name}>
-              <input className="field-input" aria-label={label.name} required maxLength={40} value={name} onChange={(event) => setName(event.target.value)} />
-            </SettingsFieldRow>
-            <SettingsDivider />
-            <SettingsFieldRow title={label.persona} detail={isEn ? 'Who it is, what it looks after, how it should answer.' : '写明它是谁、负责什么、怎么回答。'}>
-              <textarea className="field-textarea" aria-label={label.persona} rows={6} required maxLength={8000} value={persona} onChange={(event) => setPersona(event.target.value)} />
-            </SettingsFieldRow>
-            {editing === 'new' ? (
-              <>
-                <SettingsDivider />
-                <SettingsFieldRow title={label.model} detail={isEn ? 'You can change it later in its conversation.' : '以后可以在它的对话里更换。'}>
-                  <select className="field-select" aria-label={label.model} value={modelId} onChange={(event) => setModelId(event.target.value)}>
-                    <option value="">{isEn ? 'Default model' : '默认模型'}</option>
-                    {modelId && !store.models.some((model) => model.id === modelId) ? <option value={modelId}>{modelId}</option> : null}
-                    {store.models.map((model) => <option key={model.id} value={model.id}>{model.displayName}</option>)}
-                  </select>
-                </SettingsFieldRow>
-              </>
-            ) : null}
-          </SettingsSection>
-          <button type="submit" className="btn btn-primary btn-compact" disabled={busy || !name.trim() || !persona.trim()}>{isEn ? 'Save' : '保存'}</button>
-        </form>
+        <>
+          {error ? <p className="settings-form-error" role="alert">{error}</p> : null}
+          <form className="settings-pane-stack" onSubmit={(event) => { void submit(event); }}>
+            <SettingsSection title={editing === 'new' ? (isEn ? 'New assistant' : '新建助手') : (isEn ? 'Edit assistant' : '编辑助手')}>
+              <SettingsFieldRow title={label.name}>
+                <input className="field-input" aria-label={label.name} required maxLength={40} value={name} onChange={(event) => setName(event.target.value)} />
+              </SettingsFieldRow>
+              <SettingsDivider />
+              <SettingsFieldRow title={label.persona} detail={isEn ? 'Who it is, what it looks after, how it should answer.' : '写明它是谁、负责什么、怎么回答。'}>
+                <textarea className="field-textarea" aria-label={label.persona} rows={6} required maxLength={8000} value={persona} onChange={(event) => setPersona(event.target.value)} />
+              </SettingsFieldRow>
+              {editing === 'new' ? (
+                <>
+                  <SettingsDivider />
+                  <SettingsFieldRow title={label.model} detail={isEn ? 'You can change it later in its conversation.' : '以后可以在它的对话里更换。'}>
+                    <select className="field-select" aria-label={label.model} value={modelId} onChange={(event) => setModelId(event.target.value)}>
+                      <option value="">{isEn ? 'Default model' : '默认模型'}</option>
+                      {modelId && !store.models.some((model) => model.id === modelId) ? <option value={modelId}>{modelId}</option> : null}
+                      {store.models.map((model) => <option key={model.id} value={model.id}>{model.displayName}</option>)}
+                    </select>
+                  </SettingsFieldRow>
+                </>
+              ) : null}
+            </SettingsSection>
+            <button type="submit" className="btn btn-primary btn-compact" disabled={busy || !name.trim() || !persona.trim()}>{isEn ? 'Save' : '保存'}</button>
+          </form>
+        </>
       ) : (
         <>
+          {loadError ? (
+            <InlineErrorBanner
+              message={loadError}
+              isEn={isEn}
+              retrying={retryingLoad}
+              onRetry={() => { void retryLoad(); }}
+            />
+          ) : null}
+          {error ? <p className="settings-form-error" role="alert">{error}</p> : null}
+          {bots === null && !loadError ? (
+            <div
+              className="settings-pane-stack"
+              role="status"
+              aria-busy="true"
+              aria-label={isEn ? 'Loading assistants' : '正在加载常驻助手'}
+            >
+              <div className="osmat-skeleton-card" style={{ height: 148 }} />
+              <div className="osmat-skeleton-card" style={{ height: 148 }} />
+            </div>
+          ) : null}
           {bots?.map((bot) => (
             <SettingsSection key={bot.id} title={bot.name}>
               <div className="ht-field-row" style={{ overflowWrap: 'anywhere', whiteSpace: 'pre-line' }}>
@@ -136,9 +184,7 @@ export function SettingsBotsPanel({ store, onBack, onOpenSession }: {
                 <button type="button" className="btn btn-compact btn-subtle" disabled={busy || bot.running} onClick={() => { void restart(bot); }}>{isEn ? 'New conversation' : '新对话'}</button>
                 <button type="button" className="btn btn-compact btn-subtle" aria-expanded={memoryOf === bot.id} onClick={() => setMemoryOf(memoryOf === bot.id ? '' : bot.id)}>{isEn ? `Memory (${bot.memory.length})` : `记忆（${bot.memory.length}）`}</button>
                 <button type="button" className="btn btn-compact btn-subtle" onClick={() => openForm(bot)}>{isEn ? 'Edit' : '编辑'}</button>
-                <button type="button" className="btn btn-compact btn-danger" disabled={busy || bot.running} onClick={() => {
-                  if (window.confirm(isEn ? `Delete "${bot.name}" and its memory? Its conversation stays, and its scheduled tasks are switched off.` : `删除"${bot.name}"和它的记忆？对话会保留，它的定时任务会停用。`)) void send(`/${bot.id}`, { method: 'DELETE' });
-                }}>{isEn ? 'Delete' : '删除'}</button>
+                <button type="button" className="btn btn-compact btn-danger" disabled={busy || bot.running} onClick={() => setDeleting(bot)}>{isEn ? 'Delete' : '删除'}</button>
               </div>
               {memoryOf === bot.id ? (
                 <ul className="settings-schedule-runs">
@@ -152,10 +198,33 @@ export function SettingsBotsPanel({ store, onBack, onOpenSession }: {
               ) : null}
             </SettingsSection>
           ))}
-          {bots?.length === 0 && !error ? <p className="settings-schedule-empty">{isEn ? 'No assistants yet. An assistant keeps its own persona, memory and conversation; ask it there to do something on a schedule.' : '还没有助手。每个助手有自己的设定、记忆和对话；想让它定时做事，在对话里直接说就行。'}</p> : null}
+          {bots?.length === 0 && !loadError ? <p className="settings-schedule-empty">{isEn ? 'No assistants yet. An assistant keeps its own persona, memory and conversation; ask it there to do something on a schedule.' : '还没有助手。每个助手有自己的设定、记忆和对话；想让它定时做事，在对话里直接说就行。'}</p> : null}
           <button type="button" className="btn btn-primary btn-compact" onClick={() => openForm('new')}>{isEn ? 'New assistant' : '新建助手'}</button>
         </>
       )}
+
+      {deleting ? (
+        <ModalDialog
+          open
+          onClose={() => { if (!busy) setDeleting(null); }}
+          titleId={`${baseId}-delete-title`}
+          title={isEn ? `Delete "${deleting.name}"?` : `删除 "${deleting.name}"？`}
+        >
+          <p className="muted-text" style={{ margin: 0 }}>
+            {isEn
+              ? 'Its memory will be removed. Its conversation stays, and its scheduled tasks are switched off.'
+              : '它的记忆会被删除。对话会保留，它的定时任务会停用。'}
+          </p>
+          <div className="settings-inline-actions">
+            <button type="button" className="btn btn-compact btn-subtle" disabled={busy} onClick={() => setDeleting(null)}>
+              {isEn ? 'Cancel' : '取消'}
+            </button>
+            <button type="button" className="btn btn-compact btn-danger" disabled={busy} onClick={() => { void confirmDelete(); }}>
+              {busy ? (isEn ? 'Deleting…' : '删除中…') : (isEn ? 'Delete' : '删除')}
+            </button>
+          </div>
+        </ModalDialog>
+      ) : null}
     </div>
   );
 }

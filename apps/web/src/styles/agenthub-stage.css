@@ -433,6 +433,12 @@
   font-size: 0.8125rem;
   color: var(--remote-secondary);
 }
+.ah-assistant-continuation-time {
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--remote-muted);
+}
 .ah-system-notice {
   display: flex;
   align-items: flex-start;
@@ -648,7 +654,23 @@
 @media (max-width: 700px) {
   .ah-approval-actions {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    justify-content: stretch;
+  }
+  .ah-approval-actions:has(> button:first-child:nth-last-child(2)):has(> button:nth-child(2)) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ah-approval-actions > button,
+  .composer-approval-bar .ah-approval-actions > .btn.btn-compact {
+    min-height: 42px;
+    min-block-size: 42px;
+    width: 100%;
+    min-width: 0;
+    justify-content: center;
+  }
+  .ah-approval-actions > [role="status"] {
+    width: 100%;
+    min-width: 0;
   }
 }
 

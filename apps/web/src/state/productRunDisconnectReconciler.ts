@@ -11,10 +11,11 @@ import {
   fetchActiveProductRuns, syncAndroidSessionOverlay,
   type ActiveRunDescriptor,
 } from './productSseClient';
+import { getActiveStoreMessages, STORE_TOAST_MESSAGES_ZH } from '../i18n/storeToastMessages';
 import { toPendingRuntimeApproval } from './nativeApprovalStore';
 
 export const BACKGROUND_RUN_DISCONNECT_TOAST =
-  '连接已断开，任务仍在后台运行，恢复连接或切回页面后将自动续接';
+  STORE_TOAST_MESSAGES_ZH.toastDisconnectedBackgroundRunning;
 
 export interface ApprovalSnapshotFence {
   issued: number;
@@ -94,8 +95,9 @@ export async function reconcileDetachedRunDisconnect(
   } else {
     if (streamError != null && !abortedAfterProbe && myEpoch === runEpochRef.current) {
       const msg = streamError instanceof Error ? streamError.message : String(streamError);
-      pushToast(`连接中断：${msg}`);
-      processor.appendErrorTextIfEmpty(`连接中断：${msg}`);
+      const interrupted = getActiveStoreMessages().toastConnectionInterrupted(msg);
+      pushToast(interrupted);
+      processor.appendErrorTextIfEmpty(interrupted);
     }
     processor.finalizeTail();
   }
@@ -115,7 +117,7 @@ export async function reconcileDetachedRunDisconnect(
           clearRunApproval([...runIds, stillActive.runId]);
         }
       }
-      pushToast(BACKGROUND_RUN_DISCONNECT_TOAST);
+      pushToast(getActiveStoreMessages().toastDisconnectedBackgroundRunning);
     } else {
       clearRunApproval(runIds);
     }
