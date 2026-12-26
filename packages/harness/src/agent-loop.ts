@@ -1,11 +1,12 @@
 import {
   accumulateUsage,
-  canCommitStagedCompaction,
   commitStagedCompaction,
   contextMeter,
+  estimateThresholdContextTokens,
   evaluateContextCheckpointCall,
   hasUsageMetrics,
   prepareCheckpoint,
+  recoverContextOverflow,
   type CheckpointRequest,
   type StagedCheckpoint,
 } from './agent-context.js';
@@ -26,14 +27,13 @@ import {
   type WireToolCall,
   type WireUserMessage,
 } from '@osmat/protocol';
+import { resolvePermissionPolicy } from './agent-loop-approval.js';
 import {
   ABORTED_LOOP_MESSAGE,
   buildEarlyAbortedLoopResult,
-  isContextOverflowError,
   mergeLoopHostHandlers,
   rehydratePriorReadState,
   resolveEffectiveLeafId,
-  resolvePermissionPolicy,
   seedPriorMessages,
 } from './agent-loop-helpers.js';
 import {
@@ -202,6 +202,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   ];
   const totalUsage: WireTokenUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
   let lastTurnUsage: WireTokenUsage | undefined;
+  let lastThresholdUsage: WireTokenUsage | undefined;
+  let lastUsageBaselineEstimated: number | undefined;
 
   let turnsExecuted = 0;
   let firstTtftMs: number | undefined;
@@ -337,7 +339,12 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       staged, signal, sessionId, messages, appendEntry, onLoopEvent,
       onCommitted: (compaction) => {
         compactionsTriggered++;
-        if (compaction.foldOnly) return;
+        lastThresholdUsage = undefined;
+        lastUsageBaselineEstimated = undefined;
+        if (compaction.foldOnly) {
+          lastCheckSize = meter().estimatedTokens;
+          return;
+        }
         frozenMemory = memoryStore.getState();
         frozenSkills = skillsRegistry.list();
         skillsDirty = false;
@@ -345,6 +352,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         const refreshed = resolveSystemPrompt();
         activePrompt = refreshed.prompt;
         onLoopEvent?.({ type: 'prompt_compiled', sessionId, prompt: activePrompt, fromCache: refreshed.fromCache });
+        lastCheckSize = meter().estimatedTokens;
       },
     });
   const compact = (request: CheckpointRequest) => commitCompaction(stageCompaction(request));
@@ -424,7 +432,11 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         resolvedProvider = activeModel.provider;
         protocolUsed = activeModel.preferredWireApi;
         branchSlot.detachForPromptChange(entries, lastEntryId);
-        activePrompt = resolveSystemPrompt().prompt;
+        const refreshed = resolveSystemPrompt();
+        activePrompt = refreshed.prompt;
+        if (!refreshed.fromCache) {
+          onLoopEvent?.({ type: 'prompt_compiled', sessionId, prompt: activePrompt, fromCache: false });
+        }
       }
     }
   }
@@ -439,8 +451,10 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     if (toolsChanged || skillsDirty || cacheInvalidated) {
       if (toolsChanged) wireTools = activeTools.slice();
       if (toolsChanged || skillsDirty) branchSlot.detachForPromptChange(entries, lastEntryId);
-      frozenSkills = skillsRegistry.list();
-      skillsDirty = false;
+      if (skillsDirty || cacheInvalidated) {
+        frozenSkills = skillsRegistry.list();
+        skillsDirty = false;
+      }
       const refreshed = resolveSystemPrompt();
       activePrompt = refreshed.prompt;
       if (!refreshed.fromCache) {
@@ -448,10 +462,14 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       }
     }
     if (thresholdPct > 0 && activeModel.contextWindow > 0) {
-      const size = meter().estimatedTokens;
+      const size = estimateThresholdContextTokens({
+        currentEstimatedTokens: meter().estimatedTokens,
+        lastTurnUsage: lastThresholdUsage,
+        lastUsageBaselineEstimated,
+      });
       if (size > activeModel.contextWindow * thresholdPct / 100 && size > lastCheckSize) {
-        compact({ trigger: 'threshold', summary: 'Earlier context', goal: prompt, keepRecentTurns });
-        lastCheckSize = meter().estimatedTokens;
+        const committed = compact({ trigger: 'threshold', summary: 'Earlier context', goal: prompt, keepRecentTurns });
+        if (!committed) lastCheckSize = size;
       }
     }
     if (subagentDepth > 0 && turn > 1 && turn === maxTurns) injectGuardNudge('Final Report Turn', FINAL_REPORT_NUDGE);
@@ -473,24 +491,31 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         },
       });
 
+    let turnUsageBaselineEstimated = meter().estimatedTokens;
     let turnRes = await invokeWireTurn();
-    if (!turnRes.ok && isContextOverflowError(turnRes.errorMessage) && !signal?.aborted && overflowRecoveriesUsed < 2) {
-      protocolUsed = turnRes.protocolUsed;
-      const staged = stageCompaction({ trigger: 'overflow-recovery', summary: 'Context limit', goal: prompt, keepRecentTurns: 1 });
-      if (canCommitStagedCompaction(staged, signal)) {
-        overflowRecoveriesUsed += 1;
-        const retryRes = await invokeWireTurn(staged.projected);
-        if (retryRes.ok && !signal?.aborted) {
-          commitCompaction(staged);
-          lastCheckSize = meter().estimatedTokens;
-        }
-        turnRes = retryRes;
-      }
+    if (!turnRes.ok) {
+      const recovery = await recoverContextOverflow({
+        initialResult: turnRes,
+        goal: prompt,
+        overflowRecoveriesUsed,
+        signal,
+        onProtocolUsed: (protocol) => { protocolUsed = protocol; },
+        stageCompaction,
+        invokeWireTurn,
+        commitCompaction,
+      });
+      turnRes = recovery.turnRes;
+      overflowRecoveriesUsed = recovery.overflowRecoveriesUsed;
+      if (recovery.committed) turnUsageBaselineEstimated = meter().estimatedTokens;
     }
 
     turnsExecuted += 1;
     accumulateUsage(totalUsage, turnRes.usage);
-    if (hasUsageMetrics(turnRes.usage)) lastTurnUsage = { ...turnRes.usage };
+    if (hasUsageMetrics(turnRes.usage)) {
+      lastTurnUsage = { ...turnRes.usage };
+      lastThresholdUsage = lastTurnUsage;
+      lastUsageBaselineEstimated = turnUsageBaselineEstimated;
+    }
     if (firstTtftMs === undefined) firstTtftMs = turnRes.ttftMs;
     if (turnRes.resolvedModel) resolvedModel = turnRes.resolvedModel;
     if (turnRes.resolvedProvider) resolvedProvider = turnRes.resolvedProvider;
@@ -616,7 +641,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       const gateOutcome = await gateAndActivateToolCall({
         call, toolSchemaMap, deferredToolPool, activeTools, nextSections,
         hasCatchAllExtraExecutor, readonlySubagent, options, permissionPolicy,
-        sessionAllowedTools, signal, appendEntry, emitToolExchange,
+        sessionAllowedTools, extraToolAliases, signal, appendEntry, emitToolExchange,
         emitToolEnd: (c, st, isErr, msg, recoverable) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs, recoverable),
       });
       if (signal?.aborted || gateOutcome === 'aborted') break;
@@ -755,10 +780,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     }
     if (signal?.aborted) return finishAborted(turn);
 
-    if (pendingCheckpoint) {
-      compact(pendingCheckpoint);
-      lastCheckSize = meter().estimatedTokens;
-    }
+    if (pendingCheckpoint) compact(pendingCheckpoint);
     if (turn < maxTurns) applyPendingSteerMessages(turn);
   }
 

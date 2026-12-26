@@ -35,7 +35,6 @@ function normalizeNewlines(text: string): string {
 function splitContentLines(norm: string, keepTrailingEmpty: boolean): string[] {
   if (norm.length === 0) return [];
   const trimmed = !keepTrailingEmpty && norm.endsWith('\n') ? norm.slice(0, -1) : norm;
-  if (trimmed.length === 0) return keepTrailingEmpty ? [''] : [];
   return trimmed.split('\n');
 }
 

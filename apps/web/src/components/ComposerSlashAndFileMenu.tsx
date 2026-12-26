@@ -5,6 +5,7 @@
  */
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { formatRemoteAgentDisplayName } from '../lib/agenthubWorkspaceFormat';
+import type { NativeSlashCommand } from '../lib/agentSlashCommands';
 import {
   applyAutocompleteSelectionToText,
   applyAutocompleteSelectionWithCursor,
@@ -45,6 +46,7 @@ export function useComposerAutocompleteController(params: {
   disabled: boolean;
   agentId?: string;
   codexGoal?: boolean;
+  nativeCommands?: ReadonlyArray<NativeSlashCommand>;
   disableFileMention?: boolean;
   isCurrentSessionRunning: boolean;
   store: Pick<OsmatProductStore, 'skills' | 'checkpoints' | 'listWorkspaceTree' | 'setComposerText' | 'openWelcome' | 'openContextSidebar' | 'pushToast' | 'sendPrompt'> & Partial<Pick<OsmatProductStore, 'connectionMode' | 'commands' | 'refreshCommands'>>;
@@ -53,7 +55,7 @@ export function useComposerAutocompleteController(params: {
 }) {
   const {
     composerText, composerTextRef, textareaRef, draftScopeKey, currentWsPath,
-    disabled, agentId, codexGoal, disableFileMention = false, isCurrentSessionRunning, store, isEn, writeDraft,
+    disabled, agentId, codexGoal, nativeCommands, disableFileMention = false, isCurrentSessionRunning, store, isEn, writeDraft,
   } = params;
   const [cursorIndex, setCursorIndex] = useState<number>(composerText.length);
   const [acIndex, setAcIndex] = useState<number>(0);
@@ -101,10 +103,11 @@ export function useComposerAutocompleteController(params: {
       isEn,
       agentId,
       codexGoal,
+      nativeCommands,
       customCommands: store.commands ?? [],
       disableFileMention,
     })),
-    [disabled, composerText, effectiveCursor, store.skills, store.commands, wsFilesCache, isEn, agentId, codexGoal, disableFileMention],
+    [disabled, composerText, effectiveCursor, store.skills, store.commands, wsFilesCache, isEn, agentId, codexGoal, nativeCommands, disableFileMention],
   );
   const slashActive = !disabled && /^\/[^\s]*$/.test(composerText.slice(0, effectiveCursor));
   const wasSlashActiveRef = useRef(false);
@@ -191,6 +194,7 @@ export function useComposerAutocompleteController(params: {
     acMatch,
     acIndex,
     setAcIndex,
+    setCursorIndex,
     dismissAutocomplete,
     syncCursorFromTextarea,
     applyAutocompleteItem,

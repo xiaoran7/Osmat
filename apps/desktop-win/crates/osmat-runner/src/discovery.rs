@@ -1,7 +1,7 @@
 // Author: Tanner
 // Osmat Native Runner Core — Local Session Discovery Across Osmat Native + Multi-CLI Roots
 
-use crate::config::is_ephemeral_workspace_path;
+use crate::config::{is_ephemeral_workspace_path, strip_utf8_bom};
 use crate::process_probe::decode_http_body;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -176,7 +176,10 @@ fn sanitize_header_token(raw: Option<&str>) -> Option<String> {
 
 pub(crate) fn parse_loopback_hub_endpoint(raw: &str) -> Option<(SocketAddr, String)> {
     let trimmed = raw.trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("http://") {
+    if !trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
         return None;
     }
     let authority = trimmed[7..].trim_end_matches('/');
@@ -234,7 +237,7 @@ pub(crate) fn parse_loopback_hub_endpoint(raw: &str) -> Option<(SocketAddr, Stri
 
 fn read_runtime_hub_file(path: &Path) -> Option<((SocketAddr, String), Option<String>)> {
     let raw = fs::read_to_string(path).ok()?;
-    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(strip_utf8_bom(&raw)).ok()?;
     let url = val.get("url").and_then(|v| v.as_str())?;
     let parsed_endpoint = parse_loopback_hub_endpoint(url)?;
     let token = sanitize_header_token(val.get("token").and_then(|v| v.as_str()));
@@ -425,4 +428,34 @@ pub fn file_modified_epoch_ms(path: &Path) -> Option<u64> {
     let mtime = meta.modified().ok()?;
     let dur = mtime.duration_since(UNIX_EPOCH).ok()?;
     Some(dur.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_loopback_hub_endpoint_handles_multibyte_utf8_and_strict_loopback() {
+        assert_eq!(parse_loopback_hub_endpoint("中文中"), None);
+        assert_eq!(parse_loopback_hub_endpoint("ab中文中"), None);
+        assert_eq!(parse_loopback_hub_endpoint("😀😀"), None);
+        assert_eq!(parse_loopback_hub_endpoint("http://中文:4390"), None);
+        assert_eq!(parse_loopback_hub_endpoint("http://0.0.0.0:4390"), None);
+        assert_eq!(parse_loopback_hub_endpoint("http://[::]:4390"), None);
+        assert_eq!(parse_loopback_hub_endpoint("http://::1:4390"), None);
+        assert_eq!(
+            parse_loopback_hub_endpoint("HTTP://[::1]:4390/"),
+            Some((
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 4390)),
+                "[::1]:4390".to_string(),
+            ))
+        );
+        assert_eq!(
+            parse_loopback_hub_endpoint("http://127.0.0.1:4390"),
+            Some((
+                SocketAddr::from(([127, 0, 0, 1], 4390)),
+                "127.0.0.1:4390".to_string(),
+            ))
+        );
+    }
 }

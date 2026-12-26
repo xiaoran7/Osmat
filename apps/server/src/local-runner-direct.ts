@@ -11,6 +11,7 @@ import {
   buildGatewayDegradationMeta,
   buildLiveOsmatCandidates,
   buildLocalDirectDiscovery,
+  buildLocalSessionEnvelope,
   buildWorkspacePathToIdMap,
   inferFallbackConversationAgent,
   inferProviderFromBinding,
@@ -27,6 +28,7 @@ import {
 } from './local-runner-merge.js';
 import {
   detectBindingHostGenerationMismatch,
+  isLocalBindingTurnActive,
   LOCAL_UNBOUND_RUNNER_ID,
   translateLocalEventsResponse,
   type LocalDirectHttpResult,
@@ -40,6 +42,7 @@ import {
   requestLocalApiWithTokens,
   systemStatusDirect as readLocalSystemStatusDirect,
 } from './local-runner-readback.js';
+import { LocalReplyDeltaCache } from './local-runner-reply-assembler.js';
 import type { ProductStore } from './product-store.js';
 import {
   getFreshCachedLiveCatalog,
@@ -73,6 +76,7 @@ export class LocalOsmatRunnerDirectClient {
   private inFlightLightSnap: Promise<LocalRunnerLightSnapshot | null> | null = null;
   private forceStatusRefresh = false;
   private readonly receiptBuffer = new LocalCommandReceiptBuffer();
+  private readonly replyDeltaCache = new LocalReplyDeltaCache();
 
   constructor(options: LocalRunnerDirectOptions) {
     this.runnerSidecar = options.runnerSidecar;
@@ -92,12 +96,14 @@ export class LocalOsmatRunnerDirectClient {
     this.invalidateSnapshotCaches();
     this.cachedPathToWsId.clear();
     this.receiptBuffer.clear();
+    this.replyDeltaCache.clear();
   }
 
   public invalidateRunnerStatusCache(): void {
     this.forceStatusRefresh = true;
     (this.runnerSidecar as { invalidateStatusCache?: () => void }).invalidateStatusCache?.();
     this.invalidateSnapshotCaches();
+    this.replyDeltaCache.clear();
   }
 
   private rememberCloudWorkspaceLabels(labels?: Record<string, string> | null): void {
@@ -317,6 +323,8 @@ export class LocalOsmatRunnerDirectClient {
       localId,
       hubSessionId: cmdPayload.hub_session_id,
       clientCmdId: cmdPayload.client_cmd_id,
+      hostGeneration: cmdPayload.host_generation,
+      command: cmdPayload.command,
       buffer: this.receiptBuffer,
     });
     if (translated.invalidateRunnerStatus) {
@@ -342,6 +350,7 @@ export class LocalOsmatRunnerDirectClient {
     const result = await readLocalSessionDirect({
       requestLocalApi: this.requestLocalApi.bind(this),
       receiptBuffer: this.receiptBuffer,
+      replyDeltaCache: this.replyDeltaCache,
       port: status.port,
       runnerId: localId,
       hubSessionId,
@@ -394,9 +403,19 @@ export class LocalOsmatRunnerDirectClient {
     }
     const needsCatalog = mode === 'catalog' || (!mode && !hasLocalRunner);
     const liveSnap = fresh ?? (needsCatalog ? await this.fetchLiveSnapshot(verifiedStatus) : undefined);
-    if (liveSnap === null) return { status: cloudStatus, body: cloudBody };
+    if (liveSnap === null && (mode || !cloudOk)) return { status: cloudStatus, body: cloudBody };
     const live = liveSnap ?? await this.fetchLocalSnapshotLight(false, verifiedStatus);
     if (!live) return { status: cloudStatus, body: cloudBody };
+    // A normal listing can use the lightweight snapshot even if the richer catalog timed out.
+    if (liveSnap === null) {
+      const generation = this.snapGeneration;
+      const current = await this.getVerifiedLocalRunnerStatus();
+      if (generation !== this.snapGeneration || !current || live.runnerId !== (current.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID) ||
+          live.hostGeneration !== current.hostGeneration || live.port !== current.port ||
+          detectBindingHostGenerationMismatch(live.hostGeneration, live.sessions)) {
+        return { status: cloudStatus, body: cloudBody };
+      }
+    }
     const catalog = liveSnap ?? getFreshCachedLiveCatalog(this.cachedLiveSnap);
     const local = catalog?.runnerId === live.runnerId && catalog.hostGeneration === live.hostGeneration ? catalog : undefined;
     const baseSessions = cloudOk && Array.isArray(cloudBody.sessions)
@@ -411,20 +430,22 @@ export class LocalOsmatRunnerDirectClient {
     const pathToWsId = new Map([...buildWorkspacePathToIdMap(local?.workspaceLabels), ...this.cachedPathToWsId]);
     // Sidebar deduplication can hide a busy binding behind an idle preview of the same thread.
     const sessions = fresh
-      ? fresh.sessions.map(binding => ({
-          runner_id: fresh.runnerId, online: true, provider: inferProviderFromBinding(binding), binding,
-        }))
+      ? fresh.sessions.map((binding) =>
+          buildLocalSessionEnvelope(fresh.runnerId, fresh.hostGeneration, binding, pathToWsId),
+        )
       : mergeDedupedRemoteSessions(baseSessions, live.runnerId, live.hostGeneration, live.sessions, pathToWsId);
 
     const localOnly = mode === true || mode === 'live';
     const gatewayMeta = buildGatewayDegradationMeta(cloudStatus, cloudBody, localOnly, cloudRetryAfterMs);
     const cloudCursor = cloudOk && typeof cloudBody.cursor === 'number' ? cloudBody.cursor : 0;
+    const localCursor = Number.isSafeInteger(live.cursor) && live.cursor >= 0 ? live.cursor : 0;
     return {
       status: 200,
       body: {
         ...(cloudOk ? cloudBody : {}),
         ok: true,
         local_direct: true,
+        local_cursor: localCursor,
         ...(gatewayMeta ?? { cursor: cloudCursor }),
         runners: baseRunners,
         sessions,
@@ -599,6 +620,9 @@ export class LocalOsmatRunnerDirectClient {
       liveCursor = light.cursor;
       matchedBinding = light.sessions.find((session) => session.hub_session_id === cleanHub) ?? null;
       if (matchedBinding) {
+        if (!fastPreviewOnly && isLocalBindingTurnActive(matchedBinding)) {
+          return { handled: false, status: 409, body: {} };
+        }
         if (typeof matchedBinding.provider_session_id === 'string' && matchedBinding.provider_session_id.trim()) {
           providerSessionId = matchedBinding.provider_session_id.trim();
         }
@@ -636,8 +660,9 @@ export class LocalOsmatRunnerDirectClient {
     const rawResult = asObj(convRes.json)?.result;
     const items = Array.isArray(rawResult) ? rawResult : (Array.isArray(convRes.json) ? convRes.json : []);
     if (items.length === 0) return { handled: false, status: 404, body: {} };
+    const snapshotCursor = isLocalBindingTurnActive(matchedBinding) ? 0 : liveCursor;
     const snapshotEnvelope = {
-      cursor: liveCursor,
+      cursor: snapshotCursor,
       runner_id: localId,
       payload: {
         type: 'event',
@@ -656,8 +681,8 @@ export class LocalOsmatRunnerDirectClient {
         ok: true,
         local_direct: true,
         events: [snapshotEnvelope],
-        cursor: liveCursor,
-        server_cursor: liveCursor,
+        cursor: snapshotCursor,
+        server_cursor: snapshotCursor,
         has_more: false,
       },
     };

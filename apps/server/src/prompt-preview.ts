@@ -21,6 +21,18 @@ function getIsolatedPreviewCache(liveCache: PromptCachePort): SessionPromptCache
   if (!previewCache) {
     previewCache = new SessionPromptCache();
     isolatedPreviewCaches.set(liveCache, previewCache);
+    const originalInvalidate = liveCache.invalidate.bind(liveCache);
+    liveCache.invalidate = (sessionId: string, branchKey?: string): boolean => {
+      previewCache!.invalidate(sessionId, branchKey);
+      return originalInvalidate(sessionId, branchKey);
+    };
+    if (typeof liveCache.invalidateAll === 'function') {
+      const originalInvalidateAll = liveCache.invalidateAll.bind(liveCache);
+      liveCache.invalidateAll = (): void => {
+        previewCache!.invalidateAll();
+        originalInvalidateAll();
+      };
+    }
   }
   return previewCache;
 }

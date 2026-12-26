@@ -1,5 +1,5 @@
 // Author: Tanner
-// Osmat Native Runner Core — Runner Binary Discovery
+// Osmat Native Runner Core — Runner Binary Discovery Across Bundled, Dev-Staged & PATH Locations
 
 use std::env;
 use std::path::{Path, PathBuf};
