@@ -205,23 +205,11 @@ export function sliceEntriesUpToBranch(entries: SessionTreeEntry[], entryId?: st
   const targetIdx = entries.findIndex((e) => e.id === targetId);
   if (targetIdx === -1) return null;
 
-  const byId = new Map(entries.map((item) => [item.id, item]));
-  const targetNode = entries[targetIdx]!;
-  if (targetNode.parentId && byId.has(targetNode.parentId)) {
-    const chain: SessionTreeEntry[] = [];
-    const seen = new Set<string>();
-    let cursor: SessionTreeEntry | undefined = targetNode;
-    while (cursor && !seen.has(cursor.id)) {
-      seen.add(cursor.id);
-      chain.push(cloneEntry(cursor));
-      cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
-    }
-    return chain.reverse();
+  const hasTreeLinks = entries.some((e) => typeof e.parentId === 'string' && e.parentId.trim().length > 0);
+  if (!hasTreeLinks) {
+    return entries.slice(0, targetIdx + 1).map(cloneEntry);
   }
-  if (!targetNode.parentId && entries.some((e) => Boolean(e.parentId))) {
-    return [cloneEntry(targetNode)];
-  }
-  return entries.slice(0, targetIdx + 1).map(cloneEntry);
+  return projectActiveBranchEntries(entries, targetId).map(cloneEntry);
 }
 
 export function buildBranchedSessionInput(

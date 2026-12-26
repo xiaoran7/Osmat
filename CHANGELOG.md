@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复服务端会话分支切片（`apps/server/src/product-store-helpers.ts` 的 `sliceEntriesUpToBranch`）未复用共享树投影导致混合旧版扁平+树形会话丢失前置历史、空白填充 `parentId` 回退误切及悬空 `parentId` 泄漏旁支消息的问题：纯旧版扁平会话保留前缀切片语义（支持任意扁平用户/助手轮次分支），含树形链接的会话直接委托 `@osmat/protocol` 的 `projectActiveBranchEntries` 并深拷贝返回，保留显式根分支、分支待办投影与未知 `entryId` 返回 `undefined` 语义，新增回归测试 `apps/server/test/product-branch-slicing.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
