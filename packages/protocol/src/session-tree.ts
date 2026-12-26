@@ -140,7 +140,7 @@ export function hasTodoWriteEntries(entries?: readonly SessionTreeEntry[]): bool
 
 /**
  * Pure branch-scoped todo resolver:
- * - Walks the active branch from `effectiveLeafId` to root and extracts the latest valid `todo_write` snapshot.
+ * - Scans the shared active-branch projection newest-first, including the legacy flat prefix.
  * - Falls back to `fallbackTodos` (`sessions.todos_json`) ONLY when the session tree contains zero `todo_write`
  *   entries, preserving legacy sessions while keeping sibling branches without `todo_write` strictly empty.
  */
@@ -152,28 +152,12 @@ export function resolveBranchTodos(
   if (!hasTodoWriteEntries(entries)) {
     return (fallbackTodos ?? []).map((t) => ({ ...t }));
   }
-  const leafId = resolveEffectiveSessionLeafId(entries, activeLeafId);
-  if (!leafId) return [];
-
-  const byId = new Map<string, SessionTreeEntry>();
-  for (let i = 0; i < entries.length; i += 1) {
-    const entry = entries[i]!;
-    byId.set(entry.id, entry);
-  }
-  if (!byId.has(leafId)) return [];
-
-  const visited = new Set<string>();
-  let cursorId: string | null = leafId;
-  while (cursorId !== null) {
-    if (visited.has(cursorId)) break;
-    const node = byId.get(cursorId);
-    if (!node) break;
-    visited.add(cursorId);
-    if (isTodoWriteResultEntry(node)) {
-      const parsed = parseTodoWriteToolResult(node.content);
-      if (parsed !== null) return parsed;
-    }
-    cursorId = node.parentId;
+  const branchEntries = projectActiveBranchEntries(entries, activeLeafId);
+  for (let i = branchEntries.length - 1; i >= 0; i -= 1) {
+    const entry = branchEntries[i]!;
+    if (!isTodoWriteResultEntry(entry)) continue;
+    const parsed = parseTodoWriteToolResult(entry.content);
+    if (parsed !== null) return parsed;
   }
   return [];
 }

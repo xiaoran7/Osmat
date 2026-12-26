@@ -19,7 +19,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -437,7 +436,7 @@ class OnDeviceAgentRunner(
                     reasoningContent = turnOutcome.reasoningContent,
                     toolCalls = normalizedCalls.map {
                         val persistedArgs = if (isMemoryManageToolName(it.name)) {
-                            buildRedactedMemoryEnvelope(it.arguments).toString()
+                            OnDeviceToolPersistenceSupport.buildRedactedMemoryEnvelope(it.arguments).toString()
                         } else {
                             it.argumentsJson
                         }
@@ -529,7 +528,7 @@ class OnDeviceAgentRunner(
                     val activeAccountAfter = if (isRemotePcCall || isContextCheckpointCall) activeAgentHubAccount() else null
                     val pcAccountChanged = isRemotePcCall && pcAccountBefore != activeAccountAfter
                     val sseOutput = if (isMemoryManageToolName(call.name)) {
-                        buildRedactedMemoryEnvelope(call.arguments, toolOutputJson, toolOk).toString()
+                        OnDeviceToolPersistenceSupport.buildRedactedMemoryEnvelope(call.arguments, toolOutputJson, toolOk).toString()
                     } else {
                         OnDeviceAgentHelpers.stripScreenshotBlobForSse(toolOutputJson)
                     }
@@ -576,18 +575,20 @@ class OnDeviceAgentRunner(
                             images = if (screenshotAttachment != null) listOf(screenshotAttachment) else emptyList(),
                         ))
                     }
-                    val persistedContent = when {
-                        call.name == "pc_control" -> compactPcControlForPersistence(
-                            PcSessionContextSupport.tagPcControlOutputForAccount(sseOutput, pcAccountBefore),
-                            16_000,
-                        )
-                        isRemotePcCall -> PcSessionContextSupport.tagPcControlOutputForAccount(sseOutput, pcAccountBefore).take(16_000)
-                        else -> sseOutput.take(16_000)
-                    }
+                    val persisted = OnDeviceToolPersistenceSupport.buildPersistedToolOutcome(
+                        toolName = call.name,
+                        isRemotePcCall = isRemotePcCall,
+                        pcAccountChanged = pcAccountChanged,
+                        pcAccountBefore = pcAccountBefore,
+                        checkpointSanitizedAfter = checkpointSanitizedAfter,
+                        sseOutput = sseOutput,
+                        toolOk = toolOk,
+                        hasScreenshot = screenshotAttachment != null,
+                    )
                     pendingPersist.add(SecureConfigStore.StoredSessionMessage(
-                        role = "tool", content = persistedContent, timestampMs = System.currentTimeMillis(),
+                        role = "tool", content = persisted.content, timestampMs = System.currentTimeMillis(),
                         entryId = "${call.id}_res", toolCallId = call.id, toolName = call.name,
-                        isError = !toolOk, durationMs = dur, imageCount = if (screenshotAttachment != null) 1 else 0,
+                        isError = persisted.isError, durationMs = dur, imageCount = persisted.imageCount,
                     ))
                 }
 
@@ -695,46 +696,10 @@ class OnDeviceAgentRunner(
 
     companion object {
         private const val LOG_TAG = "OsmatAgentRunner"
-        private const val DEFAULT_MEMORY_VIEW_ENTRYPOINT = "GET /v1/memory"
-        private val SAFE_MEMORY_ACTION_RE = Regex("^[a-zA-Z0-9_-]{1,24}$")
         const val DEFAULT_MAX_TURNS = 25
         private const val MAX_ALLOWED_TURNS = 48
         internal const val DEFAULT_REPEAT_CALL_BLOCK_THRESHOLD = 3
         internal const val READ_SESSION_POLL_REPEAT_BLOCK_THRESHOLD = 9
-
-        internal fun isRedactedMemoryEnvelopeJson(raw: String): Boolean {
-            val obj = Json.parseObjectOrNull(raw) ?: return false
-            return obj["redacted"].boolOrNull() == true &&
-                obj["name"].strOrNull()?.isNotBlank() == true &&
-                obj["view"].strOrNull()?.isNotBlank() == true
-        }
-
-        internal fun buildRedactedMemoryEnvelope(
-            arguments: JsonObject,
-            rawOutput: String? = null,
-            ok: Boolean? = null,
-        ): JsonObject {
-            val parsedOut = rawOutput?.let { Json.parseObjectOrNull(it) }
-            val rawTarget = parsedOut?.get("target").strOrNull() ?: arguments["target"].strOrNull()
-            val name = when (rawTarget?.trim()?.lowercase()) {
-                "user", "user.md" -> "USER.md"
-                else -> "MEMORY.md"
-            }
-            val rawAction = (arguments["operation"].strOrNull() ?: arguments["action"].strOrNull())?.trim().orEmpty()
-            val action = rawAction.takeIf { SAFE_MEMORY_ACTION_RE.matches(it) }?.lowercase().orEmpty()
-            val summary = when {
-                ok == null && action.isNotEmpty() -> "Private memory $action (body redacted)"
-                ok == null -> "Private memory call redacted by default"
-                action.isNotEmpty() -> "Private memory $action (${if (ok) "ok" else "failed"}, body redacted)"
-                else -> "Private memory output redacted by default"
-            }
-            return buildJsonObject {
-                put("redacted", true)
-                put("name", name)
-                put("summary", summary)
-                put("view", DEFAULT_MEMORY_VIEW_ENTRYPOINT)
-            }
-        }
 
         internal fun resolveRepeatCallBlockThreshold(toolName: String, arguments: JsonObject): Int {
             val action = (arguments["action"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
