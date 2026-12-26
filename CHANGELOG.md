@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复普通对话轮次结束后执行"编辑重发"、"重新生成"或"重试上一轮"分支分叉时提示词缓存未命中并跨分支泄漏未压缩 `MEMORY.md`/`USER.md` 变更的问题（`packages/harness/src/prompt-branch-slot.ts`）：`createBranchPromptSlotTracker().finalize()` 在非分离轮次推进槽位时无条件保留 `startBranchKey`（`keepFrom: true`），移除无用辅助函数 `countDirectChildren`，并保持 `detachForCompaction()`、`detachForPromptChange()` 与 `SessionPromptCache` 单会话 16 槽位引用复用 LRU 上限不变，在 `packages/harness/test/branch-prompt-slot-isolation.test.ts` 补充正常轮次记忆变更分叉与 52 轮线性有界驱逐回归测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
