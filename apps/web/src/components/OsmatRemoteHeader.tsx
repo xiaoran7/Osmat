@@ -5,6 +5,7 @@
  * Author: Tanner
  */
 import { memo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { formatShortcutLabel } from '../constants/keyboardShortcuts';
 import { useI18n } from '../i18n/messages';
 import { buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';
 import { getAgentBrandMeta, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
@@ -86,6 +87,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
   const inMagpie = primaryStage === 'magpie' && Boolean(magpiePlugin?.config.enabled);
   const remoteSession = !inDovet && !inMagpie ? agentHub?.activeSession ?? null : null;
   const activeSession = remoteSession || inDovet || inMagpie ? null : store.activeSession;
+  const hasActiveChat = Boolean(activeSession || remoteSession);
   const sessionCheckpointCount = activeSession
     ? store.checkpoints.filter((c) => c.sessionId === activeSession.sessionId).length
     : 0;
@@ -344,9 +346,9 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
             </button>
           ) : null}
 
-          {activeSession && !isMobile ? (
+          {!isMobile && hasActiveChat ? (
             <>
-              {sessionCheckpointCount > 0 ? (
+              {activeSession && sessionCheckpointCount > 0 ? (
                 <button
                   type="button"
                   className={`header-action-pill ${store.rightSidebarOpen && store.rightSidebarTab === 'review' ? 'active' : ''}`}
@@ -364,22 +366,25 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
                 className={`header-action-pill ${store.findInChatOpen ? 'active' : ''}`}
                 onClick={() => store.setFindInChatOpen(!store.findInChatOpen)}
                 aria-label={t.findInChat}
-                title={`${t.findInChat} (Ctrl+F)`}
+                aria-pressed={store.findInChatOpen}
+                title={`${t.findInChat} (${formatShortcutLabel(['Mod', 'F'])})`}
               >
                 <IconSearch size={14} />
                 <span>{t.findInChat}</span>
               </button>
 
-              <button
-                type="button"
-                className="header-action-pill"
-                onClick={() => void store.exportSessionMarkdown(activeSession.sessionId)}
-                aria-label={t.exportMd}
-                title={t.exportMd}
-              >
-                <IconDownload size={15} />
-                <span>{t.exportShort}</span>
-              </button>
+              {activeSession ? (
+                <button
+                  type="button"
+                  className="header-action-pill"
+                  onClick={() => void store.exportSessionMarkdown(activeSession.sessionId)}
+                  aria-label={t.exportMd}
+                  title={t.exportMd}
+                >
+                  <IconDownload size={15} />
+                  <span>{t.exportShort}</span>
+                </button>
+              ) : null}
             </>
           ) : null}
 
@@ -393,6 +398,19 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
             >
               {resolvedTheme === 'dark' ? <IconSun size={16} /> : <IconMoon size={16} />}
             </button>
+
+            {isMobile && hasActiveChat ? (
+              <button
+                type="button"
+                className={`remote-icon-btn ${store.findInChatOpen ? 'active' : ''}`}
+                aria-label={t.findInChat}
+                aria-pressed={store.findInChatOpen}
+                title={t.findInChat}
+                onClick={() => store.setFindInChatOpen(!store.findInChatOpen)}
+              >
+                <IconSearch size={16} />
+              </button>
+            ) : null}
 
             {showHeaderNewChat ? (
               <button

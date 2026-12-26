@@ -2,15 +2,17 @@
  * Osmat v2.1.1 Dual-Backend Product & Embedded AgentHub API Client (Zero Hardcoded Catalogs or Mock Paths).
  * Author: Tanner
  */
-import { classifyMagpieModel, isGeminiEndpointBase, normalizeRawMagpieModel, resolveModelListUrl, type RawMagpieModel } from '@osmat/plugins';
-import type {
-  CompiledSystemPrompt, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
-  FileCheckpointRecord, HarnessMode, MemoryMutationResult, MemoryTargetFile,
-  ModelDescriptor, ModelStrengthProfile, NativeShizukuLiveStatus, NativeTermuxLiveStatus,
-  PersistentChatSession, ProductHostCapabilities, SessionTreeEntry, SkillDocument,
-  TerminalExecResult, TodoChecklistItem, WorkspaceDirectoryEntry,
+import {
+  classifyMagpieModel, isGeminiEndpointBase, normalizeRawMagpieModel, resolveModelListUrl, type RawMagpieModel,
+} from '@osmat/plugins';
+import {
+  resolveBranchTodos,
+  type CompiledSystemPrompt, type DeclarativeMemoryState, type EmbeddedAgentDescriptor, type ExecutionPlane,
+  type FileCheckpointRecord, type HarnessMode, type MemoryMutationResult, type MemoryTargetFile,
+  type ModelDescriptor, type ModelStrengthProfile, type NativeShizukuLiveStatus, type NativeTermuxLiveStatus,
+  type PersistentChatSession, type ProductHostCapabilities, type SessionTreeEntry, type SkillDocument,
+  type TerminalExecResult, type TodoChecklistItem, type WorkspaceDirectoryEntry,
 } from '@osmat/protocol';
-import { resolveBranchTodos } from '@osmat/protocol';
 import type {
   ConnectionRuntimeMode, OsmatHomeMetadata, ProductSettingsPatch, ProductSettingsState, ShizukuControlAction, TermuxControlAction,
 } from '../types/product';
@@ -27,7 +29,8 @@ import {
 import {
   DEFAULT_PRODUCT_SETTINGS, EMPTY_DECLARATIVE_MEMORY, clearStandaloneMemoryStorage, compileStandalonePrompt,
   formatSessionMarkdown, getStandaloneMemoryStore, getStandaloneSkillsRegistry, mutateStandaloneMemory,
-  normalizeProductSettings, sanitizeSettingsForStorage, saveStandaloneSessionTurn, sliceEntriesForBranch,
+  normalizeProductSettings, sanitizeSettingsForStorage,
+  saveStandaloneSessionTurn, sliceEntriesForBranch,
 } from './productSseClient';
 import { fetchWithLoopbackTokenRetry } from './productSseReplayRecovery';
 import {
@@ -38,18 +41,10 @@ import { isPlatformGatewayBuild } from '../lib/platformGateway';
 import { clientVersion } from '../lib/clientRelease';
 
 export {
-  DEFAULT_PRODUCT_SETTINGS,
-  getActiveConnectionInfo,
-  getAndroidLoopbackToken,
-  getDesktopHubToken,
-  isAndroidLoopbackHostRuntime,
-  isAndroidLoopbackRequestUrl,
-  isDesktopLocalHubRequestUrl,
-  resetAndroidLoopbackTokenCacheForTest,
-  resolveLoopbackStreamAuthHeaders,
-  sortSessionsList,
-  withAndroidLoopbackAuth,
-  type ProductBootstrapPayload,
+  DEFAULT_PRODUCT_SETTINGS, getActiveConnectionInfo, getAndroidLoopbackToken, getDesktopHubToken,
+  isAndroidLoopbackHostRuntime, isAndroidLoopbackRequestUrl, isDesktopLocalHubRequestUrl,
+  resetAndroidLoopbackTokenCacheForTest, resolveLoopbackStreamAuthHeaders, sortSessionsList,
+  withAndroidLoopbackAuth, type ProductBootstrapPayload,
 };
 export const GATEWAY_BASE_STORAGE_KEY = 'osmat-gateway-base';
 export const LOCAL_HUB_ORIGIN = 'http://127.0.0.1:4390';

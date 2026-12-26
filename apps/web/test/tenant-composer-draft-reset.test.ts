@@ -146,6 +146,8 @@ function makeGatewaySwitchDeps(): GatewaySwitchResetDeps {
   const refs: Record<string, { current: unknown }> = {
     composerRef: { current: { models: [] } },
     deletedSessionIdsRef: { current: new Set<string>() },
+    submittingApprovalIdsRef: { current: new Set<string>() },
+    approvalSnapshotRef: { current: { issued: 0, settled: new Map<string, number>() } },
   };
   return new Proxy({} as GatewaySwitchResetDeps, {
     get(_target, prop: string) {

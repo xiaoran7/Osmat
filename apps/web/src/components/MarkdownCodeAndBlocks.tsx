@@ -8,6 +8,7 @@
 import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useI18n } from '../i18n/messages';
 import { annotateUnifiedLines } from '../lib/universalDiffParser';
+import { forEachChatFindMatch, hasChatFindMatch } from '../utils/chatFindMatch';
 import { localPageUrl } from '../utils/externalLinks';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { IconMonitor } from './Icons';
@@ -78,31 +79,28 @@ const ALERT_META: Record<string, { zh: string; en: string; tone: 'note' | 'tip' 
   CAUTION: { zh: '高风险操作', en: 'Caution', tone: 'caution' },
 };
 
-const FIND_REGEX_CACHE = new Map<string, { re: RegExp; lower: string }>();
-
-function getFindMatcher(q: string): { re: RegExp; lower: string } {
-  let cached = FIND_REGEX_CACHE.get(q);
-  if (!cached) {
-    const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    cached = { re: new RegExp(`(${escaped})`, 'gi'), lower: q.toLowerCase() };
-    if (FIND_REGEX_CACHE.size >= 16) {
-      const oldest = FIND_REGEX_CACHE.keys().next().value;
-      if (oldest !== undefined) FIND_REGEX_CACHE.delete(oldest);
-    }
-    FIND_REGEX_CACHE.set(q, cached);
-  }
-  return cached;
-}
-
 export function highlightFind(text: string, query: string, keyBase: string): ReactNode {
   const q = query.trim();
   if (!q || !text) return text;
-  const { re, lower } = getFindMatcher(q);
-  return text.split(re).map((part, idx) =>
-    part.toLowerCase() === lower
-      ? <mark key={`${keyBase}-m-${idx}`} className="chat-find-mark">{part}</mark>
-      : part,
-  );
+  const nodes: ReactNode[] = [];
+  let lastEnd = 0;
+  let matchIdx = 0;
+  forEachChatFindMatch(text, q, (start, end) => {
+    if (start > lastEnd) {
+      nodes.push(text.slice(lastEnd, start));
+    }
+    nodes.push(
+      <mark key={`${keyBase}-m-${matchIdx++}`} className="chat-find-mark">
+        {text.slice(start, end)}
+      </mark>,
+    );
+    lastEnd = end;
+  });
+  if (matchIdx === 0) return text;
+  if (lastEnd < text.length) {
+    nodes.push(text.slice(lastEnd));
+  }
+  return nodes;
 }
 
 export const RemoteLinkContext = createContext<{ runnerId: string; showPage: (url: string) => void } | null>(null);
@@ -389,7 +387,7 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
     () => (isDiff ? annotateUnifiedLines(code.split('\n')).lines : null),
     [isDiff, code],
   );
-  const hasFindHit = Boolean(findQuery && code.toLowerCase().includes(findQuery.toLowerCase()));
+  const hasFindHit = Boolean(findQuery && hasChatFindMatch(code, findQuery));
   const highlightedNodes = useMemo(
     () => (!isStreaming && !isDiff && !hasFindHit ? getCachedHighlightedTokens(code, cleanLang) : null),
     [isStreaming, isDiff, hasFindHit, code, cleanLang],

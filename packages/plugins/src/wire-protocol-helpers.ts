@@ -1,3 +1,5 @@
+import type { ModelDescriptor, WireImageAttachment } from '@osmat/protocol';
+
 /**
  * Isomorphic SSE frame payload recovery and Anthropic tool ID normalization helpers.
  * Zero `node:*` or DOM imports for identical phone-direct-api and cloud-hub execution.
@@ -175,6 +177,37 @@ export function isOpenAiReasoningModel(modelId: string): boolean {
 
 export function supportsAnthropicExtendedThinking(modelId: string): boolean {
   return /claude-(?:3[.-]7|[45]|opus-[45]|sonnet-[45]|haiku-[45])/i.test(modelId);
+}
+
+export const WIRE_IMAGE_OMITTED_PLACEHOLDER = '[Image omitted: model does not support image input]';
+
+/**
+ * Returns `false` only when the model explicitly declares text-only input modalities
+ * (`!modalitiesUnknown && !modalities.input.includes('image')`).
+ */
+export function modelSupportsImageInput(
+  model: Pick<ModelDescriptor, 'modalities' | 'modalitiesUnknown'>,
+): boolean {
+  if (model.modalitiesUnknown) return true;
+  return model.modalities.input.includes('image');
+}
+
+export function resolveWireUserText(
+  content: string,
+  hasImages: boolean,
+  allowImages: boolean,
+): string {
+  return !allowImages && hasImages && content.trim().length === 0
+    ? WIRE_IMAGE_OMITTED_PLACEHOLDER
+    : content;
+}
+
+export function toAnthropicImageBlocks(images?: WireImageAttachment[]): Array<Record<string, unknown>> {
+  if (!images || images.length === 0) return [];
+  return images.map((img) => ({
+    type: 'image',
+    source: { type: 'base64', media_type: img.mediaType, data: img.dataBase64 },
+  }));
 }
 
 export function isWhitespaceOnlyAnthropicTextBlock(block: Record<string, unknown>): boolean {

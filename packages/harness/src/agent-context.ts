@@ -378,7 +378,8 @@ export function prepareCheckpoint(params: {
     }
     const current = kept.findIndex(entry => entry.id === params.currentPromptId);
     if (current >= 0) kept[current] = { ...kept[current]!, content: params.currentPrompt };
-    const projected = messagesFromProjection(kept, false);
+    const allowImages = !params.constraints.includes('multimodal-context-firewall');
+    const projected = messagesFromProjection(kept, false, allowImages);
     if (request.foldOnly) {
       if (previousFull?.content) {
         projected.unshift({ role: 'user', content: `[Context Checkpoint Summary]\n${previousFull.content}` });
