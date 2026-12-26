@@ -33,7 +33,7 @@ import {
   type SessionSearchHit, type SessionSummaryRow,
 } from './product-sqlite.js';
 import {
-  applyOriginSafeSettingsPatch, applySessionMetaPatch, buildBranchedSessionInput, buildDefaultProductSettings, buildNewSessionRecord,
+  applyOriginSafeSettingsPatch, applySessionMetaPatch, assertValidPatchActiveLeafId, buildBranchedSessionInput, buildDefaultProductSettings, buildNewSessionRecord,
   cloneEntry, cloneSession, formatSessionExportMarkdown, loadSqliteBootSnapshot,
   maskSecretKey, mergeSeedSkills, normalizeProductSettings, searchHotSessionsInMemory, sessionToSummaryRow,
   stripCheckpointBlobs, summaryRowToSession, toPublicProductSettings,
@@ -421,9 +421,9 @@ export class ProductStore {
     const meta = this.sessionMeta.get(cleanId);
     if (!meta) return undefined;
     const prevLeafId = meta.activeLeafId;
-    const hot = this.hotSessions.get(cleanId);
-    const { changed, invalidateCache } = applySessionMetaPatch(meta, patch, hot);
-    const full = hot ?? this.getOrLoadSessionRef(cleanId);
+    const full = this.getOrLoadSessionRef(cleanId);
+    if (full) assertValidPatchActiveLeafId(full.entries, patch.activeLeafId);
+    const { changed, invalidateCache } = applySessionMetaPatch(meta, patch, full);
     if (full && meta.activeLeafId !== prevLeafId) {
       meta.lastPreview = deriveBranchPreview(full.entries, meta.activeLeafId);
       if (!Array.isArray(patch.todos)) {

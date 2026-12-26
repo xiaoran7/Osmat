@@ -371,6 +371,29 @@ export function buildNewSessionRecord(
   };
 }
 
+export class InvalidActiveLeafIdError extends Error {
+  readonly code = 'invalid_active_leaf_id';
+  readonly activeLeafId: string;
+
+  constructor(activeLeafId: string) {
+    super(`Active leaf entry "${activeLeafId}" does not exist in session.`);
+    this.name = 'InvalidActiveLeafIdError';
+    this.activeLeafId = activeLeafId;
+  }
+}
+
+export function assertValidPatchActiveLeafId(
+  entries: readonly SessionTreeEntry[],
+  activeLeafId: UpdateSessionPatch['activeLeafId'],
+): void {
+  if (activeLeafId === undefined || activeLeafId === null || typeof activeLeafId !== 'string') return;
+  const trimmed = activeLeafId.trim();
+  if (!trimmed) return;
+  if (!entries.some((e) => e.id === trimmed)) {
+    throw new InvalidActiveLeafIdError(trimmed);
+  }
+}
+
 export function applySessionMetaPatch(
   meta: SessionSummaryRow,
   patch: UpdateSessionPatch,

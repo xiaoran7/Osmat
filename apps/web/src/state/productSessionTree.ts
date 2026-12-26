@@ -3,7 +3,12 @@
  * Extracted from `useProductStore.ts` / `productRunActions.ts` to keep every file clean and <= 800 lines.
  * Author: Tanner
  */
-import type { PersistentChatSession, SessionTreeEntry, WireImageAttachment } from '@osmat/protocol';
+import {
+  projectActiveBranchEntries,
+  type PersistentChatSession,
+  type SessionTreeEntry,
+  type WireImageAttachment,
+} from '@osmat/protocol';
 
 export interface QueuedFollowUpItem {
   paused?: boolean;
@@ -63,37 +68,7 @@ export function getSessionActiveBranchEntries(
   entries: ReadonlyArray<SessionTreeEntry>,
   activeLeafId?: string | null,
 ): SessionTreeEntry[] {
-  if (entries.length === 0 || activeLeafId === null) return [];
-  const hasAnyParentLink = entries.some((e) => e.parentId !== null && e.parentId !== undefined && e.parentId !== '');
-  if (!hasAnyParentLink && !activeLeafId) {
-    return [...entries];
-  }
-
-  const byId = new Map<string, SessionTreeEntry>();
-  for (let i = 0; i < entries.length; i += 1) {
-    const entry = entries[i]!;
-    byId.set(entry.id, entry);
-  }
-
-  const leaf = (activeLeafId ? byId.get(activeLeafId) : undefined) ?? entries[entries.length - 1]!;
-  const chain: SessionTreeEntry[] = [];
-  const seen = new Set<string>();
-  let cursor: SessionTreeEntry | undefined = leaf;
-  while (cursor && !seen.has(cursor.id)) {
-    seen.add(cursor.id);
-    chain.push(cursor);
-    cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
-  }
-  chain.reverse();
-  // Preserve flat legacy prefix when a pre-tree session (all parentId: null) is continued with parent-linked turns.
-  const head = chain[0];
-  if (head && !head.parentId && head.kind !== 'user') {
-    const headIdx = entries.findIndex((e) => e.id === head.id);
-    if (headIdx > 0 && entries.slice(0, headIdx).every((e) => !e.parentId)) {
-      return [...entries.slice(0, headIdx), ...chain];
-    }
-  }
-  return chain;
+  return projectActiveBranchEntries(entries, activeLeafId);
 }
 
 /**
