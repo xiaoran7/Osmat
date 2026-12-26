@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Osmat 与 AgentHub 双轨输入框大批量附件接入浪费编码及读写并发预算竞态问题（`apps/web/src/components/ComposerAuxiliaryBars.tsx`、`apps/web/src/lib/agentHubAttachmentIntake.ts`、`apps/web/src/components/AgentHubComposer.tsx`）：`readImageFilesAsAttachments` 在 `unsupported_type`、`too_large`、`empty` 与 `read_failed` 分支由 `continue` 改为 `break` 以立即终止注定失败的批次（零额外 `arrayBuffer()` 读取）；`enqueueAgentHubAttachments` 在 `await reader(file)` 前增加 `budgetTracker.canFitBase64Bytes` 预检（仅对 `<= 64 KiB` 的 UTF-8 候选文本文件跳过 Base64 预检并保留读后 `tryAppend` 校验），并在读写间隙同步实时已暂存附件以支持 `syncRemoveRemoteAttachmentById` 释放预算后正常提交；新增 `commitAgentHubAttachmentsWithBudget` 与 `attachFilesToComposerQuotes` 提交期实时预算复核，保持 `attachmentsRef.current` 与 React 状态同步，在 `appendQueuedToDraft` 并发恢复队列附件导致超出 10 MiB / 20 MiB 上限时保持既有状态不变并在状态更新器外触发明确超限提示，新增回归测试 `apps/web/test/composer-attachment-intake-budget.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
