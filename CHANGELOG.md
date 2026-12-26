@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `@osmat/harness` 长自治运行压缩切分跳过、分支投影重复计入历史压缩与失败助手条目误折未读工具输出的问题（`packages/harness/src/agent-loop-helpers.ts`、`packages/harness/src/agent-context.ts`、`packages/harness/src/pi-sovereign.ts`）：在 `findFirstKeptEntryId` 中避免单个计数用户轮次仅因 `i > 0` 提前返回，仅在更早位置存在计数用户轮次或无更早可切分助手批次可回退时返回用户切分点，并在 `findFirstKeptEntryId`/`findAssistantCutEntryId` 累加 `accumTokens` 时跳过 `compaction` 条目；在 `prepareCheckpoint` 中将 `tightestAssistantCutId()` 回退扩展至 `manual` 与 `model-self-checkpoint`（保留 `!request.foldOnly` 与 `tokensAfter >= tokensBefore` 守卫及 `overflow-recovery` 二阶段强制折叠边界）；在 `projectBranchEntries` 中从 `activeEntries` 与 `estimatedTokens` 排除已被取代的完整压缩条目与全部 `foldOnly` 压缩条目；导出并复用 `isCuttableAssistantEntry` 于 `stageForCut` 的 `protectedStart` 计数以排除 `toolStatus: 'failed'` 错误条目，保留 Gemini 思考签名、Anthropic 签名块与 `fold_outputs` 前缀缓存语义，新增回归测试 `packages/harness/test/compaction-cut-projection-guards.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
