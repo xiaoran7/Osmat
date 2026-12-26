@@ -546,7 +546,6 @@ internal class LoopbackSessionAndRunRoutes(
         val wireProtocol = body["wireProtocol"].strOrNull()
         val policy = body["contextPolicy"].objOrNull()
 
-        val initialSessionEpoch = configStore.getSessionEpoch(sessionId)
         val params = OnDeviceAgentRunner.AgentRunParams(
             runId = requestedRunId,
             sessionId = sessionId,
@@ -564,7 +563,6 @@ internal class LoopbackSessionAndRunRoutes(
             effort = effort,
             truncateBeforeEntryId = truncateBeforeEntryId,
             enableApprovals = enableApprovals,
-            initialSessionEpoch = initialSessionEpoch,
         )
 
         val runId = runRegistry.startDetachedRun(
@@ -572,6 +570,13 @@ internal class LoopbackSessionAndRunRoutes(
             sessionId = sessionId,
             onWakeAcquire = onRunWakeAcquire,
             onWakeRelease = onRunWakeRelease,
+            resolveSessionEpoch = { supersededSameSession ->
+                if (supersededSameSession) {
+                    configStore.bumpSessionEpoch(sessionId)
+                } else {
+                    configStore.getSessionEpoch(sessionId)
+                }
+            },
         ) { handle ->
             val control = OnDeviceAgentRunner.AgentRunControl(
                 isCancelled = { handle.isCancelled() },
@@ -597,7 +602,7 @@ internal class LoopbackSessionAndRunRoutes(
                     null
                 },
             )
-            agentRunner.runStreaming(params, control) { event, dataJson ->
+            agentRunner.runStreaming(params.copy(initialSessionEpoch = handle.sessionEpoch), control) { event, dataJson ->
                 handle.publishEvent(event, dataJson)
             }
         }

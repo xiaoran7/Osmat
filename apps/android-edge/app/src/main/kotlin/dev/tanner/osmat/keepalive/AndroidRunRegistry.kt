@@ -115,6 +115,7 @@ class AndroidRunRegistry(
         @Volatile var abortConnectionHook: (() -> Unit)? = null
         @Volatile var activeProcess: Process? = null
         @Volatile var pendingApproval: PendingApproval? = null
+        @Volatile var sessionEpoch: Long? = null
         val cancelled = AtomicBoolean(false)
         val events = ArrayDeque<BufferedRunEvent>(64)
         var lastSeq: Long = 0L
@@ -125,6 +126,7 @@ class AndroidRunRegistry(
     inner class RunHandle internal constructor(private val entry: ActiveRunEntry) {
         val runId: String get() = entry.runId
         val sessionId: String get() = entry.sessionId
+        val sessionEpoch: Long? get() = entry.sessionEpoch
 
         fun isCancelled(): Boolean = entry.cancelled.get()
 
@@ -256,6 +258,7 @@ class AndroidRunRegistry(
         sessionId: String,
         onWakeAcquire: (() -> Unit)? = null,
         onWakeRelease: (() -> Unit)? = null,
+        resolveSessionEpoch: ((supersededSameSession: Boolean) -> Long)? = null,
         block: suspend (RunHandle) -> Unit,
     ): String {
         val cleanRunId = runId.trim().ifEmpty { "run_${UUID.randomUUID().toString().replace("-", "").take(12)}" }
@@ -283,6 +286,8 @@ class AndroidRunRegistry(
             recentFinished.remove(cleanRunId)
             activeRuns[cleanRunId] = entry
             activeRunsBySession[cleanSessionId] = entry
+            val supersededSameSession = superseded.any { it.sessionId == cleanSessionId }
+            entry.sessionEpoch = resolveSessionEpoch?.invoke(supersededSameSession)
         }
         val priorJobs = superseded.mapNotNull { it.job }
         for (old in superseded) {
