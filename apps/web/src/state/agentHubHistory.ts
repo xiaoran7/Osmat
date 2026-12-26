@@ -2,7 +2,7 @@ import {
   dispatchRemoteCommand, fetchRemoteEvents, fetchRemoteEventsPage, fetchRemoteSessionDetail, foldRemoteEvents, mergeTranscriptEvents,
   type RemoteCommandRecord, type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionInfo, type SnapshotBindingUpdate,
 } from '../lib/agenthubRemoteClient';
-import { isRemoteSessionRunning } from '../lib/agenthubSessionTree';
+import { isRemoteSessionRunning, sameProviderSessionId } from '../lib/agenthubSessionTree';
 import { extractEventTurnId, latestContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
 import { resolveIncrementalContextUsage, toCoreRemoteEvent } from '../lib/remoteFoldLineage';
 import { interruptedTurnIds } from '../lib/remoteFollowUps';
@@ -83,7 +83,9 @@ export function resolveActiveContextUsage(
   activeEvents: readonly RemoteEventEnvelope[],
 ) {
   if (!activeSession) return null;
-  const candidate = activeRunner?.candidates.find(item => item.providerSessionId === activeSession.providerSessionId);
+  const candidate = activeSession.providerSessionId?.trim()
+    ? activeRunner?.candidates.find(item => sameProviderSessionId(item.providerSessionId, activeSession.providerSessionId))
+    : undefined;
   if (activeTarget && historyVisible) {
     return resolveIncrementalContextUsage(
       `${activeTarget.runnerId}::${activeTarget.hubSessionId}`,
