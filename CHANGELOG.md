@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复快照守卫（`apps/web/src/state/agentHubSnapshotGuard.ts`）在 Claude 与 Antigravity 多轮对话复用 `claude_msg`、`claude_thinking`、`antigravity_msg`、`antigravity_reason` 等 `itemId` 时因未校验 `turn_id` 导致滞后旧轮次快照误确认并抹除新轮次回复的问题：新增 `matchesEntryIdForTurn`、`scopedItemKey` 与 `extractFrameTurnId` 辅助函数，在 `analyzeConfirmedEvents`、`isFrameConfirmed` 与 `snapshotConfirmsStreamingTail` 中按轮次复合键与 `turn_id` 隔离匹配（兼容缺失 `turn_id` 的旧版快照，并支持从 `binding.current_turn_id` 与前序 `turn/started` 继承轮次上下文），补充回归测试 `apps/web/test/snapshot-guard-reused-itemid.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
