@@ -1,5 +1,6 @@
 import {
   ESTIMATED_TOKENS_PER_IMAGE,
+  projectActiveBranchEntries,
   type ContextEditPayload,
   type HarnessDecision,
   type ModelDescriptor,
@@ -18,32 +19,7 @@ function uniqueSorted(items: string[]): string[] {
 }
 
 export function sessionBranch(entries: SessionTreeEntry[], leafId: string | null): SessionTreeEntry[] {
-  if (!leafId || entries.length === 0) {
-    return [];
-  }
-
-  const byId = new Map<string, SessionTreeEntry>();
-  for (const entry of entries) {
-    byId.set(entry.id, entry);
-  }
-  if (!byId.has(leafId)) {
-    return [];
-  }
-
-  const reversedBranch: SessionTreeEntry[] = [];
-  const visited = new Set<string>();
-  let cursorId: string | null = leafId;
-
-  while (cursorId !== null) {
-    if (visited.has(cursorId)) break;
-    const node = byId.get(cursorId);
-    if (!node) break;
-    visited.add(cursorId);
-    reversedBranch.push(node);
-    cursorId = node.parentId;
-  }
-
-  return reversedBranch.reverse();
+  return projectActiveBranchEntries(entries, leafId);
 }
 
 /**

@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { PersistentChatSession, SessionTreeEntry } from '@osmat/protocol';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
+import { InvalidActiveLeafIdError } from '../src/product-store-helpers.js';
 
 interface SessionResponse {
   ok: boolean;
@@ -214,5 +215,119 @@ describe('Server active-branch reads via projectActiveBranchEntries', () => {
     const cyclicPaginated = (await (await fetch(`${url}/v1/sessions/sess_cyclic?branch=active&offset=0&limit=10`)).json()) as SessionResponse;
     expect(cyclicPaginated.totalEntries).toBe(2);
     expect(cyclicPaginated.session.entries.map((e) => e.id)).toEqual(['c1', 'c2']);
+  });
+
+  it('preserves full leading flat prefix when POST /v1/sessions/:id/branch forks a continued legacy flat session', async () => {
+    const { srv, url } = await startServer();
+    srv.productStore.createSession({
+      sessionId: 'sess_continued_flat',
+      title: 'Continued Legacy Flat',
+      activeLeafId: 'a3',
+      entries: [
+        makeEntry('f1', null, 'user', 'Secret ALPHA-42'),
+        makeEntry('f2', null, 'assistant', 'Noted ALPHA-42'),
+        makeEntry('f3', null, 'user', 'Turn 2 flat user'),
+        makeEntry('f4', null, 'assistant', 'Turn 2 flat assistant'),
+        makeEntry('u3', 'f4', 'user', 'Turn 3 parent-linked user'),
+        makeEntry('a3', 'u3', 'assistant', 'Turn 3 parent-linked assistant'),
+      ],
+    });
+
+    const explicitRes = await fetch(`${url}/v1/sessions/sess_continued_flat/branch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entryId: 'a3', newTitle: 'Forked Explicit' }),
+    });
+    expect(explicitRes.status).toBe(200);
+    const explicitBody = (await explicitRes.json()) as SessionResponse;
+    expect(explicitBody.ok).toBe(true);
+    expect(explicitBody.session.entries.map((e) => e.id)).toEqual(['f1', 'f2', 'f3', 'f4', 'u3', 'a3']);
+    expect(explicitBody.session.activeLeafId).toBe('a3');
+
+    const implicitRes = await fetch(`${url}/v1/sessions/sess_continued_flat/branch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ newTitle: 'Forked Implicit' }),
+    });
+    expect(implicitRes.status).toBe(200);
+    const implicitBody = (await implicitRes.json()) as SessionResponse;
+    expect(implicitBody.ok).toBe(true);
+    expect(implicitBody.session.entries.map((e) => e.id)).toEqual(['f1', 'f2', 'f3', 'f4', 'u3', 'a3']);
+
+    const missingRes = await fetch(`${url}/v1/sessions/sess_continued_flat/branch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entryId: 'does-not-exist' }),
+    });
+    expect(missingRes.status).toBe(404);
+  });
+
+  it('rejects unknown activeLeafId with HTTP 400 on PATCH /v1/sessions/:id while accepting null, empty reset, and valid entry IDs', async () => {
+    const { srv, url } = await startServer();
+    srv.productStore.createSession({
+      sessionId: 'sess_patch_leaf',
+      title: 'Original Title',
+      activeLeafId: 'e3',
+      entries: [
+        makeEntry('e1', null, 'user', 'Turn 1 SECRET_PROJECT_OMEGA'),
+        makeEntry('e2', 'e1', 'assistant', 'Turn 1 reply'),
+        makeEntry('e3', 'e2', 'user', 'Turn 2 question'),
+      ],
+    });
+
+    // Reject unknown activeLeafId atomically without mutating activeLeafId or title
+    const badRes = await fetch(`${url}/v1/sessions/sess_patch_leaf`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Should Not Persist', activeLeafId: 'nonexistent-leaf-999' }),
+    });
+    expect(badRes.status).toBe(400);
+    const badBody = (await badRes.json()) as { ok: boolean; error: string; message: string };
+    expect(badBody.ok).toBe(false);
+    expect(badBody.error).toBe('invalid_active_leaf_id');
+    expect(badBody.message).toContain('nonexistent-leaf-999');
+
+    // Persisted session remains completely unchanged
+    const afterBad = srv.productStore.getSession('sess_patch_leaf');
+    expect(afterBad?.title).toBe('Original Title');
+    expect(afterBad?.activeLeafId).toBe('e3');
+
+    // Direct ProductStore.updateSession also throws InvalidActiveLeafIdError
+    expect(() => srv.productStore.updateSession('sess_patch_leaf', { activeLeafId: 'missing-id' }))
+      .toThrow(InvalidActiveLeafIdError);
+
+    // Valid existing entry ID is accepted
+    const validRes = await fetch(`${url}/v1/sessions/sess_patch_leaf`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ activeLeafId: 'e2' }),
+    });
+    expect(validRes.status).toBe(200);
+    const validBody = (await validRes.json()) as SessionResponse;
+    expect(validBody.session.activeLeafId).toBe('e2');
+
+    // Explicit null (root branch) is accepted
+    const nullRes = await fetch(`${url}/v1/sessions/sess_patch_leaf`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ activeLeafId: null }),
+    });
+    expect(nullRes.status).toBe(200);
+    const nullBody = (await nullRes.json()) as SessionResponse;
+    expect(nullBody.session.activeLeafId).toBeNull();
+
+    // Active branch read returns [] for explicit null
+    const nullActive = (await (await fetch(`${url}/v1/sessions/sess_patch_leaf?branch=active`)).json()) as SessionResponse;
+    expect(nullActive.session.entries).toEqual([]);
+
+    // Empty string clears activeLeafId back to undefined (follow latest)
+    const resetRes = await fetch(`${url}/v1/sessions/sess_patch_leaf`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ activeLeafId: '' }),
+    });
+    expect(resetRes.status).toBe(200);
+    const resetBody = (await resetRes.json()) as SessionResponse;
+    expect(resetBody.session.activeLeafId).toBeUndefined();
   });
 });

@@ -421,15 +421,16 @@ describe('@osmat/server desktop agent runtime parity', () => {
       expect(bigRes.status).toBe(200);
       expect(await bigRes.text()).toContain('event: run_done');
 
-      // 4. PATCH /v1/sessions/:id persists activeLeafId & allowedTools
+      // 4. PATCH /v1/sessions/:id persists valid activeLeafId & allowedTools
+      const validLeafId = srv.productStore.getSession('sess_big_img')!.entries[0]!.id;
       const patchRes = await fetch(`${base}/v1/sessions/sess_big_img`, {
         method: 'PATCH',
         headers: jsonHeaders,
-        body: JSON.stringify({ activeLeafId: 'leaf_branch_2', allowedTools: ['exec_shell'] }),
+        body: JSON.stringify({ activeLeafId: validLeafId, allowedTools: ['exec_shell'] }),
       });
       expect(patchRes.status).toBe(200);
       const patched = (await patchRes.json()) as { session: { activeLeafId?: string; allowedTools?: string[] } };
-      expect(patched.session.activeLeafId).toBe('leaf_branch_2');
+      expect(patched.session.activeLeafId).toBe(validLeafId);
       expect(patched.session.allowedTools).toEqual(['exec_shell']);
 
       // 5. Session epoch fence blocks stale appendSessionEntriesFast writes
