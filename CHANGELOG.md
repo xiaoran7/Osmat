@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 AgentHub 网关切换账号/登出未中止在途 GET/SSE 请求且残留 Tailnet 路由状态导致新账号被旧账号冷却期污染、以及登录/状态/空事件本地回退丢失 `Retry-After` 与降级元数据的问题（`apps/server/src/agenthub-client.ts`、`apps/server/src/routes-agenthub-v3.ts`）：在 `AgentHubGatewayClient` 引入 `accountEpoch` 与可替换 `sessionAbort`（`resetSessionState` 在 `login()` 与 `logout()` 时递增代次、中止在途 GET/SSE 与合并请求控制器并清空 `inFlightGets`/`retryAt`/`verifiedRoutes`/`probing`，同时保持非 GET 写请求不中断单次发送），为 `markTailnetHealthy`/`markTailnetCooldown`/`probing.delete` 增加代次校验并在 `proxyJson` 丢弃跨代次陈旧 GET 响应返回 499 `CLIENT_ABORTED`；在 `login()` 非 2xx 响应提取 `Retry-After` 与 `retryAfterMs` 并透传至 `POST /v1/agenthub/login`；将 `GET /v1/agenthub/status` 探测收紧为 2,500ms 超时与零重试（消除 40.25s 超时上限与 503 三倍重试放大）并透传 `retryAfterMs`/`Retry-After`；在 `GET /v3/remote/events` 空本地回退附带 `buildGatewayDegradationMeta` 并在 429 时转发 `Retry-After`（保留 401/403 直返与未配置本地直连语义），新增双端点回归测试 `apps/server/test/agenthub-account-switch-and-fallback.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
