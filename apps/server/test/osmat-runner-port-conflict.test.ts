@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentHubRunnerSidecarManager } from '../src/agenthub-runner-sidecar.js';
-import { probeLocalRunnerStatus } from '../src/runner-status-probe.js';
+import { probeLocalRunnerStatus, resolveAutoBindPreflightFailure } from '../src/runner-status-probe.js';
 import { handleEmbeddedAgentHubRoute } from '../src/routes-agenthub-v3.js';
 
 const tmpDirs: string[] = [];
@@ -154,6 +154,39 @@ describe('@osmat/server osmat-runner port-conflict fail-fast & duplicate-spawn g
     expect(existsSync(pidFile)).toBe(false);
   });
 
+  it('reports an expired host as unavailable, protects the external process and recovers', async () => {
+    const root = makeTmp('osmat-expired-host-');
+    let expired = true;
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: root,
+      runnerBinPath: process.execPath,
+      osmatRunnerDir: join(root, 'runner'),
+      agentHubHomeDir: join(root, '.agenthub'),
+      hostSupervisedWaitMs: 0,
+      fetchImpl: async () => Response.json(expired
+        ? { type: 'error', result: { code: 'host_not_running', remote_transport: 'relay' } }
+        : { type: 'status', result: { host_generation: 'after-recovery' } }),
+    });
+    vi.stubEnv('OSMAT_RUNNER_SUPERVISED_BY_HOST', '1');
+    const stale = await sidecar.getStatus(true);
+    expect(resolveAutoBindPreflightFailure(stale)?.error).toBe('RUNNER_NOT_RUNNING');
+    const result = await sidecar.autoBindToGateway('https://hub.example.test', 'EXPIRED');
+    expect(result).toMatchObject({
+      ok: false, error: 'RUNNER_NOT_RUNNING',
+      status: { running: false, portOccupiedByOther: false, hostGeneration: null },
+    });
+
+    vi.stubEnv('OSMAT_RUNNER_SUPERVISED_BY_HOST', '0');
+    expect(await sidecar.start()).toMatchObject({ ok: false, error: 'EXTERNAL_RUNNER_PROTECTED' });
+    expect(await sidecar.stop()).toMatchObject({ ok: false, error: 'EXTERNAL_RUNNER_PROTECTED' });
+    expired = false;
+    const recovered = await sidecar.getStatus(true);
+    expect(resolveAutoBindPreflightFailure(recovered)).toBeNull();
+    expect(recovered).toMatchObject({
+      running: true, state: 'external_running', lastError: null, hostGeneration: 'after-recovery',
+    });
+  });
+
   it('classifies daemon_starting as starting rather than port conflict while rejecting unrelated errors and generic ok', async () => {
     const startingProbe = await probeLocalRunnerStatus(
       14214,
@@ -165,6 +198,10 @@ describe('@osmat/server osmat-runner port-conflict fail-fast & duplicate-spawn g
         })) as unknown as typeof fetch,
     );
     expect(startingProbe).toMatchObject({ reachable: false, portOccupiedByOther: false, starting: true });
+
+    const expired = await probeLocalRunnerStatus(14214, [], async () =>
+      Response.json({ type: 'error', result: { code: 'host_not_running' } }));
+    expect(expired).toMatchObject({ reachable: false, portOccupiedByOther: false, starting: false });
 
     const otherErrorProbe = await probeLocalRunnerStatus(
       14214,
