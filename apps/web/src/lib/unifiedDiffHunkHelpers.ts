@@ -68,3 +68,86 @@ export function isOutsideHunkFileHeader(rawLines: readonly string[], idx: number
   }
   return false;
 }
+
+export function stripLeadingUnifiedFileHeaders(lines: readonly string[]): string[] {
+  if (lines.length >= 2 && lines[0]!.startsWith('--- ') && lines[1]!.startsWith('+++ ')) {
+    return lines.slice(2);
+  }
+  return lines.slice();
+}
+
+export function hasValidUnifiedDiff(lines: readonly string[]): boolean {
+  return lines.some((line) => parseHunkHeader(line) !== null);
+}
+
+function countHunkBodyLines(bodyLines: readonly string[]): { oldCount: number; newCount: number } {
+  let oldCount = 0;
+  let newCount = 0;
+  for (const line of bodyLines) {
+    if (line.startsWith('\\ No newline') || line.startsWith('... (')) continue;
+    if (line.startsWith('+')) {
+      newCount += 1;
+    } else if (line.startsWith('-')) {
+      oldCount += 1;
+    } else {
+      oldCount += 1;
+      newCount += 1;
+    }
+  }
+  return { oldCount, newCount };
+}
+
+export interface NormalizedCodexHunks {
+  lines: string[];
+  hunkBudgets: Map<number, HunkBudget>;
+}
+
+export function normalizeCodexPatchHunks(
+  rawBodyLines: readonly string[],
+  status: 'added' | 'modified' | 'deleted' = 'modified',
+): NormalizedCodexHunks {
+  const out: string[] = [];
+  const hunkBudgets = new Map<number, HunkBudget>();
+  const firstHunkIdx = rawBodyLines.findIndex((line) => line.startsWith('@@'));
+
+  const pushHeaderlessBlock = (bodyLines: readonly string[]): void => {
+    const { oldCount, newCount } = countHunkBodyLines(bodyLines);
+    if (status === 'added' || status === 'deleted') {
+      const oldStart = oldCount === 0 ? 0 : 1;
+      const newStart = newCount === 0 ? 0 : 1;
+      out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`, ...bodyLines);
+    } else {
+      hunkBudgets.set(out.length, { oldRemaining: oldCount, newRemaining: newCount });
+      out.push('@@', ...bodyLines);
+    }
+  };
+
+  if (firstHunkIdx < 0) {
+    pushHeaderlessBlock(rawBodyLines);
+    return { lines: out, hunkBudgets };
+  }
+
+  if (firstHunkIdx > 0) {
+    pushHeaderlessBlock(rawBodyLines.slice(0, firstHunkIdx));
+  }
+
+  let idx = firstHunkIdx;
+  while (idx < rawBodyLines.length) {
+    const headerLine = rawBodyLines[idx]!;
+    let end = idx + 1;
+    while (end < rawBodyLines.length && !rawBodyLines[end]!.startsWith('@@')) {
+      end += 1;
+    }
+    const bodyLines = rawBodyLines.slice(idx + 1, end);
+    if (parseHunkHeader(headerLine)) {
+      out.push(headerLine, ...bodyLines);
+    } else {
+      const { oldCount, newCount } = countHunkBodyLines(bodyLines);
+      hunkBudgets.set(out.length, { oldRemaining: oldCount, newRemaining: newCount });
+      out.push(headerLine, ...bodyLines);
+    }
+    idx = end;
+  }
+
+  return { lines: out, hunkBudgets };
+}
