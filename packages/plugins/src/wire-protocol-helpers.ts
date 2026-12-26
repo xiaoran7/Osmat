@@ -117,6 +117,20 @@ export function isGeminiEndpointBase(endpointBase: string): boolean {
   return clean.includes('generativelanguage.googleapis.com') || clean.endsWith('/v1beta');
 }
 
+/** Takes the URL as configured: native Gemini uses `/v1beta/models`, bare `/openai` serves `/models`, `/openai/v1` keeps its version. */
+export function resolveModelListUrl(endpointBase: string): string {
+  const base = endpointBase
+    .trim()
+    .replace(/[?#].*$/, '')
+    .replace(/\/+$/, '')
+    .replace(/\/v1beta\/models$/i, '/v1beta')
+    .replace(/\/v1\/(?:models|chat\/completions|responses|messages)$/i, '/v1');
+  if (isGeminiEndpointBase(base)) {
+    return `${base.replace(/\/(?:v1beta|v1)$/i, '')}/v1beta/models`;
+  }
+  return /[^/]\/openai$/i.test(base) ? `${base}/models` : `${base.replace(/\/v1$/i, '')}/v1/models`;
+}
+
 export function supportsOpenAiReasoningContentField(
   modelId: string,
   endpointBase: string,
