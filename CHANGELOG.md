@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复本机 `osmat-runner` 断开后 Web 端 `mergeSlimRunnersWithoutFlash`（`apps/web/src/state/agentHubDiff.ts`）因空值合并锁死 `localDirect: true` 导致 Codex 接管失败，以及服务端本机 `/api/discover` 失败或超时后 `parseLocalLiveSnapshot`（`apps/server/src/local-runner-snapshot-helpers.ts`）与 `buildLocalDirectDiscovery`（`apps/server/src/local-runner-merge.ts`）将缺失能力强转为 `false` 覆盖云端 `/hello` 有效 `codex_goal`/`codex_turn_steer` 能力的问题：`mergeSlimRunnersWithoutFlash` 改为 `localDirect: Boolean(r.localDirect)` 在纯网关快照省略 `local_direct` 时即时清零；`LocalRunnerLiveSnapshot.codexGoal`/`codexTurnSteer` 改为三态可选布尔值，仅在 `discoverResOk` 为真且载荷字段为显式布尔值时输出，发现失败或省略时保持 `undefined` 以保留云端 `/hello` 能力，并补充 Web 与服务端回归测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
