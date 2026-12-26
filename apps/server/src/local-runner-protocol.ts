@@ -388,6 +388,50 @@ export function detectBindingHostGenerationMismatch(
   return false;
 }
 
+export function isLocalBindingTurnActive(binding: Record<string, unknown> | null | undefined): boolean {
+  if (!binding) return false;
+  const state = typeof binding.execution_state === 'string' ? binding.execution_state.trim().toLowerCase() : '';
+  if (state === 'running' || state === 'awaiting_permission' || state === 'awaiting_input') {
+    return true;
+  }
+  const turnId = binding.current_turn_id;
+  return typeof turnId === 'string' && turnId.trim().length > 0;
+}
+
+export interface CrossIdSessionPrecedenceInput {
+  prevHostGen: string;
+  liveHostGen: string;
+  incomingStale: boolean;
+  incomingNewer: boolean;
+  prevPriorityScore: number;
+  incomingPriorityScore: number;
+}
+
+export interface CrossIdSessionPrecedenceResult {
+  keepExisting: boolean;
+  stampLiveHostGen: boolean;
+  prevGenerationStale: boolean;
+}
+
+export function resolveCrossIdSessionPrecedence(
+  input: CrossIdSessionPrecedenceInput,
+): CrossIdSessionPrecedenceResult {
+  const prevGen = input.prevHostGen.trim();
+  const liveGen = input.liveHostGen.trim();
+  const prevGenerationStale = Boolean(prevGen && liveGen && prevGen !== liveGen);
+  if (prevGenerationStale || input.incomingNewer) {
+    return { keepExisting: false, stampLiveHostGen: false, prevGenerationStale };
+  }
+  if (input.incomingStale || input.incomingPriorityScore < input.prevPriorityScore) {
+    return {
+      keepExisting: true,
+      stampLiveHostGen: Boolean(liveGen && (!prevGen || prevGen === liveGen)),
+      prevGenerationStale: false,
+    };
+  }
+  return { keepExisting: false, stampLiveHostGen: false, prevGenerationStale: false };
+}
+
 export function mapLocalFallbackEventFrames(
   rawEvents: unknown[],
   localId: string,

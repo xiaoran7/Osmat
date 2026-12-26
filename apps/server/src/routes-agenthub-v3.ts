@@ -642,9 +642,9 @@ export async function handleEmbeddedAgentHubRoute(
       const isSnapshotPreview = reqUrl.searchParams.get('osmat_snapshot') === '1';
       return withClientAbort(res, async (signal) => {
         const isLocalRunner = !gatewayHistory && reqRunner && await localDirect.matchesLocalRunnerId(reqRunner);
-        if (isLocalRunner && afterCur === 0 && reqHub) {
+        if (isLocalRunner && isSnapshotPreview && afterCur === 0 && reqHub) {
           const convSnap = await localDirect.fetchLocalConversationSnapshotFallback(
-            reqRunner, reqHub, hintProvider, hintNativeId, isSnapshotPreview,
+            reqRunner, reqHub, hintProvider, hintNativeId, true,
           );
           if (convSnap.handled) {
             if (!res.writableEnded && !res.destroyed && !signal.aborted) sendJson(res, convSnap.status, convSnap.body);
@@ -667,6 +667,16 @@ export async function handleEmbeddedAgentHubRoute(
           if (signal.aborted || localEv.status === 499) return true;
           const localEvents = Array.isArray(localEv.body?.events) ? localEv.body.events : [];
           if (localEv.handled) {
+            if (localEvents.length === 0 && localEv.body?.truncated !== true && afterCur === 0 && reqHub) {
+              const convSnap = await localDirect.fetchLocalConversationSnapshotFallback(
+                reqRunner, reqHub, hintProvider, hintNativeId, false,
+              );
+              if (signal.aborted) return true;
+              if (convSnap.handled) {
+                if (!res.writableEnded && !res.destroyed && !signal.aborted) sendJson(res, convSnap.status, convSnap.body);
+                return true;
+              }
+            }
             if (
               localEvents.length > 0 ||
               localEv.body?.truncated === true ||
