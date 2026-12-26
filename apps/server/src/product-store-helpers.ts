@@ -74,6 +74,7 @@ export interface ActiveRunController {
   acceptsSteerImages?: boolean;
   events: Array<{ seq: number; event: RunStreamSseEvent }>;
   lastSeq: number;
+  maxEvictedSeq: number;
   subscribers: Set<(seq: number, event: RunStreamSseEvent) => void>;
   pendingApproval?: PendingRunApprovalState;
   finishedAtMs?: number;

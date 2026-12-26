@@ -367,4 +367,31 @@ describe('Global shortcut modal dialog guard', () => {
       ),
     ).toBeNull();
   });
+
+  it('ignores auto-repeat and IME-composing keydowns across Mod+K, Mod+/, Mod+B, Mod+I, Mod+F, and Alt+1/2/3', () => {
+    const ctx = makeContext();
+    const doc = makeDoc([]);
+    const shortcuts: GlobalShortcutKeyEventLike[] = [
+      makeKeyEvent({ key: 'k', ctrlKey: true }),
+      makeKeyEvent({ key: 'k', metaKey: true }),
+      makeKeyEvent({ key: '/', code: 'Slash', ctrlKey: true }),
+      makeKeyEvent({ key: '/', code: 'Slash', metaKey: true }),
+      ...SHELL_SHORTCUTS.map((entry) => entry.event),
+    ];
+
+    for (const event of shortcuts) {
+      expect(resolveGlobalShortcutAction({ ...event, repeat: true }, ctx, doc)).toBeNull();
+      expect(resolveGlobalShortcutAction({ ...event, isComposing: true }, ctx, doc)).toBeNull();
+    }
+
+    // Holding Mod+K while CommandPaletteModal is open must not toggle it closed via repeat keydown
+    const cmdkCtx = makeContext({ commandPaletteOpen: true });
+    const cmdkDoc = makeDoc([{ isCmdk: true }]);
+    expect(
+      resolveGlobalShortcutAction(makeKeyEvent({ key: 'k', ctrlKey: true, repeat: true }), cmdkCtx, cmdkDoc),
+    ).toBeNull();
+    expect(
+      resolveGlobalShortcutAction(makeKeyEvent({ key: 'k', metaKey: true, isComposing: true }), cmdkCtx, cmdkDoc),
+    ).toBeNull();
+  });
 });

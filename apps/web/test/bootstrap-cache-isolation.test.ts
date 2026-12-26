@@ -624,7 +624,7 @@ describe('Cold-start activeConn priming from bootstrap SWR cache', () => {
     }));
 
     expect((await fetchProductSession('sess_warm'))?.entries).toHaveLength(1);
-    expect((await createProductSession({ sessionId: 'sess_new', title: 'Created Remote' })).title).toBe('Created Remote');
+    expect((await createProductSession({ sessionId: 'sess_new', title: 'Created Remote' }))?.title).toBe('Created Remote');
     expect((await updateProductSession('sess_warm', { title: 'Renamed Remote' }))?.title).toBe('Renamed Remote');
     expect(await deleteProductSession('sess_warm')).toBe(true);
     expect(requests.map((r) => `${r.method} ${r.url}`)).toEqual([
@@ -638,7 +638,7 @@ describe('Cold-start activeConn priming from bootstrap SWR cache', () => {
     // Fail-fast: remote 503 must never silently write to LS_PRODUCT_KEYS.sessions
     failRemote = true;
     expect(await fetchProductSession('sess_warm')).toBeNull();
-    await createProductSession({ sessionId: 'sess_fail', title: 'Should Not Write Local' });
+    expect(await createProductSession({ sessionId: 'sess_fail', title: 'Should Not Write Local' })).toBeNull();
     expect(await updateProductSession('sess_warm', { title: 'No Local Write' })).toBeNull();
     expect(await deleteProductSession('sess_warm')).toBe(false);
     expect(localStorage.getItem(LS_PRODUCT_KEYS.sessions)).toBeNull();

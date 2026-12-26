@@ -577,4 +577,136 @@ describe('Remote and mobile in-chat find parity', () => {
     expect(emptyWhileRunningHtml).toContain('data-turn-index="1"');
     expect(emptyWhileRunningHtml).toContain('class="remote-live-progress"');
   });
+
+  it('preserves anchorId on standalone thinking and tool activity groups after find expansion', () => {
+    const standaloneHtml = renderToStaticMarkup(
+      createElement(AgentHubActivityGroup, {
+        anchorId: 'act:remote-1',
+        blockId: 'act:remote-1',
+        entries: [{ type: 'thinking', text: 'Deep NEEDLE analysis', unclosed: false }],
+        isEn: true,
+        showReasoning: true,
+        findQuery: 'NEEDLE',
+        revealTarget: { token: 1, inThinking: true },
+      }),
+    );
+    expect(standaloneHtml).toContain('data-find-block-id="act:remote-1"');
+    expect(standaloneHtml).toContain('data-message-id="thinking:act:remote-1"');
+    expect(standaloneHtml).toContain('aria-expanded="true"');
+    expect(standaloneHtml).toContain('<mark class="chat-find-mark">NEEDLE</mark>');
+
+    const withToolHtml = renderToStaticMarkup(
+      createElement(AgentHubActivityGroup, {
+        anchorId: 'act:remote-2',
+        blockId: 'act:remote-2',
+        entries: [
+          { type: 'thinking', text: 'Prep thought', unclosed: false },
+          {
+            type: 'tool',
+            item: {
+              id: 'rt-1',
+              kind: 'tool',
+              title: 'run_command',
+              command: 'grep NEEDLE src/app.ts',
+              text: '',
+              status: 'completed',
+            },
+          },
+        ],
+        isEn: true,
+        showReasoning: true,
+        showToolActivity: true,
+        findQuery: 'NEEDLE',
+        revealTarget: { token: 2, toolItemId: 'rt-1', inThinking: false },
+      }),
+    );
+    expect(withToolHtml).toContain('data-find-block-id="act:remote-2"');
+    expect(withToolHtml).toContain('data-message-id="activity:rt-1"');
+    expect(withToolHtml).toContain('data-message-id="tool:rt-1"');
+    expect(withToolHtml).not.toContain('data-message-id="thinking:act:remote-2"');
+    expect(withToolHtml).toContain('<mark class="chat-find-mark">NEEDLE</mark>');
+
+    // End-to-end through AgentHubMainStage with a standalone thinking activity block.
+    const session = makeRemoteSession({ executionState: 'idle' });
+    const stageHub = makeAgentHubStore(session, [
+      { id: 'u-think', kind: 'user', text: 'Explain the issue' },
+      { id: 'a-think', kind: 'assistant', text: '<thinking>Standalone NEEDLE reasoning</thinking>\n\nFinal answer.' },
+    ]);
+    const stageHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(AgentHubMainStage, {
+          agentHub: stageHub,
+          session,
+          isMobile: false,
+          chatPrefs: { ...DEFAULT_UI_PREFS.chat, showReasoning: true },
+          findInChatOpen: true,
+          findInChatQuery: 'NEEDLE',
+        }),
+      ),
+    );
+    expect(stageHtml).toContain('data-find-block-id="g:a-think"');
+    expect(stageHtml).toContain('data-message-id="thinking:g:a-think"');
+    expect(stageHtml).toContain('aria-expanded="true"');
+    expect(stageHtml).toContain('<mark class="chat-find-mark">NEEDLE</mark>');
+  });
+
+  it('keeps streaming tail assistant block incremental while finding and after exiting find', () => {
+    const runningSession = makeRemoteSession({
+      executionState: 'running',
+      currentTurnId: 'turn-stream',
+    });
+    const openFenceReply = [
+      'Streaming patch with needle-token:',
+      '',
+      '```ts',
+      ...Array.from({ length: 42 }, (_, idx) => `const stream_row_${idx} = ${idx};`),
+    ].join('\n');
+    const agentHub = {
+      ...makeAgentHubStore(runningSession, [
+        { id: 'u-stream', kind: 'user', text: 'Stream patch', turnId: 'turn-stream' },
+        { id: 'a-stream', kind: 'assistant', text: openFenceReply, turnId: 'turn-stream' },
+      ]),
+      activePlanSteps: [{ step: 'Apply incremental patch', status: 'in_progress' }],
+    } as unknown as AgentHubGlobalStore;
+
+    const findingHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(AgentHubMainStage, {
+          agentHub,
+          session: runningSession,
+          isMobile: false,
+          chatPrefs: { ...DEFAULT_UI_PREFS.chat, showReasoning: true, suggestedReplies: true },
+          findInChatOpen: true,
+          findInChatQuery: 'needle-token',
+        }),
+      ),
+    );
+    expect(findingHtml).toContain('<mark class="chat-find-mark">needle-token</mark>');
+    expect(findingHtml).toContain('remote-md-content is-streaming');
+    expect(findingHtml).toContain('· streaming…');
+
+    const exitedHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(AgentHubMainStage, {
+          agentHub,
+          session: runningSession,
+          isMobile: false,
+          chatPrefs: { ...DEFAULT_UI_PREFS.chat, showReasoning: true, suggestedReplies: true },
+          findInChatOpen: false,
+          findInChatQuery: '',
+        }),
+      ),
+    );
+    expect(exitedHtml).not.toContain('<mark class="chat-find-mark">');
+    expect(exitedHtml).toContain('remote-md-content is-streaming');
+    expect(exitedHtml).toContain('· streaming…');
+    expect(exitedHtml).not.toContain('>Expand<');
+    expect(exitedHtml).not.toContain('timeline-followup-row');
+  });
 });

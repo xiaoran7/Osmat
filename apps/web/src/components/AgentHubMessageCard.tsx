@@ -219,6 +219,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
       quoteLabel={isEn ? 'Reply' : '回复'}
       copyAriaLabel={isEn ? 'Copy reply' : '复制回复'}
       entryId={item.id}
+      compact={isMobile}
       isEn={isEn}
       timestampLabel={timestampLabel || undefined}
       modelLabel={brand.label}
@@ -236,6 +237,8 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
           <strong>{brand.label}</strong>
           {showTimestamp && timestampLabel ? <span className="tabular">{timestampLabel}</span> : null}
         </div>
+      ) : showTimestamp && timestampLabel ? (
+        <div className="ah-assistant-continuation-time tabular">{timestampLabel}</div>
       ) : null}
 
       <div className="ah-assistant-body">

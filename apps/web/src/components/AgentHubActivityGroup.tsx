@@ -19,6 +19,7 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
   showToolActivity = true,
   defaultExpanded = false,
   isTurnActive = false,
+  anchorId,
   findQuery = '',
   revealTarget,
   onQuote,
@@ -30,6 +31,7 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
   showToolActivity?: boolean;
   defaultExpanded?: boolean;
   isTurnActive?: boolean;
+  anchorId?: string;
   findQuery?: string;
   revealTarget?: ToolGroupRevealTarget;
   onQuote?: (label: string, text: string) => void;
@@ -67,6 +69,7 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
 
   return (
     <ToolActivityGroup
+      anchorId={anchorId}
       blockId={blockId}
       tools={tools}
       thoughts={thoughts}

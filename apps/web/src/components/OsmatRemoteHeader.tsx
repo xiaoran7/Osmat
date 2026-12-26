@@ -12,12 +12,14 @@ import { getAgentBrandMeta, isRemoteSessionRunning } from '../lib/agenthubSessio
 import { humanizeToolStatusLabel } from '../lib/liveTurnProgress';
 import { reconnectLabel } from '../lib/remoteTurnRetry';
 import { bindHeaderScrolledHost } from '../state/ephemeralStores';
+import { approvalAttemptKey, questionAttemptKey } from '../state/agentHubFsm';
 import { getNativeApprovalsList, selectPrimaryNativeApproval } from '../state/nativeApprovalStore';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
 import type { PrimaryStageId } from '../utils/experienceContinuity';
+import { scheduleRemoteInterventionFocus } from '../utils/interventionFocus';
 import { intentPreloadHandlers, preloadAllContextPanels, preloadDovetStage, preloadMagpieStage } from '../utils/viewPreloader';
 import {
   handleDesktopDragMouseDown,
@@ -480,7 +482,12 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
           </button>
         </div>
       ) : showInAppBanner && !store.drawerOpen && bannerRemoteApproval && agentHub ? (
-        <div className="remote-mobile-attention-banner is-urgent" role="region" aria-label="电脑工作站待审批" inert={inert || undefined}>
+        <div
+          className="remote-mobile-attention-banner is-urgent"
+          role="region"
+          aria-label={isEn ? 'Workstation approval pending' : '电脑工作站待审批'}
+          inert={inert || undefined}
+        >
           <span className="remote-mobile-attention-dot" aria-hidden="true" />
           <span className="remote-mobile-attention-text">
             {isEn ? 'Workstation approval: ' : '电脑工作站待审批：'}
@@ -492,7 +499,10 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
           <button
             type="button"
             className="remote-mobile-attention-btn"
-            onClick={() => onOpenRemoteSession(bannerRemoteApproval.runnerId, bannerRemoteApproval.hubSessionId)}
+            onClick={() => {
+              onOpenRemoteSession(bannerRemoteApproval.runnerId, bannerRemoteApproval.hubSessionId);
+              scheduleRemoteInterventionFocus('approval', approvalAttemptKey(bannerRemoteApproval.runnerId, bannerRemoteApproval));
+            }}
           >
             {isEn ? 'Review' : '前往审批'}
           </button>
@@ -516,7 +526,10 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
           <button
             type="button"
             className="remote-mobile-attention-btn"
-            onClick={() => onOpenRemoteSession(bannerRemoteQuestion.runnerId, bannerRemoteQuestion.hubSessionId)}
+            onClick={() => {
+              onOpenRemoteSession(bannerRemoteQuestion.runnerId, bannerRemoteQuestion.hubSessionId);
+              scheduleRemoteInterventionFocus('question', questionAttemptKey(bannerRemoteQuestion.runnerId, bannerRemoteQuestion));
+            }}
           >
             {isEn ? 'Answer' : '前往回复'}
           </button>

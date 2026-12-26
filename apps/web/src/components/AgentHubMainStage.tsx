@@ -5,7 +5,7 @@ import { buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import { splitThinkingContent } from '../lib/agenthubRemoteFold';
 import { stabilizeLiveProgressItems } from '../lib/remoteFoldLineage';
-import { buildTurnRenderBlocks, type TurnRenderBlock } from '../lib/agenthubTurnBlocks';
+import { buildTurnRenderBlocks, isStreamingTailAssistantBlock, type TurnRenderBlock } from '../lib/agenthubTurnBlocks';
 import { useRemoteTimelineFind } from '../lib/remoteChatFind';
 import { isLiveWaitingExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { AgentHubControlStrip, useSessionControl } from './AgentHubControlStrip';
@@ -24,6 +24,7 @@ import { buildSessionDraftScopeKey } from '../state/useSharedDraft';
 import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import { groupVisibleIntoTurns } from '../utils/chatViewportStage';
 import { readHistoryStart } from '../utils/experienceContinuity';
+import { useRemoteInterventionFocusHandoff } from '../utils/interventionFocus';
 import { approvalAttemptKey, questionAttemptKey, type MergedRemoteTranscriptItem } from '../state/agentHubFsm';
 import { setQuestionDraft, useQuestionDrafts } from '../state/questionDraftStore';
 import { localPageUrl } from '../utils/externalLinks';
@@ -192,6 +193,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     [allTurns, hiddenEarlierCount],
   );
   const waiting = isLiveWaitingExecutionState(session.executionState) || activePendingApprovals.length > 0 || activePendingQuestions.length > 0;
+  const { composerDockRef, interventionsRef } = useRemoteInterventionFocusHandoff(session.runnerId, activePendingApprovals, activePendingQuestions);
   const activeTurnKey = session.currentTurnId || '';
   const remoteTurnStartedAtMs = useMemo(
     () => resolveAnchoredRemoteTurnStart(sessionScopeKey, activeTurnKey, isRemoteRunning, session.lastActivityAtMs, undefined, { isWaiting: waiting }),
@@ -565,9 +567,11 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                   const turnPrompt = turn.items.find(item => item.kind === 'user');
                   const continued = turnPrompt?.turnId && turnPrompt.turnId === turns[turnIdx + 1]?.items[0]?.turnId;
                   const retry = !active && !continued ? turn.retryPayload : undefined;
-                  const streaming = isLastTurn && isRemoteRunning && !retryingText &&
-                    !turn.items.some(item => item.kind === 'tool' && item.status === 'running') &&
-                    !agentHub.activePlanSteps.some(step => step.status === 'in_progress');
+                  const hasStreamingTailAssistant = isStreamingTailAssistantBlock(lastBlock, turnBlocks, {
+                    isLastTurn,
+                    isRemoteRunning,
+                    retryingText,
+                  });
                   const isStreamingAssistant =
                     isLastTurn && isRemoteRunning && lastBlock?.kind === 'message' &&
                     lastBlock.item.kind === 'assistant' && lastBlock.optimisticMeta?.phase === 'final_answer' &&
@@ -579,7 +583,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                     !find.findQuery &&
                     isLastTurn &&
                     !active &&
-                    !streaming &&
+                    !hasStreamingTailAssistant &&
                     !canOfferContinue &&
                     lastAssistantBlock?.kind === 'message' &&
                     lastAssistantBlock.item.kind === 'assistant' &&
@@ -608,6 +612,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                           return (
                             <AgentHubActivityGroup
                               key={block.key}
+                              anchorId={block.key}
                               blockId={block.key}
                               entries={block.entries}
                               isEn={isEn}
@@ -641,7 +646,11 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                             runnerLabel={runnerLabel}
                             timestampLabel={timestampLabel || undefined}
                             showTimestamp={showTimestamps}
-                            isStreaming={streaming && block === lastBlock}
+                            isStreaming={isStreamingTailAssistantBlock(block, turnBlocks, {
+                              isLastTurn,
+                              isRemoteRunning,
+                              retryingText,
+                            })}
                             isMobile={isMobile}
                             isEn={isEn}
                             showReasoning={showReasoning}
@@ -719,8 +728,8 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
         )}
       </div>
 
-      <div className="remote-composer-dock ah-composer-dock">
-        <div className="ah-interventions">
+      <div ref={composerDockRef} className="remote-composer-dock ah-composer-dock">
+        <div ref={interventionsRef} className="ah-interventions">
           {activePendingApprovals.map(approval => (
             <AgentHubApprovalCard key={approvalAttemptKey(session.runnerId, approval)}
               approval={approval} session={session} agentHub={agentHub} isEn={isEn} busy={interventionsBlocked} />
