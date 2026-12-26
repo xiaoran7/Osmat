@@ -76,6 +76,7 @@ export interface ActiveRunController {
   lastSeq: number;
   maxEvictedSeq: number;
   subscribers: Set<(seq: number, event: RunStreamSseEvent) => void>;
+  finishListeners?: Set<() => void>;
   pendingApproval?: PendingRunApprovalState;
   finishedAtMs?: number;
 }

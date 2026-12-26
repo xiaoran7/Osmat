@@ -27,7 +27,7 @@ import {
   handleDetachedRunControlRoute,
   sanitizeIncomingImages,
 } from './product-run-stream.js';
-import { MAX_RUN_BODY_BYTES } from './product-run-registry.js';
+import { MAX_RUN_BODY_BYTES, type ActiveRunController } from './product-run-registry.js';
 import {
   createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
 } from './production-executors.js';
@@ -353,6 +353,16 @@ export async function handleProductRuntimeRoute(
       sendJson(res, 400, { ok: false, error: 'prompt_required', message: 'Non-empty prompt or image attachment is required.' });
       return true;
     }
+    const rawRunId = typeof body.runId === 'string' ? body.runId : undefined;
+    const requestedRunId = rawRunId?.trim() || undefined;
+    if (requestedRunId !== undefined && (!/^[\x21-\x7E]+$/.test(requestedRunId) || /[\r\n]/.test(rawRunId!))) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'invalid_run_id',
+        message: 'runId must contain only printable ASCII characters without whitespace.',
+      });
+      return true;
+    }
     const effectivePrompt = prompt || '请分析附带的图片。';
 
     const settings = productStore.getSettings();
@@ -425,32 +435,35 @@ export async function handleProductRuntimeRoute(
     let streamedPersistCount = 0;
 
     const runEpoch = productStore.getSessionEpoch(session.sessionId);
-    const requestedRunId = typeof body.runId === 'string' && body.runId.trim() ? body.runId.trim() : undefined;
-    const runCtrl = productStore.registerRun(requestedRunId, session.sessionId);
-    const runSignal = runCtrl.abortController.signal;
-    const waitSetup = <T>(p: Promise<T>) => raceWithDetachedAbort(p, runSignal);
     const maxTurns = typeof body.maxTurns === 'number' && Number.isFinite(body.maxTurns) ? Math.max(1, Math.min(64, Math.floor(body.maxTurns))) : 25;
-
-    res.socket?.setNoDelay(true);
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
-      'X-Osmat-Run-Id': runCtrl.runId,
-      'X-Osmat-Session-Id': session.sessionId,
-    });
-    res.flushHeaders?.();
-
-    const sink = createDetachedRunEventSink({ runId: runCtrl.runId, runCtrl, sessionId: session.sessionId, res, store, options });
+    let activeRunCtrl: ActiveRunController | undefined;
+    let activeSink: ReturnType<typeof createDetachedRunEventSink> | undefined;
     let currentTurnNum = 1;
     let releaseCollabLease: (() => void) | undefined;
     const writeSse: Parameters<typeof runAdaptiveAgentLoop>[0]['onLoopEvent'] = (ev) => {
       if (ev.type === 'turn_start') currentTurnNum = ev.turn;
-      sink.publishEvent(ev);
+      activeSink?.publishEvent(ev);
     };
 
     try {
+      const runCtrl = productStore.registerRun(requestedRunId, session.sessionId);
+      activeRunCtrl = runCtrl;
+      const runSignal = runCtrl.abortController.signal;
+      const waitSetup = <T>(p: Promise<T>) => raceWithDetachedAbort(p, runSignal);
+
+      res.socket?.setNoDelay(true);
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+        'X-Osmat-Run-Id': runCtrl.runId,
+        'X-Osmat-Session-Id': session.sessionId,
+      });
+      res.flushHeaders?.();
+
+      const sink = createDetachedRunEventSink({ runId: runCtrl.runId, runCtrl, sessionId: session.sessionId, res, store, options });
+      activeSink = sink;
       const requestedSlotId = typeof body.slotId === 'string' && body.slotId.trim() ? body.slotId.trim() : undefined;
       const requestedCollabMode = parseDispatchMode(body.collabMode);
       const slotResolution = options.collabRuntime?.resolveRunWorkspaceTarget({
@@ -686,9 +699,21 @@ export async function handleProductRuntimeRoute(
         deltaEntries,
       });
     } catch (err) {
-      sink.flushPendingDelta();
+      activeSink?.flushPendingDelta();
+      const runCtrl = activeRunCtrl;
+      if (!runCtrl || !activeSink) {
+        if (!res.headersSent) {
+          sendJson(res, 500, {
+            ok: false,
+            error: 'run_start_failed',
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return true;
+      }
+      const runSignal = runCtrl.abortController.signal;
       const stillAuth =
-        !runCtrl.abortController.signal.aborted &&
+        !runSignal.aborted &&
         productStore.getSessionEpoch(session.sessionId) === runEpoch &&
         productStore.getActiveRun(session.sessionId) === runCtrl;
       if (stillAuth && streamedPersistCount === 0) {
@@ -724,8 +749,8 @@ export async function handleProductRuntimeRoute(
       });
     } finally {
       releaseCollabLease?.();
-      sink.cleanup();
-      productStore.finishRun(runCtrl.runId, runCtrl);
+      activeSink?.cleanup();
+      if (activeRunCtrl) productStore.finishRun(activeRunCtrl.runId, activeRunCtrl);
     }
     return true;
   }
