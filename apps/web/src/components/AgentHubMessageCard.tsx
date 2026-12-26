@@ -235,6 +235,8 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
           <strong>{brand.label}</strong>
           {showTimestamp && timestampLabel ? <span className="tabular">{timestampLabel}</span> : null}
         </div>
+      ) : showTimestamp && timestampLabel ? (
+        <div className="ah-assistant-continuation-time tabular">{timestampLabel}</div>
       ) : null}
 
       <div className="ah-assistant-body">
