@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 端 `ShizukuStepExecutor` 在后台 `VirtualDisplay` 活跃时显式观测 `main_screen` 后 `executeActions` 仍误发至虚拟屏，以及 `launchApp` 的 `am start` 失败或虚拟屏触发 `CashierHardFence` 移交主屏时泄漏 `virtualDisplaySession` 的问题：在 `ShizukuStepExecutor.kt` 记录最近一次成功观测的 `lastObservedDisplayId`（`resetCachedState` 与虚拟屏关闭时同步清理）并由 `executeActions` 优先按有效观测目标路由（保留无显式 `displayMode` 时 `observeScreen()` 优先虚拟屏的 Display 0 隔离不变量），抽离共享 `closeVirtualDisplaySession()` 在新建虚拟屏 `am start` 失败及 `observeInternal`/`captureAndVerifyLiveScreen` 虚拟屏收银台硬阻断移交主屏时立即关闭并清空会话，补充 `ShizukuDisplayBoundsAndRoutingTest.kt` 回归单测。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
