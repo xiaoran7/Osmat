@@ -101,7 +101,7 @@ export function inspectFindExecGitPolicy(
       if (nestedFind.blocked) return nestedFind;
       continue;
     }
-    const subInspection = deps.inspectCommandMutation(sub.cmd, sub.args, true, '{}');
+    const subInspection = deps.inspectCommandMutation(sub.cmd, sub.args, sub.viaXargs, sub.xargsReplaceStr ?? '{}');
     if (subInspection.nestedScript !== undefined) {
       const nested = deps.detectGitPolicyGuard(subInspection.nestedScript, mode, depth + 1);
       if (nested.blocked) return nested;
@@ -170,14 +170,14 @@ export function inspectFindExecShellMutation(
     const clauseCwd: CwdState = clause.dirScoped ? { prefix: '', invalid: true } : segCwd;
     const subCwd = foldCwdTargets(clauseCwd, sub.cwdOverrides, sub.cwdOverrideInvalid);
     if (sub.cmd === 'find') {
-      const subFindMutation = deps.inspectCommandMutation(sub.cmd, sub.args, true, '{}');
+      const subFindMutation = deps.inspectCommandMutation(sub.cmd, sub.args, sub.viaXargs, sub.xargsReplaceStr ?? '{}');
       const subFindCheck = deps.evaluateMutationInspection(subFindMutation, mode, writeScope, evaluateScope, subCwd);
       if (subFindCheck.blocked) return subFindCheck;
       const nestedFind = inspectFindExecShellMutation(sub.args, mode, writeScope, evaluateScope, depth + 1, subCwd, deps);
       if (nestedFind.blocked) return nestedFind;
       continue;
     }
-    const subInspection = deps.inspectCommandMutation(sub.cmd, sub.args, true, '{}');
+    const subInspection = deps.inspectCommandMutation(sub.cmd, sub.args, sub.viaXargs, sub.xargsReplaceStr ?? '{}');
     if (subInspection.nestedScript !== undefined) {
       const nested = deps.detectShellMutationGuard(
         subInspection.nestedScript,

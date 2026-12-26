@@ -397,10 +397,12 @@ describe('collab shell & git guard edge cases (eval, heredoc, case in command su
       'find . -exec rm {} \\;',
       'find . -exec rm {} +',
       "find . -execdir sh -c 'rm \"$1\"' _ {} \\;",
+      'find . -execdir touch src/ok.txt \\;',
       "find . -execdir sh -c 'touch src/ok.txt' \\;",
       'find . -ok rm {} \\;',
       'find . -okdir touch src/ok.txt \\;',
       "find . -okdir sh -c 'touch src/ok.txt' \\;",
+      'find . -exec xargs touch src/ok.txt \\;',
       'find . -exec echo {} \\; -exec rm {} \\;',
       'find . -fprint src/ok.txt -exec rm {} \\;',
       'find . -exec sh -c "echo {}" \\;',
@@ -412,6 +414,33 @@ describe('collab shell & git guard edge cases (eval, heredoc, case in command su
       const scoped = detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope);
       expect(scoped.blocked, `scoped_shared: ${cmd}`).toBe(true);
       expect(scoped.code, `scoped_shared: ${cmd}`).toBe('OUT_OF_SCOPE');
+    }
+
+    // Fixed-path mutations inside -exec/-ok follow normal writeScope checks (allowed in-scope, blocked out-of-scope)
+    for (const cmd of [
+      'find . -maxdepth 0 -exec touch src/ok.txt \\;',
+      'find . -maxdepth 0 -ok touch src/ok.txt \\;',
+    ]) {
+      const ro = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(ro.blocked, `readonly: ${cmd}`).toBe(true);
+      expect(ro.code, `readonly: ${cmd}`).toBe('READONLY_MODE');
+
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope).blocked, `in-scope: ${cmd}`).toBe(false);
+      expect(detectDestructiveGitCommand(cmd, 'isolated_worktree').blocked, `wt: ${cmd}`).toBe(false);
+    }
+
+    for (const cmd of [
+      'find . -maxdepth 0 -exec touch packages/protocol/out.txt \\;',
+      'find . -maxdepth 0 -exec touch out.txt \\;',
+      'find . -maxdepth 0 -ok touch out.txt \\;',
+    ]) {
+      const ro = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(ro.blocked, `readonly: ${cmd}`).toBe(true);
+      expect(ro.code, `readonly: ${cmd}`).toBe('READONLY_MODE');
+
+      const scoped = detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope);
+      expect(scoped.blocked, `scoped_shared: ${cmd}`).toBe(true);
+      expect(scoped.code === 'OUT_OF_SCOPE' || scoped.code === 'HOTSPOT_PROTECTED', `scoped_shared: ${cmd}`).toBe(true);
     }
 
     // Dynamic inline shell with {} placeholder inside find also blocks in isolated_worktree
