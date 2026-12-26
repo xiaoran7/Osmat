@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复未绑定桌面工作站（`local-osmat-runner`）的队列、输入框草稿、文件系统、远程桌面、系统遥测及删除请求泄漏至云端网关，以及本地直连指令 HTTP `502`（`command_outcome_unknown`）遗漏 `indeterminate: true` 且未立即失效快照缓存的问题（`apps/server/src/routes-agenthub-v3-helpers.ts`、`apps/server/src/routes-agenthub-v3.ts`、`apps/server/src/local-runner-protocol.ts`）：新增纯函数 `extractRemoteV3RunnerId` 统一解析 `/v3/remote/runners/:id`、`/v3/remote/sessions/:id` 与 `runner`/`runner_id` 查询参数，在 `desktop/stream`、`handleRemoteRunnerSystemRoute` 及通用代理回退分支前复用 `isSyntheticLocalRunnerId` 与 `syntheticRunnerUnavailableResult()` 阻断合成工作站外发（保留全部本地直连快路径与真实云端工作站路由），并将 HTTP `502` 翻译补齐 `indeterminate: true` 与 `invalidateSnapshots: true`，补充回归测试 `apps/server/test/synthetic-local-runner-boundary.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

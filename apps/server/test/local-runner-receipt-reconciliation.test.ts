@@ -181,11 +181,12 @@ describe('local-runner 4xx error preservation and receipt reconciliation', () =>
     expect(unknownOutcome.result.body).toMatchObject({
       ok: false,
       local_direct: true,
+      indeterminate: true,
       error: 'command_outcome_unknown',
       commandId: 'cmd-unknown-500',
     });
     expect(unknownOutcome.invalidateRunnerStatus).toBe(false);
-    expect(unknownOutcome.invalidateSnapshots).toBe(false);
+    expect(unknownOutcome.invalidateSnapshots).toBe(true);
   });
 
   it('serializes client_cmd_id, message, and error in listForSession while keeping status/code/result', () => {
