@@ -7,6 +7,7 @@
 ## [Unreleased]
 
 - 修复协作 Shell 变更守卫遗漏 `node`/`python`/`python3`/`ruby`/`perl` 紧贴式内联脚本参数（如 `--eval=`、`--print=`、`-e...`、`-p...`、`-c...` 与 `perl` 组合短参数）的问题（`packages/harness/src/collab-shell-stdin.ts`、`packages/harness/src/collab-shell-guard.ts`）：抽离共享 `matchInlineScriptFlag` 解析空格分隔、`=` 紧贴与短参数紧贴脚本，按 Python 参数边界在首个 `-c`、`-m`、脚本文件、`-` 或 `--` 后停止扫描其 argv，保持 `perl -i` 原地目标跟踪与 `scriptInterpreterReadsStdin` 一致性，在独立测试文件 `packages/harness/test/collab-shell-inline-flags.test.ts` 补充 `readonly` 与 `scoped_shared` 回归测试。
+- 修复本机工作站会话在后台刷新时正文消失、反复显示加载提示的问题。Runner 要求重新读取快照时，工作台保留当前消息，取得有效快照后再更新正文。
 - 修复 Windows 本机工作站在 Runner 初始化期间反复离线、会话无法加载的问题（#756）。启动时最多回收 512 个 SQLite 空闲页，余量由运行中的 Runner 分批回收。仅当进程明确报告 "daemon_starting" 时才延长等待，总计最多 30 秒，无响应仍按 8 秒处理。
 - 修复会话读写繁忙时状态探测阻塞导致工作站反复离线的问题。主循环会更新健康状态，超过 25 秒无进展时报告异常。
 - 修复本机 Hub 和 Windows 宿主将 Runner 心跳过期误报为端口冲突的问题。心跳过期时暂停绑定，保护外部进程，恢复后重新识别在线状态。
