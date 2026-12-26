@@ -225,6 +225,32 @@ describe('AgentHubInsightsCharts pure formatting & keyboard helpers', () => {
     expect(formatHeatmapDayLabel(heat[1]!, 1)).toContain('2026-12-23: 4 次调用');
   });
 
+  it('distinguishes omitted metrics from zero and qualifies partial chart summaries', () => {
+    const missing = makeSeriesPoint({ tokens: undefined, cost: undefined, errors: undefined });
+    const unknown = summarizeTrendSeries([missing], 'tokens', 'zh');
+    expect(unknown).toContain('当前指标用量未知');
+    expect(unknown).toContain('错误数量未知');
+    expect(unknown).not.toContain('无用量');
+    expect(unknown).not.toContain('无错误');
+
+    const partial = summarizeTrendSeries([makeSeriesPoint({ errors: 2, cost: 0.8 }), missing], 'cost', 'en');
+    expect(partial.match(/known data only/g)).toHaveLength(2);
+    expect(partial).toContain('2 errors total');
+
+    const callsOnly = summarizeHeatmapDays([makeDayPoint({ calls: 2, tokens: 0 })], 'zh');
+    expect(callsOnly).toContain('活跃 1 天');
+    expect(callsOnly).toContain('无可用 Token 峰值');
+    expect(callsOnly).not.toContain('暂无活跃记录');
+    const mixed = summarizeHeatmapDays([
+      makeDayPoint({ tokens: 1200, calls: 2 }),
+      makeDayPoint({ tokens: undefined, calls: undefined }),
+    ], 'en');
+    expect(mixed).toContain('1 active');
+    expect(mixed).toContain('known data only');
+    expect(mixed).toContain('1 day with unknown activity');
+    expect(summarizeHeatmapDays([makeDayPoint({ calls: 0, tokens: 0 })])).toContain('暂无活跃记录');
+  });
+
   it('computes roving index for horizontal, vertical, Home/End, and clamps at bounds', () => {
     expect(computeRovingIndex(0, 5, 'ArrowLeft')).toBe(0);
     expect(computeRovingIndex(0, 5, 'ArrowRight')).toBe(1);

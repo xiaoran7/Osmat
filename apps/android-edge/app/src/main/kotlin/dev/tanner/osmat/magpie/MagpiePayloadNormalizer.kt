@@ -255,7 +255,8 @@ internal object MagpiePayloadNormalizer {
                 }
             }
         }
-        val totals = o["totals"].objOrNull() ?: o["summary"].objOrNull() ?: o
+        val totals = o["totals"].objOrNull()?.takeIf { it.isNotEmpty() }
+            ?: o["summary"].objOrNull()?.takeIf { it.isNotEmpty() } ?: o
         val input = firstOptNum(totals, "input_tokens", "inputTokens", "input")
         val output = firstOptNum(totals, "output_tokens", "outputTokens", "output")
         val cacheRead = firstOptNum(totals, "cache_read_tokens", "cacheReadTokens", "cache_read")
