@@ -151,6 +151,8 @@ export interface FileCheckpointRecord {
   workspacePath?: string;
   filePath: string;
   existedBefore: boolean;
+  /** Absent on legacy checkpoints where deletion and writing an empty file were indistinguishable. */
+  existsAfter?: boolean;
   beforeContent: string;
   afterContent: string;
   additions: number;

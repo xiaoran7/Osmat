@@ -383,6 +383,7 @@ function buildProductionHostTools(
       sessionId: options.sessionId ?? 'codemode',
       filePath,
       existedBefore,
+      existsAfter: true,
       beforeContent,
       afterContent,
       additions: diff.additions,

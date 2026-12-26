@@ -6,6 +6,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { analyzeTaskPrompt, dispatchWorkspaceOrCodemodeTool, routeTaskAndModel } from '@osmat/harness';
+import { DEFAULT_DIY_PROFILE, getBuiltinModelCatalog } from '@osmat/plugins';
 import type { FileCheckpointRecord } from '@osmat/protocol';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 import { tryLoadNodeSqlite } from '../src/product-sqlite.js';
@@ -41,6 +43,136 @@ afterEach(async () => {
 });
 
 describe('Checkpoint rollback metadata lookup & missing/corrupt blob safety', () => {
+  it('returns 409 without reverting or deleting a file changed after its checkpoint', async () => {
+    const workspaceDir = makeTempDir('osmat-rb-conflict-');
+    const srv = createOsmatServer({ port: 0, workspaceDir, dataDir: makeTempDir('osmat-rb-data-'), skipAdbProbe: true });
+    activeServers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+    for (const existedBefore of [false, true]) {
+      const filePath = existedBefore ? 'edited.txt' : 'created.txt';
+      const disk = join(workspaceDir, filePath);
+      srv.productStore.addCheckpoint({
+        checkpointId: filePath, sessionId: 'session', filePath, existedBefore,
+        beforeContent: existedBefore ? 'original\n' : '', afterContent: 'agent\n',
+        additions: 1, deletions: 0, diffPatch: '', createdAt: new Date().toISOString(), rolledBack: false,
+      });
+      const rollback = () => fetch(url + '/v1/checkpoints/' + filePath + '/rollback', { method: 'POST' });
+      writeFileSync(disk, 'manual\r\n');
+      const conflict = await rollback();
+      expect(conflict.status).toBe(409);
+      expect(await conflict.json()).toMatchObject({ error: 'rollback_failed', message: expect.stringContaining('changed') });
+      expect(readFileSync(disk, 'utf8')).toBe('manual\r\n');
+      expect(srv.productStore.getCheckpointMeta(filePath)?.rolledBack).toBe(false);
+
+      rmSync(disk);
+      expect((await rollback()).status).toBe(409);
+      expect(existsSync(disk)).toBe(false);
+
+      writeFileSync(disk, 'agent\r\n');
+      expect((await rollback()).status).toBe(200);
+      expect(srv.productStore.getCheckpointMeta(filePath)?.rolledBack).toBe(true);
+      if (existedBefore) expect(readFileSync(disk, 'utf8')).toBe('original\r\n');
+      else expect(existsSync(disk)).toBe(false);
+    }
+  });
+
+  it('checks rollback inside the same file lock as a queued workspace write', async () => {
+    const workspaceRoot = makeTempDir('osmat-rb-race-');
+    const ws = new NodeWorkspaceOperations(workspaceRoot);
+    const store = new ProductStore({ workspaceRoot });
+    try {
+      const path = 'race.txt';
+      writeFileSync(join(workspaceRoot, path), 'agent');
+      store.addCheckpoint({
+        checkpointId: 'race', sessionId: 'session', filePath: path, existedBefore: true,
+        beforeContent: 'original', afterContent: 'agent', additions: 1, deletions: 1,
+        diffPatch: '', createdAt: new Date().toISOString(), rolledBack: false,
+      });
+      const [write, rollback] = await Promise.all([
+        ws.writeFile({ path, content: 'later' }),
+        store.rollbackCheckpoint('race', ws),
+      ]);
+      expect(write.ok).toBe(true);
+      expect(rollback.ok).toBe(false);
+      expect(readFileSync(join(workspaceRoot, path), 'utf8')).toBe('later');
+    } finally { store.close(); }
+  });
+
+  it('distinguishes deletion from writing an empty file across restarts', async () => {
+    const dataDir = makeTempDir('osmat-rb-empty-data-');
+    const workspaceRoot = makeTempDir('osmat-rb-empty-ws-');
+    const workspace = new NodeWorkspaceOperations(workspaceRoot);
+    const decision = routeTaskAndModel(getBuiltinModelCatalog()[0]!, analyzeTaskPrompt('Update files'), DEFAULT_DIY_PROFILE, 'pi-sovereign');
+    const store = new ProductStore({ dataDir, workspaceRoot });
+    try {
+      for (const name of ['write_file', 'delete_file']) {
+        const path = name + '.txt';
+        writeFileSync(join(workspaceRoot, path), 'old');
+        const result = await dispatchWorkspaceOrCodemodeTool({
+          call: { id: name, name, input: { path, content: '' }, inputJson: '{}' },
+          workspace, decision, readTokensByPath: new Map(), nextCheckpointId: () => name,
+        });
+        expect(result.checkpoint).toBeDefined();
+        store.addCheckpoint(result.checkpoint!);
+      }
+      await store.flush();
+    } finally { store.close(); }
+
+    const reopened = new ProductStore({ dataDir, workspaceRoot });
+    try {
+      for (const name of ['write_file', 'delete_file']) {
+        const disk = join(workspaceRoot, name + '.txt');
+        const expected = name === 'write_file';
+        if (expected) rmSync(disk);
+        else writeFileSync(disk, '');
+        expect((await reopened.rollbackCheckpoint(name, workspace)).ok).toBe(false);
+        expect(existsSync(disk)).toBe(!expected);
+
+        if (expected) writeFileSync(disk, '');
+        else rmSync(disk);
+        expect((await reopened.rollbackCheckpoint(name, workspace)).ok).toBe(true);
+        expect(readFileSync(disk, 'utf8')).toBe('old');
+      }
+    } finally { reopened.close(); }
+  });
+
+  it('migrates v8 checkpoints and only accepts missing or empty files for ambiguous legacy deletions', async () => {
+    const sqlite = tryLoadNodeSqlite();
+    if (!sqlite) return;
+    const dataDir = makeTempDir('osmat-rb-v8-');
+    const workspaceRoot = makeTempDir('osmat-rb-legacy-');
+    const ws = new NodeWorkspaceOperations(workspaceRoot);
+    const store = new ProductStore({ dataDir, workspaceRoot });
+    try {
+      for (const filePath of ['empty.txt', 'missing.txt']) {
+        store.addCheckpoint({
+          checkpointId: filePath, sessionId: 'session', filePath, existedBefore: true,
+          beforeContent: 'old', afterContent: '', additions: 0, deletions: 1,
+          diffPatch: '', createdAt: new Date().toISOString(), rolledBack: false,
+        });
+      }
+      await store.flush();
+    } finally { store.close(); }
+    const db = new sqlite.DatabaseSync(join(dataDir, 'osmat-product.db'));
+    try {
+      db.exec('ALTER TABLE checkpoints DROP COLUMN exists_after; PRAGMA user_version = 8;');
+    } finally { db.close(); }
+
+    const reopened = new ProductStore({ dataDir, workspaceRoot });
+    try {
+      const path = join(workspaceRoot, 'empty.txt');
+      expect(reopened.getCheckpoint('empty.txt')?.existsAfter).toBeUndefined();
+      writeFileSync(path, 'later');
+      expect((await reopened.rollbackCheckpoint('empty.txt', ws)).ok).toBe(false);
+      expect(readFileSync(path, 'utf8')).toBe('later');
+      writeFileSync(path, '');
+      expect((await reopened.rollbackCheckpoint('empty.txt', ws)).ok).toBe(true);
+      expect(readFileSync(path, 'utf8')).toBe('old');
+      expect((await reopened.rollbackCheckpoint('missing.txt', ws)).ok).toBe(true);
+      expect(readFileSync(join(workspaceRoot, 'missing.txt'), 'utf8')).toBe('old');
+    } finally { reopened.close(); }
+  });
+
   it('returns HTTP 409 rollback_failed on corrupt compressed SQLite blobs, missing blob rows, and preserves valid/truncated/auth edge cases', async () => {
     const sqliteMod = tryLoadNodeSqlite();
     if (!sqliteMod) return;

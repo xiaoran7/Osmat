@@ -301,6 +301,7 @@ function createCheckpoint(params: {
   nextCheckpointId?: () => string;
   filePath: string;
   existedBefore: boolean;
+  existsAfter?: boolean;
   beforeContent: string;
   afterContent: string;
   overrideUnified?: { additions: number; deletions: number; patch: string };
@@ -312,6 +313,7 @@ function createCheckpoint(params: {
     sessionId: params.sessionId,
     filePath: params.filePath,
     existedBefore: params.existedBefore,
+    existsAfter: params.existsAfter ?? true,
     beforeContent: params.beforeContent,
     afterContent: params.afterContent,
     additions: unified.additions,
@@ -598,6 +600,7 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
           nextCheckpointId,
           filePath: normPath,
           existedBefore: true,
+          existsAfter: false,
           beforeContent: res.beforeContent,
           afterContent: '',
           hostHandlers,
