@@ -1,4 +1,6 @@
 import type {
+  AutoApproveCategory,
+  AutoApproveSettings,
   HarnessDecision,
   PermissionPolicy,
   ToolApprovalRequest,
@@ -8,6 +10,7 @@ import type {
 /**
  * Pure isomorphic permission-policy and tool-approval evaluation for `runAdaptiveAgentLoop`.
  * Fail-closed in `strict` mode: only explicit read-only tools and read-only actions are exempt.
+ * Supports optional user-configured `autoApprove` category tightening without loosening strict or high-risk gates.
  * Zero `node:*` or DOM imports.
  * Author: Tanner
  */
@@ -65,6 +68,48 @@ const HIGH_RISK_STRICT_TOOLS = new Set([
   'phone_screen_act',
   'phone_screen_launch',
 ]);
+
+const READ_ONLY_FILE_TOOLS = new Set([
+  'read_file',
+  'list_files',
+  'glob_files',
+  'grep_search',
+  'code_outline',
+  'symbol_search',
+  'skill_view',
+]);
+
+const WORKSPACE_EDIT_TOOLS = new Set([
+  'write_file',
+  'edit_file',
+]);
+
+const WEB_ACCESS_TOOLS = new Set([
+  'web_fetch',
+  'web_search',
+]);
+
+const MCP_TOOL_NAME_RE = /^(?:mcp[_:-]|.*_mcp$)/i;
+
+export function classifyToolApprovalCategory(
+  call: WireToolCall,
+  extraToolAliases?: ReadonlyMap<string, string>,
+): AutoApproveCategory | null {
+  const canonicalName = resolveCanonicalToolName(call.name, extraToolAliases);
+  if (READ_ONLY_FILE_TOOLS.has(canonicalName)) return 'readOnlyFiles';
+  if (WORKSPACE_EDIT_TOOLS.has(canonicalName)) return 'workspaceEdits';
+  if (WEB_ACCESS_TOOLS.has(canonicalName)) return 'webAccess';
+  if (canonicalName === 'magpie_mcp' || canonicalName === 'local_mcp' || MCP_TOOL_NAME_RE.test(canonicalName)) {
+    return 'mcpTools';
+  }
+  if (canonicalName === 'exec_shell' || canonicalName === 'termux_exec' || canonicalName === 'codemode') {
+    return 'safeShellCommands';
+  }
+  if (canonicalName === 'bg_process' && readTrimmedString(call.input.action) === 'start') {
+    return 'safeShellCommands';
+  }
+  return null;
+}
 
 export function resolvePermissionPolicy(
   explicitPolicy: PermissionPolicy | undefined,
@@ -166,6 +211,8 @@ function describeStrictApprovalTarget(
   }
   if (typeof input.path === 'string' && input.path.length > 0) return input.path;
   if (cmd) return cmd.slice(0, 120);
+  if (typeof input.url === 'string' && input.url.trim()) return input.url.trim().slice(0, 120);
+  if (typeof input.query === 'string' && input.query.trim()) return input.query.trim().slice(0, 120);
   if (action) return action;
   return exposedName;
 }
@@ -174,9 +221,10 @@ export function evaluateToolApprovalRequirement(params: {
   call: WireToolCall;
   policy: PermissionPolicy;
   sessionAllowedTools: Set<string>;
+  autoApprove?: AutoApproveSettings;
   extraToolAliases?: ReadonlyMap<string, string>;
 }): Omit<ToolApprovalRequest, 'toolCallId' | 'toolName' | 'input'> | null {
-  const { call, policy, sessionAllowedTools, extraToolAliases } = params;
+  const { call, policy, sessionAllowedTools, autoApprove, extraToolAliases } = params;
   const canonicalName = resolveCanonicalToolName(call.name, extraToolAliases);
   const action = readTrimmedString(call.input.action);
   const cmd = extractShellCommand(canonicalName, action, call.input);
@@ -228,15 +276,14 @@ export function evaluateToolApprovalRequirement(params: {
   }
 
   if (policy === 'strict') {
-    if (isStrictReadonlyCall(canonicalName, action, call.input)) {
-      return null;
+    if (!isStrictReadonlyCall(canonicalName, action, call.input)) {
+      const target = describeStrictApprovalTarget(canonicalName, call.name, action, cmd, call.input);
+      return {
+        code: 'STRICT_MODE_APPROVAL',
+        risk: HIGH_RISK_STRICT_TOOLS.has(canonicalName) ? 'high' : 'medium',
+        reason: `Strict mode requires confirmation before ${canonicalName}: ${target}`,
+      };
     }
-    const target = describeStrictApprovalTarget(canonicalName, call.name, action, cmd, call.input);
-    return {
-      code: 'STRICT_MODE_APPROVAL',
-      risk: HIGH_RISK_STRICT_TOOLS.has(canonicalName) ? 'high' : 'medium',
-      reason: `Strict mode requires confirmation before ${canonicalName}: ${target}`,
-    };
   }
 
   if (policy === 'auto') {
@@ -259,6 +306,18 @@ export function evaluateToolApprovalRequirement(params: {
         code: 'HIGH_RISK_SHELL_APPROVAL',
         risk: 'high',
         reason: `Confirm high-risk command: ${cmd.slice(0, 140)}`,
+      };
+    }
+  }
+
+  if (policy !== 'full' && autoApprove) {
+    const category = classifyToolApprovalCategory(call, extraToolAliases);
+    if (category && !autoApprove[category]) {
+      const target = describeStrictApprovalTarget(canonicalName, call.name, action, cmd, call.input);
+      return {
+        code: 'CATEGORY_APPROVAL_REQUIRED',
+        risk: category === 'mcpTools' || canonicalName === 'exec_shell' ? 'high' : 'medium',
+        reason: `Auto-approve for ${category} is off; confirm ${canonicalName}: ${target}`,
       };
     }
   }

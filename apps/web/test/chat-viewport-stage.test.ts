@@ -280,7 +280,7 @@ describe('@osmat/web Chat Viewport Stage & Scroll Pacing', () => {
     const bgTasksBlock: MockNode = { tag: 'div', classes: ['remote-bg-tasks-block'] };
 
     // Positive: disclosure controls, tool activity tabs, and branch pagers (including nested child spans/SVGs) pause follow.
-    expect(DETAIL_CLICK_SELECTOR).toBe('summary, button[aria-expanded], .ah-activity-unified [role="tab"], .msg-branch-pager button');
+    expect(DETAIL_CLICK_SELECTOR).toBe('summary, button[aria-expanded], .ah-activity-unified [role="tab"], .msg-branch-pager button, .ah-activity-progressive-btn, .ah-diff-more-row button');
     expect(shouldPauseFollowForClick(makeEl({ tag: 'summary' }))).toBe(true);
     expect(shouldPauseFollowForClick(makeEl({
       tag: 'span',
