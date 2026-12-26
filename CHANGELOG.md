@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 `deploy/platform-web.Dockerfile` 默认绑定回环地址（`WEB_HOST=127.0.0.1`）导致标准 Docker 桥接网络端口映射不可达及 `ENVSUBST_FILTER` 变量名未被官方 `nginx:1.29-alpine` 入口脚本识别的问题：改为 `ENV NGINX_ENVSUBST_FILTER=^(GATEWAY_|WEB_)` 与 `ENV WEB_HOST=0.0.0.0`（保留 `127.0.0.1` 回环健康检查与运行时 `-e WEB_HOST=...` 覆盖能力），并新增契约测试 `apps/web/test/platform-web-dockerfile-contract.test.ts`。
 - 修复欢迎页首条消息在 `createProductSession` 请求在途期间切换至已有会话后，新建会话返回无条件抢占焦点并中止目标会话历史加载的问题（`apps/web/src/state/productRunActions.ts`）：保留新会话加入会话列表并在后台继续运行，仅在 `activeSessionIdRef.current === initialSid` 时调用 `setActiveSessionId(sid)`，并将 `setActivePageState('chat')` 收窄至 `!targetSessionId && activeSessionIdRef.current === sid`，补充回归测试 `apps/web/test/create-session-focus-guard.test.ts`。
 - 修复 `mergeHistoryWithLiveEvents`（`apps/web/src/state/agentHubHistory.ts`）将非唯一哨兵游标 `cursor === 0` 写入 `preservedCursors` 导致误剔除本地直连/迁移会话中所有 `cursor === 0` 实时事件、放行陈旧 HTTP 快照覆盖新回复的问题：仅将严格正游标（`cursor > 0`）写入 `preservedCursors`，对非正游标尾部事件按对象引用精确匹配（保留精确引用不误拒、同时保留其他未持久化 `cursor === 0` 实时内容供 `missingStreamContent` 校验），补充回归测试 `apps/web/test/preserved-cursors-zero-guard.test.ts`。
 - 重构 Windows 驱动 `osmat-win-driver` 的 UIA 有界广度优先遍历：新增包内私有模块 `apps/desktop-win/crates/win-driver/src/uia_walk.rs` 导出 `walk_safe_uia_tree`（封装 `with_thread_uia`、`UiaPidGate` 根节点及子节点失败闭合校验、`UIA_E_ELEMENTNOTAVAILABLE` 失效兄弟跳过、1 起始 `@eN` 编号与 `cap` 队列上限），并将 `actuation.rs` 的 `find_safe_uia_element` 与 `uia_and_capture.rs` 的 `inspect_window_uia` 统一委托至共享遍历器，保持两处 `max_nodes` 归一化、密码字段脱敏/阻断及公开接口不变，补充遍历控制流单元测试。
