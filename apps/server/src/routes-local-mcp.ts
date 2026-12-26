@@ -148,7 +148,13 @@ export async function handleLocalMcpRoute(
       }
       if (!res.writableEnded && !res.destroyed) {
         if (!result.ok) {
-          sendJson(res, result.status, { ok: false, error: result.error, message: result.message });
+          sendJson(res, result.status, {
+            ok: false,
+            error: result.error,
+            message: result.message,
+            ...(result.messageZh ? { messageZh: result.messageZh } : {}),
+            ...(result.path ? { path: result.path } : {}),
+          });
         } else {
           sendJson(res, 200, result);
         }

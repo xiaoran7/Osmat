@@ -663,7 +663,7 @@ export async function trustWorkspaceLocalMcpConfig(
   options: LocalMcpManagementOptions = {},
 ): Promise<
   | ({ ok: true; approved: boolean; sha256: string | null } & LocalMcpStatusSnapshot)
-  | { ok: false; error: string; message: string; status: number }
+  | { ok: false; error: string; message: string; messageZh?: string; path?: string; status: number }
 > {
   const wsRoot = options.workspaceRoot?.trim();
   if (!wsRoot) {
@@ -671,10 +671,22 @@ export async function trustWorkspaceLocalMcpConfig(
       ok: false,
       error: 'workspace_unavailable',
       message: 'No active workspace directory is available.',
+      messageZh: '当前没有可用的工作区目录。',
       status: 400,
     };
   }
   if (approved) {
+    const safe = resolveSafeWorkspaceMcpConfigPath(wsRoot);
+    if (!safe.ok) {
+      return {
+        ok: false,
+        error: safe.error,
+        message: safe.message,
+        messageZh: safe.messageZh,
+        ...(safe.path ? { path: safe.path } : {}),
+        status: safe.error === 'workspace_symlink_escape' ? 403 : 400,
+      };
+    }
     const res = approveProjectMcpConfig(wsRoot, options.osmatHomeDir);
     if (!res.ok) {
       return {
@@ -683,9 +695,11 @@ export async function trustWorkspaceLocalMcpConfig(
         message:
           res.error === 'project_mcp_config_missing'
             ? 'Workspace .Osmat/mcp.json does not exist.'
-            : res.error === 'workspace_symlink_escape'
-              ? 'Workspace .Osmat or .Osmat/mcp.json cannot be a symbolic link.'
-              : 'Workspace directory is unavailable.',
+            : 'Workspace directory is unavailable.',
+        messageZh:
+          res.error === 'project_mcp_config_missing'
+            ? '工作区 .Osmat/mcp.json 不存在。'
+            : '工作区目录不可用。',
         status: res.error === 'project_mcp_config_missing' ? 404 : res.error === 'workspace_symlink_escape' ? 403 : 400,
       };
     }

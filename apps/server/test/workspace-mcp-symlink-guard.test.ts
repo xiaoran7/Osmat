@@ -231,6 +231,13 @@ describe('workspace MCP symlink containment guard', () => {
         if (!trustRes.ok) {
           expect(trustRes.error).toBe('workspace_symlink_escape');
           expect(trustRes.status).toBe(403);
+          expect(trustRes.message).toContain('regular directory/file');
+          expect(trustRes.messageZh).toContain('真实目录与常规文件');
+          if (!guard.ok) {
+            expect(trustRes.message).toBe(guard.message);
+            expect(trustRes.messageZh).toBe(guard.messageZh);
+            expect(trustRes.path).toBe(guard.path);
+          }
         }
       }
 
@@ -303,6 +310,18 @@ describe('workspace MCP symlink containment guard', () => {
       expect(putCfgJson.error).toBe('workspace_symlink_escape');
       expect(putCfgJson.messageZh).toContain('符号链接');
       expect(readFileSync(globalPath, 'utf8')).toBe(originalGlobal);
+
+      const trustHttp = await fetch(`${baseUrl}/v1/mcp/local/trust`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ approved: true }),
+      });
+      expect(trustHttp.status).toBe(403);
+      const trustHttpJson = (await trustHttp.json()) as { ok: boolean; error: string; message?: string; messageZh?: string };
+      expect(trustHttpJson.ok).toBe(false);
+      expect(trustHttpJson.error).toBe('workspace_symlink_escape');
+      expect(trustHttpJson.message).toContain('regular directory/file');
+      expect(trustHttpJson.messageZh).toContain('真实目录与常规文件');
 
       const discovered = discoverLocalMcpConfigs({
         osmatHomeDir: dataDir,
