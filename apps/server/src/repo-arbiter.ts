@@ -7,7 +7,7 @@
  * Author: Tanner
  */
 import { randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   ArbiterWriteCheckResult,
@@ -27,7 +27,7 @@ import {
   normalizeCollabGlob,
   normalizeCollabRelPath,
 } from '@osmat/harness';
-import { tryLoadNodeSqlite, type SqliteDatabaseLike } from './product-sqlite-schema.js';
+import { openSqliteWithCorruptRecovery, tryLoadNodeSqlite, type SqliteDatabaseLike } from './product-sqlite-schema.js';
 import {
   defaultIsPidAlive,
   ensureCollabSchema,
@@ -119,12 +119,21 @@ export class RepoArbiter {
     } else {
       this.dbPath = ':memory:';
     }
-    this.db = new sqlite.DatabaseSync(this.dbPath);
-    if (this.dbPath !== ':memory:') {
-      try { chmodSync(this.dbPath, 0o600); } catch { /* Windows */ }
-    }
-    ensureCollabSchema(this.db);
-    this.pruneExpired();
+    this.db = openSqliteWithCorruptRecovery({
+      sqlite,
+      dbPath: this.dbPath,
+      label: 'RepoArbiter',
+      init: (db) => {
+        ensureCollabSchema(db);
+        pruneCollabLiveness(db, {
+          nowIso: new Date().toISOString(),
+          ownerPid: this.ownerPid,
+          ownerInstanceId: this.ownerInstanceId,
+          isPidAlive: this.isPidAlive,
+          isRunActive: this.isRunActive,
+        });
+      },
+    });
   }
 
   close(): void {

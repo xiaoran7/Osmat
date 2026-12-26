@@ -192,6 +192,7 @@ export class PooledStdioConnection {
   readonly serverName: string;
   readonly child: ChildProcess;
   private stderrTail = '';
+  private readonly stderrDecoder = new StringDecoder('utf8');
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -222,8 +223,13 @@ export class PooledStdioConnection {
       }
     });
 
-    this.child.stderr?.on('data', (chunk: Buffer) => {
-      this.stderrTail = `${this.stderrTail}${chunk.toString('utf8')}`.slice(-2000);
+    this.child.stderr?.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : this.stderrDecoder.write(chunk);
+      if (text) this.stderrTail = `${this.stderrTail}${text}`.slice(-2000);
+    });
+    this.child.stderr?.on('end', () => {
+      const tail = this.stderrDecoder.end();
+      if (tail) this.stderrTail = `${this.stderrTail}${tail}`.slice(-2000);
     });
     this.child.stdin?.on('error', (err) => {
       this.failAndEvict(`MCP stdio stdin error for "${this.serverName}": ${err.message}`);

@@ -26,6 +26,7 @@ import {
   mergeAnthropicAssistantBlocks,
   modelSupportsImageInput,
   requiresOpenAiReasoningContentOnToolTurn,
+  resolveModelListUrl,
   resolveWireUserText,
   supportsAnthropicExtendedThinking,
   supportsOpenAiReasoningContentField,
@@ -33,6 +34,7 @@ import {
 } from './wire-protocol-helpers.js';
 import {
   describeFetchError,
+  type FetchErrorInfo,
   OSMAT_FRESH_SOCKET_SYMBOL,
   parseRetryAfterMs,
   redactSecretInErrorText,
@@ -84,15 +86,7 @@ export function resolveWireEndpointUrl(endpointBase: string, protocol: WireProto
   }
 }
 
-/** Takes the URL as configured: a bare `/openai` base serves `/models`, while `/openai/v1` keeps its version. */
-export function resolveModelListUrl(endpointBase: string): string {
-  const base = endpointBase
-    .trim()
-    .replace(/[?#].*$/, '')
-    .replace(/\/+$/, '')
-    .replace(/\/v1\/(?:models|chat\/completions|responses|messages)$/i, '/v1');
-  return /[^/]\/openai$/i.test(base) ? `${base}/models` : `${base.replace(/\/v1$/i, '')}/v1/models`;
-}
+export { resolveModelListUrl };
 
 export function buildWireRequestHeaders(params: {
   apiKey: string;
@@ -583,17 +577,18 @@ function waitAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
   });
 }
 
-function isTransientWireNetworkError(err: unknown): boolean {
-  const info = describeFetchError(err);
-  const code = (info.code || '').toUpperCase();
-  if (
-    code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'EPIPE' ||
-    code === 'ECONNABORTED' || code === 'EAI_AGAIN' || code === 'ENETUNREACH' ||
-    code === 'EHOSTUNREACH' || code === 'UND_ERR_SOCKET' || code === 'UND_ERR_CONNECT_TIMEOUT'
-  ) {
-    return true;
-  }
-  return /socket|econnreset|etimedout|other side closed/i.test(info.detail);
+const TRANSIENT_WIRE_NET_CODES = new Set([
+  'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ECONNABORTED', 'EAI_AGAIN',
+  'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'ERR_STREAM_PREMATURE_CLOSE',
+  'Z_BUF_ERROR', 'FETCH_TIMEOUT',
+]);
+
+function isTransientWireNetworkError(info: FetchErrorInfo): boolean {
+  if (!info.retryable && !info.timedOut) return false;
+  if (info.timedOut) return true;
+  return TRANSIENT_WIRE_NET_CODES.has((info.code || '').toUpperCase()) ||
+    /socket|econnreset|etimedout|other side closed|premature close/i.test(info.detail);
 }
 
 export async function streamWireModelTurn(request: WireTurnRequest): Promise<WireTurnResult> {
@@ -766,13 +761,14 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
         usage: outcome.usage,
       };
     } catch (err) {
-      if (!request.signal?.aborted && attempt < WIRE_MAX_RETRIES && firstDeltaMs === undefined && isTransientWireNetworkError(err)) {
+      const info = describeFetchError(err, undefined, request.apiKey);
+      const transient = isTransientWireNetworkError(info);
+      if (!request.signal?.aborted && attempt < WIRE_MAX_RETRIES && firstDeltaMs === undefined && transient) {
         const base = WIRE_RETRY_DELAYS_MS[attempt] ?? 1500;
         const jittered = Math.round(base * (0.5 + Math.random() * 0.5));
         const waited = await waitAbortable(jittered, request.signal);
         if (waited) continue;
       }
-      const info = describeFetchError(err, undefined, request.apiKey);
       const safeDetail = redactSecretInErrorText(info.detail, request.apiKey);
       const errorMessage = request.signal?.aborted
         ? `Wire request aborted: ${safeDetail}`
@@ -786,7 +782,7 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
         firstDeltaMs ?? 0,
       );
       const interrupted = !request.signal?.aborted && firstDeltaMs !== undefined &&
-        (isTransientWireNetworkError(err) || /idle timeout|terminated/i.test(info.detail));
+        (transient || /idle timeout|terminated/i.test(info.detail));
       return interrupted ? { ...failed, streamInterrupted: true } : failed;
     }
   }

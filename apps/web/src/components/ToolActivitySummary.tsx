@@ -113,12 +113,13 @@ interface ActivityProps<T extends ActivityItem> {
 }
 
 export function ToolActivityGroup<T extends ActivityItem>({
-  thoughts, isThinkingLive, defaultExpanded, describe, blockId, findQuery = '', revealToken, revealThinking = false, revealToolItemId, ...props
+  thoughts, isThinkingLive, defaultExpanded, describe, anchorId, blockId, findQuery = '', revealToken, revealThinking = false, revealToolItemId, ...props
 }: ActivityProps<T> & {
   thoughts: readonly string[];
   isThinkingLive?: boolean;
   defaultExpanded: boolean;
   describe: (item: T) => { name: string; detail?: string };
+  anchorId?: string;
   blockId?: string;
   findQuery?: string;
   revealToken?: number;
@@ -138,6 +139,7 @@ export function ToolActivityGroup<T extends ActivityItem>({
 
   const thinking = thoughts.length ? (
     <AgentHubThinkingAccordion text={thoughts.join('\n\n---\n\n')} segmentCount={thoughts.length}
+      anchorId={!tools.length && anchorId ? `thinking:${anchorId}` : undefined}
       isLive={isThinkingLive} isEn={isEn} defaultOpen={readingThought}
       findQuery={findQuery} revealToken={revealThinking ? revealToken : undefined}
       onOpenChange={open => {

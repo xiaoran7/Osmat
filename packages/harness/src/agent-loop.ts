@@ -31,10 +31,12 @@ import { resolvePermissionPolicy } from './agent-loop-approval.js';
 import {
   ABORTED_LOOP_MESSAGE,
   buildEarlyAbortedLoopResult,
+  buildToolExchangeRecords,
+  formatWirePromptContent,
   mergeLoopHostHandlers,
+  normalizeSteerMessagesForWire,
   rehydratePriorReadState,
   resolveEffectiveLeafId,
-  resolveUserTextForWire,
   seedPriorMessages,
 } from './agent-loop-helpers.js';
 import {
@@ -48,6 +50,7 @@ import {
   executeProgressiveToolSearch,
   gateAndActivateToolCall,
   initializeLoopToolSurface,
+  settleAbortedToolCall,
 } from './agent-loop-tool-surface.js';
 import {
   consumePrefetchedToolEntry,
@@ -195,10 +198,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     content: `Activated ${decision.resolvedMode} with ${activeTools.length} tools (prefix=${activePrompt.stablePrefixHash}).`,
   });
 
-  const basePromptContent = resolveUserTextForWire(prompt, hasUserImages, allowImages);
-  const wirePromptContent = options.coordinationContext?.trim()
-    ? `${basePromptContent}\n\n${options.coordinationContext.trim()}`
-    : basePromptContent;
+  const wirePromptContent = formatWirePromptContent(prompt, hasUserImages, allowImages, options.coordinationContext);
   const messages: WireConversationMessage[] = [
     ...seedPriorMessages(options.priorEntries, options.activeLeafId, allowImages),
     { role: 'user', content: wirePromptContent, ...(validUserImages ? { images: validUserImages } : {}) },
@@ -261,26 +261,18 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     diffStat?: { additions: number; deletions: number; patch?: string },
     toolImages?: WireImageAttachment[],
   ): void => {
-    appendEntry({ kind: 'tool_call', title: `Tool Call (${call.name})`, toolCallId: call.id, toolName: call.name, toolInput: call.input, toolStatus: status });
-    appendEntry({
-      kind: 'tool_result',
-      title: `Tool Result (${call.name})`,
-      toolCallId: call.id,
-      toolName: call.name,
-      toolStatus: status,
-      isError,
-      content,
-      ...(diffStat ? { diffStat } : {}),
-      ...(toolImages && toolImages.length > 0 ? { images: toolImages } : {}),
-    });
-    messages.push({
-      role: 'tool_result',
-      toolCallId: call.id,
-      toolName: call.name,
+    const { callEntry, resultEntry, wireMessage } = buildToolExchangeRecords({
+      call,
+      status,
       content,
       isError,
-      ...(allowImages && toolImages && toolImages.length > 0 ? { images: toolImages } : {}),
+      allowImages,
+      diffStat,
+      toolImages,
     });
+    appendEntry(callEntry);
+    appendEntry(resultEntry);
+    messages.push(wireMessage);
   };
 
   const emitToolEnd = (
@@ -307,16 +299,13 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   };
 
   const injectSteerMessages = (turn: number, cleaned: WireUserMessage[]): void => {
-    const appliedTexts: string[] = [];
-    for (const message of cleaned) {
-      const hasImages = Boolean(message.images?.length);
-      const content = resolveUserTextForWire(message.content, hasImages, allowImages);
-      const attachment = allowImages && hasImages ? { images: message.images } : {};
-      appendEntry({ kind: 'user', title: 'Live Steer Instruction', content, ...attachment });
-      messages.push({ role: 'user', content, ...attachment });
-      appliedTexts.push(content);
+    const normalized = normalizeSteerMessagesForWire(cleaned, allowImages);
+    for (const item of normalized) {
+      const attachment = item.images ? { images: item.images } : {};
+      appendEntry({ kind: 'user', title: 'Live Steer Instruction', content: item.content, ...attachment });
+      messages.push({ role: 'user', content: item.content, ...attachment });
     }
-    onLoopEvent?.({ type: 'steer_applied', sessionId, turn, messages: appliedTexts });
+    onLoopEvent?.({ type: 'steer_applied', sessionId, turn, messages: normalized.map((item) => item.content) });
   };
 
   const drainCleanSteers = () => (hostHandlers.drainSteerMessages?.() ?? []).filter(message => Boolean(message.content.trim()) || (allowImages && Boolean(message.images?.length)));
@@ -609,7 +598,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       const call = turnRes.toolCalls[callIdx]!;
 
       const prefetch = {
-        callIdx, toolCalls: turnRes.toolCalls, toolSchemaMap, deferredToolPool, decision, permissionPolicy, sessionAllowedTools,
+        callIdx, toolCalls: turnRes.toolCalls, toolSchemaMap, deferredToolPool, decision, permissionPolicy,
+        autoApprove: options.autoApprove, sessionAllowedTools,
         lastCallName, lastCallSig, lastCallInput, consecutiveRepeats, signal: batchAbort.signal,
       };
       planConcurrentReadonlyPrefetch({
@@ -677,7 +667,13 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
           recordModified, recordGuard, checkpoints, appendEntry,
         });
         pauseForApproval = sub.pauseForApproval;
-        if (signal?.aborted) break;
+        if (signal?.aborted) {
+          settleAbortedToolCall({
+            call, content: sub.outcome.content, diffStat: sub.outcome.diffStat,
+            emitToolExchange, emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
+          });
+          break;
+        }
         const st = pauseForApproval ? 'blocked' : sub.outcome.ok ? 'completed' : 'failed';
         emitToolExchange(call, st, sub.outcome.content, !sub.outcome.ok, sub.outcome.diffStat);
         emitToolEnd(turn, call, st, !sub.outcome.ok, sub.outcome.content, toolStartMs);

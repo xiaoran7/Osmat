@@ -134,20 +134,61 @@ export function normalizeQuotaCard(raw: unknown, idx: number): MagpieQuotaCard {
   };
 }
 
+const EXCLUSIVE_CACHE_RE = /(?:^|[\s/_:.-])(?:anthropic|claude)(?:$|[\s/_:.-])|^claude-/i;
+const INCLUSIVE_CACHE_RE =
+  /(?:^|[\s/_:.-])(?:openai|gemini|google|codex|chatgpt|deepseek|qwen|mistral|xai|grok|groq|moonshot|kimi|glm|zhipu|minimax|doubao)(?:$|[\s/_:.-])|^(?:gpt-|o[134](?:-|$)|gemini-|codex)/i;
+
+export function resolveCacheAccountingMode(
+  raw: Record<string, unknown>,
+  contextHint?: string,
+): 'exclusive' | 'inclusive' | 'unknown' {
+  if (raw.separate_cache === true || raw.separateCache === true) return 'exclusive';
+  if (raw.separate_cache === false || raw.separateCache === false) return 'inclusive';
+  const explicitMode = nonEmptyStr(raw.cache_accounting ?? raw.cacheAccounting).toLowerCase();
+  if (explicitMode === 'exclusive' || explicitMode === 'separate') return 'exclusive';
+  if (explicitMode === 'inclusive') return 'inclusive';
+
+  const hints = [
+    raw.provider,
+    raw.providerName,
+    raw.resolved_provider,
+    raw.vendor,
+    raw.model,
+    raw.model_name,
+    raw.served,
+    raw.req,
+    raw.resolved_model,
+    contextHint,
+    raw.id,
+    raw.key,
+  ];
+  for (const h of hints) {
+    const s = nonEmptyStr(h);
+    if (!s) continue;
+    if (EXCLUSIVE_CACHE_RE.test(s)) return 'exclusive';
+    if (INCLUSIVE_CACHE_RE.test(s)) return 'inclusive';
+  }
+  return 'unknown';
+}
+
 export function resolveUsageTotalTokens(
   raw: Record<string, unknown>,
   input: number,
   output: number,
   cacheRead: number,
   cacheWrite = 0,
+  contextHint?: string,
 ): number {
   const explicit = asOptNum(raw.total_tokens ?? raw.totalTokens ?? raw.tokens);
   if (explicit !== undefined) return explicit;
-  if (raw.separate_cache !== true && raw.separateCache !== true &&
-      (raw.separate_cache === false || raw.separateCache === false)) {
+  const mode = resolveCacheAccountingMode(raw, contextHint);
+  if (mode === 'exclusive') {
+    return input + output + cacheRead + cacheWrite;
+  }
+  if (mode === 'inclusive') {
     return Math.max(input, cacheRead, cacheWrite) + output;
   }
-  if (raw.separate_cache === true || raw.separateCache === true || cacheWrite > 0 || cacheRead > input) {
+  if (cacheWrite > 0 || cacheRead > input) {
     return input + output + cacheRead + cacheWrite;
   }
   return input + output;
@@ -159,13 +200,14 @@ export function resolveOptionalUsageTotalTokens(
   output: number | null,
   cacheRead: number | null,
   cacheWrite: number | null = null,
+  contextHint?: string,
 ): number | null {
   const explicit = asOptNum(raw.total_tokens ?? raw.totalTokens ?? raw.tokens);
   if (explicit !== undefined) return explicit;
   if (input === null && output === null && cacheRead === null && cacheWrite === null) {
     return null;
   }
-  return resolveUsageTotalTokens(raw, input ?? 0, output ?? 0, cacheRead ?? 0, cacheWrite ?? 0);
+  return resolveUsageTotalTokens(raw, input ?? 0, output ?? 0, cacheRead ?? 0, cacheWrite ?? 0, contextHint);
 }
 
 function addOptionalMetric(acc: number | null, next: number | null): number | null {
@@ -185,7 +227,7 @@ function normalizeBucketItem(key: string, val: unknown): MagpieUsageBucket {
     inputTokens: input,
     outputTokens: output,
     cacheReadTokens: cacheRead,
-    totalTokens: resolveOptionalUsageTotalTokens(o, input, output, cacheRead, cacheWrite),
+    totalTokens: resolveOptionalUsageTotalTokens(o, input, output, cacheRead, cacheWrite, key),
     costUsd: asOptNum(o.cost_usd ?? o.costUsd ?? o.cost) ?? null,
     errors: asOptNum(o.errors),
   };
@@ -278,6 +320,7 @@ export function normalizeRequestRow(raw: unknown, idx: number): MagpieUsageReque
     outputTokens,
     cacheReadTokens ?? null,
     cacheWriteTokens ?? null,
+    providerLabel || modelLabel,
   );
   return {
     id: asStr(o.id ?? o.request_id ?? o.req_id, routeId || `req_${idx}`),
@@ -320,6 +363,7 @@ export function extractMcpRpcError(rawError: unknown, fallback: string): string 
 export function summarizeUsageWindowFromSeries(
   rawUsage: Record<string, unknown>,
   window: string,
+  nowMs = Date.now(),
 ): {
   requests: number | null;
   inputTokens: number | null;
@@ -340,15 +384,14 @@ export function summarizeUsageWindowFromSeries(
   const daysBack = win === '24h' || win === '1d' ? 1 : win === '7d' ? 7 : win === '30d' ? 30 : 0;
   if (!isAll && daysBack === 0) return null;
 
-  const cutoffMs = isAll ? Number.NEGATIVE_INFINITY : Date.now() - daysBack * 24 * 60 * 60 * 1000;
-  // Series buckets are daily midnight timestamps in local timezone; include buckets whose end-of-day is >= cutoffMs
+  const cutoffMs = isAll ? Number.NEGATIVE_INFINITY : nowMs - daysBack * 24 * 60 * 60 * 1000;
   let parseableCount = 0;
   const selected = series.filter((entry) => {
     const eo = asObj(entry);
     const ts = Date.parse(asStr(eo.time));
     if (!Number.isFinite(ts)) return false;
     parseableCount += 1;
-    return isAll || ts + 24 * 60 * 60 * 1000 >= cutoffMs;
+    return isAll || ts >= cutoffMs;
   });
   if (parseableCount === 0) return null;
   if (selected.length === 0) {
@@ -406,7 +449,7 @@ export function summarizeUsageWindowFromSeries(
     prev.cacheReadTokens = addOptionalMetric(prev.cacheReadTokens, cacheRead);
     prev.totalTokens = addOptionalMetric(
       prev.totalTokens,
-      resolveOptionalUsageTotalTokens(bo, input, output, cacheRead, cacheWrite),
+      resolveOptionalUsageTotalTokens(bo, input, output, cacheRead, cacheWrite, key),
     );
     prev.costUsd = addOptionalMetric(prev.costUsd, asOptNum(bo.cost ?? bo.costUsd ?? bo.cost_usd) ?? null);
     if (bucketErrors !== undefined) prev.errors = (prev.errors ?? 0) + bucketErrors;
@@ -424,9 +467,10 @@ export function summarizeUsageWindowFromSeries(
     outputTokens = addOptionalMetric(outputTokens, bOutput);
     cacheReadTokens = addOptionalMetric(cacheReadTokens, bCacheRead);
     cacheWriteTokens = addOptionalMetric(cacheWriteTokens, bCacheWrite);
+    const entryHint = nonEmptyStr(eo.provider ?? eo.providerName ?? eo.model ?? rawUsage.provider ?? rawUsage.model) || undefined;
     totalTokens = addOptionalMetric(
       totalTokens,
-      resolveOptionalUsageTotalTokens(eo, bInput, bOutput, bCacheRead, bCacheWrite),
+      resolveOptionalUsageTotalTokens(eo, bInput, bOutput, bCacheRead, bCacheWrite, entryHint),
     );
     costUsd = addOptionalMetric(costUsd, asOptNum(eo.cost ?? eo.cost_usd ?? eo.costUsd) ?? null);
     errors = addOptionalMetric(errors, asOptNum(eo.errors) ?? null);
@@ -474,8 +518,9 @@ export function normalizeUsageSummary(raw: unknown, window: string): MagpieUsage
   const output = asOptNum(totals.output_tokens ?? totals.outputTokens ?? totals.output) ?? null;
   const cacheRead = asOptNum(totals.cache_read_tokens ?? totals.cacheReadTokens ?? totals.cache_read) ?? null;
   const cacheWrite = asOptNum(totals.cache_write_tokens ?? totals.cacheWriteTokens ?? totals.cache_write) ?? null;
+  const summaryHint = nonEmptyStr(totals.provider ?? totals.providerName ?? totals.model ?? o.provider ?? o.providerName ?? o.model) || undefined;
   const requests = asOptNum(totals.requests ?? totals.calls ?? totals.count) ?? null;
-  const totalTokens = resolveOptionalUsageTotalTokens(totals, input, output, cacheRead, cacheWrite);
+  const totalTokens = resolveOptionalUsageTotalTokens(totals, input, output, cacheRead, cacheWrite, summaryHint);
   const costUsd = asOptNum(totals.cost_usd ?? totals.costUsd ?? totals.cost) ?? null;
   const errors = asOptNum(totals.errors) ?? null;
   const hasExplicitTotals =

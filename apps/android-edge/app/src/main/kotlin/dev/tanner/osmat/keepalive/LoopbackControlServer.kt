@@ -243,8 +243,11 @@ class LoopbackControlServer(
         crossDeviceBridge.setNetworkAvailable(available, networkChanged = networkChanged)
     }
 
-    fun notifyNetworkChanged() {
-        notifyNetworkAvailability(available = true, networkChanged = true)
+    fun notifyNetworkChanged() = notifyNetworkAvailability(available = true, networkChanged = true)
+
+    fun notifyScreenInteractive(interactive: Boolean) {
+        nativeAgentHubStream.setScreenInteractive(interactive)
+        crossDeviceBridge.setScreenInteractive(interactive)
     }
 
     override fun close() {

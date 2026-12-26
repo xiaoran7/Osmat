@@ -6,15 +6,18 @@ import {
   type SessionTreeEntry,
   type TodoChecklistItem,
   type WireConversationMessage,
+  type WireImageAttachment,
   type WireProtocol,
   type WireToolCall,
   type WireToolSchema,
+  type WireUserMessage,
 } from '@osmat/protocol';
 import { ESTIMATED_TOKENS_PER_IMAGE, estimateEntryTokens, projectSessionBranch } from './pi-sovereign.js';
 
 export {
   CATASTROPHIC_SHELL_RE,
   HIGH_RISK_SHELL_RE,
+  classifyToolApprovalCategory,
   evaluateToolApprovalRequirement,
   resolveCanonicalToolName,
   resolvePermissionPolicy,
@@ -185,6 +188,74 @@ export const IMAGE_OMITTED_PLACEHOLDER = '[Image omitted: model does not support
 
 export function resolveUserTextForWire(content: string, hasImages: boolean, allowImages: boolean): string {
   return !allowImages && hasImages && content.trim().length === 0 ? IMAGE_OMITTED_PLACEHOLDER : content;
+}
+
+export function formatWirePromptContent(
+  prompt: string,
+  hasImages: boolean,
+  allowImages: boolean,
+  coordinationContext?: string,
+): string {
+  const basePromptContent = resolveUserTextForWire(prompt, hasImages, allowImages);
+  const trimmedCoord = coordinationContext?.trim();
+  return trimmedCoord ? `${basePromptContent}\n\n${trimmedCoord}` : basePromptContent;
+}
+
+export function normalizeSteerMessagesForWire(
+  cleaned: WireUserMessage[],
+  allowImages: boolean,
+): Array<{ content: string; images?: WireImageAttachment[] }> {
+  return cleaned.map((message) => {
+    const hasImages = Boolean(message.images?.length);
+    const content = resolveUserTextForWire(message.content, hasImages, allowImages);
+    return allowImages && hasImages ? { content, images: message.images } : { content };
+  });
+}
+
+export function buildToolExchangeRecords(params: {
+  call: WireToolCall;
+  status: 'completed' | 'blocked' | 'failed';
+  content: string;
+  isError: boolean;
+  allowImages: boolean;
+  diffStat?: { additions: number; deletions: number; patch?: string };
+  toolImages?: WireImageAttachment[];
+}): {
+  callEntry: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>;
+  resultEntry: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>;
+  wireMessage: WireConversationMessage;
+} {
+  const { call, status, content, isError, allowImages, diffStat, toolImages } = params;
+  const hasToolImages = Boolean(toolImages && toolImages.length > 0);
+  return {
+    callEntry: {
+      kind: 'tool_call',
+      title: `Tool Call (${call.name})`,
+      toolCallId: call.id,
+      toolName: call.name,
+      toolInput: call.input,
+      toolStatus: status,
+    },
+    resultEntry: {
+      kind: 'tool_result',
+      title: `Tool Result (${call.name})`,
+      toolCallId: call.id,
+      toolName: call.name,
+      toolStatus: status,
+      isError,
+      content,
+      ...(diffStat ? { diffStat } : {}),
+      ...(hasToolImages ? { images: toolImages } : {}),
+    },
+    wireMessage: {
+      role: 'tool_result',
+      toolCallId: call.id,
+      toolName: call.name,
+      content,
+      isError,
+      ...(allowImages && hasToolImages ? { images: toolImages } : {}),
+    },
+  };
 }
 
 /**
