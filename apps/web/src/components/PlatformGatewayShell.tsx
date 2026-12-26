@@ -26,6 +26,7 @@ import {
 import { clearPlatformTenantCaches } from '../lib/platformCacheReset';
 import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT } from '../utils/experienceContinuity';
 import { attachPreAppWebPushDeepLinkSync, syncRemoteDeepLinkTargetToWindow } from '../lib/remoteDeepLink';
+import { attachPlatformWebPushSubscriptionSync } from '../lib/platformPush';
 import {
   applyFetchedPlatformAccount,
   performPlatformSignOut,
@@ -587,6 +588,12 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
     if (!shouldSyncPreAppDeepLink) return;
     return attachPreAppWebPushDeepLinkSync();
   }, [shouldSyncPreAppDeepLink]);
+
+  const signedInPushUserId = shouldSyncPreAppDeepLink ? account?.user.user_id : undefined;
+  useEffect(() => {
+    if (!signedInPushUserId) return;
+    return attachPlatformWebPushSubscriptionSync(signedInPushUserId);
+  }, [signedInPushUserId]);
 
   useDocumentMetadata({
     locale,

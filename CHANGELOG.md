@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 PWA Web Push 在浏览器后台轮换订阅后静默断推及同会话连续提醒无声覆盖的问题（`apps/web/public/sw.js`、`apps/web/src/lib/platformPush.ts`、`apps/web/src/components/PlatformGatewayShell.tsx`）：在 `showNotification` 中启用 `renotify: true`（保留既有 `tag` 分组），在 `sw.js` 新增 `pushsubscriptionchange` 监听以复用 `event.newSubscription` 或按 `oldSubscription.options.applicationServerKey` / `GET /v1/push/key` 重新订阅并同步至 `POST /v1/push/subscriptions`（遇 `401`/非 2xx/网络异常时 `unsubscribe()` 回滚并跳过删旧与通知；成功后尽力 `DELETE` 旧端点并向同源窗口发送 `osmat:push-subscription-changed`），并在已登录网关外壳按 `userId`（及可选 `oldEndpoint`）匹配校验后更新 `PLATFORM_PUSH_OWNER_STORAGE_KEY`，新增回归测试 `apps/web/test/sw-push-rotation-renotify.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

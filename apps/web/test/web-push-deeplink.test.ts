@@ -535,7 +535,8 @@ describe('PlatformGatewayShell pre-auth service worker message listener', () => 
     harness.states[accountStateIdx] = signedInAccount;
     harness.rerender();
 
-    expect(env.swListeners.size).toBe(1);
+    // Pre-app deep-link listener + authenticated push subscription sync listener.
+    expect(env.swListeners.size).toBe(2);
     for (const fn of env.swListeners) {
       fn({
         data: {
