@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `DovetRelayClient`（`packages/plugins/src/dovet-client.ts`）将调用方主动取消误报为超时或 502 不可达的问题：在 `request()` 与 `openFileStream()` 的 `onCallerAbort` 及 `reader.read()` 捕获分支先检查调用方 `AbortSignal` 状态并通过 `describeCallerAbort` 统一抛出 `499` `DOVET_ABORTED`（`causeCode: "ABORT_ERR"`），保持真实请求/响应头超时（`502` `DOVET_UNREACHABLE` / `FETCH_TIMEOUT`）与流空闲超时（`504` `DOVET_STREAM_IDLE_TIMEOUT` / `ETIMEDOUT`）语义不变，补充 `packages/plugins/test/dovet-client.test.ts` 回归测试。
+
 - 中英文首页新增桌面与手机实景、选包指引和首个任务示例。GitHub 增加双语故障、功能、文档表单及 PR 模板。移除旧桂花标识和内联单色图案，启动页与 README 统一使用 Osma 头像。
 
 - 优化 Web 端工作台 CSS 拆分、非首屏浮层/可选插件运行时/页内查找懒加载与双语/阶段词典按需拆分（`main.tsx`、`styles/workbenchStyles.ts`、`App.tsx`、`AppEntry.tsx`、`AppEntryGateway.tsx`、`OsmatErrorBoundary.tsx`、`AppDeferredOverlays.tsx`、`DeferredPluginRuntimes.tsx`、`OsmatRemoteTimeline.tsx`、`TimelineFindController.tsx`、`OsmatRemoteComposer.tsx`、`i18n/messages.ts`）：将 18 份工作台 CSS 迁入 `workbenchStyles.ts` 使未登录网关入口仅保留 `cds-tokens.css` 与 `platform-gateway.css`；`OsmatErrorBoundary` 解除对 `i18n/messages.ts` 静态依赖；按需懒加载 `LocalIntegrationPromptDialog`、`RemoteDesktopOverlayHost`、`AgentHubRemoteFolderModal`、`TimelineFindBar`/`timelineFindIndex` 与 `Dovet`/`Magpie` 插件运行时；将中英文核心词典与 5 组懒加载阶段子词典拆分为按活跃语言及模块注册加载，并保留 #923 各模块租户缓存注册与账号切换清理回归。

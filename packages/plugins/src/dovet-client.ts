@@ -49,6 +49,18 @@ export interface DovetFileStreamResult {
 
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 60_000;
 
+function describeCallerAbort(reason: unknown): string {
+  if (typeof reason === 'string') {
+    const trimmed = reason.trim();
+    return trimmed ? trimmed.slice(0, 180) : 'request aborted';
+  }
+  if (reason && typeof reason === 'object' && 'message' in reason && typeof (reason as { message?: unknown }).message === 'string') {
+    const trimmed = (reason as { message: string }).message.trim();
+    return trimmed ? trimmed.slice(0, 180) : 'request aborted';
+  }
+  return 'request aborted';
+}
+
 export interface DovetRelayClientOptions {
   serverUrl: string;
   authCode?: string;
@@ -138,6 +150,10 @@ export class DovetRelayClient {
         clearTimeoutOnHeaders,
       });
     } catch (err) {
+      if (callerSignal?.aborted) {
+        const detail = describeCallerAbort(callerSignal.reason);
+        throw new DovetRelayError('DOVET_ABORTED', `${action}已取消: ${detail}`, 499, detail, 'ABORT_ERR');
+      }
       const info = describeFetchError(err, timeout);
       throw new DovetRelayError('DOVET_UNREACHABLE', `${action} 网络连接失败: ${info.detail}`, 502, info.detail, info.code);
     }
@@ -562,9 +578,8 @@ export class DovetRelayClient {
     };
 
     const onCallerAbort = (): void => {
-      const reason = signal?.reason ?? new DOMException('Request aborted', 'AbortError');
-      const info = describeFetchError(reason, idleTimeoutMs);
-      failStream(new DovetRelayError('DOVET_ABORTED', `下载 Dovet 文件已取消: ${info.detail}`, 499, info.detail, info.code));
+      const detail = describeCallerAbort(signal?.reason);
+      failStream(new DovetRelayError('DOVET_ABORTED', `下载 Dovet 文件已取消: ${detail}`, 499, detail, 'ABORT_ERR'));
     };
 
     const stream = new ReadableStream<Uint8Array>({
@@ -606,6 +621,10 @@ export class DovetRelayClient {
           } catch (err) {
             clearIdleTimer();
             if (closed) return;
+            if (signal?.aborted) {
+              onCallerAbort();
+              return;
+            }
             const info = describeFetchError(err, idleTimeoutMs);
             failStream(new DovetRelayError('DOVET_UNREACHABLE', `下载 Dovet 文件流中断: ${info.detail}`, 502, info.detail, info.code));
             return;

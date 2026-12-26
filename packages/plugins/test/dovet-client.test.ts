@@ -490,7 +490,178 @@ describe('@osmat/plugins DovetRelayClient & guardrails', () => {
     expect((await abortReader.read()).value).toEqual(new Uint8Array([9, 8]));
     const pendingRead = abortReader.read();
     midAbortCtrl.abort(new Error('client_closed'));
-    await expect(pendingRead).rejects.toBeInstanceOf(DovetRelayError);
+    await expect(pendingRead).rejects.toMatchObject({
+      code: 'DOVET_ABORTED',
+      status: 499,
+      causeCode: 'ABORT_ERR',
+      detail: 'client_closed',
+    });
     expect(midStreamAborted).toBe(true);
+  });
+
+  it('classifies pre-header and mid-stream caller aborts as 499 DOVET_ABORTED with ABORT_ERR while keeping real timeouts as 502/504', async () => {
+    const uuid = 'fedcba9876543210fedcba9876543210';
+
+    const expectCallerAbortError = (err: unknown, expectedDetail?: string): void => {
+      expect(err).toBeInstanceOf(DovetRelayError);
+      const relayErr = err as DovetRelayError;
+      expect(relayErr.code).toBe('DOVET_ABORTED');
+      expect(relayErr.status).toBe(499);
+      expect(relayErr.causeCode).toBe('ABORT_ERR');
+      expect(relayErr.detail).toBeTruthy();
+      expect(relayErr.detail).not.toMatch(/timed out|timeout/i);
+      expect(relayErr.message).not.toMatch(/timed out|timeout/i);
+      if (expectedDetail !== undefined) {
+        expect(relayErr.detail).toBe(expectedDetail);
+      }
+    };
+
+    const hangingFetch: typeof fetch = ((_input, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        const sig = init?.signal;
+        if (sig?.aborted) {
+          reject(sig.reason ?? new DOMException('This operation was aborted', 'AbortError'));
+          return;
+        }
+        sig?.addEventListener(
+          'abort',
+          () => {
+            reject(sig.reason ?? new DOMException('This operation was aborted', 'AbortError'));
+          },
+          { once: true },
+        );
+      })) as typeof fetch;
+
+    const client = new DovetRelayClient({
+      serverUrl: 'https://clip.example.org',
+      maxRetries: 1,
+      retryBaseDelayMs: 5,
+      fetchImpl: hangingFetch,
+    });
+
+    // 1. Pre-aborted signal with default abort() (no reason argument) on sendText
+    const preDefault = new AbortController();
+    preDefault.abort();
+    await client.sendText({ text: 'cancelled', signal: preDefault.signal }).then(
+      () => { throw new Error('expected sendText to reject'); },
+      (err) => expectCallerAbortError(err),
+    );
+
+    // 2. Pre-aborted signal with custom reason on downloadFileBytes
+    const preCustom = new AbortController();
+    preCustom.abort(new Error('user_cancelled'));
+    await client.downloadFileBytes(uuid, 'file.bin', preCustom.signal).then(
+      () => { throw new Error('expected downloadFileBytes to reject'); },
+      (err) => expectCallerAbortError(err, 'user_cancelled'),
+    );
+
+    // 3. In-flight pre-header abort with default abort() on sendText
+    const inFlightText = new AbortController();
+    const pendingText = client.sendText({ text: 'in-flight', signal: inFlightText.signal });
+    inFlightText.abort();
+    await pendingText.then(
+      () => { throw new Error('expected in-flight sendText to reject'); },
+      (err) => expectCallerAbortError(err),
+    );
+
+    // 4. In-flight pre-header abort with custom reason on openFileStream
+    const inFlightStream = new AbortController();
+    const pendingStream = client.openFileStream(uuid, 'pre-header.bin', inFlightStream.signal, {
+      headerTimeoutMs: 5_000,
+    });
+    inFlightStream.abort('navigated_away');
+    await pendingStream.then(
+      () => { throw new Error('expected pre-header openFileStream to reject'); },
+      (err) => expectCallerAbortError(err, 'navigated_away'),
+    );
+
+    // 5. Mid-stream abort with default abort() (no reason argument)
+    const midDefault = new AbortController();
+    const midStreamClient = new DovetRelayClient({
+      serverUrl: 'https://clip.example.org',
+      fetchImpl: (async () => {
+        let sentFirst = false;
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!sentFirst) {
+              sentFirst = true;
+              controller.enqueue(new Uint8Array([1, 2]));
+              return;
+            }
+            return new Promise(() => { /* wait for abort */ });
+          },
+        });
+        return new Response(body, { status: 200 });
+      }) as typeof fetch,
+    });
+    const openedMid = await midStreamClient.openFileStream(uuid, 'mid.bin', midDefault.signal);
+    const midReader = openedMid.stream.getReader();
+    expect((await midReader.read()).value).toEqual(new Uint8Array([1, 2]));
+    const pendingMidRead = midReader.read();
+    midDefault.abort();
+    await pendingMidRead.then(
+      () => { throw new Error('expected mid-stream read to reject'); },
+      (err) => expectCallerAbortError(err),
+    );
+
+    // 6. Race where reader.read() rejects with AbortError on caller abort before onCallerAbort fires
+    const raceCtrl = new AbortController();
+    const raceClient = new DovetRelayClient({
+      serverUrl: 'https://clip.example.org',
+      fetchImpl: (async () => {
+        let rejectRead: ((err: unknown) => void) | null = null;
+        raceCtrl.signal.addEventListener(
+          'abort',
+          () => {
+            rejectRead?.(new DOMException('This operation was aborted', 'AbortError'));
+          },
+          { once: true },
+        );
+        const body = new ReadableStream<Uint8Array>({
+          pull() {
+            return new Promise<void>((_resolve, reject) => {
+              rejectRead = reject;
+            });
+          },
+        });
+        return new Response(body, { status: 200 });
+      }) as typeof fetch,
+    });
+    const openedRace = await raceClient.openFileStream(uuid, 'race.bin', raceCtrl.signal);
+    const raceReader = openedRace.stream.getReader();
+    const pendingRaceRead = raceReader.read();
+    raceCtrl.abort(new Error('race_cancelled'));
+    await pendingRaceRead.then(
+      () => { throw new Error('expected race read to reject'); },
+      (err) => expectCallerAbortError(err, 'race_cancelled'),
+    );
+
+    // 7. Real pre-header timeout remains 502 DOVET_UNREACHABLE with FETCH_TIMEOUT
+    await client.openFileStream(uuid, 'timeout.bin', undefined, { headerTimeoutMs: 30 }).then(
+      () => { throw new Error('expected header timeout to reject'); },
+      (err) => {
+        expect(err).toBeInstanceOf(DovetRelayError);
+        const relayErr = err as DovetRelayError;
+        expect(relayErr.code).toBe('DOVET_UNREACHABLE');
+        expect(relayErr.status).toBe(502);
+        expect(relayErr.causeCode).toBe('FETCH_TIMEOUT');
+        expect(relayErr.detail).toMatch(/timed out/i);
+      },
+    );
+
+    // 8. Real mid-stream idle timeout remains 504 DOVET_STREAM_IDLE_TIMEOUT with ETIMEDOUT
+    const idleOpened = await midStreamClient.openFileStream(uuid, 'idle.bin', undefined, { idleTimeoutMs: 35 });
+    const idleReader = idleOpened.stream.getReader();
+    expect((await idleReader.read()).value).toEqual(new Uint8Array([1, 2]));
+    await idleReader.read().then(
+      () => { throw new Error('expected idle timeout to reject'); },
+      (err) => {
+        expect(err).toBeInstanceOf(DovetRelayError);
+        const relayErr = err as DovetRelayError;
+        expect(relayErr.code).toBe('DOVET_STREAM_IDLE_TIMEOUT');
+        expect(relayErr.status).toBe(504);
+        expect(relayErr.causeCode).toBe('ETIMEDOUT');
+      },
+    );
   });
 });
