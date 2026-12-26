@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Web 网关模式冷启动重复请求 `/v3/remote/*` 与误清空冷开会话深链的问题（`apps/web/src/state/useProductStore.ts`）：抽离 `resolveInitialProductBootDefaults`，在 `isPlatformGatewayBuild()` 为真且无 SWR 缓存（`initialBoot === null`）时同步初始化 `connectionMode` 为 `"platform-gateway"`、`connectionLabel` 为 `"云端网关已连接"`、`settings` 与 `settingsRef` 为 `{ ...DEFAULT_PRODUCT_SETTINGS, agentHubBaseUrl: window.location.origin, hasAgentHubAuth: true }`（与 `fetchProductBootstrapInternal` 保持一致），避免 `useAgentHubEndpoint` 在冷启动完成时发生账号哈希跳变而误触发 `resetConnection()` 与 `setActiveTarget(null)`；保留非网关构建默认 `"browser-local"` 行为以及真实切换账号/工作区和登出时的连接重置隔离，新增回归测试 `apps/web/test/gateway-cold-start-defaults.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
