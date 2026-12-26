@@ -593,4 +593,183 @@ class AndroidSseOverflowGuardTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun failFastSseQueueClosePreservesUnreadFramesOnNonFullAndFullQueues() {
+        val nonFull = FailFastSseQueue<String>(ArrayBlockingQueue(3), "CLOSE")
+        assertTrue(nonFull.offerEvent("e1"))
+        assertTrue(nonFull.offerEvent("e2"))
+        nonFull.close()
+        nonFull.close() // idempotent
+        assertFalse(nonFull.isOverflowed)
+        assertTrue(nonFull.isClosed)
+        assertFalse(nonFull.offerEvent("e3"))
+        assertFalse(nonFull.offerControl("HB"))
+        assertEquals("e1", nonFull.poll())
+        assertEquals("e2", nonFull.poll())
+        assertEquals("CLOSE", nonFull.poll())
+        assertEquals(null, nonFull.poll())
+
+        val full = FailFastSseQueue<String>(ArrayBlockingQueue(2), "CLOSE")
+        assertTrue(full.offerEvent("e1"))
+        assertTrue(full.offerEvent("e2"))
+        full.close()
+        assertFalse(full.isOverflowed)
+        assertTrue(full.isClosed)
+        assertFalse(full.offerEvent("e3"))
+        assertFalse(full.offerControl("HB"))
+        assertEquals("e1", full.poll())
+        assertEquals("e2", full.poll())
+        assertEquals(null, full.poll())
+    }
+
+    @Test
+    fun runEventsRouteExitsCleanlyWhenRunFinishesWithoutTerminalEvent() {
+        val (tempDir, configStore) = newTestStore("osmat-run-no-terminal-")
+        val runRegistry = AndroidRunRegistry()
+        val routes = newRunRoutes(tempDir, configStore, runRegistry)
+        try {
+            val firstPublished = CountDownLatch(1)
+            val allowFinish = CountDownLatch(1)
+            val runId = runRegistry.startDetachedRun(runId = "run-no-term-1", sessionId = "sess-no-term") { handle ->
+                handle.publishEvent("run_start", """{"type":"run_start","seq":1}""")
+                firstPublished.countDown()
+                allowFinish.await(5, TimeUnit.SECONDS)
+                handle.publishEvent("delta", """{"type":"delta","seq":2}""")
+                handle.publishEvent("delta", """{"type":"delta","seq":3}""")
+                // Intentionally return without publishing run_done or run_error.
+            }
+            assertTrue(firstPublished.await(5, TimeUnit.SECONDS))
+
+            val flushedReplay = CountDownLatch(1)
+            val releaseFlush = CountDownLatch(1)
+            val out = FlushBlockingOutputStream(
+                blockOnFlushNumber = 2,
+                reachedBlock = flushedReplay,
+                releaseBlock = releaseFlush,
+            )
+            val req = LoopbackHttpCodec.ParsedHttpRequest(
+                method = "GET",
+                path = "/v1/runs/$runId/events",
+                query = emptyMap(),
+                rawHeaders = emptyMap(),
+                body = "",
+                rawQuery = "",
+            )
+            val routeDone = CountDownLatch(1)
+            val dummySocket = Socket()
+            Thread {
+                routes.tryHandle(dummySocket, req, emptyMap(), out, "127.0.0.1", 4391)
+                routeDone.countDown()
+            }.apply { isDaemon = true; start() }
+
+            assertTrue("subscriber flushed replay seq=1", flushedReplay.await(5, TimeUnit.SECONDS))
+            allowFinish.countDown()
+            releaseFlush.countDown()
+            assertTrue("SSE stream should exit promptly on run finish without terminal event", routeDone.await(2, TimeUnit.SECONDS))
+            assertEquals(listOf(1L, 2L, 3L), extractSseIds(out.asUtf8()))
+            assertEquals(0, runRegistry.listActiveRuns().size)
+        } finally {
+            runRegistry.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun runEventsRouteExitsCleanlyWhenRunRegistryClosesDuringActiveStream() {
+        val (tempDir, configStore) = newTestStore("osmat-run-registry-close-")
+        val runRegistry = AndroidRunRegistry()
+        val routes = newRunRoutes(tempDir, configStore, runRegistry)
+        val keepRunAlive = CountDownLatch(1)
+        try {
+            val firstPublished = CountDownLatch(1)
+            val runId = runRegistry.startDetachedRun(runId = "run-reg-close-1", sessionId = "sess-reg-close") { handle ->
+                handle.publishEvent("run_start", """{"type":"run_start","seq":1}""")
+                firstPublished.countDown()
+                keepRunAlive.await(10, TimeUnit.SECONDS)
+            }
+            assertTrue(firstPublished.await(5, TimeUnit.SECONDS))
+
+            val flushedReplay = CountDownLatch(1)
+            val releaseFlush = CountDownLatch(1)
+            val out = FlushBlockingOutputStream(
+                blockOnFlushNumber = 2,
+                reachedBlock = flushedReplay,
+                releaseBlock = releaseFlush,
+            )
+            val req = LoopbackHttpCodec.ParsedHttpRequest(
+                method = "GET",
+                path = "/v1/runs/$runId/events",
+                query = emptyMap(),
+                rawHeaders = emptyMap(),
+                body = "",
+                rawQuery = "",
+            )
+            val routeDone = CountDownLatch(1)
+            val dummySocket = Socket()
+            Thread {
+                routes.tryHandle(dummySocket, req, emptyMap(), out, "127.0.0.1", 4391)
+                routeDone.countDown()
+            }.apply { isDaemon = true; start() }
+
+            assertTrue("subscriber flushed replay seq=1", flushedReplay.await(5, TimeUnit.SECONDS))
+            releaseFlush.countDown()
+            runRegistry.close()
+            assertTrue("SSE stream should exit promptly on registry close", routeDone.await(2, TimeUnit.SECONDS))
+            assertEquals(listOf(1L), extractSseIds(out.asUtf8()))
+        } finally {
+            keepRunAlive.countDown()
+            runRegistry.close()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun streamSubscribedRunDrainsFullQueueAfterGracefulCloseWithoutDroppingFrames() {
+        val (tempDir, configStore) = newTestStore("osmat-run-full-close-")
+        val runRegistry = AndroidRunRegistry()
+        val routes = newRunRoutes(tempDir, configStore, runRegistry)
+        try {
+            val pending = FailFastSseQueue<LoopbackSessionAndRunRoutes.RunStreamSignal>(
+                ArrayBlockingQueue(2),
+                LoopbackSessionAndRunRoutes.RunStreamSignal.Close,
+            )
+            assertTrue(
+                pending.offerEvent(
+                    LoopbackSessionAndRunRoutes.RunStreamSignal.Frame(
+                        AndroidRunRegistry.BufferedRunEvent(seq = 1L, event = "delta", dataJson = """{"n":1}"""),
+                    ),
+                ),
+            )
+            assertTrue(
+                pending.offerEvent(
+                    LoopbackSessionAndRunRoutes.RunStreamSignal.Frame(
+                        AndroidRunRegistry.BufferedRunEvent(seq = 2L, event = "delta", dataJson = """{"n":2}"""),
+                    ),
+                ),
+            )
+            pending.close()
+            assertTrue(pending.isClosed)
+            assertFalse(pending.isOverflowed)
+
+            val sub = AndroidRunRegistry.SubscriptionResult(
+                found = true,
+                finished = false,
+                replay = emptyList(),
+                unsubscribe = {},
+            )
+            val out = ByteArrayOutputStream()
+            val done = CountDownLatch(1)
+            Thread {
+                routes.streamSubscribedRun(sub, pending, afterSeq = 0L, output = out)
+                done.countDown()
+            }.apply { isDaemon = true; start() }
+
+            assertTrue("streamSubscribedRun should drain full closed queue without hanging", done.await(2, TimeUnit.SECONDS))
+            assertEquals(listOf(1L, 2L), extractSseIds(out.toString(StandardCharsets.UTF_8.name())))
+        } finally {
+            runRegistry.close()
+            tempDir.deleteRecursively()
+        }
+    }
 }

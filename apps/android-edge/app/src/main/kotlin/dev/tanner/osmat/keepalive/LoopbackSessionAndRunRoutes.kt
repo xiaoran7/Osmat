@@ -397,7 +397,7 @@ internal class LoopbackSessionAndRunRoutes(
                     ArrayBlockingQueue(RUN_EVENT_QUEUE_CAPACITY),
                     RunStreamSignal.Close,
                 )
-                val sub = runRegistry.subscribe(runId, afterSeq) { frame ->
+                val sub = runRegistry.subscribe(runId, afterSeq, onClose = { pendingFrames.close() }) { frame ->
                     pendingFrames.offerEvent(RunStreamSignal.Frame(frame))
                 }
                 if (!sub.found) {
@@ -574,7 +574,7 @@ internal class LoopbackSessionAndRunRoutes(
             ArrayBlockingQueue(RUN_EVENT_QUEUE_CAPACITY),
             RunStreamSignal.Close,
         )
-        val sub = runRegistry.subscribe(runId, 0L) { frame ->
+        val sub = runRegistry.subscribe(runId, 0L, onClose = { pendingFrames.close() }) { frame ->
             pendingFrames.offerEvent(RunStreamSignal.Frame(frame))
         }
         if (sub.replayGap) {
@@ -629,8 +629,9 @@ internal class LoopbackSessionAndRunRoutes(
             while (true) {
                 if (pendingFrames.isOverflowed) return
                 val first = pendingFrames.poll(15, TimeUnit.SECONDS)
+                    ?: if (pendingFrames.isClosed) pendingFrames.poll() else null
                 if (first == null) {
-                    if (pendingFrames.isOverflowed) return
+                    if (pendingFrames.isOverflowed || pendingFrames.isClosed) return
                     output.write(SSE_PING_BYTES)
                     output.flush()
                     continue
@@ -653,7 +654,18 @@ internal class LoopbackSessionAndRunRoutes(
                         closed = true
                         break
                     }
-                    val next = pendingFrames.poll() ?: break
+                    var next = pendingFrames.poll()
+                    if (next == null) {
+                        if (pendingFrames.isClosed) {
+                            next = pendingFrames.poll()
+                            if (next == null) {
+                                closed = true
+                                break
+                            }
+                        } else {
+                            break
+                        }
+                    }
                     if (next is RunStreamSignal.Close || pendingFrames.isOverflowed) {
                         closed = true
                         break

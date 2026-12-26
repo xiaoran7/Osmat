@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 回环 SSE 运行流（`GET /v1/runs/{id}/events`、`POST /v1/runs/stream`）在后台运行未发送 `run_done`/`run_error` 终态事件即退出或 `AndroidRunRegistry.close()` 关闭时永久挂起并占用连接池工作线程的问题：为 `FailFastSseQueue` 新增非破坏式 `close()` 保留未读帧，`AndroidRunRegistry.finishRun` 与 `close` 在锁内快照清空订阅者并在锁外回调 `onClose`，`LoopbackSessionAndRunRoutes.streamSubscribedRun` 在队列关闭并冲刷完剩余帧（含满队列关闭场景）后干净退出，并补充回归单测。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
