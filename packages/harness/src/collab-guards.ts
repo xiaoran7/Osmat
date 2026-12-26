@@ -290,9 +290,12 @@ export function recommendCollabDispatchMode(params: {
     };
   }
 
+  const explicitSharedWriters = writers.filter(
+    (w) => w.mode === 'scoped_shared' && w.implicit !== true,
+  );
   const overlapping = params.requestedScope
-    ? writers.filter((w) => w.mode === 'scoped_shared' && doWriteScopesOverlap(w.writeScope, params.requestedScope!))
-    : writers.filter((w) => w.mode === 'scoped_shared');
+    ? explicitSharedWriters.filter((w) => doWriteScopesOverlap(w.writeScope, params.requestedScope!))
+    : explicitSharedWriters;
 
   if (
     params.preferredMode === 'scoped_shared' &&

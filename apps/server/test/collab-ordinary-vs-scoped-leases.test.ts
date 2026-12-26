@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { recommendCollabDispatchMode } from '@osmat/harness';
 import { tryLoadNodeSqlite } from '../src/product-sqlite-schema.js';
 import { RepoArbiter, resolveCanonicalRepoIdentity } from '../src/repo-arbiter.js';
 import { CollabRuntime } from '../src/routes-collab.js';
@@ -430,5 +431,86 @@ describe('Implicit ordinary chat leases vs explicit scoped_shared leases', () =>
     expect(readFileSync(join(repo, 'src', 'other.ts'), 'utf8')).toContain('100');
     expect((await collab.slots.removeSlot(slot2.slotId)).ok).toBe(true);
     expect(collab.slots.listSlots(resolveCanonicalRepoIdentity(repo).repoKey)).toHaveLength(0);
+  });
+
+  it('keeps recommendCollabDispatchMode aligned with acquireLease when an implicit ordinary lease is active', () => {
+    const repo = initRealGitRepo();
+    const { baseWorkspace, collab } = createRuntime(repo);
+
+    const ordinary = collab.prepareRunWorkspace({
+      runId: 'run-ordinary-rec',
+      sessionId: 'sess-ordinary-rec',
+      workspaceRoot: repo,
+      baseWorkspace,
+      agentLabel: 'osmat-chat',
+      taskTitle: 'Normal Chat',
+    });
+    expect(ordinary.ok).toBe(true);
+    const activeAfterOrdinary = collab.arbiter.listActiveLeases(ordinary.repoKey);
+    expect(activeAfterOrdinary).toHaveLength(1);
+    expect(activeAfterOrdinary[0]?.implicit).toBe(true);
+    expect(activeAfterOrdinary[0]?.writeScope.allowGlobs).toEqual(['**']);
+
+    // Explicit scoped_shared request for src/** must be recommended as scoped_shared (not conflicting with implicit lease)
+    const rec1 = recommendCollabDispatchMode({
+      isGitRepo: true,
+      activeWriteLeases: activeAfterOrdinary,
+      requestedScope: { allowGlobs: ['src/**'] },
+      preferredMode: 'scoped_shared',
+    });
+    expect(rec1.recommendedMode).toBe('scoped_shared');
+    expect(rec1.activeWriterCount).toBe(1);
+    expect(rec1.conflictingRunIds).toEqual([]);
+
+    // Acquiring the same explicit scoped_shared lease succeeds consistently
+    const explicit1 = collab.arbiter.acquireLease({
+      runId: 'run-explicit-src',
+      sessionId: 'sess-explicit-src',
+      repoKey: ordinary.repoKey,
+      workspacePath: repo,
+      mode: 'scoped_shared',
+      agentLabel: 'ScopedWorker',
+      taskTitle: 'Work on src/**',
+      writeScope: { allowGlobs: ['src/**'] },
+    });
+    expect(explicit1.ok).toBe(true);
+
+    // Without preferredMode, overview still counts active writers but does not list implicit lease in conflictingRunIds
+    const activeWithBoth = collab.arbiter.listActiveLeases(ordinary.repoKey);
+    const recDefault = recommendCollabDispatchMode({
+      isGitRepo: true,
+      activeWriteLeases: activeWithBoth,
+    });
+    expect(recDefault.recommendedMode).toBe('isolated_worktree');
+    expect(recDefault.activeWriterCount).toBe(2);
+    expect(recDefault.conflictingRunIds).toEqual(['run-explicit-src']);
+
+    // A second overlapping explicit request is rejected by both recommender and acquireLease with identical conflict holder
+    const rec2 = recommendCollabDispatchMode({
+      isGitRepo: true,
+      activeWriteLeases: activeWithBoth,
+      requestedScope: { allowGlobs: ['src/scoped.ts'] },
+      preferredMode: 'scoped_shared',
+    });
+    expect(rec2.recommendedMode).toBe('isolated_worktree');
+    expect(rec2.activeWriterCount).toBe(2);
+    expect(rec2.conflictingRunIds).toEqual(['run-explicit-src']);
+
+    const explicit2 = collab.arbiter.acquireLease({
+      runId: 'run-explicit-overlap',
+      sessionId: 'sess-explicit-overlap',
+      repoKey: ordinary.repoKey,
+      workspacePath: repo,
+      mode: 'scoped_shared',
+      agentLabel: 'ScopedWorker2',
+      taskTitle: 'Overlap src/scoped.ts',
+      writeScope: { allowGlobs: ['src/scoped.ts'] },
+    });
+    expect(explicit2.ok).toBe(false);
+    expect(explicit2.code).toBe('LEASE_SCOPE_OVERLAP');
+    expect(explicit2.conflictingLeases?.map((l) => l.runId)).toEqual(['run-explicit-src']);
+
+    collab.arbiter.releaseLease('run-explicit-src');
+    ordinary.release();
   });
 });
