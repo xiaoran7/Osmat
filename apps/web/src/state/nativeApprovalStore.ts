@@ -333,6 +333,9 @@ export function reconcileActiveRunsApprovals(
 
   for (const [key, approval] of desired) {
     tracker.settled.set(key, Math.max(tracker.settled.get(key) ?? 0, snapshotId));
+    if (approval.sessionId) {
+      tracker.settled.set(approval.sessionId, Math.max(tracker.settled.get(approval.sessionId) ?? 0, snapshotId));
+    }
     next = upsertNativeApproval(next, approval);
   }
   return next;

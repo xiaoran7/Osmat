@@ -200,4 +200,45 @@ describe('background approval refresh', () => {
     expect(applied).toBe(false);
     expect(listNativeApprovals(map)).toEqual([]);
   });
+
+  it('prevents an older unfiltered poll from overwriting a newer approval on the shared snapshot sequence', async () => {
+    const tracker: ApprovalSnapshotTracker = { issued: 0, settled: new Map() };
+    const newer = toPendingRuntimeApproval('run_s1', 'sess_s1', {
+      approvalId: 'apr_new',
+      toolCallId: 'tc_new',
+      toolName: 'edit_file',
+      code: 'WRITE',
+      reason: 'Latest approval',
+      risk: 'medium',
+    });
+    const newerKey = nativeApprovalKey(newer);
+
+    // Start an unfiltered poll at seq 1
+    let resolveStalePoll!: (runs: ActiveRunDescriptor[]) => void;
+    let map: NativeApprovalMap = {};
+    const stalePoll = pollActiveRunsApprovals({
+      connectionMode: 'server-hub',
+      runEpochRef: { current: 1 },
+      streamingRunRef: { current: null },
+      deletedSessionIdsRef: { current: new Set() },
+      approvalSnapshotRef: { current: tracker },
+      setPendingApprovals: (updater) => {
+        map = typeof updater === 'function' ? updater(map) : updater;
+      },
+      fetchActiveRuns: () => new Promise<ActiveRunDescriptor[]>((resolve) => { resolveStalePoll = resolve; }),
+      getHubBaseUrl: () => 'http://127.0.0.1:4390',
+    });
+
+    // A newer probe (seq 2) hydrates apr_new and settles sess_s1 + newerKey
+    const newerSeq = ++tracker.issued;
+    expect(newerSeq).toBe(2);
+    tracker.settled.set('sess_s1', newerSeq);
+    tracker.settled.set(newerKey, newerSeq);
+    map = { [newerKey]: newer };
+
+    // Stale poll (seq 1) resolves with old apr_old: must NOT overwrite or drop apr_new
+    resolveStalePoll([makeActiveRun('run_s1', 'sess_s1', 'apr_old')]);
+    expect(await stalePoll).toBe(true);
+    expect(listNativeApprovals(map).map((item) => item.id)).toEqual(['apr_new']);
+  });
 });

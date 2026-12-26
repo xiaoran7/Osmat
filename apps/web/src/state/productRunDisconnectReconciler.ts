@@ -11,10 +11,12 @@ import {
   fetchActiveProductRuns, syncAndroidSessionOverlay,
   type ActiveRunDescriptor,
 } from './productSseClient';
-import { toPendingRuntimeApproval } from './nativeApprovalStore';
+import { nativeApprovalKey, toPendingRuntimeApproval, type ApprovalSnapshotTracker } from './nativeApprovalStore';
 
 export const BACKGROUND_RUN_DISCONNECT_TOAST =
   '连接已断开，任务仍在后台运行，恢复连接或切回页面后将自动续接';
+
+export type ApprovalSnapshotFence = ApprovalSnapshotTracker;
 
 export interface ReconcileDetachedRunParams {
   connectionMode: ConnectionRuntimeMode;
@@ -38,6 +40,7 @@ export interface ReconcileDetachedRunParams {
   runAbortRef: MutableRefObject<AbortController | null>;
   setStreamingRun: Dispatch<SetStateAction<ActiveStreamingRun | null>>;
   setLastRunAborted?: Dispatch<SetStateAction<boolean>>;
+  approvalSnapshotRef?: MutableRefObject<ApprovalSnapshotFence>;
   upsertApproval: (approval: PendingRuntimeApproval) => void;
   clearRunApproval: (runIds: string[], sessionId?: string) => void;
   pushToast: (message: string) => void;
@@ -56,7 +59,7 @@ export async function reconcileDetachedRunDisconnect(
     connectionMode, baseUrl, resolveBaseUrl, sessionId, runIds, myEpoch, runEpochRef,
     manualAbortedRef, deletedSessionIdsRef, signal, sawTerminal, streamError,
     processor, streamingRunRef, runAbortRef, setStreamingRun, setLastRunAborted,
-    upsertApproval, clearRunApproval, pushToast,
+    approvalSnapshotRef, upsertApproval, clearRunApproval, pushToast,
   } = params;
   const isRemoteMode = connectionMode === 'server-hub' || connectionMode === 'android-standalone';
   const wasDeleted = deletedSessionIdsRef.current.has(sessionId);
@@ -64,7 +67,10 @@ export async function reconcileDetachedRunDisconnect(
 
   let stillActive: ActiveRunDescriptor | undefined;
   let probeFailed = false;
+  let probeSnapshotId = 0;
+  const snapshots = approvalSnapshotRef?.current;
   if (isRemoteMode && myEpoch === runEpochRef.current && !sawTerminal && !wasAborted) {
+    if (snapshots) probeSnapshotId = ++snapshots.issued;
     try {
       const targetBase = baseUrl ?? resolveBaseUrl?.() ?? '';
       const runs = await fetchActiveProductRuns(targetBase, sessionId, true);
@@ -98,10 +104,18 @@ export async function reconcileDetachedRunDisconnect(
     setStreamingDeltaSnapshot(null);
     setStreamingRun(null);
     if (keepActiveState) {
-      if (stillActive) {
+      if (stillActive && (!snapshots || probeSnapshotId >= (snapshots.settled.get(sessionId) ?? 0))) {
         if (stillActive.pendingApproval) {
-          upsertApproval(toPendingRuntimeApproval(stillActive.runId, sessionId, stillActive.pendingApproval));
+          const nextApproval = toPendingRuntimeApproval(stillActive.runId, sessionId, stillActive.pendingApproval);
+          const approvalKey = nativeApprovalKey(nextApproval);
+          const settledByKey = approvalKey ? (snapshots?.settled.get(approvalKey) ?? 0) : 0;
+          if (!snapshots || probeSnapshotId >= settledByKey) {
+            snapshots?.settled.set(sessionId, probeSnapshotId);
+            if (approvalKey) snapshots?.settled.set(approvalKey, probeSnapshotId);
+            upsertApproval(nextApproval);
+          }
         } else {
+          snapshots?.settled.set(sessionId, probeSnapshotId);
           clearRunApproval([...runIds, stillActive.runId], sessionId);
         }
       }
