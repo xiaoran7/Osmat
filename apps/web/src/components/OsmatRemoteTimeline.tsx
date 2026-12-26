@@ -4,7 +4,7 @@
  * and full `zh` / `en` bilingual chrome.
  * Author: Tanner
  */
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { classifyRunError, isModelSettingsRecoverableError, type MagpieSessionRouteResponse } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { buildSiblingBranchIndex, getSessionActiveBranchEntries, type BranchSiblingInfo } from '../state/productSessionTree';
@@ -13,16 +13,17 @@ import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
+import { countChatFindMatches } from '../utils/chatFindMatch';
 import { groupVisibleIntoTurns } from '../utils/chatViewportStage';
 import { readHistoryStart } from '../utils/experienceContinuity';
 import { labelDagCategory, labelDagStatus } from '../utils/copyLabels';
-import { buildTimelineFindIndex, stepFindMatchIndex } from '../utils/timelineFindIndex';
 import { useOsmatChatViewportStage } from '../utils/useChatViewportStage';
 import { IconAlertFence, IconChevronRight, IconRefresh, IconSliders } from './Icons';
 import { LiveTurnProgress, TurnDuration } from './LiveTurnProgress';
 import { MarkdownView } from './MarkdownView';
 import { RemoteMessageImages } from './RemoteMessageImages';
-import { formatFindStatusAnnouncement, SearchHitBadge, TimelineFindBar, useActiveFindMark } from './TimelineFindBar';
+import { SearchHitBadge } from './SearchHitBadge';
+import type { TimelineFindActiveState } from './TimelineFindController';
 import { JumpToLatest } from './TimelineMessageActions';
 import {
   buildContextualFollowups,
@@ -43,8 +44,19 @@ import {
 const INITIAL_WINDOW_BLOCKS = 48;
 const EMPTY_TOOL_ITEMS: MergedToolItem[] = [];
 const EMPTY_THINKING_SEGMENTS: string[] = [];
+const EMPTY_FIND_MATCH_IDS: ReadonlySet<string> = new Set();
+const EMPTY_FIND_STATE: TimelineFindActiveState = {
+  findQuery: '',
+  matchingBlockIds: EMPTY_FIND_MATCH_IDS,
+  activeFindMatch: null,
+  revealToken: 0,
+  announcedFindStatus: '',
+};
+const LazyTimelineFindController = lazy(() =>
+  import('./TimelineFindController').then((m) => ({ default: m.TimelineFindController })),
+);
 
-export { SearchHitBadge } from './TimelineFindBar';
+export { SearchHitBadge } from './SearchHitBadge';
 
 export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   store,
@@ -68,27 +80,9 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   const [expandClicks, setExpandClicks] = useState<number>(0);
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState<string>('');
-  const [localFindQuery, setLocalFindQuery] = useState<string>(() => store.findInChatQuery);
-  const [debouncedFindQuery, setDebouncedFindQuery] = useState<string>(() => (store.findInChatOpen ? store.findInChatQuery.trim() : ''));
-  const [activeMatchIndex, setActiveMatchIndex] = useState<number>(0);
-  const [revealToken, setRevealToken] = useState<number>(0);
-  const lastStoreFindQueryRef = useRef(store.findInChatQuery);
-  const wasFindOpenRef = useRef(store.findInChatOpen);
+  const [findState, setFindState] = useState<TimelineFindActiveState>(EMPTY_FIND_STATE);
   useEffect(() => {
-    if (lastStoreFindQueryRef.current !== store.findInChatQuery) {
-      lastStoreFindQueryRef.current = store.findInChatQuery;
-      setLocalFindQuery(store.findInChatQuery);
-      setDebouncedFindQuery(store.findInChatOpen ? store.findInChatQuery.trim() : '');
-    }
-  }, [store.findInChatOpen, store.findInChatQuery]);
-  useEffect(() => {
-    if (wasFindOpenRef.current && !store.findInChatOpen) {
-      setLocalFindQuery('');
-      setDebouncedFindQuery('');
-      setActiveMatchIndex(0);
-      setRevealToken(0);
-    }
-    wasFindOpenRef.current = store.findInChatOpen;
+    if (!store.findInChatOpen) setFindState(EMPTY_FIND_STATE);
   }, [store.findInChatOpen]);
 
   const showReasoning = chatPrefs?.showReasoning === true;
@@ -137,17 +131,6 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     return next;
   }, [entries, isStreamingSession, mergeAdjacentTools]);
   const modelById = useMemo(() => new Map(store.models.map((m) => [m.id, m])), [store.models]);
-  const rawFindQuery = store.findInChatOpen ? localFindQuery.trim() : '';
-  useEffect(() => {
-    if (!rawFindQuery) {
-      setDebouncedFindQuery('');
-      return;
-    }
-    if (rawFindQuery === debouncedFindQuery) return;
-    const timer = globalThis.setTimeout(() => setDebouncedFindQuery(rawFindQuery), 120);
-    return () => globalThis.clearTimeout(timer);
-  }, [rawFindQuery, debouncedFindQuery]);
-  const findQuery = store.findInChatOpen ? debouncedFindQuery : '';
   const visibleBlocks = useMemo(() => {
     return blocks.flatMap((b): TimelineBlock[] => {
       if (b.kind !== 'tool_group') return [b];
@@ -162,19 +145,40 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     });
   }, [blocks, showReasoning, showToolActivity]);
 
-  const findIndex = useMemo(
-    () => buildTimelineFindIndex(visibleBlocks, findQuery, showReasoning),
-    [visibleBlocks, findQuery, showReasoning],
-  );
-  const prevFindQueryRef = useRef(findQuery);
-  useEffect(() => {
-    if (prevFindQueryRef.current === findQuery) return;
-    prevFindQueryRef.current = findQuery;
-    setActiveMatchIndex(0);
-    if (findQuery) setRevealToken((tok) => tok + 1);
-  }, [findQuery]);
-  const clampedMatchIndex = findIndex.totalCount > 0 ? Math.min(activeMatchIndex, findIndex.totalCount - 1) : 0;
-  const activeFindMatch = findIndex.matches[clampedMatchIndex] ?? null;
+  const rawFindQuery = store.findInChatOpen ? store.findInChatQuery.trim() : '';
+  const findQuery = store.findInChatOpen ? (findState.findQuery || rawFindQuery) : '';
+  const ssrFindSummary = typeof window === 'undefined' && store.findInChatOpen && findQuery && findState.findQuery !== findQuery
+    ? (() => {
+        const ids = new Set<string>();
+        let total = 0;
+        for (const b of visibleBlocks) {
+          if (b.kind !== 'entry') continue;
+          const c = countChatFindMatches(b.entry.content ?? '', findQuery)
+            + (showReasoning ? countChatFindMatches(b.entry.thinking ?? '', findQuery) : 0);
+          if (c > 0) {
+            ids.add(b.entry.id);
+            total += c;
+          }
+        }
+        return { ids, total };
+      })()
+    : null;
+  const matchingBlockIds = store.findInChatOpen
+    ? (findState.findQuery === findQuery
+      ? findState.matchingBlockIds
+      : (ssrFindSummary ? ssrFindSummary.ids : EMPTY_FIND_MATCH_IDS))
+    : EMPTY_FIND_MATCH_IDS;
+  const activeFindMatch = store.findInChatOpen ? findState.activeFindMatch : null;
+  const revealToken = store.findInChatOpen ? findState.revealToken : 0;
+  const announcedFindStatus = store.findInChatOpen
+    ? (findState.announcedFindStatus || (ssrFindSummary
+      ? (ssrFindSummary.total === 0
+        ? (locale === 'en' ? `No matches for "${findQuery}"` : `未找到与 "${findQuery}" 匹配的内容`)
+        : (locale === 'en'
+          ? `${ssrFindSummary.total} ${ssrFindSummary.total === 1 ? 'match' : 'matches'} for "${findQuery}"`
+          : `找到 ${ssrFindSummary.total} 处 "${findQuery}" 匹配`))
+      : ''))
+    : '';
 
   const lastAssistantEntryId = useMemo(() => {
     for (let i = visibleBlocks.length - 1; i >= 0; i -= 1) {
@@ -219,36 +223,13 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     setWindowLimit((prev) => (prev < visibleBlocks.length ? visibleBlocks.length : prev));
   }, [activeJumpTarget, visibleBlocks.length]);
 
-  useEffect(() => {
-    if (!activeFindMatch || activeFindMatch.blockIndex >= hiddenEarlierCount) return;
-    const targetStart = Math.max(0, activeFindMatch.blockIndex - 2);
+  const expandHistoryForMatch = useCallback((targetStart: number) => {
     viewportStage.keepHistoryPosition(targetStart);
     setWindowLimit(visibleBlocks.length - targetStart);
-  }, [activeFindMatch, hiddenEarlierCount, visibleBlocks.length, viewportStage.keepHistoryPosition]);
-
-  useActiveFindMark({
-    timelineRef,
-    activeFindMatch,
-    findQuery,
-    hiddenEarlierCount,
-    revealToken,
-    getScrollContainer,
-    jumpToMessage: viewportStage.jumpToMessage,
-    keepAnchorPosition: viewportStage.keepAnchorPosition,
-    notifyStreamingFrame: viewportStage.notifyStreamingFrame,
-  });
-
-  const stepFindMatch = useCallback((delta: 1 | -1) => {
-    if (findIndex.totalCount <= 0) return;
-    setActiveMatchIndex((cur) => stepFindMatchIndex(cur, findIndex.totalCount, delta));
-    setRevealToken((tok) => tok + 1);
-  }, [findIndex.totalCount]);
+  }, [visibleBlocks.length, viewportStage.keepHistoryPosition]);
 
   const closeFindInChat = useCallback(() => {
-    setLocalFindQuery('');
-    setDebouncedFindQuery('');
-    setActiveMatchIndex(0);
-    setRevealToken(0);
+    setFindState(EMPTY_FIND_STATE);
     store.setFindInChatOpen(false);
   }, [store]);
 
@@ -270,17 +251,6 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     setExpandClicks(count => count + 1);
   };
 
-  const findStatusAnnouncement = formatFindStatusAnnouncement(findQuery, findIndex.totalCount, locale);
-  const [announcedFindStatus, setAnnouncedFindStatus] = useState(findStatusAnnouncement);
-  useEffect(() => {
-    if (!findStatusAnnouncement) {
-      setAnnouncedFindStatus('');
-      return;
-    }
-    const timer = globalThis.setTimeout(() => setAnnouncedFindStatus(findStatusAnnouncement), 250);
-    return () => globalThis.clearTimeout(timer);
-  }, [findStatusAnnouncement]);
-
   const switchSessionBranchLeaf = store.switchSessionBranchLeaf;
   const branchFromEntry = store.branchFromEntry;
   const editUserEntryAndRerun = store.editUserEntryAndRerun;
@@ -293,10 +263,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     prevSessionIdRef.current = sessionId;
     setEditingEntryId(null);
     setEditingDraft('');
-    setLocalFindQuery('');
-    setDebouncedFindQuery('');
-    setActiveMatchIndex(0);
-    setRevealToken(0);
+    setFindState(EMPTY_FIND_STATE);
   }, [sessionId]);
 
   const entriesRef = useRef(entries);
@@ -385,7 +352,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   const renderBlock = (block: TimelineBlock, showActions: boolean, durationMs?: number) => {
     if (block.kind === 'tool_group') {
       const matchedToolHit = activeJumpTarget && block.items.some((i) => i.id === activeJumpTarget.entryId);
-      const groupHasFindMatch = Boolean(findQuery && findIndex.matchingBlockIds.has(block.id));
+      const groupHasFindMatch = Boolean(findQuery && matchingBlockIds.has(block.id));
       const groupRevealTarget: ToolGroupRevealTarget | undefined =
         activeFindMatch && activeFindMatch.blockId === block.id && revealToken > 0
           ? { token: revealToken, toolItemId: activeFindMatch.toolItemId, inThinking: activeFindMatch.inThinking }
@@ -417,7 +384,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     }
     const entry = block.entry;
     const isJumpHit = activeJumpTarget?.entryId === entry.id;
-    const entryHasFindMatch = Boolean(findQuery && findIndex.matchingBlockIds.has(entry.id));
+    const entryHasFindMatch = Boolean(findQuery && matchingBlockIds.has(entry.id));
     const entryHighlightQuery = entryHasFindMatch
       ? findQuery
       : (isJumpHit ? (activeJumpTarget?.query || '') : '');
@@ -691,23 +658,42 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     </>
   );
 
+  const ssrFindFallback = ssrFindSummary ? (
+    <div className="chat-find-bar-slot">
+      <div className="chat-find-bar" role="search" aria-label={t.findInChat}>
+        <span className="pill tabular timeline-find-count" aria-hidden="true">
+          {ssrFindSummary.total > 0 ? `1 / ${ssrFindSummary.total}` : '0 / 0'}
+        </span>
+        <button type="button" disabled={ssrFindSummary.total === 0} aria-label={locale === 'en' ? 'Previous match' : '上一个匹配'} />
+        <button type="button" disabled={ssrFindSummary.total === 0} aria-label={locale === 'en' ? 'Next match' : '下一个匹配'} />
+      </div>
+    </div>
+  ) : null;
+
   return (
     <>
       {store.findInChatOpen ? (
-        <TimelineFindBar
-          query={localFindQuery}
-          activeQuery={findQuery}
-          currentIndex={clampedMatchIndex}
-          totalCount={findIndex.totalCount}
-          locale={locale}
-          findLabel={t.findInChat}
-          clearLabel={t.cancelBtn}
-          closeLabel={t.closeMenu}
-          onQueryChange={setLocalFindQuery}
-          onStep={stepFindMatch}
-          onClear={() => { setLocalFindQuery(''); setDebouncedFindQuery(''); setActiveMatchIndex(0); setRevealToken(0); }}
-          onClose={closeFindInChat}
-        />
+        <Suspense fallback={ssrFindFallback}>
+          <LazyTimelineFindController
+            visibleBlocks={visibleBlocks}
+            showReasoning={showReasoning}
+            storeFindQuery={store.findInChatQuery}
+            sessionId={sessionId}
+            locale={locale}
+            findLabel={t.findInChat}
+            clearLabel={t.cancelBtn}
+            closeLabel={t.closeMenu}
+            timelineRef={timelineRef}
+            hiddenEarlierCount={hiddenEarlierCount}
+            getScrollContainer={getScrollContainer}
+            jumpToMessage={viewportStage.jumpToMessage}
+            keepAnchorPosition={viewportStage.keepAnchorPosition}
+            notifyStreamingFrame={viewportStage.notifyStreamingFrame}
+            onExpandHistoryForMatch={expandHistoryForMatch}
+            onFindStateChange={setFindState}
+            onClose={closeFindInChat}
+          />
+        </Suspense>
       ) : null}
       <div ref={timelineRef} className="remote-timeline" aria-label="Timeline">
         <div role="status" aria-live="polite" aria-atomic="true" className="visually-hidden">{announcedFindStatus}</div>

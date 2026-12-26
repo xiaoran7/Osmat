@@ -414,7 +414,10 @@ describe('v2.7.9 Sidebar Dedup, Live Codex Running State, Single-Layer Composer 
 
   it('audits main.tsx CSS cascade so no horizontal scroller is overridden with overflow-x clip/hidden and portals/gestures stay safe', () => {
     const mainTsx = readFileSync(resolve(process.cwd(), 'apps/web/src/main.tsx'), 'utf8');
-    const eagerCssImports = Array.from(mainTsx.matchAll(/import\s+['"](\.\/styles\/[^'"]+\.css)['"];/g), (m) => m[1]!);
+    const workbenchStylesTs = readFileSync(resolve(process.cwd(), 'apps/web/src/styles/workbenchStyles.ts'), 'utf8');
+    const mainCssImports = Array.from(mainTsx.matchAll(/import\s+['"](\.\/styles\/[^'"]+\.css)['"];/g), (m) => m[1]!);
+    const workbenchCssImports = Array.from(workbenchStylesTs.matchAll(/import\s+['"](\.\/[^'"]+\.css)['"];/g), (m) => `./styles/${m[1]!.slice(2)}`);
+    const eagerCssImports = [...mainCssImports, ...workbenchCssImports];
     expect(eagerCssImports.length).toBeGreaterThan(15);
     const cssImports = [...eagerCssImports, './styles/magpie-plugin.css', './styles/magpie-stage.css'];
 

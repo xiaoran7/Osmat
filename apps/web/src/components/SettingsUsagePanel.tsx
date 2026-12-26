@@ -5,6 +5,7 @@
  * Author: Tanner
  */
 import { Suspense, lazy } from 'react';
+import '../i18n/registerMagpieMessages';
 import { useI18n } from '../i18n/messages';
 import { knownSessionEntryCount } from '../state/productSessionTree';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';

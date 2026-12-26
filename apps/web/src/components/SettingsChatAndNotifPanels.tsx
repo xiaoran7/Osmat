@@ -5,6 +5,7 @@
  */
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { formatShortcutLabel } from '../constants/keyboardShortcuts';
+import '../i18n/registerModalMessages';
 import { useI18n } from '../i18n/messages';
 import { openOsmatHomeFolder } from '../state/productConfigActions';
 import type { OsmatUiPreferences, RunningSendMode } from '../state/uiPreferences';

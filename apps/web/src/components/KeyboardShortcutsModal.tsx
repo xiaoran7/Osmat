@@ -10,6 +10,7 @@ import {
   formatShortcutKeys,
   type ShortcutPlatform,
 } from '../constants/keyboardShortcuts';
+import '../i18n/registerModalMessages';
 import { useI18n } from '../i18n/messages';
 import { useNativeModalDialog } from '../utils/useNativeModalDialog';
 import { IconClose, IconKeyboard, IconSearch } from './Icons';

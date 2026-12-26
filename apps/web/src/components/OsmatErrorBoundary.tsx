@@ -7,8 +7,41 @@
  * Author: Tanner
  */
 import { Component, createRef, type ErrorInfo, type ReactNode } from 'react';
-import { MESSAGES, type OsmatLocale } from '../i18n/messages';
+import type { OsmatLocale } from '../i18n/messages';
 import { IconCheck, IconChevronDown, IconChevronRight, IconCopy } from './Icons';
+
+const ERROR_BOUNDARY_COPY = {
+  zh: {
+    errorBoundaryRecovering: '正在恢复界面…',
+    errorBoundaryTitle: '此区域暂时无法显示',
+    errorBoundaryDesc: '你可以重试恢复当前区域，或刷新页面。',
+    errorBoundaryRetry: '重试',
+    errorBoundaryReload: '刷新页面',
+    errorBoundaryBackToChat: '返回对话',
+    errorBoundaryClose: '关闭',
+    errorBoundaryCopyReport: '复制诊断报告',
+    errorBoundaryCopied: '已复制报告',
+    errorBoundaryCopyFallbackHint: '当前环境无法访问剪贴板，请手动全选下方诊断信息并复制。',
+    errorBoundaryTechnicalDetails: '技术详情',
+    errorBoundaryHideDetails: '收起技术详情',
+    errorBoundaryDetailsAriaLabel: '诊断报告内容',
+  },
+  en: {
+    errorBoundaryRecovering: 'Recovering view…',
+    errorBoundaryTitle: 'This view could not be displayed',
+    errorBoundaryDesc: 'You can retry loading this section or reload the page.',
+    errorBoundaryRetry: 'Retry',
+    errorBoundaryReload: 'Reload',
+    errorBoundaryBackToChat: 'Return to Chat',
+    errorBoundaryClose: 'Close',
+    errorBoundaryCopyReport: 'Copy Diagnostic Report',
+    errorBoundaryCopied: 'Copied',
+    errorBoundaryCopyFallbackHint: 'Clipboard access is unavailable here. Select and copy the diagnostic report below.',
+    errorBoundaryTechnicalDetails: 'Technical details',
+    errorBoundaryHideDetails: 'Hide technical details',
+    errorBoundaryDetailsAriaLabel: 'Diagnostic report details',
+  },
+} as const;
 import {
   formatDiagnosticReport,
   readSafeErrorFields,
@@ -213,7 +246,7 @@ export class OsmatErrorBoundary extends Component<OsmatErrorBoundaryProps, Osmat
 
   override render(): ReactNode {
     if (!this.state.hasError) return this.props.children;
-    const msg = MESSAGES[resolveErrorBoundaryLocale(this.props.locale)];
+    const msg = ERROR_BOUNDARY_COPY[resolveErrorBoundaryLocale(this.props.locale)];
     if (this.state.autoRetryCount === 0) {
       return this.wrapForVariant(
         <div

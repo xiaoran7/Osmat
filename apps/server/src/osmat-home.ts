@@ -190,8 +190,8 @@ export function readOsmatMemoryFileSafe(
   }
 }
 
-function validateConfigBaseUrl(
-  field: 'upstreamBaseUrl' | 'agentHubBaseUrl',
+export function validateConfigBaseUrl(
+  field: string,
   value: unknown,
   diagnostics: OsmatConfigDiagnostic[],
 ): string | undefined {

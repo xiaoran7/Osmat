@@ -4,24 +4,6 @@ import { AppEntry } from './AppEntry';
 import { OsmatErrorBoundary } from './components/OsmatErrorBoundary';
 import { shouldLoadRemoteWebFonts } from './lib/platformGateway';
 import './styles/cds-tokens.css';
-import './styles/remote-shell.css';
-import './styles/remote-timeline-composer.css';
-import './styles/remote-modals.css';
-import './styles/legacy-bridge.css';
-import './styles/product-v2.css';
-import './styles/markdown.css';
-import './styles/product-motion.css';
-import './styles/icon-motion.css';
-import './styles/acrylic-and-backdrop.css';
-import './styles/agenthub-stage.css';
-import './styles/agenthub-hub.css';
-import './styles/agenthub-v263.css';
-import './styles/live-progress.css';
-import './styles/ux-craft.css';
-import './styles/shell-settings-v26.css';
-import './styles/mchose-glass.css';
-import './styles/ux-v264.css';
-import './styles/ux-v269.css';
 
 const rootElement = document.getElementById('root');
 if (!rootElement) {

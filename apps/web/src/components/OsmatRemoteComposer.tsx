@@ -1,5 +1,5 @@
 import {
-  memo, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  Suspense, lazy, memo, useEffect, useLayoutEffect, useMemo, useRef, useState,
   type FormEvent, type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import { expandSlashCommandPrompt } from '@osmat/harness';
@@ -49,7 +49,9 @@ import { ComposerInput, ComposerPermissionButton, ComposerToolbar, useComposerVo
 import { ComposerAddMenuPopover, ComposerPermissionPopover } from './ComposerToolsPopovers';
 import { ComposerSlashAndFileMenu, useComposerAutocompleteController } from './ComposerSlashAndFileMenu';
 import { ComposerWorkspaceMenu } from './ComposerWorkspaceMenu';
-import { AgentHubRemoteFolderModal } from './AgentHubRemoteFolderModal';
+const AgentHubRemoteFolderModal = lazy(() =>
+  import('./AgentHubRemoteFolderModal').then((m) => ({ default: m.AgentHubRemoteFolderModal })),
+);
 import { IconBranch, IconChevronDown, IconFolder, IconMonitor, IconPlus } from './Icons';
 import { registerOverlayBackHandler } from './Primitives';
 
@@ -759,10 +761,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
       </div>
 
       <ComposerDelegateFolderModal
-        agentHub={agentHub}
-        delegateRunner={delegateRunner}
-        store={store}
-        composerText={composerText}
+        agentHub={agentHub} delegateRunner={delegateRunner} store={store} composerText={composerText}
         onClearDraft={() => {
           imeGuard.reset();
           composerTextRef.current = '';
@@ -772,27 +771,27 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
         onClose={() => setDelegateRunner(null)}
       />
 
-      <AgentHubRemoteFolderModal
-        open={browseLaunchReq !== null}
-        runnerId={browseLaunchReq?.runner.id ?? ''}
-        runnerLabel={browseLaunchReq?.runner.deviceName || browseLaunchReq?.runner.id || ''}
-        onClose={() => setBrowseLaunchReq(null)}
-        onToast={store.pushToast}
-        onSelected={({ workspacePath, displayPath, label }) => {
-          if (!browseLaunchReq) return;
-          const resolvedAgent = browseLaunchReq.agentType;
-          setRemoteLaunchTarget({
-            runnerId: browseLaunchReq.runner.id,
-            runnerName: browseLaunchReq.runner.deviceName || browseLaunchReq.runner.id,
-            workspacePath,
-            displayPath,
-            label,
-            agentType: resolvedAgent,
-            agentLabel: formatRemoteAgentDisplayName(resolvedAgent, browseLaunchReq.runner),
-          });
-          setBrowseLaunchReq(null);
-        }}
-      />
+      {browseLaunchReq && (
+        <Suspense fallback={null}>
+          <AgentHubRemoteFolderModal
+            open
+            runnerId={browseLaunchReq.runner.id}
+            runnerLabel={browseLaunchReq.runner.deviceName || browseLaunchReq.runner.id}
+            onClose={() => setBrowseLaunchReq(null)}
+            onToast={store.pushToast}
+            onSelected={({ workspacePath, displayPath, label }) => {
+              const { runner, agentType } = browseLaunchReq;
+              setRemoteLaunchTarget({
+                runnerId: runner.id,
+                runnerName: runner.deviceName || runner.id,
+                workspacePath, displayPath, label, agentType,
+                agentLabel: formatRemoteAgentDisplayName(agentType, runner),
+              });
+              setBrowseLaunchReq(null);
+            }}
+          />
+        </Suspense>
+      )}
     </>
   );
 });

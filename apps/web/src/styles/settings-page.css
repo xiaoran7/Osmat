@@ -493,3 +493,105 @@
 .settings-form-error {
   color: var(--danger-ink);
 }
+
+.settings-backup-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 16px 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.settings-backup-notice > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.settings-backup-notice.is-warn {
+  background: color-mix(in oklab, var(--remote-amber) 14%, var(--remote-surface));
+  border: 1px solid color-mix(in oklab, var(--remote-amber) 34%, transparent);
+  color: var(--remote-ink);
+}
+.settings-backup-notice.is-error {
+  background: color-mix(in oklab, var(--danger-ink) 11%, var(--remote-surface));
+  border: 1px solid color-mix(in oklab, var(--danger-ink) 32%, transparent);
+  color: var(--danger-ink);
+}
+.settings-backup-notice-body {
+  min-width: 0;
+  flex: 1;
+}
+.settings-backup-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.settings-backup-preview {
+  margin: 0 16px 14px;
+  padding: 12px 14px;
+  border-radius: 11px;
+  border: 1px solid var(--remote-line);
+  background: color-mix(in oklab, var(--remote-ink) 3%, var(--remote-surface));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.settings-backup-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.settings-backup-preview-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--remote-ink);
+}
+.settings-backup-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px 12px;
+}
+.settings-backup-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.settings-backup-stat dt {
+  font-size: 0.75rem;
+  color: var(--remote-secondary);
+}
+.settings-backup-stat dd {
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--remote-ink);
+  overflow-wrap: anywhere;
+}
+.settings-backup-warnings {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--remote-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.settings-backup-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
