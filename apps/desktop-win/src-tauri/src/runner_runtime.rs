@@ -3,22 +3,24 @@
 // Delegates config, unified launch spec, live process probing & migration to `osmat-runner` workspace crate.
 
 use osmat_runner::{
-    build_unified_runner_launch_spec, classify_runner_lifecycle_state, configured_runner_port,
+    apply_runner_auto_start_pref, build_unified_runner_launch_spec,
+    classify_runner_lifecycle_state, collect_requested_workspaces, configured_runner_port,
     default_windows_startup_dir, disable_legacy_startup_after_start,
     discover_osmat_runner_binary_full, ensure_runner_identity_initialized,
     format_cooldown_last_error, format_port_conflict_message, has_valid_runner_identity,
-    inspect_runner_meta, is_ephemeral_workspace_path, legacy_agenthub_home_dir,
-    load_runner_prefs_from, migrate_legacy_config_between, migrate_legacy_runtime_state_between,
-    osmat_runner_home_dir, probe_local_runner_live, probe_runner_http_api_status_with_tokens,
-    resolve_runner_status_last_error, run_auto_ensure_runner_online, save_runner_prefs_to,
+    inspect_runner_meta, legacy_agenthub_home_dir, load_runner_prefs_from,
+    migrate_legacy_config_between, migrate_legacy_runtime_state_between, osmat_runner_home_dir,
+    probe_local_runner_live, probe_runner_http_api_status_with_tokens, read_runner_boot_log_tail,
+    resolve_runner_status_last_error, run_atomic_runner_restart, run_auto_ensure_runner_online,
     should_auto_ensure_runner_online, should_reap_unresponsive_managed_pid,
     terminate_verified_legacy_runner, try_arm_watchdog_after_failed_boot,
     try_arm_watchdog_and_clear_stop, try_arm_watchdog_if_not_stopped,
-    try_clear_stop_on_auto_start, try_disarm_watchdog_for_stop, OsmatRunnerPrefs,
-    RunnerHttpStatusProbe, RunnerWatchdogState, MANAGED_UNRESPONSIVE_LAST_ERROR_MSG,
+    try_disarm_watchdog_for_stop, wait_for_managed_runner_ready, OsmatRunnerPrefs,
+    RunnerHttpStatusProbe, RunnerStartWaitOutcome, RunnerWatchdogState,
+    MANAGED_UNRESPONSIVE_LAST_ERROR_MSG,
 };
+pub use osmat_runner::{LegacyMigrationOutcome, OsmatRunnerStatus, RunnerActionOutcome};
 use osmat_win_driver::FloorJobCage;
-use serde::Serialize;
 use std::env;
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -64,59 +66,6 @@ fn check_shutdown_guard(shutting_down: &AtomicBool) -> Option<RunnerActionOutcom
     None
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OsmatRunnerStatus {
-    pub state: String,
-    pub running: bool,
-    pub managed_by_osmat: bool,
-    pub supervised_by: String,
-    pub port_occupied_by_other: bool,
-    pub binary_found: bool,
-    pub binary_name: Option<String>,
-    pub binary_path: Option<String>,
-    pub running_binary_path: Option<String>,
-    pub running_binary_kind: String,
-    pub port: u16,
-    pub console_url: String,
-    pub device_id: Option<String>,
-    pub device_name: Option<String>,
-    pub bound_gateway: Option<String>,
-    pub remote_connected: Option<bool>,
-    pub remote_transport: Option<String>,
-    pub remote_endpoint: Option<String>,
-    pub config_dir: String,
-    pub config_source: String,
-    pub unified_home_active: bool,
-    pub legacy_migration_available: bool,
-    pub legacy_autostart_entries: Vec<String>,
-    pub auto_start_with_osmat: bool,
-    pub launch_at_login: bool,
-    pub pid: Option<u32>,
-    pub last_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RunnerActionOutcome {
-    pub ok: bool,
-    pub status: OsmatRunnerStatus,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LegacyMigrationOutcome {
-    pub ok: bool,
-    pub migrated_files: Vec<String>,
-    pub skipped_files: Vec<String>,
-    pub target_dir: String,
-    pub status: OsmatRunnerStatus,
-    pub message: String,
-}
-
 fn runner_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -155,14 +104,18 @@ pub fn load_runner_prefs() -> OsmatRunnerPrefs {
     load_runner_prefs_from(&osmat_local_data_dir())
 }
 
-pub fn set_runner_auto_start(enabled: bool) -> OsmatRunnerStatus {
-    let mut prefs = load_runner_prefs();
-    prefs.auto_start_with_osmat = enabled;
-    let _ = save_runner_prefs_to(&osmat_local_data_dir(), &prefs);
-    if try_clear_stop_on_auto_start(enabled, &APP_SHUTTING_DOWN, &RUNNER_STOP_REQUESTED) {
-        let _ = ensure_osmat_runner_online_if_enabled();
-    }
-    get_osmat_runner_status()
+pub fn set_runner_auto_start(enabled: bool) -> Result<OsmatRunnerStatus, String> {
+    apply_runner_auto_start_pref(
+        &osmat_local_data_dir(),
+        enabled,
+        &APP_SHUTTING_DOWN,
+        &RUNNER_STOP_REQUESTED,
+        |msg| set_last_error(Some(msg)),
+        || {
+            let _ = ensure_osmat_runner_online_if_enabled();
+        },
+        get_osmat_runner_status,
+    )
 }
 
 pub fn migrate_legacy_agenthub_config() -> LegacyMigrationOutcome {
@@ -521,16 +474,7 @@ fn start_osmat_runner_locked(
         }
     }
 
-    let mut requested_workspaces: Vec<PathBuf> = Vec::new();
-    if let Some(ws) = workspace_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        requested_workspaces.push(PathBuf::from(ws));
-    }
-    if let Ok(cwd) = env::current_dir() {
-        if cwd.is_dir() && !is_ephemeral_workspace_path(&cwd) { requested_workspaces.push(cwd); }
-    }
-    if requested_workspaces.is_empty() {
-        if let Ok(home) = env::var("USERPROFILE") { requested_workspaces.push(PathBuf::from(home)); }
-    }
+    let requested_workspaces = collect_requested_workspaces(workspace_path);
     let spec = build_unified_runner_launch_spec(bin_path, &osmat_dir, current.port, &requested_workspaces);
 
     let data_root = osmat_local_data_dir();
@@ -585,33 +529,58 @@ fn start_osmat_runner_locked(
     if let Ok(mut cg) = managed_runner_child().lock() { *cg = Some(child); }
     crate::tray_and_selftest::spawn_embedded_runner_tray_suppressor(child_pid);
 
-    let mut ready = false;
-    let deadline = Instant::now() + Duration::from_millis(8000);
-    while Instant::now() < deadline && !APP_SHUTTING_DOWN.load(Ordering::SeqCst) && !RUNNER_STOP_REQUESTED.load(Ordering::SeqCst) {
-        if is_managed_runner_alive().is_none() { break; }
-        if probe_runner_http_status(current.port, 500) { ready = true; break; }
-        thread::sleep(Duration::from_millis(90));
+    match wait_for_managed_runner_ready(
+        Duration::from_millis(8000),
+        Duration::from_millis(90),
+        &APP_SHUTTING_DOWN,
+        &RUNNER_STOP_REQUESTED,
+        || is_managed_runner_alive().is_some(),
+        || probe_runner_http_status(current.port, 500),
+        thread::sleep,
+    ) {
+        RunnerStartWaitOutcome::Ready => {
+            set_last_error(None);
+            WATCHDOG_ARMED.store(true, Ordering::SeqCst);
+            spawn_runner_watchdog_once();
+            return RunnerActionOutcome {
+                ok: true,
+                status: get_osmat_runner_status(),
+                message: "osmat-runner 已以统一 ~/.Osmat/runner/ 模式启动并就绪".to_string(),
+                error: None,
+            };
+        }
+        RunnerStartWaitOutcome::ShuttingDown => {
+            reap_managed_runner_locked();
+            return runner_err(
+                "APP_SHUTTING_DOWN",
+                "Osmat 正在退出，已取消启动 osmat-runner".to_string(),
+                get_osmat_runner_status(),
+            );
+        }
+        RunnerStartWaitOutcome::StopRequested => {
+            reap_managed_runner_locked();
+            return runner_err(
+                "RUNNER_STOP_REQUESTED",
+                "启动过程中已收到停止请求，已取消启动 osmat-runner".to_string(),
+                get_osmat_runner_status(),
+            );
+        }
+        RunnerStartWaitOutcome::ChildExited | RunnerStartWaitOutcome::TimedOut => {
+            reap_managed_runner_locked();
+            if let Some(outcome) = check_shutdown_guard(&APP_SHUTTING_DOWN) {
+                return outcome;
+            }
+            if RUNNER_STOP_REQUESTED.load(Ordering::SeqCst) {
+                return runner_err(
+                    "RUNNER_STOP_REQUESTED",
+                    "启动过程中已收到停止请求，已取消启动 osmat-runner".to_string(),
+                    get_osmat_runner_status(),
+                );
+            }
+            let err_msg = read_runner_boot_log_tail(&log_path);
+            runner_err_refresh("RUNNER_START_TIMEOUT", err_msg)
+        }
     }
-    if !ready && !APP_SHUTTING_DOWN.load(Ordering::SeqCst) && !RUNNER_STOP_REQUESTED.load(Ordering::SeqCst) {
-        ready = probe_runner_http_status(current.port, 500);
-    }
-    if ready && !APP_SHUTTING_DOWN.load(Ordering::SeqCst) && !RUNNER_STOP_REQUESTED.load(Ordering::SeqCst) {
-        set_last_error(None);
-        WATCHDOG_ARMED.store(true, Ordering::SeqCst);
-        spawn_runner_watchdog_once();
-        return RunnerActionOutcome { ok: true, status: get_osmat_runner_status(), message: "osmat-runner 已以统一 ~/.Osmat/runner/ 模式启动并就绪".to_string(), error: None };
-    }
-
-    reap_managed_runner_locked();
-    if let Some(outcome) = check_shutdown_guard(&APP_SHUTTING_DOWN) {
-        return outcome;
-    }
-    let tail = fs::read_to_string(&log_path)
-        .ok()
-        .map(|s| s.trim().chars().rev().take(200).collect::<String>().chars().rev().collect::<String>())
-        .filter(|s| !s.is_empty());
-    let err_msg = tail.unwrap_or_else(|| "osmat-runner 启动超时未就绪".to_string());
-    runner_err_refresh("RUNNER_START_TIMEOUT", err_msg)
 }
 
 fn start_osmat_runner_inner(
@@ -699,14 +668,15 @@ pub fn takeover_legacy_runner(disable_legacy_autostart: bool) -> RunnerActionOut
     outcome
 }
 
-pub fn stop_osmat_runner_interactive() -> RunnerActionOutcome {
-    let _guard = runner_lock().lock().unwrap_or_else(|e| e.into_inner());
+fn stop_osmat_runner_locked() -> RunnerActionOutcome {
     let current = get_osmat_runner_status();
     if !try_disarm_watchdog_for_stop(&current.state, &RUNNER_STOP_REQUESTED, &WATCHDOG_ARMED) {
+        let msg = "当前运行的是外部独立启动的 Runner，Osmat 不会强行终止非自身托管进程".to_string();
+        set_last_error(Some(msg.clone()));
         return runner_err(
             "EXTERNAL_RUNNER_PROTECTED",
-            "当前运行的是外部独立启动的 Runner，Osmat 不会强行终止非自身托管进程".to_string(),
-            current,
+            msg.clone(),
+            OsmatRunnerStatus { last_error: Some(msg), ..current },
         );
     }
     notify_watchdog_wake();
@@ -727,14 +697,32 @@ pub fn stop_osmat_runner_interactive() -> RunnerActionOutcome {
     }
 }
 
+pub fn stop_osmat_runner_interactive() -> RunnerActionOutcome {
+    let _guard = runner_lock().lock().unwrap_or_else(|e| e.into_inner());
+    stop_osmat_runner_locked()
+}
+
 pub fn restart_osmat_runner() -> RunnerActionOutcome {
+    if let Some(outcome) = check_shutdown_guard(&APP_SHUTTING_DOWN) {
+        return outcome;
+    }
     WATCHDOG_RESET_GEN.fetch_add(1, Ordering::SeqCst);
     notify_watchdog_wake();
-    let stop_res = stop_osmat_runner_interactive();
-    if !stop_res.ok {
-        return stop_res;
-    }
-    start_osmat_runner(None)
+    let env_auto_start = env::var("OSMAT_AUTO_START_RUNNER").ok();
+    run_atomic_runner_restart(
+        runner_lock(),
+        &APP_SHUTTING_DOWN,
+        &RUNNER_STOP_REQUESTED,
+        &WATCHDOG_ARMED,
+        stop_osmat_runner_locked,
+        || start_osmat_runner_locked(None, false, true),
+        |res| (res.ok, res.error.as_deref()),
+        || can_auto_ensure_now(env_auto_start.as_deref()),
+        || {
+            spawn_runner_watchdog_once();
+            notify_watchdog_wake();
+        },
+    )
 }
 
 pub fn ensure_osmat_runner_online_if_enabled() -> OsmatRunnerStatus {

@@ -324,6 +324,14 @@ class AndroidCrossDeviceBridgeTest {
                     200 to """{"cursor":5,"commandId":"cmd-1","status":"rejected","code":"busy","replies":[]}"""
                 method == "GET" && target == "/v3/remote/sessions/pc-1/hub-1/replies?after=5&commandId=cmd-2" ->
                     200 to """{"cursor":6,"state":"idle","replies":[]}"""
+                method == "GET" && target == "/v3/remote/sessions/pc-1/hub-401/replies?after=0" ->
+                    401 to """{"error":"unauthorized","message":"Session expired."}"""
+                method == "GET" && target == "/v3/remote/sessions/pc-1/hub-410/replies?after=0" ->
+                    410 to """{"code":"SESSION_GONE","message":"Delegated session archived."}"""
+                method == "GET" && target == "/v3/remote/sessions/pc-1/hub-429/replies?after=0" ->
+                    429 to """{"error":"rate_limited","message":"${"M".repeat(15_000)}"}"""
+                method == "GET" && target == "/v3/remote/sessions/pc-1/hub-501/replies?after=0" ->
+                    501 to "plain text not json"
                 method == "POST" && target == "/v3/remote/runners/pc-1/commands" -> {
                     val command = json.parseToJsonElement(body).jsonObject
                     recordedCommands.add(command)
@@ -533,6 +541,34 @@ class AndroidCrossDeviceBridgeTest {
             assertTrue(bridge.tryHandleLoopbackRoute("POST", "/v1/cross-device/invoke", """{"tool":"pc_control","input":{"runnerId":"pc-no-gen","action":"dispatch_session","prompt":"hi"}}""") { st, p -> invStatus = st; invBody = p })
             assertEquals(502, invStatus)
             assertTrue(invBody.contains("MISSING_HOST_GENERATION"))
+
+            // 7b. Non-2xx /replies normalization (ok=false, status, code, error, message, <= 12_000 chars) and invoke HTTP status parity
+            for ((hubId, expectedStatus, expectedCode) in listOf(
+                Triple("hub-401", 401, "unauthorized"),
+                Triple("hub-410", 410, "SESSION_GONE"),
+                Triple("hub-429", 429, "rate_limited"),
+                Triple("hub-501", 501, "HTTP_501"),
+            )) {
+                assertTrue(
+                    bridge.tryHandleLoopbackRoute(
+                        "POST",
+                        "/v1/cross-device/invoke",
+                        """{"tool":"pc_control","input":{"runnerId":"pc-1","action":"read_session","hubSessionId":"$hubId","after":0}}""",
+                    ) { st, p -> invStatus = st; invBody = p },
+                )
+                assertEquals("Expected HTTP $expectedStatus for $hubId", expectedStatus, invStatus)
+                assertTrue("Normalized error must be <= 12_000 chars (was ${invBody.length})", invBody.length <= 12_000)
+                val errObj = json.parseToJsonElement(invBody).jsonObject
+                assertEquals(false, errObj["ok"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals(expectedStatus.toString(), errObj["status"]?.jsonPrimitive?.contentOrNull)
+                assertEquals(expectedCode, errObj["code"]?.jsonPrimitive?.contentOrNull)
+                assertTrue(errObj["error"]?.jsonPrimitive?.contentOrNull.orEmpty().isNotBlank())
+                assertTrue(errObj["message"]?.jsonPrimitive?.contentOrNull.orEmpty().isNotBlank())
+            }
+            assertTrue(bridge.tryHandleLoopbackRoute("POST", "/v1/cross-device/invoke", """{"tool":"pc_control","input":{"runnerId":"pc-404","action":"system_status"}}""") { st, p -> invStatus = st; invBody = p })
+            assertEquals(404, invStatus)
+            assertTrue(bridge.tryHandleLoopbackRoute("POST", "/v1/cross-device/invoke", """{"tool":"pc_control","input":{"runnerId":"pc-501","action":"system_status"}}""") { st, p -> invStatus = st; invBody = p })
+            assertEquals(501, invStatus)
 
             bridge.updateConfig(buildJsonObject { put("enablePcControlTools", false) })
             assertTrue(bridge.tryHandleLoopbackRoute("POST", "/v1/cross-device/invoke", """{"tool":"pc_list_devices","input":{}}""") { st, p -> invStatus = st; invBody = p })

@@ -276,6 +276,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   useEffect(() => {
     if (prevSessionScopeRef.current === sessionScopeKey) return;
     prevSessionScopeRef.current = sessionScopeKey;
+    setOpenPopover(null);
     setCursorIndex(promptDraftRef.current.length);
     setSlashIndex(0);
     setDismissedSlashKey(null);

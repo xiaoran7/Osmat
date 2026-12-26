@@ -18,7 +18,7 @@ import type { ConnectionRuntimeMode, MainPageId, ProductEffortLevel, ProductSett
 import { getSessionActiveBranchEntries } from './productSessionTree';
 import { resolveUnifiedWebEndpointAndProfiles, sanitizeProfilesForStorage } from './modelProviderProfiles';
 import {
-  buildAttachEventsHeaders, runAttachActiveRunLoop,
+  buildAttachEventsHeaders, fetchWithHeaderTimeout, fetchWithLoopbackTokenRetry, runAttachActiveRunLoop,
   type OnReplayGapCallback, type ReplayGapInfo,
 } from './productSseReplayRecovery';
 import {
@@ -462,17 +462,6 @@ export function normalizeIncomingFrame(
 
 const RUN_SSE_IDLE_TIMEOUT_MS = 45_000;
 
-async function fetchWithHeaderTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(new DOMException('SSE header timed out', 'TimeoutError')), timeoutMs);
-  const signal = init.signal ? AbortSignal.any([init.signal, ctrl.signal]) : ctrl.signal;
-  try {
-    return await fetch(url, { ...init, signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 async function consumeSseResponse(
   res: Response,
   fallbackSid: string,
@@ -566,7 +555,7 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
   }
 
   const headers: Record<string, string> = { 'Content-Type': 'application/json', Accept: 'text/event-stream' };
-  const reqInit = withAndroidLoopbackAuth(params.streamUrl, {
+  const baseInit: RequestInit = {
     method: 'POST', headers, signal: params.signal,
     body: JSON.stringify({
       runId: params.runId, sessionId: params.sessionId, prompt: params.prompt, modelId: params.modelId,
@@ -583,8 +572,12 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
       upstreamBaseUrl: params.settings.upstreamBaseUrl, apiBaseUrl: params.settings.upstreamBaseUrl,
       ...(params.settings.upstreamApiKey ? { upstreamApiKey: params.settings.upstreamApiKey, apiKey: params.settings.upstreamApiKey } : {}),
     }),
-  });
-  const res = await fetchWithHeaderTimeout(params.streamUrl, reqInit, 30_000);
+  };
+  const res = await fetchWithLoopbackTokenRetry(
+    params.streamUrl,
+    baseInit,
+    (targetUrl, reqInit) => fetchWithHeaderTimeout(targetUrl, reqInit, 30_000),
+  );
   const headerRunId = res.headers.get('x-osmat-run-id')?.trim() || '';
   const headerSid = res.headers.get('x-osmat-session-id')?.trim() || params.sessionId;
   if (!res.ok) {
@@ -646,10 +639,10 @@ export async function steerActiveProductRun(baseUrl: string, mode: ConnectionRun
   if (mode !== 'server-hub' && mode !== 'android-standalone') return false;
   const url = `${baseUrl}/v1/runs/${encodeURIComponent(runId)}/steer`;
   try {
-    const res = await fetch(url, withAndroidLoopbackAuth(url, {
+    const res = await fetchWithLoopbackTokenRetry(url, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(18_000),
       body: JSON.stringify({ message: text, images }),
-    }));
+    });
     return res.ok;
   } catch { return false; }
 }
@@ -657,7 +650,7 @@ export async function steerActiveProductRun(baseUrl: string, mode: ConnectionRun
 export async function abortActiveProductRun(baseUrl: string, mode: ConnectionRuntimeMode, runId: string): Promise<boolean> {
   if (mode !== 'server-hub' && mode !== 'android-standalone') return true;
   const url = `${baseUrl}/v1/runs/${encodeURIComponent(runId)}/abort`;
-  try { return (await fetch(url, withAndroidLoopbackAuth(url, { method: 'POST', signal: AbortSignal.timeout(10_000) }))).ok; }
+  try { return (await fetchWithLoopbackTokenRetry(url, { method: 'POST', signal: AbortSignal.timeout(10_000) })).ok; }
   catch { return false; }
 }
 
@@ -682,7 +675,7 @@ export async function fetchActiveProductRuns(baseUrl: string, sessionId?: string
   const qs = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
   const url = `${baseUrl}/v1/runs/active${qs}`;
   try {
-    const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: AbortSignal.timeout(10_000) }));
+    const res = await fetchWithLoopbackTokenRetry(url, { signal: AbortSignal.timeout(10_000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = (await res.json()) as { runs?: ActiveRunDescriptor[] };
     return Array.isArray(data.runs) ? data.runs : [];
@@ -717,15 +710,12 @@ export async function truncateProductSessionEntries(
   if (mode === 'server-hub' || mode === 'android-standalone') {
     const url = `${baseUrl}/v1/sessions/${encodeURIComponent(sessionId)}/truncate`;
     try {
-      const res = await fetch(
-        url,
-        withAndroidLoopbackAuth(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(opts),
-          signal: AbortSignal.timeout(15_000),
-        }),
-      );
+      const res = await fetchWithLoopbackTokenRetry(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(opts),
+        signal: AbortSignal.timeout(15_000),
+      });
       if (!res.ok) return null;
       const data = (await res.json()) as { session?: Record<string, unknown> };
       if (!data.session) return null;

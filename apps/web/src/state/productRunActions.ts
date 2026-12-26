@@ -179,6 +179,9 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     [activeSessionIdRef, deletedSessionIdsRef, manualAbortedRef, onOpenModelSettings, promptCompileSeqRef, pushToast, runEpochRef, sessionsRef, setCheckpoints, setCompiledPrompt, setLastRunAborted, setPendingApprovals, setSessions, setStreamingRun, streamingRunRef],
   );
 
+  // Active-run queries overlap; a snapshot older than the last applied one, or than a local decision, is stale.
+  const approvalSnapshotRef = useRef({ issued: 0, settled: new Map<string, number>() });
+
   const promoting = useRef<Promise<boolean> | null>(null);
   const dequeueAndSendNext = useCallback(async (sid: string, paused: boolean, myEpoch: number) => {
     if (promoting.current) await promoting.current;
@@ -402,7 +405,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         sessionId: sid, runIds: [effectiveRunId, runId],
         myEpoch, runEpochRef, manualAbortedRef, deletedSessionIdsRef, signal: abortCtrl.signal,
         sawTerminal, streamError, processor, streamingRunRef, runAbortRef, setStreamingRun,
-        setLastRunAborted, upsertApproval, clearRunApproval, pushToast,
+        setLastRunAborted, approvalSnapshotRef, upsertApproval, clearRunApproval, pushToast,
       });
       const { liveEntries, accTodos, mutatedStateTools, sawRunError } = processor.getState();
       try {
@@ -458,9 +461,6 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     streamingRunRef, runAbortRef, manualAbortedRef, startingRunRef, runEpochRef,
     activeRunSettledRef, deletedSessionIdsRef,
   ]);
-
-  // Active-run queries overlap; a snapshot older than the last applied one, or than a local decision, is stale.
-  const approvalSnapshotRef = useRef({ issued: 0, settled: new Map<string, number>() });
 
   const reattachActiveSessionRun = useCallback(async (sessionId: string): Promise<boolean> => {
     const cleanId = sessionId.trim();
@@ -563,7 +563,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         connectionMode, baseUrl: base, sessionId: cleanId, runIds: [live.runId],
         myEpoch, runEpochRef, manualAbortedRef, deletedSessionIdsRef, signal: abortCtrl.signal,
         sawTerminal, processor, streamingRunRef, runAbortRef, setStreamingRun,
-        upsertApproval, clearRunApproval, pushToast,
+        approvalSnapshotRef, upsertApproval, clearRunApproval, pushToast,
       });
       try {
         if (myEpoch === runEpochRef.current && !keepActiveState && !deletedSessionIdsRef.current.has(cleanId)) {
