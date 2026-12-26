@@ -439,17 +439,13 @@ export async function fetchRemoteEventsPage(
   if (epoch) qs.set('epoch', epoch);
   if (after === 0 && localHints?.provider) qs.set('provider', localHints.provider);
   if (after === 0 && localHints?.providerSessionId) qs.set('native_id', localHints.providerSessionId);
-  return fetchRemoteJson<RemoteEventsBatchResponse & { cursor?: number; local_direct?: boolean }>(
+  return fetchRemoteJson<RemoteEventsBatchResponse & { cursor?: number; local_direct?: boolean; snapshot_required?: boolean }>(
     `/v3/remote/events?${qs.toString()}`,
     { signal: remoteRequestSignal(signal), ...(lowPriority ? { priority: 'low' } as RequestInit : {}) },
   );
 }
 
-/**
- * Paginates `/v3/remote/events` through `@xiaoran7/agenthub-remote-core/transport`
- * (`fetchSessionEventsSince`) so `has_more` pages, byte-budget snapshot collapses,
- * and `truncated` resets stay permanently aligned with AgentHub Gateway.
- */
+// The local journal can request a conversation snapshot instead of a gateway replay.
 export async function fetchRemoteEvents(
   runnerId: string,
   hubSessionId: string,
@@ -468,7 +464,7 @@ export async function fetchRemoteEvents(
 ): Promise<{
   ok: boolean;
   status: number;
-  data: { events: RemoteEventEnvelope[]; cursor: number; serverCursor: number; truncatedReset: boolean } | null;
+  data: { events: RemoteEventEnvelope[]; cursor: number; serverCursor: number; truncatedReset: boolean; localSnapshotRequired?: boolean } | null;
   errorCode?: string;
   errorMessage?: string;
   retryAfterMs?: number;
@@ -476,6 +472,7 @@ export async function fetchRemoteEvents(
   let accumulated: RemoteEvent[] = (options?.existingEvents ?? []).map(toCoreRemoteEvent);
   let lastStatus = 200;
   let lastServerCursor = 0;
+  let localSnapshotRequired = false;
   const errState: {
     failedRes: { status: number; errorCode?: string; errorMessage?: string; retryAfterMs?: number } | null;
   } = { failedRes: null };
@@ -503,6 +500,10 @@ export async function fetchRemoteEvents(
           errState.failedRes = { status: res.status, errorCode: res.errorCode, errorMessage: res.errorMessage, retryAfterMs: res.retryAfterMs };
           throw new Error(res.errorCode || `HTTP_${res.status}`);
         }
+        if (res.data.local_direct && res.data.snapshot_required) {
+          localSnapshotRequired = true;
+          return { events: [] };
+        }
         if (!res.data.truncated && (res.data.has_more || res.data.events?.length >= 1000)
             && !res.data.events?.some(event => event.cursor > pageAfter)) {
           throw new Error('history_cursor_stalled');
@@ -528,19 +529,17 @@ export async function fetchRemoteEvents(
       isStopped: () => Boolean(options?.signal?.aborted),
     });
 
-    const trimmed = trimSupersededEvents(accumulated);
-    // Keep session `cursor` strictly bound to HTTP-verified `nextHttpCursor` (never global `lastServerCursor`)
-    // so an empty poll or out-of-order SSE frame can never skip an in-flight `history/snapshot`.
+    // Only the HTTP-verified cursor can advance the session past an in-flight snapshot.
     const httpCursor = result.nextHttpCursor;
-    const serverCursor = Math.max(httpCursor, lastServerCursor);
     return {
       ok: true,
       status: lastStatus,
       data: {
-        events: trimmed as unknown as RemoteEventEnvelope[],
+        events: trimSupersededEvents(accumulated) as unknown as RemoteEventEnvelope[],
         cursor: httpCursor,
-        serverCursor,
+        serverCursor: Math.max(httpCursor, lastServerCursor),
         truncatedReset: result.truncatedReset,
+        localSnapshotRequired,
       },
     };
   } catch (err) {

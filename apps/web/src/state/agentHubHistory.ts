@@ -1,6 +1,6 @@
 import {
   dispatchRemoteCommand, fetchRemoteEvents, fetchRemoteEventsPage, fetchRemoteSessionDetail, foldRemoteEvents, mergeTranscriptEvents,
-  type RemoteCommandRecord, type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionInfo, type SnapshotBindingUpdate,
+  type RemoteCommandRecord, type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionDetail, type RemoteSessionInfo, type SnapshotBindingUpdate,
 } from '../lib/agenthubRemoteClient';
 import { isRemoteSessionRunning, sameProviderSessionId } from '../lib/agenthubSessionTree';
 import { extractEventTurnId, latestContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
@@ -237,18 +237,23 @@ export async function readRemoteHistory(
   let gateway = Boolean(!localOnly && local && session?.gatewayHistory && context.streamConnected);
   const hasHistory = hasLoadedHistory(cached?.events ?? []);
   const skipLocalBounce = gateway && cached && !cached.direct && hasHistory && Date.now() - cached.fetchedAt < 15_000;
-  if (local && session?.providerSessionId && !skipLocalBounce && (localOnly || preferLocal || !hasHistory)) {
+  const knownCommands = cached?.commands;
+  const readLocalSnapshot = async (detail: RemoteSessionDetail | null) => {
     const page = await fetchRemoteEventsPage(runnerId, hubSessionId, 0, undefined, signal, {
-      provider: session.agent, providerSessionId: session.providerSessionId, snapshotOnly: true,
+      provider: detail?.provider || session?.agent,
+      providerSessionId: detail?.binding?.provider_session_id || session?.providerSessionId,
+      snapshotOnly: true,
     }, false, backgroundPreload).catch(() => null);
-    if (signal.aborted) return null;
     const snapshot = page?.data?.local_direct && page.data.events?.[0];
-    if (snapshot && hasLoadedHistory([snapshot])) {
-      return {
-        detail: null, events: [{ ...snapshot, cursor: 0 }], truncatedReset: false, direct: true, reconcile: gateway,
-        commands: cached?.commands ?? [], cursorMeta: { cursor: 0, lastPolledGlobalCursor: -1 },
-      };
-    }
+    if (signal.aborted || !snapshot || !hasLoadedHistory([snapshot])) return null;
+    return {
+      detail, events: [{ ...snapshot, cursor: 0 }], truncatedReset: false, direct: true, reconcile: gateway,
+      commands: knownCommands ?? detail?.commands ?? [], cursorMeta: { cursor: 0, lastPolledGlobalCursor: -1 },
+    };
+  };
+  if (local && session?.providerSessionId && !skipLocalBounce && (localOnly || preferLocal || !hasHistory)) {
+    const preview = await readLocalSnapshot(null);
+    if (preview || signal.aborted) return preview;
   }
   if (localOnly) return null;
   const readDetail = async () => {
@@ -265,7 +270,6 @@ export async function readRemoteHistory(
     detail = await readDetail();
   }
   if (signal.aborted) return null;
-  const knownCommands = cached?.commands;
   const visibleItems = gateway ? extractSnapshotItemsArray(cached?.events.findLast(event => extractSnapshotItemsArray(event))) : null;
   if ((local && !gateway) || cached?.direct) cached = null;
   const preview = async (plan: AutoPreviewPlan) => {
@@ -298,7 +302,7 @@ export async function readRemoteHistory(
     (cached.events.at(-1)?.cursor ?? 0) <= cached.cursorMeta.cursor
   ) {
     return {
-      detail, events: cached.events, truncatedReset: false, direct: false,
+      detail, events: cached.events, truncatedReset: false, direct: false, reconcile: false,
       commands: detail.commands ?? cached.commands,
       cursorMeta: {
         cursor: cached.cursorMeta.cursor,
@@ -327,6 +331,7 @@ export async function readRemoteHistory(
     }
   }
   if (!result.data || signal.aborted) return null;
+  if (result.data.localSnapshotRequired) return readLocalSnapshot(detail);
   if (plan && !missingSnapshot && detail?.binding && !hasLoadedHistory(result.data.events)) void preview(plan);
   const { cursor, truncatedReset } = result.data;
   const events = gateway && visibleItems && !truncatedReset
@@ -336,7 +341,7 @@ export async function readRemoteHistory(
   const snapshot = direct && events.length === 1 && extractSnapshotItemsArray(events[0]);
   const verifiedCursor = truncatedReset ? cursor : Math.max(range.httpCursor, cursor);
   return {
-    detail, events: snapshot ? [{ ...events[0]!, cursor: 0 }] : events, truncatedReset, direct,
+    detail, events: snapshot ? [{ ...events[0]!, cursor: 0 }] : events, truncatedReset, direct, reconcile: false,
     commands: direct && knownCommands ? knownCommands : detail?.commands ?? knownCommands ?? [],
     cursorMeta: {
       cursor: direct ? 0 : verifiedCursor,

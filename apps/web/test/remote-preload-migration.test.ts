@@ -99,6 +99,32 @@ afterEach(() => {
 });
 
 describe('remote preload migration, warm refresh coalescing, and fenced binding adoption', () => {
+  it('keeps a local preview through snapshot_required until a fresh snapshot is available', async () => {
+    const target = { runnerId: runner.id, hubSessionId: 'local' };
+    const source = () => ({ runners: [{ ...runner, localDirect: true }], sessions: [], alreadyPreviewed: new Set<string>() });
+    const live = [makeSnapshot('local', 0, 'Visible')];
+    setCachedRemoteSessionEvents(runner.id, 'local', live, 0, { direct: true });
+    const cached = getCachedRemoteSessionEvents(runner.id, 'local')!;
+    const signal = new AbortController().signal;
+    const fresh = makeSnapshot('local', 120, 'Updated');
+    let available = false;
+    const fetch = vi.fn(async (url: string) => {
+      if (url.includes('/sessions/')) return Response.json({}, { status: 404 });
+      if (url.includes('osmat_snapshot=1')) {
+        return available ? Response.json({ local_direct: true, events: [fresh] }) : Response.json({}, { status: 404 });
+      }
+      return Response.json({ local_direct: true, snapshot_required: true, truncated: true, events: [], cursor: 120 });
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    expect(await readRemoteHistory(target, cached, signal, source)).toBeNull();
+    available = true;
+    const recovered = await readRemoteHistory(target, cached, signal, source);
+    expect(recovered).toMatchObject({ direct: true, truncatedReset: false, cursorMeta: { cursor: 0 } });
+    expect(mergeHistoryWithLiveEvents(recovered!, cached, live)).toEqual([{ ...fresh, cursor: 0 }]);
+    expect(fetch).toHaveBeenCalledTimes(6);
+  });
+
   it('zeroes migrated event cursors, clears carried binding snapshots, and lets authoritative target history supersede migrated preview without breaking fast-path skips', async () => {
     const srcEvent = makeSnapshot('hub-src', 950, 'preview from source');
     const srcForeign = makeDelta('hub-other', 951, 'unrelated frame');
