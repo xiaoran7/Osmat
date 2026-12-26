@@ -6,6 +6,7 @@ mod binary_discovery;
 pub mod config;
 pub mod control_cli;
 pub mod discovery;
+pub mod identity_init;
 pub mod lifecycle;
 pub mod migration;
 pub mod process_probe;

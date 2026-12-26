@@ -23,8 +23,8 @@ pub use actuation::{
     DesktopActuationResult, UiaElementSelector,
 };
 pub use floor_job::{
-    exec_jailed_command, is_pid_running, verify_floor_job_kernel_reap, FloorJobCage,
-    FloorJobVerificationResult, JailedCommandResult,
+    exec_jailed_command, exec_jailed_prepared_command, is_pid_running,
+    verify_floor_job_kernel_reap, FloorJobCage, FloorJobVerificationResult, JailedCommandResult,
 };
 pub use safety_gate::{
     collect_self_set_pids, count_descendant_processes_by_name, evaluate_window_gate,
