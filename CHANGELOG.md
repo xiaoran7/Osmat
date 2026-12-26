@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Insights 面板在插件启停或同步未完成时切换页签、切换工作站或关闭面板触发旧闭包 `loadData(true)` 与全量插件缓存失效，导致当前页签数据被清空、其他工作站在途插件请求被中止或列表串台，以及关闭后发出多余请求的问题（`apps/web/src/lib/agenthubInsightsCache.ts`、`apps/web/src/components/AgentHubInsightsPanel.tsx`）：`invalidateRemotePluginsCache(runnerId?)` 支持按工作站粒度仅失效 `plugins:${runnerId}` 与 `plugins:__all__`（缺省保持全量失效），面板新增 `mountedRef`、`activeSubTabRef` 与 `activeScopeRunnerIdRef` 实时守卫并在 RPC 前捕获来源作用域与目标工作站，补充回归测试 `apps/web/test/agenthub-insights-plugin-mutation-scope.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
