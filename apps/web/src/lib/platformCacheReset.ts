@@ -1,34 +1,32 @@
 /**
  * Platform Gateway Tenant Cache Reset (`platformCacheReset.ts`).
- * Zero-store browser storage cleanup module with a lightweight reset-hook and
- * tenant-scope registry so the unauthenticated Cloud Gateway shell never pulls
- * workbench stores into its entry chunk.
- *
  * Clears tenant-scoped remote caches from browser storage on workspace switch,
  * sign-out, or confirmed auth expiration while preserving non-tenant UI preferences
  * (`osmat.v24.ui-prefs`, `osmat-theme`, sidebar layout keys) and user-scoped
  * `PLATFORM_PUSH_OWNER_STORAGE_KEY` (cleared by `disablePlatformWebPush` on
  * sign-out, auth expiry, or cold-boot 401).
+ * Runtime in-memory stores register their reset callbacks via `registerPlatformTenantCacheResetHook`
+ * when loaded, keeping the pre-auth gateway shell free of runtime store imports.
  * Author: Tanner
  */
+export type PlatformTenantCacheResetHook = () => void;
 
-export type PlatformTenantResetPhase = 'before-storage' | 'after-storage';
-export type PlatformTenantResetHook = () => void;
-export type PlatformTenantScopeListener = (scope: string) => void;
+const tenantCacheResetHooks = new Set<PlatformTenantCacheResetHook>();
 
-const beforeStorageResetHooks = new Map<string, PlatformTenantResetHook>();
-const afterStorageResetHooks = new Map<string, PlatformTenantResetHook>();
-const tenantScopeListeners = new Map<string, PlatformTenantScopeListener>();
-let activePlatformTenantScope = '';
+export function registerPlatformTenantCacheResetHook(hook: PlatformTenantCacheResetHook): () => void {
+  tenantCacheResetHooks.add(hook);
+  return () => {
+    tenantCacheResetHooks.delete(hook);
+  };
+}
 
 const TENANT_LOCAL_STORAGE_KEYS: readonly string[] = [
   'osmat.v25.agenthub-snapshot-cache',
+  'osmat.v25.bootstrap-swr',
   'osmat.v25.stage-state',
   'osmat.v25.session-drafts',
   'osmat.draft-sync-lru',
   'osmat.v26.remote-launch-agent',
-  'osmat.v25.bootstrap-swr',
-  // Mirrors LS_PRODUCT_KEYS in state/productAndroidBridge.ts without importing workbench stores.
   'osmat.v2.settings',
   'osmat.v2.sessions',
   'osmat.v2.memory',
@@ -47,43 +45,6 @@ const ARCHIVED_REMOTE_KEY_PREFIX = 'osmat.archivedRemoteSessions.v1';
 const ARCHIVED_REMOTE_SCOPE_KEY = `${ARCHIVED_REMOTE_KEY_PREFIX}.scope`;
 const REMOTE_LAUNCH_AGENT_KEY_PREFIX = 'osmat.v26.remote-launch-agent.';
 const REMOTE_COMPOSER_SCOPES = new Set(['target', 'pending', 'session', 'remote', 'permission']);
-
-export function registerPlatformTenantResetHook(
-  key: string,
-  hook: PlatformTenantResetHook,
-  phase: PlatformTenantResetPhase = 'before-storage',
-): () => void {
-  const target = phase === 'after-storage' ? afterStorageResetHooks : beforeStorageResetHooks;
-  target.set(key, hook);
-  return () => {
-    if (target.get(key) === hook) target.delete(key);
-  };
-}
-
-export function registerPlatformTenantScopeListener(
-  key: string,
-  listener: PlatformTenantScopeListener,
-): () => void {
-  tenantScopeListeners.set(key, listener);
-  if (activePlatformTenantScope) {
-    try { listener(activePlatformTenantScope); } catch { /* ignore listener errors */ }
-  }
-  return () => {
-    if (tenantScopeListeners.get(key) === listener) tenantScopeListeners.delete(key);
-  };
-}
-
-export function setPlatformTenantScope(scope: string | null | undefined): void {
-  const next = typeof scope === 'string' ? scope.trim() : '';
-  activePlatformTenantScope = next;
-  for (const listener of tenantScopeListeners.values()) {
-    try { listener(next); } catch { /* ignore listener errors */ }
-  }
-}
-
-export function getPlatformTenantScope(): string {
-  return activePlatformTenantScope;
-}
 
 export function isRemoteComposerStorageKey(key: string): boolean {
   if (!key.startsWith(COMPOSER_KEY_PREFIX)) return false;
@@ -127,28 +88,28 @@ function collectTenantDynamicKeys(storage: Storage | undefined): string[] {
   return matched;
 }
 
-function runHooks(hooks: Map<string, PlatformTenantResetHook>): void {
-  for (const hook of hooks.values()) {
-    try { hook(); } catch { /* keep cleaning remaining tenant state */ }
-  }
-}
-
 export function clearPlatformTenantCaches(): void {
-  runHooks(beforeStorageResetHooks);
-  if (typeof window === 'undefined') {
-    runHooks(afterStorageResetHooks);
-    return;
+  const hasWindow = typeof window !== 'undefined';
+  const local = hasWindow
+    ? (() => {
+        try { return window.localStorage; } catch { return undefined; }
+      })()
+    : undefined;
+  const session = hasWindow
+    ? (() => {
+        try { return window.sessionStorage; } catch { return undefined; }
+      })()
+    : undefined;
+  if (hasWindow) {
+    safeRemoveStorageKeys(local, TENANT_LOCAL_STORAGE_KEYS);
+    safeRemoveStorageKeys(local, collectTenantDynamicKeys(local));
+    safeRemoveStorageKeys(session, TENANT_SESSION_STORAGE_KEYS);
+    safeRemoveStorageKeys(session, collectTenantDynamicKeys(session));
   }
-  const local = (() => {
-    try { return window.localStorage; } catch { return undefined; }
-  })();
-  const session = (() => {
-    try { return window.sessionStorage; } catch { return undefined; }
-  })();
-  safeRemoveStorageKeys(local, TENANT_LOCAL_STORAGE_KEYS);
-  safeRemoveStorageKeys(local, collectTenantDynamicKeys(local));
-  safeRemoveStorageKeys(session, TENANT_SESSION_STORAGE_KEYS);
-  safeRemoveStorageKeys(session, collectTenantDynamicKeys(session));
-  runHooks(afterStorageResetHooks);
-  safeRemoveStorageKeys(local, [ARCHIVED_REMOTE_SCOPE_KEY]);
+  for (const hook of Array.from(tenantCacheResetHooks)) {
+    hook();
+  }
+  if (hasWindow) {
+    safeRemoveStorageKeys(local, [ARCHIVED_REMOTE_SCOPE_KEY]);
+  }
 }

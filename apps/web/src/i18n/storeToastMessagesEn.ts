@@ -32,7 +32,13 @@ export const STORE_TOAST_MESSAGES_EN = {
   toastDeleteSessionFailed: 'Failed to delete conversation. Local list restored.',
   toastSessionDeleted: 'Conversation deleted',
   toastExportSessionNotFound: 'No conversation found to export',
+  toastExportSessionLoadFailed: 'Failed to load full conversation history. Please check the service connection and try again.',
   toastSessionExported: (filename: string) => `Exported ${filename}`,
+  toastSessionCopiedMarkdown: 'Copied Markdown to clipboard',
+  toastSessionCopyFailed: 'Failed to copy Markdown',
+  toastExportRemoteOffline: 'Workstation is offline with no cached history; cannot export this remote session',
+  toastExportRemoteEmpty: 'No remote transcript available to export',
+  toastExportRemoteOpenFirst: 'Open this remote session first to load its history before exporting',
 
   // Store bootstrap, gateway URL, checkpoints & settings
   toastBootstrapFallbackLocal: 'Initial connection failed. Switched to local mode.',

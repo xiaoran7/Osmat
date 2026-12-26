@@ -7,6 +7,7 @@ import {
   type AgentHubSidebarSubItem,
 } from '../lib/agenthubSessionTree';
 import { formatAgentHubBannerError } from '../lib/agenthubWorkspaceFormat';
+import { runRemoteSessionExport, type SessionExportAction } from '../lib/sessionExport';
 import {
   combineConversations,
   conversationSelectionKey,
@@ -15,6 +16,7 @@ import {
   LOCAL_DEVICE,
   partitionConversationsByTab,
   pickVisibleBatchItems,
+  resolveCrossSessionSearchScope,
   resolveDeviceFilter,
   type Conversation,
 } from '../lib/conversationList';
@@ -62,8 +64,8 @@ import {
   supportsCrossSessionSearch,
   type SessionSearchHit,
 } from '../state/sessionSearchClient';
-import { SIDEBAR_WINDOW_THRESHOLD } from '../hooks/useSidebarWindowing';
 import { SidebarAttentionStrip } from './SidebarAttentionStrip';
+import { SidebarBatchBar } from './SidebarBatchBar';
 import { SidebarSearchHits } from './SidebarSearchHits';
 import { SidebarSessionRow } from './SidebarSessionRow';
 import { SidebarVirtualList } from './SidebarVirtualList';
@@ -370,6 +372,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     archiveMany: archiveStore.archiveMany,
     unarchiveMany: archiveStore.unarchiveMany,
     archiveLocalSession: product.archiveSession,
+    deleteLocalSession: product.deleteSession,
     selectSession: product.selectSession,
     pushToast: product.pushToast,
   };
@@ -397,15 +400,28 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   const handleStartRename = useCallback((sessionId: string) => setRenamingId(sessionId), []);
   const handleCloseRename = useCallback(() => setRenamingId(null), []);
 
+  const handleExportRemote = useCallback((item: AgentHubSidebarItem, action: SessionExportAction) => {
+    const activeCtx = hub.getActiveRemoteExportContext?.();
+    const bound = item.boundSession ?? (item.hubSessionId ? hub.sessions.find(s => s.runnerId === item.runnerId && s.hubSessionId === item.hubSessionId) : undefined);
+    return runRemoteSessionExport(action, {
+      session: bound ?? null, runnerId: item.runnerId, runnerOnline: item.runnerOnline,
+      runners: hub.runners, sessions: hub.sessions, verifiedLocalRunnerId: hub.verifiedLocalRunnerId,
+      activeTarget: activeCtx?.activeTarget ?? hub.activeTarget, activeItems: activeCtx?.activeItems,
+      activePlanSteps: activeCtx?.activePlanSteps, streamConnected: hub.streamConnected,
+      pushToast: product.pushToast, isEn,
+    });
+  }, [hub, product.pushToast, isEn]);
+
   const localActions = useMemo(
     () => ({
       renameSession: product.renameSession,
       togglePinSession: product.togglePinSession,
       exportSessionMarkdown: product.exportSessionMarkdown,
+      exportSession: product.exportSession,
       archiveSession: handleLocalArchiveSession,
       deleteSession: product.deleteSession,
     }),
-    [product.renameSession, product.togglePinSession, product.exportSessionMarkdown, handleLocalArchiveSession, product.deleteSession],
+    [product.renameSession, product.togglePinSession, product.exportSessionMarkdown, product.exportSession, handleLocalArchiveSession, product.deleteSession],
   );
 
   const handleApplyBatchArchive = async () => {
@@ -416,7 +432,28 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     await archiveControllerRef.current?.applyBatchArchive(picked);
   };
 
+  const searchScope = useMemo(
+    () => resolveCrossSessionSearchScope({
+      device,
+      localRunnerId: localRunner?.id,
+      selectedAgentId,
+      tabPool,
+    }),
+    [device, localRunner?.id, selectedAgentId, tabPool],
+  );
+
+  const handleApplyBatchDelete = async () => {
+    const picked = selectedVisibleItems;
+    if (!picked.some((item) => item.kind === 'local')) return;
+    const result = await archiveControllerRef.current?.applyBatchDelete(picked);
+    if (!result?.aborted) {
+      setBatchSelectedKeys(new Set());
+      setBatchMode(false);
+    }
+  };
+
   const handleSelectSearchHit = useCallback((hit: SessionSearchHit) => {
+    if (!searchScope.enabled || !searchScope.allowedSessionIds?.has(hit.sessionId)) return;
     triggerTactileFeedback('tick');
     const q = searchQuery.trim();
     if (onOpenLocalSessionEntry) {
@@ -430,9 +467,19 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     } else {
       product.selectSession(hit.sessionId);
     }
-  }, [hub.clearRemoteTarget, isMobile, onOpenLocalSession, onOpenLocalSessionEntry, product.hasJumpToSessionEntry, product.jumpToSessionEntry, product.selectSession, product.setDrawerOpen, searchQuery]);
+  }, [hub.clearRemoteTarget, isMobile, onOpenLocalSession, onOpenLocalSessionEntry, product.hasJumpToSessionEntry, product.jumpToSessionEntry, product.selectSession, product.setDrawerOpen, searchQuery, searchScope]);
 
-  const showCrossSessionSearch = Boolean(searchQuery.trim()) && supportsCrossSessionSearch(product.connectionMode);
+  const showCrossSessionSearch = Boolean(searchQuery.trim())
+    && supportsCrossSessionSearch(product.connectionMode)
+    && searchScope.enabled;
+  const searchScopeHint = useMemo(() => {
+    if (!showCrossSessionSearch) return undefined;
+    const hasOutOfScopePeers = (device === 'all' && deviceCount > 1)
+      || tabPool.some((item) => item.kind !== 'local'
+        && (device === 'all' || item.runnerId === device)
+        && (selectedAgentId === 'all' || item.normalizedAgent === selectedAgentId));
+    return hasOutOfScopePeers ? (isEn ? 'Local Osmat only' : '仅本机 Osmat') : undefined;
+  }, [device, deviceCount, isEn, selectedAgentId, showCrossSessionSearch, tabPool]);
   const scopeHydrating = isSidebarScopeHydrating({
     loading: hub.loading,
     device,
@@ -448,8 +495,14 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     if (isMobile) product.setDrawerOpen(false);
   }, [hub.selectRemoteSession, isMobile, onOpenRemoteSession, product.setDrawerOpen]);
   const showDeviceTagOnRow = device === 'all' && deviceCount > 1;
-  const selectedBatchCount = selectedVisibleItems.length;
-  const allVisibleSelected = visibleItems.length > 0 && selectedBatchCount === visibleItems.length;
+  const toggleAllVisibleBatch = () => {
+    setBatchSelectedKeys(
+      visibleItems.length > 0 && selectedVisibleItems.length === visibleItems.length
+        ? new Set()
+        : new Set(visibleItems.map(conversationSelectionKey)),
+    );
+  };
+  const localSelectedCount = selectedVisibleItems.filter((item) => item.kind === 'local').length;
 
   return (
     <div className="ah-sb-panel">
@@ -575,7 +628,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
             type="button"
             className={`ah-sb-batch-toggle${batchMode ? ' active' : ''}`}
             disabled={displayedPool.length === 0 && !batchMode}
-            title={isEn ? 'Batch archive or restore sessions' : '批量归档或恢复会话（不改动磁盘文件）'}
+            title={isEn ? 'Batch archive, restore, or delete local sessions' : '批量归档、恢复或删除本地会话'}
             onClick={() => {
               triggerTactileFeedback('tick');
               setBatchMode((prev) => !prev);
@@ -588,33 +641,18 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
         </div>
 
         {batchMode ? (
-          <div className="ah-sb-batch-bar">
-            <button
-              type="button"
-              className="ah-sb-batch-link"
-              onClick={() => {
-                if (allVisibleSelected) {
-                  setBatchSelectedKeys(new Set());
-                } else {
-                  setBatchSelectedKeys(new Set(visibleItems.map(conversationSelectionKey)));
-                }
-              }}
-            >
-              {allVisibleSelected
-                ? (isEn ? 'Clear' : '取消全选')
-                : (isEn ? `Select visible (${visibleItems.length})` : `全选当前 (${visibleItems.length})`)}
-            </button>
-            <button
-              type="button"
-              className="ah-sb-batch-apply"
-              disabled={selectedBatchCount === 0}
-              onClick={handleApplyBatchArchive}
-            >
-              {showArchived
-                ? (isEn ? `Restore (${selectedBatchCount})` : `恢复已选 (${selectedBatchCount})`)
-                : (isEn ? `Archive (${selectedBatchCount})` : `归档已选 (${selectedBatchCount})`)}
-            </button>
-          </div>
+          <SidebarBatchBar
+            isEn={isEn}
+            showArchived={showArchived}
+            visibleCount={visibleItems.length}
+            selectedCount={selectedVisibleItems.length}
+            localSelectedCount={localSelectedCount}
+            remoteSelectedCount={selectedVisibleItems.length - localSelectedCount}
+            allVisibleSelected={visibleItems.length > 0 && selectedVisibleItems.length === visibleItems.length}
+            onToggleSelectAll={toggleAllVisibleBatch}
+            onApplyArchive={() => { void handleApplyBatchArchive(); }}
+            onConfirmDelete={handleApplyBatchDelete}
+          />
         ) : null}
       </div>
 
@@ -686,14 +724,12 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                     onWarm={scheduleWarm}
                     onCancelWarm={cancelWarm}
                     onToggleArchive={handleToggleSingleArchive}
+                    onExportRemote={handleExportRemote}
                     onStartRename={handleStartRename}
                     onCloseRename={handleCloseRename}
                   />
                 );
               };
-              if (visibleItems.length <= SIDEBAR_WINDOW_THRESHOLD) {
-                return visibleItems.map((item) => renderRow(item));
-              }
               return (
                 <SidebarVirtualList
                   items={visibleItems}
@@ -733,6 +769,8 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                 activeSessionId={product.activeSessionId}
                 activeJumpEntryId={product.searchJumpEntryId}
                 hasMetadataMatches={visibleItems.length > 0}
+                allowedSessionIds={searchScope.allowedSessionIds ?? undefined}
+                scopeHint={searchScopeHint}
                 isEn={isEn}
                 onSelectHit={handleSelectSearchHit}
               />

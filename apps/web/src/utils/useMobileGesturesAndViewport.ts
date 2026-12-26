@@ -198,24 +198,68 @@ export function useMobileGesturesAndViewport(store: OsmatProductStore, isMobile:
 
   // 1. Dynamic `--vvh` sync on mobile so Android soft keyboard lifts composer cleanly without clipping header.
   // Desktop relies on `height: 100%` so browser CSS `zoom` (90% / 110%) never overflows or leaves bottom gaps.
+  // Observe root `style` mutations so external `document.documentElement.style.zoom` updates keep `--osmat-css-zoom` & `--vvh` aligned.
   useEffect(() => {
+    const root = document.documentElement;
+    const rootStyle = root.style;
     const vv = window.visualViewport;
-    if (!isMobile || !vv) {
-      document.documentElement.style.removeProperty('--vvh');
-      return;
-    }
-    const syncViewportHeight = () => {
-      document.documentElement.style.setProperty('--vvh', `${Math.round(vv.height / getActiveCssZoom())}px`);
+    let lastVvhZoom: number | null = null;
+    let lastVvHeight: number | null = null;
+
+    const syncCssZoom = (): number => {
+      const zoom = getActiveCssZoom();
+      const nextCssZoom = Math.abs(zoom - 1) < 0.005 ? '' : String(zoom);
+      const currentCssZoom = rootStyle.getPropertyValue?.('--osmat-css-zoom')?.trim() ?? '';
+      if (currentCssZoom !== nextCssZoom) {
+        if (nextCssZoom) rootStyle.setProperty('--osmat-css-zoom', nextCssZoom);
+        else rootStyle.removeProperty('--osmat-css-zoom');
+      }
+      return zoom;
     };
-    syncViewportHeight();
-    vv.addEventListener('resize', syncViewportHeight);
-    window.addEventListener('resize', syncViewportHeight);
-    window.addEventListener(OSMAT_WINDOW_ZOOM_EVENT, syncViewportHeight);
+
+    const syncViewportHeight = (forceVvh = true) => {
+      const zoom = syncCssZoom();
+      if (!isMobile || !vv) return;
+      const height = vv.height;
+      const nextVvh = `${Math.round(height / zoom)}px`;
+      const currentVvh = rootStyle.getPropertyValue?.('--vvh')?.trim() ?? '';
+      if (zoom !== lastVvhZoom || height !== lastVvHeight || (forceVvh && currentVvh !== nextVvh)) {
+        lastVvhZoom = zoom;
+        lastVvHeight = height;
+        if (currentVvh !== nextVvh) {
+          rootStyle.setProperty('--vvh', nextVvh);
+        }
+      }
+    };
+
+    const onViewportEvent = () => syncViewportHeight(true);
+    const onRootStyleMutation = () => syncViewportHeight(false);
+
+    if (!isMobile || !vv) {
+      rootStyle.removeProperty('--vvh');
+    }
+    syncViewportHeight(true);
+
+    const observer =
+      typeof MutationObserver === 'function'
+        ? new MutationObserver(onRootStyleMutation)
+        : null;
+    observer?.observe(root, { attributes: true, attributeFilter: ['style'] });
+
+    if (isMobile && vv) {
+      vv.addEventListener('resize', onViewportEvent);
+      window.addEventListener('resize', onViewportEvent);
+      window.addEventListener(OSMAT_WINDOW_ZOOM_EVENT, onViewportEvent);
+    }
+
     return () => {
-      vv.removeEventListener('resize', syncViewportHeight);
-      window.removeEventListener('resize', syncViewportHeight);
-      window.removeEventListener(OSMAT_WINDOW_ZOOM_EVENT, syncViewportHeight);
-      document.documentElement.style.removeProperty('--vvh');
+      observer?.disconnect();
+      if (isMobile && vv) {
+        vv.removeEventListener('resize', onViewportEvent);
+        window.removeEventListener('resize', onViewportEvent);
+        window.removeEventListener(OSMAT_WINDOW_ZOOM_EVENT, onViewportEvent);
+      }
+      rootStyle.removeProperty('--vvh');
     };
   }, [isMobile]);
 

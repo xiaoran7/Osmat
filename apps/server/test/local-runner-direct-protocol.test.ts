@@ -546,14 +546,15 @@ describe('LocalOsmatRunnerDirectClient protocol translation and enrichment', () 
 
   it('invalidates localRunnerDirect snapshot caches on desktop runner start and stop routes', async () => {
     const runnerId = 'runner_lifecycle_1';
+    // /api/status and /api/snapshot race. Only the cursor should depend on the snapshot count.
+    const hostGeneration = 'gen-lifecycle';
     let snapshotCalls = 0;
     let invalidateStatusCalls = 0;
-
     const mockRunner = createServer((req, res) => {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
       if (url.pathname === '/api/status') {
         res.writeHead(200, JSON_HEADERS);
-        res.end(JSON.stringify({ type: 'status', result: { host_generation: `gen-${snapshotCalls + 1}`, workspaces: [] } }));
+        res.end(JSON.stringify({ type: 'status', result: { host_generation: hostGeneration, workspaces: [] } }));
         return;
       }
       if (url.pathname === '/api/snapshot') {
@@ -576,7 +577,7 @@ describe('LocalOsmatRunnerDirectClient protocol translation and enrichment', () 
 
     const runnerSidecar = {
       invalidateStatusCache: () => { invalidateStatusCalls += 1; },
-      getStatus: async () => ({ running: true, port: runnerPort, deviceId: runnerId, hostGeneration: `gen-${snapshotCalls + 1}` }),
+      getStatus: async () => ({ running: true, port: runnerPort, deviceId: runnerId, hostGeneration }),
       getCandidateLocalWebTokens: () => [],
       start: async () => ({ ok: true, statusCode: 200, status: { running: true, port: runnerPort } }),
       stop: async () => ({ ok: true, statusCode: 200, status: { running: false, port: runnerPort } }),
@@ -607,10 +608,10 @@ describe('LocalOsmatRunnerDirectClient protocol translation and enrichment', () 
     servers.push(apiServer);
     await new Promise<void>((done) => apiServer.listen(0, '127.0.0.1', () => done()));
     const apiPort = (apiServer.address() as AddressInfo).port;
-
     const initial = await client.fetchLiveSnapshot();
     expect(initial?.cursor).toBe(100);
     expect(snapshotCalls).toBe(1);
+    expect(invalidateStatusCalls).toBe(0);
 
     const startRes = await fetch(`http://127.0.0.1:${apiPort}/v1/desktop/osmat-runner/start`, {
       method: 'POST',
@@ -621,6 +622,7 @@ describe('LocalOsmatRunnerDirectClient protocol translation and enrichment', () 
     const afterStart = await client.fetchLiveSnapshot();
     expect(afterStart?.cursor).toBe(200);
     expect(snapshotCalls).toBe(2);
+    expect(invalidateStatusCalls).toBe(1);
 
     const stopRes = await fetch(`http://127.0.0.1:${apiPort}/v1/desktop/osmat-runner/stop`, {
       method: 'POST',

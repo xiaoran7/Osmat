@@ -21,7 +21,12 @@ internal object MagpiePluginConfigSupport {
         val pinnedAccount: String,
         val mcpServers: String,
         val credentialOrigin: String,
-    )
+    ) {
+        fun allKeys(): Array<String> = arrayOf(
+            primaryBaseUrl, enabled, reusePrimary, baseUrl, apiKey,
+            cfId, cfSecret, pinnedAccount, mcpServers, credentialOrigin,
+        )
+    }
 
     private fun resolveEffectiveMagpieUrl(
         reusePrimary: Boolean,

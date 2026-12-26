@@ -169,3 +169,12 @@ export function buildDeviceDisambiguatorMap(
   }
   return map;
 }
+
+export function formatDeviceTargetLabel(target: {
+  deviceName: string;
+  disambiguator?: string | null;
+}): string {
+  const base = target.deviceName.trim() || target.deviceName;
+  const disambiguator = target.disambiguator?.trim();
+  return disambiguator ? `${base} (${disambiguator})` : base;
+}

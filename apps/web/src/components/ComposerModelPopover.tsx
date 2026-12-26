@@ -470,8 +470,12 @@ export function ComposerModelList({
         activeModelProfileId: target.id,
       });
       if (!saved) return;
-      await storeRef.current.refreshBootstrap();
-      if (target.defaultModelId) {
+      const result = await storeRef.current.refreshBootstrap();
+      if (
+        target.defaultModelId
+        && result?.ok === true
+        && result.models.some((item) => item.id === target.defaultModelId)
+      ) {
         storeRef.current.setSelectedModelId(target.defaultModelId);
       }
     } catch {

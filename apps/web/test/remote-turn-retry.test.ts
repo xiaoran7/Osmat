@@ -312,7 +312,7 @@ describe('Remote prompt queue conflict refresh and keepalive', () => {
     actions.length = 0;
     const full = await enqueueRemoteQueueDraft({ prompt: 'third' }, key, retryMap, submit, () => 'fifo-3');
     expect(full.ok).toBe(false);
-    expect(actions).toEqual(['enqueue']);
+    expect(actions).toEqual(['enqueue', 'list']);
     expect(toasts).toEqual(['队列已满，请先处理排队消息']);
 
     expect(draftAction('unsent draft', { revision: 1, text: 'remote draft' }, { revision: 1, dirty: true })).toBe('push');
@@ -554,10 +554,10 @@ describe('Async start interrupt helpers', () => {
     expect(canInterruptAfterStart({ ...baseSession, currentTurnId: 'turn-sse' }, 'gen-old', 1000, { ok: false, status: 504, data: null })).toBe(false);
     // releasing_control rejected even on HTTP 202 or active turn
     expect(canInterruptAfterStart({ ...baseSession, executionState: 'releasing_control', currentTurnId: 'turn-sse' }, 'gen-1', 1000, http202)).toBe(false);
-    // Synchronous stale receipt rejected by canApplyTurnStart delegation
+    // Synchronous stale receipt rejected on different active turn, while interim null-turn heartbeat preserves Stop
     const syncOld = { ok: true, status: 200, data: { receipt: { status: 'accepted', result: { turn: { id: 'turn-old' } } } } };
     expect(canInterruptAfterStart({ ...baseSession, currentTurnId: 'turn-new' }, 'gen-1', 1000, syncOld)).toBe(false);
-    expect(canInterruptAfterStart({ ...baseSession, bindingStateAtMs: 2000 }, 'gen-1', 1000, syncOld)).toBe(false);
+    expect(canInterruptAfterStart({ ...baseSession, bindingStateAtMs: 2000 }, 'gen-1', 1000, syncOld)).toBe(true);
     // Synchronous matching receipt allowed
     expect(canInterruptAfterStart({ ...baseSession, currentTurnId: 'turn-old' }, 'gen-1', 1000, syncOld)).toBe(true);
     // Undefined live session falls back to started.ok

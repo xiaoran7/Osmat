@@ -35,9 +35,6 @@ internal object OnDeviceAgentHelpers {
     private const val MAX_IMAGE_FILE_BYTES = 5 * 1024 * 1024
     private const val MAX_IMAGE_TOTAL_BYTES = 20 * 1024 * 1024
     const val MAX_SINGLE_IMAGE_B64_CHARS = 7 * 1024 * 1024
-    private const val FOLD_TOOL_RESULT_CHAR_THRESHOLD = 240
-    private const val CHECKPOINT_HEADER = "[Context Checkpoint Summary]\n"
-    private const val PC_SESSION_CHECKPOINT_LINE_PREFIX = "pc_control read_session: "
     private val WHITESPACE_RE = Regex("\\s+")
     private val GENERIC_CALL_ID_RE = Regex("^(?:call|toolu|fc|gemini_call|c)[_-]?\\d+$", RegexOption.IGNORE_CASE)
 
@@ -325,14 +322,14 @@ internal object OnDeviceAgentHelpers {
                     }
                 }
                 is PhoneDirectWireClient.AgentMessage.User -> {
-                    if (msg.checkpointSummary != null && msg.content.contains(PC_SESSION_CHECKPOINT_LINE_PREFIX)) {
+                    if (msg.checkpointSummary != null && msg.content.contains(OnDeviceCompactionSupport.PC_SESSION_CHECKPOINT_LINE_PREFIX)) {
                         val filtered = msg.content.lines().filter { line ->
-                            if (!line.startsWith(PC_SESSION_CHECKPOINT_LINE_PREFIX)) {
+                            if (!line.startsWith(OnDeviceCompactionSupport.PC_SESSION_CHECKPOINT_LINE_PREFIX)) {
                                 true
                             } else if (!activeAccount.isConfigured) {
                                 false
                             } else {
-                                val rawObj = line.removePrefix(PC_SESSION_CHECKPOINT_LINE_PREFIX).trim()
+                                val rawObj = line.removePrefix(OnDeviceCompactionSupport.PC_SESSION_CHECKPOINT_LINE_PREFIX).trim()
                                 val obj = json.parseObjectOrNull(rawObj)
                                 obj != null && PcSessionContextSupport.pcSessionMatchesAccount(obj, activeAccount)
                             }
@@ -417,63 +414,18 @@ internal object OnDeviceAgentHelpers {
         protocol: PhoneDirectWireClient.WireProtocol? = null,
         context: SecureConfigStore.StoredContext? = null,
         activeAgentHubAccount: AgentHubAccountScope? = null,
-    ): CompactionOutcome {
-        val tokensBefore = estimateConversationTokens(systemPrompt, messages, protocol)
-        val previous = (messages.firstOrNull() as? PhoneDirectWireClient.AgentMessage.User)?.checkpointSummary
-        val history = if (previous == null) messages else messages.drop(1)
-        val users = history.indices.filter { history[it] is PhoneDirectWireClient.AgentMessage.User }
-        val assistants = history.indices.filter { history[it] is PhoneDirectWireClient.AgentMessage.Assistant }
-        val latest = assistants.lastOrNull()
-        val lastBatch = latest?.let { history[it] as PhoneDirectWireClient.AgentMessage.Assistant }
-        val protectedStart = assistants.getOrNull(assistants.size - preserveRecentTurns) ?: 0
-        val userCut = users.getOrNull(users.size - preserveRecentTurns)
-        val requestedCut = when {
-            !aggressive -> 0
-            userCut != null && userCut > 0 -> userCut
-            assistants.size > preserveRecentTurns -> protectedStart
-            else -> 0
-        }
-        // A steer can follow tool results that have not reached the model yet.
-        val cut = if (latest != null && latest < requestedCut && !lastBatch?.toolCalls.isNullOrEmpty()) {
-            minOf(protectedStart, latest)
-        } else requestedCut
-        val summary = if (replay) {
-            focus.ifBlank { if (cut > 0) "Earlier turns compacted." else "" }
-        } else buildString {
-            previous?.takeLast(1200)?.let { appendLine(it) }
-            history.take(cut).mapNotNull {
-                when (it) {
-                    is PhoneDirectWireClient.AgentMessage.User -> if (it.content.take(220) == context?.initialRequest) null else "user: ${it.content.take(180)}"
-                    is PhoneDirectWireClient.AgentMessage.Assistant -> it.content.takeIf(String::isNotBlank)?.let { text -> "assistant: ${text.take(180)}" }
-                    else -> null
-                }
-            }.takeLast(6).forEach { appendLine(it) }
-            append(focus)
-        }.trim().ifBlank { if (cut > 0) "Earlier turns compacted." else "" }
-        val projected = ArrayList<PhoneDirectWireClient.AgentMessage>()
-        if (summary.isNotBlank()) {
-            val content = buildString {
-                append(CHECKPOINT_HEADER)
-                context?.initialRequest?.takeIf { it.isNotBlank() }?.let { appendLine("Initial request: $it") }
-                PcSessionContextSupport.filterPcSessionsForAccount(context?.pcSessions.orEmpty(), activeAgentHubAccount)
-                    .forEach { appendLine("$PC_SESSION_CHECKPOINT_LINE_PREFIX$it") }
-                append(summary)
-            }
-            projected.add(PhoneDirectWireClient.AgentMessage.User(content, checkpointSummary = summary))
-        }
-        for (i in cut until history.size) {
-            val msg = history[i]
-            if (i < protectedStart && msg is PhoneDirectWireClient.AgentMessage.ToolResult &&
-                !msg.isError && (msg.content.length > FOLD_TOOL_RESULT_CHAR_THRESHOLD || msg.images.isNotEmpty())) {
-                projected.add(msg.copy(content = "[Folded ${msg.toolName}, ${msg.content.length} chars]", images = emptyList()))
-            } else projected.add(msg)
-        }
-        val tokensAfter = estimateConversationTokens(systemPrompt, projected, protocol)
-        if (onlyIfSmaller && tokensAfter >= tokensBefore) return CompactionOutcome(false, tokensBefore, tokensBefore, summary)
-        messages.clear()
-        messages.addAll(projected)
-        return CompactionOutcome(true, tokensBefore, tokensAfter, summary)
-    }
+    ): CompactionOutcome = OnDeviceCompactionSupport.compactConversation(
+        systemPrompt = systemPrompt,
+        messages = messages,
+        preserveRecentTurns = preserveRecentTurns,
+        aggressive = aggressive,
+        focus = focus,
+        replay = replay,
+        onlyIfSmaller = onlyIfSmaller,
+        protocol = protocol,
+        context = context,
+        activeAgentHubAccount = activeAgentHubAccount,
+    )
 
     fun evaluateToolApproval(
         toolName: String,

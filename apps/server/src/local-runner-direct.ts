@@ -45,6 +45,7 @@ import {
   systemStatusDirect as readLocalSystemStatusDirect,
 } from './local-runner-readback.js';
 import { LocalReplyDeltaCache } from './local-runner-reply-assembler.js';
+import { buildRunnerHostGenerationMap } from './local-runner-session-dedup.js';
 import type { ProductStore } from './product-store.js';
 import {
   getFreshCachedLiveCatalog,
@@ -458,11 +459,12 @@ export class LocalOsmatRunnerDirectClient {
 
     const pathToWsId = new Map([...buildWorkspacePathToIdMap(local?.workspaceLabels), ...this.cachedPathToWsId]);
     // Sidebar deduplication can hide a busy binding behind an idle preview of the same thread.
+    const runnerHostGenerations = buildRunnerHostGenerationMap(baseRunners);
     const sessions = fresh
       ? fresh.sessions.map((binding) =>
           buildLocalSessionEnvelope(fresh.runnerId, fresh.hostGeneration, binding, pathToWsId),
         )
-      : mergeDedupedRemoteSessions(baseSessions, live.runnerId, live.hostGeneration, live.sessions, pathToWsId);
+      : mergeDedupedRemoteSessions(baseSessions, live.runnerId, live.hostGeneration, live.sessions, pathToWsId, runnerHostGenerations);
 
     const localOnly = mode === true || mode === 'live';
     const gatewayMeta = buildGatewayDegradationMeta(cloudStatus, cloudBody, localOnly, cloudRetryAfterMs);

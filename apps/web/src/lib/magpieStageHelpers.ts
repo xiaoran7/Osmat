@@ -23,6 +23,44 @@ export interface MagpieSectionAvailabilities {
   mcp: MagpieSectionAvailability;
 }
 
+export interface MagpieTelemetryViewStateInput {
+  config: { enabled: boolean; effectiveBaseUrl?: string | null };
+  dashboard: MagpieDashboardSnapshot | null;
+  loadingDashboard: boolean;
+  window: string;
+  telemetryVersion?: number;
+  dashboardError?: string | null;
+  statuslineError?: string | null;
+}
+
+export interface MagpieTelemetryViewState {
+  telemetryVersion: number;
+  refreshError: string | null;
+  canRefresh: boolean;
+  hasHealthySnapshot: boolean;
+  errorMessage: string | null;
+  isConnected: boolean;
+  hasErrorState: boolean;
+  cards: MagpieQuotaCard[];
+  unreadCards: MagpieQuotaCard[];
+  activeQuotaCards: MagpieQuotaCard[];
+  issueCards: MagpieQuotaCard[];
+  degradedSet: ReadonlySet<string>;
+  sectionAvailability: MagpieSectionAvailabilities;
+  usage: NonNullable<MagpieDashboardSnapshot['usage']> | null;
+  requests: NonNullable<MagpieDashboardSnapshot['recentRequests']>;
+  concurrency: NonNullable<MagpieDashboardSnapshot['concurrency']> | null;
+  accounts: NonNullable<MagpieDashboardSnapshot['accounts']>;
+  traces: NonNullable<MagpieDashboardSnapshot['trace']>;
+  mcpServers: NonNullable<MagpieDashboardSnapshot['mcpServers']>;
+  limit: NonNullable<MagpieDashboardSnapshot['limit']> | null;
+  quotasHealthy: boolean;
+  usageHealthy: boolean;
+  concurrencyHealthy: boolean;
+  accountsHealthy: boolean;
+  usageWindowMismatch: boolean;
+}
+
 export function canRefreshMagpie(config: { enabled: boolean; effectiveBaseUrl?: string | null }): boolean {
   return config.enabled && Boolean(config.effectiveBaseUrl?.trim());
 }
@@ -240,4 +278,92 @@ export function formatMagpieMcpTestOutput(
   if (!res.ok) return `[${serverName}] tools/list 失败：${res.error || '请检查网关鉴权'}`;
   if (res.tools.length === 0) return `[${serverName}] 已连通（tools/list 返回 0 个工具）`;
   return `[${serverName}] 已发现 ${res.tools.length} 个工具：${res.tools.map((t) => t.name).join(', ')}`;
+}
+
+export function deriveMagpieTelemetryViewState(
+  input: MagpieTelemetryViewStateInput,
+): MagpieTelemetryViewState {
+  const { config, dashboard, loadingDashboard, window: win } = input;
+  const telemetryVersion = input.telemetryVersion ?? 0;
+  const refreshError = input.dashboardError || input.statuslineError || null;
+  const canRefresh = canRefreshMagpie(config);
+  const hasHealthySnapshot = Boolean(dashboard?.ok);
+  const errorMessage = refreshError || dashboard?.error || null;
+  const isConnected = canRefresh && hasHealthySnapshot && !errorMessage;
+  const hasErrorState = Boolean(errorMessage) || Boolean(dashboard && !dashboard.ok);
+  const cards = dashboard?.quotas?.cards ?? [];
+  const { unreadCards, activeQuotaCards, issueCards } = partitionMagpieQuotaCards(cards);
+  const degradedSet = new Set(dashboard?.degradedEndpoints ?? []);
+  const sectionAvailability = getMagpieSectionAvailabilities({
+    config,
+    dashboard,
+    loadingDashboard,
+    degradedSet,
+  });
+  const usage = dashboard?.usage ?? null;
+  const requests = dashboard?.recentRequests ?? [];
+  const concurrency = dashboard?.concurrency ?? null;
+  const accounts = dashboard?.accounts ?? [];
+  const traces = dashboard?.trace ?? [];
+  const mcpServers = dashboard?.mcpServers ?? [];
+  const limit = dashboard?.limit ?? null;
+  const quotasHealthy = Boolean(dashboard && dashboard.quotas && dashboard.quotas.ok !== false && !degradedSet.has('quotas'));
+  const usageHealthy = Boolean(dashboard && usage && usage.ok !== false && !degradedSet.has('usage'));
+  const concurrencyHealthy = Boolean(dashboard && concurrency && concurrency.ok !== false && !degradedSet.has('concurrency'));
+  const accountsHealthy = isMagpieAccountsHealthy(dashboard, degradedSet);
+  const usageWindowMismatch = Boolean(usage?.window && usage.window !== win);
+
+  return {
+    telemetryVersion,
+    refreshError,
+    canRefresh,
+    hasHealthySnapshot,
+    errorMessage,
+    isConnected,
+    hasErrorState,
+    cards,
+    unreadCards,
+    activeQuotaCards,
+    issueCards,
+    degradedSet,
+    sectionAvailability,
+    usage,
+    requests,
+    concurrency,
+    accounts,
+    traces,
+    mcpServers,
+    limit,
+    quotasHealthy,
+    usageHealthy,
+    concurrencyHealthy,
+    accountsHealthy,
+    usageWindowMismatch,
+  };
+}
+
+export function resolveRovingTabIndex(key: string, currentIndex: number, count: number): number | null {
+  if (count <= 0) return null;
+  if (key === 'ArrowRight') return (currentIndex + 1) % count;
+  if (key === 'ArrowLeft') return (currentIndex - 1 + count) % count;
+  if (key === 'Home') return 0;
+  if (key === 'End') return count - 1;
+  return null;
+}
+
+export async function probeMagpieMcpServer(params: {
+  canRefresh: boolean;
+  serverName: string;
+  locale: 'zh' | 'en';
+  runMcpProbe: (task: (signal: AbortSignal) => Promise<string>, key?: string) => Promise<string | undefined>;
+  listMcpTools: (
+    server: string,
+    options?: { signal?: AbortSignal },
+  ) => Promise<{ ok: boolean; tools: Array<{ name: string }>; error?: string }>;
+}): Promise<string | undefined> {
+  if (!params.canRefresh) return undefined;
+  return params.runMcpProbe(async (signal) => {
+    const res = await params.listMcpTools(params.serverName, { signal });
+    return formatMagpieMcpTestOutput(params.serverName, res, params.locale);
+  }, params.serverName);
 }

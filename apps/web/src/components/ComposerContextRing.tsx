@@ -56,7 +56,10 @@ function computeBaseSessionContext(store: OsmatProductStore): BaseSessionContext
   const activeModel =
     store.models.find((m) => m.id === store.selectedModelId) ??
     store.models[0];
-  const maxTokens = Math.max(8_192, activeModel?.contextWindow || 200_000);
+  const declaredWindow = activeModel?.contextWindow;
+  const maxTokens = typeof declaredWindow === 'number' && Number.isFinite(declaredWindow) && declaredWindow >= 1
+    ? declaredWindow
+    : 200_000;
   const modelLabel = activeModel?.displayName || activeModel?.id || store.selectedModelId || 'Osmat';
 
   const memoryChars = (store.memory?.memoryChars ?? 0) + (store.memory?.userChars ?? 0);

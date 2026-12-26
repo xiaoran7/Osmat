@@ -13,9 +13,12 @@ const hookHarness = vi.hoisted(() => {
   let stateCursor = 0;
   let refCursor = 0;
   let effectPrevDeps: unknown[] | undefined;
-  let pendingEffect: (() => void) | null = null;
+  let pendingEffect: (() => void | (() => void)) | null = null;
+  let effectCleanup: (() => void) | null = null;
   return {
     reset() {
+      effectCleanup?.();
+      effectCleanup = null;
       states.length = 0;
       refs.length = 0;
       stateCursor = 0;
@@ -48,7 +51,7 @@ const hookHarness = vi.hoisted(() => {
     useCallback<T extends (...args: never[]) => unknown>(fn: T): T {
       return fn;
     },
-    useEffect(fn: () => void, deps?: unknown[]) {
+    useEffect(fn: () => void | (() => void), deps?: unknown[]) {
       const changed =
         !deps ||
         !effectPrevDeps ||
@@ -62,7 +65,15 @@ const hookHarness = vi.hoisted(() => {
     flushEffect() {
       const fn = pendingEffect;
       pendingEffect = null;
-      fn?.();
+      if (fn) {
+        effectCleanup?.();
+        const cleanup = fn();
+        effectCleanup = typeof cleanup === 'function' ? cleanup : null;
+      }
+    },
+    unmount() {
+      effectCleanup?.();
+      effectCleanup = null;
     },
   };
 });
@@ -98,34 +109,9 @@ import {
   type DesktopOsmatRunnerStatus,
 } from '../src/utils/tauriHostBridge';
 import { IconAlertFence } from '../src/components/Icons';
-
-function makeStatus(overrides: Partial<DesktopOsmatRunnerStatus> = {}): DesktopOsmatRunnerStatus {
-  return {
-    state: 'managed_running',
-    running: true,
-    managedByOsmat: true,
-    supervisedBy: 'tauri-host',
-    binaryFound: true,
-    binaryName: 'osmat-runner.exe',
-    binaryPath: 'C:\\Osmat\\runner\\osmat-runner.exe',
-    port: 4200,
-    consoleUrl: 'http://127.0.0.1:4200',
-    deviceId: 'dev-123456',
-    deviceName: 'Workstation-A',
-    boundGateway: 'https://hub.example.test',
-    remoteConnected: true,
-    remoteTransport: 'wss',
-    remoteEndpoint: 'wss://hub.example.test/v3/remote/ws',
-    configDir: '~/.Osmat/runner',
-    configSource: 'osmat-home',
-    legacyMigrationAvailable: false,
-    autoStartWithOsmat: true,
-    launchAtLogin: false,
-    pid: 42001,
-    lastError: null,
-    ...overrides,
-  };
-}
+import { SettingsSwitchRow } from '../src/components/Primitives';
+import { WindowsControlPanel } from '../src/components/WindowsControlPanel';
+import { findButtons, findElements, getText, makeStatus } from './helpers/runnerSidecarTestHelpers';
 
 describe('AgentHubRunnerSidecarCard offline badge and gateway re-bind', () => {
   it('renders pill-warn when managed_running and remoteConnected is false', () => {
@@ -368,25 +354,7 @@ describe('AgentHubRunnerSidecarCard offline badge and gateway re-bind', () => {
     hookHarness.reset();
   });
 
-  const findButtons = (node: unknown, out: Array<{ props: Record<string, unknown> }> = []) => {
-    if (!node || typeof node !== 'object') return out;
-    if (Array.isArray(node)) {
-      for (const item of node) findButtons(item, out);
-      return out;
-    }
-    const el = node as { type?: unknown; props?: Record<string, unknown> };
-    if (el.type === 'button' && el.props) out.push({ props: el.props });
-    if (el.props?.children) findButtons(el.props.children, out);
-    return out;
-  };
-  const extractText = (node: unknown): string => {
-    if (typeof node === 'string' || typeof node === 'number') return String(node);
-    if (Array.isArray(node)) return node.map(extractText).join('');
-    if (node && typeof node === 'object' && 'props' in node) {
-      return extractText((node as { props?: { children?: unknown } }).props?.children);
-    }
-    return '';
-  };
+  const extractText = getText;
 
   it('renders rebind button with forceRebind: true for same-gateway offline runner and refreshes on agentHubAuthFingerprint/agentHubBaseUrl changes', async () => {
     hookHarness.reset();
@@ -603,31 +571,6 @@ describe('AgentHubRunnerSidecarCard Tauri schema alignment and IPC envelopes', (
       },
     }) as unknown as OsmatProductStore;
 
-  const findElements = (
-    node: unknown,
-    predicate: (el: { type?: unknown; props?: Record<string, unknown> }) => boolean,
-    out: Array<{ type?: unknown; props: Record<string, unknown> }> = [],
-  ) => {
-    if (!node || typeof node !== 'object') return out;
-    if (Array.isArray(node)) {
-      for (const item of node) findElements(item, predicate, out);
-      return out;
-    }
-    const el = node as { type?: unknown; props?: Record<string, unknown> };
-    if (el.props && predicate(el)) out.push({ type: el.type, props: el.props });
-    if (el.props?.children) findElements(el.props.children, predicate, out);
-    return out;
-  };
-
-  const getText = (node: unknown): string => {
-    if (typeof node === 'string' || typeof node === 'number') return String(node);
-    if (Array.isArray(node)) return node.map(getText).join('');
-    if (node && typeof node === 'object' && 'props' in node) {
-      return getText((node as { props?: { children?: unknown } }).props?.children);
-    }
-    return '';
-  };
-
   const stubTauriWindow = (invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>) => {
     vi.stubGlobal('window', {
       __TAURI_INTERNALS__: { invoke },
@@ -789,5 +732,68 @@ describe('AgentHubRunnerSidecarCard Tauri schema alignment and IPC envelopes', (
     expect(pushToast).toHaveBeenCalledWith(expect.stringContaining('osmat_runner_stop failed'));
     expect(pushToast).toHaveBeenCalledWith(expect.stringContaining('osmat_runner_migrate_legacy_config failed'));
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('scopes busyAction labels & aria-busy to active button, stabilizes WindowsControlPanel key, and renders SettingsSwitchRow', async () => {
+    let resolveMigrate!: (value: unknown) => void;
+    const statusPayload = makeStatus({
+      state: 'stopped',
+      running: false,
+      managedByOsmat: true,
+      binaryFound: true,
+      boundGateway: null,
+      legacyMigrationAvailable: true,
+      autoStartWithOsmat: true,
+      launchAtLogin: false,
+    });
+    stubTauriWindow(
+      vi.fn((cmd: string) => {
+        if (cmd === 'osmat_runner_status') return Promise.resolve(statusPayload);
+        if (cmd === 'osmat_runner_migrate_legacy_config') {
+          return new Promise((resolve) => { resolveMigrate = resolve; });
+        }
+        return Promise.reject(new Error(`unexpected ${cmd}`));
+      }),
+    );
+    const store = makeTauriStore();
+    const target = { runnerId: 'r-1', hubSessionId: 's-1' };
+
+    hookHarness.beginRender();
+    const initialTree = AgentHubRunnerSidecarCard({ store, target });
+    const initialPanel = findElements(initialTree, (el) => el.type === WindowsControlPanel)[0];
+    expect(initialPanel?.key).toBe('r-1/s-1');
+    hookHarness.flushEffect();
+    await new Promise((r) => setTimeout(r, 0));
+
+    hookHarness.beginRender();
+    const hydratedTree = AgentHubRunnerSidecarCard({ store, target });
+    const hydratedPanel = findElements(hydratedTree, (el) => el.type === WindowsControlPanel)[0];
+    expect(hydratedPanel?.key).toBe('r-1/s-1');
+
+    expect(findElements(hydratedTree, (el) => el.type === 'input' && el.props?.type === 'checkbox')).toHaveLength(0);
+    const switches = findElements(hydratedTree, (el) => el.type === SettingsSwitchRow);
+    expect(switches).toHaveLength(2);
+    const renderedSwitch = SettingsSwitchRow(switches[0].props as Parameters<typeof SettingsSwitchRow>[0]);
+    const switchBtn = findElements(renderedSwitch, (el) => el.props?.role === 'switch')[0];
+    expect(switchBtn?.props['aria-checked']).toBe(true);
+
+    const migrateBtn = findButtons(hydratedTree).find((b) => getText(b.props.children).includes('无损迁移'))!;
+    const pendingMigrate = (migrateBtn.props.onClick as () => Promise<void>)();
+
+    hookHarness.beginRender();
+    const busyTree = AgentHubRunnerSidecarCard({ store, target });
+    const busyBtns = findButtons(busyTree);
+    const busyMigrate = busyBtns.find((b) => getText(b.props.children).includes('迁移中…'));
+    const idleStart = busyBtns.find((b) => getText(b.props.children).includes('启动 osmat-runner'));
+    const idleStop = busyBtns.find((b) => getText(b.props.children).includes('停止托管 Runner'));
+    expect(busyMigrate?.props['aria-busy']).toBe(true);
+    expect(busyMigrate?.props.disabled).toBe(true);
+    expect(idleStart?.props.disabled).toBe(true);
+    expect(idleStart?.props['aria-busy']).toBeUndefined();
+    expect(idleStop?.props.disabled).toBe(true);
+    expect(idleStop?.props['aria-busy']).toBeUndefined();
+
+    resolveMigrate({ ok: true, status: { ...statusPayload, legacyMigrationAvailable: false }, message: 'migrated' });
+    await pendingMigrate;
   });
 });

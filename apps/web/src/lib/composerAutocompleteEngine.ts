@@ -61,11 +61,70 @@ function fuzzyScore(candidate: string, query: string): number {
   return qi === q.length ? 200 - lower.length * 0.2 : -1;
 }
 
-function findTokenEnd(text: string, cursor: number): number {
+export interface ActiveAtToken {
+  tokenStart: number;
+  query: string;
+  quoted: boolean;
+}
+
+function isWhitespaceChar(text: string, index: number): boolean {
+  const ch = text.charCodeAt(index);
+  return ch === 32 || (ch >= 9 && ch <= 13) || (ch >= 0x80 && /\s/.test(text[index]!));
+}
+
+export function extractActiveAtToken(beforeCursor: string): ActiveAtToken | null {
+  const lineStart = Math.max(beforeCursor.lastIndexOf('\n'), beforeCursor.lastIndexOf('\r')) + 1;
+  let i = lineStart;
+  while (i < beforeCursor.length) {
+    if (beforeCursor.charCodeAt(i) === 64 && (i === lineStart || isWhitespaceChar(beforeCursor, i - 1))) {
+      if (beforeCursor.charCodeAt(i + 1) === 34) {
+        const closeQuote = beforeCursor.indexOf('"', i + 2);
+        if (closeQuote === -1) {
+          return {
+            tokenStart: i,
+            query: beforeCursor.slice(i + 2),
+            quoted: true,
+          };
+        }
+        i = closeQuote + 1;
+        continue;
+      }
+      let end = i + 1;
+      let hasInvalidAt = false;
+      while (end < beforeCursor.length && !isWhitespaceChar(beforeCursor, end)) {
+        if (beforeCursor.charCodeAt(end) === 64) hasInvalidAt = true;
+        end += 1;
+      }
+      if (end === beforeCursor.length) {
+        return hasInvalidAt
+          ? null
+          : {
+              tokenStart: i,
+              query: beforeCursor.slice(i + 1),
+              quoted: false,
+            };
+      }
+      i = end;
+      continue;
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function findTokenEnd(text: string, cursor: number, quoted = false): number {
   let end = cursor;
+  if (quoted) {
+    while (end < text.length) {
+      const ch = text.charCodeAt(end);
+      if (ch === 10 || ch === 13) break;
+      if (ch === 34) return end + 1;
+      end += 1;
+    }
+    return end;
+  }
   while (end < text.length) {
-    const ch = text.charCodeAt(end);
-    if (ch === 32 || (ch >= 9 && ch <= 13) || (ch >= 0x80 && /\s/.test(text[end]!))) break;
+    if (isWhitespaceChar(text, end)) break;
     end += 1;
   }
   return end;
@@ -157,7 +216,10 @@ export function resolveComposerAutocomplete(params: {
           ];
 
     const customCommandItems: ComposerAutocompleteItem[] = (customCommands ?? [])
-      .filter((cmd) => cmd.id && !BUILTIN_SLASH_COMMAND_IDS.has(cmd.id))
+      .filter((cmd) => {
+        const key = cmd.id.trim().toLowerCase();
+        return Boolean(key) && !BUILTIN_SLASH_COMMAND_IDS.has(key) && (localOsmat || !seenRemoteCommands.has(key));
+      })
       .map((cmd) => ({
         id: `cmd-custom:${cmd.id}`,
         mode: 'slash' as const,
@@ -200,13 +262,11 @@ export function resolveComposerAutocomplete(params: {
 
   // 2. `@file` fuzzy workspace path & directory mention anywhere after start-of-string or whitespace.
   if (disableFileMention) return null;
-  const atMatch = /(^|\s)@([^\s@]*)$/.exec(beforeCursor);
-  if (atMatch) {
-    const query = atMatch[2] ?? '';
+  const atToken = extractActiveAtToken(beforeCursor);
+  if (atToken) {
+    const { query, tokenStart, quoted } = atToken;
     const trailingSlash = query.endsWith('/');
     const queryLower = trailingSlash ? query.toLowerCase() : '';
-    const leadingLen = atMatch[1]?.length ?? 0;
-    const tokenStart = atMatch.index + leadingLen;
     const matched: Array<{ item: WorkspaceTreeFileItem; score: number }> = [];
     for (let i = 0; i < workspaceFiles.length; i += 1) {
       const f = workspaceFiles[i]!;
@@ -218,18 +278,23 @@ export function resolveComposerAutocomplete(params: {
     const scored = matched
       .sort((a, b) => b.score - a.score)
       .slice(0, 8)
-      .map<ComposerAutocompleteItem>(({ item }) => ({
-        id: `${item.isDir ? 'dir' : 'file'}:${item.path}`,
-        mode: 'file',
-        label: item.isDir ? `@${item.path}/` : `@${item.path}`,
-        description: item.name,
-        badge: item.isDir ? (isEn ? 'Dir' : '目录') : (isEn ? 'File' : '文件'),
-        action: 'insert_text',
-        insertText: item.isDir ? `@${item.path}/` : `@${item.path} `,
-      }));
+      .map<ComposerAutocompleteItem>(({ item }) => {
+        const useQuotes = quoted || /\s/.test(item.path);
+        return {
+          id: `${item.isDir ? 'dir' : 'file'}:${item.path}`,
+          mode: 'file',
+          label: item.isDir ? `@${item.path}/` : `@${item.path}`,
+          description: item.name,
+          badge: item.isDir ? (isEn ? 'Dir' : '目录') : (isEn ? 'File' : '文件'),
+          action: 'insert_text',
+          insertText: useQuotes
+            ? (item.isDir ? `@"${item.path}/` : `@"${item.path}" `)
+            : (item.isDir ? `@${item.path}/` : `@${item.path} `),
+        };
+      });
 
     if (scored.length === 0) return null;
-    return { mode: 'file', tokenStart, tokenEnd: findTokenEnd(text, cursor), query, items: scored };
+    return { mode: 'file', tokenStart, tokenEnd: findTokenEnd(text, cursor, quoted), query, items: scored };
   }
 
   return null;
@@ -308,6 +373,7 @@ export function createWorkspaceFilesCacheController(
 ): WorkspaceFilesCacheController {
   let state: WorkspaceFilesState = { path: initialPath, files: [] };
   let activeWorkspacePath = initialPath;
+  let activeCacheKey: string | null = null;
   let workspaceEpoch = 0;
   let rootReqSeq = 0;
   let subDirReqSeq = 0;
@@ -325,6 +391,7 @@ export function createWorkspaceFilesCacheController(
   const resetTracking = (nextWorkspacePath: string) => {
     workspaceEpoch += 1;
     activeWorkspacePath = nextWorkspacePath;
+    activeCacheKey = null;
     loadedCacheKey = '';
     inFlightRootKey = '';
     fetchedSubDirs.clear();
@@ -346,8 +413,10 @@ export function createWorkspaceFilesCacheController(
         if (state.files.length > 0 || state.path !== '') setState({ path: '', files: [] });
         return;
       }
-      if (activeWorkspacePath !== workspacePath) {
+      if (activeWorkspacePath !== workspacePath || activeCacheKey !== cacheKey) {
         resetTracking(workspacePath);
+        activeCacheKey = cacheKey;
+        if (state.path !== workspacePath || state.files.length > 0) setState({ path: workspacePath, files: [] });
       }
       const epoch = workspaceEpoch;
       const tasks: Promise<void>[] = [];

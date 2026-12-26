@@ -32,6 +32,7 @@ import {
   defaultIsPidAlive,
   ensureCollabSchema,
   normalizeWorkspacePath,
+  prepareCachedStatement,
   pruneCollabLiveness,
   releaseInstanceOwnedRows,
   resolveCanonicalRepoIdentity,
@@ -39,6 +40,7 @@ import {
   rowToLease,
   rowToLedgerEntry,
   rowToResourceLock,
+  trimRepoChangeLedger,
   type RepoIdentity,
 } from './repo-arbiter-schema.js';
 export { ArbiterWorkspaceOps, type ArbiterWorkspaceOpsOptions } from './arbiter-workspace-ops.js';
@@ -186,18 +188,30 @@ export class RepoArbiter {
     return releaseInstanceOwnedRows(this.db, this.ownerInstanceId);
   }
 
+  private stmt(sql: string) {
+    return prepareCachedStatement(this.db, sql);
+  }
+
+  private getLeaseRaw(runId: string): CollabWriteLease | null {
+    const row = this.stmt('SELECT * FROM write_leases WHERE run_id = ?').get(runId);
+    return row ? rowToLease(row) : null;
+  }
+
+  private listActiveLeasesRaw(repoKey?: string): CollabWriteLease[] {
+    const rows = repoKey
+      ? this.stmt('SELECT * FROM write_leases WHERE repo_key = ? ORDER BY created_at DESC').all(repoKey)
+      : this.stmt('SELECT * FROM write_leases ORDER BY created_at DESC').all();
+    return rows.map(rowToLease);
+  }
+
   getLease(runId: string): CollabWriteLease | null {
     this.pruneExpired();
-    const row = this.db.prepare('SELECT * FROM write_leases WHERE run_id = ?').get(runId);
-    return row ? rowToLease(row) : null;
+    return this.getLeaseRaw(runId);
   }
 
   listActiveLeases(repoKey?: string): CollabWriteLease[] {
     this.pruneExpired();
-    const rows = repoKey
-      ? this.db.prepare('SELECT * FROM write_leases WHERE repo_key = ? ORDER BY created_at DESC').all(repoKey)
-      : this.db.prepare('SELECT * FROM write_leases ORDER BY created_at DESC').all();
-    return rows.map(rowToLease);
+    return this.listActiveLeasesRaw(repoKey);
   }
 
   acquireLease(input: AcquireLeaseInput): AcquireLeaseOutcome {
@@ -221,7 +235,7 @@ export class RepoArbiter {
     }
 
     if (input.mode === 'scoped_shared' && !input.force) {
-      const siblingShared = this.listActiveLeases(input.repoKey).filter(
+      const siblingShared = this.listActiveLeasesRaw(input.repoKey).filter(
         (l) => l.runId !== cleanRunId && l.mode === 'scoped_shared',
       );
       const conflicts = siblingShared.filter((l) => doWriteScopesOverlap(l.writeScope, scope));
@@ -235,7 +249,7 @@ export class RepoArbiter {
       }
     }
 
-    const existingRow = this.db.prepare('SELECT created_at FROM write_leases WHERE run_id = ?').get(cleanRunId);
+    const existingRow = this.stmt('SELECT created_at FROM write_leases WHERE run_id = ?').get(cleanRunId);
     const leaseId = `lease_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const createdAt = typeof existingRow?.created_at === 'string' ? existingRow.created_at : nowIso;
     const taskTitle = input.taskTitle.trim().slice(0, 140) || 'Osmat Task';
@@ -243,7 +257,7 @@ export class RepoArbiter {
     const ownerPid = input.ownerPid !== undefined ? input.ownerPid : this.ownerPid;
     const ownerInstanceId = input.ownerInstanceId !== undefined ? input.ownerInstanceId : null;
 
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO write_leases (
         run_id, lease_id, session_id, repo_key, workspace_path, slot_id, mode,
         agent_label, task_title, intent_summary, write_scope_json, created_at, updated_at, expires_at,
@@ -285,7 +299,7 @@ export class RepoArbiter {
       nowIso,
     );
 
-    const row = this.db.prepare('SELECT * FROM write_leases WHERE run_id = ?').get(cleanRunId)!;
+    const row = this.stmt('SELECT * FROM write_leases WHERE run_id = ?').get(cleanRunId)!;
     return { ok: true, lease: rowToLease(row) };
   }
 
@@ -298,27 +312,33 @@ export class RepoArbiter {
     const effectiveTtl = Math.max(10_000, Math.min(ttlMs ?? DEFAULT_LEASE_TTL_MS, 24 * 60 * 60 * 1000));
     const expiresAt = new Date(nowMs + effectiveTtl).toISOString();
     const res = cleanLeaseId
-      ? this.db
-          .prepare('UPDATE write_leases SET updated_at = ?, heartbeat_at = ?, expires_at = ? WHERE run_id = ? AND lease_id = ?')
-          .run(nowIso, nowIso, expiresAt, clean, cleanLeaseId)
-      : this.db
-          .prepare('UPDATE write_leases SET updated_at = ?, heartbeat_at = ?, expires_at = ? WHERE run_id = ?')
-          .run(nowIso, nowIso, expiresAt, clean);
+      ? this.stmt('UPDATE write_leases SET updated_at = ?, heartbeat_at = ?, expires_at = ? WHERE run_id = ? AND lease_id = ?').run(
+          nowIso,
+          nowIso,
+          expiresAt,
+          clean,
+          cleanLeaseId,
+        )
+      : this.stmt('UPDATE write_leases SET updated_at = ?, heartbeat_at = ?, expires_at = ? WHERE run_id = ?').run(
+          nowIso,
+          nowIso,
+          expiresAt,
+          clean,
+        );
     if (Number(res.changes ?? 0) === 0) return null;
-    const row = this.db.prepare('SELECT * FROM write_leases WHERE run_id = ?').get(clean);
-    return row ? rowToLease(row) : null;
+    return this.getLeaseRaw(clean);
   }
 
   releaseLease(runId: string, expectedLeaseId?: string): boolean {
     const clean = runId.trim();
     const cleanLeaseId = expectedLeaseId?.trim();
     const res = cleanLeaseId
-      ? this.db.prepare('DELETE FROM write_leases WHERE run_id = ? AND lease_id = ?').run(clean, cleanLeaseId)
-      : this.db.prepare('DELETE FROM write_leases WHERE run_id = ?').run(clean);
+      ? this.stmt('DELETE FROM write_leases WHERE run_id = ? AND lease_id = ?').run(clean, cleanLeaseId)
+      : this.stmt('DELETE FROM write_leases WHERE run_id = ?').run(clean);
     const deleted = Number(res.changes ?? 0) > 0;
     if (deleted) {
-      this.db.prepare('DELETE FROM run_read_snapshots WHERE run_id = ?').run(clean);
-      this.db.prepare('DELETE FROM resource_locks WHERE holder_run_id = ?').run(clean);
+      this.stmt('DELETE FROM run_read_snapshots WHERE run_id = ?').run(clean);
+      this.stmt('DELETE FROM resource_locks WHERE holder_run_id = ?').run(clean);
     }
     return deleted;
   }
@@ -333,9 +353,9 @@ export class RepoArbiter {
     const relPath = normalizeCollabRelPath(params.relPath);
     if (!relPath || !params.readHash) return;
     const workspacePath = normalizeWorkspacePath(
-      params.workspacePath?.trim() ? params.workspacePath : this.getLease(params.runId)?.workspacePath,
+      params.workspacePath?.trim() ? params.workspacePath : this.getLeaseRaw(params.runId)?.workspacePath,
     );
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO run_read_snapshots (run_id, repo_key, workspace_path, rel_path, read_hash, read_at)
       VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(run_id, repo_key, workspace_path, rel_path) DO UPDATE SET
@@ -347,13 +367,11 @@ export class RepoArbiter {
   getReadSnapshot(runId: string, repoKey: string, relPath: string, workspacePath?: string): string | null {
     const norm = normalizeCollabRelPath(relPath);
     const scopedWorkspace = normalizeWorkspacePath(
-      workspacePath !== undefined ? workspacePath : this.getLease(runId)?.workspacePath,
+      workspacePath !== undefined ? workspacePath : this.getLeaseRaw(runId)?.workspacePath,
     );
-    const row = this.db
-      .prepare(
-        'SELECT read_hash FROM run_read_snapshots WHERE run_id = ? AND repo_key = ? AND workspace_path = ? AND rel_path = ?',
-      )
-      .get(runId, repoKey, scopedWorkspace, norm);
+    const row = this.stmt(
+      'SELECT read_hash FROM run_read_snapshots WHERE run_id = ? AND repo_key = ? AND workspace_path = ? AND rel_path = ?',
+    ).get(runId, repoKey, scopedWorkspace, norm);
     return typeof row?.read_hash === 'string' ? row.read_hash : null;
   }
 
@@ -363,27 +381,21 @@ export class RepoArbiter {
     if (relPath) {
       const norm = normalizeCollabRelPath(relPath);
       const rows = scopedWorkspace !== undefined
-        ? this.db
-            .prepare(
-              'SELECT * FROM file_change_ledger WHERE repo_key = ? AND workspace_path = ? AND rel_path = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
-            )
-            .all(repoKey, scopedWorkspace, norm, clamped)
-        : this.db
-            .prepare(
-              'SELECT * FROM file_change_ledger WHERE repo_key = ? AND rel_path = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
-            )
-            .all(repoKey, norm, clamped);
+        ? this.stmt(
+            'SELECT * FROM file_change_ledger WHERE repo_key = ? AND workspace_path = ? AND rel_path = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
+          ).all(repoKey, scopedWorkspace, norm, clamped)
+        : this.stmt(
+            'SELECT * FROM file_change_ledger WHERE repo_key = ? AND rel_path = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
+          ).all(repoKey, norm, clamped);
       return rows.map(rowToLedgerEntry);
     }
     const rows = scopedWorkspace !== undefined
-      ? this.db
-          .prepare(
-            'SELECT * FROM file_change_ledger WHERE repo_key = ? AND workspace_path = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
-          )
-          .all(repoKey, scopedWorkspace, clamped)
-      : this.db
-          .prepare('SELECT * FROM file_change_ledger WHERE repo_key = ? ORDER BY created_at DESC, rowid DESC LIMIT ?')
-          .all(repoKey, clamped);
+      ? this.stmt(
+          'SELECT * FROM file_change_ledger WHERE repo_key = ? AND workspace_path = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
+        ).all(repoKey, scopedWorkspace, clamped)
+      : this.stmt(
+          'SELECT * FROM file_change_ledger WHERE repo_key = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
+        ).all(repoKey, clamped);
     return rows.map(rowToLedgerEntry);
   }
 
@@ -398,7 +410,7 @@ export class RepoArbiter {
   }): boolean {
     const normPath = normalizeCollabRelPath(params.relPath);
     if (!normPath) return false;
-    const lease = this.getLease(params.runId);
+    const lease = this.getLeaseRaw(params.runId);
     const targetWorkspacePath = normalizeWorkspacePath(
       params.workspacePath?.trim() ? params.workspacePath : lease?.workspacePath,
     );
@@ -436,7 +448,7 @@ export class RepoArbiter {
         recoveryInstruction: 'Provide a valid workspace-relative path inside the repository root.',
       };
     }
-    const lease = this.getLease(params.runId);
+    const lease = this.getLeaseRaw(params.runId);
     const caseInsensitive = process.platform === 'win32';
 
     if (lease) {
@@ -464,7 +476,7 @@ export class RepoArbiter {
       }
     } else {
       // Unregistered external run: block if an active shared-tree lease on this repo already claims this path
-      const activeShared = this.listActiveLeases(params.repoKey).filter(
+      const activeShared = this.listActiveLeasesRaw(params.repoKey).filter(
         (l) => l.runId !== params.runId && l.mode === 'scoped_shared',
       );
       const claiming = activeShared.filter((l) =>
@@ -509,7 +521,7 @@ export class RepoArbiter {
       const sameSessionStale = !recordedHash && latestIsSameSession && latestChange!.nextHash !== effectiveDiskHash;
       const latestSibling = siblingChanges[0];
       const activeDeleter = params.fileExists === false && latestSibling?.nextHash === 'DELETED'
-        ? this.getLease(latestSibling.authorRunId)
+        ? this.getLeaseRaw(latestSibling.authorRunId)
         : null;
       const activeDeleterWorkspace = activeDeleter ? normalizeWorkspacePath(activeDeleter.workspacePath) : '';
       const unreadSiblingEdited = !recordedHash && !sameSessionContinuity && (
@@ -540,7 +552,7 @@ export class RepoArbiter {
   recordFileChange(input: RecordChangeInput): FileChangeLedgerEntry {
     const normPath = normalizeCollabRelPath(input.relPath);
     if (!normPath) throw new Error('Expected a valid workspace-relative path.');
-    const lease = this.getLease(input.authorRunId);
+    const lease = this.getLeaseRaw(input.authorRunId);
     const workspacePath = normalizeWorkspacePath(
       input.workspacePath?.trim() ? input.workspacePath : lease?.workspacePath,
     );
@@ -553,7 +565,7 @@ export class RepoArbiter {
     const additions = Math.max(0, Math.floor(input.additions ?? 0));
     const deletions = Math.max(0, Math.floor(input.deletions ?? 0));
 
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO file_change_ledger (
         id, repo_key, workspace_path, rel_path, prev_hash, next_hash, author_run_id, author_session_id,
         author_label, task_title, intent_summary, additions, deletions, changed_summary, created_at
@@ -586,12 +598,7 @@ export class RepoArbiter {
       });
     }
 
-    this.db.prepare(`
-      DELETE FROM file_change_ledger
-      WHERE repo_key = ? AND id NOT IN (
-        SELECT id FROM file_change_ledger WHERE repo_key = ? ORDER BY created_at DESC LIMIT ?
-      )
-    `).run(input.repoKey, input.repoKey, MAX_LEDGER_PER_REPO);
+    trimRepoChangeLedger(this.db, input.repoKey, MAX_LEDGER_PER_REPO);
 
     return {
       id,
@@ -616,7 +623,7 @@ export class RepoArbiter {
     const lease = this.getLease(params.runId);
     let effectiveMode: CollabDispatchMode | null = lease?.mode ?? null;
     if (!effectiveMode) {
-      const siblingWriters = this.listActiveLeases(params.repoKey).filter(
+      const siblingWriters = this.listActiveLeasesRaw(params.repoKey).filter(
         (l) => l.runId !== params.runId && l.mode !== 'readonly',
       );
       if (siblingWriters.length > 0) effectiveMode = 'scoped_shared';
@@ -647,7 +654,7 @@ export class RepoArbiter {
     const scopeGlobs = (params.scopeGlobs ?? []).map(normalizeCollabGlob).filter(Boolean);
     const summary = params.summary.trim().slice(0, 320);
     const doNotRevert = params.doNotRevert !== false;
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO workspace_decisions (
         decision_id, repo_key, scope_globs_json, summary, do_not_revert, author_run_id, author_label, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -674,14 +681,15 @@ export class RepoArbiter {
   }
 
   listDecisions(repoKey: string, limit = 24): WorkspaceDecisionRecord[] {
-    const rows = this.db
-      .prepare('SELECT * FROM workspace_decisions WHERE repo_key = ? ORDER BY created_at DESC LIMIT ?')
-      .all(repoKey, Math.max(1, Math.min(100, limit)));
+    const rows = this.stmt('SELECT * FROM workspace_decisions WHERE repo_key = ? ORDER BY created_at DESC LIMIT ?').all(
+      repoKey,
+      Math.max(1, Math.min(100, limit)),
+    );
     return rows.map(rowToDecision);
   }
 
   removeDecision(decisionId: string): boolean {
-    const res = this.db.prepare('DELETE FROM workspace_decisions WHERE decision_id = ?').run(decisionId.trim());
+    const res = this.stmt('DELETE FROM workspace_decisions WHERE decision_id = ?').run(decisionId.trim());
     return Number(res.changes ?? 0) > 0;
   }
 
@@ -700,7 +708,7 @@ export class RepoArbiter {
       return { ok: false, code: 'RESOURCE_LOCKED', reason: 'resourceName is required.' };
     }
     const lockKey = `${params.repoKey}::${resName}`;
-    const existingRow = this.db.prepare('SELECT * FROM resource_locks WHERE lock_key = ?').get(lockKey);
+    const existingRow = this.stmt('SELECT * FROM resource_locks WHERE lock_key = ?').get(lockKey);
     if (existingRow) {
       const existing = rowToResourceLock(existingRow);
       if (existing.holderRunId !== params.holderRunId) {
@@ -720,14 +728,12 @@ export class RepoArbiter {
     const ownerPid = params.ownerPid !== undefined ? params.ownerPid : this.ownerPid;
     let ownerInstanceId: string | null = params.ownerInstanceId ?? null;
     if (params.ownerInstanceId === undefined) {
-      const holderLease = this.db
-        .prepare('SELECT owner_instance_id FROM write_leases WHERE run_id = ?')
-        .get(params.holderRunId);
+      const holderLease = this.stmt('SELECT owner_instance_id FROM write_leases WHERE run_id = ?').get(params.holderRunId);
       ownerInstanceId = typeof holderLease?.owner_instance_id === 'string' && holderLease.owner_instance_id
         ? holderLease.owner_instance_id
         : null;
     }
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO resource_locks (
         lock_key, repo_key, resource_name, holder_run_id, holder_label, acquired_at, expires_at,
         owner_pid, owner_instance_id, heartbeat_at
@@ -762,11 +768,11 @@ export class RepoArbiter {
     const nowIso = new Date(nowMs).toISOString();
     const ttlMs = Math.max(5_000, Math.min(params.ttlMs ?? DEFAULT_RESOURCE_TTL_MS, 60 * 60 * 1000));
     const expiresAt = new Date(nowMs + ttlMs).toISOString();
-    const res = this.db
-      .prepare('UPDATE resource_locks SET heartbeat_at = ?, expires_at = ? WHERE lock_key = ? AND holder_run_id = ?')
-      .run(nowIso, expiresAt, lockKey, params.holderRunId);
+    const res = this.stmt(
+      'UPDATE resource_locks SET heartbeat_at = ?, expires_at = ? WHERE lock_key = ? AND holder_run_id = ?',
+    ).run(nowIso, expiresAt, lockKey, params.holderRunId);
     if (Number(res.changes ?? 0) === 0) return null;
-    const row = this.db.prepare('SELECT * FROM resource_locks WHERE lock_key = ?').get(lockKey);
+    const row = this.stmt('SELECT * FROM resource_locks WHERE lock_key = ?').get(lockKey);
     return row ? rowToResourceLock(row) : null;
   }
 
@@ -774,14 +780,14 @@ export class RepoArbiter {
     const resName = params.resourceName.trim().toLowerCase().replace(/[^a-z0-9._:-]+/g, '-').slice(0, 64);
     const lockKey = `${params.repoKey}::${resName}`;
     const res = params.holderRunId
-      ? this.db.prepare('DELETE FROM resource_locks WHERE lock_key = ? AND holder_run_id = ?').run(lockKey, params.holderRunId)
-      : this.db.prepare('DELETE FROM resource_locks WHERE lock_key = ?').run(lockKey);
+      ? this.stmt('DELETE FROM resource_locks WHERE lock_key = ? AND holder_run_id = ?').run(lockKey, params.holderRunId)
+      : this.stmt('DELETE FROM resource_locks WHERE lock_key = ?').run(lockKey);
     return Number(res.changes ?? 0) > 0;
   }
 
   listResourceLocks(repoKey: string): ResourceLockLease[] {
     this.pruneExpired();
-    const rows = this.db.prepare('SELECT * FROM resource_locks WHERE repo_key = ? ORDER BY acquired_at DESC').all(repoKey);
+    const rows = this.stmt('SELECT * FROM resource_locks WHERE repo_key = ? ORDER BY acquired_at DESC').all(repoKey);
     return rows.map(rowToResourceLock);
   }
 }

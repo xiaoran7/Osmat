@@ -16,6 +16,8 @@ import { IconClose, IconCopy, IconMonitor, IconRefresh } from './Icons';
 
 export interface RemoteDesktopTopbarProps {
   activeTitle: string;
+  hostLabel?: string;
+  disambiguator?: string;
   linkBadgeText: string;
   connected: boolean;
   isMobile: boolean;
@@ -32,6 +34,8 @@ export interface RemoteDesktopTopbarProps {
 
 export function RemoteDesktopTopbar({
   activeTitle,
+  hostLabel,
+  disambiguator,
   linkBadgeText,
   connected,
   isMobile,
@@ -45,12 +49,23 @@ export function RemoteDesktopTopbar({
   onClose,
   closeButtonRef,
 }: RemoteDesktopTopbarProps) {
+  const cleanDisambiguator = disambiguator?.trim();
+  const titleIncludesHost = Boolean(
+    cleanDisambiguator &&
+      (hostLabel ? activeTitle.includes(hostLabel) : activeTitle.includes(`(${cleanDisambiguator})`)),
+  );
+  const showDisambiguatorBadge = Boolean(cleanDisambiguator && !titleIncludesHost);
+  const pillLabel = showDisambiguatorBadge ? `${hostLabel || cleanDisambiguator} · ${activeTitle}` : activeTitle;
+
   return (
     <header className={`rd-topbar${isMobile ? ' is-mobile' : ''}`}>
       <div className="rd-topbar-left">
-        <button type="button" className="rd-title-pill" title={activeTitle} aria-label={activeTitle} disabled={!connected} onClick={onToggleWindows}>
+        <button type="button" className="rd-title-pill" title={pillLabel} aria-label={pillLabel} disabled={!connected} onClick={onToggleWindows}>
           <IconMonitor size={14} />
           <span>{activeTitle}</span>
+          {showDisambiguatorBadge ? (
+            <span style={{ flexShrink: 0, color: '#cbd5e1', fontSize: 11.5 }}>{cleanDisambiguator}</span>
+          ) : null}
         </button>
         {connected ? (
           <span className="rd-hud-pill" title={linkBadgeText}>

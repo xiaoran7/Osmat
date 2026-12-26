@@ -4,20 +4,13 @@ import {
   type SessionTreeEntry,
 } from '@osmat/protocol';
 
-function countDirectChildren(entries: readonly SessionTreeEntry[], parentId: string | null): number {
-  let count = 0;
-  for (let i = 0; i < entries.length; i += 1) {
-    if (entries[i]!.parentId === parentId) count += 1;
-  }
-  return count;
-}
-
 /**
  * Tracks the active branch prompt-cache slot across a single `runAdaptiveAgentLoop` execution:
  * - Preserves pre-fork and sibling branch slots on compaction or mid-run prompt configuration
  *   changes (tool discovery, skill edits, or OMO-DAG model switches).
- * - Advances the slot tip to the new leaf on exit so consecutive turns hit the cache without
- *   accumulating stale linear keys or evicting sibling branches.
+ * - Advances the slot tip to the new leaf on exit while retaining the pre-turn ancestor slot
+ *   by reference (bounded by SessionPromptCache's per-session LRU cap) so subsequent Edit &
+ *   Resend, Regenerate, or sibling forks hit the frozen parent snapshot.
  */
 export function createBranchPromptSlotTracker(params: {
   promptCache: PromptCachePort;
@@ -25,8 +18,8 @@ export function createBranchPromptSlotTracker(params: {
   entries: readonly SessionTreeEntry[];
   startLeafId: string | null;
 }) {
-  const { promptCache, sessionId, startLeafId } = params;
-  const startBranchKey = deriveBranchPromptKey(params.entries, startLeafId);
+  const { promptCache, sessionId } = params;
+  const startBranchKey = deriveBranchPromptKey(params.entries, params.startLeafId);
   let activeBranchKey = startBranchKey;
   let detached = false;
 
@@ -58,7 +51,7 @@ export function createBranchPromptSlotTracker(params: {
     finalize(entries: readonly SessionTreeEntry[], currentLeafId: string | null): void {
       const finalKey = deriveBranchPromptKey(entries, currentLeafId);
       if (finalKey === activeBranchKey) return;
-      const keepFrom = !detached && activeBranchKey === startBranchKey && countDirectChildren(entries, startLeafId) > 1;
+      const keepFrom = !detached && activeBranchKey === startBranchKey;
       promptCache.advanceBranchKey?.(sessionId, activeBranchKey, finalKey, { keepFrom });
       activeBranchKey = finalKey;
     },

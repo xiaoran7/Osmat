@@ -5,7 +5,7 @@
    ========================================================================== */
 
 .osmat-auth-page {
-  min-height: 100dvh;
+  min-height: calc(100dvh / var(--osmat-css-zoom, 1));
   display: flex;
   flex-direction: column;
   background: var(--remote-bg);
@@ -337,7 +337,7 @@
 
 /* Geometry-matched console bootstrap skeleton (zero CLS) */
 .osmat-boot-shell {
-  height: 100dvh;
+  height: calc(100dvh / var(--osmat-css-zoom, 1));
   display: flex;
   background: var(--remote-bg);
   color: var(--remote-ink);
@@ -663,7 +663,7 @@
 
 .platform-confirm-dialog {
   max-width: 390px;
-  width: calc(100vw - 32px);
+  width: calc(100vw / var(--osmat-css-zoom, 1) - 32px);
   padding: 22px 22px 18px;
   border-radius: var(--radius-xl);
   border: 1px solid var(--remote-line-strong);

@@ -353,10 +353,10 @@ describe('LocalSessionActions accessibility & keyboard focus', () => {
     expect(doc.activeElement).toBe(renameInputNode);
     expect(triggerNode.focusCalls).toBe(focusBeforeRename);
 
-    // 4. Activate Archive (index 3) & Delete (index 4) -> close without forcing focus onto a disappearing trigger
+    // 4. Activate Archive (index 5) & Delete (index 6) -> close without forcing focus onto a disappearing trigger
     rendered = openMenu();
     const focusBeforeArchive = triggerNode.focusCalls;
-    (rendered.menuItemEls[3]!.props.onClick as (ev: unknown) => void)({ stopPropagation: vi.fn() });
+    (rendered.menuItemEls[5]!.props.onClick as (ev: unknown) => void)({ stopPropagation: vi.fn() });
     expect(store.archiveSession).toHaveBeenCalledWith(session.sessionId, true);
     rendered = renderAndBind();
     flushEffects(h);
@@ -365,7 +365,7 @@ describe('LocalSessionActions accessibility & keyboard focus', () => {
 
     rendered = openMenu();
     const focusBeforeDelete = triggerNode.focusCalls;
-    (rendered.menuItemEls[4]!.props.onClick as (ev: unknown) => void)({ stopPropagation: vi.fn() });
+    (rendered.menuItemEls[6]!.props.onClick as (ev: unknown) => void)({ stopPropagation: vi.fn() });
     expect(store.deleteSession).toHaveBeenCalledWith(session.sessionId);
     rendered = renderAndBind();
     flushEffects(h);

@@ -26,11 +26,9 @@ import {
   hasActiveOverlayBack,
   registerOverlayBackHandler,
 } from '../utils/overlayBackStack';
-import { syncDesktopWindowTheme } from '../utils/tauriHostBridge';
 import {
   applyOsmatTheme,
   readStoredOsmatTheme,
-  registerDesktopThemeSync,
   resolveOsmatTheme,
   type OsmatThemeMode,
 } from '../utils/osmatTheme';
@@ -40,7 +38,6 @@ import { DetailHelpToggletip } from './DetailHelpTip';
 import { useHoverTooltip } from './HoverTooltip';
 import { IconChevronRight, IconClose, IconMoon, IconSun } from './Icons';
 
-registerDesktopThemeSync(syncDesktopWindowTheme);
 export { applyOsmatTheme, readStoredOsmatTheme, resolveOsmatTheme, type OsmatThemeMode };
 
 const triggerControlHaptic = (kind: 'tick' | 'confirm' = 'tick'): void => triggerTactileFeedback(kind);

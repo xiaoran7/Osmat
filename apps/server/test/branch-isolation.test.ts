@@ -296,4 +296,71 @@ describe('Server branch isolation (prompt cache, memory, todos & legacy SQLite f
     expect(reloadedLegacy?.todos).toEqual([{ id: 'legacy-1', title: 'Pre-upgrade task', status: 'pending' }]);
     await reloadedStore.close();
   });
+
+  it('keeps session.modelId and session.effort intact when POST /v1/runs/stream runs a sibling branch with persistModel: false', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'osmat-branch-persist-data-'));
+    const workspaceDir = mkdtempSync(join(tmpdir(), 'osmat-branch-persist-ws-'));
+    tempDirs.push(dataDir, workspaceDir);
+
+    const seenModels: string[] = [];
+    const streamTurnOverride = async (req: WireTurnRequest): Promise<WireTurnResult> => {
+      seenModels.push(req.model.id);
+      return okTurn(req, `Reply from ${req.model.id}`);
+    };
+
+    server = createOsmatServer({ port: 0, dataDir, workspaceDir, skipAdbProbe: true, streamTurnOverride });
+    const { url } = await server.start(0, '127.0.0.1');
+
+    const sessionId = 'sess_persist_model_false';
+    const r1 = await fetch(`${url}/v1/runs/stream`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        sessionId,
+        modelId: 'anthropic/claude-opus-4-6',
+        effort: 'high',
+        strengthProfile: 'strong-pi',
+        harnessMode: 'pi-sovereign',
+        disableApprovals: true,
+        prompt: 'Compare models on this prompt',
+      }),
+    });
+    expect(r1.status).toBe(200);
+    await r1.text();
+
+    const afterFirst = server.productStore.getSession(sessionId)!;
+    expect(afterFirst.modelId).toBe('anthropic/claude-opus-4-6');
+    expect(afterFirst.effort).toBe('high');
+    const firstUser = afterFirst.entries.find((e) => e.kind === 'user')!;
+    const firstAssistant = afterFirst.entries.find((e) => e.kind === 'assistant')!;
+    expect(firstAssistant.modelId).toBe('anthropic/claude-opus-4-6');
+
+    const r2 = await fetch(`${url}/v1/runs/stream`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        sessionId,
+        branchParentId: firstUser.parentId ?? null,
+        modelId: 'openai/gpt-5.4',
+        effort: 'low',
+        persistModel: false,
+        strengthProfile: 'strong-pi',
+        harnessMode: 'pi-sovereign',
+        disableApprovals: true,
+        prompt: 'Compare models on this prompt',
+      }),
+    });
+    expect(r2.status).toBe(200);
+    await r2.text();
+
+    const afterSibling = server.productStore.getSession(sessionId)!;
+    expect(seenModels).toEqual(['anthropic/claude-opus-4-6', 'openai/gpt-5.4']);
+    // Session default model and effort must remain unchanged
+    expect(afterSibling.modelId).toBe('anthropic/claude-opus-4-6');
+    expect(afterSibling.effort).toBe('high');
+    const siblingUsers = afterSibling.entries.filter((e) => e.kind === 'user' && (e.parentId ?? null) === (firstUser.parentId ?? null));
+    const siblingAssistants = afterSibling.entries.filter((e) => e.kind === 'assistant');
+    expect(siblingUsers).toHaveLength(2);
+    expect(siblingAssistants.map((e) => e.modelId)).toEqual(['anthropic/claude-opus-4-6', 'openai/gpt-5.4']);
+  });
 });

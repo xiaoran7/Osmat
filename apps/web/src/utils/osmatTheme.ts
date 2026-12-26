@@ -1,26 +1,24 @@
 /**
- * Lightweight Osmat theme storage & DOM sync helpers (`osmatTheme.ts`).
- * Extracted from `Primitives.tsx` so the Cloud Gateway login shell can apply
- * and toggle light/dark themes without importing workbench primitives or i18n.
+ * Standalone Osmat Theme Persistence & Host Sync Helpers (`osmatTheme.ts`).
+ * Extracted from `Primitives.tsx` so the pre-auth gateway shell can apply light/dark themes
+ * without pulling `Primitives.tsx` or `tauriHostBridge.ts` into the entry chunk.
  * Author: Tanner
  */
-
 export type OsmatThemeMode = 'light' | 'dark' | 'system';
+
+type DesktopThemeSyncHandler = (dark: boolean, mode: OsmatThemeMode) => void | Promise<void>;
 
 interface AndroidBridgeWindow extends Window {
   OsmatAndroidBridge?: {
     setSystemBarAppearance?: (darkTheme: boolean, darkTopBackdrop: boolean) => void;
     setSystemBarTheme?: (isDark: boolean) => void;
-    performHaptic?: (kind: string) => void;
   };
 }
 
-let desktopThemeSync: ((isDark: boolean, mode: OsmatThemeMode) => void | Promise<void>) | null = null;
+let desktopThemeSyncHandler: DesktopThemeSyncHandler | null = null;
 
-export function registerDesktopThemeSync(
-  syncFn: (isDark: boolean, mode: OsmatThemeMode) => void | Promise<void>,
-): void {
-  desktopThemeSync = syncFn;
+export function registerDesktopThemeSync(handler: DesktopThemeSyncHandler | null): void {
+  desktopThemeSyncHandler = handler;
 }
 
 export function readStoredOsmatTheme(): OsmatThemeMode {
@@ -62,8 +60,9 @@ export function applyOsmatTheme(
     if (options?.persist !== false) {
       try { localStorage.setItem('osmat-theme', mode); } catch { /* ignore */ }
     }
+    const hostWin = window as AndroidBridgeWindow;
     try {
-      const bridge = (window as AndroidBridgeWindow).OsmatAndroidBridge;
+      const bridge = hostWin.OsmatAndroidBridge;
       if (typeof bridge?.setSystemBarAppearance === 'function') {
         const darkTopBackdrop =
           typeof document !== 'undefined' && document.documentElement?.dataset?.backdropKind === 'default';
@@ -72,8 +71,12 @@ export function applyOsmatTheme(
         bridge?.setSystemBarTheme?.(resolved === 'dark');
       }
     } catch { /* ignore */ }
-    if (desktopThemeSync) {
-      void desktopThemeSync(resolved === 'dark', mode);
+    if (desktopThemeSyncHandler) {
+      void desktopThemeSyncHandler(resolved === 'dark', mode);
+    } else if (typeof (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } }).__TAURI_INTERNALS__?.invoke === 'function') {
+      void import('./tauriHostBridge')
+        .then((mod) => mod.syncDesktopWindowTheme(resolved === 'dark', mode))
+        .catch(() => {});
     }
   }
   return resolved;

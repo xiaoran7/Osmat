@@ -21,7 +21,6 @@ import {
 } from './utils/osmatTheme';
 import { I18nProvider, getMessages, type OsmatLocale } from './i18n/messages';
 import { setHeaderScrolledFast } from './state/ephemeralStores';
-import { registerWorkbenchTenantResetters } from './state/registerWorkbenchTenantResetters';
 import { applyUiPrefsToDom, useUiPreferences } from './state/uiPreferences';
 import { useAndroidPushAndDeepLink } from './state/androidPushSync';
 import { hasInitialRemoteDeepLink, useWebPushDeepLink } from './state/useWebPushDeepLink';
@@ -75,8 +74,6 @@ const CheckpointsModal = lazy(() => preloadCommandPalette().then((m) => ({ defau
 const KeyboardShortcutsModal = lazy(() => preloadKeyboardShortcuts().then((m) => ({ default: m.KeyboardShortcutsModal })));
 const OsmatSettingsPage = lazy(() => preloadSettingsPage().then((m) => ({ default: m.OsmatSettingsPage })));
 
-registerWorkbenchTenantResetters();
-
 export function resolveEffectiveDesktopZoom(
   hostPlatform: string | undefined,
   connectionMode: string | undefined,
@@ -98,16 +95,6 @@ export function App() {
     onOpenModelSettings: () => openModelSettingsRef.current(),
     initialLocalSessionId: initialStage.lastLocalSessionId,
   });
-  const inTauriHost = isTauriDesktopHost();
-  const agentHub = useAgentHubStore({
-    native: inTauriHost && localPageUrl(new URL(resolveHubApiUrl('/'), window.location.href).href) ? store : undefined,
-    fallbackOsmatModels: store.models, gatewayBaseUrl: store.gatewayBaseUrl,
-    agentHubBaseUrl: store.settings.agentHubBaseUrl,
-    hasAgentHubAuth: store.settings.hasAgentHubAuth,
-    agentHubTokenMasked: store.settings.agentHubTokenMasked, agentHubAuthFingerprint: store.settings.agentHubAuthFingerprint,
-    initialTarget: hasInitialRemoteDeepLink() ? null : initialStage.lastRemoteTarget,
-    onToast: store.pushToast,
-  });
   const [themeMode, setThemeMode] = useState<OsmatThemeMode>(readStoredOsmatTheme);
   const themeModeRef = useRef<OsmatThemeMode>(themeMode);
   themeModeRef.current = themeMode;
@@ -120,6 +107,16 @@ export function App() {
   } = useUiPreferences(themeMode, setThemeMode);
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
+  const inTauriHost = isTauriDesktopHost();
+  const agentHub = useAgentHubStore({
+    native: inTauriHost && localPageUrl(new URL(resolveHubApiUrl('/'), window.location.href).href) ? store : undefined,
+    fallbackOsmatModels: store.models, gatewayBaseUrl: store.gatewayBaseUrl,
+    agentHubBaseUrl: store.settings.agentHubBaseUrl,
+    hasAgentHubAuth: store.settings.hasAgentHubAuth,
+    agentHubTokenMasked: store.settings.agentHubTokenMasked, agentHubAuthFingerprint: store.settings.agentHubAuthFingerprint,
+    initialTarget: hasInitialRemoteDeepLink() ? null : initialStage.lastRemoteTarget,
+    isEn: prefs.locale === 'en', onToast: store.pushToast,
+  });
   const {
     magpiePlugin,
     dovetPlugin,

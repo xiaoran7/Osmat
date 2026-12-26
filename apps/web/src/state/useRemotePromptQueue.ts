@@ -206,6 +206,7 @@ export async function executeRemoteQueueRequest(
     onMutatingChange?: (writing: boolean) => void;
     onBeforeDispatch?: () => void;
     toast: (message: string) => void;
+    isEn?: boolean;
     requestJson?: typeof requestRemoteV3Json;
   },
 ): Promise<boolean> {
@@ -269,8 +270,9 @@ export async function executeRemoteQueueRequest(
       } catch (error) {
         const code = error instanceof Error ? error.message : '';
         const isConflict = code === 'queue_conflict';
+        const isQueueFull = code === 'queue_full';
         const isIndeterminate = !isConflict && !isDeterministicQueueError(code);
-        if ((isConflict || isIndeterminate) && deps.isCurrentScope()) {
+        if ((isConflict || isQueueFull || isIndeterminate) && deps.isCurrentScope()) {
           try {
             const refreshed = await requestJson<RemoteQueueSnapshot>(
               path,
@@ -286,13 +288,12 @@ export async function executeRemoteQueueRequest(
               deps.onSnapshot(refreshed.items);
               if (isIndeterminate && body.id) {
                 const present = refreshed.items.some(item => item.id === body.id);
-                if (
-                  (body.action === 'enqueue' && present) ||
-                  (body.action === 'remove' && !present && (revision === undefined || refreshed.revision !== revision))
-                ) {
+                if (body.action === 'enqueue' && present) {
                   return true;
                 }
-                if (!present && (body.action === 'enqueue' || (body.action === 'steer' && body.turn))) {
+                const checkRemove = body.action === 'remove' && !present && (revision === undefined || refreshed.revision !== revision);
+                const checkDispatch = !present && (body.action === 'enqueue' || (body.action === 'steer' && Boolean(body.turn)));
+                if (checkRemove || checkDispatch) {
                   const sessionTarget = parseQueueSessionTarget(path);
                   if (sessionTarget) {
                     const detail = await requestJson<RemoteSessionDetail>(
@@ -303,10 +304,10 @@ export async function executeRemoteQueueRequest(
                       AbortSignal.timeout(18_000),
                       false,
                     );
-                    const accepted = body.action === 'enqueue'
-                      ? hasAcceptedEnqueueReceipt(detail, body.id, sessionTarget.hubSessionId)
-                      : hasAcceptedSteerReceipt(detail, body.id, body.turn!, sessionTarget.hubSessionId);
-                    if (deps.isCurrentScope() && accepted) {
+                    const accepted = body.action === 'steer'
+                      ? hasAcceptedSteerReceipt(detail, body.id, body.turn!, sessionTarget.hubSessionId)
+                      : hasAcceptedEnqueueReceipt(detail, body.id, sessionTarget.hubSessionId);
+                    if (deps.isCurrentScope() && (checkRemove ? !accepted : accepted)) {
                       return true;
                     }
                   }
@@ -317,7 +318,7 @@ export async function executeRemoteQueueRequest(
             // Refresh failed; fall through to show the write error toast.
           }
         }
-        deps.toast(formatRemoteQueueError(code));
+        deps.toast(formatRemoteQueueError(code, deps.isEn));
         return false;
       }
     } finally {
@@ -335,15 +336,33 @@ export async function executeRemoteQueueRequest(
   return run;
 }
 
-export async function enqueueRemoteQueueDraft(
+const defaultInFlightEnqueues = new WeakMap<
+  Map<string, { body: string; id: string }>,
+  Map<string, Promise<{ ok: boolean; id: string }>>
+>();
+
+export function enqueueRemoteQueueDraft(
   draft: RemoteDraft,
   key: string,
   retryMap: Map<string, { body: string; id: string }>,
   submit: (body: RemoteQueueActionBody, onDispatch?: () => void) => Promise<boolean>,
   makeId = makeClientCmdId,
+  inFlightMap?: Map<string, Promise<{ ok: boolean; id: string }>>,
 ): Promise<{ ok: boolean; id: string }> {
   const command = queueCommand(draft);
   const body = JSON.stringify(command);
+  let activeMap = inFlightMap;
+  if (!activeMap) {
+    activeMap = defaultInFlightEnqueues.get(retryMap);
+    if (!activeMap) {
+      activeMap = new Map();
+      defaultInFlightEnqueues.set(retryMap, activeMap);
+    }
+  }
+  const inFlightKey = `${key}\0${body}`;
+  const existing = activeMap.get(inFlightKey);
+  if (existing) return existing;
+
   let id = '';
   let dispatched = false;
   const actionBody: RemoteQueueActionBody = { action: 'enqueue', id, command };
@@ -356,21 +375,32 @@ export async function enqueueRemoteQueueDraft(
     retryMap.set(key, { body, id });
   };
   Object.defineProperty(actionBody, ON_BEFORE_DISPATCH, { value: markDispatched });
-  const ok = await submit(actionBody, markDispatched);
-  if (ok && retryMap.get(key)?.id === id) retryMap.delete(key);
-  return { ok, id };
+  let run!: Promise<{ ok: boolean; id: string }>;
+  run = (async () => {
+    try {
+      const ok = await submit(actionBody, markDispatched);
+      if (ok && retryMap.get(key)?.id === id) retryMap.delete(key);
+      return { ok, id };
+    } finally {
+      if (activeMap.get(inFlightKey) === run) activeMap.delete(inFlightKey);
+    }
+  })();
+  activeMap.set(inFlightKey, run);
+  return run;
 }
 
 export function useRemotePromptQueue(
   endpoint: string, ready: boolean, active: RemoteSessionInfo | null,
   prompts: readonly OptimisticRemotePrompt[], toast: (message: string) => void,
+  isEn?: boolean,
 ) {
   const path = active ? remoteQueuePath(active) : '';
   const key = path && JSON.stringify([endpoint, path]);
   const scope = useMemo<RemoteQueueScope>(() => ({ key, revision: undefined, loading: false, writing: false }), [key]);
   const [saved, setSaved] = useState<{ key: string; items: RemoteQueueEntry[] }>({ key: '', items: [] });
-  const [mutating, setMutating] = useState('');
+  const [mutating, setMutating] = useState<RemoteQueueScope | null>(null);
   const retry = useRef(new Map<string, { body: string; id: string }>());
+  const inFlightEnqueue = useRef(new Map<string, Promise<{ ok: boolean; id: string }>>());
   const [files, setFiles] = useState<Record<string, Attachments>>({});
   const current = useRef(scope);
   current.current = scope;
@@ -378,9 +408,12 @@ export function useRemotePromptQueue(
   activeRef.current = active;
   const endpointRef = useRef(endpoint);
   endpointRef.current = endpoint;
+  const isEnRef = useRef(Boolean(isEn));
+  isEnRef.current = Boolean(isEn);
   useEffect(() => {
     setFiles({});
     retry.current.clear();
+    inFlightEnqueue.current.clear();
     setSaved({ key: '', items: [] });
   }, [endpoint]);
   const setAttachments = useCallback((action: SetStateAction<Attachments>, targetOverride?: Target) => {
@@ -405,9 +438,10 @@ export function useRemotePromptQueue(
   const request = useCallback((body: RemoteQueueActionBody, onBeforeDispatch?: () => void) => executeRemoteQueueRequest(path, scope, body, {
     isCurrentScope: () => current.current === scope,
     onSnapshot: (items) => setSaved({ key, items }),
-    onMutatingChange: (writing) => setMutating(previous => writing ? key : previous === key ? '' : previous),
+    onMutatingChange: (writing) => setMutating(previous => writing ? scope : previous === scope ? null : previous),
     onBeforeDispatch,
     toast,
+    isEn: isEnRef.current,
   }), [key, path, scope, toast]);
   const items = saved.key === key ? saved.items : EMPTY_ITEMS;
   const idle = active && canStartQueuedTurn(active, prompts);
@@ -429,7 +463,7 @@ export function useRemotePromptQueue(
     };
   }, [idle, items.length, online, path, ready, request]);
   const enqueue = useCallback(async (draft: RemoteDraft) => {
-    const { ok, id } = await enqueueRemoteQueueDraft(draft, key, retry.current, request);
+    const { ok, id } = await enqueueRemoteQueueDraft(draft, key, retry.current, request, makeClientCmdId, inFlightEnqueue.current);
     if (ok) {
       const cur = activeRef.current;
       if (cur && current.current === scope) rememberSentImages(cur.runnerId, cur.hubSessionId, id, draft.attachments);
@@ -439,7 +473,7 @@ export function useRemotePromptQueue(
   const remove = useCallback((id: string) => request({ action: 'remove', id }), [request]);
   const steer = useCallback((id: string, turn: string) => request({ action: 'steer', id, turn }), [request]);
   const attachments = files[key] ?? EMPTY_ATTACHMENTS;
-  const busy = mutating === key;
+  const busy = mutating === scope;
   return useMemo(
     () => ({ items, enqueue, busy, attachments, setAttachments, migrateAttachments, remove, steer }),
     [items, enqueue, busy, attachments, setAttachments, migrateAttachments, remove, steer],

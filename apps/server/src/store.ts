@@ -12,7 +12,7 @@ import type {
   SessionTreeEntry,
   TaskProfile,
 } from '@osmat/protocol';
-import { DEFAULT_DIY_PROFILE, cloneDiyProfile } from '@osmat/plugins';
+import { DEFAULT_DIY_PROFILE, cloneDiyProfile, validateAndPruneDiyProfile } from '@osmat/plugins';
 import type { OsmatDiskPersistence, PersistedHubSnapshot } from './persistence.js';
 
 export interface StoredRunRecord {
@@ -168,8 +168,13 @@ export class OsmatHubStore {
   }
 
   private applySnapshot(snap: PersistedHubSnapshot): void {
-    if (snap.diyProfile && typeof snap.diyProfile === 'object') {
-      this.diyProfile = cloneDiyProfile({ ...DEFAULT_DIY_PROFILE, ...snap.diyProfile });
+    if (snap.diyProfile !== undefined) {
+      const { profile, diagnostics } = validateAndPruneDiyProfile(snap.diyProfile, DEFAULT_DIY_PROFILE);
+      this.diyProfile = profile;
+      if (diagnostics.length > 0) {
+        const summary = diagnostics.map((d) => `${d.path}: ${d.message}`).join('; ');
+        console.warn(`[osmat-store] Pruned invalid diyProfile snapshot field(s): ${summary}`);
+      }
     }
     this.shizukuArmed = Boolean(snap.shizukuArmed);
     this.termuxPaired = Boolean(snap.termuxPaired);

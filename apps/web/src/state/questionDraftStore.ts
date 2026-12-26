@@ -5,7 +5,7 @@
  * Author: Tanner
  */
 import { useEffect, useState } from 'react';
-import { registerPlatformTenantResetHook } from '../lib/platformCacheReset';
+import { registerPlatformTenantCacheResetHook } from '../lib/platformCacheReset';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
 
 export interface QuestionDraft {
@@ -288,4 +288,4 @@ export function settleQuestionDispatch(
   };
 }
 
-registerPlatformTenantResetHook('questionDrafts', clearAllQuestionDrafts, 'before-storage');
+registerPlatformTenantCacheResetHook(clearAllQuestionDrafts);

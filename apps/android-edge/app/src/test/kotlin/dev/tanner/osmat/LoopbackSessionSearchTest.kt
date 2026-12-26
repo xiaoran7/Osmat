@@ -215,6 +215,64 @@ class LoopbackSessionSearchTest {
         }
     }
 
+    @Test
+    fun getSessionsSearchNormalizesWrappedLinesAndFullwidthSpaces() {
+        val tempRoot = Files.createTempDirectory("osmat-loopback-search-ws-").toFile()
+        val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(tempRoot, "store"))
+        try {
+            val now = System.currentTimeMillis()
+            store.upsertSession(
+                SecureConfigStore.StoredSessionRecord(
+                    id = "sess-wrapped",
+                    title = "跨行检索会话",
+                    updatedAt = now - 2_000,
+                    messages = listOf(
+                        SecureConfigStore.StoredSessionMessage(
+                            role = "assistant",
+                            content = "回环搜索\n\t  多词\u3000匹配验证",
+                            timestampMs = now - 2_000,
+                            entryId = "entry-wrapped",
+                        ),
+                    ),
+                ),
+            )
+
+            LoopbackControlServer(
+                requestedPort = 0,
+                assetLoader = { null },
+                configStore = store,
+                posixShell = EmbeddedPosixShell(workspaceRoot = File(tempRoot, "ws")),
+                authToken = "search-secret",
+            ).use { server ->
+                val port = server.start()
+                val headers = mapOf("X-Osmat-Token" to "search-secret")
+
+                // Fullwidth space (\u3000 = %E3%80%80) and repeated spaces match wrapped-line content
+                val qFullwidth = java.net.URLEncoder.encode("回环搜索\u3000多词  匹配验证", StandardCharsets.UTF_8.name())
+                val (codeHit, bodyHit) = rawGet(port, "/v1/sessions/search?q=$qFullwidth&limit=20&offset=0", headers)
+                assertEquals(200, codeHit)
+                val objHit = json.parseToJsonElement(bodyHit).jsonObject
+                assertEquals(true, objHit["ok"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals(1, objHit["count"]?.jsonPrimitive?.intOrNull)
+                val hit = objHit["hits"]!!.jsonArray.single().jsonObject
+                assertEquals("sess-wrapped", hit["sessionId"]?.jsonPrimitive?.content)
+                assertEquals("entry-wrapped", hit["entryId"]?.jsonPrimitive?.content)
+                assertTrue(hit["snippet"]!!.jsonPrimitive.content.contains("回环搜索 多词 匹配验证"))
+
+                // Fullwidth-space-only query returns 200 with 0 hits
+                val qBlank = java.net.URLEncoder.encode("\u3000\u3000", StandardCharsets.UTF_8.name())
+                val (codeBlank, bodyBlank) = rawGet(port, "/v1/sessions/search?q=$qBlank", headers)
+                assertEquals(200, codeBlank)
+                val objBlank = json.parseToJsonElement(bodyBlank).jsonObject
+                assertEquals(true, objBlank["ok"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals(0, objBlank["count"]?.jsonPrimitive?.intOrNull)
+                assertTrue(objBlank["hits"]!!.jsonArray.isEmpty())
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
     private fun rawGet(port: Int, path: String, headers: Map<String, String>): Pair<Int, String> {
         Socket().use { sock ->
             sock.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 3_000)

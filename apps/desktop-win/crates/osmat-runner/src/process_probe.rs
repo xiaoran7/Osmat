@@ -27,6 +27,7 @@ pub struct DetectedRunnerProcess {
 pub struct RunnerHttpStatusProbe {
     pub reachable: bool,
     pub starting: bool,
+    pub unauthorized: bool,
     pub port_occupied_by_other: bool,
     pub status_code: Option<u16>,
     pub remote_connected: Option<bool>,
@@ -43,6 +44,7 @@ pub struct LocalRunnerLiveProbe {
     pub port: u16,
     pub http_reachable: bool,
     pub http_starting: bool,
+    pub http_unauthorized: bool,
     pub port_occupied_by_other: bool,
     pub remote_connected: Option<bool>,
     pub remote_enabled: Option<bool>,
@@ -316,9 +318,9 @@ pub fn probe_runner_http_api_status(
             probe
         }
         Some(401 | 403) => {
-            if !is_runner_auth_error_json(&raw)
-                && !(read_timed_out && decode_http_body(&raw).is_none())
-            {
+            if is_runner_auth_error_json(&raw) {
+                probe.unauthorized = true;
+            } else if !(read_timed_out && decode_http_body(&raw).is_none()) {
                 probe.port_occupied_by_other = true;
             }
             probe
@@ -422,7 +424,7 @@ pub fn list_running_runner_processes() -> Vec<DetectedRunnerProcess> {
 /// kernel handle (eliminating PID-reuse TOCTOU). Refuses `osmat-runner` or unrelated processes.
 #[cfg(windows)]
 pub fn terminate_verified_legacy_runner(pid: u32, expected_exe_path: &Path) -> Result<(), String> {
-    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Foundation::{CloseHandle, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::{
         OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -454,10 +456,19 @@ pub fn terminate_verified_legacy_runner(pid: u32, expected_exe_path: &Path) -> R
         }
         unsafe { TerminateProcess(handle, 0) }
             .map_err(|e| format!("TerminateProcess({pid}) failed: {e}"))?;
-        unsafe {
-            let _ = WaitForSingleObject(handle, 3500);
+        let wait_res = unsafe { WaitForSingleObject(handle, 3500) };
+        if wait_res == WAIT_OBJECT_0 {
+            Ok(())
+        } else if wait_res == WAIT_TIMEOUT {
+            Err(format!("WaitForSingleObject({pid}) timed out after 3500ms"))
+        } else if wait_res == WAIT_FAILED {
+            Err(format!("WaitForSingleObject({pid}) failed"))
+        } else {
+            Err(format!(
+                "WaitForSingleObject({pid}) returned unexpected status 0x{:08X}",
+                wait_res.0
+            ))
         }
-        Ok(())
     })();
     unsafe {
         let _ = CloseHandle(handle);
@@ -590,19 +601,12 @@ pub fn probe_runner_http_api_status_with_tokens(
     http
 }
 
-pub fn probe_local_runner_live(
+pub fn build_local_runner_live_probe(
     port: u16,
-    osmat_dir: &Path,
-    legacy_dir: &Path,
+    http: RunnerHttpStatusProbe,
+    procs: Vec<DetectedRunnerProcess>,
+    legacy_autostart_entries: Vec<String>,
 ) -> LocalRunnerLiveProbe {
-    const LIVE_HTTP_TIMEOUT_MS: u64 = 1500;
-    let http = probe_runner_http_api_status_with_tokens(
-        port,
-        osmat_dir,
-        legacy_dir,
-        LIVE_HTTP_TIMEOUT_MS,
-    );
-    let procs = list_running_runner_processes();
     let preferred = procs
         .iter()
         .find(|p| p.kind == "osmat-runner")
@@ -611,15 +615,20 @@ pub fn probe_local_runner_live(
     let running_exe_path = preferred.map(|p| p.exe_path.clone());
     let running_kind = preferred
         .map(|p| p.kind.clone())
-        .unwrap_or_else(|| if http.reachable { "unknown".to_string() } else { "none".to_string() });
-    let startup_dir = default_windows_startup_dir();
-    let legacy_autostart_entries = scan_legacy_autostart_entries_in(startup_dir.as_deref());
+        .unwrap_or_else(|| {
+            if http.reachable || http.unauthorized {
+                "unknown".to_string()
+            } else {
+                "none".to_string()
+            }
+        });
 
     LocalRunnerLiveProbe {
         port,
         http_reachable: http.reachable,
         http_starting: http.starting,
-        port_occupied_by_other: http.port_occupied_by_other && running_pid.is_none(),
+        http_unauthorized: http.unauthorized,
+        port_occupied_by_other: http.port_occupied_by_other,
         remote_connected: http.remote_connected,
         remote_enabled: http.remote_enabled,
         remote_endpoint: http.remote_endpoint,
@@ -633,6 +642,24 @@ pub fn probe_local_runner_live(
         running_kind,
         legacy_autostart_entries,
     }
+}
+
+pub fn probe_local_runner_live(
+    port: u16,
+    osmat_dir: &Path,
+    legacy_dir: &Path,
+) -> LocalRunnerLiveProbe {
+    const LIVE_HTTP_TIMEOUT_MS: u64 = 1500;
+    let http = probe_runner_http_api_status_with_tokens(
+        port,
+        osmat_dir,
+        legacy_dir,
+        LIVE_HTTP_TIMEOUT_MS,
+    );
+    let procs = list_running_runner_processes();
+    let startup_dir = default_windows_startup_dir();
+    let legacy_autostart_entries = scan_legacy_autostart_entries_in(startup_dir.as_deref());
+    build_local_runner_live_probe(port, http, procs, legacy_autostart_entries)
 }
 
 #[cfg(test)]

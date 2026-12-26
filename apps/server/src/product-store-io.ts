@@ -259,23 +259,37 @@ export function loadPersistedSessions(
   const hadLegacyFile = existsSync(legacyPath);
   let hasValidLegacyArray = false;
   if (hadLegacyFile) {
-    try {
-      const raw = readFileSync(legacyPath, 'utf8').trim();
-      if (!raw) {
-        quarantineCorruptJsonFile(legacyPath, 'empty file', 'legacy product-sessions.json');
-      } else {
-        const parsed: unknown = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          hasValidLegacyArray = true;
-          for (const s of parsed as PersistentChatSession[]) {
-            if (s?.sessionId?.trim()) byId.set(s.sessionId, s);
-          }
-        } else {
-          quarantineCorruptJsonFile(legacyPath, 'expected JSON array', 'legacy product-sessions.json');
+    if (strictSessionFiles) {
+      const parsed = readJsonFileStrict(
+        legacyPath,
+        validateJsonArray<PersistentChatSession>,
+        'legacy product-sessions.json',
+      );
+      if (parsed) {
+        hasValidLegacyArray = true;
+        for (const s of parsed) {
+          if (typeof s?.sessionId === 'string' && s.sessionId.trim()) byId.set(s.sessionId, s);
         }
       }
-    } catch {
-      quarantineCorruptJsonFile(legacyPath, 'malformed JSON or unreadable file', 'legacy product-sessions.json');
+    } else {
+      try {
+        const raw = readFileSync(legacyPath, 'utf8').trim();
+        if (!raw) {
+          quarantineCorruptJsonFile(legacyPath, 'empty file', 'legacy product-sessions.json');
+        } else {
+          const parsed: unknown = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            hasValidLegacyArray = true;
+            for (const s of parsed as PersistentChatSession[]) {
+              if (typeof s?.sessionId === 'string' && s.sessionId.trim()) byId.set(s.sessionId, s);
+            }
+          } else {
+            quarantineCorruptJsonFile(legacyPath, 'expected JSON array', 'legacy product-sessions.json');
+          }
+        }
+      } catch {
+        quarantineCorruptJsonFile(legacyPath, 'malformed JSON or unreadable file', 'legacy product-sessions.json');
+      }
     }
   }
   const sessionsDir = join(dataDir, 'sessions');

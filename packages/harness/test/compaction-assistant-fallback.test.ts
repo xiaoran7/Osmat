@@ -184,7 +184,7 @@ describe('@osmat/harness — assistant-batch compaction fallback', () => {
     expect(canCommitStagedCompaction(foldOnlyStaged)).toBe(false);
   });
 
-  it('recovers post-assistant-cut single-turn overflow with short non-foldable outputs while keeping manual/model-self-checkpoint unchanged', () => {
+  it('recovers post-assistant-cut single-turn autonomous runs across overflow-recovery, manual, and model-self-checkpoint triggers', () => {
     const entries: SessionTreeEntry[] = [
       mk('cp0', null, 'compaction', 'Goal: refactor', {
         compaction: {
@@ -203,17 +203,12 @@ describe('@osmat/harness — assistant-batch compaction fallback', () => {
       mk('tr_c3', 'a_c3', 'tool_result', 'ok3', { toolCallId: 'p3', toolName: 'read_file' }),
     ];
 
-    const ovf = stage(entries, 'overflow-recovery', 1, 'u_curr');
-    expect(ovf.compaction.firstKeptEntryId).toBe('a_c3');
-    expect(canCommitStagedCompaction(ovf)).toBe(true);
-
-    const manual = stage(entries, 'manual', 1, 'u_curr');
-    expect(manual.compaction.firstKeptEntryId).toBe('u_curr');
-    expect(canCommitStagedCompaction(manual)).toBe(false);
-
-    const selfCp = stage(entries, 'model-self-checkpoint', 1, 'u_curr');
-    expect(selfCp.compaction.firstKeptEntryId).toBe('u_curr');
-    expect(canCommitStagedCompaction(selfCp)).toBe(false);
+    for (const trigger of ['overflow-recovery', 'manual', 'model-self-checkpoint'] as const) {
+      const staged = stage(entries, trigger, 1, 'u_curr');
+      expect(staged.compaction.firstKeptEntryId).toBe('a_c3');
+      expect(canCommitStagedCompaction(staged)).toBe(true);
+      expect(staged.compaction.tokensAfter).toBeLessThan(staged.compaction.tokensBefore);
+    }
   });
 
   it('keeps user-boundary cut on normal multi-turn sessions and rejects commit when no older assistant exists', () => {

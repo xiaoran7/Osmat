@@ -241,6 +241,9 @@ describe('@osmat/web desktop agent UI parity', () => {
       { id: 'f2', parentId: null, timestamp: '2026-12-10T00:00:01Z', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Hello' },
     ];
     expect(getSessionActiveBranchEntries(flat).map((e) => e.id)).toEqual(['f1', 'f2']);
+    // Missing or explicit null activeLeafId returns [] (matching @osmat/protocol projectActiveBranchEntries)
+    expect(getSessionActiveBranchEntries(tree, 'nonexistent-leaf-id')).toEqual([]);
+    expect(getSessionActiveBranchEntries(tree, null)).toEqual([]);
   });
 
   it('matches / slash commands + skills and @file fuzzy workspace paths, and preserves images across multi-item queues', () => {

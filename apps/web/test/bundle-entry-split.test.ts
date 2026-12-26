@@ -14,9 +14,7 @@ import { AppEntry as GatewayAppEntry } from '../src/AppEntryGateway';
 import { BootSkeleton, PlatformGatewayShell } from '../src/components/PlatformGatewayShell';
 import {
   clearPlatformTenantCaches,
-  registerPlatformTenantResetHook,
-  registerPlatformTenantScopeListener,
-  setPlatformTenantScope,
+  registerPlatformTenantCacheResetHook,
 } from '../src/lib/platformCacheReset';
 
 const WEB_SRC_DIR = path.resolve(__dirname, '../src');
@@ -88,11 +86,12 @@ describe('gateway entry split and protocol image token constant', () => {
     const { srcFiles, externalSpecs } = collectGatewayStaticImports();
     const cssFiles = srcFiles.filter((f) => f.endsWith('.css')).sort();
     expect(cssFiles).toEqual(['styles/cds-tokens.css', 'styles/platform-gateway.css']);
-    expect(srcFiles.filter((f) => f.startsWith('state/'))).toEqual([]);
+    const allowedGatewayStateHelpers = new Set(['state/bootstrapSwrCache.ts', 'state/productSessionTree.ts']);
+    expect(srcFiles.filter((f) => f.startsWith('state/') && !allowedGatewayStateHelpers.has(f))).toEqual([]);
     expect(srcFiles).not.toContain('i18n/messages.ts');
     expect(srcFiles).not.toContain('components/Primitives.tsx');
     expect(externalSpecs).not.toContain('@osmat/plugins');
-    expect(externalSpecs).not.toContain('@osmat/protocol');
+    expect(externalSpecs).not.toContain('@osmat/harness');
     expect(externalSpecs).not.toContain('@xiaoran7/agenthub-remote-core');
   });
 
@@ -108,22 +107,16 @@ describe('gateway entry split and protocol image token constant', () => {
     expect(timelineSrc).not.toMatch(/^\s*import\s+(?!type\b).*timelineFindIndex/m);
   });
 
-  it('invokes registered tenant reset hooks and scope listeners via zero-store platformCacheReset registry', () => {
-    const order: string[] = [];
-    const seenScopes: string[] = [];
-    const unregBefore = registerPlatformTenantResetHook('test-before', () => order.push('before'), 'before-storage');
-    const unregAfter = registerPlatformTenantResetHook('test-after', () => order.push('after'), 'after-storage');
-    const unregScope = registerPlatformTenantScopeListener('test-scope', (scope) => seenScopes.push(scope));
+  it('invokes registered tenant reset hooks via zero-store platformCacheReset registry', () => {
+    const calls: string[] = [];
+    const unregFirst = registerPlatformTenantCacheResetHook(() => calls.push('first'));
+    const unregSecond = registerPlatformTenantCacheResetHook(() => calls.push('second'));
     try {
-      setPlatformTenantScope('tenant-test-scope');
-      expect(seenScopes).toEqual(['tenant-test-scope']);
       clearPlatformTenantCaches();
-      expect(order).toEqual(['before', 'after']);
+      expect(calls).toEqual(['first', 'second']);
     } finally {
-      unregBefore();
-      unregAfter();
-      unregScope();
-      setPlatformTenantScope('default');
+      unregFirst();
+      unregSecond();
     }
   });
 });

@@ -154,6 +154,12 @@ export const CORE_MESSAGES_ZH = {
   copiedBtn: '已复制',
   wrapBtn: '自动换行',
   unwrapBtn: '取消换行',
+  previewBtn: '预览',
+  codeBtn: '代码',
+  previewLoading: '正在加载预览…',
+  previewMermaidError: 'Mermaid 语法解析失败，已回退显示源码。',
+  previewSvgError: 'SVG 内容为空或包含受限元素，已回退显示源码。',
+  previewChunkError: '图表渲染模块加载失败，已回退显示源码。',
   quoteBtn: '引用到输入',
   branchBtn: '从此处分支',
   suggestedFollowups: [

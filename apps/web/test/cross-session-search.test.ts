@@ -7,6 +7,14 @@ import {
   type SessionSearchHit,
 } from '../src/state/sessionSearchClient';
 import {
+  combineConversations,
+  LOCAL_DEVICE,
+  partitionConversationsByTab,
+  resolveCrossSessionSearchScope,
+} from '../src/lib/conversationList';
+import type { RemoteRunnerInfo } from '../src/lib/agenthubRemoteClient';
+import type { AgentHubSidebarItem } from '../src/lib/agenthubSessionTree';
+import {
   mergeLoadedSessionIntoList,
   resolveLeafIdContainingEntry,
 } from '../src/state/productSessionTree';
@@ -240,5 +248,150 @@ describe('cross-session search client and branch jump resolution', () => {
     expect(resolved.entries.map((e) => e.id)).toEqual(['u1', 'a1', 'u2', 'a2-live']);
     expect(resolved.activeLeafId).toBe('a2-live');
     expect(sessions[0]?.entries.map((e) => e.id)).toEqual(['u1', 'a1', 'u2', 'a2-live']);
+  });
+
+  it('scopes cross-session search across device, agent, and tab filters via resolveCrossSessionSearchScope', () => {
+    const mkLocal = (id: string, extra?: Partial<PersistentChatSession>): PersistentChatSession => ({
+      sessionId: id,
+      title: `Local ${id}`,
+      createdAt: '2026-12-23T10:00:00.000Z',
+      updatedAt: '2026-12-23T10:00:00.000Z',
+      pinned: false,
+      archived: false,
+      workspaceLabel: 'repo',
+      modelId: 'gpt-5',
+      agentId: 'osmat',
+      strengthProfile: 'auto',
+      harnessMode: 'pi-sovereign',
+      executionPlane: 'host',
+      activeLeafId: null,
+      entries: [],
+      todos: [],
+      ...extra,
+    });
+    const localRunner: RemoteRunnerInfo = {
+      id: 'runner-local',
+      deviceName: 'This Mac',
+      online: true,
+      localDirect: true,
+      hostGeneration: 'gen-local',
+      workspaces: ['/repo'],
+      workspaceLabels: { '/repo': 'repo' },
+      remoteFsSupported: true,
+      candidates: [],
+    };
+    const remoteItems: AgentHubSidebarItem[] = [
+      {
+        key: 'runner-remote/hub-1',
+        runnerId: 'runner-remote',
+        runnerLabel: 'Remote Linux',
+        hubSessionId: 'hub-1',
+        providerSessionId: 'prov-1',
+        title: 'Remote Codex',
+        agent: 'codex',
+        normalizedAgent: 'codex',
+        workspacePath: '/repo',
+        workspaceLeaf: 'repo',
+        model: 'gpt-5',
+        lastActivityAtMs: 20_000,
+        canOpen: true,
+        pendingCount: 0,
+        status: { dotClass: 'idle', label: 'Idle' },
+      },
+      {
+        key: 'runner-remote/hub-arch',
+        runnerId: 'runner-remote',
+        runnerLabel: 'Remote Linux',
+        hubSessionId: 'hub-arch',
+        providerSessionId: 'prov-arch',
+        title: 'Remote Archived',
+        agent: 'codex',
+        normalizedAgent: 'codex',
+        workspacePath: '/repo',
+        workspaceLeaf: 'repo',
+        model: 'gpt-5',
+        lastActivityAtMs: 15_000,
+        canOpen: true,
+        pendingCount: 0,
+        status: { dotClass: 'idle', label: 'Idle' },
+      },
+    ];
+    const conversations = combineConversations(
+      [
+        mkLocal('local-active'),
+        mkLocal('local-pinned', { pinned: true }),
+        mkLocal('local-archived', { archived: true }),
+      ],
+      remoteItems,
+      localRunner,
+      undefined,
+      undefined,
+      false,
+    );
+    const tabs = partitionConversationsByTab(conversations, (item) => item.hubSessionId === 'hub-arch');
+
+    // Device filter: all, LOCAL_DEVICE, localRunner.id are local-eligible; remote runner disables search
+    for (const dev of ['all', LOCAL_DEVICE, 'runner-local']) {
+      const scope = resolveCrossSessionSearchScope({
+        device: dev,
+        localRunnerId: localRunner.id,
+        selectedAgentId: 'all',
+        tabPool: tabs.active,
+      });
+      expect(scope.enabled).toBe(true);
+      expect([...(scope.allowedSessionIds ?? [])].sort()).toEqual(['local-active', 'local-pinned']);
+    }
+
+    expect(resolveCrossSessionSearchScope({
+      device: 'runner-remote',
+      localRunnerId: localRunner.id,
+      selectedAgentId: 'all',
+      tabPool: tabs.active,
+    })).toEqual({ enabled: false, allowedSessionIds: null });
+
+    // Agent filter: osmat enables local sessions; non-Osmat (codex) disables search
+    const osmatScope = resolveCrossSessionSearchScope({
+      device: 'all',
+      localRunnerId: localRunner.id,
+      selectedAgentId: 'osmat',
+      tabPool: tabs.active,
+    });
+    expect(osmatScope.enabled).toBe(true);
+    expect([...(osmatScope.allowedSessionIds ?? [])].sort()).toEqual(['local-active', 'local-pinned']);
+
+    expect(resolveCrossSessionSearchScope({
+      device: 'all',
+      localRunnerId: localRunner.id,
+      selectedAgentId: 'codex',
+      tabPool: tabs.active,
+    })).toEqual({ enabled: false, allowedSessionIds: null });
+
+    // Tab pools: pinned and archived only include matching local session IDs
+    const pinnedScope = resolveCrossSessionSearchScope({
+      device: 'all',
+      localRunnerId: localRunner.id,
+      selectedAgentId: 'all',
+      tabPool: tabs.pinned,
+    });
+    expect(pinnedScope.enabled).toBe(true);
+    expect([...(pinnedScope.allowedSessionIds ?? [])]).toEqual(['local-pinned']);
+
+    const archivedScope = resolveCrossSessionSearchScope({
+      device: 'all',
+      localRunnerId: localRunner.id,
+      selectedAgentId: 'all',
+      tabPool: tabs.archived,
+    });
+    expect(archivedScope.enabled).toBe(true);
+    expect([...(archivedScope.allowedSessionIds ?? [])]).toEqual(['local-archived']);
+
+    // Tab pool with only remote archived sessions disables local cross-session search
+    const remoteOnlyArchived = tabs.archived.filter((item) => item.kind !== 'local');
+    expect(resolveCrossSessionSearchScope({
+      device: 'all',
+      localRunnerId: localRunner.id,
+      selectedAgentId: 'all',
+      tabPool: remoteOnlyArchived,
+    })).toEqual({ enabled: false, allowedSessionIds: null });
   });
 });

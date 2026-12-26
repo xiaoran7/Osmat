@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { registerPlatformTenantResetHook } from '../lib/platformCacheReset';
+import { registerPlatformTenantCacheResetHook } from '../lib/platformCacheReset';
 import { requestRemoteV3Json, type RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT, readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
 import { readLocalJson, writeLocalJson } from './productAndroidBridge';
@@ -676,4 +676,4 @@ export function useSharedDraft(
   );
 }
 
-registerPlatformTenantResetHook('draftEndpointCapabilities', resetDraftEndpointCapabilities, 'after-storage');
+registerPlatformTenantCacheResetHook(resetDraftEndpointCapabilities);

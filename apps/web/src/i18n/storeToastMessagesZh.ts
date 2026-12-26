@@ -30,7 +30,13 @@ export const STORE_TOAST_MESSAGES_ZH = {
   toastDeleteSessionFailed: '删除对话失败，已恢复本地列表',
   toastSessionDeleted: '已删除该对话',
   toastExportSessionNotFound: '未找到可导出的对话',
+  toastExportSessionLoadFailed: '加载完整对话历史失败，请检查服务连接后重试',
   toastSessionExported: (filename: string) => `已导出 ${filename}`,
+  toastSessionCopiedMarkdown: '已复制 Markdown 到剪贴板',
+  toastSessionCopyFailed: '复制 Markdown 失败',
+  toastExportRemoteOffline: '工作站离线且暂无本地缓存历史，无法导出该远端会话',
+  toastExportRemoteEmpty: '暂无可导出的远端会话记录',
+  toastExportRemoteOpenFirst: '请先打开该远端会话以加载历史记录后再导出',
 
   // Store bootstrap, gateway URL, checkpoints & settings
   toastBootstrapFallbackLocal: '初始化连接失败，已切换到本地模式',

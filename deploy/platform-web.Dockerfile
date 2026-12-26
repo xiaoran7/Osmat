@@ -27,8 +27,8 @@ RUN npm run build:packages && npm --workspace @osmat/web run build
 
 FROM nginx:1.29-alpine
 
-ENV ENVSUBST_FILTER=^(GATEWAY_|WEB_)
-ENV WEB_HOST=127.0.0.1
+ENV NGINX_ENVSUBST_FILTER=^(GATEWAY_|WEB_)
+ENV WEB_HOST=0.0.0.0
 ENV WEB_PORT=3100
 ENV WEB_ROOT=/usr/share/nginx/html
 ENV GATEWAY_ORIGIN=http://127.0.0.1:3101

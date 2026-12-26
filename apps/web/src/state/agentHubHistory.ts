@@ -189,10 +189,12 @@ export function applyHistoryRetryDecision(
   timers: { schedule: (key: string, fn: () => void, ms: number) => void; cancel: (key: string) => void },
   targetKey: string,
   onRetry: () => void,
+  minDelayMs = 0,
 ): { outcome?: 'loading' | 'failed'; failureReason?: string } {
   if (decision.retry) {
     retryRef.current = decision.retry.next;
-    timers.schedule(`pending-hist:${targetKey}`, onRetry, decision.retry.delayMs);
+    const floorMs = Number.isFinite(minDelayMs) ? Math.max(0, Math.round(minDelayMs)) : 0;
+    timers.schedule(`pending-hist:${targetKey}`, onRetry, Math.max(decision.retry.delayMs, floorMs));
   } else if (decision.reset) {
     retryRef.current = { key: '', count: 0 };
     timers.cancel(`pending-hist:${targetKey}`);
@@ -402,8 +404,13 @@ export function mergeHistoryWithLiveEvents(
     ? live
     : (() => {
       const preservedCursors = new Set<number>();
-      for (let i = lastSnapshotIndex + 1; i < merged.length; i++) preservedCursors.add(merged[i]!.cursor);
-      return live.filter(event => !preservedCursors.has(event.cursor));
+      const preservedEvents = new Set<RemoteEventEnvelope>();
+      for (let i = lastSnapshotIndex + 1; i < merged.length; i++) {
+        const trailing = merged[i]!;
+        if (trailing.cursor > 0) preservedCursors.add(trailing.cursor);
+        else preservedEvents.add(trailing);
+      }
+      return live.filter(event => !(event.cursor > 0 ? preservedCursors.has(event.cursor) : preservedEvents.has(event)));
     })();
   return missingStreamContent(liveForCheck, lastSnapshot) ? null : merged;
 }

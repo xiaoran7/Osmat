@@ -12,6 +12,7 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
@@ -23,6 +24,8 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import dev.tanner.osmat.MainActivity
 import dev.tanner.osmat.R
+import dev.tanner.osmat.agenthub.NativeAgentHubStreamPolicy
+import dev.tanner.osmat.agenthub.NetworkCapabilitySnapshot
 import dev.tanner.osmat.privilege.EmbeddedTermuxBootstrap
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicInteger
@@ -49,6 +52,7 @@ class OsmatKeepAliveService : Service() {
     private val networkLock = Any()
     private var activeNetwork: Network? = null
     private var networkWasLost: Boolean = false
+    private var lastNetworkCapabilities: NetworkCapabilitySnapshot? = null
     private val wakeLockMutex = Any()
     private val activeRunCount = AtomicInteger(0)
 
@@ -199,6 +203,7 @@ class OsmatKeepAliveService : Service() {
         synchronized(networkLock) {
             activeNetwork = null
             networkWasLost = !initiallyOnline
+            lastNetworkCapabilities = null
         }
         if (!initiallyOnline) {
             loopbackServer?.notifyNetworkAvailability(available = false)
@@ -208,6 +213,9 @@ class OsmatKeepAliveService : Service() {
                 val (shouldNotify, isHandover) = synchronized(networkLock) {
                     val prev = activeNetwork
                     val wasLost = networkWasLost
+                    if (prev != network) {
+                        lastNetworkCapabilities = null
+                    }
                     activeNetwork = network
                     networkWasLost = false
                     when {
@@ -222,11 +230,34 @@ class OsmatKeepAliveService : Service() {
                 }
             }
 
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                val validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                val captivePortal = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+                val shouldRecover = synchronized(networkLock) {
+                    if (activeNetwork != null && activeNetwork != network) {
+                        false
+                    } else {
+                        if (activeNetwork == null) activeNetwork = network
+                        val transition = NativeAgentHubStreamPolicy.evaluateNetworkCapabilityTransition(
+                            previous = lastNetworkCapabilities,
+                            validated = validated,
+                            captivePortal = captivePortal,
+                        )
+                        lastNetworkCapabilities = transition.nextState
+                        transition.shouldTriggerRecovery
+                    }
+                }
+                if (shouldRecover) {
+                    loopbackServer?.notifyNetworkAvailability(available = true, networkChanged = true)
+                }
+            }
+
             override fun onLost(network: Network) {
                 val wentOffline = synchronized(networkLock) {
                     if (activeNetwork == null || activeNetwork == network) {
                         activeNetwork = null
                         networkWasLost = true
+                        lastNetworkCapabilities = null
                         true
                     } else {
                         false
@@ -249,6 +280,7 @@ class OsmatKeepAliveService : Service() {
         synchronized(networkLock) {
             activeNetwork = null
             networkWasLost = false
+            lastNetworkCapabilities = null
         }
         runCatching {
             getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)

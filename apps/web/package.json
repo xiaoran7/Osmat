@@ -9,13 +9,14 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@osmat/protocol": "*",
     "@osmat/harness": "*",
     "@osmat/mobile-bridge": "*",
     "@osmat/plugins": "*",
+    "@osmat/protocol": "*",
     "@xiaoran7/agenthub-remote-core": "2.8.81",
     "katex": "^0.18.2",
-    "lucide-react": "1.90.0"
+    "lucide-react": "1.90.0",
+    "mermaid": "^13.0.0"
   },
   "devDependencies": {
     "@types/katex": "^0.16.7"

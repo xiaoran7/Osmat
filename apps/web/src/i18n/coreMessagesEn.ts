@@ -154,6 +154,12 @@ export const CORE_MESSAGES_EN = {
   copiedBtn: 'Copied',
   wrapBtn: 'Wrap',
   unwrapBtn: 'Unwrap',
+  previewBtn: 'Preview',
+  codeBtn: 'Code',
+  previewLoading: 'Loading preview…',
+  previewMermaidError: 'Failed to render Mermaid diagram; showing source.',
+  previewSvgError: 'SVG is empty or unsafe to preview; showing source.',
+  previewChunkError: 'Failed to load diagram renderer; showing source.',
   quoteBtn: 'Quote',
   branchBtn: 'Branch here',
   suggestedFollowups: [

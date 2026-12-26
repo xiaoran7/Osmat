@@ -92,6 +92,7 @@ import {
   fetchMagpieModelsRemote,
   fetchMagpieModelsResultRemote,
 } from '../src/lib/magpiePluginClient';
+import { MagpieMcpServerList } from '../src/components/MagpieMcpServerList';
 import { MagpieStage } from '../src/components/MagpieStage';
 import { MagpieTelemetrySheet } from '../src/components/MagpieTelemetrySheet';
 import { useMagpiePluginStore, type MagpiePluginStore } from '../src/state/useMagpiePluginStore';
@@ -139,6 +140,9 @@ function collectElements(node: ReactNode, out: ReactElement[] = []): ReactElemen
   if (typeof node === 'object' && 'type' in node && 'props' in node) {
     const el = node as ReactElement<{ children?: ReactNode }>;
     out.push(el);
+    if (el.type === MagpieMcpServerList) {
+      collectElements(MagpieMcpServerList(el.props as Parameters<typeof MagpieMcpServerList>[0]), out);
+    }
     if (el.props?.children !== undefined) {
       collectElements(el.props.children, out);
     }
@@ -151,7 +155,11 @@ function textContent(node: ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node);
   if (Array.isArray(node)) return node.map(textContent).join('');
   if (typeof node === 'object' && 'props' in node) {
-    return textContent((node as ReactElement<{ children?: ReactNode }>).props?.children);
+    const el = node as ReactElement<{ children?: ReactNode }>;
+    if (el.type === MagpieMcpServerList) {
+      return textContent(MagpieMcpServerList(el.props as Parameters<typeof MagpieMcpServerList>[0]));
+    }
+    return textContent(el.props?.children);
   }
   return '';
 }

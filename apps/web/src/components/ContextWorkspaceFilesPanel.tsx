@@ -34,6 +34,8 @@ export function ContextWorkspaceFilesPanel({
   const { t } = useI18n();
   const tRef = useRef(t);
   tRef.current = t;
+  const storeRef = useRef(store);
+  storeRef.current = store;
   const [subPath, setSubPath] = useState<string>('');
   const [files, setFiles] = useState<Omit<WorkspaceTreeFileItem, 'updatedAt'>[]>([]);
   const [error, setError] = useState('');
@@ -42,6 +44,9 @@ export function ContextWorkspaceFilesPanel({
   const [loading, setLoading] = useState<boolean>(false);
   const [preview, setPreview] = useState<{ path: string; content: string; truncated: boolean } | null>(null);
   const [previewLoadingPath, setPreviewLoadingPath] = useState<string | null>(null);
+  const previewPathRef = useRef<string | null>(null);
+  previewPathRef.current = preview?.path ?? null;
+  const lastRefreshRef = useRef(refresh);
   const [retryCount, setRetryCount] = useState<number>(0);
   const { listWorkspaceTree, selectedWorkspacePath } = store;
   const runnerId = remote?.runnerId;
@@ -52,18 +57,62 @@ export function ContextWorkspaceFilesPanel({
   const closePreview = useCallback(() => {
     previewRequest.current?.abort();
     previewRequest.current = null;
+    previewPathRef.current = null;
     setPreview(null);
     setPreviewLoadingPath(null);
   }, []);
 
+  const openFile = useCallback(async (path: string, opts?: { preservePreview?: boolean }) => {
+    previewRequest.current?.abort();
+    const request = new AbortController();
+    previewRequest.current = request;
+    if (!opts?.preservePreview) {
+      setPreview(null);
+    }
+    setPreviewLoadingPath(path);
+    try {
+      if (isRemote) {
+        if (!runnerId || !hubSessionId) throw new Error(tRef.current.workspaceFilesRemoteDisconnected);
+        const result = await fetchSessionFiles(runnerId, hubSessionId, 'read', path, request.signal);
+        if (typeof result.content !== 'string') throw new Error(tRef.current.workspaceFilesMissingFileContent);
+        if (!request.signal.aborted) setPreview({ path, content: result.content, truncated: result.truncated });
+      } else {
+        const result = await storeRef.current.readWorkspaceFile(path, request.signal);
+        if (request.signal.aborted) return;
+        if (!result.ok) throw new Error(result.content);
+        setPreview(result);
+      }
+    } catch (err) {
+      if (!request.signal.aborted) storeRef.current.pushToast(err instanceof Error ? err.message : tRef.current.workspaceFilesReadFileFailed);
+    } finally {
+      if (!request.signal.aborted && previewRequest.current === request) {
+        previewRequest.current = null;
+        setPreviewLoadingPath(null);
+      }
+    }
+  }, [isRemote, runnerId, hubSessionId]);
+
+  useEffect(() => {
+    closePreview();
+    return () => {
+      previewRequest.current?.abort();
+      previewRequest.current = null;
+    };
+  }, [closePreview, isRemote, hasLocalWorkspace, runnerId, hubSessionId, selectedWorkspacePath, subPath]);
+
+  useEffect(() => {
+    if (lastRefreshRef.current === refresh) return;
+    lastRefreshRef.current = refresh;
+    const activePath = previewPathRef.current;
+    if (activePath && (isRemote || hasLocalWorkspace)) {
+      void openFile(activePath, { preservePreview: true });
+    }
+  }, [refresh, isRemote, hasLocalWorkspace, openFile]);
+
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    previewRequest.current?.abort();
-    previewRequest.current = null;
     setError('');
-    setPreview(null);
-    setPreviewLoadingPath(null);
     setTruncated(false);
     if (!isRemote && !hasLocalWorkspace) {
       setFiles([]);
@@ -75,6 +124,7 @@ export function ContextWorkspaceFilesPanel({
       if (!isRemote) {
         const items = await listWorkspaceTree(subPath || undefined, {
           signal,
+          throwOnError: true,
           onTruncated: (isTruncated) => {
             if (!signal.aborted) setTruncated(isTruncated);
           },
@@ -98,38 +148,8 @@ export function ContextWorkspaceFilesPanel({
     }).finally(() => { if (!signal.aborted) setLoading(false); });
     return () => {
       controller.abort();
-      previewRequest.current?.abort();
-      previewRequest.current = null;
     };
   }, [isRemote, hasLocalWorkspace, runnerId, hubSessionId, listWorkspaceTree, selectedWorkspacePath, subPath, refresh, retryCount]);
-
-  const openFile = async (path: string) => {
-    previewRequest.current?.abort();
-    const request = new AbortController();
-    previewRequest.current = request;
-    setPreview(null);
-    setPreviewLoadingPath(path);
-    try {
-      if (isRemote) {
-        if (!runnerId || !hubSessionId) throw new Error(t.workspaceFilesRemoteDisconnected);
-        const result = await fetchSessionFiles(runnerId, hubSessionId, 'read', path, request.signal);
-        if (typeof result.content !== 'string') throw new Error(t.workspaceFilesMissingFileContent);
-        if (!request.signal.aborted) setPreview({ path, content: result.content, truncated: result.truncated });
-      } else {
-        const result = await store.readWorkspaceFile(path, request.signal);
-        if (request.signal.aborted) return;
-        if (!result.ok) throw new Error(result.content);
-        setPreview(result);
-      }
-    } catch (err) {
-      if (!request.signal.aborted) store.pushToast(err instanceof Error ? err.message : t.workspaceFilesReadFileFailed);
-    } finally {
-      if (!request.signal.aborted && previewRequest.current === request) {
-        previewRequest.current = null;
-        setPreviewLoadingPath(null);
-      }
-    }
-  };
 
   const goParent = () => {
     if (preview || previewLoadingPath) {

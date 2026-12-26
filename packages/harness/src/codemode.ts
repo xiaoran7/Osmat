@@ -5,8 +5,8 @@ import type {
   CodemodePresetId,
   CodemodeToolSpec
 } from '@osmat/protocol';
-import { stableJson } from './agent-tools.js';
 import { getPresetCodemodeSource } from './codemode-custom.js';
+import { createCrashReplayDryPassRecorder, createGuardedToolsProxyCore } from './codemode-replay-core.js';
 
 const DEFAULT_CODEMODE_TOOLS: readonly CodemodeToolSpec[] = [
   { name: 'ui_compact_query', namespace: 'mobile', replaySafety: 'safe', jsonSchemaBytes: 760, description: 'Query compact screen nodes without screenshot bloat.', inputType: '{ surface?: "main" | "vscreen"; attempt?: number }', outputType: '{ popup?: { id: string; closeNorm: [number, number] }; nodes: Array<{ id: string; label: string; anchorNorm: [number, number] }> }' },
@@ -181,42 +181,13 @@ export function createGuardedToolsProxy(
   journalOut: CodemodeJournalEntry[],
   priorJournal?: ReadonlyMap<number, PriorJournalSeed>
 ): Record<string, (args?: Record<string, unknown>) => unknown> {
-  const specByName = new Map(specs.map((s) => [s.name, s]));
-  const knownNames = specs.map((s) => s.name);
-  const backing = Object.freeze(Object.create(null) as Record<string, unknown>);
-  let seqCounter = 0;
-
-  return new Proxy(backing, {
-    get(_target, prop) {
-      if (typeof prop === 'symbol') return undefined;
-      const spec = specByName.get(prop);
-      const handler = handlers[prop];
-      if (!spec || !handler) {
-        const suggestion = findClosestToolSuggestion(prop, knownNames);
-        throw new TypeError(`tools.${prop} does not exist.${suggestion ? ` Did you mean tools.${suggestion}?` : ''}`);
-      }
-      return (rawArgs: Record<string, unknown> = {}): unknown => {
-        const seq = ++seqCounter;
-        const argsPreview = JSON.stringify(rawArgs);
-        const cached = priorJournal?.get(seq);
-        if (cached && cached.toolName === prop && (cached.argsKey === undefined || cached.argsKey === stableJson(rawArgs))) {
-          journalOut.push({
-            seq, toolName: prop, argsPreview, replayedFromJournal: true,
-            replaySafety: spec.replaySafety, durationMs: 0.4, resultPreview: cached.resultPreview
-          });
-          return cached.result;
-        }
-        const { result, durationMs } = handler(rawArgs);
-        const serialized = JSON.stringify(result);
-        const resultPreview = serialized.length > 96 ? `${serialized.slice(0, 93)}...` : serialized;
-        journalOut.push({ seq, toolName: prop, argsPreview, replayedFromJournal: false, replaySafety: spec.replaySafety, durationMs, resultPreview });
-        return result;
-      };
-    },
-    set() { throw new TypeError('Cannot mutate locked-down codemode tools surface.'); },
-    deleteProperty() { throw new TypeError('Cannot delete properties from locked-down codemode tools surface.'); },
-    defineProperty() { throw new TypeError('Cannot define properties on locked-down codemode tools surface.'); }
-  }) as Record<string, (args?: Record<string, unknown>) => unknown>;
+  return createGuardedToolsProxyCore({
+    specs,
+    handlers,
+    journalOut,
+    findClosestSuggestion: findClosestToolSuggestion,
+    priorJournal
+  });
 }
 
 interface RawSkuRecord {
@@ -367,45 +338,13 @@ export function executeCodemodePreset(
 
   let priorJournal: Map<number, PriorJournalSeed> | undefined;
   if (options?.simulateCrashReplay) {
-    const dryJournal: CodemodeJournalEntry[] = [];
-    const seedResults = new Map<number, unknown>();
-    const seedArgsKeys = new Map<number, string>();
-    const specByName = new Map(specs.map((s) => [s.name, s]));
-    const dryBoundaryErr = new Error('Codemode dry pass stopped before unsafe tool.');
-    let dryStoppedBeforeUnsafe = false;
-    let seedSeq = 0;
-    const recordingHandlers: ToolHandlerMap = {};
-    for (const [name, fn] of Object.entries(buildDefaultCodemodeHandlers())) {
-      const isUnsafe = specByName.get(name)?.replaySafety === 'unsafe';
-      recordingHandlers[name] = (args) => {
-        if (dryStoppedBeforeUnsafe || isUnsafe) {
-          dryStoppedBeforeUnsafe = true;
-          throw dryBoundaryErr;
-        }
-        seedSeq += 1;
-        const out = fn(args);
-        seedArgsKeys.set(seedSeq, stableJson(args));
-        seedResults.set(seedSeq, out.result);
-        return out;
-      };
-    }
+    const recorder = createCrashReplayDryPassRecorder(specs, buildDefaultCodemodeHandlers());
     try {
-      executePresetBody(presetId, createGuardedToolsProxy(specs, recordingHandlers, dryJournal));
+      executePresetBody(presetId, createGuardedToolsProxy(specs, recorder.recordingHandlers, recorder.dryJournal));
     } catch (err) {
-      if (err !== dryBoundaryErr) throw err;
+      if (err !== recorder.dryBoundaryErr) throw err;
     }
-    if (dryJournal.length > 0) {
-      const checkpointLimit = dryStoppedBeforeUnsafe ? dryJournal.length : Math.max(1, dryJournal.length - 1);
-      priorJournal = new Map<number, PriorJournalSeed>();
-      for (const entry of dryJournal) {
-        if (entry.seq <= checkpointLimit) {
-          priorJournal.set(entry.seq, {
-            seq: entry.seq, toolName: entry.toolName, argsKey: seedArgsKeys.get(entry.seq),
-            result: seedResults.get(entry.seq), resultPreview: entry.resultPreview
-          });
-        }
-      }
-    }
+    priorJournal = recorder.buildPriorJournal();
   }
 
   const journal: CodemodeJournalEntry[] = [];

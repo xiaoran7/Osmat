@@ -53,6 +53,7 @@ import {
   settleAbortedToolCall,
 } from './agent-loop-tool-surface.js';
 import {
+  buildToolEndSseEvent,
   consumePrefetchedToolEntry,
   drainPrefetchedBatch,
   evaluatePostTurnCompletionGuards,
@@ -117,13 +118,20 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   const runTag = rawRunTag || `r${loopEntryRunSeq.toString(36)}`;
   const nextCheckpointId = () => `${sessionId}-${runTag}-cp-${String(++checkpointSeq).padStart(2, '0')}`;
 
-  const appendEntry = (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>): SessionTreeEntry => {
+  const allocateEntryId = (): string => {
     let candidateId: string;
     do {
       seq += 1;
       candidateId = `${sessionId}-${runTag}-e${String(seq).padStart(2, '0')}`;
     } while (usedEntryIds.has(candidateId));
     usedEntryIds.add(candidateId);
+    return candidateId;
+  };
+  const appendEntry = (
+    partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>,
+    reservedId?: string,
+  ): SessionTreeEntry => {
+    const candidateId = reservedId ?? allocateEntryId();
     const entry: SessionTreeEntry = {
       id: candidateId,
       parentId: lastEntryId,
@@ -165,10 +173,16 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     conversationDate: options.conversationDate,
   }, branchSlot.currentKey());
 
+  const allowImages = !decision.enabledGuards.includes('multimodal-context-firewall');
+  const hasUserImages = Boolean(images?.length);
+  const validUserImages = hasUserImages && allowImages ? images : undefined;
+  const currentPrompt = appendEntry({ kind: 'user', title: 'User Prompt', content: prompt, ...(validUserImages ? { images: validUserImages } : {}) });
+
   onLoopEvent?.({
     type: 'run_start',
     ...(options.runId ? { runId: options.runId } : {}),
     sessionId,
+    userEntryId: currentPrompt.id,
     modelId: activeModel.id,
     resolvedMode: decision.resolvedMode,
     executionPlane: decision.executionPlane,
@@ -187,10 +201,6 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     ...(diy.customSystemPreamble.trim() ? { diy_preamble: diy.customSystemPreamble.trim() } : {}),
   };
 
-  const allowImages = !decision.enabledGuards.includes('multimodal-context-firewall');
-  const hasUserImages = Boolean(images?.length);
-  const validUserImages = hasUserImages && allowImages ? images : undefined;
-  const currentPrompt = appendEntry({ kind: 'user', title: 'User Prompt', content: prompt, ...(validUserImages ? { images: validUserImages } : {}) });
   appendEntry({
     kind: 'system_delta',
     title: `System Delta (${decision.resolvedMode})`,
@@ -253,6 +263,9 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     }
   };
 
+  const pendingCallEntryIds = new Map<string, string>();
+  const lastToolResultMeta = new Map<string, { entryId: string; tokenEstimate?: number }>();
+
   const emitToolExchange = (
     call: WireToolCall,
     status: 'completed' | 'blocked' | 'failed',
@@ -262,16 +275,13 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     toolImages?: WireImageAttachment[],
   ): void => {
     const { callEntry, resultEntry, wireMessage } = buildToolExchangeRecords({
-      call,
-      status,
-      content,
-      isError,
-      allowImages,
-      diffStat,
-      toolImages,
+      call, status, content, isError, allowImages, diffStat, toolImages,
     });
-    appendEntry(callEntry);
-    appendEntry(resultEntry);
+    const reservedCallId = pendingCallEntryIds.get(call.id);
+    if (reservedCallId) pendingCallEntryIds.delete(call.id);
+    appendEntry(callEntry, reservedCallId);
+    const persistedResult = appendEntry(resultEntry);
+    lastToolResultMeta.set(call.id, { entryId: persistedResult.id, tokenEstimate: persistedResult.tokenEstimate });
     messages.push(wireMessage);
   };
 
@@ -284,18 +294,9 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     startedMs: number,
     recoverable?: boolean,
   ): void => {
-    onLoopEvent?.({
-      type: 'tool_end',
-      sessionId,
-      turn,
-      toolCallId: call.id,
-      toolName: call.name,
-      status,
-      isError,
-      ...(recoverable !== undefined ? { recoverable } : {}),
-      outputPreview: content.slice(0, 600),
-      durationMs: Math.max(0, Date.now() - startedMs),
-    });
+    const meta = lastToolResultMeta.get(call.id);
+    if (meta) lastToolResultMeta.delete(call.id);
+    onLoopEvent?.(buildToolEndSseEvent({ sessionId, turn, call, status, isError, content, startedMs, recoverable, meta }));
   };
 
   const injectSteerMessages = (turn: number, cleaned: WireUserMessage[]): void => {
@@ -526,6 +527,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         streamResumesUsed += 1;
         recordGuard('stream-interruption-resume');
         injectGuardNudge('Stream Interruption Resume', STREAM_RESUME_NUDGE);
+        applyPendingSteerMessages(turn);
         continue;
       }
       const errMsg = describeTurnFailure(turnRes, streamResumesUsed);
@@ -617,7 +619,9 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       const prefetchedEntry = prefetchedByIndex.get(callIdx);
       const prefetchedSub = prefetchedSubagents.get(callIdx);
       const toolStartMs = prefetchedEntry?.startedMs ?? prefetchedSub?.startedMs ?? Date.now();
-      onLoopEvent?.({ type: 'tool_start', sessionId, turn, toolCallId: call.id, toolName: call.name, input: call.input });
+      const toolCallEntryId = allocateEntryId();
+      pendingCallEntryIds.set(call.id, toolCallEntryId);
+      onLoopEvent?.({ type: 'tool_start', sessionId, turn, entryId: toolCallEntryId, toolCallId: call.id, toolName: call.name, input: call.input });
 
       const repeatCheck = evaluateRepeatCallStep({
         call, lastCallName, lastCallInput, lastCallSig, consecutiveRepeats, enabledGuards: decision.enabledGuards,
@@ -763,6 +767,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       }
     }
     } finally {
+      pendingCallEntryIds.clear();
+      lastToolResultMeta.clear();
       batchAbort.abort();
       signal?.removeEventListener('abort', onParentAbort);
       await drainPrefetchedBatch({

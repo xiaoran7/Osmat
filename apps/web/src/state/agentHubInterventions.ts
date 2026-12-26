@@ -15,8 +15,8 @@ import {
   type RemoteRunnerInfo,
   type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
+import { registerPlatformTenantCacheResetHook } from '../lib/platformCacheReset';
 import { isTerminalExecutionState } from '../lib/agenthubSessionTree';
-import { registerPlatformTenantResetHook } from '../lib/platformCacheReset';
 import { clearQuestionDraftsForResolved, clearQuestionDraftsForTurn } from './questionDraftStore';
 import {
   ensurePrevFirstSeenOrder,
@@ -88,8 +88,6 @@ export function clearApprovalCommandAttempts(): void {
   approvalCmdAttempts.clear();
 }
 
-registerPlatformTenantResetHook('approvalCommandAttempts', clearApprovalCommandAttempts, 'before-storage');
-
 function lookupApprovalCommandAttempt(
   clientCmdId: unknown,
   runnerId: string,
@@ -129,7 +127,10 @@ export function clearQuestionCommandAttempts(): void {
   questionCmdAttempts.clear();
 }
 
-registerPlatformTenantResetHook('questionCommandAttempts', clearQuestionCommandAttempts, 'before-storage');
+registerPlatformTenantCacheResetHook(() => {
+  clearApprovalCommandAttempts();
+  clearQuestionCommandAttempts();
+});
 
 function lookupQuestionCommandAttempt(
   clientCmdId: unknown,

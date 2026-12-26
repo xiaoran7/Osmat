@@ -17,6 +17,7 @@ import {
   buildLiveCompactionEntries, recordSessionRunUsage, setStreamingDeltaSnapshot,
 } from './ephemeralStores';
 import { appendLiveEntry } from './productSessionTree';
+import { rekeySessionEntryId } from './productRunReconciliation';
 import {
   removeNativeApprovalByResolvedEvent, upsertNativeApproval,
   type NativeApprovalMap,
@@ -208,6 +209,8 @@ export function createRunStreamEventProcessor(
 
   const liveEntries: SessionTreeEntry[] = [...ctx.initialEntries];
   liveEntriesRef.current = liveEntries;
+  let trackedUserEntryId = liveEntries.find((e) => e.kind === 'user')?.id;
+  let adoptedUserEntryId: string | undefined;
   const knownEntryIds = new Set(
     (sessionsRef.current.find((s) => s.sessionId === ctx.sid)?.entries ?? []).map((e) => e.id),
   );
@@ -293,6 +296,23 @@ export function createRunStreamEventProcessor(
     if (ev.type === 'run_start') {
       resolvedMode = ev.resolvedMode;
       resolvedModel = ev.modelId || resolvedModel;
+      if (ev.userEntryId) {
+        adoptedUserEntryId = ev.userEntryId;
+        const oldId = trackedUserEntryId;
+        if (oldId && oldId !== ev.userEntryId) {
+          const newId = ev.userEntryId;
+          trackedUserEntryId = newId;
+          knownEntryIds.delete(oldId);
+          knownEntryIds.add(newId);
+          for (let i = 0; i < liveEntries.length; i += 1) {
+            const item = liveEntries[i]!;
+            if (item.id === oldId) liveEntries[i] = { ...item, id: newId };
+            else if (item.parentId === oldId) liveEntries[i] = { ...item, parentId: newId };
+          }
+          updateRun((p) => (p.submittedEntryId === oldId ? { ...p, submittedEntryId: newId } : p));
+          setSessions((prev) => prev.map((s) => (s.sessionId === ctx.sid ? rekeySessionEntryId(s, oldId, newId) : s)));
+        }
+      }
       resetToolSummaries();
       flushStreamDelta();
     } else if (ev.type === 'turn_start') {
@@ -325,7 +345,7 @@ export function createRunStreamEventProcessor(
           : [...p.activeTools, { id: ev.toolCallId, name: ev.toolName, status: 'running', ...(summary ? { summary } : {}) }],
       }));
       pushEntry({
-        id: ev.toolCallId,
+        id: ev.entryId || ev.toolCallId,
         parentId: liveEntries.at(-1)?.id ?? null,
         timestamp: new Date().toISOString(),
         kind: 'tool_call',
@@ -354,7 +374,7 @@ export function createRunStreamEventProcessor(
         ),
       }));
       pushEntry({
-        id: `${ev.toolCallId}_res`,
+        id: ev.entryId || `${ev.toolCallId}_res`,
         parentId: liveEntries.at(-1)?.id ?? null,
         timestamp: new Date().toISOString(),
         kind: 'tool_result',
@@ -364,6 +384,7 @@ export function createRunStreamEventProcessor(
         toolStatus: ev.status,
         isError: ev.isError,
         content: ev.outputPreview,
+        ...(typeof ev.tokenEstimate === 'number' && Number.isFinite(ev.tokenEstimate) ? { tokenEstimate: ev.tokenEstimate } : {}),
       });
     } else if (ev.type === 'todo_update') {
       accTodos = ev.todos;
@@ -477,6 +498,6 @@ export function createRunStreamEventProcessor(
       runErrorCode = code ?? classifyRunError({ message: msg });
       if (!accText) accText = msg;
     },
-    getState: () => ({ effectiveRunId, liveEntries, accTodos, mutatedStateTools, sawRunError }),
+    getState: () => ({ effectiveRunId, liveEntries, accTodos, mutatedStateTools, sawRunError, adoptedUserEntryId }),
   };
 }

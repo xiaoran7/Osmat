@@ -6,7 +6,7 @@
  * - Low-priority background preload (`preloadRemoteUsageSummary`) triggered on online runners
  * Author: Tanner
  */
-import { registerPlatformTenantResetHook } from './platformCacheReset';
+import { registerPlatformTenantCacheResetHook } from './platformCacheReset';
 import {
   fetchRemotePlugins,
   fetchRemoteRunnerCapabilities,
@@ -302,26 +302,38 @@ export async function fetchCachedRemotePlugins(
   );
 }
 
-export function invalidateRemotePluginsCache(): void {
+export function invalidateRemotePluginsCache(runnerId?: string): void {
+  const scoped = Boolean(runnerId);
   const pluginLogicalKeys = new Set<string>(['plugins:__all__']);
-  for (const cacheKey of pluginsCache.keys()) {
-    pluginLogicalKeys.add(`plugins:${cacheKey}`);
-  }
-  for (const key of nextGeneration.keys()) {
-    if (key.startsWith('plugins:')) pluginLogicalKeys.add(key);
-  }
-  for (const key of committedGeneration.keys()) {
-    if (key.startsWith('plugins:')) pluginLogicalKeys.add(key);
+  if (scoped) {
+    pluginLogicalKeys.add(`plugins:${runnerId}`);
+  } else {
+    for (const cacheKey of pluginsCache.keys()) {
+      pluginLogicalKeys.add(`plugins:${cacheKey}`);
+    }
+    for (const key of nextGeneration.keys()) {
+      if (key.startsWith('plugins:')) pluginLogicalKeys.add(key);
+    }
+    for (const key of committedGeneration.keys()) {
+      if (key.startsWith('plugins:')) pluginLogicalKeys.add(key);
+    }
   }
   const toAbort: InFlightEntry<unknown>[] = [];
   for (const [flightKey, entry] of [...inFlight.entries()]) {
     if (!flightKey.startsWith('plugins:')) continue;
-    pluginLogicalKeys.add(flightKey.replace(/:[01]$/, ''));
+    const logicalKey = flightKey.replace(/:[01]$/, '');
+    if (scoped && !pluginLogicalKeys.has(logicalKey)) continue;
+    pluginLogicalKeys.add(logicalKey);
     entry.invalidated = true;
     inFlight.delete(flightKey);
     toAbort.push(entry);
   }
-  pluginsCache.clear();
+  if (scoped) {
+    pluginsCache.delete('__all__');
+    pluginsCache.delete(runnerId!);
+  } else {
+    pluginsCache.clear();
+  }
   for (const logicalKey of pluginLogicalKeys) {
     const next = Math.max(nextGeneration.get(logicalKey) ?? 0, committedGeneration.get(logicalKey) ?? 0) + 1;
     nextGeneration.set(logicalKey, next);
@@ -358,4 +370,4 @@ export function clearAgentHubInsightsCache(): void {
   }
 }
 
-registerPlatformTenantResetHook('agentHubInsightsCache', clearAgentHubInsightsCache, 'before-storage');
+registerPlatformTenantCacheResetHook(clearAgentHubInsightsCache);

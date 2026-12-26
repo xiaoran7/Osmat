@@ -327,6 +327,14 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   );
   const stableAssistantRegenerateEntry = regenerateFromEntry ? handleAssistantRegenerateEntry : undefined;
 
+  const handleAssistantRegenerateWithModel = useCallback(
+    (entryId: string, modelId: string) => {
+      void regenerateFromEntry?.(entryId, { modelId });
+    },
+    [regenerateFromEntry],
+  );
+  const stableAssistantRegenerateWithModel = regenerateFromEntry ? handleAssistantRegenerateWithModel : undefined;
+
   const handleRetryLastTurn = useCallback(() => {
     void retryLastTurn?.();
   }, [retryLastTurn]);
@@ -587,6 +595,8 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
                 onSwitchBranch={stableSwitchBranch}
                 onBranchEntry={stableBranchEntry}
                 onRetryEntry={stableAssistantRegenerateEntry}
+                retryModels={store.models}
+                onRetryWithModel={stableAssistantRegenerateWithModel}
                 onRetry={!stableAssistantRegenerateEntry && isLatestAssistant ? stableRetryLastTurn : undefined}
               />
             ) : siblingBranches.has(entry.id) ? (

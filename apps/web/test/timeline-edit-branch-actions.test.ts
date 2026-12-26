@@ -150,6 +150,8 @@ function collectElements(node: ReactNode, targetType: unknown, out: ReactElement
     if (node.type === targetType) out.push(node);
     const props = node.props as Record<string, unknown>;
     if (props.children !== undefined) collectElements(props.children as ReactNode, targetType, out);
+  } else if (typeof node === 'object' && 'children' in node) {
+    collectElements((node as { children?: ReactNode }).children, targetType, out);
   }
   return out;
 }
@@ -690,5 +692,103 @@ describe('TimelineMessageActions Edit & Branch wiring', () => {
 
     unmountHarness(timelineHarness);
     unmountHarness(actionsHarness);
+  });
+
+  it('renders inline model picker only with >=2 models and forwards regenerateFromEntry({ modelId }) with persistModel: false', async () => {
+    const models = [
+      { id: 'anthropic/claude-opus-4-6', displayName: 'Claude Opus 4.6', supportedEfforts: ['low', 'high'] },
+      { id: 'openai/gpt-5.4', displayName: 'GPT-5.4', supportedEfforts: ['low'] },
+    ];
+    const openMenu = (menuModels: typeof models, onPick: (id: string) => void, isEn = false) => {
+      const h = createHarness();
+      const props = { isEn, align: 'start' as const, buttonClass: 'msg-action-btn', retry: vi.fn(), retryModels: menuModels, onRetryWithModel: onPick };
+      const closed = renderWithHarness(MessageMoreMenu, props, h);
+      (collectElements(closed, 'button')[0]!.props as { onClick: (e: { currentTarget: { getBoundingClientRect: () => DOMRect } }) => void }).onClick({
+        currentTarget: { getBoundingClientRect: () => ({ top: 100, bottom: 124, left: 40, right: 64, width: 24, height: 24 } as DOMRect) },
+      });
+      return { h, props, opened: renderWithHarness(MessageMoreMenu, props, h) };
+    };
+    const origDoc = globalThis.document;
+    const origWin = globalThis.window;
+    const origFetch = globalThis.fetch;
+    const listeners = { addEventListener: vi.fn(), removeEventListener: vi.fn() };
+    (globalThis as unknown as { document: unknown }).document = { ...listeners, body: { nodeType: 1 }, documentElement: { style: {} } };
+    (globalThis as unknown as { window: unknown }).window = {
+      ...listeners, innerWidth: 1280, innerHeight: 800,
+      location: { origin: 'http://127.0.0.1:4390', protocol: 'http:', hostname: '127.0.0.1', port: '4390', pathname: '/', search: '', href: 'http://127.0.0.1:4390/' },
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    };
+    try {
+      const single = openMenu([models[0]!], vi.fn(), true);
+      expect(collectElements(single.opened, 'button').some((b) => String((b.props as { className?: string }).className ?? '').includes('msg-more-subtrigger'))).toBe(false);
+      unmountHarness(single.h);
+
+      const picked: string[] = [];
+      const multi = openMenu(models, (id) => picked.push(id), false);
+      const subtrigger = collectElements(multi.opened, 'button').find((b) => String((b.props as { className?: string }).className ?? '').includes('msg-more-subtrigger'))!;
+      (subtrigger.props as { onClick: () => void }).onClick();
+      const expanded = renderWithHarness(MessageMoreMenu, multi.props, multi.h);
+      const modelBtns = collectElements(expanded, 'button').filter((b) => String((b.props as { className?: string }).className ?? '').includes('msg-more-model-item'));
+      expect(modelBtns).toHaveLength(2);
+      (modelBtns[1]!.props as { onClick: () => void }).onClick();
+      expect(picked).toEqual(['openai/gpt-5.4']);
+      unmountHarness(multi.h);
+
+      const postedBodies: Array<Record<string, unknown>> = [];
+      const pushToast = vi.fn();
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).includes('/v1/runs/stream') && typeof init?.body === 'string') {
+          postedBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+          return new Response('data: {"type":"run_done","turnsExecuted":1,"resolvedModel":"openai/gpt-5.4"}\n\n', {
+            status: 200, headers: { 'Content-Type': 'text/event-stream' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: false }), { status: 404 });
+      }) as typeof fetch;
+
+      const entries = makeEntries('m_');
+      const session = {
+        sessionId: 'sess-m', title: 'Model Picker', pinned: false, archived: false,
+        modelId: 'anthropic/claude-opus-4-6', effort: 'high', harnessMode: 'auto', executionPlane: 'cloud-hub',
+        createdAt: '2026-12-24T00:00:00Z', updatedAt: '2026-12-24T00:01:05Z', entries, activeLeafId: 'm_a1', todos: [],
+      } as unknown as PersistentChatSession;
+      const sessionsRef = { current: [session] };
+      const sendPromptRef = { current: null as unknown as ReturnType<typeof useProductRunActions>['sendPrompt'] };
+      const actionsHarness = createHarness();
+      const actions = renderWithHarness(() => useProductRunActions({
+        connectionMode: 'server-hub', settings: { upstreamBaseUrl: '' } as never, hostCapabilities: {} as never,
+        models: models as never, selectedWorkspacePath: '', selectedAgentId: 'osmat', strengthProfile: 'auto',
+        selectedModelId: 'anthropic/claude-opus-4-6', harnessMode: 'auto', executionPlane: 'cloud-hub', effortLevel: 'high',
+        quotesByScopeRef: { current: {} }, imagesByScopeRef: { current: {} }, clearQuotes: vi.fn(), clearImageAttachments: vi.fn(),
+        pendingApproval: null, pendingApprovals: [], setPendingApprovals: vi.fn(), setActivePageState: vi.fn(),
+        setSessions: vi.fn(), setStreamingRun: vi.fn(), setLastRunAborted: vi.fn(), setQueuedBySession: vi.fn(),
+        setCheckpoints: vi.fn(), setCompiledPrompt: vi.fn(), setActiveSessionId: vi.fn(), enqueuePrompt: vi.fn(),
+        removeQueuedPrompt: vi.fn(), pushToast, refreshAgentHub: vi.fn().mockResolvedValue(undefined),
+        refreshBootstrap: vi.fn().mockResolvedValue(undefined), activeSessionIdRef: { current: 'sess-m' },
+        sessionsRef, streamingRunRef: { current: null }, queuedBySessionRef: { current: {} },
+        runAbortRef: { current: null }, manualAbortedRef: { current: false }, startingRunRef: { current: false },
+        runEpochRef: { current: 1 }, activeRunSettledRef: { current: null }, deletedSessionIdsRef: { current: new Set() },
+        sendPromptRef,
+      }), {}, actionsHarness) as ReturnType<typeof useProductRunActions>;
+      sendPromptRef.current = actions.sendPrompt;
+
+      const timelineHarness = createHarness();
+      const store = makeStore({ sessionId: 'sess-m', entries, models: models as never, regenerateFromEntry: actions.regenerateFromEntry });
+      const tree = renderWithHarness(OsmatRemoteTimeline, { store, isMobile: false, chatPrefs: { showReasoning: false, showToolActivity: true, mergeAdjacentTools: true, showTimestamps: false, suggestedReplies: false } }, timelineHarness);
+      const assistantRow = collectElements(tree, MessageActionRow).find((el) => (el.props as { entryId?: string }).entryId === 'm_a1')!;
+      (assistantRow.props as { onRetryWithModel: (id: string, modelId: string) => void }).onRetryWithModel('m_a1', 'openai/gpt-5.4');
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(pushToast.mock.calls).toEqual([]);
+      expect(postedBodies).toHaveLength(1);
+      expect(postedBodies[0]).toMatchObject({ sessionId: 'sess-m', branchParentId: null, modelId: 'openai/gpt-5.4', persistModel: false, effort: '' });
+      expect(sessionsRef.current[0]!.modelId).toBe('anthropic/claude-opus-4-6');
+      unmountHarness(timelineHarness);
+      unmountHarness(actionsHarness);
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = origDoc;
+      (globalThis as unknown as { window: unknown }).window = origWin;
+      globalThis.fetch = origFetch;
+    }
   });
 });

@@ -3,7 +3,7 @@
  * Author: Tanner
  */
 import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
-import { hasTodoWriteEntries, resolveBranchTodos, supportedReasoningEffort, truncateSessionTreeEntries } from '@osmat/protocol';
+import { hasTodoWriteEntries, resolveBranchTodos, truncateSessionTreeEntries } from '@osmat/protocol';
 import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import { firstPromptTitle } from '../lib/codexTranscript';
 import { formatQuotedPrompt, shouldClearSubmittedDraft } from '../lib/composerSubmitPreflight';
@@ -18,13 +18,15 @@ import type {
   PendingRuntimeApproval, ProductEffortLevel, ProductSettingsState, QueuedFollowUpItem,
   QuotedSnippet,
 } from '../types/product';
-import { getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
+import { resolveRunModelAndEffort } from './composerPreferences';
+import { clearSessionRunUsage, getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
-  getSessionActiveBranchEntries, knownSessionEntryCount, mergeSessionEntriesPreservingLive,
+  getSessionActiveBranchEntries, knownSessionEntryCount,
   resolveAttachmentScopeKey, resolveSubmittedUserParentId, settleSessionQueue,
 } from './productSessionTree';
+import { settlePostRunSession } from './productRunReconciliation';
 import {
-  createProductSession, fetchProductSession, getActiveConnectionInfo, persistLocalSessionTurn,
+  createProductSession, fetchProductSession, getActiveConnectionInfo,
   resolveHubApiUrl, resolveProductApprovalDetailed, sortSessionsList,
 } from './productApiClient';
 import {
@@ -46,16 +48,13 @@ import {
 import {
   reconcileDetachedRunDisconnect, resyncSessionSnapshotOnReplayGap,
 } from './productRunDisconnectReconciler';
+import {
+  useProductRunBranchActions,
+  type SendPromptOptions,
+} from './productRunBranchActions';
 
 export { tagCompiledPromptPreview };
-
-export interface SendPromptOptions {
-  queuedId?: string;
-  images?: WireImageAttachment[];
-  truncateBeforeEntryId?: string;
-  branchParentId?: string | null;
-  onAccepted?: () => void;
-}
+export type { SendPromptOptions };
 
 export interface SteerActiveRunOptions {
   queuedId?: string;
@@ -97,7 +96,7 @@ export interface ProductRunActionsDeps {
   pushToast: (message: string, actionLabel?: string, onAction?: () => void) => void;
   onOpenModelSettings?: () => void;
   refreshAgentHub: (force?: boolean) => Promise<void>;
-  refreshBootstrap: () => Promise<void>;
+  refreshBootstrap: () => Promise<unknown>;
   activeSessionIdRef: MutableRefObject<string>;
   promptCompileSeqRef?: MutableRefObject<number>;
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
@@ -113,35 +112,6 @@ export interface ProductRunActionsDeps {
     (overrideText?: string, targetSessionId?: string, opts?: SendPromptOptions) => Promise<boolean>
   >;
   commandsRef?: MutableRefObject<ReadonlyArray<{ id: string; body: string }>>;
-}
-
-function dispatchPromptAndWaitForAcceptance(
-  sendPromptFn: ProductRunActionsDeps['sendPromptRef']['current'],
-  text: string,
-  sid: string,
-  opts: Omit<SendPromptOptions, 'onAccepted'>,
-): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    let settled = false;
-    const finish = (accepted: boolean) => {
-      if (settled) return;
-      settled = true;
-      resolve(accepted);
-    };
-    try {
-      Promise.resolve(
-        sendPromptFn(text, sid, {
-          ...opts,
-          onAccepted: () => finish(true),
-        }),
-      ).then(
-        (result) => finish(result === true),
-        () => finish(false),
-      );
-    } catch {
-      finish(false);
-    }
-  });
 }
 
 export function useProductRunActions(deps: ProductRunActionsDeps) {
@@ -246,6 +216,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     let backendAlreadyTruncated = false;
     let fallbackMode: ResolvedHarnessMode = 'pi-sovereign';
     let userEntry!: SessionTreeEntry;
+    let preRunEntryIds = new Set<string>();
     let abortCtrl!: AbortController;
     let resolveRunSettled!: () => void;
     let runSettledPromise!: Promise<void>;
@@ -266,11 +237,11 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         sid = created.sessionId;
         deletedSessionIdsRef.current.delete(sid);
         setSessions((prev) => sortSessionsList([created, ...prev.filter((s) => s.sessionId !== sid)]));
-        setActiveSessionId(sid);
+        if (activeSessionIdRef.current === initialSid) setActiveSessionId(sid);
       }
       if (deletedSessionIdsRef.current.has(sid)) return false;
       acceptSubmittedInputs();
-      if (!targetSessionId) setActivePageState('chat');
+      if (!targetSessionId && activeSessionIdRef.current === sid) setActivePageState('chat');
       if (streamingRunRef.current) {
         enqueuePrompt(fullPrompt, sid, useImages.length > 0 ? useImages : undefined);
         pushToast(getActiveStoreMessages().toastReplyQueuedNext);
@@ -307,11 +278,15 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         );
       }
 
+      if (opts?.truncateBeforeEntryId || opts?.branchParentId !== undefined) {
+        clearSessionRunUsage(sid);
+      }
       myEpoch = ++runEpochRef.current;
       runId = `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
       const nowIso = new Date().toISOString();
       const curSession = sessionsRef.current.find((s) => s.sessionId === sid);
       const baseEntries = curSession?.entries ?? [];
+      preRunEntryIds = new Set(baseEntries.map((e) => e.id));
       const rawBranch = curSession ? getSessionActiveBranchEntries(baseEntries, curSession.activeLeafId) : [];
       const activeBranchEntries = (() => {
         if (!opts?.truncateBeforeEntryId) return rawBranch;
@@ -379,8 +354,10 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     }
 
     const targetSession = sessionsRef.current.find((s) => s.sessionId === sid);
-    const runModelId = targetSession?.modelId || selectedModelId;
-    const runEffort = supportedReasoningEffort(targetSession?.effort ?? effortLevel, models.find(model => model.id === runModelId)?.supportedEfforts);
+    const { modelId: runModelId, effort: runEffort } = resolveRunModelAndEffort({
+      models, sessionModelId: opts?.modelId?.trim() || targetSession?.modelId, sessionEffort: targetSession?.effort,
+      selectedModelId, effortLevel, fallbackModelId: settings.defaultModelId,
+    });
     const runAgentId = targetSession?.agentId || selectedAgentId || 'osmat';
     const runWsPath = targetSession?.workspacePath || selectedWorkspacePath || undefined;
     const runProfile = targetSession?.strengthProfile ?? strengthProfile;
@@ -407,7 +384,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       await streamProductRun({
         connectionMode, streamUrl: resolveHubApiUrl('/v1/runs/stream'), runId, sessionId: sid,
         prompt: fullPrompt, ...(useImages.length > 0 ? { images: useImages } : {}),
-        modelId: runModelId, agentId: runAgentId, workspacePath: runWsPath, strengthProfile: runProfile,
+        modelId: runModelId, ...(opts?.persistModel !== undefined ? { persistModel: opts.persistModel } : {}),
+        agentId: runAgentId, workspacePath: runWsPath, strengthProfile: runProfile,
         harnessMode: runHarness, permissionPolicy, executionPlane: runPlane, effort: runEffort,
         ...(!backendAlreadyTruncated && opts?.truncateBeforeEntryId ? { truncateBeforeEntryId: opts.truncateBeforeEntryId } : {}),
         ...(opts?.branchParentId !== undefined ? { branchParentId: opts.branchParentId } : {}),
@@ -437,40 +415,15 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         sawTerminal, streamError, processor, streamingRunRef, runAbortRef, setStreamingRun,
         setLastRunAborted, approvalSnapshotRef, upsertApproval, clearRunApproval, pushToast,
       });
-      const { liveEntries, accTodos, mutatedStateTools, sawRunError } = processor.getState();
+      const { liveEntries, accTodos, mutatedStateTools, sawRunError, adoptedUserEntryId } = processor.getState();
       try {
         if (myEpoch === runEpochRef.current && !keepActiveState && !deletedSessionIdsRef.current.has(sid)) {
-          if (connectionMode === 'server-hub') {
-            const canonical = await fetchProductSession(sid);
-            if (myEpoch === runEpochRef.current) {
-              if (!deletedSessionIdsRef.current.has(sid) && canonical) {
-                const keepLive = sawRunError && !canonical.entries.some((e) => e.id === userEntry.id);
-                const nextSess = keepLive
-                  ? { ...canonical, entries: mergeSessionEntriesPreservingLive(canonical.entries, liveEntries), activeLeafId: liveEntries.at(-1)?.id ?? userEntry.id }
-                  : canonical;
-                if (nextSess.entries.length > 0) {
-                  setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === sid ? nextSess : s))));
-                }
-              }
-              if (runAgentId !== 'osmat') void refreshAgentHub(false);
-              if (mutatedStateTools) void refreshBootstrap();
-            }
-          } else if (connectionMode === 'android-standalone') {
-            persistLocalSessionTurn(sid, liveEntries, accTodos, autoTitle);
-            const canonical = await fetchProductSession(sid);
-            if (myEpoch === runEpochRef.current) {
-              if (!deletedSessionIdsRef.current.has(sid) && canonical && canonical.entries.length > 0) {
-                syncAndroidSessionOverlay(canonical);
-                setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === sid ? canonical : s))));
-              }
-              if (mutatedStateTools) void refreshBootstrap();
-            }
-          } else {
-            const saved = persistLocalSessionTurn(sid, liveEntries, accTodos, autoTitle);
-            if (myEpoch === runEpochRef.current && !deletedSessionIdsRef.current.has(sid) && saved) {
-              setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === sid ? saved : s))));
-            }
-          }
+          await settlePostRunSession({
+            connectionMode, sessionId: sid, myEpoch, runEpochRef, deletedSessionIdsRef,
+            liveEntries, accTodos, autoTitle, mutatedStateTools, sawRunError,
+            userEntry, adoptedUserEntryId, preRunEntryIds, runAgentId,
+            setSessions, refreshAgentHub, refreshBootstrap,
+          });
         }
       } finally {
         resolveRunSettled();
@@ -711,76 +664,15 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     }
   }, [approvalSnapshotRef, pendingApproval, pendingApprovals, runEpochRef, setPendingApprovals, submittingApprovalIdsRef]);
 
-  const regenerateFromEntry = useCallback(async (assistantEntryId: string): Promise<boolean> => {
-    const sid = activeSessionIdRef.current;
-    if (!sid) return false;
-    if (streamingRunRef.current || startingRunRef.current) {
-      pushToast(getActiveStoreMessages().toastRunAlreadyActive);
-      return false;
-    }
-    const sess = sessionsRef.current.find((s) => s.sessionId === sid);
-    if (!sess) return false;
-    const branch = getSessionActiveBranchEntries(sess.entries, sess.activeLeafId);
-    const idx = branch.findIndex((e) => e.id === assistantEntryId);
-    if (idx === -1) return false;
-    let userEntry: SessionTreeEntry | null = null;
-    for (let i = idx; i >= 0; i -= 1) {
-      if (branch[i]?.kind === 'user') { userEntry = branch[i]!; break; }
-    }
-    if (!userEntry) return false;
-    const branchOpts = connectionMode === 'server-hub'
-      ? { branchParentId: userEntry.parentId ?? null }
-      : { truncateBeforeEntryId: userEntry.id };
-    return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, userEntry.content ?? '', sid, {
-      ...(userEntry.images && userEntry.images.length > 0 ? { images: userEntry.images } : {}),
-      ...branchOpts,
-    });
-  }, [activeSessionIdRef, connectionMode, pushToast, sendPromptRef, sessionsRef, startingRunRef, streamingRunRef]);
-
-  const editUserEntryAndRerun = useCallback(async (userEntryId: string, nextText: string): Promise<boolean> => {
-    const clean = nextText.trim();
-    const sid = activeSessionIdRef.current;
-    if (!clean || !sid) return false;
-    if (streamingRunRef.current || startingRunRef.current) {
-      pushToast(getActiveStoreMessages().toastRunAlreadyActive);
-      return false;
-    }
-    const sess = sessionsRef.current.find((s) => s.sessionId === sid);
-    const target = sess?.entries.find((e) => e.id === userEntryId && e.kind === 'user');
-    if (!target) return false;
-    const branchOpts = connectionMode === 'server-hub'
-      ? { branchParentId: target.parentId ?? null }
-      : { truncateBeforeEntryId: target.id };
-    return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, clean, sid, {
-      ...(target.images && target.images.length > 0 ? { images: target.images } : {}),
-      ...branchOpts,
-    });
-  }, [activeSessionIdRef, connectionMode, pushToast, sendPromptRef, sessionsRef, startingRunRef, streamingRunRef]);
-
-  const retryLastTurn = useCallback(async (): Promise<boolean> => {
-    const sid = activeSessionIdRef.current;
-    if (!sid) return false;
-    if (streamingRunRef.current || startingRunRef.current) {
-      pushToast(getActiveStoreMessages().toastRunAlreadyActive);
-      return false;
-    }
-    const sess = sessionsRef.current.find((s) => s.sessionId === sid);
-    if (!sess) return false;
-    const branch = getSessionActiveBranchEntries(sess.entries, sess.activeLeafId);
-    for (let i = branch.length - 1; i >= 0; i -= 1) {
-      const e = branch[i];
-      if (e?.kind === 'user') {
-        const branchOpts = connectionMode === 'server-hub'
-          ? { branchParentId: e.parentId ?? null }
-          : { truncateBeforeEntryId: e.id };
-        return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, e.content ?? '', sid, {
-          ...(e.images && e.images.length > 0 ? { images: e.images } : {}),
-          ...branchOpts,
-        });
-      }
-    }
-    return false;
-  }, [activeSessionIdRef, connectionMode, pushToast, sendPromptRef, sessionsRef, startingRunRef, streamingRunRef]);
+  const { regenerateFromEntry, editUserEntryAndRerun, retryLastTurn } = useProductRunBranchActions({
+    connectionMode,
+    activeSessionIdRef,
+    sessionsRef,
+    streamingRunRef,
+    startingRunRef,
+    sendPromptRef,
+    pushToast,
+  });
 
   return {
     liveEntriesRef,

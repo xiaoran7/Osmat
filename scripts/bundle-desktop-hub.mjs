@@ -13,6 +13,10 @@ import { fileURLToPath } from 'node:url';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const PLAYWRIGHT_REL_DIR = 'node_modules/playwright-core';
 
+export function formatHubBundleVersionStamp(version) {
+  return `/* Osmat Standalone Desktop Local Hub Bundle v${version} — Author: Tanner */`;
+}
+
 export function syncPlaywrightCore(playwrightSrcDir, targetHubDir) {
   const dest = join(targetHubDir, PLAYWRIGHT_REL_DIR);
   rmSync(dest, { recursive: true, force: true });
@@ -82,7 +86,7 @@ export async function bundleDesktopHub(options = {}) {
     },
     banner: {
       js: [
-        '/* Osmat Standalone Desktop Local Hub Bundle — Author: Tanner */',
+        formatHubBundleVersionStamp(serverVersion),
         "import { createRequire as __osmatCreateRequire } from 'node:module';",
         'const require = __osmatCreateRequire(import.meta.url);',
       ].join('\n'),

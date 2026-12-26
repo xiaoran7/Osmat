@@ -254,7 +254,7 @@ describe('useProductStore refreshBootstrap error recovery', () => {
     const modeIdx = labelIdx - 1;
     stateSetters[modeIdx]?.('server-hub');
 
-    await expect(store.refreshBootstrap()).resolves.toBeUndefined();
+    await expect(store.refreshBootstrap()).resolves.toEqual({ ok: false, models: [] });
 
     expect(warn).toHaveBeenCalledWith('[osmat] Failed to refresh bootstrap:', expect.any(Error));
     expect(stateValues[modeIdx]).toBe('browser-local');

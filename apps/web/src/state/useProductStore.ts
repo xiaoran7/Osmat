@@ -13,8 +13,8 @@ import type {
   PersistentChatSession, ProductHostCapabilities, WireImageAttachment,
 } from '@osmat/protocol';
 import type {
-  ActiveStreamingRun, ComposerImageAttachment, ConnectionRuntimeMode, MainPageId, OsmatHomeMetadata, OsmatProductStore,
-  ProductEffortLevel, ProductSettingsPatch, ProductSettingsState,
+  ActiveStreamingRun, BootstrapRefreshResult, ComposerImageAttachment, ConnectionRuntimeMode, MainPageId,
+  OsmatHomeMetadata, OsmatProductStore, ProductEffortLevel, ProductSettingsPatch, ProductSettingsState,
   QueuedFollowUpItem, QuotedSnippet, ScopedQueuedPrompt, SessionFilterKind,
 } from '../types/product';
 import {
@@ -33,24 +33,24 @@ import {
   updateProductSession, updateProductSettings,
 } from './productApiClient';
 import { useCompiledPromptSync } from './useCompiledPromptSync';
-import { fetchActiveProductRuns } from './productSseClient';
+import { fetchActiveProductRuns, getStandaloneMemoryStore, getStandaloneSkillsRegistry } from './productSseClient';
 import { captureGatewayScopeGuard, resetStateForGatewaySwitch } from './productGatewaySwitch';
 import { useProductRunActions, type SendPromptOptions } from './productRunActions';
 import { useProductSessionActions } from './useProductSessionActions';
 import {
   applyBootstrapModelReconciliation, applySelectedAgentChange, localComposerDefaults, readLocalMode,
-  rememberLocalMode, rememberLocalModel, resolveSelectedModelEffort,
+  rememberLocalMode, rememberLocalModel, resolveRestoredSessionModelAndEffort, resolveSelectedModelEffort,
 } from './composerPreferences';
 import { clearSessionRunUsage, lastUsageBySession, getComposerText, setComposerTextValue } from './ephemeralStores';
 import {
   mergeBootstrapSessionsPreservingEntries, pruneCachedSessionEntries, recordHydratedSession,
-  registerWakeFreshnessListeners, resolveActiveQueuedPrompt, resolveBootstrapLocalSession,
+  registerWakeFreshnessListeners, resolveActiveQueuedPrompt, resolveBootstrapLocalSession, resolveInitialProductBootDefaults,
   useDesktopLocalHubWakeup, useProductLayoutState, useProductStoreAux, useProductToasts,
 } from './useProductStoreAux';
 import { pollActiveRunsApprovals, useBackgroundApprovalRefresh, useNativeApprovalState } from './nativeApprovalStore';
-import { applyConfirmedSessionPatch, createSessionPatchSequence, type SessionPatchSequence } from './sessionPatchMerge';
+import { applyConfirmedSessionPatch, createSessionPatchSequence, isHydratedEntriesStale, shouldReloadActiveSessionAfterBootstrap, type SessionPatchSequence } from './sessionPatchMerge';
 
-export { resolveActiveQueuedPrompt };
+export { resolveActiveQueuedPrompt, resolveInitialProductBootDefaults };
 
 export function useProductStore(options?: {
   onOpenModelSettings?: () => void;
@@ -61,20 +61,9 @@ export function useProductStore(options?: {
     sidebarCollapsed, toggleSidebarCollapsed, sidebarWidth, setSidebarWidth,
     rightSidebarOpen, setRightSidebarOpen, rightSidebarWidth, setRightSidebarWidth,
     rightSidebarTab, setRightSidebarTab, openContextSidebar,
+    modals, setDrawerOpen, setCommandPaletteOpen, setCheckpointsModalOpen, setSettingsOpen, setLaunchModalOpen,
+    findInChatQuery, setFindInChatQuery, setFindInChatOpen,
   } = useProductLayoutState();
-  const [modals, setModals] = useState({ drawer: false, palette: false, checkpoints: false, settings: false, launch: false, find: false });
-  const [findInChatQuery, setFindInChatQuery] = useState<string>('');
-
-  const setDrawerOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, drawer: open })), []);
-  const setCommandPaletteOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, palette: open })), []);
-  const setCheckpointsModalOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, checkpoints: open })), []);
-  const setSettingsOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, settings: open })), []);
-  const setLaunchModalOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, launch: open })), []);
-  const setFindInChatOpen = useCallback((open: boolean) => {
-    if (!open) setFindInChatQuery('');
-    setModals(m => m.find === open ? m : { ...m, find: open });
-  }, []);
-
   // Route legacy page switches (`prompts` / `devices`; retired `terminal` -> `overview`) into the Right Context Sidebar
   const setActivePage = useCallback((page: MainPageId) => {
     if (page === 'chat') {
@@ -86,16 +75,13 @@ export function useProductStore(options?: {
     setRightSidebarOpen(true);
   }, [setRightSidebarOpen]);
 
-  const initialBootCacheRef = useRef<ReturnType<typeof readCachedProductBootstrap> | undefined>(undefined);
-  if (initialBootCacheRef.current === undefined) {
-    initialBootCacheRef.current = readCachedProductBootstrap();
-  }
-  const initialBoot = initialBootCacheRef.current;
+  const [initialBoot] = useState(readCachedProductBootstrap);
+  const [initialDefaults] = useState(() => initialBoot ?? resolveInitialProductBootDefaults());
   const [initialComposer] = useState(() => initialBoot && localComposerDefaults(initialBoot));
 
   const [serverVersion, setServerVersion] = useState<string>(initialBoot?.serverVersion ?? '');
-  const [connectionMode, setConnectionMode] = useState<ConnectionRuntimeMode>(initialBoot?.connectionMode ?? 'browser-local');
-  const [connectionLabel, setConnectionLabel] = useState<string>(initialBoot?.connectionLabel ?? '正在连接服务…');
+  const [connectionMode, setConnectionMode] = useState<ConnectionRuntimeMode>(initialDefaults.connectionMode);
+  const [connectionLabel, setConnectionLabel] = useState<string>(initialDefaults.connectionLabel);
   const [gatewayBaseUrl, setGatewayBaseUrl] = useState<string>(getStoredGatewayBaseUrl);
   const [hostCapabilities, setHostCapabilities] = useState<ProductHostCapabilities>(initialBoot?.hostCapabilities ?? DEFAULT_HOST_CAPABILITIES);
   const [osmatHome, setOsmatHome] = useState<OsmatHomeMetadata | null>(initialBoot?.osmatHome ?? null);
@@ -120,7 +106,7 @@ export function useProductStore(options?: {
   const [pendingRestoreSessionId, setPendingRestoreSessionIdState] = useState<string | null>(initialLocalSessionId);
   const [sessionFilter, setSessionFilter] = useState<SessionFilterKind>('all');
   const [sessionSearchQuery, setSessionSearchQuery] = useState<string>('');
-  const [settings, setSettings] = useState<ProductSettingsState>(initialBoot?.settings ?? DEFAULT_PRODUCT_SETTINGS);
+  const [settings, setSettings] = useState<ProductSettingsState>(initialDefaults.settings);
   const [selectedModelId, setSelectedModelIdState] = useState(initialComposer?.modelId ?? DEFAULT_PRODUCT_SETTINGS.defaultModelId);
   const [strengthProfile, setStrengthProfileState] = useState<ModelStrengthProfile>(initialComposer?.strengthProfile ?? 'auto');
   const [harnessMode, setHarnessModeState] = useState<HarnessMode>(initialComposer?.harnessMode ?? DEFAULT_PRODUCT_SETTINGS.defaultHarnessMode);
@@ -170,7 +156,7 @@ export function useProductStore(options?: {
   const gatewayScopeSeqRef = useRef<number>(0);
   const bootstrapSeqRef = useRef<number>(0);
   const sessionPatchSeqRef = useRef<SessionPatchSequence>(createSessionPatchSequence());
-  const settingsRef = useRef<ProductSettingsState>(DEFAULT_PRODUCT_SETTINGS);
+  const settingsRef = useRef<ProductSettingsState>(settings);
   const workspaceExplicitlyClearedRef = useRef<boolean>(false);
   const sendPromptRef = useRef<
     (overrideText?: string, targetSessionId?: string, opts?: SendPromptOptions) => Promise<boolean>
@@ -244,7 +230,7 @@ export function useProductStore(options?: {
     commands, refreshCommands, createCommand, patchCommand, deleteCommand,
     terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
     commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat,
-    androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
+    androidStatus, setAndroidStatus, applyShizukuSnapshot, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
   } = useProductStoreAux({
     connectionMode, bootstrapSeq, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
     setSessions, activeSessionIdRef, gatewayScopeSeqRef, sessionPatchSeqRef, setCompiledPrompt: setCompiledPromptProxy, refreshCompiledPromptRef, setHostCapabilities, addQuote, pushToast,
@@ -277,25 +263,40 @@ export function useProductStore(options?: {
     setHistory(null);
     recordHydratedSession(hydratedSessionLruRef.current, id);
     const live = streamingRunRef.current?.sessionId === id ? liveEntriesRef.current : null;
-    const resolvedSession = mergeLoadedSessionIntoList(sessionsRef.current, fresh, before, live).resolved;
+    const resolvedSession = mergeLoadedSessionIntoList(sessionsRef.current, fresh, before, live, isHydratedEntriesStale).resolved;
     setSessions(previous => {
-      const merged = mergeLoadedSessionIntoList(previous, fresh, before, live);
+      const merged = mergeLoadedSessionIntoList(previous, fresh, before, live, isHydratedEntriesStale);
       return pruneCachedSessionEntries(hydratedSessionLruRef.current, sortSessionsList(merged.sessions), id, streamingRunRef.current?.sessionId ?? null, getActiveConnectionInfo().mode !== 'browser-local');
     });
     return resolvedSession;
   }, []);
 
+  const syncActiveSessionConfig = useCallback((patch: Partial<Pick<PersistentChatSession, 'modelId' | 'effort' | 'agentId' | 'strengthProfile' | 'harnessMode' | 'executionPlane'>>) => {
+    const sid = activeSessionIdRef.current;
+    if (!sid) return;
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
+    const token = sessionPatchSeqRef.current.next(sid);
+    setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, ...patch } : s)));
+    void updateProductSession(sid, patch)
+      .then((updated) => {
+        if (!updated || !scopeGuard.isCurrent() || !sessionPatchSeqRef.current.isCurrent(sid, token)) return;
+        setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated));
+      })
+      .catch(() => {});
+  }, []);
+
   const applyRestoredSessionConfig = useCallback((s: PersistentChatSession, trackClearedWorkspace = false) => {
-    const nextModelId = (s.modelId || trackClearedWorkspace) ? s.modelId : composerRef.current.modelId;
-    const nextEffort = resolveSelectedModelEffort(
-      composerRef.current.models,
-      nextModelId,
-      s.effort ?? '',
-      { preserveOnEmptyCatalog: true },
-    );
+    const { modelId: nextModelId, effort: nextEffort, shouldUpdateSelectedModel } = resolveRestoredSessionModelAndEffort({
+      models: composerRef.current.models,
+      sessionModelId: s.modelId,
+      sessionEffort: s.effort ?? '',
+      currentModelId: composerRef.current.modelId,
+      defaultModelId: settingsRef.current.defaultModelId,
+      trackClearedWorkspace,
+    });
     const nextAgentId = s.agentId || 'osmat';
     Object.assign(composerRef.current, { agentId: nextAgentId, modelId: nextModelId, effort: nextEffort });
-    if (s.modelId || trackClearedWorkspace) setSelectedModelIdState(s.modelId);
+    if (shouldUpdateSelectedModel) setSelectedModelIdState(nextModelId);
     setEffortLevelState(nextEffort);
     setHarnessModeState(s.harnessMode);
     setExecutionPlaneState(s.executionPlane);
@@ -311,7 +312,7 @@ export function useProductStore(options?: {
     }
   }, [setTerminalCwd]);
 
-  const refreshBootstrap = useCallback(async () => {
+  const refreshBootstrap = useCallback(async (): Promise<BootstrapRefreshResult> => {
     const seq = ++bootstrapSeqRef.current;
     const requestScope = resolveBootstrapSwrScopeKey();
     const requestEpoch = getBootstrapSwrScopeEpoch();
@@ -323,12 +324,20 @@ export function useProductStore(options?: {
       && getBootstrapSwrScopeEpoch() === requestEpoch;
     try {
       const boot = await fetchProductBootstrap();
-      if (!isCurrentBootstrap()) return;
+      if (!isCurrentBootstrap()) return { ok: false, models: [] };
     setServerVersion(boot.serverVersion);
     connectionModeRef.current = boot.connectionMode;
     setConnectionMode(boot.connectionMode); setConnectionLabel(boot.connectionLabel);
+    const currentActiveId = activeSessionIdRef.current;
+    const beforeActive = currentActiveId ? sessionsRef.current.find((s) => s.sessionId === currentActiveId) : undefined;
     setSessionsUnavailable(Boolean(boot.sessionsUnavailable));
-    if (!boot.sessionsUnavailable) setSessions((prev) => mergeBootstrapSessionsPreservingEntries(prev, boot.sessions, { deletedSessionIds: deletedSessionIdsRef.current }));
+    if (!boot.sessionsUnavailable) {
+      setSessions((prev) => mergeBootstrapSessionsPreservingEntries(prev, boot.sessions, {
+        preserveEntriesSessionId: currentActiveId || undefined,
+        streamingSessionId: streamingRunRef.current?.sessionId,
+        deletedSessionIds: deletedSessionIdsRef.current,
+      }));
+    }
     setMemory(boot.memory);
     if (skillsSyncSeqRef.current === startSkillsSeq || boot.connectionMode !== startConnectionMode) {
       setSkills(reconcileSkills(boot.skills));
@@ -364,28 +373,35 @@ export function useProductStore(options?: {
       setSelectedWorkspacePathState(defaultWs);
       if (boot.hostCapabilities.platform === 'android') setTerminalEngine('builtin-shell');
     } else {
+      const activeId = activeSessionIdRef.current;
+      const activeSess = activeId ? (sessionsRef.current.find((s) => s.sessionId === activeId) ?? null) : null;
       applyBootstrapModelReconciliation({
         models: effectiveModels,
         fallbackModelId: defaults.modelId,
         preserveOnEmptyCatalog: isTransientTimeout,
         composerRef,
-        activeSessionId: activeSessionIdRef.current,
+        activeSessionId: activeId,
+        activeSession: activeSess,
         lastUsageBySession,
         setSelectedModelIdState,
         setEffortLevelState,
+        syncActiveSessionConfig,
       });
       if (defaultWs && !workspaceExplicitlyClearedRef.current) {
         setSelectedWorkspacePathState((prev) => prev || defaultWs);
       }
     }
-    const currentActiveId = activeSessionIdRef.current;
-    if (
-      currentActiveId
-      && !deletedSessionIdsRef.current.has(currentActiveId)
-      && historyRef.current?.id === currentActiveId
-      && historyRef.current.state === 'failed'
-      && !boot.sessionsUnavailable
-    ) {
+    if (shouldReloadActiveSessionAfterBootstrap({
+      activeSessionId: currentActiveId,
+      sessionsUnavailable: boot.sessionsUnavailable,
+      deletedSessionIds: deletedSessionIdsRef.current,
+      streamingSessionId: streamingRunRef.current?.sessionId,
+      startingRun: startingRunRef.current,
+      historyFailed: historyRef.current?.id === currentActiveId && historyRef.current.state === 'failed',
+      beforeActive,
+      incomingActive: currentActiveId ? boot.sessions.find((s) => s.sessionId === currentActiveId) : undefined,
+      currentActive: beforeActive,
+    })) {
       void loadHistory(currentActiveId);
     } else if ((firstBootstrap || pendingRestoreSessionIdRef.current) && !currentActiveId) {
       try {
@@ -430,8 +446,9 @@ export function useProductStore(options?: {
         }
       } catch { /* ignore */ }
     }
+    return { ok: true, models: effectiveModels };
     } catch (err) {
-      if (!isCurrentBootstrap()) return;
+      if (!isCurrentBootstrap()) return { ok: false, models: [] };
       console.warn('[osmat] Failed to refresh bootstrap:', err);
       resetActiveConnectionInfo();
       setConnectionMode('browser-local');
@@ -441,14 +458,29 @@ export function useProductStore(options?: {
         setBootstrapped(true);
       }
       pushToast(getActiveStoreMessages().toastBootstrapFallbackLocal);
+      return { ok: false, models: [] };
     }
-  }, [applyRestoredSessionConfig, connectionModeRef, loadHistory, pushToast, reconcileSkills, restoreComposer, setActiveSessionId, setPendingRestoreSessionId, skillsSyncSeqRef]);
+  }, [applyRestoredSessionConfig, connectionModeRef, loadHistory, pushToast, reconcileSkills, restoreComposer, setActiveSessionId, setPendingRestoreSessionId, skillsSyncSeqRef, syncActiveSessionConfig]);
   useEffect(() => { void refreshBootstrap(); }, [refreshBootstrap]);
   useDesktopLocalHubWakeup(connectionMode, refreshBootstrap);
 
+  const gatewayStandaloneLoadedRef = useRef<number>(-1);
+  useEffect(() => {
+    if (connectionMode !== 'platform-gateway' || !rightSidebarOpen || rightSidebarTab !== 'prompts') return;
+    if (gatewayStandaloneLoadedRef.current === bootstrapSeq) return;
+    let cancelled = false;
+    void Promise.all([getStandaloneMemoryStore(), getStandaloneSkillsRegistry()]).then(([mem, reg]) => {
+      if (cancelled || connectionModeRef.current !== 'platform-gateway') return;
+      gatewayStandaloneLoadedRef.current = bootstrapSeq;
+      setMemory(mem.getState());
+      setSkills(reconcileSkills(reg.list()));
+    });
+    return () => { cancelled = true; };
+  }, [connectionMode, rightSidebarOpen, rightSidebarTab, bootstrapSeq, connectionModeRef, reconcileSkills, setMemory, setSkills]);
+
   const activeSession = useMemo(() => sessions.find((s) => s.sessionId === activeSessionId) ?? null, [sessions, activeSessionId]);
   const { compiledPrompt, setCompiledPrompt, promptCompileSeqRef, refreshCompiledPrompt, resetCompiledPrompt } = useCompiledPromptSync({
-    bootstrapped, activeSessionId, activeLeafId: activeSession?.activeLeafId,
+    bootstrapped: bootstrapped && connectionMode !== 'platform-gateway', activeSessionId, activeLeafId: activeSession?.activeLeafId,
     isActiveSessionRunning: Boolean(activeSessionId && streamingRun?.sessionId === activeSessionId),
     sessionsRef,
     selectedModelId, strengthProfile, selectedWorkspacePath, harnessMode, executionPlane,
@@ -495,20 +527,6 @@ export function useProductStore(options?: {
       window.requestAnimationFrame(() => { document.getElementById('osmat-remote-prompt')?.focus(); });
     }
   }, [agents, models, workspaces, hostCapabilities, settings, restoreComposer, setActiveSessionId, setDrawerOpen]);
-
-  const syncActiveSessionConfig = useCallback((patch: Partial<Pick<PersistentChatSession, 'modelId' | 'effort' | 'agentId' | 'strengthProfile' | 'harnessMode' | 'executionPlane'>>) => {
-    const sid = activeSessionIdRef.current;
-    if (!sid) return;
-    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
-    const token = sessionPatchSeqRef.current.next(sid);
-    setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, ...patch } : s)));
-    void updateProductSession(sid, patch)
-      .then((updated) => {
-        if (!updated || !scopeGuard.isCurrent() || !sessionPatchSeqRef.current.isCurrent(sid, token)) return;
-        setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated));
-      })
-      .catch(() => {});
-  }, []);
 
   const setEffortLevel = useCallback((effort: ProductEffortLevel) => {
     composerRef.current.effort = effort;
@@ -615,6 +633,9 @@ export function useProductStore(options?: {
       selectSessionAbortRef, selectSessionSeqRef, promptCompileSeqRef, setActiveSessionId, sessionsRef,
       setSessions, setSessionsUnavailable, settingsRef, setSettings, setWorkspaces, setSelectedWorkspacePathState,
       workspaceExplicitlyClearedRef, setHistory, setCheckpoints, setMemory, setSkills, setModels, composerRef,
+      imagesByScopeRef, setImagesByScope, quotesByScopeRef, setQuotesByScope, bootstrappedOnceRef,
+      setSelectedAgentIdState, setSelectedModelIdState, setEffortLevelState, setHarnessModeState,
+      setStrengthProfileState, setExecutionPlaneState,
       setOsmatHome, setCompiledPrompt, setServerVersion, setHostCapabilities, setMagpieConnected, setAgents,
       setAndroidStatus, hydratedSessionLruRef, deletedSessionIdsRef, setGatewayBaseUrl,
     }, url);
@@ -677,6 +698,7 @@ export function useProductStore(options?: {
     deleteSession,
     branchFromEntry,
     exportSessionMarkdown,
+    exportSession,
   } = useProductSessionActions({
     connectionMode, selectedWorkspacePath, selectedAgentId, strengthProfile,
     selectedModelId, effortLevel, harnessMode, executionPlane,
@@ -729,7 +751,7 @@ export function useProductStore(options?: {
     sessionHistory: history?.id === activeSessionId ? history.state : undefined,
     setSessionSearchQuery, selectSession, openWelcome, createNewSession, renameSession, togglePinSession,
     archiveSession, deleteSession, branchFromEntry, switchSessionBranchLeaf,
-    searchJumpTarget, clearSearchJumpTarget, jumpToSessionEntry, exportSessionMarkdown, selectedModelId, setSelectedModelId,
+    searchJumpTarget, clearSearchJumpTarget, jumpToSessionEntry, exportSessionMarkdown, exportSession, selectedModelId, setSelectedModelId,
     strengthProfile, setStrengthProfile, harnessMode, setHarnessMode, executionPlane, setExecutionPlane,
     effortLevel, setEffortLevel,
     get composerText() { return getComposerText(); },
@@ -742,7 +764,7 @@ export function useProductStore(options?: {
     refreshCompiledPrompt, memory, mutateMemory, skills, toggleSkill, createSkill, patchSkill, deleteSkill,
     commands, refreshCommands, createCommand, patchCommand, deleteCommand,
     terminalEngine, setTerminalEngine, terminalCwd, terminalBusy, terminalHistory, commandHistoryRing,
-    execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat, androidStatus, refreshAndroidStatus,
+    execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat, androidStatus, applyShizukuSnapshot, refreshAndroidStatus,
     invokeShizukuAction, invokeTermuxAction, invokeMediaAction, toasts, pushToast, dismissToast, pauseToast, resumeToast,
   }), [
     activePageState, setActivePage, sidebarCollapsed, toggleSidebarCollapsed, sidebarWidth, setSidebarWidth,
@@ -755,7 +777,7 @@ export function useProductStore(options?: {
     sessions, sessionsUnavailable, activeSessionId, persistedLocalSessionId, activeSession, sessionFilter, history,
     sessionSearchQuery, selectSession, openWelcome, createNewSession, renameSession, togglePinSession, archiveSession,
     deleteSession, branchFromEntry, switchSessionBranchLeaf,
-    searchJumpTarget, clearSearchJumpTarget, jumpToSessionEntry, exportSessionMarkdown, selectedModelId, setSelectedModelId, strengthProfile,
+    searchJumpTarget, clearSearchJumpTarget, jumpToSessionEntry, exportSessionMarkdown, exportSession, selectedModelId, setSelectedModelId, strengthProfile,
     setStrengthProfile, harnessMode, setHarnessMode, executionPlane, setExecutionPlane, effortLevel,
     quotes, addQuote, removeQuote, clearQuotes, attachedImages, addImageAttachments, removeImageAttachment, clearImageAttachments,
     streamingRun, lastRunAborted, queuedPrompt, queuedPromptEntry, queuedPrompts,
@@ -763,7 +785,7 @@ export function useProductStore(options?: {
     retryLastTurn, regenerateFromEntry, editUserEntryAndRerun, checkpoints,
     rollbackCheckpoint, settings, updateSettings, compiledPrompt, refreshCompiledPrompt, memory, mutateMemory, skills,
     toggleSkill, createSkill, patchSkill, deleteSkill, commands, refreshCommands, createCommand, patchCommand, deleteCommand, terminalEngine, terminalCwd, terminalBusy, terminalHistory,
-    commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat, androidStatus,
+    commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat, androidStatus, applyShizukuSnapshot,
     refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction, toasts, pushToast, dismissToast, pauseToast, resumeToast,
   ]);
 }

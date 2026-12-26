@@ -31,17 +31,13 @@ import {
   type RemoteQualityPreset,
   type TouchGestureMode,
 } from '../lib/remoteDesktopInput';
+import { formatDeviceTargetLabel } from '../lib/agenthubRunnerLabels';
 import { DesktopStream, guardDesktopStreamCallbacks, untilVisible } from '../lib/remoteDesktopStream';
 import type { ActiveDeviceDetailTarget } from '../state/useRemoteDesktopStore';
 import { registerOverlayBackHandler } from './Primitives';
 import { useRemoteLandscape } from './useRemoteLandscape';
 import { RemoteDesktopCanvasSurface, type RemoteDesktopSurfaceHandle } from './RemoteDesktopCanvasSurface';
-import {
-  RemoteDesktopMobileDock,
-  RemoteDesktopStatusCard,
-  RemoteDesktopTopbar,
-  RemoteDesktopWindowsDrawer,
-} from './RemoteDesktopStageChrome';
+import { RemoteDesktopMobileDock, RemoteDesktopStatusCard, RemoteDesktopTopbar, RemoteDesktopWindowsDrawer } from './RemoteDesktopStageChrome';
 
 export interface RemoteDesktopStageProps {
   target: ActiveDeviceDetailTarget;
@@ -682,8 +678,9 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
     }
   }, [isEn, runnerId]);
 
+  const deviceLabel = formatDeviceTargetLabel(target);
   const activeWindow = activeHwnd ? windows.find((w) => w.hwnd === activeHwnd) : null;
-  const activeTitle = activeWindow?.title || (isEn ? `${target.deviceName} · Full Desktop` : `${target.deviceName} · 整屏桌面`);
+  const activeTitle = activeWindow?.title || (isEn ? `${deviceLabel} · Full Desktop` : `${deviceLabel} · 整屏桌面`);
   const linkBadgeText = formatRunnerRemoteBadge(rttMs, hudFps, quality, isEn);
 
   return (
@@ -692,10 +689,12 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       className="rd-overlay"
       role="dialog"
       aria-modal="true"
-      aria-label={isEn ? `${target.deviceName} Remote Control` : `${target.deviceName} 远程操控`}
+      aria-label={isEn ? `${deviceLabel} Remote Control` : `${deviceLabel} 远程操控`}
     >
       <RemoteDesktopTopbar
         activeTitle={activeTitle}
+        hostLabel={deviceLabel}
+        disambiguator={target.disambiguator}
         linkBadgeText={linkBadgeText}
         connected={connected}
         isMobile={mobileControls}
@@ -724,7 +723,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       <div className="rd-stage-body">
         {!connected ? (
           <RemoteDesktopStatusCard
-            deviceName={target.deviceName}
+            deviceName={deviceLabel}
             connecting={connecting}
             statusText={statusText}
             errorText={errorText}

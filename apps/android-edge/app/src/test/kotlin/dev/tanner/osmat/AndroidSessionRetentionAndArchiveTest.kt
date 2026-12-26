@@ -3,6 +3,7 @@ package dev.tanner.osmat
 import dev.tanner.osmat.keepalive.LoopbackControlServer
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.security.SecureConfigStore
+import dev.tanner.osmat.security.SessionCapacityExceededException
 import dev.tanner.osmat.security.SessionStoreSupport
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
@@ -343,11 +344,121 @@ class AndroidSessionRetentionAndArchiveTest {
         }
     }
 
-    private fun rawPatch(port: Int, path: String, token: String, jsonBody: String): Pair<Int, String> {
+    @Test
+    fun pinnedCapFullFailsFastOnCreateBranchAppendAndOverCapUnpinWithHttp409() {
+        val tempRoot = Files.createTempDirectory("osmat-pinned-cap-").toFile()
+        val key = SecureConfigStore.generateJvmTestKey()
+        val storeDir = File(tempRoot, "store")
+        val store = SecureConfigStore(key, storageDir = storeDir)
+        try {
+            for (i in 1..SessionStoreSupport.MAX_SESSIONS) {
+                val msg = SecureConfigStore.StoredSessionMessage(
+                    entryId = "u-$i",
+                    role = "user",
+                    content = "Pinned msg $i",
+                    timestampMs = 1_000L + i,
+                )
+                store.upsertSession(record("pin-$i", updatedAt = 1_000L + i, pinned = true, messages = listOf(msg)))
+            }
+            assertEquals(SessionStoreSupport.MAX_SESSIONS, store.listSessions().size)
+
+            fun assertCapacityExceeded(block: () -> Unit) {
+                var caught: SessionCapacityExceededException? = null
+                try {
+                    block()
+                } catch (err: SessionCapacityExceededException) {
+                    caught = err
+                }
+                assertNotNull("Expected SessionCapacityExceededException", caught)
+            }
+
+            assertCapacityExceeded { store.createSessionIfAbsent(record("new-create", updatedAt = 9_000L)) }
+            assertCapacityExceeded { store.upsertSession(record("new-upsert", updatedAt = 9_001L)) }
+            assertCapacityExceeded { store.branchSessionWithResult("pin-1", "u-1", newSessionId = "new-branch") }
+            assertCapacityExceeded {
+                store.appendStructuredMessages(
+                    sessionId = "new-append",
+                    modelId = "gpt-5",
+                    newMessages = listOf(SecureConfigStore.StoredSessionMessage(role = "user", content = "hi", timestampMs = 9_002L)),
+                )
+            }
+            assertNull(store.getSession("new-create"))
+            assertNull(store.getSession("new-branch"))
+            assertNull(store.getSession("new-append"))
+            assertEquals(SessionStoreSupport.MAX_SESSIONS, store.listSessions().size)
+
+            // Updating an existing pinned session still succeeds at pinned cap
+            store.appendStructuredMessages(
+                sessionId = "pin-1",
+                modelId = "gpt-5",
+                newMessages = listOf(SecureConfigStore.StoredSessionMessage(role = "assistant", content = "ok", timestampMs = 9_003L)),
+            )
+            assertEquals(2, store.getSession("pin-1")?.messages?.size)
+
+            LoopbackControlServer(
+                requestedPort = 0,
+                assetLoader = { null },
+                configStore = store,
+                posixShell = EmbeddedPosixShell(workspaceRoot = File(tempRoot, "ws")),
+                authToken = "tok-cap",
+            ).use { server ->
+                val port = server.start()
+
+                fun assertHttp409Capacity(code: Int, body: String) {
+                    assertEquals(409, code)
+                    val obj = json.parseToJsonElement(body).jsonObject
+                    assertEquals(false, obj["ok"]?.jsonPrimitive?.booleanOrNull)
+                    assertEquals("SESSION_CAPACITY_EXCEEDED", obj["code"]?.jsonPrimitive?.content)
+                    assertEquals("session_capacity_exceeded", obj["error"]?.jsonPrimitive?.content)
+                    assertTrue(obj["message"]?.jsonPrimitive?.content?.contains("Unpin", ignoreCase = true) == true)
+                }
+
+                val (createCode, createBody) = rawPost(port, "/v1/sessions", "tok-cap", """{"id":"http-new","title":"New"}""")
+                assertHttp409Capacity(createCode, createBody)
+                assertNull(store.getSession("http-new"))
+
+                val (branchCode, branchBody) = rawPost(
+                    port,
+                    "/v1/sessions/pin-1/branch",
+                    "tok-cap",
+                    """{"entryId":"u-1","newSessionId":"http-branch"}""",
+                )
+                assertHttp409Capacity(branchCode, branchBody)
+                assertNull(store.getSession("http-branch"))
+
+                // Over-cap pinned store (>50 pinned): unpinning must fail fast with 409 instead of silently deleting
+                store.upsertSession(record("pin-51", updatedAt = 9_999L, pinned = true))
+                val (unpinCode, unpinBody) = rawPatch(port, "/v1/sessions/pin-1", "tok-cap", """{"pinned":false}""")
+                assertHttp409Capacity(unpinCode, unpinBody)
+                assertEquals(true, store.getSession("pin-1")?.pinned)
+
+                // Dropping back to 50 pinned lets unpin succeed and frees a slot for new sessions
+                assertTrue(store.deleteSession("pin-51"))
+                val (okUnpinCode, _) = rawPatch(port, "/v1/sessions/pin-1", "tok-cap", """{"pinned":false}""")
+                assertEquals(200, okUnpinCode)
+                assertEquals(false, store.getSession("pin-1")?.pinned)
+            }
+
+            val reopened = SecureConfigStore(key, storageDir = storeDir)
+            assertEquals(SessionStoreSupport.MAX_SESSIONS, reopened.listSessions().size)
+            assertNull(reopened.getSession("http-new"))
+            assertNull(reopened.getSession("http-branch"))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    private fun rawPost(port: Int, path: String, token: String, jsonBody: String): Pair<Int, String> =
+        rawRequest("POST", port, path, token, jsonBody)
+
+    private fun rawPatch(port: Int, path: String, token: String, jsonBody: String): Pair<Int, String> =
+        rawRequest("PATCH", port, path, token, jsonBody)
+
+    private fun rawRequest(method: String, port: Int, path: String, token: String, jsonBody: String): Pair<Int, String> {
         Socket("127.0.0.1", port).use { sock ->
             sock.soTimeout = 5_000
             val bytes = jsonBody.toByteArray(StandardCharsets.UTF_8)
-            val req = "PATCH $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Osmat-Token: $token\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+            val req = "$method $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Osmat-Token: $token\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
             sock.getOutputStream().write(req.toByteArray(StandardCharsets.UTF_8))
             sock.getOutputStream().write(bytes)
             sock.getOutputStream().flush()
