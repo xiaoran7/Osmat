@@ -387,7 +387,6 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
   const cleanLang = lang.trim().toLowerCase().split(/\s+/)[0] ?? '';
   const displayLang = EXTENDED_LANG_LABELS[cleanLang] ?? (cleanLang || (locale === 'en' ? 'Text' : '文本'));
   const previewKind = getCodePreviewKind(cleanLang);
-  const canPreview = previewKind !== null && !isStreaming;
   const defaultPreviewMode = previewKind === 'mermaid' || previewKind === 'svg';
   const [previewOverride, setPreviewOverride] = useState<boolean | null>(null);
   const isDiff = cleanLang === 'diff' || cleanLang === 'patch';
@@ -399,9 +398,7 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
   useEffect(() => {
     setPreviewOverride(null);
   }, [previewKind]);
-  useEffect(() => {
-    if (hasFindHit) setPreviewOverride(false);
-  }, [hasFindHit]);
+  const canPreview = previewKind !== null && !isStreaming && !hasFindHit;
   const previewMode = previewOverride ?? defaultPreviewMode;
   const showPreview = canPreview && previewMode;
   const highlightedNodes = useMemo(
@@ -470,7 +467,7 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
               <span>{showPreview ? t.codeBtn : t.previewBtn}</span>
             </button>
           ) : null}
-          {isLongCode ? (
+          {!showPreview && isLongCode ? (
             <button
               type="button"
               className="remote-card-mini-copy"
@@ -480,14 +477,16 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
               <span>{expandedLong ? (locale === 'en' ? 'Collapse' : '收起') : (locale === 'en' ? 'Expand' : '展开')}</span>
             </button>
           ) : null}
-          <button
-            type="button"
-            className="remote-card-mini-copy"
-            aria-pressed={wrapped}
-            onClick={() => setWrapOverride(!wrapped)}
-          >
-            <span>{wrapped ? t.unwrapBtn : t.wrapBtn}</span>
-          </button>
+          {!showPreview ? (
+            <button
+              type="button"
+              className="remote-card-mini-copy"
+              aria-pressed={wrapped}
+              onClick={() => setWrapOverride(!wrapped)}
+            >
+              <span>{wrapped ? t.unwrapBtn : t.wrapBtn}</span>
+            </button>
+          ) : null}
           <button
             type="button"
             className={`remote-card-mini-copy${copied ? ' is-copied' : ''}`}

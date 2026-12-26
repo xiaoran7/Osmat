@@ -216,6 +216,9 @@ describe('FencedCodeBlock inline preview toggle & streaming guard', () => {
       createElement(MarkdownView, { content: '```mermaid\ngraph TD\n  A --> B\n```', isStreaming: false }),
     );
     expect(mermaidOut).toContain('>Code<');
+    expect(mermaidOut).toContain('>Copy<');
+    expect(mermaidOut).not.toContain('>Wrap<');
+    expect(mermaidOut).not.toContain('>Unwrap<');
     expect(mermaidOut).toContain('md-code-preview-loading');
 
     const tsOut = renderInLocale(
@@ -226,6 +229,68 @@ describe('FencedCodeBlock inline preview toggle & streaming guard', () => {
     expect(tsOut).not.toContain('>Code<');
     expect(tsOut).not.toContain('>Preview<');
     expect(tsOut).not.toContain('md-code-preview');
+  });
+
+  it('hides Expand and Wrap controls in preview mode and shows them in source mode for long blocks', () => {
+    const longMermaidBody = ['graph TD', ...Array.from({ length: 40 }, (_, i) => `  N${i} --> N${i + 1}`)].join('\n');
+    const mermaidPreviewOut = renderInLocale(
+      'en',
+      createElement(MarkdownView, { content: `\`\`\`mermaid\n${longMermaidBody}\n\`\`\``, isStreaming: false }),
+    );
+    expect(mermaidPreviewOut).toContain('>Code<');
+    expect(mermaidPreviewOut).toContain('>Copy<');
+    expect(mermaidPreviewOut).not.toContain('>Expand<');
+    expect(mermaidPreviewOut).not.toContain('>Wrap<');
+    expect(mermaidPreviewOut).not.toContain('>Unwrap<');
+
+    const longHtmlBody = Array.from({ length: 40 }, (_, i) => `<p>Row ${i}</p>`).join('\n');
+    const htmlSourceOut = renderInLocale(
+      'en',
+      createElement(MarkdownView, { content: `\`\`\`html\n${longHtmlBody}\n\`\`\``, isStreaming: false }),
+    );
+    expect(htmlSourceOut).toContain('>Preview<');
+    expect(htmlSourceOut).toContain('>Expand<');
+    expect(htmlSourceOut).toContain('>Wrap<');
+    expect(htmlSourceOut).toContain('>Copy<');
+  });
+
+  it('prioritizes raw source with find marks across keyword changes and restores preview when find clears', () => {
+    const longMermaid = [
+      '```mermaid',
+      'graph TD',
+      '  AlphaNode --> BetaNode',
+      ...Array.from({ length: 38 }, (_, i) => `  Step${i} --> Step${i + 1}`),
+      '```',
+    ].join('\n');
+
+    const hitAlpha = renderInLocale(
+      'en',
+      createElement(MarkdownView, { content: longMermaid, isStreaming: false, findQuery: 'AlphaNode' }),
+    );
+    expect(hitAlpha).toContain('<mark class="chat-find-mark">AlphaNode</mark>');
+    expect(hitAlpha).not.toContain('md-code-preview');
+    expect(hitAlpha).not.toContain('>Preview<');
+    expect(hitAlpha).not.toContain('>Code<');
+    expect(hitAlpha).toContain('>Expand<');
+    expect(hitAlpha).toContain('>Wrap<');
+    expect(hitAlpha).toContain('>Copy<');
+
+    const hitBeta = renderInLocale(
+      'en',
+      createElement(MarkdownView, { content: longMermaid, isStreaming: false, findQuery: 'BetaNode' }),
+    );
+    expect(hitBeta).toContain('<mark class="chat-find-mark">BetaNode</mark>');
+    expect(hitBeta).not.toContain('md-code-preview');
+    expect(hitBeta).not.toContain('>Preview<');
+
+    const missOrCleared = renderInLocale(
+      'en',
+      createElement(MarkdownView, { content: longMermaid, isStreaming: false, findQuery: 'NonExistent' }),
+    );
+    expect(missOrCleared).toContain('md-code-preview-loading');
+    expect(missOrCleared).toContain('>Code<');
+    expect(missOrCleared).not.toContain('>Expand<');
+    expect(missOrCleared).not.toContain('>Wrap<');
   });
 });
 
