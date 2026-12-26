@@ -38,13 +38,20 @@ export function resolveWebViewAlertOwnership(params: {
   notifications: Pick<OsmatNotificationPrefs, 'fcmEnabled' | 'agentHubFcmEnabled'>;
   hasAndroidBridge: boolean;
   hasNativeTaskAlerts?: boolean;
+  hasSyncRemoteWork?: boolean;
 }): WebViewAlertOwnership {
-  const { connectionMode, notifications, hasAndroidBridge, hasNativeTaskAlerts = hasAndroidBridge } = params;
+  const {
+    connectionMode,
+    notifications,
+    hasAndroidBridge,
+    hasNativeTaskAlerts = hasAndroidBridge,
+    hasSyncRemoteWork = false,
+  } = params;
   const standaloneNative = connectionMode === 'android-standalone' && hasNativeTaskAlerts;
   const serverHubFcm = connectionMode === 'server-hub' && hasAndroidBridge && notifications.fcmEnabled !== false;
   return {
     localAlreadyHandled: standaloneNative || serverHubFcm,
-    agentHubRemoteAlreadyHandled: hasAndroidBridge && Boolean(notifications.agentHubFcmEnabled),
+    agentHubRemoteAlreadyHandled: hasSyncRemoteWork || (hasAndroidBridge && Boolean(notifications.agentHubFcmEnabled)),
   };
 }
 
@@ -139,13 +146,18 @@ export function syncAndroidWork(
     const actionableApproval = matchingApprovals.find(item => item.decision?.status !== 'pending');
     const matchingQuestions = agentHub.allPendingQuestions?.filter(item => item.runnerId === runnerId && item.hubSessionId === hubSessionId &&
       item.hostGeneration && item.hostGeneration === session.hostGeneration && item.turnId && item.turnId === session.currentTurnId) ?? [];
-    if (!selected && !previous && !hasPendingApproval && !showAll) continue;
+    const hasPendingQuestion = matchingQuestions.length > 0;
+    if (!selected && !previous && !hasPendingApproval && !hasPendingQuestion && !showAll) continue;
     const approval = actionableApproval ? {
       id: actionableApproval.approvalId, turnId: actionableApproval.turnId, generation: actionableApproval.hostGeneration,
       tool: actionableApproval.toolName, reason: actionableApproval.description, target: actionableApproval.commandPreview || actionableApproval.path,
       risk: actionableApproval.riskLevel, canApprove: actionableApproval.canApprove !== false, canDecline: actionableApproval.canDecline !== false,
     } : undefined;
-    const state = hasPendingApproval && session.online ? 'waiting' : remoteWorkState(session);
+    const state = hasPendingApproval && session.online
+      ? 'waiting'
+      : hasPendingQuestion && session.online
+        ? 'waiting_input'
+        : remoteWorkState(session);
     const questionId = state === 'waiting_input' && matchingQuestions.length === 1 ? (matchingQuestions[0]?.questionId ?? '') : '';
     const live = state === 'running' || state === 'waiting' || state === 'waiting_input';
     const desktopSessionId = (live ? session.desktopSessionId : previous?.desktopSessionId) ?? '';
@@ -168,7 +180,7 @@ export function syncAndroidWork(
     const keepProgress = previous && !start && showTools && activityAtMs <= previous.activityAtMs;
     const progress = selected && live ? currentProgress(agentHub, turnId, showTools, isEn)
       : keepProgress ? previous.progress : {};
-    const notifyOnFinish = selected || hasPendingApproval || (!start && previous?.notifyOnFinish === true);
+    const notifyOnFinish = selected || hasPendingApproval || hasPendingQuestion || (!start && previous?.notifyOnFinish === true);
     const retry = selected ? agentHub.activeRetry : peekRemoteSession(session)?.retries?.get(turnId);
     const sessionInfo = { runnerId, hubSessionId, desktopSessionId, turnId, startedAtMs, state, title, deviceName, agent,
       activityAtMs, approval, ...(questionId ? { questionId } : {}), notifyOnFinish, reconnecting: retry?.sinceMs !== undefined, pausedMs: retry?.pausedMs ?? 0 };
@@ -198,6 +210,7 @@ export function useAppNotifications(params: {
   const bridge = androidWorkBridge();
   const hasAndroidBridge = Boolean(bridge?.postAlertNotification || bridge?.setTaskAlerts);
   const hasNativeTaskAlerts = Boolean(bridge?.setTaskAlerts);
+  const hasSyncRemoteWork = Boolean(bridge?.syncRemoteWork);
   const { localAlreadyHandled, agentHubRemoteAlreadyHandled } = useMemo(
     () =>
       resolveWebViewAlertOwnership({
@@ -205,8 +218,9 @@ export function useAppNotifications(params: {
         notifications,
         hasAndroidBridge,
         hasNativeTaskAlerts,
+        hasSyncRemoteWork,
       }),
-    [store.connectionMode, notifications.fcmEnabled, notifications.agentHubFcmEnabled, hasAndroidBridge, hasNativeTaskAlerts],
+    [store.connectionMode, notifications.fcmEnabled, notifications.agentHubFcmEnabled, hasAndroidBridge, hasNativeTaskAlerts, hasSyncRemoteWork],
   );
   const localNotifPrefs = useMemo(
     () => resolveLocalNotificationPrefs(store.connectionMode, notifications),
@@ -284,17 +298,28 @@ export function useAppNotifications(params: {
 
   // Global AgentHub Remote Question OS Notifications
   const seenRemoteQuestionsRef = useRef<Set<string>>(new Set());
+  const agentHubFcmHandled = hasAndroidBridge && Boolean(notifications.agentHubFcmEnabled);
   useEffect(() => {
     const activeIds = new Set(agentHub.allPendingQuestions.map((q) => questionKey(q.runnerId, q)));
     for (const id of Array.from(seenRemoteQuestionsRef.current)) {
       if (!activeIds.has(id)) seenRemoteQuestionsRef.current.delete(id);
     }
     if (!notifications.notifyApprovals) return;
+    const scopeCounts = new Map<string, number>();
+    const questionScope = (q: AgentHubGlobalStore['allPendingQuestions'][number]) =>
+      `${q.runnerId}::${q.hubSessionId}::${q.hostGeneration ?? ''}::${q.turnId ?? ''}`;
+    for (const q of agentHub.allPendingQuestions) {
+      const scope = questionScope(q);
+      scopeCounts.set(scope, (scopeCounts.get(scope) ?? 0) + 1);
+    }
     for (const q of agentHub.allPendingQuestions) {
       const key = questionKey(q.runnerId, q);
       if (seenRemoteQuestionsRef.current.has(key)) continue;
       seenRemoteQuestionsRef.current.add(key);
       triggerTactileFeedback('warning');
+      const multiQuestionTurn = (scopeCounts.get(questionScope(q)) ?? 0) > 1;
+      const questionAlreadyHandled =
+        agentHubFcmHandled || (agentHubRemoteAlreadyHandled && !multiQuestionTurn && Boolean(q.questionId?.trim()));
       void dispatchOsmatNotification(
         locale === 'en'
           ? `Question · ${q.header || q.sessionTitle || 'Workstation'}`
@@ -303,7 +328,7 @@ export function useAppNotifications(params: {
         notifications.agentHubFcmEnabled ? { ...notifications, fcmEnabled: false } : notifications,
         false,
         () => onOpenRemoteSession(q.runnerId, q.hubSessionId),
-        agentHubRemoteAlreadyHandled,
+        questionAlreadyHandled,
         {
           type: 'approval',
           sessionId: `ah:${q.runnerId}::${q.hubSessionId}`,
@@ -313,7 +338,7 @@ export function useAppNotifications(params: {
         },
       );
     }
-  }, [agentHub.allPendingQuestions, onOpenRemoteSession, locale, notifications, agentHubRemoteAlreadyHandled]);
+  }, [agentHub.allPendingQuestions, onOpenRemoteSession, locale, notifications, agentHubFcmHandled, agentHubRemoteAlreadyHandled]);
 
   // Reply Completion Notification
   const prevRunRef = useRef<{ runId: string; sessionId: string } | null>(null);

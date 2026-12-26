@@ -6,11 +6,11 @@ import type {
   WireToolCall,
   WireToolSchema,
 } from '@osmat/protocol';
+import { evaluateToolApprovalRequirement } from './agent-loop-approval.js';
 import {
   resolveEffectiveLeafId,
   validateToolCallArguments,
 } from './agent-loop-helpers.js';
-import { evaluateToolApprovalRequirement } from './tool-approval-policy.js';
 import { buildHarnessToolSchemas } from './agent-tools.js';
 import { buildPiSystemDelta, sessionBranch } from './pi-sovereign.js';
 import { buildToolSearchSchema } from './production-tool-schemas.js';
@@ -198,6 +198,7 @@ export async function enforcePreToolApprovalGate(params: {
   options: LiveAgentLoopOptions;
   permissionPolicy: PermissionPolicy;
   sessionAllowedTools: Set<string>;
+  extraToolAliases?: ReadonlyMap<string, string>;
   signal?: AbortSignal;
   appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
   emitToolExchange: (call: WireToolCall, status: 'completed' | 'blocked' | 'failed', content: string, isError: boolean) => void;
@@ -209,6 +210,7 @@ export async function enforcePreToolApprovalGate(params: {
     policy: params.permissionPolicy,
     autoApprove: params.options.autoApprove,
     sessionAllowedTools: params.sessionAllowedTools,
+    extraToolAliases: params.extraToolAliases,
   });
   if (!approvalReq) return 'proceed';
   const decisionRes = await params.options.awaitToolApproval({
@@ -250,6 +252,7 @@ export async function gateAndActivateToolCall(params: {
   options: LiveAgentLoopOptions;
   permissionPolicy: PermissionPolicy;
   sessionAllowedTools: Set<string>;
+  extraToolAliases?: ReadonlyMap<string, string>;
   signal?: AbortSignal;
   appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
   emitToolExchange: (call: WireToolCall, status: 'completed' | 'blocked' | 'failed', content: string, isError: boolean) => void;
@@ -258,7 +261,7 @@ export async function gateAndActivateToolCall(params: {
   const {
     call, toolSchemaMap, deferredToolPool, activeTools, nextSections,
     hasCatchAllExtraExecutor, readonlySubagent, options, permissionPolicy,
-    sessionAllowedTools, signal, appendEntry, emitToolExchange, emitToolEnd,
+    sessionAllowedTools, extraToolAliases, signal, appendEntry, emitToolExchange, emitToolEnd,
   } = params;
 
   const resolvedToolSchema = resolveToolSchemaForCall(call.name, toolSchemaMap, deferredToolPool);
@@ -284,7 +287,7 @@ export async function gateAndActivateToolCall(params: {
   }
 
   const approvalOutcome = await enforcePreToolApprovalGate({
-    call, options, permissionPolicy, sessionAllowedTools, signal, appendEntry,
+    call, options, permissionPolicy, sessionAllowedTools, extraToolAliases, signal, appendEntry,
     emitToolExchange,
     emitToolEnd: (c, st, isErr, msg) => emitToolEnd(c, st, isErr, msg),
   });

@@ -144,6 +144,8 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   const [savingEdit, setSavingEdit] = useState<boolean>(false);
   const [deletingSkill, setDeletingSkill] = useState<boolean>(false);
   const [editError, setEditError] = useState<string>('');
+  const [revokingAllowedTools, setRevokingAllowedTools] = useState<boolean>(false);
+  const revokingAllowedToolsRef = useRef<boolean>(false);
   const isAndroidStandalone = store.connectionMode === 'android-standalone';
   const showMobileOnly = isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
   const hasAdbDevices = (store.hostCapabilities.adbDevicesCount ?? 0) > 0;
@@ -164,6 +166,36 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   useEffect(() => {
     if (activeTab === 'tools') void store.refreshCompiledPrompt(true);
   }, [activeTab, store.refreshCompiledPrompt]);
+
+  const handleRevokeAllowedTools = async (targetTool?: string) => {
+    const sid = store.activeSession?.sessionId;
+    if (!sid || revokingAllowedToolsRef.current) return;
+    const nextAllowed = targetTool
+      ? (store.activeSession?.allowedTools ?? []).filter((item) => item !== targetTool)
+      : [];
+    revokingAllowedToolsRef.current = true;
+    setRevokingAllowedTools(true);
+    try {
+      const updated = await updateProductSession(sid, { allowedTools: nextAllowed }).catch(() => null);
+      if (!updated) {
+        store.pushToast(
+          targetTool
+            ? (isEn ? `Failed to revoke session approval for ${targetTool}. Please retry.` : `撤销 ${targetTool} 免确认失败，请重试`)
+            : (isEn ? 'Failed to clear session pre-approved tools. Please retry.' : '重置本会话工具免确认白名单失败，请重试'),
+        );
+        return;
+      }
+      store.pushToast(
+        targetTool
+          ? (isEn ? `Revoked session approval for ${targetTool}` : `已撤销 ${targetTool} 的本会话免确认`)
+          : (isEn ? 'Cleared session pre-approved tools' : '已重置本会话工具免确认白名单'),
+      );
+      void store.refreshBootstrap();
+    } finally {
+      revokingAllowedToolsRef.current = false;
+      setRevokingAllowedTools(false);
+    }
+  };
 
   const handleCreateSkill = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -679,20 +711,10 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                             <button
                               type="button"
                               className="session-allowed-tool-remove"
+                              disabled={revokingAllowedTools}
                               aria-label={isEn ? `Revoke ${toolName}` : `撤销 ${toolName} 免确认`}
                               title={isEn ? `Revoke ${toolName}` : `撤销 ${toolName} 免确认`}
-                              onClick={() => {
-                                const sid = store.activeSession?.sessionId;
-                                const current = store.activeSession?.allowedTools ?? [];
-                                if (!sid) return;
-                                const nextAllowed = current.filter((item) => item !== toolName);
-                                void updateProductSession(sid, { allowedTools: nextAllowed }).then(() => {
-                                  store.pushToast(
-                                    isEn ? `Revoked session approval for ${toolName}` : `已撤销 ${toolName} 的本会话免确认`,
-                                  );
-                                  void store.refreshBootstrap();
-                                });
-                              }}
+                              onClick={() => { void handleRevokeAllowedTools(toolName); }}
                             >
                               <IconClose size={11} />
                             </button>
@@ -703,16 +725,15 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                     <button
                       type="button"
                       className="btn btn-compact btn-subtle"
-                      onClick={() => {
-                        const sid = store.activeSession?.sessionId;
-                        if (!sid) return;
-                        void updateProductSession(sid, { allowedTools: [] }).then(() => {
-                          store.pushToast(isEn ? 'Cleared session pre-approved tools' : '已重置本会话工具免确认白名单');
-                          void store.refreshBootstrap();
-                        });
-                      }}
+                      disabled={revokingAllowedTools}
+                      aria-busy={revokingAllowedTools || undefined}
+                      onClick={() => { void handleRevokeAllowedTools(); }}
                     >
-                      <span>{isEn ? 'Revoke All' : '重置免确认'}</span>
+                      <span>
+                        {revokingAllowedTools
+                          ? (isEn ? 'Revoking...' : '重置中...')
+                          : (isEn ? 'Revoke All' : '重置免确认')}
+                      </span>
                     </button>
                   </div>
                 ) : null}

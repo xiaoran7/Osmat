@@ -47,6 +47,7 @@ import {
   useDesktopLocalHubWakeup, useProductLayoutState, useProductStoreAux, useProductToasts,
 } from './useProductStoreAux';
 import { useBackgroundApprovalRefresh, useNativeApprovalState } from './nativeApprovalStore';
+import { applyConfirmedSessionPatch, createSessionPatchSequence, type SessionPatchSequence } from './sessionPatchMerge';
 
 export { resolveActiveQueuedPrompt };
 
@@ -164,6 +165,7 @@ export function useProductStore(options?: {
   const selectSessionSeqRef = useRef<number>(0);
   const gatewayScopeSeqRef = useRef<number>(0);
   const bootstrapSeqRef = useRef<number>(0);
+  const sessionPatchSeqRef = useRef<SessionPatchSequence>(createSessionPatchSequence());
   const settingsRef = useRef<ProductSettingsState>(DEFAULT_PRODUCT_SETTINGS);
   const workspaceExplicitlyClearedRef = useRef<boolean>(false);
   const sendPromptRef = useRef<
@@ -241,7 +243,7 @@ export function useProductStore(options?: {
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
   } = useProductStoreAux({
     connectionMode, bootstrapSeq, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
-    setSessions, activeSessionIdRef, gatewayScopeSeqRef, setCompiledPrompt: setCompiledPromptProxy, refreshCompiledPromptRef, setHostCapabilities, addQuote, pushToast,
+    setSessions, activeSessionIdRef, gatewayScopeSeqRef, sessionPatchSeqRef, setCompiledPrompt: setCompiledPromptProxy, refreshCompiledPromptRef, setHostCapabilities, addQuote, pushToast,
   });
   const agents = rawAgents.length > 0 ? rawAgents : DEFAULT_BUILTIN_AGENTS;
   const commandsRef = useRef(commands);
@@ -280,11 +282,20 @@ export function useProductStore(options?: {
   }, []);
 
   const applyRestoredSessionConfig = useCallback((s: PersistentChatSession, trackClearedWorkspace = false) => {
+    const nextModelId = (s.modelId || trackClearedWorkspace) ? s.modelId : composerRef.current.modelId;
+    const nextEffort = resolveSelectedModelEffort(
+      composerRef.current.models,
+      nextModelId,
+      s.effort ?? '',
+      { preserveOnEmptyCatalog: true },
+    );
+    const nextAgentId = s.agentId || 'osmat';
+    Object.assign(composerRef.current, { agentId: nextAgentId, modelId: nextModelId, effort: nextEffort });
     if (s.modelId || trackClearedWorkspace) setSelectedModelIdState(s.modelId);
-    setEffortLevelState(s.effort ?? '');
+    setEffortLevelState(nextEffort);
     setHarnessModeState(s.harnessMode);
     setExecutionPlaneState(s.executionPlane);
-    setSelectedAgentIdState(s.agentId || 'osmat');
+    setSelectedAgentIdState(nextAgentId);
     setStrengthProfileState(s.strengthProfile ?? 'auto');
     if (s.workspacePath) {
       if (trackClearedWorkspace) workspaceExplicitlyClearedRef.current = false;
@@ -313,7 +324,7 @@ export function useProductStore(options?: {
     connectionModeRef.current = boot.connectionMode;
     setConnectionMode(boot.connectionMode); setConnectionLabel(boot.connectionLabel);
     setSessionsUnavailable(Boolean(boot.sessionsUnavailable));
-    if (!boot.sessionsUnavailable) setSessions((prev) => mergeBootstrapSessionsPreservingEntries(prev, boot.sessions, deletedSessionIdsRef.current));
+    if (!boot.sessionsUnavailable) setSessions((prev) => mergeBootstrapSessionsPreservingEntries(prev, boot.sessions, { deletedSessionIds: deletedSessionIdsRef.current }));
     setMemory(boot.memory);
     if (skillsSyncSeqRef.current === startSkillsSeq || boot.connectionMode !== startConnectionMode) {
       setSkills(reconcileSkills(boot.skills));
@@ -321,10 +332,22 @@ export function useProductStore(options?: {
     setBootstrapSeq((n) => n + 1);
     setCheckpoints(boot.checkpoints); setSettings(boot.settings); setHostCapabilities(boot.hostCapabilities);
     setOsmatHome(boot.osmatHome ?? null);
-    composerRef.current.models = boot.models;
-    setModels(boot.models); setMagpieConnected(boot.magpieConnected); setAndroidStatus(boot.androidStatus);
+    const isTransientTimeout = boot.models.length === 0 && boot.discoveryErrorCode === 'UPSTREAM_TIMEOUT';
+    const keepPriorCatalog = isTransientTimeout
+      && composerRef.current.models.length > 0
+      && boot.settings.upstreamBaseUrl === settingsRef.current.upstreamBaseUrl;
+    const effectiveModels = keepPriorCatalog ? composerRef.current.models : boot.models;
+    composerRef.current.models = effectiveModels;
+    setModels(effectiveModels);
+    if (!keepPriorCatalog) setMagpieConnected(boot.magpieConnected);
+    setAndroidStatus(boot.androidStatus);
     setAgents(boot.agents); setWorkspaces(boot.workspaces);
-    const defaults = localComposerDefaults(boot);
+    const defaults = localComposerDefaults(
+      { ...boot, models: effectiveModels },
+      undefined,
+      undefined,
+      { preserveOnEmptyCatalog: isTransientTimeout },
+    );
     const defaultWs = defaults.workspacePath;
     if (defaultWs) setTerminalCwd(defaultWs);
     const firstBootstrap = !bootstrappedOnceRef.current;
@@ -338,8 +361,9 @@ export function useProductStore(options?: {
       if (boot.hostCapabilities.platform === 'android') setTerminalEngine('builtin-shell');
     } else {
       applyBootstrapModelReconciliation({
-        models: boot.models,
+        models: effectiveModels,
         fallbackModelId: defaults.modelId,
+        preserveOnEmptyCatalog: isTransientTimeout,
         composerRef,
         activeSessionId: activeSessionIdRef.current,
         lastUsageBySession,
@@ -471,8 +495,15 @@ export function useProductStore(options?: {
   const syncActiveSessionConfig = useCallback((patch: Partial<Pick<PersistentChatSession, 'modelId' | 'effort' | 'agentId' | 'strengthProfile' | 'harnessMode' | 'executionPlane'>>) => {
     const sid = activeSessionIdRef.current;
     if (!sid) return;
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
+    const token = sessionPatchSeqRef.current.next(sid);
     setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, ...patch } : s)));
-    void updateProductSession(sid, patch);
+    void updateProductSession(sid, patch)
+      .then((updated) => {
+        if (!updated || !scopeGuard.isCurrent() || !sessionPatchSeqRef.current.isCurrent(sid, token)) return;
+        setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated));
+      })
+      .catch(() => {});
   }, []);
 
   const setEffortLevel = useCallback((effort: ProductEffortLevel) => {

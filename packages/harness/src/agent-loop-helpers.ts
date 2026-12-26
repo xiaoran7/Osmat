@@ -1,19 +1,25 @@
 import {
   resolveBranchTodos,
   type ExtendedHostToolHandlers,
-  type HarnessDecision,
   type LiveAgentLoopOptions,
   type LiveAgentLoopResult,
-  type PermissionPolicy,
   type SessionTreeEntry,
   type TodoChecklistItem,
-  type ToolApprovalRequest,
   type WireConversationMessage,
   type WireProtocol,
   type WireToolCall,
   type WireToolSchema,
 } from '@osmat/protocol';
 import { ESTIMATED_TOKENS_PER_IMAGE, estimateEntryTokens, projectSessionBranch } from './pi-sovereign.js';
+
+export {
+  CATASTROPHIC_SHELL_RE,
+  HIGH_RISK_SHELL_RE,
+  classifyToolApprovalCategory,
+  evaluateToolApprovalRequirement,
+  resolveCanonicalToolName,
+  resolvePermissionPolicy,
+} from './agent-loop-approval.js';
 
 /**
  * Pure isomorphic helper routines for `runAdaptiveAgentLoop`:
@@ -28,15 +34,6 @@ const FOLD_CHAR_THRESHOLD = 240;
 
 const CONTEXT_OVERFLOW_RE =
   /(?:context_length_exceeded|prompt is too long|maximum context length|too many tokens|exceeds.*context window|input.*too long|request_too_large|max_tokens.*exceeded)/i;
-
-export {
-  CATASTROPHIC_SHELL_RE,
-  HIGH_RISK_SHELL_RE,
-  STRICT_APPROVAL_TOOLS,
-  classifyToolApprovalCategory,
-  evaluateToolApprovalRequirement,
-  resolvePermissionPolicy,
-} from './tool-approval-policy.js';
 
 export interface CompressionCommitOutcome {
   committed: boolean;

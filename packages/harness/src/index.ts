@@ -164,11 +164,11 @@ export {
 export {
   CATASTROPHIC_SHELL_RE,
   HIGH_RISK_SHELL_RE,
-  STRICT_APPROVAL_TOOLS,
   classifyToolApprovalCategory,
   evaluateToolApprovalRequirement,
+  resolveCanonicalToolName,
   resolvePermissionPolicy,
-} from './tool-approval-policy.js';
+} from './agent-loop-approval.js';
 
 export {
   findFirstKeptEntryId,

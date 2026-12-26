@@ -317,13 +317,14 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
       runnerId: session.runnerId,
       hubSessionId: session.hubSessionId,
     },
+    targetDraftScope: DraftScopeIdentity | undefined = draftScope,
   ) => {
     const isSameActiveScope = mountedRef.current && activeScopeKeyRef.current === targetScopeKey;
     if (!isSameActiveScope) {
       if (text) {
         const persisted = readSessionDraft(targetScopeKey);
         writeSessionDraft(targetScopeKey, persisted ? `${persisted}\n${text}` : text);
-        markSharedDraftDirty(targetSession, draftScope);
+        markSharedDraftDirty(targetSession, targetDraftScope, syncDrafts);
       }
       if (attachments?.length) {
         agentHub.queue.setAttachments(files => [...files, ...attachments], targetSession);
@@ -339,7 +340,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     if (attachments?.length) {
       agentHub.queue.setAttachments(files => [...files, ...attachments]);
     }
-  }, [agentHub.queue, draftScope, session.hubSessionId, session.runnerId, sessionScopeKey]);
+  }, [agentHub.queue, draftScope, session.hubSessionId, session.runnerId, sessionScopeKey, syncDrafts]);
   const handleFlushQueuedNow = useCallback(() => {
     if (bufferedPayload && canSteer && session.currentTurnId) void agentHub.queue.steer(bufferedPayload.id, session.currentTurnId);
   }, [agentHub.queue, bufferedPayload, canSteer, session.currentTurnId]);
@@ -348,9 +349,10 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     const target = bufferedPayload;
     const capturedScopeKey = sessionScopeKey;
     const capturedTarget = { runnerId: session.runnerId, hubSessionId: session.hubSessionId };
+    const capturedDraftScope = draftScope;
     if (!await agentHub.queue.remove(target.id)) return;
-    appendQueuedToDraft(target.command.text, target.command.attachments, capturedScopeKey, capturedTarget);
-  }, [agentHub.queue, appendQueuedToDraft, bufferedPayload, session.hubSessionId, session.runnerId, sessionScopeKey]);
+    appendQueuedToDraft(target.command.text, target.command.attachments, capturedScopeKey, capturedTarget, capturedDraftScope);
+  }, [agentHub.queue, appendQueuedToDraft, bufferedPayload, draftScope, session.hubSessionId, session.runnerId, sessionScopeKey]);
   const handleRetryQueued = useCallback(async () => {
     if (!bufferedPayload || bufferedPayload.state !== 'failed' || retryingQueuedRef.current) return;
     const target = bufferedPayload;
@@ -387,12 +389,13 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     }
     const capturedScopeKey = sessionScopeKey;
     const capturedTarget = { runnerId: session.runnerId, hubSessionId: session.hubSessionId };
+    const capturedDraftScope = draftScope;
     retryingQueuedRef.current = true;
     try {
       const removed = await agentHub.queue.remove(target.id);
       if (!removed) return;
       if (!mountedRef.current || activeScopeKeyRef.current !== capturedScopeKey) {
-        appendQueuedToDraft(target.command.text, target.command.attachments, capturedScopeKey, capturedTarget);
+        appendQueuedToDraft(target.command.text, target.command.attachments, capturedScopeKey, capturedTarget, capturedDraftScope);
         return;
       }
       let accepted = false;
@@ -408,7 +411,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
         if (stillSameScope) triggerTactileFeedback('confirm');
         return;
       }
-      appendQueuedToDraft(target.command.text, target.command.attachments, capturedScopeKey, capturedTarget);
+      appendQueuedToDraft(target.command.text, target.command.attachments, capturedScopeKey, capturedTarget, capturedDraftScope);
       if (stillSameScope) {
         agentHub.pushToast?.(
           isEn
@@ -419,7 +422,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     } finally {
       retryingQueuedRef.current = false;
     }
-  }, [agentHub, appendQueuedToDraft, bufferedPayload, canEnqueuePrompt, canRetryQueueHeadNow, canSendGoalNow, canSteer, controlPending, desktopOccupied, fifoRetryBlockedReason, isEn, onDispatchPayload, queued.length, selectedIndex, session.hubSessionId, session.runnerId, sessionScopeKey, writeBlockedReason]);
+  }, [agentHub, appendQueuedToDraft, bufferedPayload, canEnqueuePrompt, canRetryQueueHeadNow, canSendGoalNow, canSteer, controlPending, desktopOccupied, draftScope, fifoRetryBlockedReason, isEn, onDispatchPayload, queued.length, selectedIndex, session.hubSessionId, session.runnerId, sessionScopeKey, writeBlockedReason]);
   const handleCancelQueued = useCallback(
     () => { if (bufferedPayload) void agentHub.queue.remove(bufferedPayload.id); },
     [agentHub.queue, bufferedPayload],

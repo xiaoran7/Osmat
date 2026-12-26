@@ -16,11 +16,11 @@ import type {
 } from '@osmat/protocol';
 import { accumulateUsage } from './agent-context.js';
 import type { PrefetchedSubagentMap } from './agent-loop-subagents.js';
+import { evaluateToolApprovalRequirement } from './agent-loop-approval.js';
 import {
   resolveEffectiveLeafId,
   validateToolCallArguments,
 } from './agent-loop-helpers.js';
-import { evaluateToolApprovalRequirement } from './tool-approval-policy.js';
 import { resolveToolSchemaForCall } from './agent-loop-tool-surface.js';
 import { dispatchWorkspaceOrCodemodeTool, stableJson } from './agent-tools.js';
 import { verifyClaimReceipt } from './omo-guards.js';

@@ -21,9 +21,9 @@ import {
 } from '../src/index.js';
 
 /**
- * Unit and behavioral tests for isomorphic `tool-approval-policy.ts`:
- * - Tool-to-category classification across all five auto-approve categories
- * - Strict/auto gating when categories are toggled on or off
+ * Unit and behavioral tests for isomorphic `agent-loop-approval.ts` auto-approve matrix:
+ * - Tool-to-category classification across all five auto-approve categories (including canonical alias resolution)
+ * - Fail-closed strict mode gating even when all autoApprove categories are enabled
  * - Non-bypassable `CATASTROPHIC_SHELL_RE` and high-risk shell protection
  * - End-to-end `runAdaptiveAgentLoop` gating (including concurrent read-only prefetch)
  * Author: Tanner
@@ -114,16 +114,21 @@ describe('@osmat/harness — tool approval policy & auto-approve matrix', () => 
     }
   });
 
-  it('unconditionally enforces STRICT_APPROVAL_TOOLS in strict mode even when all autoApprove categories are enabled', () => {
+  it('enforces fail-closed strict mode even when all autoApprove categories are enabled', () => {
     const strictCalls: WireToolCall[] = [
       makeCall('write_file', { path: 'out.txt', content: 'hi' }),
       makeCall('edit_file', { path: 'out.txt' }),
       makeCall('delete_file', { path: 'out.txt' }),
       makeCall('exec_shell', { command: 'npm test' }),
+      makeCall('extra__exec_shell', { command: 'echo ok' }),
       makeCall('bg_process', { action: 'start', command: 'vite' }),
       makeCall('termux_exec', { command: 'ls' }),
       makeCall('codemode', { code: '1+1' }),
       makeCall('desktop_act', { action: 'click', hwnd: 1 }),
+      makeCall('pc_control', { runnerId: 'r1', action: 'dispatch_session', prompt: 'build' }),
+      makeCall('magpie_mcp', { server: 'github', action: 'call_tool', tool: 'create_issue' }),
+      makeCall('phone_screen_act', { actions: [{ type: 'tap', x: 1, y: 2 }] }),
+      makeCall('custom_unknown_extra_tool', { foo: 'bar' }),
     ];
 
     for (const call of strictCalls) {
@@ -137,6 +142,9 @@ describe('@osmat/harness — tool approval policy & auto-approve matrix', () => 
         `strict ${call.name}`,
       ).toMatchObject({ code: 'STRICT_MODE_APPROVAL' });
     }
+
+    expect(classifyToolApprovalCategory(makeCall('extra__read_file', { path: 'a.ts' }))).toBe('readOnlyFiles');
+    expect(classifyToolApprovalCategory(makeCall('extra__exec_shell__2', { command: 'npm test' }))).toBe('safeShellCommands');
 
     expect(
       evaluateToolApprovalRequirement({
