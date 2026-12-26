@@ -212,6 +212,7 @@ class SecureConfigStore private constructor(
         val strengthProfile: String = "",
         val todos: List<StoredTodoItem> = emptyList(),
         val effort: String = "",
+        val allowedTools: List<String> = emptyList(),
     ) {
         fun toJson(includeEntries: Boolean = true): JsonObject = SessionStoreSupport.sessionRecordToJson(this, includeEntries)
     }
@@ -497,14 +498,36 @@ class SecureConfigStore private constructor(
         titleHint: String? = null,
         activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
         expectedEpoch: Long? = null,
+        allowedTools: List<String>? = null,
     ): SessionAppendResult = synchronized(sessionIoLock) {
         if (expectedEpoch != null && !sessionEpochs.matches(sessionId, expectedEpoch)) {
             return@synchronized SessionAppendResult.Fenced(expectedEpoch, sessionEpochs.current(sessionId))
         }
         val previous = ensureSessionsLoaded()
-        val (updated, all) = SessionStoreSupport.appendStructuredMessagesToList(previous, sessionId, modelId, newMessages, todos, titleHint, activeAccount)
+        val (updated, all) = SessionStoreSupport.appendStructuredMessagesToList(
+            previous, sessionId, modelId, newMessages, todos, titleHint, activeAccount, allowedTools,
+        )
         commitSessionUpdate(updated, previous, all)
         SessionAppendResult.Appended(updated)
+    }
+
+    internal fun persistSessionAllowedTools(
+        sessionId: String,
+        allowedTools: List<String>,
+        expectedEpoch: Long,
+    ): Boolean = synchronized(sessionIoLock) {
+        if (!sessionEpochs.matches(sessionId, expectedEpoch)) return@synchronized false
+        val previous = ensureSessionsLoaded()
+        val idx = previous.indexOfFirst { it.id == sessionId }
+        if (idx < 0) return@synchronized false
+        val current = previous[idx]
+        val normalized = SessionStoreSupport.normalizeAllowedTools(current.allowedTools + allowedTools)
+        if (normalized == current.allowedTools) return@synchronized true
+        val updated = current.copy(allowedTools = normalized, updatedAt = maxOf(System.currentTimeMillis(), current.updatedAt))
+        val mutable = previous.toMutableList()
+        mutable[idx] = updated
+        commitSessionUpdate(updated, previous, SessionStoreSupport.retainSessions(mutable))
+        true
     }
 
     fun patchSessionMetadata(
@@ -518,6 +541,7 @@ class SecureConfigStore private constructor(
         strengthProfile: String? = null,
         todos: List<StoredTodoItem>? = null,
         effort: String? = null,
+        allowedTools: List<String>? = null,
     ): StoredSessionRecord? = synchronized(sessionIoLock) {
         val previous = ensureSessionsLoaded()
         val (updated, all) = SessionStoreSupport.patchMetadataInList(
@@ -525,6 +549,7 @@ class SecureConfigStore private constructor(
             title = title, pinned = pinned, archived = archived, modelId = modelId,
             harnessMode = harnessMode, executionPlane = executionPlane,
             strengthProfile = strengthProfile, todos = todos, effort = effort,
+            allowedTools = allowedTools,
         ) ?: return@synchronized null
         commitSessionUpdate(updated, previous, all)
         updated
@@ -565,7 +590,8 @@ class SecureConfigStore private constructor(
         val current = existing[idx]
         val sliced = SessionStoreSupport.resolveTruncatedMessages(current, keepCount, beforeEntryId, afterEntryId)
             ?: return@synchronized SessionTruncateResult.NotFound(sessionEpochs.current(sessionId))
-        val updated = current.copy(messages = sliced, updatedAt = maxOf(System.currentTimeMillis(), current.updatedAt))
+        val projectedTodos = SessionMutationFencing.projectTodosForKeptPrefix(current.messages, sliced, current.todos)
+        val updated = current.copy(messages = sliced, todos = projectedTodos, updatedAt = maxOf(System.currentTimeMillis(), current.updatedAt))
         existing[idx] = updated
         val next = SessionStoreSupport.retainSessions(existing)
         commitSessionUpdate(updated, previous, next)

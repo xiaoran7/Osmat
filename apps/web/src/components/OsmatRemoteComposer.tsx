@@ -159,7 +159,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
       composerTextRef.current = next;
       setComposerText(next);
     });
-  }, [draftScopeKey, setComposerText]);
+  }, [draftScopeKey, composerText, setComposerText]);
   useDraftPersistence(draftScopeKey, composerText, composerTextRef);
 
   useEffect(() => {

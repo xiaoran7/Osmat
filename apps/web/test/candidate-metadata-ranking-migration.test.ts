@@ -72,11 +72,33 @@ import {
   setCachedRemoteSessionEvents,
 } from '../src/state/agentHubPreload';
 import {
+  getPendingPreferenceCount,
+  migrateRemoteSessionPreference,
+  normalizePreferenceScopeKey,
+  rememberRemoteSession,
+  resetRemotePreferenceStateForTest,
+  sessionChoice,
+  setRemotePreferenceScope,
+} from '../src/state/remoteSessionPreferences';
+import { composerKey } from '../src/state/composerPreferences';
+import { remoteQueuePath } from '../src/state/useRemotePromptQueue';
+import {
   useAgentHubActions,
   type ActiveRemoteTarget,
   type UseAgentHubActionsParams,
 } from '../src/state/useAgentHubActions';
-import { buildSessionDraftScopeKey, type DraftScopeIdentity } from '../src/state/useSharedDraft';
+import {
+  buildDraftStorageKey,
+  buildSessionDraftScopeKey,
+  createSharedDraftSync,
+  draftAction,
+  markSharedDraftDirty,
+  migrateSharedDraftSyncState,
+  resetDraftEndpointCapabilities,
+  type DraftScopeIdentity,
+  type SharedDraftSnapshot,
+  type SharedDraftStatus,
+} from '../src/state/useSharedDraft';
 import { createIdempotencyGuard, readSessionDraft, writeSessionDraft } from '../src/utils/experienceContinuity';
 
 const CODEX_THREAD_ID = '01234567-1234-4321-9123-123456789abc';
@@ -96,6 +118,8 @@ function installMemoryLocalStorage() {
     localStorage: storage,
     sessionStorage: storage,
     location: { origin: 'https://osmat.local', hostname: 'osmat.local', protocol: 'https:', pathname: '/', port: '' },
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
   });
   vi.stubGlobal('localStorage', storage);
   return store;
@@ -163,6 +187,7 @@ describe('Candidate metadata preservation, sibling ranking, hub migration, and l
     vi.unstubAllGlobals();
     installMemoryLocalStorage();
     clearCachedRemoteSessionEvents();
+    resetRemotePreferenceStateForTest();
   });
 
   it('preserves currentTurnId (null, active string, and omitted fallback) and enables idle Codex takeover in 20/20 runs', () => {
@@ -502,5 +527,259 @@ describe('Candidate metadata preservation, sibling ranking, hub migration, and l
     }));
     await pB;
     expect(renderActions(params).launchingKey).toBeNull();
+  });
+
+  it('migrates clean and dirty shared-draft sync metadata, updates LRU, and avoids false draftAction conflicts', () => {
+    const scope: DraftScopeIdentity = { endpoint: 'https://gw.example.com', account: 'alice' };
+    const fromKey = buildDraftStorageKey(remoteQueuePath({ runnerId: 'pc-1', hubSessionId: 'hub-tmp-clean' }), scope);
+    const toKey = buildDraftStorageKey(remoteQueuePath({ runnerId: 'pc-1', hubSessionId: 'hub-auth-clean' }), scope);
+    window.localStorage.setItem(fromKey, JSON.stringify({ revision: 3, dirty: false }));
+    window.localStorage.setItem('osmat.draft-sync-lru', JSON.stringify([fromKey]));
+
+    expect(migrateRemoteHubIdentityState({
+      runnerId: 'pc-1',
+      fromHubSessionId: 'hub-tmp-clean',
+      toHubSessionId: 'hub-auth-clean',
+      draftScope: scope,
+    })).toBe(true);
+
+    expect(window.localStorage.getItem(fromKey)).toBeNull();
+    const migratedClean = JSON.parse(window.localStorage.getItem(toKey) ?? 'null') as { revision: number; dirty: boolean } | null;
+    expect(migratedClean).toEqual({ revision: 3, dirty: false });
+    expect(JSON.parse(window.localStorage.getItem('osmat.draft-sync-lru') ?? '[]')).toEqual([toKey]);
+    expect(draftAction('stale local text', { text: 'newer remote text', revision: 4 }, migratedClean)).toBe('pull');
+
+    const dirtyFromKey = buildDraftStorageKey(remoteQueuePath({ runnerId: 'pc-1', hubSessionId: 'hub-tmp-dirty' }), scope);
+    const dirtyToKey = buildDraftStorageKey(remoteQueuePath({ runnerId: 'pc-1', hubSessionId: 'hub-auth-dirty' }), scope);
+    window.localStorage.setItem(dirtyFromKey, JSON.stringify({ revision: 3, dirty: true }));
+    window.localStorage.setItem('osmat.draft-sync-lru', JSON.stringify([toKey, dirtyFromKey]));
+
+    expect(migrateRemoteHubIdentityState({
+      runnerId: 'pc-1',
+      fromHubSessionId: 'hub-tmp-dirty',
+      toHubSessionId: 'hub-auth-dirty',
+      draftScope: scope,
+    })).toBe(true);
+
+    expect(window.localStorage.getItem(dirtyFromKey)).toBeNull();
+    const migratedDirty = JSON.parse(window.localStorage.getItem(dirtyToKey) ?? 'null') as { revision: number; dirty: boolean } | null;
+    expect(migratedDirty).toEqual({ revision: 3, dirty: true });
+    expect(JSON.parse(window.localStorage.getItem('osmat.draft-sync-lru') ?? '[]')).toEqual([toKey, dirtyToKey]);
+    expect(draftAction('edited locally', { text: 'remote v3', revision: 3 }, migratedDirty)).toBe('push');
+  });
+
+  it('guards newer destination draft sync revisions while preserving same-revision dirty flag and cleaning up source LRU', () => {
+    const scope: DraftScopeIdentity = { endpoint: 'https://gw.example.com', account: 'alice' };
+    const fromKey = buildDraftStorageKey(remoteQueuePath({ runnerId: 'pc-1', hubSessionId: 'hub-old' }), scope);
+    const toKey = buildDraftStorageKey(remoteQueuePath({ runnerId: 'pc-1', hubSessionId: 'hub-new' }), scope);
+    window.localStorage.setItem(fromKey, JSON.stringify({ revision: 3, dirty: true }));
+    window.localStorage.setItem(toKey, JSON.stringify({ revision: 5, dirty: false }));
+    window.localStorage.setItem('osmat.draft-sync-lru', JSON.stringify([fromKey, toKey]));
+
+    expect(migrateSharedDraftSyncState('pc-1', 'hub-old', 'hub-new', scope)).toBe(true);
+    expect(window.localStorage.getItem(fromKey)).toBeNull();
+    expect(JSON.parse(window.localStorage.getItem(toKey) ?? 'null')).toEqual({ revision: 5, dirty: false });
+    expect(JSON.parse(window.localStorage.getItem('osmat.draft-sync-lru') ?? '[]')).toEqual([toKey]);
+
+    const sameFromKey = buildDraftStorageKey(remoteQueuePath({ runnerId: 'pc-1', hubSessionId: 'hub-same-from' }), scope);
+    const sameToKey = buildDraftStorageKey(remoteQueuePath({ runnerId: 'pc-1', hubSessionId: 'hub-same-to' }), scope);
+    window.localStorage.setItem(sameFromKey, JSON.stringify({ revision: 4, dirty: true }));
+    window.localStorage.setItem(sameToKey, JSON.stringify({ revision: 4, dirty: false }));
+    expect(migrateSharedDraftSyncState('pc-1', 'hub-same-from', 'hub-same-to', scope)).toBe(true);
+    expect(window.localStorage.getItem(sameFromKey)).toBeNull();
+    expect(JSON.parse(window.localStorage.getItem(sameToKey) ?? 'null')).toEqual({ revision: 4, dirty: true });
+  });
+
+  it('migrates remote session preferences and pending patches without leaving stranded entries or clobbering newer destination state', () => {
+    const scope: DraftScopeIdentity = { endpoint: 'https://gw.example.com', account: 'alice' };
+    const scopeKey = normalizePreferenceScopeKey(scope);
+    rememberRemoteSession(
+      'pc-1',
+      'hub-tmp',
+      { model: 'gpt-5', custom: false, effort: 'high', permissionMode: 'bypassPermissions' },
+      undefined,
+      { scope },
+    );
+
+    expect(migrateRemoteHubIdentityState({
+      runnerId: 'pc-1',
+      fromHubSessionId: 'hub-tmp',
+      toHubSessionId: 'hub-auth',
+      draftScope: scope,
+    })).toBe(true);
+
+    expect(sessionChoice({ runnerId: 'pc-1', hubSessionId: 'hub-auth' }, scope)).toEqual({
+      model: 'gpt-5',
+      custom: false,
+      effort: 'high',
+      permissionMode: 'bypassPermissions',
+    });
+    expect(sessionChoice({ runnerId: 'pc-1', hubSessionId: 'hub-tmp' }, scope)).toEqual({});
+    expect(getPendingPreferenceCount(scope)).toBe(1);
+    const pendingRaw = JSON.parse(window.localStorage.getItem(composerKey('pending', scopeKey)) ?? '{}') as {
+      entries?: Record<string, unknown>;
+    };
+    expect(pendingRaw.entries?.['pc-1::hub-tmp']).toBeUndefined();
+    expect(pendingRaw.entries?.['pc-1::hub-auth']).toBeDefined();
+
+    // Newer destination revision and higher pending field token must win on conflict
+    const fromStorageKey = composerKey('session', scopeKey, 'pc-1', 'hub-src-older');
+    const toStorageKey = composerKey('session', scopeKey, 'pc-1', 'hub-dst-newer');
+    window.localStorage.setItem(fromStorageKey, JSON.stringify({ model: 'old-model', effort: 'low', revision: 2 }));
+    window.localStorage.setItem(toStorageKey, JSON.stringify({ model: 'new-model', effort: 'medium', revision: 5 }));
+    rememberRemoteSession(
+      'pc-1',
+      'hub-src-older',
+      { model: 'src-pending', custom: false, effort: 'high', permissionMode: 'auto' },
+      { model: 'src-pending', effort: 'high' },
+      { scope },
+    );
+    rememberRemoteSession(
+      'pc-1',
+      'hub-dst-newer',
+      { model: 'dst-pending', custom: false, effort: 'medium', permissionMode: 'auto' },
+      { model: 'dst-pending' },
+      { scope },
+    );
+    // Restore higher destination revision on session storage after rememberRemoteSession
+    window.localStorage.setItem(fromStorageKey, JSON.stringify({ model: 'old-model', effort: 'low', revision: 2 }));
+    window.localStorage.setItem(toStorageKey, JSON.stringify({ model: 'new-model', effort: 'medium', revision: 5 }));
+
+    expect(migrateRemoteSessionPreference('pc-1', 'hub-src-older', 'hub-dst-newer', scope)).toBe(true);
+    expect(window.localStorage.getItem(fromStorageKey)).toBeNull();
+    expect(JSON.parse(window.localStorage.getItem(toStorageKey) ?? 'null')).toEqual({
+      model: 'new-model',
+      effort: 'medium',
+      revision: 5,
+    });
+    expect(sessionChoice({ runnerId: 'pc-1', hubSessionId: 'hub-dst-newer' }, scope)).toEqual({
+      model: 'dst-pending',
+      effort: 'high',
+      revision: 5,
+    });
+    const mergedPending = JSON.parse(window.localStorage.getItem(composerKey('pending', scopeKey)) ?? '{}') as {
+      entries?: Record<string, { patch: Record<string, unknown> }>;
+    };
+    expect(mergedPending.entries?.['pc-1::hub-src-older']).toBeUndefined();
+    expect(mergedPending.entries?.['pc-1::hub-dst-newer']?.patch).toEqual({
+      model: 'dst-pending',
+      effort: 'high',
+    });
+  });
+
+  it('handles absent draftScope, missing source records, same-ID no-op, and missing localStorage cleanly', () => {
+    setRemotePreferenceScope({ endpoint: 'https://gw.example.com', account: 'bob' });
+    rememberRemoteSession(
+      'pc-1',
+      'hub-no-scope-from',
+      { model: 'claude-sonnet', custom: false, effort: 'medium', permissionMode: 'auto' },
+    );
+    expect(migrateRemoteHubIdentityState({
+      runnerId: 'pc-1',
+      fromHubSessionId: 'hub-no-scope-from',
+      toHubSessionId: 'hub-no-scope-to',
+    })).toBe(true);
+    expect(sessionChoice({ runnerId: 'pc-1', hubSessionId: 'hub-no-scope-to' })).toEqual({
+      model: 'claude-sonnet',
+      custom: false,
+      effort: 'medium',
+      permissionMode: 'auto',
+    });
+    expect(sessionChoice({ runnerId: 'pc-1', hubSessionId: 'hub-no-scope-from' })).toEqual({});
+
+    expect(migrateSharedDraftSyncState('pc-1', 'hub-missing', 'hub-target')).toBe(false);
+    expect(migrateRemoteSessionPreference('pc-1', 'hub-missing', 'hub-target')).toBe(false);
+    expect(migrateSharedDraftSyncState('pc-1', 'hub-same', 'hub-same')).toBe(false);
+    expect(migrateRemoteSessionPreference('pc-1', 'hub-same', 'hub-same')).toBe(false);
+
+    vi.stubGlobal('window', {});
+    expect(() => migrateSharedDraftSyncState('pc-1', 'hub-a', 'hub-b')).not.toThrow();
+    expect(() => migrateRemoteSessionPreference('pc-1', 'hub-a', 'hub-b')).not.toThrow();
+    expect(migrateSharedDraftSyncState('pc-1', 'hub-a', 'hub-b')).toBe(false);
+    expect(migrateRemoteSessionPreference('pc-1', 'hub-a', 'hub-b')).toBe(false);
+  });
+
+  it('preserves unsent dirty draft across hubSessionId migration and recovers from post-migration conflicts', async () => {
+    resetDraftEndpointCapabilities();
+    const scope: DraftScopeIdentity = { endpoint: 'https://gw.example.com', account: 'alice', explicitAccount: true };
+    const fromSession = { runnerId: 'pc-1', hubSessionId: 'hub-unsent-tmp' };
+    const toSession = { runnerId: 'pc-1', hubSessionId: 'hub-unsent-auth' };
+    const fromDraftKey = buildSessionDraftScopeKey(fromSession, scope);
+    const toDraftKey = buildSessionDraftScopeKey(toSession, scope);
+    const toSyncKey = buildDraftStorageKey(remoteQueuePath(toSession), scope);
+
+    writeSessionDraft(fromDraftKey, 'unsent local draft');
+    markSharedDraftDirty(fromSession, scope, true);
+
+    expect(migrateRemoteHubIdentityState({
+      runnerId: 'pc-1',
+      fromHubSessionId: fromSession.hubSessionId,
+      toHubSessionId: toSession.hubSessionId,
+      draftScope: scope,
+    })).toBe(true);
+    expect(readSessionDraft(toDraftKey)).toBe('unsent local draft');
+    expect(JSON.parse(window.localStorage.getItem(toSyncKey) ?? 'null')).toEqual({ revision: 0, dirty: true });
+
+    let localText = readSessionDraft(toDraftKey);
+    let conflict: SharedDraftSnapshot | null = null;
+    let status: SharedDraftStatus = 'idle';
+    const requests: Array<{ path: string; body: Record<string, unknown> }> = [];
+    const requestFn = vi.fn(async (reqPath: string, body: object): Promise<SharedDraftSnapshot> => {
+      const payload = body as Record<string, unknown>;
+      requests.push({ path: reqPath, body: payload });
+      if (payload.action === 'save_draft' && payload.revision === 0) {
+        const err = Object.assign(new Error('draft_conflict'), {
+          status: 409,
+          code: 'draft_conflict',
+          payload: { draft: { text: 'remote draft v2', revision: 2 } },
+        });
+        throw err;
+      }
+      if (payload.action === 'save_draft' && payload.revision === 2) {
+        return { text: String(payload.text ?? ''), revision: 3 };
+      }
+      return { text: 'remote draft v2', revision: 2 };
+    });
+
+    const engine = createSharedDraftSync({
+      path: remoteQueuePath(toSession),
+      storageKey: toSyncKey,
+      endpoint: scope.endpoint!,
+      getText: () => localText,
+      setText: (next) => { localText = next; },
+      onConflict: (next) => { conflict = next; },
+      onStatus: (next) => { status = next; },
+      requestFn,
+      debounceMs: 10_000,
+      pollIntervalMs: 60_000,
+    });
+
+    try {
+      // 1) Initial reconcile pushes migrated dirty unsent draft and surfaces 409 conflict without wiping local text
+      await engine.reconcile();
+      expect(requests[0]?.body).toEqual({ action: 'save_draft', text: 'unsent local draft', revision: 0 });
+      expect(conflict).toEqual({ text: 'remote draft v2', revision: 2 });
+      expect(status).toBe('conflict');
+      expect(localText).toBe('unsent local draft');
+
+      // 2) Recover by keeping local draft on top of remote revision 2
+      engine.resolveKeepLocal(2);
+      expect(conflict).toBeNull();
+      expect(JSON.parse(window.localStorage.getItem(toSyncKey) ?? 'null')).toEqual({ revision: 2, dirty: true });
+      await engine.reconcile();
+      expect(requests[1]?.body).toEqual({ action: 'save_draft', text: 'unsent local draft', revision: 2 });
+      expect(status).toBe('synced');
+      expect(JSON.parse(window.localStorage.getItem(toSyncKey) ?? 'null')).toEqual({ revision: 3, dirty: false });
+
+      // 3) Recover by adopting remote draft clears dirty flag and updates local text
+      engine.resolveUseRemote({ text: 'remote draft v4', revision: 4 });
+      expect(localText).toBe('remote draft v4');
+      expect(conflict).toBeNull();
+      expect(status).toBe('synced');
+      expect(JSON.parse(window.localStorage.getItem(toSyncKey) ?? 'null')).toEqual({ revision: 4, dirty: false });
+    } finally {
+      engine.stop();
+      resetDraftEndpointCapabilities();
+    }
   });
 });
