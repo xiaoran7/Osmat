@@ -198,7 +198,7 @@ export function buildTimelineFindIndex(
 
 export function stepFindMatchIndex(currentIndex: number, totalCount: number, delta: 1 | -1): number {
   if (totalCount <= 0) return 0;
-  const safeCurrent = ((currentIndex % totalCount) + totalCount) % totalCount;
+  const safeCurrent = Math.max(0, Math.min(currentIndex, totalCount - 1));
   return (safeCurrent + delta + totalCount) % totalCount;
 }
 

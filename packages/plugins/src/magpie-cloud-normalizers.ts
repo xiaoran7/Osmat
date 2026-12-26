@@ -396,6 +396,7 @@ export function summarizeUsageWindowFromSeries(
     if (!Number.isFinite(ts)) return false;
     parseableCount += 1;
     if (isAll) return true;
+    if (ts > nowMs) return false;
     return DATE_ONLY_RE.test(rawTime) ? ts + DAY_MS > cutoffMs : ts >= cutoffMs;
   });
   if (parseableCount === 0) return null;

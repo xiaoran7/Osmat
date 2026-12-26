@@ -591,6 +591,7 @@ internal object MagpiePayloadNormalizer {
             if (ts == null) return@filter false
             parseableCount += 1
             if (isAll) return@filter true
+            if (ts > nowMs) return@filter false
             if (DATE_ONLY_REGEX.matches(rawTime)) ts + DAY_MS > cutoffMs else ts >= cutoffMs
         }
         if (parseableCount == 0) return null
