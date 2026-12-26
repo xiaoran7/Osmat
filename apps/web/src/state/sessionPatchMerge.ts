@@ -13,7 +13,7 @@ import { knownSessionEntryCount } from './productSessionTree';
 type SessionEntries = PersistentChatSession['entries'];
 const stalePreservedEntries = new WeakSet<readonly SessionEntries[number][]>();
 
-function isHydratedEntriesStale(entries: readonly SessionEntries[number][] | undefined): boolean {
+export function isHydratedEntriesStale(entries: readonly SessionEntries[number][] | undefined): boolean {
   return Boolean(entries && stalePreservedEntries.has(entries));
 }
 
