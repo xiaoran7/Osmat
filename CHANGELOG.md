@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Windows 操作中心（Action Center）点击通知无法唤醒 Osmat 并跳转目标会话的问题（`apps/desktop-win/src-tauri/src/toast_activation.rs`、`desktop_actions.rs`、`tray_and_selftest.rs`、`lib.rs`、`Cargo.toml`）：启用 `windows` crate 的 `Win32_UI_Notifications` 特性并新增 `toast_activation` 模块，在启动与注册通知时按 `env::current_exe()` 刷新 `HKCU\Software\Classes\AppUserModelId\dev.tanner.osmat.desktop` 的 `CustomActivator` 及对应 `HKCU\Software\Classes\CLSID\{CLSID}\LocalServer32`（`"<exe>" --toast-activated`），将 `DesktopNotificationTarget` 序列化并做 XML 属性转义写入 `<toast launch="...">`；持有单实例锁时在独立 MTA 线程注册 `IClassFactory` 与 `INotificationActivationCallback`（退出时通过 `CoRevokeClassObject` 幂等撤销），移除 `notify` 中冗余的内存 `toast.Activated` 处理器，并在 `--toast-activated` 冷启动时短暂等待 COM `Activate` 回调（超时回退正常打开主窗口），补充载荷编解码、XML 转义、畸形/超长载荷拒绝与冷启动等待单测。
 - 发版前复审修复 Android 恢复探测的迟到界面回调、双端会话预览截断 UTF-16 字符、动态下拉焦点越界和搜索词切换时旧列表分页。仅调整展示与界面状态，不改变底层控制或选择操作。
 - 修复远程桌面 H.264 推流客户端（`apps/web/src/lib/remoteDesktopStream.ts`）中 `VideoDecoder` 构造、`configure()` 与 `decode()` 同步抛错未捕获导致回退 JPEG 失效并陷入重连循环、标签页隐藏断开时遗留待绘制 `VideoFrame` 与 `requestAnimationFrame` 句柄，以及解码队列溢出未先关闭解码器的问题：为 `VideoDecoder` 构造/配置/解码补齐 `try/catch` 并在异常时关闭解码器立即返回 `{ kind: 'unsupported', reason: 'h264_decoder_unavailable' }`；在 `connectOnce()` `finally` 统一取消 `paintHandle` 并释放 `frame`；解码队列超限（`decodeQueueSize > MAX_DECODE_QUEUE`）时先调用 `closeDecoder()` 再请求关键帧，并在 `apps/web/test/remote-desktop-stream-decoder.test.ts` 补齐对应回归测试。
 - 发版前复审修复 JSON 写入失败时旧批次覆盖重试数据、相同 ID 模型描述变更遗漏 Bootstrap 缓存失效、Markdown 注释/公式流式状态优先级错误、趋势指标空态判断及双端明确包含缓存字段的用量重复计算。
