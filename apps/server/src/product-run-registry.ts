@@ -74,7 +74,10 @@ export class ProductRunRegistry {
           item.event.type === 'text_delta' ||
           item.event.type === 'thinking_delta',
       );
-      ctrl.events.splice(deltaIdx >= 0 ? deltaIdx : 0, 1);
+      const [evicted] = ctrl.events.splice(deltaIdx >= 0 ? deltaIdx : 0, 1);
+      if (evicted) {
+        ctrl.maxEvictedSeq = Math.max(ctrl.maxEvictedSeq, evicted.seq);
+      }
     }
   }
 
@@ -124,6 +127,7 @@ export class ProductRunRegistry {
       steerQueue: [],
       events: [],
       lastSeq: 0,
+      maxEvictedSeq: 0,
       subscribers: new Set(),
     };
     this.recentFinished.delete(cleanRunId);
@@ -152,22 +156,39 @@ export class ProductRunRegistry {
     runId: string,
     afterSeq: number,
     listener: (seq: number, event: RunStreamSseEvent) => void,
-  ): { found: boolean; finished: boolean; replay: Array<{ seq: number; event: RunStreamSseEvent }>; unsubscribe: () => void } {
+  ): {
+    found: boolean;
+    finished: boolean;
+    replay: Array<{ seq: number; event: RunStreamSseEvent }>;
+    replayGap: boolean;
+    oldestRetainedSeq?: number;
+    latestSeq: number;
+    unsubscribe: () => void;
+  } {
     this.pruneRecentFinished();
     const key = runId.trim();
     const ctrl = this.activeRuns.get(key) ?? this.recentFinished.get(key);
     if (!ctrl) {
-      return { found: false, finished: true, replay: [], unsubscribe: () => {} };
+      return { found: false, finished: true, replay: [], replayGap: false, latestSeq: 0, unsubscribe: () => {} };
     }
-    const replay = ctrl.events.filter((item) => item.seq > afterSeq);
+    const normalizedAfter = Number.isFinite(afterSeq) && afterSeq > 0 ? Math.floor(afterSeq) : 0;
+    const replayGap = ctrl.maxEvictedSeq > normalizedAfter;
+    const oldestRetainedSeq =
+      ctrl.maxEvictedSeq > 0
+        ? ctrl.events.find((item) => item.seq > ctrl.maxEvictedSeq)?.seq
+        : ctrl.events[0]?.seq;
+    const replay = ctrl.events.filter((item) => item.seq > normalizedAfter);
     const finished = !this.activeRuns.has(key);
-    if (!finished) {
+    if (!finished && !replayGap) {
       ctrl.subscribers.add(listener);
     }
     return {
       found: true,
       finished,
       replay,
+      replayGap,
+      oldestRetainedSeq,
+      latestSeq: ctrl.lastSeq,
       unsubscribe: () => {
         ctrl.subscribers.delete(listener);
       },

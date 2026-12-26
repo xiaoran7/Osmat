@@ -587,7 +587,7 @@ describe('Remote approval & question card submit guard, retry polling, cross-dev
       for (let i = 0; i < 6; i += 1) await Promise.resolve();
     };
 
-    // 1. Indeterminate receipt transitions card to 'pending' (not 'failed'), triggers 'tick', and preserves cooldown.
+    // 1. Indeterminate receipt transitions card to 'pending' (not 'failed') and triggers 'tick' without arming 1200ms cooldown.
     const initialTree = renderCard();
     const allowBtn = findElements(initialTree, (el) => el.type === 'button' && String(el.props.className).includes('btn-primary'))[0]!;
     (allowBtn.props.onClick as () => void)();
@@ -597,10 +597,6 @@ describe('Remote approval & question card submit guard, retry polling, cross-dev
     const firstCmdId = dispatchRemoteCommandMock.mock.calls[0]?.[4] as string;
     expect(typeof firstCmdId).toBe('string');
     expect(firstCmdId.length).toBeGreaterThan(0);
-
-    // Immediate duplicate call within 1200ms cooldown is suppressed by idempotency guard.
-    expect(await actions.resolveApproval(approval as RemotePendingApproval, true, 'runner-1')).toBe(false);
-    expect(dispatchRemoteCommandMock).toHaveBeenCalledTimes(1);
 
     const pendingTree = renderCard();
     expect(findElements(pendingTree, (el) => el.props.role === 'alert')).toHaveLength(0);
@@ -621,7 +617,7 @@ describe('Remote approval & question card submit guard, retry polling, cross-dev
     expect(dispatchRemoteCommandMock.mock.calls[1]?.[4]).toBe(firstCmdId);
     expect(findElements(renderCard(), (el) => el.props.role === 'status')).toHaveLength(1);
 
-    // 3. Switching to Decline uses a distinct client_cmd_id; confirmation clears stored IDs and removes approval.
+    // 3. Switching to Decline uses a distinct client_cmd_id; confirmation clears stored IDs, removes approval, and arms 1200ms cooldown.
     vi.advanceTimersByTime(15000);
     const retryDeclineBtn = findElements(renderCard(), (el) => el.type === 'button' && String(el.props.className).includes('btn-subtle'))[0]!;
     (retryDeclineBtn.props.onClick as () => void)();
@@ -630,6 +626,8 @@ describe('Remote approval & question card submit guard, retry polling, cross-dev
     expect(declineCmdId).not.toBe(firstCmdId);
     expect(globalApprovals[key]).toBeUndefined();
     expect(renderCard()).toBeNull();
+    expect(await actions.resolveApproval(approval as RemotePendingApproval, false, 'runner-1')).toBe(false);
+    expect(dispatchRemoteCommandMock).toHaveBeenCalledTimes(3);
 
     // 4. Terminal rejection clears stored ID so subsequent retry gets a fresh client_cmd_id.
     vi.advanceTimersByTime(2000);

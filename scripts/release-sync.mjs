@@ -9,15 +9,25 @@
  *   node scripts/release-sync.mjs --check             Verify version sync & clean git/origin alignment
  *   node scripts/release-sync.mjs --verify-all        Run verify + real-browser viewport smoke + Android tests
  *   node scripts/release-sync.mjs --build-all         Sequentially build Windows + Android & archive Deliverables (requires VITE_OSMAT_RELEASE_BASE unless --allow-relative-release-base)
+ *   node scripts/release-sync.mjs --verify-checksums  Verify Osmat-v<X.Y.Z>-SHA256.txt against latest.json and files on disk
  *
  * Author: Tanner
  */
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
+import {
+  SEMVER_CORE_RE,
+  SHA256_HEX_RE,
+  checksumManifestName,
+  computeFileIntegrity,
+  verifyReleaseChecksums,
+  writeChecksumManifestAtomic,
+} from './release-checksums.mjs';
+
+export { verifyReleaseChecksums };
 
 const ROOT = process.cwd();
 const args = process.argv.slice(2);
@@ -29,8 +39,6 @@ const RELEASE_ASSET_SUFFIXES = {
   androidX86_64: 'android-x86_64-release.apk',
 };
 const ANDROID_ASSET_KEYS = ['androidArm64', 'androidX86_64'];
-const SEMVER_CORE_RE = /^(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})$/;
-const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 
 function run(cmd, cmdArgs, cwd = ROOT) {
   const res = spawnSync(cmd, cmdArgs, {
@@ -291,18 +299,6 @@ function assertApkVersion(apkPath, expectedVersion) {
   }
 }
 
-function computeFileIntegrity(filePath) {
-  if (!existsSync(filePath)) {
-    throw new Error(`Missing release asset: ${filePath}`);
-  }
-  const size = statSync(filePath).size;
-  if (!Number.isSafeInteger(size) || size <= 0) {
-    throw new Error(`Invalid release asset size (${size}): ${filePath}`);
-  }
-  const sha256 = createHash('sha256').update(readFileSync(filePath)).digest('hex');
-  return { size, sha256 };
-}
-
 function validateReleaseManifest(manifest, expectedVersion, requiredTargets = ['windowsDesktop']) {
   if (!SEMVER_CORE_RE.test(expectedVersion)) {
     throw new Error(`Invalid release version "${expectedVersion}". Expected X.Y.Z.`);
@@ -527,16 +523,18 @@ export function archiveDeliverables(options = {}) {
     : ['windowsDesktop', ...ANDROID_ASSET_KEYS];
   const manifest = { version: `v${version}`, assets };
   const latestPath = writeLatestManifestAtomic(deliverablesDir, manifest, version, requiredTargets);
+  const checksumPath = writeChecksumManifestAtomic(deliverablesDir, manifest, version);
+  keepSet.add(checksumManifestName(version));
 
-  // Clean older Osmat-v* files ONLY after latest.json is atomically written and verified on disk.
+  // Clean older Osmat-v* files ONLY after latest.json and SHA256 manifest are atomically written and verified on disk.
   for (const existing of readdirSync(deliverablesDir)) {
-    if (isWindowsOnly && !/^Osmat-v\d+\.\d+\.\d+-windows-x64(?:-desktop\.exe|-win-driver\.exe|\.zip)$/.test(existing)) continue;
+    if (isWindowsOnly && !/^Osmat-v\d+\.\d+\.\d+-(?:windows-x64(?:-desktop\.exe|-win-driver\.exe|\.zip)|SHA256\.txt)$/.test(existing)) continue;
     if (/^Osmat-v\d+\.\d+\.\d+-/.test(existing) && !keepSet.has(existing)) {
       rmSync(join(deliverablesDir, existing), { force: true });
     }
   }
-  console.log(`[OK] Archived ${keepSet.size} verified v${version} deliverables and wrote ${latestPath}.`);
-  return { deliverablesDir, latestPath, manifest };
+  console.log(`[OK] Archived ${keepSet.size} verified v${version} deliverables and wrote ${latestPath} and ${checksumPath}.`);
+  return { deliverablesDir, latestPath, checksumPath, manifest };
 }
 
 function parseEnvValue(raw) {
@@ -646,8 +644,12 @@ if (isMain) {
     if (args.includes('--verify-all')) verifyAll();
     if (args.includes('--build-all')) buildAllAndArchive();
     if (args.includes('--archive-only')) archiveDeliverables();
+    if (args.includes('--verify-checksums')) {
+      const { checksumPath, entries } = verifyReleaseChecksums({ rootDir: ROOT });
+      console.log(`[OK] Verified ${entries.length} release checksums in ${checksumPath}.`);
+    }
     if (args.length === 0) {
-      console.log('Usage: node scripts/release-sync.mjs [--bump X.Y.Z] [--check] [--verify-all] [--build-all [--allow-relative-release-base]] [--archive-only]');
+      console.log('Usage: node scripts/release-sync.mjs [--bump X.Y.Z] [--check] [--verify-all] [--build-all [--allow-relative-release-base]] [--archive-only] [--verify-checksums]');
     }
   } catch (err) {
     console.error(`[FAIL] release-sync: ${err.message}`);
