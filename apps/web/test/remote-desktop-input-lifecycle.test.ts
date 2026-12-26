@@ -32,6 +32,7 @@ const {
   mockCaptureFrame,
   mockFocusWindow,
   mockSendInput,
+  streamHarness,
 } = vi.hoisted(() => {
   let active: HookInstance | null = null;
   const createHookInstance = (): HookInstance => ({
@@ -68,6 +69,19 @@ const {
     mockCaptureFrame: vi.fn(),
     mockFocusWindow: vi.fn(),
     mockSendInput: vi.fn(),
+    streamHarness: {
+      enabled: false,
+      instances: [] as Array<{
+        opts: {
+          onReady: () => void;
+          onInputError: (code: string) => void;
+        };
+        sendInput: ReturnType<typeof vi.fn>;
+        updateConfig: ReturnType<typeof vi.fn>;
+        cancelInputs: ReturnType<typeof vi.fn>;
+        resolveRun: (outcome: { kind: 'aborted' } | { kind: 'unsupported' } | { kind: 'failed'; code: string }) => void;
+      }>,
+    },
   };
 });
 
@@ -163,6 +177,46 @@ vi.mock('../src/utils/overlayBackStack', () => ({
   registerOverlayBackHandler: () => () => {},
 }));
 
+vi.mock('../src/lib/remoteDesktopStream', async () => {
+  const actual = await vi.importActual<typeof import('../src/lib/remoteDesktopStream')>('../src/lib/remoteDesktopStream');
+  class MockDesktopStream {
+    readonly opts: {
+      onReady: () => void;
+      onInputError: (code: string) => void;
+    };
+    readonly sendInput = vi.fn(async () => true);
+    readonly updateConfig = vi.fn();
+    readonly cancelInputs = vi.fn();
+    private runResolver: ((outcome: { kind: 'aborted' } | { kind: 'unsupported' } | { kind: 'failed'; code: string }) => void) | null = null;
+
+    constructor(opts: { onReady: () => void; onInputError: (code: string) => void }) {
+      this.opts = opts;
+      if (streamHarness.enabled) {
+        streamHarness.instances.push({
+          opts,
+          sendInput: this.sendInput,
+          updateConfig: this.updateConfig,
+          cancelInputs: this.cancelInputs,
+          resolveRun: (outcome) => this.runResolver?.(outcome),
+        });
+      }
+    }
+
+    run() {
+      if (!streamHarness.enabled) {
+        return Promise.resolve({ kind: 'unsupported' as const });
+      }
+      return new Promise<{ kind: 'aborted' } | { kind: 'unsupported' } | { kind: 'failed'; code: string }>((resolve) => {
+        this.runResolver = resolve;
+      });
+    }
+  }
+  return {
+    ...actual,
+    DesktopStream: MockDesktopStream,
+  };
+});
+
 import { RemoteDesktopCanvasSurface, type RemoteDesktopSurfaceHandle } from '../src/components/RemoteDesktopCanvasSurface';
 import { RemoteDesktopStage } from '../src/components/RemoteDesktopStage';
 import { RemoteDesktopMobileDock, type RemoteDesktopMobileDockProps } from '../src/components/RemoteDesktopStageChrome';
@@ -255,6 +309,8 @@ describe('Remote Desktop IME composition reset & touch flush cancellation', () =
     mockCaptureFrame.mockReset();
     mockFocusWindow.mockReset();
     mockSendInput.mockReset();
+    streamHarness.enabled = false;
+    streamHarness.instances.length = 0;
   });
 
   afterEach(() => {
@@ -474,6 +530,105 @@ describe('Remote Desktop IME composition reset & touch flush cancellation', () =
     expect(cancelSpy).not.toHaveBeenCalled();
 
     unmountHooks(surfaceInst);
+    unmountHooks(stageInst);
+  });
+
+  it('clears H.264 stream inputError on delivered non-move inputs while preserving it for move, failed delivery, and stale streams', async () => {
+    streamHarness.enabled = true;
+    const stageInst = createHookInstance();
+    mockFetchScreenInfo.mockResolvedValue({ ok: true, data: { width: 1920, height: 1080 } });
+    mockFetchWindows.mockResolvedValue({ ok: true, data: [] });
+
+    const stageProps = {
+      target: { deviceKey: 'pc-1', deviceName: 'Office PC', runnerId: 'runner-1', online: true, runningTaskCount: 0 },
+      isEn: true,
+      onClose: vi.fn(),
+      onToast: vi.fn(),
+    };
+
+    const renderStage = () => renderWithHooks(stageInst, () => RemoteDesktopStage(stageProps));
+    const findErrorBanner = (tree: ReactNode) =>
+      findElement(tree, (el) => el.type === 'button' && el.props?.className === 'rd-input-error');
+
+    let stageTree = renderStage();
+    const overlayRef = (stageTree as ReactElement<{ ref?: { current: unknown } }>).props.ref;
+    if (overlayRef) overlayRef.current = {};
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(streamHarness.instances).toHaveLength(1);
+    const stream1 = streamHarness.instances[0]!;
+    stream1.opts.onReady();
+    stream1.opts.onInputError('window_protected');
+    stageTree = renderStage();
+    expect(findErrorBanner(stageTree)).not.toBeNull();
+
+    const getSendInput = (tree: ReactNode) =>
+      findElement(tree, (el) => el.type === RemoteDesktopCanvasSurface)!.props.onSendInput as (
+        input: RunnerDesktopInputPayload,
+      ) => Promise<boolean>;
+
+    // 1. Move inputs keep inputError intact even when delivered
+    stream1.sendInput.mockResolvedValueOnce(true);
+    await expect(getSendInput(stageTree)({ kind: 'move', x: 0.4, y: 0.5 })).resolves.toBe(true);
+    stageTree = renderStage();
+    expect(findErrorBanner(stageTree)).not.toBeNull();
+
+    // 2. Non-move inputs that resolve delivered: false keep inputError intact
+    stream1.sendInput.mockResolvedValueOnce(false);
+    await expect(getSendInput(stageTree)({ kind: 'text', text: 'blocked' })).resolves.toBe(false);
+    stageTree = renderStage();
+    expect(findErrorBanner(stageTree)).not.toBeNull();
+
+    // 3. Delivered non-move inputs clear inputError
+    stream1.sendInput.mockResolvedValueOnce(true);
+    await expect(
+      getSendInput(stageTree)({ kind: 'key', key: ' ', code: 'Space', state: 'press', shift: true }),
+    ).resolves.toBe(true);
+    stageTree = renderStage();
+    expect(findErrorBanner(stageTree)).toBeNull();
+
+    // 4. Stale stream promises resolving true after reconnect do not clear the new stream's inputError
+    stream1.opts.onInputError('window_protected');
+    stageTree = renderStage();
+    expect(findErrorBanner(stageTree)).not.toBeNull();
+
+    let resolveStaleDelivery!: (delivered: boolean) => void;
+    stream1.sendInput.mockReturnValueOnce(
+      new Promise<boolean>((resolve) => {
+        resolveStaleDelivery = resolve;
+      }),
+    );
+    const stalePromise = getSendInput(stageTree)({ kind: 'click', x: 0.5, y: 0.5, button: 'left' });
+
+    // Simulate stream1 failing and user clicking Retry to start stream2
+    stream1.resolveRun({ kind: 'failed', code: 'stream_closed' });
+    await Promise.resolve();
+    await Promise.resolve();
+    stageTree = renderStage();
+    const statusCard = findElement(stageTree, (el) => typeof el.props?.onRetry === 'function')!;
+    (statusCard.props.onRetry as () => void)();
+    stageTree = renderStage();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(streamHarness.instances).toHaveLength(2);
+    const stream2 = streamHarness.instances[1]!;
+    stream2.opts.onReady();
+    stream2.opts.onInputError('window_protected');
+    stageTree = renderStage();
+    expect(findErrorBanner(stageTree)).not.toBeNull();
+
+    resolveStaleDelivery(true);
+    await expect(stalePromise).resolves.toBe(true);
+    stageTree = renderStage();
+    expect(findErrorBanner(stageTree)).not.toBeNull();
+
+    // Current stream2's own delivered non-move input clears inputError
+    stream2.sendInput.mockResolvedValueOnce(true);
+    await expect(getSendInput(stageTree)({ kind: 'click', x: 0.5, y: 0.5, button: 'left' })).resolves.toBe(true);
+    stageTree = renderStage();
+    expect(findErrorBanner(stageTree)).toBeNull();
+
     unmountHooks(stageInst);
   });
 });
