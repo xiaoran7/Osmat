@@ -637,7 +637,7 @@ describe('Discovery metadata preservation, offline badge clearing, and hello TTL
     expect(merged.candidates).toEqual([]);
     expect(merged.hasFullDiscovery).toBe(true);
     expect(merged.discoveryPending).toBe(false);
-    expect(merged.localDirect).toBe(true);
+    expect(merged.localDirect).toBe(false);
     expect(merged.deviceName).toBe('Studio-PC');
     expect(merged.workspaces).toEqual(['/ws/app']);
     expect(merged.workspaceLabels).toEqual({ '/ws/app': 'App' });
@@ -657,7 +657,7 @@ describe('Discovery metadata preservation, offline badge clearing, and hello TTL
       [prev],
       [{ ...incomingFullEmpty, candidates: prev.candidates }],
     );
-    expect(stabilizeRunners([prev], unchanged)).toEqual([{ ...prev, discoveryPending: false }]);
+    expect(stabilizeRunners([prev], unchanged)).toEqual([{ ...prev, localDirect: false, discoveryPending: false }]);
   });
 
   it('clears volatile live flags on offline retained runners and sessions while preserving terminal states and non-offline retention', () => {

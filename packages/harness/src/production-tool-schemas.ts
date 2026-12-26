@@ -106,7 +106,7 @@ export const PRODUCTION_CODEMODE_DTS = [
   '  list_files(args?: { subPath?: string }): Promise<Array<{ path: string; sizeBytes: number }>>;',
   '  glob_files(args: { pattern: string; subPath?: string }): Promise<{ files: string[] }>;',
   '  grep_search(args: { query: string; isRegex?: boolean; subPath?: string; maxResults?: number }): Promise<{ matches: Array<{ path: string; line: number; text: string }>; truncated: boolean }>;',
-  '  read_file(args: { path: string; offsetLine?: number; limitLines?: number; withHashlines?: boolean }): Promise<{ ok: boolean; path: string; content: string; totalLines: number; readToken?: string }>;',
+  '  read_file(args: { path: string; offsetLine?: number; offsetByte?: number; limitLines?: number; withHashlines?: boolean }): Promise<{ ok: boolean; path: string; content: string; totalLines: number; startLine: number; truncated: boolean; nextOffsetLine?: number; nextOffsetByte?: number; readToken?: string }>;',
   '  write_file(args: { path: string; content: string; readToken?: string }): Promise<{ ok: boolean; path: string; bytesWritten: number }>;',
   '  edit_file(args: { path: string; oldText?: string; newText: string; startAnchor?: string; endAnchor?: string; readToken?: string }): Promise<{ ok: boolean; path: string }>;',
   '  web_fetch(args: { url: string; maxChars?: number }): Promise<{ ok: boolean; url: string; status?: number; content: string }>;',

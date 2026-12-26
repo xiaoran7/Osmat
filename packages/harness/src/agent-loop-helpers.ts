@@ -603,7 +603,7 @@ function scopeEntriesForCut(entries: SessionTreeEntry[], activeLeafId?: string |
   return leafId === null ? [] : projectSessionBranch(entries, leafId).activeEntries;
 }
 
-function isCuttableAssistantEntry(entry: SessionTreeEntry): boolean {
+export function isCuttableAssistantEntry(entry: SessionTreeEntry): boolean {
   return entry.kind === 'assistant' && entry.toolStatus !== 'failed' && Boolean(entry.content || entry.toolCalls?.length);
 }
 
@@ -634,7 +634,7 @@ export function findAssistantCutEntryId(
 
   for (let i = scopedEntries.length - 1; i >= 0; i -= 1) {
     const e = scopedEntries[i]!;
-    if (isManualCompactMetaEntry(e)) continue;
+    if (isManualCompactMetaEntry(e) || e.kind === 'compaction') continue;
     accumTokens += estimateCutEntryTokens(e);
     if (isCuttableAssistantEntry(e)) {
       if (assistantCut) return assistantCut;
@@ -663,12 +663,13 @@ export function findFirstKeptEntryId(
   let hasOlderAssistant = false;
   let accumTokens = 0;
   let lastUserCandidate: string | null = null;
+  let userCutCandidate: string | null = null;
   const enough = (count: number) => keepRecentTokens && keepRecentTokens > 0
     ? accumTokens >= keepRecentTokens : count >= keepExchanges;
 
   for (let i = scopedEntries.length - 1; i >= 0; i -= 1) {
     const e = scopedEntries[i]!;
-    if (isManualCompactMetaEntry(e)) continue;
+    if (isManualCompactMetaEntry(e) || e.kind === 'compaction') continue;
     accumTokens += estimateCutEntryTokens(e);
     if (isCuttableAssistantEntry(e)) {
       if (assistantCut) hasOlderAssistant = true;
@@ -676,9 +677,13 @@ export function findFirstKeptEntryId(
       if (!assistantCut && enough(keptAssistants)) assistantCut = e.id;
     }
     if (isCountedUserTurnEntry(e)) {
+      if (userCutCandidate) return userCutCandidate;
       keptUsers += 1;
       lastUserCandidate = e.id;
-      if (enough(keptUsers) && (i > 0 || keptUsers > 1)) return e.id;
+      if (enough(keptUsers)) {
+        if (keptUsers > 1) return e.id;
+        userCutCandidate = e.id;
+      }
     }
   }
   if (assistantCut && hasOlderAssistant) return assistantCut;

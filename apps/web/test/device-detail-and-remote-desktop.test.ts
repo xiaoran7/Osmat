@@ -38,11 +38,12 @@ import {
   mapDomButtonToRunner,
   pruneAndComputeHudFps,
 } from '../src/lib/remoteDesktopInput';
+import { formatDeviceTargetLabel } from '../src/lib/agenthubRunnerLabels';
 import type { RemoteDesktopStore } from '../src/state/useRemoteDesktopStore';
 import { buildHostTelemetryTargets } from '../src/components/ContextHostTelemetryCard';
 import { DeviceDetailSheet } from '../src/components/DeviceDetailSheet';
 import { resolveLiveDeviceDetailTarget } from '../src/components/RemoteDesktopOverlayHost';
-import { drawJpegBase64ToCanvas } from '../src/components/RemoteDesktopStage';
+import { drawJpegBase64ToCanvas, RemoteDesktopStage } from '../src/components/RemoteDesktopStage';
 import { RemoteDesktopStatusCard, RemoteDesktopTopbar } from '../src/components/RemoteDesktopStageChrome';
 
 describe('Zero-Config Runner-Tunneled Remote Control & Device Detail Sheet', () => {
@@ -766,5 +767,30 @@ describe('Zero-Config Runner-Tunneled Remote Control & Device Detail Sheet', () 
     expect(trailing).toHaveLength(1);
     expect(trailing[0]).toMatchObject({ kind: 'mouse_norm', phase: 'move', x: trackpadNorm.x, y: trackpadNorm.y });
     expect(finishTouchGesture(tp, x, py, 'trackpad', trackpadNorm, false)).toHaveLength(0);
+  });
+
+  it('preserves workstation disambiguators in RemoteDesktopStage and single-window RemoteDesktopTopbar across EN/ZH', () => {
+    expect(formatDeviceTargetLabel({ deviceName: 'Studio PC', disambiguator: 'bbb222' })).toBe('Studio PC (bbb222)');
+    expect(formatDeviceTargetLabel({ deviceName: 'Studio PC' })).toBe('Studio PC');
+    const target = { deviceKey: 'runner-bbb222', deviceName: 'Studio PC', disambiguator: 'bbb222', runnerId: 'runner-bbb222', online: true, runningTaskCount: 0 };
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: false }) });
+    try {
+      const enHtml = renderToStaticMarkup(createElement(RemoteDesktopStage, { target, isMobile: false, isEn: true, onClose: () => {}, onToast: () => {} }));
+      expect(enHtml).toContain('aria-label="Studio PC (bbb222) Remote Control"');
+      expect(enHtml).toContain('Studio PC (bbb222) · Full Desktop');
+      expect(enHtml).toContain('Studio PC (bbb222) · Remote Control');
+      const zhHtml = renderToStaticMarkup(createElement(RemoteDesktopStage, { target: { ...target, disambiguator: '本机', isLocalHost: true }, isMobile: false, isEn: false, onClose: () => {}, onToast: () => {} }));
+      expect(zhHtml).toContain('aria-label="Studio PC (本机) 远程操控"');
+      expect(zhHtml).toContain('Studio PC (本机) · 整屏桌面');
+      expect(zhHtml).toContain('Studio PC (本机) · 远程操控');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const winWithDisambig = renderToStaticMarkup(createElement(RemoteDesktopTopbar, { activeTitle: 'Code.exe', hostLabel: 'Studio PC (bbb222)', disambiguator: 'bbb222', linkBadgeText: 'HD', connected: true, isMobile: false, quality: 'hd', isEn: true, onToggleWindows: () => {}, onFullScreen: () => {}, onToggleQuality: () => {}, onSendShortcut: () => {}, onSyncClipboard: () => {}, onClose: () => {} }));
+    expect(winWithDisambig).toContain('title="Studio PC (bbb222) · Code.exe"');
+    expect(winWithDisambig).toContain('>bbb222<');
+    const winNoDisambig = renderToStaticMarkup(createElement(RemoteDesktopTopbar, { activeTitle: 'Code.exe', hostLabel: 'Studio PC', linkBadgeText: 'HD', connected: true, isMobile: false, quality: 'hd', isEn: true, onToggleWindows: () => {}, onFullScreen: () => {}, onToggleQuality: () => {}, onSendShortcut: () => {}, onSyncClipboard: () => {}, onClose: () => {} }));
+    expect(winNoDisambig).toContain('title="Code.exe"');
+    expect(winNoDisambig).not.toContain('Studio PC · Code.exe');
   });
 });

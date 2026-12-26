@@ -118,6 +118,10 @@ export function RemoteDesktopOverlayHost({
     () => resolveLiveDeviceDetailTarget(remoteDesktop.detailTarget, agentHub, isEn),
     [agentHub?.lastSyncedAt, agentHub?.loading, agentHub?.runners, agentHub?.sessions, isEn, remoteDesktop.detailTarget],
   );
+  const resolvedDesktopTarget = useMemo(
+    () => resolveLiveDeviceDetailTarget(remoteDesktop.activeDesktopTarget, agentHub, isEn),
+    [agentHub?.lastSyncedAt, agentHub?.loading, agentHub?.runners, agentHub?.sessions, isEn, remoteDesktop.activeDesktopTarget],
+  );
 
   return (
     <>
@@ -134,11 +138,11 @@ export function RemoteDesktopOverlayHost({
         </Suspense>
       ) : null}
 
-      {remoteDesktop.activeDesktopTarget ? (
+      {resolvedDesktopTarget ? (
         <Suspense fallback={<div className="rd-overlay" aria-busy="true" style={{ position: 'fixed', inset: 0, zIndex: 1200, background: '#0d1016' }} />}>
           <RemoteDesktopStage
-            key={remoteDesktop.activeDesktopTarget.deviceKey}
-            target={remoteDesktop.activeDesktopTarget}
+            key={resolvedDesktopTarget.deviceKey}
+            target={resolvedDesktopTarget}
             isMobile={isMobile}
             isEn={isEn}
             onClose={remoteDesktop.closeRemoteDesktop}

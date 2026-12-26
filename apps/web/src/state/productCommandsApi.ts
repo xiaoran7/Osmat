@@ -12,6 +12,26 @@ import {
   getActiveConnectionInfo,
   resolveHubApiUrl,
 } from './productApiClient';
+import { subscribeActiveConnectionInfo } from './productBootstrapConn';
+
+type CommandsMutationListener = (version: number) => void;
+
+let commandsMutationVersion = 0;
+const commandsMutationListeners = new Set<CommandsMutationListener>();
+
+function notifyCommandsMutated(): void {
+  commandsMutationVersion += 1;
+  for (const listener of commandsMutationListeners) {
+    listener(commandsMutationVersion);
+  }
+}
+
+function subscribeCommandsMutation(listener: CommandsMutationListener): () => void {
+  commandsMutationListeners.add(listener);
+  return () => {
+    commandsMutationListeners.delete(listener);
+  };
+}
 
 export interface CommandMutationResult {
   ok: boolean;
@@ -67,6 +87,7 @@ export async function createProductCommand(
   if (!res.ok || !res.data?.ok) {
     return { ok: false, status: res.status, commands, error: extractErrorMessage(res, 'Failed to create command.') };
   }
+  notifyCommandsMutated();
   return { ok: true, status: res.status, command: res.data.command as SlashCommandDocument | undefined, commands };
 }
 
@@ -94,6 +115,7 @@ export async function patchProductCommand(
   if (!res.ok || !res.data?.ok) {
     return { ok: false, status: res.status, commands, error: extractErrorMessage(res, 'Failed to update command.') };
   }
+  notifyCommandsMutated();
   return { ok: true, status: res.status, command: res.data.command as SlashCommandDocument | undefined, commands };
 }
 
@@ -116,6 +138,7 @@ export async function deleteProductCommand(
   if (!res.ok || !res.data?.ok) {
     return { ok: false, status: res.status, commands, error: extractErrorMessage(res, 'Failed to delete command.') };
   }
+  notifyCommandsMutated();
   return { ok: true, status: res.status, commands };
 }
 
@@ -194,10 +217,29 @@ export function useProductCommandsState(params: {
  */
 export function useSlashCommands(workspacePath?: string): SlashCommandDocument[] {
   const [commands, setCommands] = useState<SlashCommandDocument[]>([]);
+  const [connKey, setConnKey] = useState<string>(() => {
+    const conn = getActiveConnectionInfo();
+    return `${conn.mode}\0${conn.hubOrigin}`;
+  });
+  const [mutationVersion, setMutationVersion] = useState<number>(() => commandsMutationVersion);
+
+  useEffect(() => {
+    const syncConn = (conn: { mode: ConnectionRuntimeMode; hubOrigin: string }) => {
+      setConnKey(`${conn.mode}\0${conn.hubOrigin}`);
+    };
+    syncConn(getActiveConnectionInfo());
+    setMutationVersion(commandsMutationVersion);
+    const unsubConn = subscribeActiveConnectionInfo(syncConn);
+    const unsubMutation = subscribeCommandsMutation(setMutationVersion);
+    return () => {
+      unsubConn();
+      unsubMutation();
+    };
+  }, []);
 
   useEffect(() => {
     if (getActiveConnectionInfo().mode !== 'server-hub') {
-      setCommands([]);
+      setCommands((prev) => (prev.length === 0 ? prev : []));
       return;
     }
     const ctrl = new AbortController();
@@ -205,7 +247,7 @@ export function useSlashCommands(workspacePath?: string): SlashCommandDocument[]
       if (!ctrl.signal.aborted && list) setCommands(list);
     });
     return () => ctrl.abort();
-  }, [workspacePath]);
+  }, [workspacePath, connKey, mutationVersion]);
 
   return commands;
 }

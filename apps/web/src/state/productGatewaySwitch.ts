@@ -6,13 +6,14 @@
  */
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type {
-  CompiledSystemPrompt, DeclarativeMemoryState, EmbeddedAgentDescriptor, FileCheckpointRecord,
-  ModelDescriptor, PersistentChatSession, ProductHostCapabilities, SessionTreeEntry,
+  CompiledSystemPrompt, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
+  FileCheckpointRecord, HarnessMode, ModelDescriptor, ModelStrengthProfile,
+  PersistentChatSession, ProductHostCapabilities, SessionTreeEntry,
   SkillDocument, WorkspaceDirectoryEntry,
 } from '@osmat/protocol';
 import type {
-  ActiveStreamingRun, OsmatHomeMetadata, ProductSettingsState,
-  QueuedFollowUpItem,
+  ActiveStreamingRun, ComposerImageAttachment, OsmatHomeMetadata, ProductEffortLevel,
+  ProductSettingsState, QueuedFollowUpItem, QuotedSnippet,
 } from '../types/product';
 import {
   clearBootstrapSwrSnapshot, getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey,
@@ -93,7 +94,23 @@ export interface GatewaySwitchResetDeps {
   setMemory: Dispatch<SetStateAction<DeclarativeMemoryState>>;
   setSkills: Dispatch<SetStateAction<SkillDocument[]>>;
   setModels: Dispatch<SetStateAction<ModelDescriptor[]>>;
-  composerRef: MutableRefObject<{ models: ModelDescriptor[] }>;
+  composerRef: MutableRefObject<{
+    agentId: string;
+    modelId: string;
+    effort: ProductEffortLevel;
+    models: ModelDescriptor[];
+  }>;
+  imagesByScopeRef: MutableRefObject<Record<string, ComposerImageAttachment[]>>;
+  setImagesByScope: Dispatch<SetStateAction<Record<string, ComposerImageAttachment[]>>>;
+  quotesByScopeRef: MutableRefObject<Record<string, QuotedSnippet[]>>;
+  setQuotesByScope: Dispatch<SetStateAction<Record<string, QuotedSnippet[]>>>;
+  bootstrappedOnceRef: MutableRefObject<boolean>;
+  setSelectedAgentIdState: Dispatch<SetStateAction<string>>;
+  setSelectedModelIdState: Dispatch<SetStateAction<string>>;
+  setEffortLevelState: Dispatch<SetStateAction<ProductEffortLevel>>;
+  setHarnessModeState: Dispatch<SetStateAction<HarnessMode>>;
+  setStrengthProfileState: Dispatch<SetStateAction<ModelStrengthProfile>>;
+  setExecutionPlaneState: Dispatch<SetStateAction<ExecutionPlane>>;
   setOsmatHome: Dispatch<SetStateAction<OsmatHomeMetadata | null>>;
   setCompiledPrompt: Dispatch<SetStateAction<CompiledSystemPrompt | null>>;
   setServerVersion: Dispatch<SetStateAction<string>>;
@@ -124,9 +141,13 @@ export function resetStateForGatewaySwitch(deps: GatewaySwitchResetDeps, url: st
   deps.liveEntriesRef.current = [];
   deps.activeRunSettledRef.current = null;
 
-  // 2. Clear queued prompts, pending approvals, ephemeral composer/usage/streaming stores, and draft scope.
+  // 2. Clear queued prompts, staged attachments, pending approvals, ephemeral stores, and draft scope.
   deps.queuedBySessionRef.current = {};
   deps.setQueuedBySession({});
+  deps.imagesByScopeRef.current = {};
+  deps.setImagesByScope({});
+  deps.quotesByScopeRef.current = {};
+  deps.setQuotesByScope({});
   deps.clearAllApprovals();
   deps.submittingApprovalIdsRef.current.clear();
   deps.approvalSnapshotRef.current.settled.clear();
@@ -135,6 +156,7 @@ export function resetStateForGatewaySwitch(deps: GatewaySwitchResetDeps, url: st
   invalidateSessionDraftMirror();
 
   // 3. Reset all gateway-scoped state slices before persisting the new gateway URL.
+  deps.bootstrappedOnceRef.current = false;
   deps.setActiveSessionId('');
   deps.sessionsRef.current = [];
   deps.setSessions([]);
@@ -148,7 +170,18 @@ export function resetStateForGatewaySwitch(deps: GatewaySwitchResetDeps, url: st
   deps.setCheckpoints([]);
   deps.setMemory(EMPTY_DECLARATIVE_MEMORY);
   deps.setSkills([]);
-  deps.composerRef.current.models = [];
+  deps.composerRef.current = {
+    agentId: 'osmat',
+    modelId: DEFAULT_PRODUCT_SETTINGS.defaultModelId,
+    effort: '',
+    models: [],
+  };
+  deps.setSelectedAgentIdState('osmat');
+  deps.setSelectedModelIdState(DEFAULT_PRODUCT_SETTINGS.defaultModelId);
+  deps.setEffortLevelState('');
+  deps.setHarnessModeState(DEFAULT_PRODUCT_SETTINGS.defaultHarnessMode);
+  deps.setStrengthProfileState('auto');
+  deps.setExecutionPlaneState(DEFAULT_PRODUCT_SETTINGS.defaultExecutionPlane);
   deps.setModels([]);
   deps.setOsmatHome(null);
   deps.setCompiledPrompt(null);

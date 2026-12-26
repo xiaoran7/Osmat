@@ -14,7 +14,23 @@ import type {
   WorkspaceDecisionRecord,
   WriteScopeSpec,
 } from '@osmat/protocol';
-import type { SqliteDatabaseLike } from './product-sqlite-schema.js';
+import type { SqliteDatabaseLike, SqliteStatementLike } from './product-sqlite-schema.js';
+
+const stmtCacheByDb = new WeakMap<SqliteDatabaseLike, Map<string, SqliteStatementLike>>();
+
+export function prepareCachedStatement(db: SqliteDatabaseLike, sql: string): SqliteStatementLike {
+  let cache = stmtCacheByDb.get(db);
+  if (!cache) {
+    cache = new Map<string, SqliteStatementLike>();
+    stmtCacheByDb.set(db, cache);
+  }
+  let stmt = cache.get(sql);
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    cache.set(sql, stmt);
+  }
+  return stmt;
+}
 
 export interface RepoIdentity {
   repoKey: string;
@@ -125,6 +141,7 @@ export const COLLAB_DDL_SQL = `
     heartbeat_at TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_write_leases_repo ON write_leases(repo_key, expires_at);
+  CREATE INDEX IF NOT EXISTS idx_write_leases_expires ON write_leases(expires_at);
 
   CREATE TABLE IF NOT EXISTS run_read_snapshots (
     run_id TEXT NOT NULL,
@@ -154,6 +171,7 @@ export const COLLAB_DDL_SQL = `
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_change_ledger_lookup ON file_change_ledger(repo_key, rel_path, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_change_ledger_repo_created ON file_change_ledger(repo_key, created_at DESC);
 
   CREATE TABLE IF NOT EXISTS workspace_decisions (
     decision_id TEXT PRIMARY KEY,
@@ -180,6 +198,7 @@ export const COLLAB_DDL_SQL = `
     heartbeat_at TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_resource_locks_repo ON resource_locks(repo_key, expires_at);
+  CREATE INDEX IF NOT EXISTS idx_resource_locks_expires ON resource_locks(expires_at);
 `;
 
 export function ensureCollabSchema(db: SqliteDatabaseLike): void {
@@ -343,11 +362,12 @@ export function pruneCollabLiveness(
     isRunActive?: (runId: string) => boolean;
   },
 ): void {
-  db.prepare(
+  prepareCachedStatement(
+    db,
     'DELETE FROM run_read_snapshots WHERE run_id IN (SELECT run_id FROM write_leases WHERE expires_at <= ?)',
   ).run(params.nowIso);
-  db.prepare('DELETE FROM write_leases WHERE expires_at <= ?').run(params.nowIso);
-  db.prepare('DELETE FROM resource_locks WHERE expires_at <= ?').run(params.nowIso);
+  prepareCachedStatement(db, 'DELETE FROM write_leases WHERE expires_at <= ?').run(params.nowIso);
+  prepareCachedStatement(db, 'DELETE FROM resource_locks WHERE expires_at <= ?').run(params.nowIso);
 
   const pidCache = new Map<number, boolean>();
   const checkPidAlive = (pid: number): boolean => {
@@ -365,30 +385,45 @@ export function pruneCollabLiveness(
     return false;
   };
 
-  const leaseRows = db
-    .prepare('SELECT run_id, owner_pid, owner_instance_id FROM write_leases WHERE owner_pid IS NOT NULL')
-    .all();
+  const leaseRows = prepareCachedStatement(
+    db,
+    'SELECT run_id, owner_pid, owner_instance_id FROM write_leases WHERE owner_pid IS NOT NULL',
+  ).all();
   for (const row of leaseRows) {
     const runId = String(row.run_id ?? '');
     const ownerPid = Number(row.owner_pid);
     const ownerInstanceId = typeof row.owner_instance_id === 'string' && row.owner_instance_id ? row.owner_instance_id : null;
     if (isOwnerDead(ownerPid, ownerInstanceId, runId)) {
-      db.prepare('DELETE FROM write_leases WHERE run_id = ?').run(runId);
-      db.prepare('DELETE FROM run_read_snapshots WHERE run_id = ?').run(runId);
+      prepareCachedStatement(db, 'DELETE FROM write_leases WHERE run_id = ?').run(runId);
+      prepareCachedStatement(db, 'DELETE FROM run_read_snapshots WHERE run_id = ?').run(runId);
     }
   }
 
-  const lockRows = db
-    .prepare('SELECT lock_key, holder_run_id, owner_pid, owner_instance_id FROM resource_locks WHERE owner_pid IS NOT NULL')
-    .all();
+  const lockRows = prepareCachedStatement(
+    db,
+    'SELECT lock_key, holder_run_id, owner_pid, owner_instance_id FROM resource_locks WHERE owner_pid IS NOT NULL',
+  ).all();
   for (const row of lockRows) {
     const lockKey = String(row.lock_key ?? '');
     const holderRunId = String(row.holder_run_id ?? '');
     const ownerPid = Number(row.owner_pid);
     const ownerInstanceId = typeof row.owner_instance_id === 'string' && row.owner_instance_id ? row.owner_instance_id : null;
     if (isOwnerDead(ownerPid, ownerInstanceId, holderRunId)) {
-      db.prepare('DELETE FROM resource_locks WHERE lock_key = ?').run(lockKey);
+      prepareCachedStatement(db, 'DELETE FROM resource_locks WHERE lock_key = ?').run(lockKey);
     }
+  }
+}
+
+export function trimRepoChangeLedger(db: SqliteDatabaseLike, repoKey: string, maxEntries: number): void {
+  const cutoff = prepareCachedStatement(
+    db,
+    'SELECT created_at, rowid FROM file_change_ledger WHERE repo_key = ? ORDER BY created_at DESC, rowid DESC LIMIT 1 OFFSET ?',
+  ).get(repoKey, maxEntries);
+  if (cutoff && typeof cutoff.created_at === 'string') {
+    prepareCachedStatement(
+      db,
+      'DELETE FROM file_change_ledger WHERE repo_key = ? AND created_at <= ? AND (created_at < ? OR rowid <= ?)',
+    ).run(repoKey, cutoff.created_at, cutoff.created_at, cutoff.rowid);
   }
 }
 
@@ -396,11 +431,12 @@ export function releaseInstanceOwnedRows(
   db: SqliteDatabaseLike,
   ownerInstanceId: string,
 ): { leases: number; resourceLocks: number } {
-  db.prepare(
+  prepareCachedStatement(
+    db,
     'DELETE FROM run_read_snapshots WHERE run_id IN (SELECT run_id FROM write_leases WHERE owner_instance_id = ?)',
   ).run(ownerInstanceId);
-  const leaseRes = db.prepare('DELETE FROM write_leases WHERE owner_instance_id = ?').run(ownerInstanceId);
-  const lockRes = db.prepare('DELETE FROM resource_locks WHERE owner_instance_id = ?').run(ownerInstanceId);
+  const leaseRes = prepareCachedStatement(db, 'DELETE FROM write_leases WHERE owner_instance_id = ?').run(ownerInstanceId);
+  const lockRes = prepareCachedStatement(db, 'DELETE FROM resource_locks WHERE owner_instance_id = ?').run(ownerInstanceId);
   return {
     leases: Number(leaseRes.changes ?? 0),
     resourceLocks: Number(lockRes.changes ?? 0),

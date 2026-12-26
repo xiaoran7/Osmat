@@ -344,4 +344,139 @@ describe('CSS zoom viewport height (--vvh) and --osmat-css-zoom scaling', () => 
     expect(getActiveCssZoom()).toBe(1);
     expect(dispatchedZoomEvents).toEqual([]);
   });
+
+  function installMockMutationObserver() {
+    const original = (globalThis as { MutationObserver?: unknown }).MutationObserver;
+    const observers: Array<{
+      callback: MutationCallback;
+      observe: ReturnType<typeof vi.fn>;
+      disconnect: ReturnType<typeof vi.fn>;
+      connected: boolean;
+    }> = [];
+
+    class MockMutationObserver {
+      callback: MutationCallback;
+      connected = false;
+      observe = vi.fn(() => { this.connected = true; });
+      disconnect = vi.fn(() => { this.connected = false; });
+      takeRecords = vi.fn(() => []);
+      constructor(cb: MutationCallback) {
+        this.callback = cb;
+        observers.push(this);
+      }
+    }
+
+    (globalThis as { MutationObserver?: unknown }).MutationObserver = MockMutationObserver;
+    return {
+      observers,
+      notifyStyleMutation: () => {
+        for (const obs of observers) {
+          if (obs.connected) obs.callback([], obs as unknown as MutationObserver);
+        }
+      },
+      restore: () => {
+        if (original === undefined) delete (globalThis as { MutationObserver?: unknown }).MutationObserver;
+        else (globalThis as { MutationObserver?: unknown }).MutationObserver = original;
+      },
+    };
+  }
+
+  it('syncs --vvh and --osmat-css-zoom on external style.zoom mutations (1 -> 1.25 -> 1) without re-entrant loops and disconnects on unmount', () => {
+    const mo = installMockMutationObserver();
+    try {
+      const { win, doc, style, cssVars } = createDomHarness(844);
+      // Simulate a real browser MutationObserver firing whenever style properties are mutated
+      style.setProperty.mockImplementation((name: string, value: string) => {
+        cssVars.set(name, value);
+        mo.notifyStyleMutation();
+      });
+      style.removeProperty.mockImplementation((name: string) => {
+        cssVars.delete(name);
+        mo.notifyStyleMutation();
+      });
+
+      (globalThis as { window?: unknown }).window = win;
+      (globalThis as { document?: unknown }).document = doc;
+
+      useMobileGesturesAndViewport(dummyStore, true);
+      expect(mo.observers).toHaveLength(1);
+      expect(mo.observers[0]!.observe).toHaveBeenCalledWith(doc.documentElement, {
+        attributes: true,
+        attributeFilter: ['style'],
+      });
+      expect(cssVars.get('--vvh')).toBe('844px');
+      expect(cssVars.has('--osmat-css-zoom')).toBe(false);
+      expect(style.setProperty).toHaveBeenCalledTimes(1);
+
+      // External zoom 1 -> 1.25 without dispatching OSMAT_WINDOW_ZOOM_EVENT
+      style.setProperty.mockClear();
+      style.removeProperty.mockClear();
+      style.zoom = '1.25';
+      mo.notifyStyleMutation();
+
+      expect(cssVars.get('--vvh')).toBe('675px');
+      expect(cssVars.get('--osmat-css-zoom')).toBe('1.25');
+      // Only 1 write for --osmat-css-zoom and 1 write for --vvh (no re-entrant loop)
+      expect(style.setProperty).toHaveBeenCalledTimes(2);
+      expect(style.removeProperty).toHaveBeenCalledTimes(0);
+
+      // Spurious duplicate style mutation at same zoom/height performs zero DOM writes
+      mo.notifyStyleMutation();
+      expect(style.setProperty).toHaveBeenCalledTimes(2);
+      expect(style.removeProperty).toHaveBeenCalledTimes(0);
+
+      // External zoom 1.25 -> 1 removes --osmat-css-zoom and restores --vvh
+      style.setProperty.mockClear();
+      style.removeProperty.mockClear();
+      style.zoom = '1';
+      mo.notifyStyleMutation();
+
+      expect(cssVars.get('--vvh')).toBe('844px');
+      expect(cssVars.has('--osmat-css-zoom')).toBe(false);
+      expect(style.removeProperty).toHaveBeenCalledTimes(1);
+      expect(style.setProperty).toHaveBeenCalledTimes(1);
+
+      // Unmount disconnects observer and clears --vvh
+      while (effectCleanups.length > 0) {
+        effectCleanups.pop()?.();
+      }
+      expect(mo.observers[0]!.disconnect).toHaveBeenCalledTimes(1);
+      expect(cssVars.has('--vvh')).toBe(false);
+
+      // Mutations after unmount do nothing
+      style.setProperty.mockClear();
+      style.zoom = '1.25';
+      mo.notifyStyleMutation();
+      expect(style.setProperty).toHaveBeenCalledTimes(0);
+      expect(cssVars.has('--vvh')).toBe(false);
+      expect(cssVars.has('--osmat-css-zoom')).toBe(false);
+    } finally {
+      mo.restore();
+    }
+  });
+
+  it('keeps --osmat-css-zoom in sync on desktop (isMobile = false) while keeping --vvh unset', () => {
+    const mo = installMockMutationObserver();
+    try {
+      const { win, doc, style, cssVars } = createDomHarness(800);
+      cssVars.set('--vvh', '675px');
+      (globalThis as { window?: unknown }).window = win;
+      (globalThis as { document?: unknown }).document = doc;
+
+      useMobileGesturesAndViewport(dummyStore, false);
+      expect(cssVars.has('--vvh')).toBe(false);
+
+      style.zoom = '1.25';
+      mo.notifyStyleMutation();
+      expect(cssVars.get('--osmat-css-zoom')).toBe('1.25');
+      expect(cssVars.has('--vvh')).toBe(false);
+
+      while (effectCleanups.length > 0) {
+        effectCleanups.pop()?.();
+      }
+      expect(mo.observers[0]!.disconnect).toHaveBeenCalledTimes(1);
+    } finally {
+      mo.restore();
+    }
+  });
 });

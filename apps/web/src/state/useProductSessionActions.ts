@@ -6,6 +6,12 @@
 import { useCallback, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import { firstPromptTitle } from '../lib/codexTranscript';
+import {
+  deliverSessionExport,
+  formatLocalSessionExport,
+  resolveFullLocalSession,
+  type SessionExportAction,
+} from '../lib/sessionExport';
 import type {
   ExecutionPlane, HarnessMode, ModelStrengthProfile, PersistentChatSession,
 } from '@osmat/protocol';
@@ -179,7 +185,8 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     return true;
   }, [gatewayScopeSeqRef, activeSessionIdRef, pendingRestoreSessionIdRef, setSessions, pushToast, setActiveSessionId, setPendingRestoreSessionId]);
 
-  const deleteSession = useCallback(async (id: string) => {
+  const deleteSession = useCallback(async (id: string, opts?: { silent?: boolean }): Promise<boolean> => {
+    const silent = Boolean(opts?.silent);
     const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const snapshot = sessionsRef.current.find((s) => s.sessionId === id);
     const wasActive = activeSessionIdRef.current === id;
@@ -203,18 +210,19 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
       const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
       await abortActiveProductRun(base, connectionMode, cur.runId);
       if (settling) await settling;
-      if (!scopeGuard.isCurrent()) return;
+      if (!scopeGuard.isCurrent()) return false;
     }
     const ok = await deleteProductSession(id).catch(() => false);
-    if (!scopeGuard.isCurrent()) return;
+    if (!scopeGuard.isCurrent()) return false;
     if (!ok) {
       deletedSessionIdsRef.current.delete(id);
       if (snapshot) setSessions((prev) => sortSessionsList([snapshot, ...prev.filter((s) => s.sessionId !== id)]));
       if (wasActive && !activeSessionIdRef.current) setActiveSessionId(id);
-      pushToast(getActiveStoreMessages().toastDeleteSessionFailed);
-      return;
+      if (!silent) pushToast(getActiveStoreMessages().toastDeleteSessionFailed);
+      return false;
     }
-    pushToast(getActiveStoreMessages().toastSessionDeleted);
+    if (!silent) pushToast(getActiveStoreMessages().toastSessionDeleted);
+    return true;
   }, [
     connectionMode, gatewayScopeSeqRef, sessionsRef, activeSessionIdRef, pendingRestoreSessionIdRef,
     deletedSessionIdsRef, queuedBySessionRef, streamingRunRef, activeRunSettledRef,
@@ -243,6 +251,26 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     pushToast(getActiveStoreMessages().toastSessionExported(out.filename));
   }, [gatewayScopeSeqRef, sessionsRef, pushToast]);
 
+  const exportSession = useCallback(async (sessionId: string, action: SessionExportAction) => {
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
+    const hasLocalRecord = sessionsRef.current.some((s) => s.sessionId === sessionId);
+    const full = await resolveFullLocalSession(sessionId, sessionsRef.current);
+    if (!scopeGuard.isCurrent()) return;
+    const m = getActiveStoreMessages();
+    if (!full) {
+      pushToast(hasLocalRecord ? m.toastExportSessionLoadFailed : m.toastExportSessionNotFound);
+      return;
+    }
+    const formatted = formatLocalSessionExport(full);
+    const delivered = await deliverSessionExport(action, formatted);
+    if (!scopeGuard.isCurrent()) return;
+    if (action === 'copy-markdown') {
+      pushToast(delivered.ok ? m.toastSessionCopiedMarkdown : m.toastSessionCopyFailed);
+      return;
+    }
+    if (delivered.ok && delivered.filename) pushToast(m.toastSessionExported(delivered.filename));
+  }, [gatewayScopeSeqRef, sessionsRef, pushToast]);
+
   return {
     createNewSession,
     renameSession,
@@ -251,5 +279,6 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     deleteSession,
     branchFromEntry,
     exportSessionMarkdown,
+    exportSession,
   };
 }

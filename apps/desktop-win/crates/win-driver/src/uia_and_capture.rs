@@ -5,14 +5,14 @@ use crate::safety_gate::{
     collect_self_set_and_exe_map, evaluate_window_gate,
     extract_exe_basename_lower, get_process_integrity, get_self_pid_and_integrity_cached,
 };
-use crate::uia_pid_gate::UiaPidGate;
-use crate::uia_session::with_thread_uia;
+use crate::uia_walk::walk_safe_uia_tree;
 pub use crate::window_capture::{
     capture_window_printwindow, two_hop_barrier_probe, DesktopPrintWindowResult,
 };
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use windows::core::{Interface, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
@@ -21,8 +21,8 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    IUIAutomationElement, IUIAutomationValuePattern, UIA_E_ELEMENTNOTAVAILABLE,
-    UIA_InvokePatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    IUIAutomationValuePattern, UIA_InvokePatternId, UIA_SelectionItemPatternId,
+    UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindowRect,
@@ -498,107 +498,59 @@ pub fn inspect_window_uia(hwnd_val: usize, max_nodes: usize) -> DesktopUiaInspec
         }
     };
 
-    let (_, self_rid) = get_self_pid_and_integrity_cached();
     let cap = if max_nodes == 0 { 40 } else { max_nodes.min(200) };
     let fg_before = unsafe { GetForegroundWindow() };
 
-    let walk_result = with_thread_uia(|session| unsafe {
-        let (uia, walker, cache_req) = session.refs();
-        let mut pid_gate = UiaPidGate::new(&self_set_pids, &exe_by_pid, self_rid);
-
-        let root = uia
-            .ElementFromHandleBuildCache(hwnd, cache_req)
-            .map_err(|e| format!("ElementFromHandleBuildCache failed: {e}"))?;
-        pid_gate.verify_elem_pid(root.CachedProcessId())?;
-
-        // Bounded BFS with single-IPC CacheRequest per element: stops immediately at `cap`
-        // instead of traversing thousands of descendants via uncached `FindAll(TreeScope_Descendants)`.
-        let mut nodes = Vec::with_capacity(cap);
-        let mut queue: VecDeque<IUIAutomationElement> = VecDeque::with_capacity(cap.min(64) + 1);
-        queue.push_back(root);
-
-        while let Some(parent) = queue.pop_front() {
-            if nodes.len() >= cap {
-                break;
-            }
-            let Ok(mut child) = walker.GetFirstChildElementBuildCache(&parent, cache_req) else {
-                continue;
-            };
-            loop {
-                let child_pid_res = child.CachedProcessId();
-                if let Err(ref e) = child_pid_res {
-                    if e.code().0 == UIA_E_ELEMENTNOTAVAILABLE as i32 {
-                        match walker.GetNextSiblingElementBuildCache(&child, cache_req) {
-                            Ok(next) => {
-                                child = next;
-                                continue;
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                }
-                pid_gate.verify_elem_pid(child_pid_res)?;
-
-                // Fail-closed: if CachedIsPassword fails over COM, treat field as password and redact.
-                let is_password = child
-                    .CachedIsPassword()
-                    .map(|b| b.as_bool())
-                    .unwrap_or(true);
-                let name = if is_password {
-                    "[REDACTED_PASSWORD_FIELD]".to_string()
-                } else {
-                    child
-                        .CachedName()
-                        .map(|b| b.to_string())
-                        .unwrap_or_default()
-                };
-                let ctrl_id = child.CachedControlType().map(|c| c.0).unwrap_or(0);
-                let automation_id = child
-                    .CachedAutomationId()
+    let mut nodes = Vec::with_capacity(cap);
+    let walk_result = walk_safe_uia_tree(hwnd, cap, &self_set_pids, &exe_by_pid, |child, ref_id| unsafe {
+            // Fail-closed: if CachedIsPassword fails over COM, treat field as password and redact.
+            let is_password = child
+                .CachedIsPassword()
+                .map(|b| b.as_bool())
+                .unwrap_or(true);
+            let name = if is_password {
+                "[REDACTED_PASSWORD_FIELD]".to_string()
+            } else {
+                child
+                    .CachedName()
                     .map(|b| b.to_string())
-                    .unwrap_or_default();
-                let r = child.CachedBoundingRectangle().unwrap_or_default();
+                    .unwrap_or_default()
+            };
+            let ctrl_id = child.CachedControlType().map(|c| c.0).unwrap_or(0);
+            let automation_id = child
+                .CachedAutomationId()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let r = child.CachedBoundingRectangle().unwrap_or_default();
 
-                nodes.push(DesktopUiaNodeSummary {
-                    ref_id: format!("@e{}", nodes.len() + 1),
-                    epoch,
-                    name,
-                    control_type: uia_control_type_label(ctrl_id),
-                    automation_id,
-                    rect: UiaNodeRect {
-                        left: r.left,
-                        top: r.top,
-                        width: ((r.right as i64) - (r.left as i64)).clamp(0, i32::MAX as i64) as i32,
-                        height: ((r.bottom as i64) - (r.top as i64)).clamp(0, i32::MAX as i64) as i32,
-                    },
-                    supports_invoke: child.GetCachedPattern(UIA_InvokePatternId).is_ok()
-                        || child.GetCachedPattern(UIA_TogglePatternId).is_ok()
-                        || child.GetCachedPattern(UIA_SelectionItemPatternId).is_ok(),
-                    supports_value: child.GetCachedPattern(UIA_ValuePatternId).is_ok(),
-                    is_password,
-                    value: if is_password { None } else {
-                        child.GetCachedPattern(UIA_ValuePatternId).ok()
-                            .and_then(|u| u.cast::<IUIAutomationValuePattern>().ok())
-                            .and_then(|v| v.CachedValue().ok())
-                            .map(|b| b.to_string().chars().take(200).collect::<String>())
-                            .filter(|s| !s.is_empty())
-                    },
-                });
-
-                if nodes.len() >= cap {
-                    break;
-                }
-                if queue.len() < cap {
-                    queue.push_back(child.clone());
-                }
-                match walker.GetNextSiblingElementBuildCache(&child, cache_req) {
-                    Ok(next) => child = next,
-                    Err(_) => break,
-                }
-            }
-        }
-        Ok(nodes)
-    });
+            nodes.push(DesktopUiaNodeSummary {
+                ref_id,
+                epoch,
+                name,
+                control_type: uia_control_type_label(ctrl_id),
+                automation_id,
+                rect: UiaNodeRect {
+                    left: r.left,
+                    top: r.top,
+                    width: ((r.right as i64) - (r.left as i64)).clamp(0, i32::MAX as i64) as i32,
+                    height: ((r.bottom as i64) - (r.top as i64)).clamp(0, i32::MAX as i64) as i32,
+                },
+                supports_invoke: child.GetCachedPattern(UIA_InvokePatternId).is_ok()
+                    || child.GetCachedPattern(UIA_TogglePatternId).is_ok()
+                    || child.GetCachedPattern(UIA_SelectionItemPatternId).is_ok(),
+                supports_value: child.GetCachedPattern(UIA_ValuePatternId).is_ok(),
+                is_password,
+                value: if is_password { None } else {
+                    child.GetCachedPattern(UIA_ValuePatternId).ok()
+                        .and_then(|u| u.cast::<IUIAutomationValuePattern>().ok())
+                        .and_then(|v| v.CachedValue().ok())
+                        .map(|b| b.to_string().chars().take(200).collect::<String>())
+                        .filter(|s| !s.is_empty())
+                },
+            });
+            Ok(ControlFlow::<(), ()>::Continue(()))
+    })
+    .map(|_| nodes);
 
     let fg_unchanged = unsafe { fg_before == GetForegroundWindow() };
     match walk_result {

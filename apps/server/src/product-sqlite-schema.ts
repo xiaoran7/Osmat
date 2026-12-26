@@ -56,6 +56,11 @@ export interface SqliteDatabaseLike {
   exec: (sql: string) => void;
   prepare: (sql: string) => SqliteStatementLike;
   close: () => void;
+  function?: (
+    name: string,
+    optionsOrFn: { deterministic?: boolean } | ((...args: unknown[]) => unknown),
+    fn?: (...args: unknown[]) => unknown,
+  ) => void;
 }
 
 export interface NodeSqliteModule {
@@ -150,9 +155,18 @@ export function rowToSessionMeta(row: Record<string, unknown>): SessionSummaryRo
     } catch { /* ignore */ }
   }
   const activeLeafId = typeof row.active_leaf_id === 'string' ? row.active_leaf_id || null : undefined;
-  const allowedTools = row.allowed_tools_json === '[]'
-    ? []
-    : normalizeAllowedTools(JSON.parse(String(row.allowed_tools_json)));
+  let allowedTools: string[] = [];
+  if (row.allowed_tools_json !== '[]') {
+    try {
+      allowedTools = normalizeAllowedTools(JSON.parse(String(row.allowed_tools_json)));
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[product-sqlite] Malformed allowed_tools_json for session "${String(row.session_id)}"; falling back to empty allowedTools (${reason})`,
+      );
+      allowedTools = [];
+    }
+  }
   return {
     sessionId: String(row.session_id),
     title: String(row.title ?? '新建对话'),
@@ -185,6 +199,7 @@ export function rowToCheckpointMeta(row: Record<string, unknown>): FileCheckpoin
     ...(typeof row.workspace_path === 'string' && row.workspace_path ? { workspacePath: row.workspace_path } : {}),
     filePath: String(row.file_path),
     existedBefore: Number(row.existed_before) === 1,
+    ...(row.exists_after != null ? { existsAfter: Number(row.exists_after) === 1 } : {}),
     beforeContent: '',
     afterContent: '',
     additions: Number(row.additions ?? 0),
@@ -253,6 +268,7 @@ const PRODUCT_SQLITE_CORE_DDL_SQL = `
     workspace_path TEXT,
     file_path TEXT NOT NULL,
     existed_before INTEGER NOT NULL DEFAULT 0,
+    exists_after INTEGER,
     additions INTEGER NOT NULL DEFAULT 0,
     deletions INTEGER NOT NULL DEFAULT 0,
     diff_patch TEXT NOT NULL DEFAULT '',
@@ -295,7 +311,7 @@ export function probeFtsTableAvailable(db: SqliteDatabaseLike): boolean {
   }
 }
 
-const PRODUCT_SQLITE_SCHEMA_VERSION = 8;
+const PRODUCT_SQLITE_SCHEMA_VERSION = 9;
 
 export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | 'none' {
   db.exec(PRODUCT_SQLITE_PRAGMAS_SQL);
@@ -312,12 +328,15 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
 
   db.exec('BEGIN IMMEDIATE');
   try {
-    const needsFtsRebuild = userVer > 0;
+    const needsFtsRebuild = userVer > 0 && (userVer < 8 || !probeFtsTableAvailable(db));
     if (userVer > 0 && userVer < 4) {
       db.exec('DROP TABLE IF EXISTS session_fts;');
     }
 
     db.exec(PRODUCT_SQLITE_CORE_DDL_SQL);
+    if (!db.prepare('PRAGMA table_info(checkpoints)').all().some((column) => column.name === 'exists_after')) {
+      db.exec('ALTER TABLE checkpoints ADD COLUMN exists_after INTEGER');
+    }
     const sessionColumns = new Set(
       db.prepare('PRAGMA table_info(sessions)').all().map((column) => String(column.name)),
     );

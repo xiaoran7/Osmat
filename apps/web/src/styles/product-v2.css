@@ -138,10 +138,16 @@ dialog.v2-dialog.shortcuts-dialog { width: min(620px, calc(100vw / var(--osmat-c
 }
 .session-row:hover .session-more-btn, .session-row:focus-within .session-more-btn, .session-more-btn[data-open="true"] { opacity: 1; }
 .session-more-btn:hover { background: var(--remote-surface); color: var(--remote-ink); }
+.session-export-menu-wrap {
+  position: relative; display: inline-flex; align-items: center;
+}
 .session-menu-popover {
   position: absolute; right: 6px; top: calc(100% + 2px); z-index: 80; min-width: 156px; padding: 5px;
   border-radius: 12px; background: var(--cds-surface-popover); box-shadow: var(--cds-shadow-popover);
   display: flex; flex-direction: column; gap: 2px; animation: osmat-fade-in 0.1s ease-out both;
+}
+.session-menu-popover.is-header-export {
+  right: 0; top: calc(100% + 6px); min-width: 184px;
 }
 @media (prefers-reduced-motion: no-preference) {
   .session-menu-popover { animation: message-fade-up 0.14s var(--ease-out) both; }

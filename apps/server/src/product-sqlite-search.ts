@@ -19,17 +19,32 @@ export interface SessionSearchPlan {
 }
 
 export const SQL_SEARCH_SESSIONS_FTS = `
-  SELECT f.session_id, f.entry_id, s.title, s.updated_at, e.payload_json
-  FROM session_fts f
-  JOIN sessions s ON s.session_id = f.session_id
-  LEFT JOIN session_entries e ON f.entry_id != '__title__' AND e.row_id = f.rowid
-  WHERE session_fts MATCH ?
-  GROUP BY f.session_id
-  ORDER BY s.pinned DESC, s.updated_at DESC, s.session_id ASC
+  WITH ranked AS (
+    SELECT
+      f.session_id,
+      f.entry_id,
+      s.title,
+      s.updated_at,
+      s.pinned,
+      e.payload_json,
+      ROW_NUMBER() OVER (
+        PARTITION BY f.session_id
+        ORDER BY CASE WHEN f.entry_id = '__title__' THEN 0 ELSE 1 END DESC, COALESCE(e.seq, -1) DESC, f.rowid DESC
+      ) AS rn
+    FROM session_fts f
+    JOIN sessions s ON s.session_id = f.session_id
+    LEFT JOIN session_entries e ON f.entry_id != '__title__' AND e.row_id = f.rowid
+    WHERE session_fts MATCH ?
+  )
+  SELECT session_id, entry_id, title, updated_at, payload_json
+  FROM ranked
+  WHERE rn = 1
+  ORDER BY pinned DESC, updated_at DESC, session_id ASC
   LIMIT ? OFFSET ?
 `;
 
-export const SQL_SEARCH_SESSIONS_FTS_LIKE = `
+export function buildSearchSessionsFtsLikeSql(lowerFn: 'unicode_lower' | 'lower' = 'unicode_lower'): string {
+  return `
   SELECT
     s.session_id,
     s.title,
@@ -47,16 +62,18 @@ export const SQL_SEARCH_SESSIONS_FTS_LIKE = `
     FROM session_fts f
     JOIN session_entries e ON f.entry_id != '__title__' AND e.row_id = f.rowid
     WHERE session_fts MATCH ?
-      AND lower(coalesce(json_extract(e.payload_json, '$.content'), '')) LIKE ? ESCAPE '\\'
+      AND ${lowerFn}(coalesce(json_extract(e.payload_json, '$.content'), '')) LIKE ? ESCAPE '\\'
   ) m ON m.session_id = s.session_id AND m.rn = 1
-  WHERE lower(s.title) LIKE ? ESCAPE '\\'
-     OR lower(s.last_preview) LIKE ? ESCAPE '\\'
+  WHERE ${lowerFn}(s.title) LIKE ? ESCAPE '\\'
+     OR ${lowerFn}(s.last_preview) LIKE ? ESCAPE '\\'
      OR m.session_id IS NOT NULL
   ORDER BY s.pinned DESC, s.updated_at DESC, s.session_id ASC
   LIMIT ? OFFSET ?
 `;
+}
 
-export const SQL_SEARCH_SESSIONS_LIKE = `
+export function buildSearchSessionsLikeSql(lowerFn: 'unicode_lower' | 'lower' = 'unicode_lower'): string {
+  return `
   SELECT
     s.session_id,
     s.title,
@@ -72,14 +89,19 @@ export const SQL_SEARCH_SESSIONS_LIKE = `
       json_extract(e.payload_json, '$.content') AS matched_content,
       ROW_NUMBER() OVER (PARTITION BY e.session_id ORDER BY e.seq DESC) AS rn
     FROM session_entries e
-    WHERE lower(coalesce(json_extract(e.payload_json, '$.content'), '')) LIKE ? ESCAPE '\\'
+    WHERE ${lowerFn}(coalesce(json_extract(e.payload_json, '$.content'), '')) LIKE ? ESCAPE '\\'
   ) m ON m.session_id = s.session_id AND m.rn = 1
-  WHERE lower(s.title) LIKE ? ESCAPE '\\'
-     OR lower(s.last_preview) LIKE ? ESCAPE '\\'
+  WHERE ${lowerFn}(s.title) LIKE ? ESCAPE '\\'
+     OR ${lowerFn}(s.last_preview) LIKE ? ESCAPE '\\'
      OR m.session_id IS NOT NULL
   ORDER BY s.pinned DESC, s.updated_at DESC, s.session_id ASC
   LIMIT ? OFFSET ?
 `;
+}
+
+export const SQL_SEARCH_SESSIONS_FTS_LIKE = buildSearchSessionsFtsLikeSql();
+
+export const SQL_SEARCH_SESSIONS_LIKE = buildSearchSessionsLikeSql();
 
 export function tokenizeForFts(raw: string): string {
   // Insert spaces around CJK unified ideographs so SQLite unicode61 indexes CJK fast without heavy trigram write amplification
@@ -107,7 +129,7 @@ export function escapeLikePattern(raw: string): string {
 
 export function requiresLikeFallback(raw: string): boolean {
   if (!/[\p{L}\p{N}]/u.test(raw)) return true;
-  return /[%_]|[\p{Extended_Pictographic}]/u.test(raw);
+  return /[^\p{L}\p{N}\p{M}\s]/u.test(raw);
 }
 
 const GUARANTEED_FTS_BOUNDARY_RE = /^[\x01-\x2f\x3a-\x40\x5b-\x60\x7b-\x7f\u3400-\u9fff\uf900-\ufaff]$/;

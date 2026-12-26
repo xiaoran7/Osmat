@@ -6,7 +6,7 @@
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { extname, join } from 'node:path';
+import { extname, resolve } from 'node:path';
 import {
   extractRegexCodeOutline,
   isCodeOutlinePath,
@@ -367,6 +367,64 @@ export function extractCodeOutlineFromText(relPath: string, rawContent: string):
   return extractRegexCodeOutline(relPath, rawContent);
 }
 
+interface SymbolOutlineFileStamp {
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  ino: number;
+  dev: number;
+}
+
+interface SymbolOutlineCacheEntry {
+  stamp: SymbolOutlineFileStamp;
+  symbols: CodeOutlineSymbol[];
+}
+
+const SYMBOL_OUTLINE_CACHE_MAX_ENTRIES = 2_000;
+const SYMBOL_OUTLINE_CACHE = new Map<string, SymbolOutlineCacheEntry>();
+
+function toOutlineFileStamp(st: SymbolOutlineFileStamp): SymbolOutlineFileStamp {
+  return {
+    size: st.size,
+    mtimeMs: st.mtimeMs,
+    ctimeMs: st.ctimeMs,
+    ino: st.ino,
+    dev: st.dev,
+  };
+}
+
+function isSameOutlineFileStamp(a: SymbolOutlineFileStamp, b: SymbolOutlineFileStamp): boolean {
+  return (
+    a.size === b.size &&
+    a.mtimeMs === b.mtimeMs &&
+    a.ctimeMs === b.ctimeMs &&
+    a.ino === b.ino &&
+    a.dev === b.dev
+  );
+}
+
+function getCachedOutlineSymbols(absPath: string, stamp: SymbolOutlineFileStamp): CodeOutlineSymbol[] | null {
+  const cached = SYMBOL_OUTLINE_CACHE.get(absPath);
+  if (!cached) return null;
+  if (!isSameOutlineFileStamp(cached.stamp, stamp)) {
+    SYMBOL_OUTLINE_CACHE.delete(absPath);
+    return null;
+  }
+  SYMBOL_OUTLINE_CACHE.delete(absPath);
+  SYMBOL_OUTLINE_CACHE.set(absPath, cached);
+  return cached.symbols;
+}
+
+function setCachedOutlineSymbols(absPath: string, stamp: SymbolOutlineFileStamp, symbols: CodeOutlineSymbol[]): void {
+  if (SYMBOL_OUTLINE_CACHE.has(absPath)) {
+    SYMBOL_OUTLINE_CACHE.delete(absPath);
+  } else if (SYMBOL_OUTLINE_CACHE.size >= SYMBOL_OUTLINE_CACHE_MAX_ENTRIES) {
+    const oldest = SYMBOL_OUTLINE_CACHE.keys().next().value;
+    if (oldest !== undefined) SYMBOL_OUTLINE_CACHE.delete(oldest);
+  }
+  SYMBOL_OUTLINE_CACHE.set(absPath, { stamp, symbols });
+}
+
 export async function searchWorkspaceSymbols(params: {
   rootDir: string;
   relPaths: string[];
@@ -390,14 +448,38 @@ export async function searchWorkspaceSymbols(params: {
     const loaded = await Promise.all(
       slice.map(async (relPath) => {
         if (params.signal?.aborted) return null;
-        const full = join(params.rootDir, relPath);
+        const full = resolve(params.rootDir, relPath);
         try {
-          const st = await stat(full);
-          if (!st.isFile() || st.size === 0 || st.size > 512 * 1024) return null;
+          const stBefore = await stat(full);
+          if (!stBefore.isFile() || stBefore.size === 0 || stBefore.size > 512 * 1024) {
+            SYMBOL_OUTLINE_CACHE.delete(full);
+            return null;
+          }
+          const stampBefore = toOutlineFileStamp(stBefore);
+          const cachedSymbols = getCachedOutlineSymbols(full, stampBefore);
+          if (cachedSymbols) {
+            return { relPath, symbols: cachedSymbols };
+          }
           const raw = await readFile(full, { encoding: 'utf8', signal: params.signal });
           if (!matchesSymbolQueryPrefilter(raw, queryTokens)) return null;
-          return { relPath, raw };
+          let cacheStamp: SymbolOutlineFileStamp | null = null;
+          try {
+            const stAfter = await stat(full);
+            if (stAfter.isFile() && stAfter.size > 0 && stAfter.size <= 512 * 1024) {
+              const stampAfter = toOutlineFileStamp(stAfter);
+              if (isSameOutlineFileStamp(stampBefore, stampAfter)) {
+                cacheStamp = stampAfter;
+              }
+            }
+          } catch {
+            // File disappeared concurrently; return parsed symbols without caching.
+          }
+          if (!cacheStamp) {
+            SYMBOL_OUTLINE_CACHE.delete(full);
+          }
+          return { relPath, full, cacheStamp, raw };
         } catch {
+          SYMBOL_OUTLINE_CACHE.delete(full);
           return null;
         }
       }),
@@ -405,8 +487,16 @@ export async function searchWorkspaceSymbols(params: {
     for (const item of loaded) {
       if (params.signal?.aborted) break;
       if (!item) continue;
-      const outline = extractCodeOutlineFromText(item.relPath, item.raw);
-      for (const sym of outline.symbols) {
+      let symbols: CodeOutlineSymbol[];
+      if (item.symbols) {
+        symbols = item.symbols;
+      } else {
+        symbols = extractCodeOutlineFromText(item.relPath, item.raw).symbols;
+        if (item.cacheStamp) {
+          setCachedOutlineSymbols(item.full, item.cacheStamp, symbols);
+        }
+      }
+      for (const sym of symbols) {
         if (sym.name.toLowerCase().includes(lowerQ)) {
           hits.push({
             path: item.relPath,

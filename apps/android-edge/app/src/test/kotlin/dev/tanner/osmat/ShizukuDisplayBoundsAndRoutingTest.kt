@@ -21,6 +21,8 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import sun.misc.Unsafe
@@ -54,12 +56,12 @@ class ShizukuDisplayBoundsAndRoutingTest {
         return controller
     }
 
-    private fun attachFakeVirtualDisplaySession(executor: ShizukuStepExecutor, displayId: Int) {
+    private fun createFakeVirtualDisplaySession(displayId: Int): ShizukuController.VirtualDisplaySession {
         val unsafeField = Unsafe::class.java.getDeclaredField("theUnsafe").apply { isAccessible = true }
         val unsafe = unsafeField.get(null) as Unsafe
         val vd = unsafe.allocateInstance(VirtualDisplay::class.java) as VirtualDisplay
         val reader = unsafe.allocateInstance(ImageReader::class.java) as ImageReader
-        val session = ShizukuController.VirtualDisplaySession(
+        return ShizukuController.VirtualDisplaySession(
             displayId = displayId,
             width = ShizukuController.DEFAULT_VD_WIDTH,
             height = ShizukuController.DEFAULT_VD_HEIGHT,
@@ -67,8 +69,16 @@ class ShizukuDisplayBoundsAndRoutingTest {
             virtualDisplay = vd,
             imageReader = reader,
         )
+    }
+
+    private fun attachFakeVirtualDisplaySession(executor: ShizukuStepExecutor, displayId: Int) {
         val field = ShizukuStepExecutor::class.java.getDeclaredField("virtualDisplaySession").apply { isAccessible = true }
-        field.set(executor, session)
+        field.set(executor, createFakeVirtualDisplaySession(displayId))
+    }
+
+    private fun getVirtualDisplaySession(executor: ShizukuStepExecutor): ShizukuController.VirtualDisplaySession? {
+        val field = ShizukuStepExecutor::class.java.getDeclaredField("virtualDisplaySession").apply { isAccessible = true }
+        return field.get(executor) as? ShizukuController.VirtualDisplaySession
     }
 
     private fun fakeBackend(
@@ -396,5 +406,207 @@ class ShizukuDisplayBoundsAndRoutingTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun executeActions_targetsDisplay0AfterMainScreenObserveWhileVirtualDisplayActive() = runTest {
+        val controller = armedController()
+        val dumpsysMultiDisplay = """
+            Display #0 (type BUILT_IN):
+              topResumedActivity=ActivityRecord{10a u0 com.example.home/.HomeActivity t1}
+            Display #7 (type VIRTUAL):
+              topResumedActivity=ActivityRecord{20b u0 com.example.reader/.ReaderActivity t2}
+        """.trimIndent()
+        val display0Xml = """
+            <hierarchy>
+              <node text="打开设置" class="android.widget.Button" package="com.example.home" clickable="true" enabled="true" bounds="[100,200][300,280]" />
+            </hierarchy>
+        """.trimIndent()
+        val inputCalls = ArrayList<List<String>>()
+        val backend = fakeBackend(
+            controller = controller,
+            displaySizeProvider = { id -> if (id > 0) 720 to 1280 else 1080 to 2400 },
+            xmlProvider = { ShizukuBinderManager.ShizukuXmlDumpResult(xml = display0Xml) },
+            onExec = { argv ->
+                if (argv.firstOrNull() == "dumpsys") {
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = dumpsysMultiDisplay)
+                } else {
+                    inputCalls.add(argv)
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = "ok")
+                }
+            },
+        )
+        val executor = ShizukuStepExecutor(context = null, backend = backend, controller = controller, settleDelayMs = 0L)
+        attachFakeVirtualDisplaySession(executor, displayId = 7)
+
+        val mainObs = executor.observeScreen(displayMode = ShizukuStepExecutor.MODE_MAIN_SCREEN)
+        assertEquals(true, mainObs["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(0, mainObs["screen"]!!.jsonObject["displayId"]?.jsonPrimitive?.intOrNull)
+
+        val tapRes = executor.executeActions(listOf("tap #1"))
+        assertEquals(true, tapRes["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(0, tapRes["screen"]!!.jsonObject["displayId"]?.jsonPrimitive?.intOrNull)
+
+        val scrollRes = executor.executeActions(listOf("scroll down"))
+        assertEquals(true, scrollRes["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(0, scrollRes["screen"]!!.jsonObject["displayId"]?.jsonPrimitive?.intOrNull)
+
+        assertEquals(
+            listOf(
+                listOf("input", "tap", "200", "240"),
+                listOf("input", "swipe", "540", "1800", "540", "600", "340"),
+            ),
+            inputCalls,
+        )
+
+        // Default observeScreen() without displayMode still preserves VirtualDisplay routing
+        val defaultObs = executor.observeScreen()
+        assertEquals(true, defaultObs["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(7, defaultObs["screen"]!!.jsonObject["displayId"]?.jsonPrimitive?.intOrNull)
+    }
+
+    @Test
+    fun executeActions_targetsVirtualDisplayAfterDefaultOrVirtualObserveAndResetsCleanly() = runTest {
+        val controller = armedController()
+        val dumpsysMultiDisplay = """
+            Display #0 (type BUILT_IN):
+              topResumedActivity=ActivityRecord{10a u0 com.example.home/.HomeActivity t1}
+            Display #7 (type VIRTUAL):
+              topResumedActivity=ActivityRecord{20b u0 com.example.reader/.ReaderActivity t2}
+        """.trimIndent()
+        val display0Xml = """<hierarchy><node text="桌面" class="android.widget.TextView" package="com.example.home" enabled="true" bounds="[10,10][200,100]" /></hierarchy>"""
+        val inputCalls = ArrayList<List<String>>()
+        val backend = fakeBackend(
+            controller = controller,
+            displaySizeProvider = { id -> if (id > 0) 720 to 1280 else 1080 to 2400 },
+            xmlProvider = { ShizukuBinderManager.ShizukuXmlDumpResult(xml = display0Xml) },
+            onExec = { argv ->
+                if (argv.firstOrNull() == "dumpsys") {
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = dumpsysMultiDisplay)
+                } else {
+                    inputCalls.add(argv)
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = "ok")
+                }
+            },
+        )
+        val executor = ShizukuStepExecutor(context = null, backend = backend, controller = controller, settleDelayMs = 0L)
+        attachFakeVirtualDisplaySession(executor, displayId = 7)
+
+        assertEquals(7, executor.observeScreen()["screen"]!!.jsonObject["displayId"]?.jsonPrimitive?.intOrNull)
+        assertEquals(true, executor.executeActions(listOf("scroll down"))["ok"]?.jsonPrimitive?.booleanOrNull)
+
+        assertEquals(7, executor.observeScreen(displayMode = ShizukuStepExecutor.MODE_VIRTUAL_DISPLAY)["screen"]!!.jsonObject["displayId"]?.jsonPrimitive?.intOrNull)
+        assertEquals(true, executor.executeActions(listOf("tap 0.5 0.5"))["ok"]?.jsonPrimitive?.booleanOrNull)
+
+        executor.resetCachedState()
+        assertEquals(true, executor.executeActions(listOf("scroll down"))["ok"]?.jsonPrimitive?.booleanOrNull)
+
+        assertEquals(
+            listOf(
+                listOf("input", "-d", "7", "swipe", "360", "960", "360", "320", "340"),
+                listOf("input", "-d", "7", "tap", "360", "640"),
+                listOf("input", "swipe", "540", "1800", "540", "600", "340"),
+            ),
+            inputCalls,
+        )
+    }
+
+    @Test
+    fun launchApp_failedAmStartClosesNewlyCreatedVirtualDisplayButKeepsExistingSession() = runTest {
+        val controller = armedController()
+        var createdCount = 0
+        val backend = fakeBackend(
+            controller = controller,
+            xmlProvider = { ShizukuBinderManager.ShizukuXmlDumpResult(xml = "<hierarchy />") },
+            onExec = { argv ->
+                if (argv.firstOrNull() == "am") {
+                    ShizukuBinderManager.ShizukuExecResult(exitCode = 1, stderr = "Error: unable to start activity")
+                } else {
+                    ShizukuBinderManager.ShizukuExecResult(exitCode = 0, stdout = "ok")
+                }
+            },
+        )
+        val executor = ShizukuStepExecutor(
+            context = null,
+            backend = backend,
+            controller = controller,
+            settleDelayMs = 0L,
+            virtualDisplayFactory = {
+                createdCount++
+                createFakeVirtualDisplaySession(displayId = 7)
+            },
+        )
+
+        val failedNew = executor.launchApp("com.example.reader", displayMode = ShizukuStepExecutor.MODE_VIRTUAL_DISPLAY)
+        assertEquals(false, failedNew["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("LAUNCH_FAILED", failedNew["code"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(1, createdCount)
+        assertNull("Newly created VirtualDisplay must be closed and cleared when am start fails", getVirtualDisplaySession(executor))
+        assertEquals(
+            "VIRTUAL_DISPLAY_UNAVAILABLE",
+            executor.observeScreen(displayMode = ShizukuStepExecutor.MODE_VIRTUAL_DISPLAY)["code"]?.jsonPrimitive?.contentOrNull,
+        )
+
+        // Pre-existing VirtualDisplay session must not be closed if a later am start fails
+        attachFakeVirtualDisplaySession(executor, displayId = 8)
+        val failedExisting = executor.launchApp("com.example.reader", displayMode = ShizukuStepExecutor.MODE_VIRTUAL_DISPLAY)
+        assertEquals(false, failedExisting["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("LAUNCH_FAILED", failedExisting["code"]?.jsonPrimitive?.contentOrNull)
+        assertNotNull("Pre-existing VirtualDisplay session should remain active", getVirtualDisplaySession(executor))
+        assertEquals(8, getVirtualDisplaySession(executor)?.displayId)
+    }
+
+    @Test
+    fun cashierHardFence_onVirtualDisplayClosesSessionInObserveAndExecuteActions() = runTest {
+        val controller = armedController()
+        val inputCalls = ArrayList<List<String>>()
+        val dumpsysCashierVd = """
+            Display #0 (type BUILT_IN):
+              topResumedActivity=ActivityRecord{10a u0 com.example.home/.HomeActivity t1}
+            Display #7 (type VIRTUAL):
+              topResumedActivity=ActivityRecord{20b u0 com.eg.android.AlipayGphone/.PayActivity t2}
+            Display #9 (type VIRTUAL):
+              topResumedActivity=ActivityRecord{30c u0 com.eg.android.AlipayGphone/.PayActivity t3}
+        """.trimIndent()
+        val backend = fakeBackend(
+            controller = controller,
+            displaySizeProvider = { id -> if (id > 0) 720 to 1280 else 1080 to 2400 },
+            xmlProvider = { ShizukuBinderManager.ShizukuXmlDumpResult(xml = "<hierarchy />") },
+            onExec = { argv ->
+                if (argv.firstOrNull() == "dumpsys") {
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = dumpsysCashierVd)
+                } else {
+                    inputCalls.add(argv)
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = "ok")
+                }
+            },
+        )
+        val executor = ShizukuStepExecutor(context = null, backend = backend, controller = controller, settleDelayMs = 0L)
+
+        // 1. observeInternal path (observeScreen)
+        attachFakeVirtualDisplaySession(executor, displayId = 7)
+        val blockedObs = executor.observeScreen(displayMode = ShizukuStepExecutor.MODE_VIRTUAL_DISPLAY)
+        assertEquals(false, blockedObs["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("CASHIER_HARD_FENCE_BLOCKED", blockedObs["code"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(true, blockedObs["requiresMainScreenHandoff"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(true, blockedObs["screen"]!!.jsonObject["redacted"]?.jsonPrimitive?.booleanOrNull)
+        assertNull("observeInternal must close VirtualDisplay on CashierHardFence handoff", getVirtualDisplaySession(executor))
+        assertEquals(
+            "VIRTUAL_DISPLAY_UNAVAILABLE",
+            executor.observeScreen(displayMode = ShizukuStepExecutor.MODE_VIRTUAL_DISPLAY)["code"]?.jsonPrimitive?.contentOrNull,
+        )
+
+        // 2. captureAndVerifyLiveScreen path (executeActions)
+        attachFakeVirtualDisplaySession(executor, displayId = 9)
+        val blockedAct = executor.executeActions(listOf("scroll down"))
+        assertEquals(false, blockedAct["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("CASHIER_HARD_FENCE_BLOCKED", blockedAct["code"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(true, blockedAct["requiresMainScreenHandoff"]?.jsonPrimitive?.booleanOrNull)
+        assertTrue("No input command may be dispatched when CashierHardFence blocks", inputCalls.isEmpty())
+        assertNull("captureAndVerifyLiveScreen must close VirtualDisplay on CashierHardFence handoff", getVirtualDisplaySession(executor))
+        assertEquals(
+            "VIRTUAL_DISPLAY_UNAVAILABLE",
+            executor.observeScreen(displayMode = ShizukuStepExecutor.MODE_VIRTUAL_DISPLAY)["code"]?.jsonPrimitive?.contentOrNull,
+        )
     }
 }

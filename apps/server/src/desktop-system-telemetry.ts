@@ -149,7 +149,11 @@ export function sampleLinuxPower(baseDir = '/sys/class/power_supply'): DevicePow
           }
           if (existsSync(join(dir, 'status'))) {
             const st = readFileSync(join(dir, 'status'), 'utf8').trim().toLowerCase();
-            charging = st === 'charging';
+            if (st === 'charging') {
+              charging = true;
+            } else if (st === 'discharging' || st === 'not charging' || st === 'full') {
+              if (charging !== true) charging = false;
+            }
           }
         }
       } catch {

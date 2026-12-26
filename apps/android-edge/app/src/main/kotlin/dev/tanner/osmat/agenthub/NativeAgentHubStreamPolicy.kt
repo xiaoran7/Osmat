@@ -1,5 +1,8 @@
 package dev.tanner.osmat.agenthub
 
+import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -42,6 +45,28 @@ sealed interface UpstreamHttpDirective {
     object BackoffOnly : UpstreamHttpDirective
 }
 
+enum class Non2xxLoopAction {
+    STALE_DISCARDED,
+    PAUSED,
+    RETRY_IMMEDIATE,
+    BACKOFF_WAIT,
+}
+
+data class Non2xxExecutionResult(
+    val action: Non2xxLoopAction,
+    val retryAfterMs: Long? = null,
+)
+
+data class NetworkCapabilitySnapshot(
+    val validated: Boolean,
+    val captivePortal: Boolean,
+)
+
+data class NetworkCapabilityTransition(
+    val nextState: NetworkCapabilitySnapshot,
+    val shouldTriggerRecovery: Boolean,
+)
+
 /**
  * Bounded per-client SSE queue that fails fast on overflow instead of evicting the oldest frame.
  * Once overflowed or invalidated, all subsequent producer inserts are rejected and a single
@@ -74,6 +99,14 @@ class FailFastSseQueue<T : Any>(
     fun offerControl(signal: T): Boolean = synchronized(writeLock) {
         if (overflowed.get() || closed.get()) return false
         queue.offer(signal)
+    }
+
+    fun close() {
+        synchronized(writeLock) {
+            if (overflowed.get() || closed.get()) return
+            closed.set(true)
+            queue.offer(closeSignal)
+        }
     }
 
     fun invalidate() {
@@ -293,5 +326,191 @@ object NativeAgentHubStreamPolicy {
         if (candidateSeq <= lastSentSeq) return false
         if (!requireFromZero && lastSentSeq <= 0L) return false
         return candidateSeq != lastSentSeq + 1L
+    }
+
+    /**
+     * Evaluates `ConnectivityManager.NetworkCallback.onCapabilitiesChanged` transitions on the
+     * active network. Triggers recovery only when `NET_CAPABILITY_VALIDATED` flips `false -> true`
+     * or `NET_CAPABILITY_CAPTIVE_PORTAL` flips `true -> false`, ignoring noisy unrelated updates.
+     */
+    fun evaluateNetworkCapabilityTransition(
+        previous: NetworkCapabilitySnapshot?,
+        validated: Boolean,
+        captivePortal: Boolean,
+    ): NetworkCapabilityTransition {
+        val next = NetworkCapabilitySnapshot(validated = validated, captivePortal = captivePortal)
+        val shouldRecover = previous != null && (
+            (!previous.validated && next.validated) ||
+                (previous.captivePortal && !next.captivePortal)
+            )
+        return NetworkCapabilityTransition(nextState = next, shouldTriggerRecovery = shouldRecover)
+    }
+
+    /**
+     * Applies a classified non-2xx upstream directive strictly when `isCurrentGeneration()` still
+     * holds under `withStateLock`. Stale generations are discarded without mutating pause flags,
+     * ring cursors, or newer-generation subscribers.
+     */
+    fun applyFencedNon2xxDirective(
+        code: Int,
+        retryAfterHeader: String?,
+        maxRetryAfterMs: Long,
+        hadCursorOrEpoch: Boolean,
+        isCurrentGeneration: () -> Boolean,
+        withStateLock: (() -> Unit) -> Unit,
+        onPauseAuth: () -> Unit,
+        onPauseRedirect: () -> Unit,
+        onClearRingAndCursors: () -> Unit,
+        onBumpGenerationLocked: () -> Unit,
+        onDisconnectClients: () -> Unit,
+        onSignalConnectWaiters: () -> Unit,
+    ): Non2xxExecutionResult {
+        val directive = classifyNon2xx(code, retryAfterHeader, maxRetryAfterMs = maxRetryAfterMs)
+        var applied = false
+        var shouldDisconnectClients = false
+        withStateLock {
+            if (!isCurrentGeneration()) return@withStateLock
+            applied = true
+            when (directive) {
+                UpstreamHttpDirective.PauseAuth -> {
+                    onPauseAuth()
+                    onBumpGenerationLocked()
+                    shouldDisconnectClients = true
+                }
+                UpstreamHttpDirective.PauseRedirect -> {
+                    onPauseRedirect()
+                    onBumpGenerationLocked()
+                    shouldDisconnectClients = true
+                }
+                UpstreamHttpDirective.ResetCursorAndRetry -> {
+                    onClearRingAndCursors()
+                    onBumpGenerationLocked()
+                    shouldDisconnectClients = true
+                }
+                is UpstreamHttpDirective.DisconnectAndBackoff -> {
+                    onBumpGenerationLocked()
+                    shouldDisconnectClients = true
+                }
+                UpstreamHttpDirective.BackoffOnly -> Unit
+            }
+        }
+        if (!applied) return Non2xxExecutionResult(Non2xxLoopAction.STALE_DISCARDED)
+        if (shouldDisconnectClients) onDisconnectClients()
+        onSignalConnectWaiters()
+        return when (directive) {
+            UpstreamHttpDirective.PauseAuth,
+            UpstreamHttpDirective.PauseRedirect,
+            -> Non2xxExecutionResult(Non2xxLoopAction.PAUSED)
+            UpstreamHttpDirective.ResetCursorAndRetry ->
+                Non2xxExecutionResult(if (hadCursorOrEpoch) Non2xxLoopAction.RETRY_IMMEDIATE else Non2xxLoopAction.BACKOFF_WAIT)
+            is UpstreamHttpDirective.DisconnectAndBackoff ->
+                Non2xxExecutionResult(Non2xxLoopAction.BACKOFF_WAIT, directive.retryAfterMs)
+            UpstreamHttpDirective.BackoffOnly ->
+                Non2xxExecutionResult(Non2xxLoopAction.BACKOFF_WAIT)
+        }
+    }
+
+    /**
+     * Applies invalid-SSE (e.g. 2xx captive-portal HTML) handling strictly when `isCurrentGeneration()`
+     * still holds under `withStateLock`.
+     */
+    fun applyFencedInvalidSse(
+        isCurrentGeneration: () -> Boolean,
+        withStateLock: (() -> Unit) -> Unit,
+        onBumpGenerationLocked: () -> Unit,
+        onDisconnectClients: () -> Unit,
+        onSignalConnectWaiters: () -> Unit,
+    ): Boolean {
+        var applied = false
+        withStateLock {
+            if (!isCurrentGeneration()) return@withStateLock
+            applied = true
+            onBumpGenerationLocked()
+        }
+        if (!applied) return false
+        onDisconnectClients()
+        onSignalConnectWaiters()
+        return true
+    }
+
+    /**
+     * Appends [created] to [ring] while enforcing [maxRingCapacity], [maxRingBytes], and
+     * [maxSingleFrameBytes]. Returns `(newTotalBytes, evicted, oldestRetainedCursor)`.
+     */
+    fun appendToRingBuffer(
+        ring: ArrayDeque<NativeAgentHubKeepAliveStream.BufferedSseEvent>,
+        created: NativeAgentHubKeepAliveStream.BufferedSseEvent,
+        currentTotalBytes: Int,
+        currentlyEvicted: Boolean,
+        maxRingCapacity: Int,
+        maxRingBytes: Int,
+        maxSingleFrameBytes: Int,
+    ): Triple<Int, Boolean, Long?> {
+        val frameSize = created.wireBytes.size
+        if (frameSize > maxSingleFrameBytes || frameSize > maxRingBytes || maxRingCapacity <= 0) {
+            ring.clear()
+            return Triple(0, true, null)
+        }
+        var totalBytes = currentTotalBytes
+        var evicted = currentlyEvicted
+        while (ring.isNotEmpty() && (ring.size >= maxRingCapacity || totalBytes + frameSize > maxRingBytes)) {
+            val dropped = ring.removeFirst()
+            totalBytes = (totalBytes - dropped.wireBytes.size).coerceAtLeast(0)
+            evicted = true
+        }
+        ring.addLast(created)
+        totalBytes += frameSize
+        val oldest = ring.firstOrNull { it.cursorValue != null }?.cursorValue
+        return Triple(totalBytes, evicted, oldest)
+    }
+
+    /** Opens and configures an upstream `/v3/remote/stream` GET `HttpURLConnection`. */
+    fun openUpstreamSseConnection(
+        targetUrl: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        sentCursor: String?,
+        attachCredentials: (HttpURLConnection) -> Unit,
+    ): HttpURLConnection = (URI(targetUrl).toURL().openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        instanceFollowRedirects = false
+        connectTimeout = connectTimeoutMs
+        readTimeout = readTimeoutMs
+        setRequestProperty("Accept", "text/event-stream")
+        setRequestProperty("Accept-Encoding", "identity")
+        setRequestProperty("Cache-Control", "no-cache")
+        if (!sentCursor.isNullOrBlank()) {
+            setRequestProperty("Last-Event-ID", sentCursor)
+        }
+        attachCredentials(this)
+    }
+
+    /**
+     * Writes the loopback SSE HTTP response header, any replayed buffered events, and an initial
+     * cursor comment (when replaying from scratch with an empty ring), then flushes.
+     * Returns the highest `localSeq` written.
+     */
+    fun writeLoopbackSseSnapshot(
+        clientOutput: OutputStream,
+        replayEpoch: String?,
+        loopbackHost: String,
+        boundPort: Int,
+        events: List<NativeAgentHubKeepAliveStream.BufferedSseEvent>,
+        afterCursor: String?,
+        currentCursor: String?,
+    ): Long {
+        clientOutput.write(buildLoopbackSseResponseHeader(replayEpoch, loopbackHost, boundPort))
+        var lastSentSeq = 0L
+        for (evt in events) {
+            clientOutput.write(evt.wireBytes)
+            if (evt.localSeq > lastSentSeq) lastSentSeq = evt.localSeq
+        }
+        if (events.isEmpty() && afterCursor.isNullOrBlank()) {
+            if (!currentCursor.isNullOrBlank() && currentCursor.toLongOrNull() != null) {
+                clientOutput.write(": cursor $currentCursor\n\n".toByteArray(StandardCharsets.UTF_8))
+            }
+        }
+        clientOutput.flush()
+        return lastSentSeq
     }
 }

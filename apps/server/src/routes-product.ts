@@ -24,6 +24,7 @@ import type { FcmPushService } from './fcm-push.js';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { invalidateMagpieDashboardCache } from './routes-magpie-plugin.js';
 import { maskSecretKey, type ProductSettings, type ProductStore } from './product-store.js';
+import { InvalidActiveLeafIdError } from './product-store-helpers.js';
 import { invalidatePreviewPromptCache } from './prompt-preview.js';
 import { MAX_PROFILES, parseModelProfilesPatchFromBody } from './model-provider-profiles.js';
 import { handleModelProbeRoute } from './routes-product-models.js';
@@ -485,22 +486,31 @@ export async function handleOsmatProductRoute(
         }
         validatedWorkspacePath = reg;
       }
-      const updated = productStore.updateSession(sid, {
-        ...(typeof body.title === 'string' ? { title: body.title } : {}),
-        ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
-        ...(typeof body.archived === 'boolean' ? { archived: body.archived } : {}),
-        ...(typeof body.workspaceLabel === 'string' ? { workspaceLabel: body.workspaceLabel } : {}),
-        ...(clearWorkspace ? { workspacePath: '', workspaceLabel: '' } : validatedWorkspacePath ? { workspacePath: validatedWorkspacePath } : {}),
-        ...(typeof body.agentId === 'string' ? { agentId: body.agentId } : {}),
-        ...(typeof body.strengthProfile === 'string' ? { strengthProfile: body.strengthProfile as ModelStrengthProfile } : {}),
-        ...(body.effort === '' || isReasoningEffort(body.effort) ? { effort: body.effort } : {}),
-        ...(typeof body.modelId === 'string' ? { modelId: body.modelId } : {}),
-        ...(typeof body.harnessMode === 'string' ? { harnessMode: body.harnessMode as HarnessMode } : {}),
-        ...(typeof body.executionPlane === 'string' ? { executionPlane: body.executionPlane as ExecutionPlane } : {}),
-        ...(body.activeLeafId === null ? { activeLeafId: null } : typeof body.activeLeafId === 'string' ? { activeLeafId: body.activeLeafId } : {}),
-        ...(Array.isArray(body.allowedTools) ? { allowedTools: body.allowedTools.filter((t): t is string => typeof t === 'string') } : {}),
-        ...(Array.isArray(body.todos) ? { todos: body.todos as Parameters<ProductStore['updateSession']>[1]['todos'] } : {}),
-      });
+      let updated: ReturnType<ProductStore['updateSession']>;
+      try {
+        updated = productStore.updateSession(sid, {
+          ...(typeof body.title === 'string' ? { title: body.title } : {}),
+          ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
+          ...(typeof body.archived === 'boolean' ? { archived: body.archived } : {}),
+          ...(typeof body.workspaceLabel === 'string' ? { workspaceLabel: body.workspaceLabel } : {}),
+          ...(clearWorkspace ? { workspacePath: '', workspaceLabel: '' } : validatedWorkspacePath ? { workspacePath: validatedWorkspacePath } : {}),
+          ...(typeof body.agentId === 'string' ? { agentId: body.agentId } : {}),
+          ...(typeof body.strengthProfile === 'string' ? { strengthProfile: body.strengthProfile as ModelStrengthProfile } : {}),
+          ...(body.effort === '' || isReasoningEffort(body.effort) ? { effort: body.effort } : {}),
+          ...(typeof body.modelId === 'string' ? { modelId: body.modelId } : {}),
+          ...(typeof body.harnessMode === 'string' ? { harnessMode: body.harnessMode as HarnessMode } : {}),
+          ...(typeof body.executionPlane === 'string' ? { executionPlane: body.executionPlane as ExecutionPlane } : {}),
+          ...(body.activeLeafId === null ? { activeLeafId: null } : typeof body.activeLeafId === 'string' ? { activeLeafId: body.activeLeafId } : {}),
+          ...(Array.isArray(body.allowedTools) ? { allowedTools: body.allowedTools.filter((t): t is string => typeof t === 'string') } : {}),
+          ...(Array.isArray(body.todos) ? { todos: body.todos as Parameters<ProductStore['updateSession']>[1]['todos'] } : {}),
+        });
+      } catch (err) {
+        if (err instanceof InvalidActiveLeafIdError) {
+          sendJson(res, 400, { ok: false, error: err.code, message: err.message });
+          return true;
+        }
+        throw err;
+      }
       if (!updated) sendJson(res, 404, { ok: false, error: 'not_found', message: `Session "${sid}" not found.` });
       else sendJson(res, 200, { ok: true, session: updated });
       return true;

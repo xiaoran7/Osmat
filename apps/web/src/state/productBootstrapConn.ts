@@ -19,22 +19,47 @@ const BROWSER_LOCAL_CONNECTION: ActiveConnectionState = {
   androidOrigin: null,
 };
 
+export type ActiveConnectionListener = (next: ActiveConnectionState) => void;
+
 let activeConn: ActiveConnectionState = { ...BROWSER_LOCAL_CONNECTION };
+const connectionListeners = new Set<ActiveConnectionListener>();
 
-export function getActiveConnectionInfo(): ActiveConnectionState {
-  return { ...activeConn };
-}
-
-export function setActiveConnectionInfo(next: ActiveConnectionState): void {
+function updateActiveConnection(next: ActiveConnectionState): void {
+  if (
+    activeConn.mode === next.mode &&
+    activeConn.hubOrigin === next.hubOrigin &&
+    activeConn.androidOrigin === next.androidOrigin
+  ) {
+    return;
+  }
   activeConn = {
     mode: next.mode,
     hubOrigin: next.hubOrigin,
     androidOrigin: next.androidOrigin,
   };
+  const snapshot = { ...activeConn };
+  for (const listener of connectionListeners) {
+    listener(snapshot);
+  }
+}
+
+export function getActiveConnectionInfo(): ActiveConnectionState {
+  return { ...activeConn };
+}
+
+export function subscribeActiveConnectionInfo(listener: ActiveConnectionListener): () => void {
+  connectionListeners.add(listener);
+  return () => {
+    connectionListeners.delete(listener);
+  };
+}
+
+export function setActiveConnectionInfo(next: ActiveConnectionState): void {
+  updateActiveConnection(next);
 }
 
 export function resetActiveConnectionInfo(): void {
-  activeConn = { ...BROWSER_LOCAL_CONNECTION };
+  updateActiveConnection(BROWSER_LOCAL_CONNECTION);
 }
 
 export function primeActiveConnectionFromBootstrap(
@@ -43,10 +68,10 @@ export function primeActiveConnectionFromBootstrap(
   if (!payload || (payload.connectionMode !== 'server-hub' && payload.connectionMode !== 'android-standalone')) {
     return getActiveConnectionInfo();
   }
-  activeConn = {
+  updateActiveConnection({
     mode: payload.connectionMode,
     hubOrigin: typeof payload.hubOrigin === 'string' ? payload.hubOrigin : '',
     androidOrigin: typeof payload.androidOrigin === 'string' ? payload.androidOrigin : null,
-  };
+  });
   return getActiveConnectionInfo();
 }

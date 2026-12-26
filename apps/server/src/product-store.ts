@@ -8,7 +8,7 @@
  * Author: Tanner
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { deriveBranchPreview, hasTodoWriteEntries, projectActiveBranchEntries, resolveBranchTodos, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
@@ -21,6 +21,7 @@ import {
   ensureOsmatHomeLayout,
   loadDiskSkillsFromOsmatHome,
   readOsmatConfigOverrides,
+  readOsmatMemoryFileSafe,
   syncCustomSkillsWithOsmatHome,
   syncOsmatConfigFile,
   type OsmatHomeLayout,
@@ -32,7 +33,7 @@ import {
   type SessionSearchHit, type SessionSummaryRow,
 } from './product-sqlite.js';
 import {
-  applyOriginSafeSettingsPatch, applySessionMetaPatch, buildBranchedSessionInput, buildDefaultProductSettings, buildNewSessionRecord,
+  applyOriginSafeSettingsPatch, applySessionMetaPatch, assertValidPatchActiveLeafId, buildBranchedSessionInput, buildDefaultProductSettings, buildNewSessionRecord,
   cloneEntry, cloneSession, formatSessionExportMarkdown, loadSqliteBootSnapshot,
   maskSecretKey, mergeSeedSkills, normalizeProductSettings, searchHotSessionsInMemory, sessionToSummaryRow,
   stripCheckpointBlobs, summaryRowToSession, toPublicProductSettings,
@@ -158,16 +159,16 @@ export class ProductStore {
       syncOsmatConfigFile(homeLayout, this.settings);
     }
 
-    const memoryPath = homeLayout ? homeLayout.memoryFile : (this.dataDir ? join(this.dataDir, 'MEMORY.md') : null);
-    const userPath = homeLayout ? homeLayout.userMemoryFile : (this.dataDir ? join(this.dataDir, 'USER.md') : null);
-    const legacyMemPath = this.dataDir ? join(this.dataDir, 'MEMORY.md') : null;
-    const legacyUserPath = this.dataDir ? join(this.dataDir, 'USER.md') : null;
-    const memoryRaw = memoryPath && existsSync(memoryPath)
-      ? readFileSync(memoryPath, 'utf8')
-      : (legacyMemPath && existsSync(legacyMemPath) ? readFileSync(legacyMemPath, 'utf8') : '');
-    const userRaw = userPath && existsSync(userPath)
-      ? readFileSync(userPath, 'utf8')
-      : (legacyUserPath && existsSync(legacyUserPath) ? readFileSync(legacyUserPath, 'utf8') : '');
+    const memoryRaw = homeLayout
+      ? (readOsmatMemoryFileSafe(homeLayout.memoryFile, homeLayout.configDiagnostics, 'memory/MEMORY.md')
+        ?? readOsmatMemoryFileSafe(join(homeLayout.rootDir, 'MEMORY.md'), homeLayout.configDiagnostics, 'MEMORY.md')
+        ?? '')
+      : '';
+    const userRaw = homeLayout
+      ? (readOsmatMemoryFileSafe(homeLayout.userMemoryFile, homeLayout.configDiagnostics, 'memory/USER.md')
+        ?? readOsmatMemoryFileSafe(join(homeLayout.rootDir, 'USER.md'), homeLayout.configDiagnostics, 'USER.md')
+        ?? '')
+      : '';
     this.memoryStore = new DeclarativeMemoryStore({ memoryRaw, userRaw });
     const diskSkills = homeLayout ? loadDiskSkillsFromOsmatHome(homeLayout.skillsDir, 'global') : null;
     this.skillsRegistry = new SkillsRegistry(mergeSeedSkills(loadedSkills, diskSkills, { hasDiskSkillsDir: skillsDirExisted }));
@@ -217,11 +218,12 @@ export class ProductStore {
     return next;
   }
 
-  allowToolInSession(sessionId: string, toolName: string): string[] {
+  allowToolInSession(sessionId: string, toolName: string, expectedEpoch?: number): string[] {
     const cleanId = sessionId.trim();
     const cleanTool = toolName.trim();
     const meta = this.sessionMeta.get(cleanId);
     if (!meta || !cleanTool) return [];
+    if (expectedEpoch !== undefined && this.getSessionEpoch(cleanId) !== expectedEpoch) return [...(meta.allowedTools ?? [])];
     const current = new Set(meta.allowedTools ?? []);
     if (!current.has(cleanTool)) {
       current.add(cleanTool);
@@ -419,9 +421,9 @@ export class ProductStore {
     const meta = this.sessionMeta.get(cleanId);
     if (!meta) return undefined;
     const prevLeafId = meta.activeLeafId;
-    const hot = this.hotSessions.get(cleanId);
-    const { changed, invalidateCache } = applySessionMetaPatch(meta, patch, hot);
-    const full = hot ?? this.getOrLoadSessionRef(cleanId);
+    const full = this.getOrLoadSessionRef(cleanId);
+    if (full) assertValidPatchActiveLeafId(full.entries, patch.activeLeafId);
+    const { changed, invalidateCache } = applySessionMetaPatch(meta, patch, full);
     if (full && meta.activeLeafId !== prevLeafId) {
       meta.lastPreview = deriveBranchPreview(full.entries, meta.activeLeafId);
       if (!Array.isArray(patch.todos)) {
@@ -440,10 +442,10 @@ export class ProductStore {
   }
 
   /** Zero-copy hot-path todos update for streaming tool callbacks. */
-  updateSessionTodosFast(id: string, todos: TodoChecklistItem[]): void {
+  updateSessionTodosFast(id: string, todos: TodoChecklistItem[], expectedEpoch?: number): void {
     const cleanId = id.trim();
     const meta = this.sessionMeta.get(cleanId);
-    if (!meta) return;
+    if (!meta || (expectedEpoch !== undefined && this.getSessionEpoch(cleanId) !== expectedEpoch)) return;
     meta.todos = todos.map((t) => ({ ...t }));
     meta.updatedAt = new Date().toISOString();
     const hot = this.hotSessions.get(cleanId);
@@ -668,13 +670,8 @@ export class ProductStore {
     }
     if (!target) return { ok: false, error: `Checkpoint "${checkpointId}" not found.` };
 
-    if (target.existedBefore) {
-      const wr = await workspace.writeFile({ path: target.filePath, content: target.beforeContent });
-      if (!wr.ok) return { ok: false, error: wr.error ?? `Failed to restore "${target.filePath}".` };
-    } else {
-      const del = await workspace.deleteFile(target.filePath);
-      if (!del.ok) return { ok: false, error: del.error ?? `Failed to delete "${target.filePath}".` };
-    }
+    const result = await workspace.restoreCheckpoint(target);
+    if (!result.ok) return result;
     meta.rolledBack = true;
     this.bumpRevision();
     if (this.sqlite) this.sqlite.scheduleMarkCheckpointRolledBack(cleanId);
@@ -756,8 +753,8 @@ export class ProductStore {
     return this.runRegistry.pushRunEvent(runId, event, expectedCtrl);
   }
 
-  subscribeRunEvents(runId: string, afterSeq: number, listener: (seq: number, event: RunStreamSseEvent) => void) {
-    return this.runRegistry.subscribeRun(runId, afterSeq, listener);
+  subscribeRunEvents(runId: string, afterSeq: number, listener: (seq: number, event: RunStreamSseEvent) => void, onFinish?: () => void) {
+    return this.runRegistry.subscribeRun(runId, afterSeq, listener, onFinish);
   }
 
   setPendingApproval(runId: string, pending: PendingRunApprovalState, expectedCtrl?: ActiveRunController): void {

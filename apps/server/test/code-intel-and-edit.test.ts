@@ -1,7 +1,23 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const readFileCalls: string[] = [];
+let onBeforeReadFile: ((filePath: string) => void) | null = null;
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    readFile: vi.fn((...args: Parameters<typeof actual.readFile>) => {
+      const target = String(args[0]);
+      onBeforeReadFile?.(target);
+      readFileCalls.push(target);
+      return actual.readFile(...args);
+    }),
+  };
+});
+
 import { extractCodeOutlineFromText, searchWorkspaceSymbols } from '../src/code-intel-and-edit.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..');
@@ -246,6 +262,369 @@ describe('code-intel-and-edit outline extraction & symbol search', () => {
       expect(ktHits.hits).toEqual([
         expect.objectContaining({ path: 'Sync.kt', name: 'syncState', kind: 'function', exported: false }),
       ]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('searchWorkspaceSymbols outline LRU cache', () => {
+  beforeEach(() => {
+    readFileCalls.length = 0;
+    onBeforeReadFile = null;
+  });
+
+  it('reuses cached outlines across repeated searches without re-reading unchanged files', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'osmat-sym-cache-hit-'));
+    try {
+      const filePath = join(tmp, 'service.ts');
+      writeFileSync(
+        filePath,
+        [
+          'export class SessionManager {',
+          '  handleStart(): boolean { return true; }',
+          '}',
+        ].join('\n'),
+        'utf8',
+      );
+
+      const first = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['service.ts'],
+        query: 'SessionManager',
+      });
+      expect(first.hits.map((h) => h.name)).toEqual(['SessionManager', 'SessionManager.handleStart']);
+      expect(readFileCalls.filter((p) => p === resolve(filePath))).toHaveLength(1);
+
+      readFileCalls.length = 0;
+      const second = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['service.ts'],
+        query: 'SessionManager',
+      });
+      expect(second).toEqual(first);
+      expect(readFileCalls).toHaveLength(0);
+
+      const third = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['service.ts'],
+        query: 'handleStart',
+      });
+      expect(third.hits.map((h) => h.name)).toEqual(['SessionManager.handleStart']);
+      expect(readFileCalls).toHaveLength(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('does not cache files that fail the query prefilter on cold searches', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'osmat-sym-cache-cold-'));
+    try {
+      const filePath = join(tmp, 'cold.ts');
+      writeFileSync(filePath, 'export function alphaWidget() { return 1; }\n', 'utf8');
+
+      const miss1 = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['cold.ts'],
+        query: 'nonexistentToken',
+      });
+      expect(miss1.hits).toEqual([]);
+      expect(readFileCalls).toHaveLength(1);
+
+      const miss2 = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['cold.ts'],
+        query: 'nonexistentToken',
+      });
+      expect(miss2.hits).toEqual([]);
+      expect(readFileCalls).toHaveLength(2);
+
+      const hit1 = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['cold.ts'],
+        query: 'alphaWidget',
+      });
+      expect(hit1.hits.map((h) => h.name)).toEqual(['alphaWidget']);
+      expect(readFileCalls).toHaveLength(3);
+
+      const hit2 = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['cold.ts'],
+        query: 'alphaWidget',
+      });
+      expect(hit2.hits.map((h) => h.name)).toEqual(['alphaWidget']);
+      expect(readFileCalls).toHaveLength(3);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('invalidates cached outlines when file size or mtimeMs changes', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'osmat-sym-cache-inv-'));
+    try {
+      const filePath = join(tmp, 'mutable.ts');
+      writeFileSync(filePath, 'export function beforeEdit() { return 1; }\n', 'utf8');
+
+      const initial = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['mutable.ts'],
+        query: 'beforeEdit',
+      });
+      expect(initial.hits.map((h) => h.name)).toEqual(['beforeEdit']);
+
+      // Content length change invalidates even on coarse-mtime filesystems.
+      writeFileSync(filePath, 'export function afterLongerEdit() { return 2; }\n', 'utf8');
+      readFileCalls.length = 0;
+      const staleCheck = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['mutable.ts'],
+        query: 'beforeEdit',
+      });
+      expect(staleCheck.hits).toEqual([]);
+      expect(readFileCalls).toHaveLength(1);
+
+      const updated = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['mutable.ts'],
+        query: 'afterLongerEdit',
+      });
+      expect(updated.hits.map((h) => h.name)).toEqual(['afterLongerEdit']);
+
+      // Same byte length with advanced mtimeMs also invalidates.
+      const prevStat = statSync(filePath);
+      writeFileSync(filePath, 'export function afterSameLenEdt() { return 2; }\n', 'utf8');
+      const nextTime = new Date(prevStat.mtimeMs + 2_000);
+      utimesSync(filePath, nextTime, nextTime);
+
+      readFileCalls.length = 0;
+      const sameLenRes = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['mutable.ts'],
+        query: 'afterSameLenEdt',
+      });
+      expect(sameLenRes.hits.map((h) => h.name)).toEqual(['afterSameLenEdt']);
+      expect(readFileCalls).toHaveLength(1);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('drops cached entries when files are deleted or fail the size check', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'osmat-sym-cache-del-'));
+    try {
+      const filePath = join(tmp, 'ephemeral.ts');
+      writeFileSync(filePath, 'export function alphaOne() { return 1; }\n', 'utf8');
+      const origStat = statSync(filePath);
+
+      const first = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['ephemeral.ts'],
+        query: 'alphaOne',
+      });
+      expect(first.hits.map((h) => h.name)).toEqual(['alphaOne']);
+
+      unlinkSync(filePath);
+      const afterDelete = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['ephemeral.ts'],
+        query: 'alphaOne',
+      });
+      expect(afterDelete.hits).toEqual([]);
+
+      // Recreate with identical byte size and mtimeMs to prove the deleted entry was dropped.
+      writeFileSync(filePath, 'export function bravoTwo() { return 1; }\n', 'utf8');
+      utimesSync(filePath, origStat.atime, origStat.mtime);
+
+      const recreated = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['ephemeral.ts'],
+        query: 'bravoTwo',
+      });
+      expect(recreated.hits.map((h) => h.name)).toEqual(['bravoTwo']);
+
+      // Shrinking to 0 bytes also drops the cached entry.
+      writeFileSync(filePath, '', 'utf8');
+      const emptied = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['ephemeral.ts'],
+        query: 'bravoTwo',
+      });
+      expect(emptied.hits).toEqual([]);
+
+      writeFileSync(filePath, 'export function deltaSix() { return 1; }\n', 'utf8');
+      utimesSync(filePath, origStat.atime, origStat.mtime);
+      const afterEmptyRecreate = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['ephemeral.ts'],
+        query: 'deltaSix',
+      });
+      expect(afterEmptyRecreate.hits.map((h) => h.name)).toEqual(['deltaSix']);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('isolates cache entries across separate workspaces with identical relative paths', async () => {
+    const wsA = mkdtempSync(join(tmpdir(), 'osmat-sym-ws-a-'));
+    const wsB = mkdtempSync(join(tmpdir(), 'osmat-sym-ws-b-'));
+    try {
+      const codeA = 'export function fromWorkspaceA() { return 1; }\n';
+      const codeB = 'export function fromWorkspaceB() { return 1; }\n';
+      writeFileSync(join(wsA, 'index.ts'), codeA, 'utf8');
+      writeFileSync(join(wsB, 'index.ts'), codeB, 'utf8');
+      const stA = statSync(join(wsA, 'index.ts'));
+      utimesSync(join(wsB, 'index.ts'), stA.atime, stA.mtime);
+
+      const resA = await searchWorkspaceSymbols({ rootDir: wsA, relPaths: ['index.ts'], query: 'fromWorkspace' });
+      const resB = await searchWorkspaceSymbols({ rootDir: wsB, relPaths: ['index.ts'], query: 'fromWorkspace' });
+      expect(resA.hits.map((h) => h.name)).toEqual(['fromWorkspaceA']);
+      expect(resB.hits.map((h) => h.name)).toEqual(['fromWorkspaceB']);
+    } finally {
+      rmSync(wsA, { recursive: true, force: true });
+      rmSync(wsB, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces the 2,000-entry LRU cap and refreshes recency on cache hits', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'osmat-sym-cache-lru-'));
+    try {
+      const totalFiles = 2_001;
+      const relPaths: string[] = [];
+      for (let i = 0; i < totalFiles; i += 1) {
+        const rel = `f_${String(i).padStart(4, '0')}.ts`;
+        relPaths.push(rel);
+        writeFileSync(join(tmp, rel), `export function fn${String(i).padStart(4, '0')}() { /* lruProbe */ }\n`, 'utf8');
+      }
+
+      // Fill the cache to its 2,000-entry cap (prefilter matches lruProbe, 0 symbol hits so no truncation).
+      const fill = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: relPaths.slice(0, 2_000),
+        query: 'lruProbe',
+      });
+      expect(fill.hits).toEqual([]);
+
+      // Touch f_0000.ts to refresh its LRU order without hitting disk.
+      readFileCalls.length = 0;
+      const touchZero = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['f_0000.ts'],
+        query: 'fn0000',
+      });
+      expect(touchZero.hits.map((h) => h.name)).toEqual(['fn0000']);
+      expect(readFileCalls).toHaveLength(0);
+
+      // Insert the 2,001st entry, which must evict f_0001.ts (oldest untouched) while retaining f_0000.ts.
+      await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['f_2000.ts'],
+        query: 'lruProbe',
+      });
+
+      readFileCalls.length = 0;
+      const check = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['f_0000.ts', 'f_0001.ts', 'f_2000.ts'],
+        query: 'fn',
+      });
+      expect(check.hits.map((h) => h.name)).toEqual(['fn0000', 'fn0001', 'fn2000']);
+      expect(readFileCalls).toEqual([resolve(tmp, 'f_0001.ts')]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('invalidates cached outlines when a file is replaced with identical size and preserved mtimeMs', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'osmat-sym-cache-replace-'));
+    try {
+      const filePath = join(tmp, 'replaced.ts');
+      const stagingPath = join(tmp, 'replaced.ts.tmp');
+      const fixedTime = new Date('2025-01-01T00:00:00.000Z');
+
+      writeFileSync(filePath, 'export function alpha() {}\n', 'utf8');
+      utimesSync(filePath, fixedTime, fixedTime);
+      const beforeStat = statSync(filePath);
+
+      const first = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['replaced.ts'],
+        query: 'alpha',
+      });
+      expect(first.hits.map((h) => h.name)).toEqual(['alpha']);
+
+      // Atomic replacement with identical byte length and preserved mtime (ctimeMs/ino change).
+      writeFileSync(stagingPath, 'export function bravo() {}\n', 'utf8');
+      utimesSync(stagingPath, fixedTime, fixedTime);
+      renameSync(stagingPath, filePath);
+      const afterStat = statSync(filePath);
+      expect(afterStat.size).toBe(beforeStat.size);
+      expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs);
+
+      readFileCalls.length = 0;
+      const staleAlpha = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['replaced.ts'],
+        query: 'alpha',
+      });
+      expect(staleAlpha.hits).toEqual([]);
+      expect(readFileCalls).toEqual([resolve(filePath)]);
+
+      const freshBravo = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['replaced.ts'],
+        query: 'bravo',
+      });
+      expect(freshBravo.hits.map((h) => h.name)).toEqual(['bravo']);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('does not cache outlines when the file changes between stat and readFile', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'osmat-sym-cache-race-'));
+    try {
+      const filePath = join(tmp, 'racy.ts');
+      const stagingPath = join(tmp, 'racy.ts.tmp');
+      const fixedTime = new Date('2025-01-01T00:00:00.000Z');
+
+      writeFileSync(filePath, 'export function alpha() {}\n', 'utf8');
+      utimesSync(filePath, fixedTime, fixedTime);
+
+      onBeforeReadFile = (target) => {
+        if (target !== resolve(filePath)) return;
+        onBeforeReadFile = null;
+        writeFileSync(stagingPath, 'export function bravo() {}\n', 'utf8');
+        utimesSync(stagingPath, fixedTime, fixedTime);
+        renameSync(stagingPath, filePath);
+      };
+
+      const first = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['racy.ts'],
+        query: 'bravo',
+      });
+      expect(first.hits.map((h) => h.name)).toEqual(['bravo']);
+      expect(readFileCalls).toEqual([resolve(filePath)]);
+
+      // Second search must re-read from disk because the racy first read was not cached.
+      readFileCalls.length = 0;
+      const second = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['racy.ts'],
+        query: 'bravo',
+      });
+      expect(second.hits.map((h) => h.name)).toEqual(['bravo']);
+      expect(readFileCalls).toEqual([resolve(filePath)]);
+
+      // Third search hits the cache written by the stable second read.
+      readFileCalls.length = 0;
+      const third = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['racy.ts'],
+        query: 'bravo',
+      });
+      expect(third.hits.map((h) => h.name)).toEqual(['bravo']);
+      expect(readFileCalls).toEqual([]);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

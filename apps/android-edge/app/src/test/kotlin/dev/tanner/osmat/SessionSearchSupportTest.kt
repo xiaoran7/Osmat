@@ -485,4 +485,87 @@ class SessionSearchSupportTest {
             assertEquals("前文 needle 后文", SessionSearchSupport.extractSearchSnippet(raw, "needle"))
         }
     }
+
+    @Test
+    fun searchSessionsMatchesAcrossNewlinesTabsRepeatedAndFullwidthSpaces() {
+        val baseTs = 1_760_000_000_000L
+        val sessions = listOf(
+            SecureConfigStore.StoredSessionRecord(
+                id = "sess-content",
+                title = "正文跨空白命中",
+                updatedAt = baseTs + 30_000L,
+                messages = listOf(
+                    SecureConfigStore.StoredSessionMessage(
+                        role = "assistant",
+                        content = "排查记录：\n同步\r\n\t  策略\u3000已更新",
+                        timestampMs = baseTs + 30_000L,
+                        entryId = "entry-content",
+                    ),
+                ),
+            ),
+            SecureConfigStore.StoredSessionRecord(
+                id = "sess-thinking",
+                title = "思考块跨空白命中",
+                updatedAt = baseTs + 20_000L,
+                messages = listOf(
+                    SecureConfigStore.StoredSessionMessage(
+                        role = "assistant",
+                        content = "最终答复不含检索短语",
+                        thinkingBlocks = listOf(
+                            SecureConfigStore.StoredThinkingBlock(
+                                thinking = "先检查\t\t缓存\n  失效\u3000路径",
+                            ),
+                        ),
+                        timestampMs = baseTs + 20_000L,
+                        entryId = "entry-thinking",
+                    ),
+                ),
+            ),
+            SecureConfigStore.StoredSessionRecord(
+                id = "sess-title",
+                title = "部署\u3000回滚\n\t指南",
+                updatedAt = baseTs + 10_000L,
+                messages = listOf(
+                    SecureConfigStore.StoredSessionMessage(
+                        role = "user",
+                        content = "正文无匹配词",
+                        timestampMs = baseTs + 10_000L,
+                        entryId = "entry-title",
+                    ),
+                ),
+            ),
+        )
+
+        // Content match across CRLF, tab, repeated spaces, and fullwidth space (\u3000)
+        val contentHits = SessionSearchSupport.searchSessions(sessions, "  同步\u3000\u3000策略   已更新\t")
+        assertEquals(listOf("sess-content"), contentHits.map { it.sessionId })
+        assertEquals("entry-content", contentHits.first().entryId)
+        assertTrue(contentHits.first().snippet.contains("同步 策略 已更新"))
+
+        // Thinking match across tabs, newline, repeated spaces, and fullwidth space
+        val thinkingHits = SessionSearchSupport.searchSessions(sessions, "缓存 失效 路径")
+        assertEquals(listOf("sess-thinking"), thinkingHits.map { it.sessionId })
+        assertEquals("entry-thinking", thinkingHits.first().entryId)
+        assertTrue(thinkingHits.first().snippet.contains("缓存 失效 路径"))
+
+        // Title match across fullwidth space, newline, and tab
+        val titleHits = SessionSearchSupport.searchSessions(sessions, "\u3000部署   回滚\n指南\u3000")
+        assertEquals(listOf("sess-title"), titleHits.map { it.sessionId })
+        assertEquals(null, titleHits.first().entryId)
+        assertEquals("部署 回滚 指南", titleHits.first().snippet)
+
+        // Snippet extraction also normalizes fullwidth space in query on desktop JVM
+        val snippetRaw = "前文铺垫".repeat(25) + "中文\n\t搜索词" + "后文说明".repeat(25)
+        val snippet = SessionSearchSupport.extractSearchSnippet(snippetRaw, "\u3000中文\u3000搜索词\u3000", maxLen = 40)
+        assertTrue(snippet.length <= 40)
+        assertTrue(snippet.contains("中文 搜索词"))
+
+        // Whitespace-only queries (including fullwidth and NBSP) return emptyList
+        for (blank in listOf("", "   ", "\n\t\r", "\u3000", "\u3000 \n\t\u00A0")) {
+            assertTrue(
+                "Expected empty hits for whitespace-only query '${blank.replace("\n", "\\n")}'",
+                SessionSearchSupport.searchSessions(sessions, blank).isEmpty(),
+            )
+        }
+    }
 }

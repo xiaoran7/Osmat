@@ -3,7 +3,7 @@
  * Author: Tanner
  */
 import type { ServerResponse } from 'node:http';
-import { describeFetchError } from '@osmat/plugins';
+import { describeFetchError, parseRetryAfterMs } from '@osmat/plugins';
 
 export interface AgentHubProxyResponse {
   ok: boolean;
@@ -211,6 +211,13 @@ export function safeHostLabel(rawUrl: string): string {
 export function sanitizeRetryAfterHeader(raw?: string | null): string | undefined {
   const cleaned = raw?.replace(/[\r\n]+/g, '').trim();
   return cleaned ? cleaned : undefined;
+}
+
+export function parseRetryAfterMeta(raw?: string | null): { retryAfter?: string; retryAfterMs?: number } {
+  const retryAfter = sanitizeRetryAfterHeader(raw);
+  if (!retryAfter) return {};
+  const retryAfterMs = parseRetryAfterMs(retryAfter) ?? undefined;
+  return { retryAfter, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
 }
 
 /** Machine-readable `error` of an upstream JSON failure, or an empty string. */

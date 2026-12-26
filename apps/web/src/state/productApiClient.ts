@@ -186,7 +186,6 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
     resolveBootstrapSwrScopeKey() === requestScope && getBootstrapSwrScopeEpoch() === requestEpoch;
 
   if (isPlatformGatewayBuild()) {
-    const [mem, skills] = await Promise.all([getStandaloneMemoryStore(), getStandaloneSkillsRegistry()]);
     if (isScopeCurrent()) {
       setActiveConnectionInfo({ mode: 'platform-gateway', hubOrigin: '', androidOrigin: null });
     }
@@ -196,8 +195,8 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
       connectionMode: 'platform-gateway',
       connectionLabel: '云端网关已连接',
       sessions: [],
-      memory: mem.getState(),
-      skills: skills.list(),
+      memory: EMPTY_DECLARATIVE_MEMORY,
+      skills: [],
       checkpoints: [],
       settings: {
         ...DEFAULT_PRODUCT_SETTINGS,

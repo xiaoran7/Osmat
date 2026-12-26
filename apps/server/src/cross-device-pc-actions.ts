@@ -12,6 +12,7 @@ import type { RemoteControlSessionPlan } from './cross-device-bridge.js';
 import { parseReadSessionCursor, validateAndEnrichReadSessionPage } from './cross-device-session-helpers.js';
 import type { LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
 import { canonicalWorkspacePathKey, REMOTE_WORKSPACE_ID_RE } from './local-runner-merge.js';
+import { isSyntheticLocalRunnerId } from './local-runner-protocol.js';
 
 export interface CrossDeviceToolResult {
   ok: boolean;
@@ -426,6 +427,15 @@ export async function executePcControlAction(params: {
           message: String(localSys.body.message ?? 'Unable to read local runner telemetry.'),
         };
       }
+    }
+    if (isSyntheticLocalRunnerId(runnerId)) {
+      return {
+        ok: false,
+        code: 'runner_offline',
+        error: 'runner_offline',
+        status: 503,
+        message: 'Local osmat-runner is offline.',
+      };
     }
     const res = await agentHubClient.proxyJson(
       'GET',

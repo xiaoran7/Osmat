@@ -37,6 +37,9 @@ class AndroidRunRegistry(
     private val onRunFinished: ((runId: String) -> Unit)? = null,
 ) : AutoCloseable {
 
+    enum class SteerBoundary { NEXT_TURN, LAST_TURN, FINISH_IF_EMPTY }
+    enum class SteerStatus { QUEUED, INACTIVE, CLOSED, FULL }
+
     data class BufferedRunEvent(
         val seq: Long,
         val event: String,
@@ -97,10 +100,16 @@ class AndroidRunRegistry(
         val latestSeq: Long = 0L,
     )
 
+    internal class RunSubscriber(
+        val onEvent: (BufferedRunEvent) -> Unit,
+        val onClose: (() -> Unit)? = null,
+    )
+
     internal class ActiveRunEntry(
         val runId: String,
         val sessionId: String,
         val startedAtIso: String,
+        var acceptsSteer: Boolean,
     ) {
         @Volatile var status: String = STATUS_RUNNING
         @Volatile var finished: Boolean = false
@@ -110,16 +119,18 @@ class AndroidRunRegistry(
         @Volatile var abortConnectionHook: (() -> Unit)? = null
         @Volatile var activeProcess: Process? = null
         @Volatile var pendingApproval: PendingApproval? = null
+        @Volatile var sessionEpoch: Long? = null
         val cancelled = AtomicBoolean(false)
         val events = ArrayDeque<BufferedRunEvent>(64)
         var lastSeq: Long = 0L
         val steerQueue = ArrayDeque<PhoneDirectWireClient.AgentMessage.User>(4)
-        val subscribers = CopyOnWriteArraySet<(BufferedRunEvent) -> Unit>()
+        val subscribers = CopyOnWriteArraySet<RunSubscriber>()
     }
 
     inner class RunHandle internal constructor(private val entry: ActiveRunEntry) {
         val runId: String get() = entry.runId
         val sessionId: String get() = entry.sessionId
+        val sessionEpoch: Long? get() = entry.sessionEpoch
 
         fun isCancelled(): Boolean = entry.cancelled.get()
 
@@ -142,7 +153,11 @@ class AndroidRunRegistry(
             }
         }
 
-        fun drainSteer(): List<PhoneDirectWireClient.AgentMessage.User> = synchronized(lock) {
+        fun drainSteer(boundary: SteerBoundary): List<PhoneDirectWireClient.AgentMessage.User> = synchronized(lock) {
+            // The HTTP handler can enqueue concurrently, including while the final reply is persisted.
+            if (boundary == SteerBoundary.LAST_TURN ||
+                (boundary == SteerBoundary.FINISH_IF_EMPTY && entry.steerQueue.isEmpty())
+            ) entry.acceptsSteer = false
             entry.steerQueue.toList().also { entry.steerQueue.clear() }
         }
 
@@ -251,6 +266,8 @@ class AndroidRunRegistry(
         sessionId: String,
         onWakeAcquire: (() -> Unit)? = null,
         onWakeRelease: (() -> Unit)? = null,
+        resolveSessionEpoch: ((supersededSameSession: Boolean) -> Long)? = null,
+        acceptsSteer: Boolean = true,
         block: suspend (RunHandle) -> Unit,
     ): String {
         val cleanRunId = runId.trim().ifEmpty { "run_${UUID.randomUUID().toString().replace("-", "").take(12)}" }
@@ -259,6 +276,7 @@ class AndroidRunRegistry(
             runId = cleanRunId,
             sessionId = cleanSessionId,
             startedAtIso = Instant.now().toString(),
+            acceptsSteer = acceptsSteer,
         )
         val superseded = ArrayList<ActiveRunEntry>(2)
         synchronized(lock) {
@@ -278,6 +296,8 @@ class AndroidRunRegistry(
             recentFinished.remove(cleanRunId)
             activeRuns[cleanRunId] = entry
             activeRunsBySession[cleanSessionId] = entry
+            val supersededSameSession = superseded.any { it.sessionId == cleanSessionId }
+            entry.sessionEpoch = resolveSessionEpoch?.invoke(supersededSameSession)
         }
         val priorJobs = superseded.mapNotNull { it.job }
         for (old in superseded) {
@@ -345,6 +365,7 @@ class AndroidRunRegistry(
     fun subscribe(
         runId: String,
         afterSeq: Long,
+        onClose: (() -> Unit)? = null,
         listener: (BufferedRunEvent) -> Unit,
     ): SubscriptionResult {
         val key = runId.trim()
@@ -368,14 +389,15 @@ class AndroidRunRegistry(
                 )
             }
             val replay = entry.events.filter { it.seq > normalizedAfter }
+            val subscriber = RunSubscriber(onEvent = listener, onClose = onClose)
             if (!isFinished) {
-                entry.subscribers.add(listener)
+                entry.subscribers.add(subscriber)
             }
             return SubscriptionResult(
                 found = true,
                 finished = isFinished,
                 replay = replay,
-                unsubscribe = { entry.subscribers.remove(listener) },
+                unsubscribe = { entry.subscribers.remove(subscriber) },
                 replayGap = false,
                 oldestRetainedSeq = oldestRetainedSeq,
                 latestSeq = latestSeq,
@@ -406,16 +428,17 @@ class AndroidRunRegistry(
         }
     }
 
-    fun enqueueSteer(runIdOrSessionId: String, message: PhoneDirectWireClient.AgentMessage.User): Pair<Boolean, Int> {
+    fun enqueueSteer(runIdOrSessionId: String, message: PhoneDirectWireClient.AgentMessage.User): Pair<SteerStatus, Int> {
         synchronized(lock) {
-            val entry = findActiveEntryLocked(runIdOrSessionId) ?: return false to 0
-            if (entry.cancelled.get() || entry.status == STATUS_COMPLETED || entry.status == STATUS_FAILED) return false to 0
+            val entry = findActiveEntryLocked(runIdOrSessionId) ?: return SteerStatus.INACTIVE to 0
+            if (entry.cancelled.get() || entry.terminalEmitted) return SteerStatus.INACTIVE to 0
+            if (!entry.acceptsSteer) return SteerStatus.CLOSED to 0
             val bytes = (entry.steerQueue + message).sumOf { item -> item.images.sumOf { it.dataBase64.length } }
             if (entry.steerQueue.size >= MAX_STEER_QUEUE || bytes > LoopbackHttpCodec.MAX_RUN_STREAM_BODY_BYTES) {
-                return false to entry.steerQueue.size
+                return SteerStatus.FULL to entry.steerQueue.size
             }
             entry.steerQueue.addLast(message)
-            return true to entry.steerQueue.size
+            return SteerStatus.QUEUED to entry.steerQueue.size
         }
     }
 
@@ -510,16 +533,22 @@ class AndroidRunRegistry(
     }
 
     override fun close() {
-        val snapshot = synchronized(lock) {
-            val all = activeRuns.values.toList()
+        val snapshot: List<ActiveRunEntry>
+        val subscribersToClose = ArrayList<RunSubscriber>()
+        synchronized(lock) {
+            snapshot = activeRuns.values.toList()
+            for (entry in snapshot) {
+                subscribersToClose.addAll(entry.subscribers)
+                entry.subscribers.clear()
+            }
             activeRuns.clear()
             activeRunsBySession.clear()
             recentFinished.clear()
-            all
         }
         for (entry in snapshot) {
             cancelEntryExecution(entry, "Loopback server shutting down.")
         }
+        notifySubscribersClosed(subscribersToClose)
         scope.cancel()
     }
 
@@ -546,7 +575,7 @@ class AndroidRunRegistry(
             runCatching { onRunEvent?.invoke(entry.runId, event, dataJson) }
         }
         for (sub in entry.subscribers) {
-            runCatching { sub(frame) }
+            runCatching { sub.onEvent(frame) }
         }
         return frame.seq
     }
@@ -588,6 +617,7 @@ class AndroidRunRegistry(
 
     private fun finishRun(entry: ActiveRunEntry) {
         val pending: PendingApproval?
+        val subscribersToClose: List<RunSubscriber>
         synchronized(lock) {
             pending = entry.pendingApproval
             entry.pendingApproval = null
@@ -607,14 +637,22 @@ class AndroidRunRegistry(
             }
             if (entry.runId !in activeRuns) recentFinished[entry.runId] = entry
             pruneRecentFinishedLocked()
+            subscribersToClose = entry.subscribers.toList()
+            entry.subscribers.clear()
         }
         if (pending != null) {
             dismissApprovalNotification(pending.approvalId)
             pending.deferred.complete(ApprovalDecision(approved = false, reason = "Run finished."))
         }
-        entry.subscribers.clear()
+        notifySubscribersClosed(subscribersToClose)
         if (synchronized(lock) { entry.runId !in activeRuns }) {
             runCatching { onRunFinished?.invoke(entry.runId) }
+        }
+    }
+
+    private fun notifySubscribersClosed(subscribers: List<RunSubscriber>) {
+        for (sub in subscribers) {
+            sub.onClose?.let { cb -> runCatching { cb.invoke() } }
         }
     }
 

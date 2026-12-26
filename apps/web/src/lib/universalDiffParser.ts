@@ -110,10 +110,10 @@ function pickString(obj: Record<string, unknown>, keys: readonly string[]): stri
   return undefined;
 }
 
-function pickNonEmptyString(obj: Record<string, unknown>, keys: readonly string[]): string | undefined {
+function pickNonEmptyString(obj: Record<string, unknown>, keys: readonly string[], preserveWhitespace = false): string | undefined {
   for (const key of keys) {
     const val = obj[key];
-    if (typeof val === 'string' && val.trim().length > 0) return val.trim();
+    if (typeof val === 'string' && val.trim().length > 0) return preserveWhitespace ? val : val.trim();
   }
   return undefined;
 }
@@ -215,8 +215,15 @@ function extractDiffHeaderPath(headerLine: string): string {
   return pathPart;
 }
 
+function trimUnifiedPatch(raw: string): string {
+  // Trailing spaces and tabs are hunk content; only remove terminal line delimiters.
+  let end = raw.length;
+  while (end > 0 && (raw[end - 1] === '\n' || raw[end - 1] === '\r')) end -= 1;
+  return raw.slice(0, end).trimStart();
+}
+
 function buildParsedFromUnified(rawPatch: string, fallbackTitle = ''): ParsedDiffStats | null {
-  const trimmed = rawPatch.trim();
+  const trimmed = trimUnifiedPatch(rawPatch);
   if (!trimmed) return null;
   const rawLines = trimmed.split(/\r?\n/);
   if (!hasValidUnifiedDiff(rawLines)) return null;
@@ -255,7 +262,7 @@ function buildParsedFromUnified(rawPatch: string, fallbackTitle = ''): ParsedDif
  * Parses single-file OR multi-file standard unified diffs (`diff --git` or repeated `--- `/`+++ ` headers).
  */
 export function parseAllUnifiedDiffs(raw: string | undefined, fallbackTitle = ''): ParsedDiffStats[] {
-  const text = (raw ?? '').trim();
+  const text = trimUnifiedPatch(raw ?? '');
   if (!text) return [];
   const rawLines = text.split(/\r?\n/);
   if (!hasValidUnifiedDiff(rawLines)) return [];
@@ -535,7 +542,7 @@ function extractDiffsFromJsonObject(obj: Record<string, unknown>, toolTitle = ''
   const filePath = extractFilePathFromObject(obj, toolTitle);
 
   // 1. Embedded raw patch/diff string (Codex apply_patch JSON wrapper, ACP diff string, etc.)
-  const embeddedPatch = pickNonEmptyString(obj, ['patch', 'diff', 'unified_diff', 'unifiedDiff', 'input']);
+  const embeddedPatch = pickNonEmptyString(obj, ['patch', 'diff', 'unified_diff', 'unifiedDiff', 'input'], true);
   if (embeddedPatch) {
     const codex = parseCodexApplyPatch(embeddedPatch, filePath);
     if (codex.length > 0) return codex;
@@ -662,7 +669,7 @@ function extractDiffsFromTextBlob(raw: string | undefined, toolTitle = ''): Pars
   if (!text) return [];
   const codex = parseCodexApplyPatch(text, toolTitle);
   if (codex.length > 0) return codex;
-  const unified = parseAllUnifiedDiffs(text, toolTitle);
+  const unified = parseAllUnifiedDiffs(raw, toolTitle);
   if (unified.length > 0) return unified;
   const sr = parseSearchReplaceBlocks(text, toolTitle);
   if (sr.length > 0) return sr;

@@ -730,4 +730,49 @@ describe('@osmat/server /v1/desktop/system-status & OpenUU non-secret discovery'
 
     expect(await sampleNodeCpuUsagePct(5, () => { throw new Error('EACCES'); })).toBeNull();
   });
+
+  it('sampleLinuxPower preserves null for Unknown/unrecognized status and prevents later batteries from clobbering charging=true', () => {
+    const writeBattery = (root: string, name: string, capacity: string, status: string) => {
+      const dir = join(root, name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'type'), 'Battery\n', 'utf8');
+      writeFileSync(join(dir, 'capacity'), `${capacity}\n`, 'utf8');
+      writeFileSync(join(dir, 'status'), `${status}\n`, 'utf8');
+    };
+
+    const unknownDir = makeDir('osmat-power-unknown-');
+    writeBattery(unknownDir, 'BAT0', '60', 'Unknown');
+
+    const unrecognizedDir = makeDir('osmat-power-unrec-');
+    writeBattery(unrecognizedDir, 'BAT0', '55', 'CustomVendorState');
+
+    const chargingPlusUnknownDir = makeDir('osmat-power-chg-unk-');
+    writeBattery(chargingPlusUnknownDir, 'BAT0', '80', 'Charging');
+    writeBattery(chargingPlusUnknownDir, 'BAT1', '50', 'Unknown');
+
+    const chargingPlusDischargingDir = makeDir('osmat-power-chg-dis-');
+    writeBattery(chargingPlusDischargingDir, 'BAT0', '80', 'Charging');
+    writeBattery(chargingPlusDischargingDir, 'BAT1', '40', 'Discharging');
+
+    const unknownPlusNotChargingDir = makeDir('osmat-power-unk-not-');
+    writeBattery(unknownPlusNotChargingDir, 'BAT0', '70', 'Unknown');
+    writeBattery(unknownPlusNotChargingDir, 'BAT1', '90', 'Not charging');
+
+    const fullPlusUnknownDir = makeDir('osmat-power-full-unk-');
+    writeBattery(fullPlusUnknownDir, 'BAT0', '100', 'Full');
+    writeBattery(fullPlusUnknownDir, 'BAT1', '95', 'Unknown');
+
+    const origPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    try {
+      expect(sampleLinuxPower(unknownDir)).toEqual({ source: 'battery', batteryPct: 60, charging: null });
+      expect(sampleLinuxPower(unrecognizedDir)).toEqual({ source: 'battery', batteryPct: 55, charging: null });
+      expect(sampleLinuxPower(chargingPlusUnknownDir).charging).toBe(true);
+      expect(sampleLinuxPower(chargingPlusDischargingDir).charging).toBe(true);
+      expect(sampleLinuxPower(unknownPlusNotChargingDir).charging).toBe(false);
+      expect(sampleLinuxPower(fullPlusUnknownDir).charging).toBe(false);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
+    }
+  });
 });

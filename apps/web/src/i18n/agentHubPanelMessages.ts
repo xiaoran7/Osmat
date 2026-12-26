@@ -127,6 +127,7 @@ export const AGENTHUB_PANEL_MESSAGES_ZH = {
   ahRunnerStartBtn: '启动 osmat-runner',
   ahRunnerStopping: '停止中…',
   ahRunnerStopBtn: '停止托管 Runner',
+  ahRunnerMigrating: '迁移中…',
   ahRunnerMigrateBtn: '无损迁移 ~/.agenthub 配置',
   ahRunnerSwitching: '切换中…',
   ahRunnerTakeoverBtn: '切换为 Osmat 内置执行器',
@@ -186,8 +187,11 @@ export const AGENTHUB_PANEL_MESSAGES_ZH = {
   ahInsightsTrendSummaryEmpty: '暂无时间桶用量趋势数据。',
   ahInsightsTrendErrorBuckets: (buckets: number, errors: number) => `含 ${buckets} 个错误时段（共 ${errors} 次错误）`,
   ahInsightsTrendNoErrors: '无错误',
+  ahInsightsTrendUnknownErrors: '错误数量未知',
+  ahInsightsKnownOnly: (label: string) => `${label}（仅已知数据）`,
   ahInsightsTrendPeak: (time: string, primary: string) => `峰值 ${time}（${primary}）`,
   ahInsightsTrendNoUsage: '当前时间段无用量',
+  ahInsightsTrendUnknownUsage: '当前指标用量未知',
   ahInsightsTrendSummary: (count: number, metricLabel: string, peakText: string, errorText: string) =>
     `共 ${count} 个时间桶，按${metricLabel}展示；${peakText}，${errorText}。使用左右方向键、Home 或 End 切换查看各时段。`,
   ahInsightsChartCallsUnit: (n: number) => `${n} 次调用`,
@@ -201,6 +205,8 @@ export const AGENTHUB_PANEL_MESSAGES_ZH = {
   ahInsightsHeatmapSummaryEmpty: '暂无活跃热力图数据。',
   ahInsightsHeatmapPeak: (date: string, tok: string) => `峰值 ${date}（${tok} tok）`,
   ahInsightsHeatmapNoActivity: '暂无活跃记录',
+  ahInsightsHeatmapNoTokenPeak: '无可用 Token 峰值',
+  ahInsightsHeatmapUnknownDays: (n: number) => `${n} 天活跃状态未知`,
   ahInsightsHeatmapSummary: (total: number, active: number, peakText: string) =>
     `共 ${total} 天，活跃 ${active} 天；${peakText}。使用方向键、Home 或 End 切换查看每日明细。`,
   ahInsightsRankTitle: '消费分布排行',
@@ -353,6 +359,7 @@ export const AGENTHUB_PANEL_MESSAGES_EN = {
   ahRunnerStartBtn: 'Start osmat-runner',
   ahRunnerStopping: 'Stopping…',
   ahRunnerStopBtn: 'Stop Managed Runner',
+  ahRunnerMigrating: 'Migrating…',
   ahRunnerMigrateBtn: 'Migrate ~/.agenthub Config',
   ahRunnerSwitching: 'Switching…',
   ahRunnerTakeoverBtn: 'Switch to Built-in Runner',
@@ -413,8 +420,11 @@ export const AGENTHUB_PANEL_MESSAGES_EN = {
   ahInsightsTrendErrorBuckets: (buckets: number, errors: number) =>
     `${buckets} error ${buckets === 1 ? 'bucket' : 'buckets'} (${errors} ${errors === 1 ? 'error' : 'errors'} total)`,
   ahInsightsTrendNoErrors: 'no errors',
+  ahInsightsTrendUnknownErrors: 'error count unknown',
+  ahInsightsKnownOnly: (label: string) => `${label} (known data only)`,
   ahInsightsTrendPeak: (time: string, primary: string) => `peak ${time} (${primary})`,
   ahInsightsTrendNoUsage: 'no usage in this period',
+  ahInsightsTrendUnknownUsage: 'usage for this metric unknown',
   ahInsightsTrendSummary: (count: number, metricLabel: string, peakText: string, errorText: string) =>
     `${count} time ${count === 1 ? 'bucket' : 'buckets'} by ${metricLabel}; ${peakText}, ${errorText}. Use Left/Right Arrow, Home, or End to inspect buckets.`,
   ahInsightsChartCallsUnit: (n: number) => `${n} ${n === 1 ? 'call' : 'calls'}`,
@@ -428,6 +438,8 @@ export const AGENTHUB_PANEL_MESSAGES_EN = {
   ahInsightsHeatmapSummaryEmpty: 'No activity heatmap data.',
   ahInsightsHeatmapPeak: (date: string, tok: string) => `peak ${date} (${tok} tok)`,
   ahInsightsHeatmapNoActivity: 'no activity recorded',
+  ahInsightsHeatmapNoTokenPeak: 'no available token peak',
+  ahInsightsHeatmapUnknownDays: (n: number) => `${n} ${n === 1 ? 'day' : 'days'} with unknown activity`,
   ahInsightsHeatmapSummary: (total: number, active: number, peakText: string) =>
     `${total} ${total === 1 ? 'day' : 'days'}, ${active} active; ${peakText}. Use Arrow keys, Home, or End to inspect daily details.`,
   ahInsightsRankTitle: 'Usage Breakdown',

@@ -1,3 +1,4 @@
+import { registerPlatformTenantCacheResetHook } from '../lib/platformCacheReset';
 import {
   buildSessionPreloadFingerprint,
   scheduleBackgroundTask,
@@ -778,3 +779,5 @@ export function createRemotePreloader(
 
   return { update, accept, resync, warm, waitInFlight, clear: () => { queue.length = 0; for (const e of inFlight.values()) e.controller.abort(); inFlight.clear(); update([], null); } };
 }
+
+registerPlatformTenantCacheResetHook(clearCachedRemoteSessionEvents);

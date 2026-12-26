@@ -1,19 +1,136 @@
 /**
- * Osmat — AgentHubComposer Remote Attachment Stable IDs & Empty-MIME Inference Regression Tests.
+ * Osmat — AgentHubComposer Remote Attachment Stable IDs, Empty-MIME Inference
+ * & Unmount / StrictMode Scope Lifecycle Regression Tests.
  * Covers:
  * 1. Rapid duplicate removal by stable client ID leaves remaining attachments intact.
  * 2. Synchronous `attachmentsRef.current` update on removal frees the 10 MiB envelope budget immediately.
  * 3. `readFileAsRemoteAttachment` reuses `inferImageMediaType` so empty-MIME raster images pass `isRasterImageAttachment`.
  * 4. Wire `RemoteAttachmentPayload` shape stays untouched and preserves object references for post-submit clearing.
+ * 5. Unmounting `AgentHubComposer` during pending async `FileReader` suppresses `setAttachments`,
+ *    `triggerTactileFeedback`, and error `onToast`, and late post-unmount `onChange` exits early.
+ * 6. React StrictMode mount -> cleanup -> remount restores `sessionScopeKeyRef.current` so intake succeeds.
  * Author: Tanner
  */
+import type { ReactElement, ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isRasterImageAttachment } from '@xiaoran7/agenthub-remote-core/fold';
+
+type HookHarness = {
+  cursor: number;
+  states: unknown[];
+  refs: Array<{ current: unknown }>;
+  memos: Array<{ value: unknown; deps?: unknown[] }>;
+  effects: Array<{ create: () => void | (() => void); deps?: unknown[]; cleanup?: (() => void) | void }>;
+  pendingEffects: Array<{ index: number; create: () => void | (() => void); deps?: unknown[] }>;
+};
+
+const { getActiveHarness, setActiveHarness, triggerTactileFeedbackSpy } = vi.hoisted(() => {
+  let harness: HookHarness | null = null;
+  return {
+    getActiveHarness: () => harness,
+    setActiveHarness: (next: HookHarness | null) => {
+      harness = next;
+    },
+    triggerTactileFeedbackSpy: vi.fn(),
+  };
+});
+
+function depsChanged(prev?: unknown[], next?: unknown[]): boolean {
+  if (!prev || !next || prev.length !== next.length) return true;
+  for (let i = 0; i < prev.length; i += 1) {
+    if (!Object.is(prev[i], next[i])) return true;
+  }
+  return false;
+}
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>();
+  return {
+    ...actual,
+    useId() {
+      const h = getActiveHarness();
+      if (!h) return actual.useId();
+      return `:r${h.cursor++}:`;
+    },
+    useState<T>(initial: T | (() => T)) {
+      const h = getActiveHarness();
+      if (!h) return actual.useState(initial);
+      const idx = h.cursor++;
+      if (!(idx in h.states)) {
+        h.states[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
+      }
+      const setState = (next: T | ((prev: T) => T)) => {
+        h.states[idx] = typeof next === 'function' ? (next as (prev: T) => T)(h.states[idx] as T) : next;
+      };
+      return [h.states[idx] as T, setState] as const;
+    },
+    useRef<T>(initial: T) {
+      const h = getActiveHarness();
+      if (!h) return actual.useRef(initial);
+      const idx = h.cursor++;
+      if (!h.refs[idx]) h.refs[idx] = { current: initial };
+      return h.refs[idx] as { current: T };
+    },
+    useMemo<T>(factory: () => T, deps?: unknown[]) {
+      const h = getActiveHarness();
+      if (!h) return actual.useMemo(factory, deps);
+      const idx = h.cursor++;
+      const prev = h.memos[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        const value = factory();
+        h.memos[idx] = { value, deps };
+        return value;
+      }
+      return prev.value as T;
+    },
+    useCallback<T extends (...args: never[]) => unknown>(fn: T, deps?: unknown[]) {
+      const h = getActiveHarness();
+      if (!h) return actual.useCallback(fn, deps ?? []);
+      const idx = h.cursor++;
+      const prev = h.memos[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        h.memos[idx] = { value: fn, deps };
+        return fn;
+      }
+      return prev.value as T;
+    },
+    useEffect(create: () => void | (() => void), deps?: unknown[]) {
+      const h = getActiveHarness();
+      if (!h) return actual.useEffect(create, deps);
+      const idx = h.cursor++;
+      h.pendingEffects.push({ index: idx, create, deps });
+    },
+    useLayoutEffect(create: () => void | (() => void), deps?: unknown[]) {
+      const h = getActiveHarness();
+      if (!h) return actual.useLayoutEffect(create, deps);
+      const idx = h.cursor++;
+      h.pendingEffects.push({ index: idx, create, deps });
+    },
+    useSyncExternalStore<T>(
+      subscribe: (onStoreChange: () => void) => () => void,
+      getSnapshot: () => T,
+      getServerSnapshot?: () => T,
+    ) {
+      const h = getActiveHarness();
+      if (!h) return actual.useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+      h.cursor++;
+      return getSnapshot();
+    },
+  };
+});
+
+vi.mock('../src/utils/interactionPhysics', () => ({
+  triggerTactileFeedback: (...args: unknown[]) => triggerTactileFeedbackSpy(...args),
+}));
+
 import {
+  AgentHubComposer,
   enqueueAgentHubAttachments,
   readFileAsRemoteAttachment,
+  type AgentHubComposerProps,
   type RemoteAttachmentPayload,
 } from '../src/components/AgentHubComposer';
+import type { RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import {
   createSerializedAttachmentQueue,
   getRemoteAttachmentClientId,
@@ -174,5 +291,224 @@ describe('AgentHubComposer remote attachment stable IDs and MIME inference', () 
       data: 'AAEC',
     });
     expect(isRasterImageAttachment(binPayload!)).toBe(false);
+  });
+});
+
+class ControllableFileReader {
+  static pending: ControllableFileReader[] = [];
+  result: string | ArrayBuffer | null = null;
+  onload: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+
+  readAsDataURL(_file: Blob): void {
+    ControllableFileReader.pending.push(this);
+  }
+
+  resolveWith(dataUrl = 'data:image/png;base64,AQID'): void {
+    this.result = dataUrl;
+    this.onload?.();
+  }
+
+  rejectRead(): void {
+    this.onerror?.();
+  }
+}
+
+function findFileInput(node: ReactNode): ReactElement<{ onChange?: (e: { target: { files: File[]; value: string } }) => void }> | null {
+  if (!node || typeof node !== 'object') return null;
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findFileInput(child);
+      if (found) return found;
+    }
+    return null;
+  }
+  const el = node as ReactElement<Record<string, unknown>>;
+  if (el.type === 'input' && el.props?.type === 'file') {
+    return el as ReactElement<{ onChange?: (e: { target: { files: File[]; value: string } }) => void }>;
+  }
+  return findFileInput(el.props?.children as ReactNode);
+}
+
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+function mountAgentHubComposer(overrides: Partial<AgentHubComposerProps> = {}) {
+  const harness: HookHarness = {
+    cursor: 0,
+    states: [],
+    refs: [],
+    memos: [],
+    effects: [],
+    pendingEffects: [],
+  };
+  const setAttachments = vi.fn();
+  const onToast = vi.fn();
+  const session: RemoteSessionInfo = {
+    hubSessionId: 'hub_session_a',
+    runnerId: 'runner_a',
+    runnerName: 'workstation-a',
+    agent: 'codex',
+    title: 'Session A',
+    workspacePath: '/workspace/a',
+    workspaceName: 'a',
+    status: 'running',
+    executionState: 'idle',
+    online: true,
+    desktopActive: false,
+    controlConnected: true,
+    updatedAt: '2026-12-25T00:00:00Z',
+  } as RemoteSessionInfo;
+
+  const props: AgentHubComposerProps = {
+    session,
+    runnerLabel: 'workstation-a',
+    isMobile: false,
+    isEn: true,
+    isRemoteRunning: false,
+    cmdBusy: false,
+    browserOnline: true,
+    promptDraft: '',
+    queuedPrompt: '',
+    attachments: [],
+    setAttachments,
+    onPromptDraftChange: vi.fn(),
+    onSubmitPrompt: vi.fn().mockResolvedValue(undefined),
+    onInterrupt: vi.fn(),
+    onFlushQueuedNow: vi.fn(),
+    onEditQueued: vi.fn(),
+    onCancelQueued: vi.fn(),
+    onToast,
+    ...overrides,
+  };
+
+  const renderFn = (AgentHubComposer as unknown as { type: (p: AgentHubComposerProps) => ReactElement }).type;
+  setActiveHarness(harness);
+  const tree = renderFn(props);
+  setActiveHarness(null);
+
+  const flushEffects = () => {
+    const queue = harness.pendingEffects.splice(0);
+    for (const item of queue) {
+      const prev = harness.effects[item.index];
+      if (!prev || depsChanged(prev.deps, item.deps)) {
+        if (prev && typeof prev.cleanup === 'function') prev.cleanup();
+        const cleanup = item.create();
+        harness.effects[item.index] = { create: item.create, deps: item.deps, cleanup };
+      }
+    }
+  };
+
+  const runStrictModeRemount = () => {
+    for (const eff of harness.effects) {
+      if (eff && typeof eff.cleanup === 'function') eff.cleanup();
+    }
+    for (const eff of harness.effects) {
+      if (eff) eff.cleanup = eff.create();
+    }
+  };
+
+  const unmount = () => {
+    for (const eff of harness.effects) {
+      if (eff && typeof eff.cleanup === 'function') eff.cleanup();
+    }
+    harness.effects.length = 0;
+    harness.pendingEffects.length = 0;
+  };
+
+  flushEffects();
+  const fileInput = findFileInput(tree);
+  if (!fileInput?.props.onChange) {
+    throw new Error('Expected AgentHubComposer to render a file input with onChange');
+  }
+
+  return {
+    fileInput,
+    setAttachments,
+    onToast,
+    runStrictModeRemount,
+    unmount,
+  };
+}
+
+describe('AgentHubComposer unmount & StrictMode attachment scope lifecycle', () => {
+  afterEach(() => {
+    setActiveHarness(null);
+    ControllableFileReader.pending = [];
+    triggerTactileFeedbackSpy.mockReset();
+    vi.unstubAllGlobals();
+  });
+
+  it('suppresses setAttachments, triggerTactileFeedback, error onToast, and late onChange after unmount', async () => {
+    vi.stubGlobal('FileReader', ControllableFileReader);
+
+    // 1. Success completion after unmount must not commit attachments or trigger tactile feedback.
+    const mountedSuccess = mountAgentHubComposer();
+    const imgFile = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'screenshot.png', { type: 'image/png' });
+    mountedSuccess.fileInput.props.onChange!({ target: { files: [imgFile], value: 'screenshot.png' } });
+    await flushMicrotasks();
+    expect(ControllableFileReader.pending).toHaveLength(1);
+
+    mountedSuccess.unmount();
+    ControllableFileReader.pending[0]!.resolveWith('data:image/png;base64,iVBORw==');
+    await flushMicrotasks();
+
+    expect(mountedSuccess.setAttachments).not.toHaveBeenCalled();
+    expect(triggerTactileFeedbackSpy).not.toHaveBeenCalled();
+    expect(mountedSuccess.onToast).not.toHaveBeenCalled();
+
+    // Late DOM onChange firing after unmount must exit early before touching FileReader.
+    ControllableFileReader.pending = [];
+    mountedSuccess.fileInput.props.onChange!({ target: { files: [imgFile], value: 'screenshot.png' } });
+    await flushMicrotasks();
+    expect(ControllableFileReader.pending).toHaveLength(0);
+    expect(mountedSuccess.setAttachments).not.toHaveBeenCalled();
+    expect(triggerTactileFeedbackSpy).not.toHaveBeenCalled();
+    expect(mountedSuccess.onToast).not.toHaveBeenCalled();
+
+    // 2. Read failure after unmount must not leak an error toast into the newly active session.
+    const mountedError = mountAgentHubComposer();
+    const brokenFile = new File([new Uint8Array([1, 2, 3])], 'broken.png', { type: 'image/png' });
+    mountedError.fileInput.props.onChange!({ target: { files: [brokenFile], value: 'broken.png' } });
+    await flushMicrotasks();
+    expect(ControllableFileReader.pending).toHaveLength(1);
+
+    mountedError.unmount();
+    ControllableFileReader.pending[0]!.rejectRead();
+    await flushMicrotasks();
+
+    expect(mountedError.setAttachments).not.toHaveBeenCalled();
+    expect(triggerTactileFeedbackSpy).not.toHaveBeenCalled();
+    expect(mountedError.onToast).not.toHaveBeenCalled();
+  });
+
+  it('restores sessionScopeKeyRef across React StrictMode mount -> cleanup -> remount so intake succeeds', async () => {
+    vi.stubGlobal('FileReader', ControllableFileReader);
+
+    const mounted = mountAgentHubComposer();
+    mounted.runStrictModeRemount();
+
+    const imgFile = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'strictmode.png', { type: 'image/png' });
+    mounted.fileInput.props.onChange!({ target: { files: [imgFile], value: 'strictmode.png' } });
+    await flushMicrotasks();
+    expect(ControllableFileReader.pending).toHaveLength(1);
+
+    ControllableFileReader.pending[0]!.resolveWith('data:image/png;base64,iVBORw==');
+    await flushMicrotasks();
+
+    expect(mounted.setAttachments).toHaveBeenCalledTimes(1);
+    const updater = mounted.setAttachments.mock.calls[0]![0] as (prev: RemoteAttachmentPayload[]) => RemoteAttachmentPayload[];
+    expect(updater([])).toEqual([
+      { name: 'strictmode.png', media_type: 'image/png', encoding: 'base64', data: 'iVBORw==' },
+    ]);
+    await flushMicrotasks();
+    expect(triggerTactileFeedbackSpy).toHaveBeenCalledTimes(1);
+    expect(triggerTactileFeedbackSpy).toHaveBeenCalledWith('tick');
+    expect(mounted.onToast).not.toHaveBeenCalled();
+
+    mounted.unmount();
   });
 });

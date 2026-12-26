@@ -290,29 +290,25 @@ describe('Desktop startup switches IPC outcomes, rollback, and race protection',
     renderCard();
     await new Promise((r) => setTimeout(r, 0));
     let tree = renderCard();
-    let checkboxes = findElements(tree, (el) => el.type === 'input' && el.props.type === 'checkbox');
-    expect(checkboxes).toHaveLength(2);
-    expect(checkboxes[0]!.props.checked).toBe(true);
-    expect(checkboxes[1]!.props.checked).toBe(true);
+    let switches = findElements(tree, (el) => el.type === SettingsSwitchRow);
+    expect(switches).toHaveLength(2);
+    expect(switches[0]!.props.checked).toBe(true);
+    expect(switches[1]!.props.checked).toBe(true);
 
     // Fail auto-start toggle -> stays true and pushes error toast
-    (checkboxes[0]!.props.onChange as (e: { target: { checked: boolean } }) => void)({
-      target: { checked: false },
-    });
+    (switches[0]!.props.onChange as (next: boolean) => void)(false);
     await new Promise((r) => setTimeout(r, 0));
     tree = renderCard();
-    checkboxes = findElements(tree, (el) => el.type === 'input' && el.props.type === 'checkbox');
-    expect(checkboxes[0]!.props.checked).toBe(true);
+    switches = findElements(tree, (el) => el.type === SettingsSwitchRow);
+    expect(switches[0]!.props.checked).toBe(true);
     expect(toasts.at(-1)).toContain('runner ipc failed');
 
     // Fail launch-at-login toggle -> stays true (NOT flipped to false) and pushes error toast (NOT "已取消开机自启")
-    (checkboxes[1]!.props.onChange as (e: { target: { checked: boolean } }) => void)({
-      target: { checked: false },
-    });
+    (switches[1]!.props.onChange as (next: boolean) => void)(false);
     await new Promise((r) => setTimeout(r, 0));
     tree = renderCard();
-    checkboxes = findElements(tree, (el) => el.type === 'input' && el.props.type === 'checkbox');
-    expect(checkboxes[1]!.props.checked).toBe(true);
+    switches = findElements(tree, (el) => el.type === SettingsSwitchRow);
+    expect(switches[1]!.props.checked).toBe(true);
     expect(toasts.at(-1)).toContain('login ipc failed');
     expect(toasts.at(-1)).not.toContain('已取消开机自启');
   });

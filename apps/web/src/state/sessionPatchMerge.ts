@@ -13,7 +13,7 @@ import { knownSessionEntryCount } from './productSessionTree';
 type SessionEntries = PersistentChatSession['entries'];
 const stalePreservedEntries = new WeakSet<readonly SessionEntries[number][]>();
 
-function isHydratedEntriesStale(entries: readonly SessionEntries[number][] | undefined): boolean {
+export function isHydratedEntriesStale(entries: readonly SessionEntries[number][] | undefined): boolean {
   return Boolean(entries && stalePreservedEntries.has(entries));
 }
 
@@ -26,6 +26,7 @@ function retainStaleHydratedEntries(entries: SessionEntries): SessionEntries {
 
 export interface MergeBootstrapSessionsOptions {
   preserveEntriesSessionId?: string;
+  streamingSessionId?: string;
   deletedSessionIds?: ReadonlySet<string>;
 }
 
@@ -40,10 +41,17 @@ export function mergeBootstrapSessionsPreservingEntries(
     : incoming;
   if (prev.length === 0) return filteredIncoming;
   const preserveEntriesSessionId = options?.preserveEntriesSessionId;
+  const streamingSessionId = options?.streamingSessionId;
   const prevById = new Map(prev.map((s) => [s.sessionId, s]));
   let anyChanged = prev.length !== filteredIncoming.length;
+  let sawStreamingInIncoming = false;
   const merged = filteredIncoming.map((item, idx) => {
     const existing = prevById.get(item.sessionId);
+    if (streamingSessionId && item.sessionId === streamingSessionId && existing) {
+      sawStreamingInIncoming = true;
+      if (prev[idx] !== existing) anyChanged = true;
+      return existing;
+    }
     const hasExistingEntries = item.entries.length === 0 && Boolean(existing?.entries.length);
     const entriesFresh = hasExistingEntries
       && !isHydratedEntriesStale(existing!.entries)
@@ -79,7 +87,45 @@ export function mergeBootstrapSessionsPreservingEntries(
     anyChanged = true;
     return nextItem;
   });
+  if (streamingSessionId && !sawStreamingInIncoming && !deletedSessionIds?.has(streamingSessionId)) {
+    const streamingExisting = prevById.get(streamingSessionId);
+    if (streamingExisting) {
+      return sortSessionsList([streamingExisting, ...merged]);
+    }
+  }
   return anyChanged ? merged : prev;
+}
+
+export interface BootstrapActiveSessionReloadParams {
+  activeSessionId: string;
+  sessionsUnavailable?: boolean;
+  deletedSessionIds: ReadonlySet<string>;
+  streamingSessionId?: string | null;
+  startingRun?: boolean;
+  historyFailed?: boolean;
+  beforeActive: PersistentChatSession | undefined;
+  incomingActive: PersistentChatSession | undefined;
+  currentActive?: PersistentChatSession | undefined;
+}
+
+export function shouldReloadActiveSessionAfterBootstrap(
+  params: BootstrapActiveSessionReloadParams,
+): boolean {
+  const {
+    activeSessionId,
+    sessionsUnavailable,
+    deletedSessionIds,
+    streamingSessionId,
+    startingRun,
+    historyFailed,
+    beforeActive,
+    incomingActive,
+    currentActive,
+  } = params;
+  if (!activeSessionId || sessionsUnavailable || deletedSessionIds.has(activeSessionId)) return false;
+  if (startingRun || streamingSessionId === activeSessionId) return false;
+  if (historyFailed) return true;
+  return shouldReloadActiveSessionOnWake(beforeActive, incomingActive, currentActive);
 }
 
 export function shouldReloadActiveSessionOnWake(
