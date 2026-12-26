@@ -172,7 +172,7 @@ function findButtonByText(tree: ReactElement, label: string): ReactElement {
 
 async function clickButton(btn: ReactElement): Promise<void> {
   (btn.props as { onClick: () => void }).onClick();
-  for (let i = 0; i < 8; i += 1) {
+  for (let i = 0; i < 24; i += 1) {
     await Promise.resolve();
   }
 }
