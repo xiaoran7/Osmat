@@ -46,7 +46,7 @@ import {
   registerWakeFreshnessListeners, resolveActiveQueuedPrompt, resolveBootstrapLocalSession,
   useDesktopLocalHubWakeup, useProductLayoutState, useProductStoreAux, useProductToasts,
 } from './useProductStoreAux';
-import { useBackgroundApprovalRefresh, useNativeApprovalState } from './nativeApprovalStore';
+import { pollActiveRunsApprovals, useBackgroundApprovalRefresh, useNativeApprovalState } from './nativeApprovalStore';
 import { applyConfirmedSessionPatch, createSessionPatchSequence, type SessionPatchSequence } from './sessionPatchMerge';
 
 export { resolveActiveQueuedPrompt };
@@ -137,7 +137,10 @@ export function useProductStore(options?: {
   const [streamingRun, setStreamingRun] = useState<ActiveStreamingRun | null>(null);
   const [lastRunAborted, setLastRunAborted] = useState<boolean>(false);
   const [queuedBySession, setQueuedBySession] = useState<Record<string, QueuedFollowUpItem[]>>({});
-  const { pendingApprovals, pendingApproval, setPendingApprovals, clearAllApprovals, clearSessionApproval } = useNativeApprovalState(activeSessionId);
+  const {
+    pendingApprovals, pendingApproval, setPendingApprovals, clearAllApprovals, clearSessionApproval,
+    approvalSnapshotRef, submittingApprovalIdsRef,
+  } = useNativeApprovalState(activeSessionId);
   const [checkpoints, setCheckpoints] = useState<FileCheckpointRecord[]>([]);
   const [bootstrapSeq, setBootstrapSeq] = useState<number>(0);
   const { toasts, pushToast, dismissToast, pauseToast, resumeToast } = useProductToasts();
@@ -571,7 +574,7 @@ export function useProductStore(options?: {
     connectionMode, settings, hostCapabilities, models, selectedWorkspacePath, selectedAgentId,
     strengthProfile, selectedModelId, harnessMode, executionPlane, effortLevel,
     quotesByScopeRef, imagesByScopeRef, clearQuotes, clearImageAttachments,
-    pendingApproval, pendingApprovals, setPendingApprovals, setActivePageState,
+    pendingApproval, pendingApprovals, setPendingApprovals, approvalSnapshotRef, submittingApprovalIdsRef, setActivePageState,
     setSessions, setStreamingRun, setLastRunAborted, setQueuedBySession, setCheckpoints,
     setCompiledPrompt, setActiveSessionId, enqueuePrompt, removeQueuedPrompt, pushToast, refreshAgentHub,
     onOpenModelSettings: openModelSettings,
@@ -585,6 +588,7 @@ export function useProductStore(options?: {
     resetStateForGatewaySwitch({
       runEpochRef, runAbortRef, manualAbortedRef, setLastRunAborted, streamingRunRef, setStreamingRun,
       liveEntriesRef, activeRunSettledRef, queuedBySessionRef, setQueuedBySession, clearAllApprovals,
+      submittingApprovalIdsRef, approvalSnapshotRef,
       selectSessionAbortRef, selectSessionSeqRef, promptCompileSeqRef, setActiveSessionId, sessionsRef,
       setSessions, setSessionsUnavailable, settingsRef, setSettings, setWorkspaces, setSelectedWorkspacePathState,
       workspaceExplicitlyClearedRef, setHistory, setCheckpoints, setMemory, setSkills, setModels, composerRef,
@@ -619,9 +623,13 @@ export function useProductStore(options?: {
     return () => window.clearInterval(timer);
   }, [connectionMode, activeSessionId, reattachActiveSessionRun]);
 
+  const refreshAllActiveRunApprovals = useCallback(() => pollActiveRunsApprovals({
+    connectionMode, runEpochRef, streamingRunRef, deletedSessionIdsRef, approvalSnapshotRef, setPendingApprovals,
+  }), [approvalSnapshotRef, connectionMode, setPendingApprovals]);
+
   useBackgroundApprovalRefresh(
     connectionMode === 'server-hub' || connectionMode === 'android-standalone',
-    pendingApprovals, activeSessionId, reattachActiveSessionRun,
+    refreshAllActiveRunApprovals,
   );
 
   useEffect(() => registerWakeFreshnessListeners({

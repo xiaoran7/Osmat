@@ -39,7 +39,7 @@ export interface ReconcileDetachedRunParams {
   setStreamingRun: Dispatch<SetStateAction<ActiveStreamingRun | null>>;
   setLastRunAborted?: Dispatch<SetStateAction<boolean>>;
   upsertApproval: (approval: PendingRuntimeApproval) => void;
-  clearRunApproval: (runIds: string[]) => void;
+  clearRunApproval: (runIds: string[], sessionId?: string) => void;
   pushToast: (message: string) => void;
 }
 
@@ -102,12 +102,12 @@ export async function reconcileDetachedRunDisconnect(
         if (stillActive.pendingApproval) {
           upsertApproval(toPendingRuntimeApproval(stillActive.runId, sessionId, stillActive.pendingApproval));
         } else {
-          clearRunApproval([...runIds, stillActive.runId]);
+          clearRunApproval([...runIds, stillActive.runId], sessionId);
         }
       }
       pushToast(BACKGROUND_RUN_DISCONNECT_TOAST);
     } else {
-      clearRunApproval(runIds);
+      clearRunApproval(runIds, sessionId);
     }
   }
 

@@ -37,9 +37,10 @@ import {
   type StreamEventProcessorContext,
 } from './productRunStreamProcessor';
 import {
-  findNativeApprovalById, markNativeApprovalFailed, markNativeApprovalSubmitting,
+  findNativeApprovalById, markNativeApprovalFailed, markNativeApprovalSubmitting, nativeApprovalKey,
   removeNativeApprovalById, removeNativeApprovalByRun, removeNativeApprovalBySession,
-  toPendingRuntimeApproval, upsertNativeApproval, type NativeApprovalMap,
+  replaceRunPendingApproval, toPendingRuntimeApproval,
+  type ApprovalSnapshotTracker, type NativeApprovalMap,
 } from './nativeApprovalStore';
 import {
   reconcileDetachedRunDisconnect, resyncSessionSnapshotOnReplayGap,
@@ -80,6 +81,8 @@ export interface ProductRunActionsDeps {
   pendingApproval: PendingRuntimeApproval | null;
   pendingApprovals: PendingRuntimeApproval[];
   setPendingApprovals: Dispatch<SetStateAction<NativeApprovalMap>>;
+  approvalSnapshotRef?: MutableRefObject<ApprovalSnapshotTracker>;
+  submittingApprovalIdsRef?: MutableRefObject<Set<string>>;
   setActivePageState: Dispatch<SetStateAction<MainPageId>>;
   setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
   setStreamingRun: Dispatch<SetStateAction<ActiveStreamingRun | null>>;
@@ -154,16 +157,16 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     deletedSessionIdsRef, sendPromptRef, commandsRef,
   } = deps;
 
-  const upsertApproval = useCallback((approval: PendingRuntimeApproval) => {
-    setPendingApprovals((prev) => upsertNativeApproval(prev, approval));
-  }, [setPendingApprovals]);
-
   const clearSessionApproval = useCallback((sessionId: string) => {
     setPendingApprovals((prev) => removeNativeApprovalBySession(prev, sessionId));
   }, [setPendingApprovals]);
 
   const clearRunApproval = useCallback((runIds: readonly string[], sessionId?: string) => {
     setPendingApprovals((prev) => removeNativeApprovalByRun(prev, runIds, sessionId));
+  }, [setPendingApprovals]);
+
+  const upsertApproval = useCallback((approval: PendingRuntimeApproval) => {
+    setPendingApprovals((prev) => replaceRunPendingApproval(prev, approval.runId, approval));
   }, [setPendingApprovals]);
 
   const createStreamEventProcessor = useCallback(
@@ -455,7 +458,10 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
   ]);
 
   // Active-run queries overlap; a snapshot older than the last applied one, or than a local decision, is stale.
-  const approvalSnapshotRef = useRef({ issued: 0, settled: new Map<string, number>() });
+  const fallbackApprovalSnapshotRef = useRef<ApprovalSnapshotTracker>({ issued: 0, settled: new Map() });
+  const approvalSnapshotRef = deps.approvalSnapshotRef ?? fallbackApprovalSnapshotRef;
+  const fallbackSubmittingApprovalIdsRef = useRef<Set<string>>(new Set());
+  const submittingApprovalIdsRef = deps.submittingApprovalIdsRef ?? fallbackSubmittingApprovalIdsRef;
 
   const reattachActiveSessionRun = useCallback(async (sessionId: string): Promise<boolean> => {
     const cleanId = sessionId.trim();
@@ -482,7 +488,12 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       return false;
     }
     if (live.pendingApproval) {
-      upsertApproval(toPendingRuntimeApproval(live.runId, cleanId, live.pendingApproval));
+      const nextApproval = toPendingRuntimeApproval(live.runId, cleanId, live.pendingApproval);
+      const approvalKey = nativeApprovalKey(nextApproval);
+      if (approvalKey && snapshotId >= (snapshots.settled.get(approvalKey) ?? 0)) {
+        snapshots.settled.set(approvalKey, snapshotId);
+        setPendingApprovals((prev) => replaceRunPendingApproval(prev, live.runId, nextApproval));
+      }
     } else {
       clearRunApproval([live.runId], cleanId);
     }
@@ -635,7 +646,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     manualAbortedRef.current = true;
     setLastRunAborted(true);
     if (cur) clearRunApproval([cur.runId], cur.sessionId);
-    else setPendingApprovals({});
+    else if (activeSessionIdRef.current) clearSessionApproval(activeSessionIdRef.current);
     runAbortRef.current?.abort();
     if (cur) {
       const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
@@ -643,15 +654,17 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       pushToast(confirmed ? '已停止当前生成' : '未能确认任务已停止，请刷新会话核对');
     }
     await settling;
-  }, [activeRunSettledRef, clearRunApproval, connectionMode, manualAbortedRef, pushToast, runAbortRef, setLastRunAborted, setPendingApprovals, streamingRunRef]);
+  }, [activeRunSettledRef, activeSessionIdRef, clearRunApproval, clearSessionApproval, connectionMode, manualAbortedRef, pushToast, runAbortRef, setLastRunAborted, streamingRunRef]);
 
-  const submittingApprovalIdsRef = useRef<Set<string>>(new Set());
   const resolvePendingApproval = useCallback(async (approved: boolean, allowInSession = false, targetApprovalId?: string) => {
     const cur = findNativeApprovalById(pendingApprovals, targetApprovalId, pendingApproval);
-    if (!cur || cur.submitting || submittingApprovalIdsRef.current.has(cur.id)) return;
-    submittingApprovalIdsRef.current.add(cur.id);
+    if (!cur || cur.submitting) return;
+    const key = nativeApprovalKey(cur);
+    if (!key || submittingApprovalIdsRef.current.has(key)) return;
+    const entryEpoch = runEpochRef.current;
+    submittingApprovalIdsRef.current.add(key);
     const submitting = !approved ? 'decline' : allowInSession ? 'session' : 'allow';
-    setPendingApprovals((prev) => markNativeApprovalSubmitting(prev, cur.id, submitting));
+    setPendingApprovals((prev) => markNativeApprovalSubmitting(prev, key, submitting));
     try {
       const res = await resolveProductApprovalDetailed(
         cur.approvalId ?? cur.id,
@@ -659,13 +672,14 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         allowInSession,
         { sessionId: cur.sessionId, runId: cur.runId },
       ).catch(() => ({ ok: false, status: 0 }));
+      if (runEpochRef.current !== entryEpoch) return;
       const clear = res.ok || res.status === 404 || res.status === 409;
-      if (clear && cur.sessionId) approvalSnapshotRef.current.settled.set(cur.sessionId, ++approvalSnapshotRef.current.issued);
-      setPendingApprovals((prev) => (clear ? removeNativeApprovalById(prev, cur.id) : markNativeApprovalFailed(prev, cur.id)));
+      if (clear) approvalSnapshotRef.current.settled.set(key, ++approvalSnapshotRef.current.issued);
+      setPendingApprovals((prev) => (clear ? removeNativeApprovalById(prev, key) : markNativeApprovalFailed(prev, key)));
     } finally {
-      submittingApprovalIdsRef.current.delete(cur.id);
+      if (runEpochRef.current === entryEpoch) submittingApprovalIdsRef.current.delete(key);
     }
-  }, [pendingApproval, pendingApprovals, setPendingApprovals]);
+  }, [approvalSnapshotRef, pendingApproval, pendingApprovals, runEpochRef, setPendingApprovals, submittingApprovalIdsRef]);
 
   const regenerateFromEntry = useCallback(async (assistantEntryId: string): Promise<boolean> => {
     const sid = activeSessionIdRef.current;
