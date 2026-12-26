@@ -7,6 +7,7 @@
  * Author: Tanner
  */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -66,13 +67,27 @@ function writeStdioCounterServer(scriptPath: string, spawnLogPath: string): void
   );
 }
 
-function readSpawnCount(spawnLogPath: string): number {
+function readSpawnPids(spawnLogPath: string): number[] {
   try {
     return readFileSync(spawnLogPath, 'utf8')
       .split(/\r?\n/)
-      .filter((line) => line.trim().length > 0).length;
+      .map((line) => Number(line.trim()))
+      .filter((pid) => Number.isInteger(pid) && pid > 0);
   } catch {
-    return 0;
+    return [];
+  }
+}
+
+function readSpawnCount(spawnLogPath: string): number {
+  return readSpawnPids(spawnLogPath).length;
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -80,7 +95,7 @@ afterEach(async () => {
   await disposeLocalMcpPool();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
-    if (dir) rmSync(dir, { recursive: true, force: true });
+    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -495,6 +510,11 @@ describe('workspace MCP symlink containment guard', () => {
       expect(JSON.parse(blockedSymlink!.content)).toMatchObject({ ok: false, code: 'workspace_mcp_unapproved' });
       expect(getLocalMcpPoolStats().stdioCount).toBe(0);
       expect(readSpawnCount(spawnLog)).toBe(spawnsBeforeSymlink);
+
+      await disposeLocalMcpPool();
+      for (const pid of readSpawnPids(spawnLog)) {
+        expect(isPidAlive(pid)).toBe(false);
+      }
     } finally {
       if (prevEnvMcp === undefined) delete process.env.OSMAT_MCP_CONFIG;
       else process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
