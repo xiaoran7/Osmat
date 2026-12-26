@@ -99,6 +99,7 @@ export function useDovetPluginStore(params: {
   const [savingConfig, setSavingConfig] = useState<boolean>(false);
   const loadingOlderRoomsRef = useRef(new Set<string>());
   const refreshSeqByRoomRef = useRef(new Map<string, number>());
+  const loadingRoomSeqRef = useRef<number>(0);
   const revokedIdsByRoomRef = useRef(new Map<string, Set<number>>());
   const historyLoadedRoomsRef = useRef(new Set<string>());
   const unreadIdsByRoomRef = useRef(new Map<string, Set<number>>());
@@ -135,6 +136,7 @@ export function useDovetPluginStore(params: {
       pendingPages.current.clear();
       loadingOlderRoomsRef.current.clear();
       refreshSeqByRoomRef.current.clear();
+      loadingRoomSeqRef.current += 1;
       revokedIdsByRoomRef.current.clear();
       historyLoadedRoomsRef.current.clear();
       unreadIdsByRoomRef.current.clear();
@@ -265,7 +267,12 @@ export function useDovetPluginStore(params: {
     const startedAt = serviceRevision.current;
     const seq = (refreshSeqByRoomRef.current.get(room) ?? 0) + 1;
     refreshSeqByRoomRef.current.set(room, seq);
-    if (!opts?.silent && activeRoomRef.current === room) setLoadingRoom(true);
+    let loadingSeq = 0;
+    if (!opts?.silent && activeRoomRef.current === room) {
+      loadingSeq = loadingRoomSeqRef.current + 1;
+      loadingRoomSeqRef.current = loadingSeq;
+      setLoadingRoom(true);
+    }
     try {
       const before = pagesRef.current.get(room);
       const result = await requestPage(room, opts);
@@ -287,10 +294,10 @@ export function useDovetPluginStore(params: {
       }
     } finally {
       if (
-        !opts?.silent &&
+        loadingSeq > 0 &&
         startedAt === serviceRevision.current &&
         activeRoomRef.current === room &&
-        refreshSeqByRoomRef.current.get(room) === seq
+        loadingRoomSeqRef.current === loadingSeq
       ) {
         setLoadingRoom(false);
       }
@@ -431,6 +438,8 @@ export function useDovetPluginStore(params: {
           setRoomPages((prev) => deleteMapKey(prev, ev.room));
           setUnreadByRoom((prev) => deleteMapKey(prev, ev.room));
           if (activeRoomRef.current === ev.room) {
+            loadingRoomSeqRef.current += 1;
+            setLoadingRoom(false);
             setActiveRoom('osmat');
             activeRoomRef.current = 'osmat';
           }
