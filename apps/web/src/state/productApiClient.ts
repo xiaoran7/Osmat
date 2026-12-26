@@ -2,7 +2,9 @@
  * Osmat v2.1.1 Dual-Backend Product & Embedded AgentHub API Client (Zero Hardcoded Catalogs or Mock Paths).
  * Author: Tanner
  */
-import { classifyMagpieModel, resolveModelListUrl, type RawMagpieModel } from '@osmat/plugins';
+import {
+  classifyMagpieModel, isGeminiEndpointBase, normalizeRawMagpieModel, resolveModelListUrl, type RawMagpieModel,
+} from '@osmat/plugins';
 import type {
   CompiledSystemPrompt, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
   FileCheckpointRecord, HarnessMode, MemoryMutationResult, MemoryTargetFile,
@@ -157,15 +159,14 @@ async function probeDirectModelsIfConfigured(
   }
   const base = settings.upstreamBaseUrl.trim();
   if (!base) return [];
-  const headers: Record<string, string> = { 'X-Magpie-Prices': '1', 'X-Magpie-Drawers': '1' };
-  if (settings.upstreamApiKey.trim()) headers.Authorization = `Bearer ${settings.upstreamApiKey.trim()}`;
+  const gemini = isGeminiEndpointBase(base);
+  const headers: Record<string, string> = gemini ? {} : { 'X-Magpie-Prices': '1', 'X-Magpie-Drawers': '1' };
+  const key = settings.upstreamApiKey.trim();
+  if (key) headers[gemini ? 'x-goog-api-key' : 'Authorization'] = gemini ? key : `Bearer ${key}`;
   const res = await fetchJson(resolveModelListUrl(base), { headers }, 3_500);
-  if (res.ok && Array.isArray(res.data?.data)) {
-    return (res.data.data as RawMagpieModel[])
-      .filter((m) => m && typeof m.id === 'string' && m.id.trim())
-      .map((m) => classifyMagpieModel(m));
-  }
-  return [];
+  const rawList = res.ok ? (Array.isArray(res.data?.data) ? res.data.data : Array.isArray(res.data?.models) ? res.data.models : null) : null;
+  if (!rawList) return [];
+  return rawList.map(normalizeRawMagpieModel).filter((m): m is RawMagpieModel => m !== null).map((m) => classifyMagpieModel(m));
 }
 
 export function readCachedProductBootstrap(): ProductBootstrapPayload | null {

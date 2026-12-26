@@ -216,6 +216,57 @@ describe('Web model-fetch pipeline & toast deduplication (Issue #2)', () => {
     expect(failRes.error).not.toContain('sk-secret-direct-999');
   });
 
+  it('probes native Gemini /v1beta/models with x-goog-api-key and preserves token limits and thinking in browser-local mode', async () => {
+    mockWindow({ androidBridge: false });
+    const seenCalls: Array<{ url: string; headers: Record<string, string> }> = [];
+
+    globalThis.fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/v1/product/bootstrap')) {
+        throw new Error('local hub offline');
+      }
+      const hdrs = new Headers(init?.headers);
+      const flat: Record<string, string> = {};
+      hdrs.forEach((v, k) => { flat[k] = v; });
+      seenCalls.push({ url, headers: flat });
+      return new Response(
+        JSON.stringify({
+          models: [
+            {
+              name: 'models/gemini-2.5-pro',
+              displayName: 'Gemini 2.5 Pro',
+              inputTokenLimit: 1_048_576,
+              outputTokenLimit: 65_536,
+              thinking: true,
+              supportedGenerationMethods: ['generateContent'],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const boot = await fetchProductBootstrap();
+    expect(boot.connectionMode).toBe('browser-local');
+
+    const res = await probeEndpointModels({
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'AIza-browser-test',
+    });
+    expect(res.ok).toBe(true);
+    expect(seenCalls[0]?.url).toBe('https://generativelanguage.googleapis.com/v1beta/models');
+    expect(seenCalls[0]?.headers['x-goog-api-key']).toBe('AIza-browser-test');
+    expect(seenCalls[0]?.headers.authorization).toBeUndefined();
+    expect(res.models[0]).toMatchObject({
+      id: 'gemini-2.5-pro',
+      displayName: 'Gemini 2.5 Pro',
+      contextWindow: 1_048_576,
+      maxOutputTokens: 65_536,
+      reasoning: true,
+      preferredWireApi: 'gemini-generate-content',
+    });
+  });
+
   it('deduplicates rapid and repeated identical error toasts so duplicate toasts never stack', () => {
     const visible: Array<{ id: string; message: string }> = [];
     let seq = 0;
