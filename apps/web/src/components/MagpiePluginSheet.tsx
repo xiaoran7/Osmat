@@ -5,6 +5,7 @@
  */
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import '../styles/magpie-plugin.css';
+import '../i18n/registerMagpieMessages';
 import { useI18n } from '../i18n/messages';
 import type { MagpieProbeOutcome } from '../lib/magpiePluginClient';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';

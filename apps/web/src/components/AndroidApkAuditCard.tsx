@@ -4,6 +4,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AndroidEdgeBuildReport, ApkZipBreakdown, ConnectedAdbDeviceInfo } from '@osmat/protocol';
+import '../i18n/registerDevicesTerminalMessages';
 import { getMessages, useI18n, type OsmatLocale, type OsmatMessageBundle } from '../i18n/messages';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
 import { IconAlertFence, IconCheck, IconCompress, IconHash, IconPhone, IconRefresh } from './Icons';

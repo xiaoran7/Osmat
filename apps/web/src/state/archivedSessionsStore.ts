@@ -1,5 +1,6 @@
 /** Account-scoped archive keys. The original session files stay on the workstation. */
 import { computeDeterministicPrefixHash } from '@osmat/harness/prefix-hash';
+import { registerPlatformTenantResetHook } from '../lib/platformCacheReset';
 import { readLocalJson, writeLocalJson } from './productAndroidBridge';
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import type { Conversation } from '../lib/conversationList';
@@ -680,3 +681,6 @@ export function useArchivedRemoteSessions() {
     unarchiveMany,
   };
 }
+
+registerPlatformTenantResetHook('archiveSync', disconnectArchiveSync, 'after-storage');
+registerPlatformTenantResetHook('archiveCapabilities', resetArchiveCapabilities, 'after-storage');

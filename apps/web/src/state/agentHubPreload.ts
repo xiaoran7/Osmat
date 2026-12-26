@@ -5,6 +5,7 @@ import {
   SESSION_PRELOAD_TTL_MS,
   type SessionCursorMeta,
 } from '@xiaoran7/agenthub-remote-core/cache';
+import { registerPlatformTenantResetHook } from '../lib/platformCacheReset';
 import type { DiscoveryCandidate, RemoteCommandRecord, RemoteSession } from '@xiaoran7/agenthub-remote-core/fold';
 import type { StreamFrame } from '@xiaoran7/agenthub-remote-core/transport';
 import {
@@ -778,3 +779,5 @@ export function createRemotePreloader(
 
   return { update, accept, resync, warm, waitInFlight, clear: () => { queue.length = 0; for (const e of inFlight.values()) e.controller.abort(); inFlight.clear(); update([], null); } };
 }
+
+registerPlatformTenantResetHook('remoteSessionEvents', clearCachedRemoteSessionEvents, 'before-storage');

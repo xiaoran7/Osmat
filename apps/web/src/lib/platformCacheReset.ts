@@ -1,5 +1,9 @@
 /**
  * Platform Gateway Tenant Cache Reset (`platformCacheReset.ts`).
+ * Zero-store browser storage cleanup module with a lightweight reset-hook and
+ * tenant-scope registry so the unauthenticated Cloud Gateway shell never pulls
+ * workbench stores into its entry chunk.
+ *
  * Clears tenant-scoped remote caches from browser storage on workspace switch,
  * sign-out, or confirmed auth expiration while preserving non-tenant UI preferences
  * (`osmat.v24.ui-prefs`, `osmat-theme`, sidebar layout keys) and user-scoped
@@ -7,17 +11,15 @@
  * sign-out, auth expiry, or cold-boot 401).
  * Author: Tanner
  */
-import { clearAgentHubInsightsCache } from './agenthubInsightsCache';
-import { clearApprovalCommandAttempts, clearQuestionCommandAttempts } from '../state/agentHubFsm';
-import { clearCachedRemoteSessionEvents } from '../state/agentHubPreload';
-import { disconnectArchiveSync, resetArchiveCapabilities } from '../state/archivedSessionsStore';
-import { clearBootstrapSwrSnapshot, LS_PRODUCT_KEYS } from '../state/productAndroidBridge';
-import { resetStandaloneMemoryStore } from '../state/productSseClient';
-import { clearAllQuestionDrafts } from '../state/questionDraftStore';
-import { resetRemoteComposerCapabilities } from '../state/remoteSessionPreferences';
-import { resetDraftEndpointCapabilities } from '../state/useSharedDraft';
-import { invalidateSessionDraftMirror, resetScrollPositionMemory } from '../utils/experienceContinuity';
-import { resetEphemeralTenantStores } from '../state/ephemeralStores';
+
+export type PlatformTenantResetPhase = 'before-storage' | 'after-storage';
+export type PlatformTenantResetHook = () => void;
+export type PlatformTenantScopeListener = (scope: string) => void;
+
+const beforeStorageResetHooks = new Map<string, PlatformTenantResetHook>();
+const afterStorageResetHooks = new Map<string, PlatformTenantResetHook>();
+const tenantScopeListeners = new Map<string, PlatformTenantScopeListener>();
+let activePlatformTenantScope = '';
 
 const TENANT_LOCAL_STORAGE_KEYS: readonly string[] = [
   'osmat.v25.agenthub-snapshot-cache',
@@ -25,7 +27,14 @@ const TENANT_LOCAL_STORAGE_KEYS: readonly string[] = [
   'osmat.v25.session-drafts',
   'osmat.draft-sync-lru',
   'osmat.v26.remote-launch-agent',
-  ...Object.values(LS_PRODUCT_KEYS),
+  'osmat.v25.bootstrap-swr',
+  // Mirrors LS_PRODUCT_KEYS in state/productAndroidBridge.ts without importing workbench stores.
+  'osmat.v2.settings',
+  'osmat.v2.sessions',
+  'osmat.v2.memory',
+  'osmat.v2.skills',
+  'osmat.v2.checkpoints',
+  'osmat.v2.android-session-meta',
 ];
 
 const TENANT_SESSION_STORAGE_KEYS: readonly string[] = [
@@ -38,6 +47,43 @@ const ARCHIVED_REMOTE_KEY_PREFIX = 'osmat.archivedRemoteSessions.v1';
 const ARCHIVED_REMOTE_SCOPE_KEY = `${ARCHIVED_REMOTE_KEY_PREFIX}.scope`;
 const REMOTE_LAUNCH_AGENT_KEY_PREFIX = 'osmat.v26.remote-launch-agent.';
 const REMOTE_COMPOSER_SCOPES = new Set(['target', 'pending', 'session', 'remote', 'permission']);
+
+export function registerPlatformTenantResetHook(
+  key: string,
+  hook: PlatformTenantResetHook,
+  phase: PlatformTenantResetPhase = 'before-storage',
+): () => void {
+  const target = phase === 'after-storage' ? afterStorageResetHooks : beforeStorageResetHooks;
+  target.set(key, hook);
+  return () => {
+    if (target.get(key) === hook) target.delete(key);
+  };
+}
+
+export function registerPlatformTenantScopeListener(
+  key: string,
+  listener: PlatformTenantScopeListener,
+): () => void {
+  tenantScopeListeners.set(key, listener);
+  if (activePlatformTenantScope) {
+    try { listener(activePlatformTenantScope); } catch { /* ignore listener errors */ }
+  }
+  return () => {
+    if (tenantScopeListeners.get(key) === listener) tenantScopeListeners.delete(key);
+  };
+}
+
+export function setPlatformTenantScope(scope: string | null | undefined): void {
+  const next = typeof scope === 'string' ? scope.trim() : '';
+  activePlatformTenantScope = next;
+  for (const listener of tenantScopeListeners.values()) {
+    try { listener(next); } catch { /* ignore listener errors */ }
+  }
+}
+
+export function getPlatformTenantScope(): string {
+  return activePlatformTenantScope;
+}
 
 export function isRemoteComposerStorageKey(key: string): boolean {
   if (!key.startsWith(COMPOSER_KEY_PREFIX)) return false;
@@ -81,22 +127,16 @@ function collectTenantDynamicKeys(storage: Storage | undefined): string[] {
   return matched;
 }
 
+function runHooks(hooks: Map<string, PlatformTenantResetHook>): void {
+  for (const hook of hooks.values()) {
+    try { hook(); } catch { /* keep cleaning remaining tenant state */ }
+  }
+}
+
 export function clearPlatformTenantCaches(): void {
-  resetScrollPositionMemory();
-  invalidateSessionDraftMirror();
-  resetEphemeralTenantStores();
-  clearBootstrapSwrSnapshot();
-  resetStandaloneMemoryStore();
-  clearAgentHubInsightsCache();
-  clearCachedRemoteSessionEvents();
-  clearApprovalCommandAttempts();
-  clearQuestionCommandAttempts();
-  clearAllQuestionDrafts();
+  runHooks(beforeStorageResetHooks);
   if (typeof window === 'undefined') {
-    disconnectArchiveSync();
-    resetArchiveCapabilities();
-    resetDraftEndpointCapabilities();
-    resetRemoteComposerCapabilities();
+    runHooks(afterStorageResetHooks);
     return;
   }
   const local = (() => {
@@ -109,9 +149,6 @@ export function clearPlatformTenantCaches(): void {
   safeRemoveStorageKeys(local, collectTenantDynamicKeys(local));
   safeRemoveStorageKeys(session, TENANT_SESSION_STORAGE_KEYS);
   safeRemoveStorageKeys(session, collectTenantDynamicKeys(session));
-  disconnectArchiveSync();
-  resetArchiveCapabilities();
-  resetDraftEndpointCapabilities();
-  resetRemoteComposerCapabilities();
+  runHooks(afterStorageResetHooks);
   safeRemoveStorageKeys(local, [ARCHIVED_REMOTE_SCOPE_KEY]);
 }

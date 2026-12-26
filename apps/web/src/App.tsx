@@ -1,5 +1,7 @@
 /** Osmat workbench and stage navigation. Author: Tanner */
+import './styles/workbenchStyles';
 import { lazy, useCallback, useEffect, useRef, useState, type UIEvent } from 'react';
+import { AppDeferredOverlays } from './components/AppDeferredOverlays';
 import { DynamicBackdrop } from './components/DynamicBackdrop';
 import { bindExternalLinks, localPageUrl } from './utils/externalLinks';
 import { resolveHubApiUrl } from './state/productApiClient';
@@ -9,25 +11,23 @@ import { OsmatRemoteHeader } from './components/OsmatRemoteHeader';
 import { OsmatRemoteSidebar } from './components/OsmatRemoteSidebar';
 import { OsmatRemoteTimeline } from './components/OsmatRemoteTimeline';
 import { OsmatWelcome } from './components/OsmatWelcome';
-import { LocalIntegrationPromptDialog } from './components/LocalIntegrationPromptDialog';
 import { ProductToastViewport } from './components/ProductToastViewport';
-import { RemoteDesktopOverlayHost } from './components/RemoteDesktopOverlayHost';
 import { SettingsLoadingShell } from './components/SettingsLoadingShell';
 import {
   applyOsmatTheme,
   readStoredOsmatTheme,
   resolveOsmatTheme,
   type OsmatThemeMode,
-} from './components/Primitives';
-import { I18nProvider, MESSAGES, type OsmatLocale } from './i18n/messages';
+} from './utils/osmatTheme';
+import { I18nProvider, getMessages, type OsmatLocale } from './i18n/messages';
 import { setHeaderScrolledFast } from './state/ephemeralStores';
-import { applyUiPrefsToDom, dispatchOsmatNotification, useUiPreferences } from './state/uiPreferences';
+import { registerWorkbenchTenantResetters } from './state/registerWorkbenchTenantResetters';
+import { applyUiPrefsToDom, useUiPreferences } from './state/uiPreferences';
 import { useAndroidPushAndDeepLink } from './state/androidPushSync';
 import { hasInitialRemoteDeepLink, useWebPushDeepLink } from './state/useWebPushDeepLink';
 import { useAppNotifications } from './state/useAppNotifications';
 import { useAgentHubStore } from './state/useAgentHubStore';
-import { useDovetPluginStore } from './state/useDovetPluginStore';
-import { useMagpiePluginStore } from './state/useMagpiePluginStore';
+import { useDeferredOptionalPlugins } from './state/useDeferredOptionalPlugins';
 import { useProductStore } from './state/useProductStore';
 import { useRemoteDesktopStore } from './state/useRemoteDesktopStore';
 import { resolveMobileComposerFolded } from './utils/chatViewportStage';
@@ -75,6 +75,8 @@ const CheckpointsModal = lazy(() => preloadCommandPalette().then((m) => ({ defau
 const KeyboardShortcutsModal = lazy(() => preloadKeyboardShortcuts().then((m) => ({ default: m.KeyboardShortcutsModal })));
 const OsmatSettingsPage = lazy(() => preloadSettingsPage().then((m) => ({ default: m.OsmatSettingsPage })));
 
+registerWorkbenchTenantResetters();
+
 export function resolveEffectiveDesktopZoom(
   hostPlatform: string | undefined,
   connectionMode: string | undefined,
@@ -106,26 +108,33 @@ export function App() {
     initialTarget: hasInitialRemoteDeepLink() ? null : initialStage.lastRemoteTarget,
     onToast: store.pushToast,
   });
-  const magpiePlugin = useMagpiePluginStore({
+  const [themeMode, setThemeMode] = useState<OsmatThemeMode>(readStoredOsmatTheme);
+  const themeModeRef = useRef<OsmatThemeMode>(themeMode);
+  themeModeRef.current = themeMode;
+  const {
+    prefs,
+    updateUiPrefs,
+    resetAppearance,
+    customMediaObjectUrl,
+    setCustomMediaObjectUrl,
+  } = useUiPreferences(themeMode, setThemeMode);
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+  const {
+    magpiePlugin,
+    dovetPlugin,
+    shouldMountPluginRuntimes,
+    setLiveMagpiePlugin,
+    setLiveDovetPlugin,
+    handleToolsChanged: handlePluginToolsChanged,
+    handleIncomingOsmatItem: handleIncomingDovetOsmatItem,
+  } = useDeferredOptionalPlugins({
+    initialStage: initialStage.stage,
+    primaryStage,
     connectionMode: store.connectionMode,
-    primaryBaseUrl: store.settings.upstreamBaseUrl,
-    onToast: store.pushToast,
-    onToolsChanged: () => { void store.refreshCompiledPrompt(true); },
-  });
-  const dovetPlugin = useDovetPluginStore({
-    connectionMode: store.connectionMode,
-    isDovetStageActive: primaryStage === 'dovet',
-    onToast: store.pushToast,
-    onToolsChanged: () => { void store.refreshCompiledPrompt(true); },
-    onIncomingOsmatItem: (item) => {
-      if (!prefsRef.current.notifications.notifyReplies) return;
-      const body = item.type === 'file' ? (item.name || '新文件') : (item.text || '').slice(0, 80);
-      void dispatchOsmatNotification(
-        `Dovet · ${item.senderName || item.sender}`,
-        body,
-        prefsRef.current.notifications,
-      );
-    },
+    settingsOpen: store.settingsOpen,
+    refreshCompiledPrompt: store.refreshCompiledPrompt,
+    prefsRef,
   });
   const remoteDesktop = useRemoteDesktopStore();
   const effectivePrimaryStage = resolveEffectivePrimaryStage(primaryStage, {
@@ -142,9 +151,6 @@ export function App() {
   const isArtifactEmbed =
     typeof window !== 'undefined' &&
     (window.location.origin === 'null' || window.location.pathname.startsWith('/a/'));
-  const [themeMode, setThemeMode] = useState<OsmatThemeMode>(readStoredOsmatTheme);
-  const themeModeRef = useRef<OsmatThemeMode>(themeMode);
-  themeModeRef.current = themeMode;
   const [composerFolded, setComposerFolded] = useState<boolean>(false);
   const [shortcutsModalOpen, setShortcutsModalOpen] = useState<boolean>(false);
   const [settingsWarmed, setSettingsWarmed] = useState<boolean>(isSettingsChunkReady);
@@ -152,16 +158,6 @@ export function App() {
   const [magpieStageMounted, setMagpieStageMounted] = useState<boolean>(() => initialStage.stage === 'magpie');
   const lastScrollTopRef = useRef<number>(0);
   const headerLatchRef = useRef(createHysteresisLatch(12, 4, false));
-
-  const {
-    prefs,
-    updateUiPrefs,
-    resetAppearance,
-    customMediaObjectUrl,
-    setCustomMediaObjectUrl,
-  } = useUiPreferences(themeMode, setThemeMode);
-  const prefsRef = useRef(prefs);
-  prefsRef.current = prefs;
 
   const setLocale = useCallback(
     (next: OsmatLocale) => updateUiPrefs((p) => ({ ...p, locale: next })),
@@ -531,7 +527,7 @@ export function App() {
     return () => window.removeEventListener('osmat:android-resumed', onAndroidResumed);
   }, []);
 
-  const msg = MESSAGES[prefs.locale];
+  const msg = getMessages(prefs.locale);
 
   return (
     <I18nProvider locale={prefs.locale} setLocale={setLocale}>
@@ -776,15 +772,19 @@ export function App() {
           />
         </LazyStageSlot>
       ) : null}
-      {store.connectionMode !== 'platform-gateway' ? (
-        <LocalIntegrationPromptDialog store={store} onRefreshMagpiePlugin={magpiePlugin.reloadConfig} />
-      ) : null}
-      <RemoteDesktopOverlayHost
-        remoteDesktop={remoteDesktop}
+      <AppDeferredOverlays
+        store={store}
         agentHub={agentHub}
+        remoteDesktop={remoteDesktop}
+        primaryStage={primaryStage}
         isMobile={isMobile}
-        onToast={store.pushToast}
-        onViewTasks={openAgentHubSidebar}
+        shouldMountPluginRuntimes={shouldMountPluginRuntimes}
+        onMagpiePluginChange={setLiveMagpiePlugin}
+        onDovetPluginChange={setLiveDovetPlugin}
+        onPluginToolsChanged={handlePluginToolsChanged}
+        onIncomingDovetOsmatItem={handleIncomingDovetOsmatItem}
+        onRefreshMagpiePlugin={magpiePlugin.reloadConfig}
+        onOpenAgentHubSidebar={openAgentHubSidebar}
       />
       <ProductToastViewport store={store} />
     </I18nProvider>

@@ -9,6 +9,10 @@
 import type { DeclarativeMemoryState, EmbeddedAgentDescriptor, ProductHostCapabilities } from '@osmat/protocol';
 import type { ProductSettingsState } from '../types/product';
 import type { ProductBootstrapPayload } from './productAndroidBridge';
+import {
+  registerPlatformTenantResetHook,
+  registerPlatformTenantScopeListener,
+} from '../lib/platformCacheReset';
 import { knownSessionEntryCount } from './productSessionTree';
 
 export const BOOTSTRAP_SWR_KEY = 'osmat.v25.bootstrap-swr';
@@ -162,3 +166,6 @@ export function writeBootstrapSwrSnapshot(
     lastBootstrapSwrAt = now;
   } catch { /* ignore quota errors */ }
 }
+
+registerPlatformTenantScopeListener('bootstrapSwr', setBootstrapSwrTenantScope);
+registerPlatformTenantResetHook('bootstrapSwrSnapshot', clearBootstrapSwrSnapshot, 'before-storage');

@@ -3,6 +3,7 @@
  * Author: Tanner
  */
 import { DEFAULT_DIY_PROFILE, classifyMagpieModel } from '@osmat/plugins';
+import { registerPlatformTenantResetHook } from '../lib/platformCacheReset';
 import { readStoredUiPrefs } from './uiPreferences';
 import {
   DEFAULT_AUTO_APPROVE_SETTINGS, hasTodoWriteEntries, isHarnessMode, normalizeAutoApproveSettings,
@@ -774,3 +775,5 @@ export async function truncateProductSessionEntries(
   }
   return null;
 }
+
+registerPlatformTenantResetHook('standaloneMemoryStore', resetStandaloneMemoryStore, 'before-storage');

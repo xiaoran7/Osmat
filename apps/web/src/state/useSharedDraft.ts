@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { registerPlatformTenantResetHook } from '../lib/platformCacheReset';
 import { requestRemoteV3Json, type RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT, readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
 import { readLocalJson, writeLocalJson } from './productAndroidBridge';
@@ -674,3 +675,5 @@ export function useSharedDraft(
     [conflict, effectiveStatus, capability, errorKind, clear, keepLocal, useRemote],
   );
 }
+
+registerPlatformTenantResetHook('draftEndpointCapabilities', resetDraftEndpointCapabilities, 'after-storage');

@@ -4,8 +4,7 @@
  * Author: Tanner
  */
 import { useCallback, useRef } from 'react';
-import { setBootstrapSwrTenantScope } from '../state/productAndroidBridge';
-import { clearPlatformTenantCaches } from './platformCacheReset';
+import { clearPlatformTenantCaches, setPlatformTenantScope } from './platformCacheReset';
 import { fetchPlatformAccount, logoutPlatformAccount, type PlatformAccountView } from './platformGateway';
 import { disablePlatformWebPush } from './platformPush';
 
@@ -16,7 +15,7 @@ export function resolvePlatformTenantScope(account: PlatformAccountView | null |
 export async function performPlatformSignOut(): Promise<void> {
   await disablePlatformWebPush().catch(() => {});
   await logoutPlatformAccount().catch(() => {});
-  setBootstrapSwrTenantScope('');
+  setPlatformTenantScope('');
   clearPlatformTenantCaches();
 }
 
@@ -24,13 +23,13 @@ export async function recheckPlatformAuthSession(): Promise<boolean> {
   const acc = await fetchPlatformAccount();
   if (acc) return false;
   await disablePlatformWebPush({ skipServerDelete: true }).catch(() => {});
-  setBootstrapSwrTenantScope('');
+  setPlatformTenantScope('');
   clearPlatformTenantCaches();
   return true;
 }
 
 export function applyFetchedPlatformAccount(next: PlatformAccountView | null): PlatformAccountView | null {
-  setBootstrapSwrTenantScope(resolvePlatformTenantScope(next));
+  setPlatformTenantScope(resolvePlatformTenantScope(next));
   if (!next) {
     clearPlatformTenantCaches();
     void disablePlatformWebPush({ skipServerDelete: true }).catch(() => {});
@@ -44,7 +43,7 @@ export function usePlatformTenantScope() {
     const nextScope = resolvePlatformTenantScope(next);
     if (lastScopeRef.current && lastScopeRef.current !== nextScope) clearPlatformTenantCaches();
     lastScopeRef.current = nextScope;
-    setBootstrapSwrTenantScope(nextScope);
+    setPlatformTenantScope(nextScope);
   }, []);
   const forgetAccountScope = useCallback(() => {
     lastScopeRef.current = '';

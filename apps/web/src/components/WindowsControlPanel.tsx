@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import '../i18n/registerDevicesTerminalMessages';
 import { useI18n, type OsmatMessageBundle } from '../i18n/messages';
 import { probeDesktopControl } from '../utils/desktopDriverClient';
 import { invokeTauriCommand, isTauriDesktopHost } from '../utils/tauriHostBridge';

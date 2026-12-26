@@ -8,6 +8,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import { formatShortcutLabel } from '../constants/keyboardShortcuts';
+import '../i18n/registerModalMessages';
 import { useI18n } from '../i18n/messages';
 import { getAgentBrandMeta } from '../lib/agenthubSessionTree';
 import { annotateUnifiedLines, parseAllUnifiedDiffs } from '../lib/universalDiffParser';

@@ -7,6 +7,7 @@
  * Author: Tanner
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
+import '../i18n/registerAgentHubPanelMessages';
 import { getMessages, useI18n, type OsmatLocale } from '../i18n/messages';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
 import type { OsmatProductStore } from '../types/product';

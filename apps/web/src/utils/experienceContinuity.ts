@@ -4,6 +4,7 @@
  * Author: Tanner
  */
 import { useEffect, useRef, useState } from 'react';
+import { registerPlatformTenantResetHook } from '../lib/platformCacheReset';
 
 export type PrimaryStageId = 'local' | 'dovet' | 'magpie';
 
@@ -747,3 +748,6 @@ export function useNetworkStatus(): NetworkStatusState {
 
   return status;
 }
+
+registerPlatformTenantResetHook('scrollPositionMemory', resetScrollPositionMemory, 'before-storage');
+registerPlatformTenantResetHook('sessionDraftMirror', invalidateSessionDraftMirror, 'before-storage');

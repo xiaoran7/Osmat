@@ -6,6 +6,7 @@
  * Author: Tanner
  */
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import '../i18n/registerDevicesTerminalMessages';
 import { useI18n } from '../i18n/messages';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';

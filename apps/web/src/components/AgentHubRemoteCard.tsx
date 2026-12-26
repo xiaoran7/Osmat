@@ -8,6 +8,7 @@
  * Author: Tanner
  */
 import { useMemo, useState } from 'react';
+import '../i18n/registerAgentHubPanelMessages';
 import { useI18n } from '../i18n/messages';
 import { formatCompactTokens, type RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
 import { buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';

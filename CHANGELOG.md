@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 解耦 Web 端云端网关入口与懒加载 UI/多语言词典以缩减首屏包体并加速首帧可交互：将 `platformCacheReset.ts` 拆分为零 store 依赖的浏览器存储清理与租户重置/作用域注册中心，并在认证后的 `App.tsx` 初始化阶段注册全部 10 项内存 store 重置回调与 `setBootstrapSwrTenantScope`（同步抽离 `osmatTheme.ts` 解除 `PlatformGatewayShell`/`PlatformVerifyEmailView` 对 `Primitives` 与工作台模块的静态依赖，保留完整跨账号缓存隔离）；将 `main.tsx` 中 18 份非网关工作台 CSS 迁入 `styles/workbenchStyles.ts` 随 `App.tsx` 按需加载（`main.tsx` 仅保留 `cds-tokens.css`，`AppEntryGateway.tsx` 保留 `platform-gateway.css`）；在 `App.tsx` 将 `LocalIntegrationPromptDialog`、`RemoteDesktopOverlayHost` 及未启用/首屏未激活的 Dovet/Magpie 插件运行时延后至按需挂载（`AppDeferredOverlays.tsx`、`DeferredPluginRuntimes.tsx`、`useDeferredOptionalPlugins.ts`）；在 `OsmatRemoteTimeline.tsx` 将 `TimelineFindBar` 与 `timelineFindIndex` 延后至打开页内查找后懒加载（`TimelineFindController.tsx`）；将 `i18n/messages.ts` 拆分为按当前语言动态加载的核心壳层词典（`coreMessagesZh.ts`、`coreMessagesEn.ts`）与 5 组懒加载阶段子词典注册模块（零闪烁切换），网关入口总包体由 1,149,721 B 降至 334,800 B（-70.9%，其中 CSS 由 314,941 B 降至 25,295 B、入口 JS 由 510,204 B 降至 63,092 B），默认模式入口总包体由 1,748,488 B 降至 1,627,123 B（-121,365 B），补充 `bundle-entry-split.test.ts` 静态图与注册表回归测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
