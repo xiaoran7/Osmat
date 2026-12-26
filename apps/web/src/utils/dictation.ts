@@ -55,9 +55,11 @@ export function dictationLanguage(locale: OsmatLocale, preferences?: readonly st
   return new Intl.Locale(language, { region: language.maximize().region }).baseName;
 }
 
-export function insertDictation(draft: string, position: number, transcript: string) {
-  const before = draft.slice(0, position);
-  const after = draft.slice(position);
+export function insertDictation(draft: string, position: number, transcript: string, endPosition = position) {
+  const start = Math.max(0, Math.min(draft.length, Math.min(position, endPosition)));
+  const end = Math.max(start, Math.min(draft.length, Math.max(position, endPosition)));
+  const before = draft.slice(0, start);
+  const after = draft.slice(end);
   const text = transcript.trim();
   const space = (left: string, right: string) =>
     /[\p{Script=Latin}\d]$/u.test(left) && /^[\p{Script=Latin}\d]/u.test(right) ? ' ' : '';
@@ -177,8 +179,15 @@ export function startDictation(language: string, notify: Notify): DictationSessi
         notify(preview ? { phase: 'final', text: preview } : { phase: 'error', text: 'no-speech' });
       }, 6000);
     }
-    if (android) android.finishDictation(id, cancel);
-    else void invokeTauriCommand('osmat_finish_dictation', { id, cancel }).catch(fail);
+    if (android) {
+      try {
+        android.finishDictation(id, cancel);
+      } catch (error) {
+        if (cancel) return;
+        detach();
+        notify(preview ? { phase: 'final', text: preview } : { phase: 'error', text: error instanceof Error ? error.message || 'failed' : String(error || 'failed') });
+      }
+    } else void invokeTauriCommand('osmat_finish_dictation', { id, cancel }).catch(fail);
   };
   window.addEventListener('osmat-dictation', receive);
   try {

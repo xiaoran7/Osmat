@@ -10,6 +10,7 @@
  */
 import { createServer, type IncomingHttpHeaders } from 'node:http';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { makeSyntheticRunnerIdentity } from './helpers/synthetic-identity.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -203,9 +204,10 @@ describe('Server auth mutual exclusion, same-gateway auto-bind rebind & local ru
         const gw = String(body.gateway ?? '');
         const code = String(body.binding_code ?? '');
         bindCalls.push({ gateway: gw, bindingCode: code });
-        writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify({ device_id: 'dev-same-gw' }), 'utf8');
-        writeFileSync(join(runnerDir, 'binding.json'), JSON.stringify({ device_id: 'dev-same-gw', gateway: gw, registered: true }), 'utf8');
-        return { status: 200, body: { ok: true, binding: { device_id: 'dev-same-gw', registered: true } } };
+        const sameGwIdentity = makeSyntheticRunnerIdentity();
+        writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify(sameGwIdentity), 'utf8');
+        writeFileSync(join(runnerDir, 'binding.json'), JSON.stringify({ device_id: sameGwIdentity.device_id, gateway: gw, registered: true }), 'utf8');
+        return { status: 200, body: { ok: true, binding: { device_id: sameGwIdentity.device_id, registered: true } } };
       }
       return { status: 404, body: { ok: false } };
     });
@@ -398,11 +400,12 @@ describe('Server auth mutual exclusion, same-gateway auto-bind rebind & local ru
       }),
       'utf8',
     );
-    writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify({ device_id: 'dev-tailnet-1' }), 'utf8');
+    const tailnetIdentity = makeSyntheticRunnerIdentity();
+    writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify(tailnetIdentity), 'utf8');
     writeFileSync(
       join(runnerDir, 'binding.json'),
       JSON.stringify({
-        device_id: 'dev-tailnet-1',
+        device_id: tailnetIdentity.device_id,
         gateway: gatewayBase,
         registered: true,
         preferred_gateways: [tailnetBase],
@@ -414,7 +417,7 @@ describe('Server auth mutual exclusion, same-gateway auto-bind rebind & local ru
     const customFetch: typeof fetch = async (input) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       seenUrls.push(url);
-      if (url.includes('/v3/remote/runners/dev-tailnet-1/hello')) {
+      if (url.includes(`/v3/remote/runners/${tailnetIdentity.device_id}/hello`)) {
         return new Response(
           JSON.stringify({
             ok: true,
@@ -465,7 +468,7 @@ describe('Server auth mutual exclusion, same-gateway auto-bind rebind & local ru
     expect(sessA.status).toBe(200);
     expect(seenUrls.some((u) => u.startsWith(tailnetBase))).toBe(true);
 
-    const helloA = await fetch(`${started.url}/v3/remote/runners/dev-tailnet-1/hello`);
+    const helloA = await fetch(`${started.url}/v3/remote/runners/${tailnetIdentity.device_id}/hello`);
     expect(helloA.status).toBe(200);
     const helloAJson = (await helloA.json()) as {
       hello?: { models?: { agents?: { claude_code?: Array<{ is_default?: boolean }> } } };
@@ -488,7 +491,7 @@ describe('Server auth mutual exclusion, same-gateway auto-bind rebind & local ru
     expect(seenUrls.some((u) => u.startsWith(gatewayBase))).toBe(true);
 
     // Account B must NOT inherit local-runner trust on /hello
-    const helloB = await fetch(`${started.url}/v3/remote/runners/dev-tailnet-1/hello`);
+    const helloB = await fetch(`${started.url}/v3/remote/runners/${tailnetIdentity.device_id}/hello`);
     expect(helloB.status).toBe(200);
     const helloBJson = (await helloB.json()) as {
       hello?: { models?: { agents?: { claude_code?: Array<{ is_default?: boolean }> } } };

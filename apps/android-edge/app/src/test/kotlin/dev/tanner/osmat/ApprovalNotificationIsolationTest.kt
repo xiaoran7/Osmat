@@ -359,9 +359,9 @@ class ApprovalNotificationIsolationTest {
         monitor.update(approvalWork)
         monitor.update(mixedWork)
 
-        // Blank sessionKey, wrong runner, and wrong turn must be ignored
-        monitor.cancelQuestionFromPush("q-A", null, "turn-q")
-        monitor.cancelQuestionFromPush("q-A", "   ", "turn-q")
+        // Blank questionId+sessionKey, wrong runner, and wrong turn must be ignored
+        monitor.cancelQuestionFromPush("", null, "turn-q")
+        monitor.cancelQuestionFromPush("   ", "   ", "turn-q")
         monitor.cancelQuestionFromPush("q-A", "ah:pc-2::hub-q", "turn-q")
         monitor.cancelQuestionFromPush("q-A", "ah:pc-1::hub-q", "turn-other")
         assertEquals("waiting_input", monitor.visibleWork().first { it.key == questionWork.key }.state)

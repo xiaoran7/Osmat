@@ -200,6 +200,9 @@ internal object DovetHttpTransport {
                 }
             }
             sink.flush()
+            if (declaredLen >= 0L && total < declaredLen) {
+                return StreamDownloadResp(false, 502, bytesWritten = total, errorMessage = "Premature EOF ($total/$declaredLen)")
+            }
             shouldDisconnect = false
             StreamDownloadResp(
                 ok = true,

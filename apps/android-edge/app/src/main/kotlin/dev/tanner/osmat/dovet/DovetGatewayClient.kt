@@ -649,10 +649,12 @@ class DovetGatewayClient(
     internal fun streamProxyFile(
         cache: String,
         rawFileName: String,
+        maxBytes: Long = MAX_FILE_BYTES,
+        suppressPostOpenErrors: Boolean = true,
         openHttpSink: (safeName: String, contentType: String, contentLength: Long) -> OutputStream,
     ): CallResult? {
         val cfg = getConfig()
-        if (!cfg.enabled) return errorResult(409, "DOVET_PLUGIN_DISABLED", "Dovet 插件未启用。")
+        if (!cfg.enabled) return disabledError()
         val base = resolveValidatedBaseUrl(cfg.effectiveServerUrl()).getOrElse { return urlErrorResult(it) }
         val normCache = cache.trim().lowercase()
         if (!DovetGuards.CACHE_UUID_RE.matches(normCache)) {
@@ -664,14 +666,18 @@ class DovetGatewayClient(
         val dl = DovetHttpTransport.streamToOutput(
             urlStr = "$base/file/$normCache/$encName",
             headers = buildHeaders(cfg.authCode, cfg.senderId, cfg.senderName),
-            maxBytes = MAX_FILE_BYTES,
+            maxBytes = maxBytes,
         ) { rawCt, contentLen ->
-            sinkOpened = true
             val ct = rawCt?.takeIf { it.isNotBlank() } ?: DovetGuards.mimeHintForName(safeName)
-            openHttpSink(safeName, ct, contentLen)
+            val sink = openHttpSink(safeName, ct, contentLen)
+            sinkOpened = true
+            sink
         }
-        if (dl.ok || sinkOpened) return null
-        if (dl.status == 413) return errorResult(413, "DOVET_FILE_TOO_LARGE", "文件超过 256 MB 限制。")
+        if (dl.ok || (suppressPostOpenErrors && sinkOpened)) return null
+        if (dl.status == 413) {
+            val limitMb = (maxBytes / (1024L * 1024L)).coerceAtLeast(1L)
+            return errorResult(413, "DOVET_FILE_TOO_LARGE", "文件超过 $limitMb MB 限制。")
+        }
         return mapUpstreamError(DovetHttpTransport.RawHttpResp(false, dl.status, "", dl.errorMessage), "从 Dovet 拉取文件失败")
     }
 
@@ -679,8 +685,12 @@ class DovetGatewayClient(
         var resolvedName = ""
         var resolvedType = "application/octet-stream"
         val out = ByteArrayOutputStream()
-        val err = streamProxyFile(cache, rawFileName) { safeName, ct, len ->
-            if (len > 32L * 1024L * 1024L) throw IllegalStateException("DOVET_FILE_TOO_LARGE")
+        val err = streamProxyFile(
+            cache = cache,
+            rawFileName = rawFileName,
+            maxBytes = MAX_IN_MEMORY_DOWNLOAD_BYTES,
+            suppressPostOpenErrors = false,
+        ) { safeName, ct, _ ->
             resolvedName = safeName
             resolvedType = ct
             out
@@ -761,6 +771,7 @@ class DovetGatewayClient(
         const val DEFAULT_SENDER_NAME = "Osma"
         private const val CHUNK_SIZE_BYTES = 2 * 1024 * 1024
         private const val MAX_FILE_BYTES = 256L * 1024L * 1024L
+        private const val MAX_IN_MEMORY_DOWNLOAD_BYTES = 32L * 1024L * 1024L
         private const val MAX_TEXT_PREVIEW_BYTES = 32 * 1024
 
         private const val KEY_ENABLED = "dovet_plugin_enabled"
