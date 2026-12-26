@@ -12,7 +12,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { describeGatewayFetchError, resolveAgentHubProxyUrl, type AgentHubGatewayClient } from '../src/agenthub-client.js';
 import { DEFAULT_CROSS_DEVICE_CONFIG } from '../src/cross-device-bridge.js';
 import { executePcControlAction } from '../src/cross-device-pc-actions.js';
@@ -348,13 +348,15 @@ describe('Osmat Real AgentHub Remote v3 Gateway Proxy & Pi/OMO Tiering', () => {
     expect(hBody.hello.discovery.candidates[0]?.resumable).toBe(false);
     expect(helloHits).toBe(2);
 
-    // 3. Single-flight coalescing: concurrent /status + /overview + /v3/remote/sessions share ONE upstream call
+    // 3. Single-flight coalescing: concurrent /v3/remote/sessions + /status + /overview share ONE upstream call
     const hitsBeforeBurst = sessionsHits;
     holdBurst = true;
+    const remPromise = fetch(`${url}/v3/remote/sessions`);
+    await vi.waitFor(() => expect(sessionsHits - hitsBeforeBurst).toBe(1));
     const burstPromises = Promise.all([
       fetch(`${url}/v1/agenthub/status`),
       fetch(`${url}/v1/agenthub/overview`),
-      fetch(`${url}/v3/remote/sessions`),
+      remPromise,
     ]);
     await new Promise((r) => setTimeout(r, 60));
     releaseBurst();

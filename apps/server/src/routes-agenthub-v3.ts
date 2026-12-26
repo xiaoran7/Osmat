@@ -19,7 +19,7 @@ import type { DesktopSystemTelemetryService } from './desktop-system-telemetry.j
 import { rejectUntrustedOrigin } from './http-security.js';
 import { isRemoteWorkspaceId, type LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
 import { tryHandleLocalRunnerFsRoute } from './local-runner-fs.js';
-import { listOsmatSessionCandidates, withLocalClaudeEfforts } from './local-runner-merge.js';
+import { buildGatewayDegradationMeta, listOsmatSessionCandidates, withLocalClaudeEfforts } from './local-runner-merge.js';
 import {
   isSyntheticLocalRunnerId,
   normalizeCommandReceiptResponse,
@@ -313,7 +313,11 @@ export async function handleEmbeddedAgentHubRoute(
     }
     return withClientAbort(res, async (signal) => {
       if (signal.aborted) return true;
-      const probe = await agentHubClient.proxyJson('GET', '/v3/remote/sessions', undefined, { signal });
+      const probe = await agentHubClient.proxyJson('GET', '/v3/remote/sessions', undefined, {
+        timeoutMs: LOCAL_FALLBACK_CLOUD_TIMEOUT_MS,
+        maxRetries: 0,
+        signal,
+      });
       if (!res.writableEnded && !res.destroyed && !signal.aborted) {
         sendJson(res, 200, {
           ok: true,
@@ -323,11 +327,12 @@ export async function handleEmbeddedAgentHubRoute(
           hasAuth: summary.hasAuth,
           statusCode: probe.status,
           ...(probe.code ? { code: probe.code } : {}),
+          ...(!probe.ok && probe.retryAfterMs !== undefined ? { retryAfterMs: probe.retryAfterMs } : {}),
           ...(!probe.ok && typeof probe.body.causeCode === 'string' ? { causeCode: probe.body.causeCode } : {}),
           ...(!probe.ok && typeof probe.body.message === 'string' ? { message: probe.body.message } : {}),
           runnersCount: Array.isArray(probe.body.runners) ? probe.body.runners.length : 0,
           sessionsCount: Array.isArray(probe.body.sessions) ? probe.body.sessions.length : 0,
-        });
+        }, mergeProxyHeaders(probe));
       }
       return true;
     });
@@ -386,7 +391,7 @@ export async function handleEmbeddedAgentHubRoute(
         }
       }
     }
-    sendJson(res, outcome.status, outcome.body);
+    sendJson(res, outcome.status, outcome.body, mergeProxyHeaders(outcome));
     return true;
   }
 
@@ -707,12 +712,15 @@ export async function handleEmbeddedAgentHubRoute(
             ? { timeoutMs: LOCAL_FALLBACK_CLOUD_TIMEOUT_MS, maxRetries: 0, signal }
             : { signal },
         );
-        const reply =
-          emptyLocalFallback && !proxied.ok && proxied.status !== 401 && proxied.status !== 403
-            ? emptyLocalFallback
-            : proxied;
+        const useEmptyFallback = Boolean(emptyLocalFallback && !proxied.ok && proxied.status !== 401 && proxied.status !== 403);
+        const degradationMeta = useEmptyFallback
+          ? buildGatewayDegradationMeta(proxied.status, proxied.body, false, proxied.retryAfterMs)
+          : null;
+        const reply = useEmptyFallback
+          ? { status: emptyLocalFallback!.status, body: degradationMeta ? { ...emptyLocalFallback!.body, ...degradationMeta } : emptyLocalFallback!.body }
+          : proxied;
         if (!res.writableEnded && !res.destroyed && !signal.aborted) {
-          sendJson(res, reply.status, reply.body, reply === proxied ? mergeProxyHeaders(proxied) : undefined);
+          sendJson(res, reply.status, reply.body, reply === proxied || proxied.status === 429 ? mergeProxyHeaders(proxied) : undefined);
         }
         return true;
       });
