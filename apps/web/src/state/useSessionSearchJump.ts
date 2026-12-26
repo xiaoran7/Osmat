@@ -46,28 +46,28 @@ export function useSessionSearchJump(deps: {
     const cleanQuery = query?.trim() ?? '';
     setSearchJumpTarget(null);
     applySessionSelection(sid);
+    let observedTargetLeafId: string | null = pendingBranchSwitchRef.current.get(sid)?.targetLeafId ?? null;
     const history = await loadHistory(sid);
     if (jumpSeqRef.current !== seq || activeSessionIdRef.current !== sid) return;
     let loaded = history ?? sessionsRef.current.find((s) => s.sessionId === sid) ?? null;
     if (!cleanEntryId || !loaded) return;
 
-    let waitedTargetLeafId: string | null = null;
     while (true) {
       const pending = pendingBranchSwitchRef.current.get(sid);
       if (!pending) break;
-      waitedTargetLeafId = pending.targetLeafId;
+      observedTargetLeafId = pending.targetLeafId;
       await pending.settled;
       if (jumpSeqRef.current !== seq || activeSessionIdRef.current !== sid) return;
     }
 
-    if (waitedTargetLeafId) {
+    if (observedTargetLeafId) {
       const latest = sessionsRef.current.find((s) => s.sessionId === sid);
       if (latest) loaded = { ...loaded, activeLeafId: latest.activeLeafId };
     }
 
     let resolved = resolveLeafIdContainingEntry(loaded.entries, cleanEntryId, loaded.activeLeafId);
-    if (resolved.found && resolved.onActiveBranch && waitedTargetLeafId && waitedTargetLeafId !== loaded.activeLeafId) {
-      resolved = resolveLeafIdContainingEntry(loaded.entries, cleanEntryId, waitedTargetLeafId);
+    if (resolved.found && resolved.onActiveBranch && observedTargetLeafId && observedTargetLeafId !== loaded.activeLeafId) {
+      resolved = resolveLeafIdContainingEntry(loaded.entries, cleanEntryId, observedTargetLeafId);
     }
     if (resolved.found && !resolved.onActiveBranch && resolved.targetLeafId && streamingRunRef.current?.sessionId !== sid) {
       const targetLeafId = resolved.targetLeafId;
