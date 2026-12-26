@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `OsmatDiskPersistence`（`apps/server/src/persistence.ts`）三项磁盘持久化可靠性缺陷：修正构造函数缺失目录判断（`!existsSync(this.dataDir)` 创建 `0o700` 目录并置位 `dirEnsured`，`drainLoop` 遇到 `ENOENT` 时重置以便重试重建）；为 `armDebounce` 后台刷盘失败补齐有界指数退避 `unref()` 自动重试、节流告警与成功清零（`flush()` 清理活动重试计时器并保持失败即抛）；为 `events.jsonl` 新增可配置单文件上限轮转（默认 10 MiB，经 `renameAtomically` 原地覆写 `events.jsonl.1`，单批超限时轮转一次并完整追加不丢事件），新增回归测试 `apps/server/test/disk-persistence-retry.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
