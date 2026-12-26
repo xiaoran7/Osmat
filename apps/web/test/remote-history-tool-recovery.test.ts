@@ -269,6 +269,7 @@ describe('Remote history recovery: tool confirmation and binding order', () => {
       runnerId: runner.id,
       binding: idleDetail.binding,
       provider: 'codex',
+      cursor: 12,
     });
 
     const updatedSessions = applyBindingUpdatesToSessions([current], [outcome.bindingUpdate!], [runner], 2_000);

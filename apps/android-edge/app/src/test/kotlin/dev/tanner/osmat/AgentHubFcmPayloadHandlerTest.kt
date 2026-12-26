@@ -107,6 +107,7 @@ class AgentHubFcmPayloadHandlerTest {
                 "event_id" to "q:q-7",
                 "runner_id" to "pc-mac",
                 "hub_session_id" to "hub-12",
+                "turn_id" to "turn-7",
                 "question_id" to "q-7",
                 "body" to "Choose target environment?",
             ),
@@ -115,10 +116,17 @@ class AgentHubFcmPayloadHandlerTest {
         assertEquals("AgentHub 等待你的回答", postAction.title)
         assertEquals("ah:pc-mac::hub-12", postAction.sessionKey)
         assertEquals(NotificationCompat.CATEGORY_MESSAGE, postAction.category)
+        assertEquals(
+            AgentHubFcmPayloadHandler.questionNotificationId("q-7", "ah:pc-mac::hub-12", "turn-7"),
+            postAction.notifId,
+        )
 
         val cancel = AgentHubFcmPayloadHandler.parsePayload(
             mapOf(
                 "type" to "cancel_question",
+                "runner_id" to "pc-mac",
+                "hub_session_id" to "hub-12",
+                "turn_id" to "turn-7",
                 "question_id" to "q-7",
             ),
         )
