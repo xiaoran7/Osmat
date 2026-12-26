@@ -267,7 +267,7 @@ export function settleQuestionDispatch(
     }
     return {
       outcome: 'pending',
-      succeeded: true,
+      succeeded: false,
       tactile: 'tick',
       removeQuestion: false,
       scheduleRefresh: true,

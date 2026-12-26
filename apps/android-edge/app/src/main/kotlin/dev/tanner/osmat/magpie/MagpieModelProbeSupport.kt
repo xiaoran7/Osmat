@@ -24,6 +24,11 @@ internal object MagpieModelProbeSupport {
         Regex("""([?&](?:auth|token|osmat_token|api_key|key|password|secret)=)[^&\s)'"]+""", RegexOption.IGNORE_CASE)
     private val URL_USERINFO_SECRET_REGEX =
         Regex("""(https?://|wss?://)[^@\s/]+@""", RegexOption.IGNORE_CASE)
+    private val BEARER_TOKEN_REGEX =
+        Regex("""\b(Bearer[ \t]+)[^\s'",;)}\]]+""", RegexOption.IGNORE_CASE)
+    private val CF_ACCESS_SECRET_HEADER_REGEX =
+        Regex("""(CF-Access-Client-Secret["']?\s*[:=]\s*["']?)[^\s,;'"}\]]+""", RegexOption.IGNORE_CASE)
+    private val MODELS_PREFIX_REGEX = Regex("^models/", RegexOption.IGNORE_CASE)
 
     data class ModelProbeSpec(
         val path: String,
@@ -101,17 +106,30 @@ internal object MagpieModelProbeSupport {
                     is JsonObject -> {
                         val id = item["id"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
                             ?: item["model"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
-                            ?: item["name"].strOrNull()?.trim()?.removePrefix("models/")?.takeIf { it.isNotEmpty() }
+                            ?: item["name"].strOrNull()?.trim()?.replaceFirst(MODELS_PREFIX_REGEX, "")?.takeIf { it.isNotEmpty() }
                             ?: continue
                         if (!isChatCapableModelId(id)) continue
                         val outMods = item["modalities"].objOrNull()?.get("output").arrOrNull()
+                            ?: item["architecture"].objOrNull()?.get("output_modalities").arrOrNull()
                         if (outMods != null && outMods.isNotEmpty() && outMods.none { it.strOrNull() == "text" }) continue
-                        if (item["id"].strOrNull()?.trim() == id) {
+                        val displayName = if ("display_name" !in item) {
+                            (item["displayName"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                        } else {
+                            null
+                        }
+                        val ownedBy = if ("owned_by" !in item) {
+                            (item["provider"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                        } else {
+                            null
+                        }
+                        if (item["id"].strOrNull()?.trim() == id && displayName == null && ownedBy == null) {
                             add(item)
                         } else {
                             add(buildJsonObject {
                                 for ((k, v) in item) put(k, v)
                                 put("id", id)
+                                if (displayName != null) put("display_name", displayName)
+                                if (ownedBy != null) put("owned_by", ownedBy)
                             })
                         }
                     }
@@ -134,6 +152,8 @@ internal object MagpieModelProbeSupport {
         var redacted = raw
             .replace(URL_QUERY_SECRET_REGEX, "$1***")
             .replace(URL_USERINFO_SECRET_REGEX, "$1***@")
+            .replace(BEARER_TOKEN_REGEX, "$1***")
+            .replace(CF_ACCESS_SECRET_HEADER_REGEX, "$1***")
         for (secret in secrets) {
             val trimmed = secret.trim()
             if (trimmed.length >= 6) {

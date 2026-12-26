@@ -350,6 +350,8 @@ class AndroidCrossDeviceBridge(
     fun setNetworkAvailable(available: Boolean, networkChanged: Boolean = false) =
         relayWorker.setNetworkAvailable(available, networkChanged)
 
+    fun setScreenInteractive(interactive: Boolean) = relayWorker.setScreenInteractive(interactive)
+
     internal fun handlePollBody(
         pollBodyJson: String,
         encodedNode: String = MobileNodeRelayWorker.encodeSegment(nodeId),

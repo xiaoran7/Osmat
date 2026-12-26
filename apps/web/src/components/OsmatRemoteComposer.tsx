@@ -5,7 +5,7 @@ import {
 import { expandSlashCommandPrompt } from '@osmat/harness';
 import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES, supportedReasoningEffort, type ModelStrengthProfile } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
-import { localComposerPermission } from '../lib/composerPermissions';
+import { AUTO_APPROVE_CATEGORIES, countEnabledAutoApprove, localComposerPermission } from '../lib/composerPermissions';
 import {
   clearAcceptedLocalDraft,
   formatQuotedPrompt,
@@ -29,6 +29,7 @@ import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
 import { useDraftPersistence, writeSessionDraft } from '../utils/experienceContinuity';
+import { useInterventionFocusHandoff } from '../utils/interventionFocus';
 import { useComboboxAria } from '../utils/useAccessibleOverlay';
 import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { useTextareaAutoResize } from '../utils/useTextareaAutoResize';
@@ -42,16 +43,11 @@ import { ComposerContextRing } from './ComposerContextRing';
 import { runningSendIntent } from '../lib/sendIntent';
 import { ComposerModelControl } from './ComposerEffortOptions';
 import { ComposerModelList } from './ComposerModelPopover';
-import {
-  ComposerRemoteLaunchPermissionControl,
-  RemoteModelControl,
-} from './ComposerRemoteControls';
+import { ComposerRemoteLaunchPermissionControl, RemoteModelControl } from './ComposerRemoteControls';
 import { ComposerRemoteAgentPopover, type RemoteLaunchTarget } from './ComposerRemoteTargetPicker';
 import { ComposerInput, ComposerPermissionButton, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
 import { ComposerAddMenuPopover, ComposerPermissionPopover } from './ComposerToolsPopovers';
-import {
-  ComposerSlashAndFileMenu, useComposerAutocompleteController,
-} from './ComposerSlashAndFileMenu';
+import { ComposerSlashAndFileMenu, useComposerAutocompleteController } from './ComposerSlashAndFileMenu';
 import { ComposerWorkspaceMenu } from './ComposerWorkspaceMenu';
 import { AgentHubRemoteFolderModal } from './AgentHubRemoteFolderModal';
 import { IconBranch, IconChevronDown, IconFolder, IconMonitor, IconPlus } from './Icons';
@@ -324,6 +320,11 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     store.activeSession?.sessionId,
     store.pendingApproval,
   );
+  useInterventionFocusHandoff({
+    activeKeys: visibleApproval ? [visibleApproval.id] : [],
+    getContainer: () => (typeof document !== 'undefined' ? document.getElementById('osmat-approval-banner')?.parentElement ?? null : null),
+    getFallbackTarget: () => textareaRef.current ?? (typeof document !== 'undefined' ? document.querySelector<HTMLElement>('.remote-composer-folded') : null),
+  });
 
   const remoteNativeCommands = activeRemoteLaunch
     && agentHub?.activeSession?.runnerId === activeRemoteLaunch.runnerId
@@ -482,8 +483,11 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
 
   const localPermissionControl = (
     <div ref={permWrapRef} className="composer-tier-wrap">
-      <ComposerPermissionButton mode={localComposerPermission(store.harnessMode).id}
-        isEn={isEn} open={openMenu === 'permission'} onClick={() => setOpenMenu(prev => prev === 'permission' ? null : 'permission')} />
+      <ComposerPermissionButton
+        mode={localComposerPermission(store.harnessMode).id}
+        autoApproveCount={countEnabledAutoApprove(store.settings?.autoApprove)} autoApproveTotal={AUTO_APPROVE_CATEGORIES.length}
+        isEn={isEn} open={openMenu === 'permission'} onClick={() => setOpenMenu(prev => prev === 'permission' ? null : 'permission')}
+      />
       {openMenu === 'permission' ? (
         <ComposerPermissionPopover store={store} isMobile={isMobile} anchorRef={permWrapRef} composerCardRef={formRef} onClose={() => setOpenMenu(null)} />
       ) : null}
