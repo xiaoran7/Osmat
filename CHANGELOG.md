@@ -7,6 +7,7 @@
 ## [Unreleased]
 
 - 修复 `OSMAT_SEARXNG_URL` 配置反向代理子路径时被丢弃的问题（`apps/server/src/web-search-providers.ts`）：在 `searchViaSearxng` 中基于解析后的 `URL.pathname` 去除末尾斜杠并拼接 `search`（已以 `/search` 结尾时保持原路径不重复追加），保留根域名、单层/多层子路径及冗余尾斜杠行为，补充独立回归测试 `apps/server/test/web-search-providers.test.ts`。
+- README 改用默认纯色工作台的桌面和手机视口截图，随阅读主题切换浅色和深色。
 
 - 中英文首页新增桌面与手机实景、选包指引和首个任务示例。GitHub 增加双语故障、功能、文档表单及 PR 模板。移除旧桂花标识和内联单色图案，启动页与 README 统一使用 Osma 头像。
 
