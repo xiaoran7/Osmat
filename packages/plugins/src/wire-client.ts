@@ -17,11 +17,14 @@ import {
   resolveGeminiStreamUrl,
 } from './wire-gemini.js';
 import {
+  attachAnthropicUserCacheBreakpoint,
   createAnthropicToolIdNormalizer,
   isAnthropicEndpointBase,
   isGeminiEndpointBase,
   isOpenAiCompatEndpointBase,
   isOpenAiReasoningModel,
+  isWhitespaceOnlyAnthropicTextBlock,
+  mergeAnthropicAssistantBlocks,
   requiresOpenAiReasoningContentOnToolTurn,
   resolveModelListUrl,
   supportsAnthropicExtendedThinking,
@@ -29,6 +32,7 @@ import {
 } from './wire-protocol-helpers.js';
 import {
   describeFetchError,
+  type FetchErrorInfo,
   OSMAT_FRESH_SOCKET_SYMBOL,
   parseRetryAfterMs,
   redactSecretInErrorText,
@@ -148,7 +152,12 @@ function formatAnthropicMessages(
       out.push({ role, content });
       return;
     }
-    const mergedBlocks = [...toAnthropicBlocks(prev.content), ...toAnthropicBlocks(content)];
+    const mergedBlocks =
+      role === 'assistant'
+        ? mergeAnthropicAssistantBlocks(toAnthropicBlocks(prev.content), toAnthropicBlocks(content))
+        : [...toAnthropicBlocks(prev.content), ...toAnthropicBlocks(content)].filter(
+            (block) => !isWhitespaceOnlyAnthropicTextBlock(block),
+          );
     if (mergedBlocks.length > 0) {
       prev.content = mergedBlocks;
     }
@@ -181,7 +190,7 @@ function formatAnthropicMessages(
         if (msg.content.trim().length > 0) userBlocks.push({ type: 'text', text: msg.content });
         userBlocks.push(...imgBlocks);
         pushOrMerge('user', userBlocks);
-      } else if (msg.content.length > 0 || out.length === 0) {
+      } else if (msg.content.trim().length > 0 || out.length === 0) {
         pushOrMerge('user', msg.content);
       }
       i += 1;
@@ -225,9 +234,7 @@ function formatAnthropicMessages(
   const last = out.at(-1);
   if (last?.role === 'user') {
     const blocks = toAnthropicBlocks(last.content);
-    const tail = blocks.at(-1);
-    if (tail) {
-      tail.cache_control = { type: 'ephemeral' };
+    if (attachAnthropicUserCacheBreakpoint(blocks)) {
       last.content = blocks;
     }
   }
@@ -260,7 +267,7 @@ const OPENAI_RESPONSES_TOOLS_CACHE = new WeakMap<WireTurnRequest['tools'], Cache
 const OPENAI_COMPLETIONS_TOOLS_CACHE = new WeakMap<WireTurnRequest['tools'], CachedWireToolsEntry>();
 
 export function buildAnthropicMessagesBody(request: WireTurnRequest): Record<string, unknown> {
-  const nonEmptySystem = request.systemBlocks.filter(Boolean);
+  const nonEmptySystem = request.systemBlocks.filter((s) => s.trim().length > 0);
   const systemBlocks = nonEmptySystem.map((text, index) =>
     index === 0 || (index === 1 && nonEmptySystem.length >= 3)
       ? { type: 'text', text, cache_control: { type: 'ephemeral' } }
@@ -569,17 +576,18 @@ function waitAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
   });
 }
 
-function isTransientWireNetworkError(err: unknown): boolean {
-  const info = describeFetchError(err);
-  const code = (info.code || '').toUpperCase();
-  if (
-    code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'EPIPE' ||
-    code === 'ECONNABORTED' || code === 'EAI_AGAIN' || code === 'ENETUNREACH' ||
-    code === 'EHOSTUNREACH' || code === 'UND_ERR_SOCKET' || code === 'UND_ERR_CONNECT_TIMEOUT'
-  ) {
-    return true;
-  }
-  return /socket|econnreset|etimedout|other side closed/i.test(info.detail);
+const TRANSIENT_WIRE_NET_CODES = new Set([
+  'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ECONNABORTED', 'EAI_AGAIN',
+  'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'ERR_STREAM_PREMATURE_CLOSE',
+  'Z_BUF_ERROR', 'FETCH_TIMEOUT',
+]);
+
+function isTransientWireNetworkError(info: FetchErrorInfo): boolean {
+  if (!info.retryable && !info.timedOut) return false;
+  if (info.timedOut) return true;
+  return TRANSIENT_WIRE_NET_CODES.has((info.code || '').toUpperCase()) ||
+    /socket|econnreset|etimedout|other side closed|premature close/i.test(info.detail);
 }
 
 export async function streamWireModelTurn(request: WireTurnRequest): Promise<WireTurnResult> {
@@ -752,13 +760,14 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
         usage: outcome.usage,
       };
     } catch (err) {
-      if (!request.signal?.aborted && attempt < WIRE_MAX_RETRIES && firstDeltaMs === undefined && isTransientWireNetworkError(err)) {
+      const info = describeFetchError(err, undefined, request.apiKey);
+      const transient = isTransientWireNetworkError(info);
+      if (!request.signal?.aborted && attempt < WIRE_MAX_RETRIES && firstDeltaMs === undefined && transient) {
         const base = WIRE_RETRY_DELAYS_MS[attempt] ?? 1500;
         const jittered = Math.round(base * (0.5 + Math.random() * 0.5));
         const waited = await waitAbortable(jittered, request.signal);
         if (waited) continue;
       }
-      const info = describeFetchError(err, undefined, request.apiKey);
       const safeDetail = redactSecretInErrorText(info.detail, request.apiKey);
       const errorMessage = request.signal?.aborted
         ? `Wire request aborted: ${safeDetail}`
@@ -772,7 +781,7 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
         firstDeltaMs ?? 0,
       );
       const interrupted = !request.signal?.aborted && firstDeltaMs !== undefined &&
-        (isTransientWireNetworkError(err) || /idle timeout|terminated/i.test(info.detail));
+        (transient || /idle timeout|terminated/i.test(info.detail));
       return interrupted ? { ...failed, streamInterrupted: true } : failed;
     }
   }
