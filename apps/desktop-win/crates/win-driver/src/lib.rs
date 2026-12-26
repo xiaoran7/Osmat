@@ -9,6 +9,7 @@ mod floor_job_pipe;
 mod l2_safety_gate;
 pub mod safety_gate;
 pub mod system_telemetry;
+mod system_telemetry_helpers;
 pub mod uia_and_capture;
 mod uia_pid_gate;
 pub mod uia_selector;

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固 Windows `osmat-win-driver` 的 OpenUU 端点 URL 校验并修复 Win32 空闲时长时钟前偏误判：将纯逻辑抽离至 `apps/desktop-win/crates/win-driver/src/system_telemetry_helpers.rs`（保持 `system_telemetry.rs` 远低于 800 行门禁），`sanitize_openuu_endpoint_url` 拒绝含 `%` 或非 ASCII 字节的 `authority`、校验 ASCII 主机字符与可选数字端口并拒绝空标签（`..`）与前导点，阻断 `%2e` 与全角点（`。`/`．`/`｡`）绕过公共中继黑名单（保留合法自建 `http/https/ws/wss`、IPv4、punycode 与方括号 IPv6）；抽离 `compute_activity_from_ticks` 将 `GetTickCount64` 与 `LASTINPUTINFO.dwTime` 的前向时钟偏斜钳制为 `0` 秒活跃并保留 49.7 天 32 位回绕与 300 秒空闲阈值语义，补充回归单测。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
