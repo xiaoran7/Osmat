@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 AgentHub 远端会话 SSE 收到 `turn/completed` 时在 `frameBatcher`（`requestAnimationFrame`）尚未冲刷前即触发 `refreshActiveHistory`，导致滞后的 HTTP 或本机直连（`preferLocal: true`）快照跳过 `missingStreamContent` 守卫、推进游标并丢弃同批 `item/completed` 终态回复的问题（`apps/web/src/state/useAgentHubStore.ts`）：在 `onFrames` 命中当前会话 `turn/completed` 时先同步调用 `frameBatcher.flush()` 并守卫 `disposed` 与 `activeTargetRef.current` 切换后再触发历史对账（高频 `item/agentMessage/delta` 保持 rAF 批处理），新增行为回归测试 `apps/web/test/turn-completed-sse-flush.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
