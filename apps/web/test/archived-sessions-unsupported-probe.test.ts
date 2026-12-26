@@ -12,6 +12,7 @@ import {
   disconnectArchiveSync,
   flushArchiveChanges,
   formatArchiveSyncFailureToast,
+  getActiveArchiveScope,
   getArchiveSyncCapability,
   isUnsupportedArchiveGatewayError,
   readArchivedRemoteSessionKeys,
@@ -483,5 +484,194 @@ describe('archivedSessionsStore — unsupported gateway endpoint probing', () =>
     await Promise.resolve();
     await Promise.resolve();
     expect(getArchiveSyncCapability().status).toBe('supported');
+  });
+
+  it('scopes legacy snapshot === null per gateway/account, notifies unsupported once, and keeps local toggles off pending queue', async () => {
+    const runners = [{ id: 'r1' }];
+    const warnings: Array<ArchiveFailureKind | undefined> = [];
+    const capSnapshots: Array<{ status: string; localOnly: boolean; reason?: string }> = [];
+    const unsubscribe = subscribeArchiveSyncCapability(() => {
+      const cap = getArchiveSyncCapability();
+      capSnapshots.push({ status: cap.status, localOnly: cap.localOnly, reason: cap.reason });
+    });
+    let sendCalls = 0;
+    const send = async (sc: string) => {
+      sendCalls += 1;
+      return { scope: sc, revision: 1, keys: [] };
+    };
+
+    const res1 = await syncRemoteArchives(null, runners, send, (k) => warnings.push(k), 'https://legacy.example.com/', 'acct-a');
+    expect(res1).toBe('unsupported');
+    const scopedKeyA = getActiveArchiveScope();
+    expect(scopedKeyA).toMatch(/^osmat\.archivedRemoteSessions\.v1\.legacy-pfx-[0-9a-f]{16}$/);
+    expect(getArchiveSyncCapability()).toEqual({
+      scope: scopedKeyA,
+      status: 'unsupported',
+      localOnly: true,
+      reason: 'missing_archives_capability',
+    });
+    expect(warnings).toEqual(['unsupported']);
+    expect(formatArchiveSyncFailureToast(warnings[0])).toBe('当前网关不支持跨设备归档同步，归档仅保存在本机');
+    expect(capSnapshots).toContainEqual({
+      status: 'unsupported',
+      localOnly: true,
+      reason: 'missing_archives_capability',
+    });
+
+    writeArchivedRemoteSessionKeys(new Set(['h:r1:acct-a-secret-session']));
+    expect([...readArchivedRemoteSessionKeys()]).toEqual(['h:r1:acct-a-secret-session']);
+    expect(localStorage.getItem('osmat.archivedRemoteSessions.v1')).toBeNull();
+    expect(localStorage.getItem(`${scopedKeyA}.pending`)).toBeNull();
+
+    // Repeated polls on the same legacy gateway (including case/trailing-slash variations) do not duplicate warnings or send requests.
+    for (let i = 0; i < 3; i += 1) {
+      const res = await syncRemoteArchives(null, runners, send, (k) => warnings.push(k), 'https://LEGACY.EXAMPLE.COM', 'acct-a');
+      expect(res).toBe('unsupported');
+    }
+    expect(await flushArchiveChanges()).toBe('unsupported');
+    unsubscribe();
+    expect(sendCalls).toBe(0);
+    expect(warnings).toEqual(['unsupported']);
+    expect([...readArchivedRemoteSessionKeys()]).toEqual(['h:r1:acct-a-secret-session']);
+  });
+
+  it('isolates legacy snapshot === null local archives across Account A and Account B on the same gateway', async () => {
+    const origin = 'https://legacy.example.com';
+    const runners = [{ id: 'r1' }];
+    const warnings: Array<ArchiveFailureKind | undefined> = [];
+    const send = async (sc: string) => ({ scope: sc, revision: 1, keys: [] });
+
+    await syncRemoteArchives(null, runners, send, (k) => warnings.push(k), origin, 'acct-a');
+    const scopeA = getActiveArchiveScope();
+    writeArchivedRemoteSessionKeys(new Set(['h:r1:acct-a-secret-session']));
+    expect([...readArchivedRemoteSessionKeys()]).toEqual(['h:r1:acct-a-secret-session']);
+    expect(warnings).toEqual(['unsupported']);
+
+    // Switch to Account B on the same legacy gateway: Account A keys must never leak.
+    await syncRemoteArchives(null, runners, send, (k) => warnings.push(k), origin, 'acct-b');
+    const scopeB = getActiveArchiveScope();
+    expect(scopeB).not.toBe(scopeA);
+    expect(scopeB).toMatch(/^osmat\.archivedRemoteSessions\.v1\.legacy-pfx-[0-9a-f]{16}$/);
+    expect([...readArchivedRemoteSessionKeys()]).toEqual([]);
+    expect(warnings).toEqual(['unsupported', 'unsupported']);
+
+    writeArchivedRemoteSessionKeys(new Set(['h:r1:acct-b-session']));
+    expect([...readArchivedRemoteSessionKeys()]).toEqual(['h:r1:acct-b-session']);
+
+    // Switching back to Account A restores Account A marks without duplicating the unsupported notice.
+    await syncRemoteArchives(null, runners, send, (k) => warnings.push(k), origin, 'acct-a');
+    expect(getActiveArchiveScope()).toBe(scopeA);
+    expect([...readArchivedRemoteSessionKeys()]).toEqual(['h:r1:acct-a-secret-session']);
+    expect(warnings).toEqual(['unsupported', 'unsupported']);
+
+    // Switching back to Account B restores Account B marks.
+    await syncRemoteArchives(null, runners, send, (k) => warnings.push(k), origin, 'acct-b');
+    expect(getActiveArchiveScope()).toBe(scopeB);
+    expect([...readArchivedRemoteSessionKeys()]).toEqual(['h:r1:acct-b-session']);
+  });
+
+  it('preserves disconnectArchiveSync() for real disconnects, tenant resets, and bare snapshot === null calls', async () => {
+    const origin = 'https://legacy.example.com';
+    const runners = [{ id: 'r1' }];
+    const warnings: Array<ArchiveFailureKind | undefined> = [];
+    const send = async (sc: string) => ({ scope: sc, revision: 1, keys: [] });
+
+    await syncRemoteArchives(null, runners, send, (k) => warnings.push(k), origin, 'acct-a');
+    expect(getArchiveSyncCapability().status).toBe('unsupported');
+    expect(warnings).toEqual(['unsupported']);
+
+    // Real disconnect resets to unscoped LEGACY_KEY with disconnected reason and clears unsupported cache.
+    disconnectArchiveSync();
+    expect(getArchiveSyncCapability()).toEqual({
+      scope: 'osmat.archivedRemoteSessions.v1',
+      status: 'unknown',
+      localOnly: true,
+      reason: 'disconnected',
+    });
+
+    // Reconnecting to the same legacy gateway notifies unsupported cleanly again.
+    await syncRemoteArchives(null, runners, send, (k) => warnings.push(k), origin, 'acct-a');
+    expect(warnings).toEqual(['unsupported', 'unsupported']);
+
+    // Bare syncRemoteArchives(null, ...) without origin/account behaves as disconnectArchiveSync().
+    syncRemoteArchives(null, runners, send, (k) => warnings.push(k));
+    expect(getArchiveSyncCapability()).toEqual({
+      scope: 'osmat.archivedRemoteSessions.v1',
+      status: 'unknown',
+      localOnly: true,
+      reason: 'disconnected',
+    });
+    expect(warnings).toEqual(['unsupported', 'unsupported']);
+
+    // Tenant logout clears legacy scoped storage and cached unsupported state.
+    await syncRemoteArchives(null, runners, send, (k) => warnings.push(k), origin, 'acct-a');
+    const legacyKey = getActiveArchiveScope();
+    writeArchivedRemoteSessionKeys(new Set(['h:r1:before-logout']));
+    expect(localStorage.getItem(legacyKey)).not.toBeNull();
+    clearPlatformTenantCaches();
+    expect(localStorage.getItem(legacyKey)).toBeNull();
+    expect(getArchiveSyncCapability()).toEqual({
+      scope: 'osmat.archivedRemoteSessions.v1',
+      status: 'unknown',
+      localOnly: true,
+      reason: 'disconnected',
+    });
+  });
+
+  it('migrates runner-matching keys from both LEGACY_KEY and account legacy scoped key when a gateway upgrades', async () => {
+    const origin = 'https://upgrade.example.com';
+    const runners = [{ id: 'r1' }];
+    const sendCalls: Array<{ scope: string; changes: Record<string, boolean> }> = [];
+    const sendOk = async (sc: string, changes: Record<string, boolean>) => {
+      sendCalls.push({ scope: sc, changes: { ...changes } });
+      return { scope: sc, revision: sendCalls.length, keys: Object.keys(changes).filter((k) => changes[k]) };
+    };
+
+    // Pre-seed unscoped LEGACY_KEY with one matching runner key and one unrelated runner key.
+    localStorage.setItem(
+      'osmat.archivedRemoteSessions.v1',
+      JSON.stringify(['h:r1:from-unscoped', 'h:other-runner:stay-unscoped']),
+    );
+
+    // Account A saves local archives while gateway is legacy (snapshot === null).
+    await syncRemoteArchives(null, runners, sendOk, undefined, origin, 'acct-a');
+    const legacyScopeA = getActiveArchiveScope();
+    writeArchivedRemoteSessionKeys(new Set(['h:r1:acct-a-local', 'h:other-runner:acct-a-other']));
+
+    // Account B also saves local archives on the same legacy gateway.
+    await syncRemoteArchives(null, runners, sendOk, undefined, origin, 'acct-b');
+    const legacyScopeB = getActiveArchiveScope();
+    writeArchivedRemoteSessionKeys(new Set(['h:r1:acct-b-local']));
+
+    // Gateway upgrades and returns a real ArchiveSnapshot for Account A.
+    const upgradeStatus = await syncRemoteArchives(
+      { scope: 'server-acct-a', revision: 0, keys: [] },
+      runners,
+      sendOk,
+      undefined,
+      origin,
+      'acct-a',
+    );
+    expect(upgradeStatus).toBe('synced');
+    expect(sendCalls).toEqual([
+      {
+        scope: 'server-acct-a',
+        changes: {
+          'h:r1:from-unscoped': true,
+          'h:r1:acct-a-local': true,
+        },
+      },
+    ]);
+    expect(getArchiveSyncCapability()).toMatchObject({
+      scope: 'osmat.archivedRemoteSessions.v1.server-acct-a',
+      status: 'supported',
+      localOnly: false,
+    });
+    expect([...readArchivedRemoteSessionKeys()].sort()).toEqual(['h:r1:acct-a-local', 'h:r1:from-unscoped']);
+
+    // Imported keys are removed from LEGACY_KEY and Account A's legacy key; unrelated runner and Account B keys remain intact.
+    expect(JSON.parse(localStorage.getItem('osmat.archivedRemoteSessions.v1') || '[]')).toEqual(['h:other-runner:stay-unscoped']);
+    expect(JSON.parse(localStorage.getItem(legacyScopeA) || '[]')).toEqual(['h:other-runner:acct-a-other']);
+    expect(JSON.parse(localStorage.getItem(legacyScopeB) || '[]')).toEqual(['h:r1:acct-b-local']);
   });
 });
