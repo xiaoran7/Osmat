@@ -1,15 +1,18 @@
-import { mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const readFileCalls: string[] = [];
+let onBeforeReadFile: ((filePath: string) => void) | null = null;
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return {
     ...actual,
     readFile: vi.fn((...args: Parameters<typeof actual.readFile>) => {
-      readFileCalls.push(String(args[0]));
+      const target = String(args[0]);
+      onBeforeReadFile?.(target);
+      readFileCalls.push(target);
       return actual.readFile(...args);
     }),
   };
@@ -268,6 +271,7 @@ describe('code-intel-and-edit outline extraction & symbol search', () => {
 describe('searchWorkspaceSymbols outline LRU cache', () => {
   beforeEach(() => {
     readFileCalls.length = 0;
+    onBeforeReadFile = null;
   });
 
   it('reuses cached outlines across repeated searches without re-reading unchanged files', async () => {
@@ -525,6 +529,102 @@ describe('searchWorkspaceSymbols outline LRU cache', () => {
       });
       expect(check.hits.map((h) => h.name)).toEqual(['fn0000', 'fn0001', 'fn2000']);
       expect(readFileCalls).toEqual([resolve(tmp, 'f_0001.ts')]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('invalidates cached outlines when a file is replaced with identical size and preserved mtimeMs', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'osmat-sym-cache-replace-'));
+    try {
+      const filePath = join(tmp, 'replaced.ts');
+      const stagingPath = join(tmp, 'replaced.ts.tmp');
+      const fixedTime = new Date('2025-01-01T00:00:00.000Z');
+
+      writeFileSync(filePath, 'export function alpha() {}\n', 'utf8');
+      utimesSync(filePath, fixedTime, fixedTime);
+      const beforeStat = statSync(filePath);
+
+      const first = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['replaced.ts'],
+        query: 'alpha',
+      });
+      expect(first.hits.map((h) => h.name)).toEqual(['alpha']);
+
+      // Atomic replacement with identical byte length and preserved mtime (ctimeMs/ino change).
+      writeFileSync(stagingPath, 'export function bravo() {}\n', 'utf8');
+      utimesSync(stagingPath, fixedTime, fixedTime);
+      renameSync(stagingPath, filePath);
+      const afterStat = statSync(filePath);
+      expect(afterStat.size).toBe(beforeStat.size);
+      expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs);
+
+      readFileCalls.length = 0;
+      const staleAlpha = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['replaced.ts'],
+        query: 'alpha',
+      });
+      expect(staleAlpha.hits).toEqual([]);
+      expect(readFileCalls).toEqual([resolve(filePath)]);
+
+      const freshBravo = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['replaced.ts'],
+        query: 'bravo',
+      });
+      expect(freshBravo.hits.map((h) => h.name)).toEqual(['bravo']);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('does not cache outlines when the file changes between stat and readFile', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'osmat-sym-cache-race-'));
+    try {
+      const filePath = join(tmp, 'racy.ts');
+      const stagingPath = join(tmp, 'racy.ts.tmp');
+      const fixedTime = new Date('2025-01-01T00:00:00.000Z');
+
+      writeFileSync(filePath, 'export function alpha() {}\n', 'utf8');
+      utimesSync(filePath, fixedTime, fixedTime);
+
+      onBeforeReadFile = (target) => {
+        if (target !== resolve(filePath)) return;
+        onBeforeReadFile = null;
+        writeFileSync(stagingPath, 'export function bravo() {}\n', 'utf8');
+        utimesSync(stagingPath, fixedTime, fixedTime);
+        renameSync(stagingPath, filePath);
+      };
+
+      const first = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['racy.ts'],
+        query: 'bravo',
+      });
+      expect(first.hits.map((h) => h.name)).toEqual(['bravo']);
+      expect(readFileCalls).toEqual([resolve(filePath)]);
+
+      // Second search must re-read from disk because the racy first read was not cached.
+      readFileCalls.length = 0;
+      const second = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['racy.ts'],
+        query: 'bravo',
+      });
+      expect(second.hits.map((h) => h.name)).toEqual(['bravo']);
+      expect(readFileCalls).toEqual([resolve(filePath)]);
+
+      // Third search hits the cache written by the stable second read.
+      readFileCalls.length = 0;
+      const third = await searchWorkspaceSymbols({
+        rootDir: tmp,
+        relPaths: ['racy.ts'],
+        query: 'bravo',
+      });
+      expect(third.hits.map((h) => h.name)).toEqual(['bravo']);
+      expect(readFileCalls).toEqual([]);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
