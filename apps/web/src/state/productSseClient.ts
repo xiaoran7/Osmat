@@ -747,9 +747,10 @@ export async function truncateProductSessionEntries(
     const cur = sessions[idx]!;
     const pruned = truncateSessionTreeEntries(cur.entries, opts);
     if (!pruned) return null;
-    const updated: PersistentChatSession = {
+    const updated: PersistentChatSession & { entryCount: number } = {
       ...cur,
       entries: pruned.entries,
+      entryCount: pruned.entries.length,
       updatedAt: new Date().toISOString(),
     };
     if (pruned.activeLeafId !== undefined) updated.activeLeafId = pruned.activeLeafId;
