@@ -168,6 +168,11 @@ internal object MagpiePayloadNormalizer {
         cacheWrite: Double = 0.0,
     ): Double {
         firstOptNum(raw, "total_tokens", "totalTokens", "tokens")?.let { return it }
+        if (raw["separate_cache"].boolOrNull() != true && raw["separateCache"].boolOrNull() != true &&
+            (raw["separate_cache"].boolOrNull() == false || raw["separateCache"].boolOrNull() == false)
+        ) {
+            return maxOf(input, cacheRead, cacheWrite) + output
+        }
         if (raw["separate_cache"].boolOrNull() == true ||
             raw["separateCache"].boolOrNull() == true ||
             cacheWrite > 0.0 ||

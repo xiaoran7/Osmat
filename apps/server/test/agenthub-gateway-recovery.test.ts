@@ -5,6 +5,9 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentHubGatewayClient } from '../src/agenthub-client.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
+import { makeSyntheticRunnerIdentity } from './helpers/synthetic-identity.js';
+
+const deskIdentity = makeSyntheticRunnerIdentity();
 
 const gateway = 'https://gateway.example.org';
 const tailnet = 'https://station.example.ts.net:3443';
@@ -30,9 +33,9 @@ describe('AgentHub multi-route reads', () => {
     const runner = join(root, 'data', 'runner');
     mkdirSync(runner, { recursive: true });
     mkdirSync(join(root, 'ws'));
-    writeFileSync(join(runner, 'identity.json'), JSON.stringify({ device_id: 'desk' }));
+    writeFileSync(join(runner, 'identity.json'), JSON.stringify(deskIdentity));
     writeFileSync(join(runner, 'binding.json'), JSON.stringify({
-      device_id: 'desk', registered: true, gateway, preferred_gateways: [
+      device_id: deskIdentity.device_id, registered: true, gateway, preferred_gateways: [
         'http://unsafe.ts.net', 'https://other.example.org', tailnet + '?bad', tailnet + '#bad', tailnet,
       ],
     }));
@@ -60,7 +63,7 @@ describe('AgentHub multi-route reads', () => {
         case '/v3/remote/sessions':
           reads.push(url.href);
           await pending;
-          return Response.json({ cursor: 19, runners: [{ runner_id: 'desk' }], sessions: [] });
+          return Response.json({ cursor: 19, runners: [{ runner_id: deskIdentity.device_id }], sessions: [] });
         default: return Response.json({});
       }
     });
@@ -71,11 +74,11 @@ describe('AgentHub multi-route reads', () => {
       expect(await read('/sessions?osmat_local=1')).toMatchObject({
         gateway_pending: true, sessions: [{ hub_session_id: 'chat' }],
       });
-      expect(await read('/runners/desk/hello?osmat_local=1')).toMatchObject({
+      expect(await read(`/runners/${deskIdentity.device_id}/hello?osmat_local=1`)).toMatchObject({
         gateway_pending: true, hello: { discovery: { has_more: true } },
       });
-      expect(await read('/sessions/desk/chat')).toMatchObject({ local_direct: true, binding });
-      expect(await read('/events?runner=desk&hub=chat')).toMatchObject({ local_direct: true, events: [
+      expect(await read(`/sessions/${deskIdentity.device_id}/chat`)).toMatchObject({ local_direct: true, binding });
+      expect(await read(`/events?runner=${deskIdentity.device_id}&hub=chat`)).toMatchObject({ local_direct: true, events: [
         { payload: { event: { kind: 'history/snapshot' } } },
       ] });
       expect(reads).toEqual([tailnet + '/v3/remote/sessions']);
@@ -98,7 +101,7 @@ describe('AgentHub multi-route reads', () => {
         default: return Response.json({});
       }
     });
-    await fetch(base + '/runners/desk/hello?osmat_local=1');
+    await fetch(`${base}/runners/${deskIdentity.device_id}/hello?osmat_local=1`);
     state = 'running';
     const fresh = await (await fetch(base + '/sessions?osmat_local=live')).json();
     expect(fresh).toMatchObject({
@@ -130,7 +133,7 @@ describe('AgentHub multi-route reads', () => {
     expect(calls.every(call => call.headers.get('Last-Event-ID') === '18')).toBe(true);
     expect(calls[0]?.headers.has('CF-Access-Client-Secret')).toBe(false);
     expect(calls[1]?.headers.get('CF-Access-Client-Id')).toBe('public-only');
-    await (await fetch(base + '/sessions/desk/chat')).json();
+    await (await fetch(`${base}/sessions/${deskIdentity.device_id}/chat`)).json();
     expect(calls.at(-1)?.origin).toBe(gateway);
     failed = false;
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
@@ -188,7 +191,7 @@ describe('AgentHub multi-route reads', () => {
       await vi.waitFor(() => expect(cancelledBodies).toEqual([status]));
 
       // 2. Subsequent JSON GET and SSE stay on public gateway during 60s cooldown (0 extra Tailnet hits)
-      const followUp = await (await fetch(base + '/sessions/desk/chat')).json();
+      const followUp = await (await fetch(`${base}/sessions/${deskIdentity.device_id}/chat`)).json();
       expect(followUp).toMatchObject({ origin: gateway });
       expect(calls.at(-1)?.origin).toBe(gateway);
       const sseWhileCooled = await fetch(base + '/stream?after=41', { headers: { 'Last-Event-ID': '41' } });
@@ -343,7 +346,7 @@ describe('AgentHub multi-route reads', () => {
         return Response.json({
           ok: true,
           cursor: 88,
-          runners: [{ runner_id: 'desk', online: true }, { runner_id: 'remote-mac', online: true }],
+          runners: [{ runner_id: deskIdentity.device_id, online: true }, { runner_id: 'remote-mac', online: true }],
           sessions: [{ runner_id: 'remote-mac', hub_session_id: 'mac-chat', online: true }],
         });
       }

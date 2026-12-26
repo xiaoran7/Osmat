@@ -21,16 +21,17 @@ export function meterTone(pct: number | null): 'ok' | 'warn' | 'danger' | 'unkno
 }
 
 export function formatCompactPower(snap: DeviceSystemSnapshot | null, isEn: boolean): string | null {
-  if (!snap) return null;
+  if (!snap?.power) return null;
   const { source, batteryPct, charging } = snap.power;
+  const hasBatteryPct = typeof batteryPct === 'number' && Number.isFinite(batteryPct);
   if (source === 'ac') {
-    if (batteryPct !== null && batteryPct < 100 && charging) {
+    if (hasBatteryPct && batteryPct < 100 && charging) {
       return isEn ? `Charging ${batteryPct}%` : `充电 ${batteryPct}%`;
     }
     return isEn ? 'AC Power' : '已接电源';
   }
   if (source === 'battery') {
-    return batteryPct !== null ? `${batteryPct}%` : (isEn ? 'Battery' : '电池');
+    return hasBatteryPct ? `${batteryPct}%` : (isEn ? 'Battery' : '电池');
   }
   return null;
 }
@@ -40,8 +41,11 @@ export function formatCompactActivity(snap: DeviceSystemSnapshot | null, online:
   if (!snap) return isEn ? 'Online' : '在线';
   if (snap.activityState === 'active') return isEn ? 'Active' : '使用中';
   if (snap.activityState === 'idle') {
-    const mins = Math.max(1, Math.floor((snap.idleSeconds ?? 300) / 60));
-    return isEn ? `Idle ${mins}m` : `空闲 ${mins}m`;
+    if (typeof snap.idleSeconds === 'number' && Number.isFinite(snap.idleSeconds) && snap.idleSeconds >= 0) {
+      const mins = Math.max(1, Math.floor(snap.idleSeconds / 60));
+      return isEn ? `Idle ${mins}m` : `空闲 ${mins}m`;
+    }
+    return isEn ? 'Idle' : '空闲';
   }
   return isEn ? 'Online' : '在线';
 }
@@ -132,7 +136,7 @@ export function buildHostTelemetryTargets(params: {
         deviceName: matchedLocalRunner.deviceName || localHostname?.trim() || (isEn ? 'This PC' : '本机电脑'),
         runnerId: matchedLocalRunner.id,
         isLocalHost: true,
-        online: true,
+        online: matchedLocalRunner.online,
         runningTaskCount: runningLocal,
       });
     } else {

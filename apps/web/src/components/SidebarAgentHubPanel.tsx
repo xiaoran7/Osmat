@@ -46,12 +46,12 @@ import {
   IconClose,
   IconMonitor,
   IconSearch,
-  IconShieldKey,
 } from './Icons';
 import {
   supportsCrossSessionSearch,
   type SessionSearchHit,
 } from '../state/sessionSearchClient';
+import { SidebarAttentionStrip } from './SidebarAttentionStrip';
 import { SidebarSearchHits } from './SidebarSearchHits';
 import { SidebarSessionRow } from './SidebarSessionRow';
 
@@ -407,7 +407,6 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     showPinned,
   });
   const remaining = Math.max(0, displayedPool.length - visibleItems.length);
-  const firstPendingApproval = agentHub.allPendingApprovals?.[0] ?? null;
   const showDeviceTagOnRow = device === 'all' && deviceCount > 1;
   const selectedBatchCount = selectedVisibleItems.length;
   const allVisibleSelected = visibleItems.length > 0 && selectedBatchCount === visibleItems.length;
@@ -579,34 +578,18 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
         ) : null}
       </div>
 
-      {/* 2. Urgent Pending Approval Strip */}
-      {firstPendingApproval ? (
-        <div className="ah-sb-attention-strip" role="region" aria-label={isEn ? 'Pending approval' : '待审批'}>
-          <div className="ah-sb-attention-top">
-            <span className="ah-sb-attention-label">
-              <IconShieldKey size={12} />
-              <span>{isEn ? `${agentHub.allPendingApprovals.length} pending approval` : `${agentHub.allPendingApprovals.length} 项待审批`}</span>
-            </span>
-            <button
-              type="button"
-              className="ah-sb-attention-jump"
-              onClick={() => {
-                if (onOpenRemoteSession) onOpenRemoteSession(firstPendingApproval.runnerId, firstPendingApproval.hubSessionId);
-                else agentHub.selectRemoteSession(firstPendingApproval.runnerId, firstPendingApproval.hubSessionId);
-                if (isMobile) store.setDrawerOpen(false);
-              }}
-            >
-              {isEn ? 'Review' : '去处理'}
-            </button>
-          </div>
-          <div className="ah-sb-attention-desc">
-            {firstPendingApproval.toolName ||
-              firstPendingApproval.sessionTitle ||
-              agentHub.runners.find((r) => r.id === firstPendingApproval.runnerId)?.deviceName ||
-              firstPendingApproval.runnerId}
-          </div>
-        </div>
-      ) : null}
+      {/* 2. Urgent Pending Approval & Question Strip */}
+      <SidebarAttentionStrip
+        approvals={agentHub.allPendingApprovals}
+        questions={agentHub.allPendingQuestions}
+        runners={agentHub.runners}
+        isEn={isEn}
+        onJump={(runnerId, hubSessionId) => {
+          if (onOpenRemoteSession) onOpenRemoteSession(runnerId, hubSessionId);
+          else agentHub.selectRemoteSession(runnerId, hubSessionId);
+          if (isMobile) store.setDrawerOpen(false);
+        }}
+      />
 
       {/* 3. Scrollable Session Tree */}
       <nav className="remote-session-tree ah-sb-tree" aria-label={isEn ? 'Conversations' : '对话列表'}>

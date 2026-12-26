@@ -199,6 +199,13 @@ export function useStreamingDeltaForSession(sessionId: string | undefined): Stre
   return snap;
 }
 
+export function resetEphemeralTenantStores(): void {
+  setComposerTextValue('');
+  lastUsageBySession.clear();
+  lastTurnUsageBySession.clear();
+  setStreamingDeltaSnapshot(null);
+}
+
 /* ==========================================================================
    3. Zero-Re-Render Header Scrolled State Bridge (Direct DOM Attribute Toggle)
    ========================================================================== */
