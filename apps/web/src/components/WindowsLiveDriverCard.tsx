@@ -35,7 +35,16 @@ function formatLocalClockTime(ms: number): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string } = {}) {
+export function sanitizeCaptureOutputName(outputPath: string): string {
+  const trimmed = outputPath.trim().replace(/[\\/]+$/g, '');
+  if (!trimmed) return '';
+  const segments = trimmed.split(/[\\/]/).filter(Boolean);
+  const base = segments[segments.length - 1] ?? '';
+  if (!base || base === '.' || base === '..' || /^[A-Za-z]:$/.test(base)) return '';
+  return base;
+}
+
+export function WindowsLiveDriverCard({ hostPlatform, open = true }: { hostPlatform?: string; open?: boolean } = {}) {
   const { locale, m } = useI18n();
   const isNonWindowsHost = Boolean(hostPlatform && hostPlatform !== 'win32' && hostPlatform !== 'windows' && hostPlatform !== 'browser');
   const captionId = useId().replace(/:/g, '');
@@ -43,7 +52,7 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
   const [hostStatus, setHostStatus] = useState<DesktopHostDoctorReport | null>(null);
   const [windows, setWindows] = useState<LiveDesktopWindowInfo[]>([]);
   const [windowsError, setWindowsError] = useState<string | null>(null);
-  const [loading, setLoading] = useState<boolean>(!isNonWindowsHost);
+  const [loading, setLoading] = useState<boolean>(open && !isNonWindowsHost);
   const [sampledAt, setSampledAt] = useState<number | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [driverUnavailable, setDriverUnavailable] = useState<boolean>(false);
@@ -113,18 +122,36 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
     }
   }, []);
 
+  const abortAllInFlight = useCallback(() => {
+    snapshotAbortRef.current?.abort();
+    snapshotAbortRef.current = null;
+    floorAbortRef.current?.abort();
+    floorAbortRef.current = null;
+    windowActionAbortRef.current?.abort();
+    windowActionAbortRef.current = null;
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
-    if (!isNonWindowsHost) {
+    if (!open) {
+      reqSeqRef.current += 1;
+      floorSeqRef.current += 1;
+      windowActionSeqRef.current += 1;
+      abortAllInFlight();
+      setLoading(false);
+      setFloorBusy(false);
+      setBusyHwnd(null);
+    } else if (!isNonWindowsHost) {
       void refreshSnapshot();
     }
     return () => {
       mountedRef.current = false;
-      snapshotAbortRef.current?.abort();
-      floorAbortRef.current?.abort();
-      windowActionAbortRef.current?.abort();
+      reqSeqRef.current += 1;
+      floorSeqRef.current += 1;
+      windowActionSeqRef.current += 1;
+      abortAllInFlight();
     };
-  }, [isNonWindowsHost, refreshSnapshot]);
+  }, [abortAllInFlight, isNonWindowsHost, open, refreshSnapshot]);
 
   const handleFloorJobVerify = async () => {
     floorAbortRef.current?.abort();
@@ -411,13 +438,16 @@ export function WindowsLiveDriverCard({ hostPlatform }: { hostPlatform?: string 
                 </div>
               ))}
             </div>
-          ) : (
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, fontSize: '0.8125rem' }}>
-              <span className="pill pill-indigo tabular mono">{activeReceipt.data.width} × {activeReceipt.data.height} px</span>
-              <span className="pill tabular mono">{(activeReceipt.data.bytesWritten / 1024).toFixed(1)} KB</span>
-              <code className="single-line-cell muted-text">{activeReceipt.data.outputPath}</code>
-            </div>
-          )}
+          ) : (() => {
+            const captureFileName = sanitizeCaptureOutputName(activeReceipt.data.outputPath);
+            return (
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, fontSize: '0.8125rem' }}>
+                <span className="pill pill-indigo tabular mono">{activeReceipt.data.width} × {activeReceipt.data.height} px</span>
+                <span className="pill tabular mono">{(activeReceipt.data.bytesWritten / 1024).toFixed(1)} KB</span>
+                {captureFileName ? <code className="single-line-cell muted-text">{captureFileName}</code> : null}
+              </div>
+            );
+          })()}
         </div>
       ) : null}
 

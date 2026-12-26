@@ -162,7 +162,7 @@ export function normalizeStoredProfiles(
       const id = cleanLine(rec.id);
       if (!id || seen.has(id)) continue;
       seen.add(id);
-      const baseUrl = cleanLine(rec.baseUrl);
+      const baseUrl = cleanBaseUrl(rec.baseUrl);
       const presetId = normalizePresetId(rec.presetId, baseUrl);
       const name = cleanLine(rec.name) || defaultProfileName(presetId, baseUrl);
       const apiKey = extractValidProfileOrigin(baseUrl) ? cleanLine(rec.apiKey) : '';
@@ -182,7 +182,7 @@ export function normalizeStoredProfiles(
   }
 
   // Backward-compatible migration: preserve existing single-endpoint config as initial active profile
-  const fallbackBaseUrl = cleanLine(fallback.upstreamBaseUrl);
+  const fallbackBaseUrl = cleanBaseUrl(fallback.upstreamBaseUrl);
   const fallbackApiKey = extractValidProfileOrigin(fallbackBaseUrl) ? cleanLine(fallback.upstreamApiKey) : '';
   const fallbackDefaultModel = cleanLine(fallback.defaultModelId);
   if (list.length === 0 && (fallbackBaseUrl || fallbackApiKey || fallbackDefaultModel)) {
@@ -290,7 +290,7 @@ export function resolveUnifiedEndpointAndProfiles(
       defaultModelId: active.defaultModelId,
     };
   }
-  const cleanBase = cleanLine(fallback.upstreamBaseUrl);
+  const cleanBase = cleanBaseUrl(fallback.upstreamBaseUrl);
   return {
     modelProfiles,
     activeModelProfileId,
@@ -312,7 +312,7 @@ export function syncLegacySingleEndpointIntoProfiles(
   const idx = list.findIndex((p) => p.id === activeProfileId);
   const targetIdx = idx >= 0 ? idx : 0;
   const target = list[targetIdx]!;
-  const cleanBase = cleanLine(nextEndpoint.upstreamBaseUrl);
+  const cleanBase = cleanBaseUrl(nextEndpoint.upstreamBaseUrl);
   const cleanKey = extractValidProfileOrigin(cleanBase) ? cleanLine(nextEndpoint.upstreamApiKey) : '';
   const cleanModel = cleanLine(nextEndpoint.defaultModelId);
   list[targetIdx] = {

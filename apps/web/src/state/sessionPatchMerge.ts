@@ -8,6 +8,7 @@
  */
 import type { PersistentChatSession } from '@osmat/protocol';
 import { sortSessionsList } from './productApiClient';
+import { knownSessionEntryCount } from './productSessionTree';
 
 type SessionEntries = PersistentChatSession['entries'];
 const stalePreservedEntries = new WeakSet<readonly SessionEntries[number][]>();
@@ -69,6 +70,7 @@ export function mergeBootstrapSessionsPreservingEntries(
       existing.harnessMode === nextItem.harnessMode &&
       existing.executionPlane === nextItem.executionPlane &&
       existing.strengthProfile === nextItem.strengthProfile &&
+      knownSessionEntryCount(existing) === knownSessionEntryCount(nextItem) &&
       existing.entries === nextItem.entries
     ) {
       if (prev[idx] !== existing) anyChanged = true;

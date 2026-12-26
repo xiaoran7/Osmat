@@ -237,8 +237,9 @@ export async function executeLiveOmoDagPrelude(params: {
   const available = options.availableModels;
   if (!available || available.length === 0) return null;
 
+  const effectiveEndpoint = options.endpointBase || options.diy.liveApiEndpoint;
   const profile = analyzeTaskPrompt(options.prompt, surface);
-  let dag = planFrontierDag(profile, options.model, available);
+  let dag = planFrontierDag(profile, options.model, available, effectiveEndpoint);
   const emitDag = (snapshot: DagNodeState[]): void => {
     options.onLoopEvent?.({
       type: 'dag_update',
@@ -268,7 +269,7 @@ export async function executeLiveOmoDagPrelude(params: {
   const wave1Results = await Promise.all(
     wave1Nodes.map(async (node) => {
       const started = Date.now();
-      const workerModel = resolveModelForDagCategory(node.category, options.model, available);
+      const workerModel = resolveModelForDagCategory(node.category, options.model, available, effectiveEndpoint);
       const taskPrompt =
         node.id === 'dag-explore'
           ? `Explore the workspace structure, key files, and architectural dependencies relevant to:\n${options.prompt}\nIf you detect high architectural complexity requiring frontier reasoning, include "ESCALATE: deep-high — <reason>" in your report.`
@@ -340,7 +341,7 @@ export async function executeLiveOmoDagPrelude(params: {
     }),
   );
 
-  let activeModel = resolveModelForDagCategory('deep-low', options.model, available);
+  let activeModel = resolveModelForDagCategory('deep-low', options.model, available, effectiveEndpoint);
   const deepNode = dag.find((n) => n.id === 'dag-deep-low');
   if (deepNode && (deepNode.status === 'ready' || deepNode.status === 'skipped')) {
     dag = unskipDownstreamDagNodes(
@@ -350,7 +351,7 @@ export async function executeLiveOmoDagPrelude(params: {
   }
 
   if (escalationTarget && deepNode) {
-    const frontierModel = resolveModelForDagCategory(escalationTarget, options.model, available);
+    const frontierModel = resolveModelForDagCategory(escalationTarget, options.model, available, effectiveEndpoint);
     activeModel = frontierModel;
     escalated = true;
     dag = escalateDagNode(dag, 'dag-deep-low', escalationTarget, escalationReason, frontierModel.id);

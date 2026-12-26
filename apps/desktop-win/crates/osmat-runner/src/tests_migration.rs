@@ -4,12 +4,19 @@
 
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::Path;
+use std::thread;
 
 use crate::config::{
     discover_osmat_runner_binary_full, discover_osmat_runner_binary_in,
-    discover_osmat_runner_binary_in_for_triple, inspect_runner_meta, migrate_legacy_config_between,
+    discover_osmat_runner_binary_in_for_triple, has_valid_runner_identity, inspect_runner_meta,
+    load_runner_prefs_from, migrate_legacy_config_between, migrate_legacy_runtime_state_between,
+    read_candidate_local_web_tokens,
 };
+use crate::discovery::resolve_local_hub_endpoint_with;
+use crate::process_probe::probe_runner_http_api_status;
 
 #[test]
 fn guards_cross_device_and_unattributed_legacy_migration() {
@@ -178,4 +185,178 @@ fn discovers_runner_binary_strictly_by_target_arch_and_path_priority() {
     assert_eq!(found.as_deref(), Some(path_osmat.as_path()));
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn utf8_bom_readers_and_bearer_probe_sanitization() {
+    let temp = tempfile::tempdir().unwrap();
+    let osmat_dir = temp.path().join(".Osmat").join("runner");
+    let legacy_dir = temp.path().join(".agenthub");
+    let hub_dir = temp.path().join("hub-data");
+    for d in [&osmat_dir, &legacy_dir, &hub_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    // 1. BOM-prefixed runner-prefs.json preserves autoStartWithOsmat = false
+    fs::write(
+        osmat_dir.join("runner-prefs.json"),
+        "\u{feff}{\"autoStartWithOsmat\":false}\n",
+    )
+    .unwrap();
+    assert!(!load_runner_prefs_from(&osmat_dir).auto_start_with_osmat);
+
+    // 2. BOM-prefixed identity/device/binding parse cleanly in inspect_runner_meta
+    fs::write(
+        osmat_dir.join("identity.json"),
+        "\u{feff}{\"device_id\":\"dev-bom-1\"}",
+    )
+    .unwrap();
+    fs::write(
+        osmat_dir.join("device.json"),
+        "\u{feff}{\"device_name\":\"Bom-PC\"}",
+    )
+    .unwrap();
+    fs::write(
+        osmat_dir.join("binding.json"),
+        "\u{feff}{\"gateway\":\"https://bom.example.test\"}",
+    )
+    .unwrap();
+    let meta = inspect_runner_meta(&osmat_dir, &legacy_dir);
+    assert_eq!(meta.device_id.as_deref(), Some("dev-bom-1"));
+    assert_eq!(meta.device_name.as_deref(), Some("Bom-PC"));
+    assert_eq!(meta.bound_gateway.as_deref(), Some("https://bom.example.test"));
+    assert!(meta.unified_home_active);
+
+    // 3. BOM-prefixed token strips BOM; BOM + whitespace-only token is treated as empty
+    fs::write(osmat_dir.join("local-web.token"), "\u{feff}tok-bom-clean\r\n").unwrap();
+    fs::write(legacy_dir.join("local-web.token"), "\u{feff}   \r\n").unwrap();
+    assert_eq!(
+        read_candidate_local_web_tokens(&osmat_dir, &legacy_dir),
+        vec!["tok-bom-clean".to_string()]
+    );
+
+    // 4. BOM-prefixed local-hub-runtime.json parses cleanly
+    fs::write(
+        hub_dir.join("local-hub-runtime.json"),
+        "\u{feff}{\"url\":\"http://127.0.0.1:4390\",\"token\":\"hub-tok-1\"}",
+    )
+    .unwrap();
+    let endpoint =
+        resolve_local_hub_endpoint_with(None, None, None, Some(&hub_dir), temp.path()).unwrap();
+    assert_eq!(endpoint.addr.port(), 4390);
+    assert_eq!(endpoint.token.as_deref(), Some("hub-tok-1"));
+
+    // 5. probe_runner_http_api_status strips BOM from token and omits non-ASCII tokens
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            seen.push(String::from_utf8_lossy(&buf[..n]).to_string());
+            let body = r#"{"type":"status","result":{"host_generation":"gen-bom"}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+        seen
+    });
+
+    let p1 = probe_runner_http_api_status(port, Some("\u{feff}tok-ascii-1\n"), 2000);
+    assert!(p1.reachable);
+    assert!(!p1.port_occupied_by_other);
+    let p2 = probe_runner_http_api_status(port, Some("tok-中文-bad"), 2000);
+    assert!(p2.reachable);
+    let requests = server.join().unwrap();
+    assert!(requests[0].contains("Authorization: Bearer tok-ascii-1\r\n"));
+    assert!(!requests[0].contains('\u{feff}'));
+    assert!(!requests[1].contains("Authorization:"));
+}
+
+#[test]
+fn guards_camel_case_device_id_and_runtime_state_token_db_migration() {
+    let temp = tempfile::tempdir().unwrap();
+    let osmat_dir = temp.path().join(".Osmat").join("runner");
+    let legacy_dir = temp.path().join(".agenthub");
+    for d in [&osmat_dir, &legacy_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    // Local identity uses camelCase deviceId with BOM
+    fs::write(
+        osmat_dir.join("identity.json"),
+        "\u{feff}{\"deviceId\":\"dev-camel-osmat\"}",
+    )
+    .unwrap();
+    fs::write(osmat_dir.join("local-web.token"), "osmat-tok-keep\n").unwrap();
+    assert!(has_valid_runner_identity(&osmat_dir));
+
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+    let write_newer = |p: &Path, c: &[u8]| {
+        fs::write(p, c).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+    };
+
+    // 1. Cross-device legacy (camelCase deviceId) must block config, token, and db (-wal/-shm)
+    write_newer(
+        &legacy_dir.join("identity.json"),
+        br#"{"deviceId":"dev-camel-other"}"#,
+    );
+    write_newer(&legacy_dir.join("device.json"), br#"{"device_name":"Other"}"#);
+    write_newer(&legacy_dir.join("local-web.token"), "\u{feff}other-tok\n".as_bytes());
+    write_newer(&legacy_dir.join("agenthub.db"), b"other-db");
+    write_newer(&legacy_dir.join("agenthub.db-wal"), b"other-wal");
+    write_newer(&legacy_dir.join("agenthub.db-shm"), b"other-shm");
+
+    let (migrated, skipped) = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
+    assert!(migrated.is_empty());
+    assert!(skipped.contains(&"identity.json".to_string()));
+    assert!(skipped.contains(&"device.json".to_string()));
+    assert!(skipped.contains(&"local-web.token".to_string()));
+    assert!(skipped.contains(&"agenthub.db".to_string()));
+    assert_eq!(
+        fs::read_to_string(osmat_dir.join("local-web.token")).unwrap(),
+        "osmat-tok-keep\n"
+    );
+    assert!(!osmat_dir.join("agenthub.db").exists());
+    assert!(!osmat_dir.join("agenthub.db-wal").exists());
+    assert!(!osmat_dir.join("agenthub.db-shm").exists());
+
+    // 2. Unattributed legacy (no identity.json) must also block token and db copy
+    fs::remove_file(legacy_dir.join("identity.json")).unwrap();
+    let (mig_unattr, skip_unattr) =
+        migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
+    assert!(mig_unattr.is_empty());
+    assert!(skip_unattr.contains(&"local-web.token".to_string()));
+    assert!(skip_unattr.contains(&"agenthub.db".to_string()));
+    assert!(!osmat_dir.join("agenthub.db").exists());
+
+    // 3. Same-device legacy allows token (stripping BOM) and db (-wal/-shm) copy
+    write_newer(
+        &legacy_dir.join("identity.json"),
+        br#"{"device_id":"dev-camel-osmat"}"#,
+    );
+    write_newer(
+        &legacy_dir.join("local-web.token"),
+        "\u{feff}same-dev-tok\n".as_bytes(),
+    );
+    let (mig_same, _) = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
+    assert!(mig_same.contains(&"local-web.token".to_string()));
+    assert!(mig_same.contains(&"agenthub.db".to_string()));
+    let copied_tok = fs::read_to_string(osmat_dir.join("local-web.token")).unwrap();
+    assert_eq!(copied_tok, "same-dev-tok\n");
+    assert!(!copied_tok.starts_with('\u{feff}'));
+    assert!(osmat_dir.join("agenthub.db").is_file());
+    assert!(osmat_dir.join("agenthub.db-wal").is_file());
+    assert!(osmat_dir.join("agenthub.db-shm").is_file());
 }

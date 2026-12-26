@@ -210,6 +210,8 @@ export async function parseGeminiGenerateContentSse(
   let explicitStop = false;
   let latestCandidatesTokens: number | undefined;
   let latestThoughtsTokens: number | undefined;
+  let sawPromptTokenCount = false;
+  let sawCachedContentTokenCount = false;
 
   await consumeSseStream(
     stream,
@@ -325,6 +327,7 @@ export async function parseGeminiGenerateContentSse(
       if (usage) {
         let hasNumericUsage = false;
         if (typeof usage.promptTokenCount === 'number') {
+          sawPromptTokenCount = true;
           outcome.usage.inputTokens = usage.promptTokenCount;
           outcome.usage.totalInputTokens = usage.promptTokenCount;
           hasNumericUsage = true;
@@ -341,10 +344,11 @@ export async function parseGeminiGenerateContentSse(
           outcome.usage.outputTokens = (latestCandidatesTokens ?? 0) + (latestThoughtsTokens ?? 0);
         }
         if (typeof usage.cachedContentTokenCount === 'number') {
+          sawCachedContentTokenCount = true;
           outcome.usage.cacheReadTokens = usage.cachedContentTokenCount;
-          outcome.usage.cacheInputTokens = outcome.usage.inputTokens;
           hasNumericUsage = true;
-        } else if (outcome.usage.cacheInputTokens !== undefined) {
+        }
+        if (sawCachedContentTokenCount && sawPromptTokenCount) {
           outcome.usage.cacheInputTokens = outcome.usage.inputTokens;
         }
         if (hasNumericUsage) {
