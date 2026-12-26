@@ -167,7 +167,10 @@ fn sanitize_header_token(raw: Option<&str>) -> Option<String> {
 
 pub(crate) fn parse_loopback_hub_endpoint(raw: &str) -> Option<(SocketAddr, String)> {
     let trimmed = raw.trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("http://") {
+    if !trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
         return None;
     }
     let authority = trimmed[7..].trim_end_matches('/');
@@ -413,4 +416,34 @@ pub fn file_modified_epoch_ms(path: &Path) -> Option<u64> {
     let mtime = meta.modified().ok()?;
     let dur = mtime.duration_since(UNIX_EPOCH).ok()?;
     Some(dur.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_loopback_hub_endpoint_handles_multibyte_utf8_and_strict_loopback() {
+        assert_eq!(parse_loopback_hub_endpoint("中文中"), None);
+        assert_eq!(parse_loopback_hub_endpoint("ab中文中"), None);
+        assert_eq!(parse_loopback_hub_endpoint("😀😀"), None);
+        assert_eq!(parse_loopback_hub_endpoint("http://中文:4390"), None);
+        assert_eq!(parse_loopback_hub_endpoint("http://0.0.0.0:4390"), None);
+        assert_eq!(parse_loopback_hub_endpoint("http://[::]:4390"), None);
+        assert_eq!(parse_loopback_hub_endpoint("http://::1:4390"), None);
+        assert_eq!(
+            parse_loopback_hub_endpoint("HTTP://[::1]:4390/"),
+            Some((
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 4390)),
+                "[::1]:4390".to_string(),
+            ))
+        );
+        assert_eq!(
+            parse_loopback_hub_endpoint("http://127.0.0.1:4390"),
+            Some((
+                SocketAddr::from(([127, 0, 0, 1], 4390)),
+                "127.0.0.1:4390".to_string(),
+            ))
+        );
+    }
 }
