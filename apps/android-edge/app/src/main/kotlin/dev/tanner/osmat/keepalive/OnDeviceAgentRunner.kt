@@ -251,31 +251,54 @@ class OnDeviceAgentRunner(
         fun buildPrompt() = OnDeviceAgentHelpers.buildSystemPrompt(configStore, storedCfg.startInstruction, resolvedMode, params.permissionPolicy)
         var systemPrompt = buildPrompt()
         var checkpointNumber = 0
-        fun checkpoint(trigger: String, note: String, keep: Int, foldOnly: Boolean = false): OnDeviceAgentHelpers.CompactionOutcome {
+        fun stageCheckpoint(note: String, keep: Int, foldOnly: Boolean = false): OnDeviceCompactionSupport.StagedCompaction {
             sanitizeLiveConversation()
             val accountScope = activeAgentHubAccount()
             val snapshot = sessionContext(
                 configStore.getSession(params.sessionId)?.messages.orEmpty() + pendingPersist,
                 activeAccount = accountScope,
             )
-            val result = OnDeviceAgentHelpers.compactConversation(systemPrompt, conversation, keep, !foldOnly,
-                focus = note, onlyIfSmaller = trigger == "threshold" || trigger == "overflow-recovery",
-                protocol = resolvedProtocol, context = snapshot, activeAgentHubAccount = accountScope)
-            if (result.compacted) {
-                pendingPersist.add(SecureConfigStore.StoredSessionMessage(
-                    role = "compaction", content = result.summary, entryId = "${params.runId}_cp${++checkpointNumber}",
-                    keepRecentTurns = keep, foldOnly = foldOnly, checkpointContext = snapshot,
-                    retainedTokens = (result.tokensAfter - systemPrompt.length / 4).coerceAtLeast(0),
-                ))
-                systemPrompt = buildPrompt()
-                OnDeviceAgentEventSupport.emitCompaction(emit, params.runId, params.sessionId, trigger, result)
-            }
-            return result
+            return OnDeviceCompactionSupport.stageCompaction(
+                systemPrompt = systemPrompt,
+                messages = conversation,
+                preserveRecentTurns = keep,
+                aggressive = !foldOnly,
+                focus = note,
+                protocol = resolvedProtocol,
+                context = snapshot,
+                activeAgentHubAccount = accountScope,
+            )
+        }
+        fun commitCheckpoint(
+            trigger: String,
+            staged: OnDeviceCompactionSupport.StagedCompaction,
+        ): OnDeviceAgentHelpers.CompactionOutcome? {
+            val committed = OnDeviceCompactionSupport.commitStagedCompaction(
+                staged = staged,
+                conversation = conversation,
+                pendingPersist = pendingPersist,
+                entryId = "${params.runId}_cp${checkpointNumber + 1}",
+                systemPrompt = systemPrompt,
+                isCancelled = isWireCancelled,
+            ) ?: return null
+            checkpointNumber += 1
+            systemPrompt = buildPrompt()
+            OnDeviceAgentEventSupport.emitCompaction(emit, params.runId, params.sessionId, trigger, committed)
+            return committed
+        }
+        fun checkpoint(trigger: String, note: String, keep: Int, foldOnly: Boolean = false): OnDeviceAgentHelpers.CompactionOutcome {
+            val staged = stageCheckpoint(note, keep, foldOnly)
+            return commitCheckpoint(trigger, staged) ?: staged.toOutcome(compacted = false)
         }
         if (compactFocus != null) {
-            val comp = checkpoint("manual", compactFocus.ifEmpty { "Manual checkpoint" }, params.keepRecentTurns + 1)
+            val staged = stageCheckpoint(compactFocus.ifEmpty { "Manual checkpoint" }, params.keepRecentTurns + 1)
+            val committed = commitCheckpoint("manual", staged)
             val focusNote = if (compactFocus.isNotEmpty()) "（聚焦：$compactFocus）" else ""
-            val reply = "已保存上下文检查点$focusNote，估算用量 ${comp.tokensBefore} → ${comp.tokensAfter} Token。"
+            val reply = if (committed != null) {
+                "已保存上下文检查点$focusNote，估算用量 ${committed.tokensBefore} → ${committed.tokensAfter} Token。"
+            } else {
+                "已跳过上下文压缩$focusNote，估算用量未降低（${staged.tokensBefore} → ${staged.tokensAfter} Token），保留现有历史不变。"
+            }
             pendingPersist.add(SecureConfigStore.StoredSessionMessage(
                 role = "assistant", content = reply, timestampMs = System.currentTimeMillis(), entryId = "${params.runId}_assistant",
             ))
@@ -370,10 +393,12 @@ class OnDeviceAgentRunner(
                         lastCheckSize = estimateTokens()
                     }
                 }
-                fun invokeTurn(): PhoneDirectWireClient.AgentWireOutcome = wireClient.streamAgentTurn(
+                fun invokeTurn(
+                    overrideMessages: List<PhoneDirectWireClient.AgentMessage>? = null,
+                ): PhoneDirectWireClient.AgentWireOutcome = wireClient.streamAgentTurn(
                     request = PhoneDirectWireClient.AgentWireRequest(
                         baseUrl = resolvedBaseUrl, apiKey = resolvedApiKey, modelId = resolvedModel,
-                        systemPrompt = systemPrompt, messages = sanitizeLiveConversation(), tools = contextTools.active.toList(),
+                        systemPrompt = systemPrompt, messages = overrideMessages ?: sanitizeLiveConversation(), tools = contextTools.active.toList(),
                         protocol = resolvedProtocol, sessionId = params.sessionId, extraHeaders = mpExtraHeaders,
                         reasoningEffort = params.effort, thinkingBudgetTokens = thinkingBudget,
                         isCancelled = isWireCancelled, onAbortableConnection = runControl?.onAbortableConnection,
@@ -389,8 +414,14 @@ class OnDeviceAgentRunner(
                 var turnOutcome = invokeTurn()
                 checkCancelled()
                 if (!turnOutcome.ok && OnDeviceAgentHelpers.isContextOverflowError(turnOutcome.statusCode, turnOutcome.errorMessage)) {
-                    if (checkpoint("overflow-recovery", "Context limit", 1).compacted) turnOutcome = invokeTurn()
-                    checkCancelled()
+                    val staged = stageCheckpoint("Context limit", 1)
+                    if (OnDeviceCompactionSupport.canCommitStagedCompaction(staged, isWireCancelled)) {
+                        turnOutcome = invokeTurn(staged.projected)
+                        checkCancelled()
+                        if (turnOutcome.ok && !isWireCancelled()) {
+                            commitCheckpoint("overflow-recovery", staged)
+                        }
+                    }
                 }
 
                 totalInputTokens = addOpt(totalInputTokens, turnOutcome.usage.inputTokens)
