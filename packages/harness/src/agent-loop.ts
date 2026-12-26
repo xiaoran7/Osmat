@@ -27,13 +27,13 @@ import {
   type WireToolCall,
   type WireUserMessage,
 } from '@osmat/protocol';
+import { resolvePermissionPolicy } from './agent-loop-approval.js';
 import {
   ABORTED_LOOP_MESSAGE,
   buildEarlyAbortedLoopResult,
   mergeLoopHostHandlers,
   rehydratePriorReadState,
   resolveEffectiveLeafId,
-  resolvePermissionPolicy,
   seedPriorMessages,
 } from './agent-loop-helpers.js';
 import {
@@ -641,7 +641,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       const gateOutcome = await gateAndActivateToolCall({
         call, toolSchemaMap, deferredToolPool, activeTools, nextSections,
         hasCatchAllExtraExecutor, readonlySubagent, options, permissionPolicy,
-        sessionAllowedTools, signal, appendEntry, emitToolExchange,
+        sessionAllowedTools, extraToolAliases, signal, appendEntry, emitToolExchange,
         emitToolEnd: (c, st, isErr, msg, recoverable) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs, recoverable),
       });
       if (signal?.aborted || gateOutcome === 'aborted') break;
