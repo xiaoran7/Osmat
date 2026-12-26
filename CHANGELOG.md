@@ -7,6 +7,9 @@
 ## [Unreleased]
 
 - 为 Windows 桌面端 Rust 工作区（`apps/desktop-win`）补齐全量 `rustfmt` 与 `clippy` 门禁：在 `.github/workflows/ci.yml` 的 `test-desktop-rust` 安装原生 `rustfmt`/`clippy` 组件并接入 `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets -- -D warnings`；在 `apps/desktop-win/package.json` 新增 `fmt:rust`、`fmt:rust:check`、`lint:rust` 脚本，更新 `.githooks/pre-commit` 对暂存区 `apps/desktop-win/**/*.rs` 执行 `rustfmt --edition 2021 --check` 并同步更新 `AGENTS.md`；完成工作区全量基线格式化，将接近或超过 800 行的 `actuation.rs`、`runner_runtime.rs`、`tests.rs`、`lib.rs` 与 `window_lifecycle.rs` 分别拆出高内聚子模块（`actuation_keys.rs`、`runner_watchdog.rs`、`tests_http_probe.rs`、`host_commands.rs`、`window_lifecycle_tests.rs`），将测试夹具中的个人用户路径替换为 `C:\Users\example` 中性占位，并清零三 crate 全部 `clippy` 告警（不触碰 `vendor/agenthub`）。
+
+## [2.11.2] - 2026-12-26
+
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
 - 发版前复审修复工作站尚未完整同步时欢迎页错误提示未绑定或全部离线的问题。
 - 修复 Web 端浏览器直连模型探测、连接测试错误分类与 32 配置上限校验：抽离 `apps/web/src/state/productModelProbe.ts`（保持 `productApiClient.ts` 低于 800 行门禁），在共用的 `buildDirectModelProbeHeaders` 中复用 `@osmat/plugins` 的 `isGeminiEndpointBase` 与 `isAnthropicEndpointBase`，分别为原生 Gemini 端点发送 `x-goog-api-key`（省略 `Authorization`、Anthropic 与 Magpie 请求头）、为原生 Anthropic 端点附加 `x-api-key` 与 `anthropic-version: 2023-06-01`（保持非原生主机及 `/openai` 兼容路径跨域安全），并在 `probeDirectModelsIfConfigured` 中复用 `normalizeRawMagpieModel` 同时解析 `models[]`（含 Gemini `models/` 名称规范化与令牌/思考元数据）与 `data[]` 列表；在 `modelConnectionTest.ts` 与 `extractProbeErrorDetail` 中复用 `redactUrlSecretsInMessage` 脱敏 URL 凭据与查询参数密钥，并将 `401`/`403`/`404` 原始子串匹配替换为有界正则以避免 `:4010`/`:4030`/`:4040`/`:404` 本地端口错误被误判为鉴权失败或 HTTP 404；在 `modelProviderProfiles.ts` 导出 `MAX_MODEL_PROFILES = 32` 并在 `duplicateModelProfile`、`SettingsModelConfigSubView.tsx` 与 `ModelProviderProfileBar.tsx` 强制执行 32 配置上限（达上限时禁用新建与复制并给出双语提示，同时保留编辑与删除既有配置），补充回归单测（`product-model-probe.test.ts`、`model-connection-test.test.ts`、`model-profile-cap.test.ts`）。
