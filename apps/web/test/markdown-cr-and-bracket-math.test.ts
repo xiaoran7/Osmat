@@ -393,3 +393,17 @@ describe('CJK currency lookahead & inline double-dollar math', () => {
     expect(replay.blocks).toEqual(splitMarkdownBlocks(streamDoc));
   });
 });
+
+it('keeps open comments and math ahead of new fence or math openers during streaming', () => {
+  const comments = [
+    ['<!--', '$$x$$', 'inside comment', '-->', '', 'Visible'].join('\n'),
+    ['<!--', '```', 'hidden', '```', '-->', '', 'Visible'].join('\n'),
+  ];
+  for (const doc of comments) {
+    expect(splitMarkdownBlocks(doc)).toEqual(['Visible']);
+    expect(replayStreaming(doc, 1).blocks).toEqual(['Visible']);
+  }
+  const math = ['$$', '```', '| a | b |', '```', '## h'].join('\n');
+  expect(splitMarkdownBlocks(math)).toHaveLength(1);
+  expect(replayStreaming(math, 1).blocks).toEqual(splitMarkdownBlocks(math));
+});

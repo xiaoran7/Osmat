@@ -10,6 +10,7 @@ import {
   normalizeQuotaWindow,
   normalizeRequestRow,
   normalizeUsageSummary,
+  resolveUsageTotalTokens,
   parseMcpRpcResponse,
   resolveOptionalUsageTotalTokens,
   resolveUsageTotalTokens,
@@ -393,4 +394,12 @@ describe('@osmat/plugins Magpie pure payload normalizers', () => {
     expect(derivedFromWinCard.usedPct).toBe(35);
     expect(derivedFromWinCard.remainingPct).toBe(65);
   });
+});
+
+
+it('honors explicitly inclusive cache accounting even when cache writes are present', () => {
+  expect(resolveUsageTotalTokens({ separate_cache: false }, 100, 20, 40, 30)).toBe(120);
+  expect(resolveUsageTotalTokens({ separateCache: false }, 0, 20, 40, 30)).toBe(60);
+  expect(resolveUsageTotalTokens({ separate_cache: true }, 100, 20, 40, 30)).toBe(190);
+  expect(resolveUsageTotalTokens({ separate_cache: false, total_tokens: 123 }, 100, 20, 40, 30)).toBe(123);
 });
