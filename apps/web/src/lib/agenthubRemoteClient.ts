@@ -23,7 +23,7 @@ import {
   reviveContentStreams,
   type DirectSseBatchResult,
   type RemoteEventsBatchResponse,
-  type SnapshotBindingUpdate,
+  type SnapshotBindingUpdate as CoreSnapshotBindingUpdate,
   type StreamFrame,
 } from '@xiaoran7/agenthub-remote-core/transport';
 import {
@@ -63,6 +63,10 @@ import {
 import type { SharedComposer } from './composerPermissions';
 
 export * from './agenthubRemoteFold';
+export type SnapshotBindingUpdate = CoreSnapshotBindingUpdate & {
+  cursor?: number;
+};
+
 export {
   computeResumeStartCursor,
   extractReadyRunnerIds,
@@ -74,7 +78,6 @@ export {
   type GatewayState,
   type RemoteEventsBatchResponse,
   type RemoteGatewayStatus,
-  type SnapshotBindingUpdate,
   type StreamFrame,
 };
 
@@ -686,6 +689,20 @@ function extractFrameCursorNum(frame: StreamFrame): number {
   }
 }
 
+export function extractCursorBindingUpdates(frames?: readonly StreamFrame[]): SnapshotBindingUpdate[] {
+  if (!frames || frames.length === 0) return [];
+  const updates: SnapshotBindingUpdate[] = [];
+  for (const frame of frames) {
+    const extracted = extractSnapshotBindingUpdates([frame]);
+    if (extracted.length === 0) continue;
+    const cursor = extractFrameCursorNum(frame);
+    for (const upd of extracted) {
+      updates.push(cursor > 0 ? { ...upd, cursor } : upd);
+    }
+  }
+  return updates;
+}
+
 /**
  * Opens a resilient shared SSE stream via `@xiaoran7/agenthub-remote-core/transport` (`followContentStream`).
  */
@@ -731,7 +748,7 @@ export function subscribeRemoteStream(
           const cursor = extractFrameCursorNum(frame);
           return cursor === 0 || cursor > floorCursor;
         }) : frames;
-        const updates = extractSnapshotBindingUpdates(freshFrames);
+        const updates = extractCursorBindingUpdates(freshFrames);
         if (updates.length > 0) onBindingUpdates(updates);
       }
       for (const frame of frames) {

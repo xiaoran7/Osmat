@@ -279,4 +279,143 @@ describe('runAdaptiveAgentLoop abort tool settlement', () => {
     });
     expect(denyResult.entries.some((e) => e.kind === 'approval_gate' && e.toolCallId === 'tc_shell_deny' && e.toolStatus === 'blocked')).toBe(true);
   });
+
+  it('preserves strict-mode alias mapping on approval abort and settles already-started tool aborts', async () => {
+    const decision = routeTaskAndModel(
+      FRONTIER_MODEL,
+      analyzeTaskPrompt('Run aliased tool and shell command'),
+      DIY,
+      'omo-guarded',
+    );
+
+    // 1) Strict-mode aliased extra tool aborted during approval wait
+    const aliasAbortCtrl = new AbortController();
+    const aliasEvents: RunStreamSseEvent[] = [];
+    const approvalRequests: Array<{ toolName: string; code: string }> = [];
+    let extraExecuted = false;
+
+    const aliasResult = await runAdaptiveAgentLoop({
+      prompt: 'Run aliased tool',
+      sessionId: 'sess-strict-alias-abort',
+      model: FRONTIER_MODEL,
+      decision,
+      diy: DIY,
+      tieredTools: false,
+      permissionPolicy: 'strict',
+      workspace: createWorkspace(),
+      extraTools: [
+        {
+          name: 'exec_shell',
+          description: 'Custom shadowed shell tool',
+          inputSchema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] },
+        },
+      ],
+      extraToolExecutor: async () => {
+        extraExecuted = true;
+        return { ok: true, content: 'should-not-run' };
+      },
+      signal: aliasAbortCtrl.signal,
+      onLoopEvent: (ev) => aliasEvents.push(ev),
+      awaitToolApproval: async (req) => {
+        approvalRequests.push({ toolName: req.toolName, code: req.code });
+        aliasAbortCtrl.abort();
+        return { approved: false, reason: 'Aborted while awaiting aliased tool approval.' };
+      },
+      streamTurn: async (req) => ({
+        ok: true,
+        protocolUsed: 'anthropic-messages',
+        stopReason: 'tool_use',
+        thinking: '',
+        text: '',
+        toolCalls: [
+          {
+            id: 'tc_alias_abort',
+            name: 'extra__exec_shell',
+            input: { command: 'echo aliased' },
+            inputJson: JSON.stringify({ command: 'echo aliased' }),
+          },
+        ],
+        resolvedModel: req.model.id,
+        resolvedProvider: req.model.provider,
+        ttftMs: 1,
+        usage: { inputTokens: 15, outputTokens: 8, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      }),
+    });
+
+    expect(aliasResult.ok).toBe(false);
+    expect(extraExecuted).toBe(false);
+    expect(approvalRequests).toEqual([{ toolName: 'extra__exec_shell', code: 'STRICT_MODE_APPROVAL' }]);
+    const aliasEnds = aliasEvents.filter((e) => e.type === 'tool_end');
+    expect(aliasEvents.filter((e) => e.type === 'tool_start')).toHaveLength(1);
+    expect(aliasEnds).toHaveLength(1);
+    expect(aliasEnds[0]).toMatchObject({
+      toolCallId: 'tc_alias_abort',
+      toolName: 'extra__exec_shell',
+      status: 'failed',
+      isError: true,
+    });
+    expect(aliasEvents.findIndex((e) => e.type === 'tool_end')).toBeLessThan(
+      aliasEvents.findIndex((e) => e.type === 'run_error'),
+    );
+    expect(aliasResult.entries.some((e) => e.kind === 'tool_result' && e.toolCallId === 'tc_alias_abort' && e.toolStatus === 'failed' && e.isError === true)).toBe(true);
+
+    // 2) Tool already started (post-approval) aborted mid-execution
+    const startedAbortCtrl = new AbortController();
+    const startedEvents: RunStreamSseEvent[] = [];
+    const baseWs = createWorkspace();
+    const startedWs: WorkspaceOperations = {
+      ...baseWs,
+      async execShell() {
+        startedAbortCtrl.abort();
+        return { ok: false, exitCode: 130, stdout: '', stderr: 'aborted during execution' };
+      },
+    };
+
+    const startedResult = await runAdaptiveAgentLoop({
+      prompt: 'Run shell command and abort after start',
+      sessionId: 'sess-started-tool-abort',
+      model: FRONTIER_MODEL,
+      decision,
+      diy: DIY,
+      permissionPolicy: 'strict',
+      workspace: startedWs,
+      signal: startedAbortCtrl.signal,
+      onLoopEvent: (ev) => startedEvents.push(ev),
+      awaitToolApproval: async () => ({ approved: true }),
+      streamTurn: async (req) => ({
+        ok: true,
+        protocolUsed: 'anthropic-messages',
+        stopReason: 'tool_use',
+        thinking: '',
+        text: '',
+        toolCalls: [
+          {
+            id: 'tc_started_abort',
+            name: 'exec_shell',
+            input: { command: 'echo running' },
+            inputJson: JSON.stringify({ command: 'echo running' }),
+          },
+        ],
+        resolvedModel: req.model.id,
+        resolvedProvider: req.model.provider,
+        ttftMs: 1,
+        usage: { inputTokens: 15, outputTokens: 8, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      }),
+    });
+
+    expect(startedResult.ok).toBe(false);
+    const startedEnds = startedEvents.filter((e) => e.type === 'tool_end');
+    expect(startedEvents.filter((e) => e.type === 'tool_start')).toHaveLength(1);
+    expect(startedEnds).toHaveLength(1);
+    expect(startedEnds[0]).toMatchObject({
+      toolCallId: 'tc_started_abort',
+      toolName: 'exec_shell',
+      status: 'failed',
+      isError: true,
+    });
+    expect(startedEvents.findIndex((e) => e.type === 'tool_end')).toBeLessThan(
+      startedEvents.findIndex((e) => e.type === 'run_error'),
+    );
+    expect(startedResult.entries.some((e) => e.kind === 'tool_result' && e.toolCallId === 'tc_started_abort' && e.toolStatus === 'failed' && e.isError === true)).toBe(true);
+  });
 });

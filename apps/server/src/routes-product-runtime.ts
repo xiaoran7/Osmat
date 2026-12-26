@@ -18,7 +18,7 @@ import {
   analyzeTaskPrompt, formatShanghaiDate, initializeLoopToolSurface,
   parseManualCompactSlashCommand, routeTaskAndModel, runAdaptiveAgentLoop,
 } from '@osmat/harness';
-import { MagpieCloudClient, getBuiltinModelCatalog } from '@osmat/plugins';
+import { MagpieCloudClient } from '@osmat/plugins';
 import { listConnectedAdbDevicesFast } from './android-apk-inspector.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
 import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
@@ -648,7 +648,7 @@ export async function handleProductRuntimeRoute(
       let availableModels: ModelDescriptor[] | undefined;
       if (!manual && decision.resolvedMode === 'omo-dag') {
         const discovered = await waitSetup(discoverMagpieModelsReadOnly(store, configuredBase, apiKey, options.fetchImpl, { extraHeaders: magpieExtraHeaders }).catch(() => null));
-        availableModels = discovered && discovered.models.length > 0 ? discovered.models : getBuiltinModelCatalog(effectiveDiy.tierOverrides);
+        availableModels = discovered && discovered.models.length > 0 ? discovered.models : [model];
       }
       if (runSignal.aborted) {
         writeSse({ type: 'run_error', sessionId: session.sessionId, turn: 0, message: PRE_LOOP_ABORT_MESSAGE, aborted: true });
