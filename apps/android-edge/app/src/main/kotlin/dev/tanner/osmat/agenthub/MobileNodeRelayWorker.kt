@@ -34,13 +34,16 @@ internal class MobileNodeRelayWorker(
     private val json: Json,
     private val isRemoteControlAllowed: () -> Boolean,
     private val executeCommand: (action: String, params: JsonObject) -> JsonObject,
+    private val powerPolicy: MobileNodeRelayPowerPolicy = MobileNodeRelayPowerPolicy(),
 ) : AutoCloseable {
 
     private val relayRunning = AtomicBoolean(false)
     private val authPaused = AtomicBoolean(false)
     private val networkAvailable = AtomicBoolean(true)
+    private val screenInteractive = AtomicBoolean(true)
     private val resetGeneration = AtomicLong(0L)
     private val networkGeneration = AtomicLong(0L)
+    private val screenGeneration = AtomicLong(0L)
     private val seenCommandIds = LinkedHashSet<String>()
     private val wakeLock = ReentrantLock()
     private val wakeCondition = wakeLock.newCondition()
@@ -116,6 +119,16 @@ internal class MobileNodeRelayWorker(
         }
     }
 
+    fun setScreenInteractive(interactive: Boolean) {
+        val prev = screenInteractive.getAndSet(interactive)
+        if (prev == interactive) return
+        screenGeneration.incrementAndGet()
+        if (powerPolicy.shouldPauseRelay(interactive)) {
+            runCatching { activeRelayAbortHook?.invoke() }
+        }
+        signalWake()
+    }
+
     override fun close() {
         stop()
     }
@@ -130,10 +143,11 @@ internal class MobileNodeRelayWorker(
     }
 
     private fun runMobileNodeLoop() {
-        var errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
+        var errorBackoffMs = powerPolicy.initialErrorBackoffMs
         var unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
         var lastHeartbeatAtMs = 0L
         var seenGeneration = resetGeneration.get()
+        var seenScreenGeneration = screenGeneration.get()
         val deviceName = "${Build.MANUFACTURER ?: "Android"} ${Build.MODEL ?: "Phone"}".trim()
         val encodedNode = encodeSegment(nodeId)
 
@@ -143,13 +157,22 @@ internal class MobileNodeRelayWorker(
                 Thread.interrupted()
                 seenGeneration = currentGen
                 lastHeartbeatAtMs = 0L
-                errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
+                errorBackoffMs = powerPolicy.initialErrorBackoffMs
                 unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
             }
+            val currentScreenGen = screenGeneration.get()
+            if (currentScreenGen != seenScreenGeneration) {
+                seenScreenGeneration = currentScreenGen
+                if (screenInteractive.get()) {
+                    lastHeartbeatAtMs = 0L
+                    errorBackoffMs = powerPolicy.initialErrorBackoffMs
+                }
+            }
             val seqBefore = currentWakeSeq()
-            if (!networkAvailable.get() || authPaused.get()) {
+            val isScreenInteractive = screenInteractive.get()
+            if (!networkAvailable.get() || authPaused.get() || powerPolicy.shouldPauseRelay(isScreenInteractive)) {
                 waitInterruptibly(0L, seqBefore)
-                errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
+                errorBackoffMs = powerPolicy.initialErrorBackoffMs
                 continue
             }
 
@@ -177,6 +200,7 @@ internal class MobileNodeRelayWorker(
                 }.toString()
                 val hbGen = resetGeneration.get()
                 val hbNetGen = networkGeneration.get()
+                val hbScreenGen = screenGeneration.get()
                 val hbRes = agentHubClient.proxyJson(
                     "POST",
                     "/v3/remote/mobile-nodes/heartbeat",
@@ -185,19 +209,24 @@ internal class MobileNodeRelayWorker(
                         !relayRunning.get() ||
                             resetGeneration.get() != hbGen ||
                             networkGeneration.get() != hbNetGen ||
-                            !networkAvailable.get()
+                            !networkAvailable.get() ||
+                            screenGeneration.get() != hbScreenGen ||
+                            powerPolicy.shouldPauseRelay(screenInteractive.get())
                     },
                     onAbortableConnection = { activeRelayAbortHook = it },
                 )
                 if (resetGeneration.get() != hbGen) {
                     Thread.interrupted()
                     lastHeartbeatAtMs = 0L
-                    errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
+                    errorBackoffMs = powerPolicy.initialErrorBackoffMs
                     unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
                     continue
                 }
                 if (networkGeneration.get() != hbNetGen || !networkAvailable.get()) {
-                    errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
+                    errorBackoffMs = powerPolicy.initialErrorBackoffMs
+                    continue
+                }
+                if (screenGeneration.get() != hbScreenGen || powerPolicy.shouldPauseRelay(screenInteractive.get())) {
                     continue
                 }
                 if (hbRes.status == 401 || hbRes.status == 403) {
@@ -211,16 +240,17 @@ internal class MobileNodeRelayWorker(
                 }
                 if (!hbRes.ok) {
                     waitInterruptibly(computeFailureDelayMs(hbRes, errorBackoffMs), seqBefore)
-                    errorBackoffMs = (errorBackoffMs * 2).coerceAtMost(MAX_ERROR_BACKOFF_MS)
+                    errorBackoffMs = powerPolicy.nextErrorBackoffMs(errorBackoffMs, screenInteractive.get())
                     continue
                 }
                 lastHeartbeatAtMs = System.currentTimeMillis()
-                errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
+                errorBackoffMs = powerPolicy.initialErrorBackoffMs
                 unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
             }
 
             val pollGen = resetGeneration.get()
             val pollNetGen = networkGeneration.get()
+            val pollScreenGen = screenGeneration.get()
             val pollStart = System.currentTimeMillis()
             val pollRes = agentHubClient.proxyJson(
                 method = "GET",
@@ -231,19 +261,24 @@ internal class MobileNodeRelayWorker(
                     !relayRunning.get() ||
                         resetGeneration.get() != pollGen ||
                         networkGeneration.get() != pollNetGen ||
-                        !networkAvailable.get()
+                        !networkAvailable.get() ||
+                        screenGeneration.get() != pollScreenGen ||
+                        powerPolicy.shouldPauseRelay(screenInteractive.get())
                 },
                 onAbortableConnection = { activeRelayAbortHook = it },
             )
             if (resetGeneration.get() != pollGen) {
                 Thread.interrupted()
                 lastHeartbeatAtMs = 0L
-                errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
+                errorBackoffMs = powerPolicy.initialErrorBackoffMs
                 unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
                 continue
             }
             if (networkGeneration.get() != pollNetGen || !networkAvailable.get()) {
-                errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
+                errorBackoffMs = powerPolicy.initialErrorBackoffMs
+                continue
+            }
+            if (!pollRes.ok && (screenGeneration.get() != pollScreenGen || powerPolicy.shouldPauseRelay(screenInteractive.get()))) {
                 continue
             }
             if (pollRes.status == 401 || pollRes.status == 403) {
@@ -257,13 +292,16 @@ internal class MobileNodeRelayWorker(
             }
             if (!pollRes.ok) {
                 waitInterruptibly(computeFailureDelayMs(pollRes, errorBackoffMs), seqBefore)
-                errorBackoffMs = (errorBackoffMs * 2).coerceAtMost(MAX_ERROR_BACKOFF_MS)
+                errorBackoffMs = powerPolicy.nextErrorBackoffMs(errorBackoffMs, screenInteractive.get())
                 continue
             }
 
-            errorBackoffMs = INITIAL_ERROR_BACKOFF_MS
+            errorBackoffMs = powerPolicy.initialErrorBackoffMs
             unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
             val dispatched = handlePollBody(pollRes.bodyJson, encodedNode, inline = false, expectedGeneration = pollGen)
+            if (screenGeneration.get() != pollScreenGen || powerPolicy.shouldPauseRelay(screenInteractive.get())) {
+                continue
+            }
             if (!dispatched) {
                 val elapsed = System.currentTimeMillis() - pollStart
                 if (elapsed < FAST_POLL_FLOOR_MS) {
@@ -392,8 +430,6 @@ internal class MobileNodeRelayWorker(
         private const val LONG_POLL_WAIT_MS = 25_000
         private const val LONG_POLL_READ_TIMEOUT_MS = 35_000
         private const val IDLE_DISABLED_WAIT_MS = 15_000L
-        private const val INITIAL_ERROR_BACKOFF_MS = 4_000L
-        private const val MAX_ERROR_BACKOFF_MS = 30_000L
         private const val INITIAL_UNSUPPORTED_BACKOFF_MS = 30_000L
         private const val MAX_UNSUPPORTED_BACKOFF_MS = 300_000L
         private const val FAST_POLL_FLOOR_MS = 1_000L
