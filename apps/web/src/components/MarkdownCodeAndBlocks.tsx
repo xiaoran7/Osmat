@@ -25,6 +25,10 @@ import {
 } from './MarkdownExtras';
 import { NestedMarkdownBody } from './NestedMarkdownBody';
 import {
+  getCodePreviewKind,
+  MarkdownCodePreview,
+} from './MarkdownCodePreview';
+import {
   extractDisplayMathBody,
   MathFormula,
 } from './MarkdownMath';
@@ -382,12 +386,19 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
 
   const cleanLang = lang.trim().toLowerCase().split(/\s+/)[0] ?? '';
   const displayLang = EXTENDED_LANG_LABELS[cleanLang] ?? (cleanLang || (locale === 'en' ? 'Text' : '文本'));
+  const previewKind = getCodePreviewKind(cleanLang);
+  const canPreview = previewKind !== null && !isStreaming;
+  const [previewMode, setPreviewMode] = useState(true);
   const isDiff = cleanLang === 'diff' || cleanLang === 'patch';
   const annotatedDiffLines = useMemo(
     () => (isDiff ? annotateUnifiedLines(code.split('\n')).lines : null),
     [isDiff, code],
   );
   const hasFindHit = Boolean(findQuery && hasChatFindMatch(code, findQuery));
+  useEffect(() => {
+    if (hasFindHit) setPreviewMode(false);
+  }, [hasFindHit]);
+  const showPreview = canPreview && previewMode;
   const highlightedNodes = useMemo(
     () => (!isStreaming && !isDiff && !hasFindHit ? getCachedHighlightedTokens(code, cleanLang) : null),
     [isStreaming, isDiff, hasFindHit, code, cleanLang],
@@ -403,6 +414,39 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
       ? `${lineCount} line${lineCount === 1 ? '' : 's'}${isStreaming ? ' · streaming…' : ''}`
       : `${lineCount} 行${isStreaming ? ' · 生成中…' : ''}`;
 
+  const codeRegion = (
+    <ScrollableCodeRegion
+      className={wrapped ? 'is-wrapped' : undefined}
+      aria-label={isDiff
+        ? (locale === 'en' ? 'Diff block' : '差异代码块')
+        : (locale === 'en' ? `${displayLang} code block` : `${displayLang} 代码块`)}
+    >
+      <code>
+        {annotatedDiffLines
+          ? annotatedDiffLines.map((ln, idx) => {
+              const kindCls =
+                ln.kind === 'add'
+                  ? ' add'
+                  : ln.kind === 'del'
+                    ? ' del'
+                    : ln.kind === 'hunk'
+                      ? ' hunk'
+                      : '';
+              return (
+                <span
+                  key={idx}
+                  className={`md-diff-line${kindCls}`}
+                >
+                  {highlightFind(ln.text, findQuery, `dl-${idx}`)}
+                  {idx < annotatedDiffLines.length - 1 ? '\n' : null}
+                </span>
+              );
+            })
+          : (highlightedNodes ?? highlightFind(code, findQuery, 'code'))}
+      </code>
+    </ScrollableCodeRegion>
+  );
+
   return (
     <div className={`md-code-card${wrapped ? ' is-wrapped' : ''}${expandedLong ? ' is-expanded' : ''}`}>
       <div className="md-code-head">
@@ -411,6 +455,16 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
           <span className="md-code-lines tabular">{linesLabel}</span>
         </span>
         <span className="md-code-actions">
+          {canPreview ? (
+            <button
+              type="button"
+              className={`remote-card-mini-copy${showPreview ? ' is-active' : ''}`}
+              aria-pressed={showPreview}
+              onClick={() => setPreviewMode((prev) => !prev)}
+            >
+              <span>{showPreview ? t.codeBtn : t.previewBtn}</span>
+            </button>
+          ) : null}
           {isLongCode ? (
             <button
               type="button"
@@ -444,36 +498,9 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
           </button>
         </span>
       </div>
-      <ScrollableCodeRegion
-        className={wrapped ? 'is-wrapped' : undefined}
-        aria-label={isDiff
-          ? (locale === 'en' ? 'Diff block' : '差异代码块')
-          : (locale === 'en' ? `${displayLang} code block` : `${displayLang} 代码块`)}
-      >
-        <code>
-          {annotatedDiffLines
-            ? annotatedDiffLines.map((ln, idx) => {
-                const kindCls =
-                  ln.kind === 'add'
-                    ? ' add'
-                    : ln.kind === 'del'
-                      ? ' del'
-                      : ln.kind === 'hunk'
-                        ? ' hunk'
-                        : '';
-                return (
-                  <span
-                    key={idx}
-                    className={`md-diff-line${kindCls}`}
-                  >
-                    {highlightFind(ln.text, findQuery, `dl-${idx}`)}
-                    {idx < annotatedDiffLines.length - 1 ? '\n' : null}
-                  </span>
-                );
-              })
-            : (highlightedNodes ?? highlightFind(code, findQuery, 'code'))}
-        </code>
-      </ScrollableCodeRegion>
+      {showPreview && previewKind ? (
+        <MarkdownCodePreview kind={previewKind} code={code} fallbackCode={codeRegion} />
+      ) : codeRegion}
     </div>
   );
 });

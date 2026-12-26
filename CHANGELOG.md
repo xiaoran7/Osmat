@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 为本地 Osmat 对话与远端 AgentHub 共享的 `FencedCodeBlock`（`MarkdownView`）新增 `mermaid`、`svg`、`html`/`htm` 代码块惰性行内 `预览`/`代码` 切换（`apps/web/src/components/MarkdownCodePreview.tsx`、`apps/web/src/components/MarkdownCodeAndBlocks.tsx`、`apps/web/vite.config.ts`）：流式输出期间保持原始源码，闭合后提供双语切换并保留 `展开`/`收起`/`自动换行`/`复制`（始终复制源码）；`mermaid` 通过动态 `import('mermaid')` 拆分为独立 `vendor-mermaid` 异步分包（`securityLevel: 'strict'` 并跟随 `data-theme` 浅/深色主题同步）；`svg` 经严格 DOM 白名单清洗（剥离 `script`/`foreignObject`/`iframe`/`style`/`on*` 及非锚点 `href`/`url()`）；`html`/`htm` 仅在 `sandbox="allow-scripts"` 的受限 `iframe` 中渲染（禁授 `allow-same-origin`/`allow-top-navigation`/`allow-popups`），解析、清洗或分包失败时回退源码并展示简短本地化提示，补充回归测试 `apps/web/test/markdown-code-preview.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
