@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复本机托管 `osmat-runner` 进程在正常退出或被信号（`SIGKILL`/`SIGTERM`）终止后状态缓存未及时失效、丢失信号退出诊断，以及在途 `getStatus()` 探测与并发 `stop()`/`reapManagedChild()` 竞态污染 `cachedStatus` 与 `lastError` 的问题（`apps/server/src/agenthub-runner-sidecar.ts`、`apps/server/src/runner-status-probe.ts`）：新增单调 `statusEpoch` 围栏与按代次隔离的 `statusInFlight` 去重，在全部生命周期切换路径通过 `invalidateStatusCache()` 递增代次，仅在 `this.statusEpoch === probeEpoch` 时提交探测结果；`child.once('exit', (code, signal) => ...)` 与 `isManagedAlive()`/`reapManagedChild()` 补齐 `signal`/`signalCode` 感知与无条件缓存失效，抽离纯辅助函数 `formatManagedRunnerExitError` 与 `buildDesktopRunnerStatus`，并新增回归测试 `apps/server/test/runner-sidecar-lifecycle.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

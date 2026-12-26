@@ -10,6 +10,7 @@
  */
 import { createHash, createPrivateKey, createPublicKey, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, renameSync } from 'node:fs';
+import { basename, join } from 'node:path';
 
 export type DesktopRunnerState = 'external_running' | 'managed_running' | 'stopped' | 'binary_missing';
 
@@ -103,6 +104,30 @@ export function formatRunnerPortConflictMessage(port: number): string {
 
 export const MANAGED_RUNNER_UNRESPONSIVE_ERROR = 'osmat-runner 进程存活但本地 HTTP 状态接口无响应';
 
+export interface DesktopRunnerPublicMeta {
+  deviceId: string | null;
+  deviceName: string | null;
+  boundGateway: string | null;
+  configDir: string;
+  configSource: 'osmat-home' | 'agenthub-legacy' | 'none';
+  unifiedHomeActive: boolean;
+  legacyMigrationAvailable: boolean;
+}
+
+export function formatManagedRunnerExitError(
+  code: number | null,
+  signal: NodeJS.Signals | null,
+  stderrTail: string,
+): string | null {
+  if (signal === null && (code === null || code === 0)) {
+    return null;
+  }
+  const detail = stderrTail.trim();
+  if (detail) return detail;
+  if (signal !== null) return `osmat-runner terminated by signal ${signal}`;
+  return `osmat-runner exited with code ${code}`;
+}
+
 export interface ManagedRunnerStatusClassification {
   state: DesktopRunnerState;
   running: boolean;
@@ -110,6 +135,94 @@ export interface ManagedRunnerStatusClassification {
   portConflict: boolean;
   runnerStarting: boolean;
   lastError: string | null;
+}
+
+export function buildDesktopRunnerStatus(input: {
+  classified: ManagedRunnerStatusClassification;
+  binaryPath: string | null;
+  port: number;
+  meta: DesktopRunnerPublicMeta;
+  liveProbe: LocalStatusProbe;
+  pid: number | null;
+  lastError: string | null;
+}): DesktopRunnerStatus {
+  const { classified, binaryPath, port, meta, liveProbe, pid, lastError } = input;
+  return {
+    state: classified.state,
+    running: classified.running,
+    managedByOsmat: classified.managedByOsmat,
+    supervisedBy: resolveRunnerSupervisor(),
+    portOccupiedByOther: classified.portConflict,
+    binaryFound: Boolean(binaryPath),
+    binaryName: binaryPath ? basename(binaryPath) : null,
+    binaryPath,
+    port,
+    consoleUrl: `http://127.0.0.1:${port}`,
+    deviceId: meta.deviceId,
+    deviceName: meta.deviceName,
+    boundGateway: meta.boundGateway,
+    remoteConnected: liveProbe.remoteConnected,
+    remoteTransport: liveProbe.remoteTransport,
+    remoteEndpoint: liveProbe.remoteEndpoint,
+    hostGeneration: liveProbe.hostGeneration,
+    configDir: meta.configDir,
+    configSource: meta.configSource,
+    unifiedHomeActive: meta.unifiedHomeActive,
+    legacyMigrationAvailable: meta.legacyMigrationAvailable,
+    pid,
+    lastError,
+  };
+}
+
+export function classifyAndBuildDesktopRunnerStatus(input: {
+  managedAlive: boolean;
+  liveProbe: LocalStatusProbe;
+  binaryPath: string | null;
+  port: number;
+  meta: DesktopRunnerPublicMeta;
+  pid: number | null;
+  prevLastError: string | null;
+}): { classified: ManagedRunnerStatusClassification; status: DesktopRunnerStatus } {
+  const classified = classifyManagedRunnerStatus({
+    managedAlive: input.managedAlive,
+    liveProbe: input.liveProbe,
+    binaryFound: Boolean(input.binaryPath),
+    port: input.port,
+    prevLastError: input.prevLastError,
+  });
+  return {
+    classified,
+    status: buildDesktopRunnerStatus({
+      classified,
+      binaryPath: input.binaryPath,
+      port: input.port,
+      meta: input.meta,
+      liveProbe: input.liveProbe,
+      pid: input.pid,
+      lastError: classified.lastError,
+    }),
+  };
+}
+
+export function locateBinaryOnPath(binName: string): string | null {
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  const sep = process.platform === 'win32' ? ';' : ':';
+  for (const dir of pathEnv.split(sep)) {
+    const clean = dir.replace(/^"|"$/g, '').trim();
+    if (!clean) continue;
+    const candidate = join(clean, binName);
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+export function extractBoundGatewayFromBinding(binding: Record<string, unknown> | null): string | null {
+  if (!binding) return null;
+  for (const key of ['gateway', 'server', 'gateway_url', 'gatewayUrl']) {
+    const val = binding[key];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return null;
 }
 
 export function classifyManagedRunnerStatus(input: {

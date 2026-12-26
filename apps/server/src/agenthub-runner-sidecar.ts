@@ -35,17 +35,20 @@ import {
   buildRunnerBindKey,
   buildRunnerPortConflictResult,
   buildRunnerStartFailedResult,
-  classifyManagedRunnerStatus,
+  classifyAndBuildDesktopRunnerStatus,
+  extractBoundGatewayFromBinding,
+  formatManagedRunnerExitError,
   isRunnerSupervisedByHost,
   isValidRunnerIdentityFile,
   KeyedSerialQueue,
+  locateBinaryOnPath,
   probeLocalRunnerStatus,
   readPlainJsonFile,
   resolveHostSupervisedWaitMs,
-  resolveRunnerSupervisor,
   stripRunnerIdentityEnv,
   waitForHostSupervisedRunner,
   waitForStartingRunner,
+  type DesktopRunnerPublicMeta,
   type DesktopRunnerState,
   type DesktopRunnerStatus,
   type LocalStatusProbe,
@@ -66,28 +69,6 @@ export interface AgentHubRunnerSidecarOptions {
   fetchImpl?: typeof fetch;
 }
 
-interface PublicRunnerMeta {
-  deviceId: string | null;
-  deviceName: string | null;
-  boundGateway: string | null;
-  configDir: string;
-  configSource: 'osmat-home' | 'agenthub-legacy' | 'none';
-  unifiedHomeActive: boolean;
-  legacyMigrationAvailable: boolean;
-}
-
-function locateOnPath(binName: string): string | null {
-  const pathEnv = process.env.PATH || process.env.Path || '';
-  const sep = process.platform === 'win32' ? ';' : ':';
-  for (const dir of pathEnv.split(sep)) {
-    const clean = dir.replace(/^"|"$/g, '').trim();
-    if (!clean) continue;
-    const candidate = join(clean, binName);
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
-}
-
 export class AgentHubRunnerSidecarManager {
   private readonly explicitBinPath?: string;
   private readonly port: number;
@@ -104,7 +85,8 @@ export class AgentHubRunnerSidecarManager {
   private runnerStarting = false;
   private cachedBinPath: { at: number; value: string | null } | null = null;
   private cachedStatus: { at: number; value: DesktopRunnerStatus } | null = null;
-  private statusInFlight: Promise<DesktopRunnerStatus> | null = null;
+  private statusEpoch = 0;
+  private statusInFlight: { epoch: number; promise: Promise<DesktopRunnerStatus> } | null = null;
   private startInFlight: Promise<RunnerActionResult> | null = null;
   private readonly bindQueue = new KeyedSerialQueue<RunnerBindOutcome>();
   private shuttingDown = false;
@@ -168,7 +150,7 @@ export class AgentHubRunnerSidecarManager {
     for (const c of candidates) {
       if (existsSync(c)) { resolved = c; break; }
     }
-    if (!resolved) resolved = locateOnPath(osmatExe) ?? locateOnPath(legacyExe);
+    if (!resolved) resolved = locateBinaryOnPath(osmatExe) ?? locateBinaryOnPath(legacyExe);
     this.cachedBinPath = { at: now, value: resolved };
     return resolved;
   }
@@ -206,17 +188,8 @@ export class AgentHubRunnerSidecarManager {
     return out;
   }
 
-  private extractBoundGatewayFromBinding(binding: Record<string, unknown> | null): string | null {
-    if (!binding) return null;
-    for (const key of ['gateway', 'server', 'gateway_url', 'gatewayUrl']) {
-      const val = binding[key];
-      if (typeof val === 'string' && val.trim()) return val.trim();
-    }
-    return null;
-  }
-
   /** Reads strictly non-secret public fields comparing `~/.Osmat/runner/` and `~/.agenthub/` by mtime. */
-  private readPublicMetadata(): PublicRunnerMeta {
+  private readPublicMetadata(): DesktopRunnerPublicMeta {
     const tracked = ['identity.json', 'device.json', 'binding.json'];
     const osmatHasAny = tracked.some((f) => existsSync(join(this.osmatRunnerDir, f)));
     const legacyHasAny = tracked.some((f) => existsSync(join(this.agentHubHomeDir, f)));
@@ -231,7 +204,7 @@ export class AgentHubRunnerSidecarManager {
       if (!isLegacyRunnerFileCompatible(this.osmatRunnerDir, this.agentHubHomeDir, legacyValid.data)) return false;
       return !osmatValid || isFileStrictlyNewer(legacyPath, osmatPath);
     });
-    const configSource: PublicRunnerMeta['configSource'] = osmatHasAny
+    const configSource: DesktopRunnerPublicMeta['configSource'] = osmatHasAny
       ? 'osmat-home'
       : legacyHasAny
         ? 'agenthub-legacy'
@@ -252,7 +225,7 @@ export class AgentHubRunnerSidecarManager {
         : typeof device?.name === 'string' && device.name.trim()
           ? device.name.trim()
           : null;
-    const boundGateway = this.extractBoundGatewayFromBinding(binding);
+    const boundGateway = extractBoundGatewayFromBinding(binding);
     const unifiedHomeActive = Boolean(readValidRunnerJson(join(this.osmatRunnerDir, 'identity.json'), true));
     return {
       deviceId,
@@ -270,7 +243,7 @@ export class AgentHubRunnerSidecarManager {
   }
 
   public migrateLegacyConfig(): LegacyRunnerMigrationResult {
-    this.cachedStatus = null;
+    this.invalidateStatusCache();
     return migrateLegacyRunnerConfigToDir(this.osmatRunnerDir, this.agentHubHomeDir);
   }
 
@@ -278,7 +251,7 @@ export class AgentHubRunnerSidecarManager {
     const clean = gatewayUrl.trim();
     if (!clean) return;
     syncRunnerGatewayHintToDir(this.osmatRunnerDir, clean, authFingerprint);
-    this.cachedStatus = null;
+    this.invalidateStatusCache();
   }
 
   /** Checks strictly persisted binding.json + identity.json (by mtime; optional authFingerprint via gateway-sync.json). */
@@ -288,7 +261,7 @@ export class AgentHubRunnerSidecarManager {
     const identity = this.readFreshestRunnerJson('identity.json');
     const binding = this.readFreshestRunnerJson('binding.json');
     const deviceId = typeof identity?.device_id === 'string' && identity.device_id.trim() ? identity.device_id.trim() : null;
-    const boundGateway = this.extractBoundGatewayFromBinding(binding);
+    const boundGateway = extractBoundGatewayFromBinding(binding);
     const expectedFp = expectedAuthFingerprint?.trim() ?? '';
     const fpMatched = !expectedFp || (readRunnerGatewayHintFromDir(this.osmatRunnerDir)?.authFingerprint ?? '') === expectedFp;
     const matched = Boolean(
@@ -316,16 +289,22 @@ export class AgentHubRunnerSidecarManager {
   }
 
   private isManagedAlive(): boolean {
-    return Boolean(this.managedChild && this.managedChild.exitCode === null && !this.managedChild.killed);
+    return Boolean(
+      this.managedChild &&
+        this.managedChild.exitCode === null &&
+        this.managedChild.signalCode === null &&
+        !this.managedChild.killed,
+    );
   }
 
   public invalidateStatusCache(): void {
+    this.statusEpoch += 1;
     this.cachedStatus = null;
   }
 
   private setLastError(msg: string | null): void {
     this.lastError = msg;
-    this.cachedStatus = null;
+    this.invalidateStatusCache();
   }
 
   public async getStatus(forceRefresh = false): Promise<DesktopRunnerStatus> {
@@ -333,56 +312,50 @@ export class AgentHubRunnerSidecarManager {
     if (!forceRefresh && this.cachedStatus && now - this.cachedStatus.at < 3_000) {
       return { ...this.cachedStatus.value };
     }
-    if (!forceRefresh && this.statusInFlight) {
-      return { ...(await this.statusInFlight) };
+    if (!forceRefresh && this.statusInFlight && this.statusInFlight.epoch === this.statusEpoch) {
+      return { ...(await this.statusInFlight.promise) };
     }
+    if (forceRefresh) {
+      this.invalidateStatusCache();
+    }
+    const probeEpoch = this.statusEpoch;
     const run = (async (): Promise<DesktopRunnerStatus> => {
       const binaryPath = this.resolveBinaryPath();
       const meta = this.readPublicMetadata();
       const managedAlive = this.isManagedAlive();
+      const managedPid = managedAlive ? (this.managedChild?.pid ?? null) : null;
       const liveProbe = await this.probeLocalStatusDetailed();
-      const classified = classifyManagedRunnerStatus({
+      if (this.statusEpoch !== probeEpoch) {
+        if (this.cachedStatus) return { ...this.cachedStatus.value };
+        const currentAlive = this.isManagedAlive();
+        return classifyAndBuildDesktopRunnerStatus({
+          managedAlive: currentAlive,
+          liveProbe,
+          binaryPath,
+          port: this.port,
+          meta,
+          pid: currentAlive ? (this.managedChild?.pid ?? null) : null,
+          prevLastError: this.lastError,
+        }).status;
+      }
+      const { classified, status: result } = classifyAndBuildDesktopRunnerStatus({
         managedAlive,
         liveProbe,
-        binaryFound: Boolean(binaryPath),
+        binaryPath,
         port: this.port,
+        meta,
+        pid: managedPid,
         prevLastError: this.lastError,
       });
       this.runnerStarting = classified.runnerStarting;
       this.portOccupiedByOther = classified.portConflict;
       this.lastError = classified.lastError;
-
-      const result: DesktopRunnerStatus = {
-        state: classified.state,
-        running: classified.running,
-        managedByOsmat: classified.managedByOsmat,
-        supervisedBy: resolveRunnerSupervisor(),
-        portOccupiedByOther: classified.portConflict,
-        binaryFound: Boolean(binaryPath),
-        binaryName: binaryPath ? basename(binaryPath) : null,
-        binaryPath,
-        port: this.port,
-        consoleUrl: `http://127.0.0.1:${this.port}`,
-        deviceId: meta.deviceId,
-        deviceName: meta.deviceName,
-        boundGateway: meta.boundGateway,
-        remoteConnected: liveProbe.remoteConnected,
-        remoteTransport: liveProbe.remoteTransport,
-        remoteEndpoint: liveProbe.remoteEndpoint,
-        hostGeneration: liveProbe.hostGeneration,
-        configDir: meta.configDir,
-        configSource: meta.configSource,
-        unifiedHomeActive: meta.unifiedHomeActive,
-        legacyMigrationAvailable: meta.legacyMigrationAvailable,
-        pid: managedAlive ? (this.managedChild?.pid ?? null) : null,
-        lastError: this.lastError,
-      };
       this.cachedStatus = { at: Date.now(), value: result };
       return result;
     })().finally(() => {
-      if (this.statusInFlight === run) this.statusInFlight = null;
+      if (this.statusInFlight?.promise === run) this.statusInFlight = null;
     });
-    this.statusInFlight = run;
+    this.statusInFlight = { epoch: probeEpoch, promise: run };
     return { ...(await run) };
   }
 
@@ -391,13 +364,13 @@ export class AgentHubRunnerSidecarManager {
   }
 
   private async reapManagedChild(target: ChildProcess | null = this.managedChild): Promise<boolean> {
-    const hadTarget = Boolean(target && target.exitCode === null);
-    if (target && target.exitCode === null) {
+    const hadTarget = Boolean(target && target.exitCode === null && target.signalCode === null);
+    if (hadTarget && target) {
       this.intentionallyReaped.add(target);
       await killProcessTreeSafe(target.pid ?? null, target);
     }
     if (target && this.managedChild === target) this.managedChild = null;
-    this.cachedStatus = null;
+    this.invalidateStatusCache();
     return hadTarget;
   }
 
@@ -426,7 +399,7 @@ export class AgentHubRunnerSidecarManager {
   }
 
   private async doStart(workspaceDir: string | undefined, gen: number): Promise<RunnerActionResult> {
-    this.cachedStatus = null;
+    this.invalidateStatusCache();
     this.cachedBinPath = null;
     const current = await this.getStatus(true);
     if (this.isStartCancelled(gen)) return this.abortCancelledStart();
@@ -505,7 +478,7 @@ export class AgentHubRunnerSidecarManager {
     }
 
     const ws = workspaceDir?.trim() || this.defaultWorkspaceRoot;
-    this.lastError = null;
+    this.setLastError(null);
     let stderrTail = '';
     const spawnEnv: NodeJS.ProcessEnv = {
       ...cleanBaseEnv,
@@ -526,19 +499,24 @@ export class AgentHubRunnerSidecarManager {
       cwd: ws, env: spawnEnv, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'], detached: process.platform !== 'win32',
     });
     this.managedChild = child;
+    this.invalidateStatusCache();
 
     child.stderr?.on('data', (chunk: Buffer) => {
       if (stderrTail.length < 2048) stderrTail += chunk.toString('utf8');
     });
     child.once('error', (err) => {
+      if (this.managedChild === child) this.managedChild = null;
       this.setLastError(err.message);
-      if (this.managedChild === child) this.managedChild = null;
     });
-    child.once('exit', (code) => {
-      if (code && code !== 0 && !this.intentionallyReaped.has(child)) {
-        this.setLastError(stderrTail.trim() || `osmat-runner exited with code ${code}`);
+    child.once('exit', (code, signal) => {
+      if (this.managedChild === child) {
+        this.managedChild = null;
+        this.invalidateStatusCache();
       }
-      if (this.managedChild === child) this.managedChild = null;
+      if (!this.intentionallyReaped.has(child)) {
+        const exitError = formatManagedRunnerExitError(code, signal, stderrTail);
+        if (exitError) this.setLastError(exitError);
+      }
     });
 
     const deadline = Date.now() + this.startupTimeoutMs;
@@ -572,6 +550,7 @@ export class AgentHubRunnerSidecarManager {
 
   public async stop(): Promise<RunnerActionResult> {
     this.lifecycleGen += 1;
+    this.invalidateStatusCache();
     let reapedManaged = await this.reapManagedChild();
     if (this.startInFlight) {
       await this.startInFlight.catch(() => undefined);
@@ -585,7 +564,7 @@ export class AgentHubRunnerSidecarManager {
       return { ok: true, statusCode: 200, status: current, message: '本机托管 Runner 未在运行' };
     }
 
-    this.lastError = null;
+    this.setLastError(null);
     const next = await this.getStatus(true);
     return { ok: true, statusCode: 200, status: next, message: '已停止 Osmat 托管的 osmat-runner' };
   }
@@ -757,7 +736,7 @@ export class AgentHubRunnerSidecarManager {
         parsed = {};
       }
       if (!resp.ok) {
-        this.cachedStatus = null;
+        this.invalidateStatusCache();
         return {
           ok: false,
           status: await this.getStatus(true),
@@ -790,6 +769,7 @@ export class AgentHubRunnerSidecarManager {
   public async shutdown(): Promise<void> {
     this.shuttingDown = true;
     this.lifecycleGen += 1;
+    this.invalidateStatusCache();
     await this.reapManagedChild();
     if (this.startInFlight) {
       await this.startInFlight.catch(() => undefined);
