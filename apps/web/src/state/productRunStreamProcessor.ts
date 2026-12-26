@@ -411,6 +411,12 @@ export function createRunStreamEventProcessor(
     } else if (ev.type === 'run_error') {
       resetToolSummaries();
       flushStreamDelta();
+      if (streamingRunRef.current?.sessionId === ctx.sid && streamingRunRef.current.activeTools.some((t) => t.status === 'running')) {
+        updateRun((p) => ({
+          ...p,
+          activeTools: p.activeTools.map((t) => (t.status === 'running' ? { ...t, status: 'failed' } : t)),
+        }));
+      }
       if (ev.aborted) {
         manualAbortedRef.current = true;
         return setLastRunAborted(true);

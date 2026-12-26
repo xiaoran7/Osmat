@@ -477,6 +477,50 @@ describe('InsightsActivityHeatmap accessibility & keyboard behavior', () => {
     readout = collectElements(tree, (el) => el.props['aria-live'] === 'polite')[0]!;
     expect(readout.props.children).toBe('');
   });
+
+  it('ties .is-empty to active cost/calls metric when tokens are zero or omitted and renders missing values as --', () => {
+    const costOnlyPt = {
+      t: Date.UTC(2026, 11, 25, 9, 0, 0),
+      calls: 4,
+      tokens: 0,
+      cost: 0.42,
+      errors: 0,
+    } as unknown as RemoteUsageSeriesPoint;
+    const omittedPt = {
+      t: Date.UTC(2026, 11, 25, 10, 0, 0),
+    } as unknown as RemoteUsageSeriesPoint;
+
+    const costHtml = renderToStaticMarkup(
+      createElement(InsightsTrendChart, {
+        series: [costOnlyPt, omittedPt],
+        metric: 'cost',
+        seriesMaxVal: 0.42,
+      }),
+    );
+    const fillMatches = costHtml.match(/class="ah-trend-bar-fill[^"]*"/g) ?? [];
+    expect(fillMatches).toHaveLength(2);
+    expect(fillMatches[0]).not.toContain('is-empty');
+    expect(fillMatches[1]).toContain('is-empty');
+
+    const callsHtml = renderToStaticMarkup(
+      createElement(InsightsTrendChart, {
+        series: [costOnlyPt, omittedPt],
+        metric: 'calls',
+        seriesMaxVal: 4,
+      }),
+    );
+    const callFillMatches = callsHtml.match(/class="ah-trend-bar-fill[^"]*"/g) ?? [];
+    expect(callFillMatches[0]).not.toContain('is-empty');
+    expect(callFillMatches[1]).toContain('is-empty');
+
+    const omittedLabel = formatTrendBucketLabel(omittedPt, 1);
+    expect(omittedLabel).toContain('-- · -- · --');
+    expect(omittedLabel).not.toContain('$0.00');
+    expect(omittedLabel).not.toContain('undefined');
+
+    const omittedDayLabel = formatHeatmapDayLabel({ date: '2026-12-25' } as unknown as RemoteUsageDayPoint, 0);
+    expect(omittedDayLabel).toBe('2026-12-25: -- · -- · --');
+  });
 });
 
 

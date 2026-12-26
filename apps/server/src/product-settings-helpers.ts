@@ -4,7 +4,14 @@
  * Author: Tanner
  */
 import { createHash } from 'node:crypto';
-import type { ExecutionPlane, HarnessMode, ModelStrengthProfile } from '@osmat/protocol';
+import {
+  DEFAULT_AUTO_APPROVE_SETTINGS,
+  normalizeAutoApproveSettings,
+  type AutoApproveSettings,
+  type ExecutionPlane,
+  type HarnessMode,
+  type ModelStrengthProfile,
+} from '@osmat/protocol';
 import {
   extractValidProfileOrigin,
   mergeModelProfilesPatch,
@@ -40,6 +47,7 @@ export interface ProductSettings {
   smartPcActiveMute: boolean;
   fcmEnabled: boolean;
   notificationsEnabled: boolean;
+  autoApprove?: AutoApproveSettings;
 }
 
 export interface PublicProductSettings extends Omit<ProductSettings, 'upstreamApiKey' | 'modelProfiles' | 'agentHubToken' | 'agentHubCookie' | 'agentHubCfClientSecret'> {
@@ -113,6 +121,7 @@ export function normalizeProductSettings(base: ProductSettings, patch: Partial<P
     smartPcActiveMute: typeof patch.smartPcActiveMute === 'boolean' ? patch.smartPcActiveMute : base.smartPcActiveMute,
     fcmEnabled: typeof patch.fcmEnabled === 'boolean' ? patch.fcmEnabled : base.fcmEnabled,
     notificationsEnabled: typeof patch.notificationsEnabled === 'boolean' ? patch.notificationsEnabled : base.notificationsEnabled,
+    autoApprove: normalizeAutoApproveSettings(patch.autoApprove, normalizeAutoApproveSettings(base.autoApprove)),
   };
 }
 
@@ -146,6 +155,7 @@ export function buildDefaultProductSettings(magpieUrl?: string): {
       smartPcActiveMute: true,
       fcmEnabled: true,
       notificationsEnabled: true,
+      autoApprove: { ...DEFAULT_AUTO_APPROVE_SETTINGS },
     },
   };
 }
@@ -164,6 +174,7 @@ export function toPublicProductSettings(settings: ProductSettings): PublicProduc
   });
   return {
     ...rest,
+    autoApprove: normalizeAutoApproveSettings(settings.autoApprove),
     upstreamBaseUrl: cleanBaseUrl(unified.upstreamBaseUrl),
     defaultModelId: unified.defaultModelId,
     sidebarPages: [...rest.sidebarPages],

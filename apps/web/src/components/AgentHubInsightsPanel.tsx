@@ -17,12 +17,17 @@ import {
   INSIGHTS_FRESH_TTL_MS,
   invalidateRemotePluginsCache,
 } from '../lib/agenthubInsightsCache';
+import {
+  formatInsightsCacheHitRate,
+  formatOptionalCallsShort,
+  formatOptionalCompactTokens,
+  formatOptionalCount,
+  formatOptionalErrors,
+  formatOptionalUsd,
+} from '../lib/agenthubInsightsFormatting';
 import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
 import {
-  formatCacheHitRate,
-  formatCompactTokens,
   formatOutputSpeed,
-  formatUsd,
   runRemotePluginAction,
   toggleRemotePlugin,
   type RemoteCapabilitiesResponse,
@@ -33,6 +38,7 @@ import {
   type RemoteUsageSummaryRunnerItem,
   type UsagePeriod,
 } from '../lib/agenthubRemoteClient';
+export { formatInsightsCacheHitRate };
 import { getMessages, useI18n, type OsmatLocale } from '../i18n/messages';
 import { IconAlertFence, IconCheck, IconRefresh } from './Icons';
 import {
@@ -51,27 +57,13 @@ export interface InsightsOutputSpeedSummary {
   measured: boolean;
 }
 
-export function formatInsightsCacheHitRate(
-  input?: number | null,
-  cacheRead?: number | null,
-  cacheWrite?: number | null,
-): string {
-  if (typeof input !== 'number' || !Number.isFinite(input)) return '--';
-  if (typeof cacheRead !== 'number' || !Number.isFinite(cacheRead)) return '--';
-  const safeIn = input > 0 ? input : 0;
-  const safeRead = cacheRead > 0 ? cacheRead : 0;
-  const safeWrite = typeof cacheWrite === 'number' && Number.isFinite(cacheWrite) && cacheWrite > 0 ? cacheWrite : 0;
-  if (safeIn + safeRead + safeWrite <= 0) return '--';
-  return formatCacheHitRate(safeIn, safeRead, safeWrite);
-}
-
 export function resolveInsightsOutputSpeed(
   digest: RemoteUsageDigest,
   locale: OsmatLocale = 'zh',
 ): InsightsOutputSpeedSummary {
   const m = getMessages(locale);
   const speed = formatOutputSpeed(digest);
-  const cacheSub = m.ahInsightsCacheRead(formatCompactTokens(digest.cache_read));
+  const cacheSub = m.ahInsightsCacheRead(formatOptionalCompactTokens(digest.cache_read));
   if (speed.measured) {
     const ttftN = Number(digest.ttft_n) || 0;
     const ttftMs = Number(digest.ttft_ms) || 0;
@@ -540,23 +532,25 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(136px, 1fr))', gap: 8 }}>
               <div className="stat-tile" style={{ gap: 4 }}>
                 <span className="muted-text" style={{ fontSize: 11.5 }}>{m.ahInsightsKpiTotalTokens}</span>
-                <strong className="tabular mono" style={{ fontSize: 18 }}>{formatCompactTokens(usageDigest.tokens)}</strong>
+                <strong className="tabular mono" style={{ fontSize: 18 }}>{formatOptionalCompactTokens(usageDigest.tokens)}</strong>
                 <span className="muted-text tabular" style={{ fontSize: 11 }}>
-                  {m.ahInsightsKpiInOut(formatCompactTokens(usageDigest.input), formatCompactTokens(usageDigest.output))}
+                  {m.ahInsightsKpiInOut(formatOptionalCompactTokens(usageDigest.input), formatOptionalCompactTokens(usageDigest.output))}
                 </span>
               </div>
               <div className="stat-tile" style={{ gap: 4 }}>
                 <span className="muted-text" style={{ fontSize: 11.5 }}>{m.ahInsightsKpiEstCost}</span>
-                <strong className="tabular mono" style={{ fontSize: 18 }}>{formatUsd(usageDigest.cost)}</strong>
+                <strong className="tabular mono" style={{ fontSize: 18 }}>{formatOptionalUsd(usageDigest.cost)}</strong>
                 <span className="muted-text tabular" style={{ fontSize: 11 }}>
-                  {m.ahInsightsKpiErrors(usageDigest.errors)}
+                  {formatOptionalErrors(usageDigest.errors, locale)}
                 </span>
               </div>
               <div className="stat-tile" style={{ gap: 4 }}>
                 <span className="muted-text" style={{ fontSize: 11.5 }}>{m.ahInsightsKpiCallsSessions}</span>
-                <strong className="tabular mono" style={{ fontSize: 18 }}>{usageDigest.calls} / {usageDigest.sessions}</strong>
+                <strong className="tabular mono" style={{ fontSize: 18 }}>
+                  {formatOptionalCount(usageDigest.calls)} / {formatOptionalCount(usageDigest.sessions)}
+                </strong>
                 <span className="muted-text tabular" style={{ fontSize: 11 }}>
-                  {m.ahInsightsKpiCacheHit(formatInsightsCacheHitRate(usageDigest.input, usageDigest.cache_read, usageDigest.cache_write))}
+                  {m.ahInsightsKpiCacheHit(formatInsightsCacheHitRate(usageDigest.input, usageDigest.cache_read, usageDigest.cache_write, { digest: usageDigest }))}
                 </span>
               </div>
               <div className="stat-tile" style={{ gap: 4 }}>
@@ -565,7 +559,7 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
                   {usageSpeed?.value ?? '--'}
                 </strong>
                 <span className="muted-text tabular" style={{ fontSize: 11 }}>
-                  {usageSpeed?.sub ?? m.ahInsightsCacheRead(formatCompactTokens(usageDigest.cache_read))}
+                  {usageSpeed?.sub ?? m.ahInsightsCacheRead(formatOptionalCompactTokens(usageDigest.cache_read))}
                 </span>
               </div>
             </div>
@@ -608,15 +602,15 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
                   {rankRows.slice(0, 8).map((row) => {
                     const val = metricValue(row);
                     const pct = val > 0 ? Math.max(1.5, Math.min(100, (val / rankMaxVal) * 100)) : 0;
-                    const callsStr = m.ahInsightsCallsCount(row.calls);
+                    const callsStr = formatOptionalCallsShort(row.calls, locale);
                     const primary =
-                      metric === 'cost' ? formatUsd(row.cost)
+                      metric === 'cost' ? formatOptionalUsd(row.cost)
                       : metric === 'calls' ? callsStr
-                      : formatCompactTokens(row.tokens);
+                      : formatOptionalCompactTokens(row.tokens);
                     const secondary =
-                      metric === 'cost' ? `${formatCompactTokens(row.tokens)} · ${callsStr}`
-                      : metric === 'calls' ? `${formatUsd(row.cost)} · ${formatCompactTokens(row.tokens)}`
-                      : `${formatUsd(row.cost)} · ${callsStr}`;
+                      metric === 'cost' ? `${formatOptionalCompactTokens(row.tokens)} · ${callsStr}`
+                      : metric === 'calls' ? `${formatOptionalUsd(row.cost)} · ${formatOptionalCompactTokens(row.tokens)}`
+                      : `${formatOptionalUsd(row.cost)} · ${callsStr}`;
                     return (
                       <div key={`${row.id}-${row.name}`} style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12.5 }}>
@@ -649,7 +643,7 @@ export function AgentHubInsightsPanel({ runners, onToast }: AgentHubInsightsPane
                       <span>{summaryRunnerDisplayLabels.get(r.runner) ?? ((r.device_name ?? '').trim() || r.runner)}</span>
                     </span>
                     <span className="muted-text tabular mono">
-                      {r.usage ? `${formatCompactTokens(r.usage.tokens)} · ${formatUsd(r.usage.cost)}` : r.stale_reason || m.ahInsightsNoCache}
+                      {r.usage ? `${formatOptionalCompactTokens(r.usage.tokens)} · ${formatOptionalUsd(r.usage.cost)}` : r.stale_reason || m.ahInsightsNoCache}
                     </span>
                   </div>
                 ))}

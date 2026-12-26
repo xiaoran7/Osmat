@@ -164,6 +164,7 @@ import { resetRemotePreferenceStateForTest } from '../src/state/remoteSessionPre
 import { buildSessionDraftScopeKey, readScopedSessionDraft } from '../src/state/useSharedDraft';
 import {
   flushPreReleaseSync,
+  invalidateSessionDraftMirror,
   readSessionDraft,
   resetSessionDraftCacheForTest,
   useDraftPersistence,
@@ -462,5 +463,38 @@ describe('account hydration endpoint revision and draft scope guards', () => {
     renderDraftHook(h2, authScope, 'edited authenticated draft', latest2);
     vi.advanceTimersByTime(180);
     expect(readSessionDraft(authScope)).toBe('edited authenticated draft');
+  });
+
+  it('coordinates awaitingScopeEdit with invalidateSessionDraftMirror() so post-invalidation edits persist cleanly without resurrecting stale text', () => {
+    const anonScope = 'ah:https://osmat.example.test::anon::runner-1::sess-2';
+    const authScope = 'ah:https://hub.example.test::pfx-auth::runner-1::sess-2';
+    writeSessionDraft(authScope, 'pre-logout auth draft');
+
+    const h = createHookHarness();
+    harnesses.push(h);
+    const latest = { current: 'stale anon text' };
+
+    // Enter authScope while mounted (sets awaitingScopeEdit = true)
+    renderDraftHook(h, anonScope, 'stale anon text', latest);
+    renderDraftHook(h, authScope, 'stale anon text', latest);
+    env.setItemSpy.mockClear();
+
+    // Tenant cache invalidation bumps draftInvalidationEpoch and clears storage
+    env.store.clear();
+    invalidateSessionDraftMirror();
+
+    // Composer text resets to '' -> triggers isInvalidated() branch in useDraftPersistence
+    latest.current = '';
+    renderDraftHook(h, authScope, '', latest);
+    vi.advanceTimersByTime(300);
+    env.dispatchPageHide();
+    expect(env.setItemSpy).not.toHaveBeenCalled();
+    expect(readSessionDraft(authScope)).toBe('');
+
+    // Subsequent genuine edit after invalidation persists normally (awaitingScopeEdit reset to false)
+    latest.current = 'fresh post-invalidation draft';
+    renderDraftHook(h, authScope, 'fresh post-invalidation draft', latest);
+    vi.advanceTimersByTime(180);
+    expect(readSessionDraft(authScope)).toBe('fresh post-invalidation draft');
   });
 });

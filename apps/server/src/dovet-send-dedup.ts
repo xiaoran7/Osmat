@@ -120,8 +120,24 @@ export async function reconcileDovetMessageByClientId(params: {
     );
     if (!match) return null;
     return buildDeliverResultFromMessage(match, params.client.serverUrl, params.fallbackSender, params.fallbackSenderName);
-  } catch {
-    return null;
+  } catch (err) {
+    if (err instanceof DovetRelayError) {
+      const status = err.status >= 400 && err.status <= 599 ? err.status : 503;
+      throw new DovetRelayError(
+        'DOVET_RECONCILE_FAILED',
+        `无法确认 Dovet 投递状态（对账失败），请稍后重试：${err.message}`,
+        status,
+        err.detail ?? err.message,
+        err.causeCode ?? err.code,
+      );
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new DovetRelayError(
+      'DOVET_RECONCILE_FAILED',
+      `无法确认 Dovet 投递状态（对账失败），请稍后重试：${detail}`,
+      503,
+      detail,
+    );
   }
 }
 
@@ -197,34 +213,39 @@ export class DovetSendDeduplicator {
         abortController,
         activeWaiters: 0,
       };
+      let settled = false;
       const task = (async (): Promise<T> => {
-        if (shouldReconcile && reconcile) {
-          const reconciled = await reconcile();
-          if (reconciled !== null) {
-            this.uncertain.delete(k);
-            this.completed.set(k, { value: reconciled, expiresAt: this.now() + this.ttlMs });
-            this.prune(this.now());
-            return reconciled;
-          }
-        }
-        if (abortController.signal.aborted) {
-          throw abortController.signal.reason instanceof Error
-            ? abortController.signal.reason
-            : new DOMException('Request aborted', 'AbortError');
-        }
+        let inReconcile = false;
         try {
+          if (shouldReconcile && reconcile) {
+            inReconcile = true;
+            const reconciled = await reconcile();
+            inReconcile = false;
+            if (reconciled !== null) {
+              this.uncertain.delete(k);
+              this.completed.set(k, { value: reconciled, expiresAt: this.now() + this.ttlMs });
+              this.prune(this.now());
+              return reconciled;
+            }
+          }
+          if (abortController.signal.aborted) {
+            throw abortController.signal.reason instanceof Error
+              ? abortController.signal.reason
+              : new DOMException('Request aborted', 'AbortError');
+          }
           const result = await execute(abortController.signal);
           this.uncertain.delete(k);
           this.completed.set(k, { value: result, expiresAt: this.now() + this.ttlMs });
           this.prune(this.now());
           return result;
         } catch (err) {
-          if (isUncertainFailure(err)) {
+          if (inReconcile || isUncertainFailure(err)) {
             this.uncertain.set(k, this.now() + this.ttlMs);
             this.prune(this.now());
           }
           throw err;
         } finally {
+          settled = true;
           if (this.inFlight.get(k) === created) {
             this.inFlight.delete(k);
           }
@@ -233,7 +254,9 @@ export class DovetSendDeduplicator {
       // Prevent unhandledRejection if all callers detach before upstream settles.
       task.catch(() => undefined);
       created.promise = task;
-      this.inFlight.set(k, created);
+      if (!settled) {
+        this.inFlight.set(k, created);
+      }
       entry = created;
     }
 

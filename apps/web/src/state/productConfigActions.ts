@@ -5,7 +5,7 @@
  * - `.Osmat` standard local agent directory reveal action
  * Author: Tanner
  */
-import { classifyMagpieModel, resolveModelListUrl, type RawMagpieModel } from '@osmat/plugins';
+import { classifyMagpieModel, isGeminiEndpointBase, resolveModelListUrl, type RawMagpieModel } from '@osmat/plugins';
 import type {
   FcmPushSendResult,
   FcmPushStatusResponse,
@@ -307,7 +307,10 @@ export async function probeEndpointModels(params: {
     return { ok: false, models: [], error: '请先填写模型接口地址' };
   }
   const headers: Record<string, string> = { Accept: 'application/json' };
-  if (cleanKey) headers.Authorization = `Bearer ${cleanKey}`;
+  if (cleanKey) {
+    if (isGeminiEndpointBase(cleanBase)) headers['x-goog-api-key'] = cleanKey;
+    else headers.Authorization = `Bearer ${cleanKey}`;
+  }
   const res = await fetchJsonWithTimeout(resolveModelListUrl(cleanBase), { headers, signal: params.signal }, 8_000);
   if (res.aborted) return { ok: false, models: [], aborted: true };
   if (res.ok) {
