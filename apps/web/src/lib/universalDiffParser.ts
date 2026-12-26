@@ -91,7 +91,11 @@ function cleanFilePath(raw: string | undefined, fallback = ''): string {
 }
 
 export function normalizePathKey(filePath: string): string {
-  return filePath.replace(/\\/g, '/').replace(/^\.\//, '').trim().toLowerCase();
+  const normalized = filePath.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+  // Relative paths may belong to a case-sensitive remote filesystem. Only fold explicit Windows paths.
+  return /^[A-Za-z]:\//.test(normalized) || /^\/\/[^/]+\/[^/]+(?:\/|$)/.test(normalized)
+    ? normalized.toLowerCase()
+    : normalized;
 }
 
 function asRecord(val: unknown): Record<string, unknown> | null {

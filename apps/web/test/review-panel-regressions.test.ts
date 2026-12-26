@@ -653,3 +653,23 @@ describe('ContextReviewPanel & OsmatContextSidebar integration', () => {
     }
   });
 });
+
+
+describe('case-sensitive relative display paths', () => {
+  it('keeps relative case-sensitive names apart while normalizing explicit Windows paths', () => {
+    expect(universalDiffParser.normalizePathKey('src/Foo.ts')).not.toBe(universalDiffParser.normalizePathKey('./src/foo.ts'));
+    expect(universalDiffParser.normalizePathKey('src\\Foo.ts')).toBe(universalDiffParser.normalizePathKey('./src/Foo.ts'));
+    expect(universalDiffParser.normalizePathKey('C:\\Example\\Foo.ts')).toBe(universalDiffParser.normalizePathKey('c:/example/foo.ts'));
+    const diffs = ['src/Foo.ts', 'src/foo.ts', './src/Foo.ts'].flatMap(path =>
+      universalDiffParser.parseAllUnifiedDiffs('@@ -1 +1 @@\n-old\n+new', path));
+    expect(universalDiffParser.aggregateFileDiffs(diffs)).toMatchObject([
+      { filePath: 'src/Foo.ts', added: 2, removed: 2 },
+      { filePath: 'src/foo.ts', added: 1, removed: 1 },
+    ]);
+  });
+
+  it('only suppresses the exact relative checkpoint file', () => {
+    const makeDiff = (path: string, id: string) => makeEntry({ id, kind: 'tool_result', toolName: 'edit_file', toolStatus: 'completed', content: ['--- a/' + path, '+++ b/' + path, '@@ -1 +1 @@', '-old', '+new'].join('\n') });
+    expect(extractNativeFallbackToolDiffs([makeDiff('src/Foo.ts', 'upper'), makeDiff('src/foo.ts', 'lower')], [makeCheckpoint('./src/Foo.ts')])).toMatchObject([{ filePath: 'src/foo.ts' }]);
+  });
+});

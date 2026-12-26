@@ -19,7 +19,7 @@ import type {
 } from '../types/product';
 import { getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
-  getSessionActiveBranchEntries, mergeSessionEntriesPreservingLive,
+  getSessionActiveBranchEntries, knownSessionEntryCount, mergeSessionEntriesPreservingLive,
   resolveAttachmentScopeKey, resolveSubmittedUserParentId, settleSessionQueue,
 } from './productSessionTree';
 import {
@@ -277,7 +277,12 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
           prev.map((s) => {
             if (s.sessionId !== sid) return s;
             const pruned = truncateSessionTreeEntries(s.entries, { beforeEntryId: opts.truncateBeforeEntryId });
-            return pruned ? { ...s, entries: pruned.entries, activeLeafId: pruned.activeLeafId } : s;
+            return pruned ? {
+              ...s,
+              entries: pruned.entries,
+              entryCount: knownSessionEntryCount(s) - (s.entries.length - pruned.entries.length),
+              activeLeafId: pruned.activeLeafId,
+            } : s;
           }),
         );
       }
