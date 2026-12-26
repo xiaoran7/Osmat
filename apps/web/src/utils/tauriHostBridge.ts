@@ -10,6 +10,7 @@ import { useEffect, useState } from 'react';
 import type { CssRect } from '@osmat/protocol';
 import { flushPreReleaseSync, runPreReleaseFlush } from './experienceContinuity';
 import { OSMAT_WINDOW_ZOOM_EVENT } from './desktopZoom';
+import { registerDesktopThemeSync } from './osmatTheme';
 
 export { OSMAT_WINDOW_ZOOM_EVENT, getActiveCssZoom, syncDesktopWindowZoom } from './desktopZoom';
 
@@ -206,6 +207,8 @@ export async function syncDesktopWindowTheme(
     lastSyncedWindowThemeKey = null;
   }
 }
+
+registerDesktopThemeSync(syncDesktopWindowTheme);
 
 export async function syncDesktopCloseToTray(enabled: boolean): Promise<void> {
   if (!isTauriDesktopHost()) return;

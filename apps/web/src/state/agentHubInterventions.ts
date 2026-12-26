@@ -15,6 +15,7 @@ import {
   type RemoteRunnerInfo,
   type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
+import { registerPlatformTenantCacheResetHook } from '../lib/platformCacheReset';
 import { isTerminalExecutionState } from '../lib/agenthubSessionTree';
 import { clearQuestionDraftsForResolved, clearQuestionDraftsForTurn } from './questionDraftStore';
 import {
@@ -125,6 +126,11 @@ export function rememberQuestionCommandAttempt(clientCmdId: string, attempt: Que
 export function clearQuestionCommandAttempts(): void {
   questionCmdAttempts.clear();
 }
+
+registerPlatformTenantCacheResetHook(() => {
+  clearApprovalCommandAttempts();
+  clearQuestionCommandAttempts();
+});
 
 function lookupQuestionCommandAttempt(
   clientCmdId: unknown,

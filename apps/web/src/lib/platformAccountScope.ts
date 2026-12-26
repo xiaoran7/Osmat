@@ -4,7 +4,7 @@
  * Author: Tanner
  */
 import { useCallback, useRef } from 'react';
-import { setBootstrapSwrTenantScope } from '../state/productAndroidBridge';
+import { setBootstrapSwrTenantScope } from '../state/bootstrapSwrCache';
 import { clearPlatformTenantCaches } from './platformCacheReset';
 import { fetchPlatformAccount, logoutPlatformAccount, type PlatformAccountView } from './platformGateway';
 import { disablePlatformWebPush } from './platformPush';

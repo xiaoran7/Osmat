@@ -6,6 +6,7 @@
  * - Low-priority background preload (`preloadRemoteUsageSummary`) triggered on online runners
  * Author: Tanner
  */
+import { registerPlatformTenantCacheResetHook } from './platformCacheReset';
 import {
   fetchRemotePlugins,
   fetchRemoteRunnerCapabilities,
@@ -356,3 +357,5 @@ export function clearAgentHubInsightsCache(): void {
     if (!entry.controller.signal.aborted) entry.controller.abort();
   }
 }
+
+registerPlatformTenantCacheResetHook(clearAgentHubInsightsCache);

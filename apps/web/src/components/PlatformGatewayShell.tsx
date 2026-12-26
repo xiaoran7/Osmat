@@ -33,7 +33,7 @@ import {
   resolvePlatformTenantScope,
   usePlatformTenantScope,
 } from '../lib/platformAccountScope';
-import { readStoredOsmatTheme, applyOsmatTheme, resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
+import { readStoredOsmatTheme, applyOsmatTheme, resolveOsmatTheme, type OsmatThemeMode } from '../utils/osmatTheme';
 import { BrandLogo } from './BrandLogo';
 import { IconExternalLink, IconEye, IconEyeOff, IconRefresh } from './Icons';
 import { AuthTopBar, VerifyEmailView } from './PlatformVerifyEmailView';

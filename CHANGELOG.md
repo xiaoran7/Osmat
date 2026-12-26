@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 优化 Web 网关冷启动与未登录首屏体积（`productApiClient.ts`、`useProductStore.ts`、`platformCacheReset.ts`、`platformAccountScope.ts`、`osmatTheme.ts`、`Primitives.tsx`、`PlatformGatewayShell.tsx`、`PlatformVerifyEmailView.tsx`、`tauriHostBridge.ts`）：在 `isPlatformGatewayBuild()` 启动分支跳过 `getStandaloneMemoryStore()` 与 `getStandaloneSkillsRegistry()` 并返回 `EMPTY_DECLARATIVE_MEMORY` 与 `[]`，同时在 `platform-gateway` 模式下跳过启动后后台 `useCompiledPromptSync` 预编译（打开本地提示词/技能侧栏或触发记忆/技能变更时仍按需懒加载 `@osmat/harness`），使冷启动零下载 `src-*.js` 与 `codemode-*.js`（节省约 99.9 KB gzip）；将 `platformCacheReset.ts` 改为静态存储键常量 + `registerPlatformTenantCacheResetHook` 回调注册表并由各运行时 store 在加载时自注册，将 `platformAccountScope.ts` 改为直连 `bootstrapSwrCache.ts`，并将主题辅助函数抽离至独立的 `osmatTheme.ts`（保留 `Primitives.tsx` 重导出、Android 系统栏同步与 Tauri 桌面窗口主题同步），使未登录网关入口 `index-*.js` 从 164.8 KB 降至 52.7 KB gzip 并移除预登录阶段的 `vendor-remote-core` 与 `osmat-plugins` 预加载；新增 `apps/web/test/gateway-cold-start-decoupling.test.ts` 回归单测。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
