@@ -7,6 +7,12 @@
 ## [Unreleased]
 
 - 修复协作 Shell 与 Git 策略守卫（`packages/harness/src/collab-shell-unwrap.ts`、`collab-shell-find.ts`、`collab-shell-guard.ts`）漏检 `find` 执行谓词（`-exec`/`-execdir`/`-ok`/`-okdir`）与文件写入谓词（`-fprint`/`-fprint0`/`-fprintf`/`-fls`）的问题：新增 `inspectFindPredicates`/`extractFindExecCommands` 提取多段 `;`/`+` 终止子命令并对未终止谓词、动态命令名与裸 Shell 启动快速失败阻断，为 `-execdir`/`-okdir` 施加无效工作目录语义并在 `readonly`/`scoped_shared`/`isolated_worktree` 三模式下统一拦截嵌入式破坏性 Git、变更命令与越界文件输出（保留只读 `find` 查询放行），补充 `collab-shell-edge-cases.test.ts` 回归测试。
+- 修复 Windows 本机工作站在 Runner 初始化期间反复离线、会话无法加载的问题（#756）。启动时最多回收 512 个 SQLite 空闲页，余量由运行中的 Runner 分批回收。仅当进程明确报告 "daemon_starting" 时才延长等待，总计最多 30 秒，无响应仍按 8 秒处理。
+- 修复会话读写繁忙时状态探测阻塞导致工作站反复离线的问题。主循环会更新健康状态，超过 25 秒无进展时报告异常。
+- 修复本机 Hub 和 Windows 宿主将 Runner 心跳过期误报为端口冲突的问题。心跳过期时暂停绑定，保护外部进程，恢复后重新识别在线状态。
+
+- README 改用默认纯色工作台的桌面和手机视口截图，随阅读主题切换浅色和深色。
+
 - 中英文首页新增桌面与手机实景、选包指引和首个任务示例。GitHub 增加双语故障、功能、文档表单及 PR 模板。移除旧桂花标识和内联单色图案，启动页与 README 统一使用 Osma 头像。
 
 - 优化 Web 端工作台 CSS 拆分、非首屏浮层/可选插件运行时/页内查找懒加载与双语/阶段词典按需拆分（`main.tsx`、`styles/workbenchStyles.ts`、`App.tsx`、`AppEntry.tsx`、`AppEntryGateway.tsx`、`OsmatErrorBoundary.tsx`、`AppDeferredOverlays.tsx`、`DeferredPluginRuntimes.tsx`、`OsmatRemoteTimeline.tsx`、`TimelineFindController.tsx`、`OsmatRemoteComposer.tsx`、`i18n/messages.ts`）：将 18 份工作台 CSS 迁入 `workbenchStyles.ts` 使未登录网关入口仅保留 `cds-tokens.css` 与 `platform-gateway.css`；`OsmatErrorBoundary` 解除对 `i18n/messages.ts` 静态依赖；按需懒加载 `LocalIntegrationPromptDialog`、`RemoteDesktopOverlayHost`、`AgentHubRemoteFolderModal`、`TimelineFindBar`/`timelineFindIndex` 与 `Dovet`/`Magpie` 插件运行时；将中英文核心词典与 5 组懒加载阶段子词典拆分为按活跃语言及模块注册加载，并保留 #923 各模块租户缓存注册与账号切换清理回归。

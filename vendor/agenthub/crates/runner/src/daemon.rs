@@ -91,16 +91,14 @@ impl DaemonRequestHandler for LocalHandler {
                     .unwrap_or_else(|| self.identity.clone());
                 self.client
                     .set_remote_enabled(server_url, identity)
-                    .and_then(|enabled| {
-                        self.client
-                            .status()
-                            .map(|(_, _, _, connected)| (enabled, connected))
+                    .map(|enabled| DaemonResponse::RemoteState {
+                        enabled,
+                        connected: self.control.connected.load(Ordering::Acquire),
                     })
-                    .map(|(enabled, connected)| DaemonResponse::RemoteState { enabled, connected })
                     .unwrap_or_else(error_response)
             }
             DaemonRequest::GetStatus => self
-                .client
+                .control
                 .status()
                 .map(
                     |(host_generation, workspaces, remote_enabled, remote_connected)| {
@@ -280,6 +278,23 @@ fn session_conversation_response(agent_type: AgentType, session_id: &str) -> Dae
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_does_not_wait_for_local_command_dispatch() {
+        let (client, _channel) = create_local_host_channel();
+        let control = Arc::new(RemoteControl::default());
+        control.publish_status("test", &[], false);
+        control.ready.store(true, Ordering::Release);
+        let handler = LocalHandler {
+            client,
+            control,
+            codex_binary: PathBuf::default(),
+            identity: DeviceIdentity::generate(),
+            identity_path: None,
+        };
+        assert!(matches!(handler.handle(DaemonRequest::GetStatus),
+            DaemonResponse::Status { host_generation, .. } if host_generation == "test"));
+    }
 
     #[test]
     fn pre_ready_status_reports_starting_without_touching_the_host_queue() {
