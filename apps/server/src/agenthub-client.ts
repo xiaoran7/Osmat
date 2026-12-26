@@ -127,6 +127,16 @@ export class AgentHubGatewayClient {
     this.retryAt.set(route, Date.now() + TAILNET_RETRY_MS);
   }
 
+  private hasActiveTailnetProbe(baseUrl: string): boolean {
+    if (this.probing.size === 0 || !this.boundRoutes) return false;
+    const authFingerprint = this.getStatusSummary().authFingerprint;
+    for (const raw of this.boundRoutes(baseUrl, authFingerprint)) {
+      const route = tailnetOrigin(raw);
+      if (route && route !== baseUrl && this.probing.has(route)) return true;
+    }
+    return false;
+  }
+
   private fail(status: number, code: string, message: string, extra?: Record<string, unknown>): AgentHubProxyResponse {
     return failProxyResponse(status, code, message, extra);
   }
@@ -505,30 +515,35 @@ export class AgentHubGatewayClient {
     if (!safePath) return this.fail(400, 'INVALID_REMOTE_PATH', 'Path traversal outside /v3/remote/ is forbidden.');
 
     const { isSystemPath, isCoalescablePath } = resolveProxyGetCoalescePolicy(method, safePath, querySuffix);
-    const sharedKey = isCoalescablePath
+    const defaultTimeout = isSystemPath
+      ? SYSTEM_TIMEOUT_MS
+      : (/\/(?:hello|events)$|\/usage\//i.test(safePath) ? LARGE_PAYLOAD_TIMEOUT_MS : REQUEST_TIMEOUT_MS);
+    const timeoutMs =
+      typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
+        ? Math.max(1_000, Math.min(60_000, Math.round(options.timeoutMs)))
+        : defaultTimeout;
+    const defaultMaxRetries = isSystemPath ? 0 : DEFAULT_GET_MAX_RETRIES;
+    const maxRetries = method === 'GET' ? Math.max(0, Math.min(3, Math.floor(options.maxRetries ?? defaultMaxRetries))) : 0;
+    const baseDelayMs =
+      typeof options.retryBaseDelayMs === 'number' && Number.isFinite(options.retryBaseDelayMs)
+        ? Math.max(0, Math.min(5_000, Math.round(options.retryBaseDelayMs)))
+        : DEFAULT_RETRY_BASE_DELAY_MS;
+    const canCoalesce = isCoalescablePath && !this.hasActiveTailnetProbe(cfg.baseUrl);
+    const baseKey = canCoalesce
       ? `${cfg.baseUrl}\0${cfg.token}\0${cfg.cookie}\0${cfg.cfClientId}\0${safePath}${querySuffix}`
       : '';
-    const canCoalesce =
-      isCoalescablePath &&
-      options.timeoutMs === undefined && options.maxRetries === undefined && options.retryBaseDelayMs === undefined;
+    const isDefaultPolicy =
+      timeoutMs === defaultTimeout &&
+      maxRetries === defaultMaxRetries &&
+      (maxRetries === 0 || baseDelayMs === DEFAULT_RETRY_BASE_DELAY_MS);
+    const policyKey = `${timeoutMs}\0${maxRetries}\0${maxRetries > 0 ? baseDelayMs : 0}`;
+    const sharedKey = !baseKey ? '' : isDefaultPolicy ? baseKey : `${baseKey}\0${policyKey}`;
+    const fallbackReadKey = !baseKey || isDefaultPolicy ? undefined : baseKey;
 
     const run = async (upstreamSignal?: AbortSignal): Promise<AgentHubProxyResponse> => {
       const host = safeHostLabel(cfg.baseUrl);
       const headers = this.buildHeaders(cfg, payload !== undefined ? { 'Content-Type': 'application/json' } : {});
       const bodyStr = payload !== undefined ? JSON.stringify(payload) : undefined;
-      const defaultTimeout = isSystemPath
-        ? SYSTEM_TIMEOUT_MS
-        : (/\/(?:hello|events)$|\/usage\//i.test(safePath) ? LARGE_PAYLOAD_TIMEOUT_MS : REQUEST_TIMEOUT_MS);
-      const timeoutMs =
-        typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
-          ? Math.max(1_000, Math.min(60_000, Math.round(options.timeoutMs)))
-          : defaultTimeout;
-      const defaultMaxRetries = isSystemPath ? 0 : DEFAULT_GET_MAX_RETRIES;
-      const maxRetries = method === 'GET' ? Math.max(0, Math.min(3, Math.floor(options.maxRetries ?? defaultMaxRetries))) : 0;
-      const baseDelayMs =
-        typeof options.retryBaseDelayMs === 'number' && Number.isFinite(options.retryBaseDelayMs)
-          ? Math.max(0, Math.min(5_000, Math.round(options.retryBaseDelayMs)))
-          : DEFAULT_RETRY_BASE_DELAY_MS;
 
       for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
         if (upstreamSignal?.aborted) return this.fail(499, 'CLIENT_ABORTED', 'Client disconnected before upstream response.');
@@ -562,7 +577,12 @@ export class AgentHubGatewayClient {
         } catch (err) {
           if (upstreamSignal?.aborted) return this.fail(499, 'CLIENT_ABORTED', 'Client disconnected.');
           const info = describeGatewayFetchError(err, timeoutMs);
-          if (method === 'GET' && info.retryable && attempt < maxRetries && (!info.timedOut || attempt === 0)) {
+          if (
+            method === 'GET' &&
+            (info.retryable || isRetryableBodyError(err, false)) &&
+            attempt < maxRetries &&
+            (!info.timedOut || attempt === 0)
+          ) {
             const waitMs = computeRetryDelayMs(attempt, baseDelayMs);
             if (waitMs > 0) {
               try { await delayWithAbort(waitMs, upstreamSignal); }
@@ -586,6 +606,7 @@ export class AgentHubGatewayClient {
       safePath,
       options,
       run,
+      fallbackReadKey,
     );
   }
 
