@@ -195,7 +195,7 @@ export function BootSkeleton({ locale }: { locale: 'zh' | 'en' }) {
           <div className="osmat-skeleton-card" style={{ height: 22, width: 180 }} />
         </div>
         <div className="osmat-boot-stage">
-          <BrandLogo size={46} variant="mono" />
+          <BrandLogo size={46} />
           <div className="osmat-skeleton-card" style={{ height: 26, width: 220 }} />
           <div className="osmat-skeleton-card" style={{ height: 96, width: 'min(680px, 100%)', borderRadius: 20 }} />
         </div>

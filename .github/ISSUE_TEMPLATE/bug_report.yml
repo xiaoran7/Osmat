@@ -1,92 +1,76 @@
-name: Bug report
-description: Report a problem with Osmat
-title: "[Bug]: "
-labels: ["bug"]
+name: Bug report · 故障反馈
+description: Something broke, froze or gave the wrong result. 反馈异常、卡顿或结果错误。
+title: "[Bug] "
+labels: [bug]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for taking the time to fill out this bug report!
-        Please remove API keys, tokens, passwords, device/pairing/auth codes, endpoint URLs with embedded credentials, local file paths/usernames, and other secrets from any logs or screenshots before submitting.
-  - type: input
-    id: osmat-version
+        [Search existing reports · 搜索已有反馈](https://github.com/xiaoran7/Osmat/issues?q=is%3Aissue). English or Chinese · 中英文均可。
+        One issue per bug. 每次反馈一个问题。
+        This report is public. Omit secrets and sensitive security details. 请勿公开凭据或敏感漏洞细节。
+  - type: textarea
+    id: actual
     attributes:
-      label: Osmat version
-      description: Which version of Osmat are you running?
-      placeholder: "e.g. v2.5.8, or the commit hash if built from source"
+      label: What happened? · 实际表现
+      placeholder: "I reopened a session and saw two copies of my message. 重新进入会话后，同一条消息出现了两次。"
     validations:
       required: true
-  - type: dropdown
-    id: platform
-    attributes:
-      label: Platform
-      description: Where did the problem occur?
-      options:
-        - Android
-        - Windows
-        - Web
-        - Relay / gateway / runner
-        - Server / gateway
-        - Other
-    validations:
-      required: true
-  - type: input
-    id: os-version
-    attributes:
-      label: OS / device / browser
-      description: Your operating system version, device, or browser, as relevant.
-      placeholder: "e.g. Android 15, Windows 11, Chrome 130 on macOS"
-  - type: input
-    id: gateway-runner-version
-    attributes:
-      label: Gateway / runner / Relay version
-      description: If the problem involves a gateway, runner, or the Relay server, which version is it running? Leave blank if not relevant.
-      placeholder: "e.g. version number or commit hash"
-  - type: input
-    id: provider
-    attributes:
-      label: Model provider
-      description: Which model provider or endpoint were you using, if relevant? Do not include your API key.
-      placeholder: "e.g. provider name and model"
   - type: textarea
     id: steps
     attributes:
-      label: Steps to reproduce
-      description: What steps lead to the problem?
+      label: Steps to reproduce · 复现步骤
+      description: Include how often it happens and the last working version if known. 可注明复现频率和上个正常版本。
       placeholder: |
-        1. ...
-        2. ...
-        3. ...
+        1. Open a remote session on Android. 在手机打开工作站会话。
+        2. Send one message and leave immediately. 发送一条消息后立即退出。
+        3. Reopen it during the reply. 回复期间重新进入。
     validations:
       required: true
   - type: textarea
     id: expected
     attributes:
-      label: Expected behavior
-      description: What did you expect to happen?
+      label: Expected result · 预期结果
+      placeholder: "One message and a reply that continues streaming. 消息只出现一次，回复继续输出。"
     validations:
       required: true
-  - type: textarea
-    id: actual
+  - type: dropdown
+    id: platform
     attributes:
-      label: Actual behavior
-      description: What actually happened?
+      label: Where did it happen? · 涉及哪些端
+      multiple: true
+      options:
+        - Android
+        - Windows
+        - Web
+        - Self-hosted Hub · 自建服务
+        - AgentHub / Runner · 远程工作站
+        - Dovet Relay · 文件互传
+        - Other / unsure · 其他或不确定
     validations:
       required: true
+  - type: input
+    id: osmat-version
+    attributes:
+      label: Osmat version and environment · 版本与环境
+      description: Release or commit, OS and device or browser. 请填写版本号或提交号、系统和设备或浏览器。
+      placeholder: "v2.11.2 · Android 15 · Pixel 8 / Windows 11"
+    validations:
+      required: true
+  - type: input
+    id: context
+    attributes:
+      label: Session details · 会话信息
+      description: For remote issues include gateway and runner versions. 远程问题请补充网关及执行器版本。
+      placeholder: "Local Osmat / Android → Windows → Codex / provider + model"
   - type: textarea
     id: logs
     attributes:
-      label: Logs
-      description: Paste relevant logs. Please remove API keys, tokens, passwords, device/pairing/auth codes, endpoint URLs with embedded credentials, local file paths/usernames, and other secrets first.
-      render: shell
+      label: Relevant logs · 相关日志
+      description: Remove secrets, tokens, private endpoints and file paths. 请删除密钥、令牌、私有地址和文件路径。
+      render: text
   - type: textarea
     id: screenshots
     attributes:
-      label: Screenshots
-      description: Attach screenshots here. Please remove or cover API keys, tokens, passwords, device/pairing/auth codes, local file paths/usernames, and other private content first.
-      placeholder: "Drag and drop screenshots here"
-  - type: textarea
-    id: additional
-    attributes:
-      label: Additional context
-      description: Anything else that might help, such as how often it happens or whether it started after an update.
+      label: Screenshots or recordings · 截图或录屏
+      description: Redact keys, pairing codes, accounts, private paths, URLs and session history. 请遮挡密钥、配对码、账号、私人路径、地址和会话记录。

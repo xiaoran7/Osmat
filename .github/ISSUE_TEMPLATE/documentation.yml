@@ -1,0 +1,23 @@
+name: Documentation · 文档纠错
+description: Report a missing step, broken link or translation error. 反馈步骤缺失、失效链接或翻译问题。
+title: "[Docs] "
+labels: [documentation]
+body:
+  - type: input
+    id: page
+    attributes:
+      label: Page and section · 页面和段落
+      placeholder: "README_CN.md / 从源码运行"
+    validations:
+      required: true
+  - type: textarea
+    id: issue
+    attributes:
+      label: What needs fixing? · 哪一处有问题
+      description: Quote the relevant line and describe what happened. 请附原文和遇到的问题。
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: Suggested correction or source · 建议改法或参考来源
