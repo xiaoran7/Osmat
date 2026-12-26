@@ -18,6 +18,7 @@ import {
   clearCustomBackdropBlob,
   computeEffectiveGlassBlurPx,
   isValidExternalMediaUrl,
+  nextMediaRevision,
   saveCustomBackdropBlob,
   type BackdropStrengthKind,
   type BackgroundMode,
@@ -158,7 +159,7 @@ export function SettingsBackgroundSheet({
 
   useEffect(() => {
     setFailedMediaSrc('');
-  }, [activeMediaPreview]);
+  }, [activeMediaPreview, bg.mediaRevision]);
 
   useEffect(() => {
     if (prefersReducedMotion) {
@@ -251,7 +252,6 @@ export function SettingsBackgroundSheet({
     }
     setVerifyingMedia(false);
     setFailedMediaSrc('');
-    setCustomMediaObjectUrl(objectUrl);
     updateUiPrefs((prev) => ({
       ...prev,
       background: {
@@ -260,10 +260,12 @@ export function SettingsBackgroundSheet({
         mediaKind: isVideo ? 'video' : 'image',
         hasStoredBlob: true,
         mediaExternalUrl: '',
+        mediaRevision: nextMediaRevision(prev.background.mediaRevision),
         veilPct: Math.min(prev.background.veilPct, 16),
         glassSchemaVer: CURRENT_GLASS_SCHEMA_VER,
       },
     }));
+    setCustomMediaObjectUrl(objectUrl);
     onToast(locale === 'en' ? 'Custom background applied' : '已应用本地壁纸');
   };
 
@@ -303,6 +305,7 @@ export function SettingsBackgroundSheet({
         mediaKind: isVideo ? 'video' : 'image',
         hasStoredBlob: false,
         mediaExternalUrl: clean,
+        mediaRevision: nextMediaRevision(prev.background.mediaRevision),
         veilPct: Math.min(prev.background.veilPct, 16),
         glassSchemaVer: CURRENT_GLASS_SCHEMA_VER,
       },
