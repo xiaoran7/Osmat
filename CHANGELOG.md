@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 重构 `@osmat/harness` Codemode 重放与代理守卫核心（`packages/harness/src/codemode-replay-core.ts`、`packages/harness/src/codemode.ts`、`packages/harness/src/codemode-custom.ts`）：抽离包内私有模块 `codemode-replay-core.ts` 统一崩溃重放干跑记录器（`createCrashReplayDryPassRecorder`，含 `replaySafety === 'unsafe'` 边界截断、`stableJson` 参数键记录与检查点构建）与受控 `tools` Proxy 核心（`createGuardedToolsProxyCore`，含冻结零原型底座、Levenshtein 拼写纠错、`priorJournal` 重放匹配、96 字符预览截断与锁定变更陷阱），保持预设同步与自定义异步执行器既有公开导出、安全守卫与运行时语义不变。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

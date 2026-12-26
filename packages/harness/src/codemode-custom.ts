@@ -4,7 +4,6 @@ import type {
   CodemodePresetId,
   CodemodeToolSpec
 } from '@osmat/protocol';
-import { stableJson } from './agent-tools.js';
 import {
   type PriorJournalSeed,
   type ToolHandlerMap,
@@ -13,6 +12,7 @@ import {
   getDefaultCodemodeTools,
   parseSpecWeightGrams
 } from './codemode.js';
+import { createCrashReplayDryPassRecorder, createGuardedToolsProxyCore } from './codemode-replay-core.js';
 
 export interface CustomCodemodeOptions {
   maxToolCalls?: number;
@@ -206,57 +206,30 @@ export function createAsyncGuardedToolsProxy(params: {
   onFatalError?: (err: Error) => void;
 }): Record<string, (args?: Record<string, unknown>) => Promise<unknown>> {
   const { specs, handlers, journalOut, maxToolCalls, priorJournal, isDisposed, onFatalError } = params;
-  const specByName = new Map(specs.map((s) => [s.name, s]));
-  const knownNames = specs.map((s) => s.name);
-  const backing = Object.freeze(Object.create(null) as Record<string, unknown>);
-  let seqCounter = 0;
-
-  return new Proxy(backing, {
-    get(_target, prop) {
-      if (typeof prop === 'symbol') return undefined;
+  return createGuardedToolsProxyCore<(args?: Record<string, unknown>) => Promise<unknown>>({
+    specs,
+    handlers,
+    journalOut,
+    findClosestSuggestion: findClosestToolSuggestion,
+    priorJournal,
+    onBeforePropLookup: (prop) => {
       if (prop === 'constructor' || prop === '__proto__' || prop === 'prototype') {
         throw createSandboxSecurityError(`Prototype or constructor escape "${prop}" rejected by Osmat Codemode sandbox.`);
       }
-      const spec = specByName.get(prop);
-      const handler = handlers[prop];
-      if (!spec || !handler) {
-        const suggestion = findClosestToolSuggestion(prop, knownNames);
-        throw new TypeError(`tools.${prop} does not exist.${suggestion ? ` Did you mean tools.${suggestion}?` : ''}`);
-      }
-      return async (rawArgs: Record<string, unknown> = {}): Promise<unknown> => {
-        if (isDisposed?.()) {
-          throw new Error('TimeoutError: Codemode sandbox disposed after timeout');
-        }
-        if (seqCounter >= maxToolCalls) {
-          const budgetErr = new RangeError(`Codemode call budget exceeded (max ${maxToolCalls})`);
-          onFatalError?.(budgetErr);
-          throw budgetErr;
-        }
-        const seq = ++seqCounter;
-        const safeArgs = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
-        const argsPreview = JSON.stringify(safeArgs);
-        const cached = priorJournal?.get(seq);
-        if (cached && cached.toolName === prop && (cached.argsKey === undefined || cached.argsKey === stableJson(safeArgs))) {
-          journalOut.push({
-            seq, toolName: prop, argsPreview, replayedFromJournal: true,
-            replaySafety: spec.replaySafety, durationMs: 0.4, resultPreview: cached.resultPreview
-          });
-          return cached.result;
-        }
-        const { result, durationMs } = handler(safeArgs);
-        const serialized = JSON.stringify(result);
-        const resultPreview = serialized.length > 96 ? `${serialized.slice(0, 93)}...` : serialized;
-        journalOut.push({
-          seq, toolName: prop, argsPreview, replayedFromJournal: false,
-          replaySafety: spec.replaySafety, durationMs, resultPreview
-        });
-        return result;
-      };
     },
-    set() { throw new TypeError('Cannot mutate locked-down codemode tools surface.'); },
-    deleteProperty() { throw new TypeError('Cannot delete properties from locked-down codemode tools surface.'); },
-    defineProperty() { throw new TypeError('Cannot define properties on locked-down codemode tools surface.'); }
-  }) as Record<string, (args?: Record<string, unknown>) => Promise<unknown>>;
+    beforeInvoke: (currentSeqCount) => {
+      if (isDisposed?.()) {
+        throw new Error('TimeoutError: Codemode sandbox disposed after timeout');
+      }
+      if (currentSeqCount >= maxToolCalls) {
+        const budgetErr = new RangeError(`Codemode call budget exceeded (max ${maxToolCalls})`);
+        onFatalError?.(budgetErr);
+        throw budgetErr;
+      }
+    },
+    normalizeArgs: (rawArgs) => (rawArgs && typeof rawArgs === 'object' ? rawArgs : {}),
+    wrapInvoker: (invoke) => async (rawArgs?: Record<string, unknown>): Promise<unknown> => invoke(rawArgs)
+  });
 }
 
 function buildCustomTelemetry(
@@ -391,31 +364,14 @@ export async function executeCustomCodemodeScript(
   let priorJournal: Map<number, PriorJournalSeed> | undefined;
 
   if (options?.simulateCrashReplay) {
-    const dryJournal: CodemodeJournalEntry[] = [];
-    const seedResults = new Map<number, unknown>();
-    const seedArgsKeys = new Map<number, string>();
-    const specByName = new Map(specs.map((s) => [s.name, s]));
-    const dryBoundaryErr = new Error('Codemode dry pass stopped before unsafe tool.');
-    let dryStoppedBeforeUnsafe = false;
-    let seedSeq = 0;
+    const recorder = createCrashReplayDryPassRecorder(specs, buildDefaultCodemodeHandlers());
     let dryDisposed = false;
-    const recordingHandlers: ToolHandlerMap = {};
-    for (const [name, fn] of Object.entries(buildDefaultCodemodeHandlers())) {
-      const isUnsafe = specByName.get(name)?.replaySafety === 'unsafe';
-      recordingHandlers[name] = (args) => {
-        if (dryStoppedBeforeUnsafe || isUnsafe) {
-          dryStoppedBeforeUnsafe = true;
-          throw dryBoundaryErr;
-        }
-        seedSeq += 1;
-        const out = fn(args);
-        seedArgsKeys.set(seedSeq, stableJson(args));
-        seedResults.set(seedSeq, out.result);
-        return out;
-      };
-    }
     const dryProxy = createAsyncGuardedToolsProxy({
-      specs, handlers: recordingHandlers, journalOut: dryJournal, maxToolCalls, isDisposed: () => dryDisposed
+      specs,
+      handlers: recorder.recordingHandlers,
+      journalOut: recorder.dryJournal,
+      maxToolCalls,
+      isDisposed: () => dryDisposed
     });
     const silentConsole = createBoundedConsole([], true);
     try {
@@ -423,18 +379,7 @@ export async function executeCustomCodemodeScript(
     } catch {
       // Dry pass may stop at an unsafe boundary or fail on intentional error scripts; replay completed safe prefix.
     }
-    if (dryJournal.length > 0) {
-      const checkpointLimit = dryStoppedBeforeUnsafe ? dryJournal.length : Math.max(1, dryJournal.length - 1);
-      priorJournal = new Map<number, PriorJournalSeed>();
-      for (const entry of dryJournal) {
-        if (entry.seq <= checkpointLimit) {
-          priorJournal.set(entry.seq, {
-            seq: entry.seq, toolName: entry.toolName, argsKey: seedArgsKeys.get(entry.seq),
-            result: seedResults.get(entry.seq), resultPreview: entry.resultPreview
-          });
-        }
-      }
-    }
+    priorJournal = recorder.buildPriorJournal();
   }
 
   const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
