@@ -6,6 +6,7 @@ import type { ConnectionRuntimeMode } from '../types/product';
 const GATEWAY_PHASE_LABELS: Record<AgentHubGatewayPhase, { zh: string; en: string }> = {
   live: { zh: '云端网关已连接', en: 'Cloud gateway connected' },
   offline_cached: { zh: '离线（已缓存）', en: 'Offline (cached)' },
+  auth_required: { zh: '需要重新登录', en: 'Sign-in required' },
   connecting: { zh: '正在连接网关…', en: 'Connecting to gateway…' },
   reconnecting: { zh: '网关重连中…', en: 'Reconnecting…' },
   error: { zh: '网关连接异常', en: 'Gateway error' },

@@ -146,7 +146,7 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
       }
     },
     (meta?: StreamChangeMeta) => {
-      if (disposed || rateLimitRef.current.isCoolingDown(endpointKey)) return;
+      if (disposed || authGuardRef.current.isPaused() || rateLimitRef.current.isCoolingDown(endpointKey)) return;
       if (meta?.replayableReconnect === true && now() <= wakeResyncWindowUntilMs) return;
       cursorRegressionRef.current.armed = true;
       preloader.resync();
