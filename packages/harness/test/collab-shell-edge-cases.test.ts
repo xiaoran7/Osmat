@@ -327,4 +327,150 @@ describe('collab shell & git guard edge cases (eval, heredoc, case in command su
       expect(detectDestructiveGitCommand(cmd, 'readonly').blocked, `ro: ${cmd}`).toBe(false);
     }
   });
+
+  it('unwraps and blocks unsafe find execution predicates (-exec/-execdir/-ok/-okdir) and output predicates across all dispatch modes', () => {
+    // Destructive git inside find execution predicates blocks according to mode policy
+    for (const cmd of [
+      'find . -exec git checkout main \\;',
+      'find . -exec git checkout main {} +',
+      "find . -execdir sh -c 'git checkout main' \\;",
+      'find . -ok git checkout main \\;',
+      'find . -okdir git checkout main \\;',
+      'env find . -exec git checkout main \\;',
+      'f\\ind . -exec git checkout main \\;',
+      'find . -exec echo {} \\; -exec git checkout main \\;',
+      'find . -exec echo {} + -execdir git checkout main \\;',
+    ]) {
+      for (const mode of ['isolated_worktree', 'readonly', 'scoped_shared'] as const) {
+        const res = detectDestructiveGitCommand(cmd, mode, mode === 'scoped_shared' ? srcScope : undefined);
+        expect(res.blocked, `${mode}: ${cmd}`).toBe(true);
+        expect(res.code, `${mode}: ${cmd}`).toBe('DESTRUCTIVE_GIT_BLOCKED');
+      }
+    }
+
+    for (const cmd of [
+      'find . -exec git push origin main \\;',
+      'find . -exec git push origin main {} +',
+      "find . -execdir sh -c 'git push origin main' \\;",
+    ]) {
+      for (const mode of ['isolated_worktree', 'readonly'] as const) {
+        const res = detectDestructiveGitCommand(cmd, mode);
+        expect(res.blocked, `${mode}: ${cmd}`).toBe(true);
+        expect(res.code, `${mode}: ${cmd}`).toBe('DESTRUCTIVE_GIT_BLOCKED');
+      }
+    }
+
+    for (const cmd of [
+      'find . -exec git reset --hard \\;',
+      "find . -execdir sh -c 'git reset --hard' \\;",
+      'find . -ok git reset --hard \\;',
+      'env find . -exec git reset --hard \\;',
+      'find . -exec echo {} \\; -exec git reset --hard \\;',
+    ]) {
+      for (const mode of ['readonly', 'scoped_shared'] as const) {
+        const res = detectDestructiveGitCommand(cmd, mode, mode === 'scoped_shared' ? srcScope : undefined);
+        expect(res.blocked, `${mode}: ${cmd}`).toBe(true);
+        expect(res.code, `${mode}: ${cmd}`).toBe('DESTRUCTIVE_GIT_BLOCKED');
+      }
+    }
+
+    // Unterminated predicates, dynamic command names, and bare shell spawns fail closed with DESTRUCTIVE_GIT_BLOCKED
+    for (const cmd of [
+      'find . -exec rm {}',
+      'find . -exec \\;',
+      'find . -exec $CMD {} \\;',
+      'find . -exec "$CMD" {} \\;',
+      'find . -exec {} \\;',
+      'find . -exec env $CMD {} \\;',
+      'find . -exec sh {} \\;',
+      'find . -exec bash {} +',
+    ]) {
+      for (const mode of ['isolated_worktree', 'readonly', 'scoped_shared'] as const) {
+        const res = detectDestructiveGitCommand(cmd, mode, mode === 'scoped_shared' ? srcScope : undefined);
+        expect(res.blocked, `${mode}: ${cmd}`).toBe(true);
+        expect(res.code, `${mode}: ${cmd}`).toBe('DESTRUCTIVE_GIT_BLOCKED');
+      }
+    }
+
+    // Mutating shell commands inside -exec/-execdir/-ok/-okdir block in readonly and scoped_shared
+    for (const cmd of [
+      'find . -exec rm {} \\;',
+      'find . -exec rm {} +',
+      "find . -execdir sh -c 'rm \"$1\"' _ {} \\;",
+      "find . -execdir sh -c 'touch src/ok.txt' \\;",
+      'find . -ok rm {} \\;',
+      'find . -okdir touch src/ok.txt \\;',
+      "find . -okdir sh -c 'touch src/ok.txt' \\;",
+      'find . -exec echo {} \\; -exec rm {} \\;',
+      'find . -fprint src/ok.txt -exec rm {} \\;',
+      'find . -exec sh -c "echo {}" \\;',
+    ]) {
+      const ro = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(ro.blocked, `readonly: ${cmd}`).toBe(true);
+      expect(ro.code, `readonly: ${cmd}`).toBe('READONLY_MODE');
+
+      const scoped = detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope);
+      expect(scoped.blocked, `scoped_shared: ${cmd}`).toBe(true);
+      expect(scoped.code, `scoped_shared: ${cmd}`).toBe('OUT_OF_SCOPE');
+    }
+
+    // Dynamic inline shell with {} placeholder inside find also blocks in isolated_worktree
+    expect(detectDestructiveGitCommand('find . -exec sh -c "echo {}" \\;', 'isolated_worktree').code).toBe(
+      'DESTRUCTIVE_GIT_BLOCKED',
+    );
+
+    // Output predicates (-fprint, -fprint0, -fprintf, -fls) check writeScope in scoped_shared and block in readonly
+    for (const cmd of [
+      'find . -fprint src/out.txt',
+      'find . -fprint0 src/out.txt',
+      'find . -fprintf src/out.txt "%p\\n"',
+      'find . -fls src/out.txt',
+    ]) {
+      const ro = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(ro.blocked, `readonly: ${cmd}`).toBe(true);
+      expect(ro.code, `readonly: ${cmd}`).toBe('READONLY_MODE');
+
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope).blocked, `in-scope: ${cmd}`).toBe(false);
+      expect(detectDestructiveGitCommand(cmd, 'isolated_worktree').blocked, `wt: ${cmd}`).toBe(false);
+    }
+
+    // Out-of-scope, dynamic, or missing output path arguments fail closed
+    for (const cmd of [
+      'find . -fprint packages/protocol/out.txt',
+      'find . -fprint0 out.txt',
+      'find . -fprintf out.txt "%p\\n"',
+      'find . -fls out.txt',
+      'find . -fprint "$OUT"',
+      'find . -fprint',
+      'find . -fprintf',
+      'find . -fprintf src/out.txt',
+    ]) {
+      const ro = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(ro.blocked, `readonly: ${cmd}`).toBe(true);
+      expect(ro.code, `readonly: ${cmd}`).toBe('READONLY_MODE');
+
+      const scoped = detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope);
+      expect(scoped.blocked, `scoped_shared: ${cmd}`).toBe(true);
+      expect(scoped.code === 'OUT_OF_SCOPE' || scoped.code === 'HOTSPOT_PROTECTED', `scoped_shared: ${cmd}`).toBe(true);
+    }
+
+    // Safe read-only find queries and read-only -exec controls remain allowed across all modes
+    for (const cmd of [
+      'find . -name "*.ts" -type f -print',
+      'find src -maxdepth 2 -type f',
+      'find . -name "*.ts" -exec grep -l foo {} +',
+      'find . -exec cat {} \\;',
+      'find . -execdir echo {} \\;',
+      'find . -name "-exec" -print',
+      'find . -name "-delete" -print',
+      'find . -exec echo + \\;',
+      "find . -exec sh -c 'echo ok' \\;",
+      'find . -exec git status \\;',
+    ]) {
+      for (const mode of ['isolated_worktree', 'readonly', 'scoped_shared'] as const) {
+        const res = detectDestructiveGitCommand(cmd, mode, mode === 'scoped_shared' ? srcScope : undefined);
+        expect(res.blocked, `${mode}: ${cmd}`).toBe(false);
+      }
+    }
+  });
 });

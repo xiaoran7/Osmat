@@ -7,6 +7,7 @@
  */
 import type { ArbiterConflictCode, CollabDispatchMode, WriteScopeSpec } from '@osmat/protocol';
 import { evaluateGitCommandPolicy, parseGitInvocation } from './collab-git-parser.js';
+import { inspectFindExecGitPolicy, inspectFindExecShellMutation } from './collab-shell-find.js';
 import {
   collectShellStdinScripts,
   inspectScriptInterpreterStdin,
@@ -18,6 +19,7 @@ import {
 import {
   applyCwdTarget,
   foldCwdTargets,
+  inspectFindPredicates,
   joinRelativePrefix,
   normalizeInitialCwd,
   tokenizeSegments,
@@ -294,8 +296,23 @@ function inspectCommandMutation(
     return makeMutation('shell_install', targets, targets.length === 0 || viaXargs ? 'install has dynamic or missing target path.' : undefined);
   }
 
-  if (cmd === 'find' && args.some((a) => a.value === '-delete')) {
-    return makeMutation('shell_find_delete', [], 'find -delete mutates dynamic paths.');
+  if (cmd === 'find') {
+    const scan = inspectFindPredicates(args);
+    if (scan.hasDelete) {
+      return makeMutation('shell_find_delete', [], 'find -delete mutates dynamic paths.');
+    }
+    if (scan.missingOutputArg) {
+      return makeMutation('shell_find_output', [], scan.missingOutputArg);
+    }
+    if (scan.outputTargets.length > 0) {
+      const targets = scan.outputTargets.filter((t) => t.dynamic || !isSafeNullTarget(t.value));
+      if (targets.length === 0 && !viaXargs) return NO_MUTATION;
+      return makeMutation(
+        'shell_find_output',
+        targets,
+        targets.length === 0 || viaXargs ? 'find output predicate has dynamic or missing target path.' : undefined,
+      );
+    }
   }
 
   return NO_MUTATION;
@@ -340,6 +357,48 @@ function validateScopedTargets(
   return { blocked: false };
 }
 
+function evaluateMutationInspection(
+  inspection: MutationExtraction,
+  mode: CollabDispatchMode,
+  writeScope: WriteScopeSpec | undefined,
+  evaluateScope: ScopeEvaluator,
+  segCwd: CwdState,
+): ShellGuardResult {
+  if (!inspection.mutating) return { blocked: false };
+  if (mode === 'readonly') {
+    return {
+      blocked: true,
+      code: 'READONLY_MODE',
+      matchedRule: `readonly_${inspection.rule}`,
+      reason: `This agent is running in readonly mode; mutating shell command (${inspection.rule}) is blocked.`,
+    };
+  }
+  if (mode === 'scoped_shared' && writeScope) {
+    if (inspection.unparseable) {
+      return {
+        blocked: true,
+        code: 'OUT_OF_SCOPE',
+        matchedRule: `${inspection.rule}_unparseable`,
+        reason: inspection.unparseable,
+      };
+    }
+    const effectiveCwd = inspection.cwdTokens
+      ? foldCwdTargets(segCwd, inspection.cwdTokens)
+      : inspection.cwdPrefix
+        ? applyCwdTarget(segCwd, { value: inspection.cwdPrefix, quoted: false, dynamic: false, hasGlob: false })
+        : segCwd;
+    return validateScopedTargets(
+      inspection.rule,
+      inspection.targets,
+      effectiveCwd.prefix,
+      effectiveCwd.invalid,
+      writeScope,
+      evaluateScope,
+    );
+  }
+  return { blocked: false };
+}
+
 export function detectGitPolicyGuard(command: string, mode: CollabDispatchMode, depth = 0): ShellGuardResult {
   if (depth > MAX_NESTED_DEPTH) {
     return {
@@ -369,6 +428,15 @@ export function detectGitPolicyGuard(command: string, mode: CollabDispatchMode, 
     if (unwrapped.cmd === 'git') {
       const check = evaluateGitCommandPolicy(parseGitInvocation(unwrapped.args), mode);
       if (check.blocked) return check;
+      continue;
+    }
+    if (unwrapped.cmd === 'find') {
+      const findCheck = inspectFindExecGitPolicy(unwrapped.args, mode, depth, {
+        maxDepth: MAX_NESTED_DEPTH,
+        inspectCommandMutation,
+        detectGitPolicyGuard,
+      });
+      if (findCheck.blocked) return findCheck;
       continue;
     }
     const inspection = inspectCommandMutation(unwrapped.cmd, unwrapped.args, unwrapped.viaXargs, unwrapped.xargsReplaceStr);
@@ -634,41 +702,18 @@ export function detectShellMutationGuard(
       };
     }
 
-    if (!inspection.mutating) continue;
-
-    if (mode === 'readonly') {
-      return {
-        blocked: true,
-        code: 'READONLY_MODE',
-        matchedRule: `readonly_${inspection.rule}`,
-        reason: `This agent is running in readonly mode; mutating shell command (${inspection.rule}) is blocked.`,
-      };
+    if (unwrapped.cmd === 'find') {
+      const findExecRes = inspectFindExecShellMutation(unwrapped.args, mode, writeScope, evaluateScope, depth, segCwd, {
+        maxDepth: MAX_NESTED_DEPTH,
+        inspectCommandMutation,
+        evaluateMutationInspection,
+        detectShellMutationGuard,
+      });
+      if (findExecRes.blocked) return findExecRes;
     }
 
-    if (mode === 'scoped_shared' && writeScope) {
-      if (inspection.unparseable) {
-        return {
-          blocked: true,
-          code: 'OUT_OF_SCOPE',
-          matchedRule: `${inspection.rule}_unparseable`,
-          reason: inspection.unparseable,
-        };
-      }
-      const effectiveCwd = inspection.cwdTokens
-        ? foldCwdTargets(segCwd, inspection.cwdTokens)
-        : inspection.cwdPrefix
-          ? applyCwdTarget(segCwd, { value: inspection.cwdPrefix, quoted: false, dynamic: false, hasGlob: false })
-          : segCwd;
-      const res = validateScopedTargets(
-        inspection.rule,
-        inspection.targets,
-        effectiveCwd.prefix,
-        effectiveCwd.invalid,
-        writeScope,
-        evaluateScope,
-      );
-      if (res.blocked) return res;
-    }
+    const res = evaluateMutationInspection(inspection, mode, writeScope, evaluateScope, segCwd);
+    if (res.blocked) return res;
   }
 
   return { blocked: false };
