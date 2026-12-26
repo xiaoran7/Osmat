@@ -266,11 +266,11 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         sid = created.sessionId;
         deletedSessionIdsRef.current.delete(sid);
         setSessions((prev) => sortSessionsList([created, ...prev.filter((s) => s.sessionId !== sid)]));
-        setActiveSessionId(sid);
+        if (activeSessionIdRef.current === initialSid) setActiveSessionId(sid);
       }
       if (deletedSessionIdsRef.current.has(sid)) return false;
       acceptSubmittedInputs();
-      if (!targetSessionId) setActivePageState('chat');
+      if (!targetSessionId && activeSessionIdRef.current === sid) setActivePageState('chat');
       if (streamingRunRef.current) {
         enqueuePrompt(fullPrompt, sid, useImages.length > 0 ? useImages : undefined);
         pushToast(getActiveStoreMessages().toastReplyQueuedNext);
