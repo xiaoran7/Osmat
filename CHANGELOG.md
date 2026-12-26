@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 新增版本化 JSON 配置备份导出与预校验恢复工作流（`osmat.backup.v1`）：在 `apps/server/src/config-backup.ts` 与 `apps/server/src/routes-config-backup.ts`（接入 `routes-product.ts`）提供 `GET /v1/config/backup`（默认脱敏 `upstreamApiKey`、各模型服务商 `apiKey`、`agentHubToken`/`agentHubCookie`/`agentHubCfClientSecret` 与全局 MCP 敏感 `env`/`headers`，仅在显式 `includeSecrets=true` 时导出明文凭据，严格排除 `memory/MEMORY.md` 与 `memory/USER.md`）及 `POST /v1/config/restore`（支持 `dryRun` 预检摘要、`merge`/`replace` 两种策略、合并模式下保留既有本地凭据、复用 `osmat-home.ts` URL/禁 `:3430` 校验、`MAX_PROFILES = 32`、全局 MCP 与斜杠命令校验并通过 `writeAtomicUtf8Sync` 原子写盘，校验失败返回 HTTP 400 且零写盘）；在 `apps/web/src/components/SettingsBackupCard.tsx`（挂载于设置 -> 系统面板）提供中英双语导出（排除 IndexedDB 壁纸二进制并默认脱敏 `ntfyToken`）、含凭据导出安全告警、文件预检 diff 摘要与确认恢复交互，补充服务端与前端单测（`config-backup-restore.test.ts`、`settings-backup-card.test.ts`）。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

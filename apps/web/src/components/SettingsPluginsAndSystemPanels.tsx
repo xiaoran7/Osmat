@@ -47,6 +47,7 @@ import { SettingsCrossDevicePanel } from './SettingsCrossDevicePanel';
 import { SettingsBotsPanel } from './SettingsBotsPanel';
 import { SettingsSchedulesPanel } from './SettingsSchedulesPanel';
 import { SettingsLocalMcpPanel } from './SettingsLocalMcpPanel';
+import { SettingsBackupCard } from './SettingsBackupCard';
 import { ClientUpdateRow } from './ClientUpdateRow';
 
 const MagpieTelemetrySheet = lazy(() =>
@@ -650,6 +651,8 @@ export function SettingsSystemPanel({
           />
         </SettingsSection>
       ) : null}
+
+      <SettingsBackupCard store={store} prefs={prefs} updateUiPrefs={updateUiPrefs} />
 
       <SettingsSection title={isEn ? 'Reset & About' : '重置与关于'}>
         <SettingsNavRow

@@ -156,8 +156,8 @@ function formatConfigDiagnostic(d: OsmatConfigDiagnostic): string {
   return d.field ? `${d.field} (${d.code}): ${d.message}` : `${d.code}: ${d.message}`;
 }
 
-function validateConfigBaseUrl(
-  field: 'upstreamBaseUrl' | 'agentHubBaseUrl',
+export function validateConfigBaseUrl(
+  field: string,
   value: unknown,
   diagnostics: OsmatConfigDiagnostic[],
 ): string | undefined {

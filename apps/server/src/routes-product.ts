@@ -34,6 +34,7 @@ import { openOsmatHomeInExplorer, resolveDefaultOsmatHomeDir, serializeOsmatHome
 import { connectLocalIntegration, discoverLocalIntegrations } from './local-integrations.js';
 import { getOrCreateWorkspaceOps, handleProductRuntimeRoute, probeHostCapabilities } from './routes-product-runtime.js';
 import { handleLocalMcpRoute } from './routes-local-mcp.js';
+import { handleConfigBackupRoute } from './routes-config-backup.js';
 import { handleNotificationsRoute } from './routes-notifications.js';
 import {
   discoverMagpieModelsReadOnly,
@@ -596,6 +597,7 @@ export async function handleOsmatProductRoute(
   }
 
   if (await handleAutomationRoute(req, res, pathname, method, options)) return true;
+  if (await handleConfigBackupRoute(req, res, reqUrl, store, options)) return true;
   if (await handleLocalMcpRoute(req, res, reqUrl, options)) return true;
   if (await handleSkillSourcesRoute(req, res, reqUrl, productStore)) return true;
   if (await handleProductSkillsRoute(req, res, reqUrl, options)) return true;
