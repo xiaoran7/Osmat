@@ -342,6 +342,7 @@ function sessionEqual(a: RemoteSessionInfo, b: RemoteSessionInfo): boolean {
     a.workspacePath === b.workspacePath &&
     a.executionState === b.executionState &&
     a.bindingStateAtMs === b.bindingStateAtMs &&
+    a.bindingCursor === b.bindingCursor &&
     a.controlConnected === b.controlConnected &&
     a.hostGeneration === b.hostGeneration &&
     a.online === b.online &&
@@ -361,13 +362,14 @@ export function stabilizeSessions(
   prev: RemoteSessionInfo[],
   next: RemoteSessionInfo[],
   snapshotStartedAt?: number,
+  snapshotCursor?: number,
 ): RemoteSessionInfo[] {
   if (prev === next) return prev;
   const prevByKey = new Map(prev.map((s) => [`${s.runnerId}::${s.hubSessionId}`, s]));
   let allSame = prev.length === next.length;
   const stabilized = next.map((incoming, idx) => {
     const old = prevByKey.get(`${incoming.runnerId}::${incoming.hubSessionId}`);
-    const session = preserveFinishedCodexTurn(old, reconcileSessionSnapshot(old, incoming, snapshotStartedAt));
+    const session = preserveFinishedCodexTurn(old, reconcileSessionSnapshot(old, incoming, snapshotStartedAt, snapshotCursor));
     if (old && sessionEqual(old, session)) {
       if (prev[idx] !== old) allSame = false;
       return old;
