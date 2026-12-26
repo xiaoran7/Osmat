@@ -446,7 +446,10 @@ export async function handleProductRuntimeRoute(
     let currentTurnNum = 1;
     let releaseCollabLease: (() => void) | undefined;
     const writeSse: Parameters<typeof runAdaptiveAgentLoop>[0]['onLoopEvent'] = (ev) => {
-      if (ev.type === 'turn_start') currentTurnNum = ev.turn;
+      if (ev.type === 'turn_start') {
+        currentTurnNum = ev.turn;
+        if (ev.turn >= maxTurns) runCtrl.steerClosed = true;
+      }
       sink.publishEvent(ev);
     };
 
@@ -536,6 +539,8 @@ export async function handleProductRuntimeRoute(
 
       const magpieExtraHeaders = options.magpiePluginStore?.modelHeaders(endpointBase);
       const manual = parseManualCompactSlashCommand(effectivePrompt);
+      // Setup can await model discovery before the first turn starts.
+      runCtrl.steerClosed = maxTurns === 1 || Boolean(manual);
       let effectiveModelId = requestedModelId;
       let preDiscoveredModel: ModelDescriptor | undefined;
       if (!manual && !effectiveModelId) {

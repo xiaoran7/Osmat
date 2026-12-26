@@ -299,6 +299,7 @@ export class ProductRunRegistry {
     if (!ctrl || ctrl.abortController.signal.aborted || ctrl.status === 'completed' || ctrl.status === 'failed') {
       return { error: 'run_not_active', status: 404 } as const;
     }
+    if (ctrl.steerClosed) return { error: 'steer_closed', status: 409 } as const;
     if (message.images?.length && !ctrl.acceptsSteerImages) {
       return { error: 'steer_images_unavailable', status: 409 } as const;
     }
