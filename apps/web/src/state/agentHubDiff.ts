@@ -237,7 +237,7 @@ function runnerEqual(a: RemoteRunnerInfo, b: RemoteRunnerInfo): boolean {
   return (
     a.id === b.id &&
     a.online === b.online &&
-    a.localDirect === b.localDirect &&
+    Boolean(a.localDirect) === Boolean(b.localDirect) &&
     a.hostGeneration === b.hostGeneration &&
     a.deviceName === b.deviceName &&
     a.remoteFsSupported === b.remoteFsSupported &&
@@ -290,9 +290,7 @@ export function mergeSlimRunnersWithoutFlash(
     const sameOnlineGen = r.online && Boolean(prev.hostGeneration && r.hostGeneration && prev.hostGeneration === r.hostGeneration);
     return {
       ...r,
-      ...(r.localDirect !== undefined || prev.localDirect !== undefined
-        ? { localDirect: r.localDirect ?? prev.localDirect }
-        : {}),
+      localDirect: Boolean(r.localDirect),
       deviceName: r.deviceName ?? prev.deviceName,
       workspaces: r.workspaces.length > 0 ? r.workspaces : prev.workspaces,
       workspaceLabels: Object.keys(r.workspaceLabels).length > 0 ? r.workspaceLabels : prev.workspaceLabels,

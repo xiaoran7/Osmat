@@ -402,7 +402,7 @@ export function mergeDiscoveryCandidates(
 
 export function buildLocalDirectDiscovery(
   cloudDiscovery: Record<string, unknown> | null,
-  live: { candidates: Array<Record<string, unknown>> | null; discoveryPartial: boolean; codexGoal: boolean },
+  live: { candidates: Array<Record<string, unknown>> | null; discoveryPartial: boolean; codexGoal?: boolean },
   mergedCandidates: Array<Record<string, unknown>> | undefined,
 ): Record<string, unknown> {
   const localComplete = live.candidates !== null && !live.discoveryPartial;
@@ -411,7 +411,7 @@ export function buildLocalDirectDiscovery(
     candidates: mergedCandidates,
     has_more: !localComplete,
     ...(localComplete ? { truncated: false } : {}),
-    codex_goal: live.codexGoal,
+    ...(typeof live.codexGoal === 'boolean' ? { codex_goal: live.codexGoal } : {}),
   };
 }
 

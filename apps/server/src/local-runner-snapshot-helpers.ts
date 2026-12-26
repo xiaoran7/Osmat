@@ -39,8 +39,8 @@ export interface LocalRunnerLiveSnapshot {
   candidates: Array<Record<string, unknown>> | null;
   discoveryPartial: boolean;
   availableAgents: Array<Record<string, unknown>>;
-  codexGoal: boolean;
-  codexTurnSteer: boolean;
+  codexGoal?: boolean;
+  codexTurnSteer?: boolean;
   models: Record<string, unknown> | null;
   cursor: number;
 }
@@ -137,8 +137,8 @@ export function parseLocalLiveSnapshot(params: {
     candidates,
     discoveryPartial: candidates === null || discoverObj.has_more === true || discoverObj.truncated === true,
     availableAgents,
-    codexGoal: discoverObj.codex_goal === true,
-    codexTurnSteer: discoverObj.codex_turn_steer === true,
+    codexGoal: discoverResOk && typeof discoverObj.codex_goal === 'boolean' ? discoverObj.codex_goal : undefined,
+    codexTurnSteer: discoverResOk && typeof discoverObj.codex_turn_steer === 'boolean' ? discoverObj.codex_turn_steer : undefined,
     models: normalizeModelsPayload(modelsResJson),
     cursor: typeof snapObj.cursor === 'number' ? snapObj.cursor : 0,
   };
