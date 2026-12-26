@@ -33,7 +33,7 @@ import {
   updateProductSession, updateProductSettings,
 } from './productApiClient';
 import { useCompiledPromptSync } from './useCompiledPromptSync';
-import { fetchActiveProductRuns } from './productSseClient';
+import { fetchActiveProductRuns, getStandaloneMemoryStore, getStandaloneSkillsRegistry } from './productSseClient';
 import { captureGatewayScopeGuard, resetStateForGatewaySwitch } from './productGatewaySwitch';
 import { useProductRunActions, type SendPromptOptions } from './productRunActions';
 import { useProductSessionActions } from './useProductSessionActions';
@@ -457,9 +457,23 @@ export function useProductStore(options?: {
   useEffect(() => { void refreshBootstrap(); }, [refreshBootstrap]);
   useDesktopLocalHubWakeup(connectionMode, refreshBootstrap);
 
+  const gatewayStandaloneLoadedRef = useRef<number>(-1);
+  useEffect(() => {
+    if (connectionMode !== 'platform-gateway' || !rightSidebarOpen || rightSidebarTab !== 'prompts') return;
+    if (gatewayStandaloneLoadedRef.current === bootstrapSeq) return;
+    gatewayStandaloneLoadedRef.current = bootstrapSeq;
+    let cancelled = false;
+    void Promise.all([getStandaloneMemoryStore(), getStandaloneSkillsRegistry()]).then(([mem, reg]) => {
+      if (cancelled || connectionModeRef.current !== 'platform-gateway') return;
+      setMemory(mem.getState());
+      setSkills(reconcileSkills(reg.list()));
+    });
+    return () => { cancelled = true; };
+  }, [connectionMode, rightSidebarOpen, rightSidebarTab, bootstrapSeq, connectionModeRef, reconcileSkills, setMemory, setSkills]);
+
   const activeSession = useMemo(() => sessions.find((s) => s.sessionId === activeSessionId) ?? null, [sessions, activeSessionId]);
   const { compiledPrompt, setCompiledPrompt, promptCompileSeqRef, refreshCompiledPrompt, resetCompiledPrompt } = useCompiledPromptSync({
-    bootstrapped, activeSessionId, activeLeafId: activeSession?.activeLeafId,
+    bootstrapped: bootstrapped && connectionMode !== 'platform-gateway', activeSessionId, activeLeafId: activeSession?.activeLeafId,
     isActiveSessionRunning: Boolean(activeSessionId && streamingRun?.sessionId === activeSessionId),
     sessionsRef,
     selectedModelId, strengthProfile, selectedWorkspacePath, harnessMode, executionPlane,

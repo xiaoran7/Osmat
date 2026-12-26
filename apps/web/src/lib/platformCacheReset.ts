@@ -5,27 +5,34 @@
  * (`osmat.v24.ui-prefs`, `osmat-theme`, sidebar layout keys) and user-scoped
  * `PLATFORM_PUSH_OWNER_STORAGE_KEY` (cleared by `disablePlatformWebPush` on
  * sign-out, auth expiry, or cold-boot 401).
+ * Runtime in-memory stores register their reset callbacks via `registerPlatformTenantCacheResetHook`
+ * when loaded, keeping the pre-auth gateway shell free of runtime store imports.
  * Author: Tanner
  */
-import { clearAgentHubInsightsCache } from './agenthubInsightsCache';
-import { clearApprovalCommandAttempts, clearQuestionCommandAttempts } from '../state/agentHubFsm';
-import { clearCachedRemoteSessionEvents } from '../state/agentHubPreload';
-import { disconnectArchiveSync, resetArchiveCapabilities } from '../state/archivedSessionsStore';
-import { clearBootstrapSwrSnapshot, LS_PRODUCT_KEYS } from '../state/productAndroidBridge';
-import { resetStandaloneMemoryStore } from '../state/productSseClient';
-import { clearAllQuestionDrafts } from '../state/questionDraftStore';
-import { resetRemoteComposerCapabilities } from '../state/remoteSessionPreferences';
-import { resetDraftEndpointCapabilities } from '../state/useSharedDraft';
-import { invalidateSessionDraftMirror, resetScrollPositionMemory } from '../utils/experienceContinuity';
-import { resetEphemeralTenantStores } from '../state/ephemeralStores';
+export type PlatformTenantCacheResetHook = () => void;
+
+const tenantCacheResetHooks = new Set<PlatformTenantCacheResetHook>();
+
+export function registerPlatformTenantCacheResetHook(hook: PlatformTenantCacheResetHook): () => void {
+  tenantCacheResetHooks.add(hook);
+  return () => {
+    tenantCacheResetHooks.delete(hook);
+  };
+}
 
 const TENANT_LOCAL_STORAGE_KEYS: readonly string[] = [
   'osmat.v25.agenthub-snapshot-cache',
+  'osmat.v25.bootstrap-swr',
   'osmat.v25.stage-state',
   'osmat.v25.session-drafts',
   'osmat.draft-sync-lru',
   'osmat.v26.remote-launch-agent',
-  ...Object.values(LS_PRODUCT_KEYS),
+  'osmat.v2.settings',
+  'osmat.v2.sessions',
+  'osmat.v2.memory',
+  'osmat.v2.skills',
+  'osmat.v2.checkpoints',
+  'osmat.v2.android-session-meta',
 ];
 
 const TENANT_SESSION_STORAGE_KEYS: readonly string[] = [
@@ -82,36 +89,27 @@ function collectTenantDynamicKeys(storage: Storage | undefined): string[] {
 }
 
 export function clearPlatformTenantCaches(): void {
-  resetScrollPositionMemory();
-  invalidateSessionDraftMirror();
-  resetEphemeralTenantStores();
-  clearBootstrapSwrSnapshot();
-  resetStandaloneMemoryStore();
-  clearAgentHubInsightsCache();
-  clearCachedRemoteSessionEvents();
-  clearApprovalCommandAttempts();
-  clearQuestionCommandAttempts();
-  clearAllQuestionDrafts();
-  if (typeof window === 'undefined') {
-    disconnectArchiveSync();
-    resetArchiveCapabilities();
-    resetDraftEndpointCapabilities();
-    resetRemoteComposerCapabilities();
-    return;
+  const hasWindow = typeof window !== 'undefined';
+  const local = hasWindow
+    ? (() => {
+        try { return window.localStorage; } catch { return undefined; }
+      })()
+    : undefined;
+  const session = hasWindow
+    ? (() => {
+        try { return window.sessionStorage; } catch { return undefined; }
+      })()
+    : undefined;
+  if (hasWindow) {
+    safeRemoveStorageKeys(local, TENANT_LOCAL_STORAGE_KEYS);
+    safeRemoveStorageKeys(local, collectTenantDynamicKeys(local));
+    safeRemoveStorageKeys(session, TENANT_SESSION_STORAGE_KEYS);
+    safeRemoveStorageKeys(session, collectTenantDynamicKeys(session));
   }
-  const local = (() => {
-    try { return window.localStorage; } catch { return undefined; }
-  })();
-  const session = (() => {
-    try { return window.sessionStorage; } catch { return undefined; }
-  })();
-  safeRemoveStorageKeys(local, TENANT_LOCAL_STORAGE_KEYS);
-  safeRemoveStorageKeys(local, collectTenantDynamicKeys(local));
-  safeRemoveStorageKeys(session, TENANT_SESSION_STORAGE_KEYS);
-  safeRemoveStorageKeys(session, collectTenantDynamicKeys(session));
-  disconnectArchiveSync();
-  resetArchiveCapabilities();
-  resetDraftEndpointCapabilities();
-  resetRemoteComposerCapabilities();
-  safeRemoveStorageKeys(local, [ARCHIVED_REMOTE_SCOPE_KEY]);
+  for (const hook of Array.from(tenantCacheResetHooks)) {
+    hook();
+  }
+  if (hasWindow) {
+    safeRemoveStorageKeys(local, [ARCHIVED_REMOTE_SCOPE_KEY]);
+  }
 }
