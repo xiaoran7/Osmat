@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 将本地 MCP 配置线缆类型与双语 JSON 校验器（`isPlainRecord`、`extractLineColumn`、`validateLocalMcpJsonText`）收敛至零依赖的 `@osmat/protocol`（`packages/protocol/src/local-mcp.ts`），统一服务端与 Web 端英文语法错误位置文案为 `(line N, column M)`，移除 `apps/server/src/local-mcp-management.ts`、`apps/server/src/mcp-client.ts` 与 `apps/web/src/state/localMcpApi.ts` 中的重复实现并保持既有导出兼容，补充 `packages/protocol/test/local-mcp.test.ts` 单元测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
