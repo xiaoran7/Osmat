@@ -20,9 +20,9 @@ import {
   isGfmSeparatorRow,
   parseColumnAlign,
   renderNestedListTree,
-  splitMarkdownBlocks,
   splitTableCells,
 } from './MarkdownExtras';
+import { NestedMarkdownBody } from './NestedMarkdownBody';
 import {
   extractDisplayMathBody,
   MathFormula,
@@ -501,7 +501,6 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
     const innerRaw = (detailsMatch[1] ?? '').trim();
     const summaryHit = /^<summary>([\s\S]*?)<\/summary>\s*([\s\S]*)$/i.exec(innerRaw);
     const bodyMd = summaryHit ? summaryHit[2]!.trim() : innerRaw;
-    const innerBlocks = bodyMd ? splitMarkdownBlocks(bodyMd) : [];
     const defaultOpen = /^<details\b[^>]*\bopen\b/i.test(trimmed);
     return (
       <details className="md-details" open={defaultOpen || undefined}>
@@ -510,20 +509,15 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
             ? renderInlineMarkdown(summaryHit[1]!.trim(), findQuery, `${blockKey}-ds`)
             : (locale === 'en' ? 'Details' : '展开详情')}
         </summary>
-        {innerBlocks.length > 0 ? (
-          <div className="md-details-body">
-            {innerBlocks.map((ib, idx) => (
-              <MarkdownBlockItem
-                key={`${blockKey}-db-${idx}`}
-                block={ib}
-                findQuery={findQuery}
-                blockKey={`${blockKey}-db-${idx}`}
-                isStreaming={isStreaming && idx === innerBlocks.length - 1}
-                nestDepth={nestDepth + 1}
-              />
-            ))}
-          </div>
-        ) : null}
+        <NestedMarkdownBody
+          content={bodyMd}
+          findQuery={findQuery}
+          keyBase={`${blockKey}-db-`}
+          isStreaming={isStreaming}
+          nestDepth={nestDepth}
+          BlockComponent={MarkdownBlockItem}
+          wrapperClassName="md-details-body"
+        />
       </details>
     );
   }
@@ -621,23 +615,19 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
       const key = alertHit[1]!.toUpperCase();
       const meta = ALERT_META[key] ?? ALERT_META.NOTE!;
       const rest = [alertHit[2], ...stripped.slice(1)].filter((s) => s !== undefined && s !== '').join('\n');
-      const innerAlertBlocks = rest && nestDepth < 2 ? splitMarkdownBlocks(rest) : [];
       return (
         <aside className={`md-alert md-alert-${meta.tone}`} role="note">
           <div className="md-alert-title">{locale === 'en' ? meta.en : meta.zh}</div>
-          {innerAlertBlocks.length > 0 ? (
-            <div className="md-alert-body">
-              {innerAlertBlocks.map((ib, idx) => (
-                <MarkdownBlockItem
-                  key={`${blockKey}-ab-${idx}`}
-                  block={ib}
-                  findQuery={findQuery}
-                  blockKey={`${blockKey}-ab-${idx}`}
-                  isStreaming={isStreaming && idx === innerAlertBlocks.length - 1}
-                  nestDepth={nestDepth + 1}
-                />
-              ))}
-            </div>
+          {rest.trim() && nestDepth < 2 ? (
+            <NestedMarkdownBody
+              content={rest}
+              findQuery={findQuery}
+              keyBase={`${blockKey}-ab-`}
+              isStreaming={isStreaming}
+              nestDepth={nestDepth}
+              BlockComponent={MarkdownBlockItem}
+              wrapperClassName="md-alert-body"
+            />
           ) : rest ? (
             <div className="md-alert-body">
               {renderInlineMarkdown(rest, findQuery, `${blockKey}-al`)}
@@ -647,24 +637,19 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
       );
     }
     const innerQuoteText = stripped.join('\n').trim();
-    const innerQuoteBlocks = innerQuoteText && nestDepth < 2 ? splitMarkdownBlocks(innerQuoteText) : [];
     return (
       <blockquote className="md-blockquote">
-        {innerQuoteBlocks.length > 0 ? (
-          innerQuoteBlocks.map((ib, idx) => (
-            <MarkdownBlockItem
-              key={`${blockKey}-qb-${idx}`}
-              block={ib}
-              findQuery={findQuery}
-              blockKey={`${blockKey}-qb-${idx}`}
-              isStreaming={isStreaming && idx === innerQuoteBlocks.length - 1}
-              nestDepth={nestDepth + 1}
-            />
-          ))
+        {innerQuoteText && nestDepth < 2 ? (
+          <NestedMarkdownBody
+            content={innerQuoteText}
+            findQuery={findQuery}
+            keyBase={`${blockKey}-qb-`}
+            isStreaming={isStreaming}
+            nestDepth={nestDepth}
+            BlockComponent={MarkdownBlockItem}
+          />
         ) : (
-          <>
-            {renderInlineMarkdown(innerQuoteText, findQuery, `${blockKey}-bq`)}
-          </>
+          renderInlineMarkdown(innerQuoteText, findQuery, `${blockKey}-bq`)
         )}
       </blockquote>
     );
