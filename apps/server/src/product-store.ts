@@ -668,13 +668,8 @@ export class ProductStore {
     }
     if (!target) return { ok: false, error: `Checkpoint "${checkpointId}" not found.` };
 
-    if (target.existedBefore) {
-      const wr = await workspace.writeFile({ path: target.filePath, content: target.beforeContent });
-      if (!wr.ok) return { ok: false, error: wr.error ?? `Failed to restore "${target.filePath}".` };
-    } else {
-      const del = await workspace.deleteFile(target.filePath);
-      if (!del.ok) return { ok: false, error: del.error ?? `Failed to delete "${target.filePath}".` };
-    }
+    const result = await workspace.restoreCheckpoint(target);
+    if (!result.ok) return result;
     meta.rolledBack = true;
     this.bumpRevision();
     if (this.sqlite) this.sqlite.scheduleMarkCheckpointRolledBack(cleanId);

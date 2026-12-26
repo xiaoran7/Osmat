@@ -10,7 +10,7 @@ import { chmod, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } f
 import { dirname, join, relative } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type {
-  WorkspaceEditInput, WorkspaceEditResult, WorkspaceFileEntry,
+  FileCheckpointRecord, WorkspaceEditInput, WorkspaceEditResult, WorkspaceFileEntry,
   WorkspaceOperations, WorkspaceReadResult, WorkspaceShellResult, WorkspaceWriteResult,
 } from '@osmat/protocol';
 import { buildUnifiedDiffPatch, computeLineHash2, formatHashlinesText, verifyAndApplyHashlineEdit } from '@osmat/harness';
@@ -384,6 +384,45 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
     } catch (err) {
       const code = typeof err === 'object' && err !== null && 'code' in err ? (err as { code?: unknown }).code : undefined;
       return failRead(resolved.relPath, errMsg(err), code === 'ENOENT');
+    }
+  }
+
+  /** Check the post-change state and restore the original file under the ordinary write/delete lock. */
+  async restoreCheckpoint(cp: FileCheckpointRecord): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const { absPath, relPath } = this.resolveJailedPath(cp.filePath);
+      return await this.withFileLock(relPath, async () => {
+        const file = await lstat(absPath).catch((err: NodeJS.ErrnoException) => {
+          if (err.code === 'ENOENT') return null;
+          throw err;
+        });
+        const conflict = { ok: false, error: 'File changed since this checkpoint. Review the current file before rolling back.' };
+        // Older records cannot distinguish a deletion from an existing file emptied by a write.
+        if (!file && (!cp.existedBefore || cp.existsAfter === true || cp.afterContent !== '')) return conflict;
+        let crlf = false;
+        if (file) {
+          if (!file.isFile() || cp.existsAfter === false) return conflict;
+          const expected = toLf(cp.afterContent);
+          const size = Buffer.byteLength(expected);
+          if (file.size < size || file.size > size * 2) return conflict;
+          const bytes = await readFile(absPath);
+          crlf = bytes.includes('\r\n');
+          if (!bytes.equals(Buffer.from(crlf ? expected.replace(/\n/g, '\r\n') : expected))) return conflict;
+        }
+        if (cp.existedBefore) {
+          const before = toLf(cp.beforeContent);
+          const restored = crlf ? before.replace(/\n/g, '\r\n') : before;
+          await this.atomicWrite(absPath, restored);
+          this.setReadToken(relPath, computeContentReadToken(restored));
+        } else {
+          await rm(absPath);
+          this.latestReadTokens.delete(relPath);
+        }
+        if (!file || !cp.existedBefore) this.invalidateFilePathsCache();
+        return { ok: true };
+      });
+    } catch (err) {
+      return { ok: false, error: errMsg(err) };
     }
   }
 
