@@ -8,22 +8,22 @@ const runner: RemoteRunnerInfo = {
   hostGeneration: 'fixture-generation', workspaceLabels: {}, remoteFsSupported: false,
 };
 
-function makeSessions(cycle: boolean, declared: boolean): RemoteSessionInfo[] {
-  return Array.from({ length: 12 }, (_, i) => ({
+function makeSessions(length: number, cycle: boolean, declared: boolean): RemoteSessionInfo[] {
+  return Array.from({ length }, (_, i) => ({
     runnerId: runner.id, hubSessionId: `hub-${i}`, providerSessionId: `node-${i}`,
     title: `Session ${i}`, agent: 'codex', workspacePath: 'workspace', executionState: 'idle',
     controlConnected: false, online: true, hostGeneration: runner.hostGeneration, lastActivityAtMs: i + 1,
-    parentProviderSessionId: i > 0 ? `node-${i - 1}` : cycle ? 'node-11' : undefined,
-    subagents: declared && (i < 11 || cycle)
-      ? [{ id: `sub-${(i + 1) % 12}`, providerSessionId: `node-${(i + 1) % 12}`, title: `Session ${(i + 1) % 12}` }]
+    parentProviderSessionId: i > 0 ? `node-${i - 1}` : cycle ? `node-${length - 1}` : undefined,
+    subagents: declared && (i < length - 1 || cycle)
+      ? [{ id: `sub-${(i + 1) % length}`, providerSessionId: `node-${(i + 1) % length}`, title: `Session ${(i + 1) % length}` }]
       : [],
   }));
 }
 
 describe('sidebar bounded ancestry', () => {
   it('preserves concrete rows and their search results without synthesized duplicates beyond the cap', () => {
-    for (const cycle of [false, true]) for (const declared of [false, true]) {
-      const sessions = makeSessions(cycle, declared);
+    for (const length of [2, 8, 9, 10, 12]) for (const cycle of [false, true]) for (const declared of [false, true]) {
+      const sessions = makeSessions(length, cycle, declared);
       const params = {
         runners: [runner], sessions, selectedRunnerId: 'all', selectedAgentId: 'all',
         pendingCountForSession: () => 0, isEn: true,
@@ -31,10 +31,10 @@ describe('sidebar bounded ancestry', () => {
       const flatten = (searchQuery: string) => buildAgentHubSidebarModel({ ...params, searchQuery })
         .items.flatMap((item) => [item, ...(item.childItems ?? [])]);
       const rows = flatten('');
-      expect(rows).toHaveLength(12);
-      expect(new Set(rows.map((row) => row.providerSessionId)).size).toBe(12);
+      expect(rows).toHaveLength(length);
+      expect(new Set(rows.map((row) => row.providerSessionId)).size).toBe(length);
       expect(rows.every((row) => row.kind === 'bound')).toBe(true);
-      expect(flatten('Session 11').some((row) => row.providerSessionId === 'node-11')).toBe(true);
+      expect(flatten(`Session ${length - 1}`).some((row) => row.providerSessionId === `node-${length - 1}`)).toBe(true);
     }
   });
 });

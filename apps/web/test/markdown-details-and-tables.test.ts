@@ -364,6 +364,17 @@ describe('GFM table cell splitting (splitTableCells) and MarkdownView SSR', () =
     expect(splitMarkdownBlocks(literal)).toEqual([literal]);
   });
 
+  it('keeps a valid table delimiter that also looks like a list item', () => {
+    const list = '- Item | value | preserve this item';
+    for (const table of ['A | B\n- | -\nx | y', '| A |\n---\n| x |']) {
+      const doc = [table, list].join('\n');
+      expect(splitMarkdownBlocks(doc)).toEqual([table, list]);
+      expect(renderMd(doc)).toContain('<table');
+      expect(renderMd(doc)).toContain('preserve this item');
+      for (const step of [1, 5]) assertStreamingParity(doc, step);
+    }
+  });
+
   it('preserves visible and searchable text when header and delimiter widths differ', () => {
     for (const doc of [
       '| A |\n| - | - |\n| B | preserve me |',

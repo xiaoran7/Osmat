@@ -355,6 +355,13 @@ export function splitMarkdownBlocksWithSettleOffset(
       continue;
     }
 
+    // A recognized table header commits its next line as the delimiter, not a list item or rule.
+    if (bufKind === 'table' && buf.length === 1) {
+      buf.push(line);
+      cursor = nextCursor;
+      continue;
+    }
+
     if (BLOCK_HEADING_OR_HR_RE.test(trimmed)) {
       flush();
       blocks.push(line.trim());
