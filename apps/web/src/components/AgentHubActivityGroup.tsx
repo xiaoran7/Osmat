@@ -18,6 +18,7 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
   showReasoning = true,
   showToolActivity = true,
   defaultExpanded = false,
+  unwrapSingle = false,
   isTurnActive = false,
   anchorId,
   findQuery = '',
@@ -30,6 +31,7 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
   showReasoning?: boolean;
   showToolActivity?: boolean;
   defaultExpanded?: boolean;
+  unwrapSingle?: boolean;
   isTurnActive?: boolean;
   anchorId?: string;
   findQuery?: string;
@@ -52,19 +54,20 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
     return { thoughts, tools, live };
   }, [entries, showReasoning, showToolActivity, isTurnActive]);
 
+  const isStandalone = unwrapSingle && tools.length === 1 && thoughts.length === 0;
   const renderTool = useCallback(
     (item: ToolActivityItem) => (
       <AgentHubToolCard
         key={item.id}
         item={item}
         isEn={isEn}
-        compact
+        compact={!isStandalone}
         findQuery={findQuery}
         revealToken={revealTarget?.toolItemId === item.id ? revealTarget.token : undefined}
         onQuote={onQuote}
       />
     ),
-    [findQuery, isEn, onQuote, revealTarget],
+    [findQuery, isEn, isStandalone, onQuote, revealTarget],
   );
 
   return (
@@ -80,6 +83,7 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
       revealToken={revealTarget?.token}
       revealThinking={Boolean(revealTarget?.inThinking)}
       revealToolItemId={revealTarget?.toolItemId}
+      unwrapSingle={unwrapSingle}
       describe={describeToolItem}
       renderTool={renderTool}
     />

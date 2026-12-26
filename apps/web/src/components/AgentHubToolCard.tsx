@@ -179,7 +179,7 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
   }, [open, hasOpened]);
 
   const { label, detail } = formatCleanToolHeader(item);
-  const displayLabel = compact ? formatFriendlyToolLabel(label, isEn) : label;
+  const displayLabel = formatFriendlyToolLabel(label, isEn);
   const diffExtracted = useMemo(() => extractToolDiffStats(item), [item]);
   const allDiffs = diffExtracted?.all ?? [];
   const diffStats = diffExtracted?.stats ?? null;
@@ -187,7 +187,7 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
   const totalAdded = allDiffs.reduce((acc, d) => acc + d.added, 0);
   const totalRemoved = allDiffs.reduce((acc, d) => acc + d.removed, 0);
   const cleanDetail = detail || (diffStats && diffStats.filePath !== 'file' ? diffStats.filePath : '');
-  const preview = compact ? toolPreview(label, cleanDetail) : cleanDetail;
+  const preview = toolPreview(label, cleanDetail);
   const status = item.status ?? 'completed';
   const statusLabel =
     status === 'running'

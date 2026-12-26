@@ -618,6 +618,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                               isEn={isEn}
                               showReasoning={showReasoning}
                               showToolActivity={showToolActivity}
+                              unwrapSingle={!mergeAdjacentTools}
                               isTurnActive={isLastTurn && isRemoteRunning && block === lastBlock}
                               findQuery={activityHasFindMatch ? find.findQuery : ''}
                               revealTarget={find.getActivityRevealTarget(block.key)}

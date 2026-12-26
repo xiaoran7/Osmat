@@ -29,6 +29,7 @@ import {
   buildTimelineBlocks,
   formatEntryTime,
   highlightMatch,
+  isAssistantEntryVisible,
   LiveStreamingTurn,
   mapTodosToPlanSteps,
   MessageActionRow,
@@ -390,6 +391,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
           thinkingSegments={block.thinkingSegments}
           showReasoning={showReasoning}
           showToolActivity={showToolActivity}
+          unwrapSingle={!mergeAdjacentTools}
           findQuery={groupHasFindMatch ? findQuery : ''}
           revealTarget={groupRevealTarget}
           onQuote={store.addQuote}
@@ -538,7 +540,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     );
 
     const showInlineThinking = showReasoning && !block.omitThinking && Boolean(entry.thinking?.trim());
-    if (!bodyText.trim() && !showInlineThinking && !isFailedEntry && !(entry.dagSnapshot && entry.dagSnapshot.length > 0)) {
+    if (!isAssistantEntryVisible(entry, { showInlineThinking, isFailedEntry })) {
       return null;
     }
 
