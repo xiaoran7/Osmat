@@ -4,27 +4,43 @@
  * Author: Tanner
  */
 import { EventEmitter } from 'node:events';
-import type { ServerResponse } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { RunStreamSseEvent } from '@osmat/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProductRunRegistry } from '../src/product-run-registry.js';
-import { createDetachedRunEventSink } from '../src/product-run-stream.js';
+import { createDetachedRunEventSink, handleDetachedRunControlRoute } from '../src/product-run-stream.js';
 import { ProductStore } from '../src/product-store.js';
 import type { OsmatHubStore } from '../src/store.js';
 
 class MockSseResponse extends EventEmitter {
+  statusCode = 200;
+  headers: Record<string, string | number | string[]> = {};
   writableEnded = false;
+  destroyed = false;
   readonly rawChunks: string[] = [];
+
+  writeHead(statusCode: number, headers?: Record<string, string | number | string[]>): this {
+    this.statusCode = statusCode;
+    if (headers) this.headers = { ...headers };
+    return this;
+  }
+
+  flushHeaders(): void {}
 
   write(chunk: string): boolean {
     if (!this.writableEnded) this.rawChunks.push(chunk);
     return true;
   }
 
-  end(): this {
+  end(chunk?: string): this {
+    if (chunk !== undefined && !this.writableEnded) this.rawChunks.push(chunk);
     this.writableEnded = true;
     return this;
   }
+}
+
+function createMockGetRequest(url: string, headers: Record<string, string> = {}): IncomingMessage {
+  return { url, method: 'GET', headers } as unknown as IncomingMessage;
 }
 
 describe('ProductRunRegistry controller-identity guards and immutable replay', () => {
@@ -301,6 +317,151 @@ describe('ProductRunRegistry controller-identity guards and immutable replay', (
       }
     } finally {
       sub.unsubscribe();
+    }
+  });
+
+  it('tracks maxEvictedSeq and reports replayGap only when cursor falls behind evicted frames', () => {
+    const registry = new ProductRunRegistry();
+    const ctrl = registry.registerRun('run_gap_watermark', 'sess_gap');
+
+    // seq 1: run_start (preserved at index 0), seq 2..1102: 1101 deltas -> 78 evicted (seq 2..79)
+    registry.pushRunEvent(
+      ctrl.runId,
+      { type: 'run_start', sessionId: 'sess_gap', runId: ctrl.runId, mode: 'pi-sovereign', modelId: 'm1' },
+      ctrl,
+    );
+    for (let i = 0; i < 1101; i += 1) {
+      registry.pushRunEvent(
+        ctrl.runId,
+        {
+          type: 'tool_output_delta',
+          sessionId: 'sess_gap',
+          turn: 1,
+          toolCallId: 'tc_gap',
+          toolName: 'exec_shell',
+          stream: 'stdout',
+          delta: `line-${i}\n`,
+        },
+        ctrl,
+      );
+    }
+
+    expect(ctrl.maxEvictedSeq).toBe(79);
+    expect(ctrl.lastSeq).toBe(1102);
+
+    // Evicted cursors (including negative / NaN normalized to 0) report replayGap and skip live subscription
+    for (const cursor of [0, 5, 78, -5, Number.NaN]) {
+      const listener = vi.fn();
+      const sub = registry.subscribeRun(ctrl.runId, cursor, listener);
+      expect(sub.found).toBe(true);
+      expect(sub.replayGap).toBe(true);
+      expect(sub.oldestRetainedSeq).toBe(80);
+      expect(sub.latestSeq).toBe(1102);
+      expect(sub.replay.length).toBeGreaterThan(0);
+      expect(ctrl.subscribers.has(listener)).toBe(false);
+      sub.unsubscribe();
+    }
+
+    // Exact contiguous boundary (after === maxEvictedSeq): no gap, starts at seq 80, attaches live listener
+    const boundaryListener = vi.fn();
+    const boundarySub = registry.subscribeRun(ctrl.runId, 79, boundaryListener);
+    try {
+      expect(boundarySub.found).toBe(true);
+      expect(boundarySub.replayGap).toBe(false);
+      expect(boundarySub.oldestRetainedSeq).toBe(80);
+      expect(boundarySub.latestSeq).toBe(1102);
+      expect(boundarySub.replay[0]!.seq).toBe(80);
+      expect(boundarySub.replay.at(-1)!.seq).toBe(1102);
+      expect(boundarySub.replay).toHaveLength(1023);
+      expect(ctrl.subscribers.has(boundaryListener)).toBe(true);
+    } finally {
+      boundarySub.unsubscribe();
+    }
+  });
+
+  it('returns HTTP 410 replay_gap JSON for evicted cursors and HTTP 200 SSE on contiguous boundary', async () => {
+    const productStore = new ProductStore();
+    const mockHubStore = {} as unknown as OsmatHubStore;
+    const options = { productStore } as unknown as Parameters<typeof handleDetachedRunControlRoute>[5];
+    const ctrl = productStore.registerRun('run_gap_http', 'sess_gap_http');
+
+    try {
+      // seq 1: run_start, seq 2..1102: 1101 deltas -> seq 2..79 evicted, oldestRetainedSeq = 80, latestSeq = 1102
+      productStore.pushRunEvent(
+        ctrl.runId,
+        { type: 'run_start', sessionId: 'sess_gap_http', runId: ctrl.runId, mode: 'pi-sovereign', modelId: 'm1' },
+        ctrl,
+      );
+      for (let i = 0; i < 1101; i += 1) {
+        productStore.pushRunEvent(
+          ctrl.runId,
+          {
+            type: 'tool_output_delta',
+            sessionId: 'sess_gap_http',
+            turn: 1,
+            toolCallId: 'tc_http',
+            toolName: 'exec_shell',
+            stream: 'stdout',
+            delta: `chunk-${i}\n`,
+          },
+          ctrl,
+        );
+      }
+
+      const evictedCases: Array<{ query: string; expectedAfterSeq: number; headers?: Record<string, string> }> = [
+        { query: '?after=0', expectedAfterSeq: 0 },
+        { query: '?after=5', expectedAfterSeq: 5 },
+        { query: '?after=78', expectedAfterSeq: 78 },
+        { query: '?after=-12', expectedAfterSeq: 0 },
+        { query: '?after=not-a-number', expectedAfterSeq: 0 },
+        { query: '', expectedAfterSeq: 5, headers: { 'last-event-id': '5' } },
+      ];
+
+      for (const testCase of evictedCases) {
+        const res = new MockSseResponse();
+        const handled = await handleDetachedRunControlRoute(
+          createMockGetRequest(`/v1/runs/${ctrl.runId}/events${testCase.query}`, testCase.headers),
+          res as unknown as ServerResponse,
+          `/v1/runs/${ctrl.runId}/events`,
+          'GET',
+          mockHubStore,
+          options,
+        );
+        expect(handled).toBe(true);
+        expect(res.statusCode).toBe(410);
+        expect(String(res.headers['Content-Type'] ?? '')).toContain('application/json');
+        expect(res.writableEnded).toBe(true);
+        expect(JSON.parse(res.rawChunks.join(''))).toEqual({
+          ok: false,
+          error: 'replay_gap',
+          resyncRequired: true,
+          runId: ctrl.runId,
+          afterSeq: testCase.expectedAfterSeq,
+          oldestRetainedSeq: 80,
+          latestSeq: 1102,
+          message: `Requested cursor ${testCase.expectedAfterSeq} was evicted from run replay buffer; resync session state.`,
+        });
+        expect(ctrl.subscribers.size).toBe(0);
+      }
+
+      // Contiguous boundary after=79 streams HTTP 200 SSE starting at id: 80
+      const okRes = new MockSseResponse();
+      const handledOk = await handleDetachedRunControlRoute(
+        createMockGetRequest(`/v1/runs/${ctrl.runId}/events?after=79`),
+        okRes as unknown as ServerResponse,
+        `/v1/runs/${ctrl.runId}/events`,
+        'GET',
+        mockHubStore,
+        options,
+      );
+      expect(handledOk).toBe(true);
+      expect(okRes.statusCode).toBe(200);
+      expect(String(okRes.headers['Content-Type'] ?? '')).toContain('text/event-stream');
+      expect(okRes.rawChunks[0]).toMatch(/^id: 80\n/);
+      okRes.emit('close');
+      expect(ctrl.subscribers.size).toBe(0);
+    } finally {
+      productStore.close();
     }
   });
 });

@@ -15,7 +15,7 @@ export {
 export const BOTTOM_EPSILON_PX = 2;
 
 export const DETAIL_CLICK_SELECTOR =
-  'summary, button[aria-expanded], .ah-activity-unified [role="tab"], .msg-branch-pager button';
+  'summary, button[aria-expanded], .ah-activity-unified [role="tab"], .msg-branch-pager button, .ah-activity-progressive-btn, .ah-diff-more-row button';
 
 export const DETAIL_SCROLL_SELECTOR =
   '.ah-activity-unified, .ah-tool-card, .cds-thinking, .md-code-card, .remote-bg-tasks-block, .remote-md-table-wrapper, .ah-swarm-board-list';

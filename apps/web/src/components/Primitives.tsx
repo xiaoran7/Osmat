@@ -69,7 +69,10 @@ export function resolveOsmatTheme(mode: OsmatThemeMode): 'light' | 'dark' {
   return 'light';
 }
 
-export function applyOsmatTheme(mode: OsmatThemeMode): 'light' | 'dark' {
+export function applyOsmatTheme(
+  mode: OsmatThemeMode,
+  options?: { persist?: boolean },
+): 'light' | 'dark' {
   const resolved = resolveOsmatTheme(mode);
   if (typeof document !== 'undefined') {
     document.documentElement.dataset.theme = resolved;
@@ -78,7 +81,9 @@ export function applyOsmatTheme(mode: OsmatThemeMode): 'light' | 'dark' {
     if (meta) meta.content = mode === 'system' ? 'light dark' : resolved;
   }
   if (typeof window !== 'undefined') {
-    try { localStorage.setItem('osmat-theme', mode); } catch { /* ignore */ }
+    if (options?.persist !== false) {
+      try { localStorage.setItem('osmat-theme', mode); } catch { /* ignore */ }
+    }
     try {
       const bridge = (window as AndroidBridgeWindow).OsmatAndroidBridge;
       if (typeof bridge?.setSystemBarAppearance === 'function') {
@@ -546,6 +551,42 @@ export function ModalDialog({
         {children}
       </div>
     </dialog>
+  );
+}
+
+export function InlineErrorBanner({
+  message,
+  isEn,
+  retrying = false,
+  onRetry,
+}: {
+  message: string;
+  isEn: boolean;
+  retrying?: boolean;
+  onRetry: () => void;
+}) {
+  return (
+    <div
+      className="osmat-auth-alert is-error"
+      role="alert"
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '12px',
+        flexWrap: 'wrap',
+      }}
+    >
+      <span>{message}</span>
+      <button
+        type="button"
+        className="btn btn-compact btn-subtle"
+        disabled={retrying}
+        onClick={onRetry}
+      >
+        {retrying ? (isEn ? 'Retrying…' : '重试中…') : (isEn ? 'Retry' : '重试')}
+      </button>
+    </div>
   );
 }
 

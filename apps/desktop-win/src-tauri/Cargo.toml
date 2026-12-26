@@ -27,6 +27,7 @@ osmat-win-driver = { path = "../crates/win-driver" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
+windows-core = "0.62"
 windows = { version = "0.62", features = [
   "Data_Xml_Dom",
   "Foundation",
@@ -43,9 +44,10 @@ windows = { version = "0.62", features = [
   "Win32_System_LibraryLoader",
   "Win32_System_Power",
   "Win32_System_Registry",
+  "Win32_UI_Controls_Dialogs",
   "Win32_UI_HiDpi",
+  "Win32_UI_Notifications",
   "Win32_UI_Shell",
   "Win32_UI_Shell_Common",
-  "Win32_UI_Controls_Dialogs",
   "Win32_UI_WindowsAndMessaging",
 ] }

@@ -283,125 +283,26 @@ export async function getDesktopLocalHubToken(): Promise<string> {
 }
 
 export { notifyDesktopNative, type DesktopNotificationTarget } from './tauriNotificationBridge';
-
-export interface DesktopOsmatRunnerStatus {
-  state: 'external_running' | 'managed_running' | 'stopped' | 'binary_missing';
-  running: boolean;
-  managedByOsmat: boolean;
-  supervisedBy?: 'tauri-host' | 'osmat-server';
-  binaryFound: boolean;
-  binaryName?: string | null;
-  binaryPath: string | null;
-  port: number;
-  consoleUrl: string;
-  deviceId: string | null;
-  deviceName: string | null;
-  boundGateway: string | null;
-  remoteConnected?: boolean | null;
-  remoteTransport?: string | null;
-  remoteEndpoint?: string | null;
-  configDir?: string;
-  configSource?: 'osmat-home' | 'agenthub-legacy' | 'none';
-  legacyMigrationAvailable?: boolean;
-  autoStartWithOsmat?: boolean;
-  launchAtLogin?: boolean;
-  pid: number | null;
-  lastError: string | null;
-}
-
-export interface DesktopRunnerActionOutcome {
-  ok: boolean;
-  status: DesktopOsmatRunnerStatus;
-  message: string;
-  error?: string;
-}
-
-export interface DesktopLegacyMigrationOutcome {
-  ok: boolean;
-  migratedFiles: string[];
-  skippedFiles: string[];
-  targetDir: string;
-  status: DesktopOsmatRunnerStatus;
-  message: string;
-}
-
-export async function getDesktopOsmatRunnerStatus(): Promise<DesktopOsmatRunnerStatus | null> {
-  if (!isTauriDesktopHost()) return null;
-  try {
-    return await invokeTauriCommand<DesktopOsmatRunnerStatus>('osmat_runner_status');
-  } catch {
-    return null;
-  }
-}
-
-export async function startDesktopOsmatRunner(workspacePath?: string): Promise<DesktopRunnerActionOutcome | null> {
-  if (!isTauriDesktopHost()) return null;
-  try {
-    return await invokeTauriCommand<DesktopRunnerActionOutcome>('osmat_runner_start', {
-      workspacePath: workspacePath || null,
-    });
-  } catch {
-    return null;
-  }
-}
-
-export async function stopDesktopOsmatRunner(): Promise<DesktopRunnerActionOutcome | null> {
-  if (!isTauriDesktopHost()) return null;
-  try {
-    return await invokeTauriCommand<DesktopRunnerActionOutcome>('osmat_runner_stop');
-  } catch {
-    return null;
-  }
-}
-
-export interface DesktopRunnerAutoStartResult {
-  ok: boolean;
-  status: DesktopOsmatRunnerStatus | null;
-  error?: string;
-}
+export {
+  getDesktopOsmatRunnerStatus,
+  getDesktopOsmatRunnerStatusResult,
+  migrateDesktopLegacyRunnerConfig,
+  setDesktopRunnerAutoStart,
+  startDesktopOsmatRunner,
+  stopDesktopOsmatRunner,
+  takeoverDesktopLegacyRunner,
+  type DesktopLegacyMigrationOutcome,
+  type DesktopOsmatRunnerStatus,
+  type DesktopRunnerActionOutcome,
+  type DesktopRunnerAutoStartResult,
+  type DesktopRunnerBinaryKind,
+  type DesktopRunnerIpcResult,
+} from './tauriRunnerBridge';
 
 export interface DesktopLaunchAtLoginResult {
   ok: boolean;
   enabled: boolean;
   error?: string;
-}
-
-export async function setDesktopRunnerAutoStart(enabled: boolean): Promise<DesktopRunnerAutoStartResult> {
-  if (!isTauriDesktopHost()) {
-    return { ok: false, status: null, error: 'Desktop host unavailable' };
-  }
-  try {
-    const status = await invokeTauriCommand<DesktopOsmatRunnerStatus>('osmat_runner_set_auto_start', { enabled });
-    return { ok: true, status };
-  } catch (err) {
-    return {
-      ok: false,
-      status: null,
-      error: err instanceof Error ? err.message : String(err || 'IPC error'),
-    };
-  }
-}
-
-export async function migrateDesktopLegacyRunnerConfig(): Promise<DesktopLegacyMigrationOutcome | null> {
-  if (!isTauriDesktopHost()) return null;
-  try {
-    return await invokeTauriCommand<DesktopLegacyMigrationOutcome>('osmat_runner_migrate_legacy_config');
-  } catch {
-    return null;
-  }
-}
-
-export async function takeoverDesktopLegacyRunner(
-  disableLegacyAutostart = true,
-): Promise<DesktopRunnerActionOutcome | null> {
-  if (!isTauriDesktopHost()) return null;
-  try {
-    return await invokeTauriCommand<DesktopRunnerActionOutcome>('osmat_runner_takeover_legacy', {
-      disableLegacyAutostart,
-    });
-  } catch {
-    return null;
-  }
 }
 
 export async function setDesktopLaunchAtLogin(enabled: boolean): Promise<DesktopLaunchAtLoginResult> {

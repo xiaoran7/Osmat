@@ -29,6 +29,7 @@ import {
   buildTimelineBlocks,
   formatEntryTime,
   highlightMatch,
+  isAssistantEntryVisible,
   LiveStreamingTurn,
   mapTodosToPlanSteps,
   MessageActionRow,
@@ -385,6 +386,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
         <ToolGroupCard
           key={block.id}
           blockId={block.id}
+          anchorId={block.id}
           items={block.items}
           thinkingSegments={block.thinkingSegments}
           showReasoning={showReasoning}
@@ -538,7 +540,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     );
 
     const showInlineThinking = showReasoning && !block.omitThinking && Boolean(entry.thinking?.trim());
-    if (!bodyText.trim() && !showInlineThinking && !isFailedEntry && !(entry.dagSnapshot && entry.dagSnapshot.length > 0)) {
+    if (!isAssistantEntryVisible(entry, { showInlineThinking, isFailedEntry })) {
       return null;
     }
 

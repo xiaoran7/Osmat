@@ -15,6 +15,7 @@ import { ESTIMATED_TOKENS_PER_IMAGE, estimateEntryTokens, projectSessionBranch }
 export {
   CATASTROPHIC_SHELL_RE,
   HIGH_RISK_SHELL_RE,
+  classifyToolApprovalCategory,
   evaluateToolApprovalRequirement,
   resolveCanonicalToolName,
   resolvePermissionPolicy,

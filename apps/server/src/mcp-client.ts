@@ -10,28 +10,32 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import type { WireToolSchema } from '@osmat/protocol';
 import {
   acquireStdioConnection,
   armHttpSessionIdleTimer,
+  attachStdioJsonRpcReader,
   buildMcpServerSignature,
   configureLocalMcpPool,
   deleteHttpSessionEntry,
   disposeLocalMcpPool,
+  evictMcpServerFromPool,
   extractMcpTextContent,
-  formatMcpRpcError,
   getHttpSessionPool,
   getHttpSignatureVersion,
   getLocalMcpPoolStats,
+  isMcpJsonRpcResponse,
   isPlainRecord,
   normalizeMcpCallResponse,
   reconcileMcpPoolScope,
   setHttpSessionEntry,
   terminateMcpChildTree,
+  validateMcpInitializeResponse,
   type CachedHttpSession,
   type McpInvokeResult,
 } from './mcp-pool.js';
-import { isProjectMcpApproved, isSameCanonicalPath } from './mcp-trust.js';
+import { canonicalizePath, isProjectMcpApproved } from './mcp-trust.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
 
@@ -181,6 +185,7 @@ export function loadLocalMcpServers(input?: string | LocalMcpLoadOptions): Local
   const explicitPath = opts.configPath?.trim();
   const envPath = (process.env.OSMAT_MCP_CONFIG ?? '').trim();
   const homeDir = opts.osmatHomeDir?.trim();
+  const effectiveHomeDir = homeDir || resolveDefaultOsmatHomeDir();
   let baseFile = '';
   let baseSource: LocalMcpConfigSource = 'home';
   if (explicitPath) {
@@ -189,21 +194,20 @@ export function loadLocalMcpServers(input?: string | LocalMcpLoadOptions): Local
   } else if (envPath) {
     baseFile = envPath;
     baseSource = 'env';
-  } else if (homeDir) {
-    baseFile = join(homeDir, 'mcp.json');
-    baseSource = 'home';
   } else {
-    baseFile = join(resolveDefaultOsmatHomeDir(), 'mcp.json');
+    baseFile = join(effectiveHomeDir, 'mcp.json');
     baseSource = 'home';
   }
   if (baseFile) mergeMcpConfigLayer(merged, baseFile, baseSource);
-  const resolvedBaseFile = baseFile ? resolve(baseFile) : '';
+  const canonicalHomeDir = canonicalizePath(effectiveHomeDir);
+  const canonicalBaseFile = baseFile ? canonicalizePath(baseFile) : '';
   const baseFileSignatures = Array.from(merged.values(), (s) => buildMcpServerSignature(s));
 
   const wsRoot = opts.workspaceRoot?.trim();
   const projectFile = wsRoot ? join(wsRoot, '.Osmat', 'mcp.json') : '';
-  const hasDistinctProjectFile = Boolean(projectFile && (!baseFile || !isSameCanonicalPath(projectFile, resolvedBaseFile)));
-  if (hasDistinctProjectFile && isProjectMcpApproved(wsRoot, homeDir)) {
+  const canonicalProjectFile = projectFile ? canonicalizePath(projectFile) : '';
+  const hasDistinctProjectFile = Boolean(projectFile && (!canonicalBaseFile || canonicalProjectFile !== canonicalBaseFile));
+  if (hasDistinctProjectFile && isProjectMcpApproved(wsRoot, effectiveHomeDir)) {
     mergeMcpConfigLayer(merged, projectFile, 'project', wsRoot, opts.allowProjectOverride === true);
   }
 
@@ -215,9 +219,9 @@ export function loadLocalMcpServers(input?: string | LocalMcpLoadOptions): Local
     if (s.source === 'project') projectSignatures.push(sig);
     else baseSignatures.push(sig);
   }
-  const scopeKey = JSON.stringify([resolvedBaseFile, projectFile ? resolve(projectFile) : '']);
+  const scopeKey = JSON.stringify([canonicalHomeDir, canonicalBaseFile, canonicalProjectFile]);
   reconcileMcpPoolScope(scopeKey, [...baseSignatures, ...projectSignatures], {
-    baseFile: resolvedBaseFile,
+    baseFile: canonicalBaseFile,
     baseFileSignatures,
     baseSignatures,
     projectSignatures,
@@ -262,8 +266,8 @@ async function invokeOneShotStdioMcp(
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
-    let stdoutBuf = '';
     let stderrTail = '';
+    const stderrDecoder = new StringDecoder('utf8');
     const pending = new Map<number, (msg: Record<string, unknown>) => void>();
 
     const cleanup = () => {
@@ -284,39 +288,47 @@ async function invokeOneShotStdioMcp(
     }, timeoutMs);
     timer.unref?.();
 
-    const sendFrame = (obj: Record<string, unknown>) => {
-      if (!child.stdin || child.stdin.destroyed) return;
-      child.stdin.write(`${JSON.stringify(obj)}\n`);
+    const sendFrame = (obj: Record<string, unknown>): boolean => {
+      if (!child.stdin || child.stdin.destroyed || !child.stdin.writable) {
+        finish({ ok: false, error: `Failed to write to MCP stdio server "${cfg.name}".` });
+        return false;
+      }
+      try {
+        child.stdin.write(`${JSON.stringify(obj)}\n`);
+        return true;
+      } catch (err) {
+        finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
+        return false;
+      }
     };
     const requestRpc = (id: number, rpcMethod: string, rpcParams: Record<string, unknown>): Promise<Record<string, unknown>> =>
       new Promise((res) => {
         pending.set(id, res);
-        sendFrame({ jsonrpc: '2.0', id, method: rpcMethod, params: rpcParams });
+        if (!sendFrame({ jsonrpc: '2.0', id, method: rpcMethod, params: rpcParams })) {
+          pending.delete(id);
+        }
       });
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutBuf += chunk.toString('utf8');
-      let nl = stdoutBuf.indexOf('\n');
-      while (nl !== -1) {
-        const line = stdoutBuf.slice(0, nl).trim();
-        stdoutBuf = stdoutBuf.slice(nl + 1);
-        if (line.startsWith('{')) {
-          try {
-            const msg = JSON.parse(line);
-            if (isPlainRecord(msg) && typeof msg.id === 'number') {
-              const handler = pending.get(msg.id);
-              if (handler) {
-                pending.delete(msg.id);
-                handler(msg);
-              }
-            }
-          } catch { /* ignore log lines on stdout */ }
-        }
-        nl = stdoutBuf.indexOf('\n');
+    attachStdioJsonRpcReader(child.stdout, (msg) => {
+      const handler = pending.get(msg.id);
+      if (handler) {
+        pending.delete(msg.id);
+        handler(msg);
       }
     });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderrTail = `${stderrTail}${chunk.toString('utf8')}`.slice(-2000);
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk);
+      if (text) stderrTail = `${stderrTail}${text}`.slice(-2000);
+    });
+    child.stderr?.on('end', () => {
+      const tail = stderrDecoder.end();
+      if (tail) stderrTail = `${stderrTail}${tail}`.slice(-2000);
+    });
+    child.stdin?.on('error', (err) => {
+      finish({ ok: false, error: `MCP stdio stdin error for "${cfg.name}": ${err.message}` });
+    });
+    child.stdout?.on('error', (err) => {
+      finish({ ok: false, error: `MCP stdio stdout error for "${cfg.name}": ${err.message}` });
     });
     child.once('error', (err) => finish({ ok: false, error: `Failed to spawn MCP server "${cfg.name}": ${err.message}` }));
     child.once('close', (code) => {
@@ -332,11 +344,12 @@ async function invokeOneShotStdioMcp(
           capabilities: {},
           clientInfo: { name: 'osmat', version: '2.6.8' },
         });
-        if (isPlainRecord(initRes.error)) {
-          finish({ ok: false, error: formatMcpRpcError(initRes.error, 'MCP initialize failed') });
+        const initError = validateMcpInitializeResponse(initRes);
+        if (initError) {
+          finish({ ok: false, error: initError });
           return;
         }
-        sendFrame({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
+        if (!sendFrame({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })) return;
         const callRes = await requestRpc(2, method, params);
         finish(normalizeMcpCallResponse(callRes));
       } catch (err) {
@@ -464,7 +477,10 @@ async function invokeHttpMcp(
     if (ct.includes('text/event-stream')) {
       if (isNotification) return { ok: true, status: res.status, sessionId: nextSessionId };
       const msgs = parseSseJsonRpcMessages(text);
-      const target = msgs.find((m) => m.id === payload.id);
+      const target =
+        typeof payload.id === 'number'
+          ? msgs.find((m) => isMcpJsonRpcResponse(m, payload.id as number))
+          : undefined;
       if (target) return { ok: true, status: res.status, msg: target, sessionId: nextSessionId };
       return {
         ok: false,
@@ -488,9 +504,6 @@ async function invokeHttpMcp(
     if (!call.msg) {
       return { ok: false, error: 'Missing JSON-RPC response payload from HTTP MCP server.' };
     }
-    if (!isPlainRecord(call.msg.error) && !Object.prototype.hasOwnProperty.call(call.msg, 'result')) {
-      return { ok: false, error: 'Malformed JSON-RPC response from HTTP MCP server: missing result.' };
-    }
     return normalizeMcpCallResponse(call.msg);
   };
 
@@ -505,9 +518,8 @@ async function invokeHttpMcp(
       }, undefined, signal);
       if (init.sessionId) activeSessionId = init.sessionId;
       if (!init.ok) return { ok: false, error: init.error };
-      if (init.msg && isPlainRecord(init.msg.error)) {
-        return { ok: false, error: formatMcpRpcError(init.msg.error) };
-      }
+      const initError = validateMcpInitializeResponse(init.msg);
+      if (initError) return { ok: false, error: initError };
       const initialized = await postRpc(
         { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
         activeSessionId,
@@ -558,9 +570,10 @@ async function invokeHttpMcp(
         });
         if (init.sessionId) activeSessionId = init.sessionId;
         if (!init.ok) return { ok: false, error: init.error };
-        if (init.msg && isPlainRecord(init.msg.error)) {
+        const initError = validateMcpInitializeResponse(init.msg);
+        if (initError) {
           if (activeSessionId) teardown(activeSessionId);
-          return { ok: false, error: formatMcpRpcError(init.msg.error) };
+          return { ok: false, error: initError };
         }
         const initialized = await postRpc(
           { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
@@ -702,6 +715,20 @@ export function buildLocalMcpToolsRuntime(options?: {
     const cfg = byName.get(serverName);
     if (!cfg) {
       return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: `Unknown MCP server "${serverName}". Available: ${names.join(', ')}` }) };
+    }
+    if (cfg.source === 'project' && !isProjectMcpApproved(options?.workspaceRoot, options?.osmatHomeDir)) {
+      evictMcpServerFromPool(cfg);
+      return {
+        ok: false,
+        isError: true,
+        content: JSON.stringify({
+          ok: false,
+          server: cfg.name,
+          source: cfg.source,
+          code: 'workspace_mcp_unapproved',
+          error: `Workspace MCP server "${cfg.name}" is blocked because workspace MCP trust was revoked or .Osmat/mcp.json changed. Re-approve workspace MCP trust to resume.`,
+        }),
+      };
     }
     const action = typeof call.input.action === 'string' ? call.input.action.trim() : 'call_tool';
     if (action === 'list_tools') {

@@ -201,7 +201,7 @@
 :root[data-glass-active="true"] :is(
   .ah-hub-hero, .ah-runner-card,
   .ah-hub-empty-card, .ah-history-disclosure-btn,
-  .ah-context-strip, .ah-empty-stage, .ah-fencing-bar,
+  .ah-context-strip:not(.is-unified), .ah-empty-stage, .ah-fencing-bar,
   .ah-approval-card, .ah-question-card, .ah-hub-attention
 ) {
   background: var(--glass-panel-bg); border-color: var(--glass-border); box-shadow: var(--glass-rim-shadow);

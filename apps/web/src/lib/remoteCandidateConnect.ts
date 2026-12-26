@@ -24,7 +24,7 @@ import {
 } from './remoteCommandRetry';
 import { migrateCachedRemoteSessionEvents } from '../state/agentHubPreload';
 import { buildSessionDraftScopeKey, type DraftScopeIdentity } from '../state/useSharedDraft';
-import { migrateSessionDraft } from '../utils/experienceContinuity';
+import { migrateScrollPosition, migrateSessionDraft } from '../utils/experienceContinuity';
 
 export function createOptimisticCandidateSession(
   runner: RemoteRunnerInfo,
@@ -131,6 +131,7 @@ export function migrateRemoteHubIdentityState(params: {
   const draftKey = (id: string) =>
     draftScope ? buildSessionDraftScopeKey({ runnerId, hubSessionId: id }, draftScope) : `ah:${runnerId}::${id}`;
   migrateSessionDraft(draftKey(fromHubSessionId), draftKey(toHubSessionId));
+  migrateScrollPosition(`ah:${runnerId}::${fromHubSessionId}`, `ah:${runnerId}::${toHubSessionId}`);
   migrateAttachments?.(
     { runnerId, hubSessionId: fromHubSessionId },
     { runnerId, hubSessionId: toHubSessionId },

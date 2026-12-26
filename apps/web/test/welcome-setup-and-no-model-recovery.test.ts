@@ -7,7 +7,12 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { OsmatRemoteTimeline } from '../src/components/OsmatRemoteTimeline';
-import { OsmatWelcome } from '../src/components/OsmatWelcome';
+import {
+  OsmatWelcome,
+  deriveWelcomeGatewayBannerState,
+  runWelcomeGatewayBannerAction,
+} from '../src/components/OsmatWelcome';
+import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import { I18nProvider, MESSAGES } from '../src/i18n/messages';
 import {
   createRunStreamEventProcessor,
@@ -315,5 +320,163 @@ describe('Welcome setup banner and no_model error recovery', () => {
       ],
     });
     expect(normalHtml).not.toContain('run-error-recovery');
+  });
+
+  it('derives distinct platform-gateway banner states, renders zh/en copy, and adds urgent approval title tooltip', () => {
+    const runner = { id: 'r1', deviceName: 'Workstation-1', online: false } as unknown as AgentHubGlobalStore['runners'][number];
+    const onlineRunner = { id: 'r2', deviceName: 'Workstation-2', online: true } as unknown as AgentHubGlobalStore['runners'][number];
+
+    expect(deriveWelcomeGatewayBannerState(false, { loading: false, error: 'boom', runners: [], onlineRunners: [] })).toEqual({ kind: 'none' });
+    expect(deriveWelcomeGatewayBannerState(true, { loading: true, error: 'boom', runners: [], onlineRunners: [] })).toEqual({ kind: 'none' });
+    expect(deriveWelcomeGatewayBannerState(true, { loading: false, error: '502 Bad Gateway', runners: [], onlineRunners: [] })).toEqual({
+      kind: 'gateway-error',
+      error: '502 Bad Gateway',
+    });
+    expect(deriveWelcomeGatewayBannerState(true, { loading: false, error: '   ', runners: [], onlineRunners: [] })).toEqual({
+      kind: 'no-workstation',
+    });
+    expect(deriveWelcomeGatewayBannerState(true, { loading: false, error: '', runners: [runner, runner], onlineRunners: [] })).toEqual({
+      kind: 'workstations-offline',
+      pairedCount: 2,
+    });
+    expect(deriveWelcomeGatewayBannerState(true, { loading: false, error: '', runners: [onlineRunner], onlineRunners: [onlineRunner] })).toEqual({
+      kind: 'none',
+    });
+
+    const gatewayStore = {
+      connectionMode: 'platform-gateway',
+      magpieConnected: false,
+      bootstrapped: true,
+      models: [],
+      settings: { upstreamBaseUrl: '', upstreamApiKey: '', hasUpstreamApiKey: false },
+      setSettingsOpen: vi.fn(),
+    } as unknown as OsmatProductStore;
+
+    const renderGatewayWelcome = (
+      locale: 'zh' | 'en',
+      agentHub: Partial<AgentHubGlobalStore>,
+    ) =>
+      renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale, setLocale: () => {} },
+          createElement(OsmatWelcome, {
+            store: gatewayStore,
+            agentHub: {
+              configured: true,
+              loading: false,
+              error: '',
+              runners: [],
+              onlineRunners: [],
+              allPendingApprovals: [],
+              allPendingQuestions: [],
+              refreshSnapshot: vi.fn(async () => {}),
+              ...agentHub,
+            } as unknown as AgentHubGlobalStore,
+            isMobile: true,
+            onOpenWorkstationSettings: vi.fn(),
+          }),
+        ),
+      );
+
+    // (a) Gateway error state (zh & en)
+    const errZh = renderGatewayWelcome('zh', { error: 'Network offline', runners: [runner], onlineRunners: [] });
+    expect(errZh).toContain('welcome-gateway-banner');
+    expect(errZh).toContain('网关连接异常');
+    expect(errZh).not.toContain('绑定电脑设备');
+    const errEn = renderGatewayWelcome('en', { error: 'Network offline', runners: [], onlineRunners: [] });
+    expect(errEn).toContain('Gateway connection failed');
+    expect(errEn).not.toContain('No paired workstation');
+
+    // (b) Paired workstations offline state (zh & en)
+    const offlineZh = renderGatewayWelcome('zh', { runners: [runner, runner], onlineRunners: [] });
+    expect(offlineZh).toContain('已绑定 2 台工作站均离线');
+    expect(offlineZh).not.toContain('尚未绑定工作站');
+    const offlineEnSingle = renderGatewayWelcome('en', { runners: [runner], onlineRunners: [] });
+    expect(offlineEnSingle).toContain('1 paired workstation offline');
+    const offlineEnPlural = renderGatewayWelcome('en', { runners: [runner, runner], onlineRunners: [] });
+    expect(offlineEnPlural).toContain('2 paired workstations offline');
+
+    // (c) No paired workstation state (zh & en)
+    const unpairedZh = renderGatewayWelcome('zh', { runners: [], onlineRunners: [] });
+    expect(unpairedZh).toContain('尚未绑定工作站 · 前往设置绑定电脑设备');
+    const unpairedEn = renderGatewayWelcome('en', { runners: [], onlineRunners: [] });
+    expect(unpairedEn).toContain('No paired workstation yet · Open Settings to pair a computer');
+
+    // (d) Urgent approval inner span exposes full preview string via title attribute
+    const longCommand = 'npm run verify --workspace @osmat/web -- --reporter=verbose --bail=1 --runInBand';
+    const urgentHtml = renderGatewayWelcome('en', {
+      runners: [onlineRunner],
+      onlineRunners: [onlineRunner],
+      allPendingApprovals: [
+        {
+          id: 'ap-1',
+          runnerId: 'r2',
+          hubSessionId: 's-1',
+          toolName: 'exec_command',
+          commandPreview: longCommand,
+          sessionTitle: 'Build session',
+        } as unknown as AgentHubGlobalStore['allPendingApprovals'][number],
+      ],
+    });
+    expect(urgentHtml).toContain('class="welcome-urgent-inline-copy"');
+    expect(urgentHtml).toContain(`title="exec_command · ${longCommand}"`);
+
+    // (e) Pending question urgent strip also exposes full preview title and coexists with gateway-error banner
+    const longQuestionPrompt = 'Confirm applying database migration 20261226_add_index across production replicas?';
+    const questionWithGatewayErrorHtml = renderGatewayWelcome('zh', {
+      error: '502 Bad Gateway',
+      runners: [onlineRunner],
+      onlineRunners: [onlineRunner],
+      allPendingApprovals: [],
+      allPendingQuestions: [
+        {
+          questionId: 'q-1',
+          runnerId: 'r2',
+          hubSessionId: 's-2',
+          header: '生产迁移确认',
+          prompt: longQuestionPrompt,
+          sessionTitle: 'DB migration',
+          options: [],
+          multiSelect: false,
+        } as unknown as AgentHubGlobalStore['allPendingQuestions'][number],
+      ],
+    });
+    expect(questionWithGatewayErrorHtml).toContain('welcome-gateway-banner');
+    expect(questionWithGatewayErrorHtml).toContain('网关连接异常');
+    expect(questionWithGatewayErrorHtml).toContain('welcome-urgent-inline');
+    expect(questionWithGatewayErrorHtml).toContain(`title="生产迁移确认 · ${longQuestionPrompt}"`);
+    expect(questionWithGatewayErrorHtml).toContain('立即回复');
+
+    // Click dispatch: gateway-error invokes refreshSnapshot (with settings fallback), offline/unpaired open workstation settings
+    const refreshSnapshot = vi.fn(async () => {});
+    const onOpenWorkstationSettings = vi.fn();
+    const onOpenModelSettings = vi.fn();
+    const openFallbackSettings = vi.fn();
+
+    runWelcomeGatewayBannerAction(
+      { kind: 'gateway-error', error: 'timeout' },
+      { refreshSnapshot, onOpenWorkstationSettings, onOpenModelSettings, openFallbackSettings },
+    );
+    expect(refreshSnapshot).toHaveBeenCalledTimes(1);
+    expect(onOpenWorkstationSettings).not.toHaveBeenCalled();
+
+    runWelcomeGatewayBannerAction(
+      { kind: 'gateway-error', error: 'timeout' },
+      { onOpenWorkstationSettings, onOpenModelSettings, openFallbackSettings },
+    );
+    expect(onOpenWorkstationSettings).toHaveBeenCalledTimes(1);
+
+    runWelcomeGatewayBannerAction(
+      { kind: 'workstations-offline', pairedCount: 2 },
+      { refreshSnapshot, onOpenWorkstationSettings, onOpenModelSettings, openFallbackSettings },
+    );
+    expect(onOpenWorkstationSettings).toHaveBeenCalledTimes(2);
+
+    runWelcomeGatewayBannerAction(
+      { kind: 'no-workstation' },
+      { refreshSnapshot, onOpenModelSettings, openFallbackSettings },
+    );
+    expect(openFallbackSettings).toHaveBeenCalledTimes(1);
   });
 });

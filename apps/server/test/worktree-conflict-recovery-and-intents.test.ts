@@ -6,14 +6,16 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createOsmatServer } from '../src/index.js';
 import { tryLoadNodeSqlite } from '../src/product-sqlite-schema.js';
 import { RepoArbiter } from '../src/repo-arbiter.js';
 import { WorktreeSlotManager } from '../src/worktree-slot-manager.js';
 
 const tempDirs: string[] = [];
 const activeClosables: Array<{ close: () => void }> = [];
+const activeServers: Array<{ shutdown: () => Promise<void> }> = [];
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -35,7 +37,10 @@ function initRealGitRepo(): string {
   return repo;
 }
 
-afterEach(() => {
+afterEach(async () => {
+  while (activeServers.length > 0) {
+    try { await activeServers.pop()!.shutdown(); } catch { /* ignore */ }
+  }
   while (activeClosables.length > 0) {
     try { activeClosables.pop()!.close(); } catch { /* ignore */ }
   }
@@ -262,5 +267,231 @@ describe('WorktreeSlotManager Conflict Intents Persistence & Recovery', () => {
     });
     expect(afterList).not.toContain(stale.slotId);
     expect(afterList).toContain(fresh.slot!.slotId);
+  });
+
+  it('rejects detached HEAD merges with SLOT_BRANCH_MISMATCH, preserves files, resets stale merging, and merges after recovery', async () => {
+    const repo = initRealGitRepo();
+    const dataDir = makeTempDir('osmat-wt-detached-data-');
+    const worktreesRoot = makeTempDir('osmat-wt-detached-root-');
+    const arbiter = new RepoArbiter(dataDir);
+    const mgr = new WorktreeSlotManager({ arbiter, dataDir, worktreesRoot });
+    activeClosables.push(arbiter, mgr);
+
+    const slot = (await mgr.createSlot({
+      repoPath: repo,
+      taskTitle: 'Detached Guard Task',
+      intentSummary: 'Keep detached work safe',
+    })).slot!;
+    const mainHeadBefore = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8', windowsHide: true }).trim();
+
+    execFileSync('git', ['checkout', '--detach', 'HEAD'], { cwd: slot.worktreePath, windowsHide: true, stdio: 'pipe' });
+    writeFileSync(join(slot.worktreePath, 'src', 'detached-committed.ts'), 'export const DETACHED_COMMITTED = 1;\n', 'utf8');
+    execFileSync('git', ['add', 'src/detached-committed.ts'], { cwd: slot.worktreePath, windowsHide: true, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'feat: detached commit'], { cwd: slot.worktreePath, windowsHide: true, stdio: 'pipe' });
+    const detachedHeadBefore = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: slot.worktreePath, encoding: 'utf8', windowsHide: true }).trim();
+    writeFileSync(join(slot.worktreePath, 'src', 'detached-dirty.ts'), 'export const DETACHED_DIRTY = 2;\n', 'utf8');
+
+    // Simulate stale merging status before guard rejection
+    const sqlite = tryLoadNodeSqlite()!;
+    const db = new sqlite.DatabaseSync(join(dataDir, 'osmat-worktrees.db'));
+    db.prepare("UPDATE worktree_slots SET status = 'merging', last_error = NULL WHERE slot_id = ?").run(slot.slotId);
+    db.close();
+
+    const blocked = await mgr.mergeSlot(slot.slotId);
+    expect(blocked).toMatchObject({ ok: false, cleanedUp: false, code: 'SLOT_BRANCH_MISMATCH' });
+    expect(blocked.error).toContain('detached HEAD');
+    expect(existsSync(slot.worktreePath)).toBe(true);
+    expect(readFileSync(join(slot.worktreePath, 'src', 'detached-committed.ts'), 'utf8')).toContain('DETACHED_COMMITTED');
+    expect(readFileSync(join(slot.worktreePath, 'src', 'detached-dirty.ts'), 'utf8')).toContain('DETACHED_DIRTY');
+    expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: slot.worktreePath, encoding: 'utf8', windowsHide: true }).trim()).toBe(detachedHeadBefore);
+    expect(execFileSync('git', ['status', '--porcelain'], { cwd: slot.worktreePath, encoding: 'utf8', windowsHide: true })).toContain('src/detached-dirty.ts');
+    expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8', windowsHide: true }).trim()).toBe(mainHeadBefore);
+    expect(arbiter.listDecisions(slot.repoKey)).toHaveLength(0);
+    expect(mgr.getSlot(slot.slotId)?.status).toBe('active');
+    expect(mgr.getSlot(slot.slotId)?.lastError).toContain('detached HEAD');
+    expect(mgr.getActiveSlot(slot.slotId)?.slotId).toBe(slot.slotId);
+
+    // Recover onto slot.branchName and retry merge
+    execFileSync('git', ['checkout', '-B', slot.branchName], { cwd: slot.worktreePath, windowsHide: true, stdio: 'pipe' });
+    const recovered = await mgr.mergeSlot(slot.slotId);
+    expect(recovered).toMatchObject({ ok: true, cleanedUp: true });
+    expect(existsSync(slot.worktreePath)).toBe(false);
+    expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8', windowsHide: true }).trim()).not.toBe(mainHeadBefore);
+    expect(readFileSync(join(repo, 'src', 'detached-committed.ts'), 'utf8')).toContain('DETACHED_COMMITTED');
+    expect(readFileSync(join(repo, 'src', 'detached-dirty.ts'), 'utf8')).toContain('DETACHED_DIRTY');
+    expect(arbiter.listDecisions(slot.repoKey)).toHaveLength(1);
+  });
+
+  it('rejects switched-branch merges with SLOT_BRANCH_MISMATCH, preserves worktree, and merges after returning to slot branch', async () => {
+    const repo = initRealGitRepo();
+    const dataDir = makeTempDir('osmat-wt-switched-data-');
+    const worktreesRoot = makeTempDir('osmat-wt-switched-root-');
+    const arbiter = new RepoArbiter(dataDir);
+    const mgr = new WorktreeSlotManager({ arbiter, dataDir, worktreesRoot });
+    activeClosables.push(arbiter, mgr);
+
+    const slot = (await mgr.createSlot({
+      repoPath: repo,
+      taskTitle: 'Switched Branch Guard',
+      intentSummary: 'Keep switched branch changes safe',
+    })).slot!;
+    const mainHeadBefore = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8', windowsHide: true }).trim();
+
+    execFileSync('git', ['checkout', '-b', 'side-experiment'], { cwd: slot.worktreePath, windowsHide: true, stdio: 'pipe' });
+    writeFileSync(join(slot.worktreePath, 'src', 'switched-committed.ts'), 'export const SWITCHED_COMMITTED = 1;\n', 'utf8');
+    execFileSync('git', ['add', 'src/switched-committed.ts'], { cwd: slot.worktreePath, windowsHide: true, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'feat: side experiment'], { cwd: slot.worktreePath, windowsHide: true, stdio: 'pipe' });
+    const sideHeadBefore = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: slot.worktreePath, encoding: 'utf8', windowsHide: true }).trim();
+    writeFileSync(join(slot.worktreePath, 'src', 'switched-dirty.ts'), 'export const SWITCHED_DIRTY = 2;\n', 'utf8');
+
+    const blocked = await mgr.mergeSlot(slot.slotId);
+    expect(blocked).toMatchObject({ ok: false, cleanedUp: false, code: 'SLOT_BRANCH_MISMATCH' });
+    expect(blocked.error).toContain('side-experiment');
+    expect(existsSync(slot.worktreePath)).toBe(true);
+    expect(readFileSync(join(slot.worktreePath, 'src', 'switched-committed.ts'), 'utf8')).toContain('SWITCHED_COMMITTED');
+    expect(readFileSync(join(slot.worktreePath, 'src', 'switched-dirty.ts'), 'utf8')).toContain('SWITCHED_DIRTY');
+    expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: slot.worktreePath, encoding: 'utf8', windowsHide: true }).trim()).toBe(sideHeadBefore);
+    expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8', windowsHide: true }).trim()).toBe(mainHeadBefore);
+    expect(arbiter.listDecisions(slot.repoKey)).toHaveLength(0);
+    expect(mgr.getSlot(slot.slotId)?.status).toBe('active');
+    expect(mgr.getSlot(slot.slotId)?.lastError).toContain('side-experiment');
+
+    // Return to slot.branchName, fast-forward side-experiment, and retry merge
+    execFileSync('git', ['checkout', slot.branchName], { cwd: slot.worktreePath, windowsHide: true, stdio: 'pipe' });
+    execFileSync('git', ['merge', '--ff-only', 'side-experiment'], { cwd: slot.worktreePath, windowsHide: true, stdio: 'pipe' });
+    const recovered = await mgr.mergeSlot(slot.slotId);
+    expect(recovered).toMatchObject({ ok: true, cleanedUp: true });
+    expect(existsSync(slot.worktreePath)).toBe(false);
+    expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8', windowsHide: true }).trim()).not.toBe(mainHeadBefore);
+    expect(readFileSync(join(repo, 'src', 'switched-committed.ts'), 'utf8')).toContain('SWITCHED_COMMITTED');
+    expect(readFileSync(join(repo, 'src', 'switched-dirty.ts'), 'utf8')).toContain('SWITCHED_DIRTY');
+    expect(arbiter.listDecisions(slot.repoKey)).toHaveLength(1);
+  });
+
+  it('rejects in-progress Git operation markers with SLOT_GIT_OPERATION_IN_PROGRESS and merges after clearing them', async () => {
+    const repo = initRealGitRepo();
+    const dataDir = makeTempDir('osmat-wt-inprog-data-');
+    const worktreesRoot = makeTempDir('osmat-wt-inprog-root-');
+    const arbiter = new RepoArbiter(dataDir);
+    const mgr = new WorktreeSlotManager({ arbiter, dataDir, worktreesRoot });
+    activeClosables.push(arbiter, mgr);
+
+    const slot = (await mgr.createSlot({
+      repoPath: repo,
+      taskTitle: 'In Progress Marker Guard',
+      intentSummary: 'Preserve worktree during active git ops',
+    })).slot!;
+    const mainHeadBefore = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8', windowsHide: true }).trim();
+    const gitDir = resolve(
+      slot.worktreePath,
+      execFileSync('git', ['rev-parse', '--git-dir'], { cwd: slot.worktreePath, encoding: 'utf8', windowsHide: true }).trim(),
+    );
+
+    writeFileSync(join(slot.worktreePath, 'src', 'inprog-committed.ts'), 'export const INPROG_COMMITTED = 1;\n', 'utf8');
+    execFileSync('git', ['add', 'src/inprog-committed.ts'], { cwd: slot.worktreePath, windowsHide: true, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'feat: inprog commit'], { cwd: slot.worktreePath, windowsHide: true, stdio: 'pipe' });
+    const slotHeadBefore = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: slot.worktreePath, encoding: 'utf8', windowsHide: true }).trim();
+    writeFileSync(join(slot.worktreePath, 'src', 'inprog-dirty.ts'), 'export const INPROG_DIRTY = 2;\n', 'utf8');
+
+    const markers: Array<{ name: string; isDir: boolean; detachHead?: boolean }> = [
+      { name: 'MERGE_HEAD', isDir: false },
+      { name: 'CHERRY_PICK_HEAD', isDir: false },
+      { name: 'REVERT_HEAD', isDir: false },
+      { name: 'rebase-merge', isDir: true, detachHead: true },
+      { name: 'rebase-apply', isDir: true },
+      { name: 'BISECT_LOG', isDir: false },
+    ];
+
+    for (const marker of markers) {
+      if (marker.detachHead) {
+        execFileSync('git', ['checkout', '--detach', 'HEAD'], { cwd: slot.worktreePath, windowsHide: true, stdio: 'pipe' });
+      }
+      const markerPath = join(gitDir, marker.name);
+      if (marker.isDir) {
+        mkdirSync(markerPath, { recursive: true });
+      } else {
+        writeFileSync(markerPath, `${slotHeadBefore}\n`, 'utf8');
+      }
+
+      const blocked = await mgr.mergeSlot(slot.slotId);
+      expect(blocked).toMatchObject({ ok: false, cleanedUp: false, code: 'SLOT_GIT_OPERATION_IN_PROGRESS' });
+      expect(blocked.error).toContain(marker.name);
+      expect(existsSync(slot.worktreePath)).toBe(true);
+      expect(readFileSync(join(slot.worktreePath, 'src', 'inprog-committed.ts'), 'utf8')).toContain('INPROG_COMMITTED');
+      expect(readFileSync(join(slot.worktreePath, 'src', 'inprog-dirty.ts'), 'utf8')).toContain('INPROG_DIRTY');
+      expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: slot.worktreePath, encoding: 'utf8', windowsHide: true }).trim()).toBe(slotHeadBefore);
+      expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8', windowsHide: true }).trim()).toBe(mainHeadBefore);
+      expect(arbiter.listDecisions(slot.repoKey)).toHaveLength(0);
+      expect(mgr.getSlot(slot.slotId)?.status).toBe('active');
+      expect(mgr.getSlot(slot.slotId)?.lastError).toContain(marker.name);
+
+      rmSync(markerPath, { recursive: true, force: true });
+      if (marker.detachHead) {
+        execFileSync('git', ['checkout', slot.branchName], { cwd: slot.worktreePath, windowsHide: true, stdio: 'pipe' });
+      }
+    }
+
+    const recovered = await mgr.mergeSlot(slot.slotId);
+    expect(recovered).toMatchObject({ ok: true, cleanedUp: true });
+    expect(existsSync(slot.worktreePath)).toBe(false);
+    expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8', windowsHide: true }).trim()).not.toBe(mainHeadBefore);
+    expect(readFileSync(join(repo, 'src', 'inprog-committed.ts'), 'utf8')).toContain('INPROG_COMMITTED');
+    expect(readFileSync(join(repo, 'src', 'inprog-dirty.ts'), 'utf8')).toContain('INPROG_DIRTY');
+    expect(arbiter.listDecisions(slot.repoKey)).toHaveLength(1);
+  });
+
+  it('returns HTTP 409 from /v1/collab/slots/:slotId/merge on SLOT_BRANCH_MISMATCH and SLOT_GIT_OPERATION_IN_PROGRESS', async () => {
+    const repo = initRealGitRepo();
+    const dataDir = makeTempDir('osmat-wt-http409-data-');
+    const server = createOsmatServer({ port: 0, workspaceDir: repo, dataDir, skipAdbProbe: true, autoStartRunner: false });
+    activeServers.push(server);
+    const { url } = await server.start(0, '127.0.0.1');
+
+    const createRes = await fetch(`${url}/v1/collab/slots`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspacePath: repo, taskTitle: 'HTTP 409 Guard Slot' }),
+    });
+    expect(createRes.status).toBe(200);
+    const created = (await createRes.json()) as { ok: boolean; slot: { slotId: string; branchName: string; worktreePath: string } };
+    const { slotId, branchName, worktreePath } = created.slot;
+
+    // 1. Detached HEAD -> HTTP 409 SLOT_BRANCH_MISMATCH
+    execFileSync('git', ['checkout', '--detach', 'HEAD'], { cwd: worktreePath, windowsHide: true, stdio: 'pipe' });
+    const mismatchRes = await fetch(`${url}/v1/collab/slots/${encodeURIComponent(slotId)}/merge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(mismatchRes.status).toBe(409);
+    expect(await mismatchRes.json()).toMatchObject({ ok: false, cleanedUp: false, code: 'SLOT_BRANCH_MISMATCH' });
+
+    // 2. Active MERGE_HEAD -> HTTP 409 SLOT_GIT_OPERATION_IN_PROGRESS
+    execFileSync('git', ['checkout', branchName], { cwd: worktreePath, windowsHide: true, stdio: 'pipe' });
+    const gitDir = resolve(
+      worktreePath,
+      execFileSync('git', ['rev-parse', '--git-dir'], { cwd: worktreePath, encoding: 'utf8', windowsHide: true }).trim(),
+    );
+    const mergeHeadPath = join(gitDir, 'MERGE_HEAD');
+    writeFileSync(mergeHeadPath, '0000000000000000000000000000000000000000\n', 'utf8');
+    const inProgRes = await fetch(`${url}/v1/collab/slots/${encodeURIComponent(slotId)}/merge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(inProgRes.status).toBe(409);
+    expect(await inProgRes.json()).toMatchObject({ ok: false, cleanedUp: false, code: 'SLOT_GIT_OPERATION_IN_PROGRESS' });
+
+    // 3. Clear marker and merge cleanly -> HTTP 200
+    rmSync(mergeHeadPath, { force: true });
+    writeFileSync(join(worktreePath, 'src', 'http-409-recovered.ts'), 'export const OK = true;\n', 'utf8');
+    const okRes = await fetch(`${url}/v1/collab/slots/${encodeURIComponent(slotId)}/merge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toMatchObject({ ok: true, cleanedUp: true });
+    expect(existsSync(join(repo, 'src', 'http-409-recovered.ts'))).toBe(true);
   });
 });

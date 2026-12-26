@@ -74,7 +74,12 @@ vi.mock('react', async (importOriginal) => {
 });
 
 import { AgentHubActivityGroup } from '../src/components/AgentHubActivityGroup';
-import { buildTimelineBlocks, ToolGroupCard, type MergedToolItem } from '../src/components/TimelineToolGroupCard';
+import {
+  buildTimelineBlocks,
+  isAssistantEntryVisible,
+  ToolGroupCard,
+  type MergedToolItem,
+} from '../src/components/TimelineToolGroupCard';
 import { I18nContext, I18nProvider, getMessages } from '../src/i18n/messages';
 import type { ConversationActivityEntry, ConversationItem } from '../src/lib/agenthubRemoteFold';
 import { DETAIL_SCROLL_SELECTOR, shouldPauseFollowForInnerScroll } from '../src/utils/chatViewportStage';
@@ -230,6 +235,133 @@ describe('unmerged native tool pairing across transparent separators', () => {
     const blocks = buildTimelineBlocks(entries, false, false);
     const kinds = blocks.map((b) => (b.kind === 'tool_group' ? `tool_group:${b.items.map((i) => i.id).join(',')}` : `entry:${b.entry.id}`));
     expect(kinds).toEqual(['entry:u1', 'tool_group:tc1', 'entry:th1', 'tool_group:tc2']);
+  });
+
+  const visibleEmptyAssistantCases: Array<{ name: string; entry: SessionTreeEntry }> = [
+    {
+      name: 'empty assistant with isError: true',
+      entry: {
+        id: 'ast-err',
+        parentId: 'tc1',
+        timestamp: '2026-12-25T00:00:02Z',
+        kind: 'assistant',
+        harnessMode: 'auto',
+        content: '   ',
+        isError: true,
+        errorCode: 'network_timeout',
+      },
+    },
+    {
+      name: 'empty assistant with toolStatus: failed',
+      entry: {
+        id: 'ast-failed',
+        parentId: 'tc1',
+        timestamp: '2026-12-25T00:00:02Z',
+        kind: 'assistant',
+        harnessMode: 'auto',
+        content: '',
+        toolStatus: 'failed',
+      },
+    },
+    {
+      name: 'empty assistant with non-empty dagSnapshot',
+      entry: {
+        id: 'ast-dag',
+        parentId: 'tc1',
+        timestamp: '2026-12-25T00:00:02Z',
+        kind: 'assistant',
+        harnessMode: 'auto',
+        content: '',
+        dagSnapshot: [{ id: 'dag-1', title: 'Inspect files', category: 'explore', status: 'completed', dependsOn: [] }],
+      },
+    },
+  ];
+
+  for (const { name, entry: statusAssistant } of visibleEmptyAssistantCases) {
+    it(`does not swallow visible ${name} between tool_call and tool_result when mergeAdjacentTools is false or true`, () => {
+      expect(isAssistantEntryVisible(statusAssistant)).toBe(true);
+      const entries: SessionTreeEntry[] = [
+        {
+          id: 'tc1',
+          parentId: null,
+          timestamp: '2026-12-25T00:00:01Z',
+          kind: 'tool_call',
+          harnessMode: 'auto',
+          toolName: 'read_file',
+          toolInput: { path: 'src/a.ts' },
+          toolStatus: 'running',
+        },
+        statusAssistant,
+        {
+          id: 'tr1',
+          parentId: 'tc1',
+          timestamp: '2026-12-25T00:00:03Z',
+          kind: 'tool_result',
+          harnessMode: 'auto',
+          toolName: 'read_file',
+          toolStatus: 'completed',
+          content: 'file body',
+        },
+      ];
+
+      for (const mergeAdjacent of [false, true]) {
+        const blocks = buildTimelineBlocks(entries, false, mergeAdjacent);
+        const kinds = blocks.map((b) =>
+          b.kind === 'tool_group' ? `tool_group:${b.items.map((i) => i.id).join(',')}` : `entry:${b.entry.id}`,
+        );
+        expect(kinds).toEqual(['tool_group:tc1', `entry:${statusAssistant.id}`, 'tool_group:tr1']);
+      }
+    });
+  }
+
+  it('still treats empty assistant with empty dagSnapshot array as transparent and preserves thinking+error/DAG rows when merged', () => {
+    const emptyDagAssistant: SessionTreeEntry = {
+      id: 'ast-empty-dag',
+      parentId: 'tc1',
+      timestamp: '2026-12-25T00:00:02Z',
+      kind: 'assistant',
+      harnessMode: 'auto',
+      content: '',
+      thinking: '',
+      dagSnapshot: [],
+    };
+    expect(isAssistantEntryVisible(emptyDagAssistant)).toBe(false);
+
+    const pairedBlocks = buildTimelineBlocks(
+      [
+        { id: 'tc1', parentId: null, timestamp: '2026-12-25T00:00:01Z', kind: 'tool_call', harnessMode: 'auto', toolName: 'read_file', toolInput: { path: 'src/a.ts' } },
+        emptyDagAssistant,
+        { id: 'tr1', parentId: 'tc1', timestamp: '2026-12-25T00:00:03Z', kind: 'tool_result', harnessMode: 'auto', toolName: 'read_file', toolStatus: 'completed', content: 'ok' },
+      ],
+      false,
+      false,
+    );
+    expect(pairedBlocks.map((b) => (b.kind === 'tool_group' ? `tool_group:${b.items[0]!.id}` : `entry:${b.entry.id}`))).toEqual(['tool_group:tc1']);
+
+    const thinkingWithDag: SessionTreeEntry = {
+      id: 'ast-think-dag',
+      parentId: 'tc1',
+      timestamp: '2026-12-25T00:00:02Z',
+      kind: 'assistant',
+      harnessMode: 'auto',
+      content: '',
+      thinking: 'Planning sub-steps',
+      dagSnapshot: [{ id: 'dag-2', title: 'Run tests', category: 'verify', status: 'running', dependsOn: [] }],
+    };
+    const mergedBlocks = buildTimelineBlocks(
+      [
+        { id: 'tc1', parentId: null, timestamp: '2026-12-25T00:00:01Z', kind: 'tool_call', harnessMode: 'auto', toolName: 'read_file', toolInput: { path: 'src/a.ts' } },
+        thinkingWithDag,
+        { id: 'tr1', parentId: 'tc1', timestamp: '2026-12-25T00:00:03Z', kind: 'tool_result', harnessMode: 'auto', toolName: 'read_file', toolStatus: 'completed', content: 'ok' },
+      ],
+      false,
+      true,
+    );
+    expect(mergedBlocks.map((b) => (b.kind === 'tool_group' ? `tool_group:${b.items[0]!.id}` : `entry:${b.entry.id}`))).toEqual([
+      'tool_group:tc1',
+      'entry:ast-think-dag',
+      'tool_group:tr1',
+    ]);
   });
 });
 

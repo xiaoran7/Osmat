@@ -88,7 +88,12 @@ export function deriveBranchPreview(
     const entry = branchEntries[i]!;
     if ((entry.kind === 'assistant' || entry.kind === 'user') && entry.content) {
       const normalized = entry.content.replace(/\s+/g, ' ').trim();
-      if (normalized) return normalized.slice(0, 140);
+      if (normalized) {
+        const end = Math.min(normalized.length, 140);
+        const last = normalized.charCodeAt(end - 1);
+        const next = normalized.charCodeAt(end);
+        return normalized.slice(0, last >= 0xD800 && last <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF ? end - 1 : end);
+      }
     }
   }
   return '';

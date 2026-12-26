@@ -8,6 +8,7 @@ import type {
 } from '@osmat/protocol';
 import { evaluateToolApprovalRequirement } from './agent-loop-approval.js';
 import {
+  ABORTED_LOOP_MESSAGE,
   resolveEffectiveLeafId,
   validateToolCallArguments,
 } from './agent-loop-helpers.js';
@@ -42,37 +43,42 @@ export function initializeLoopToolSurface(params: {
 } {
   const { options, decision, surface, adbConnected, subagentDepth, readonlySubagent } = params;
   const tiered = options.tieredTools ?? decision.resolvedMode === 'pi-sovereign';
-  const allowed = (tool: WireToolSchema) => !options.allowedToolNames || options.allowedToolNames.has(tool.name);
-  const baseTools = buildHarnessToolSchemas(decision, {
+  const allowedName = (name: string) => !options.allowedToolNames || options.allowedToolNames.has(name);
+  const allowed = (tool: WireToolSchema) => allowedName(tool.name);
+  const rawBaseTools = buildHarnessToolSchemas(decision, {
     tiered, surface, adbConnected, subagentDepth, readonlyOnly: readonlySubagent,
-  }).filter(allowed);
+  });
+  const baseTools = rawBaseTools.filter(allowed);
   const fullSurfaceTools = tiered && !readonlySubagent
     ? buildHarnessToolSchemas(decision, { surface, adbConnected, subagentDepth })
     : [];
   const deferredToolPool: WireToolSchema[] = fullSurfaceTools.filter(
     (s) => allowed(s) && !baseTools.some((bt) => bt.name === s.name),
   );
-  const builtInNames = new Set([...baseTools, ...deferredToolPool].map((tool) => tool.name));
+  const builtInNames = new Set([...rawBaseTools, ...fullSurfaceTools].map((tool) => tool.name));
   builtInNames.add('tool_search');
   const usedNames = new Set<string>(builtInNames);
   const extraResolved: WireToolSchema[] = [];
   const extraToolAliases = new Map<string, string>();
   if (options.extraTools?.length && !readonlySubagent) {
-    for (const tool of options.extraTools.filter(allowed)) {
-      if (!usedNames.has(tool.name)) {
-        usedNames.add(tool.name);
-        extraResolved.push(tool);
-        continue;
-      }
-      let exposedName = `extra__${tool.name}`;
-      let suffix = 2;
-      while (usedNames.has(exposedName)) {
-        exposedName = `extra__${tool.name}__${suffix}`;
-        suffix += 1;
+    for (const tool of options.extraTools) {
+      let exposedName = tool.name;
+      if (usedNames.has(exposedName)) {
+        exposedName = `extra__${tool.name}`;
+        let suffix = 2;
+        while (usedNames.has(exposedName)) {
+          exposedName = `extra__${tool.name}__${suffix}`;
+          suffix += 1;
+        }
       }
       usedNames.add(exposedName);
-      extraToolAliases.set(exposedName, tool.name);
-      extraResolved.push({ ...tool, name: exposedName });
+      if (!allowedName(exposedName)) continue;
+      if (exposedName !== tool.name) {
+        extraToolAliases.set(exposedName, tool.name);
+        extraResolved.push({ ...tool, name: exposedName });
+      } else {
+        extraResolved.push(tool);
+      }
     }
   }
   const activeTools: WireToolSchema[] = [...baseTools];
@@ -97,9 +103,26 @@ export function initializeLoopToolSurface(params: {
       const entry = branch[i]!;
       if (entry.kind === 'system_delta') {
         const next = branch[i + 1];
-        if (next?.kind === 'tool_result' && next.toolName === 'tool_search' && !next.isError && next.content) {
+        const pairedResult = next?.kind === 'tool_call' && next.toolName === 'tool_search'
+          ? (branch[i + 2]?.toolCallId && next.toolCallId && branch[i + 2]!.toolCallId !== next.toolCallId ? undefined : branch[i + 2])
+          : next;
+        if (
+          pairedResult?.kind === 'tool_result'
+          && pairedResult.toolName === 'tool_search'
+          && pairedResult.toolStatus !== 'blocked'
+          && pairedResult.toolStatus !== 'failed'
+          && !pairedResult.isError
+          && pairedResult.content
+        ) {
           try {
-            if (Array.isArray(JSON.parse(next.content)?.activated)) continue;
+            const activated = JSON.parse(pairedResult.content)?.activated;
+            if (Array.isArray(activated)) {
+              const activatedNames = new Set(activated.map((tool: { name?: unknown }) => tool?.name));
+              const deltaTools = Array.isArray(entry.systemDelta?.toolsAdded) ? entry.systemDelta.toolsAdded : [];
+              if (deltaTools.every((name) => typeof name !== 'string' || !available.has(name) || activatedNames.has(name))) {
+                continue;
+              }
+            }
           } catch { /* Fall back to system_delta.toolsAdded when tool_search result is truncated. */ }
         }
         if (Array.isArray(entry.systemDelta?.toolsAdded)) {
@@ -193,6 +216,24 @@ export function maybeAutoActivateDeferredTool(params: {
   });
 }
 
+export function settleAbortedToolCall(params: {
+  call: WireToolCall;
+  content?: string;
+  diffStat?: { additions: number; deletions: number; patch?: string };
+  emitToolExchange: (
+    call: WireToolCall,
+    status: 'completed' | 'blocked' | 'failed',
+    content: string,
+    isError: boolean,
+    diffStat?: { additions: number; deletions: number; patch?: string },
+  ) => void;
+  emitToolEnd: (call: WireToolCall, status: 'completed' | 'blocked' | 'failed', isError: boolean, content: string) => void;
+}): void {
+  const message = params.content?.trim() ? params.content : ABORTED_LOOP_MESSAGE;
+  params.emitToolExchange(params.call, 'failed', message, true, params.diffStat);
+  params.emitToolEnd(params.call, 'failed', true, message);
+}
+
 export async function enforcePreToolApprovalGate(params: {
   call: WireToolCall;
   options: LiveAgentLoopOptions;
@@ -208,6 +249,7 @@ export async function enforcePreToolApprovalGate(params: {
   const approvalReq = evaluateToolApprovalRequirement({
     call: params.call,
     policy: params.permissionPolicy,
+    autoApprove: params.options.autoApprove,
     sessionAllowedTools: params.sessionAllowedTools,
     extraToolAliases: params.extraToolAliases,
   });
@@ -218,7 +260,16 @@ export async function enforcePreToolApprovalGate(params: {
     input: params.call.input,
     ...approvalReq,
   });
-  if (params.signal?.aborted) return 'aborted';
+  if (params.signal?.aborted) {
+    const abortReason = (!decisionRes.approved && decisionRes.reason?.trim()) || ABORTED_LOOP_MESSAGE;
+    settleAbortedToolCall({
+      call: params.call,
+      content: abortReason,
+      emitToolExchange: params.emitToolExchange,
+      emitToolEnd: params.emitToolEnd,
+    });
+    return 'aborted';
+  }
   if (!decisionRes.approved) {
     const deniedMsg = `[USER_DENIED_APPROVAL] ${decisionRes.reason || `User declined "${params.call.name}". Adjust your approach or ask the user how to proceed.`}`;
     params.appendEntry({

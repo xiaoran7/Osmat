@@ -18,6 +18,7 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
   defaultExpanded = false,
   unwrapSingle = false,
   isTurnActive = false,
+  anchorId,
   onQuote,
 }: {
   entries: ReadonlyArray<ConversationActivityEntry>;
@@ -27,6 +28,7 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
   defaultExpanded?: boolean;
   unwrapSingle?: boolean;
   isTurnActive?: boolean;
+  anchorId?: string;
   onQuote?: (label: string, text: string) => void;
 }) {
   const { thoughts, tools, live } = useMemo(() => {
@@ -55,6 +57,7 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
 
   return (
     <ToolActivityGroup tools={tools} thoughts={thoughts} isThinkingLive={live} isEn={isEn}
+      anchorId={anchorId}
       defaultExpanded={defaultExpanded}
       unwrapSingle={unwrapSingle}
       describe={describeToolItem}

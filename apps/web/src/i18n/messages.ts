@@ -10,6 +10,7 @@ import { COLLAB_WORKSPACE_MESSAGES_EN, COLLAB_WORKSPACE_MESSAGES_ZH } from './co
 import { DEVICES_TERMINAL_MESSAGES_EN, DEVICES_TERMINAL_MESSAGES_ZH } from './devicesTerminalMessages';
 import { MAGPIE_MESSAGES_EN, MAGPIE_MESSAGES_ZH } from './magpieMessages';
 import { MODAL_MESSAGES_EN, MODAL_MESSAGES_ZH } from './modalMessages';
+import { STORE_TOAST_MESSAGES_EN, STORE_TOAST_MESSAGES_ZH } from './storeToastMessages';
 
 export type OsmatLocale = 'zh' | 'en';
 
@@ -358,6 +359,7 @@ export const MESSAGES = {
     ...DEVICES_TERMINAL_MESSAGES_ZH,
     ...AGENTHUB_PANEL_MESSAGES_ZH,
     ...MAGPIE_MESSAGES_ZH,
+    ...STORE_TOAST_MESSAGES_ZH,
   },
   en: {
     // Shell & Sidebar
@@ -703,6 +705,7 @@ export const MESSAGES = {
     ...DEVICES_TERMINAL_MESSAGES_EN,
     ...AGENTHUB_PANEL_MESSAGES_EN,
     ...MAGPIE_MESSAGES_EN,
+    ...STORE_TOAST_MESSAGES_EN,
   },
 } as const;
 

@@ -13,6 +13,7 @@ import java.io.StringReader
 import java.net.HttpURLConnection
 import java.net.URI
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Native background HTTP/SSE multi-protocol wire client talking directly to Magpie / OpenAI /
@@ -228,36 +229,42 @@ open class PhoneDirectWireClient(
         for (attempt in 0..PhoneWireGeminiAndPayloads.MAX_RETRIES) {
             if (isRequestCancelled(request)) return cancelledOutcome(request.protocol)
             val conn = openWireConnection(targetUrl, request)
-            val abortHook: () -> Unit = { runCatching { conn.disconnect() } }
+            val abortedByHook = AtomicBoolean(false)
+            val closeConn: () -> Unit = { runCatching { conn.disconnect() } }
+            val abortHook: () -> Unit = {
+                abortedByHook.set(true)
+                closeConn()
+            }
+            val isAttemptCancelled: () -> Boolean = { abortedByHook.get() || isRequestCancelled(request) }
             request.onAbortableConnection?.invoke(abortHook)
             try {
-                if (isRequestCancelled(request)) {
-                    abortHook()
+                if (isAttemptCancelled()) {
+                    closeConn()
                     return cancelledOutcome(request.protocol)
                 }
                 conn.setFixedLengthStreamingMode(bodyBytes.size)
                 conn.outputStream.use { out -> out.write(bodyBytes); out.flush() }
                 val code = LoopbackHttpSupport.readResponseCodeSafely(conn)
                 if (code in 300..399) {
-                    abortHook()
+                    closeConn()
                     return errorOutcome(request.protocol, code, "HTTP $code: Redirect blocked for security; configure the final API endpoint directly.")
                 }
                 if (code !in 200..299) {
-                    val errBody = conn.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+                    val errBody = PhoneWireGeminiAndPayloads.readBoundedErrorText(conn)
                     val retryAfterMsHeader = conn.getHeaderField("retry-after-ms")
                     val retryAfterHeader = conn.getHeaderField("Retry-After")
-                    abortHook()
+                    closeConn()
+                    if (isAttemptCancelled()) return cancelledOutcome(request.protocol)
                     if (code in PhoneWireGeminiAndPayloads.RETRYABLE_STATUS_CODES &&
                         attempt < PhoneWireGeminiAndPayloads.MAX_RETRIES &&
-                        !firstDeltaEmitted &&
-                        !isRequestCancelled(request)
+                        !firstDeltaEmitted
                     ) {
                         val delayMs = PhoneWireGeminiAndPayloads.parseRetryAfterMs(
                             headerVal = retryAfterHeader,
                             fallbackMs = PhoneWireGeminiAndPayloads.RETRY_DELAYS_MS[attempt],
                             retryAfterMsHeader = retryAfterMsHeader,
                         )
-                        if (PhoneWireGeminiAndPayloads.sleepCancellable(delayMs, request.isCancelled)) continue
+                        if (PhoneWireGeminiAndPayloads.sleepCancellable(delayMs, isAttemptCancelled)) continue
                         return cancelledOutcome(request.protocol)
                     }
                     val safeErrBody = redactErrorText(errBody, request.apiKey, request.extraHeaders).take(280)
@@ -274,7 +281,7 @@ open class PhoneDirectWireClient(
                                 if (n > 0) String(buf, 0, n) else ""
                             }
                         }.getOrDefault("")
-                        abortHook()
+                        closeConn()
                         val detail = redactErrorText(rawBody.trim(), request.apiKey, request.extraHeaders)
                             .take(280)
                             .ifEmpty { "Expected text/event-stream, received $mediaType" }
@@ -282,7 +289,7 @@ open class PhoneDirectWireClient(
                     }
                 }
                 val parsed = BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8), 16 * 1024).use { reader ->
-                    parseSseReader(reader, request.protocol, code, { firstDeltaEmitted = true }, onThinkingDelta, onTextDelta, request.tools, request.isCancelled)
+                    parseSseReader(reader, request.protocol, code, { firstDeltaEmitted = true }, onThinkingDelta, onTextDelta, request.tools, isAttemptCancelled)
                 }
                 return if (parsed.errorMessage != null) {
                     parsed.copy(errorMessage = redactErrorText(parsed.errorMessage, request.apiKey, request.extraHeaders))
@@ -290,13 +297,13 @@ open class PhoneDirectWireClient(
                     parsed
                 }
             } catch (e: CancellationException) {
-                abortHook()
+                closeConn()
                 throw e
             } catch (e: Exception) {
-                abortHook()
-                if (isRequestCancelled(request)) return cancelledOutcome(request.protocol)
+                closeConn()
+                if (isAttemptCancelled()) return cancelledOutcome(request.protocol)
                 if (!firstDeltaEmitted && attempt < PhoneWireGeminiAndPayloads.MAX_RETRIES && PhoneWireGeminiAndPayloads.isRetryableTransportError(e)) {
-                    if (PhoneWireGeminiAndPayloads.sleepCancellable(PhoneWireGeminiAndPayloads.RETRY_DELAYS_MS[attempt], request.isCancelled)) continue
+                    if (PhoneWireGeminiAndPayloads.sleepCancellable(PhoneWireGeminiAndPayloads.RETRY_DELAYS_MS[attempt], isAttemptCancelled)) continue
                     return cancelledOutcome(request.protocol)
                 }
                 val safeMsg = redactErrorText(e.message ?: e::class.java.simpleName, request.apiKey, request.extraHeaders)
@@ -614,7 +621,6 @@ open class PhoneDirectWireClient(
             if (rawData == "[DONE]") {
                 if (protocol == WireProtocol.CHAT_COMPLETIONS) st.sawAnyFrame = true
                 st.sawChatFinishOrDone = true
-                st.sawGeminiFinish = true
                 return
             }
             val joined = json.parseObjectOrNull(rawData)
@@ -629,7 +635,6 @@ open class PhoneDirectWireClient(
                     if (item == "[DONE]") {
                         if (protocol == WireProtocol.CHAT_COMPLETIONS) st.sawAnyFrame = true
                         st.sawChatFinishOrDone = true
-                        st.sawGeminiFinish = true
                         continue
                     }
                     json.parseObjectOrNull(item)?.let {
@@ -748,30 +753,5 @@ open class PhoneDirectWireClient(
         rawMessage: String,
         secretToRedact: String?,
         extraHeaders: Map<String, String> = emptyMap(),
-    ): String {
-        var redacted = rawMessage
-            .replace(URL_QUERY_SECRET_REGEX, "$1***")
-            .replace(URL_USERINFO_SECRET_REGEX, "$1***@")
-            .replace(CF_ACCESS_SECRET_HEADER_REGEX, "$1***")
-        val trimmedSecret = secretToRedact?.trim().orEmpty()
-        if (trimmedSecret.length >= 6) {
-            redacted = redacted.replace(trimmedSecret, "***")
-        }
-        for ((k, v) in extraHeaders) {
-            if (k.equals("CF-Access-Client-Secret", ignoreCase = true)) {
-                val cfSecret = v.trim()
-                if (cfSecret.length >= 6) redacted = redacted.replace(cfSecret, "***")
-            }
-        }
-        return redacted
-    }
-
-    companion object {
-        private val URL_QUERY_SECRET_REGEX =
-            Regex("""([?&](?:auth|token|osmat_token|api_key|key|password|secret)=)[^&\s)'"]+""", RegexOption.IGNORE_CASE)
-        private val URL_USERINFO_SECRET_REGEX =
-            Regex("""(https?://|wss?://)[^@\s/]+@""", RegexOption.IGNORE_CASE)
-        private val CF_ACCESS_SECRET_HEADER_REGEX =
-            Regex("""(CF-Access-Client-Secret["']?\s*[:=]\s*["']?)[^\s,;'"}\]]+""", RegexOption.IGNORE_CASE)
-    }
+    ): String = PhoneWireGeminiAndPayloads.redactErrorText(rawMessage, secretToRedact, extraHeaders)
 }

@@ -101,14 +101,33 @@ function mergeToolRun(run: SessionTreeEntry[]): MergedToolItem[] {
   return items;
 }
 
+export function isAssistantEntryVisible(
+  entry: SessionTreeEntry,
+  options?: { showInlineThinking?: boolean; isFailedEntry?: boolean },
+): boolean {
+  if (entry.kind !== 'assistant') return true;
+  const hasBody = Boolean((entry.content ?? '').trim());
+  const hasThinking = options?.showInlineThinking ?? Boolean((entry.thinking ?? '').trim());
+  const isFailed = options?.isFailedEntry ?? Boolean(entry.isError || entry.toolStatus === 'failed');
+  const hasDagSnapshot = Boolean(entry.dagSnapshot && entry.dagSnapshot.length > 0);
+  return hasBody || hasThinking || isFailed || hasDagSnapshot;
+}
+
 function isTransparentSeparator(entry: SessionTreeEntry): boolean {
   if (entry.kind === 'system_delta' || entry.kind === 'mode_handoff' || entry.kind === 'context_edit') return true;
-  if (entry.kind === 'assistant' && !(entry.content ?? '').trim() && !(entry.thinking ?? '').trim()) return true;
+  if (entry.kind === 'assistant') return !isAssistantEntryVisible(entry);
   return false;
 }
 
 function isThinkingOnlyAssistant(entry: SessionTreeEntry): boolean {
-  return entry.kind === 'assistant' && !(entry.content ?? '').trim() && Boolean((entry.thinking ?? '').trim());
+  return (
+    entry.kind === 'assistant' &&
+    !(entry.content ?? '').trim() &&
+    Boolean((entry.thinking ?? '').trim()) &&
+    !entry.isError &&
+    entry.toolStatus !== 'failed' &&
+    !(entry.dagSnapshot && entry.dagSnapshot.length > 0)
+  );
 }
 
 const EMPTY_TOOL_ITEMS: MergedToolItem[] = [];
@@ -514,6 +533,7 @@ export const ToolGroupCard = memo(function ToolGroupCard({
   showToolActivity = true,
   defaultExpanded = false,
   unwrapSingle = false,
+  anchorId,
   findQuery = '',
   revealTarget,
   onQuote,
@@ -525,6 +545,7 @@ export const ToolGroupCard = memo(function ToolGroupCard({
   showToolActivity?: boolean;
   defaultExpanded?: boolean;
   unwrapSingle?: boolean;
+  anchorId?: string;
   findQuery?: string;
   revealTarget?: ToolGroupRevealTarget;
   onQuote: (label: string, text: string) => void;
@@ -562,6 +583,7 @@ export const ToolGroupCard = memo(function ToolGroupCard({
       thoughts={visibleThinking}
       isEn={isEn}
       includeBlocked
+      anchorId={anchorId}
       defaultExpanded={defaultExpanded}
       unwrapSingle={unwrapSingle}
       findQuery={findQuery}
