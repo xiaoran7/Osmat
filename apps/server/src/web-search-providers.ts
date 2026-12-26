@@ -27,7 +27,9 @@ async function searchViaSearxng(
   fetchFn: typeof fetch,
   signal: AbortSignal,
 ): Promise<WebSearchResult | null> {
-  const endpoint = new URL('/search', baseUrl.trim().replace(/\/+$/, '') + '/');
+  const endpoint = new URL(baseUrl.trim());
+  const trimmedPath = endpoint.pathname.replace(/\/+$/, '');
+  endpoint.pathname = trimmedPath.endsWith('/search') ? trimmedPath : `${trimmedPath}/search`;
   endpoint.searchParams.set('q', query);
   endpoint.searchParams.set('format', 'json');
   const res = await fetchFn(endpoint.toString(), {
