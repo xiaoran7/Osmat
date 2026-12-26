@@ -28,6 +28,7 @@ import {
 } from './local-runner-merge.js';
 import {
   detectBindingHostGenerationMismatch,
+  isLocalBindingTurnActive,
   LOCAL_UNBOUND_RUNNER_ID,
   translateLocalEventsResponse,
   type LocalDirectHttpResult,
@@ -619,6 +620,9 @@ export class LocalOsmatRunnerDirectClient {
       liveCursor = light.cursor;
       matchedBinding = light.sessions.find((session) => session.hub_session_id === cleanHub) ?? null;
       if (matchedBinding) {
+        if (!fastPreviewOnly && isLocalBindingTurnActive(matchedBinding)) {
+          return { handled: false, status: 409, body: {} };
+        }
         if (typeof matchedBinding.provider_session_id === 'string' && matchedBinding.provider_session_id.trim()) {
           providerSessionId = matchedBinding.provider_session_id.trim();
         }
@@ -656,8 +660,9 @@ export class LocalOsmatRunnerDirectClient {
     const rawResult = asObj(convRes.json)?.result;
     const items = Array.isArray(rawResult) ? rawResult : (Array.isArray(convRes.json) ? convRes.json : []);
     if (items.length === 0) return { handled: false, status: 404, body: {} };
+    const snapshotCursor = isLocalBindingTurnActive(matchedBinding) ? 0 : liveCursor;
     const snapshotEnvelope = {
-      cursor: liveCursor,
+      cursor: snapshotCursor,
       runner_id: localId,
       payload: {
         type: 'event',
@@ -676,8 +681,8 @@ export class LocalOsmatRunnerDirectClient {
         ok: true,
         local_direct: true,
         events: [snapshotEnvelope],
-        cursor: liveCursor,
-        server_cursor: liveCursor,
+        cursor: snapshotCursor,
+        server_cursor: snapshotCursor,
         has_more: false,
       },
     };

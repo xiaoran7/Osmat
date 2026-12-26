@@ -78,6 +78,7 @@ import { buildTimelineBlocks, ToolGroupCard, type MergedToolItem } from '../src/
 import { I18nContext, I18nProvider, getMessages } from '../src/i18n/messages';
 import type { ConversationActivityEntry, ConversationItem } from '../src/lib/agenthubRemoteFold';
 import { DETAIL_SCROLL_SELECTOR, shouldPauseFollowForInnerScroll } from '../src/utils/chatViewportStage';
+import { buildTimelineFindIndex, locateActiveFindMark, resolveMatchAnchorMessageId } from '../src/utils/timelineFindIndex';
 
 type AnyEl = ReactElement<Record<string, unknown>>;
 
@@ -431,5 +432,99 @@ describe('unwrapped single-tool DOM rendering and 1-click expansion', () => {
 
     expect(shouldPauseFollowForInnerScroll({ scrollHeight: 420, clientHeight: 200 })).toBe(true);
     expect(shouldPauseFollowForInnerScroll({ scrollHeight: 200, clientHeight: 200 })).toBe(false);
+  });
+
+  it('preserves in-page find match indexing, localization attributes, and auto-reveal for paired & unwrapped single tool rows', () => {
+    const entries: SessionTreeEntry[] = [
+      { id: 'u-find', parentId: null, timestamp: '2026-12-25T00:00:00Z', kind: 'user', harnessMode: 'auto', content: 'Run check' },
+      {
+        id: 'tc-find-1',
+        parentId: 'u-find',
+        timestamp: '2026-12-25T00:00:01Z',
+        kind: 'tool_call',
+        harnessMode: 'auto',
+        toolName: 'run_command',
+        toolInput: { command: 'npm test -- FIND_UNWRAPPED_NEEDLE' },
+        toolStatus: 'running',
+      },
+      { id: 'sep-find-1', parentId: 'tc-find-1', timestamp: '2026-12-25T00:00:02Z', kind: 'system_delta', harnessMode: 'auto', content: '' },
+      {
+        id: 'tr-find-1',
+        parentId: 'tc-find-1',
+        timestamp: '2026-12-25T00:00:03Z',
+        kind: 'tool_result',
+        harnessMode: 'auto',
+        toolName: 'run_command',
+        toolStatus: 'completed',
+        content: 'stdout: FIND_UNWRAPPED_NEEDLE passed',
+      },
+    ];
+
+    const blocks = buildTimelineBlocks(entries, false, false);
+    const toolBlock = blocks.find((b) => b.kind === 'tool_group');
+    expect(toolBlock?.kind).toBe('tool_group');
+    if (!toolBlock || toolBlock.kind !== 'tool_group') return;
+
+    const findIndex = buildTimelineFindIndex(blocks, 'FIND_UNWRAPPED_NEEDLE', true);
+    expect(findIndex.totalCount).toBe(3); // argSummary + Command + Output
+    expect(findIndex.matchingBlockIds.has(toolBlock.id)).toBe(true);
+    expect(findIndex.matchingToolItemIds.has('tc-find-1')).toBe(true);
+    const outputMatch = findIndex.matches[2]!;
+    expect(outputMatch.toolItemId).toBe('tc-find-1');
+    expect(resolveMatchAnchorMessageId(outputMatch)).toBe('tool:tc-find-1');
+
+    // Collapsed by default before revealTarget: only header preview mark exists, body not mounted
+    const collapsedHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(ToolGroupCard, {
+          blockId: toolBlock.id,
+          items: toolBlock.items,
+          unwrapSingle: true,
+          findQuery: 'FIND_UNWRAPPED_NEEDLE',
+          onQuote: () => {},
+        }),
+      ),
+    );
+    expect(collapsedHtml).not.toContain('ah-activity-unified');
+    expect(collapsedHtml).toContain(`data-message-id="tool:tc-find-1"`);
+    expect(collapsedHtml).toContain(`data-find-block-id="${toolBlock.id}"`);
+    expect(collapsedHtml).not.toContain('ah-tool-body');
+
+    // Targeted by revealTarget: unwrapped NativeToolRow auto-expands and highlights all 3 matches 1:1
+    const revealedHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(ToolGroupCard, {
+          blockId: toolBlock.id,
+          items: toolBlock.items,
+          unwrapSingle: true,
+          findQuery: 'FIND_UNWRAPPED_NEEDLE',
+          revealTarget: { token: 1, toolItemId: 'tc-find-1', inThinking: false },
+          onQuote: () => {},
+        }),
+      ),
+    );
+    expect(revealedHtml).not.toContain('ah-activity-unified');
+    expect(revealedHtml).not.toContain('is-compact');
+    expect(revealedHtml).toContain(`data-message-id="tool:tc-find-1"`);
+    expect(revealedHtml).toContain(`data-find-block-id="${toolBlock.id}"`);
+    expect(revealedHtml).toContain('aria-expanded="true"');
+    expect(revealedHtml).toContain('ah-tool-body');
+    expect((revealedHtml.match(/<mark class="chat-find-mark">FIND_UNWRAPPED_NEEDLE<\/mark>/g) ?? []).length).toBe(3);
+
+    // locateActiveFindMark resolves the 3rd occurrence inside the standalone tool container
+    const marks = [{ id: 'm0' }, { id: 'm1' }, { id: 'm2' }] as unknown as HTMLElement[];
+    const fakeRoot = {
+      querySelector(sel: string) {
+        if (sel === '[data-message-id="tool:tc-find-1"]') {
+          return { querySelectorAll: () => marks };
+        }
+        return null;
+      },
+    } as unknown as HTMLElement;
+    expect(locateActiveFindMark(fakeRoot, outputMatch)).toBe(marks[2]);
   });
 });

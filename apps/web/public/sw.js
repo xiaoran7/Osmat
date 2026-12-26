@@ -59,14 +59,15 @@ function buildNotificationDeepLink(raw) {
     const parsed = new URL(url, self.location.origin);
     if (!runnerId) runnerId = readTrimmedString(parsed.searchParams.get('runner'));
     if (!sessionId) sessionId = readTrimmedString(parsed.searchParams.get('session'));
+    if (sessionId) {
+      if (runnerId) {
+        parsed.searchParams.set('runner', runnerId);
+      }
+      parsed.searchParams.set('session', sessionId);
+      url = `${parsed.pathname || '/'}${parsed.search}${parsed.hash}`;
+    }
   } catch {
     // ignore malformed url
-  }
-  if (url === '/' && sessionId) {
-    const params = new URLSearchParams();
-    if (runnerId) params.set('runner', runnerId);
-    params.set('session', sessionId);
-    url = `/?${params.toString()}`;
   }
   return { url, runnerId, sessionId };
 }

@@ -14,6 +14,7 @@ import { inferToolCategory, ToolActivityGroup, ToolCodeSection, ToolGlyph, toolP
 import { createCopyFeedbackController } from './AgentHubMessageCard';
 import { formatFriendlyToolLabel } from './AgentHubToolCard';
 import { AgentHubThinkingAccordion } from './AgentHubThinkingAccordion';
+import { highlightFind } from './MarkdownCodeAndBlocks';
 import { UnifiedDiffViewer } from './UnifiedDiffViewer';
 
 export { LiveStreamingTurn, MessageActionRow } from './TimelineMessageActions';
@@ -53,18 +54,7 @@ export function formatEntryTime(ts?: string | number): string {
 }
 
 export function highlightMatch(text: string, query: string): ReactNode {
-  const q = query.trim();
-  if (!q || !text) return text;
-  const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return text.split(new RegExp(`(${escaped})`, 'gi')).map((part, i) =>
-    part.toLowerCase() === q.toLowerCase() ? (
-      <mark key={i} className="chat-find-mark">
-        {part}
-      </mark>
-    ) : (
-      part
-    ),
-  );
+  return highlightFind(text, query, 'hm');
 }
 
 function mergeToolRun(run: SessionTreeEntry[]): MergedToolItem[] {
@@ -306,9 +296,30 @@ export function buildContextualFollowups(
   return fallback;
 }
 
-export const ThinkingBlock = memo(function ThinkingBlock({ title, text, isLive = false }: { title: string; text: string; isLive?: boolean }) {
+export const ThinkingBlock = memo(function ThinkingBlock({
+  title,
+  text,
+  isLive = false,
+  findQuery = '',
+  revealToken,
+}: {
+  title: string;
+  text: string;
+  isLive?: boolean;
+  findQuery?: string;
+  revealToken?: number;
+}) {
   const { locale } = useI18n();
-  return <AgentHubThinkingAccordion title={title} text={text} isLive={isLive} isEn={locale === 'en'} />;
+  return (
+    <AgentHubThinkingAccordion
+      title={title}
+      text={text}
+      isLive={isLive}
+      isEn={locale === 'en'}
+      findQuery={findQuery}
+      revealToken={revealToken}
+    />
+  );
 });
 
 const STATUS_LABELS_EN = { blocked: 'Blocked', failed: 'Failed', running: 'Running', completed: 'Done' } as const;
@@ -323,6 +334,7 @@ function NativeToolRowBody({
   copyBtn,
   copiedBtn,
   quoteBtn,
+  findQuery = '',
   onQuote,
 }: {
   item: MergedToolItem;
@@ -331,6 +343,7 @@ function NativeToolRowBody({
   copyBtn: string;
   copiedBtn: string;
   quoteBtn: string;
+  findQuery?: string;
   onQuote?: (label: string, text: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
@@ -360,12 +373,12 @@ function NativeToolRowBody({
 
   return (
     <div className="ah-tool-body">
-      {typeof shell === 'string' && <ToolCodeSection label={isEn ? 'Command' : '命令'} text={shell} />}
-      {inputJson && !firstDiff && <ToolCodeSection label={isEn ? 'Parameters' : '参数'} text={inputJson} />}
+      {typeof shell === 'string' && <ToolCodeSection label={isEn ? 'Command' : '命令'} text={shell} findQuery={findQuery} />}
+      {inputJson && !firstDiff && <ToolCodeSection label={isEn ? 'Parameters' : '参数'} text={inputJson} findQuery={findQuery} />}
       {firstDiff ? (
         <UnifiedDiffViewer lines={firstDiff.lines} patch={firstDiff.patch} maxInitialLines={240} isEn={isEn} compact />
       ) : item.outputText ? (
-        <ToolCodeSection label={isEn ? 'Output' : '输出'} text={item.outputText} output />
+        <ToolCodeSection label={isEn ? 'Output' : '输出'} text={item.outputText} output findQuery={findQuery} />
       ) : null}
       {payload && (
         <div className="ah-tool-foot-actions">
@@ -385,21 +398,32 @@ const NativeToolRow = memo(function NativeToolRow({
   item,
   isEn,
   compact = true,
+  blockId,
   copyBtn,
   copiedBtn,
   quoteBtn,
+  findQuery = '',
+  revealToken,
   onQuote,
 }: {
   item: MergedToolItem;
   isEn: boolean;
   compact?: boolean;
+  blockId?: string;
   copyBtn: string;
   copiedBtn: string;
   quoteBtn: string;
+  findQuery?: string;
+  revealToken?: number;
   onQuote?: (label: string, text: string) => void;
 }) {
-  const [open, setOpen] = useState(false);
-  const [hasOpened, setHasOpened] = useState(false);
+  const [open, setOpen] = useState(() => Boolean(revealToken));
+  const [hasOpened, setHasOpened] = useState(() => Boolean(revealToken));
+  useEffect(() => {
+    if (!revealToken) return;
+    setHasOpened(true);
+    setOpen(true);
+  }, [revealToken]);
   useEffect(() => {
     if (!open && hasOpened && prefersReducedMotion()) setHasOpened(false);
   }, [open, hasOpened]);
@@ -412,6 +436,7 @@ const NativeToolRow = memo(function NativeToolRow({
   return (
     <div
       data-message-id={`tool:${item.id}`}
+      data-find-block-id={blockId}
       className={`remote-tool ah-tool-card${compact ? ' is-compact' : ''} status-${isFailed ? 'failed' : item.status}`}
     >
       <button
@@ -424,7 +449,11 @@ const NativeToolRow = memo(function NativeToolRow({
         <span className="ah-tool-icon" aria-hidden="true"><ToolGlyph category={item.category} size={16} /></span>
         <span className="ah-tool-label">
           <span className="ah-tool-kind-chip" title={item.toolName}>{formatFriendlyToolLabel(item.toolName, isEn)}</span>
-          {item.argSummary && <span className="ah-tool-cmd-preview mono" title={item.argSummary}>{toolPreview(item.toolName, item.argSummary)}</span>}
+          {item.argSummary && (
+            <span className="ah-tool-cmd-preview mono" title={item.argSummary}>
+              {findQuery ? highlightFind(toolPreview(item.toolName, item.argSummary), findQuery, `arg-${item.id}`) : toolPreview(item.toolName, item.argSummary)}
+            </span>
+          )}
         </span>
         {(firstDiff || item.diffStat) && (
           <span className="ah-diff-stat-pair tabular">
@@ -461,6 +490,7 @@ const NativeToolRow = memo(function NativeToolRow({
               copyBtn={copyBtn}
               copiedBtn={copiedBtn}
               quoteBtn={quoteBtn}
+              findQuery={findQuery}
               onQuote={onQuote}
             />
           </div>
@@ -470,21 +500,33 @@ const NativeToolRow = memo(function NativeToolRow({
   );
 });
 
+export interface ToolGroupRevealTarget {
+  token: number;
+  toolItemId?: string;
+  inThinking: boolean;
+}
+
 export const ToolGroupCard = memo(function ToolGroupCard({
+  blockId,
   items,
   thinkingSegments = EMPTY_THINKING_SEGMENTS,
   showReasoning = true,
   showToolActivity = true,
   defaultExpanded = false,
   unwrapSingle = false,
+  findQuery = '',
+  revealTarget,
   onQuote,
 }: {
+  blockId?: string;
   items: MergedToolItem[];
   thinkingSegments?: string[];
   showReasoning?: boolean;
   showToolActivity?: boolean;
   defaultExpanded?: boolean;
   unwrapSingle?: boolean;
+  findQuery?: string;
+  revealTarget?: ToolGroupRevealTarget;
   onQuote: (label: string, text: string) => void;
 }) {
   const { locale, t } = useI18n();
@@ -502,22 +544,30 @@ export const ToolGroupCard = memo(function ToolGroupCard({
         item={item}
         isEn={isEn}
         compact={!isStandalone}
+        blockId={isStandalone ? blockId : undefined}
         copyBtn={t.copyBtn}
         copiedBtn={t.copiedBtn}
         quoteBtn={t.quoteBtn}
+        findQuery={findQuery}
+        revealToken={revealTarget?.toolItemId === item.id ? revealTarget.token : undefined}
         onQuote={onQuote}
       />
     ),
-    [isEn, isStandalone, t.copyBtn, t.copiedBtn, t.quoteBtn, onQuote],
+    [isEn, isStandalone, blockId, t.copyBtn, t.copiedBtn, t.quoteBtn, findQuery, revealTarget, onQuote],
   );
   return (
     <ToolActivityGroup
+      blockId={blockId}
       tools={visibleTools}
       thoughts={visibleThinking}
       isEn={isEn}
       includeBlocked
       defaultExpanded={defaultExpanded}
       unwrapSingle={unwrapSingle}
+      findQuery={findQuery}
+      revealToken={revealTarget?.token}
+      revealThinking={Boolean(revealTarget?.inThinking)}
+      revealToolItemId={revealTarget?.toolItemId}
       describe={describeMergedToolItem}
       renderTool={renderTool}
     />

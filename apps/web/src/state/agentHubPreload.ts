@@ -19,6 +19,7 @@ import { promptTitleFromEvents } from './remoteSessionTitles';
 import { collectTurnRetries, type TurnRetries } from '../lib/remoteTurnRetry';
 import { shouldRejectRegressiveBackgroundSnapshot } from './agentHubDiff';
 import { isRemoteFrameForSession } from './agentHubFsm';
+import { normalizePositiveCursor } from './sessionStateFence';
 import { clearPromptImages, restorePromptImages } from './remotePromptImages';
 import { clearRemoteFoldLineageCache } from '../lib/remoteFoldLineage';
 import { canReadPureLocalHistory, hasLoadedHistory, mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory, type HistorySource } from './agentHubHistory';
@@ -544,8 +545,15 @@ export function createRemotePreloader(
     const live = peekRemoteSession(target)?.events ?? [];
     const events = mergeHistoryWithLiveEvents(result, cached, live);
     if (!events || (!result.truncatedReset && shouldRejectRegressiveBackgroundSnapshot(live, events, result.direct || cached?.direct))) return false;
+    const detailCursor = normalizePositiveCursor(result.detail?.cursor);
     const bindingSnapshot: CachedRemoteBindingSnapshot | undefined = result.detail?.binding
-      ? { runnerId: target.runnerId, binding: result.detail.binding, provider: result.detail.provider, requestedAt: detailRequestedAt }
+      ? {
+          runnerId: target.runnerId,
+          binding: result.detail.binding,
+          provider: result.detail.provider,
+          ...(detailCursor !== undefined ? { cursor: detailCursor } : {}),
+          requestedAt: detailRequestedAt,
+        }
       : undefined;
     setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, events,
       Math.max(result.cursorMeta.cursor, events.at(-1)?.cursor ?? 0), {

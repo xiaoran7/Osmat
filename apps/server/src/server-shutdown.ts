@@ -18,6 +18,7 @@ export interface ServerShutdownDeps {
     close: () => void;
   };
   collab: { close: () => void };
+  waitForPendingStart?: () => Promise<void> | void;
   stopBackgroundProcesses?: () => Promise<unknown>;
   disposeMcpPool?: () => Promise<unknown>;
   disposeQuickJsPool?: () => void;
@@ -34,6 +35,7 @@ export function createServerShutdown(deps: ServerShutdownDeps): () => Promise<vo
     store,
     productStore,
     collab,
+    waitForPendingStart,
     stopBackgroundProcesses = stopAllBackgroundProcesses,
     disposeMcpPool = disposeLocalMcpPool,
     disposeQuickJsPool = disposeQuickJsWarmPool,
@@ -47,6 +49,7 @@ export function createServerShutdown(deps: ServerShutdownDeps): () => Promise<vo
       stopRemoteControlAnnounce();
       automation.dispose();
       productStore.abortAllActiveRuns();
+      if (waitForPendingStart) await waitForPendingStart();
       removeLocalHubRuntimeFile(dataDir);
       for (const cleanup of [...sseCleanups]) cleanup();
       server.closeAllConnections?.();
