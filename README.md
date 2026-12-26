@@ -16,8 +16,14 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/osmat-desktop.webp" width="76%" alt="Osmat desktop workspace">
-  <img src="docs/images/osmat-mobile.webp" width="22%" alt="Osmat on Android">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/osmat-desktop-dark.webp">
+    <img src="docs/images/osmat-desktop.webp" width="76%" alt="Osmat desktop workspace">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/osmat-mobile-dark.webp">
+    <img src="docs/images/osmat-mobile.webp" width="22%" alt="Osmat on Android">
+  </picture>
 </p>
 
 ## Quick start
