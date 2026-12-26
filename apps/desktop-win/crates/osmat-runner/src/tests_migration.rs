@@ -29,8 +29,16 @@ fn guards_cross_device_and_unattributed_legacy_migration() {
         fs::create_dir_all(d).unwrap();
     }
 
-    fs::write(osmat_dir.join("identity.json"), r#"{"device_id":"dev-osmat"}"#).unwrap();
-    fs::write(osmat_dir.join("device.json"), r#"{"device_name":"Osmat-PC"}"#).unwrap();
+    fs::write(
+        osmat_dir.join("identity.json"),
+        r#"{"device_id":"dev-osmat"}"#,
+    )
+    .unwrap();
+    fs::write(
+        osmat_dir.join("device.json"),
+        r#"{"device_name":"Osmat-PC"}"#,
+    )
+    .unwrap();
     fs::write(
         osmat_dir.join("binding.json"),
         r#"{"device_id":"dev-osmat","gateway":"https://osmat.test"}"#,
@@ -49,8 +57,14 @@ fn guards_cross_device_and_unattributed_legacy_migration() {
     };
 
     // 1. Cross-device legacy files must be ignored and skipped
-    write_newer(&legacy_dir.join("identity.json"), r#"{"device_id":"dev-legacy"}"#);
-    write_newer(&legacy_dir.join("device.json"), r#"{"device_name":"Legacy-PC"}"#);
+    write_newer(
+        &legacy_dir.join("identity.json"),
+        r#"{"device_id":"dev-legacy"}"#,
+    );
+    write_newer(
+        &legacy_dir.join("device.json"),
+        r#"{"device_name":"Legacy-PC"}"#,
+    );
     write_newer(
         &legacy_dir.join("binding.json"),
         r#"{"device_id":"dev-legacy","gateway":"https://legacy.test"}"#,
@@ -68,16 +82,28 @@ fn guards_cross_device_and_unattributed_legacy_migration() {
     // 2. Local identity present, legacy identity missing, and legacy config lacks device_id:
     // unproven legacy files must not overwrite or shadow local config, and remain preserved on disk.
     fs::remove_file(legacy_dir.join("identity.json")).unwrap();
-    write_newer(&legacy_dir.join("device.json"), r#"{"device_name":"Unattributed-PC"}"#);
-    write_newer(&legacy_dir.join("binding.json"), r#"{"gateway":"https://unattributed.test"}"#);
+    write_newer(
+        &legacy_dir.join("device.json"),
+        r#"{"device_name":"Unattributed-PC"}"#,
+    );
+    write_newer(
+        &legacy_dir.join("binding.json"),
+        r#"{"gateway":"https://unattributed.test"}"#,
+    );
 
     let meta_unattributed = inspect_runner_meta(&osmat_dir, &legacy_dir);
     assert_eq!(meta_unattributed.device_name.as_deref(), Some("Osmat-PC"));
-    assert_eq!(meta_unattributed.bound_gateway.as_deref(), Some("https://osmat.test"));
+    assert_eq!(
+        meta_unattributed.bound_gateway.as_deref(),
+        Some("https://osmat.test")
+    );
     assert!(!meta_unattributed.legacy_migration_available);
     let report_unattr = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
     assert!(report_unattr.migrated.is_empty());
-    assert_eq!(report_unattr.skipped, vec!["device.json".to_string(), "binding.json".to_string()]);
+    assert_eq!(
+        report_unattr.skipped,
+        vec!["device.json".to_string(), "binding.json".to_string()]
+    );
     assert!(report_unattr.errors.is_empty());
     assert!(legacy_dir.join("device.json").is_file());
     assert!(legacy_dir.join("binding.json").is_file());
@@ -90,7 +116,10 @@ fn guards_cross_device_and_unattributed_legacy_migration() {
     let empty_osmat = base.join("empty-osmat");
     fs::create_dir_all(&empty_osmat).unwrap();
     let report_first = migrate_legacy_config_between(&empty_osmat, &legacy_dir);
-    assert_eq!(report_first.migrated, vec!["device.json".to_string(), "binding.json".to_string()]);
+    assert_eq!(
+        report_first.migrated,
+        vec!["device.json".to_string(), "binding.json".to_string()]
+    );
     assert!(report_first.skipped.is_empty());
     assert!(report_first.errors.is_empty());
 
@@ -107,7 +136,14 @@ fn discovers_runner_binary_strictly_by_target_arch_and_path_priority() {
     let bins_dir = exe_dir.join("binaries");
     let path_a = base.join("path-a");
     let path_b = base.join("path-b");
-    for d in [&osmat_dir, &legacy_dir, &exe_dir, &bins_dir, &path_a, &path_b] {
+    for d in [
+        &osmat_dir,
+        &legacy_dir,
+        &exe_dir,
+        &bins_dir,
+        &path_a,
+        &path_b,
+    ] {
         fs::create_dir_all(d).unwrap();
     }
 
@@ -228,11 +264,18 @@ fn utf8_bom_readers_and_bearer_probe_sanitization() {
     let meta = inspect_runner_meta(&osmat_dir, &legacy_dir);
     assert_eq!(meta.device_id.as_deref(), Some("dev-bom-1"));
     assert_eq!(meta.device_name.as_deref(), Some("Bom-PC"));
-    assert_eq!(meta.bound_gateway.as_deref(), Some("https://bom.example.test"));
+    assert_eq!(
+        meta.bound_gateway.as_deref(),
+        Some("https://bom.example.test")
+    );
     assert!(meta.unified_home_active);
 
     // 3. BOM-prefixed token strips BOM; BOM + whitespace-only token is treated as empty
-    fs::write(osmat_dir.join("local-web.token"), "\u{feff}tok-bom-clean\r\n").unwrap();
+    fs::write(
+        osmat_dir.join("local-web.token"),
+        "\u{feff}tok-bom-clean\r\n",
+    )
+    .unwrap();
     fs::write(legacy_dir.join("local-web.token"), "\u{feff}   \r\n").unwrap();
     assert_eq!(
         read_candidate_local_web_tokens(&osmat_dir, &legacy_dir),
@@ -316,8 +359,14 @@ fn guards_camel_case_device_id_and_runtime_state_token_db_migration() {
         &legacy_dir.join("identity.json"),
         br#"{"deviceId":"dev-camel-other"}"#,
     );
-    write_newer(&legacy_dir.join("device.json"), br#"{"device_name":"Other"}"#);
-    write_newer(&legacy_dir.join("local-web.token"), "\u{feff}other-tok\n".as_bytes());
+    write_newer(
+        &legacy_dir.join("device.json"),
+        br#"{"device_name":"Other"}"#,
+    );
+    write_newer(
+        &legacy_dir.join("local-web.token"),
+        "\u{feff}other-tok\n".as_bytes(),
+    );
     write_newer(&legacy_dir.join("agenthub.db"), b"other-db");
     write_newer(&legacy_dir.join("agenthub.db-wal"), b"other-wal");
     write_newer(&legacy_dir.join("agenthub.db-shm"), b"other-shm");
@@ -339,10 +388,11 @@ fn guards_camel_case_device_id_and_runtime_state_token_db_migration() {
 
     // 2. Unattributed legacy (no identity.json) must also block token and db copy
     fs::remove_file(legacy_dir.join("identity.json")).unwrap();
-    let report_unattr =
-        migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
+    let report_unattr = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
     assert!(report_unattr.migrated.is_empty());
-    assert!(report_unattr.skipped.contains(&"local-web.token".to_string()));
+    assert!(report_unattr
+        .skipped
+        .contains(&"local-web.token".to_string()));
     assert!(report_unattr.skipped.contains(&"agenthub.db".to_string()));
     assert!(report_unattr.errors.is_empty());
     assert!(!osmat_dir.join("agenthub.db").exists());
@@ -357,7 +407,9 @@ fn guards_camel_case_device_id_and_runtime_state_token_db_migration() {
         "\u{feff}same-dev-tok\n".as_bytes(),
     );
     let report_same = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
-    assert!(report_same.migrated.contains(&"local-web.token".to_string()));
+    assert!(report_same
+        .migrated
+        .contains(&"local-web.token".to_string()));
     assert!(report_same.migrated.contains(&"agenthub.db".to_string()));
     assert!(report_same.errors.is_empty());
     let copied_tok = fs::read_to_string(osmat_dir.join("local-web.token")).unwrap();
@@ -373,8 +425,16 @@ fn migration_records_dir_creation_and_write_io_failures_in_errors() {
     let temp = tempfile::tempdir().unwrap();
     let legacy_dir = temp.path().join(".agenthub");
     fs::create_dir_all(&legacy_dir).unwrap();
-    fs::write(legacy_dir.join("identity.json"), r#"{"device_id":"dev-err-1"}"#).unwrap();
-    fs::write(legacy_dir.join("device.json"), r#"{"device_name":"Err-PC"}"#).unwrap();
+    fs::write(
+        legacy_dir.join("identity.json"),
+        r#"{"device_id":"dev-err-1"}"#,
+    )
+    .unwrap();
+    fs::write(
+        legacy_dir.join("device.json"),
+        r#"{"device_name":"Err-PC"}"#,
+    )
+    .unwrap();
     fs::write(legacy_dir.join("agenthub.db"), b"sqlite-bytes").unwrap();
 
     // 1. Target directory blocked by a regular file -> create_dir_all fails into errors
@@ -390,11 +450,23 @@ fn migration_records_dir_creation_and_write_io_failures_in_errors() {
     fs::create_dir_all(osmat_dir.join("device.json")).unwrap();
     fs::create_dir_all(osmat_dir.join("agenthub.db")).unwrap();
     let write_err_report = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
-    assert!(write_err_report.migrated.contains(&"identity.json".to_string()));
-    assert!(!write_err_report.skipped.contains(&"device.json".to_string()));
-    assert!(!write_err_report.skipped.contains(&"agenthub.db".to_string()));
-    assert!(write_err_report.errors.iter().any(|e| e.starts_with("device.json:")));
-    assert!(write_err_report.errors.iter().any(|e| e.starts_with("agenthub.db:")));
+    assert!(write_err_report
+        .migrated
+        .contains(&"identity.json".to_string()));
+    assert!(!write_err_report
+        .skipped
+        .contains(&"device.json".to_string()));
+    assert!(!write_err_report
+        .skipped
+        .contains(&"agenthub.db".to_string()));
+    assert!(write_err_report
+        .errors
+        .iter()
+        .any(|e| e.starts_with("device.json:")));
+    assert!(write_err_report
+        .errors
+        .iter()
+        .any(|e| e.starts_with("agenthub.db:")));
 }
 
 #[test]

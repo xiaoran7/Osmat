@@ -7,8 +7,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
-use windows::Win32::System::IO::CancelSynchronousIo;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+use windows::Win32::System::IO::CancelSynchronousIo;
 
 const CANCEL_SETTLE_TIMEOUT_MS: u64 = 50;
 const CANCEL_RETRY_INTERVAL_MS: u64 = 10;
@@ -18,7 +18,16 @@ fn duplicate_current_thread_handle() -> Option<HANDLE> {
         let mut dup = HANDLE::default();
         let proc = GetCurrentProcess();
         let thread = GetCurrentThread();
-        if DuplicateHandle(proc, thread, proc, &mut dup, 0, false, DUPLICATE_SAME_ACCESS).is_ok()
+        if DuplicateHandle(
+            proc,
+            thread,
+            proc,
+            &mut dup,
+            0,
+            false,
+            DUPLICATE_SAME_ACCESS,
+        )
+        .is_ok()
             && !dup.is_invalid()
         {
             Some(dup)

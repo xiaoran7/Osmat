@@ -52,7 +52,10 @@ pub fn validate_legacy_takeover_preconditions(
     live: &LocalRunnerLiveProbe,
 ) -> Result<Vec<DetectedRunnerProcess>, (&'static str, String)> {
     if live.port_occupied_by_other {
-        return Err(("RUNNER_PORT_CONFLICT", format_port_conflict_message(live.port)));
+        return Err((
+            "RUNNER_PORT_CONFLICT",
+            format_port_conflict_message(live.port),
+        ));
     }
     if live
         .running_processes
@@ -113,10 +116,7 @@ pub fn should_auto_ensure_runner_online(
     env_auto_start: Option<&str>,
     auto_start_with_osmat: bool,
 ) -> bool {
-    !shutting_down
-        && !stop_requested
-        && env_auto_start != Some("0")
-        && auto_start_with_osmat
+    !shutting_down && !stop_requested && env_auto_start != Some("0") && auto_start_with_osmat
 }
 
 /// Preserves the underlying failure root cause when entering cooldown without duplicating the prefix.
@@ -446,7 +446,11 @@ impl RunnerWatchdogState {
 
     /// Computes the next restart delay. Uses fast backoffs (2s, 5s, 15s, 30s) for the first
     /// four consecutive failures, then switches to a 300-second cooldown retry interval.
-    pub fn next_restart_decision(&mut self, now: Instant, reset_gen: u64) -> WatchdogRestartDecision {
+    pub fn next_restart_decision(
+        &mut self,
+        now: Instant,
+        reset_gen: u64,
+    ) -> WatchdogRestartDecision {
         self.sync_reset_epoch(reset_gen, now);
         self.managed_probe_failures = 0;
         self.starting_since = None;

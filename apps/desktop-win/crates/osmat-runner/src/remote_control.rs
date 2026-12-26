@@ -80,13 +80,34 @@ mod tests {
             sanitize_openuu_endpoint_url(Some("http://100.64.0.10:3340/?token=leak")),
             Some("http://100.64.0.10:3340".to_string())
         );
-        assert_eq!(sanitize_openuu_endpoint_url(Some("https://relay.1kb.ren")), None);
-        assert_eq!(sanitize_openuu_endpoint_url(Some("https://relay.1kb.ren\t/api")), None);
-        assert_eq!(sanitize_openuu_endpoint_url(Some("https://1kb.\tren/")), None);
-        assert_eq!(sanitize_openuu_endpoint_url(Some("https://openuu.org\r\n/coord")), None);
-        assert_eq!(sanitize_openuu_endpoint_url(Some("https://n1.iroh.link")), None);
-        assert_eq!(sanitize_openuu_endpoint_url(Some("https://user:pass@coord.example.com")), None);
-        assert_eq!(sanitize_openuu_endpoint_url(Some("file:///C:/Windows")), None);
+        assert_eq!(
+            sanitize_openuu_endpoint_url(Some("https://relay.1kb.ren")),
+            None
+        );
+        assert_eq!(
+            sanitize_openuu_endpoint_url(Some("https://relay.1kb.ren\t/api")),
+            None
+        );
+        assert_eq!(
+            sanitize_openuu_endpoint_url(Some("https://1kb.\tren/")),
+            None
+        );
+        assert_eq!(
+            sanitize_openuu_endpoint_url(Some("https://openuu.org\r\n/coord")),
+            None
+        );
+        assert_eq!(
+            sanitize_openuu_endpoint_url(Some("https://n1.iroh.link")),
+            None
+        );
+        assert_eq!(
+            sanitize_openuu_endpoint_url(Some("https://user:pass@coord.example.com")),
+            None
+        );
+        assert_eq!(
+            sanitize_openuu_endpoint_url(Some("file:///C:/Windows")),
+            None
+        );
     }
 
     #[test]

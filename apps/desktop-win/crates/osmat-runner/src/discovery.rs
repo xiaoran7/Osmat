@@ -78,7 +78,10 @@ fn count_recent_files(dir: &Path, max_depth: usize, max_count: usize) -> usize {
         }
         if meta.is_file() {
             if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                if matches!(ext.to_ascii_lowercase().as_str(), "jsonl" | "json" | "sqlite" | "db") {
+                if matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "jsonl" | "json" | "sqlite" | "db"
+                ) {
                     total += 1;
                 }
             }
@@ -107,12 +110,18 @@ pub fn filter_clean_workspaces(candidates: &[PathBuf]) -> Vec<String> {
     out
 }
 
-pub fn discover_local_agent_providers(user_home: &Path, osmat_home: &Path) -> RunnerDiscoveryReport {
+pub fn discover_local_agent_providers(
+    user_home: &Path,
+    osmat_home: &Path,
+) -> RunnerDiscoveryReport {
     let specs: [(&str, PathBuf); 5] = [
         ("osmat", osmat_home.to_path_buf()),
         ("claude", user_home.join(".claude").join("projects")),
         ("codex", user_home.join(".codex").join("sessions")),
-        ("antigravity", user_home.join(".gemini").join("antigravity").join("brain")),
+        (
+            "antigravity",
+            user_home.join(".gemini").join("antigravity").join("brain"),
+        ),
         ("gemini", user_home.join(".gemini").join("tmp")),
     ];
 
@@ -390,7 +399,10 @@ pub(crate) fn probe_local_osmat_hub_sessions_at(
 
 /// Probes local Osmat Hub (`127.0.0.1:<port>/v1/osmat-runner/local-sessions`) read-only
 /// so `osmat-runner-native doctor` can surface live Osmat native session count.
-pub fn probe_local_osmat_hub_sessions(hub_port: u16, timeout_ms: u64) -> LocalOsmatHubSessionsProbe {
+pub fn probe_local_osmat_hub_sessions(
+    hub_port: u16,
+    timeout_ms: u64,
+) -> LocalOsmatHubSessionsProbe {
     let endpoint = LocalHubEndpoint {
         addr: SocketAddr::from(([127, 0, 0, 1], hub_port)),
         host_header: format!("127.0.0.1:{hub_port}"),

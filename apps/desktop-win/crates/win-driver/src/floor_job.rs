@@ -25,9 +25,8 @@ use windows::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, OpenThread, ResumeThread, WaitForSingleObject, CREATE_NO_WINDOW,
-    CREATE_SUSPENDED, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    THREAD_SUSPEND_RESUME,
+    OpenProcess, OpenThread, ResumeThread, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, THREAD_SUSPEND_RESUME,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -99,7 +98,7 @@ impl FloorJobCage {
 
     pub fn assign_child(&self, child: &mut Child) -> Result<(), String> {
         unsafe {
-            let proc_handle = HANDLE(child.as_raw_handle() as *mut c_void);
+            let proc_handle = HANDLE(child.as_raw_handle());
             if let Err(e) = AssignProcessToJobObject(self.job_handle, proc_handle) {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -246,7 +245,9 @@ fn resume_child_primary_thread(pid: u32) -> Result<(), String> {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
             .map_err(|e| format!("CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) failed: {e}"))?;
         if snap.is_invalid() {
-            return Err("CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) returned invalid HANDLE".to_string());
+            return Err(
+                "CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD) returned invalid HANDLE".to_string(),
+            );
         }
         let mut entry = THREADENTRY32 {
             dwSize: size_of::<THREADENTRY32>() as u32,
@@ -267,7 +268,9 @@ fn resume_child_primary_thread(pid: u32) -> Result<(), String> {
     }
 
     if thread_ids.is_empty() {
-        return Err(format!("No suspended thread found for jailed child PID {pid}"));
+        return Err(format!(
+            "No suspended thread found for jailed child PID {pid}"
+        ));
     }
 
     resume_threads_with(pid, &thread_ids, |tid| unsafe {
@@ -501,7 +504,7 @@ pub fn exec_jailed_prepared_command(
 
     // Kernel-event WaitForSingleObject eliminates the 15ms try_wait polling loop (instant wakeup).
     let wait_ms = timeout_ms.max(50).min(u32::MAX as u64) as u32;
-    let proc_handle = HANDLE(child.as_raw_handle() as *mut c_void);
+    let proc_handle = HANDLE(child.as_raw_handle());
     let wait_res = unsafe { WaitForSingleObject(proc_handle, wait_ms) };
     let timed_out = wait_res == WAIT_TIMEOUT;
     let mut tracked = TrackedProcessHandles::default();

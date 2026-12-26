@@ -656,8 +656,9 @@ mod tests {
         let captured_original = read_config(&path).unwrap();
         let concurrent_edit = "# external edit\nmodel_provider = 'changed'\n";
         fs::write(&path, concurrent_edit).unwrap();
-        let err = persist_config_if_unchanged(&path, &captured_original, "model_provider = 'stale'\n")
-            .unwrap_err();
+        let err =
+            persist_config_if_unchanged(&path, &captured_original, "model_provider = 'stale'\n")
+                .unwrap_err();
         assert!(err.to_string().contains("Codex 配置已变化"));
         assert_eq!(fs::read_to_string(&path).unwrap(), concurrent_edit);
     }

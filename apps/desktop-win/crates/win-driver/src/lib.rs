@@ -28,8 +28,9 @@ pub use floor_job::{
 };
 pub use safety_gate::{
     collect_self_set_pids, count_descendant_processes_by_name, evaluate_window_gate,
-    get_own_memory_mb, get_process_integrity, init_per_monitor_dpi_v2, is_protected_blacklisted_exe,
-    normalize_window_class, take_process_snapshot, WindowGateDecision, PROTECTED_VAULT_BLACKLIST,
+    get_own_memory_mb, get_process_integrity, init_per_monitor_dpi_v2,
+    is_protected_blacklisted_exe, normalize_window_class, take_process_snapshot,
+    WindowGateDecision, PROTECTED_VAULT_BLACKLIST,
 };
 pub use system_telemetry::{collect_system_snapshot, DeviceSystemSnapshot};
 pub use uia_and_capture::{

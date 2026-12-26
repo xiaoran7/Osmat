@@ -388,7 +388,8 @@ pub fn collect_self_set_and_exe_map() -> (Vec<u32>, HashMap<u32, String>) {
         by_pid.insert(r.pid, (r.parent_pid, r.exe_name));
     }
 
-    let self_set = compute_self_set_from_map_with_host(current_pid, host_pid, &by_pid, &children_map);
+    let self_set =
+        compute_self_set_from_map_with_host(current_pid, host_pid, &by_pid, &children_map);
     let exe_map = by_pid
         .into_iter()
         .map(|(pid, (_, exe))| (pid, exe))
@@ -440,8 +441,11 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
     if n.len() > h.len() {
         return false;
     }
-    h.windows(n.len())
-        .any(|w| w.iter().zip(n.iter()).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+    h.windows(n.len()).any(|w| {
+        w.iter()
+            .zip(n.iter())
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+    })
 }
 
 fn exe_basename_trimmed(exe_path_or_name: &str) -> &str {
@@ -646,7 +650,8 @@ mod tests {
 
         assert!(get_process_integrity(u32::MAX).is_none());
 
-        let unknown = evaluate_window_gate("unknown.exe", "Notepad", 500, 0x2000, 0x3000, &self_set);
+        let unknown =
+            evaluate_window_gate("unknown.exe", "Notepad", 500, 0x2000, 0x3000, &self_set);
         assert!(!unknown.gate_allowed);
         assert_eq!(unknown.selected_route, "BLOCKED_FAIL_CLOSED");
 
@@ -729,7 +734,8 @@ mod tests {
                 is_protected_blacklisted_exe(protected),
                 "expected vault blacklist match for {protected}"
             );
-            let gate = evaluate_window_gate(protected, "Win32ClassicDialog", 600, 0x2000, 0x2000, &[100]);
+            let gate =
+                evaluate_window_gate(protected, "Win32ClassicDialog", 600, 0x2000, 0x2000, &[100]);
             assert!(!gate.gate_allowed, "gate must block {protected}");
             assert!(gate.is_protected_blacklisted);
             assert_eq!(gate.selected_route, "BLOCKED_FAIL_CLOSED");

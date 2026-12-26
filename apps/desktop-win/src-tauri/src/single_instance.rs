@@ -66,7 +66,7 @@ fn fill_os_csprng_bytes(buf: &mut [u8]) -> bool {
                 BCRYPT_USE_SYSTEM_PREFERRED_RNG,
             )
         };
-        return status == 0;
+        status == 0
     }
     #[cfg(not(windows))]
     {
