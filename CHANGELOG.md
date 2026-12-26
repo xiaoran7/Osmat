@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 端置顶会话占满 50 上限时静默丢弃新建/分支/追加/取消置顶会话以及旧版 `sessions.json` 迁移复活已淘汰会话的问题：在 `SessionMutationFencing.kt` 新增 `SessionCapacityExceededException`（继承 `IOException`），于 `SecureConfigStore.commitSessionUpdate` 写盘与更新内存快照前校验 `updated.id !in nextIds` 并快速失败（保持既有置顶会话保护契约不变），并在 `LoopbackSessionAndRunRoutes.kt` 的 `POST /v1/sessions`、`POST /v1/sessions/{id}/branch` 与 `PATCH /v1/sessions/{id}` 捕获返回 HTTP 409（`SESSION_CAPACITY_EXCEEDED` / `session_capacity_exceeded`）；在 `SessionDiskStore.loadAll` 迁移 `sessions.json` 前先过滤 `pendingEvictionIds`、改用 `deleteFileStrictly` 严格删除 `sessions.json` 及其 `.tmp` 文件并仅在 `!legacyFile.exists()` 时执行 `reconcilePendingEvictions()`，同步补充 `AndroidSessionRetentionAndArchiveTest.kt` 与 `SessionDiskStoreTest.kt` 回归测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
