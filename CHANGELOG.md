@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `mergeHistoryWithLiveEvents`（`apps/web/src/state/agentHubHistory.ts`）将非唯一哨兵游标 `cursor === 0` 写入 `preservedCursors` 导致误剔除本地直连/迁移会话中所有 `cursor === 0` 实时事件、放行陈旧 HTTP 快照覆盖新回复的问题：仅将严格正游标（`cursor > 0`）写入 `preservedCursors`，对非正游标尾部事件按对象引用精确匹配（保留精确引用不误拒、同时保留其他未持久化 `cursor === 0` 实时内容供 `missingStreamContent` 校验），补充回归测试 `apps/web/test/preserved-cursors-zero-guard.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
