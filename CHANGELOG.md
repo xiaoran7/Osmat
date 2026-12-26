@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固 Android 端 `SecureConfigStore` 瞬态 Keystore 异常保护：为 `AgentHubConfigSupport` 暴露 `ALL_KEYS`、为 `MagpiePluginConfigSupport.SecretKeys` 增加 `allKeys()`，在 `saveAgentHubConfig` 与 `saveMagpiePluginConfig` 写前补齐 `secrets.requireReadable` 校验并扩展 `saveGatewayConfig` 校验覆盖 `handleOriginChange` 读取的 Magpie 键；加固 `getGatewayConfig` 旧默认值清理逻辑（仅在相关键无瞬态读取失败时删除旧残留，且仅对可恢复永久密钥失效异常透传单次恢复，避免瞬态 `ProviderException` 导致状态接口崩溃），补充独立 JVM 回归单测 `SecureConfigStoreTransientKeystoreGuardsTest.kt`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

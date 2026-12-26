@@ -265,18 +265,29 @@ class SecureConfigStore private constructor(
     }
 
     fun getGatewayConfig(): StandaloneGatewayConfig = synchronized(configLock) {
-        var rawUrl = getSecret(KEY_API_BASE_URL)?.trim().orEmpty()
-        val rawKey = getSecret(KEY_API_KEY).orEmpty()
-        var rawModel = getSecret(KEY_DEFAULT_MODEL)?.trim().orEmpty()
         if (getSecret(KEY_LEGACY_DEFAULT_CLEANED) != "true") {
-            val isLegacyResidue = rawKey.isBlank() && rawUrl == "http://127.0.0.1:3425" &&
-                (rawModel.isEmpty() || rawModel == "anthropic/claude-sonnet-4-5")
-            if (isLegacyResidue) {
-                removeSecret(KEY_API_BASE_URL); removeSecret(KEY_DEFAULT_MODEL)
-                rawUrl = ""; rawModel = ""
+            val readableForLegacyCleanup = runCatching {
+                secrets.requireReadable(KEY_LEGACY_DEFAULT_CLEANED, KEY_API_BASE_URL, KEY_API_KEY, KEY_DEFAULT_MODEL)
+            }.isSuccess
+            if (readableForLegacyCleanup) {
+                val legacyUrl = getSecret(KEY_API_BASE_URL)?.trim().orEmpty()
+                val legacyKey = getSecret(KEY_API_KEY).orEmpty()
+                val legacyModel = getSecret(KEY_DEFAULT_MODEL)?.trim().orEmpty()
+                val isLegacyResidue = legacyKey.isBlank() && legacyUrl == "http://127.0.0.1:3425" &&
+                    (legacyModel.isEmpty() || legacyModel == "anthropic/claude-sonnet-4-5")
+                if (isLegacyResidue) {
+                    removeSecret(KEY_API_BASE_URL); removeSecret(KEY_DEFAULT_MODEL)
+                }
             }
-            putSecret(KEY_LEGACY_DEFAULT_CLEANED, "true")
+            try {
+                putSecret(KEY_LEGACY_DEFAULT_CLEANED, "true")
+            } catch (error: Exception) {
+                if (AndroidMasterKeySupport.isRecoverableKeystoreException(error)) throw error
+            }
         }
+        val rawUrl = getSecret(KEY_API_BASE_URL)?.trim().orEmpty()
+        val rawKey = getSecret(KEY_API_KEY).orEmpty()
+        val rawModel = getSecret(KEY_DEFAULT_MODEL)?.trim().orEmpty()
         val hub = getAgentHubConfig()
         val unified = GatewayModelProfiles.normalizeUnifiedGatewayEndpoint(
             GatewayModelProfiles.decodeStoredProfiles(getSecret(KEY_MODEL_PROFILES)),
@@ -313,6 +324,7 @@ class SecureConfigStore private constructor(
         clearAuth: Boolean = false,
         clearCfSecret: Boolean = false,
     ): AgentHubGatewayConfig = synchronized(configLock) {
+        secrets.requireReadable(*AgentHubConfigSupport.ALL_KEYS)
         AgentHubConfigSupport.save(
             ::getSecret, ::putSecret, ::removeSecret,
             baseUrl, token, cookie, cfClientId, cfClientSecret, clearAuth, clearCfSecret,
@@ -351,6 +363,7 @@ class SecureConfigStore private constructor(
         pinnedAccount: String? = null,
         enabledMcpServers: List<String>? = null,
     ): MagpiePluginConfig = synchronized(configLock) {
+        secrets.requireReadable(*magpieKeys.allKeys())
         MagpiePluginConfigSupport.saveConfig(
             ::getSecret, ::putSecret, ::removeSecret, ::unmaskedSecret, magpieKeys,
             enabled, reusePrimaryEndpoint, baseUrl, apiKey, clearApiKey,
@@ -364,7 +377,10 @@ class SecureConfigStore private constructor(
         modelProfiles: List<ModelProfilePatch>? = null, activeModelProfileId: String? = null,
     ): StandaloneGatewayConfig = synchronized(configLock) {
         putSecret(KEY_LEGACY_DEFAULT_CLEANED, "true")
-        secrets.requireReadable(KEY_MODEL_PROFILES, KEY_ACTIVE_MODEL_PROFILE_ID, KEY_API_BASE_URL, KEY_API_KEY, KEY_DEFAULT_MODEL)
+        secrets.requireReadable(
+            KEY_MODEL_PROFILES, KEY_ACTIVE_MODEL_PROFILE_ID, KEY_API_BASE_URL, KEY_API_KEY, KEY_DEFAULT_MODEL,
+            KEY_MAGPIE_REUSE_PRIMARY, KEY_MAGPIE_BASE_URL, KEY_MAGPIE_API_KEY, KEY_MAGPIE_CF_ID, KEY_MAGPIE_CF_SECRET, KEY_MAGPIE_CREDENTIAL_ORIGIN,
+        )
         val current = getGatewayConfig()
         val prevPrimaryBase = current.apiBaseUrl
         fun handleOriginChange(nextBase: String): Boolean {
