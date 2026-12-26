@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复平台账号面板（`PlatformAccountPanel`）与设备面板（`PlatformDevicesPanel`）并发操作互相清除忙碌态、头像更新覆盖已切换工作区以及重发邮箱验证已验证状态未即时刷新的问题：在 `PlatformAccountPanel.tsx` 导出按键计数的 `useBusyKeys` 供双面板独立追踪各操作禁用态（`workspaceBusy` 改由 `hasBusyPrefix('ws:')` 派生）；将 `PlatformGatewayContextValue['setAccount']` 与 `PlatformGatewayShell.tsx` 扩展支持函数式更新器（`applyAccountScope` 保持在 React 状态更新器外），`handleAvatarFile` 与 `handleClearAvatar` 按 `startUserId` 仅合并最新 `prev.user`；`handleResendVerify` 在 `res.verified === true` 时等待 `refreshAccount().catch(() => null)` 立即同步已验证状态并保留提示，新增回归测试 `apps/web/test/platform-panels-concurrency-and-verify.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

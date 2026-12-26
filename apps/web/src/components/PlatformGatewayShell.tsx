@@ -679,7 +679,13 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
     () => ({
       enabled,
       account: account ?? null,
-      setAccount: (next: PlatformAccountView | null) => {
+      setAccount: (
+        next: PlatformAccountView | null | ((prev: PlatformAccountView | null) => PlatformAccountView | null),
+      ) => {
+        if (typeof next === 'function') {
+          setAccount((prev) => next(prev ?? null));
+          return;
+        }
         applyAccountScope(next);
         setAccount(next);
       },
