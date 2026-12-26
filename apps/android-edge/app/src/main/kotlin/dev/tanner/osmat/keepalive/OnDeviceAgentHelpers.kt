@@ -588,15 +588,16 @@ internal object OnDeviceAgentHelpers {
             else ctrl.dispatchTransportAction(action, args["seek_position_ms"].longOrNull()).let { it.contains("\"ok\":true") to it }
         }
         "memory_manage" -> {
+            val operation = (args["operation"].strOrNull() ?: "read").trim().lowercase(Locale.ROOT)
             val res = deps.configStore.manageMemory(
                 args["target"].strOrNull() ?: "memory",
-                args["operation"].strOrNull() ?: "read",
+                operation,
                 args["content"].strOrNull().orEmpty(),
                 args["old_text"].strOrNull().orEmpty(),
             )
             val query = args["query"].strOrNull()?.trim().orEmpty()
             val data = res.toMutableMap()
-            if (args["operation"].strOrNull() != "read") data.remove("content")
+            if (operation != "read") data.remove("content")
             else if (query.isNotEmpty()) {
                 val hits = res["content"].strOrNull().orEmpty().lines().filter { it.contains(query, ignoreCase = true) }
                 data["content"] = JsonPrimitive(hits.joinToString("\n"))
