@@ -143,6 +143,10 @@ export function resolveUsageTotalTokens(
 ): number {
   const explicit = asOptNum(raw.total_tokens ?? raw.totalTokens ?? raw.tokens);
   if (explicit !== undefined) return explicit;
+  if (raw.separate_cache !== true && raw.separateCache !== true &&
+      (raw.separate_cache === false || raw.separateCache === false)) {
+    return Math.max(input, cacheRead, cacheWrite) + output;
+  }
   if (raw.separate_cache === true || raw.separateCache === true || cacheWrite > 0 || cacheRead > input) {
     return input + output + cacheRead + cacheWrite;
   }
