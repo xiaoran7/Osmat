@@ -735,21 +735,7 @@ export class MagpieCloudClient {
         }
       : null;
     const slimAccounts = (accounts ?? []).map(({ raw: _raw, ...acc }) => acc);
-    const rawTraces = traceRes?.entries ?? [];
-    const effectiveTraces: MagpieTraceEntry[] =
-      rawTraces.length > 0
-        ? rawTraces
-        : recentItems.slice(0, 25).map((r) => ({
-            id: r.id,
-            timestamp: r.timestamp,
-            model: r.model,
-            provider: r.provider,
-            account: r.account,
-            status: r.status,
-            latencyMs: r.latencyMs,
-            ttftMs: r.ttftMs,
-            error: r.error,
-          }));
+    const effectiveTraces: MagpieTraceEntry[] = traceRes?.entries ?? [];
     return {
       ok: anyReachable,
       configured: true,
