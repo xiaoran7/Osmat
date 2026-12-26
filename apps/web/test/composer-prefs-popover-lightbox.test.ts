@@ -523,7 +523,17 @@ describe('3. ComposerWorkspaceMenu dialog semantics, search focus, and Escape st
       const newProjectBtn = findElements(tree, (el) => el.type === 'button' && extractText(el).includes('New Project'))[0]!;
       (newProjectBtn.props.onClick as () => void)();
       ({ tree, root } = render());
-      expect(extractText(tree)).toContain('Browse…');
+      const browserEl = findElements(tree, (el) => typeof el.type === 'function' && (el.type as { name?: string }).name === 'ComposerWorkspaceBrowser')[0];
+      expect(browserEl).toBeDefined();
+      const browserHarness = createHookHarness();
+      try {
+        const browserTree = renderWithHarness(browserHarness, () =>
+          (browserEl!.type as (p: Record<string, unknown>) => ReactElement)(browserEl!.props),
+        );
+        expect(extractText(browserTree)).toContain('Browse…');
+      } finally {
+        unmountHarness(browserHarness);
+      }
 
       // First Escape steps back to 'workspaces' without closing
       container!.dispatch('keydown', { key: 'Escape', target: getActive(), preventDefault: vi.fn() });

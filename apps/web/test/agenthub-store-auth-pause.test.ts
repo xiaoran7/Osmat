@@ -216,57 +216,8 @@ vi.mock('../src/lib/agenthubRemoteClient', async (importOriginal) => {
   };
 });
 
+import { setupBrowserGlobals } from './helpers/agentHubAuthBrowser';
 import { useAgentHubStore } from '../src/state/useAgentHubStore';
-
-function createMockWindow() {
-  const listeners = new Map<string, Set<EventListener>>();
-  return {
-    location: {
-      href: 'https://osmat.example.test/',
-      hostname: 'osmat.example.test',
-      protocol: 'https:',
-      origin: 'https://osmat.example.test',
-      port: '',
-      pathname: '/',
-    },
-    setInterval: globalThis.setInterval.bind(globalThis),
-    clearInterval: globalThis.clearInterval.bind(globalThis),
-    setTimeout: globalThis.setTimeout.bind(globalThis),
-    clearTimeout: globalThis.clearTimeout.bind(globalThis),
-    addEventListener(type: string, fn: EventListener) {
-      let set = listeners.get(type);
-      if (!set) {
-        set = new Set();
-        listeners.set(type, set);
-      }
-      set.add(fn);
-    },
-    removeEventListener(type: string, fn: EventListener) {
-      listeners.get(type)?.delete(fn);
-    },
-    dispatchEvent(event: Event) {
-      const set = listeners.get(event.type);
-      if (!set) return true;
-      for (const fn of [...set]) fn(event);
-      return true;
-    },
-    listenerCount(type: string): number {
-      return listeners.get(type)?.size ?? 0;
-    },
-  };
-}
-
-function setupBrowserGlobals() {
-  const mockWin = createMockWindow();
-  vi.stubGlobal('window', mockWin);
-  vi.stubGlobal('document', {
-    hidden: false,
-    addEventListener: () => {},
-    removeEventListener: () => {},
-  });
-  vi.stubGlobal('navigator', { onLine: true });
-  return mockWin;
-}
 
 describe('useAgentHubStore auth-expired polling pause', () => {
   afterEach(() => {
@@ -724,5 +675,118 @@ describe('useAgentHubStore auth-expired polling pause', () => {
     expect(streamSpy.revive).toHaveBeenCalledTimes(1);
 
     mounted.unmount();
+  });
+
+  it('blocks background cloud history polling and retries over 300s during 401/403 pause and offline/online flips, reports auth_required with readable cached sessions, and recovers cleanly on osmat:hub-token-ready', async () => {
+    vi.useFakeTimers();
+    const mockWin = setupBrowserGlobals();
+    const navState = { onLine: true };
+    vi.stubGlobal('navigator', navState);
+
+    for (const authStatus of [401, 403] as const) {
+      let mode: 'ok' | 'auth_fail' | 'rate_limit' = 'ok';
+      let snapshotFetches = 0;
+      let cloudHistoryFetches = 0;
+
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), 'https://osmat.example.test');
+        if (url.pathname === '/v3/remote/sessions') {
+          snapshotFetches += 1;
+          if (mode === 'auth_fail') return Response.json({ error: authStatus === 401 ? 'unauthorized' : 'forbidden' }, { status: authStatus });
+          if (mode === 'rate_limit') return Response.json({ error: 'rate_limited' }, { status: 429, headers: { 'Retry-After': '60' } });
+          return Response.json({
+            ok: true, cursor: 20,
+            runners: [{ id: 'cloud-1', online: true, host_generation: 'g1', device_name: 'CloudPC', has_full_discovery: true, models: [] }],
+            sessions: [{ runner_id: 'cloud-1', hub_session_id: 'hub-run', provider_session_id: 'prov-1', online: true, control_connected: false, execution_state: 'running' }],
+          });
+        }
+        if (url.pathname === '/v3/remote/sessions/cloud-1/hub-run') {
+          cloudHistoryFetches += 1;
+          if (mode === 'auth_fail') return Response.json({ error: 'unauthorized' }, { status: authStatus });
+          return Response.json({
+            ok: true, cursor: 20,
+            binding: { runner_id: 'cloud-1', hub_session_id: 'hub-run', provider_session_id: 'prov-1', execution_state: 'running', control_connected: false },
+            commands: [{ command: { client_cmd_id: 'cmd-1', status: 'pending', command: { action: 'send_prompt', text: 'hi' } }, receipt: null }],
+          });
+        }
+        if (url.pathname === '/v3/remote/events') {
+          cloudHistoryFetches += 1;
+          if (mode === 'auth_fail') return Response.json({ error: 'unauthorized' }, { status: authStatus });
+          return Response.json({
+            ok: true, cursor: 20, has_more: false,
+            events: [{ cursor: 20, runner_id: 'cloud-1', payload: { event: { kind: 'item/agentMessage/delta', hub_session_id: 'hub-run', raw: { params: { delta: 'cached reply' } } } } }],
+          });
+        }
+        return Response.json({ ok: true });
+      }));
+
+      const mounted = reactHarness.mount(() => useAgentHubStore({
+        agentHubBaseUrl: `https://hub-hist-${authStatus}.example.test`,
+        hasAgentHubAuth: true,
+        agentHubAuthFingerprint: `fp-hist-${authStatus}`,
+        initialTarget: { runnerId: 'cloud-1', hubSessionId: 'hub-run' },
+        onToast: () => {},
+      }));
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mounted.get().sessions.map((s) => s.hubSessionId)).toEqual(['hub-run']);
+      expect(cloudHistoryFetches).toBeGreaterThan(0);
+
+      // Enter 401/403 auth pause while cached running session remains active
+      mode = 'auth_fail';
+      await mounted.get().refreshSnapshot({ silent: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mounted.get().gatewayPhase).toBe('auth_required');
+      expect(mounted.get().sessions.map((s) => s.hubSessionId)).toEqual(['hub-run']);
+      const snapshotsAtPause = snapshotFetches;
+      const historyAtPause = cloudHistoryFetches;
+
+      // 300s of 3.5s active-session polling + pending-hist retries -> 0 cloud history or snapshot requests
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(snapshotFetches).toBe(snapshotsAtPause);
+      expect(cloudHistoryFetches).toBe(historyAtPause);
+
+      // Offline -> online transition while auth-paused: offline_cached takes precedence, 0 cloud requests on either edge
+      navState.onLine = false;
+      mockWin.dispatchEvent(new Event('offline'));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(mounted.get().gatewayPhase).toBe('offline_cached');
+      expect(snapshotFetches).toBe(snapshotsAtPause);
+      expect(cloudHistoryFetches).toBe(historyAtPause);
+
+      navState.onLine = true;
+      mockWin.dispatchEvent(new Event('online'));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(mounted.get().gatewayPhase).toBe('auth_required');
+      expect(snapshotFetches).toBe(snapshotsAtPause);
+      expect(cloudHistoryFetches).toBe(historyAtPause);
+
+      // Double osmat:hub-token-ready resumes cleanly once (1 snapshot + 1 background history refresh)
+      mode = 'ok';
+      mockWin.dispatchEvent(new Event('osmat:hub-token-ready'));
+      mockWin.dispatchEvent(new Event('osmat:hub-token-ready'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshotFetches).toBe(snapshotsAtPause + 1);
+      expect(cloudHistoryFetches).toBeGreaterThan(historyAtPause);
+      expect(mounted.get().error).toBe('');
+      expect(mounted.get().gatewayPhase).not.toBe('auth_required');
+
+      // During 429 cooldown, offline -> online transition also triggers 0 cloud requests
+      mode = 'rate_limit';
+      await mounted.get().refreshSnapshot({ silent: true });
+      await vi.advanceTimersByTimeAsync(0);
+      const snapshotsAt429 = snapshotFetches;
+      const historyAt429 = cloudHistoryFetches;
+      navState.onLine = false;
+      mockWin.dispatchEvent(new Event('offline'));
+      await vi.advanceTimersByTimeAsync(50);
+      navState.onLine = true;
+      mockWin.dispatchEvent(new Event('online'));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(snapshotFetches).toBe(snapshotsAt429);
+      expect(cloudHistoryFetches).toBe(historyAt429);
+
+      mounted.unmount();
+    }
   });
 });

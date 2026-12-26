@@ -476,6 +476,25 @@
   border: 1px solid var(--remote-line); background: var(--remote-bg); color: var(--remote-ink);
   font-family: var(--font-mono); font-size: 11.5px;
 }
+.composer-ws-head-title { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.composer-ws-loading-inline {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 11.5px; font-weight: 400; color: var(--remote-secondary);
+}
+.composer-ws-dirs { min-height: 120px; transition: opacity 0.14s ease; }
+.composer-ws-dirs.is-loading { opacity: 0.65; }
+.composer-ws-loading {
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 112px; padding: 12px 8px;
+  font-size: 12px; font-weight: 400; color: var(--remote-secondary);
+}
+.composer-ws-browse-error {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 9px; margin-bottom: 4px; border-radius: 9px;
+  border: 1px solid var(--remote-line); background: var(--remote-bg);
+  color: var(--remote-ink); font-size: 12px; font-weight: 400; line-height: 1.4;
+}
+.composer-ws-browse-error-text { flex: 1 1 auto; min-width: 0; word-break: break-word; }
 
 /* Header Plugin Icon Buttons & Statusline Pill */
 .mp-header-pill {

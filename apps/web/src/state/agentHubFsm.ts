@@ -58,6 +58,7 @@ export {
 export type AgentHubGatewayPhase =
   | 'unconfigured'
   | 'offline_cached'
+  | 'auth_required'
   | 'connecting'
   | 'live'
   | 'reconnecting'
@@ -163,9 +164,11 @@ export function deriveGatewayPhase(params: {
   error: string;
   streamState: 'connected' | 'disconnected';
   hasCachedData: boolean;
+  authPaused?: boolean;
 }): AgentHubGatewayPhase {
   if (!params.configured) return 'unconfigured';
   if (!params.browserOnline) return params.hasCachedData ? 'offline_cached' : 'error';
+  if (params.authPaused) return 'auth_required';
   if (params.error) return params.hasCachedData ? 'reconnecting' : 'error';
   if (params.streamState === 'connected') return 'live';
   if (params.loading) return 'connecting';
