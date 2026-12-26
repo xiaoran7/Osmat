@@ -3,7 +3,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProductSqliteEngine, tryLoadNodeSqlite } from '../src/product-sqlite.js';
-import { buildFtsMatchQuery, buildSessionSearchPlan, rowToLikeSearchHit } from '../src/product-sqlite-schema.js';
+import {
+  buildFtsMatchQuery,
+  buildSessionSearchPlan,
+  rowToLikeSearchHit,
+} from '../src/product-sqlite-schema.js';
+import {
+  buildSearchSessionsFtsLikeSql,
+  buildSearchSessionsLikeSql,
+} from '../src/product-sqlite-search.js';
 
 type InternalSqlite = {
   db: { prepare: (sql: string) => { all: (...args: unknown[]) => Array<Record<string, unknown>>; get: (...args: unknown[]) => Record<string, unknown> | undefined } };
@@ -237,25 +245,20 @@ describe('ProductSqliteEngine FTS5 pagination & one-time index repair migrations
     expect(engine.searchSessions('数据库', 2, 2).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed', 'sess_exact_older']);
     expect(engine.searchSessions('数据库', 2, 4)).toEqual([]);
 
-    // Multi-term space-separated CJK & punctuation separator ("数据库 - 迁移")
+    // Multi-term space-separated CJK stays on pure FTS; punctuation-bearing queries verify literal punctuation via FTS pre-filter + LIKE
     expect(engine.searchSessions('数据库 迁移', 10).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed', 'sess_exact_older']);
-    expect(engine.searchSessions('数据库 - 迁移', 10).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed', 'sess_exact_older']);
+    expect(engine.searchSessions('数据库 - 迁移', 10)).toEqual([]);
 
     // Mixed CJK+ASCII matches both adjacent and space-separated variants
     expect(engine.searchSessions('SQLite数据库', 10).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed', 'sess_exact_older']);
 
-    // File paths hit FTS5 directly without LIKE fallback
+    // File paths verify exact punctuation via FTS5 pre-filter + LIKE without full LIKE fallback
     expect(engine.searchSessions('product-sqlite.ts', 10).map((h) => h.sessionId)).toEqual(['sess_exact_older']);
     expect(engine.searchSessions('/v1/sessions', 10).map((h) => h.sessionId)).toEqual(['sess_exact_older']);
 
-    // Embedded double quotes do not raise FTS5 syntax errors or fall back to LIKE
+    // Embedded double quotes verify exact punctuation via FTS5 pre-filter + LIKE without FTS5 syntax errors or full LIKE fallback
     expect(engine.searchSessions('foo"bar', 10).map((h) => h.sessionId)).toEqual(['sess_exact_spaced_mixed']);
-    expect(engine.searchSessions('"数据库"', 10).map((h) => h.sessionId)).toEqual([
-      'sess_exact_pinned',
-      'sess_exact_newest',
-      'sess_exact_spaced_mixed',
-      'sess_exact_older',
-    ]);
+    expect(engine.searchSessions('"数据库"', 10)).toEqual([]);
     expect(likeSpy).not.toHaveBeenCalled();
 
     // Pure emoji and unanchored symbol queries (e.g. 100%) route through LIKE fallback;
@@ -497,6 +500,174 @@ describe('ProductSqliteEngine FTS5 pagination & one-time index repair migrations
     expect(ftsLikeSpy).not.toHaveBeenCalled();
     expect(likeSpy).toHaveBeenCalledTimes(1);
     internal.ftsMode = prevMode;
+
+    ftsLikeSpy.mockRestore();
+    likeSpy.mockRestore();
+  });
+
+  it('routes punctuation through LIKE verification, ranks newest FTS entries over title/older hits, and folds Unicode case across Chinese, emoji, and long tool outputs', async () => {
+    // Search plan classification for punctuation & Unicode queries
+    expect(buildSessionSearchPlan('C++', true)).toEqual({
+      mode: 'like',
+      ftsQuery: '',
+      likePattern: '%c++%',
+    });
+    expect(buildSessionSearchPlan('!=', true)).toEqual({
+      mode: 'like',
+      ftsQuery: '',
+      likePattern: '%!=%',
+    });
+    expect(buildSessionSearchPlan('node:sqlite', true)).toEqual({
+      mode: 'fts-like',
+      ftsQuery: '"sqlite"*',
+      likePattern: '%node:sqlite%',
+    });
+    expect(buildSessionSearchPlan('CAFÉ_MENU', true)).toEqual({
+      mode: 'fts-like',
+      ftsQuery: '"menu"*',
+      likePattern: '%café\\_menu%',
+    });
+    expect(buildSessionSearchPlan('CAFÉ', true)).toEqual({
+      mode: 'fts',
+      ftsQuery: '"CAFÉ"',
+      likePattern: '%café%',
+    });
+
+    // Safe SQL fallback helper when db.function is unavailable
+    expect(buildSearchSessionsFtsLikeSql('lower')).toContain('lower(s.title)');
+    expect(buildSearchSessionsLikeSql('lower')).toContain('lower(s.title)');
+    expect(buildSearchSessionsFtsLikeSql('unicode_lower')).toContain('unicode_lower(s.title)');
+
+    if (!tryLoadNodeSqlite()) return;
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-sqlite-punct-rank-unicode-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const engine = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    cleanups.push(async () => { engine.close(); });
+
+    const longToolPrefix = 'log-line '.repeat(500);
+    const longToolSuffix = ' trailing-metrics'.repeat(300);
+
+    engine.scheduleCreateSession(makeSqliteSession(
+      'sess_cpp',
+      'Compiler Notes',
+      '2026-12-21T00:01:00Z',
+      [{ id: 'e_cpp_1', content: 'Migrating C++ parser and guarding x != y edge cases' }],
+    ));
+    engine.scheduleCreateSession(makeSqliteSession(
+      'sess_opt_c',
+      'Architecture Tradeoff',
+      '2026-12-21T00:02:00Z',
+      [{ id: 'e_opt_c_1', content: 'Comparing Option C vs Option B without plus signs or node sqlite space' }],
+    ));
+    engine.scheduleCreateSession(makeSqliteSession(
+      'sess_pg_multi',
+      'PostgreSQL Migration Plan',
+      '2026-12-21T00:03:00Z',
+      [
+        { id: 'm1', content: 'Older PostgreSQL draft entry' },
+        { id: 'm2', content: 'Newest PostgreSQL vacuum tuning completed' },
+      ],
+    ));
+    engine.scheduleCreateSession(makeSqliteSession(
+      'sess_pg_title_only',
+      'PostgreSQL Title Only',
+      '2026-12-21T00:02:30Z',
+      [{ id: 'm_other', content: 'Follow-up checklist without keyword' }],
+    ));
+    engine.scheduleCreateSession(makeSqliteSession(
+      'sess_unicode_cafe',
+      'Bistro CAFÉ_MENU Spec',
+      '2026-12-21T00:04:00Z',
+      [
+        { id: 'u1', content: 'Reviewed CAFÉ_MENU and node:sqlite driver integration' },
+      ],
+    ));
+    engine.scheduleCreateSession(makeSqliteSession(
+      'sess_long_cjk_emoji',
+      '长输出检索测试',
+      '2026-12-21T00:05:00Z',
+      [
+        {
+          id: 't_long',
+          content: `${longToolPrefix}中文工具输出命中 🚀 café-menu 完成${longToolSuffix}`,
+        },
+      ],
+    ));
+    engine.flushSync();
+
+    const internal = engine as unknown as InternalSqlite;
+    const likeSpy = vi.spyOn(internal.stSearchLike, 'all');
+    const ftsLikeSpy = vi.spyOn(internal.stSearchFtsLike, 'all');
+
+    // 1. Punctuation queries: C++ excludes Option C vs Option B; != matches literal; node:sqlite uses fts-like
+    expect(engine.searchSessions('C++', 10).map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['sess_cpp', 'e_cpp_1'],
+    ]);
+    expect(engine.searchSessions('!=', 10).map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['sess_cpp', 'e_cpp_1'],
+    ]);
+    expect(likeSpy).toHaveBeenCalledTimes(2);
+    expect(ftsLikeSpy).not.toHaveBeenCalled();
+
+    likeSpy.mockClear();
+    ftsLikeSpy.mockClear();
+    expect(engine.searchSessions('node:sqlite', 10).map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['sess_unicode_cafe', 'u1'],
+    ]);
+    expect(ftsLikeSpy).toHaveBeenCalledTimes(1);
+    expect(likeSpy).not.toHaveBeenCalled();
+
+    // 2. FTS newest-entry ranking over __title__ and older entries, plus title-only fallback
+    likeSpy.mockClear();
+    ftsLikeSpy.mockClear();
+    const pgHits = engine.searchSessions('PostgreSQL', 10);
+    expect(pgHits.map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['sess_pg_multi', 'm2'],
+      ['sess_pg_title_only', undefined],
+    ]);
+    expect(pgHits[0]?.snippet).toContain('Newest PostgreSQL vacuum tuning completed');
+    expect(pgHits[1]?.snippet).toBe('PostgreSQL Title Only');
+    expect(likeSpy).not.toHaveBeenCalled();
+    expect(ftsLikeSpy).not.toHaveBeenCalled();
+
+    // 3. Unicode case folding in fts-like, fts, and like modes + NULL/non-string UDF safety
+    const udfCheck = internal.db
+      .prepare("SELECT unicode_lower('CAFÉ_MENU') AS folded, unicode_lower(NULL) AS nil_val, unicode_lower(42) AS num_val")
+      .get();
+    expect(udfCheck).toEqual({ folded: 'café_menu', nil_val: '', num_val: '' });
+
+    expect(engine.searchSessions('CAFÉ_MENU', 10).map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['sess_unicode_cafe', 'u1'],
+    ]);
+    expect(engine.searchSessions('café_menu', 10).map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['sess_unicode_cafe', 'u1'],
+    ]);
+    expect(engine.searchSessions('CAFÉ', 10).map((h) => h.sessionId)).toEqual([
+      'sess_long_cjk_emoji',
+      'sess_unicode_cafe',
+    ]);
+
+    const prevMode = internal.ftsMode;
+    internal.ftsMode = 'none';
+    expect(engine.searchSessions('CAFÉ_MENU', 10).map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['sess_unicode_cafe', 'u1'],
+    ]);
+    internal.ftsMode = prevMode;
+
+    // 4. Chinese text, emoji, and long tool outputs
+    const cjkLongHits = engine.searchSessions('中文工具输出命中', 10);
+    expect(cjkLongHits.map((h) => [h.sessionId, h.entryId])).toEqual([['sess_long_cjk_emoji', 't_long']]);
+    expect(cjkLongHits[0]?.snippet).toContain('中文工具输出命中');
+    expect(cjkLongHits[0]!.snippet.length).toBeLessThanOrEqual(180);
+
+    const emojiLongHits = engine.searchSessions('🚀', 10);
+    expect(emojiLongHits.map((h) => [h.sessionId, h.entryId])).toEqual([['sess_long_cjk_emoji', 't_long']]);
+    expect(emojiLongHits[0]?.snippet).toContain('🚀');
+
+    const unicodeHyphenHits = engine.searchSessions('CAFÉ-MENU', 10);
+    expect(unicodeHyphenHits.map((h) => [h.sessionId, h.entryId])).toEqual([['sess_long_cjk_emoji', 't_long']]);
+    expect(unicodeHyphenHits[0]?.snippet).toContain('café-menu');
 
     ftsLikeSpy.mockRestore();
     likeSpy.mockRestore();
