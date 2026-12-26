@@ -14,6 +14,7 @@ import type {
   PermissionPolicy, PersistentChatSession, ProductHostCapabilities, RunStreamSseEvent, SessionTreeEntry,
   SkillCategory, SkillDocument, TodoChecklistItem, TodoChecklistStatus, WireImageAttachment, WireTokenUsage,
 } from '@osmat/protocol';
+import { hasTodoWriteEntries, resolveBranchTodos } from '@osmat/protocol';
 import type { ConnectionRuntimeMode, MainPageId, ProductEffortLevel, ProductSettingsState } from '../types/product';
 import { getSessionActiveBranchEntries } from './productSessionTree';
 import { resolveUnifiedWebEndpointAndProfiles, sanitizeProfilesForStorage } from './modelProviderProfiles';
@@ -753,12 +754,14 @@ export async function truncateProductSessionEntries(
     const idx = sessions.findIndex((s) => s.sessionId === sessionId);
     if (idx === -1) return null;
     const cur = sessions[idx]!;
+    const hadTodoWrites = hasTodoWriteEntries(cur.entries);
     const pruned = truncateSessionTreeEntries(cur.entries, opts);
     if (!pruned) return null;
     const updated: PersistentChatSession & { entryCount: number } = {
       ...cur,
       entries: pruned.entries,
       entryCount: pruned.entries.length,
+      todos: hadTodoWrites ? resolveBranchTodos(pruned.entries, pruned.activeLeafId, []) : cur.todos,
       updatedAt: new Date().toISOString(),
     };
     if (pruned.activeLeafId !== undefined) updated.activeLeafId = pruned.activeLeafId;
