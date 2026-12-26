@@ -194,6 +194,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     : (isEn
       ? 'Wait for the current turn to finish before retrying so queued order is preserved.'
       : '请等待当前轮次结束后再重试，以保持队列发送顺序');
+  const editingQueuedRef = useRef(false);
   const retryingQueuedRef = useRef(false);
   const lastItem = agentHub.activeItems.at(-1);
   const starting = agentHub.startingTurn || (!cmdBusy && session.executionState !== 'releasing_control' &&
@@ -345,13 +346,18 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     if (bufferedPayload && canSteer && session.currentTurnId) void agentHub.queue.steer(bufferedPayload.id, session.currentTurnId);
   }, [agentHub.queue, bufferedPayload, canSteer, session.currentTurnId]);
   const handleEditQueued = useCallback(async () => {
-    if (!bufferedPayload) return;
+    if (!bufferedPayload || editingQueuedRef.current) return;
     const target = bufferedPayload;
     const capturedScopeKey = sessionScopeKey;
     const capturedTarget = { runnerId: session.runnerId, hubSessionId: session.hubSessionId };
     const capturedDraftScope = draftScope;
-    if (!await agentHub.queue.remove(target.id)) return;
-    appendQueuedToDraft(target.command.text, target.command.attachments, capturedScopeKey, capturedTarget, capturedDraftScope);
+    editingQueuedRef.current = true;
+    try {
+      if (!await agentHub.queue.remove(target.id)) return;
+      appendQueuedToDraft(target.command.text, target.command.attachments, capturedScopeKey, capturedTarget, capturedDraftScope);
+    } finally {
+      editingQueuedRef.current = false;
+    }
   }, [agentHub.queue, appendQueuedToDraft, bufferedPayload, draftScope, session.hubSessionId, session.runnerId, sessionScopeKey]);
   const handleRetryQueued = useCallback(async () => {
     if (!bufferedPayload || bufferedPayload.state !== 'failed' || retryingQueuedRef.current) return;

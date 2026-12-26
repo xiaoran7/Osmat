@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固远端消息队列与输入框编辑/重试防重入机制（`apps/web/src/state/useRemotePromptQueue.ts`、`apps/web/src/components/AgentHubComposerDock.tsx`、`apps/web/src/state/useAgentHubStore.ts`、`apps/web/src/App.tsx`）：`enqueueRemoteQueueDraft` 按作用域与序列化载荷合并并发相同的在途入队请求以消除快速连点重复写入；`handleEditQueued` 补齐与 `retryingQueuedRef` 对齐的同步重入引用守卫 `editingQueuedRef`；`useRemotePromptQueue` 将 `mutating` 状态由字符串键升级为 `RemoteQueueScope | null`，修复 A→B→A 切会话后旧写入误清当前繁忙态的问题；`executeRemoteQueueRequest` 在不确定 `remove` 恢复路径核验 `detail.commands` 是否已存在已受理回执（存在已派发回执或拉取详情失败均失败闭合返回 `false`，避免已发出消息被回填至草稿框），在 `queue_full` 错误时自动触发 `{ action: 'list' }` 刷新同步陈旧标签页快照，并透传可选 `isEn` 至 `formatRemoteQueueError` 以正确展示英文提示；补充 `apps/web/test/remote-prompt-queue-hardening.test.ts` 回归测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
