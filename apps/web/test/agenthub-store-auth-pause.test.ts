@@ -216,58 +216,8 @@ vi.mock('../src/lib/agenthubRemoteClient', async (importOriginal) => {
   };
 });
 
-import { resolveBackgroundHistoryGate } from '../src/state/agentHubHistory';
+import { setupBrowserGlobals } from './helpers/agentHubAuthBrowser';
 import { useAgentHubStore } from '../src/state/useAgentHubStore';
-
-function createMockWindow() {
-  const listeners = new Map<string, Set<EventListener>>();
-  return {
-    location: {
-      href: 'https://osmat.example.test/',
-      hostname: 'osmat.example.test',
-      protocol: 'https:',
-      origin: 'https://osmat.example.test',
-      port: '',
-      pathname: '/',
-    },
-    setInterval: globalThis.setInterval.bind(globalThis),
-    clearInterval: globalThis.clearInterval.bind(globalThis),
-    setTimeout: globalThis.setTimeout.bind(globalThis),
-    clearTimeout: globalThis.clearTimeout.bind(globalThis),
-    addEventListener(type: string, fn: EventListener) {
-      let set = listeners.get(type);
-      if (!set) {
-        set = new Set();
-        listeners.set(type, set);
-      }
-      set.add(fn);
-    },
-    removeEventListener(type: string, fn: EventListener) {
-      listeners.get(type)?.delete(fn);
-    },
-    dispatchEvent(event: Event) {
-      const set = listeners.get(event.type);
-      if (!set) return true;
-      for (const fn of [...set]) fn(event);
-      return true;
-    },
-    listenerCount(type: string): number {
-      return listeners.get(type)?.size ?? 0;
-    },
-  };
-}
-
-function setupBrowserGlobals() {
-  const mockWin = createMockWindow();
-  vi.stubGlobal('window', mockWin);
-  vi.stubGlobal('document', {
-    hidden: false,
-    addEventListener: () => {},
-    removeEventListener: () => {},
-  });
-  vi.stubGlobal('navigator', { onLine: true });
-  return mockWin;
-}
 
 describe('useAgentHubStore auth-expired polling pause', () => {
   afterEach(() => {
@@ -838,25 +788,5 @@ describe('useAgentHubStore auth-expired polling pause', () => {
 
       mounted.unmount();
     }
-  });
-
-  it('resolveBackgroundHistoryGate blocks cloud background polls while preserving pure-local and manual forceFull reads', () => {
-    const runners = [{ id: 'local-1', localDirect: true }, { id: 'cloud-1', localDirect: false }];
-    const sessions = [
-      { runnerId: 'local-1', hubSessionId: 's-local', providerSessionId: 'prov-local' },
-      { runnerId: 'cloud-1', hubSessionId: 's-cloud', providerSessionId: 'prov-cloud' },
-    ];
-    expect(resolveBackgroundHistoryGate({
-      background: true, forceFull: false, authPaused: true, rateLimited: false,
-      target: { runnerId: 'cloud-1', hubSessionId: 's-cloud' }, runners, sessions,
-    })).toEqual({ blocked: true, localOnly: false });
-    expect(resolveBackgroundHistoryGate({
-      background: true, forceFull: false, authPaused: true, rateLimited: false,
-      target: { runnerId: 'local-1', hubSessionId: 's-local' }, runners, sessions,
-    })).toEqual({ blocked: false, localOnly: true });
-    expect(resolveBackgroundHistoryGate({
-      background: true, forceFull: true, authPaused: true, rateLimited: true,
-      target: { runnerId: 'cloud-1', hubSessionId: 's-cloud' }, runners, sessions,
-    })).toEqual({ blocked: false, localOnly: false });
   });
 });

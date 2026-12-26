@@ -135,7 +135,7 @@ import {
   preserveFinishedCodexTurn,
 } from '../src/lib/agenthubSessionTree';
 import { stabilizeSessions } from '../src/state/agentHubDiff';
-import { hasLoadedHistory, resolveFailedHistoryRetry } from '../src/state/agentHubHistory';
+import { hasLoadedHistory, resolveBackgroundHistoryGate, resolveFailedHistoryRetry } from '../src/state/agentHubHistory';
 import {
   clearCachedRemoteSessionEvents,
   setCachedRemoteSessionEvents,
@@ -357,6 +357,26 @@ describe('currentTurnId normalization and terminal execution state guards', () =
 });
 
 describe('resolveFailedHistoryRetry and useAgentHubStore lifecycle guards', () => {
+  it('resolveBackgroundHistoryGate blocks cloud background polls while preserving pure-local and manual forceFull reads', () => {
+    const runners = [{ id: 'local-1', localDirect: true }, { id: 'cloud-1', localDirect: false }];
+    const sessions = [
+      { runnerId: 'local-1', hubSessionId: 's-local', providerSessionId: 'prov-local' },
+      { runnerId: 'cloud-1', hubSessionId: 's-cloud', providerSessionId: 'prov-cloud' },
+    ];
+    expect(resolveBackgroundHistoryGate({
+      background: true, forceFull: false, authPaused: true, rateLimited: false,
+      target: { runnerId: 'cloud-1', hubSessionId: 's-cloud' }, runners, sessions,
+    })).toEqual({ blocked: true, localOnly: false });
+    expect(resolveBackgroundHistoryGate({
+      background: true, forceFull: false, authPaused: true, rateLimited: false,
+      target: { runnerId: 'local-1', hubSessionId: 's-local' }, runners, sessions,
+    })).toEqual({ blocked: false, localOnly: true });
+    expect(resolveBackgroundHistoryGate({
+      background: true, forceFull: true, authPaused: true, rateLimited: true,
+      target: { runnerId: 'cloud-1', hubSessionId: 's-cloud' }, runners, sessions,
+    })).toEqual({ blocked: false, localOnly: false });
+  });
+
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-24T12:00:00Z'));
