@@ -532,6 +532,16 @@ describe('ProductSqliteEngine FTS5 pagination & one-time index repair migrations
       ftsQuery: '"CAFÉ"',
       likePattern: '%café%',
     });
+    expect(buildSessionSearchPlan('cafe\u0301', true)).toEqual({
+      mode: 'fts',
+      ftsQuery: '"cafe\u0301"',
+      likePattern: '%cafe\u0301%',
+    });
+    expect(buildSessionSearchPlan('\u0301', true)).toEqual({
+      mode: 'like',
+      ftsQuery: '',
+      likePattern: '%\u0301%',
+    });
 
     // Safe SQL fallback helper when db.function is unavailable
     expect(buildSearchSessionsFtsLikeSql('lower')).toContain('lower(s.title)');
@@ -581,6 +591,14 @@ describe('ProductSqliteEngine FTS5 pagination & one-time index repair migrations
       '2026-12-21T00:04:00Z',
       [
         { id: 'u1', content: 'Reviewed CAFÉ_MENU and node:sqlite driver integration' },
+      ],
+    ));
+    engine.scheduleCreateSession(makeSqliteSession(
+      'sess_nfd_resume',
+      'Decomposed NFD Note',
+      '2026-12-21T00:04:30Z',
+      [
+        { id: 'nfd1', content: 'Updated re\u0301sume\u0301 draft for review' },
       ],
     ));
     engine.scheduleCreateSession(makeSqliteSession(
@@ -647,6 +665,26 @@ describe('ProductSqliteEngine FTS5 pagination & one-time index repair migrations
       'sess_long_cjk_emoji',
       'sess_unicode_cafe',
     ]);
+
+    // NFC/NFD combining-mark equivalence stays on pure FTS5 without falling back to LIKE
+    likeSpy.mockClear();
+    ftsLikeSpy.mockClear();
+    expect(engine.searchSessions('cafe\u0301', 10).map((h) => h.sessionId)).toEqual([
+      'sess_long_cjk_emoji',
+      'sess_unicode_cafe',
+    ]);
+    expect(engine.searchSessions('CAFE\u0301', 10).map((h) => h.sessionId)).toEqual([
+      'sess_long_cjk_emoji',
+      'sess_unicode_cafe',
+    ]);
+    expect(engine.searchSessions('résumé', 10).map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['sess_nfd_resume', 'nfd1'],
+    ]);
+    expect(engine.searchSessions('re\u0301sume\u0301', 10).map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['sess_nfd_resume', 'nfd1'],
+    ]);
+    expect(likeSpy).not.toHaveBeenCalled();
+    expect(ftsLikeSpy).not.toHaveBeenCalled();
 
     const prevMode = internal.ftsMode;
     internal.ftsMode = 'none';
