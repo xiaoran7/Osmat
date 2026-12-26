@@ -481,4 +481,89 @@ describe('Remote and mobile in-chat find parity', () => {
     expect(customSlotHtml).toContain('<span class="pill tabular" aria-hidden="true">1 / 3</span>');
     expect(customSlotHtml).toContain('class="find-nav-slot"');
   });
+
+  it('does not treat a matched historical turn as active or streaming while a newer remote turn is running', () => {
+    const runningSession = makeRemoteSession({
+      executionState: 'running',
+      currentTurnId: 'turn-b',
+    });
+    const items: MergedRemoteTranscriptItem[] = [
+      { id: 'u-a', kind: 'user', text: 'Investigate legacy needle-token failure', turnId: 'turn-a' },
+      { id: 'a-a', kind: 'assistant', text: 'Completed root cause for needle-token.', turnId: 'turn-a' },
+      { id: 'u-b', kind: 'user', text: 'Deploy production cluster now', turnId: 'turn-b' },
+      {
+        id: 't-b',
+        kind: 'tool',
+        title: 'run_command',
+        command: 'npm run deploy',
+        text: '',
+        status: 'running',
+        turnId: 'turn-b',
+      },
+    ];
+    const agentHub = makeAgentHubStore(runningSession, items);
+
+    const historicalMatchHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(AgentHubMainStage, {
+          agentHub,
+          session: runningSession,
+          isMobile: false,
+          chatPrefs: DEFAULT_UI_PREFS.chat,
+          findInChatOpen: true,
+          findInChatQuery: 'needle-token',
+        }),
+      ),
+    );
+    expect(historicalMatchHtml).toContain('data-turn-index="0"');
+    expect(historicalMatchHtml).not.toContain('data-turn-index="1"');
+    expect(historicalMatchHtml).toContain('<mark class="chat-find-mark">needle-token</mark>');
+    // Completed historical turn A must NOT be styled as in-progress/streaming and must keep footer actions.
+    expect(historicalMatchHtml).not.toContain('ah-msg-row is-assistant is-progress');
+    expect(historicalMatchHtml).toContain('class="message-footer"');
+    // True session running status must still render outside historical turn A's turn group.
+    const progressIdx = historicalMatchHtml.indexOf('class="remote-live-progress"');
+    const footerIdx = historicalMatchHtml.indexOf('class="message-footer"');
+    expect(progressIdx).toBeGreaterThan(footerIdx);
+    expect(historicalMatchHtml.slice(0, progressIdx)).not.toContain('remote-live-progress');
+
+    // When the search matches the actual running tail turn B, turn B keeps active/live status.
+    const activeMatchHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(AgentHubMainStage, {
+          agentHub,
+          session: runningSession,
+          isMobile: false,
+          chatPrefs: DEFAULT_UI_PREFS.chat,
+          findInChatOpen: true,
+          findInChatQuery: 'Deploy production',
+        }),
+      ),
+    );
+    expect(activeMatchHtml).not.toContain('data-turn-index="0"');
+    expect(activeMatchHtml).toContain('data-turn-index="1"');
+    expect(activeMatchHtml).toContain('class="remote-live-progress"');
+
+    // When nothing matches during an active run, true live status is still shown alongside the no-match notice.
+    const emptyWhileRunningHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(AgentHubMainStage, {
+          agentHub,
+          session: runningSession,
+          isMobile: false,
+          chatPrefs: DEFAULT_UI_PREFS.chat,
+          findInChatOpen: true,
+          findInChatQuery: 'no-match-while-running',
+        }),
+      ),
+    );
+    expect(emptyWhileRunningHtml).toContain('No matches for &quot;no-match-while-running&quot;');
+    expect(emptyWhileRunningHtml).toContain('class="remote-live-progress"');
+  });
 });
