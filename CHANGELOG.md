@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 设置页 Shizuku 就绪/解锁状态过期及生物识别授权漏接问题（`SettingsPluginsAndSystemPanels.tsx`、`useProductStoreAux.ts`、`useProductStore.ts`、`androidShizukuControl.ts`）：`shizukuReady` 与 `shizukuArmed` 统一从单一快照（`hostCapabilities.shizuku ?? androidStatus?.shizuku`）派生，要求同时满足 `binderAlive === true` 与 `permissionGranted === true` 且不再跨双快照做逻辑或；`useProductStoreAux` 新增 `applyShizukuSnapshot` 同步更新双侧 Shizuku 状态，并为 `refreshAndroidStatus` 增加单调序号守卫防旧响应覆盖；关闭控屏时解析 `bridge.emergencyStopShizuku` 返回的 JSON 快照并校验 `invokeShizukuAction('disarm')` 结果，仅在成功解锁关闭且 `armed !== true` 时提示已锁定，失败则提示实际错误；将生物识别解锁后的单次 1200ms 定时器替换为带 `withAndroidLoopbackAuth` 鉴权与 `AbortController` 超时兜底的 `/v1/events` SSE 监听，按 `nonce` 与 `action: 'shizuku_arm'` 精确处理 `approval.hardware_signed` / `approval.hardware_failed` 并在完成或组件卸载时清理流与计时器，新增回归单测 `apps/web/test/android-shizuku-settings.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

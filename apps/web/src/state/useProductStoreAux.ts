@@ -67,6 +67,7 @@ import { captureGatewayScopeGuard } from './productGatewaySwitch';
 import { createProductSkillMutations } from './productSkillMutations';
 import { useProductCommandsState } from './productCommandsApi';
 import { pruneCachedSessionEntries, recordHydratedSession } from './productSessionTree';
+import { asShizukuSnapshot } from './androidShizukuControl';
 import {
   applyConfirmedSessionPatch,
   createSessionPatchSequence,
@@ -607,8 +608,18 @@ export function useProductStoreAux(params: {
     [addQuote],
   );
 
+  const androidStatusSeqRef = useRef(0);
+
+  const applyShizukuSnapshot = useCallback((snapshot: NativeShizukuLiveStatus) => {
+    androidStatusSeqRef.current += 1;
+    setHostCapabilities((prev) => ({ ...prev, shizuku: snapshot }));
+    setAndroidStatus((prev) => ({ ...(prev ?? {}), shizuku: snapshot }));
+  }, [setHostCapabilities]);
+
   const refreshAndroidStatus = useCallback(async () => {
+    const seq = ++androidStatusSeqRef.current;
     const st = await fetchProductAndroidStatus();
+    if (seq !== androidStatusSeqRef.current) return;
     setAndroidStatus(st);
     if (st) {
       setHostCapabilities((prev) => ({
@@ -622,11 +633,12 @@ export function useProductStoreAux(params: {
   const invokeShizukuAction = useCallback(
     async (action: ShizukuControlAction, payload?: Record<string, unknown>) => {
       const res = await invokeProductShizuku(action, payload);
-      if (res.shizuku) setHostCapabilities((prev) => ({ ...prev, shizuku: res.shizuku as NativeShizukuLiveStatus }));
+      const snap = asShizukuSnapshot(res.shizuku);
+      if (snap) applyShizukuSnapshot(snap);
       void refreshAndroidStatus();
       return res;
     },
-    [refreshAndroidStatus, setHostCapabilities],
+    [applyShizukuSnapshot, refreshAndroidStatus],
   );
 
   const invokeTermuxAction = useCallback(
@@ -647,7 +659,7 @@ export function useProductStoreAux(params: {
     commands, refreshCommands, createCommand, patchCommand, deleteCommand,
     terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
     commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat,
-    androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
+    androidStatus, setAndroidStatus, applyShizukuSnapshot, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
   };
 }
 

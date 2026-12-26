@@ -5,7 +5,7 @@
 import type {
   AutoApproveSettings, CompiledSystemPrompt, DagNodeState, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
   FileCheckpointRecord, HarnessMode, MemoryMutationResult, MemoryTargetFile,
-  ModelDescriptor, ModelStrengthProfile, PersistentChatSession, ProductHostCapabilities, ReasoningEffort,
+  ModelDescriptor, ModelStrengthProfile, NativeShizukuLiveStatus, PersistentChatSession, ProductHostCapabilities, ReasoningEffort,
   SkillCategory, SkillDocument, SlashCommandDocument, TerminalEngineKind, TerminalExecResult, TodoChecklistItem,
   WireImageAttachment, WorkspaceBrowseResult, WorkspaceDirectoryEntry, WorkspaceTreeFileItem,
 } from '@osmat/protocol';
@@ -327,6 +327,7 @@ export interface OsmatProductStore {
   clearTerminalHistory: () => void;
   sendTerminalToChat: (item: TerminalHistoryItem) => void;
   androidStatus: Record<string, unknown> | null;
+  applyShizukuSnapshot?: (snapshot: NativeShizukuLiveStatus) => void;
   refreshAndroidStatus: () => Promise<void>;
   invokeShizukuAction: (action: ShizukuControlAction, payload?: Record<string, unknown>) => Promise<Record<string, unknown>>;
   invokeTermuxAction: (action: TermuxControlAction, payload?: Record<string, unknown>) => Promise<Record<string, unknown>>;
