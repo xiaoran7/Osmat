@@ -3,6 +3,7 @@
  * Author: Tanner
  */
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import '../i18n/registerDevicesTerminalMessages';
 import { useI18n } from '../i18n/messages';
 import type {
   DesktopHostDoctorReport,

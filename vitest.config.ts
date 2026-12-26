@@ -14,6 +14,7 @@ export default defineConfig({
   },
   test: {
     include: ['packages/**/test/**/*.test.ts', 'apps/**/test/**/*.test.ts'],
+    setupFiles: ['apps/web/test/setup-i18n-test-preload.ts'],
     environment: 'node',
     testTimeout: 15_000,
     maxWorkers: 4

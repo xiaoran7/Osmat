@@ -11,6 +11,7 @@
  */
 import { useEffect, useId, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import '../styles/magpie-plugin.css';
+import '../i18n/registerMagpieMessages';
 import { useI18n } from '../i18n/messages';
 import { formatCompactTokens, formatUsd } from '../lib/agenthubRemoteClient';
 import {

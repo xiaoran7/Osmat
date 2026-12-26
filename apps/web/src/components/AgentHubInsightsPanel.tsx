@@ -39,6 +39,7 @@ import {
   type UsagePeriod,
 } from '../lib/agenthubRemoteClient';
 export { formatInsightsCacheHitRate };
+import '../i18n/registerAgentHubPanelMessages';
 import { getMessages, useI18n, type OsmatLocale } from '../i18n/messages';
 import { IconAlertFence, IconCheck, IconRefresh } from './Icons';
 import {

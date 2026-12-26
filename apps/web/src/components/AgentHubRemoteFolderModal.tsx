@@ -5,6 +5,7 @@
  * Author: Tanner
  */
 import { useCallback, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import '../i18n/registerAgentHubPanelMessages';
 import { useI18n, type OsmatMessageBundle } from '../i18n/messages';
 import {
   browseRemoteFsDirs,

@@ -14,6 +14,7 @@ import type {
   WorktreeSlotDiffPayload,
   WorktreeSlotRecord,
 } from '@osmat/protocol';
+import '../i18n/registerCollabWorkspaceMessages';
 import { useI18n, type MessageCatalog } from '../i18n/messages';
 import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiClient';
 import type { OsmatProductStore } from '../types/product';

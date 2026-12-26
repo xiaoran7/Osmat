@@ -9,7 +9,7 @@
  * Author: Tanner
  */
 import {
-  useMemo, useRef, useState,
+  Suspense, lazy, useMemo, useRef, useState,
   type ChangeEvent, type ClipboardEvent, type DragEvent, type MutableRefObject,
 } from 'react';
 import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES, MAX_REMOTE_ATTACHMENT_BYTES, MAX_REMOTE_COMMAND_BYTES } from '@osmat/protocol';
@@ -38,7 +38,9 @@ import {
   syncComposerDraftScope,
   writeSessionDraft,
 } from '../utils/experienceContinuity';
-import { AgentHubRemoteFolderModal } from './AgentHubRemoteFolderModal';
+const AgentHubRemoteFolderModal = lazy(() =>
+  import('./AgentHubRemoteFolderModal').then((m) => ({ default: m.AgentHubRemoteFolderModal })),
+);
 import { IconClose, IconPlus, IconQuote, IconShieldKey } from './Icons';
 import { RemoteMessageImages } from './RemoteMessageImages';
 
@@ -650,12 +652,13 @@ export function ComposerDelegateFolderModal({
   onClearDraft: () => void;
   onClose: () => void;
 }) {
-  if (!agentHub) return null;
+  if (!agentHub || !delegateRunner) return null;
   return (
-    <AgentHubRemoteFolderModal
-      open={delegateRunner !== null}
-      runnerId={delegateRunner?.id ?? ''}
-      runnerLabel={delegateRunner?.deviceName || delegateRunner?.id || ''}
+    <Suspense fallback={null}>
+      <AgentHubRemoteFolderModal
+        open
+        runnerId={delegateRunner.id}
+        runnerLabel={delegateRunner.deviceName || delegateRunner.id}
       onClose={onClose}
       onToast={store.pushToast}
       onSelected={({ workspacePath, label }) => {
@@ -687,6 +690,7 @@ export function ComposerDelegateFolderModal({
         }
         void agentHub.delegateOsmatToRunner(delegateRunner, workspacePath, label, handoffParts.join('\n\n'));
       }}
-    />
+      />
+    </Suspense>
   );
 }

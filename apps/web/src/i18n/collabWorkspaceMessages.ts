@@ -1,18 +1,10 @@
 /**
- * Osmat — Bilingual (`zh` / `en`) Copy for Collaboration & Primitives.
+ * Osmat — Bilingual (`zh` / `en`) Copy for Collaboration Workspace.
  * Split from `messages.ts` to keep every source module well below the 800-line limit.
  * Author: Tanner
  */
 
 export const COLLAB_WORKSPACE_MESSAGES_ZH = {
-  // Primitives (BottomSheet / ModalDialog / ThemeToggle)
-  closeSheetAria: '关闭面板',
-  closeDialogAria: '关闭弹窗',
-  themeLightShort: '浅色',
-  themeDarkShort: '深色',
-  switchToLightAria: '切换到浅色模式',
-  switchToDarkAria: '切换到深色模式',
-
   // ContextCollabPanel
   collabModeIsolated: '隔离 Worktree',
   collabModeReadonly: '只读模式',
@@ -88,14 +80,6 @@ export const COLLAB_WORKSPACE_MESSAGES_ZH = {
 } as const;
 
 export const COLLAB_WORKSPACE_MESSAGES_EN = {
-  // Primitives (BottomSheet / ModalDialog / ThemeToggle)
-  closeSheetAria: 'Close panel',
-  closeDialogAria: 'Close dialog',
-  themeLightShort: 'Light',
-  themeDarkShort: 'Dark',
-  switchToLightAria: 'Switch to light mode',
-  switchToDarkAria: 'Switch to dark mode',
-
   // ContextCollabPanel
   collabModeIsolated: 'Isolated Worktree',
   collabModeReadonly: 'Read-only',
