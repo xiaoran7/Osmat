@@ -222,6 +222,12 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const sessionScopeKeyRef = useRef<string>(sessionScopeKey);
   sessionScopeKeyRef.current = sessionScopeKey;
+  useEffect(() => {
+    sessionScopeKeyRef.current = sessionScopeKey;
+    return () => {
+      sessionScopeKeyRef.current = '';
+    };
+  }, [sessionScopeKey]);
   const attachmentsRef = useRef<RemoteAttachmentPayload[]>(attachments);
   attachmentsRef.current = attachments;
   const promptDraftRef = useRef<string>(promptDraft);
@@ -368,6 +374,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
 
   const addFiles = (files: FileList | File[]) => {
     const expectedScopeKey = sessionScopeKeyRef.current;
+    if (!expectedScopeKey) return Promise.resolve(false);
     const resolvedModel = selectedModel || (session.agent === 'codex' ? session.model : undefined);
     return enqueueAgentHubAttachments(files, {
       queue: intakeQueueRef.current!,
