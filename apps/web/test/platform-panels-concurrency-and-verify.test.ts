@@ -145,7 +145,8 @@ vi.mock('../src/i18n/messages', () => ({
   useI18n: () => ({ locale: mocks.locale }),
 }));
 
-vi.mock('../src/lib/platformCacheReset', () => ({
+vi.mock('../src/lib/platformCacheReset', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/lib/platformCacheReset')>(),
   clearPlatformTenantCaches: vi.fn(),
 }));
 
