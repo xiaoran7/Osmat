@@ -4,7 +4,10 @@
  */
 import { DEFAULT_DIY_PROFILE, classifyMagpieModel } from '@osmat/plugins';
 import { readStoredUiPrefs } from './uiPreferences';
-import { isHarnessMode, parseContextPolicy, truncateSessionTreeEntries } from '@osmat/protocol';
+import {
+  DEFAULT_AUTO_APPROVE_SETTINGS, hasTodoWriteEntries, isHarnessMode, normalizeAutoApproveSettings,
+  parseContextPolicy, resolveBranchTodos, truncateSessionTreeEntries,
+} from '@osmat/protocol';
 import type {
   DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry,
 } from '@osmat/harness';
@@ -14,7 +17,6 @@ import type {
   PermissionPolicy, PersistentChatSession, ProductHostCapabilities, RunStreamSseEvent, SessionTreeEntry,
   SkillCategory, SkillDocument, TodoChecklistItem, TodoChecklistStatus, WireImageAttachment, WireTokenUsage,
 } from '@osmat/protocol';
-import { hasTodoWriteEntries, resolveBranchTodos } from '@osmat/protocol';
 import type { ConnectionRuntimeMode, MainPageId, ProductEffortLevel, ProductSettingsState } from '../types/product';
 import { getSessionActiveBranchEntries } from './productSessionTree';
 import { resolveUnifiedWebEndpointAndProfiles, sanitizeProfilesForStorage } from './modelProviderProfiles';
@@ -70,9 +72,8 @@ export const DEFAULT_PRODUCT_SETTINGS: ProductSettingsState = {
   defaultExecutionPlane: 'hybrid-auto', upstreamBaseUrl: '', upstreamApiKey: '',
   hasUpstreamApiKey: false, upstreamApiKeyMasked: '', modelProfiles: [], activeModelProfileId: '',
   sidebarPages: ['chat', 'terminal', 'prompts', 'devices'],
-  smartPcActiveMute: true,
-  fcmEnabled: true,
-  notificationsEnabled: true,
+  smartPcActiveMute: true, fcmEnabled: true, notificationsEnabled: true,
+  autoApprove: { ...DEFAULT_AUTO_APPROVE_SETTINGS },
 };
 
 export type NormalizedRunStreamEvent = RunStreamSseEvent & { runId?: string; finalText?: string };
@@ -92,6 +93,18 @@ let localPromptCache: SessionPromptCache | null = null;
 let localMemoryStore: DeclarativeMemoryStore | null = null;
 let localSkillsRegistry: SkillsRegistry | null = null;
 
+export function clearStandaloneMemoryStorage(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(LS_PRODUCT_KEYS.memory);
+  } catch { /* ignore storage restrictions */ }
+}
+
+export function resetStandaloneMemoryStore(): void {
+  localMemoryStore = null;
+  clearStandaloneMemoryStorage();
+}
+
 export async function getStandaloneMemoryStore(seed?: { memoryRaw?: string; userRaw?: string }): Promise<DeclarativeMemoryStore> {
   const { DeclarativeMemoryStore: StoreCtor } = await loadHarness();
   if (seed) { localMemoryStore = new StoreCtor(seed); return localMemoryStore; }
@@ -99,14 +112,20 @@ export async function getStandaloneMemoryStore(seed?: { memoryRaw?: string; user
   return localMemoryStore;
 }
 
-export async function mutateStandaloneMemory(params: {
-  action: 'add' | 'patch' | 'remove'; target: MemoryTargetFile; content?: string; oldText?: string;
-}): Promise<{ result: MemoryMutationResult; memoryMd: string; userMd: string }> {
+export async function mutateStandaloneMemory(
+  params: {
+    action: 'add' | 'patch' | 'remove'; target: MemoryTargetFile; content?: string; oldText?: string;
+  },
+  mode: ConnectionRuntimeMode = 'browser-local',
+): Promise<{ result: MemoryMutationResult; memoryMd: string; userMd: string }> {
   const store = await getStandaloneMemoryStore();
   const result = store.mutate(params);
   const memoryMd = store.serialize('MEMORY.md');
   const userMd = store.serialize('USER.md');
-  if (result.ok) writeLocalJson(LS_PRODUCT_KEYS.memory, { memoryRaw: memoryMd, userRaw: userMd });
+  if (result.ok) {
+    if (mode === 'browser-local') writeLocalJson(LS_PRODUCT_KEYS.memory, { memoryRaw: memoryMd, userRaw: userMd });
+    else clearStandaloneMemoryStorage();
+  }
   return { result, memoryMd, userMd };
 }
 
@@ -237,6 +256,7 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
     smartPcActiveMute: typeof src.smartPcActiveMute === 'boolean' ? src.smartPcActiveMute : (typeof saved.smartPcActiveMute === 'boolean' ? saved.smartPcActiveMute : true),
     fcmEnabled: typeof src.fcmEnabled === 'boolean' ? src.fcmEnabled : (typeof saved.fcmEnabled === 'boolean' ? saved.fcmEnabled : true),
     notificationsEnabled: typeof src.notificationsEnabled === 'boolean' ? src.notificationsEnabled : (typeof saved.notificationsEnabled === 'boolean' ? saved.notificationsEnabled : true),
+    autoApprove: normalizeAutoApproveSettings(src.autoApprove, normalizeAutoApproveSettings(saved.autoApprove)),
   };
 }
 

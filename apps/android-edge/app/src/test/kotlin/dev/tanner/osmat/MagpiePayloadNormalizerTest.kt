@@ -474,22 +474,23 @@ class MagpiePayloadNormalizerTest {
         assertEquals(1200L, gpt5["inputTokens"]!!.jsonPrimitive.longOrNull)
         assertEquals(300L, gpt5["outputTokens"]!!.jsonPrimitive.longOrNull)
         assertEquals(550L, gpt5["cacheReadTokens"]!!.jsonPrimitive.longOrNull)
-        // Day1 inclusive: 1000+200=1200; Day2 cache_write>0: 200+100+150+50=500 => 1700
-        assertEquals(1700L, gpt5["totalTokens"]!!.jsonPrimitive.longOrNull)
+        // Day1 inclusive: 1000+200=1200; Day2 inclusive gpt-5 (cache_write ignored): 200+100=300 => 1500
+        assertEquals(1500L, gpt5["totalTokens"]!!.jsonPrimitive.longOrNull)
         assertEquals(0.75, gpt5["costUsd"]!!.jsonPrimitive.doubleOrNull!!, 0.0001)
         assertEquals(3L, gpt5["errors"]!!.jsonPrimitive.longOrNull)
 
         val claude = models7d[1].jsonObject
         assertEquals("claude-sonnet", claude["key"]!!.jsonPrimitive.content)
         assertEquals("Claude Sonnet", claude["label"]!!.jsonPrimitive.content)
-        assertEquals(500L, claude["totalTokens"]!!.jsonPrimitive.longOrNull)
+        // Exclusive claude-sonnet warm cache read: 300+200+100=600
+        assertEquals(600L, claude["totalTokens"]!!.jsonPrimitive.longOrNull)
         assertNull(claude["errors"])
 
         val providers7d = summary7d["byProvider"]!!.jsonArray
         assertEquals(2, providers7d.size)
         assertEquals("openai", providers7d[0].jsonObject["key"]!!.jsonPrimitive.content)
         assertEquals("OpenAI", providers7d[0].jsonObject["label"]!!.jsonPrimitive.content)
-        assertEquals(1700L, providers7d[0].jsonObject["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(1500L, providers7d[0].jsonObject["totalTokens"]!!.jsonPrimitive.longOrNull)
         assertEquals(3L, providers7d[0].jsonObject["errors"]!!.jsonPrimitive.longOrNull)
 
         val accounts7d = summary7d["byAccount"]!!.jsonArray

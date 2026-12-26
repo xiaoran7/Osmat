@@ -295,6 +295,48 @@ describe('@osmat/harness — OMO DAG lifecycle, partial-failure recovery, and ex
       expect(finalSnapshot.find((n) => n.id === 'dag-claim-receipt')?.status).toBe('skipped');
     }
   });
+
+  it('assigns dag-explore to multimodal-looker when images are attached without visual keywords', async () => {
+    const prompt = 'Fix this bug';
+    const decision = routeTaskAndModel(WORKHORSE_MODEL, analyzeTaskPrompt(prompt, 'desktop'), DIY, 'omo-dag');
+    const withImageSnapshots: DagNodeState[][] = [];
+    const textOnlySnapshots: DagNodeState[][] = [];
+    const samplePng =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+
+    const withImageRes = await runAdaptiveAgentLoop({
+      prompt,
+      images: [{ mediaType: 'image/png', dataBase64: samplePng }],
+      sessionId: 's_dag_visual_input',
+      model: WORKHORSE_MODEL,
+      availableModels: [FAST_MODEL, WORKHORSE_MODEL],
+      decision,
+      diy: DIY,
+      workspace: createMemWorkspace(),
+      onLoopEvent: (ev) => {
+        if (ev.type === 'dag_update') withImageSnapshots.push(ev.nodes);
+      },
+      streamTurn: async (req) => makeOkTurn(req.model, 'Done'),
+    });
+    expect(withImageRes.ok).toBe(true);
+    expect(withImageSnapshots[0]?.find((n) => n.id === 'dag-explore')?.category).toBe('multimodal-looker');
+
+    const textOnlyRes = await runAdaptiveAgentLoop({
+      prompt,
+      sessionId: 's_dag_text_only',
+      model: WORKHORSE_MODEL,
+      availableModels: [FAST_MODEL, WORKHORSE_MODEL],
+      decision,
+      diy: DIY,
+      workspace: createMemWorkspace(),
+      onLoopEvent: (ev) => {
+        if (ev.type === 'dag_update') textOnlySnapshots.push(ev.nodes);
+      },
+      streamTurn: async (req) => makeOkTurn(req.model, 'Done'),
+    });
+    expect(textOnlyRes.ok).toBe(true);
+    expect(textOnlySnapshots[0]?.find((n) => n.id === 'dag-explore')?.category).toBe('unspecified-low');
+  });
 });
 
 const OPENAI_FRONTIER: ModelDescriptor = {
@@ -548,5 +590,42 @@ describe('@osmat/harness — OMO DAG provider and wire API compatibility filter'
     expect(promptCompiledEvents[0]?.text).toContain(`model="${GEMINI_FLASH.id}"`);
     expect(promptCompiledEvents[1]?.fromCache).toBe(false);
     expect(promptCompiledEvents[1]?.text).toContain(`model="${OPENAI_FRONTIER.id}"`);
+  });
+
+  it('enforces both multimodal-looker routing and endpoint provider filtering when images are attached on a direct single-provider endpoint', async () => {
+    const endpoint = 'https://api.openai.com/v1';
+    const samplePng =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+    const openaiDiy: OsmatDiyProfile = { ...DIY, liveApiEndpoint: endpoint };
+    const profile = analyzeTaskPrompt('Fix this bug', 'desktop');
+    profile.hasVisualInput = true;
+    const decision = routeTaskAndModel(OPENAI_FRONTIER, profile, openaiDiy, 'omo-dag');
+    const dagSnapshots: DagNodeState[][] = [];
+    const dispatchedModels: string[] = [];
+
+    const res = await runAdaptiveAgentLoop({
+      prompt: 'Fix this bug',
+      images: [{ mediaType: 'image/png', dataBase64: samplePng }],
+      sessionId: 's_dag_visual_direct_openai',
+      model: OPENAI_FRONTIER,
+      availableModels: MIXED_CATALOG,
+      decision,
+      diy: openaiDiy,
+      endpointBase: endpoint,
+      workspace: createMemWorkspace(),
+      onLoopEvent: (ev) => {
+        if (ev.type === 'dag_update') dagSnapshots.push(ev.nodes);
+      },
+      streamTurn: async (req) => {
+        dispatchedModels.push(req.model.id);
+        return makeOkTurn(req.model, 'Done');
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    const exploreNode = dagSnapshots[0]?.find((n) => n.id === 'dag-explore');
+    expect(exploreNode?.category).toBe('multimodal-looker');
+    expect(exploreNode?.assignedModel).toBe(OPENAI_FRONTIER.id);
+    expect(dispatchedModels.every((id) => id === OPENAI_FRONTIER.id)).toBe(true);
   });
 });

@@ -136,6 +136,10 @@ import { IconMoon, IconSun } from '../src/components/Icons';
 import { PlatformGatewayShell } from '../src/components/PlatformGatewayShell';
 import { AuthTopBar } from '../src/components/PlatformVerifyEmailView';
 import { applyOsmatTheme, type OsmatThemeMode } from '../src/components/Primitives';
+import {
+  OSMAT_OPEN_REMOTE_SESSION_MESSAGE,
+  claimWebPushDeepLinkConsumer,
+} from '../src/lib/remoteDeepLink';
 
 function createMemoryStorage(): Storage {
   const store = new Map<string, string>();
@@ -225,6 +229,14 @@ describe('PlatformGatewayShell sign-out deep-link cleanup and theme resync', () 
     window.location.search = '?runner=runner-user-a&session=sess-a-1&keep=1';
     window.location.hash = '#section-2';
 
+    const swListeners = new Set<(event: MessageEvent) => void>();
+    vi.stubGlobal('navigator', {
+      serviceWorker: {
+        addEventListener: (_type: string, fn: (event: MessageEvent) => void) => swListeners.add(fn),
+        removeEventListener: (_type: string, fn: (event: MessageEvent) => void) => swListeners.delete(fn),
+      },
+    });
+
     const userA = makeAccount('user-a', 'a@example.test', 'ws-user-a');
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -258,47 +270,66 @@ describe('PlatformGatewayShell sign-out deep-link cleanup and theme resync', () 
     await new Promise((resolve) => setTimeout(resolve, 0));
     const authedEl = renderShell();
 
-    // User switches to dark theme inside <App /> after shell mounted with light theme
-    applyOsmatTheme('dark');
-    expect(localStorage.getItem('osmat-theme')).toBe('dark');
+    // Simulate mounted <App /> claiming Web Push deep-link consumer ownership (#729)
+    const releaseConsumer = claimWebPushDeepLinkConsumer();
+    try {
+      // User switches to dark theme inside <App /> after shell mounted with light theme
+      applyOsmatTheme('dark');
+      expect(localStorage.getItem('osmat-theme')).toBe('dark');
 
-    await authedEl.props!.value!.signOut!();
+      await authedEl.props!.value!.signOut!();
 
-    // Deep-link params are scrubbed while unrelated query params and hash remain intact
-    expect(window.location.search).toBe('?keep=1');
-    expect(window.location.hash).toBe('#section-2');
+      // Deep-link params are scrubbed while unrelated query params and hash remain intact
+      expect(window.location.search).toBe('?keep=1');
+      expect(window.location.hash).toBe('#section-2');
 
-    // Re-rendered AccountGateView reflects resynced dark theme and flips to light on first click
-    const gateEl = renderShell();
-    expect(gateEl.props?.themeMode).toBe('dark');
+      // Re-rendered AccountGateView unmounts <App /> (releasing consumer ownership) and reflects resynced dark theme
+      const gateEl = renderShell();
+      releaseConsumer();
+      expect(gateEl.props?.themeMode).toBe('dark');
 
-    const topBarBefore = AuthTopBar({
-      locale: 'en',
-      onToggleLocale: () => {},
-      themeMode: gateEl.props!.themeMode!,
-      onToggleTheme: gateEl.props!.onToggleTheme!,
-    });
-    const actionsBefore = (topBarBefore.props.children as Array<{ props: { children: Array<{ props: Record<string, unknown> }> } }>)[1].props.children;
-    const themeBtnBefore = actionsBefore[1];
-    expect(themeBtnBefore.props['aria-label']).toBe('Switch to light theme');
-    expect((themeBtnBefore.props.children as { type: unknown }).type).toBe(IconSun);
+      // After sign-out handoff, pre-app SW listener in PlatformGatewayShell resumes capturing new deep links
+      for (const listener of swListeners) {
+        listener({
+          data: {
+            type: OSMAT_OPEN_REMOTE_SESSION_MESSAGE,
+            runnerId: 'runner-user-b',
+            sessionId: 'sess-b-2',
+          },
+        } as MessageEvent);
+      }
+      expect(window.location.search).toBe('?keep=1&runner=runner-user-b&session=sess-b-2');
+      expect(window.location.hash).toBe('#section-2');
 
-    gateEl.props!.onToggleTheme!();
-    expect(localStorage.getItem('osmat-theme')).toBe('light');
+      const topBarBefore = AuthTopBar({
+        locale: 'en',
+        onToggleLocale: () => {},
+        themeMode: gateEl.props!.themeMode!,
+        onToggleTheme: gateEl.props!.onToggleTheme!,
+      });
+      const actionsBefore = (topBarBefore.props.children as Array<{ props: { children: Array<{ props: Record<string, unknown> }> } }>)[1].props.children;
+      const themeBtnBefore = actionsBefore[1];
+      expect(themeBtnBefore.props['aria-label']).toBe('Switch to light theme');
+      expect((themeBtnBefore.props.children as { type: unknown }).type).toBe(IconSun);
 
-    const gateAfterClick = renderShell();
-    expect(gateAfterClick.props?.themeMode).toBe('light');
-    const topBarAfter = AuthTopBar({
-      locale: 'en',
-      onToggleLocale: () => {},
-      themeMode: gateAfterClick.props!.themeMode!,
-      onToggleTheme: gateAfterClick.props!.onToggleTheme!,
-    });
-    const themeBtnAfter = (topBarAfter.props.children as Array<{ props: { children: Array<{ props: Record<string, unknown> }> } }>)[1].props.children[1];
-    expect(themeBtnAfter.props['aria-label']).toBe('Switch to dark theme');
-    expect((themeBtnAfter.props.children as { type: unknown }).type).toBe(IconMoon);
+      gateEl.props!.onToggleTheme!();
+      expect(localStorage.getItem('osmat-theme')).toBe('light');
 
-    unmountHarness(shellHarness);
+      const gateAfterClick = renderShell();
+      expect(gateAfterClick.props?.themeMode).toBe('light');
+      const topBarAfter = AuthTopBar({
+        locale: 'en',
+        onToggleLocale: () => {},
+        themeMode: gateAfterClick.props!.themeMode!,
+        onToggleTheme: gateAfterClick.props!.onToggleTheme!,
+      });
+      const themeBtnAfter = (topBarAfter.props.children as Array<{ props: { children: Array<{ props: Record<string, unknown> }> } }>)[1].props.children[1];
+      expect(themeBtnAfter.props['aria-label']).toBe('Switch to dark theme');
+      expect((themeBtnAfter.props.children as { type: unknown }).type).toBe(IconMoon);
+    } finally {
+      releaseConsumer();
+      unmountHarness(shellHarness);
+    }
   });
 
   it('passive notifyAuthExpired preserves runner and session query params while resyncing themeMode for first-click toggle', async () => {

@@ -385,6 +385,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
         <ToolGroupCard
           key={block.id}
           blockId={block.id}
+          anchorId={block.id}
           items={block.items}
           thinkingSegments={block.thinkingSegments}
           showReasoning={showReasoning}

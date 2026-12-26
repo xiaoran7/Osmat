@@ -3,6 +3,7 @@
  * Author: Tanner
  */
 import type { RemoteRunnerInfo, RemoteSessionInfo } from './agenthubRemoteClient';
+import { sameProviderSessionId } from './agenthubSessionTree';
 import { idleCodexBinding, isIdleState } from './codexTakeover';
 import { transitionControlFsm, type AgentHubControlPhase, type OptimisticRemotePrompt } from '../state/agentHubFsm';
 import {
@@ -55,12 +56,7 @@ export function sessionControlKey(
   return session ? `${session.runnerId}::${session.hubSessionId}` : null;
 }
 
-export function sameProviderSessionId(
-  a: string | null | undefined,
-  b: string | null | undefined,
-): boolean {
-  return (a?.trim().toLowerCase() ?? '') === (b?.trim().toLowerCase() ?? '');
-}
+export { sameProviderSessionId };
 
 export type ConfirmedControlBinding = Pick<
   RemoteSessionInfo,

@@ -225,6 +225,7 @@ fn build_osmat_runner_status() -> (OsmatRunnerStatus, bool) {
         running: state == "managed_running" || state == "external_running",
         managed_by_osmat: managed_pid.is_some(),
         supervised_by: "tauri-host".to_string(),
+        port_occupied_by_other: port_conflict,
         binary_found: bin.is_some(),
         binary_name: bin.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()),
         binary_path: bin.as_ref().map(|p| p.display().to_string()),
