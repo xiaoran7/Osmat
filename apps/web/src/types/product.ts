@@ -142,6 +142,11 @@ export interface SearchJumpTarget {
   query?: string;
 }
 
+export interface BootstrapRefreshResult {
+  ok: boolean;
+  models: readonly ModelDescriptor[];
+}
+
 export interface OsmatProductStore {
   // Navigation & Chrome
   activePage: MainPageId;
@@ -183,7 +188,7 @@ export interface OsmatProductStore {
   models: ModelDescriptor[];
   magpieConnected: boolean;
   bootstrapped?: boolean;
-  refreshBootstrap: () => Promise<void>;
+  refreshBootstrap: () => Promise<BootstrapRefreshResult | void>;
   agents: EmbeddedAgentDescriptor[];
   selectedAgentId: string;
   setSelectedAgentId: (agentId: string) => void;

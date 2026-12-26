@@ -46,7 +46,7 @@ export interface SidebarProductSlice {
   togglePinSession: (id: string) => Promise<void>;
   exportSessionMarkdown: (sessionId: string) => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
-  refreshBootstrap: () => Promise<void>;
+  refreshBootstrap: () => Promise<unknown>;
   jumpToSessionEntry: (sessionId: string, entryId?: string, query?: string) => Promise<void>;
 }
 

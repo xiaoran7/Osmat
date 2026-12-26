@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复在活跃本地会话中切换模型服务商配置或恢复旧会话时仍沿用旧服务商失效模型 ID 的问题（`composerPreferences.ts`、`useProductStore.ts`、`productRunActions.ts`、`ComposerModelPopover.tsx`、`product.ts`）：在 `applyBootstrapModelReconciliation` 同步调用 `syncActiveSessionConfig` 修正当前活跃会话的 `modelId`/`effort`，在 `applyRestoredSessionConfig` 与 `sendPrompt` 中按当前非空模型目录对账兜底；将 `refreshBootstrap` 返回值升级为结构化 `BootstrapRefreshResult`（`{ ok, models }`，保留 `keepPriorCatalog` 与瞬时超时保护），并在 `ComposerModelList.handleSelectProfile` 中仅当刷新成功且目标 `defaultModelId` 存在于新目录时才应用默认模型，补充回归单测 `apps/web/test/profile-switch-model-reconciliation.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

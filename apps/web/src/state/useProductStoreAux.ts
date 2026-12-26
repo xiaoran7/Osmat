@@ -192,7 +192,7 @@ export function resolveBootstrapLocalSession(params: {
 
 export function useDesktopLocalHubWakeup(
   connectionMode: ConnectionRuntimeMode,
-  refreshBootstrap: () => Promise<void>,
+  refreshBootstrap: () => Promise<unknown>,
 ): void {
   useEffect(() => {
     if (!isTauriDesktopHost() || connectionMode !== 'browser-local') return;
