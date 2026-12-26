@@ -115,9 +115,15 @@ class OsmatAndroidBridge(
 
     @JavascriptInterface
     fun requestBiometricApproval(action: String, target: String, nonce: String): String {
-        val ts = System.currentTimeMillis()
-        val challenge = runCatching {
-            BiometricGuard.buildCanonicalChallenge(action, target, nonce, ts)
+        val isShizukuArm = action == "shizuku_arm" || action == "arm_shizuku"
+        val (effectiveNonce, ts, challenge) = runCatching {
+            if (isShizukuArm) {
+                val issued = activity.shizukuBinderManager.controller.issueArmChallenge(target)
+                Triple(issued.nonce, issued.timestampMs, issued.challengeBytes)
+            } else {
+                val now = System.currentTimeMillis()
+                Triple(nonce, now, BiometricGuard.buildCanonicalChallenge(action, target, nonce, now))
+            }
         }.getOrElse { err ->
             return buildJsonObject {
                 put("ok", false)
@@ -130,12 +136,8 @@ class OsmatAndroidBridge(
                 outcome.onSuccess { sigBase64 ->
                     val sigBytes = Base64.getUrlDecoder().decode(sigBase64)
                     val sigHex = sigBytes.joinToString("") { "%02x".format(it) }
-                    val isShizukuArm = action == "shizuku_arm" || action == "arm_shizuku"
                     val armResult = if (isShizukuArm) {
-                        activity.shizukuBinderManager.armWithSignature(
-                            ecdsaSignatureHex = sigHex,
-                            challengeBytes = challenge,
-                        )
+                        activity.shizukuBinderManager.armWithSignature(ecdsaSignatureHex = sigHex)
                     } else {
                         null
                     }
@@ -147,7 +149,7 @@ class OsmatAndroidBridge(
                             put("ok", okNow)
                             put("action", action)
                             put("target", target)
-                            put("nonce", nonce)
+                            put("nonce", effectiveNonce)
                             put("timestampMs", ts)
                             put("armed", armedNow)
                             if (armResult != null) {
@@ -165,7 +167,7 @@ class OsmatAndroidBridge(
                         buildJsonObject {
                             put("ok", false)
                             put("action", action)
-                            put("nonce", nonce)
+                            put("nonce", effectiveNonce)
                             put("error", err.message ?: "biometric_failed")
                         }.toString(),
                     )
@@ -176,7 +178,7 @@ class OsmatAndroidBridge(
         return buildJsonObject {
             put("ok", true)
             put("status", "prompt_dispatched")
-            put("nonce", nonce)
+            put("nonce", effectiveNonce)
             put("timestampMs", ts)
         }.toString()
     }

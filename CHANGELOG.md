@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固 Android 端 Shizuku 断连回调归属守卫、单次武装挑战消费与锁屏探针失败闭合语义（`ShizukuBinderManager.kt`、`ShizukuController.kt`、`OsmatAndroidBridge.kt`）：在 `bindServiceSuspend` 的 `onServiceDisconnected` 与 `IBinder.DeathRecipient` 中于 `stateLock` 下校验 `activeConnection === this`、`pendingConnection === this` 与 `activeBinder === service && activeDeathRecipient === this`，防止超时旧绑定的迟到断连或旧 Binder 死亡回调误撤防健康会话并触发多余 `unbindUserService`；移除 `ShizukuController.armWithSignature` 与 `ShizukuBinderManager.armWithSignature` 的 `challengeBytes` 旁路参数，统一强制消费 `issueArmChallenge` 签发的单次 120s 挑战（`OsmatAndroidBridge.requestBiometricApproval` 对 `shizuku_arm`/`arm_shizuku` 改由控制器签发挑战并在 `approval.hardware_signed` 发布对应 `nonce` 与 `timestampMs`）；将 `ShizukuController.isKeyguardLocked()` 异常回退改为 `getOrDefault(true)` 以与 `ApprovalActionReceiver` 对齐，并在 `ShizukuPrivilegeLossTest.kt` 补充回归单测。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

@@ -73,7 +73,7 @@ class ShizukuController(
         }
     }
 
-    fun isKeyguardLocked(): Boolean = runCatching { isKeyguardLockedProvider() }.getOrDefault(false)
+    fun isKeyguardLocked(): Boolean = runCatching { isKeyguardLockedProvider() }.getOrDefault(true)
 
     data class IssuedArmChallenge(
         val nonce: String,
@@ -208,15 +208,12 @@ class ShizukuController(
 
     /**
      * Verifies a hex-encoded DER ECDSA signature against the single-use pending challenge
-     * (or explicit [challengeBytes]) strictly using the device hardware key provider.
-     * Caller-supplied public keys are never accepted.
+     * strictly using the device hardware key provider.
+     * Caller-supplied public keys and raw challenge overrides are never accepted.
      */
-    fun armWithSignature(
-        ecdsaSignatureHex: String,
-        challengeBytes: ByteArray? = null,
-    ): Boolean {
+    fun armWithSignature(ecdsaSignatureHex: String): Boolean {
         val sigBytes = decodeHexBytes(ecdsaSignatureHex) ?: return false
-        val effectiveChallenge = challengeBytes ?: consumePendingChallenge() ?: return false
+        val effectiveChallenge = consumePendingChallenge() ?: return false
         val publicKey = runCatching { hardwarePublicKeyProvider?.invoke() }.getOrNull() ?: return false
         return armWithVerifiedSignature(sigBytes, effectiveChallenge, publicKey)
     }

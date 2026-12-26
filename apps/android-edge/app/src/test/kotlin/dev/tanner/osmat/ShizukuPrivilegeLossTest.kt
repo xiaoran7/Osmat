@@ -14,6 +14,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import rikka.shizuku.Shizuku
@@ -83,6 +85,7 @@ class ShizukuPrivilegeLossTest {
         var unbindCount = 0
         var lastConnection: ServiceConnection? = null
         var lastBinder: FakeShellServiceBinder? = null
+        var bindBehavior: ((ServiceConnection) -> Boolean)? = null
         var onBinderDead: Shizuku.OnBinderDeadListener? = null
         var onPermissionResult: Shizuku.OnRequestPermissionResultListener? = null
 
@@ -97,6 +100,7 @@ class ShizukuPrivilegeLossTest {
         override fun unbindUserService(args: Shizuku.UserServiceArgs?, connection: ServiceConnection, remove: Boolean) { unbindCount++ }
         override fun bindUserService(args: Shizuku.UserServiceArgs?, connection: ServiceConnection): Boolean {
             lastConnection = connection
+            bindBehavior?.let { return it(connection) }
             val binder = binderFactory().also { lastBinder = it }
             connection.onServiceConnected(null, binder)
             return true
@@ -323,6 +327,137 @@ class ShizukuPrivilegeLossTest {
         val badSigRes = manager.armWithSignature("0123456789abcdef".repeat(4))
         assertFalse(badSigRes.ok); assertFalse(badSigRes.armed); assertFalse(badSigRes.snapshot.armed)
         assertEquals("INVALID_ECDSA_SIGNATURE", badSigRes.code)
+        assertFalse(controller.isArmed)
+    }
+
+    @Test
+    fun staleDisconnectAndStaleBinderDeathDoNotDisarmHealthySessionWhileActiveDisconnectDoes() = runTest {
+        val kp = generateEcKeyPair()
+        val probe = FakeShizukuRuntimeProbe()
+        val controller = ShizukuController(hardwarePublicKeyProvider = { kp.public })
+        val manager = ShizukuBinderManager(context = null, controller = controller, probe = probe)
+        var killCount = 0
+        manager.registerKillCallback { killCount++ }
+
+        // 1. Timed-out bind leaves a stale ServiceConnection
+        probe.bindBehavior = { true }
+        assertNull(manager.bindServiceSuspend(timeoutMs = 20L))
+        val staleConnection = probe.lastConnection!!
+        assertEquals(1, probe.unbindCount)
+
+        // 2. Subsequent healthy bind + armed session
+        probe.bindBehavior = null
+        armWithKey(controller, kp)
+        assertNotNull(manager.bindServiceSuspend())
+        val firstHealthyBinder = probe.lastBinder!!
+        val firstDeathRecipient = firstHealthyBinder.deathRecipient!!
+        val activeJob = Job().also { manager.attachActiveStepJob(it) }
+        val unbindsBeforeStale = probe.unbindCount
+
+        // 3. Delayed onServiceDisconnected from timed-out bind leaves healthy armed session intact
+        staleConnection.onServiceDisconnected(null)
+        assertTrue(controller.isArmed)
+        assertFalse(activeJob.isCancelled)
+        assertEquals(0, killCount)
+        assertEquals(unbindsBeforeStale, probe.unbindCount)
+        assertTrue(manager.refreshState().serviceBound)
+
+        // 4. Rebind after first binder goes dead; stale DeathRecipient from old binder is ignored
+        firstHealthyBinder.alive = false
+        assertNotNull(manager.bindServiceSuspend())
+        val currentConnection = probe.lastConnection!!
+        val unbindsBeforeStaleDeath = probe.unbindCount
+        firstDeathRecipient.binderDied()
+        assertTrue(controller.isArmed)
+        assertFalse(activeJob.isCancelled)
+        assertEquals(0, killCount)
+        assertEquals(unbindsBeforeStaleDeath, probe.unbindCount)
+
+        // 5. Active connection disconnect still disarms, cancels job, runs killCallbacks, and unbinds
+        currentConnection.onServiceDisconnected(null)
+        assertFalse(controller.isArmed)
+        assertTrue(activeJob.isCancelled)
+        assertEquals(1, killCount)
+        assertEquals(unbindsBeforeStaleDeath + 1, probe.unbindCount)
+    }
+
+    @Test
+    fun pendingConnectionDisconnectClearsPendingBindWithoutDisarming() = runTest {
+        val kp = generateEcKeyPair()
+        val probe = FakeShizukuRuntimeProbe()
+        val controller = ShizukuController(hardwarePublicKeyProvider = { kp.public })
+        val manager = ShizukuBinderManager(context = null, controller = controller, probe = probe)
+        var killCount = 0
+        manager.registerKillCallback { killCount++ }
+
+        armWithKey(controller, kp)
+        val activeJob = Job().also { manager.attachActiveStepJob(it) }
+        probe.bindBehavior = { conn ->
+            conn.onServiceDisconnected(null)
+            true
+        }
+        assertNull(manager.bindServiceSuspend(timeoutMs = 100L))
+        assertTrue(controller.isArmed)
+        assertFalse(activeJob.isCancelled)
+        assertEquals(0, killCount)
+    }
+
+    @Test
+    fun armWithSignatureEnforcesSingleUseChallengeTtlAndPresence() {
+        val kp = generateEcKeyPair()
+        var nowMs = 10_000L
+        val controller = ShizukuController(
+            hardwarePublicKeyProvider = { kp.public },
+            clockMs = { nowMs },
+        )
+
+        // 1. Missing pending challenge -> rejected
+        val dummySig = signHex(kp, "osmat.approval.v1|action=arm_shizuku|target=t|nonce=n|ts=1".toByteArray())
+        assertFalse(controller.armWithSignature(dummySig))
+        assertFalse(controller.isArmed)
+
+        // 2. Single-use challenge succeeds once, then replay after disarm() is rejected
+        val ch1 = controller.issueArmChallenge("shizuku_controller")
+        val sig1 = signHex(kp, ch1.challengeBytes)
+        assertTrue(controller.armWithSignature(sig1))
+        assertTrue(controller.isArmed)
+        controller.disarm()
+        assertFalse(controller.isArmed)
+        assertFalse(controller.armWithSignature(sig1))
+        assertFalse(controller.isArmed)
+
+        // 3. Expired challenge (> 120s) is rejected
+        val ch2 = controller.issueArmChallenge("shizuku_controller")
+        val sig2 = signHex(kp, ch2.challengeBytes)
+        nowMs += 120_001L
+        assertFalse(controller.armWithSignature(sig2))
+        assertFalse(controller.isArmed)
+
+        // 4. Fresh challenge at exact 120s boundary is accepted
+        val ch3 = controller.issueArmChallenge("shizuku_controller")
+        val sig3 = signHex(kp, ch3.challengeBytes)
+        nowMs += 120_000L
+        assertTrue(controller.armWithSignature(sig3))
+        assertTrue(controller.isArmed)
+    }
+
+    @Test
+    fun throwingKeyguardProviderFailsClosedAndBlocksArming() {
+        val kp = generateEcKeyPair()
+        val probe = FakeShizukuRuntimeProbe(installed = true, binderAlive = true, permissionGranted = true)
+        val controller = ShizukuController(
+            isKeyguardLockedProvider = { throw SecurityException("keyguard unavailable") },
+            hardwarePublicKeyProvider = { kp.public },
+        )
+        val manager = ShizukuBinderManager(context = null, controller = controller, probe = probe)
+
+        assertTrue(controller.isKeyguardLocked())
+        val ch = controller.issueArmChallenge()
+        val res = manager.armWithSignature(signHex(kp, ch.challengeBytes))
+        assertFalse(res.ok)
+        assertFalse(res.armed)
+        assertFalse(res.snapshot.armed)
+        assertEquals("USER_UNLOCK_REQUIRED", res.code)
         assertFalse(controller.isArmed)
     }
 }
