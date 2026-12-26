@@ -15,9 +15,8 @@ use osmat_runner::{
     should_auto_ensure_runner_online, should_reap_unresponsive_managed_pid,
     terminate_verified_legacy_runner, try_arm_watchdog_after_failed_boot,
     try_arm_watchdog_and_clear_stop, try_arm_watchdog_if_not_stopped,
-    try_disarm_watchdog_for_stop, wait_for_managed_runner_ready, OsmatRunnerPrefs,
-    RunnerHttpStatusProbe, RunnerStartWaitOutcome, RunnerWatchdogState,
-    MANAGED_UNRESPONSIVE_LAST_ERROR_MSG,
+    wait_for_managed_runner_ready, OsmatRunnerPrefs, RunnerHttpStatusProbe,
+    RunnerStartWaitOutcome, RunnerWatchdogState, MANAGED_UNRESPONSIVE_LAST_ERROR_MSG,
 };
 pub use osmat_runner::{LegacyMigrationOutcome, OsmatRunnerStatus, RunnerActionOutcome};
 use osmat_win_driver::FloorJobCage;
@@ -36,6 +35,13 @@ pub use crate::desktop_actions::{
 };
 use crate::host_runtime::osmat_local_data_dir;
 use crate::power_wake::{global_wake, notify_watchdog_wake};
+
+#[path = "runner_process_hygiene.rs"]
+mod runner_process_hygiene;
+use runner_process_hygiene::{
+    apply_runner_launch_env_hygiene, execute_interactive_stop, poll_managed_child_or_reap_cage,
+    reap_managed_child_and_cage, reap_stale_runner_before_port_conflict,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUNNER_BOOT_LOG_FILE: &str = "runner-boot.log";
@@ -155,28 +161,11 @@ pub fn probe_runner_http_status(port: u16, timeout_ms: u64) -> bool {
 }
 
 fn is_managed_runner_alive() -> Option<u32> {
-    let mut guard = managed_runner_child().lock().ok()?;
-    let child = guard.as_mut()?;
-    match child.try_wait() {
-        Ok(None) => Some(child.id()),
-        _ => {
-            *guard = None;
-            None
-        }
-    }
+    poll_managed_child_or_reap_cage(managed_runner_child(), runner_job_cage())
 }
 
 fn reap_managed_runner_locked() {
-    let taken_child = managed_runner_child().lock().ok().and_then(|mut g| g.take());
-    let taken_job = runner_job_cage().lock().ok().and_then(|mut g| g.take());
-    if let Some(cage) = taken_job {
-        let _ = cage.terminate(1);
-        drop(cage);
-    }
-    if let Some(mut child) = taken_child {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    reap_managed_child_and_cage(managed_runner_child(), runner_job_cage());
 }
 
 pub fn stop_managed_runner() {
@@ -447,9 +436,13 @@ fn start_osmat_runner_locked(
             error: None,
         };
     }
-    if is_managed_runner_alive().is_some() {
-        reap_managed_runner_locked();
-    }
+    let (current, port_conflict) = reap_stale_runner_before_port_conflict(
+        managed_runner_child(),
+        runner_job_cage(),
+        current,
+        port_conflict,
+        build_osmat_runner_status,
+    );
     if port_conflict {
         let msg = format_port_conflict_message(current.port);
         set_last_error(Some(msg.clone()));
@@ -500,16 +493,16 @@ fn start_osmat_runner_locked(
         .creation_flags(CREATE_NO_WINDOW);
     let exe = env::current_exe().ok();
     let exe_dir = exe.as_deref().and_then(Path::parent);
-    if env::var_os("NODE_BINARY").is_none() {
-        if let Some(node) = crate::host_runtime::resolve_node_binary(exe_dir) {
-            cmd.env("NODE_BINARY", node);
-        }
-    }
+    let inherited_node = env::var_os("NODE_BINARY");
+    let bundled_node = crate::host_runtime::resolve_node_binary(exe_dir);
+    apply_runner_launch_env_hygiene(
+        &mut cmd,
+        inherited_node.as_deref(),
+        bundled_node.as_deref(),
+        spec.env_identity.as_deref(),
+    );
     if let Some(entry) = exe_dir.and_then(crate::hub_auth::resolve_control_mcp) {
         cmd.env("OSMAT_CONTROL_MCP", entry);
-    }
-    if let Some(ref id_env) = spec.env_identity {
-        cmd.env("AGENT_PLATFORM_IDENTITY", id_env);
     }
 
     if let Some(outcome) = check_shutdown_guard(&APP_SHUTTING_DOWN) {
@@ -669,32 +662,16 @@ pub fn takeover_legacy_runner(disable_legacy_autostart: bool) -> RunnerActionOut
 }
 
 fn stop_osmat_runner_locked() -> RunnerActionOutcome {
-    let current = get_osmat_runner_status();
-    if !try_disarm_watchdog_for_stop(&current.state, &RUNNER_STOP_REQUESTED, &WATCHDOG_ARMED) {
-        let msg = "当前运行的是外部独立启动的 Runner，Osmat 不会强行终止非自身托管进程".to_string();
-        set_last_error(Some(msg.clone()));
-        return runner_err(
-            "EXTERNAL_RUNNER_PROTECTED",
-            msg.clone(),
-            OsmatRunnerStatus { last_error: Some(msg), ..current },
-        );
-    }
-    notify_watchdog_wake();
-    if current.state != "managed_running" && is_managed_runner_alive().is_none() {
-        return RunnerActionOutcome {
-            ok: true,
-            status: current,
-            message: "osmat-runner 当前未在运行".to_string(),
-            error: None,
-        };
-    }
-    reap_managed_runner_locked();
-    RunnerActionOutcome {
-        ok: true,
-        status: get_osmat_runner_status(),
-        message: "已安全停止 Osmat 托管的 osmat-runner".to_string(),
-        error: None,
-    }
+    execute_interactive_stop(
+        get_osmat_runner_status(),
+        &RUNNER_STOP_REQUESTED,
+        &WATCHDOG_ARMED,
+        managed_runner_child(),
+        runner_job_cage(),
+        set_last_error,
+        notify_watchdog_wake,
+        get_osmat_runner_status,
+    )
 }
 
 pub fn stop_osmat_runner_interactive() -> RunnerActionOutcome {

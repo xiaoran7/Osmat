@@ -7,7 +7,6 @@ use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -17,9 +16,6 @@ const TRACKED_RUNNER_FILES: [&str; 3] = ["identity.json", "device.json", "bindin
 const LOCAL_WEB_TOKEN_FILE: &str = "local-web.token";
 const RUNNER_DB_FILE: &str = "agenthub.db";
 const MTIME_FRESHNESS_TOLERANCE: Duration = Duration::from_millis(50);
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -133,7 +129,7 @@ fn read_json_object(path: &Path) -> Option<serde_json::Map<String, serde_json::V
     val.as_object().cloned()
 }
 
-fn read_valid_runner_json(
+pub(crate) fn read_valid_runner_json(
     path: &Path,
     require_device_id: bool,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
@@ -556,39 +552,6 @@ pub fn is_ephemeral_workspace_path(path: &Path) -> bool {
     false
 }
 
-/// Initializes a real Ed25519 device identity directly inside `~/.Osmat/runner/identity.json`
-/// for first-time installs that have no legacy `~/.agenthub/identity.json` to migrate.
-pub fn ensure_runner_identity_initialized(binary_path: &Path, osmat_dir: &Path) -> Result<PathBuf, String> {
-    let identity_path = osmat_dir.join("identity.json");
-    if read_valid_runner_json(&identity_path, true).is_some() {
-        return Ok(identity_path);
-    }
-    fs::create_dir_all(osmat_dir).map_err(|e| format!("Failed to create runner dir: {e}"))?;
-    let mut cmd = Command::new(binary_path);
-    cmd.args(["device", "init", "--identity"])
-        .arg(&identity_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed to run osmat-runner device init: {e}"))?;
-    if !output.status.success() || read_valid_runner_json(&identity_path, true).is_none() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            format!("osmat-runner device init exited with {:?}", output.status.code())
-        } else {
-            err
-        });
-    }
-    Ok(identity_path)
-}
-
 fn live_codex_endpoint() -> Option<String> {
     if env::var_os("AGENTHUB_CODEX_REMOTE").is_some()
         || env::var_os("AGENTHUB_CODEX_SHARED").is_some()
@@ -684,3 +647,4 @@ pub(crate) use crate::binary_discovery::discover_osmat_runner_binary_in_for_trip
 pub use crate::binary_discovery::{
     discover_osmat_runner_binary_full, discover_osmat_runner_binary_in,
 };
+pub use crate::identity_init::ensure_runner_identity_initialized;

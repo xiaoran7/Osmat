@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Windows 桌面端托管 `osmat-runner` 崩溃后泄漏 `runner_job_cage` 导致重启误报 `RUNNER_PORT_CONFLICT`、损坏 `identity.json` 阻塞启动且无界 `device init` 死锁退出流程，以及启动环境与 Node Sidecar 不一致的问题：抽离 `apps/desktop-win/src-tauri/src/runner_process_hygiene.rs` 与 `apps/desktop-win/crates/osmat-runner/src/identity_init.rs`（保持全仓单文件低于 800 行门禁），在 `is_managed_runner_alive` 检测到子进程退出时及时释放互斥锁并终止丢弃 `runner_job_cage`，在 `start_osmat_runner_locked` 检查 `port_conflict` 前回收孤儿 `runner_job_cage` 并重探状态，在 `stop_osmat_runner_interactive` 保留 `EXTERNAL_RUNNER_PROTECTED` 优先守卫的同时回收残留作业笼；在 `win-driver` 新增 `exec_jailed_prepared_command` 并在 `ensure_runner_identity_initialized` 中对损坏 `identity.json` 隔离备份为 `identity.json.corrupt-<unix_ms>.bak`（保留合法 `device_id`）、剥离继承的 `AGENT_PLATFORM_IDENTITY` 并以 5,000 ms 有界 `FloorJobCage` 运行 `device init`；在 `start_osmat_runner_locked` 中先移除继承的 `AGENT_PLATFORM_IDENTITY` 并将空/全空白 `NODE_BINARY` 视为未设置以回退内置 Node，补充 Rust 单元测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

@@ -178,3 +178,218 @@ fn serializes_osmat_runner_status_with_port_conflict_and_extended_fields() {
         serde_json::json!(["AgentHubRunner.lnk"])
     );
 }
+
+#[derive(Default)]
+struct SpyJobCage {
+    terminated_codes: std::sync::Arc<Mutex<Vec<u32>>>,
+    dropped: std::sync::Arc<AtomicBool>,
+}
+
+impl runner_process_hygiene::ReapableJobCage for SpyJobCage {
+    fn terminate_cage(&self, exit_code: u32) {
+        self.terminated_codes.lock().unwrap().push(exit_code);
+    }
+}
+
+impl Drop for SpyJobCage {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+fn stub_runner_status(state: &str, port_conflict: bool) -> OsmatRunnerStatus {
+    OsmatRunnerStatus {
+        state: state.to_string(),
+        running: state == "managed_running" || state == "external_running",
+        managed_by_osmat: state == "managed_running",
+        supervised_by: "tauri-host".to_string(),
+        port_occupied_by_other: port_conflict,
+        binary_found: true,
+        binary_name: Some("osmat-runner.exe".to_string()),
+        binary_path: Some("C:\\Osmat\\runner\\osmat-runner.exe".to_string()),
+        running_binary_path: None,
+        running_binary_kind: "none".to_string(),
+        port: 4200,
+        console_url: "http://127.0.0.1:4200".to_string(),
+        device_id: Some("dev-test".to_string()),
+        device_name: Some("Workstation".to_string()),
+        bound_gateway: None,
+        remote_connected: None,
+        remote_transport: None,
+        remote_endpoint: None,
+        config_dir: "C:\\Osmat\\.Osmat\\runner".to_string(),
+        config_source: "osmat-home".to_string(),
+        unified_home_active: true,
+        legacy_migration_available: false,
+        legacy_autostart_entries: Vec::new(),
+        auto_start_with_osmat: true,
+        launch_at_login: false,
+        pid: None,
+        last_error: None,
+    }
+}
+
+#[test]
+fn poll_managed_child_reaps_job_cage_eagerly_on_dead_child() {
+    let mut cmd = Command::new("cmd.exe");
+    cmd.args(["/d", "/c", "exit", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn().expect("spawn short-lived child");
+    let _ = child.wait();
+
+    let terminated = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let dropped = std::sync::Arc::new(AtomicBool::new(false));
+    let child_slot = Mutex::new(Some(child));
+    let cage_slot = Mutex::new(Some(SpyJobCage {
+        terminated_codes: terminated.clone(),
+        dropped: dropped.clone(),
+    }));
+
+    assert!(poll_managed_child_or_reap_cage(&child_slot, &cage_slot).is_none());
+    assert!(child_slot.lock().unwrap().is_none(), "dead child handle must be cleared");
+    assert!(cage_slot.lock().unwrap().is_none(), "job cage must be taken and dropped");
+    assert_eq!(*terminated.lock().unwrap(), vec![1]);
+    assert!(dropped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn reaps_orphaned_job_cage_before_port_conflict_and_reprobes_status() {
+    let terminated = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let dropped = std::sync::Arc::new(AtomicBool::new(false));
+    let child_slot: Mutex<Option<Child>> = Mutex::new(None);
+    let cage_slot = Mutex::new(Some(SpyJobCage {
+        terminated_codes: terminated.clone(),
+        dropped: dropped.clone(),
+    }));
+
+    let mut reprobed = false;
+    let (status, conflict) = reap_stale_runner_before_port_conflict(
+        &child_slot,
+        &cage_slot,
+        stub_runner_status("stopped", true),
+        true,
+        || {
+            reprobed = true;
+            (stub_runner_status("stopped", false), false)
+        },
+    );
+
+    assert!(reprobed, "must re-probe status after reaping orphaned job cage");
+    assert!(!conflict);
+    assert!(!status.port_occupied_by_other);
+    assert!(cage_slot.lock().unwrap().is_none());
+    assert_eq!(*terminated.lock().unwrap(), vec![1]);
+    assert!(dropped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn interactive_stop_protects_external_runner_and_reaps_lingering_cage_when_stopped() {
+    let terminated = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let dropped = std::sync::Arc::new(AtomicBool::new(false));
+    let child_slot: Mutex<Option<Child>> = Mutex::new(None);
+    let cage_slot = Mutex::new(Some(SpyJobCage {
+        terminated_codes: terminated.clone(),
+        dropped: dropped.clone(),
+    }));
+    let stop_requested = AtomicBool::new(false);
+    let watchdog_armed = AtomicBool::new(true);
+    let mut recorded_err = None;
+    let mut woke = false;
+
+    let external_res = execute_interactive_stop(
+        stub_runner_status("external_running", false),
+        &stop_requested,
+        &watchdog_armed,
+        &child_slot,
+        &cage_slot,
+        |err| recorded_err = err,
+        || woke = true,
+        || stub_runner_status("external_running", false),
+    );
+    assert!(!external_res.ok);
+    assert_eq!(external_res.error.as_deref(), Some("EXTERNAL_RUNNER_PROTECTED"));
+    assert!(recorded_err.is_some());
+    assert!(!woke);
+    assert!(cage_slot.lock().unwrap().is_some(), "external stop must not reap cage");
+    assert!(terminated.lock().unwrap().is_empty());
+
+    let mut refreshed = false;
+    let stopped_res = execute_interactive_stop(
+        stub_runner_status("stopped", true),
+        &stop_requested,
+        &watchdog_armed,
+        &child_slot,
+        &cage_slot,
+        |_| {},
+        || woke = true,
+        || {
+            refreshed = true;
+            stub_runner_status("stopped", false)
+        },
+    );
+    assert!(stopped_res.ok);
+    assert!(woke);
+    assert!(refreshed, "reaping lingering cage should refresh returned status");
+    assert!(!stopped_res.status.port_occupied_by_other);
+    assert!(cage_slot.lock().unwrap().is_none());
+    assert_eq!(*terminated.lock().unwrap(), vec![1]);
+    assert!(dropped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn launch_env_hygiene_strips_agent_platform_identity_and_handles_empty_node_binary() {
+    use std::ffi::OsStr;
+
+    assert!(!runner_process_hygiene::has_effective_env_value(None));
+    assert!(!runner_process_hygiene::has_effective_env_value(Some(OsStr::new(""))));
+    assert!(!runner_process_hygiene::has_effective_env_value(Some(OsStr::new("   \t "))));
+    assert!(runner_process_hygiene::has_effective_env_value(Some(OsStr::new(
+        "C:\\node\\node.exe"
+    ))));
+
+    let bundled = Path::new("C:\\Osmat\\resources\\node\\node.exe");
+    let mut cmd_empty_node = Command::new("cmd.exe");
+    apply_runner_launch_env_hygiene(
+        &mut cmd_empty_node,
+        Some(OsStr::new("   ")),
+        Some(bundled),
+        Some("C:\\Users\\tanner\\.Osmat\\runner\\identity.json"),
+    );
+    let envs_empty: Vec<_> = cmd_empty_node.get_envs().collect();
+    assert!(envs_empty.contains(&(
+        OsStr::new("NODE_BINARY"),
+        Some(OsStr::new("C:\\Osmat\\resources\\node\\node.exe"))
+    )));
+    assert!(envs_empty.contains(&(
+        OsStr::new("AGENT_PLATFORM_IDENTITY"),
+        Some(OsStr::new("C:\\Users\\tanner\\.Osmat\\runner\\identity.json"))
+    )));
+
+    let mut cmd_strip_only = Command::new("cmd.exe");
+    apply_runner_launch_env_hygiene(
+        &mut cmd_strip_only,
+        Some(OsStr::new("")),
+        None,
+        None,
+    );
+    let envs_strip: Vec<_> = cmd_strip_only.get_envs().collect();
+    assert!(envs_strip.contains(&(OsStr::new("AGENT_PLATFORM_IDENTITY"), None)));
+    assert!(envs_strip.contains(&(OsStr::new("NODE_BINARY"), None)));
+
+    let mut cmd_explicit_node = Command::new("cmd.exe");
+    apply_runner_launch_env_hygiene(
+        &mut cmd_explicit_node,
+        Some(OsStr::new("C:\\custom\\node.exe")),
+        Some(bundled),
+        None,
+    );
+    let envs_explicit: Vec<_> = cmd_explicit_node.get_envs().collect();
+    assert!(
+        !envs_explicit.iter().any(|(k, _)| *k == OsStr::new("NODE_BINARY")),
+        "non-empty inherited NODE_BINARY must be preserved"
+    );
+    assert!(envs_explicit.contains(&(OsStr::new("AGENT_PLATFORM_IDENTITY"), None)));
+}
