@@ -646,9 +646,10 @@ class SecureConfigStore private constructor(
         next: List<StoredSessionRecord>,
     ) {
         val nextIds = next.mapTo(HashSet(next.size * 2)) { it.id }
-        if (updated.id in nextIds) {
-            sessionDiskStore.writeSession(updated)
+        if (updated.id !in nextIds) {
+            throw SessionCapacityExceededException()
         }
+        sessionDiskStore.writeSession(updated)
         val evictedIds = previous.mapNotNull { old -> old.id.takeIf { it !in nextIds } }
         val unpersistedFailures = sessionDiskStore.evictSessions(evictedIds)
         val published = if (unpersistedFailures.isEmpty()) {

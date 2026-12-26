@@ -163,7 +163,12 @@ internal class SessionDiskStore(
             }
 
             if (legacyRecords != null) {
-                val capped = SessionStoreSupport.retainSessions(legacyRecords)
+                val eligibleLegacy = if (pendingEvictionIds.isEmpty()) {
+                    legacyRecords
+                } else {
+                    legacyRecords.filterNot { it.id in pendingEvictionIds }
+                }
+                val capped = SessionStoreSupport.retainSessions(eligibleLegacy)
                 var allMigrated = true
                 for (rec in capped) {
                     val existing = byId[rec.id]
@@ -174,9 +179,11 @@ internal class SessionDiskStore(
                     }
                 }
                 if (allMigrated) {
-                    runCatching { legacyFile.delete() }
+                    deleteFileStrictly(legacyFile)
                     val legacyTmp = File(storageDir, "$LEGACY_SESSIONS_FILE.tmp")
-                    if (legacyTmp.isFile) runCatching { legacyTmp.delete() }
+                    if (legacyTmp.exists()) {
+                        deleteFileStrictly(legacyTmp)
+                    }
                 }
             }
         }
@@ -185,7 +192,9 @@ internal class SessionDiskStore(
             for (id in pendingEvictionIds) {
                 byId.remove(id)
             }
-            reconcilePendingEvictions()
+            if (!legacyFile.exists()) {
+                reconcilePendingEvictions()
+            }
         }
 
         val retained = SessionStoreSupport.retainSessions(byId.values.toList())

@@ -4,6 +4,7 @@ import dev.tanner.osmat.agenthub.FailFastSseQueue
 import dev.tanner.osmat.agenthub.NativeAgentHubStreamPolicy
 import dev.tanner.osmat.security.BranchSessionResult
 import dev.tanner.osmat.security.SecureConfigStore
+import dev.tanner.osmat.security.SessionCapacityExceededException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -86,18 +87,23 @@ internal class LoopbackSessionAndRunRoutes(
                     ?.mapNotNull { it.strOrNull()?.trim()?.takeIf(String::isNotEmpty) }
                     ?.distinct()
                     .orEmpty()
-                val saved = configStore.createSessionIfAbsent(
-                    SecureConfigStore.StoredSessionRecord(
-                        id = id,
-                        title = title,
-                        modelId = modelId,
-                        harnessMode = body["harnessMode"].strOrNull()?.trim()?.ifEmpty { "auto" } ?: "auto",
-                        executionPlane = body["executionPlane"].strOrNull()?.trim()?.ifEmpty { "phone-direct-api" } ?: "phone-direct-api",
-                        strengthProfile = body["strengthProfile"].strOrNull()?.trim().orEmpty(),
-                        effort = body["effort"].strOrNull()?.trim().orEmpty(),
-                        allowedTools = allowedToolsList,
-                    ),
-                )
+                val saved = try {
+                    configStore.createSessionIfAbsent(
+                        SecureConfigStore.StoredSessionRecord(
+                            id = id,
+                            title = title,
+                            modelId = modelId,
+                            harnessMode = body["harnessMode"].strOrNull()?.trim()?.ifEmpty { "auto" } ?: "auto",
+                            executionPlane = body["executionPlane"].strOrNull()?.trim()?.ifEmpty { "phone-direct-api" } ?: "phone-direct-api",
+                            strengthProfile = body["strengthProfile"].strOrNull()?.trim().orEmpty(),
+                            effort = body["effort"].strOrNull()?.trim().orEmpty(),
+                            allowedTools = allowedToolsList,
+                        ),
+                    )
+                } catch (err: SessionCapacityExceededException) {
+                    respondSessionCapacityExceeded(respond, err)
+                    return true
+                }
                 if (saved == null) {
                     respond(
                         409,
@@ -256,19 +262,24 @@ internal class LoopbackSessionAndRunRoutes(
                     val allowedToolsList = body["allowedTools"].arrOrNull()
                         ?.mapNotNull { it.strOrNull()?.trim()?.takeIf(String::isNotEmpty) }
                         ?.distinct()
-                    val updated = configStore.patchSessionMetadata(
-                        sessionId = sessionId,
-                        title = body["title"].strOrNull(),
-                        pinned = body["pinned"].boolOrNull(),
-                        archived = body["archived"].boolOrNull(),
-                        modelId = body["modelId"].strOrNull(),
-                        harnessMode = body["harnessMode"].strOrNull(),
-                        executionPlane = body["executionPlane"].strOrNull(),
-                        strengthProfile = body["strengthProfile"].strOrNull(),
-                        effort = body["effort"].strOrNull()?.trim(),
-                        todos = todosList,
-                        allowedTools = allowedToolsList,
-                    )
+                    val updated = try {
+                        configStore.patchSessionMetadata(
+                            sessionId = sessionId,
+                            title = body["title"].strOrNull(),
+                            pinned = body["pinned"].boolOrNull(),
+                            archived = body["archived"].boolOrNull(),
+                            modelId = body["modelId"].strOrNull(),
+                            harnessMode = body["harnessMode"].strOrNull(),
+                            executionPlane = body["executionPlane"].strOrNull(),
+                            strengthProfile = body["strengthProfile"].strOrNull(),
+                            effort = body["effort"].strOrNull()?.trim(),
+                            todos = todosList,
+                            allowedTools = allowedToolsList,
+                        )
+                    } catch (err: SessionCapacityExceededException) {
+                        respondSessionCapacityExceeded(respond, err)
+                        return true
+                    }
                     if (updated == null) respond(404, """{"ok":false,"error":"session_not_found"}""")
                     else respond(200, buildJsonObject { put("ok", true); put("session", updated.toJson()) }.toString())
                     return true
@@ -327,7 +338,13 @@ internal class LoopbackSessionAndRunRoutes(
                 val entryId = body["entryId"].strOrNull().orEmpty()
                 val newSessionId = body["newSessionId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
                 val newTitle = body["newTitle"].strOrNull() ?: body["title"].strOrNull()
-                when (val result = configStore.branchSessionWithResult(sessionId, entryId, newSessionId, newTitle)) {
+                val result = try {
+                    configStore.branchSessionWithResult(sessionId, entryId, newSessionId, newTitle)
+                } catch (err: SessionCapacityExceededException) {
+                    respondSessionCapacityExceeded(respond, err)
+                    return true
+                }
+                when (result) {
                     is BranchSessionResult.NotFound -> {
                         respond(404, """{"ok":false,"error":"not_found","message":"Session or entry not found."}""")
                     }
@@ -368,6 +385,21 @@ internal class LoopbackSessionAndRunRoutes(
 
             else -> false
         }
+    }
+
+    private fun respondSessionCapacityExceeded(
+        respond: (Int, String) -> Unit,
+        err: SessionCapacityExceededException,
+    ) {
+        respond(
+            409,
+            buildJsonObject {
+                put("ok", false)
+                put("code", "SESSION_CAPACITY_EXCEEDED")
+                put("error", "session_capacity_exceeded")
+                put("message", err.message ?: "Pinned sessions have reached the limit. Unpin a session first.")
+            }.toString(),
+        )
     }
 
     private fun handleRunSubRoute(
