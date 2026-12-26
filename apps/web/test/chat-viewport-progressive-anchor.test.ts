@@ -367,13 +367,19 @@ describe('@osmat/web progressive expand follow pause and standalone thinking anc
     // Osmat native track
     const nativeStandalone = renderToStaticMarkup(
       createElement(ToolGroupCard, {
+        blockId: 'tg-native-1',
         anchorId: 'tg-native-1',
         items: [],
-        thinkingSegments: ['Native thought'],
+        thinkingSegments: ['Native NEEDLE thought'],
+        findQuery: 'NEEDLE',
+        revealTarget: { token: 1, inThinking: true },
         onQuote: () => {},
       }),
     );
+    expect(nativeStandalone).toContain('data-find-block-id="tg-native-1"');
     expect(nativeStandalone).toContain('data-message-id="thinking:tg-native-1"');
+    expect(nativeStandalone).toContain('aria-expanded="true"');
+    expect(nativeStandalone).toContain('<mark class="chat-find-mark">NEEDLE</mark>');
 
     const nativeWithTool = renderToStaticMarkup(
       createElement(ToolGroupCard, {

@@ -120,28 +120,51 @@ async function resolveOnlineRunnerTarget(params: {
       result: { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' },
     };
   }
-  const sessionsProxy = await agentHubClient.proxyJson('GET', '/v3/remote/sessions', undefined, signal ? { signal } : {});
-  if (!sessionsProxy.ok && sessionsProxy.status === 499) {
-    return {
-      ok: false,
-      result: {
-        ok: false,
-        code: sessionsProxy.code ?? 'CLIENT_ABORTED',
-        status: 499,
-        message: String(sessionsProxy.body.message ?? 'Client disconnected.'),
-      },
-    };
-  }
-  const sessionsSnap = localRunnerDirect
-    ? await localRunnerDirect.enrichRemoteSessionsResponse(sessionsProxy.status, sessionsProxy.body, 'catalog')
-    : sessionsProxy;
+  const isLocalRunner = Boolean(
+    localRunnerDirect &&
+    typeof localRunnerDirect.matchesLocalRunnerId === 'function' &&
+    (await localRunnerDirect.matchesLocalRunnerId(runnerId)),
+  );
   if (signal?.aborted) {
     return {
       ok: false,
       result: { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' },
     };
   }
-  const runners = Array.isArray(sessionsSnap.body.runners) ? (sessionsSnap.body.runners as Array<Record<string, unknown>>) : [];
+
+  let sessionsSnap: { status: number; body: Record<string, unknown> };
+  let rawCursor = 0;
+  if (isLocalRunner) {
+    sessionsSnap = await localRunnerDirect!.enrichRemoteSessionsResponse(503, {}, 'catalog');
+  } else {
+    const sessionsProxy = await agentHubClient.proxyJson('GET', '/v3/remote/sessions', undefined, signal ? { signal } : {});
+    if (!sessionsProxy.ok && sessionsProxy.status === 499) {
+      return {
+        ok: false,
+        result: {
+          ok: false,
+          code: sessionsProxy.code ?? 'CLIENT_ABORTED',
+          status: 499,
+          message: String(sessionsProxy.body.message ?? 'Client disconnected.'),
+        },
+      };
+    }
+    sessionsSnap = localRunnerDirect
+      ? await localRunnerDirect.enrichRemoteSessionsResponse(sessionsProxy.status, sessionsProxy.body, 'catalog')
+      : sessionsProxy;
+    rawCursor = sessionsProxy.ok ? Number(sessionsProxy.body.cursor ?? 0) : 0;
+  }
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      result: { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' },
+    };
+  }
+
+  const runners =
+    sessionsSnap.status >= 200 && sessionsSnap.status < 300 && Array.isArray(sessionsSnap.body.runners)
+      ? (sessionsSnap.body.runners as Array<Record<string, unknown>>)
+      : [];
   const targetRaw = runners.find((r) => String(r.runner_id ?? r.id ?? '') === runnerId);
   const target = targetRaw ? extractRunnerMeta(targetRaw) : null;
   if (!target || !target.online) {
@@ -156,7 +179,6 @@ async function resolveOnlineRunnerTarget(params: {
       result: { ok: false, code: 'MISSING_HOST_GENERATION', message: `Target PC "${runnerId}" has not reported host_generation yet.` },
     };
   }
-  const rawCursor = sessionsProxy.ok ? Number(sessionsProxy.body.cursor ?? 0) : 0;
   const cursor = Number.isSafeInteger(rawCursor) && rawCursor >= 0 ? rawCursor : 0;
   const rawLocalCursor = sessionsSnap.body.local_cursor;
   const localCursor =

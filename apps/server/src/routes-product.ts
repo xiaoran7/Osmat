@@ -332,7 +332,7 @@ export async function handleOsmatProductRoute(
     if (agentHubAccountChanged) {
       options.onAgentHubAccountChanged?.();
     }
-    invalidateMagpieDiscoveryCache(store);
+    invalidateMagpieDiscoveryCache(store, { preserveStale: true });
     invalidateMagpieDashboardCache(options.magpiePluginStore);
     sendJson(res, 200, { ok: true, settings: productStore.getPublicSettings() });
     return true;

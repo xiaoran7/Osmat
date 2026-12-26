@@ -22,12 +22,14 @@ import {
   isGeminiEndpointBase,
   isOpenAiCompatEndpointBase,
   isOpenAiReasoningModel,
+  requiresOpenAiReasoningContentOnToolTurn,
   supportsAnthropicExtendedThinking,
   supportsOpenAiReasoningContentField,
 } from './wire-protocol-helpers.js';
 import {
   describeFetchError,
   OSMAT_FRESH_SOCKET_SYMBOL,
+  parseRetryAfterMs,
   redactSecretInErrorText,
   sanitizeUrlForError,
 } from './http-resilience.js';
@@ -422,6 +424,9 @@ export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<str
           request.endpointBase,
           DEFAULT_ENDPOINT_BASE,
         );
+        const requireReasoningContent =
+          emitReasoningContent &&
+          requiresOpenAiReasoningContentOnToolTurn(request.model.id, request.endpointBase, DEFAULT_ENDPOINT_BASE);
         const reasoningContent =
           msg.thinking ||
           (msg.thinkingBlocks
@@ -431,7 +436,7 @@ export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<str
         messages.push({
           role: 'assistant',
           content: msg.content || null,
-          ...(emitReasoningContent && reasoningContent ? { reasoning_content: reasoningContent } : {}),
+          ...(emitReasoningContent && (reasoningContent || requireReasoningContent) ? { reasoning_content: reasoningContent } : {}),
           tool_calls: msg.toolCalls.map((tc) => ({
             id: tc.id,
             type: 'function',
@@ -543,7 +548,7 @@ function createErrorTurnResult(
   };
 }
 
-function parseRetryAfterMs(headers: Headers, fallbackMs: number): number {
+function resolveWireRetryDelayMs(headers: Headers, fallbackMs: number): number {
   const rawMs = headers.get('retry-after-ms')?.trim();
   if (rawMs) {
     const ms = Number(rawMs);
@@ -551,17 +556,9 @@ function parseRetryAfterMs(headers: Headers, fallbackMs: number): number {
       return Math.min(WIRE_MAX_RETRY_AFTER_MS, Math.max(100, Math.round(ms)));
     }
   }
-  const rawAfter = headers.get('retry-after')?.trim();
-  if (!rawAfter) return fallbackMs;
-  const secs = Number(rawAfter);
-  if (Number.isFinite(secs) && secs >= 0) {
-    return Math.min(WIRE_MAX_RETRY_AFTER_MS, Math.max(100, Math.round(secs * 1000)));
-  }
-  const dateMs = Date.parse(rawAfter);
-  if (Number.isFinite(dateMs)) {
-    return Math.min(WIRE_MAX_RETRY_AFTER_MS, Math.max(100, Math.round(dateMs - Date.now())));
-  }
-  return fallbackMs;
+  const parsedMs = parseRetryAfterMs(headers.get('retry-after'), WIRE_MAX_RETRY_AFTER_MS);
+  if (parsedMs === null) return fallbackMs;
+  return Math.min(WIRE_MAX_RETRY_AFTER_MS, Math.max(100, parsedMs));
 }
 
 function waitAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
@@ -663,7 +660,7 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
       if (!res.ok) {
         const rawErr = await res.text().catch(() => '');
         if (RETRYABLE_WIRE_STATUS.has(res.status) && attempt < WIRE_MAX_RETRIES && firstDeltaMs === undefined) {
-          const delayMs = parseRetryAfterMs(res.headers, WIRE_RETRY_DELAYS_MS[attempt] ?? 1500);
+          const delayMs = resolveWireRetryDelayMs(res.headers, WIRE_RETRY_DELAYS_MS[attempt] ?? 1500);
           const waited = await waitAbortable(delayMs, request.signal);
           if (waited) continue;
           if (request.signal?.aborted) {
@@ -768,7 +765,7 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
         const waited = await waitAbortable(jittered, request.signal);
         if (waited) continue;
       }
-      const info = describeFetchError(err);
+      const info = describeFetchError(err, undefined, request.apiKey);
       const safeDetail = redactSecretInErrorText(info.detail, request.apiKey);
       const errorMessage = request.signal?.aborted
         ? `Wire request aborted: ${safeDetail}`

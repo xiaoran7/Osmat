@@ -226,7 +226,7 @@ export function useHostTelemetry({
     const handleResume = () => {
       if (doc && doc.visibilityState !== 'visible') return;
       if (
-        (syncFreshness() || (!activeSnapshot && Boolean(errorMsg))) &&
+        (syncFreshness() || Boolean(errorMsg)) &&
         !loading &&
         (isLocalHost || (Boolean(fetchRunnerId) && fetchOnline))
       ) {
