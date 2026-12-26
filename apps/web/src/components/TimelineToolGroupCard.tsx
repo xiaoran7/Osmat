@@ -508,6 +508,7 @@ export const ToolGroupCard = memo(function ToolGroupCard({
   showReasoning = true,
   showToolActivity = true,
   defaultExpanded = false,
+  anchorId,
   findQuery = '',
   revealTarget,
   onQuote,
@@ -518,6 +519,7 @@ export const ToolGroupCard = memo(function ToolGroupCard({
   showReasoning?: boolean;
   showToolActivity?: boolean;
   defaultExpanded?: boolean;
+  anchorId?: string;
   findQuery?: string;
   revealTarget?: ToolGroupRevealTarget;
   onQuote: (label: string, text: string) => void;
@@ -551,6 +553,7 @@ export const ToolGroupCard = memo(function ToolGroupCard({
       thoughts={visibleThinking}
       isEn={isEn}
       includeBlocked
+      anchorId={anchorId}
       defaultExpanded={defaultExpanded}
       findQuery={findQuery}
       revealToken={revealTarget?.token}

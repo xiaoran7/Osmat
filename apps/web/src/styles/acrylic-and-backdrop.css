@@ -303,6 +303,15 @@
   text-shadow: none;
 }
 :root[data-has-backdrop="true"][data-surface="solid"] :is(
+  .welcome-gateway-banner,
+  .welcome-urgent-inline
+) {
+  background: color-mix(in oklab, var(--remote-amber) 12%, var(--remote-surface));
+  border-color: var(--amber-border);
+  color: var(--remote-ink);
+  text-shadow: none;
+}
+:root[data-has-backdrop="true"][data-surface="solid"] :is(
   .header-action-pill, .composer-workspace-pill
 ):is(:hover, .active, .is-dirty) {
   background: var(--remote-user-msg-bg);

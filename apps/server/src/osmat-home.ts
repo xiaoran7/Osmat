@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync,
 import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import type { ExecutionPlane, HarnessMode, SkillCategory, SkillDocument } from '@osmat/protocol';
+import { normalizeAutoApproveSettings, type AutoApproveSettings, type ExecutionPlane, type HarnessMode, type SkillCategory, type SkillDocument } from '@osmat/protocol';
 import { scanSkillContent } from '@osmat/harness';
 import {
   VALID_MODES,
@@ -65,6 +65,7 @@ export interface OsmatConfigFileSchema {
   smartPcActiveMute?: boolean;
   fcmEnabled?: boolean;
   notificationsEnabled?: boolean;
+  autoApprove?: AutoApproveSettings;
   memoryPrivacy: 'file-only';
   paths: {
     memoryDir: string;
@@ -145,6 +146,7 @@ const KNOWN_OSMAT_CONFIG_KEYS = new Set<string>([
   'smartPcActiveMute',
   'fcmEnabled',
   'notificationsEnabled',
+  'autoApprove',
   'memoryPrivacy',
   'paths',
   'updatedAt',
@@ -295,6 +297,13 @@ export function readOsmatConfigOverrides(layout: OsmatHomeLayout): Partial<Produ
       diagnostics.push({ code: 'INVALID_BOOLEAN', field: 'notificationsEnabled', message: 'must be a boolean' });
     }
   }
+  if (raw.autoApprove !== undefined) {
+    if (raw.autoApprove && typeof raw.autoApprove === 'object' && !Array.isArray(raw.autoApprove)) {
+      out.autoApprove = normalizeAutoApproveSettings(raw.autoApprove);
+    } else {
+      diagnostics.push({ code: 'INVALID_OBJECT', field: 'autoApprove', message: 'must be an object of boolean flags' });
+    }
+  }
 
   layout.configDiagnostics = diagnostics;
   if (diagnostics.length > 0) {
@@ -315,6 +324,7 @@ export function syncOsmatConfigFile(layout: OsmatHomeLayout, settings: ProductSe
     smartPcActiveMute: settings.smartPcActiveMute,
     fcmEnabled: settings.fcmEnabled,
     notificationsEnabled: settings.notificationsEnabled,
+    autoApprove: normalizeAutoApproveSettings(settings.autoApprove),
     memoryPrivacy: 'file-only',
     paths: {
       memoryDir: 'memory',

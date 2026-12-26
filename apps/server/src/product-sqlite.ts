@@ -28,6 +28,7 @@ import {
   quarantineCorruptSqliteFiles,
   rowToCheckpointMeta,
   rowToSessionMeta,
+  sanitizeSqliteErrorMessage,
   tryLoadNodeSqlite,
   type SessionSummaryRow,
   type SqliteDatabaseLike,
@@ -91,23 +92,6 @@ export function isTransientSqliteError(err: unknown): boolean {
 
 export function isPoisonPillSqliteError(err: unknown): boolean {
   return matchSqliteError(err, SQLITE_POISON_BASE_CODES, POISON_PILL_RE);
-}
-
-function sanitizeErrorMessage(err: unknown): string {
-  let raw: string;
-  if (err instanceof Error) {
-    const extra = err as { errstr?: unknown; code?: unknown };
-    const prefix = typeof extra.errstr === 'string' && extra.errstr && !err.message.includes(extra.errstr)
-      ? `${extra.errstr}: `
-      : typeof extra.code === 'string' && extra.code && !err.message.includes(extra.code)
-        ? `${extra.code}: `
-        : '';
-    raw = `${prefix}${err.message}`;
-  } else {
-    raw = String(err);
-  }
-  const cleaned = raw.replace(/[\r\n\t]+/g, ' ').trim();
-  return cleaned.length > 240 ? `${cleaned.slice(0, 237)}...` : cleaned;
 }
 
 export class ProductSqliteEngine {
@@ -183,7 +167,7 @@ export class ProductSqliteEngine {
           const { backupPath } = beginCorruptSqliteQuarantine(this.dbPath, () => this.closeWithoutCheckpoint());
           this.closed = false;
           console.error(
-            `[ProductSqliteEngine] Quarantined corrupt SQLite database to "${backupPath}" (${sanitizeErrorMessage(err)}); initializing clean database (skipping legacy JSON auto-import).`,
+            `[ProductSqliteEngine] Quarantined corrupt SQLite database to "${backupPath}" (${sanitizeSqliteErrorMessage(err)}); initializing clean database (skipping legacy JSON auto-import).`,
           );
           recoveryPending = true;
           skipLegacyMigration = true;
@@ -335,7 +319,7 @@ export class ProductSqliteEngine {
             this.armFlushTimer(backoffMs);
           } else {
             console.error(
-              `[ProductSqliteEngine] Stopped background flush retries after ${MAX_TRANSIENT_RETRIES} transient lock failures (${this.pendingOps.length} pending ops): ${sanitizeErrorMessage(err)}`,
+              `[ProductSqliteEngine] Stopped background flush retries after ${MAX_TRANSIENT_RETRIES} transient lock failures (${this.pendingOps.length} pending ops): ${sanitizeSqliteErrorMessage(err)}`,
             );
           }
         }
@@ -386,7 +370,7 @@ export class ProductSqliteEngine {
           this.pendingOps.unshift(...batch.slice(i));
           throw opErr;
         }
-        const error = sanitizeErrorMessage(opErr);
+        const error = sanitizeSqliteErrorMessage(opErr);
         quarantined.push({ label: op.label, error });
         console.error(`[ProductSqliteEngine] Quarantined poison-pill write "${op.label}": ${error}`);
       }

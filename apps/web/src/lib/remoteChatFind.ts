@@ -31,7 +31,7 @@ export interface RemoteChatFindOptions {
   showToolActivity?: boolean;
 }
 
-function collectRemoteToolOccurrenceCount(item: ConversationItem, lowerQuery: string): number {
+function collectRemoteToolOccurrenceCount(item: ConversationItem, query: string): number {
   const { label, detail } = formatCleanToolHeader(item);
   const diffExtracted = extractToolDiffStats(item);
   const diffStats = diffExtracted?.stats ?? null;
@@ -47,19 +47,19 @@ function collectRemoteToolOccurrenceCount(item: ConversationItem, lowerQuery: st
 
   let count = 0;
   if (preview) {
-    count += countCaseInsensitiveOccurrences(preview, lowerQuery);
+    count += countCaseInsensitiveOccurrences(preview, query);
   }
   if (diffSource !== 'command' && command) {
-    count += countCaseInsensitiveOccurrences(command, lowerQuery);
+    count += countCaseInsensitiveOccurrences(command, query);
   }
   if (fullDetail) {
-    count += countCaseInsensitiveOccurrences(fullDetail, lowerQuery);
+    count += countCaseInsensitiveOccurrences(fullDetail, query);
   }
   if (description) {
-    count += countCaseInsensitiveOccurrences(description, lowerQuery);
+    count += countCaseInsensitiveOccurrences(description, query);
   }
   if (item.output?.trim() && diffSource !== 'output') {
-    count += countCaseInsensitiveOccurrences(item.output, lowerQuery);
+    count += countCaseInsensitiveOccurrences(item.output, query);
   }
   return count;
 }
@@ -74,7 +74,6 @@ export function buildRemoteTimelineFindIndex(
 
   const showReasoning = options.showReasoning === true;
   const showToolActivity = options.showToolActivity !== false;
-  const lowerQuery = query.toLowerCase();
   const matches: TimelineFindMatch[] = [];
   const matchingBlockIds = new Set<string>();
   const matchingToolItemIds = new Set<string>();
@@ -100,7 +99,7 @@ export function buildRemoteTimelineFindIndex(
     if (!turn) continue;
     for (const block of turn.blocks) {
       if (block.kind === 'system') {
-        pushMatches(countCaseInsensitiveOccurrences(block.text, lowerQuery), {
+        pushMatches(countCaseInsensitiveOccurrences(block.text, query), {
           blockId: block.id,
           blockIndex: turnIndex,
           blockKind: 'entry',
@@ -125,7 +124,7 @@ export function buildRemoteTimelineFindIndex(
         const entryId = toolItems[0]?.id ?? block.key;
         if (thinkingSegments.length > 0) {
           const joinedThinking = thinkingSegments.join('\n\n---\n\n');
-          pushMatches(countMarkdownOccurrences(joinedThinking, lowerQuery), {
+          pushMatches(countMarkdownOccurrences(joinedThinking, query), {
             blockId: block.key,
             blockIndex: turnIndex,
             blockKind: 'tool_group',
@@ -134,7 +133,7 @@ export function buildRemoteTimelineFindIndex(
           });
         }
         for (const item of toolItems) {
-          pushMatches(collectRemoteToolOccurrenceCount(item, lowerQuery), {
+          pushMatches(collectRemoteToolOccurrenceCount(item, query), {
             blockId: block.key,
             blockIndex: turnIndex,
             blockKind: 'tool_group',
@@ -149,7 +148,7 @@ export function buildRemoteTimelineFindIndex(
       const raw = block.answerText !== undefined ? block.answerText : block.item.text;
       if (block.item.kind === 'user') {
         if (!raw.trim()) continue;
-        pushMatches(countCaseInsensitiveOccurrences(raw, lowerQuery), {
+        pushMatches(countCaseInsensitiveOccurrences(raw, query), {
           blockId: block.key,
           blockIndex: turnIndex,
           blockKind: 'entry',
@@ -162,7 +161,7 @@ export function buildRemoteTimelineFindIndex(
       const parsed = splitThinkingContent(raw, false);
       const visibleThinking = showReasoning ? parsed.thinking?.trim() : '';
       if (visibleThinking) {
-        pushMatches(countMarkdownOccurrences(visibleThinking, lowerQuery), {
+        pushMatches(countMarkdownOccurrences(visibleThinking, query), {
           blockId: block.key,
           blockIndex: turnIndex,
           blockKind: 'entry',
@@ -171,7 +170,7 @@ export function buildRemoteTimelineFindIndex(
         });
       }
       if (parsed.cleanText.trim()) {
-        pushMatches(countMarkdownOccurrences(parsed.cleanText, lowerQuery), {
+        pushMatches(countMarkdownOccurrences(parsed.cleanText, query), {
           blockId: block.key,
           blockIndex: turnIndex,
           blockKind: 'entry',

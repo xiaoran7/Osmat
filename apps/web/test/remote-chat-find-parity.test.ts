@@ -12,6 +12,7 @@ import { AgentHubMainStage } from '../src/components/AgentHubMainStage';
 import { AgentHubMessageCard } from '../src/components/AgentHubMessageCard';
 import { CommandPaletteModal } from '../src/components/CommandPaletteAndCheckpoints';
 import { KeyboardShortcutsModal } from '../src/components/KeyboardShortcutsModal';
+import { FencedCodeBlock, highlightFind } from '../src/components/MarkdownCodeAndBlocks';
 import { OsmatRemoteHeader } from '../src/components/OsmatRemoteHeader';
 import { filterShortcutGroups } from '../src/constants/keyboardShortcuts';
 import { I18nProvider } from '../src/i18n/messages';
@@ -23,7 +24,11 @@ import { DEFAULT_UI_PREFS } from '../src/state/uiPreferences';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import type { OsmatProductStore } from '../src/types/product';
 import { resolveGlobalShortcutAction } from '../src/utils/globalShortcutGuard';
-import { resolveMatchAnchorMessageId, stepFindMatchIndex } from '../src/utils/timelineFindIndex';
+import {
+  countCaseInsensitiveOccurrences,
+  resolveMatchAnchorMessageId,
+  stepFindMatchIndex,
+} from '../src/utils/timelineFindIndex';
 
 function makeRemoteSession(overrides: Partial<RemoteSessionInfo> = {}): RemoteSessionInfo {
   return {
@@ -708,5 +713,72 @@ describe('Remote and mobile in-chat find parity', () => {
     expect(exitedHtml).toContain('· streaming…');
     expect(exitedHtml).not.toContain('>Expand<');
     expect(exitedHtml).not.toContain('timeline-followup-row');
+  });
+
+  it('keeps count and highlightFind marks 1:1 on Unicode case-folding edge cases (U+0130, U+212A)', () => {
+    const countRenderedMarks = (text: string, query: string) =>
+      (renderToStaticMarkup(createElement('span', null, highlightFind(text, query, 'u'))).match(/class="chat-find-mark"/g) ?? []).length;
+
+    const cases: Array<[string, string, number]> = [
+      ['\u0130stanbul', 'i', 0],
+      ['\u0130stanbul', '\u0130', 1],
+      ['\u0130stanbul and istanbul', 'i', 1],
+      ['\u212Aelvin', 'k', 0],
+      ['\u212Aelvin', '\u212A', 1],
+    ];
+    for (const [text, query, expected] of cases) {
+      expect(countCaseInsensitiveOccurrences(text, query)).toBe(expected);
+      expect(countRenderedMarks(text, query)).toBe(expected);
+    }
+
+    const session = makeRemoteSession({ executionState: 'idle' });
+    const items: MergedRemoteTranscriptItem[] = [
+      { id: 'u-uni', kind: 'user', text: '\u0130stanbul', turnId: 'turn-uni' },
+    ];
+    const blocks = buildTurnRenderBlocks(items, 'codex', true, false, false, false);
+    expect(buildRemoteTimelineFindIndex([{ blocks }], 'i').totalCount).toBe(0);
+    expect(buildRemoteTimelineFindIndex([{ blocks }], '\u0130').totalCount).toBe(1);
+
+    const stageHub = makeAgentHubStore(session, items);
+    const renderStage = (query: string) =>
+      renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale: 'en', setLocale: () => {} },
+          createElement(AgentHubMainStage, {
+            agentHub: stageHub,
+            session,
+            isMobile: false,
+            chatPrefs: DEFAULT_UI_PREFS.chat,
+            findInChatOpen: true,
+            findInChatQuery: query,
+          }),
+        ),
+      );
+
+    const missHtml = renderStage('i');
+    expect(missHtml).toContain('<span class="pill tabular timeline-find-count" aria-hidden="true">0 / 0</span>');
+    expect(missHtml).not.toContain('class="chat-find-mark"');
+    expect(missHtml).toContain('\u0130stanbul');
+
+    const hitHtml = renderStage('\u0130');
+    expect(hitHtml).toContain('<span class="pill tabular timeline-find-count" aria-hidden="true">1 / 1</span>');
+    expect((hitHtml.match(/<mark class="chat-find-mark">\u0130<\/mark>/g) ?? []).length).toBe(1);
+
+    // FencedCodeBlock uses the same matcher so non-matching Unicode text keeps syntax highlighting.
+    const codeHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(FencedCodeBlock, {
+          lang: 'ts',
+          code: 'const s = "\u0130stanbul";',
+          isStreaming: false,
+          findQuery: 'i',
+        }),
+      ),
+    );
+    expect(codeHtml).toContain('md-tok-keyword');
+    expect(codeHtml).not.toContain('chat-find-mark');
   });
 });

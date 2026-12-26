@@ -12,7 +12,7 @@ import { resolveHubApiUrl, withAndroidLoopbackAuth } from '../state/productApiCl
 import type { OsmatProductStore } from '../types/product';
 import { WindowsControlPanel } from './WindowsControlPanel';
 import {
-  getDesktopOsmatRunnerStatus,
+  getDesktopOsmatRunnerStatusResult,
   isTauriDesktopHost,
   migrateDesktopLegacyRunnerConfig,
   setDesktopLaunchAtLogin,
@@ -22,6 +22,7 @@ import {
   takeoverDesktopLegacyRunner,
   type DesktopOsmatRunnerStatus,
   type DesktopRunnerActionOutcome,
+  type DesktopRunnerIpcResult,
 } from '../utils/tauriHostBridge';
 import { IconAlertFence, IconCheck, IconMonitor, IconPlay, IconRefresh, IconStop } from './Icons';
 
@@ -53,6 +54,9 @@ export function resolveRunnerStateBadge(
   locale: OsmatLocale = 'zh',
 ): { cls: string; label: string } {
   const m = getMessages(locale);
+  if (status?.portOccupiedByOther) {
+    return { cls: 'pill-warn', label: m.ahRunnerPortConflict };
+  }
   if (status?.state === 'managed_running') {
     if (status.remoteConnected === false) {
       return { cls: 'pill-warn', label: m.ahRunnerLocalOffline };
@@ -134,7 +138,9 @@ export interface AutoBindRunnerDeps {
   workspacePath?: string;
   forceRebind: boolean;
   locale?: OsmatLocale;
-  startDesktopRunner: (workspacePath?: string) => Promise<DesktopRunnerActionOutcome | null>;
+  startDesktopRunner: (
+    workspacePath?: string,
+  ) => Promise<DesktopRunnerIpcResult<DesktopRunnerActionOutcome> | DesktopRunnerActionOutcome | null>;
   requestAutoBind: (forceRebind: boolean) => Promise<Awaited<ReturnType<typeof requestAutoBindRunner>>>;
   setStatus: (status: DesktopOsmatRunnerStatus) => void;
   loadStatus: () => Promise<void>;
@@ -157,10 +163,21 @@ export async function executeAutoBindRunner(deps: AutoBindRunnerDeps): Promise<v
   const m = getMessages(locale);
   if (inTauri && !currentStatus?.running) {
     const started = await startDesktopRunner(workspacePath);
-    if (started?.status) setStatus(started.status);
-    if (!started || !started.ok || !started.status.running) {
-      pushToast(started?.message || started?.error || m.ahRunnerStartFailed);
+    if (started && 'data' in started) {
+      if (started.data.status) setStatus(started.data.status);
+      if (!started.data.ok || !started.data.status.running) {
+        pushToast(started.data.message || started.data.error || m.ahRunnerStartFailed);
+        return;
+      }
+    } else if (started && !started.ok && !('status' in started)) {
+      pushToast(m.ahRunnerStartErrToast(started.error || m.ahRunnerDesktopCallErr));
       return;
+    } else {
+      if (started?.status) setStatus(started.status);
+      if (!started || !started.ok || !started.status.running) {
+        pushToast(started?.message || started?.error || m.ahRunnerStartFailed);
+        return;
+      }
     }
   }
   const data = await requestAutoBind(forceRebind);
@@ -257,12 +274,14 @@ export function AgentHubRunnerSidecarCard({
     setLoading(true);
     try {
       if (inTauri) {
-        const nativeStatus = await raceWithAbortSignal(getDesktopOsmatRunnerStatus(), ctrl.signal);
+        const nativeRes = await raceWithAbortSignal(getDesktopOsmatRunnerStatusResult(), ctrl.signal);
         if (!mountedRef.current || ctrl.signal.aborted || seq !== loadSeqRef.current) return;
-        if (nativeStatus) {
-          applyFreshStatus(nativeStatus);
-          return;
+        if (nativeRes.ok) {
+          applyFreshStatus(nativeRes.data);
+        } else {
+          setErrorMsg(m.ahRunnerDesktopStatusErr(nativeRes.error || m.ahRunnerDesktopCallErr));
         }
+        return;
       }
       const url = resolveHubApiUrl('/v1/desktop/osmat-runner/status');
       const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: ctrl.signal }));
@@ -327,11 +346,17 @@ export function AgentHubRunnerSidecarCard({
           action === 'start'
             ? await startDesktopOsmatRunner(store.selectedWorkspacePath || undefined)
             : await stopDesktopOsmatRunner();
-        if (res) {
-          applyFreshStatus(res.status);
-          store.pushToast(res.message);
-          return;
+        if (res.ok) {
+          applyFreshStatus(res.data.status);
+          store.pushToast(res.data.message);
+        } else {
+          store.pushToast(
+            action === 'start'
+              ? m.ahRunnerStartErrToast(res.error || m.ahRunnerDesktopCallErr)
+              : m.ahRunnerStopErrToast(res.error || m.ahRunnerDesktopCallErr),
+          );
         }
+        return;
       }
       const url = resolveHubApiUrl(`/v1/desktop/osmat-runner/${action}`);
       const res = await fetch(
@@ -390,11 +415,13 @@ export function AgentHubRunnerSidecarCard({
     try {
       if (inTauri) {
         const res = await migrateDesktopLegacyRunnerConfig();
-        if (res) {
-          applyFreshStatus(res.status);
-          store.pushToast(res.message);
-          return;
+        if (res.ok) {
+          applyFreshStatus(res.data.status);
+          store.pushToast(res.data.message);
+        } else {
+          store.pushToast(m.ahRunnerMigrateErrToast(res.error || m.ahRunnerDesktopCallErr));
         }
+        return;
       }
       const url = resolveHubApiUrl('/v1/desktop/osmat-runner/migrate-legacy');
       const res = await fetch(url, withAndroidLoopbackAuth(url, { method: 'POST' }));
@@ -456,9 +483,11 @@ export function AgentHubRunnerSidecarCard({
     setActionBusy(true);
     try {
       const res = await takeoverDesktopLegacyRunner(true);
-      if (res) {
-        applyFreshStatus(res.status);
-        store.pushToast(res.message);
+      if (res.ok) {
+        applyFreshStatus(res.data.status);
+        store.pushToast(res.data.message);
+      } else {
+        store.pushToast(m.ahRunnerTakeoverErr(res.error || m.ahRunnerDesktopCallErr));
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -642,7 +671,7 @@ export function AgentHubRunnerSidecarCard({
             <button
               type="button"
               className="btn btn-compact btn-primary"
-              disabled={actionBusy || !status.binaryFound}
+              disabled={actionBusy || !status.binaryFound || Boolean(status.portOccupiedByOther)}
               onClick={() => void triggerAction('start')}
             >
               <IconPlay size={13} />
@@ -680,7 +709,10 @@ export function AgentHubRunnerSidecarCard({
               <span>{m.ahRunnerMigrateBtn}</span>
             </button>
           ) : null}
-          {inTauri && status?.state === 'external_running' && status.binaryFound ? (
+          {inTauri &&
+          status?.state === 'external_running' &&
+          status.binaryFound &&
+          status.runningBinaryKind === 'legacy-agenthub-runner' ? (
             <button
               type="button"
               className="btn btn-compact btn-primary"
