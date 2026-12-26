@@ -15,6 +15,7 @@ import {
   LOCAL_DEVICE,
   partitionConversationsByTab,
   pickVisibleBatchItems,
+  resolveCrossSessionSearchScope,
   resolveDeviceFilter,
   type Conversation,
 } from '../lib/conversationList';
@@ -416,7 +417,18 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     await archiveControllerRef.current?.applyBatchArchive(picked);
   };
 
+  const searchScope = useMemo(
+    () => resolveCrossSessionSearchScope({
+      device,
+      localRunnerId: localRunner?.id,
+      selectedAgentId,
+      tabPool,
+    }),
+    [device, localRunner?.id, selectedAgentId, tabPool],
+  );
+
   const handleSelectSearchHit = useCallback((hit: SessionSearchHit) => {
+    if (!searchScope.enabled || !searchScope.allowedSessionIds?.has(hit.sessionId)) return;
     triggerTactileFeedback('tick');
     const q = searchQuery.trim();
     if (onOpenLocalSessionEntry) {
@@ -430,9 +442,19 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     } else {
       product.selectSession(hit.sessionId);
     }
-  }, [hub.clearRemoteTarget, isMobile, onOpenLocalSession, onOpenLocalSessionEntry, product.hasJumpToSessionEntry, product.jumpToSessionEntry, product.selectSession, product.setDrawerOpen, searchQuery]);
+  }, [hub.clearRemoteTarget, isMobile, onOpenLocalSession, onOpenLocalSessionEntry, product.hasJumpToSessionEntry, product.jumpToSessionEntry, product.selectSession, product.setDrawerOpen, searchQuery, searchScope]);
 
-  const showCrossSessionSearch = Boolean(searchQuery.trim()) && supportsCrossSessionSearch(product.connectionMode);
+  const showCrossSessionSearch = Boolean(searchQuery.trim())
+    && supportsCrossSessionSearch(product.connectionMode)
+    && searchScope.enabled;
+  const searchScopeHint = useMemo(() => {
+    if (!showCrossSessionSearch) return undefined;
+    const hasOutOfScopePeers = (device === 'all' && deviceCount > 1)
+      || tabPool.some((item) => item.kind !== 'local'
+        && (device === 'all' || item.runnerId === device)
+        && (selectedAgentId === 'all' || item.normalizedAgent === selectedAgentId));
+    return hasOutOfScopePeers ? (isEn ? 'Local Osmat only' : '仅本机 Osmat') : undefined;
+  }, [device, deviceCount, isEn, selectedAgentId, showCrossSessionSearch, tabPool]);
   const scopeHydrating = isSidebarScopeHydrating({
     loading: hub.loading,
     device,
@@ -733,6 +755,8 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                 activeSessionId={product.activeSessionId}
                 activeJumpEntryId={product.searchJumpEntryId}
                 hasMetadataMatches={visibleItems.length > 0}
+                allowedSessionIds={searchScope.allowedSessionIds ?? undefined}
+                scopeHint={searchScopeHint}
                 isEn={isEn}
                 onSelectHit={handleSelectSearchHit}
               />

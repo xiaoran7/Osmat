@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复侧边栏跨会话消息搜索忽略当前设备、Agent 与标签页（全部/置顶/归档）筛选条件的问题（`apps/web/src/lib/conversationList.ts`、`apps/web/src/components/SidebarAgentHubPanel.tsx`、`apps/web/src/components/SidebarSearchHits.tsx`）：新增纯函数 `resolveCrossSessionSearchScope` 按 `device`、`localRunnerId`、`selectedAgentId` 与 `tabPool` 判定本机 Osmat 检索资格并产出 `allowedSessionIds`，在选中远端工作站、非 Osmat Agent 或当前标签页无本机会话时关闭 `SidebarSearchHits` 并展示筛选空态；为 `handleSelectSearchHit` 补齐作用域守卫防止越界命中误清 `hub.activeTarget` 或跳转本机会话；在 `SidebarSearchHits` 新增可选 `allowedSessionIds` 与紧凑 `scopeHint`（在存在远端/其他 Agent 同级会话时于既有标题内标注 "仅本机 Osmat"/"Local Osmat only"，无装饰性横幅），过滤渲染命中并保持置顶/归档分页 `Load more` 可用，新增单元测试与行为回归测试（`apps/web/test/cross-session-search.test.ts`、`apps/web/test/sidebar-cross-session-search-scope.test.ts`）。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
