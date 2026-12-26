@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 独立会话搜索（`SessionSearchSupport`）在多词查询或中文全角空格（`\u3000`）跨换行、制表符与连续空白时漏命中的问题：新增共用 `normalizeQueryWhitespace` 统一收拢 `isCollapsibleWhitespace` 空白字符并复用于 `searchSessions` 与 `extractSearchSnippetInternal`（消除桌面 JVM 与 Android ART 差异），`searchSessions` 对消息正文、思考块与会话标题统一改用 `findNormalizedRange` 匹配并将命中的 `IntRange` 透传为 `precomputedMatchRange`（纯空白与纯全角空格查询返回空结果），补充 `SessionSearchSupportTest` 与 `LoopbackSessionSearchTest` 回归测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

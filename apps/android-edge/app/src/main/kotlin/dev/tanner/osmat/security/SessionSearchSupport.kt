@@ -15,7 +15,6 @@ import java.util.Locale
  */
 internal object SessionSearchSupport {
 
-    private val WHITESPACE_REGEX = Regex("\\s+")
     private const val GRAPHEME_MARGIN = 32
     private const val ZWJ = 0x200D
     private const val VARIATION_SELECTOR_TEXT = 0xFE0E
@@ -49,6 +48,26 @@ internal object SessionSearchSupport {
 
     // Android's `\s` also matches Unicode spaces (NBSP, U+3000), unlike the desktop JVM.
     private fun isCollapsibleWhitespace(ch: Char): Boolean = ch.isWhitespace()
+
+    private fun normalizeQueryWhitespace(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        var inWs = false
+        for (ch in raw) {
+            if (isCollapsibleWhitespace(ch)) {
+                if (sb.isNotEmpty() && !inWs) {
+                    sb.append(' ')
+                    inWs = true
+                }
+            } else {
+                sb.append(ch)
+                inWs = false
+            }
+        }
+        if (sb.isNotEmpty() && sb[sb.length - 1] == ' ') {
+            sb.setLength(sb.length - 1)
+        }
+        return sb.toString()
+    }
 
     private fun indexOfIgnoreCase(haystack: String, needle: String, startIndex: Int = 0): Int {
         val needleLen = needle.length
@@ -266,7 +285,7 @@ internal object SessionSearchSupport {
 
         var matchRange = precomputedMatchRange
         if (matchRange == null) {
-            val cleanQuery = query.replace(WHITESPACE_REGEX, " ").trim()
+            val cleanQuery = normalizeQueryWhitespace(query)
             matchRange = if (cleanQuery.isNotEmpty()) findNormalizedRange(raw, cleanQuery) else null
             if (matchRange == null && cleanQuery.isNotEmpty()) {
                 val terms = cleanQuery.split(' ').filter { it.isNotEmpty() }.sortedByDescending { it.length }
@@ -357,7 +376,7 @@ internal object SessionSearchSupport {
         includeArchived: Boolean = false,
         activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
     ): List<SessionSearchHit> {
-        val clean = query.trim()
+        val clean = normalizeQueryWhitespace(query)
         if (clean.isEmpty()) return emptyList()
         val capped = limit.coerceIn(1, 100)
         val safeOffset = offset.coerceAtLeast(0)
@@ -372,12 +391,11 @@ internal object SessionSearchSupport {
 
         val pageHits = ArrayList<SessionSearchHit>(capped)
         var matchedCount = 0
-        val singleTokenQuery = clean.none(::isCollapsibleWhitespace)
 
         for (record in ordered) {
             var matchedIdx = -1
             var matchedBody: String? = null
-            var matchedBodyStart = -1
+            var matchedBodyRange: IntRange? = null
             val toolCallNames = if (activeAccount != null) {
                 PcSessionContextSupport.buildToolCallNameIndex(record.messages)
             } else {
@@ -390,33 +408,32 @@ internal object SessionSearchSupport {
                     activeAccount,
                     toolCallNames,
                 ) ?: continue
-                val contentHitIdx = indexOfIgnoreCase(visibleContent, clean)
+                val contentRange = findNormalizedRange(visibleContent, clean)
                 val body: String?
-                val hitStart: Int
-                if (contentHitIdx >= 0) {
+                val hitRange: IntRange?
+                if (contentRange != null) {
                     body = visibleContent
-                    hitStart = contentHitIdx
+                    hitRange = contentRange
                 } else {
                     val thinking = SessionStoreSupport.extractEffectiveThinking(msg)
-                    val thinkingHitIdx = indexOfIgnoreCase(thinking, clean)
-                    if (thinkingHitIdx >= 0) {
+                    val thinkingRange = findNormalizedRange(thinking, clean)
+                    if (thinkingRange != null) {
                         body = thinking
-                        hitStart = thinkingHitIdx
+                        hitRange = thinkingRange
                     } else {
                         body = null
-                        hitStart = -1
+                        hitRange = null
                     }
                 }
                 if (body != null) {
                     matchedIdx = idx
                     matchedBody = body
-                    matchedBodyStart = hitStart
+                    matchedBodyRange = hitRange
                     break
                 }
             }
-            val titleHitIdx = if (matchedBody == null) indexOfIgnoreCase(record.title, clean) else -1
-            val titleMatched = matchedBody == null && titleHitIdx >= 0
-            if (matchedBody == null && !titleMatched) continue
+            val titleRange = if (matchedBody == null) findNormalizedRange(record.title, clean) else null
+            if (matchedBody == null && titleRange == null) continue
 
             val matchPosition = matchedCount++
             if (matchPosition < safeOffset) continue
@@ -425,32 +442,22 @@ internal object SessionSearchSupport {
             if (matchedBody != null) {
                 val entryId = SessionStoreSupport.resolveSearchEntryId(record, matchedIdx)
                     ?: record.messages[matchedIdx].entryId.ifBlank { "${record.id}_msg_$matchedIdx" }
-                val precomputed = if (singleTokenQuery && matchedBodyStart >= 0) {
-                    matchedBodyStart until (matchedBodyStart + clean.length)
-                } else {
-                    null
-                }
                 pageHits.add(
                     SessionSearchHit(
                         sessionId = record.id,
                         title = record.title,
                         updatedAt = updatedIso,
-                        snippet = extractSearchSnippetInternal(matchedBody, clean, 180, precomputed),
+                        snippet = extractSearchSnippetInternal(matchedBody, clean, 180, matchedBodyRange),
                         entryId = entryId,
                     ),
                 )
             } else {
-                val precomputed = if (singleTokenQuery && titleHitIdx >= 0) {
-                    titleHitIdx until (titleHitIdx + clean.length)
-                } else {
-                    null
-                }
                 pageHits.add(
                     SessionSearchHit(
                         sessionId = record.id,
                         title = record.title,
                         updatedAt = updatedIso,
-                        snippet = extractSearchSnippetInternal(record.title, clean, 180, precomputed),
+                        snippet = extractSearchSnippetInternal(record.title, clean, 180, titleRange),
                         entryId = null,
                     ),
                 )
