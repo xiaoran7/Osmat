@@ -371,7 +371,13 @@ function buildProductionHostTools(
   });
   map.set('read_file', {
     spec: makeSpec('read_file', 'safe'),
-    invoke: async (a) => workspace.readFile({ path: String(a.path ?? ''), offsetLine: typeof a.offsetLine === 'number' ? a.offsetLine : typeof a.startLine === 'number' ? a.startLine : undefined, limitLines: typeof a.limitLines === 'number' ? a.limitLines : undefined, withHashlines: Boolean(a.withHashlines) }),
+    invoke: async (a) => workspace.readFile({
+      path: String(a.path ?? ''),
+      offsetLine: typeof a.offsetLine === 'number' ? a.offsetLine : typeof a.startLine === 'number' ? a.startLine : undefined,
+      offsetByte: typeof a.offsetByte === 'number' ? a.offsetByte : undefined,
+      limitLines: typeof a.limitLines === 'number' ? a.limitLines : undefined,
+      withHashlines: Boolean(a.withHashlines),
+    }),
   });
   let cmCpSeq = 0;
   const emitCodemodeCheckpoint = (filePath: string, existedBefore: boolean, beforeContent: string, afterContent: string): void => {

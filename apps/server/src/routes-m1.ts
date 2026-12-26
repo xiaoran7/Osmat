@@ -266,13 +266,19 @@ export async function handleOsmatM1Route(
       sendJson(res, 400, { ok: false, error: 'invalid_path', message: 'Non-empty path is required.' });
       return true;
     }
+    if (body.offsetByte !== undefined && typeof body.offsetByte !== 'number') {
+      sendJson(res, 400, { ok: false, error: 'invalid_offset', message: 'offsetByte must be a number.' });
+      return true;
+    }
     const result = await workspace.readFile({
       path: body.path,
       offsetLine: typeof body.offsetLine === 'number' ? body.offsetLine : undefined,
+      offsetByte: body.offsetByte,
       limitLines: typeof body.limitLines === 'number' ? body.limitLines : undefined,
       withHashlines: Boolean(body.withHashlines),
     });
-    const status = result.ok ? 200 : result.error?.includes('WorkspaceBoundaryError') ? 403 : 404;
+    const status = result.ok ? 200 : result.error?.includes('WorkspaceBoundaryError') ? 403
+      : result.error?.startsWith('Invalid offsetByte') ? 400 : 404;
     sendJson(res, status, { ...result, result });
     return true;
   }
