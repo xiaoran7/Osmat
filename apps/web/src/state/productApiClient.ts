@@ -2,9 +2,7 @@
  * Osmat v2.1.1 Dual-Backend Product & Embedded AgentHub API Client (Zero Hardcoded Catalogs or Mock Paths).
  * Author: Tanner
  */
-import {
-  classifyMagpieModel, isGeminiEndpointBase, normalizeRawMagpieModel, resolveModelListUrl, type RawMagpieModel,
-} from '@osmat/plugins';
+import { classifyMagpieModel, isGeminiEndpointBase, normalizeRawMagpieModel, resolveModelListUrl, type RawMagpieModel } from '@osmat/plugins';
 import type {
   CompiledSystemPrompt, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
   FileCheckpointRecord, HarnessMode, MemoryMutationResult, MemoryTargetFile,
@@ -29,8 +27,7 @@ import {
 import {
   DEFAULT_PRODUCT_SETTINGS, EMPTY_DECLARATIVE_MEMORY, clearStandaloneMemoryStorage, compileStandalonePrompt,
   formatSessionMarkdown, getStandaloneMemoryStore, getStandaloneSkillsRegistry, mutateStandaloneMemory,
-  normalizeProductSettings, sanitizeSettingsForStorage,
-  saveStandaloneSessionTurn, sliceEntriesForBranch,
+  normalizeProductSettings, sanitizeSettingsForStorage, saveStandaloneSessionTurn, sliceEntriesForBranch,
 } from './productSseClient';
 import { fetchWithLoopbackTokenRetry } from './productSseReplayRecovery';
 import {
