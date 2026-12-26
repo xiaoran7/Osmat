@@ -21,8 +21,16 @@ pub fn latest_remote_diagnostics() -> RemoteDiagnostics {
         .unwrap_or_default()
 }
 
+struct HostStatus {
+    generation: String,
+    workspaces: Vec<PathBuf>,
+    remote_enabled: bool,
+    updated: Instant,
+}
+
 #[derive(Default)]
 pub struct RemoteControl {
+    status: Mutex<Option<HostStatus>>,
     pub stopped: AtomicBool,
     pub connected: AtomicBool,
     pub ready: AtomicBool,
@@ -32,6 +40,49 @@ pub struct RemoteControl {
 }
 
 impl RemoteControl {
+    // Status probes must not queue behind transcript reads or journal writes.
+    // Only the host loop can refresh this heartbeat.
+    pub(crate) fn publish_status(
+        &self,
+        generation: &str,
+        workspaces: &[PathBuf],
+        remote_enabled: bool,
+    ) {
+        let mut slot = self.status.lock().unwrap();
+        if let Some(state) = slot.as_mut()
+            && state.generation == generation
+            && state.workspaces == workspaces
+        {
+            state.updated = Instant::now();
+            state.remote_enabled = remote_enabled;
+        } else {
+            *slot = Some(HostStatus {
+                generation: generation.into(),
+                workspaces: workspaces.to_vec(),
+                remote_enabled,
+                updated: Instant::now(),
+            });
+        }
+    }
+
+    pub(crate) fn status(&self) -> Result<(String, Vec<PathBuf>, bool, bool), String> {
+        let slot = self.status.lock().unwrap();
+        let Some(state) = slot.as_ref() else {
+            return Err("daemon_starting".into());
+        };
+        if self.stopped.load(Ordering::Acquire)
+            || state.updated.elapsed() >= LOCAL_HOST_QUERY_TIMEOUT
+        {
+            return Err("host_not_running".into());
+        }
+        Ok((
+            state.generation.clone(),
+            state.workspaces.clone(),
+            state.remote_enabled,
+            self.connected.load(Ordering::Acquire),
+        ))
+    }
+
     pub(crate) fn note_policy_rejection(&self, seq: i64) -> u32 {
         let Ok(mut guard) = self.policy_strikes.lock() else {
             return 1;
@@ -88,4 +139,26 @@ impl Drop for StopOnExit {
         self.0.connected.store(false, Ordering::Release);
         self.0.ready.store(false, Ordering::Release);
     }
+}
+
+#[test]
+fn status_tracks_host_progress_and_expires_without_it() {
+    let control = RemoteControl::default();
+    control.publish_status("generation", &[], false);
+    assert_eq!(
+        control.status().unwrap(),
+        ("generation".into(), vec![], false, false)
+    );
+    let roots = vec![PathBuf::from("workspace")];
+    control.publish_status("generation", &roots, true);
+    control.connected.store(true, Ordering::Release);
+    assert_eq!(
+        control.status().unwrap(),
+        ("generation".into(), roots, true, true)
+    );
+    control.status.lock().unwrap().as_mut().unwrap().updated -= LOCAL_HOST_QUERY_TIMEOUT;
+    assert!(control.status().is_err());
+    control.publish_status("generation", &[], false);
+    control.stopped.store(true, Ordering::Release);
+    assert!(control.status().is_err());
 }
