@@ -41,22 +41,30 @@ export function canonicalizeWorkspaceRoot(workspaceRoot?: string | null, allowFa
   if (!trimmed) return null;
   const resolvedPath = resolve(trimmed);
   try {
-    return normalizePathKey(realpathSync(resolvedPath));
+    return normalizePathKey(realpathSync.native(resolvedPath));
   } catch {
     return allowFallback ? normalizePathKey(resolvedPath) : null;
   }
 }
 
+export function canonicalizePath(targetPath?: string | null): string {
+  const trimmed = targetPath?.trim();
+  if (!trimmed) return '';
+  const abs = resolve(trimmed);
+  try {
+    return normalizePathKey(realpathSync.native(abs));
+  } catch {
+    return normalizePathKey(abs);
+  }
+}
+
+export function canonicalizeWorkspaceMcpConfigPath(workspaceRoot?: string | null): string {
+  const canonicalRoot = canonicalizeWorkspaceRoot(workspaceRoot, true);
+  return canonicalRoot ? normalizePathKey(join(canonicalRoot, '.Osmat', 'mcp.json')) : '';
+}
+
 export function isSameCanonicalPath(pathA: string, pathB: string): boolean {
-  const resolveCanonical = (p: string): string => {
-    const abs = resolve(p);
-    try {
-      return normalizePathKey(realpathSync(abs));
-    } catch {
-      return normalizePathKey(abs);
-    }
-  };
-  return resolveCanonical(pathA) === resolveCanonical(pathB);
+  return canonicalizePath(pathA) === canonicalizePath(pathB);
 }
 
 export function resolveProjectMcpTrustFilePath(osmatHomeDir?: string | null): string {

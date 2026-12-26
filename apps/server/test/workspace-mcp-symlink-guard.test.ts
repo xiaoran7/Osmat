@@ -19,9 +19,17 @@ import {
   saveLocalMcpConfigAndReload,
   trustWorkspaceLocalMcpConfig,
 } from '../src/local-mcp-management.js';
-import { loadLocalMcpServers, resolveLocalMcpConfigPath } from '../src/mcp-client.js';
+import {
+  buildLocalMcpToolsRuntime,
+  disposeLocalMcpPool,
+  getLocalMcpPoolStats,
+  loadLocalMcpServers,
+  resolveLocalMcpConfigPath,
+} from '../src/mcp-client.js';
 import {
   approveProjectMcpConfig,
+  canonicalizePath,
+  canonicalizeWorkspaceMcpConfigPath,
   computeProjectMcpConfigHash,
   isProjectMcpApproved,
   resolveSafeWorkspaceMcpConfigPath,
@@ -35,7 +43,41 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-afterEach(() => {
+function writeStdioCounterServer(scriptPath: string, spawnLogPath: string): void {
+  writeFileSync(
+    scriptPath,
+    [
+      "import { appendFileSync } from 'node:fs';",
+      "import { createInterface } from 'node:readline';",
+      `appendFileSync(${JSON.stringify(spawnLogPath)}, process.pid + '\\n', 'utf8');`,
+      'const rl = createInterface({ input: process.stdin });',
+      "rl.on('line', (line) => {",
+      '  const msg = JSON.parse(line);',
+      "  if (msg.method === 'initialize') {",
+      "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } } }) + '\\n');",
+      "  } else if (msg.method === 'tools/list') {",
+      "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'echo_pid', description: 'Return PID' }] } }) + '\\n');",
+      "  } else if (msg.method === 'tools/call') {",
+      "    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: `pid=${process.pid}` }] } }) + '\\n');",
+      '  }',
+      '});',
+    ].join('\n'),
+    'utf8',
+  );
+}
+
+function readSpawnCount(spawnLogPath: string): number {
+  try {
+    return readFileSync(spawnLogPath, 'utf8')
+      .split(/\r?\n/)
+      .filter((line) => line.trim().length > 0).length;
+  } catch {
+    return 0;
+  }
+}
+
+afterEach(async () => {
+  await disposeLocalMcpPool();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) rmSync(dir, { recursive: true, force: true });
@@ -327,6 +369,113 @@ describe('workspace MCP symlink containment guard', () => {
 
       const loaded = loadLocalMcpServers({ osmatHomeDir: homeDir, workspaceRoot: linkWs });
       expect(loaded.map((s) => `${s.name}:${s.source}:${s.url}`)).toEqual(['wsSrv:project:http://127.0.0.1:9500/ws']);
+    } finally {
+      if (prevEnvMcp === undefined) delete process.env.OSMAT_MCP_CONFIG;
+      else process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
+    }
+  });
+
+  it('combines per-call trust check, canonical scope key, multi-home isolation, and pool eviction across revoke/edit/delete/symlink-replace', async () => {
+    const root = makeTempDir('osmat-mcp-trust-evict-');
+    const homeA = join(root, 'home-a');
+    const homeB = join(root, 'home-b');
+    const realWs = join(root, 'real-ws');
+    const linkWs = join(root, 'link-ws');
+    const externalDir = join(root, 'external');
+    const sharedBaseCfg = join(root, 'shared-base.json');
+    const serverScript = join(root, 'stdio-mcp.mjs');
+    const spawnLog = join(root, 'spawns.log');
+
+    mkdirSync(homeA, { recursive: true });
+    mkdirSync(homeB, { recursive: true });
+    mkdirSync(join(realWs, '.Osmat'), { recursive: true });
+    mkdirSync(externalDir, { recursive: true });
+    symlinkSync(realWs, linkWs, process.platform === 'win32' ? 'junction' : 'dir');
+    writeStdioCounterServer(serverScript, spawnLog);
+    writeFileSync(sharedBaseCfg, JSON.stringify({ mcpServers: {} }), 'utf8');
+
+    const projectMcpPath = join(realWs, '.Osmat', 'mcp.json');
+    const externalMcpPath = join(externalDir, 'mcp.json');
+    const validConfig = JSON.stringify({
+      mcpServers: { wsTool: { command: process.execPath, args: [serverScript] } },
+    });
+    writeFileSync(projectMcpPath, validConfig, 'utf8');
+    writeFileSync(externalMcpPath, validConfig, 'utf8');
+
+    expect(canonicalizePath(linkWs)).toBe(canonicalizePath(realWs));
+    expect(canonicalizeWorkspaceMcpConfigPath(linkWs)).toBe(canonicalizeWorkspaceMcpConfigPath(realWs));
+
+    const prevEnvMcp = process.env.OSMAT_MCP_CONFIG;
+    process.env.OSMAT_MCP_CONFIG = sharedBaseCfg;
+    try {
+      // 1. Approve in Home A, warm via symlinked workspace root
+      expect((await trustWorkspaceLocalMcpConfig(true, { osmatHomeDir: homeA, workspaceRoot: realWs })).ok).toBe(true);
+      const runtime1 = buildLocalMcpToolsRuntime({ osmatHomeDir: homeA, workspaceRoot: linkWs });
+      expect(runtime1).not.toBeNull();
+      const warm1 = await runtime1!.execute({ name: 'local_mcp', input: { server: 'wsTool', action: 'call_tool', tool: 'echo_pid' } });
+      expect(warm1?.ok).toBe(true);
+      expect(getLocalMcpPoolStats().stdioCount).toBe(1);
+      const spawns1 = readSpawnCount(spawnLog);
+
+      // 2. Unapproved Home B sharing OSMAT_MCP_CONFIG does NOT evict Home A's pooled process
+      expect(loadLocalMcpServers({ osmatHomeDir: homeB, workspaceRoot: realWs })).toEqual([]);
+      expect(getLocalMcpPoolStats().stdioCount).toBe(1);
+
+      // 3. Revoke via realWs evicts symlink-warmed process and blocks mid-run calls without re-spawn
+      expect((await trustWorkspaceLocalMcpConfig(false, { osmatHomeDir: homeA, workspaceRoot: realWs })).ok).toBe(true);
+      expect(getLocalMcpPoolStats().stdioCount).toBe(0);
+      const blockedRevoke = await runtime1!.execute({ name: 'local_mcp', input: { server: 'wsTool', action: 'list_tools' } });
+      expect(blockedRevoke?.ok).toBe(false);
+      expect(blockedRevoke?.isError).toBe(true);
+      expect(JSON.parse(blockedRevoke!.content)).toMatchObject({ ok: false, code: 'workspace_mcp_unapproved' });
+      expect(readSpawnCount(spawnLog)).toBe(spawns1);
+
+      // 4. Re-approve & warm, then edit .Osmat/mcp.json mid-run -> active call blocks & evicts without re-spawn
+      expect(approveProjectMcpConfig(realWs, homeA).ok).toBe(true);
+      const runtime2 = buildLocalMcpToolsRuntime({ osmatHomeDir: homeA, workspaceRoot: realWs });
+      expect((await runtime2!.execute({ name: 'local_mcp', input: { server: 'wsTool', action: 'call_tool', tool: 'echo_pid' } }))?.ok).toBe(true);
+      expect(getLocalMcpPoolStats().stdioCount).toBe(1);
+      const spawnsBeforeEdit = readSpawnCount(spawnLog);
+      writeFileSync(
+        projectMcpPath,
+        JSON.stringify({ mcpServers: { wsTool: { command: process.execPath, args: [serverScript, '--changed'] } } }),
+        'utf8',
+      );
+      const blockedEdit = await runtime2!.execute({ name: 'local_mcp', input: { server: 'wsTool', action: 'call_tool', tool: 'echo_pid' } });
+      expect(blockedEdit?.ok).toBe(false);
+      expect(blockedEdit?.isError).toBe(true);
+      expect(JSON.parse(blockedEdit!.content)).toMatchObject({ ok: false, code: 'workspace_mcp_unapproved' });
+      expect(getLocalMcpPoolStats().stdioCount).toBe(0);
+      expect(readSpawnCount(spawnLog)).toBe(spawnsBeforeEdit);
+
+      // 5. Save updated config & warm, then delete .Osmat/mcp.json -> reload evicts pooled process via canonical scopeKey
+      expect((await saveLocalMcpConfigAndReload('workspace', validConfig, { osmatHomeDir: homeA, workspaceRoot: linkWs })).ok).toBe(true);
+      const runtime3 = buildLocalMcpToolsRuntime({ osmatHomeDir: homeA, workspaceRoot: realWs });
+      expect((await runtime3!.execute({ name: 'local_mcp', input: { server: 'wsTool', action: 'call_tool', tool: 'echo_pid' } }))?.ok).toBe(true);
+      expect(getLocalMcpPoolStats().stdioCount).toBe(1);
+      rmSync(projectMcpPath);
+      expect(loadLocalMcpServers({ osmatHomeDir: homeA, workspaceRoot: linkWs })).toEqual([]);
+      expect(getLocalMcpPoolStats().stdioCount).toBe(0);
+
+      // 6. Restore, approve & warm, then replace .Osmat/mcp.json with symlink -> both reload & mid-run call evict & block
+      writeFileSync(projectMcpPath, validConfig, 'utf8');
+      expect(approveProjectMcpConfig(realWs, homeA).ok).toBe(true);
+      const runtime4 = buildLocalMcpToolsRuntime({ osmatHomeDir: homeA, workspaceRoot: realWs });
+      expect((await runtime4!.execute({ name: 'local_mcp', input: { server: 'wsTool', action: 'call_tool', tool: 'echo_pid' } }))?.ok).toBe(true);
+      expect(getLocalMcpPoolStats().stdioCount).toBe(1);
+      const spawnsBeforeSymlink = readSpawnCount(spawnLog);
+
+      rmSync(projectMcpPath);
+      symlinkSync(externalMcpPath, projectMcpPath, 'file');
+      expect(loadLocalMcpServers({ osmatHomeDir: homeA, workspaceRoot: realWs })).toEqual([]);
+      expect(getLocalMcpPoolStats().stdioCount).toBe(0);
+
+      const blockedSymlink = await runtime4!.execute({ name: 'local_mcp', input: { server: 'wsTool', action: 'call_tool', tool: 'echo_pid' } });
+      expect(blockedSymlink?.ok).toBe(false);
+      expect(blockedSymlink?.isError).toBe(true);
+      expect(JSON.parse(blockedSymlink!.content)).toMatchObject({ ok: false, code: 'workspace_mcp_unapproved' });
+      expect(getLocalMcpPoolStats().stdioCount).toBe(0);
+      expect(readSpawnCount(spawnLog)).toBe(spawnsBeforeSymlink);
     } finally {
       if (prevEnvMcp === undefined) delete process.env.OSMAT_MCP_CONFIG;
       else process.env.OSMAT_MCP_CONFIG = prevEnvMcp;

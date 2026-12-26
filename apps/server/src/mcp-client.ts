@@ -18,6 +18,7 @@ import {
   configureLocalMcpPool,
   deleteHttpSessionEntry,
   disposeLocalMcpPool,
+  evictMcpServerFromPool,
   extractMcpTextContent,
   formatMcpRpcError,
   getHttpSessionPool,
@@ -31,7 +32,12 @@ import {
   type CachedHttpSession,
   type McpInvokeResult,
 } from './mcp-pool.js';
-import { isProjectMcpApproved, isSameCanonicalPath, resolveSafeWorkspaceMcpConfigPath } from './mcp-trust.js';
+import {
+  canonicalizePath,
+  canonicalizeWorkspaceMcpConfigPath,
+  isProjectMcpApproved,
+  resolveSafeWorkspaceMcpConfigPath,
+} from './mcp-trust.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
 
@@ -181,6 +187,7 @@ export function loadLocalMcpServers(input?: string | LocalMcpLoadOptions): Local
   const explicitPath = opts.configPath?.trim();
   const envPath = (process.env.OSMAT_MCP_CONFIG ?? '').trim();
   const homeDir = opts.osmatHomeDir?.trim();
+  const effectiveHomeDir = homeDir || resolveDefaultOsmatHomeDir();
   let baseFile = '';
   let baseSource: LocalMcpConfigSource = 'home';
   if (explicitPath) {
@@ -189,22 +196,21 @@ export function loadLocalMcpServers(input?: string | LocalMcpLoadOptions): Local
   } else if (envPath) {
     baseFile = envPath;
     baseSource = 'env';
-  } else if (homeDir) {
-    baseFile = join(homeDir, 'mcp.json');
-    baseSource = 'home';
   } else {
-    baseFile = join(resolveDefaultOsmatHomeDir(), 'mcp.json');
+    baseFile = join(effectiveHomeDir, 'mcp.json');
     baseSource = 'home';
   }
   if (baseFile) mergeMcpConfigLayer(merged, baseFile, baseSource);
-  const resolvedBaseFile = baseFile ? resolve(baseFile) : '';
+  const canonicalHomeDir = canonicalizePath(effectiveHomeDir);
+  const canonicalBaseFile = baseFile ? canonicalizePath(baseFile) : '';
   const baseFileSignatures = Array.from(merged.values(), (s) => buildMcpServerSignature(s));
 
   const wsRoot = opts.workspaceRoot?.trim();
   const safeWs = wsRoot ? resolveSafeWorkspaceMcpConfigPath(wsRoot) : null;
   const projectFile = safeWs?.ok && safeWs.exists ? safeWs.configPath : '';
-  const hasDistinctProjectFile = Boolean(projectFile && (!baseFile || !isSameCanonicalPath(projectFile, resolvedBaseFile)));
-  if (hasDistinctProjectFile && isProjectMcpApproved(wsRoot, homeDir)) {
+  const canonicalProjectFile = wsRoot ? canonicalizeWorkspaceMcpConfigPath(wsRoot) : '';
+  const hasDistinctProjectFile = Boolean(projectFile && (!canonicalBaseFile || canonicalProjectFile !== canonicalBaseFile));
+  if (hasDistinctProjectFile && isProjectMcpApproved(wsRoot, effectiveHomeDir)) {
     mergeMcpConfigLayer(merged, projectFile, 'project', wsRoot, opts.allowProjectOverride === true);
   }
 
@@ -216,9 +222,9 @@ export function loadLocalMcpServers(input?: string | LocalMcpLoadOptions): Local
     if (s.source === 'project') projectSignatures.push(sig);
     else baseSignatures.push(sig);
   }
-  const scopeKey = JSON.stringify([resolvedBaseFile, projectFile ? resolve(projectFile) : '']);
+  const scopeKey = JSON.stringify([canonicalHomeDir, canonicalBaseFile, canonicalProjectFile]);
   reconcileMcpPoolScope(scopeKey, [...baseSignatures, ...projectSignatures], {
-    baseFile: resolvedBaseFile,
+    baseFile: canonicalBaseFile,
     baseFileSignatures,
     baseSignatures,
     projectSignatures,
@@ -703,6 +709,20 @@ export function buildLocalMcpToolsRuntime(options?: {
     const cfg = byName.get(serverName);
     if (!cfg) {
       return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: `Unknown MCP server "${serverName}". Available: ${names.join(', ')}` }) };
+    }
+    if (cfg.source === 'project' && !isProjectMcpApproved(options?.workspaceRoot, options?.osmatHomeDir)) {
+      evictMcpServerFromPool(cfg);
+      return {
+        ok: false,
+        isError: true,
+        content: JSON.stringify({
+          ok: false,
+          server: cfg.name,
+          source: cfg.source,
+          code: 'workspace_mcp_unapproved',
+          error: `Workspace MCP server "${cfg.name}" is blocked because workspace MCP trust was revoked or .Osmat/mcp.json changed. Re-approve workspace MCP trust to resume.`,
+        }),
+      };
     }
     const action = typeof call.input.action === 'string' ? call.input.action.trim() : 'call_tool';
     if (action === 'list_tools') {
