@@ -146,7 +146,7 @@ fn serializes_osmat_runner_status_with_port_conflict_and_extended_fields() {
         remote_connected: Some(false),
         remote_transport: Some("wss".to_string()),
         remote_endpoint: Some("wss://hub.example.test/v3/remote/ws".to_string()),
-        config_dir: "C:\\Users\\tanner\\.Osmat\\runner".to_string(),
+        config_dir: "C:\\Osmat\\test-home\\.Osmat\\runner".to_string(),
         config_source: "osmat-home".to_string(),
         unified_home_active: true,
         legacy_migration_available: false,
@@ -166,6 +166,10 @@ fn serializes_osmat_runner_status_with_port_conflict_and_extended_fields() {
     assert_eq!(
         json["runningBinaryPath"],
         serde_json::json!("C:\\Legacy\\agenthub-runner.exe")
+    );
+    assert_eq!(
+        json["configDir"],
+        serde_json::json!("C:\\Osmat\\test-home\\.Osmat\\runner")
     );
     assert_eq!(json["unifiedHomeActive"], serde_json::json!(true));
     assert_eq!(
