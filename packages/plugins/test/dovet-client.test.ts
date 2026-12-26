@@ -297,4 +297,200 @@ describe('@osmat/plugins DovetRelayClient & guardrails', () => {
     expect(seenUrls.filter((u) => u.includes(`/upload/chunk/${uuid}`)).length).toBe(1);
     expect(seenUrls.some((u) => u.includes(`/upload/finish/${uuid}`))).toBe(false);
   });
+
+  it('rejects HTTP 200 error envelopes and non-JSON responses on /upload/chunk without calling /upload/finish', async () => {
+    const uuid = '0123456789abcdef0123456789abcdef';
+    let finishCalls = 0;
+    let chunkMode: 'code500' | 'nonJson' = 'code500';
+    let chunkCalls = 0;
+
+    const client = new DovetRelayClient({
+      serverUrl: 'https://clip.example.org',
+      authCode: 'secret-code',
+      fetchImpl: (async (input, init) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.endsWith('/upload/chunk') && method === 'POST') {
+          return new Response(JSON.stringify({ code: 200, result: { uuid } }), { status: 200 });
+        }
+        if (url.endsWith(`/upload/chunk/${uuid}`) && method === 'POST') {
+          chunkCalls += 1;
+          if (chunkMode === 'code500') {
+            return new Response(JSON.stringify({ code: 500, msg: 'chunk write failed' }), { status: 200 });
+          }
+          return new Response('<html>gateway error</html>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+        }
+        if (url.includes(`/upload/finish/${uuid}`) && method === 'POST') {
+          finishCalls += 1;
+          return new Response(JSON.stringify({ code: 200, result: { id: 99, name: 'bad.bin', cache: uuid } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ code: 200, result: {} }), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    const multiChunk = new Uint8Array(2 * 1024 * 1024 + 64);
+    await expect(
+      client.uploadFileBytes({ fileName: 'bad.bin', bytes: multiChunk, room: 'osmat' }),
+    ).rejects.toMatchObject({
+      code: 'DOVET_RELAY_REJECTED',
+      status: 500,
+    });
+    expect(chunkCalls).toBe(1);
+    expect(finishCalls).toBe(0);
+
+    chunkMode = 'nonJson';
+    await expect(
+      client.uploadFileBytes({ fileName: 'bad2.bin', bytes: new Uint8Array([1, 2, 3]), room: 'osmat' }),
+    ).rejects.toMatchObject({
+      code: 'DOVET_INVALID_JSON',
+      status: 502,
+    });
+    expect(finishCalls).toBe(0);
+  });
+
+  it('openFileStream enforces 256 MiB cap, clears header timeout after headers, enforces idle-read timeout, and propagates aborts', async () => {
+    const uuid = 'abcdef0123456789abcdef0123456789';
+
+    // 1. Declared Content-Length > 256 MiB fails immediately with 413
+    const declaredTooLargeClient = new DovetRelayClient({
+      serverUrl: 'https://clip.example.org',
+      fetchImpl: (async () =>
+        new Response(new ReadableStream({ start(c) { c.close(); } }), {
+          status: 200,
+          headers: { 'Content-Length': String(256 * 1024 * 1024 + 1) },
+        })) as typeof fetch,
+    });
+    await expect(declaredTooLargeClient.openFileStream(uuid, 'huge.bin')).rejects.toMatchObject({
+      code: 'DOVET_FILE_TOO_LARGE',
+      status: 413,
+    });
+
+    // 2. Chunked stream exceeding 256 MiB fails mid-stream with 413 and aborts upstream
+    let overflowAborted = false;
+    const oneMiB = new Uint8Array(1024 * 1024);
+    const streamedTooLargeClient = new DovetRelayClient({
+      serverUrl: 'https://clip.example.org',
+      fetchImpl: (async (_input, init) => {
+        init?.signal?.addEventListener('abort', () => { overflowAborted = true; }, { once: true });
+        let emitted = 0;
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (emitted >= 257) {
+              controller.close();
+              return;
+            }
+            emitted += 1;
+            controller.enqueue(oneMiB);
+          },
+        });
+        return new Response(body, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } });
+      }) as typeof fetch,
+    });
+    const openedLarge = await streamedTooLargeClient.openFileStream(uuid, 'chunked-huge.bin');
+    expect(openedLarge.contentLength).toBeNull();
+    const largeReader = openedLarge.stream.getReader();
+    await expect(
+      (async () => {
+        while (true) {
+          const { done } = await largeReader.read();
+          if (done) break;
+        }
+      })(),
+    ).rejects.toMatchObject({
+      code: 'DOVET_FILE_TOO_LARGE',
+      status: 413,
+    });
+    expect(overflowAborted).toBe(true);
+
+    // 3. Header timeout clears once headers arrive: body taking longer than headerTimeoutMs succeeds if chunks arrive within idleTimeoutMs
+    const slowTrickleClient = new DovetRelayClient({
+      serverUrl: 'https://clip.example.org',
+      fetchImpl: (async () => {
+        let count = 0;
+        const body = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            if (count >= 4) {
+              controller.close();
+              return;
+            }
+            count += 1;
+            await new Promise((r) => setTimeout(r, 25));
+            controller.enqueue(new Uint8Array([count]));
+          },
+        });
+        return new Response(body, { status: 200, headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': '4' } });
+      }) as typeof fetch,
+    });
+    const trickle = await slowTrickleClient.openFileStream(uuid, 'trickle.bin', undefined, {
+      headerTimeoutMs: 40,
+      idleTimeoutMs: 200,
+    });
+    expect(trickle.contentLength).toBe(4);
+    const trickleChunks: number[] = [];
+    const trickleReader = trickle.stream.getReader();
+    while (true) {
+      const { done, value } = await trickleReader.read();
+      if (done) break;
+      if (value) trickleChunks.push(...value);
+    }
+    expect(trickleChunks).toEqual([1, 2, 3, 4]);
+
+    // 4. Idle-read timeout aborts stalled stream and signals upstream
+    let idleAborted = false;
+    const stalledClient = new DovetRelayClient({
+      serverUrl: 'https://clip.example.org',
+      fetchImpl: (async (_input, init) => {
+        init?.signal?.addEventListener('abort', () => { idleAborted = true; }, { once: true });
+        let sentFirst = false;
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!sentFirst) {
+              sentFirst = true;
+              controller.enqueue(new Uint8Array([1, 2, 3]));
+              return;
+            }
+            return new Promise(() => { /* never resolves */ });
+          },
+        });
+        return new Response(body, { status: 200 });
+      }) as typeof fetch,
+    });
+    const stalled = await stalledClient.openFileStream(uuid, 'stalled.bin', undefined, { idleTimeoutMs: 45 });
+    const stalledReader = stalled.stream.getReader();
+    expect((await stalledReader.read()).value).toEqual(new Uint8Array([1, 2, 3]));
+    await expect(stalledReader.read()).rejects.toMatchObject({
+      code: 'DOVET_STREAM_IDLE_TIMEOUT',
+      status: 504,
+    });
+    expect(idleAborted).toBe(true);
+
+    // 5. Caller abort mid-stream rejects reader and propagates abort to upstream
+    let midStreamAborted = false;
+    const midAbortCtrl = new AbortController();
+    const abortableClient = new DovetRelayClient({
+      serverUrl: 'https://clip.example.org',
+      fetchImpl: (async (_input, init) => {
+        init?.signal?.addEventListener('abort', () => { midStreamAborted = true; }, { once: true });
+        let sentFirst = false;
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!sentFirst) {
+              sentFirst = true;
+              controller.enqueue(new Uint8Array([9, 8]));
+              return;
+            }
+            return new Promise(() => { /* wait for abort */ });
+          },
+        });
+        return new Response(body, { status: 200 });
+      }) as typeof fetch,
+    });
+    const openedAbort = await abortableClient.openFileStream(uuid, 'abort.bin', midAbortCtrl.signal);
+    const abortReader = openedAbort.stream.getReader();
+    expect((await abortReader.read()).value).toEqual(new Uint8Array([9, 8]));
+    const pendingRead = abortReader.read();
+    midAbortCtrl.abort(new Error('client_closed'));
+    await expect(pendingRead).rejects.toBeInstanceOf(DovetRelayError);
+    expect(midStreamAborted).toBe(true);
+  });
 });

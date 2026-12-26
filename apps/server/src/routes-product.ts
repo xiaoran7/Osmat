@@ -163,7 +163,7 @@ export async function handleOsmatProductRoute(
       productStore.syncDiskSkillsIfStaleAsync(forceRefresh),
     ]);
     const wsSig = buildBootstrapWorkspacesSig(workspaces);
-    const modelsSig = discovery.models.map((m) => m.id).join('|');
+    const modelsSig = JSON.stringify(discovery.models);
     const dynHash = createHash('sha256')
       .update(`${discovery.errorCode ?? ''}\0${discovery.endpoint ?? ''}\0${modelsSig}\0${hostCapabilities.gitBranch ?? ''}\0${wsSig}`)
       .digest('hex')
@@ -332,7 +332,7 @@ export async function handleOsmatProductRoute(
     if (agentHubAccountChanged) {
       options.onAgentHubAccountChanged?.();
     }
-    invalidateMagpieDiscoveryCache(store);
+    invalidateMagpieDiscoveryCache(store, { preserveStale: true });
     invalidateMagpieDashboardCache(options.magpiePluginStore);
     sendJson(res, 200, { ok: true, settings: productStore.getPublicSettings() });
     return true;

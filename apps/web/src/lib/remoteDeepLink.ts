@@ -143,3 +143,37 @@ export function syncRemoteDeepLinkTargetToWindow(
   if (!win?.location) return;
   replaceWindowSearch(buildRemoteDeepLinkTargetSearch(win.location.search, target), win);
 }
+
+let activeWebPushDeepLinkConsumers = 0;
+
+export function claimWebPushDeepLinkConsumer(): () => void {
+  activeWebPushDeepLinkConsumers += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeWebPushDeepLinkConsumers = Math.max(0, activeWebPushDeepLinkConsumers - 1);
+  };
+}
+
+export function isWebPushDeepLinkConsumerActive(): boolean {
+  return activeWebPushDeepLinkConsumers > 0;
+}
+
+export function attachPreAppWebPushDeepLinkSync(
+  win: Pick<Window, 'location' | 'history'> | undefined = typeof window !== 'undefined' ? window : undefined,
+  nav: Partial<Pick<Navigator, 'serviceWorker'>> | undefined = typeof navigator !== 'undefined' ? navigator : undefined,
+): () => void {
+  const sw = nav && 'serviceWorker' in nav ? nav.serviceWorker : undefined;
+  if (!win?.location || !sw) {
+    return () => {};
+  }
+  const onMessage = (event: MessageEvent) => {
+    if (isWebPushDeepLinkConsumerActive()) return;
+    const target = parseServiceWorkerDeepLinkMessage(event.data, win.location.origin);
+    if (!target) return;
+    syncRemoteDeepLinkTargetToWindow(target, win);
+  };
+  sw.addEventListener('message', onMessage);
+  return () => sw.removeEventListener('message', onMessage);
+}

@@ -1,19 +1,24 @@
 import {
   resolveBranchTodos,
   type ExtendedHostToolHandlers,
-  type HarnessDecision,
   type LiveAgentLoopOptions,
   type LiveAgentLoopResult,
-  type PermissionPolicy,
   type SessionTreeEntry,
   type TodoChecklistItem,
-  type ToolApprovalRequest,
   type WireConversationMessage,
   type WireProtocol,
   type WireToolCall,
   type WireToolSchema,
 } from '@osmat/protocol';
 import { ESTIMATED_TOKENS_PER_IMAGE, estimateEntryTokens, projectSessionBranch } from './pi-sovereign.js';
+
+export {
+  CATASTROPHIC_SHELL_RE,
+  HIGH_RISK_SHELL_RE,
+  evaluateToolApprovalRequirement,
+  resolveCanonicalToolName,
+  resolvePermissionPolicy,
+} from './agent-loop-approval.js';
 
 /**
  * Pure isomorphic helper routines for `runAdaptiveAgentLoop`:
@@ -26,25 +31,8 @@ import { ESTIMATED_TOKENS_PER_IMAGE, estimateEntryTokens, projectSessionBranch }
 
 const FOLD_CHAR_THRESHOLD = 240;
 
-export const CATASTROPHIC_SHELL_RE =
-  /(?:\b(?:format-volume|diskpart|mkfs(?:\.[a-z0-9]+)?|shutdown\s+(?:\/[sr]|-[hr])|reboot|poweroff|reg\s+delete\s+hklm|bcdedit|cipher\s+\/w)\b|\bformat\s+[a-z]:|\brm\s+(?:-[a-z]*[rf][a-z]*\s+-[a-z]*[rf][a-z]*|-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*|--recursive\s+--force|--force\s+--recursive)\s+(?:\/(?:\s|$|\*)|\*|[a-z]:\\?(?:\s|$))|\bdel\s+(?:\/[fsq]\s+){2,}[a-z]:\\|\bremove-item\b[^\n]*(?:-recurse[^\n]*[a-z]:\\|[a-z]:\\[^\n]*-recurse))/i;
-
-const HIGH_RISK_SHELL_RE =
-  /(?:\b(?:rm\s+-[a-z]*r[a-z]*|remove-item\b[^\n]*-recurse|del\s+\/s|rmdir\s+\/s|git\s+push\b|git\s+reset\s+--hard\b|git\s+clean\s+-[a-z]*f[a-z]*|reg\s+(?:add|delete)|sc(?:\.exe)?\s+(?:stop|delete|config)|stop-process\b|taskkill\b|netsh\b|icacls\b|takeown\b|schtasks\b|curl\b[^\n]*(?:-X\s*(?:POST|PUT|DELETE|PATCH)|--data|-d\s)|invoke-webrequest\b[^\n]*-method\s+(?:post|put|delete|patch))\b)/i;
-
 const CONTEXT_OVERFLOW_RE =
   /(?:context_length_exceeded|prompt is too long|maximum context length|too many tokens|exceeds.*context window|input.*too long|request_too_large|max_tokens.*exceeded)/i;
-
-const STRICT_APPROVAL_TOOLS = new Set([
-  'write_file',
-  'edit_file',
-  'delete_file',
-  'exec_shell',
-  'bg_process',
-  'termux_exec',
-  'codemode',
-  'desktop_act',
-]);
 
 export interface CompressionCommitOutcome {
   committed: boolean;
@@ -444,120 +432,6 @@ export function validateToolCallArguments(call: WireToolCall, schema?: WireToolS
       return 'Tool "edit_file" requires "oldText", "startAnchor", or a non-empty "edits" array.';
     }
   }
-  return null;
-}
-
-export function resolvePermissionPolicy(
-  explicitPolicy: PermissionPolicy | undefined,
-  decision: HarnessDecision,
-): PermissionPolicy {
-  if (explicitPolicy === 'strict' || explicitPolicy === 'full' || explicitPolicy === 'auto') {
-    return explicitPolicy;
-  }
-  if (decision.requestedMode === 'omo-guarded') return 'strict';
-  if (decision.requestedMode === 'pi-sovereign') return 'full';
-  return 'auto';
-}
-
-export function evaluateToolApprovalRequirement(params: {
-  call: WireToolCall;
-  policy: PermissionPolicy;
-  sessionAllowedTools: Set<string>;
-}): Omit<ToolApprovalRequest, 'toolCallId' | 'toolName' | 'input'> | null {
-  const { call, policy, sessionAllowedTools } = params;
-  const isBgStart =
-    call.name === 'bg_process' &&
-    typeof call.input.action === 'string' &&
-    call.input.action.trim() === 'start';
-  const cmd =
-    call.name === 'exec_shell' || call.name === 'termux_exec' || isBgStart
-      ? String(call.input.command ?? '')
-      : '';
-
-  if (cmd && CATASTROPHIC_SHELL_RE.test(cmd)) {
-    return {
-      code: 'CATASTROPHIC_SHELL_COMMAND',
-      risk: 'critical',
-      reason: `High-impact system command requires explicit confirmation: ${cmd.slice(0, 140)}`,
-    };
-  }
-
-  if (sessionAllowedTools.has(call.name)) return null;
-
-  if (call.name === 'delegate_subagent' && call.input.readonly === false && (policy === 'strict' || policy === 'auto')) {
-    return {
-      code: 'DELEGATE_WRITE_SUBAGENT_APPROVAL',
-      risk: 'high',
-      reason: `Confirm delegating writable subagent "${String(call.input.role ?? 'Specialist')}": ${String(call.input.task ?? '').slice(0, 120)}`,
-    };
-  }
-
-  if (call.name === 'schedule_manage' && policy !== 'full' && ['create', 'update', 'delete', 'run'].includes(String(call.input.action))) {
-    return {
-      code: 'SCHEDULE_TASK_APPROVAL',
-      risk: 'high',
-      reason: `Confirm unattended task "${String(call.input.name ?? call.input.id ?? '')}" (${String(call.input.schedule ?? call.input.action)}): ${String(call.input.prompt ?? '').slice(0, 120)}`,
-    };
-  }
-
-  if (call.name === 'team' && policy !== 'full' && call.input.action === 'spawn') {
-    return {
-      code: 'TEAM_MEMBER_APPROVAL',
-      risk: 'high',
-      reason: `Confirm background team member "${String(call.input.name ?? '')}": ${String(call.input.task ?? '').slice(0, 120)}`,
-    };
-  }
-
-  // Cards run unattended, and with automatic runs on an added card starts at once.
-  if (call.name === 'board' && policy !== 'full' && call.input.action !== 'list') {
-    const cards = Array.isArray(call.input.cards) ? call.input.cards.map((card) => String(card?.title ?? '')).join(', ') : '';
-    return {
-      code: 'BOARD_CARD_APPROVAL',
-      risk: 'high',
-      reason: `Confirm task board ${String(call.input.action)}: ${(cards || String(call.input.text ?? call.input.title ?? call.input.id ?? '')).slice(0, 160)}`,
-    };
-  }
-
-  if (policy === 'strict' && STRICT_APPROVAL_TOOLS.has(call.name)) {
-    const target =
-      typeof call.input.path === 'string'
-        ? call.input.path
-        : cmd
-          ? cmd.slice(0, 120)
-          : typeof call.input.action === 'string'
-            ? call.input.action
-            : call.name;
-    return {
-      code: 'STRICT_MODE_APPROVAL',
-      risk: call.name === 'exec_shell' || call.name === 'delete_file' || call.name === 'desktop_act' ? 'high' : 'medium',
-      reason: `Strict mode requires confirmation before ${call.name}: ${target}`,
-    };
-  }
-
-  if (policy === 'auto') {
-    if (call.name === 'delete_file') {
-      return {
-        code: 'DELETE_FILE_APPROVAL',
-        risk: 'high',
-        reason: `Confirm deleting workspace file "${String(call.input.path ?? '')}".`,
-      };
-    }
-    if (call.name === 'desktop_act') {
-      return {
-        code: 'DESKTOP_ACT_APPROVAL',
-        risk: 'high',
-        reason: `Confirm Windows desktop actuation "${String(call.input.action ?? '')}" on window ${String(call.input.hwnd ?? '')}.`,
-      };
-    }
-    if (cmd && HIGH_RISK_SHELL_RE.test(cmd)) {
-      return {
-        code: 'HIGH_RISK_SHELL_APPROVAL',
-        risk: 'high',
-        reason: `Confirm high-risk command: ${cmd.slice(0, 140)}`,
-      };
-    }
-  }
-
   return null;
 }
 
