@@ -549,7 +549,13 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       idleStreakRef.current = 0;
       const hwnd = activeHwndRef.current;
       if (streamRef.current) {
-        return streamRef.current.sendInput(hwnd ? { ...input, hwnd } : input);
+        const stream = streamRef.current;
+        return stream.sendInput(hwnd ? { ...input, hwnd } : input).then((delivered) => {
+          if (delivered && input.kind !== 'move' && overlayRef.current && streamRef.current === stream) {
+            setInputError('');
+          }
+          return delivered;
+        });
       }
       const isRelease = input.kind === 'mouseup';
       const epoch = inputEpochRef.current;
