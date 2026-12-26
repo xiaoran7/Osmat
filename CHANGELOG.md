@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复主机硬件遥测（`apps/web/src/state/useHostTelemetry.ts`）在设备休眠唤醒后忽略 `OSMAT_POWER_RESUMED_EVENT` 导致已打开视图长期滞留陈旧快照的问题：在新鲜度副作用中订阅并在清理时移除 `OSMAT_POWER_RESUMED_EVENT`，可见唤醒时始终执行 `syncFreshness()` 并将远端刷新门控于 `isBrowserOnline()`，保持隐藏/关闭零请求、`seqRef` + `AbortController` 陈旧响应拒绝与失败时诚实可空指标语义，补充行为回归测试 `apps/web/test/use-host-telemetry.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
