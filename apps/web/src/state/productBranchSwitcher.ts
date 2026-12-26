@@ -65,20 +65,20 @@ export function createBranchSwitcher(
   pushToast: (message: string) => void,
   hooks?: BranchSwitcherHooks,
 ) {
-  const pending = new Map<string, Promise<void>>();
-  return async (sessionId: string, leafId: string) => {
+  const pending = new Map<string, Promise<boolean>>();
+  return async (sessionId: string, leafId: string): Promise<boolean> => {
     const sid = sessionId.trim(), leaf = leafId.trim();
-    if (!sid || !leaf) return;
+    if (!sid || !leaf) return false;
     const scopeGuard = hooks?.captureGatewayScopeGuard
       ? hooks.captureGatewayScopeGuard()
       : captureGatewayScopeGuard();
-    const save = async () => {
-      if (!scopeGuard.isCurrent()) return;
+    const save = async (): Promise<boolean> => {
+      if (!scopeGuard.isCurrent()) return false;
       const updated = await updateProductSession(sid, { activeLeafId: leaf }).catch(() => null);
-      if (!scopeGuard.isCurrent()) return;
+      if (!scopeGuard.isCurrent()) return false;
       if (!updated || updated.sessionId !== sid || updated.activeLeafId !== leaf) {
         pushToast(getActiveStoreMessages().toastBranchSwitchFailed);
-        return;
+        return false;
       }
       clearSessionRunUsage(sid);
       setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated, { fields: { activeLeafId: leaf }, syncTodos: true }));
@@ -86,11 +86,13 @@ export function createBranchSwitcher(
         hooks?.setCompiledPrompt?.(null);
         void hooks?.refreshCompiledPrompt?.(false, leaf);
       }
+      return true;
     };
     const previous = pending.get(sid);
     const request = previous ? previous.then(save) : save();
     pending.set(sid, request);
-    await request;
+    const confirmed = await request;
     if (pending.get(sid) === request) pending.delete(sid);
+    return confirmed;
   };
 }
