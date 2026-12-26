@@ -34,7 +34,15 @@ export interface CwdState {
   invalid: boolean;
 }
 
-export { unwrapCommand, type UnwrappedCommand } from './collab-shell-unwrap.js';
+export {
+  extractFindExecCommands,
+  inspectFindPredicates,
+  unwrapCommand,
+  type FindExecClause,
+  type FindExecPredicate,
+  type FindPredicateScan,
+  type UnwrappedCommand,
+} from './collab-shell-unwrap.js';
 
 export function joinRelativePrefix(prefix: string, target: string): string {
   if (!prefix) return target;
