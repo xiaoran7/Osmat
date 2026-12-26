@@ -498,6 +498,68 @@ describe('SettingsSchedulesPanel', () => {
     await vi.advanceTimersByTimeAsync(5_000);
     expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
+
+  it('ignores stale poll failure and stale poll data after a newer manual retry succeeds', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    installBrowserGlobals(false);
+    const stalePollErr = createDeferred<Response>();
+    const retryOk = createDeferred<Response>();
+    const stalePollOk = createDeferred<Response>();
+    const freshPollOk = createDeferred<Response>();
+    let call = 0;
+    globalThis.fetch = vi.fn(() => {
+      call += 1;
+      if (call === 1) return Promise.resolve(jsonRes({ message: 'offline' }, 503));
+      if (call === 2) return stalePollErr.promise;
+      if (call === 3) return retryOk.promise;
+      if (call === 4) return stalePollOk.promise;
+      return freshPollOk.promise;
+    }) as typeof fetch;
+
+    const store = makeStore();
+    const render = () => SettingsSchedulesPanel({ store, onBack: vi.fn(), onOpenSession: vi.fn() });
+    let view = renderWithHarness(render);
+    flushEffects();
+    await flushMicrotasks();
+
+    // Initial load failed -> error banner visible
+    view = renderWithHarness(render);
+    const banner = findElements(view.tree, (el) => el.type === InlineErrorBanner)[0];
+    expect(banner).toBeDefined();
+
+    // 5s poll A starts and hangs, then manual retry B starts and succeeds
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(call).toBe(2);
+    (banner.props.onRetry as () => void)();
+    expect(call).toBe(3);
+
+    retryOk.resolve(jsonRes({ tasks: [makeTask({ id: 'task-b', name: 'Fresh Task' })] }));
+    await flushMicrotasks();
+    view = renderWithHarness(render);
+    expect(findElements(view.tree, (el) => el.type === InlineErrorBanner)).toHaveLength(0);
+    expect(view.html).toContain('Fresh Task');
+
+    // Stale poll A fails after retry B succeeded -> must not re-show error banner
+    stalePollErr.resolve(jsonRes({ message: 'stale error' }, 503));
+    await flushMicrotasks();
+    view = renderWithHarness(render);
+    expect(findElements(view.tree, (el) => el.type === InlineErrorBanner)).toHaveLength(0);
+    expect(view.html).toContain('Fresh Task');
+
+    // Stale poll C hangs, newer poll D succeeds with latest list, then C resolves with older list
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(call).toBe(4);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(call).toBe(5);
+    freshPollOk.resolve(jsonRes({ tasks: [makeTask({ id: 'task-d', name: 'Latest Task' })] }));
+    await flushMicrotasks();
+    stalePollOk.resolve(jsonRes({ tasks: [makeTask({ id: 'task-c', name: 'Stale Task' })] }));
+    await flushMicrotasks();
+
+    view = renderWithHarness(render);
+    expect(view.html).toContain('Latest Task');
+    expect(view.html).not.toContain('Stale Task');
+  });
 });
 
 describe('SettingsBotsPanel', () => {
@@ -618,5 +680,66 @@ describe('SettingsBotsPanel', () => {
     expect(findElements(view.tree, (el) => el.type === ModalDialog)).toHaveLength(0);
     expect(view.html).toContain('role="alert"');
     expect(view.html).toContain('Bot busy');
+  });
+
+  it('ignores stale poll failure and stale poll data after a newer manual retry succeeds', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    installBrowserGlobals(false);
+    const stalePollErr = createDeferred<Response>();
+    const retryOk = createDeferred<Response>();
+    const stalePollOk = createDeferred<Response>();
+    const freshPollOk = createDeferred<Response>();
+    let call = 0;
+    globalThis.fetch = vi.fn(() => {
+      call += 1;
+      if (call === 1) return Promise.resolve(jsonRes({ message: 'offline' }, 503));
+      if (call === 2) return stalePollErr.promise;
+      if (call === 3) return retryOk.promise;
+      if (call === 4) return stalePollOk.promise;
+      return freshPollOk.promise;
+    }) as typeof fetch;
+
+    const store = makeStore();
+    const render = () => SettingsBotsPanel({ store, onBack: vi.fn(), onOpenSession: vi.fn() });
+    let view = renderWithHarness(render);
+    flushEffects();
+    await flushMicrotasks();
+
+    view = renderWithHarness(render);
+    const banner = findElements(view.tree, (el) => el.type === InlineErrorBanner)[0];
+    expect(banner).toBeDefined();
+
+    // 5s poll A hangs, manual retry B succeeds
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(call).toBe(2);
+    (banner.props.onRetry as () => void)();
+    expect(call).toBe(3);
+
+    retryOk.resolve(jsonRes({ bots: [makeBot({ id: 'bot-b', name: 'Fresh Helper' })] }));
+    await flushMicrotasks();
+    view = renderWithHarness(render);
+    expect(findElements(view.tree, (el) => el.type === InlineErrorBanner)).toHaveLength(0);
+    expect(view.html).toContain('Fresh Helper');
+
+    // Stale poll A fails -> must not overwrite recovered state with error banner
+    stalePollErr.resolve(jsonRes({ message: 'stale error' }, 503));
+    await flushMicrotasks();
+    view = renderWithHarness(render);
+    expect(findElements(view.tree, (el) => el.type === InlineErrorBanner)).toHaveLength(0);
+    expect(view.html).toContain('Fresh Helper');
+
+    // Stale poll C hangs, newer poll D succeeds, then C resolves with older list
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(call).toBe(4);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(call).toBe(5);
+    freshPollOk.resolve(jsonRes({ bots: [makeBot({ id: 'bot-d', name: 'Latest Helper' })] }));
+    await flushMicrotasks();
+    stalePollOk.resolve(jsonRes({ bots: [makeBot({ id: 'bot-c', name: 'Stale Helper' })] }));
+    await flushMicrotasks();
+
+    view = renderWithHarness(render);
+    expect(view.html).toContain('Latest Helper');
+    expect(view.html).not.toContain('Stale Helper');
   });
 });

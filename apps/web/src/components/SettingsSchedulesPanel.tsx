@@ -48,6 +48,7 @@ export function SettingsSchedulesPanel({ store, onBack, onOpenSession }: {
   const [runs, setRuns] = useState<ScheduleRunRecord[] | null>(null);
   const [runsLoading, setRunsLoading] = useState(false);
   const [runsError, setRunsError] = useState('');
+  const listReqSeqRef = useRef(0);
   const runsReqSeqRef = useRef(0);
   const [busy, setBusy] = useState(false);
   const [name, setName] = useState('');
@@ -61,8 +62,9 @@ export function SettingsSchedulesPanel({ store, onBack, onOpenSession }: {
   const runsLoadFailed = isEn ? 'Could not load run history.' : '无法读取运行记录。';
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
+    const seq = ++listReqSeqRef.current;
     const res = await fetchProductJson(resolveHubApiUrl('/v1/schedules'), { signal });
-    if (signal?.aborted) return;
+    if (signal?.aborted || seq !== listReqSeqRef.current) return;
     if (!res.ok || !Array.isArray(res.data?.tasks)) return setLoadError(loadFailed);
     setLoadError('');
     setTasks(res.data.tasks as ScheduledTask[]);

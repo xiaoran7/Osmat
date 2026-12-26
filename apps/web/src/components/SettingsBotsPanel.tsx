@@ -2,7 +2,7 @@
  * Standing assistants with their own persona and memory (`SettingsBotsPanel.tsx`).
  * Author: Tanner
  */
-import { useCallback, useEffect, useId, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import type { BotView } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { fetchProductJson, jsonPost, resolveHubApiUrl } from '../state/productApiClient';
@@ -21,6 +21,7 @@ export function SettingsBotsPanel({ store, onBack, onOpenSession }: {
   const [bots, setBots] = useState<BotView[] | null>(null);
   const [loadError, setLoadError] = useState('');
   const [retryingLoad, setRetryingLoad] = useState(false);
+  const listReqSeqRef = useRef(0);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [deleting, setDeleting] = useState<BotView | null>(null);
@@ -32,8 +33,9 @@ export function SettingsBotsPanel({ store, onBack, onOpenSession }: {
 
   const loadFailed = isEn ? 'Could not load assistants. Check the connection to the local service.' : '无法读取助手，请检查与本机服务的连接。';
   const refresh = useCallback(async (signal?: AbortSignal) => {
+    const seq = ++listReqSeqRef.current;
     const res = await fetchProductJson(resolveHubApiUrl('/v1/bots'), { signal });
-    if (signal?.aborted) return;
+    if (signal?.aborted || seq !== listReqSeqRef.current) return;
     if (!res.ok || !Array.isArray(res.data?.bots)) return setLoadError(loadFailed);
     setLoadError('');
     setBots(res.data.bots as BotView[]);
