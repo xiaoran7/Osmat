@@ -3,9 +3,6 @@
  * Author: Tanner
  */
 import {
-  classifyMagpieModel, isGeminiEndpointBase, normalizeRawMagpieModel, resolveModelListUrl, type RawMagpieModel,
-} from '@osmat/plugins';
-import {
   resolveBranchTodos,
   type CompiledSystemPrompt, type DeclarativeMemoryState, type EmbeddedAgentDescriptor, type ExecutionPlane,
   type FileCheckpointRecord, type HarnessMode, type MemoryMutationResult, type MemoryTargetFile,
@@ -21,7 +18,7 @@ import {
   LS_PRODUCT_KEYS, type AndroidSessionOverlay, type ProductBootstrapPayload, type ProductTerminalExecParams,
   buildAndroidConfigUpdatePayload, buildAndroidHostCapabilities, bumpBootstrapSwrScopeEpoch,
   getAndroidLoopbackToken, getBootstrapSwrScopeEpoch, getDesktopHubToken, isAndroidLoopbackHostRuntime,
-  isAndroidLoopbackRequestUrl, isDesktopLocalHubRequestUrl, mapAndroidRecordToSession, parseAndroidProbedModels,
+  isAndroidLoopbackRequestUrl, isDesktopLocalHubRequestUrl, mapAndroidRecordToSession,
   patchAndroidSessionOverlay, readBootstrapSwrSnapshot, readLocalJson, removeAndroidSessionOverlay,
   resetAndroidLoopbackTokenCacheForTest, resolveBootstrapSwrScopeKey, resolveLoopbackStreamAuthHeaders, runProductTerminalExec, setDesktopHubToken, sortSessionsList, syncAndroidSessionOverlay,
   withAndroidLoopbackAuth, writeBootstrapSwrSnapshot, writeLocalJson,
@@ -36,6 +33,7 @@ import { fetchWithLoopbackTokenRetry } from './productSseReplayRecovery';
 import {
   getActiveConnectionInfo, primeActiveConnectionFromBootstrap, resetActiveConnectionInfo, setActiveConnectionInfo,
 } from './productBootstrapConn';
+import { probeDirectModels } from './productModelProbe';
 import { getDesktopLocalHubToken, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import { isPlatformGatewayBuild } from '../lib/platformGateway';
 import { clientVersion } from '../lib/clientRelease';
@@ -136,29 +134,14 @@ export const persistLocalSessionTurn = (
   sessionId: string, incomingEntries: SessionTreeEntry[], todos?: TodoChecklistItem[], autoTitle?: string,
 ) => saveStandaloneSessionTurn(getActiveConnectionInfo().mode, sessionId, incomingEntries, todos, autoTitle);
 
-async function probeDirectModelsIfConfigured(
+export function probeDirectModelsIfConfigured(
   settings: ProductSettingsState,
   androidOrigin: string | null = (() => {
     const conn = getActiveConnectionInfo();
     return conn.mode === 'android-standalone' ? conn.hubOrigin : null;
   })(),
 ): Promise<ModelDescriptor[]> {
-  if (androidOrigin !== null) {
-    const probeUrl = androidOrigin ? `${androidOrigin}/v1/models/probe` : resolveHubApiUrl('/v1/models/probe');
-    const probed = await fetchJson(probeUrl, {}, 6_000);
-    const parsed = probed.ok ? parseAndroidProbedModels(probed.data) : [];
-    if (parsed.length > 0) return parsed;
-  }
-  const base = settings.upstreamBaseUrl.trim();
-  if (!base) return [];
-  const gemini = isGeminiEndpointBase(base);
-  const headers: Record<string, string> = gemini ? {} : { 'X-Magpie-Prices': '1', 'X-Magpie-Drawers': '1' };
-  const key = settings.upstreamApiKey.trim();
-  if (key) headers[gemini ? 'x-goog-api-key' : 'Authorization'] = gemini ? key : `Bearer ${key}`;
-  const res = await fetchJson(resolveModelListUrl(base), { headers }, 3_500);
-  const rawList = res.ok ? (Array.isArray(res.data?.data) ? res.data.data : Array.isArray(res.data?.models) ? res.data.models : null) : null;
-  if (!rawList) return [];
-  return rawList.map(normalizeRawMagpieModel).filter((m): m is RawMagpieModel => m !== null).map((m) => classifyMagpieModel(m));
+  return probeDirectModels(settings, { androidOrigin, fetchJson, resolveHubApiUrl });
 }
 
 export function readCachedProductBootstrap(): ProductBootstrapPayload | null {

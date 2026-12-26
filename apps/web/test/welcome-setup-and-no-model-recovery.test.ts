@@ -326,21 +326,30 @@ describe('Welcome setup banner and no_model error recovery', () => {
     const runner = { id: 'r1', deviceName: 'Workstation-1', online: false } as unknown as AgentHubGlobalStore['runners'][number];
     const onlineRunner = { id: 'r2', deviceName: 'Workstation-2', online: true } as unknown as AgentHubGlobalStore['runners'][number];
 
-    expect(deriveWelcomeGatewayBannerState(false, { loading: false, error: 'boom', runners: [], onlineRunners: [] })).toEqual({ kind: 'none' });
-    expect(deriveWelcomeGatewayBannerState(true, { loading: true, error: 'boom', runners: [], onlineRunners: [] })).toEqual({ kind: 'none' });
-    expect(deriveWelcomeGatewayBannerState(true, { loading: false, error: '502 Bad Gateway', runners: [], onlineRunners: [] })).toEqual({
+    const confirmed = { lastSyncedAt: 42, fromCache: false, snapshotPartial: false };
+    expect(deriveWelcomeGatewayBannerState(false, { ...confirmed, loading: false, error: 'boom', runners: [], onlineRunners: [] })).toEqual({ kind: 'none' });
+    expect(deriveWelcomeGatewayBannerState(true, { ...confirmed, loading: true, error: 'boom', runners: [], onlineRunners: [] })).toEqual({ kind: 'none' });
+    expect(deriveWelcomeGatewayBannerState(true, { ...confirmed, loading: false, error: '502 Bad Gateway', runners: [], onlineRunners: [] })).toEqual({
       kind: 'gateway-error',
       error: '502 Bad Gateway',
     });
-    expect(deriveWelcomeGatewayBannerState(true, { loading: false, error: '   ', runners: [], onlineRunners: [] })).toEqual({
+    expect(deriveWelcomeGatewayBannerState(true, { ...confirmed, loading: false, error: '   ', runners: [], onlineRunners: [] })).toEqual({
       kind: 'no-workstation',
     });
-    expect(deriveWelcomeGatewayBannerState(true, { loading: false, error: '', runners: [runner, runner], onlineRunners: [] })).toEqual({
+    expect(deriveWelcomeGatewayBannerState(true, { ...confirmed, loading: false, error: '', runners: [runner, runner], onlineRunners: [] })).toEqual({
       kind: 'workstations-offline',
       pairedCount: 2,
     });
-    expect(deriveWelcomeGatewayBannerState(true, { loading: false, error: '', runners: [onlineRunner], onlineRunners: [onlineRunner] })).toEqual({
+    expect(deriveWelcomeGatewayBannerState(true, { ...confirmed, loading: false, error: '', runners: [onlineRunner], onlineRunners: [onlineRunner] })).toEqual({
       kind: 'none',
+    });
+    const unknown = { loading: false, error: '', runners: [], onlineRunners: [] };
+    expect(deriveWelcomeGatewayBannerState(true, { ...unknown, ...confirmed, lastSyncedAt: null })).toEqual({ kind: 'none' });
+    expect(deriveWelcomeGatewayBannerState(true, { ...unknown, ...confirmed, fromCache: true, runners: [runner] })).toEqual({ kind: 'none' });
+    expect(deriveWelcomeGatewayBannerState(true, { ...unknown, ...confirmed, snapshotPartial: true })).toEqual({ kind: 'none' });
+    expect(deriveWelcomeGatewayBannerState(true, { ...unknown, ...confirmed, lastSyncedAt: null, error: 'offline' })).toEqual({
+      kind: 'gateway-error',
+      error: 'offline',
     });
 
     const gatewayStore = {
@@ -366,6 +375,9 @@ describe('Welcome setup banner and no_model error recovery', () => {
               configured: true,
               loading: false,
               error: '',
+              lastSyncedAt: 42,
+              fromCache: false,
+              snapshotPartial: false,
               runners: [],
               onlineRunners: [],
               allPendingApprovals: [],
@@ -396,6 +408,11 @@ describe('Welcome setup banner and no_model error recovery', () => {
     expect(offlineEnSingle).toContain('1 paired workstation offline');
     const offlineEnPlural = renderGatewayWelcome('en', { runners: [runner, runner], onlineRunners: [] });
     expect(offlineEnPlural).toContain('2 paired workstations offline');
+
+    // Unknown/partial/cached data must not assert a workstation is unpaired or offline.
+    expect(renderGatewayWelcome('zh', { lastSyncedAt: null })).not.toContain('尚未绑定工作站');
+    expect(renderGatewayWelcome('en', { fromCache: true, runners: [runner] })).not.toContain('paired workstation offline');
+    expect(renderGatewayWelcome('en', { snapshotPartial: true })).not.toContain('No paired workstation');
 
     // (c) No paired workstation state (zh & en)
     const unpairedZh = renderGatewayWelcome('zh', { runners: [], onlineRunners: [] });

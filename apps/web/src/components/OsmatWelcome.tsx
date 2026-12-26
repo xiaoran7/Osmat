@@ -21,7 +21,7 @@ export type WelcomeGatewayBannerState =
 
 export function deriveWelcomeGatewayBannerState(
   isPlatformGateway: boolean,
-  agentHub?: Pick<AgentHubGlobalStore, 'loading' | 'error' | 'runners' | 'onlineRunners'>,
+  agentHub?: Pick<AgentHubGlobalStore, 'loading' | 'error' | 'runners' | 'onlineRunners' | 'lastSyncedAt' | 'fromCache' | 'snapshotPartial'>,
 ): WelcomeGatewayBannerState {
   if (!isPlatformGateway || !agentHub || agentHub.loading) {
     return { kind: 'none' };
@@ -30,7 +30,7 @@ export function deriveWelcomeGatewayBannerState(
   if (error) {
     return { kind: 'gateway-error', error };
   }
-  if (agentHub.onlineRunners.length > 0) {
+  if (agentHub.lastSyncedAt == null || agentHub.fromCache || agentHub.snapshotPartial || agentHub.onlineRunners.length > 0) {
     return { kind: 'none' };
   }
   if (agentHub.runners.length > 0) {
