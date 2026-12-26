@@ -446,6 +446,154 @@ describe('useDovetPluginStore loadingRoom race & per-room error tracking', () =>
     unmountHarness(h);
   });
 
+  it('clears loadingRoom when a silent refresh overlaps a foreground refresh on the active room', async () => {
+    clientMocks.fetchDovetPluginConfig.mockResolvedValue({
+      ...DEFAULT_DOVET_PUBLIC_CONFIG,
+      enabled: true,
+    });
+    clientMocks.fetchDovetChannels.mockResolvedValue({ ok: true, status: 200, data: { ok: true, channels: [] } });
+    clientMocks.subscribeDovetLiveStream.mockReturnValue(vi.fn());
+
+    const pending: Array<{ room: string; resolve: (v: unknown) => void }> = [];
+    clientMocks.fetchDovetMessages.mockImplementation(({ room }: { room: string }) => new Promise((resolve) => {
+      pending.push({ room, resolve });
+    }));
+
+    const h = createHookHarness();
+    const renderStore = () => renderWithHarness(h, () => useDovetPluginStore({
+      connectionMode: 'server-hub',
+      isDovetStageActive: false,
+      onToast: vi.fn(),
+    }));
+
+    let store = renderStore();
+    flushEffects(h);
+    await flushMicrotasks();
+    store = renderStore();
+    flushEffects(h);
+    pending.length = 0;
+
+    // Order A: foreground finishes first, silent finishes second
+    const fg1 = store.refreshRoom('osmat');
+    store = renderStore();
+    expect(store.loadingRoom).toBe(true);
+
+    const silent1 = store.refreshRoom('osmat', { silent: true });
+    expect(pending).toHaveLength(2);
+
+    pending[0]!.resolve({
+      ok: true,
+      status: 200,
+      data: { ok: true, items: [{ id: 1, room: 'osmat', type: 'text', text: 'stale', sender: 'phone', time: 1 }], hasMore: false },
+    });
+    await fg1;
+    await flushMicrotasks();
+    store = renderStore();
+    expect(store.loadingRoom).toBe(false);
+    expect(store.roomPages.get('osmat')).toBeUndefined();
+
+    pending[1]!.resolve({
+      ok: true,
+      status: 200,
+      data: { ok: true, items: [{ id: 2, room: 'osmat', type: 'text', text: 'fresh', sender: 'phone', time: 2 }], hasMore: false },
+    });
+    await silent1;
+    await flushMicrotasks();
+    store = renderStore();
+    expect(store.loadingRoom).toBe(false);
+    expect(store.roomPages.get('osmat')?.items.map((m) => m.id)).toEqual([2]);
+
+    // Order B: silent finishes first, foreground finishes second
+    pending.length = 0;
+    const fg2 = store.refreshRoom('osmat');
+    store = renderStore();
+    expect(store.loadingRoom).toBe(true);
+
+    const silent2 = store.refreshRoom('osmat', { silent: true });
+    expect(pending).toHaveLength(2);
+
+    pending[1]!.resolve({
+      ok: true,
+      status: 200,
+      data: { ok: true, items: [{ id: 3, room: 'osmat', type: 'text', text: 'newer', sender: 'phone', time: 3 }], hasMore: false },
+    });
+    await silent2;
+    await flushMicrotasks();
+    store = renderStore();
+    expect(store.loadingRoom).toBe(true);
+    expect(store.roomPages.get('osmat')?.items.map((m) => m.id)).toEqual([3]);
+
+    pending[0]!.resolve({
+      ok: true,
+      status: 200,
+      data: { ok: true, items: [{ id: 4, room: 'osmat', type: 'text', text: 'older', sender: 'phone', time: 4 }], hasMore: false },
+    });
+    await fg2;
+    await flushMicrotasks();
+    store = renderStore();
+    expect(store.loadingRoom).toBe(false);
+    expect(store.roomPages.get('osmat')?.items.map((m) => m.id)).toEqual([3]);
+
+    unmountHarness(h);
+  });
+
+  it('clears loadingRoom when channelRemoved switches away from the active room during a foreground refresh', async () => {
+    let streamHandler: ((ev: DovetLiveStreamEvent) => void) | null = null;
+    clientMocks.subscribeDovetLiveStream.mockImplementation((opts: { onEvent: (ev: DovetLiveStreamEvent) => void }) => {
+      streamHandler = opts.onEvent;
+      return vi.fn();
+    });
+    clientMocks.fetchDovetPluginConfig.mockResolvedValue({
+      ...DEFAULT_DOVET_PUBLIC_CONFIG,
+      enabled: true,
+    });
+    clientMocks.fetchDovetChannels.mockResolvedValue({ ok: true, status: 200, data: { ok: true, channels: [] } });
+
+    const pending: Array<{ room: string; resolve: (v: unknown) => void }> = [];
+    clientMocks.fetchDovetMessages.mockImplementation(({ room }: { room: string }) => new Promise((resolve) => {
+      pending.push({ room, resolve });
+    }));
+
+    const h = createHookHarness();
+    const renderStore = () => renderWithHarness(h, () => useDovetPluginStore({
+      connectionMode: 'server-hub',
+      isDovetStageActive: false,
+      onToast: vi.fn(),
+    }));
+
+    let store = renderStore();
+    flushEffects(h);
+    await flushMicrotasks();
+    store = renderStore();
+    flushEffects(h);
+    pending.length = 0;
+
+    store.selectRoom('team');
+    store = renderStore();
+    expect(store.activeRoom).toBe('team');
+    expect(store.loadingRoom).toBe(true);
+
+    // Removing a different room must not clear loadingRoom for active room 'team'
+    streamHandler?.({ type: 'channelRemoved', room: 'other' });
+    store = renderStore();
+    expect(store.activeRoom).toBe('team');
+    expect(store.loadingRoom).toBe(true);
+
+    // Removing the active room immediately clears loadingRoom and falls back to 'osmat'
+    streamHandler?.({ type: 'channelRemoved', room: 'team' });
+    store = renderStore();
+    expect(store.activeRoom).toBe('osmat');
+    expect(store.loadingRoom).toBe(false);
+
+    // Settling the orphaned in-flight request keeps loadingRoom false
+    pending[0]!.resolve({ ok: true, status: 200, data: { ok: true, items: [], hasMore: false } });
+    await flushMicrotasks();
+    store = renderStore();
+    expect(store.loadingRoom).toBe(false);
+
+    unmountHarness(h);
+  });
+
   it('records HTTP 401/429/5xx/timeout room errors even on silent refreshes and clears on subsequent success', async () => {
     clientMocks.fetchDovetPluginConfig.mockResolvedValue({
       ...DEFAULT_DOVET_PUBLIC_CONFIG,
