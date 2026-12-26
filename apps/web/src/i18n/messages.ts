@@ -132,5 +132,9 @@ export function I18nProvider({
 }
 
 export function useI18n(): I18nContextValue {
-  return useContext(I18nContext) ?? defaultI18n;
+  try {
+    return useContext(I18nContext) ?? defaultI18n;
+  } catch {
+    return defaultI18n;
+  }
 }
