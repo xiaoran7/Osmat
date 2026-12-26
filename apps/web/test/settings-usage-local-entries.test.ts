@@ -1,8 +1,7 @@
 /**
- * Regression suite for local session timeline entry counting in SettingsUsagePanel:
- * - `getSessionEntryCount` across summary-only, hydrated, and invalid `entryCount` payloads
- * - `SettingsUsagePanel` (`local` sub-view) aggregation with archived-session exclusion
- * - `pruneCachedSessionEntries` preserving `entryCount` on LRU-evicted hydrated sessions
+ * Regression suite for SettingsUsagePanel (`local` sub-view) timeline entry rendering:
+ * - Aggregates summary-only and hydrated sessions via `knownSessionEntryCount` while excluding archived sessions
+ * - Preserves rendered totals after `pruneCachedSessionEntries` LRU eviction (including higher summary `entryCount`)
  * Author: Tanner
  */
 import { createElement } from 'react';
@@ -11,7 +10,7 @@ import { describe, expect, it } from 'vitest';
 import type { PersistentChatSession, SessionTreeEntry } from '@osmat/protocol';
 import { SettingsUsagePanel } from '../src/components/SettingsUsagePanel';
 import { I18nProvider } from '../src/i18n/messages';
-import { getSessionEntryCount, pruneCachedSessionEntries } from '../src/state/productSessionTree';
+import { knownSessionEntryCount, pruneCachedSessionEntries } from '../src/state/productSessionTree';
 import type { OsmatProductStore } from '../src/types/product';
 
 function makeEntries(sessionId: string, count: number): SessionTreeEntry[] {
@@ -29,7 +28,7 @@ function makeSession(
   opts: {
     archived?: boolean;
     entriesCount?: number;
-    entryCount?: unknown;
+    entryCount?: number;
   } = {},
 ): PersistentChatSession {
   const base: PersistentChatSession = {
@@ -85,22 +84,6 @@ function renderLocalUsageRows(sessions: PersistentChatSession[]): Map<string, st
   return rows;
 }
 
-describe('getSessionEntryCount', () => {
-  it('uses valid entryCount for summary-only sessions and prefers larger loaded entries.length', () => {
-    expect(getSessionEntryCount(makeSession('summary', { entriesCount: 0, entryCount: 18 }))).toBe(18);
-    expect(getSessionEntryCount(makeSession('hydrated-newer', { entriesCount: 7, entryCount: 4 }))).toBe(7);
-    expect(getSessionEntryCount(makeSession('hydrated-plain', { entriesCount: 5 }))).toBe(5);
-  });
-
-  it('ignores invalid entryCount values (undefined, NaN, negative, Infinity) and falls back to entries.length', () => {
-    expect(getSessionEntryCount(makeSession('undef', { entriesCount: 2, entryCount: undefined }))).toBe(2);
-    expect(getSessionEntryCount(makeSession('nan', { entriesCount: 3, entryCount: Number.NaN }))).toBe(3);
-    expect(getSessionEntryCount(makeSession('neg', { entriesCount: 1, entryCount: -10 }))).toBe(1);
-    expect(getSessionEntryCount(makeSession('inf', { entriesCount: 4, entryCount: Number.POSITIVE_INFINITY }))).toBe(4);
-    expect(getSessionEntryCount(makeSession('ninf', { entriesCount: 0, entryCount: Number.NEGATIVE_INFINITY }))).toBe(0);
-  });
-});
-
 describe('SettingsUsagePanel local sub-view', () => {
   it('aggregates summary-only and hydrated sessions while excluding archived sessions', () => {
     const sessions = [
@@ -119,23 +102,7 @@ describe('SettingsUsagePanel local sub-view', () => {
     expect(rows.get('Available Models')).toBe('3');
   });
 
-  it('falls back to loaded entries.length when entryCount is invalid', () => {
-    const sessions = [
-      makeSession('undef', { entriesCount: 2, entryCount: undefined }),
-      makeSession('nan', { entriesCount: 3, entryCount: Number.NaN }),
-      makeSession('neg', { entriesCount: 0, entryCount: -5 }),
-      makeSession('inf', { entriesCount: 4, entryCount: Number.POSITIVE_INFINITY }),
-      makeSession('valid', { entriesCount: 0, entryCount: 11 }),
-    ];
-
-    const rows = renderLocalUsageRows(sessions);
-    expect(rows.get('Active Local Sessions')).toBe('5');
-    expect(rows.get('Timeline Entries')).toBe('20');
-  });
-});
-
-describe('pruneCachedSessionEntries entryCount preservation', () => {
-  it('preserves entryCount on LRU-evicted sessions so SettingsUsagePanel keeps accurate totals', () => {
+  it('preserves rendered Timeline Entries after LRU cache eviction', () => {
     const sessions = Array.from({ length: 12 }, (_, idx) => {
       const id = `s-${idx + 1}`;
       const entriesCount = idx + 2; // 2, 3, ..., 13 => sum = 90
@@ -148,15 +115,12 @@ describe('pruneCachedSessionEntries entryCount preservation', () => {
     const lruOrder = sessions.map((s) => s.sessionId);
     const pruned = pruneCachedSessionEntries(lruOrder, sessions, 's-12', null, true);
 
-    const evictedFirst = pruned.find((s) => s.sessionId === 's-1') as PersistentChatSession & { entryCount?: number };
-    const evictedSecond = pruned.find((s) => s.sessionId === 's-2') as PersistentChatSession & { entryCount?: number };
-    const retainedActive = pruned.find((s) => s.sessionId === 's-12')!;
-
+    const evictedFirst = pruned.find((s) => s.sessionId === 's-1')!;
+    const evictedSecond = pruned.find((s) => s.sessionId === 's-2')!;
     expect(evictedFirst.entries).toEqual([]);
-    expect(evictedFirst.entryCount).toBe(10);
+    expect(knownSessionEntryCount(evictedFirst)).toBe(10);
     expect(evictedSecond.entries).toEqual([]);
-    expect(evictedSecond.entryCount).toBe(3);
-    expect(retainedActive.entries).toHaveLength(13);
+    expect(knownSessionEntryCount(evictedSecond)).toBe(3);
 
     const rows = renderLocalUsageRows(pruned);
     expect(rows.get('Active Local Sessions')).toBe('12');

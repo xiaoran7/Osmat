@@ -6,7 +6,7 @@
  */
 import { Suspense, lazy } from 'react';
 import { useI18n } from '../i18n/messages';
-import { getSessionEntryCount } from '../state/productSessionTree';
+import { knownSessionEntryCount } from '../state/productSessionTree';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
@@ -81,7 +81,7 @@ export function SettingsUsagePanel({
   const onlineRunners = runners.filter((r) => r.online).length;
   const remoteSessionsCount = agentHub?.sessions.length ?? 0;
   const localSessions = store.sessions.filter((s) => !s.archived);
-  const localEntriesCount = localSessions.reduce((acc, s) => acc + getSessionEntryCount(s), 0);
+  const localEntriesCount = localSessions.reduce((acc, s) => acc + knownSessionEntryCount(s), 0);
   const agentHubConnected = Boolean(agentHub?.configured && store.settings.hasAgentHubAuth);
 
   if (subView === 'workstations') {
