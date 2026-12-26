@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复侧边栏会话数跨越 48/49 窗口化阈值时 `SidebarAgentHubPanel` 切换列表根节点与 `SidebarVirtualList` 切换行包装器导致 `SidebarSessionRow` 整批卸载重挂、丢失键盘焦点、操作菜单及行内重命名编辑态的问题：始终挂载 `<SidebarVirtualList>` 并统一使用键控 `div.ah-sb-virtual-row` 行包装（48 项及以下保持全量渲染且零占位块、零 `ResizeObserver`/滚动监听），在 `apps/web/test/sidebar-windowing-ref-measure.test.ts` 补充 48<->49 边界零重挂、焦点保留与重命名态回归测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
