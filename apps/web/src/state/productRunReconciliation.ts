@@ -119,7 +119,7 @@ export async function settlePostRunSession(params: {
   runAgentId: string;
   setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
   refreshAgentHub: (force?: boolean) => Promise<void>;
-  refreshBootstrap: () => Promise<void>;
+  refreshBootstrap: () => Promise<unknown>;
 }): Promise<void> {
   const {
     connectionMode, sessionId, myEpoch, runEpochRef, deletedSessionIdsRef,

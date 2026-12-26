@@ -44,30 +44,13 @@ import {
 import { clearSessionRunUsage, lastUsageBySession, getComposerText, setComposerTextValue } from './ephemeralStores';
 import {
   mergeBootstrapSessionsPreservingEntries, pruneCachedSessionEntries, recordHydratedSession,
-  registerWakeFreshnessListeners, resolveActiveQueuedPrompt, resolveBootstrapLocalSession,
+  registerWakeFreshnessListeners, resolveActiveQueuedPrompt, resolveBootstrapLocalSession, resolveInitialProductBootDefaults,
   useDesktopLocalHubWakeup, useProductLayoutState, useProductStoreAux, useProductToasts,
 } from './useProductStoreAux';
 import { pollActiveRunsApprovals, useBackgroundApprovalRefresh, useNativeApprovalState } from './nativeApprovalStore';
 import { applyConfirmedSessionPatch, createSessionPatchSequence, isHydratedEntriesStale, shouldReloadActiveSessionAfterBootstrap, type SessionPatchSequence } from './sessionPatchMerge';
-import { isPlatformGatewayBuild } from '../lib/platformGateway';
 
-export { resolveActiveQueuedPrompt };
-
-export function resolveInitialProductBootDefaults(): {
-  connectionMode: ConnectionRuntimeMode;
-  connectionLabel: string;
-  settings: ProductSettingsState;
-} {
-  if (!isPlatformGatewayBuild()) {
-    return { connectionMode: 'browser-local', connectionLabel: '正在连接服务…', settings: DEFAULT_PRODUCT_SETTINGS };
-  }
-  const origin = typeof window !== 'undefined' ? (window.location?.origin ?? '') : '';
-  return {
-    connectionMode: 'platform-gateway',
-    connectionLabel: '云端网关已连接',
-    settings: { ...DEFAULT_PRODUCT_SETTINGS, agentHubBaseUrl: origin, hasAgentHubAuth: true },
-  };
-}
+export { resolveActiveQueuedPrompt, resolveInitialProductBootDefaults };
 
 export function useProductStore(options?: {
   onOpenModelSettings?: () => void;
@@ -78,20 +61,9 @@ export function useProductStore(options?: {
     sidebarCollapsed, toggleSidebarCollapsed, sidebarWidth, setSidebarWidth,
     rightSidebarOpen, setRightSidebarOpen, rightSidebarWidth, setRightSidebarWidth,
     rightSidebarTab, setRightSidebarTab, openContextSidebar,
+    modals, setDrawerOpen, setCommandPaletteOpen, setCheckpointsModalOpen, setSettingsOpen, setLaunchModalOpen,
+    findInChatQuery, setFindInChatQuery, setFindInChatOpen,
   } = useProductLayoutState();
-  const [modals, setModals] = useState({ drawer: false, palette: false, checkpoints: false, settings: false, launch: false, find: false });
-  const [findInChatQuery, setFindInChatQuery] = useState<string>('');
-
-  const setDrawerOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, drawer: open })), []);
-  const setCommandPaletteOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, palette: open })), []);
-  const setCheckpointsModalOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, checkpoints: open })), []);
-  const setSettingsOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, settings: open })), []);
-  const setLaunchModalOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, launch: open })), []);
-  const setFindInChatOpen = useCallback((open: boolean) => {
-    if (!open) setFindInChatQuery('');
-    setModals(m => m.find === open ? m : { ...m, find: open });
-  }, []);
-
   // Route legacy page switches (`prompts` / `devices`; retired `terminal` -> `overview`) into the Right Context Sidebar
   const setActivePage = useCallback((page: MainPageId) => {
     if (page === 'chat') {
@@ -103,21 +75,13 @@ export function useProductStore(options?: {
     setRightSidebarOpen(true);
   }, [setRightSidebarOpen]);
 
-  const initialBootCacheRef = useRef<ReturnType<typeof readCachedProductBootstrap> | undefined>(undefined);
-  if (initialBootCacheRef.current === undefined) {
-    initialBootCacheRef.current = readCachedProductBootstrap();
-  }
-  const initialBoot = initialBootCacheRef.current;
-  const initialDefaultsRef = useRef<ReturnType<typeof resolveInitialProductBootDefaults> | null>(null);
-  if (!initialBoot && !initialDefaultsRef.current) {
-    initialDefaultsRef.current = resolveInitialProductBootDefaults();
-  }
-  const initialDefaults = initialDefaultsRef.current;
+  const [initialBoot] = useState(readCachedProductBootstrap);
+  const [initialDefaults] = useState(() => initialBoot ?? resolveInitialProductBootDefaults());
   const [initialComposer] = useState(() => initialBoot && localComposerDefaults(initialBoot));
 
   const [serverVersion, setServerVersion] = useState<string>(initialBoot?.serverVersion ?? '');
-  const [connectionMode, setConnectionMode] = useState<ConnectionRuntimeMode>(initialBoot?.connectionMode ?? initialDefaults!.connectionMode);
-  const [connectionLabel, setConnectionLabel] = useState<string>(initialBoot?.connectionLabel ?? initialDefaults!.connectionLabel);
+  const [connectionMode, setConnectionMode] = useState<ConnectionRuntimeMode>(initialDefaults.connectionMode);
+  const [connectionLabel, setConnectionLabel] = useState<string>(initialDefaults.connectionLabel);
   const [gatewayBaseUrl, setGatewayBaseUrl] = useState<string>(getStoredGatewayBaseUrl);
   const [hostCapabilities, setHostCapabilities] = useState<ProductHostCapabilities>(initialBoot?.hostCapabilities ?? DEFAULT_HOST_CAPABILITIES);
   const [osmatHome, setOsmatHome] = useState<OsmatHomeMetadata | null>(initialBoot?.osmatHome ?? null);
@@ -142,7 +106,7 @@ export function useProductStore(options?: {
   const [pendingRestoreSessionId, setPendingRestoreSessionIdState] = useState<string | null>(initialLocalSessionId);
   const [sessionFilter, setSessionFilter] = useState<SessionFilterKind>('all');
   const [sessionSearchQuery, setSessionSearchQuery] = useState<string>('');
-  const [settings, setSettings] = useState<ProductSettingsState>(initialBoot?.settings ?? initialDefaults!.settings);
+  const [settings, setSettings] = useState<ProductSettingsState>(initialDefaults.settings);
   const [selectedModelId, setSelectedModelIdState] = useState(initialComposer?.modelId ?? DEFAULT_PRODUCT_SETTINGS.defaultModelId);
   const [strengthProfile, setStrengthProfileState] = useState<ModelStrengthProfile>(initialComposer?.strengthProfile ?? 'auto');
   const [harnessMode, setHarnessModeState] = useState<HarnessMode>(initialComposer?.harnessMode ?? DEFAULT_PRODUCT_SETTINGS.defaultHarnessMode);
@@ -504,10 +468,10 @@ export function useProductStore(options?: {
   useEffect(() => {
     if (connectionMode !== 'platform-gateway' || !rightSidebarOpen || rightSidebarTab !== 'prompts') return;
     if (gatewayStandaloneLoadedRef.current === bootstrapSeq) return;
-    gatewayStandaloneLoadedRef.current = bootstrapSeq;
     let cancelled = false;
     void Promise.all([getStandaloneMemoryStore(), getStandaloneSkillsRegistry()]).then(([mem, reg]) => {
       if (cancelled || connectionModeRef.current !== 'platform-gateway') return;
+      gatewayStandaloneLoadedRef.current = bootstrapSeq;
       setMemory(mem.getState());
       setSkills(reconcileSkills(reg.list()));
     });

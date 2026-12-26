@@ -6,6 +6,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { getActiveStoreMessages } from '../i18n/storeToastMessages';
+import { isPlatformGatewayBuild } from '../lib/platformGateway';
 import { composerKey } from './composerPreferences';
 import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT, safeSetStorage } from '../utils/experienceContinuity';
 import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBridge';
@@ -26,6 +27,7 @@ import type {
 } from '@osmat/protocol';
 import type {
   ConnectionRuntimeMode,
+  ProductSettingsState,
   ProductToast,
   RightSidebarTabId,
   ScopedQueuedPrompt,
@@ -34,6 +36,7 @@ import type {
   TermuxControlAction,
 } from '../types/product';
 import {
+  DEFAULT_PRODUCT_SETTINGS,
   browseProductDirectory,
   execProductTerminal,
   fetchAgentHubOverview,
@@ -663,7 +666,36 @@ export function useProductStoreAux(params: {
   };
 }
 
+export function resolveInitialProductBootDefaults(): {
+  connectionMode: ConnectionRuntimeMode;
+  connectionLabel: string;
+  settings: ProductSettingsState;
+} {
+  if (!isPlatformGatewayBuild()) {
+    return { connectionMode: 'browser-local', connectionLabel: '正在连接服务…', settings: DEFAULT_PRODUCT_SETTINGS };
+  }
+  const origin = typeof window !== 'undefined' ? (window.location?.origin ?? '') : '';
+  return {
+    connectionMode: 'platform-gateway',
+    connectionLabel: '云端网关已连接',
+    settings: { ...DEFAULT_PRODUCT_SETTINGS, agentHubBaseUrl: origin, hasAgentHubAuth: true },
+  };
+}
+
 export function useProductLayoutState() {
+  const [modals, setModals] = useState({ drawer: false, palette: false, checkpoints: false, settings: false, launch: false, find: false });
+  const [findInChatQuery, setFindInChatQuery] = useState<string>('');
+
+  const setDrawerOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, drawer: open })), []);
+  const setCommandPaletteOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, palette: open })), []);
+  const setCheckpointsModalOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, checkpoints: open })), []);
+  const setSettingsOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, settings: open })), []);
+  const setLaunchModalOpen = useCallback((open: boolean) => setModals((m) => ({ ...m, launch: open })), []);
+  const setFindInChatOpen = useCallback((open: boolean) => {
+    if (!open) setFindInChatQuery('');
+    setModals(m => m.find === open ? m : { ...m, find: open });
+  }, []);
+
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readInitialSidebarCollapsed);
   const [sidebarWidth, setSidebarWidthState] = useState<number>(readInitialSidebarWidth);
   const [rightSidebarOpen, setRightSidebarOpenState] = useState<boolean>(readInitialRightSidebarOpen);
@@ -701,6 +733,8 @@ export function useProductLayoutState() {
     sidebarCollapsed, toggleSidebarCollapsed, sidebarWidth, setSidebarWidth,
     rightSidebarOpen, setRightSidebarOpen, rightSidebarWidth, setRightSidebarWidth,
     rightSidebarTab, setRightSidebarTab, openContextSidebar,
+    modals, setDrawerOpen, setCommandPaletteOpen, setCheckpointsModalOpen, setSettingsOpen, setLaunchModalOpen,
+    findInChatQuery, setFindInChatQuery, setFindInChatOpen,
   };
 }
 
