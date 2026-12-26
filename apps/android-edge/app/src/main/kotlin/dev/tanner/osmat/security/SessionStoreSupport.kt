@@ -6,6 +6,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -117,6 +118,9 @@ internal object SessionStoreSupport {
     ): List<SecureConfigStore.StoredSessionMessage> =
         SessionHistoryTrimmer.trimMessagesAtTurnBoundary(messages, maxMessages, activeAccount)
 
+    internal fun normalizeAllowedTools(tools: List<String>): List<String> =
+        tools.mapNotNull { it.trim().takeIf(String::isNotEmpty) }.distinct()
+
     fun appendStructuredMessagesToList(
         existing: List<SecureConfigStore.StoredSessionRecord>,
         sessionId: String,
@@ -125,6 +129,7 @@ internal object SessionStoreSupport {
         todos: List<SecureConfigStore.StoredTodoItem>? = null,
         titleHint: String? = null,
         activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
+        allowedTools: List<String>? = null,
     ): Pair<SecureConfigStore.StoredSessionRecord, List<SecureConfigStore.StoredSessionRecord>> {
         val now = System.currentTimeMillis()
         val mutable = existing.toMutableList()
@@ -174,6 +179,7 @@ internal object SessionStoreSupport {
             strengthProfile = current?.strengthProfile.orEmpty(),
             effort = current?.effort.orEmpty(),
             todos = todos ?: current?.todos.orEmpty(),
+            allowedTools = normalizeAllowedTools(current?.allowedTools.orEmpty() + allowedTools.orEmpty()),
         )
         if (idx >= 0) mutable[idx] = updated else mutable.add(0, updated)
         val sorted = retainSessions(mutable)
@@ -193,6 +199,7 @@ internal object SessionStoreSupport {
         strengthProfile: String? = null,
         todos: List<SecureConfigStore.StoredTodoItem>? = null,
         effort: String? = null,
+        allowedTools: List<String>? = null,
     ): Pair<SecureConfigStore.StoredSessionRecord, List<SecureConfigStore.StoredSessionRecord>>? {
         val idx = existing.indexOfFirst { it.id == sessionId }
         if (idx < 0) return null
@@ -212,6 +219,7 @@ internal object SessionStoreSupport {
             strengthProfile = strengthProfile?.trim() ?: base.strengthProfile,
             effort = effort ?: base.effort,
             todos = todos ?: base.todos,
+            allowedTools = allowedTools?.let(::normalizeAllowedTools) ?: base.allowedTools,
         )
         mutable[idx] = updated
         val sorted = retainSessions(mutable)
@@ -421,6 +429,9 @@ internal object SessionStoreSupport {
         put("messageCount", record.messages.size)
         put("todos", buildJsonArray {
             record.todos.forEach { t -> add(buildJsonObject { put("id", t.id); put("title", t.title); put("status", t.status) }) }
+        })
+        put("allowedTools", buildJsonArray {
+            record.allowedTools.forEach { add(JsonPrimitive(it)) }
         })
         if (includeEntries) {
             put("entries", buildSessionTreeEntriesJson(record))
