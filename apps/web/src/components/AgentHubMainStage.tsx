@@ -5,7 +5,11 @@ import { buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import { splitThinkingContent } from '../lib/agenthubRemoteFold';
 import { stabilizeLiveProgressItems } from '../lib/remoteFoldLineage';
-import { buildTurnRenderBlocks, type TurnRenderBlock } from '../lib/agenthubTurnBlocks';
+import {
+  buildTurnRenderBlocks,
+  isStreamingTailAssistantBlock,
+  type TurnRenderBlock,
+} from '../lib/agenthubTurnBlocks';
 import { isLiveWaitingExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { AgentHubControlStrip, useSessionControl } from './AgentHubControlStrip';
 import { resolveCodexControlView } from '../lib/codexControlView';
@@ -547,9 +551,11 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                   const turnPrompt = turn.items.find(item => item.kind === 'user');
                   const continued = turnPrompt?.turnId && turnPrompt.turnId === turns[turnIdx + 1]?.items[0]?.turnId;
                   const retry = !active && !continued ? turn.retryPayload : undefined;
-                  const streaming = isLastTurn && isRemoteRunning && !retryingText &&
-                    !turn.items.some(item => item.kind === 'tool' && item.status === 'running') &&
-                    !agentHub.activePlanSteps.some(step => step.status === 'in_progress');
+                  const hasStreamingTailAssistant = isStreamingTailAssistantBlock(lastBlock, turnBlocks, {
+                    isLastTurn,
+                    isRemoteRunning,
+                    retryingText,
+                  });
                   const isStreamingAssistant =
                     isLastTurn && isRemoteRunning && lastBlock?.kind === 'message' &&
                     lastBlock.item.kind === 'assistant' && lastBlock.optimisticMeta?.phase === 'final_answer' &&
@@ -560,7 +566,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                     showSuggestedReplies &&
                     isLastTurn &&
                     !active &&
-                    !streaming &&
+                    !hasStreamingTailAssistant &&
                     !canOfferContinue &&
                     lastAssistantBlock?.kind === 'message' &&
                     lastAssistantBlock.item.kind === 'assistant' &&
@@ -616,7 +622,11 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                             runnerLabel={runnerLabel}
                             timestampLabel={timestampLabel || undefined}
                             showTimestamp={showTimestamps}
-                            isStreaming={streaming && block === lastBlock}
+                            isStreaming={isStreamingTailAssistantBlock(block, turnBlocks, {
+                              isLastTurn,
+                              isRemoteRunning,
+                              retryingText,
+                            })}
                             isMobile={isMobile}
                             isEn={isEn}
                             showReasoning={showReasoning}
