@@ -74,6 +74,8 @@ import {
   saveScrollPosition,
 } from '../src/utils/experienceContinuity';
 import { useOsmatChatViewportStage } from '../src/utils/useChatViewportStage';
+import { useSessionSearchJump } from '../src/state/useSessionSearchJump';
+import type { PersistentChatSession } from '@osmat/protocol';
 
 interface MockCardSpec {
   id: string;
@@ -409,4 +411,23 @@ describe('@osmat/web OsmatRemoteTimeline search-hit badge rendering', () => {
     expect(clearedHtml).not.toContain('class="search-hit-badge"');
     expect(clearedHtml).not.toContain('class="search-hit-dismiss"');
   });
+});
+
+
+it('keeps the latest same-session search highlight after an older asynchronous completion', async () => {
+  const harness: HookHarness = { cursor: 0, states: [], refs: [], memos: [], effects: [], pendingEffects: [] };
+  const initial = { sessionId: 's', entries: [{id: 'root', kind: 'user', parentId: null}, {id: 'a', kind: 'assistant', parentId: 'root'}, {id: 'b', kind: 'assistant', parentId: 'root'}], activeLeafId: 'b' } as PersistentChatSession;
+  const earlier = Promise.withResolvers<PersistentChatSession>();
+  const loadHistory = vi.fn().mockReturnValueOnce(earlier.promise).mockResolvedValue(initial);
+  const deps = { applySessionSelection: vi.fn(), loadHistory, switchSessionBranchLeaf: vi.fn(async () => {}), sessionsRef: {current:[initial]}, activeSessionIdRef: {current:'s'}, streamingRunRef: {current:null} };
+  const render = () => {
+    harness.cursor = 0;
+    activeHarness = harness;
+    try { return useSessionSearchJump(deps); } finally { activeHarness = null; }
+  };
+  const first = render().jumpToSessionEntry('s', 'a', 'old');
+  await render().jumpToSessionEntry('s', 'b', 'new');
+  earlier.resolve(initial);
+  await first;
+  expect(render().searchJumpTarget).toEqual({sessionId:'s', entryId:'b', query:'new'});
 });
