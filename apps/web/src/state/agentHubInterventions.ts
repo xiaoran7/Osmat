@@ -92,6 +92,45 @@ function lookupApprovalCommandAttempt(
   return recorded;
 }
 
+export interface QuestionCommandAttempt {
+  runnerId: string;
+  hubSessionId: string;
+  questionId: string;
+  hostGeneration?: string;
+  turnId?: string;
+}
+
+const MAX_QUESTION_CMD_ATTEMPTS = 256;
+const questionCmdAttempts = new Map<string, QuestionCommandAttempt>();
+
+export function rememberQuestionCommandAttempt(clientCmdId: string, attempt: QuestionCommandAttempt): void {
+  if (!clientCmdId) return;
+  questionCmdAttempts.delete(clientCmdId);
+  questionCmdAttempts.set(clientCmdId, attempt);
+  if (questionCmdAttempts.size > MAX_QUESTION_CMD_ATTEMPTS) {
+    const oldest = questionCmdAttempts.keys().next().value;
+    if (oldest !== undefined) questionCmdAttempts.delete(oldest);
+  }
+}
+
+export function clearQuestionCommandAttempts(): void {
+  questionCmdAttempts.clear();
+}
+
+function lookupQuestionCommandAttempt(
+  clientCmdId: unknown,
+  runnerId: string,
+  hubSessionId: string,
+  questionId: string,
+): QuestionCommandAttempt | undefined {
+  if (typeof clientCmdId !== 'string' || !clientCmdId) return undefined;
+  const recorded = questionCmdAttempts.get(clientCmdId);
+  if (!recorded || recorded.questionId !== questionId) return undefined;
+  if (runnerId && recorded.runnerId && recorded.runnerId !== runnerId) return undefined;
+  if (hubSessionId && recorded.hubSessionId && recorded.hubSessionId !== hubSessionId) return undefined;
+  return recorded;
+}
+
 export function approvalAttemptKey(
   runnerId: string,
   a: Pick<RemotePendingApproval, 'hubSessionId' | 'approvalId' | 'hostGeneration' | 'turnId'>,
@@ -339,16 +378,19 @@ export function applyGlobalStreamFrameToInterventions(
     }
     const id = deliveredQuestionId(receipt.status, resObj);
     if (id && frameRunner) {
-      const generation = receiptBinding?.host_generation ?? resObj.host_generation ?? receipt.host_generation ?? payload.host_generation;
-      const turn = receiptBinding?.current_turn_id ?? resObj.turn_id ?? (resObj.turn as { id?: string } | undefined)?.id ?? receipt.turn_id;
+      const recorded = lookupQuestionCommandAttempt(receipt.client_cmd_id, frameRunner, receiptHubSid, id);
+      const generation = recorded?.hostGeneration ?? resObj.host_generation ?? receipt.host_generation ?? receiptBinding?.host_generation ?? payload.host_generation;
+      const turn = recorded?.turnId ?? resObj.turn_id ?? (resObj.turn as { id?: string } | undefined)?.id ?? receipt.turn_id ?? receiptBinding?.current_turn_id;
       setQuestions(prev => removeQuestion(prev, frameRunner, id, q => isRemoteFrameForSession(frame, q) &&
-        (!generation || generation === q.hostGeneration) && (!turn || turn === q.turnId)));
+        isFenceConfirmed(generation, q.hostGeneration) &&
+        isFenceConfirmed(turn, q.turnId)));
       clearQuestionDraftsForResolved(
         frameRunner,
         receiptHubSid,
         id,
         typeof generation === 'string' ? generation : undefined,
         typeof turn === 'string' ? turn : undefined,
+        true,
       );
     }
   }
@@ -383,15 +425,17 @@ export function applyGlobalStreamFrameToInterventions(
     }
   } else if (kind === 'question_resolved' && typeof native.question_id === 'string') {
     const id = native.question_id;
+    const generation = native.host_generation ?? binding?.host_generation ?? payload.host_generation;
+    const turn = native.turn_id ?? (native.turn as { id?: string } | undefined)?.id ?? binding?.current_turn_id;
     setQuestions(prev => removeQuestion(prev, evRunnerId, id, q => (!hubSid || q.hubSessionId === hubSid) &&
-      (!binding?.host_generation || binding.host_generation === q.hostGeneration) &&
-      (!binding?.current_turn_id || binding.current_turn_id === q.turnId)));
+      sameOptionalFence(generation, q.hostGeneration) &&
+      sameOptionalFence(turn, q.turnId)));
     clearQuestionDraftsForResolved(
       evRunnerId,
       hubSid,
       id,
-      typeof binding?.host_generation === 'string' ? binding.host_generation : undefined,
-      typeof binding?.current_turn_id === 'string' ? binding.current_turn_id : undefined,
+      typeof generation === 'string' ? generation : undefined,
+      typeof turn === 'string' ? turn : undefined,
     );
   } else if (kind === 'turn/completed' && hubSid) {
     const raw = native.raw as { params?: { turn?: { id?: string } } } | undefined;
@@ -537,14 +581,46 @@ export function mergeGlobalPendingQuestions(
     for (const { command, receipt } of commands) {
       const action = command.command;
       if (action.action !== 'answer_question' || command.hub_session_id !== activeTarget.hubSessionId) continue;
-      const questionId = deliveredQuestionId(receipt?.status, receipt?.result);
-      if (!questionId || questionId !== action.question_id) continue;
-      const key = questionKey(activeTarget.runnerId, { hubSessionId: command.hub_session_id, questionId });
+      const key = questionKey(activeTarget.runnerId, { hubSessionId: command.hub_session_id, questionId: action.question_id });
       const current = merged.get(key);
-      const turn = receipt?.result?.turn?.id;
-      if (!current || current.hostGeneration !== command.host_generation || (turn && turn !== current.turnId)) continue;
-      const replay = activePendingQuestions.find(q => q.questionId === questionId && q.hubSessionId === current.hubSessionId);
-      if (!replay || replay.turnId === current.turnId) merged.delete(key);
+      if (!current || current.runnerId !== activeTarget.runnerId || current.hubSessionId !== command.hub_session_id) continue;
+      const recorded = lookupQuestionCommandAttempt(command.client_cmd_id, activeTarget.runnerId, command.hub_session_id, action.question_id);
+      const cmdGen =
+        recorded?.hostGeneration ||
+        command.host_generation ||
+        (receipt?.result?.binding as { host_generation?: string } | undefined)?.host_generation ||
+        (receipt?.result as { host_generation?: string } | undefined)?.host_generation;
+      const cmdTurn = recorded?.turnId || extractCommandTurnId(command, receipt);
+      if (!isFenceConfirmed(cmdGen, current.hostGeneration) || !isFenceConfirmed(cmdTurn, current.turnId)) continue;
+      if (deliveredQuestionId(receipt?.status, receipt?.result) === action.question_id) {
+        merged.delete(key);
+      } else {
+        const nextStatus: 'pending' | 'failed' | 'rejected' =
+          !receipt || receipt.status === 'indeterminate' || receipt.status === 'accepted'
+            ? 'pending'
+            : receipt.status === 'rejected' ? 'rejected' : 'failed';
+        const nextCmdId = command.client_cmd_id || undefined;
+        const rec = receipt as { message?: unknown; error?: unknown } | null | undefined;
+        const nextError = typeof rec?.message === 'string' && rec.message
+          ? rec.message
+          : typeof rec?.error === 'string' && rec.error ? rec.error : undefined;
+        const prevState = current.answerState;
+        if (
+          !prevState ||
+          prevState.status !== nextStatus ||
+          prevState.clientCmdId !== nextCmdId ||
+          prevState.error !== nextError
+        ) {
+          merged.set(key, {
+            ...current,
+            answerState: {
+              status: nextStatus,
+              ...(nextCmdId ? { clientCmdId: nextCmdId } : {}),
+              ...(nextError ? { error: nextError } : {}),
+            },
+          });
+        }
+      }
     }
   }
   return Array.from(merged.values(), q => ({

@@ -380,15 +380,17 @@ describe('unwrapped single-tool DOM rendering and 1-click expansion', () => {
     expect(findElement(tree2, (el) => hasClass(el, 'ah-tool-body'))).not.toBeNull();
   });
 
-  it('expands remote AgentHubActivityGroup body on the first click of ah-tool-head when unwrapSingle is true', () => {
+  it('expands remote AgentHubActivityGroup body on the first click of ah-tool-head and forwards onQuote when unwrapSingle is true', () => {
     const h = createHarness('en');
     harnessRef.current = h;
+    const onQuote = vi.fn();
     const render = () =>
       expandTree(
         createElement(AgentHubActivityGroup, {
           entries: [{ type: 'tool', item: remoteCmdItem }],
           isEn: true,
           unwrapSingle: true,
+          onQuote,
         }),
         h,
       );
@@ -405,7 +407,16 @@ describe('unwrapped single-tool DOM rendering and 1-click expansion', () => {
     const tree2 = render();
     const head2 = findElement(tree2, (el) => el.type === 'button' && hasClass(el, 'ah-tool-head'));
     expect(head2!.props['aria-expanded']).toBe(true);
-    expect(findElement(tree2, (el) => hasClass(el, 'ah-tool-body'))).not.toBeNull();
+    const body2 = findElement(tree2, (el) => hasClass(el, 'ah-tool-body'));
+    expect(body2).not.toBeNull();
+    const quoteBtn = findElement(
+      body2,
+      (el) => el.type === 'button' && hasClass(el, 'ah-mini-copy-btn') && JSON.stringify(el.props.children).includes('Quote'),
+    );
+    expect(quoteBtn).not.toBeNull();
+    (quoteBtn!.props.onClick as () => void)();
+    expect(onQuote).toHaveBeenCalledTimes(1);
+    expect(onQuote).toHaveBeenCalledWith('Run', expect.stringContaining('npm run verify'));
   });
 
   it('includes .ah-tool-card in DETAIL_SCROLL_SELECTOR so unwrapped standalone tool cards pause auto-follow on vertical inner scroll', () => {

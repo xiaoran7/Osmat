@@ -8,40 +8,10 @@ import type { CompiledSystemPrompt, PersistentChatSession } from '@osmat/protoco
 import type { MainPageId } from '../types/product';
 import { clearSessionRunUsage } from './ephemeralStores';
 import { branchProductSession, sortSessionsList, updateProductSession } from './productApiClient';
-
-export interface BranchGatewayScopeSnapshot {
-  gatewaySeq: number;
-  scopeKey: string;
-  scopeEpoch: number;
-  gatewayBaseUrl: string;
-  selectSeq: number;
-  activeSessionId: string;
-}
+import { captureGatewayScopeGuard, type GatewayScopeGuard } from './productGatewaySwitch';
+import { applyConfirmedSessionPatch } from './sessionPatchMerge';
 
 export type BranchCompletionDecision = 'discard' | 'merge-only' | 'merge-and-activate';
-
-export function evaluateBranchCompletion(
-  before: BranchGatewayScopeSnapshot,
-  after: BranchGatewayScopeSnapshot,
-  sourceSessionId: string,
-): BranchCompletionDecision {
-  if (
-    after.gatewaySeq !== before.gatewaySeq ||
-    after.scopeKey !== before.scopeKey ||
-    after.scopeEpoch !== before.scopeEpoch ||
-    after.gatewayBaseUrl !== before.gatewayBaseUrl
-  ) {
-    return 'discard';
-  }
-  if (
-    after.selectSeq !== before.selectSeq ||
-    after.activeSessionId !== before.activeSessionId ||
-    after.activeSessionId !== sourceSessionId
-  ) {
-    return 'merge-only';
-  }
-  return 'merge-and-activate';
-}
 
 export async function runGuardedBranchFromEntry(params: {
   sessionId: string;
@@ -50,23 +20,23 @@ export async function runGuardedBranchFromEntry(params: {
   activeSessionIdRef: MutableRefObject<string>;
   selectSessionSeqRef: MutableRefObject<number>;
   gatewayScopeSeqRef: MutableRefObject<number>;
-  captureGatewayScope: () => Pick<BranchGatewayScopeSnapshot, 'scopeKey' | 'scopeEpoch' | 'gatewayBaseUrl'>;
   setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
   setActiveSessionId: (id: string) => void;
   setActivePageState: Dispatch<SetStateAction<MainPageId>>;
   pushToast: (message: string) => void;
 }): Promise<void> {
-  const readSnapshot = (): BranchGatewayScopeSnapshot => ({
-    gatewaySeq: params.gatewayScopeSeqRef.current,
-    ...params.captureGatewayScope(),
-    selectSeq: params.selectSessionSeqRef.current,
-    activeSessionId: params.activeSessionIdRef.current,
-  });
-  const before = readSnapshot();
+  const scopeGuard = captureGatewayScopeGuard(params.gatewayScopeSeqRef);
+  const beforeSelectSeq = params.selectSessionSeqRef.current;
+  const beforeActiveSessionId = params.activeSessionIdRef.current;
   const source = params.sessionsRef.current.find((s) => s.sessionId === params.sessionId);
-  const branched = await branchProductSession(params.sessionId, params.entryId, source);
-  const decision = evaluateBranchCompletion(before, readSnapshot(), params.sessionId);
-  if (decision === 'discard') return;
+  const branched = await branchProductSession(params.sessionId, params.entryId, source, scopeGuard.isCurrent);
+  if (!scopeGuard.isCurrent()) return;
+  const decision: BranchCompletionDecision =
+    params.selectSessionSeqRef.current !== beforeSelectSeq ||
+    params.activeSessionIdRef.current !== beforeActiveSessionId ||
+    params.activeSessionIdRef.current !== params.sessionId
+      ? 'merge-only'
+      : 'merge-and-activate';
   if (!branched) {
     params.pushToast('无法从此处创建分支');
     return;
@@ -85,6 +55,7 @@ export interface BranchSwitcherHooks {
   activeSessionIdRef?: MutableRefObject<string>;
   setCompiledPrompt?: Dispatch<SetStateAction<CompiledSystemPrompt | null>>;
   refreshCompiledPrompt?: (invalidate?: boolean, overrideLeafId?: string | null) => Promise<void> | void;
+  captureGatewayScopeGuard?: () => GatewayScopeGuard;
 }
 
 // Serialize PATCH requests for each session so the last selection also wins on the server.
@@ -97,20 +68,19 @@ export function createBranchSwitcher(
   return async (sessionId: string, leafId: string) => {
     const sid = sessionId.trim(), leaf = leafId.trim();
     if (!sid || !leaf) return;
+    const scopeGuard = hooks?.captureGatewayScopeGuard
+      ? hooks.captureGatewayScopeGuard()
+      : captureGatewayScopeGuard();
     const save = async () => {
+      if (!scopeGuard.isCurrent()) return;
       const updated = await updateProductSession(sid, { activeLeafId: leaf }).catch(() => null);
+      if (!scopeGuard.isCurrent()) return;
       if (!updated || updated.sessionId !== sid || updated.activeLeafId !== leaf) {
         pushToast('切换分支失败，请重试');
         return;
       }
       clearSessionRunUsage(sid);
-      setSessions((prev) =>
-        prev.map((s) =>
-          s.sessionId === sid
-            ? { ...s, activeLeafId: leaf, ...(Array.isArray(updated.todos) ? { todos: updated.todos } : {}) }
-            : s,
-        ),
-      );
+      setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated, { fields: { activeLeafId: leaf }, syncTodos: true }));
       if (!hooks?.activeSessionIdRef || hooks.activeSessionIdRef.current === sid) {
         hooks?.setCompiledPrompt?.(null);
         void hooks?.refreshCompiledPrompt?.(false, leaf);
