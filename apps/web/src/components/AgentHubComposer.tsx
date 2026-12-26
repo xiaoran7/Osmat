@@ -54,6 +54,7 @@ import {
   type SerializedAttachmentQueue,
 } from '../lib/composerAttachmentIntake';
 import {
+  commitAgentHubAttachmentsWithBudget,
   enqueueAgentHubAttachments,
   readFileAsRemoteAttachment,
   validateRemoteAttachmentSize,
@@ -376,23 +377,32 @@ export const AgentHubComposer = memo(function AgentHubComposer({
     const expectedScopeKey = sessionScopeKeyRef.current;
     if (!expectedScopeKey) return Promise.resolve(false);
     const resolvedModel = selectedModel || (session.agent === 'codex' ? session.model : undefined);
+    const commandExtra = {
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+      permission_mode: permissionMode,
+    };
     return enqueueAgentHubAttachments(files, {
       queue: intakeQueueRef.current!,
       expectedScopeKey,
       getCurrentScopeKey: () => sessionScopeKeyRef.current,
       getAttachments: () => attachmentsRef.current,
       getPromptDraft: () => promptDraftRef.current,
-      commitAttachments: (next) => {
-        attachmentsRef.current = [...attachmentsRef.current, ...next];
-        setAttachments((prev) => [...prev, ...next]);
-        triggerTactileFeedback('tick');
-      },
+      commitAttachments: (next) =>
+        commitAgentHubAttachmentsWithBudget({
+          attachmentsRef,
+          setAttachments,
+          incoming: next,
+          getPromptDraft: () => promptDraftRef.current,
+          session,
+          commandExtra,
+          isEn,
+          onToast,
+          onCommitted: () => triggerTactileFeedback('tick'),
+          isScopeStale: () => sessionScopeKeyRef.current !== expectedScopeKey,
+        }),
       session,
-      commandExtra: {
-        ...(resolvedModel ? { model: resolvedModel } : {}),
-        ...(effectiveEffort ? { effort: effectiveEffort } : {}),
-        permission_mode: permissionMode,
-      },
+      commandExtra,
       isEn,
       onToast,
     });

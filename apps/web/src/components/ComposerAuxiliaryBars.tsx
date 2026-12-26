@@ -19,6 +19,7 @@ import {
   buildOsmatRemoteEnvelopeConfig,
   createRemoteEnvelopeBudgetTracker,
   createSerializedAttachmentQueue,
+  exceedsRemoteCommandBudget,
   handleComposerPasteEvent,
   inferImageMediaType,
   isUnsupportedImageFile,
@@ -84,11 +85,11 @@ export async function readImageFilesAsAttachments(
     const mediaType = inferImageMediaType(file);
     if (!mediaType) {
       rejected.push({ name: file.name || 'file', reason: 'unsupported_type' });
-      continue;
+      break;
     }
     if (file.size <= 0 || file.size > (remote ? MAX_REMOTE_ATTACHMENT_BYTES : MAX_IMAGE_FILE_BYTES)) {
       rejected.push({ name: file.name || 'image', reason: file.size ? 'too_large' : 'empty' });
-      continue;
+      break;
     }
     const name = file.name || `image.${mediaType.split('/')[1]}`;
     const bytes = remote ? 4 * Math.ceil(file.size / 3) : file.size;
@@ -100,7 +101,7 @@ export async function readImageFilesAsAttachments(
       const buf = typeof file.arrayBuffer === 'function' ? new Uint8Array(await file.arrayBuffer()) : new Uint8Array(0);
       if (buf.length === 0) {
         rejected.push({ name: file.name || 'image', reason: 'empty' });
-        continue;
+        break;
       }
       const dataBase64 = bytesToBase64(buf);
       if (budgetTracker && !budgetTracker.tryAppend({ name, media_type: mediaType, encoding: 'base64', data: dataBase64 })) {
@@ -117,6 +118,7 @@ export async function readImageFilesAsAttachments(
       total += bytes;
     } catch {
       rejected.push({ name: file.name || 'image', reason: 'read_failed' });
+      break;
     }
   }
   return { images, rejected };
@@ -161,10 +163,6 @@ export function attachFilesToComposerQuotes(
 
   const run = async (): Promise<void> => {
     if (isScopeStale()) return;
-    const live = options?.getLiveState?.();
-    const liveImages = live?.attachedImages ?? store.attachedImages ?? [];
-    const liveQuotes = live?.quotes ?? store.quotes ?? [];
-    const liveComposerText = live?.composerText ?? '';
     let attachedText = 0;
     let unsupportedImageCount = 0;
     let unsupportedCount = 0;
@@ -208,35 +206,105 @@ export function attachFilesToComposerQuotes(
     let attachedImgCount = 0;
     if (imageFiles.length > 0 && store.addImageAttachments) {
       if (isScopeStale()) return;
-      const existing = liveImages.reduce((sum, image) => sum + image.sizeBytes, 0);
-      const remoteEnvelope: RemoteImageEnvelopeBudget | undefined = remote
-        ? {
-            mode: 'connect',
-            ...live?.remoteEnvelope,
-            promptText: liveComposerText,
-            quotes: [...liveQuotes, ...addedQuotes],
-            existingAttachments: liveImages.map((image) => ({
-              name: image.name,
-              media_type: image.mediaType,
-              encoding: 'base64' as const,
-              data: image.dataBase64,
-            })),
-          }
-        : undefined;
-      const res = await readImageFilesAsAttachments(imageFiles, existing, remote, remoteEnvelope);
+      const toWireAttachment = (image: ComposerImageAttachment): RemoteAttachmentWireItem => ({
+        name: image.name,
+        media_type: image.mediaType,
+        encoding: 'base64' as const,
+        data: image.dataBase64,
+      });
+      const readLiveSnapshot = () => {
+        const snapshot = options?.getLiveState?.();
+        const images = snapshot?.attachedImages ?? store.attachedImages ?? [];
+        const baseQuotes = snapshot?.quotes ?? store.quotes ?? [];
+        const quotes = options?.onCommitQuote ? baseQuotes : [...baseQuotes, ...addedQuotes];
+        return {
+          images,
+          quotes,
+          composerText: snapshot?.composerText ?? '',
+          remoteEnvelopeConfig: snapshot?.remoteEnvelope,
+          existingBytes: images.reduce((sum, image) => sum + image.sizeBytes, 0),
+        };
+      };
+      const buildRemoteEnvelope = (
+        snapshot: ReturnType<typeof readLiveSnapshot>,
+        extraImages: ReadonlyArray<ComposerImageAttachment> = [],
+      ): RemoteImageEnvelopeBudget | undefined =>
+        remote
+          ? {
+              mode: 'connect',
+              ...snapshot.remoteEnvelopeConfig,
+              promptText: snapshot.composerText,
+              quotes: snapshot.quotes,
+              existingAttachments: [...snapshot.images, ...extraImages].map(toWireAttachment),
+            }
+          : undefined;
+
+      const preReadSnapshot = readLiveSnapshot();
+      let res = await readImageFilesAsAttachments(
+        imageFiles,
+        preReadSnapshot.existingBytes,
+        remote,
+        buildRemoteEnvelope(preReadSnapshot),
+      );
       if (isScopeStale()) return;
+
+      // If a mid-read removal freed budget before commit, continue reading remaining files against live state.
+      if (res.rejected[0]?.reason === 'limit_exceeded') {
+        const postReadSnapshot = readLiveSnapshot();
+        if (postReadSnapshot.existingBytes < preReadSnapshot.existingBytes) {
+          const decodedBytes = res.images.reduce((sum, image) => sum + image.sizeBytes, 0);
+          const retryRes = await readImageFilesAsAttachments(
+            imageFiles.slice(res.images.length),
+            postReadSnapshot.existingBytes + decodedBytes,
+            remote,
+            buildRemoteEnvelope(postReadSnapshot, res.images),
+          );
+          if (isScopeStale()) return;
+          res = { images: [...res.images, ...retryRes.images], rejected: retryRes.rejected };
+        }
+      }
+
+      const pushLimitOverflowToast = () => {
+        const limit = remote ? 10 : 20;
+        const reason = remote
+          ? (isEn ? 'Message and attachments' : '消息与附件合计')
+          : (isEn ? 'Images' : '图片合计');
+        store.pushToast(isEn ? `${reason} over ${limit} MiB. No images added.` : `${reason}超过 ${limit} MiB，本次图片未添加`);
+      };
+
       const rejected = res.rejected[0];
       if (rejected) {
-        const limit = rejected.reason === 'too_large' ? (remote ? 6 : 5) : (remote ? 10 : 20);
-        const reason = rejected.reason === 'too_large' ? (isEn ? 'Single image' : '单张图片')
-          : rejected.reason === 'limit_exceeded' ? (remote ? (isEn ? 'Message and attachments' : '消息与附件合计') : (isEn ? 'Images' : '图片合计')) : '';
-        store.pushToast(reason
-          ? (isEn ? `${reason} over ${limit} MiB. No images added.` : `${reason}超过 ${limit} MiB，本次图片未添加`)
-          : (isEn ? `Cannot read ${rejected.name}. No images added.` : `无法读取 ${rejected.name}，本次图片未添加`));
+        if (rejected.reason === 'limit_exceeded') {
+          pushLimitOverflowToast();
+        } else if (rejected.reason === 'too_large') {
+          const limit = remote ? 6 : 5;
+          const reason = isEn ? 'Single image' : '单张图片';
+          store.pushToast(isEn ? `${reason} over ${limit} MiB. No images added.` : `${reason}超过 ${limit} MiB，本次图片未添加`);
+        } else {
+          store.pushToast(isEn ? `Cannot read ${rejected.name}. No images added.` : `无法读取 ${rejected.name}，本次图片未添加`);
+        }
       } else if (res.images.length > 0) {
-        options?.onCommitImages?.(res.images);
-        store.addImageAttachments(res.images);
-        attachedImgCount = res.images.length;
+        const commitSnapshot = readLiveSnapshot();
+        const incomingBytes = res.images.reduce((sum, image) => sum + image.sizeBytes, 0);
+        const overflowsLiveBudget = remote
+          ? exceedsRemoteCommandBudget(
+              {
+                mode: 'connect',
+                ...commitSnapshot.remoteEnvelopeConfig,
+                promptText: commitSnapshot.composerText,
+                quotes: commitSnapshot.quotes,
+                attachments: [...commitSnapshot.images, ...res.images].map(toWireAttachment),
+              },
+              MAX_REMOTE_COMMAND_BYTES,
+            )
+          : commitSnapshot.existingBytes + incomingBytes > MAX_IMAGE_TOTAL_BYTES;
+        if (overflowsLiveBudget) {
+          pushLimitOverflowToast();
+        } else {
+          options?.onCommitImages?.(res.images);
+          store.addImageAttachments(res.images);
+          attachedImgCount = res.images.length;
+        }
       }
     }
 
