@@ -14,6 +14,7 @@ import '../styles/magpie-plugin.css';
 import { useI18n } from '../i18n/messages';
 import { formatCompactTokens, formatUsd } from '../lib/agenthubRemoteClient';
 import {
+  canRefreshMagpie,
   cardAccountIdentity,
   cleanMagpieCardTitle,
   formatMagpieHttpStatus,
@@ -25,8 +26,10 @@ import {
   formatMagpieResetTime,
   getMagpieQuotaTone,
   getMagpieQuotaWidthPct,
+  getMagpieSectionAvailabilities,
   isMagpieAccountsHealthy,
   partitionMagpieQuotaCards,
+  pickMagpieUnavailableMessage,
   resolveMagpieQuotaRemainingPct,
   selectMagpieDisplayWindows,
 } from '../lib/magpieStageHelpers';
@@ -70,8 +73,8 @@ export function MagpieTelemetrySheet({
   const refreshError = magpiePlugin.dashboardError || magpiePlugin.statuslineError || null;
   const hasHealthySnapshot = Boolean(dashboard?.ok);
   const errorMessage = refreshError || dashboard?.error || null;
-  const canRefresh = config.enabled && Boolean(config.effectiveBaseUrl);
-  const isConnected = config.enabled && hasHealthySnapshot && !errorMessage;
+  const canRefresh = canRefreshMagpie(config);
+  const isConnected = canRefresh && hasHealthySnapshot && !errorMessage;
   const hasErrorState = Boolean(errorMessage) || Boolean(dashboard && !dashboard.ok);
 
   useEffect(() => {
@@ -80,8 +83,9 @@ export function MagpieTelemetrySheet({
 
   useEffect(() => {
     if (!inline || !config.enabled) return;
+    if (!canRefresh) return;
     void magpiePlugin.refreshDashboard(win);
-  }, [inline, config.enabled, config.effectiveBaseUrl, win, telemetryVersion, magpiePlugin.refreshDashboard]);
+  }, [inline, config.enabled, canRefresh, config.effectiveBaseUrl, win, telemetryVersion, magpiePlugin.refreshDashboard]);
 
   const handleTabKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, idx: number) => {
     let nextIdx: number | null = null;
@@ -97,7 +101,7 @@ export function MagpieTelemetrySheet({
   };
 
   const handleQuickMcpPing = async (serverName: string) => {
-    if (!config.enabled || !config.effectiveBaseUrl) return;
+    if (!canRefresh) return;
     await runMcpProbe(async (signal) => {
       const res = await magpiePlugin.listMcpTools(serverName, { signal });
       return formatMagpieMcpTestOutput(serverName, res, locale);
@@ -108,6 +112,7 @@ export function MagpieTelemetrySheet({
   const { unreadCards, activeQuotaCards, issueCards } = partitionMagpieQuotaCards(cards);
   const unreadProviders = Array.from(new Set(unreadCards.map((c) => c.provider)));
   const degradedSet = new Set(dashboard?.degradedEndpoints ?? []);
+  const sectionAvailability = getMagpieSectionAvailabilities({ config, dashboard, loadingDashboard, degradedSet });
   const usage = dashboard?.usage ?? null;
   const requests = dashboard?.recentRequests ?? [];
   const concurrency = dashboard?.concurrency ?? null;
@@ -130,6 +135,8 @@ export function MagpieTelemetrySheet({
             <span className="mono">{config.effectiveBaseUrl || m.mpUnconfiguredAddress}</span>
             {!config.enabled ? (
               <span className="pill pill-muted">{locale === 'en' ? 'Disabled' : '未启用'}</span>
+            ) : !canRefresh ? (
+              <span className="pill pill-warn">{m.mpUnconfiguredStatus}</span>
             ) : hasErrorState ? (
               <span className="pill pill-warn">{hasHealthySnapshot ? m.mpStaleData : m.mpSyncFailed}</span>
             ) : null}
@@ -216,7 +223,7 @@ export function MagpieTelemetrySheet({
             <div className="mp-panel-stack">
               <div className="mp-row-between">
                 <span className="muted-text" style={{ fontSize: 13 }}>
-                  {cards.length > 0
+                  {sectionAvailability.quotas === 'ready' && cards.length > 0
                     ? m.mpQuotaCardsSummary(cards.length, activeQuotaCards.length, unreadCards.length)
                     : m.mpQuotaCardsMirror}
                 </span>
@@ -255,15 +262,21 @@ export function MagpieTelemetrySheet({
                 </div>
               ) : null}
 
-              {cards.length === 0 ? (
+              {sectionAvailability.quotas !== 'ready' || cards.length === 0 ? (
                 <div className="mp-empty">
-                  {!config.enabled
-                    ? m.mpEnableInSettingsHint
-                    : loadingDashboard
-                      ? m.mpLoadingQuotaCards
-                      : dashboard?.heldKeyMode
+                  {sectionAvailability.quotas !== 'ready'
+                    ? (dashboard?.heldKeyMode && sectionAvailability.quotas === 'degraded'
                         ? m.mpHeldKeyNoGlobalQuotas
-                        : m.mpNoQuotaCards}
+                        : pickMagpieUnavailableMessage(sectionAvailability.quotas, config.enabled, {
+                            disabled: m.mpEnableInSettingsHint,
+                            unconfigured: m.mpUnconfiguredGatewayHint,
+                            loading: m.mpLoadingQuotaCards,
+                            degraded: m.mpQuotasDegraded,
+                            unsynced: m.mpQuotasUnavailable,
+                          }))
+                    : dashboard?.heldKeyMode
+                      ? m.mpHeldKeyNoGlobalQuotas
+                      : m.mpNoQuotaCards}
                 </div>
               ) : (
                 <>
@@ -441,8 +454,20 @@ export function MagpieTelemetrySheet({
               </div>
 
               <div className="mp-list-section">
-                <div className="mp-subhead">{m.mpRecentRequestsTitle(requests.length)}</div>
-                {requests.length === 0 ? (
+                <div className="mp-subhead">
+                  {m.mpRecentRequestsTitle(sectionAvailability.requests === 'ready' ? requests.length : '--')}
+                </div>
+                {sectionAvailability.requests !== 'ready' ? (
+                  <div className="mp-empty">
+                    {pickMagpieUnavailableMessage(sectionAvailability.requests, config.enabled, {
+                      disabled: m.mpEnableInSettingsHint,
+                      unconfigured: m.mpUnconfiguredGatewayHint,
+                      loading: m.mpLoadingSection,
+                      degraded: m.mpRequestsDegraded,
+                      unsynced: m.mpRequestsUnavailable,
+                    })}
+                  </div>
+                ) : requests.length === 0 ? (
                   <div className="mp-empty">{m.mpNoRecentRequests}</div>
                 ) : (
                   <div className="mp-ledger-list">
@@ -508,8 +533,20 @@ export function MagpieTelemetrySheet({
               ) : null}
 
               <div className="mp-list-section">
-                <div className="mp-subhead">{m.mpLiveTraceTitle(traces.length)}</div>
-                {traces.length === 0 ? (
+                <div className="mp-subhead">
+                  {m.mpLiveTraceTitle(sectionAvailability.traces === 'ready' ? traces.length : '--')}
+                </div>
+                {sectionAvailability.traces !== 'ready' ? (
+                  <div className="mp-empty">
+                    {pickMagpieUnavailableMessage(sectionAvailability.traces, config.enabled, {
+                      disabled: m.mpEnableInSettingsHint,
+                      unconfigured: m.mpUnconfiguredGatewayHint,
+                      loading: m.mpLoadingSection,
+                      degraded: m.mpTracesDegraded,
+                      unsynced: m.mpTracesUnavailable,
+                    })}
+                  </div>
+                ) : traces.length === 0 ? (
                   <div className="mp-empty">{m.mpNoTraces}</div>
                 ) : (
                   <div className="mp-ledger-list">
@@ -543,7 +580,17 @@ export function MagpieTelemetrySheet({
               <p className="muted-text" style={{ margin: 0, fontSize: 13, lineHeight: 1.55 }}>
                 {m.mpMcpIntro}
               </p>
-              {mcpServers.length === 0 ? (
+              {sectionAvailability.mcp !== 'ready' ? (
+                <div className="mp-empty">
+                  {pickMagpieUnavailableMessage(sectionAvailability.mcp, config.enabled, {
+                    disabled: m.mpEnableInSettingsHint,
+                    unconfigured: m.mpUnconfiguredGatewayHint,
+                    loading: m.mpLoadingSection,
+                    degraded: m.mpMcpDegraded,
+                    unsynced: m.mpMcpUnavailable,
+                  })}
+                </div>
+              ) : mcpServers.length === 0 ? (
                 <div className="mp-empty">{m.mpNoMcpServers}</div>
               ) : (
                 <div className="mp-ledger-list">

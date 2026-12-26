@@ -413,6 +413,25 @@ describe('Local Welcome sendPrompt transactional rollback & acceptance timing', 
     expect(String(harness.pushToast.mock.calls[0]?.[0] ?? '')).toContain('database locked');
   });
 
+  it('preserves text, quotes, and images and releases startingRunRef when createProductSession returns null', async () => {
+    vi.spyOn(productApiClient, 'createProductSession').mockResolvedValueOnce(null);
+    const onAccepted = vi.fn();
+
+    setComposerTextValue('keep my welcome draft on null');
+    const harness = createRunActionsHarness();
+
+    const accepted = await harness.sendPrompt(undefined, undefined, { onAccepted });
+    expect(accepted).toBe(false);
+    expect(onAccepted).not.toHaveBeenCalled();
+    expect(harness.startingRunRef.current).toBe(false);
+    expect(getComposerText()).toBe('keep my welcome draft on null');
+    expect(harness.clearQuotes).not.toHaveBeenCalled();
+    expect(harness.clearImageAttachments).not.toHaveBeenCalled();
+    expect(harness.deps.setActiveSessionId).not.toHaveBeenCalled();
+    expect(harness.getSessions()).toEqual([]);
+    expect(harness.pushToast).toHaveBeenCalledWith('新建对话失败，请检查服务连接');
+  });
+
   it('preserves text, quotes, and images when another local run is streaming on Welcome', async () => {
     setComposerTextValue('do not lose while busy');
     const onAccepted = vi.fn();

@@ -159,4 +159,21 @@ describe('useAgentHubEndpoint SHA-256 auth fingerprint & backward compatibility'
     expect(changedEndpoint(base, customPort)).toBe(true);
     expect(changedEndpoint(base, otherTenant)).toBe(true);
   });
+
+  it('detects account hydration transitions (undefined -> accountHash and accountHash -> undefined) without false positives', () => {
+    const unhydrated = computeAgentHubEndpoint({ gatewayBaseUrl: 'https://gw.example.org' });
+    const hydrated = computeAgentHubEndpoint({
+      gatewayBaseUrl: 'https://gw.example.org',
+      agentHubBaseUrl: 'https://hub.example.org',
+      hasAgentHubAuth: true,
+      agentHubAuthFingerprint: 'fp-hydrated-1',
+    });
+
+    expect(unhydrated.account).toBeUndefined();
+    expect(hydrated.account).toBeTruthy();
+    expect(changedEndpoint(unhydrated, hydrated)).toBe(true);
+    expect(changedEndpoint(hydrated, unhydrated)).toBe(true);
+    expect(changedEndpoint(unhydrated, { ...unhydrated })).toBe(false);
+    expect(changedEndpoint(hydrated, { ...hydrated })).toBe(false);
+  });
 });

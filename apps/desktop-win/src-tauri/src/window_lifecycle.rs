@@ -55,6 +55,7 @@ pub struct InitialRevealClaim {
 pub struct WindowRevealMachine {
     next_generation: u64,
     state: WindowRevealState,
+    pending_release_generation: Option<u64>,
 }
 
 impl Default for WindowRevealMachine {
@@ -68,6 +69,7 @@ impl WindowRevealMachine {
         Self {
             next_generation: 0,
             state: WindowRevealState::Closed,
+            pending_release_generation: None,
         }
     }
 
@@ -86,6 +88,7 @@ impl WindowRevealMachine {
             generation,
             pending_activate_focus: activate_focus,
         };
+        self.pending_release_generation = None;
         generation
     }
 
@@ -139,9 +142,45 @@ impl WindowRevealMachine {
         })
     }
 
+    fn active_generation(&self) -> Option<u64> {
+        match self.state {
+            WindowRevealState::Cloaked { generation, .. }
+            | WindowRevealState::Revealed { generation } => Some(generation),
+            WindowRevealState::Closed => None,
+        }
+    }
+
+    pub fn try_schedule_release(&mut self) -> Option<u64> {
+        let generation = self.active_generation()?;
+        if self.pending_release_generation == Some(generation) {
+            return None;
+        }
+        self.pending_release_generation = Some(generation);
+        Some(generation)
+    }
+
+    pub fn begin_release_window(&mut self, expected_generation: Option<u64>) -> Option<u64> {
+        if let Some(expected) = expected_generation {
+            if self.active_generation() != Some(expected) {
+                return None;
+            }
+        }
+        Some(self.on_release_window())
+    }
+
+    pub fn restore_alive_after_release_failure(&mut self) {
+        if matches!(self.state, WindowRevealState::Closed) {
+            self.state = WindowRevealState::Revealed {
+                generation: self.next_generation,
+            };
+            self.pending_release_generation = None;
+        }
+    }
+
     pub fn on_release_window(&mut self) -> u64 {
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         self.state = WindowRevealState::Closed;
+        self.pending_release_generation = None;
         self.next_generation
     }
 }
@@ -170,6 +209,27 @@ pub fn claim_initial_reveal(expected_generation: Option<u64>) -> Option<InitialR
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .claim_initial_reveal(expected_generation)
+}
+
+pub fn try_schedule_release() -> Option<u64> {
+    main_window_reveal_machine()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .try_schedule_release()
+}
+
+pub fn begin_release_window(expected_generation: Option<u64>) -> Option<u64> {
+    main_window_reveal_machine()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .begin_release_window(expected_generation)
+}
+
+pub fn restore_alive_after_release_failure() {
+    main_window_reveal_machine()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .restore_alive_after_release_failure();
 }
 
 pub fn on_release_window() -> u64 {
@@ -620,5 +680,101 @@ mod tests {
             decide_exit_requested(&quit_requested, &cleanup_started, &cleanup_done),
             ExitRequestedAction::PreventExit
         );
+    }
+
+    #[test]
+    fn release_scheduling_deduplicates_per_generation_and_skips_closed() {
+        let mut machine = WindowRevealMachine::new();
+        assert_eq!(machine.try_schedule_release(), None);
+
+        let gen1 = machine.begin_window_create(true);
+        assert_eq!(machine.try_schedule_release(), Some(gen1));
+        assert_eq!(machine.try_schedule_release(), None);
+        assert!(machine.claim_initial_reveal(Some(gen1)).is_some());
+        assert_eq!(machine.try_schedule_release(), None);
+
+        let gen2 = machine.begin_window_create(false);
+        assert!(gen2 > gen1);
+        assert!(machine.claim_initial_reveal(Some(gen2)).is_some());
+        assert_eq!(machine.try_schedule_release(), Some(gen2));
+        assert_eq!(machine.try_schedule_release(), None);
+    }
+
+    #[test]
+    fn begin_release_window_rejects_stale_generation_after_reopen() {
+        let mut machine = WindowRevealMachine::new();
+        let gen1 = machine.begin_window_create(true);
+        assert_eq!(machine.try_schedule_release(), Some(gen1));
+
+        let closed_gen = machine.begin_release_window(Some(gen1)).expect("release gen1");
+        assert!(closed_gen > gen1);
+        assert_eq!(machine.state(), WindowRevealState::Closed);
+
+        let gen2 = machine.begin_window_create(true);
+        assert!(gen2 > closed_gen);
+        assert_eq!(machine.begin_release_window(Some(gen1)), None);
+        assert_eq!(
+            machine.state(),
+            WindowRevealState::Cloaked {
+                generation: gen2,
+                pending_activate_focus: true,
+            }
+        );
+
+        let closed_gen2 = machine.begin_release_window(Some(gen2)).expect("release gen2");
+        assert!(closed_gen2 > gen2);
+        assert_eq!(machine.state(), WindowRevealState::Closed);
+        assert_eq!(machine.begin_release_window(Some(gen2)), None);
+    }
+
+    #[test]
+    fn begin_release_window_none_allows_unconditional_quit_teardown() {
+        let mut machine = WindowRevealMachine::new();
+        let gen1 = machine.begin_window_create(true);
+        assert_eq!(machine.try_schedule_release(), Some(gen1));
+
+        let quit_gen = machine.begin_release_window(None).expect("unconditional quit");
+        assert!(quit_gen > gen1);
+        assert_eq!(machine.state(), WindowRevealState::Closed);
+        assert_eq!(machine.begin_release_window(Some(gen1)), None);
+
+        let quit_gen2 = machine.begin_release_window(None).expect("idempotent quit");
+        assert!(quit_gen2 > quit_gen);
+        assert_eq!(machine.state(), WindowRevealState::Closed);
+    }
+
+    #[test]
+    fn restore_alive_after_release_failure_reopens_retry_path_after_timeout() {
+        let mut machine = WindowRevealMachine::new();
+        let gen1 = machine.begin_window_create(true);
+        assert_eq!(machine.try_schedule_release(), Some(gen1));
+
+        machine.restore_alive_after_release_failure();
+        assert_eq!(
+            machine.state(),
+            WindowRevealState::Cloaked {
+                generation: gen1,
+                pending_activate_focus: true,
+            }
+        );
+
+        let failed_gen = machine.begin_release_window(Some(gen1)).expect("begin release");
+        assert_eq!(machine.state(), WindowRevealState::Closed);
+        assert_eq!(machine.try_schedule_release(), None);
+
+        machine.restore_alive_after_release_failure();
+        assert_eq!(
+            machine.state(),
+            WindowRevealState::Revealed {
+                generation: failed_gen,
+            }
+        );
+        assert_eq!(machine.try_schedule_release(), Some(failed_gen));
+        assert_eq!(machine.try_schedule_release(), None);
+        let retry_closed_gen = machine
+            .begin_release_window(Some(failed_gen))
+            .expect("retry release");
+        assert!(retry_closed_gen > failed_gen);
+        assert_eq!(machine.state(), WindowRevealState::Closed);
     }
 }

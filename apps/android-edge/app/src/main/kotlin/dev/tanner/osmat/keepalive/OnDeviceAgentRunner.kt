@@ -109,6 +109,12 @@ class OnDeviceAgentRunner(
         onSseEvent: (event: String, dataJson: String) -> Unit,
     ): AgentRunSummary = withContext(Dispatchers.IO) {
         var sessionEpoch = params.initialSessionEpoch ?: configStore.getSessionEpoch(params.sessionId)
+        val currentJob = currentCoroutineContext()[Job]
+        val isWireCancelled: () -> Boolean = {
+            runControl?.isCancelled?.invoke() == true ||
+                currentJob?.isCancelled == true ||
+                Thread.currentThread().isInterrupted
+        }
         val checkCancelled: suspend () -> Unit = {
             if (runControl?.isCancelled?.invoke() == true) throw CancellationException("Run aborted by user.")
             currentCoroutineContext().ensureActive()
@@ -368,7 +374,7 @@ class OnDeviceAgentRunner(
                         systemPrompt = systemPrompt, messages = sanitizeLiveConversation(), tools = contextTools.active.toList(),
                         protocol = resolvedProtocol, sessionId = params.sessionId, extraHeaders = mpExtraHeaders,
                         reasoningEffort = params.effort, thinkingBudgetTokens = thinkingBudget,
-                        isCancelled = runControl?.isCancelled, onAbortableConnection = runControl?.onAbortableConnection,
+                        isCancelled = isWireCancelled, onAbortableConnection = runControl?.onAbortableConnection,
                     ),
                     onThinkingDelta = { delta ->
                         emit("thinking_delta", buildJsonObject { put("type", "thinking_delta"); put("runId", params.runId); put("sessionId", params.sessionId); put("turn", turn); put("delta", delta) })
