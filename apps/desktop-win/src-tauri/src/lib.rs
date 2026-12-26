@@ -9,6 +9,7 @@ pub mod hub_auth;
 pub mod power_wake;
 pub mod runner_runtime;
 pub mod single_instance;
+mod toast_activation;
 pub(crate) mod tray_and_selftest;
 pub mod win32_shell;
 mod window_events;
@@ -23,9 +24,10 @@ use host_runtime::{
     stop_managed_hub_child, LocalHubBootStatus,
 };
 use single_instance::{
-    load_or_create_instance_token, notify_single_instance_handoff_failed,
-    register_active_single_instance_server, send_single_instance_command_with_ack_retry,
-    should_notify_handoff_failure, shutdown_active_single_instance_server, SingleInstanceServer,
+    bind_single_instance_or_handoff, load_or_create_instance_token,
+    notify_single_instance_handoff_failed, register_active_single_instance_server,
+    send_single_instance_command_with_ack_retry, should_notify_handoff_failure,
+    shutdown_active_single_instance_server, SingleInstanceBindOutcome, SingleInstanceServer,
     SINGLE_INSTANCE_PORT,
 };
 use runner_runtime::{
@@ -41,7 +43,6 @@ use osmat_win_driver::{
     DesktopUiaInspectionResult, FloorJobVerificationResult, LiveDesktopWindowInfo,
 };
 use std::fs;
-use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
@@ -88,6 +89,7 @@ pub(crate) fn request_app_quit(app: &AppHandle) {
     }
     let handle = app.clone();
     thread::spawn(move || {
+        toast_activation::shutdown_toast_activator();
         let _ = release_main_webview(&handle);
         power_wake::unregister_system_power_listener();
         stop_managed_runner();
@@ -230,7 +232,7 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
     };
 
     if let Some(ref saved) = saved_placement {
-        if !window_state::apply_saved_window_placement(&win, saved) {
+        if !window_state::apply_saved_window_placement(app, &win, saved, gen) {
             let _ = win.center();
         }
     }
@@ -251,8 +253,11 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
 }
 
 pub(crate) fn spawn_release_main_webview(app: AppHandle) {
+    let Some(target_gen) = window_lifecycle::try_schedule_release() else {
+        return;
+    };
     thread::spawn(move || {
-        let _ = release_main_webview(&app);
+        let _ = release_main_webview_for_generation(&app, Some(target_gen));
     });
 }
 
@@ -261,8 +266,17 @@ pub fn release_main_webview(app: &AppHandle) -> bool {
         spawn_release_main_webview(app.clone());
         return true;
     }
+    release_main_webview_for_generation(app, None)
+}
+
+fn release_main_webview_for_generation(
+    app: &AppHandle,
+    expected_generation: Option<u64>,
+) -> bool {
     let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
-    window_lifecycle::on_release_window();
+    if window_lifecycle::begin_release_window(expected_generation).is_none() {
+        return false;
+    }
     reset_emitted_maximized_state();
     clear_caption_hit_rects();
     if let Some(win) = app.get_webview_window("main") {
@@ -270,16 +284,30 @@ pub fn release_main_webview(app: &AppHandle) -> bool {
         window_state::set_pending_restore_maximized(false);
         let _ = window_state::request_pre_release_flush(&win, window_state::PRE_RELEASE_FLUSH_TIMEOUT);
         let destroy_token = window_lifecycle::begin_main_window_destroy();
-        if win.destroy().is_ok() {
-            let _ = window_lifecycle::wait_for_main_window_destroyed(
-                destroy_token,
-                window_lifecycle::WINDOW_DESTROY_TIMEOUT,
-            );
-            true
-        } else {
-            window_lifecycle::cancel_main_window_destroy(destroy_token);
-            false
+        match win.destroy() {
+            Ok(()) => {
+                if window_lifecycle::wait_for_main_window_destroyed(
+                    destroy_token,
+                    window_lifecycle::WINDOW_DESTROY_TIMEOUT,
+                ) {
+                    return true;
+                }
+                eprintln!(
+                    "Osmat main window destroy timed out after {}ms (expected_gen={expected_generation:?})",
+                    window_lifecycle::WINDOW_DESTROY_TIMEOUT.as_millis()
+                );
+            }
+            Err(err) => {
+                window_lifecycle::cancel_main_window_destroy(destroy_token);
+                eprintln!(
+                    "Osmat main window destroy failed (expected_gen={expected_generation:?}): {err}"
+                );
+            }
         }
+        if app.get_webview_window("main").is_some() {
+            window_lifecycle::restore_alive_after_release_failure();
+        }
+        false
     } else {
         window_state::set_pending_restore_maximized(false);
         true
@@ -500,7 +528,7 @@ async fn osmat_runner_stop() -> Result<RunnerActionOutcome, String> {
 async fn osmat_runner_set_auto_start(enabled: bool) -> Result<OsmatRunnerStatus, String> {
     tauri::async_runtime::spawn_blocking(move || set_runner_auto_start(enabled))
         .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
+        .map_err(|e| format!("spawn_blocking failed: {e}"))?
 }
 
 #[tauri::command]
@@ -553,33 +581,33 @@ pub fn run_desktop_host() {
     let instance_server = if is_self_test {
         None
     } else {
-        match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], SINGLE_INSTANCE_PORT))) {
-            Ok(listener) => {
+        match bind_single_instance_or_handoff(SINGLE_INSTANCE_PORT, || {
+            if opts.headless_tray {
+                send_single_instance_command_with_ack_retry("PING").is_some()
+            } else if let Some(ack) = send_single_instance_command_with_ack_retry("PING") {
+                let _ = allow_host_set_foreground(ack.host_pid);
+                send_single_instance_command_with_ack_retry("SHOW").is_some()
+            } else {
+                false
+            }
+        }) {
+            SingleInstanceBindOutcome::Bound(listener) => {
                 let token = load_or_create_instance_token();
                 let server = Arc::new(SingleInstanceServer::start(listener, token));
                 register_active_single_instance_server(Arc::clone(&server));
                 Some(server)
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
-                let handed_off = if opts.headless_tray {
-                    send_single_instance_command_with_ack_retry("PING").is_some()
-                } else if let Some(ack) = send_single_instance_command_with_ack_retry("PING") {
-                    let _ = allow_host_set_foreground(ack.host_pid);
-                    send_single_instance_command_with_ack_retry("SHOW").is_some()
-                } else {
-                    false
-                };
-                if !handed_off {
-                    eprintln!(
-                        "Osmat single-instance port 127.0.0.1:{SINGLE_INSTANCE_PORT} is already in use and IPC handoff failed after retries; exiting to prevent duplicate host."
-                    );
-                    if should_notify_handoff_failure(handed_off, opts.headless_tray) {
-                        notify_single_instance_handoff_failed(SINGLE_INSTANCE_PORT);
-                    }
+            SingleInstanceBindOutcome::HandedOff => return,
+            SingleInstanceBindOutcome::Blocked => {
+                eprintln!(
+                    "Osmat single-instance port 127.0.0.1:{SINGLE_INSTANCE_PORT} is already in use and IPC handoff failed after retries; exiting to prevent duplicate host."
+                );
+                if should_notify_handoff_failure(false, opts.headless_tray) {
+                    notify_single_instance_handoff_failed(SINGLE_INSTANCE_PORT);
                 }
                 return;
             }
-            Err(err) => {
+            SingleInstanceBindOutcome::BindError(err) => {
                 eprintln!(
                     "Osmat failed to bind single-instance port 127.0.0.1:{SINGLE_INSTANCE_PORT}: {err}"
                 );
@@ -687,6 +715,7 @@ pub fn run_desktop_host() {
                 eprintln!("Osmat power resume listener registration failed: win32 error {code}");
             }
             if let Some(server) = instance_server {
+                toast_activation::init_toast_activator(&handle);
                 let show_app = handle.clone();
                 let quit_app = handle.clone();
                 server.attach_callbacks(
@@ -722,9 +751,7 @@ pub fn run_desktop_host() {
                     let _ = ensure_local_hub_online();
                 });
                 if !opts.headless_tray {
-                    thread::spawn(move || {
-                        let _ = open_or_focus_main_window(&handle, true);
-                    });
+                    toast_activation::spawn_initial_workbench_open(handle, opts.toast_activated);
                 }
             }
             Ok(())
@@ -741,6 +768,7 @@ pub fn run_desktop_host() {
             ) {
                 window_lifecycle::ExitRequestedAction::PreventExit => api.prevent_exit(),
                 window_lifecycle::ExitRequestedAction::RunCleanupAndAllowExit => {
+                    toast_activation::shutdown_toast_activator();
                     shutdown_active_single_instance_server();
                     power_wake::unregister_system_power_listener();
                     stop_managed_runner();
@@ -749,11 +777,13 @@ pub fn run_desktop_host() {
                     QUIT_CLEANUP_DONE.store(true, Ordering::SeqCst);
                 }
                 window_lifecycle::ExitRequestedAction::AllowExit => {
+                    toast_activation::shutdown_toast_activator();
                     shutdown_active_single_instance_server();
                 }
             }
         }
         RunEvent::Exit => {
+            toast_activation::shutdown_toast_activator();
             shutdown_active_single_instance_server();
             power_wake::unregister_system_power_listener();
             if !QUIT_CLEANUP_STARTED.swap(true, Ordering::SeqCst) {

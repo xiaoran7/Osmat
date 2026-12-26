@@ -27,13 +27,13 @@ import {
   type WireToolCall,
   type WireUserMessage,
 } from '@osmat/protocol';
+import { resolvePermissionPolicy } from './agent-loop-approval.js';
 import {
   ABORTED_LOOP_MESSAGE,
   buildEarlyAbortedLoopResult,
   mergeLoopHostHandlers,
   rehydratePriorReadState,
   resolveEffectiveLeafId,
-  resolvePermissionPolicy,
   seedPriorMessages,
 } from './agent-loop-helpers.js';
 import {
@@ -47,6 +47,7 @@ import {
   executeProgressiveToolSearch,
   gateAndActivateToolCall,
   initializeLoopToolSurface,
+  settleAbortedToolCall,
 } from './agent-loop-tool-surface.js';
 import {
   consumePrefetchedToolEntry,
@@ -189,7 +190,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   appendEntry({
     kind: 'system_delta',
     title: `System Delta (${decision.resolvedMode})`,
-    systemDelta: buildPiSystemDelta(baseSections, nextSections, [], currentToolNames()),
+    systemDelta: { ...buildPiSystemDelta(baseSections, nextSections, [], currentToolNames()), toolsAdded: currentToolNames() },
     content: `Activated ${decision.resolvedMode} with ${activeTools.length} tools (prefix=${activePrompt.stablePrefixHash}).`,
   });
 
@@ -432,7 +433,11 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         resolvedProvider = activeModel.provider;
         protocolUsed = activeModel.preferredWireApi;
         branchSlot.detachForPromptChange(entries, lastEntryId);
-        activePrompt = resolveSystemPrompt().prompt;
+        const refreshed = resolveSystemPrompt();
+        activePrompt = refreshed.prompt;
+        if (!refreshed.fromCache) {
+          onLoopEvent?.({ type: 'prompt_compiled', sessionId, prompt: activePrompt, fromCache: false });
+        }
       }
     }
   }
@@ -599,7 +604,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       const call = turnRes.toolCalls[callIdx]!;
 
       const prefetch = {
-        callIdx, toolCalls: turnRes.toolCalls, toolSchemaMap, deferredToolPool, decision, permissionPolicy, sessionAllowedTools,
+        callIdx, toolCalls: turnRes.toolCalls, toolSchemaMap, deferredToolPool, decision, permissionPolicy,
+        autoApprove: options.autoApprove, sessionAllowedTools,
         lastCallName, lastCallSig, lastCallInput, consecutiveRepeats, signal: batchAbort.signal,
       };
       planConcurrentReadonlyPrefetch({
@@ -637,7 +643,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       const gateOutcome = await gateAndActivateToolCall({
         call, toolSchemaMap, deferredToolPool, activeTools, nextSections,
         hasCatchAllExtraExecutor, readonlySubagent, options, permissionPolicy,
-        sessionAllowedTools, signal, appendEntry, emitToolExchange,
+        sessionAllowedTools, extraToolAliases, signal, appendEntry, emitToolExchange,
         emitToolEnd: (c, st, isErr, msg, recoverable) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs, recoverable),
       });
       if (signal?.aborted || gateOutcome === 'aborted') break;
@@ -667,7 +673,13 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
           recordModified, recordGuard, checkpoints, appendEntry,
         });
         pauseForApproval = sub.pauseForApproval;
-        if (signal?.aborted) break;
+        if (signal?.aborted) {
+          settleAbortedToolCall({
+            call, content: sub.outcome.content, diffStat: sub.outcome.diffStat,
+            emitToolExchange, emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
+          });
+          break;
+        }
         const st = pauseForApproval ? 'blocked' : sub.outcome.ok ? 'completed' : 'failed';
         emitToolExchange(call, st, sub.outcome.content, !sub.outcome.ok, sub.outcome.diffStat);
         emitToolEnd(turn, call, st, !sub.outcome.ok, sub.outcome.content, toolStartMs);

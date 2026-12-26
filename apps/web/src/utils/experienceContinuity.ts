@@ -207,6 +207,7 @@ let persistedDraftMirrorHydrated = false;
 let draftMirrorRevision = 0;
 let draftGlobalRevision = 0;
 let draftInvalidationEpoch = 0;
+let lastActiveDraft: { key: string; text: string; revision: number } | null = null;
 const draftScopeRevisions = new Map<string, number>();
 let boundDraftStorageWindow: Window | null = null;
 
@@ -220,7 +221,7 @@ function bumpDraftScopeRevision(scopeKey: string): void {
   }
 }
 
-export function getDraftScopeRevision(scopeKey: string): number {
+function getDraftScopeRevision(scopeKey: string): number {
   return Math.max(draftGlobalRevision, draftScopeRevisions.get(scopeKey) ?? 0);
 }
 
@@ -242,8 +243,33 @@ function clearDraftMirrorCache(): void {
   draftScopeRevisions.clear();
 }
 
+export function resetComposerDraftScope(): void {
+  lastActiveDraft = null;
+}
+
+export function syncComposerDraftScope(
+  nextScopeKey: string,
+  currentText: string,
+  setComposerText: (next: string) => void,
+): void {
+  const previous = lastActiveDraft;
+  if (previous?.key === nextScopeKey) {
+    if (previous.text !== currentText) {
+      lastActiveDraft = { key: nextScopeKey, text: currentText, revision: getDraftScopeRevision(nextScopeKey) };
+    }
+    return;
+  }
+  if (previous && (previous.text !== currentText || previous.revision === getDraftScopeRevision(previous.key))) {
+    writeSessionDraft(previous.key, currentText);
+  }
+  const restored = previous === null && currentText ? currentText : readSessionDraft(nextScopeKey);
+  lastActiveDraft = { key: nextScopeKey, text: restored, revision: getDraftScopeRevision(nextScopeKey) };
+  if (restored !== currentText) setComposerText(restored);
+}
+
 export function invalidateSessionDraftMirror(): void {
   clearDraftMirrorCache();
+  lastActiveDraft = null;
   draftInvalidationEpoch += 1;
 }
 
@@ -289,6 +315,7 @@ export function resetSessionDraftCacheForTest(): void {
   draftMirrorRevision = 0;
   draftGlobalRevision = 0;
   draftInvalidationEpoch = 0;
+  lastActiveDraft = null;
   draftScopeRevisions.clear();
 }
 
@@ -397,16 +424,26 @@ export function useDraftPersistence(
   latestRef.current = latest;
   const invalidationEpochRef = useRef(draftInvalidationEpoch);
   const scopeKeyRef = useRef(scopeKey);
-  const scopeSnapshotRef = useRef<{ scopeKey: string; text: string; revision: number }>({
+  const pendingScopeTransitionRef = useRef(false);
+  const scopeSnapshotRef = useRef<{
+    scopeKey: string;
+    text: string;
+    revision: number;
+    awaitingScopeEdit: boolean;
+  }>({
     scopeKey,
     text,
     revision: getDraftScopeRevision(scopeKey),
+    awaitingScopeEdit: false,
   });
-  if (scopeKeyRef.current === scopeKey && scopeSnapshotRef.current.text !== text) {
+  if (scopeKeyRef.current !== scopeKey) {
+    pendingScopeTransitionRef.current = true;
+  } else if (scopeSnapshotRef.current.text !== text) {
     scopeSnapshotRef.current = {
       scopeKey,
       text,
       revision: getDraftScopeRevision(scopeKey),
+      awaitingScopeEdit: false,
     };
   }
   scopeKeyRef.current = scopeKey;
@@ -426,6 +463,9 @@ export function useDraftPersistence(
     if (!targetScope || isInvalidated()) return;
     const snapshot = scopeSnapshotRef.current;
     if (snapshot.scopeKey !== targetScope) return;
+    if (snapshot.awaitingScopeEdit && snapshot.text === nextText) {
+      return;
+    }
     if (snapshot.revision !== getDraftScopeRevision(targetScope) && snapshot.text === nextText) {
       return;
     }
@@ -435,6 +475,7 @@ export function useDraftPersistence(
     if (writeSessionDraft(targetScope, nextText)) {
       snapshot.text = nextText;
       snapshot.revision = getDraftScopeRevision(targetScope);
+      snapshot.awaitingScopeEdit = false;
     }
   };
 
@@ -446,12 +487,15 @@ export function useDraftPersistence(
 
   useEffect(() => {
     if (!enabled || !scopeKey) return;
+    const transitionedWhileMounted = pendingScopeTransitionRef.current;
+    pendingScopeTransitionRef.current = false;
     invalidationEpochRef.current = draftInvalidationEpoch;
     readSessionDraft(scopeKey);
     scopeSnapshotRef.current = {
       scopeKey,
       text,
       revision: getDraftScopeRevision(scopeKey),
+      awaitingScopeEdit: transitionedWhileMounted,
     };
     const onVisibility = () => {
       if (document.hidden) flush();
@@ -478,7 +522,23 @@ export function useDraftPersistence(
       return;
     }
     if (isInvalidated()) {
+      clearTimer();
       invalidationEpochRef.current = draftInvalidationEpoch;
+      scopeSnapshotRef.current = {
+        scopeKey,
+        text: '',
+        revision: getDraftScopeRevision(scopeKey),
+        awaitingScopeEdit: true,
+      };
+      return;
+    }
+    if (
+      scopeSnapshotRef.current.scopeKey === scopeKey &&
+      scopeSnapshotRef.current.awaitingScopeEdit &&
+      scopeSnapshotRef.current.text === text
+    ) {
+      clearTimer();
+      return;
     }
     if (getMirroredSessionDraft(scopeKey) === text) {
       clearTimer();
@@ -572,6 +632,23 @@ export function readMessageAnchor(scopeKey: string): MessageAnchor | undefined {
   hydrateScrollMap();
   const val = memoryScrollMap.get(scopeKey);
   return typeof val === 'object' ? val.anchor : undefined;
+}
+
+export function migrateScrollPosition(fromScopeKey: string, toScopeKey: string): boolean {
+  if (!fromScopeKey || !toScopeKey || fromScopeKey === toScopeKey) return false;
+  hydrateScrollMap();
+  const source = memoryScrollMap.get(fromScopeKey);
+  if (source === undefined || memoryScrollMap.has(toScopeKey)) return false;
+  memoryScrollMap.delete(fromScopeKey);
+  memoryScrollMap.set(toScopeKey, source);
+  while (memoryScrollMap.size > MAX_SCROLL_ENTRIES) {
+    const first = memoryScrollMap.keys().next().value;
+    if (first !== undefined) memoryScrollMap.delete(first);
+    else break;
+  }
+  scrollDirty = true;
+  scheduleScrollPersistence();
+  return true;
 }
 
 export function clearScrollPositions(prefix: string): void {

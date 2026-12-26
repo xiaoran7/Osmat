@@ -415,8 +415,8 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
     const comp2 = (await (await fetch(`${url}/v1/prompt/compile`, {
       method: 'POST', headers: jsonHeaders, body: JSON.stringify({ sessionId: 'sess_prompt_freeze', harnessMode: 'omo-guarded' }),
     })).json()) as CompiledSystemPrompt & { fromCache: boolean };
-    expect(comp2.fromCache).toBe(true);
-    expect(comp2.combinedText).not.toContain('Added mid-session note.');
+    expect(comp2.fromCache).toBe(false);
+    expect(comp2.combinedText).toContain('Added mid-session note.');
 
     const comp3 = (await (await fetch(`${url}/v1/prompt/compile`, {
       method: 'POST', headers: jsonHeaders, body: JSON.stringify({ sessionId: 'sess_prompt_freeze', harnessMode: 'omo-guarded', invalidate: true }),
@@ -613,12 +613,12 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
   });
 
   it('translates local-direct approvals enrichment, 409 host_generation_mismatch, indeterminate receipts (ok:false), and fallback frames over HTTP routes', async () => {
-    const { createServer } = await import('node:http');
+    const [{ createServer }, { makeSyntheticRunnerIdentity }] = await Promise.all([import('node:http'), import('./helpers/synthetic-identity.js')]);
     const dataDir = await makeDir('osmat-v2-bridge-data-');
     const workspaceDir = await makeDir('osmat-v2-bridge-ws-');
     const runnerHomeDir = await makeDir('osmat-v2-bridge-runner-');
-    const runnerId = 'runner_v2_http_bridge';
-    writeFileSync(join(runnerHomeDir, 'identity.json'), JSON.stringify({ device_id: runnerId }), 'utf8');
+    const runnerIdentity = makeSyntheticRunnerIdentity();
+    writeFileSync(join(runnerHomeDir, 'identity.json'), JSON.stringify(runnerIdentity), 'utf8');
     writeFileSync(join(runnerHomeDir, 'device.json'), JSON.stringify({ device_name: 'Bridge PC' }), 'utf8');
 
     let hostGen = 'gen-route-1';
@@ -692,7 +692,7 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
         res.end(JSON.stringify({
           ok: true,
           cursor: 10,
-          runners: [{ runner_id: runnerId, online: true, hello: { host_generation: 'gen-old', pending_approvals: [], pending_questions: [] } }],
+          runners: [{ runner_id: runnerIdentity.device_id, online: true, hello: { host_generation: 'gen-old', pending_approvals: [], pending_questions: [] } }],
           sessions: [],
         }));
         return;
@@ -719,21 +719,21 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
       expect(sessJson.runners[0]?.hello?.pending_questions).toEqual([liveQuestion]);
 
       hostGen = 'gen-route-2';
-      const mismatchRes = await fetch(`${url}/v3/remote/runners/${runnerId}/commands`, {
+      const mismatchRes = await fetch(`${url}/v3/remote/runners/${runnerIdentity.device_id}/commands`, {
         method: 'POST', headers: jsonHeaders,
         body: JSON.stringify({ client_cmd_id: 'c_m1', hub_session_id: 'hub_r1', command: { action: 'resolve_approval', approval_id: 'ap_route_1' } }),
       });
       expect(mismatchRes.status).toBe(409);
       expect(await mismatchRes.json()).toMatchObject({ ok: false, error: 'host_generation_mismatch' });
 
-      const retryRes = await fetch(`${url}/v3/remote/runners/${runnerId}/commands`, {
+      const retryRes = await fetch(`${url}/v3/remote/runners/${runnerIdentity.device_id}/commands`, {
         method: 'POST', headers: jsonHeaders,
         body: JSON.stringify({ client_cmd_id: 'c_m1', hub_session_id: 'hub_r1', command: { action: 'resolve_approval', approval_id: 'ap_route_1' } }),
       });
       expect(retryRes.status).toBe(200);
 
       executeMode = 'indeterminate';
-      const indetRes = await fetch(`${url}/v3/remote/runners/${runnerId}/commands`, {
+      const indetRes = await fetch(`${url}/v3/remote/runners/${runnerIdentity.device_id}/commands`, {
         method: 'POST', headers: jsonHeaders,
         body: JSON.stringify({ client_cmd_id: 'c_ind1', hub_session_id: 'hub_r1', command: { action: 'resolve_approval', approval_id: 'ap_route_1' } }),
       });
@@ -743,7 +743,7 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
         receipt: { status: 'indeterminate', client_cmd_id: 'c_ind1' },
       });
 
-      const evRes = await fetch(`${url}/v3/remote/events?runner=${runnerId}&hub=hub_r1&after=80`);
+      const evRes = await fetch(`${url}/v3/remote/events?runner=${runnerIdentity.device_id}&hub=hub_r1&after=80`);
       expect(evRes.status).toBe(200);
       const evJson = (await evRes.json()) as { cursor: number; events: Array<{ cursor: number; payload: { type: string } }> };
       expect(evJson.cursor).toBe(84);

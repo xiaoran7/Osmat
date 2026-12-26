@@ -19,7 +19,8 @@ export interface MarkdownBlockSplitResult {
 const BLOCK_LIST_START_RE = /^(?:[-*+]|\d+[.)])\s+/;
 const BLOCK_HEADING_OR_HR_RE = /^(?:#{1,6}\s+|(?:---|\*\*\*|___)\s*$)/;
 const BLOCK_SETEXT_H1_RE = /^={3,}\s*$/;
-const BLOCK_DETAILS_OPEN_RE = /^<details(?:\s[^>]*)?>$/i;
+const BLOCK_DETAILS_OPEN_RE = /^<details(?:\s[^>]*)?>(?:\s*<summary(?:\s[^>]*)?>[\s\S]*?<\/summary>.*|[\s\S]*<\/details>)?$/i;
+const BLOCK_DETAILS_INLINE_CLOSE_RE = /<\/details>$/i;
 const BLOCK_DETAILS_CLOSE_RE = /^<\/details>\s*$/i;
 
 export function normalizeMarkdownLineEndings(raw: string): string {
@@ -99,6 +100,54 @@ function findUnclosedBracketMathOffset(markdown: string): number {
   return -1;
 }
 
+function findClosingBackticksEnd(str: string, fromIndex: number, tickLen: number): number {
+  let j = fromIndex;
+  while (j < str.length) {
+    if (str[j] === '`') {
+      let k = j;
+      while (k < str.length && str[k] === '`') k += 1;
+      if (k - j === tickLen) return k;
+      j = k;
+    } else {
+      j += 1;
+    }
+  }
+  return -1;
+}
+
+function advanceHtmlCommentState(line: string, inComment: boolean): boolean {
+  if (!inComment && !line.includes('<!--')) return false;
+  let active = inComment;
+  let i = 0;
+  while (i < line.length) {
+    if (active) {
+      const closeIdx = line.indexOf('-->', i);
+      if (closeIdx === -1) return true;
+      active = false;
+      i = closeIdx + 3;
+      continue;
+    }
+    if (line[i] === '\\' && i + 1 < line.length) {
+      i += 2;
+      continue;
+    }
+    if (line[i] === '`') {
+      let run = 1;
+      while (i + run < line.length && line[i + run] === '`') run += 1;
+      const closeEnd = findClosingBackticksEnd(line, i + run, run);
+      i = closeEnd !== -1 ? closeEnd : i + run;
+      continue;
+    }
+    if (line.startsWith('<!--', i)) {
+      active = true;
+      i += 4;
+      continue;
+    }
+    i += 1;
+  }
+  return active;
+}
+
 /**
  * Splits Markdown into top-level blocks while tracking the exact character offset (`settledOffset`)
  * and block index (`settledCount`) of the last definitively closed top-level block.
@@ -123,7 +172,9 @@ export function splitMarkdownBlocksWithSettleOffset(
   let fenceMarker: string | null = null;
   let inMathBlock = false;
   let inHtmlComment = false;
-  let inDetailsBlock = false;
+  let detailsDepth = 0;
+  let detailsFenceMarker: string | null = null;
+  let detailsInHtmlComment = false;
   let cursor = 0;
   let settledOffset = 0;
   let settledCount = 0;
@@ -168,12 +219,34 @@ export function splitMarkdownBlocksWithSettleOffset(
       continue;
     }
 
-    if (inDetailsBlock) {
+    if (detailsDepth > 0) {
       buf.push(line);
-      if (BLOCK_DETAILS_CLOSE_RE.test(trimmed)) {
-        inDetailsBlock = false;
-        flush();
-        if (hasNewline) markSettled(nextCursor);
+      if (detailsFenceMarker) {
+        if (
+          fenceHit &&
+          fenceHit[1]![0] === detailsFenceMarker[0] &&
+          fenceHit[1]!.length >= detailsFenceMarker.length &&
+          trimmed.slice(fenceHit[1]!.length).trim() === ''
+        ) {
+          detailsFenceMarker = null;
+        }
+      } else if (detailsInHtmlComment) {
+        detailsInHtmlComment = advanceHtmlCommentState(lineTrimmed, true);
+      } else if (fenceHit) {
+        detailsFenceMarker = fenceHit[1]!;
+      } else if (BLOCK_DETAILS_OPEN_RE.test(lineTrimmed)) {
+        if (!BLOCK_DETAILS_INLINE_CLOSE_RE.test(lineTrimmed)) {
+          detailsDepth += 1;
+          detailsInHtmlComment = advanceHtmlCommentState(lineTrimmed, false);
+        }
+      } else if (BLOCK_DETAILS_CLOSE_RE.test(lineTrimmed)) {
+        detailsDepth -= 1;
+        if (detailsDepth === 0) {
+          flush();
+          if (hasNewline) markSettled(nextCursor);
+        }
+      } else {
+        detailsInHtmlComment = advanceHtmlCommentState(lineTrimmed, false);
       }
       cursor = nextCursor;
       continue;
@@ -250,11 +323,17 @@ export function splitMarkdownBlocksWithSettleOffset(
       }
     }
 
-    if (BLOCK_DETAILS_OPEN_RE.test(trimmed)) {
+    if (BLOCK_DETAILS_OPEN_RE.test(lineTrimmed)) {
       flush();
       if (hasNewline && blocks.length > settledCount) markSettled(cursor);
-      inDetailsBlock = true;
       buf.push(line);
+      if (BLOCK_DETAILS_INLINE_CLOSE_RE.test(lineTrimmed)) {
+        flush();
+        if (hasNewline) markSettled(nextCursor);
+      } else {
+        detailsDepth = 1;
+        detailsInHtmlComment = advanceHtmlCommentState(lineTrimmed, false);
+      }
       cursor = nextCursor;
       continue;
     }
@@ -354,18 +433,44 @@ export function splitTableCells(row: string): string[] {
 
   for (let i = 0; i < clean.length; i += 1) {
     const ch = clean[i]!;
+    if (ch === '\\') {
+      let slashes = 1;
+      while (i + slashes < clean.length && clean[i + slashes] === '\\') slashes += 1;
+      const nextCh = clean[i + slashes];
+      if (nextCh === '|') {
+        if (slashes % 2 === 1) {
+          cur += `${'\\'.repeat(slashes - 1)}|`;
+        } else if (inTickLen === 0) {
+          cur += '\\'.repeat(slashes);
+          cells.push(cur.trim());
+          cur = '';
+        } else {
+          cur += `${'\\'.repeat(slashes)}|`;
+        }
+        i += slashes;
+        continue;
+      }
+      if (nextCh === '`' && inTickLen === 0 && slashes % 2 === 1) {
+        cur += clean.slice(i, i + slashes + 1);
+        i += slashes;
+        continue;
+      }
+      cur += '\\'.repeat(slashes);
+      i += slashes - 1;
+      continue;
+    }
     if (ch === '`') {
       let run = 1;
       while (i + run < clean.length && clean[i + run] === '`') run += 1;
-      if (inTickLen === 0) inTickLen = run;
-      else if (inTickLen === run) inTickLen = 0;
+      if (inTickLen === 0) {
+        if (findClosingBackticksEnd(clean, i + run, run) !== -1) {
+          inTickLen = run;
+        }
+      } else if (inTickLen === run) {
+        inTickLen = 0;
+      }
       cur += clean.slice(i, i + run);
       i += run - 1;
-      continue;
-    }
-    if (inTickLen === 0 && ch === '\\' && clean[i + 1] === '|') {
-      cur += '|';
-      i += 1;
       continue;
     }
     if (inTickLen === 0 && ch === '|') {
@@ -411,7 +516,7 @@ export interface ListGroupNode {
 
 const LIST_ITEM_RE = /^(\s*)(?:([-*+])|(\d+)[.)])\s+(?:\[([ xX])\]\s+)?(.*)$/;
 
-function buildListTree(lines: string[]): NestedListItemNode[] {
+export function buildListTree(lines: string[]): NestedListItemNode[] {
   const flat: NestedListItemNode[] = [];
   for (const raw of lines) {
     const m = LIST_ITEM_RE.exec(raw);

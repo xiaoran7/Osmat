@@ -24,6 +24,7 @@ import type { FcmPushService } from './fcm-push.js';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { invalidateMagpieDashboardCache } from './routes-magpie-plugin.js';
 import { maskSecretKey, type ProductSettings, type ProductStore } from './product-store.js';
+import { invalidatePreviewPromptCache } from './prompt-preview.js';
 import { MAX_PROFILES, parseModelProfilesPatchFromBody } from './model-provider-profiles.js';
 import { handleModelProbeRoute } from './routes-product-models.js';
 import { handleWorkspaceDreams } from './routes-workspace-dreams.js';
@@ -322,6 +323,9 @@ export async function handleOsmatProductRoute(
       ...(typeof body.smartPcActiveMute === 'boolean' ? { smartPcActiveMute: body.smartPcActiveMute } : {}),
       ...(typeof body.fcmEnabled === 'boolean' ? { fcmEnabled: body.fcmEnabled } : {}),
       ...(typeof body.notificationsEnabled === 'boolean' ? { notificationsEnabled: body.notificationsEnabled } : {}),
+      ...(body.autoApprove && typeof body.autoApprove === 'object' && !Array.isArray(body.autoApprove)
+        ? { autoApprove: body.autoApprove as ProductSettings['autoApprove'] }
+        : {}),
     };
     productStore.updateSettings(patch);
     const updated = productStore.getSettings();
@@ -332,7 +336,7 @@ export async function handleOsmatProductRoute(
     if (agentHubAccountChanged) {
       options.onAgentHubAccountChanged?.();
     }
-    invalidateMagpieDiscoveryCache(store);
+    invalidateMagpieDiscoveryCache(store, { preserveStale: true });
     invalidateMagpieDashboardCache(options.magpiePluginStore);
     sendJson(res, 200, { ok: true, settings: productStore.getPublicSettings() });
     return true;
@@ -506,8 +510,7 @@ export async function handleOsmatProductRoute(
       const { cache: respCache } = getProductResponseCache(productStore);
       respCache.delete(`sess:${sid}`);
       respCache.delete(`sess:${sid}:active`);
-      if (!deleted) sendJson(res, 404, { ok: false, error: 'not_found', message: `Session "${sid}" not found.` });
-      else sendJson(res, 200, { ok: true, deleted: true, sessionId: sid });
+      sendJson(res, 200, { ok: true, deleted, sessionId: sid });
       return true;
     }
   }
@@ -581,6 +584,9 @@ export async function handleOsmatProductRoute(
       content: typeof body.content === 'string' ? body.content : undefined,
       oldText: typeof body.oldText === 'string' ? body.oldText : undefined,
     });
+    if (result.ok && action !== 'read') {
+      invalidatePreviewPromptCache(productStore.promptCache);
+    }
     sendJson(res, result.ok ? 200 : 400, {
       ...result, memory: result.state,
       memoryMd: productStore.serializeMemory('MEMORY.md'),

@@ -32,7 +32,11 @@ import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 import type { RemoteLaunchTarget } from './ComposerRemoteTargetPicker';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { getSessionActiveBranchEntries } from '../state/productSessionTree';
-import { getDraftScopeRevision, readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
+import {
+  resetComposerDraftScope as resetComposerDraftScopeForTest,
+  syncComposerDraftScope,
+  writeSessionDraft,
+} from '../utils/experienceContinuity';
 import { AgentHubRemoteFolderModal } from './AgentHubRemoteFolderModal';
 import { IconClose, IconPlus, IconQuote, IconShieldKey } from './Icons';
 import { RemoteMessageImages } from './RemoteMessageImages';
@@ -124,36 +128,7 @@ function formatBytesCompact(size: number): string {
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/**
- * Module-level active draft scope tracker so unmounting the Welcome composer and mounting
- * the Session dock composer (or vice versa) always flushes the outgoing scope first and
- * restores `readSessionDraft(incomingScope)` without clobbering target drafts.
- */
-let lastActiveDraft: { key: string; text: string; revision: number } | null = null;
-
-export function resetComposerDraftScopeForTest(): void {
-  lastActiveDraft = null;
-}
-
-export function syncComposerDraftScope(
-  nextScopeKey: string,
-  currentText: string,
-  setComposerText: (next: string) => void,
-): void {
-  const previous = lastActiveDraft;
-  if (previous?.key === nextScopeKey) {
-    if (previous.text !== currentText) {
-      lastActiveDraft = { key: nextScopeKey, text: currentText, revision: getDraftScopeRevision(nextScopeKey) };
-    }
-    return;
-  }
-  if (previous && (previous.text !== currentText || previous.revision === getDraftScopeRevision(previous.key))) {
-    writeSessionDraft(previous.key, currentText);
-  }
-  const restored = previous === null && currentText ? currentText : readSessionDraft(nextScopeKey);
-  lastActiveDraft = { key: nextScopeKey, text: restored, revision: getDraftScopeRevision(nextScopeKey) };
-  if (restored !== currentText) setComposerText(restored);
-}
+export { resetComposerDraftScopeForTest, syncComposerDraftScope };
 
 export interface AttachFilesToComposerOptions {
   queue?: SerializedAttachmentQueue;
@@ -437,7 +412,15 @@ export function ComposerApprovalBanner({
           ? approval.input.action
           : '';
   return (
-    <section id="osmat-approval-banner" tabIndex={-1} className="composer-approval-bar" aria-label={t.awaitingConfirm} aria-busy={Boolean(approval.submitting)}>
+    <section
+      id="osmat-approval-banner"
+      tabIndex={-1}
+      data-osmat-intervention="native-approval"
+      data-intervention-key={approval.id}
+      className="composer-approval-bar"
+      aria-label={t.awaitingConfirm}
+      aria-busy={Boolean(approval.submitting)}
+    >
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 14, fontWeight: 600, color: 'var(--remote-ink)' }}>
           <IconShieldKey size={15} />

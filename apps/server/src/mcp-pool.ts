@@ -7,6 +7,7 @@
  * Author: Tanner
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { killProcessTreeSafe } from './process-tree.js';
 
 export interface McpPoolServerConfig {
@@ -57,9 +58,76 @@ export function formatMcpRpcError(error: Record<string, unknown>, fallback?: str
   return String(error.message ?? fallback ?? JSON.stringify(error));
 }
 
+export function isMcpJsonRpcResponse(
+  msg: unknown,
+  expectedId?: number,
+): msg is Record<string, unknown> & { id: number } {
+  if (
+    !isPlainRecord(msg) ||
+    msg.method !== undefined ||
+    typeof msg.id !== 'number' ||
+    !Number.isFinite(msg.id)
+  ) {
+    return false;
+  }
+  return expectedId === undefined || msg.id === expectedId;
+}
+
+export function attachStdioJsonRpcReader(
+  stdout: NodeJS.ReadableStream | null | undefined,
+  onResponse: (msg: Record<string, unknown> & { id: number }) => void,
+): void {
+  if (!stdout) return;
+  const decoder = new StringDecoder('utf8');
+  let buf = '';
+  const processLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line.startsWith('{')) return;
+    try {
+      const msg = JSON.parse(line);
+      if (isMcpJsonRpcResponse(msg)) onResponse(msg);
+    } catch { /* ignore log lines on stdout */ }
+  };
+  const drain = (text: string, flushTrailing = false) => {
+    if (text) buf += text;
+    let nl = buf.indexOf('\n');
+    while (nl !== -1) {
+      const rawLine = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      processLine(rawLine);
+      nl = buf.indexOf('\n');
+    }
+    if (flushTrailing && buf) {
+      const trailing = buf;
+      buf = '';
+      processLine(trailing);
+    }
+  };
+  stdout.on('data', (chunk: Buffer | string) => {
+    drain(typeof chunk === 'string' ? chunk : decoder.write(chunk));
+  });
+  stdout.on('end', () => {
+    drain(decoder.end(), true);
+  });
+}
+
+export function validateMcpInitializeResponse(msg: Record<string, unknown> | undefined): string | null {
+  if (!msg) return 'Malformed JSON-RPC initialize response from MCP server: missing result.';
+  if (isPlainRecord(msg.error)) {
+    return formatMcpRpcError(msg.error, 'MCP initialize failed');
+  }
+  if (!Object.prototype.hasOwnProperty.call(msg, 'result')) {
+    return 'Malformed JSON-RPC initialize response from MCP server: missing result.';
+  }
+  return null;
+}
+
 export function normalizeMcpCallResponse(msg: Record<string, unknown>): McpInvokeResult {
   if (isPlainRecord(msg.error)) {
     return { ok: false, error: formatMcpRpcError(msg.error) };
+  }
+  if (!Object.prototype.hasOwnProperty.call(msg, 'result')) {
+    return { ok: false, error: 'Malformed JSON-RPC response from MCP server: missing result.' };
   }
   const isToolErr = isPlainRecord(msg.result) && msg.result.isError === true;
   return {
@@ -123,8 +191,8 @@ export class PooledStdioConnection {
   readonly key: string;
   readonly serverName: string;
   readonly child: ChildProcess;
-  private stdoutBuf = '';
   private stderrTail = '';
+  private readonly stderrDecoder = new StringDecoder('utf8');
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -147,30 +215,21 @@ export class PooledStdioConnection {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
-    this.child.stdout?.on('data', (chunk: Buffer) => {
-      this.stdoutBuf += chunk.toString('utf8');
-      let nl = this.stdoutBuf.indexOf('\n');
-      while (nl !== -1) {
-        const line = this.stdoutBuf.slice(0, nl).trim();
-        this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
-        if (line.startsWith('{')) {
-          try {
-            const msg = JSON.parse(line);
-            if (isPlainRecord(msg) && typeof msg.id === 'number') {
-              const handler = this.pending.get(msg.id);
-              if (handler) {
-                this.pending.delete(msg.id);
-                handler.resolve(msg);
-              }
-            }
-          } catch { /* ignore log lines on stdout */ }
-        }
-        nl = this.stdoutBuf.indexOf('\n');
+    attachStdioJsonRpcReader(this.child.stdout, (msg) => {
+      const handler = this.pending.get(msg.id);
+      if (handler) {
+        this.pending.delete(msg.id);
+        handler.resolve(msg);
       }
     });
 
-    this.child.stderr?.on('data', (chunk: Buffer) => {
-      this.stderrTail = `${this.stderrTail}${chunk.toString('utf8')}`.slice(-2000);
+    this.child.stderr?.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : this.stderrDecoder.write(chunk);
+      if (text) this.stderrTail = `${this.stderrTail}${text}`.slice(-2000);
+    });
+    this.child.stderr?.on('end', () => {
+      const tail = this.stderrDecoder.end();
+      if (tail) this.stderrTail = `${this.stderrTail}${tail}`.slice(-2000);
     });
     this.child.stdin?.on('error', (err) => {
       this.failAndEvict(`MCP stdio stdin error for "${this.serverName}": ${err.message}`);
@@ -272,10 +331,10 @@ export class PooledStdioConnection {
         clientInfo: { name: 'osmat', version: '2.6.8' },
       });
       const initRes = await promise;
-      if (isPlainRecord(initRes.error)) {
-        const msg = formatMcpRpcError(initRes.error, 'MCP initialize failed');
-        this.failAndEvict(msg);
-        throw new Error(msg);
+      const initError = validateMcpInitializeResponse(initRes);
+      if (initError) {
+        this.failAndEvict(initError);
+        throw new Error(initError);
       }
       if (!this.sendFrame({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })) {
         const msg = `Failed to send initialized notification to "${this.serverName}".`;

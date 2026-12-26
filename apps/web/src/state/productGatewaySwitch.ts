@@ -21,10 +21,9 @@ import {
   DEFAULT_HOST_CAPABILITIES, DEFAULT_PRODUCT_SETTINGS, getStoredGatewayBaseUrl,
   setStoredGatewayBaseUrl,
 } from './productApiClient';
-import { EMPTY_DECLARATIVE_MEMORY } from './productSseClient';
-import {
-  lastTurnUsageBySession, lastUsageBySession, setStreamingDeltaSnapshot,
-} from './ephemeralStores';
+import { EMPTY_DECLARATIVE_MEMORY, resetStandaloneMemoryStore } from './productSseClient';
+import { resetEphemeralTenantStores } from './ephemeralStores';
+import { invalidateSessionDraftMirror } from '../utils/experienceContinuity';
 
 export interface GatewayScopeSnapshot {
   gatewaySeq: number;
@@ -119,16 +118,15 @@ export function resetStateForGatewaySwitch(deps: GatewaySwitchResetDeps, url: st
   deps.setLastRunAborted(false);
   deps.streamingRunRef.current = null;
   deps.setStreamingRun(null);
-  setStreamingDeltaSnapshot(null);
   deps.liveEntriesRef.current = [];
   deps.activeRunSettledRef.current = null;
 
-  // 2. Clear queued prompts, pending approvals, and per-session token usage caches.
+  // 2. Clear queued prompts, pending approvals, ephemeral composer/usage/streaming stores, and draft scope.
   deps.queuedBySessionRef.current = {};
   deps.setQueuedBySession({});
   deps.clearAllApprovals();
-  lastUsageBySession.clear();
-  lastTurnUsageBySession.clear();
+  resetEphemeralTenantStores();
+  invalidateSessionDraftMirror();
 
   // 3. Reset all gateway-scoped state slices before persisting the new gateway URL.
   deps.setActiveSessionId('');
@@ -156,8 +154,9 @@ export function resetStateForGatewaySwitch(deps: GatewaySwitchResetDeps, url: st
   deps.hydratedSessionLruRef.current = [];
   deps.deletedSessionIdsRef.current.clear();
 
-  // 4. Switch stored gateway URL and drop previous gateway's SWR snapshot.
+  // 4. Switch stored gateway URL and drop previous gateway's SWR snapshot and standalone memory cache.
   setStoredGatewayBaseUrl(url);
   clearBootstrapSwrSnapshot();
+  resetStandaloneMemoryStore();
   deps.setGatewayBaseUrl(getStoredGatewayBaseUrl());
 }

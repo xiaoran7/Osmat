@@ -14,6 +14,7 @@ export interface RawMagpieModel {
   display_name?: string;
   owned_by?: string;
   reasoning?: boolean;
+  thinking?: boolean;
   supported_reasoning_levels?: Array<string | { effort: string }>;
   supportedReasoningEfforts?: Array<string | { reasoningEffort: string }>;
   supportedEfforts?: string[];
@@ -21,8 +22,11 @@ export interface RawMagpieModel {
   context_window?: number;
   context_length?: number;
   max_model_len?: number;
+  inputTokenLimit?: number;
   max_output_tokens?: number;
   max_completion_tokens?: number;
+  outputTokenLimit?: number;
+  supportedGenerationMethods?: string[];
   top_provider?: {
     context_length?: number;
     max_completion_tokens?: number;
@@ -69,7 +73,49 @@ function firstPositiveFinite(...values: unknown[]): number | undefined {
   return undefined;
 }
 
-function resolveWireProtocol(endpoints: string[] | undefined, provider: string, lowerId: string): WireProtocol {
+export function normalizeRawMagpieModel(item: unknown): RawMagpieModel | null {
+  if (typeof item === 'string') {
+    const id = item.trim();
+    return id ? { id } : null;
+  }
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+  const candidate = item as Record<string, unknown>;
+  const rawId =
+    typeof candidate.id === 'string' && candidate.id.trim()
+      ? candidate.id.trim()
+      : typeof candidate.model === 'string' && candidate.model.trim()
+        ? candidate.model.trim()
+        : typeof candidate.name === 'string' && candidate.name.trim()
+          ? candidate.name.trim().replace(/^models\//i, '')
+          : '';
+  if (!rawId) return null;
+  return {
+    ...(candidate as unknown as RawMagpieModel),
+    id: rawId,
+    ...(candidate.display_name === undefined && typeof candidate.displayName === 'string'
+      ? { display_name: candidate.displayName }
+      : {}),
+    ...(candidate.owned_by === undefined && typeof candidate.provider === 'string'
+      ? { owned_by: candidate.provider }
+      : {}),
+    ...(candidate.context_window === undefined && typeof candidate.inputTokenLimit === 'number'
+      ? { context_window: candidate.inputTokenLimit }
+      : {}),
+    ...(candidate.max_output_tokens === undefined && typeof candidate.outputTokenLimit === 'number'
+      ? { max_output_tokens: candidate.outputTokenLimit }
+      : {}),
+    ...(candidate.reasoning === undefined && typeof candidate.thinking === 'boolean'
+      ? { reasoning: candidate.thinking }
+      : {}),
+  };
+}
+
+function resolveWireProtocol(
+  endpoints: string[] | undefined,
+  provider: string,
+  lowerId: string,
+  hasNativeGeminiMetadata = false,
+): WireProtocol {
   const lowerProvider = provider.toLowerCase();
   const isGoogleGemini = lowerProvider === 'google' || lowerProvider === 'gemini' || lowerId.includes('gemini');
   if (endpoints && endpoints.length > 0) {
@@ -80,7 +126,7 @@ function resolveWireProtocol(endpoints: string[] | undefined, provider: string, 
     if (endpoints.some((ep) => ep.includes('/v1beta'))) return 'gemini-generate-content';
     return 'openai-completions';
   }
-  return 'openai-completions';
+  return hasNativeGeminiMetadata ? 'gemini-generate-content' : 'openai-completions';
 }
 
 function normalizePrice(rawPrice: RawMagpieModel['magpie_price']): ModelPricePerMillion | undefined {
@@ -167,17 +213,23 @@ export function classifyMagpieModel(
       : hasReasoningEffortParam
         ? (['low', 'medium', 'high'] as const).slice()
         : [];
+  const rawReasoning =
+    typeof raw.reasoning === 'boolean'
+      ? raw.reasoning
+      : typeof raw.thinking === 'boolean'
+        ? raw.thinking
+        : undefined;
   const reasoning = Boolean(
-    raw.reasoning || hasReasoningEffortParam || hasIncludeReasoningParam || supportedEfforts.some((effort) => effort !== 'none'),
+    rawReasoning || hasReasoningEffortParam || hasIncludeReasoningParam || supportedEfforts.some((effort) => effort !== 'none'),
   );
   const reasoningUnknown =
-    typeof raw.reasoning !== 'boolean' &&
+    rawReasoning === undefined &&
     supportedParams === null &&
     !supportedEfforts.some((effort) => effort !== 'none');
   const supportedEffortsUnknown =
     declared === undefined &&
     supportedParams === null &&
-    raw.reasoning !== false;
+    rawReasoning !== false;
   if (supportedEfforts.includes('xhigh')) {
     score += 14;
     reasons.push('reasoning:xhigh-effort');
@@ -212,12 +264,14 @@ export function classifyMagpieModel(
     raw.context_window,
     raw.context_length,
     raw.max_model_len,
+    raw.inputTokenLimit,
     raw.top_provider?.context_length,
   );
   const contextWindowUnknown = declaredContextWindow === undefined;
   const contextWindow = declaredContextWindow ?? 128_000;
   const declaredMaxOutputTokens = firstPositiveFinite(
     raw.max_output_tokens,
+    raw.outputTokenLimit,
     raw.top_provider?.max_completion_tokens,
     raw.max_completion_tokens,
   );
@@ -236,7 +290,14 @@ export function classifyMagpieModel(
 
   // Signal 5: Native wire protocol endpoint fidelity
   const rawEndpoints = raw.native_endpoints ?? raw.endpoints;
-  const preferredWireApi = resolveWireProtocol(rawEndpoints, provider, lowerId);
+  const hasNativeGeminiMetadata = Boolean(
+    (Array.isArray(raw.supportedGenerationMethods) &&
+      raw.supportedGenerationMethods.some((m) => typeof m === 'string' && /generateContent/i.test(m))) ||
+      typeof raw.inputTokenLimit === 'number' ||
+      typeof raw.outputTokenLimit === 'number' ||
+      typeof raw.thinking === 'boolean',
+  );
+  const preferredWireApi = resolveWireProtocol(rawEndpoints, provider, lowerId, hasNativeGeminiMetadata);
   if (
     preferredWireApi === 'anthropic-messages' ||
     preferredWireApi === 'openai-responses' ||

@@ -19,19 +19,25 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::AppHandle;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HostLaunchOptions {
     pub(crate) headless_tray: bool,
     pub(crate) quit_running: bool,
+    pub(crate) toast_activated: bool,
     pub(crate) self_test_out: Option<PathBuf>,
     pub(crate) self_test_stdout: bool,
 }
 
 pub(crate) fn parse_launch_options() -> HostLaunchOptions {
     let args: Vec<String> = env::args().skip(1).collect();
+    parse_launch_options_from(&args)
+}
+
+pub(crate) fn parse_launch_options_from(args: &[String]) -> HostLaunchOptions {
     let mut opts = HostLaunchOptions {
         headless_tray: false,
         quit_running: false,
+        toast_activated: false,
         self_test_out: None,
         self_test_stdout: false,
     };
@@ -40,6 +46,7 @@ pub(crate) fn parse_launch_options() -> HostLaunchOptions {
         match args[i].as_str() {
             "--headless-tray" => opts.headless_tray = true,
             "--quit" => opts.quit_running = true,
+            "--toast-activated" => opts.toast_activated = true,
             "--self-test-json" => opts.self_test_stdout = true,
             "--self-test-out" => {
                 i += 1;
@@ -172,8 +179,17 @@ pub(crate) fn setup_tray_icon(app: &AppHandle) -> tauri::Result<()> {
                 spawn_release_main_webview(app_handle.clone());
             }
             "restart_runner" => {
-                thread::spawn(|| {
-                    let _ = restart_osmat_runner();
+                let app_for_restart = app_handle.clone();
+                thread::spawn(move || {
+                    let outcome = restart_osmat_runner();
+                    if !outcome.ok {
+                        let _ = crate::desktop_actions::notify(
+                            &app_for_restart,
+                            "重启本机 osmat-runner 失败",
+                            &outcome.message,
+                            None,
+                        );
+                    }
                 });
             }
             "quit_osmat" => {
@@ -256,4 +272,23 @@ pub(crate) fn spawn_self_test_runner(app: AppHandle, out_path: Option<PathBuf>, 
         mark_quit_requested();
         app.exit(if ok { 0 } else { 1 });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_launch_options_handles_toast_activated_and_existing_flags() {
+        let args = vec![
+            "--toast-activated".to_string(),
+            "--self-test-out".to_string(),
+            "report.json".to_string(),
+        ];
+        let opts = parse_launch_options_from(&args);
+        assert!(opts.toast_activated);
+        assert!(!opts.headless_tray);
+        assert!(!opts.quit_running);
+        assert_eq!(opts.self_test_out, Some(PathBuf::from("report.json")));
+    }
 }

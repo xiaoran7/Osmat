@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { Mic, ShieldOff } from 'lucide-react';
+import { Mic, ShieldAlert, ShieldOff } from 'lucide-react';
 import { MESSAGES, type OsmatLocale } from '../i18n/messages';
 import { composerPermission, type ComposerPermission } from '../lib/composerPermissions';
 import { dictationLanguage, insertDictation, startDictation, type DictationPhase, type DictationSession } from '../utils/dictation';
@@ -137,7 +137,9 @@ export function useComposerVoice(
             onToast?.(copy.empty);
             return;
           }
-          const { value, cursor } = insertDictation(field.value, field.selectionEnd, event.text);
+          const end = typeof field.selectionEnd === 'number' ? field.selectionEnd : field.value.length;
+          const start = typeof field.selectionStart === 'number' ? field.selectionStart : end;
+          const { value, cursor } = insertDictation(field.value, start, event.text, end);
           onChange(value);
           requestAnimationFrame(() => {
             if (textareaRef.current !== field || field.value !== value) return;
@@ -182,21 +184,33 @@ export function useComposerVoice(
   return { active, controls };
 }
 
-export function ComposerPermissionButton({ mode, isEn, open, onClick, buttonRef }: {
+export function ComposerPermissionButton({ mode, isEn, open, onClick, buttonRef, autoApproveCount, autoApproveTotal = 5 }: {
   mode: ComposerPermission;
   isEn: boolean;
   open: boolean;
   onClick: () => void;
   buttonRef?: RefObject<HTMLButtonElement | null>;
+  autoApproveCount?: number;
+  autoApproveTotal?: number;
 }) {
   const item = composerPermission(mode);
   const label = isEn ? item.shortEn : item.zh;
+  const showCount = mode === 'auto' && typeof autoApproveCount === 'number';
+  const countText = showCount ? `${autoApproveCount}/${autoApproveTotal}` : '';
+  const ariaLabel = showCount
+    ? `${MESSAGES[isEn ? 'en' : 'zh'].permissionsLabel} · ${label} · ${countText}`
+    : `${MESSAGES[isEn ? 'en' : 'zh'].permissionsLabel} · ${label}`;
   return (
     <button ref={buttonRef} type="button" className="composer-tool-btn is-permission" aria-expanded={open}
-      aria-label={`${MESSAGES[isEn ? 'en' : 'zh'].permissionsLabel} · ${label}`}
+      aria-label={ariaLabel}
       title={isEn ? item.descEn : item.descZh} onClick={onClick}>
-      {mode === 'auto' ? <IconShieldKey size={17} /> : <ShieldOff size={17} strokeWidth={1.85} aria-hidden="true" />}
+      {mode === 'strict'
+        ? <ShieldAlert size={17} strokeWidth={1.85} aria-hidden="true" />
+        : mode === 'auto'
+          ? <IconShieldKey size={17} />
+          : <ShieldOff size={17} strokeWidth={1.85} aria-hidden="true" />}
       <span className="composer-tool-label">{label}</span>
+      {showCount ? <span className="composer-perm-badge tabular">{countText}</span> : null}
       <IconChevronDown size={12} className="composer-tool-caret" />
     </button>
   );

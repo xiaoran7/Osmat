@@ -525,7 +525,7 @@
 .ah-context-strip.is-unified {
   align-items: center;
   min-height: 32px;
-  padding: 0;
+  padding: 4px 0;
   gap: 8px;
   border: 0;
   border-radius: 0;

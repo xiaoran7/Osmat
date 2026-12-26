@@ -9,9 +9,11 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.IOException
+import java.net.HttpURLConnection
 import java.net.MalformedURLException
 import java.net.URI
 import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import javax.net.ssl.SSLException
@@ -29,6 +31,16 @@ internal object PhoneWireGeminiAndPayloads {
     const val MAX_RETRIES: Int = 2
     val RETRY_DELAYS_MS: LongArray = longArrayOf(600L, 1500L)
     private const val MAX_RETRY_AFTER_MS: Long = 60_000L
+    internal const val ERROR_STREAM_MAX_CHARS: Int = 4096
+
+    private val URL_QUERY_SECRET_REGEX =
+        Regex("""([?&](?:auth|token|osmat_token|api_key|key|password|secret)=)[^&\s)'"]+""", RegexOption.IGNORE_CASE)
+    private val URL_USERINFO_SECRET_REGEX =
+        Regex("""(https?://|wss?://)[^@\s/]+@""", RegexOption.IGNORE_CASE)
+    private val BEARER_TOKEN_REGEX =
+        Regex("""\b(Bearer[ \t]+)[^\s'",;)}\]]+""", RegexOption.IGNORE_CASE)
+    private val CF_ACCESS_SECRET_HEADER_REGEX =
+        Regex("""(CF-Access-Client-Secret["']?\s*[:=]\s*["']?)[^\s,;'"}\]]+""", RegexOption.IGNORE_CASE)
 
     private val CLEAN_BASE_V1BETA_REGEX = Regex("/v1beta(?:/models)?$", RegexOption.IGNORE_CASE)
     private val GEMINI_NAME_PREFIX = Regex("^(?:(?:google|gemini)/)?(?:models/)?", RegexOption.IGNORE_CASE)
@@ -119,6 +131,46 @@ internal object PhoneWireGeminiAndPayloads {
             remaining -= step
         }
         return isCancelled?.invoke() != true && !Thread.currentThread().isInterrupted
+    }
+
+    internal fun readBoundedErrorText(conn: HttpURLConnection, maxChars: Int = ERROR_STREAM_MAX_CHARS): String =
+        runCatching {
+            val stream = conn.errorStream ?: return@runCatching ""
+            stream.bufferedReader(StandardCharsets.UTF_8).use { reader ->
+                val sb = StringBuilder(minOf(maxChars, 512))
+                val buf = CharArray(1024)
+                var remaining = maxChars
+                while (remaining > 0) {
+                    val n = reader.read(buf, 0, minOf(buf.size, remaining))
+                    if (n <= 0) break
+                    sb.append(buf, 0, n)
+                    remaining -= n
+                }
+                sb.toString()
+            }
+        }.getOrDefault("")
+
+    internal fun redactErrorText(
+        rawMessage: String,
+        secretToRedact: String?,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ): String {
+        var redacted = rawMessage
+            .replace(URL_QUERY_SECRET_REGEX, "$1***")
+            .replace(URL_USERINFO_SECRET_REGEX, "$1***@")
+            .replace(BEARER_TOKEN_REGEX, "$1***")
+            .replace(CF_ACCESS_SECRET_HEADER_REGEX, "$1***")
+        val trimmedSecret = secretToRedact?.trim().orEmpty()
+        if (trimmedSecret.length >= 6) {
+            redacted = redacted.replace(trimmedSecret, "***")
+        }
+        for ((k, v) in extraHeaders) {
+            if (k.equals("CF-Access-Client-Secret", ignoreCase = true)) {
+                val cfSecret = v.trim()
+                if (cfSecret.length >= 6) redacted = redacted.replace(cfSecret, "***")
+            }
+        }
+        return redacted
     }
 
     fun buildPayload(request: PhoneDirectWireClient.AgentWireRequest): String = when (request.protocol) {

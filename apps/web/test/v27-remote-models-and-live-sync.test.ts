@@ -317,7 +317,7 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
     expect(osmatOpts.map((o) => o.id)).toEqual(['', 'anthropic/claude-opus-4-6']);
     expect(formatRemoteModelTriggerLabel('gpt-5.4', codexOpts)).toBe('GPT-5.4');
     expect(formatRemoteModelTriggerLabel('', codexOpts, 'o3')).toBe('o3');
-    expect(COMPOSER_PERMISSIONS.map((option) => option.id)).toEqual(['auto', 'bypassPermissions']);
+    expect(COMPOSER_PERMISSIONS.map((option) => option.id)).toEqual(['strict', 'auto', 'bypassPermissions']);
   });
 
   it('keeps model, effort and permission in accessible names even when their spans collapse', () => {
@@ -685,6 +685,28 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
     expect(mini?.source).toBe('osmat');
     expect(mini?.reasoningEfforts).toBeUndefined();
     expect(supportedReasoningEffort('high', mini?.reasoningEfforts)).toBe('');
+  });
+
+  it('preserves remembered osmat model and effort on folder reopen via fallbackOsmatModels', () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal('window', {
+      localStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v) },
+      sessionStorage: { getItem: () => null, setItem: () => {} },
+      location: new URL('http://localhost/'),
+    });
+    const runner = makeRunner({ id: 'dev_osmat-pc' });
+    const fallbackOsmatModels = [
+      { id: 'openai/gpt-5.4', displayName: 'GPT-5.4', supportedEfforts: ['low', 'medium', 'high'] },
+      { id: 'openai/gpt-4.1-mini', displayName: 'GPT-4.1 Mini', supportedEfforts: [] },
+    ];
+    writeRememberedRemoteAgent(runner.id, 'osmat');
+    window.localStorage.setItem(composerKey('remote', runner.id, 'osmat'), JSON.stringify({ model: 'openai/gpt-5.4', effort: 'high' }));
+    window.localStorage.setItem(composerKey('permission', runner.id, 'osmat', 'ws-demospace-12345678'), 'auto');
+    expect(rememberedFolderLaunch(runner, 'ws-demospace-12345678')).toEqual({ agentType: 'osmat', model: '', effort: '', permissionMode: 'auto' });
+    expect(rememberedFolderLaunch(runner, 'ws-demospace-12345678', fallbackOsmatModels)).toEqual({ agentType: 'osmat', model: 'openai/gpt-5.4', effort: 'high', permissionMode: 'auto' });
+    expect(resolveRemoteEffort(runner, 'osmat', 'openai/gpt-5.4', 'high', fallbackOsmatModels)).toBe('high');
+    expect(resolveRemoteEffort(runner, 'osmat', 'openai/gpt-4.1-mini', 'high', fallbackOsmatModels)).toBe('');
+    vi.unstubAllGlobals();
   });
 
   it('derives stable platform-gateway account identity from tenant userId/workspaceOwnerId when direct AgentHub settings are unset', () => {

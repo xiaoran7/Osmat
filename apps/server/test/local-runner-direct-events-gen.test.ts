@@ -8,6 +8,7 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { fetchSessionEventsSince } from '@xiaoran7/agenthub-remote-core';
 import { LocalOsmatRunnerDirectClient } from '../src/local-runner-direct.js';
+import { handleEmbeddedAgentHubRoute, type AgentHubRouteContext } from '../src/routes-agenthub-v3.js';
 import {
   detectBindingHostGenerationMismatch,
   translateLocalEventsResponse,
@@ -336,5 +337,278 @@ describe('LocalOsmatRunnerDirectClient event recovery and verified host_generati
     const unavailableRunner = (refreshUnavailable.body.runners as Array<Record<string, unknown>>)[0]!;
     expect(unavailableRunner.host_generation).toBe('gen-2');
     expect(forceCalls).toEqual([false, true]);
+  });
+
+  it('reconciles host_generation and invalidates sidecar cache in fetchLiveSnapshot and live enrichment', async () => {
+    const runnerId = 'runner_live_gen_reconcile';
+    let cachedGen = 'gen-1';
+    let liveVerifiedGen: string | null = 'gen-2';
+    let statusHttpCode = 200;
+    let statusBody: Record<string, unknown> = { host_generation: 'gen-1', workspaces: [] };
+    let snapshotSessions: Array<Record<string, unknown>> = [];
+    let snapshotCalls = 0;
+    let invalidateCount = 0;
+    let onSnapshotRequest: (() => void) | null = null;
+    const forceCalls: boolean[] = [];
+
+    const mockRunner = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === '/api/status') {
+        res.writeHead(statusHttpCode, JSON_HEADERS);
+        res.end(JSON.stringify(statusBody));
+        return;
+      }
+      if (url.pathname === '/api/snapshot') {
+        snapshotCalls += 1;
+        onSnapshotRequest?.();
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({
+          cursor: 21,
+          sessions: snapshotSessions,
+          pending_approvals: [],
+          pending_questions: [],
+        }));
+        return;
+      }
+      if (url.pathname === '/api/discover') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({ candidates: [], available_agents: [] }));
+        return;
+      }
+      if (url.pathname === '/api/models') {
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({ models: [] }));
+        return;
+      }
+      res.writeHead(404, JSON_HEADERS);
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+    servers.push(mockRunner);
+    await new Promise<void>((done) => mockRunner.listen(0, '127.0.0.1', () => done()));
+    const port = (mockRunner.address() as AddressInfo).port;
+
+    const client = new LocalOsmatRunnerDirectClient({
+      runnerSidecar: {
+        invalidateStatusCache: () => {
+          invalidateCount += 1;
+        },
+        getStatus: async (force = false) => {
+          forceCalls.push(force);
+          if (force) {
+            if (!liveVerifiedGen) {
+              return { running: false, port, deviceId: runnerId, deviceName: 'Dev PC', hostGeneration: '' };
+            }
+            cachedGen = liveVerifiedGen;
+          }
+          return { running: true, port, deviceId: runnerId, deviceName: 'Dev PC', hostGeneration: cachedGen };
+        },
+        getCandidateLocalWebTokens: () => [],
+      } as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'],
+      productStore: {} as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['productStore'],
+    });
+
+    const makeSession = (hubId: string, gen: string) => ({
+      hub_session_id: hubId,
+      agent: 'codex',
+      provider_session_id: `01950000-0000-7000-8000-${hubId.slice(-12).padStart(12, '0')}`,
+      host_generation: gen,
+      execution_state: 'running',
+      control_connected: true,
+    });
+
+    // 1. /api/status 503 with gen-2 bindings -> invalidates sidecar cache, refreshes to gen-2, and caches live snapshot
+    cachedGen = 'gen-1';
+    liveVerifiedGen = 'gen-2';
+    statusHttpCode = 503;
+    statusBody = { error: 'service_unavailable' };
+    snapshotSessions = [makeSession('hub_live_1', 'gen-2')];
+    const snap503 = await client.fetchLiveSnapshot();
+    expect(snap503?.hostGeneration).toBe('gen-2');
+    expect(invalidateCount).toBe(1);
+    expect(forceCalls).toEqual([false, true]);
+    const callsAfterFirst = snapshotCalls;
+    const cachedFollowup = await client.fetchLiveSnapshot();
+    expect(cachedFollowup?.hostGeneration).toBe('gen-2');
+    expect(snapshotCalls).toBe(callsAfterFirst);
+
+    // 2. /api/status returns gen-2 while cached status is gen-1 -> invalidates sidecar cache & arms force refresh
+    client.invalidateAccountCaches();
+    cachedGen = 'gen-1';
+    liveVerifiedGen = 'gen-2';
+    statusHttpCode = 200;
+    statusBody = { host_generation: 'gen-2', workspaces: [] };
+    snapshotSessions = [makeSession('hub_live_2', 'gen-2')];
+    invalidateCount = 0;
+    forceCalls.length = 0;
+    const liveEnriched = await client.enrichRemoteSessionsResponse(
+      200,
+      { ok: true, runners: [{ runner_id: runnerId, online: true, hello: { host_generation: 'gen-1' } }], sessions: [] },
+      'live',
+    );
+    const liveRunner = (liveEnriched.body.runners as Array<Record<string, unknown>>)[0]!;
+    expect(liveRunner.host_generation).toBe('gen-2');
+    expect((liveRunner.hello as Record<string, unknown>).host_generation).toBe('gen-2');
+    expect(invalidateCount).toBe(1);
+    expect(forceCalls).toEqual([false]);
+    // Subsequent status lookup (e.g. executeCommandDirect) must receive force=true so sidecar converges to gen-2
+    expect(await client.resolveLocalRunnerId()).toBe(runnerId);
+    expect(forceCalls).toEqual([false, true]);
+    expect(cachedGen).toBe('gen-2');
+
+    // 3. Mixed old (gen-1) and new (gen-2) bindings: already gen-2 runner must NOT downgrade to gen-1
+    client.invalidateAccountCaches();
+    cachedGen = 'gen-2';
+    liveVerifiedGen = 'gen-2';
+    statusHttpCode = 503;
+    statusBody = { error: 'service_unavailable' };
+    snapshotSessions = [makeSession('hub_old_1', 'gen-1'), makeSession('hub_new_2', 'gen-2')];
+    invalidateCount = 0;
+    forceCalls.length = 0;
+    const mixedLive = await client.enrichRemoteSessionsResponse(
+      200,
+      { ok: true, runners: [{ runner_id: runnerId, online: true, hello: { host_generation: 'gen-2' } }], sessions: [] },
+      'live',
+    );
+    const mixedRunner = (mixedLive.body.runners as Array<Record<string, unknown>>)[0]!;
+    expect(mixedRunner.host_generation).toBe('gen-2');
+    expect((mixedRunner.hello as Record<string, unknown>).host_generation).toBe('gen-2');
+    expect(invalidateCount).toBe(1);
+    expect(forceCalls).toEqual([false, true]);
+
+    // 4. Failed refresh fallback: keeps last verified gen-2 instead of downgrading to stale gen-1 binding
+    client.invalidateAccountCaches();
+    cachedGen = 'gen-2';
+    liveVerifiedGen = null;
+    statusHttpCode = 503;
+    statusBody = { error: 'service_unavailable' };
+    snapshotSessions = [makeSession('hub_stale_only', 'gen-1')];
+    invalidateCount = 0;
+    forceCalls.length = 0;
+    const failedRefreshSnap = await client.fetchLiveSnapshot();
+    expect(failedRefreshSnap?.hostGeneration).toBe('gen-2');
+    expect(invalidateCount).toBe(1);
+    expect(forceCalls).toEqual([false, true]);
+
+    // 5. Concurrent external invalidation during fetchLiveSnapshot must prevent caching stale result
+    client.invalidateAccountCaches();
+    cachedGen = 'gen-1';
+    liveVerifiedGen = 'gen-2';
+    statusHttpCode = 503;
+    statusBody = { error: 'service_unavailable' };
+    snapshotSessions = [makeSession('hub_race_1', 'gen-2')];
+    onSnapshotRequest = () => {
+      onSnapshotRequest = null;
+      client.invalidateAccountCaches();
+    };
+    const racedSnap = await client.fetchLiveSnapshot();
+    expect(racedSnap?.hostGeneration).toBe('gen-2');
+    const callsAfterRace = snapshotCalls;
+    await client.fetchLiveSnapshot();
+    expect(snapshotCalls).toBe(callsAfterRace + 1);
+  });
+
+  it('routes GET /v3/remote/events?after=0 to /api/events first and gates disk snapshot fallback to osmat_snapshot=1 or idle empty catchup', async () => {
+    const runnerId = 'runner_events_gate_1';
+    const hubId = 'hub_live_gate_1';
+    let execState = 'running';
+    let turnId: string | null = 'turn-live-1';
+    let emitEvents = true;
+    let eventsHits = 0;
+    let convHits = 0;
+
+    const mockRunner = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      res.writeHead(200, JSON_HEADERS);
+      if (url.pathname === '/api/snapshot') {
+        res.end(JSON.stringify({
+          cursor: 120,
+          sessions: [{
+            hub_session_id: hubId,
+            provider_session_id: '01950000-0000-7000-8000-000000000902',
+            agent: 'codex',
+            execution_state: execState,
+            current_turn_id: turnId,
+          }],
+        }));
+        return;
+      }
+      if (url.pathname === '/api/conversation') {
+        convHits += 1;
+        res.end(JSON.stringify({ result: [{ id: 'd1', kind: 'assistant', text: 'disk snapshot' }] }));
+        return;
+      }
+      if (url.pathname === '/api/events') {
+        eventsHits += 1;
+        res.end(JSON.stringify(
+          emitEvents
+            ? {
+                status: 'events',
+                cursor: 121,
+                has_more: false,
+                events: [{ cursor: 121, payload: { type: 'event', event: { kind: 'turn/started', hub_session_id: hubId } } }],
+              }
+            : { status: 'events', cursor: 0, has_more: false, events: [] },
+        ));
+        return;
+      }
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+    servers.push(mockRunner);
+    await new Promise<void>((done) => mockRunner.listen(0, '127.0.0.1', () => done()));
+    const runnerPort = (mockRunner.address() as AddressInfo).port;
+
+    const runnerSidecar = {
+      getStatus: async () => ({ running: true, port: runnerPort, deviceId: runnerId, hostGeneration: 'gen-2' }),
+      getCandidateLocalWebTokens: () => [],
+    };
+    const localRunnerDirect = new LocalOsmatRunnerDirectClient({
+      runnerSidecar: runnerSidecar as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'],
+      productStore: {} as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['productStore'],
+    });
+    const ctx = {
+      workspaceBrowser: { resolveRegisteredWorkspacePath: () => null },
+      agentHubClient: { getStatusSummary: () => ({ configured: false }) },
+      runnerSidecar,
+      localRunnerDirect,
+      productStore: {},
+    } as unknown as AgentHubRouteContext;
+
+    const apiServer = createServer((req, res) => {
+      void handleEmbeddedAgentHubRoute(req, res, new URL(req.url ?? '/', 'http://127.0.0.1'), ctx);
+    });
+    servers.push(apiServer);
+    await new Promise<void>((done) => apiServer.listen(0, '127.0.0.1', () => done()));
+    const base = `http://127.0.0.1:${(apiServer.address() as AddressInfo).port}/v3/remote/events?runner=${runnerId}&hub=${hubId}&after=0`;
+
+    // 1) Normal after=0 during active turn queries /api/events directly without hitting /api/conversation
+    const liveRes = await (await fetch(base)).json() as { cursor: number; events: Array<{ payload: { event: { kind: string } } }> };
+    expect(eventsHits).toBe(1);
+    expect(convHits).toBe(0);
+    expect(liveRes.cursor).toBe(121);
+    expect(liveRes.events[0]?.payload.event.kind).toBe('turn/started');
+
+    // 2) Empty /api/events while binding is active skips disk snapshot fallback
+    emitEvents = false;
+    const activeEmpty = await (await fetch(base)).json() as { cursor: number; events: unknown[] };
+    expect(eventsHits).toBe(2);
+    expect(convHits).toBe(0);
+    expect(activeEmpty.events).toEqual([]);
+
+    // 3) Empty /api/events while binding is idle falls back to disk snapshot
+    execState = 'idle';
+    turnId = null;
+    localRunnerDirect.invalidateSnapshotCaches();
+    const idleSnap = await (await fetch(base)).json() as { cursor: number; events: Array<{ payload: { event: { kind: string } } }> };
+    expect(eventsHits).toBe(3);
+    expect(convHits).toBe(1);
+    expect(idleSnap.cursor).toBe(120);
+    expect(idleSnap.events[0]?.payload.event.kind).toBe('history/snapshot');
+
+    // 4) Explicit osmat_snapshot=1 still takes fast disk preview shortcut without hitting /api/events
+    const previewSnap = await (await fetch(`${base}&osmat_snapshot=1`)).json() as { cursor: number; events: Array<{ payload: { event: { kind: string } } }> };
+    expect(eventsHits).toBe(3);
+    expect(convHits).toBe(2);
+    expect(previewSnap.cursor).toBe(120);
+    expect(previewSnap.events[0]?.payload.event.kind).toBe('history/snapshot');
   });
 });

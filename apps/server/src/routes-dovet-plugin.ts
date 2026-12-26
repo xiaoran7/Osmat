@@ -8,6 +8,9 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, resolve } from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import type { DovetChannelUpsertInput, DovetLiveStreamEvent, DovetMessageMeta } from '@osmat/protocol';
 import {
   DOVET_CACHE_UUID_RE,
@@ -32,7 +35,14 @@ import {
   resolveJailedWorkspaceFile,
 } from './dovet-workspace-bridge.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
-import { HttpPayloadError, hasSameUrlOrigin, readJsonBody, sendJson } from './routes-v2.js';
+import { maskSecretKey } from './product-store.js';
+import {
+  HttpPayloadError,
+  hasSameUrlOrigin,
+  isMaskedApiKeyPlaceholder,
+  readJsonBody,
+  sendJson,
+} from './routes-v2.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 import type { NodeWorkspaceOperations } from './workspace-ops.js';
 
@@ -348,10 +358,15 @@ export async function handleDovetPluginRoute(
       const body = await readJsonBody(req);
       const prevRaw = ctx.dovetPluginStore.getRawConfig();
       const prevEff = ctx.dovetPluginStore.resolveEffectiveConnection();
+      const rawAuthCode = typeof body.authCode === 'string' ? body.authCode : '';
+      const isMaskedAuth =
+        Boolean(rawAuthCode) &&
+        (isMaskedApiKeyPlaceholder(rawAuthCode, maskSecretKey(prevRaw.authCode)) ||
+          isMaskedApiKeyPlaceholder(rawAuthCode, maskSecretKey(prevEff.authCode)));
       const updated = ctx.dovetPluginStore.updateConfig({
         ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
         ...(typeof body.serverUrl === 'string' ? { serverUrl: body.serverUrl } : {}),
-        ...(typeof body.authCode === 'string' ? { authCode: body.authCode } : {}),
+        ...(rawAuthCode && !isMaskedAuth ? { authCode: rawAuthCode } : {}),
         ...(body.clearAuthCode === true ? { clearAuthCode: true } : {}),
         ...(typeof body.defaultRoom === 'string' ? { defaultRoom: body.defaultRoom } : {}),
         ...(typeof body.senderId === 'string' ? { senderId: body.senderId } : {}),
@@ -376,15 +391,21 @@ export async function handleDovetPluginRoute(
 
     if (method === 'POST' && pathname === '/v1/plugins/dovet/probe') {
       const body = await readJsonBody(req);
+      const storedRaw = ctx.dovetPluginStore.getRawConfig();
       const eff = ctx.dovetPluginStore.resolveEffectiveConnection();
       const hasOverrideUrl = typeof body.serverUrl === 'string' && body.serverUrl.trim().length > 0;
       const serverUrl = hasOverrideUrl ? normalizeDovetServerUrl(body.serverUrl as string) : eff.serverUrl;
       const canReuseStoredAuth = !hasOverrideUrl || (Boolean(eff.serverUrl) && hasSameUrlOrigin(serverUrl, eff.serverUrl));
+      const rawAuthCode = typeof body.authCode === 'string' ? body.authCode.replace(/[\r\n]/g, '').trim() : '';
+      const isMaskedAuth =
+        Boolean(rawAuthCode) &&
+        (isMaskedApiKeyPlaceholder(rawAuthCode, maskSecretKey(storedRaw.authCode)) ||
+          isMaskedApiKeyPlaceholder(rawAuthCode, maskSecretKey(eff.authCode)));
       const authCode =
         body.clearAuthCode === true
           ? ''
-          : typeof body.authCode === 'string' && body.authCode.trim()
-            ? body.authCode.replace(/[\r\n]/g, '').trim()
+          : rawAuthCode && !isMaskedAuth
+            ? rawAuthCode
             : (canReuseStoredAuth ? eff.authCode : '');
       const client = new DovetRelayClient({
         serverUrl,
@@ -651,30 +672,48 @@ export async function handleDovetPluginRoute(
         if (!res.writableEnded) abort.abort();
       };
       res.on('close', onResClose);
-      let downloaded: Awaited<ReturnType<typeof client.downloadFileBytes>>;
+      let opened: Awaited<ReturnType<typeof client.openFileStream>>;
       try {
-        downloaded = await client.downloadFileBytes(cache, rawName, abort.signal);
-      } finally {
+        opened = await client.openFileStream(cache, rawName, abort.signal);
+      } catch (err) {
         res.off('close', onResClose);
+        throw err;
       }
-      if (abort.signal.aborted || res.writableEnded) return true;
-      const ext = extname(downloaded.fileName).toLowerCase();
+      if (abort.signal.aborted || res.writableEnded || res.destroyed) {
+        res.off('close', onResClose);
+        await opened.stream.cancel().catch(() => undefined);
+        return true;
+      }
+      const ext = extname(opened.fileName).toLowerCase();
       const forceDownload = searchParams.get('download') === '1' || !SAFE_INLINE_EXTS.has(ext);
       const dispType = forceDownload ? 'attachment' : 'inline';
-      res.writeHead(200, {
-        'Content-Type': forceDownload ? 'application/octet-stream' : downloaded.contentType,
-        'Content-Length': String(downloaded.bytes.byteLength),
-        'Content-Disposition': `${dispType}; filename*=UTF-8''${encodeURIComponent(downloaded.fileName)}`,
+      const headers: Record<string, string> = {
+        'Content-Type': forceDownload ? 'application/octet-stream' : opened.contentType,
+        'Content-Disposition': `${dispType}; filename*=UTF-8''${encodeURIComponent(opened.fileName)}`,
         'X-Content-Type-Options': 'nosniff',
         'Content-Security-Policy': "default-src 'none'; sandbox",
         'Referrer-Policy': 'no-referrer',
         'Cache-Control': 'private, no-store',
-      });
-      res.end(Buffer.from(downloaded.bytes));
+      };
+      if (opened.contentLength !== null) {
+        headers['Content-Length'] = String(opened.contentLength);
+      }
+      res.writeHead(200, headers);
+      res.flushHeaders();
+      const nodeStream = Readable.fromWeb(opened.stream as unknown as WebReadableStream);
+      try {
+        await pipeline(nodeStream, res);
+      } catch (err) {
+        if (!res.destroyed && !res.writableEnded) {
+          res.destroy(err instanceof Error ? err : undefined);
+        }
+      } finally {
+        res.off('close', onResClose);
+      }
       return true;
     }
   } catch (err) {
-    if (res.writableEnded || res.destroyed) return true;
+    if (res.writableEnded || res.destroyed || res.headersSent) return true;
     sendDovetError(res, err);
     return true;
   }

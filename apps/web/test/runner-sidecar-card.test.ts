@@ -92,7 +92,12 @@ import {
   resolveLocalRunnerReadiness,
   resolveLocalRunnerReadinessDisplay,
 } from '../src/components/ContextHostTelemetryCard';
-import type { DesktopOsmatRunnerStatus } from '../src/utils/tauriHostBridge';
+import {
+  getDesktopOsmatRunnerStatus,
+  getDesktopOsmatRunnerStatusResult,
+  type DesktopOsmatRunnerStatus,
+} from '../src/utils/tauriHostBridge';
+import { IconAlertFence } from '../src/components/Icons';
 
 function makeStatus(overrides: Partial<DesktopOsmatRunnerStatus> = {}): DesktopOsmatRunnerStatus {
   return {
@@ -581,5 +586,208 @@ describe('ContextHostTelemetryCard resolveLocalRunnerReadiness', () => {
       dotClass: '',
       label: 'osmat-runner 待启动 · 点击管理',
     });
+  });
+});
+
+describe('AgentHubRunnerSidecarCard Tauri schema alignment and IPC envelopes', () => {
+  const makeTauriStore = (pushToast = vi.fn()) =>
+    ({
+      connectionMode: 'server-hub',
+      hostCapabilities: { platform: 'windows' },
+      selectedWorkspacePath: 'C:\\repo',
+      pushToast,
+      settings: {
+        hasAgentHubAuth: true,
+        agentHubAuthFingerprint: 'fp-tauri',
+        agentHubBaseUrl: 'https://hub.example.test',
+      },
+    }) as unknown as OsmatProductStore;
+
+  const findElements = (
+    node: unknown,
+    predicate: (el: { type?: unknown; props?: Record<string, unknown> }) => boolean,
+    out: Array<{ type?: unknown; props: Record<string, unknown> }> = [],
+  ) => {
+    if (!node || typeof node !== 'object') return out;
+    if (Array.isArray(node)) {
+      for (const item of node) findElements(item, predicate, out);
+      return out;
+    }
+    const el = node as { type?: unknown; props?: Record<string, unknown> };
+    if (el.props && predicate(el)) out.push({ type: el.type, props: el.props });
+    if (el.props?.children) findElements(el.props.children, predicate, out);
+    return out;
+  };
+
+  const getText = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map(getText).join('');
+    if (node && typeof node === 'object' && 'props' in node) {
+      return getText((node as { props?: { children?: unknown } }).props?.children);
+    }
+    return '';
+  };
+
+  const stubTauriWindow = (invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>) => {
+    vi.stubGlobal('window', {
+      __TAURI_INTERNALS__: { invoke },
+      location: { origin: 'http://127.0.0.1:4390', protocol: 'http:', hostname: '127.0.0.1', port: '4390' },
+    });
+  };
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    hookHarness.reset();
+  });
+
+  it('renders pill-warn with IconAlertFence and disables Start when portOccupiedByOther is true', async () => {
+    const conflictStatus = makeStatus({
+      state: 'stopped',
+      running: false,
+      managedByOsmat: false,
+      portOccupiedByOther: true,
+      binaryFound: true,
+      pid: null,
+      lastError: 'Port 4200 occupied by another process',
+    });
+    expect(resolveRunnerStateBadge(conflictStatus, 'zh')).toEqual({
+      cls: 'pill-warn',
+      label: '端口被其他进程占用',
+    });
+    expect(resolveRunnerStateBadge(conflictStatus, 'en')).toEqual({
+      cls: 'pill-warn',
+      label: 'Port Occupied by Another Process',
+    });
+
+    stubTauriWindow(vi.fn(async () => conflictStatus));
+    const store = makeTauriStore();
+    hookHarness.beginRender();
+    AgentHubRunnerSidecarCard({ store });
+    hookHarness.flushEffect();
+    await new Promise((r) => setTimeout(r, 0));
+
+    hookHarness.beginRender();
+    const tree = AgentHubRunnerSidecarCard({ store });
+    hookHarness.flushEffect();
+    const pill = findElements(tree, (el) => el.type === 'span' && String(el.props?.className ?? '').includes('pill-warn'))[0];
+    expect(pill).toBeDefined();
+    expect(getText(pill.props.children)).toContain('端口被其他进程占用');
+    expect(findElements(pill.props.children, (el) => el.type === IconAlertFence)).toHaveLength(1);
+    const startBtn = findElements(tree, (el) => el.type === 'button' && getText(el.props?.children).includes('启动 osmat-runner'))[0];
+    expect(startBtn).toBeDefined();
+    expect(startBtn.props.disabled).toBe(true);
+  });
+
+  it('shows legacy takeover button only for legacy-agenthub-runner and hides it for external osmat-runner', async () => {
+    const externalOsmat = makeStatus({
+      state: 'external_running',
+      running: true,
+      managedByOsmat: false,
+      runningBinaryKind: 'osmat-runner',
+      runningBinaryPath: 'C:\\Osmat\\runner\\osmat-runner.exe',
+      unifiedHomeActive: true,
+      legacyAutostartEntries: [],
+    });
+    stubTauriWindow(vi.fn(async () => externalOsmat));
+    const store = makeTauriStore();
+    hookHarness.beginRender();
+    AgentHubRunnerSidecarCard({ store });
+    hookHarness.flushEffect();
+    await new Promise((r) => setTimeout(r, 0));
+
+    hookHarness.beginRender();
+    let tree = AgentHubRunnerSidecarCard({ store });
+    expect(findElements(tree, (el) => el.type === 'button' && getText(el.props?.children).includes('切换为 Osmat 内置执行器'))).toHaveLength(0);
+
+    hookHarness.reset();
+    const externalLegacy = makeStatus({
+      state: 'external_running',
+      running: true,
+      managedByOsmat: false,
+      runningBinaryKind: 'legacy-agenthub-runner',
+      runningBinaryPath: 'C:\\Legacy\\agenthub-runner.exe',
+    });
+    const invokeMock = vi.fn(async (cmd: string) => {
+      if (cmd === 'osmat_runner_status') return externalLegacy;
+      if (cmd === 'osmat_runner_takeover_legacy') throw new Error('takeover ipc rejected');
+      throw new Error(`unexpected cmd: ${cmd}`);
+    });
+    stubTauriWindow(invokeMock);
+    const pushToast = vi.fn();
+    const legacyStore = makeTauriStore(pushToast);
+
+    hookHarness.beginRender();
+    AgentHubRunnerSidecarCard({ store: legacyStore });
+    hookHarness.flushEffect();
+    await new Promise((r) => setTimeout(r, 0));
+
+    hookHarness.beginRender();
+    tree = AgentHubRunnerSidecarCard({ store: legacyStore });
+    const takeoverBtn = findElements(tree, (el) => el.type === 'button' && getText(el.props?.children).includes('切换为 Osmat 内置执行器'))[0];
+    expect(takeoverBtn).toBeDefined();
+
+    (takeoverBtn.props.onClick as () => void)();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pushToast).toHaveBeenCalledWith(expect.stringContaining('takeover ipc rejected'));
+  });
+
+  it('surfaces Tauri IPC errors for status, start, stop, and migrate without falling back to Node Hub fetch', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1) Status IPC failure -> shows alert banner, never calls fetch; non-throwing helper still returns null
+    stubTauriWindow(vi.fn(async () => { throw new Error('status bridge down'); }));
+    expect(await getDesktopOsmatRunnerStatus()).toBeNull();
+    expect(await getDesktopOsmatRunnerStatusResult()).toEqual({ ok: false, error: 'status bridge down' });
+
+    const pushToast = vi.fn();
+    const store = makeTauriStore(pushToast);
+    hookHarness.beginRender();
+    AgentHubRunnerSidecarCard({ store });
+    hookHarness.flushEffect();
+    await new Promise((r) => setTimeout(r, 0));
+    hookHarness.beginRender();
+    let tree = AgentHubRunnerSidecarCard({ store });
+    const alert = findElements(tree, (el) => el.props?.role === 'alert')[0];
+    expect(alert).toBeDefined();
+    expect(getText(alert.props.children)).toContain('status bridge down');
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 2) Start, stop, and migrate IPC failures -> push error toasts and never call fetch
+    hookHarness.reset();
+    const stoppedManaged = makeStatus({
+      state: 'stopped',
+      running: false,
+      managedByOsmat: true,
+      binaryFound: true,
+      portOccupiedByOther: false,
+      legacyMigrationAvailable: true,
+    });
+    stubTauriWindow(
+      vi.fn(async (cmd: string) => {
+        if (cmd === 'osmat_runner_status') return stoppedManaged;
+        throw new Error(`${cmd} failed`);
+      }),
+    );
+    pushToast.mockClear();
+    hookHarness.beginRender();
+    AgentHubRunnerSidecarCard({ store });
+    hookHarness.flushEffect();
+    await new Promise((r) => setTimeout(r, 0));
+    hookHarness.beginRender();
+    tree = AgentHubRunnerSidecarCard({ store });
+
+    const startBtn = findElements(tree, (el) => el.type === 'button' && getText(el.props?.children).includes('启动 osmat-runner'))[0];
+    const stopBtn = findElements(tree, (el) => el.type === 'button' && getText(el.props?.children).includes('停止托管 Runner'))[0];
+    const migrateBtn = findElements(tree, (el) => el.type === 'button' && getText(el.props?.children).includes('无损迁移'))[0];
+    (startBtn.props.onClick as () => void)();
+    (stopBtn.props.onClick as () => void)();
+    (migrateBtn.props.onClick as () => void)();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(pushToast).toHaveBeenCalledWith(expect.stringContaining('osmat_runner_start failed'));
+    expect(pushToast).toHaveBeenCalledWith(expect.stringContaining('osmat_runner_stop failed'));
+    expect(pushToast).toHaveBeenCalledWith(expect.stringContaining('osmat_runner_migrate_legacy_config failed'));
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

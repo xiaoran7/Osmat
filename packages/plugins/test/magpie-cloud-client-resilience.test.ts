@@ -7,6 +7,7 @@ import {
   MagpieCloudClient,
   MagpieCloudError,
   redactSecretsInErrorText,
+  redactSecretsInValue,
 } from '../src/index.js';
 
 const API_KEY = 'sk_magpie_live_secret_987654321';
@@ -37,6 +38,41 @@ describe('@osmat/plugins MagpieCloudClient secret redaction & abort resilience',
       'secret_prefix_extended_tail',
     ]);
     expect(overlapping).toBe('leak: ***');
+  });
+
+  it('redactSecretsInValue recursively redacts nested objects, arrays, keys, handles cycles, shared refs, and enforces maxDepth', () => {
+    const shared = { auth: `Bearer ${EXTRA_BEARER}`, url: CRED_URL };
+    const cyclic: Record<string, unknown> = {
+      apiKey: API_KEY,
+      nested: [CF_SECRET, { deep: `leak ${API_KEY}` }],
+      sharedA: shared,
+      sharedB: shared,
+      [`key_${API_KEY}`]: `val_${CF_SECRET}`,
+      count: 42,
+      ok: false,
+      empty: null,
+    };
+    cyclic.self = cyclic;
+
+    const redacted = redactSecretsInValue(cyclic, [API_KEY, CF_SECRET], 4) as Record<string, unknown>;
+    const serialized = JSON.stringify(redacted);
+    assertNoSecretsLeaked(serialized);
+    expect(redacted.self).toBe('[Circular]');
+    expect(redacted.count).toBe(42);
+    expect(redacted.ok).toBe(false);
+    expect(redacted.empty).toBeNull();
+    expect(redacted.sharedA).toEqual({ auth: 'Bearer ***', url: 'https://***@gateway.example.com/v1/magpie/usage?token=***' });
+    expect(redacted.sharedB).toEqual(redacted.sharedA);
+    expect(redacted['key_***']).toBe('val_***');
+
+    // Depth bound truncates deeply nested containers without leaking strings at the boundary
+    const deepObj = { l1: { l2: { leaf: API_KEY, l3: { tooDeep: CF_SECRET } } } };
+    const bounded = redactSecretsInValue(deepObj, [API_KEY, CF_SECRET], 3) as {
+      l1: { l2: { leaf: string; l3: unknown } };
+    };
+    expect(bounded.l1.l2.leaf).toBe('***');
+    expect(bounded.l1.l2.l3).toBe('[Truncated]');
+    assertNoSecretsLeaked(JSON.stringify(bounded));
   });
 
   it('redacts apiKey, cfClientSecret, Bearer tokens, and URL credentials on HTTP 401 and network errors', async () => {
@@ -119,6 +155,9 @@ describe('@osmat/plugins MagpieCloudClient secret redaction & abort resilience',
     expect(callRpcErrRes.ok).toBe(false);
     expect(callRpcErrRes.error).toBeDefined();
     assertNoSecretsLeaked(callRpcErrRes.error!);
+    expect(callRpcErrRes.raw).toBeDefined();
+    assertNoSecretsLeaked(JSON.stringify(callRpcErrRes.raw));
+    expect((callRpcErrRes.raw as { error?: { code?: number } }).error?.code).toBe(-32001);
 
     const mcpIsErrorClient = new MagpieCloudClient({
       baseUrl: 'https://magpie.example.com:3425',
@@ -134,6 +173,7 @@ describe('@osmat/plugins MagpieCloudClient secret redaction & abort resilience',
             result: {
               isError: true,
               content: [{ type: 'text', text: leaked }],
+              meta: { headers: [`Bearer ${EXTRA_BEARER}`, CF_SECRET], endpoint: CRED_URL },
             },
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -144,6 +184,9 @@ describe('@osmat/plugins MagpieCloudClient secret redaction & abort resilience',
     expect(callIsErrorRes.ok).toBe(false);
     assertNoSecretsLeaked(callIsErrorRes.contentText);
     assertNoSecretsLeaked(callIsErrorRes.error ?? '');
+    expect(callIsErrorRes.raw).toBeDefined();
+    assertNoSecretsLeaked(JSON.stringify(callIsErrorRes.raw));
+    expect((callIsErrorRes.raw as { isError?: boolean }).isError).toBe(true);
 
     const downDashClient = new MagpieCloudClient({
       baseUrl: 'https://magpie.example.com:3425',

@@ -6,6 +6,7 @@
  * Author: Tanner
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import type {
   CompiledSystemPrompt, ExecutionPlane, FileCheckpointRecord,
   HarnessMode, ModelDescriptor, ModelStrengthProfile,
@@ -282,11 +283,20 @@ export function useProductStore(options?: {
   }, []);
 
   const applyRestoredSessionConfig = useCallback((s: PersistentChatSession, trackClearedWorkspace = false) => {
+    const nextModelId = (s.modelId || trackClearedWorkspace) ? s.modelId : composerRef.current.modelId;
+    const nextEffort = resolveSelectedModelEffort(
+      composerRef.current.models,
+      nextModelId,
+      s.effort ?? '',
+      { preserveOnEmptyCatalog: true },
+    );
+    const nextAgentId = s.agentId || 'osmat';
+    Object.assign(composerRef.current, { agentId: nextAgentId, modelId: nextModelId, effort: nextEffort });
     if (s.modelId || trackClearedWorkspace) setSelectedModelIdState(s.modelId);
-    setEffortLevelState(s.effort ?? '');
+    setEffortLevelState(nextEffort);
     setHarnessModeState(s.harnessMode);
     setExecutionPlaneState(s.executionPlane);
-    setSelectedAgentIdState(s.agentId || 'osmat');
+    setSelectedAgentIdState(nextAgentId);
     setStrengthProfileState(s.strengthProfile ?? 'auto');
     if (s.workspacePath) {
       if (trackClearedWorkspace) workspaceExplicitlyClearedRef.current = false;
@@ -323,10 +333,22 @@ export function useProductStore(options?: {
     setBootstrapSeq((n) => n + 1);
     setCheckpoints(boot.checkpoints); setSettings(boot.settings); setHostCapabilities(boot.hostCapabilities);
     setOsmatHome(boot.osmatHome ?? null);
-    composerRef.current.models = boot.models;
-    setModels(boot.models); setMagpieConnected(boot.magpieConnected); setAndroidStatus(boot.androidStatus);
+    const isTransientTimeout = boot.models.length === 0 && boot.discoveryErrorCode === 'UPSTREAM_TIMEOUT';
+    const keepPriorCatalog = isTransientTimeout
+      && composerRef.current.models.length > 0
+      && boot.settings.upstreamBaseUrl === settingsRef.current.upstreamBaseUrl;
+    const effectiveModels = keepPriorCatalog ? composerRef.current.models : boot.models;
+    composerRef.current.models = effectiveModels;
+    setModels(effectiveModels);
+    if (!keepPriorCatalog) setMagpieConnected(boot.magpieConnected);
+    setAndroidStatus(boot.androidStatus);
     setAgents(boot.agents); setWorkspaces(boot.workspaces);
-    const defaults = localComposerDefaults(boot);
+    const defaults = localComposerDefaults(
+      { ...boot, models: effectiveModels },
+      undefined,
+      undefined,
+      { preserveOnEmptyCatalog: isTransientTimeout },
+    );
     const defaultWs = defaults.workspacePath;
     if (defaultWs) setTerminalCwd(defaultWs);
     const firstBootstrap = !bootstrappedOnceRef.current;
@@ -340,8 +362,9 @@ export function useProductStore(options?: {
       if (boot.hostCapabilities.platform === 'android') setTerminalEngine('builtin-shell');
     } else {
       applyBootstrapModelReconciliation({
-        models: boot.models,
+        models: effectiveModels,
         fallbackModelId: defaults.modelId,
+        preserveOnEmptyCatalog: isTransientTimeout,
         composerRef,
         activeSessionId: activeSessionIdRef.current,
         lastUsageBySession,
@@ -414,7 +437,7 @@ export function useProductStore(options?: {
         bootstrappedOnceRef.current = true;
         setBootstrapped(true);
       }
-      pushToast('初始化连接失败，已切换到本地模式');
+      pushToast(getActiveStoreMessages().toastBootstrapFallbackLocal);
     }
   }, [applyRestoredSessionConfig, connectionModeRef, loadHistory, pushToast, reconcileSkills, restoreComposer, setActiveSessionId, setPendingRestoreSessionId, skillsSyncSeqRef]);
   useEffect(() => { void refreshBootstrap(); }, [refreshBootstrap]);
@@ -592,7 +615,8 @@ export function useProductStore(options?: {
       setAndroidStatus, hydratedSessionLruRef, deletedSessionIdsRef, setGatewayBaseUrl,
     }, url);
     await refreshBootstrap();
-    pushToast(url.trim() ? '已保存服务地址并重新连接' : '已恢复默认本机自动连接');
+    const m = getActiveStoreMessages();
+    pushToast(url.trim() ? m.toastGatewayUrlSaved : m.toastGatewayUrlReset);
   }, [clearAllApprovals, refreshBootstrap, pushToast, setActiveSessionId, setAgents, setAndroidStatus, setMemory, setSkills, setWorkspaces]);
 
   const promoteQueuedPromptToSteer = useCallback(async (itemId: string) => {
@@ -661,9 +685,10 @@ export function useProductStore(options?: {
     const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const res = await rollbackProductCheckpoint(checkpointId);
     if (!scopeGuard.isCurrent()) return;
-    if (!res.ok || !res.checkpoint) { pushToast(res.error ?? '回滚失败'); return; }
+    const m = getActiveStoreMessages();
+    if (!res.ok || !res.checkpoint) { pushToast(res.error ?? m.toastRollbackFailed); return; }
     setCheckpoints((prev) => prev.map((c) => (c.checkpointId === checkpointId ? res.checkpoint! : c)));
-    pushToast(`已恢复文件 ${res.checkpoint.filePath}`);
+    pushToast(m.toastCheckpointRestored(res.checkpoint.filePath));
   }, [pushToast]);
 
   const updateSettings = useCallback(async (patch: ProductSettingsPatch): Promise<boolean> => {
@@ -671,11 +696,12 @@ export function useProductStore(options?: {
     const outcome = await updateProductSettings(patch, settingsRef.current, scopeGuard.isCurrent);
     if (!scopeGuard.isCurrent()) return false;
     setSettings(outcome.settings);
+    const m = getActiveStoreMessages();
     if (outcome.ok) {
-      pushToast('设置已保存');
+      pushToast(m.toastSettingsSaved);
       return true;
     }
-    pushToast(outcome.error ?? '保存设置失败，请检查服务连接');
+    pushToast(outcome.error ?? m.toastSettingsSaveFailed);
     return false;
   }, [pushToast]);
 

@@ -28,6 +28,11 @@ import {
   createSidebarArchiveController,
   type SidebarArchiveDeps,
 } from '../state/sidebarArchiveController';
+import {
+  openSidebarConversation,
+  openSidebarSubagent,
+  type SidebarOpenSessionDeps,
+} from '../state/sidebarSessionOpen';
 import { getNativeApprovalsList } from '../state/nativeApprovalStore';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
@@ -41,12 +46,12 @@ import {
   IconClose,
   IconMonitor,
   IconSearch,
-  IconShieldKey,
 } from './Icons';
 import {
   supportsCrossSessionSearch,
   type SessionSearchHit,
 } from '../state/sessionSearchClient';
+import { SidebarAttentionStrip } from './SidebarAttentionStrip';
 import { SidebarSearchHits } from './SidebarSearchHits';
 import { SidebarSessionRow } from './SidebarSessionRow';
 
@@ -111,10 +116,19 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
 
   const archiveStore = useArchivedRemoteSessions();
   const undoStackRef = useRef<ArchiveUndoEntry[]>([]);
+  const lastLocalRunnerIdRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     undoStackRef.current.length = 0;
+    lastLocalRunnerIdRef.current = undefined;
+    setSelectedRunnerId('all');
+    setSelectedAgentId('all');
+    setRenamingId(null);
+    setVisibleCount(PAGE_SIZE);
+    setExpandClicks(0);
+    setBatchMode(false);
+    setBatchSelectedKeys(new Set());
     setExpandedOverrides(new Map());
-  }, [archiveStore.scope, store.gatewayBaseUrl]);
+  }, [archiveStore.scope, agentHub.endpointKey, store.gatewayBaseUrl]);
 
   const sortedRunners = useMemo(
     () =>
@@ -143,10 +157,9 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     [agentHub.pendingCountForSession, agentHub.sessions, isEn, sortedRunners],
   );
   const localRunner = sortedRunners.find(runner => runner.localDirect);
-  const lastLocalRunnerIdRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (localRunner?.id) lastLocalRunnerIdRef.current = localRunner.id;
-  }, [localRunner?.id]);
+  }, [localRunner?.id, archiveStore.scope, agentHub.endpointKey, store.gatewayBaseUrl]);
   const nativeApprovalSessionIds = useMemo(() => {
     const ids = new Set<string>();
     for (const item of getNativeApprovalsList(store)) {
@@ -279,18 +292,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     });
   }, []);
 
-  const openDepsRef = useRef({
-    batchMode,
-    isMobile,
-    onOpenLocalSession,
-    onOpenRemoteSession,
-    selectLocalSession: store.selectSession,
-    setDrawerOpen: store.setDrawerOpen,
-    selectRemoteSession: agentHub.selectRemoteSession,
-    runners: agentHub.runners,
-    resumeCandidate: agentHub.resumeCandidate,
-  });
-  openDepsRef.current = {
+  const openDeps: SidebarOpenSessionDeps = {
     batchMode,
     isMobile,
     onOpenLocalSession,
@@ -301,6 +303,8 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     runners: agentHub.runners,
     resumeCandidate: agentHub.resumeCandidate,
   };
+  const openDepsRef = useRef(openDeps);
+  openDepsRef.current = openDeps;
 
   const handleToggleExpandParent = useCallback((parentKey: string, nextExpanded: boolean) => {
     triggerTactileFeedback('tick');
@@ -312,59 +316,11 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   }, []);
 
   const handleOpenSubagent = useCallback((sub: AgentHubSidebarSubItem) => {
-    const deps = openDepsRef.current;
-    if (!sub.canOpen) return;
-    triggerTactileFeedback('tick');
-    if (sub.kind === 'bound' && sub.hubSessionId) {
-      if (deps.onOpenRemoteSession) deps.onOpenRemoteSession(sub.runnerId, sub.hubSessionId);
-      else deps.selectRemoteSession(sub.runnerId, sub.hubSessionId);
-      if (deps.isMobile) deps.setDrawerOpen(false);
-      return;
-    }
-    if (sub.candidate) {
-      const runner = deps.runners.find((r) => r.id === sub.runnerId);
-      if (!runner) return;
-      if (deps.isMobile) deps.setDrawerOpen(false);
-      void deps.resumeCandidate(runner, sub.candidate, {
-        onOptimisticOpen: (rid, hid) => {
-          if (deps.onOpenRemoteSession) deps.onOpenRemoteSession(rid, hid);
-          else deps.selectRemoteSession(rid, hid);
-        },
-      });
-    }
+    openSidebarSubagent(sub, openDepsRef.current);
   }, []);
 
   const handleOpenItem = useCallback((item: Conversation) => {
-    const deps = openDepsRef.current;
-    if (deps.batchMode) {
-      triggerTactileFeedback('tick');
-      toggleBatchKey(conversationSelectionKey(item));
-      return;
-    }
-    if (!item.canOpen) return;
-    triggerTactileFeedback('tick');
-    if (item.kind === 'local') {
-      if (deps.onOpenLocalSession) deps.onOpenLocalSession(item.session.sessionId);
-      else deps.selectLocalSession(item.session.sessionId);
-      return;
-    }
-    if (item.kind === 'bound' && item.hubSessionId) {
-      if (deps.onOpenRemoteSession) deps.onOpenRemoteSession(item.runnerId, item.hubSessionId);
-      else deps.selectRemoteSession(item.runnerId, item.hubSessionId);
-      if (deps.isMobile) deps.setDrawerOpen(false);
-      return;
-    }
-    if (item.kind === 'candidate' && item.candidate) {
-      const runner = deps.runners.find((r) => r.id === item.runnerId);
-      if (!runner) return;
-      if (deps.isMobile) deps.setDrawerOpen(false);
-      void deps.resumeCandidate(runner, item.candidate, {
-        onOptimisticOpen: (rid, hid) => {
-          if (deps.onOpenRemoteSession) deps.onOpenRemoteSession(rid, hid);
-          else deps.selectRemoteSession(rid, hid);
-        },
-      });
-    }
+    openSidebarConversation(item, openDepsRef.current, toggleBatchKey);
   }, [toggleBatchKey]);
 
   const archiveLocation = archiveStore.localOnly ? (isEn ? ' on this device' : '（本机）') : '';
@@ -451,7 +407,6 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     showPinned,
   });
   const remaining = Math.max(0, displayedPool.length - visibleItems.length);
-  const firstPendingApproval = agentHub.allPendingApprovals?.[0] ?? null;
   const showDeviceTagOnRow = device === 'all' && deviceCount > 1;
   const selectedBatchCount = selectedVisibleItems.length;
   const allVisibleSelected = visibleItems.length > 0 && selectedBatchCount === visibleItems.length;
@@ -623,34 +578,18 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
         ) : null}
       </div>
 
-      {/* 2. Urgent Pending Approval Strip */}
-      {firstPendingApproval ? (
-        <div className="ah-sb-attention-strip" role="region" aria-label={isEn ? 'Pending approval' : '待审批'}>
-          <div className="ah-sb-attention-top">
-            <span className="ah-sb-attention-label">
-              <IconShieldKey size={12} />
-              <span>{isEn ? `${agentHub.allPendingApprovals.length} pending approval` : `${agentHub.allPendingApprovals.length} 项待审批`}</span>
-            </span>
-            <button
-              type="button"
-              className="ah-sb-attention-jump"
-              onClick={() => {
-                if (onOpenRemoteSession) onOpenRemoteSession(firstPendingApproval.runnerId, firstPendingApproval.hubSessionId);
-                else agentHub.selectRemoteSession(firstPendingApproval.runnerId, firstPendingApproval.hubSessionId);
-                if (isMobile) store.setDrawerOpen(false);
-              }}
-            >
-              {isEn ? 'Review' : '去处理'}
-            </button>
-          </div>
-          <div className="ah-sb-attention-desc">
-            {firstPendingApproval.toolName ||
-              firstPendingApproval.sessionTitle ||
-              agentHub.runners.find((r) => r.id === firstPendingApproval.runnerId)?.deviceName ||
-              firstPendingApproval.runnerId}
-          </div>
-        </div>
-      ) : null}
+      {/* 2. Urgent Pending Approval & Question Strip */}
+      <SidebarAttentionStrip
+        approvals={agentHub.allPendingApprovals}
+        questions={agentHub.allPendingQuestions}
+        runners={agentHub.runners}
+        isEn={isEn}
+        onJump={(runnerId, hubSessionId) => {
+          if (onOpenRemoteSession) onOpenRemoteSession(runnerId, hubSessionId);
+          else agentHub.selectRemoteSession(runnerId, hubSessionId);
+          if (isMobile) store.setDrawerOpen(false);
+        }}
+      />
 
       {/* 3. Scrollable Session Tree */}
       <nav className="remote-session-tree ah-sb-tree" aria-label={isEn ? 'Conversations' : '对话列表'}>

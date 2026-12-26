@@ -308,7 +308,31 @@ export async function writeRunnerDesktopClipboard(
     text,
   }, signal);
   if (!res.ok) return { ...res, data: undefined };
-  return { ok: true, status: res.status, data: { written: Boolean(res.data?.written ?? true) } };
+  if (res.data?.written !== true) {
+    return { ok: false, status: res.status, error: '工作站未确认剪贴板写入' };
+  }
+  return { ok: true, status: res.status, data: { written: true } };
+}
+
+export async function syncRunnerDesktopClipboard(
+  runnerId: string,
+  isEn: boolean,
+  signal?: AbortSignal,
+  isCurrent: () => boolean = () => !signal?.aborted,
+): Promise<string | null> {
+  let text: string;
+  try {
+    text = await navigator.clipboard.readText();
+  } catch {
+    if (!isCurrent() || signal?.aborted) return null;
+    return isEn ? 'Clipboard permission denied' : '浏览器未授予剪贴板读取权限';
+  }
+  if (!isCurrent() || signal?.aborted) return null;
+  if (!text) return isEn ? 'Local clipboard is empty' : '当前剪贴板为空';
+  const res = await writeRunnerDesktopClipboard(runnerId, text, signal);
+  if (!isCurrent() || signal?.aborted || res.error === 'aborted') return null;
+  if (res.ok) return isEn ? 'Clipboard sent to remote PC' : '已同步剪贴板至远端电脑';
+  return res.error || (isEn ? 'Failed to send clipboard' : '同步剪贴板失败');
 }
 
 const optNonNeg = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
@@ -337,6 +361,19 @@ export function sanitizeDeviceSystemSnapshot(
     candidate.source === 'osmat-win-driver' || candidate.source === 'osmat-node' || candidate.source === 'agenthub-runner'
       ? candidate.source
       : defaultSource;
+  const rawPower =
+    candidate.power && typeof candidate.power === 'object' && !Array.isArray(candidate.power)
+      ? (candidate.power as Partial<DeviceSystemSnapshot['power']>)
+      : null;
+  const powerSource: DeviceSystemSnapshot['power']['source'] =
+    rawPower?.source === 'ac' || rawPower?.source === 'battery' || rawPower?.source === 'unknown'
+      ? rawPower.source
+      : 'unknown';
+  const power: DeviceSystemSnapshot['power'] = {
+    source: powerSource,
+    batteryPct: optPct(rawPower?.batteryPct),
+    charging: typeof rawPower?.charging === 'boolean' ? rawPower.charging : null,
+  };
   return {
     ...candidate,
     ok: true,
@@ -347,7 +384,7 @@ export function sanitizeDeviceSystemSnapshot(
     arch: typeof candidate.arch === 'string' ? candidate.arch : '',
     activityState: candidate.activityState === 'active' || candidate.activityState === 'idle' ? candidate.activityState : 'unknown',
     idleSeconds: optNonNeg(candidate.idleSeconds),
-    power: candidate.power ?? { source: 'unknown', batteryPct: null, charging: null },
+    power,
     cpu: {
       model: typeof candidate.cpu.model === 'string' ? candidate.cpu.model : '',
       logicalCores:

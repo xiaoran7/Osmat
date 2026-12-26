@@ -238,7 +238,7 @@ describe('mergeDedupedRemoteSessions', () => {
     expect((merged[0]?.binding as Record<string, unknown>)?.current_turn_id).toBe('turn-live-9');
   });
 
-  it('preserves running controlled binding on cross-ID collision with newer idle live preview and syncs host_generation', () => {
+  it('prefers newer live local binding over stale-generation cloud session without forging host_generation', () => {
     const cloudSessions = [
       {
         runner_id: 'dev_1',
@@ -286,25 +286,25 @@ describe('mergeDedupedRemoteSessions', () => {
       new Map(),
     );
     expect(merged).toHaveLength(1);
-    expect(merged[0]?.hub_session_id).toBe('hub-cloud-running');
-    expect(merged[0]?.gateway_history).toBe(true);
-    expect(merged[0]?.execution_state).toBe('running');
-    expect(merged[0]?.control_connected).toBe(true);
-    expect(merged[0]?.current_turn_id).toBe('turn-active-7');
+    expect(merged[0]?.hub_session_id).toBe('hub-local-preview');
+    expect(merged[0]?.gateway_history).toBe(false);
+    expect(merged[0]?.execution_state).toBe('idle');
+    expect(merged[0]?.control_connected).toBe(false);
+    expect(merged[0]?.current_turn_id).toBeNull();
     expect(merged[0]?.online).toBe(true);
     expect(merged[0]?.host_generation).toBe('gen-2');
     expect(merged[0]?.workspace_path).toBe('ws-proj-0123456789abcdef');
     expect(merged[0]?.last_activity_at_ms).toBe(1_700_000_090_000);
     const binding = merged[0]?.binding as Record<string, unknown>;
-    expect(binding?.hub_session_id).toBe('hub-cloud-running');
-    expect(binding?.execution_state).toBe('running');
-    expect(binding?.control_connected).toBe(true);
-    expect(binding?.current_turn_id).toBe('turn-active-7');
+    expect(binding?.hub_session_id).toBe('hub-local-preview');
+    expect(binding?.execution_state).toBe('idle');
+    expect(binding?.control_connected).toBe(false);
+    expect(binding?.current_turn_id).toBeNull();
     expect(binding?.host_generation).toBe('gen-2');
     expect(binding?.last_activity_at_ms).toBe(1_700_000_090_000);
   });
 
-  it('prevents hybrid identity when incomingStale is true on a cross-ID collision with equal priority', () => {
+  it('prevents hybrid identity when incomingStale is true on a same-generation cross-ID collision with equal priority', () => {
     const cloudSessions = [
       {
         runner_id: 'dev_1',
@@ -313,7 +313,7 @@ describe('mergeDedupedRemoteSessions', () => {
         provider: 'codex',
         gateway_history: true,
         online: true,
-        host_generation: 'gen-1',
+        host_generation: 'gen-2',
         control_connected: true,
         execution_state: 'running',
         current_turn_id: 'turn-fresh',
@@ -321,7 +321,7 @@ describe('mergeDedupedRemoteSessions', () => {
         binding: {
           hub_session_id: 'hub-cloud-fresh',
           provider_session_id: 'codex_stale_col',
-          host_generation: 'gen-1',
+          host_generation: 'gen-2',
           control_connected: true,
           execution_state: 'running',
           current_turn_id: 'turn-fresh',
@@ -572,7 +572,7 @@ describe('mergeDedupedRemoteSessions', () => {
       execution_state: 'idle',
       control_connected: false,
       current_turn_id: null,
-      host_generation: 'gen-new',
+      host_generation: 'gen-old',
     });
     expect(absent?.binding).toMatchObject({
       hub_session_id: 'hub-absent-running',
@@ -582,7 +582,7 @@ describe('mergeDedupedRemoteSessions', () => {
       execution_state: 'idle',
       control_connected: false,
       current_turn_id: null,
-      host_generation: 'gen-new',
+      host_generation: 'gen-old',
     });
 
     const absentFlat = merged.find(s => s.hub_session_id === 'hub-absent-flat');
@@ -590,7 +590,7 @@ describe('mergeDedupedRemoteSessions', () => {
       execution_state: 'idle',
       control_connected: false,
       current_turn_id: null,
-      host_generation: 'gen-new',
+      host_generation: 'gen-old',
     });
     expect(absentFlat?.binding).toBeUndefined();
 
@@ -718,7 +718,7 @@ describe('mergeDedupedRemoteSessions', () => {
       execution_state: 'idle',
       control_connected: false,
       current_turn_id: null,
-      host_generation: 'gen-new',
+      host_generation: 'gen-old',
     });
   });
 

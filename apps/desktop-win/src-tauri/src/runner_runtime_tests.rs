@@ -2,6 +2,7 @@
 // Unit tests for `runner_runtime` lifecycle guards and loopback probe wrapper.
 
 use super::*;
+use osmat_runner::{save_runner_prefs_to, try_clear_stop_on_auto_start};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 
@@ -123,4 +124,57 @@ fn refuses_runner_start_when_app_shutdown_flag_is_set() {
     assert!(!should_arm_runner_watchdog(false, true, true));
     assert!(!should_arm_runner_watchdog(true, false, true));
     assert!(!should_auto_ensure_runner_online(false, true, None, true));
+}
+
+#[test]
+fn serializes_osmat_runner_status_with_port_conflict_and_extended_fields() {
+    let status = OsmatRunnerStatus {
+        state: "stopped".to_string(),
+        running: false,
+        managed_by_osmat: false,
+        supervised_by: "tauri-host".to_string(),
+        port_occupied_by_other: true,
+        binary_found: true,
+        binary_name: Some("osmat-runner.exe".to_string()),
+        binary_path: Some("C:\\Osmat\\runner\\osmat-runner.exe".to_string()),
+        running_binary_path: Some("C:\\Legacy\\agenthub-runner.exe".to_string()),
+        running_binary_kind: "legacy-agenthub-runner".to_string(),
+        port: 4200,
+        console_url: "http://127.0.0.1:4200".to_string(),
+        device_id: Some("dev-123".to_string()),
+        device_name: Some("Workstation-A".to_string()),
+        bound_gateway: Some("https://hub.example.test".to_string()),
+        remote_connected: Some(false),
+        remote_transport: Some("wss".to_string()),
+        remote_endpoint: Some("wss://hub.example.test/v3/remote/ws".to_string()),
+        config_dir: "C:\\Osmat\\test-home\\.Osmat\\runner".to_string(),
+        config_source: "osmat-home".to_string(),
+        unified_home_active: true,
+        legacy_migration_available: false,
+        legacy_autostart_entries: vec!["AgentHubRunner.lnk".to_string()],
+        auto_start_with_osmat: true,
+        launch_at_login: false,
+        pid: None,
+        last_error: Some("Port 4200 is occupied by another process".to_string()),
+    };
+
+    let json = serde_json::to_value(&status).expect("status must serialize to JSON");
+    assert_eq!(json["portOccupiedByOther"], serde_json::json!(true));
+    assert_eq!(
+        json["runningBinaryKind"],
+        serde_json::json!("legacy-agenthub-runner")
+    );
+    assert_eq!(
+        json["runningBinaryPath"],
+        serde_json::json!("C:\\Legacy\\agenthub-runner.exe")
+    );
+    assert_eq!(
+        json["configDir"],
+        serde_json::json!("C:\\Osmat\\test-home\\.Osmat\\runner")
+    );
+    assert_eq!(json["unifiedHomeActive"], serde_json::json!(true));
+    assert_eq!(
+        json["legacyAutostartEntries"],
+        serde_json::json!(["AgentHubRunner.lnk"])
+    );
 }

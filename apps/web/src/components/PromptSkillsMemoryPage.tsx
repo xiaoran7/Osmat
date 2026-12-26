@@ -16,15 +16,9 @@ import { useI18n } from '../i18n/messages';
 import { loadSkillForEdit, updateProductSession } from '../state/productApiClient';
 import type { OsmatProductStore } from '../types/product';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
-import {
-  IconAlertFence,
-  IconArrowLeft,
-  IconChevronRight,
-  IconCodeLab,
-  IconFileText,
-  IconPlus,
-} from './Icons';
+import { IconAlertFence, IconArrowLeft, IconChevronRight, IconClose, IconCodeLab, IconFileText, IconPlus } from './Icons';
 import { SkillInstallPanel } from './SkillInstallPanel';
+import { InlineConfirmDelete } from './InlineConfirmDelete';
 import { ModernSwitch, ZeroShiftTabs, registerOverlayBackHandler, type TabSpec } from './Primitives';
 
 type HubTabId = 'skills' | 'commands' | 'tools' | 'memory';
@@ -142,7 +136,11 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   const [editAutoLoad, setEditAutoLoad] = useState<boolean>(false);
   const [savingEdit, setSavingEdit] = useState<boolean>(false);
   const [deletingSkill, setDeletingSkill] = useState<boolean>(false);
+  const [confirmDelete, setConfirmDelete] = useState<boolean>(false);
   const [editError, setEditError] = useState<string>('');
+  const [deleteError, setDeleteError] = useState<string>('');
+  const [revokingAllowedTools, setRevokingAllowedTools] = useState<boolean>(false);
+  const revokingAllowedToolsRef = useRef<boolean>(false);
   const isAndroidStandalone = store.connectionMode === 'android-standalone';
   const showMobileOnly = isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
   const hasAdbDevices = (store.hostCapabilities.adbDevicesCount ?? 0) > 0;
@@ -163,6 +161,36 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   useEffect(() => {
     if (activeTab === 'tools') void store.refreshCompiledPrompt(true);
   }, [activeTab, store.refreshCompiledPrompt]);
+
+  const handleRevokeAllowedTools = async (targetTool?: string) => {
+    const sid = store.activeSession?.sessionId;
+    if (!sid || revokingAllowedToolsRef.current) return;
+    const nextAllowed = targetTool
+      ? (store.activeSession?.allowedTools ?? []).filter((item) => item !== targetTool)
+      : [];
+    revokingAllowedToolsRef.current = true;
+    setRevokingAllowedTools(true);
+    try {
+      const updated = await updateProductSession(sid, { allowedTools: nextAllowed }).catch(() => null);
+      if (!updated) {
+        store.pushToast(
+          targetTool
+            ? (isEn ? `Failed to revoke session approval for ${targetTool}. Please retry.` : `撤销 ${targetTool} 免确认失败，请重试`)
+            : (isEn ? 'Failed to clear session pre-approved tools. Please retry.' : '重置本会话工具免确认白名单失败，请重试'),
+        );
+        return;
+      }
+      store.pushToast(
+        targetTool
+          ? (isEn ? `Revoked session approval for ${targetTool}` : `已撤销 ${targetTool} 的本会话免确认`)
+          : (isEn ? 'Cleared session pre-approved tools' : '已重置本会话工具免确认白名单'),
+      );
+      void store.refreshBootstrap();
+    } finally {
+      revokingAllowedToolsRef.current = false;
+      setRevokingAllowedTools(false);
+    }
+  };
 
   const handleCreateSkill = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -228,7 +256,9 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
     setLoadingEdit(false);
     setSavingEdit(false);
     setDeletingSkill(false);
+    setConfirmDelete(false);
     setEditError('');
+    setDeleteError('');
     return () => editRequest.current?.abort();
   }, [activeTab, selectedSkillId, store.connectionMode, store.gatewayBaseUrl]);
 
@@ -245,7 +275,9 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   useEffect(() => {
     if (!creatingMode && !selectedSkill) return;
     return registerOverlayBackHandler(() => {
-      if (editingSkill) {
+      if (confirmDelete) {
+        setConfirmDelete(false);
+      } else if (editingSkill) {
         editRequest.current?.abort();
         setEditingId(null);
         setEditError('');
@@ -256,7 +288,7 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
         setSkillError('');
       }
     });
-  }, [creatingMode, editingSkill, selectedSkill]);
+  }, [confirmDelete, creatingMode, editingSkill, selectedSkill]);
 
   const displayedTools = useMemo(
     () =>
@@ -318,7 +350,9 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
             setSelectedSkillId(null);
             setCreatingMode(false);
             setEditingId(null);
+            setConfirmDelete(false);
             setEditError('');
+            setDeleteError('');
           }}
           minHeight={420}
         >
@@ -404,9 +438,11 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                   editRequest.current?.abort();
                   const request = new AbortController();
                   editRequest.current = request;
+                  setConfirmDelete(false);
                   setLoadingEdit(true);
                   setEditError('');
-                  const target = await loadSkillForEdit(selectedSkill, request.signal);
+                  setDeleteError('');
+                  const target = await loadSkillForEdit(selectedSkill, request.signal, store.selectedWorkspacePath);
                   if (request.signal.aborted) return;
                   setLoadingEdit(false);
                   if (!target) {
@@ -457,7 +493,7 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                         <strong>{selectedSkill.name}</strong>
                         <span className={scopeBadge.className}>{scopeBadge.label}</span>
                       </div>
-                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                         <ModernSwitch
                           checked={selectedSkill.enabled}
                           disabled={selectedSkill.scanStatus === 'blocked' || isProjectSkill}
@@ -470,35 +506,53 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                               type="button"
                               className="btn btn-compact btn-subtle"
                               disabled={loadingEdit || savingEdit || deletingSkill}
-                              onClick={() => (editingSkill ? setEditingId(null) : void startEditCustomSkill())}
+                              onClick={() => {
+                                setConfirmDelete(false);
+                                if (editingSkill) setEditingId(null);
+                                else void startEditCustomSkill();
+                              }}
                             >
                               {loadingEdit ? (isEn ? 'Loading…' : '加载中…') : editingSkill ? (isEn ? 'Cancel' : '取消编辑') : (isEn ? 'Edit' : '编辑')}
                             </button>
-                            <button
-                              type="button"
-                              className="btn btn-compact btn-danger"
-                              disabled={deletingSkill || loadingEdit || savingEdit}
-                              onClick={async () => {
+                            <InlineConfirmDelete
+                              confirming={confirmDelete}
+                              busy={deletingSkill}
+                              disabled={loadingEdit || savingEdit}
+                              isEn={isEn}
+                              onArm={() => {
+                                setDeleteError('');
+                                setConfirmDelete(true);
+                              }}
+                              onCancel={() => setConfirmDelete(false)}
+                              onConfirm={async () => {
                                 if (deletingSkill) return;
                                 setDeletingSkill(true);
+                                setConfirmDelete(false);
+                                setDeleteError('');
                                 try {
                                   const res = await store.deleteSkill(selectedSkill.id);
                                   if (res.ok) {
                                     setEditingId(null);
                                     setSelectedSkillId(null);
                                     void store.refreshCompiledPrompt(true);
+                                  } else {
+                                    setDeleteError(res.error || (isEn ? 'Could not delete skill. Try again.' : '删除技能失败，请重试'));
                                   }
                                 } finally {
                                   setDeletingSkill(false);
                                 }
                               }}
-                            >
-                              {deletingSkill ? (isEn ? 'Deleting…' : '删除中…') : (isEn ? 'Delete' : '删除')}
-                            </button>
+                            />
                           </>
                         ) : null}
                       </div>
                     </div>
+
+                    {deleteError ? (
+                      <div role="alert" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.78125rem', color: 'var(--danger-ink)' }}>
+                        <IconAlertFence size={14} /><span>{deleteError}</span>
+                      </div>
+                    ) : null}
 
                     {editingSkill && !selectedSkill.builtin && !isProjectSkill ? (
                       <form onSubmit={(e) => void submitEditCustomSkill(e)} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -666,24 +720,41 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                   </div>
                 </div>
                 {store.activeSession?.allowedTools && store.activeSession.allowedTools.length > 0 ? (
-                  <div className="stat-tile" style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                    <span className="muted-text" style={{ fontSize: '0.78125rem' }}>
-                      {isEn ? 'Session pre-approved tools: ' : '本会话已免确认工具：'}
-                      <code style={{ color: 'var(--cds-clay-ink)' }}>{store.activeSession.allowedTools.join(', ')}</code>
-                    </span>
+                  <div className="stat-tile session-allowed-tools-bar" data-session-allowed-tools="true">
+                    <div className="session-allowed-tools-content">
+                      <span className="muted-text" style={{ fontSize: '0.78125rem' }}>
+                        {isEn ? 'Session pre-approved tools:' : '本会话已免确认工具：'}
+                      </span>
+                      <div className="session-allowed-tools-chips">
+                        {store.activeSession.allowedTools.map((toolName) => (
+                          <span key={toolName} className="session-allowed-tool-chip" data-allowed-tool={toolName}>
+                            <code>{toolName}</code>
+                            <button
+                              type="button"
+                              className="session-allowed-tool-remove"
+                              disabled={revokingAllowedTools}
+                              aria-label={isEn ? `Revoke ${toolName}` : `撤销 ${toolName} 免确认`}
+                              title={isEn ? `Revoke ${toolName}` : `撤销 ${toolName} 免确认`}
+                              onClick={() => { void handleRevokeAllowedTools(toolName); }}
+                            >
+                              <IconClose size={11} />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
                     <button
                       type="button"
                       className="btn btn-compact btn-subtle"
-                      onClick={() => {
-                        const sid = store.activeSession?.sessionId;
-                        if (!sid) return;
-                        void updateProductSession(sid, { allowedTools: [] }).then(() => {
-                          store.pushToast(isEn ? 'Cleared session pre-approved tools' : '已重置本会话工具免确认白名单');
-                          void store.refreshBootstrap();
-                        });
-                      }}
+                      disabled={revokingAllowedTools}
+                      aria-busy={revokingAllowedTools || undefined}
+                      onClick={() => { void handleRevokeAllowedTools(); }}
                     >
-                      <span>{isEn ? 'Revoke All' : '重置免确认'}</span>
+                      <span>
+                        {revokingAllowedTools
+                          ? (isEn ? 'Revoking...' : '重置中...')
+                          : (isEn ? 'Revoke All' : '重置免确认')}
+                      </span>
                     </button>
                   </div>
                 ) : null}

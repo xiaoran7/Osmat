@@ -5,7 +5,7 @@
  * - Never resurrects already-resolved approvals on HTTP command error.
  * Author: Tanner
  */
-import { useCallback, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import {
   dispatchRemoteCommand,
   makeClientCmdId,
@@ -14,7 +14,6 @@ import {
   type RemotePendingQuestion,
   type RemoteRunnerInfo,
   type RemoteSessionInfo,
-  type RemoteTranscriptItem,
 } from '../lib/agenthubRemoteClient';
 import { releaseSessionControl, takeOverIdleCodex, type ConfirmedControlSession, type ControlProgress } from '../lib/codexTakeover';
 import { commitConfirmedControl, migrateNativeWriterBusyPrompts, resolveControlPhaseAfterCancel } from '../lib/codexControlView';
@@ -51,87 +50,38 @@ import { resolveWireWorkspaceId } from '../lib/agenthubSessionTree';
 import { findRemoteModel, resolveRemoteAgentModelOptions, resolveRemoteEffort } from '../lib/agenthubWorkspaceFormat';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { rememberSentImages } from './remotePromptImages';
-import type { createIdempotencyGuard } from '../utils/experienceContinuity';
-import type { createTimerBag } from './ephemeralStores';
 import {
   applyBindingUpdatesToSessions, approvalAttemptKey, clearApprovalCommandAttempts, clearQuestionCommandAttempts,
   questionAttemptKey, rememberApprovalCommandAttempt, rememberQuestionCommandAttempt, removeApproval, removeQuestion, remoteUserKey,
   transitionControlFsm,
-  type AgentHubControlPhase,
-  type GlobalRemoteApproval,
-  type GlobalRemoteQuestion,
   type OptimisticRemotePrompt,
 } from './agentHubFsm';
-import { DEFAULT_PERMISSION, remotePermissionSettings, type ComposerPermission } from '../lib/composerPermissions';
+import { DEFAULT_PERMISSION, remotePermissionSettings } from '../lib/composerPermissions';
 import { isLaunchWorkspaceOversized, REMOTE_PAYLOAD_TOO_LARGE_ZH } from '../lib/composerSubmitPreflight';
 import { rememberedFolderLaunch, rememberRemoteSession } from './useRemoteComposerPreferences';
-import { buildSessionDraftScopeKey, type DraftScopeIdentity } from './useSharedDraft';
+import { buildSessionDraftScopeKey } from './useSharedDraft';
 import {
   clearAllQuestionDrafts, deleteQuestionDraft, getOrCreateQuestionCmdId, settleQuestionDispatch,
   type QuestionAnswerOutcome,
 } from './questionDraftStore';
+import type {
+  ActiveRemoteTarget,
+  LaunchWorkspaceOptions,
+  SendRemotePromptOptions,
+  UseAgentHubActionsParams,
+} from './agentHubActionTypes';
 
 export { canApplyTurnStart };
-
-export interface ActiveRemoteTarget {
-  runnerId: string;
-  hubSessionId: string;
-}
+export type {
+  ActiveRemoteTarget,
+  LaunchWorkspaceOptions,
+  SendRemotePromptOptions,
+  UseAgentHubActionsParams,
+};
 
 interface PendingCommand extends ActiveRemoteTarget {
   startId?: string;
   request: ReturnType<typeof dispatchRemoteCommand>;
-}
-
-export interface LaunchWorkspaceOptions {
-  agentType?: string;
-  initialPrompt?: string;
-  onOpen?: (runnerId: string, hubSessionId: string) => void;
-  onPromptDispatched?: () => void;
-  attachments?: SendRemotePromptOptions['attachments'];
-  model?: string;
-  effort?: string;
-  permissionMode?: ComposerPermission;
-}
-
-export interface SendRemotePromptOptions {
-  acquireControl?: boolean;
-  expectedTurnId?: string;
-  permissionMode?: ComposerPermission;
-  model?: string;
-  effort?: string;
-  attachments?: Array<{
-    name: string;
-    media_type: string;
-    encoding: 'base64' | 'utf8';
-    data: string;
-  }>;
-  replaceOptimisticId?: string;
-}
-
-export interface UseAgentHubActionsParams {
-  runners: RemoteRunnerInfo[];
-  sessionsRef: MutableRefObject<RemoteSessionInfo[]>;
-  navigationEpochRef: MutableRefObject<number>;
-  connectionEpochRef?: MutableRefObject<number>;
-  activeTargetRef?: MutableRefObject<ActiveRemoteTarget | null>;
-  activeSession: RemoteSessionInfo | null;
-  activeRunner: RemoteRunnerInfo | null;
-  canonicalItems: readonly RemoteTranscriptItem[];
-  optimisticPrompts: OptimisticRemotePrompt[];
-  setOptimisticPrompts: Dispatch<SetStateAction<OptimisticRemotePrompt[]>>;
-  setSessions: Dispatch<SetStateAction<RemoteSessionInfo[]>>;
-  setActiveTarget: Dispatch<SetStateAction<ActiveRemoteTarget | null>>;
-  setControlPhase: Dispatch<SetStateAction<AgentHubControlPhase>>;
-  setGlobalApprovals: Dispatch<SetStateAction<Record<string, GlobalRemoteApproval>>>;
-  setGlobalQuestions: Dispatch<SetStateAction<Record<string, GlobalRemoteQuestion>>>;
-  refreshSnapshot: (opts?: { silent?: boolean; forceHello?: boolean }) => Promise<void>;
-  refreshActiveHistory: (forceFull?: boolean, opts?: { background?: boolean }) => Promise<void>;
-  idempotencyRef: MutableRefObject<ReturnType<typeof createIdempotencyGuard>>;
-  timersRef: MutableRefObject<Pick<ReturnType<typeof createTimerBag>, 'schedule' | 'clearAll'>>;
-  onToastRef: MutableRefObject<(message: string) => void>;
-  migrateAttachments?: (fromTarget: ActiveRemoteTarget, toTarget: ActiveRemoteTarget) => void;
-  draftScope?: DraftScopeIdentity;
 }
 
 export function useAgentHubActions(params: UseAgentHubActionsParams) {
@@ -139,7 +89,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     runners, sessionsRef, navigationEpochRef, connectionEpochRef, activeTargetRef, activeSession, activeRunner,
     canonicalItems, optimisticPrompts, setOptimisticPrompts, setSessions, setActiveTarget, setControlPhase,
     setGlobalApprovals, setGlobalQuestions, refreshSnapshot, refreshActiveHistory, idempotencyRef, timersRef,
-    onToastRef, migrateAttachments, draftScope,
+    onToastRef, migrateAttachments, draftScope, fallbackOsmatModels,
   } = params;
 
   const [launchingKey, setLaunchingKey] = useState<string | null>(null);
@@ -192,7 +142,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       runner: RemoteRunnerInfo,
       workspacePath: string,
       label: string,
-      opts: LaunchWorkspaceOptions | undefined = rememberedFolderLaunch(runner, workspacePath),
+      opts: LaunchWorkspaceOptions | undefined = rememberedFolderLaunch(runner, workspacePath, fallbackOsmatModels),
     ) => {
       if (!runner.hostGeneration) {
         onToastRef.current('该 Runner 尚未就绪（缺少 host_generation）');
@@ -207,7 +157,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const cleanPrompt = opts?.initialPrompt?.trim() ?? '';
       const attachments = opts?.attachments?.length ? opts.attachments : undefined;
       const cleanModel = opts?.model?.trim() ?? '';
-      const cleanEffort = resolveRemoteEffort(runner, opts?.agentType, cleanModel, opts?.effort);
+      const cleanEffort = resolveRemoteEffort(runner, opts?.agentType, cleanModel, opts?.effort, fallbackOsmatModels);
       const cleanPerm = opts?.permissionMode ?? DEFAULT_PERMISSION;
       const permissions = remotePermissionSettings(cleanPerm);
       const supportsAtomicInitialPrompt = runner.connectInitialPrompt !== false;
@@ -239,7 +189,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         const open = () => {
           if (navEpoch !== navigationEpochRef.current) return;
           const custom = Boolean(cleanModel && explicitAgent &&
-            !findRemoteModel(resolveRemoteAgentModelOptions(runner, explicitAgent), cleanModel));
+            !findRemoteModel(resolveRemoteAgentModelOptions(runner, explicitAgent, { fallbackOsmatModels }), cleanModel));
           rememberRemoteSession(runner.id, newHubId, { model: cleanModel, custom, effort: cleanEffort, permissionMode: cleanPerm });
           if (opts?.onOpen) opts.onOpen(runner.id, newHubId);
           else setActiveTarget({ runnerId: runner.id, hubSessionId: newHubId });
@@ -299,11 +249,11 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       } finally {
         if (connEpoch === activeConnectionEpochRef.current) {
           idempotencyRef.current.release(guardKey, succeeded);
-          setLaunchingKey(null);
+          setLaunchingKey((prev) => (prev === runner.id ? null : prev));
         }
       }
     },
-    [activeConnectionEpochRef, dispatch, idempotencyRef, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, setActiveTarget, setOptimisticPrompts, timersRef],
+    [activeConnectionEpochRef, dispatch, fallbackOsmatModels, idempotencyRef, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, setActiveTarget, setOptimisticPrompts, timersRef],
   );
 
   const resumeCandidate = useCallback(
@@ -527,7 +477,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         const selected = activeSession?.runnerId === runnerId && activeSession.hubSessionId === hubSessionId;
         const epoch = navigationEpochRef.current;
         const startedAt = Date.now();
-        const effort = opts.expectedTurnId ? undefined : resolveRemoteEffort(runner, target.agent, opts.model || target.model, opts.effort);
+        const effort = opts.expectedTurnId ? undefined : resolveRemoteEffort(runner, target.agent, opts.model || target.model, opts.effort, fallbackOsmatModels);
         const command = buildSendPromptCommand({
           text,
           acquireControl,
@@ -591,7 +541,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         if (connEpoch === activeConnectionEpochRef.current) sendingPromptSessionsRef.current.delete(sessionLockKey);
       }
     },
-    [activeConnectionEpochRef, canonicalItems, runners, activeSession, dispatch, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, sessionsRef, setControlPhase, setOptimisticPrompts, setSessions, timersRef],
+    [activeConnectionEpochRef, canonicalItems, fallbackOsmatModels, runners, activeSession, dispatch, navigationEpochRef, onToastRef, refreshActiveHistory, refreshSnapshot, sessionsRef, setControlPhase, setOptimisticPrompts, setSessions, timersRef],
   );
 
   const dismissOptimisticPrompt = useCallback(

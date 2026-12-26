@@ -11,9 +11,12 @@
 import { buildUnifiedDiffPatch } from '@osmat/harness/unified-diff';
 import {
   consumeHunkBudget,
+  hasValidUnifiedDiff,
   isGitExtendedHeader,
   isOutsideHunkFileHeader,
+  normalizeCodexPatchHunks,
   parseHunkHeader,
+  stripLeadingUnifiedFileHeaders,
   type HunkBudget,
 } from './unifiedDiffHunkHelpers';
 
@@ -115,7 +118,10 @@ function pickNonEmptyString(obj: Record<string, unknown>, keys: readonly string[
   return undefined;
 }
 
-export function annotateUnifiedLines(rawLines: readonly string[]): {
+export function annotateUnifiedLines(
+  rawLines: readonly string[],
+  hunkBudgets?: ReadonlyMap<number, HunkBudget>,
+): {
   lines: ParsedDiffLine[];
   added: number;
   removed: number;
@@ -145,8 +151,11 @@ export function annotateUnifiedLines(rawLines: readonly string[]): {
         budget.oldRemaining = h.oldCount;
         budget.newRemaining = h.newCount;
       } else {
-        budget.oldRemaining = 0;
-        budget.newRemaining = 0;
+        oldNum = undefined;
+        newNum = undefined;
+        const unnumberedBudget = hunkBudgets?.get(i);
+        budget.oldRemaining = unnumberedBudget?.oldRemaining ?? 0;
+        budget.newRemaining = unnumberedBudget?.newRemaining ?? 0;
       }
       lines.push({ kind: 'hunk', text: line });
       continue;
@@ -210,8 +219,7 @@ function buildParsedFromUnified(rawPatch: string, fallbackTitle = ''): ParsedDif
   const trimmed = rawPatch.trim();
   if (!trimmed) return null;
   const rawLines = trimmed.split(/\r?\n/);
-  const hasHunk = rawLines.some((l) => l.startsWith('@@') || l.startsWith('--- ') || l.startsWith('+++ '));
-  if (!hasHunk) return null;
+  if (!hasValidUnifiedDiff(rawLines)) return null;
 
   let oldPath = '';
   let newPath = '';
@@ -250,8 +258,7 @@ export function parseAllUnifiedDiffs(raw: string | undefined, fallbackTitle = ''
   const text = (raw ?? '').trim();
   if (!text) return [];
   const rawLines = text.split(/\r?\n/);
-  const hasHunk = rawLines.some((l) => l.startsWith('@@') || l.startsWith('--- ') || l.startsWith('+++ '));
-  if (!hasHunk) return [];
+  if (!hasValidUnifiedDiff(rawLines)) return [];
 
   const sections: string[][] = [];
   let current: string[] = [];
@@ -317,14 +324,22 @@ export function parseCodexApplyPatch(raw: string | undefined, fallbackTitle = ''
     const filePath = cleanFilePath(curPath, fallbackTitle);
     const headerOld = curStatus === 'added' ? '--- /dev/null' : `--- a/${filePath}`;
     const headerNew = curStatus === 'deleted' ? '+++ /dev/null' : `+++ b/${filePath}`;
-    const body = curLines.some((l) => l.startsWith('@@'))
-      ? curLines
-      : ['@@ -1,1 +1,1 @@', ...curLines];
-    const patch = [headerOld, headerNew, ...body].join('\n');
-    const parsed = buildParsedFromUnified(patch, filePath);
-    if (parsed) {
-      parsed.status = curStatus;
-      out.push(parsed);
+    const { lines: bodyLines, hunkBudgets } = normalizeCodexPatchHunks(curLines, curStatus);
+    const rawPatchLines = [headerOld, headerNew, ...bodyLines];
+    const shiftedBudgets =
+      hunkBudgets.size > 0
+        ? new Map(Array.from(hunkBudgets, ([idx, b]) => [idx + 2, b] as const))
+        : undefined;
+    const { lines, added, removed } = annotateUnifiedLines(rawPatchLines, shiftedBudgets);
+    if (lines.length > 0) {
+      out.push({
+        added,
+        removed,
+        filePath,
+        status: curStatus,
+        patch: rawPatchLines.join('\n'),
+        lines,
+      });
     }
     curPath = '';
     curLines = [];
@@ -358,11 +373,7 @@ export function parseCodexApplyPatch(raw: string | undefined, fallbackTitle = ''
       continue;
     }
     if (curPath) {
-      if (line.startsWith('@@')) {
-        curLines.push(line === '@@' ? '@@ -1,1 +1,1 @@' : line);
-      } else {
-        curLines.push(line);
-      }
+      curLines.push(line);
     }
   }
   flush();
@@ -385,7 +396,7 @@ export function parseSearchReplaceBlocks(raw: string | undefined, fallbackTitle 
     const built = buildUnifiedDiffPatch(filePath, match[1] ?? '', match[2] ?? '', true, { maxPatchLines: 220 });
     totalAdd += built.additions;
     totalDel += built.deletions;
-    const bodyLines = built.patch.split('\n').filter((l) => !l.startsWith('--- ') && !l.startsWith('+++ '));
+    const bodyLines = stripLeadingUnifiedFileHeaders(built.patch.split('\n'));
     hunks.push(...bodyLines);
     match = blockRe.exec(text);
   }
@@ -413,9 +424,7 @@ function synthesizeReplacementDiff(
     });
     totalAdded += built.additions;
     totalRemoved += built.deletions;
-    const body = built.patch
-      .split('\n')
-      .filter((l) => !l.startsWith('--- ') && !l.startsWith('+++ '));
+    const body = stripLeadingUnifiedFileHeaders(built.patch.split('\n'));
     hunkLines.push(...body);
   }
   if (hunkLines.length === 0) return null;

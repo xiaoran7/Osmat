@@ -164,6 +164,10 @@ export async function handleProductSkillsRoute(
       sendJson(res, ctx.status, { ok: false, error: ctx.error, message: ctx.message });
       return true;
     }
+    if (body.content !== undefined && (typeof body.content !== 'string' || !body.content.trim())) {
+      sendJson(res, 400, { ok: false, error: 'invalid_skill', message: 'Skill content must be non-empty.' });
+      return true;
+    }
     const onlyToggle =
       typeof body.enabled === 'boolean' &&
       body.name === undefined && body.summary === undefined && body.content === undefined &&

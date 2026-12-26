@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import type { RemotePendingQuestion, RemoteQuestionOption, RemoteSessionInfo } from '../lib/agenthubRemoteFold';
+import { questionAttemptKey } from '../state/agentHubFsm';
 import {
   EMPTY_QUESTION_DRAFT,
   type QuestionAnswerOutcome,
@@ -174,8 +175,17 @@ export function AgentHubQuestionCard({
     }
   }
 
+  const attemptKey = session ? questionAttemptKey(session.runnerId, question) : question.questionId;
   return (
-    <form className="ah-question-card" aria-labelledby={id} aria-busy={effectiveBusy} onSubmit={submit}>
+    <form
+      className="ah-question-card"
+      tabIndex={-1}
+      data-osmat-intervention="question"
+      data-intervention-key={attemptKey}
+      aria-labelledby={id}
+      aria-busy={effectiveBusy}
+      onSubmit={submit}
+    >
       <div className="ah-question-body">
         {header && header !== prompt && <div className="ah-question-title">{header}</div>}
         <p className="ah-question-prompt" id={id}>{prompt}</p>

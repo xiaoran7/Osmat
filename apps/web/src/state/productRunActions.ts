@@ -4,6 +4,7 @@
  */
 import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { supportedReasoningEffort, truncateSessionTreeEntries } from '@osmat/protocol';
+import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import { firstPromptTitle } from '../lib/codexTranscript';
 import { formatQuotedPrompt, shouldClearSubmittedDraft } from '../lib/composerSubmitPreflight';
 import { expandSlashCommandPrompt } from '@osmat/harness';
@@ -179,6 +180,9 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     [activeSessionIdRef, deletedSessionIdsRef, manualAbortedRef, onOpenModelSettings, promptCompileSeqRef, pushToast, runEpochRef, sessionsRef, setCheckpoints, setCompiledPrompt, setLastRunAborted, setPendingApprovals, setSessions, setStreamingRun, streamingRunRef],
   );
 
+  // Active-run queries overlap; a snapshot older than the last applied one, or than a local decision, is stale.
+  const approvalSnapshotRef = useRef({ issued: 0, settled: new Map<string, number>() });
+
   const promoting = useRef<Promise<boolean> | null>(null);
   const dequeueAndSendNext = useCallback(async (sid: string, paused: boolean, myEpoch: number) => {
     if (promoting.current) await promoting.current;
@@ -210,7 +214,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
 
     if (initialSid && deletedSessionIdsRef.current.has(initialSid)) return false;
     if (streamingRunRef.current && !initialSid) {
-      pushToast('另一条对话正在回复中，请先停止或等待完成后再发起新对话');
+      pushToast(getActiveStoreMessages().toastAnotherRunActive);
       return false;
     }
     const acceptSubmittedInputs = () => {
@@ -224,7 +228,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     if (streamingRunRef.current) {
       acceptSubmittedInputs();
       enqueuePrompt(fullPrompt, initialSid, useImages);
-      pushToast('当前正在回复，已排入下一条自动发送');
+      pushToast(getActiveStoreMessages().toastReplyQueuedNext);
       return true;
     }
 
@@ -249,6 +253,10 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
           modelId: selectedModelId, effort: effortLevel, harnessMode, executionPlane,
         });
         if (runEpochRef.current !== entryEpoch) return false;
+        if (!created) {
+          pushToast('新建对话失败，请检查服务连接');
+          return false;
+        }
         sid = created.sessionId;
         deletedSessionIdsRef.current.delete(sid);
         setSessions((prev) => sortSessionsList([created, ...prev.filter((s) => s.sessionId !== sid)]));
@@ -259,7 +267,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       if (!targetSessionId) setActivePageState('chat');
       if (streamingRunRef.current) {
         enqueuePrompt(fullPrompt, sid, useImages.length > 0 ? useImages : undefined);
-        pushToast('当前正在回复，已排入下一条自动发送');
+        pushToast(getActiveStoreMessages().toastReplyQueuedNext);
         return true;
       }
 
@@ -339,7 +347,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       setStreamingRun(initRun);
     } catch (err) {
       if (runEpochRef.current !== entryEpoch) return false;
-      pushToast(err instanceof Error && err.message ? `新建对话失败：${err.message}` : '新建对话失败，请稍后重试');
+      pushToast(getActiveStoreMessages().toastCreateSessionFailed(err instanceof Error && err.message ? err.message : undefined));
       return false;
     } finally {
       startingRunRef.current = false;
@@ -402,7 +410,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         sessionId: sid, runIds: [effectiveRunId, runId],
         myEpoch, runEpochRef, manualAbortedRef, deletedSessionIdsRef, signal: abortCtrl.signal,
         sawTerminal, streamError, processor, streamingRunRef, runAbortRef, setStreamingRun,
-        setLastRunAborted, upsertApproval, clearRunApproval, pushToast,
+        setLastRunAborted, approvalSnapshotRef, upsertApproval, clearRunApproval, pushToast,
       });
       const { liveEntries, accTodos, mutatedStateTools, sawRunError } = processor.getState();
       try {
@@ -458,9 +466,6 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     streamingRunRef, runAbortRef, manualAbortedRef, startingRunRef, runEpochRef,
     activeRunSettledRef, deletedSessionIdsRef,
   ]);
-
-  // Active-run queries overlap; a snapshot older than the last applied one, or than a local decision, is stale.
-  const approvalSnapshotRef = useRef({ issued: 0, settled: new Map<string, number>() });
 
   const reattachActiveSessionRun = useCallback(async (sessionId: string): Promise<boolean> => {
     const cleanId = sessionId.trim();
@@ -563,7 +568,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         connectionMode, baseUrl: base, sessionId: cleanId, runIds: [live.runId],
         myEpoch, runEpochRef, manualAbortedRef, deletedSessionIdsRef, signal: abortCtrl.signal,
         sawTerminal, processor, streamingRunRef, runAbortRef, setStreamingRun,
-        upsertApproval, clearRunApproval, pushToast,
+        approvalSnapshotRef, upsertApproval, clearRunApproval, pushToast,
       });
       try {
         if (myEpoch === runEpochRef.current && !keepActiveState && !deletedSessionIdsRef.current.has(cleanId)) {
@@ -623,7 +628,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         enqueuePrompt(clean, cur.sessionId, images);
         opts?.onAccepted?.();
       }
-      pushToast('未能立即发送，消息已保留在队列中');
+      pushToast(getActiveStoreMessages().toastSteerKeptInQueue);
       return !queuedId;
     })();
     promoting.current = work;
@@ -645,7 +650,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     if (cur) {
       const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
       const confirmed = await abortActiveProductRun(base, connectionMode, cur.runId);
-      pushToast(confirmed ? '已停止当前生成' : '未能确认任务已停止，请刷新会话核对');
+      const m = getActiveStoreMessages();
+      pushToast(confirmed ? m.toastGenerationStopped : m.toastGenerationStopUnconfirmed);
     }
     await settling;
   }, [activeRunSettledRef, clearRunApproval, connectionMode, manualAbortedRef, pushToast, runAbortRef, setLastRunAborted, setPendingApprovals, streamingRunRef]);
@@ -676,7 +682,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     const sid = activeSessionIdRef.current;
     if (!sid) return false;
     if (streamingRunRef.current || startingRunRef.current) {
-      pushToast('当前已有对话正在运行，请稍候或先中止');
+      pushToast(getActiveStoreMessages().toastRunAlreadyActive);
       return false;
     }
     const sess = sessionsRef.current.find((s) => s.sessionId === sid);
@@ -703,7 +709,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     const sid = activeSessionIdRef.current;
     if (!clean || !sid) return false;
     if (streamingRunRef.current || startingRunRef.current) {
-      pushToast('当前已有对话正在运行，请稍候或先中止');
+      pushToast(getActiveStoreMessages().toastRunAlreadyActive);
       return false;
     }
     const sess = sessionsRef.current.find((s) => s.sessionId === sid);
@@ -722,7 +728,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     const sid = activeSessionIdRef.current;
     if (!sid) return false;
     if (streamingRunRef.current || startingRunRef.current) {
-      pushToast('当前已有对话正在运行，请稍候或先中止');
+      pushToast(getActiveStoreMessages().toastRunAlreadyActive);
       return false;
     }
     const sess = sessionsRef.current.find((s) => s.sessionId === sid);

@@ -3,6 +3,7 @@ package dev.tanner.osmat
 import com.sun.net.httpserver.HttpServer
 import dev.tanner.osmat.dovet.DovetGatewayClient
 import dev.tanner.osmat.dovet.DovetGuards
+import dev.tanner.osmat.dovet.DovetSendDeduplicator
 import dev.tanner.osmat.keepalive.OnDeviceAgentRunner
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.Json
@@ -500,5 +501,289 @@ class DovetGatewayClientTest {
         client.saveConfig(serverUrl = "https://relay-c.example.com")
         assertEquals("https://relay-c.example.com", client.getConfig().effectiveServerUrl())
         assertEquals("", client.getConfig().authCode)
+    }
+
+    @Test
+    fun `downloadFileBytes rejects over-32MiB declared and chunked responses with 413 and surfaces mid-stream IO and openHttpSink failures`() {
+        val declaredCache = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        val chunkedCache = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        val sinkErrCache = "cccccccccccccccccccccccccccccccc"
+        val okCache = "dddddddddddddddddddddddddddddddd"
+        val relay = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            relay.createContext("/file/$declaredCache") { ex ->
+                ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                ex.sendResponseHeaders(200, 33L * 1024L * 1024L)
+                runCatching {
+                    val buf = ByteArray(64 * 1024)
+                    ex.responseBody.use { out ->
+                        repeat(16) { out.write(buf) }
+                    }
+                }
+            }
+            relay.createContext("/file/$chunkedCache") { ex ->
+                ex.responseHeaders.add("Content-Type", "application/octet-stream")
+                // responseLength == 0 enables chunked transfer encoding (Content-Length == -1 on client)
+                ex.sendResponseHeaders(200, 0)
+                runCatching {
+                    val buf = ByteArray(64 * 1024) { 0x2A }
+                    ex.responseBody.use { out ->
+                        // Stream 33 MiB in 64 KiB chunks until client disconnects at >32 MiB
+                        repeat(528) {
+                            out.write(buf)
+                        }
+                    }
+                }
+            }
+            relay.createContext("/file/$sinkErrCache") { ex ->
+                val body = "hello-sink".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "text/plain")
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            relay.createContext("/file/$okCache") { ex ->
+                val body = "small-ok-payload".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "text/plain")
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            relay.start()
+
+            val baseUrl = "http://127.0.0.1:${relay.address.port}"
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey())
+            val client = DovetGatewayClient(store, json)
+            client.saveConfig(enabled = true, serverUrl = baseUrl, defaultRoom = "osmat")
+
+            // 1. Small valid download still succeeds with 200
+            val okDl = client.downloadFileBytes(okCache, "small.txt")
+            assertTrue(okDl.ok)
+            assertEquals(200, okDl.status)
+            assertEquals("small-ok-payload", String(okDl.bytes, StandardCharsets.UTF_8))
+
+            // 2. Declared Content-Length > 32 MiB returns HTTP 413 DOVET_FILE_TOO_LARGE
+            val declaredTooLarge = client.downloadFileBytes(declaredCache, "huge-declared.bin")
+            assertFalse(declaredTooLarge.ok)
+            assertEquals(413, declaredTooLarge.status)
+            assertTrue(declaredTooLarge.errorJson.orEmpty().contains("DOVET_FILE_TOO_LARGE"))
+
+            // 3. Chunked (len == -1) response > 32 MiB returns HTTP 413 DOVET_FILE_TOO_LARGE
+            val chunkedTooLarge = client.downloadFileBytes(chunkedCache, "huge-chunked.bin")
+            assertFalse(chunkedTooLarge.ok)
+            assertEquals(413, chunkedTooLarge.status)
+            assertTrue(chunkedTooLarge.errorJson.orEmpty().contains("DOVET_FILE_TOO_LARGE"))
+
+            // 4. streamProxyFile does NOT mask openHttpSink exceptions as null (HTTP 200)
+            val sinkErr = client.streamProxyFile(sinkErrCache, "sink-fail.txt") { _, _, _ ->
+                throw IllegalStateException("sink open boom")
+            }
+            assertNotNull("Expected streamProxyFile to return error when openHttpSink throws", sinkErr)
+            assertFalse(sinkErr!!.ok)
+            assertEquals(502, sinkErr.status)
+        } finally {
+            relay.stop(0)
+        }
+
+        // 5. Mid-stream IO failure (truncated chunked stream) returns HTTP 502 instead of 200
+        val truncatedCache = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        val rawServer = java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            runCatching {
+                rawServer.accept().use { sock ->
+                    val input = sock.getInputStream().bufferedReader()
+                    while (true) {
+                        val line = input.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val out = sock.getOutputStream()
+                    val partial = "HTTP/1.1 200 OK\r\n" +
+                        "Content-Type: application/octet-stream\r\n" +
+                        "Transfer-Encoding: chunked\r\n" +
+                        "Connection: close\r\n\r\n" +
+                        "4\r\nPART\r\n"
+                    out.write(partial.toByteArray(StandardCharsets.US_ASCII))
+                    out.flush()
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+        try {
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey())
+            val client = DovetGatewayClient(store, json)
+            client.saveConfig(enabled = true, serverUrl = "http://127.0.0.1:${rawServer.localPort}", defaultRoom = "osmat")
+
+            val midFail = client.downloadFileBytes(truncatedCache, "truncated.bin")
+            assertFalse("Expected truncated stream to fail", midFail.ok)
+            assertEquals(502, midFail.status)
+        } finally {
+            runCatching { rawServer.close() }
+            serverThread.join(2000)
+        }
+    }
+
+    @Test
+    fun `fails closed with DOVET_RECONCILE_FAILED when messages endpoint returns 503 after dropped receipt and recovers with single copy`() {
+        val wsDir = Files.createTempDirectory("osmat-dovet-failclosed-android-").toFile()
+        File(wsDir, "note.txt").writeText("synthetic-payload", StandardCharsets.UTF_8)
+
+        val storedMessages = mutableListOf<String>()
+        var nextId = 200
+        var textPosts = 0
+        var uploadFinishes = 0
+        var dropNextText = false
+        var dropNextFinish = false
+        var failMessagesStatus = 0
+        val relay = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            relay.createContext("/text") { ex ->
+                textPosts += 1
+                val metaRaw = ex.requestHeaders.getFirst("X-Dovet-Meta")
+                val metaJson = metaRaw?.let { java.net.URLDecoder.decode(it, "UTF-8") } ?: "{}"
+                val id = nextId++
+                val textBody = String(ex.requestBody.readBytes(), StandardCharsets.UTF_8)
+                storedMessages.add("""{"id":$id,"type":"text","room":"osmat","sender":"osmat","senderName":"Osma","text":"$textBody","time":1700000200,"meta":$metaJson}""")
+                if (dropNextText) {
+                    dropNextText = false
+                    ex.sendResponseHeaders(502, -1)
+                    ex.close()
+                    return@createContext
+                }
+                val body = """{"code":200,"result":{"id":$id,"room":"osmat","url":"http://127.0.0.1/text/$id"}}""".toByteArray(StandardCharsets.UTF_8)
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            relay.createContext("/upload/chunk") { ex ->
+                if (ex.requestURI.path == "/upload/chunk") {
+                    val body = """{"code":200,"result":{"uuid":"abcdef0123456789abcdef0123456789"}}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                } else {
+                    ex.requestBody.readBytes()
+                    val body = """{"code":200}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+            }
+            relay.createContext("/upload/finish/") { ex ->
+                uploadFinishes += 1
+                val metaRaw = ex.requestHeaders.getFirst("X-Dovet-Meta")
+                val metaJson = metaRaw?.let { java.net.URLDecoder.decode(it, "UTF-8") } ?: "{}"
+                val id = nextId++
+                storedMessages.add("""{"id":$id,"type":"file","room":"osmat","sender":"osmat","senderName":"Osma","name":"note.txt","size":17,"cache":"abcdef0123456789abcdef0123456789","time":1700000201,"meta":$metaJson}""")
+                if (dropNextFinish) {
+                    dropNextFinish = false
+                    ex.sendResponseHeaders(502, -1)
+                    ex.close()
+                    return@createContext
+                }
+                val body = """{"code":200,"result":{"id":$id,"room":"osmat","name":"note.txt","size":17,"cache":"abcdef0123456789abcdef0123456789"}}""".toByteArray(StandardCharsets.UTF_8)
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            relay.createContext("/messages") { ex ->
+                if (failMessagesStatus > 0) {
+                    val err = "Service Unavailable".toByteArray(StandardCharsets.UTF_8)
+                    ex.sendResponseHeaders(failMessagesStatus, err.size.toLong())
+                    ex.responseBody.use { it.write(err) }
+                    return@createContext
+                }
+                val body = """{"code":200,"result":{"room":"osmat","items":[${storedMessages.joinToString(",")}]}}""".toByteArray(StandardCharsets.UTF_8)
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            relay.start()
+
+            val baseUrl = "http://127.0.0.1:${relay.address.port}"
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey())
+            val client = DovetGatewayClient(store, json)
+            client.saveConfig(enabled = true, serverUrl = baseUrl, defaultRoom = "osmat")
+
+            // 1. Text send: dropped receipt -> 503 on /messages fails closed -> recovery returns original ID with 1 copy
+            dropNextText = true
+            val t1 = client.deliver(wsDir, text = "once-only", clientMessageId = "android-fc-text")
+            assertFalse(t1.ok)
+            assertEquals(1, textPosts)
+
+            failMessagesStatus = 503
+            val t2 = client.deliver(wsDir, text = "once-only", clientMessageId = "android-fc-text")
+            assertFalse(t2.ok)
+            assertEquals(503, t2.status)
+            assertEquals("DOVET_RECONCILE_FAILED", json.parseToJsonElement(t2.bodyJson).jsonObject["code"]?.jsonPrimitive?.contentOrNull)
+            assertEquals(1, textPosts)
+            assertEquals(1, storedMessages.size)
+
+            failMessagesStatus = 0
+            val t3 = client.deliver(wsDir, text = "once-only", clientMessageId = "android-fc-text")
+            assertTrue(t3.ok)
+            assertEquals(200, json.parseToJsonElement(t3.bodyJson).jsonObject["textMessageId"]?.jsonPrimitive?.intOrNull)
+            assertEquals(1, textPosts)
+            assertEquals(1, storedMessages.size)
+
+            // 2. Combo text + file: dropped finish -> 503 on /messages fails closed preserving textMessageId -> recovery returns original file ID
+            dropNextFinish = true
+            val c1 = client.deliver(wsDir, relPath = "note.txt", text = "combo-fc", clientMessageId = "android-fc-combo")
+            assertFalse(c1.ok)
+            val committedTextId = json.parseToJsonElement(c1.bodyJson).jsonObject["textMessageId"]?.jsonPrimitive?.intOrNull
+            assertNotNull(committedTextId)
+            assertEquals(2, textPosts)
+            assertEquals(1, uploadFinishes)
+
+            failMessagesStatus = 503
+            val c2 = client.deliver(wsDir, relPath = "note.txt", text = "combo-fc", clientMessageId = "android-fc-combo")
+            assertFalse(c2.ok)
+            assertEquals(503, c2.status)
+            val c2Obj = json.parseToJsonElement(c2.bodyJson).jsonObject
+            assertEquals("DOVET_RECONCILE_FAILED", c2Obj["code"]?.jsonPrimitive?.contentOrNull)
+            assertEquals(committedTextId, c2Obj["textMessageId"]?.jsonPrimitive?.intOrNull)
+            assertEquals(1, uploadFinishes)
+
+            failMessagesStatus = 0
+            val c3 = client.deliver(wsDir, relPath = "note.txt", text = "combo-fc", clientMessageId = "android-fc-combo")
+            assertTrue(c3.ok)
+            val c3Obj = json.parseToJsonElement(c3.bodyJson).jsonObject
+            assertEquals(committedTextId, c3Obj["textMessageId"]?.jsonPrimitive?.intOrNull)
+            assertEquals(202, c3Obj["fileMessageId"]?.jsonPrimitive?.intOrNull)
+            assertEquals(1, uploadFinishes)
+
+            // 3. Direct unit checks: malformed items fail closed & reconcile exceptions propagate without running action()
+            val malformed = DovetSendDeduplicator.reconcileFromInbox(
+                json,
+                DovetGatewayClient.CallResult(true, 200, """{"ok":true,"items":"not-an-array"}"""),
+                "text",
+                "missing-id",
+                "osmat",
+                "osmat",
+                "Osma",
+            )
+            assertNotNull(malformed)
+            assertFalse(malformed!!.ok)
+            assertEquals(503, malformed.status)
+            assertEquals("DOVET_RECONCILE_FAILED", json.parseToJsonElement(malformed.bodyJson).jsonObject["code"]?.jsonPrimitive?.contentOrNull)
+
+            val dedup = DovetSendDeduplicator()
+            val key = DovetSendDeduplicator.Key("http://127.0.0.1", "osmat", "text", "throw-key")
+            dedup.execute(key) { DovetGatewayClient.CallResult(false, 502, "{}") }
+            var actionRuns = 0
+            var threw = false
+            try {
+                dedup.execute(key, reconcile = { throw IllegalStateException("inbox boom") }) {
+                    actionRuns += 1
+                    DovetGatewayClient.CallResult(true, 200, "{}")
+                }
+            } catch (_: IllegalStateException) {
+                threw = true
+            }
+            assertTrue(threw)
+            assertEquals(0, actionRuns)
+            val recovered = dedup.execute(key, reconcile = { DovetGatewayClient.CallResult(true, 200, """{"ok":true,"textMessageId":77}""") }) {
+                actionRuns += 1
+                DovetGatewayClient.CallResult(true, 200, "{}")
+            }
+            assertTrue(recovered.ok)
+            assertEquals(0, actionRuns)
+        } finally {
+            relay.stop(0)
+            wsDir.deleteRecursively()
+        }
     }
 }

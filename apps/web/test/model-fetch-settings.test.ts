@@ -14,6 +14,7 @@ import {
   resolveSelectedModelEffort,
 } from '../src/state/composerPreferences';
 import { lastUsageBySession } from '../src/state/ephemeralStores';
+import { resolveDraftProfileModels } from '../src/state/modelProviderProfiles';
 import { fetchProductBootstrap } from '../src/state/productApiClient';
 import { streamProductRun } from '../src/state/productSseClient';
 import {
@@ -214,6 +215,57 @@ describe('Web model-fetch pipeline & toast deduplication (Issue #2)', () => {
     expect(failRes.ok).toBe(false);
     expect(failRes.error).toContain('HTTP 401');
     expect(failRes.error).not.toContain('sk-secret-direct-999');
+  });
+
+  it('probes native Gemini /v1beta/models with x-goog-api-key and preserves token limits and thinking in browser-local mode', async () => {
+    mockWindow({ androidBridge: false });
+    const seenCalls: Array<{ url: string; headers: Record<string, string> }> = [];
+
+    globalThis.fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/v1/product/bootstrap')) {
+        throw new Error('local hub offline');
+      }
+      const hdrs = new Headers(init?.headers);
+      const flat: Record<string, string> = {};
+      hdrs.forEach((v, k) => { flat[k] = v; });
+      seenCalls.push({ url, headers: flat });
+      return new Response(
+        JSON.stringify({
+          models: [
+            {
+              name: 'models/gemini-2.5-pro',
+              displayName: 'Gemini 2.5 Pro',
+              inputTokenLimit: 1_048_576,
+              outputTokenLimit: 65_536,
+              thinking: true,
+              supportedGenerationMethods: ['generateContent'],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const boot = await fetchProductBootstrap();
+    expect(boot.connectionMode).toBe('browser-local');
+
+    const res = await probeEndpointModels({
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'AIza-browser-test',
+    });
+    expect(res.ok).toBe(true);
+    expect(seenCalls[0]?.url).toBe('https://generativelanguage.googleapis.com/v1beta/models');
+    expect(seenCalls[0]?.headers['x-goog-api-key']).toBe('AIza-browser-test');
+    expect(seenCalls[0]?.headers.authorization).toBeUndefined();
+    expect(res.models[0]).toMatchObject({
+      id: 'gemini-2.5-pro',
+      displayName: 'Gemini 2.5 Pro',
+      contextWindow: 1_048_576,
+      maxOutputTokens: 65_536,
+      reasoning: true,
+      preferredWireApi: 'gemini-generate-content',
+    });
   });
 
   it('deduplicates rapid and repeated identical error toasts so duplicate toasts never stack', () => {
@@ -561,5 +613,158 @@ describe('Web model-fetch pipeline & toast deduplication (Issue #2)', () => {
     expect(Object.prototype.hasOwnProperty.call(sentBodies[0], 'effort')).toBe(true);
     expect(sentBodies[0]?.effort).toBe('');
     expect(sentBodies[1]?.effort).toBe('high');
+  });
+
+  it('preserves model/effort on transient UPSTREAM_TIMEOUT bootstrap and isolates non-active/new profile draft models', async () => {
+    mockWindow({ androidBridge: false });
+
+    // 1) fetchProductBootstrap surfaces discoveryErrorCode from magpieDiscovery
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.includes('/v1/product/bootstrap')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            version: '2.11.1',
+            sessions: [],
+            memory: { memoryMd: '', userMd: '', memoryEntries: [], userEntries: [] },
+            skills: [],
+            checkpoints: [],
+            settings: { upstreamBaseUrl: 'https://slow.example.com/v1', defaultModelId: 'openai/gpt-5.4' },
+            hostCapabilities: { platform: 'node', workspaceRoot: '/ws' },
+            models: [],
+            magpieConnected: false,
+            magpieDiscovery: { connected: false, errorCode: 'UPSTREAM_TIMEOUT', fallbackUsed: false },
+            agents: [],
+            workspaces: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const boot = await fetchProductBootstrap();
+    expect(boot.models).toEqual([]);
+    expect(boot.discoveryErrorCode).toBe('UPSTREAM_TIMEOUT');
+
+    // 2) reconcileModelAndEffort & applyBootstrapModelReconciliation preserve effort when preserveOnEmptyCatalog is true
+    expect(
+      reconcileModelAndEffort({
+        models: [],
+        selectedModelId: 'openai/gpt-5.4',
+        effortLevel: 'high',
+        fallbackModelId: 'openai/gpt-5.4',
+        preserveOnEmptyCatalog: true,
+      }),
+    ).toEqual({
+      modelId: 'openai/gpt-5.4',
+      effort: 'high',
+      modelChanged: false,
+      effortChanged: false,
+    });
+
+    rememberLocalModel('osmat', 'openai/gpt-5.4', 'high');
+    const composerRef = { current: { agentId: 'osmat', modelId: 'openai/gpt-5.4', effort: 'high' as const } };
+    let nextModel = 'openai/gpt-5.4';
+    let nextEffort = 'high';
+    applyBootstrapModelReconciliation({
+      models: [],
+      fallbackModelId: 'openai/gpt-5.4',
+      preserveOnEmptyCatalog: true,
+      composerRef,
+      activeSessionId: 'sess_timeout',
+      lastUsageBySession,
+      setSelectedModelIdState: (m) => { nextModel = m; },
+      setEffortLevelState: (e) => { nextEffort = e; },
+    });
+    expect(nextModel).toBe('openai/gpt-5.4');
+    expect(nextEffort).toBe('high');
+    expect(window.localStorage.getItem(composerKey('effort', 'osmat'))).toBe('high');
+
+    // 3) resolveDraftProfileModels isolates new, non-active, origin-changed, and same-origin path-changed drafts from store.models
+    const storeModels = [{ id: 'openai/gpt-5.4' }];
+    const probed = [{ id: 'deepseek/deepseek-r1' }];
+    expect(resolveDraftProfileModels({
+      isNewDraft: true,
+      editingProfileId: '',
+      activeProfileId: 'p1',
+      draftBaseUrl: 'https://api.openai.com/v1',
+      probedModels: null,
+      storeModels,
+    })).toEqual([]);
+    expect(resolveDraftProfileModels({
+      isNewDraft: false,
+      editingProfileId: 'p2',
+      activeProfileId: 'p1',
+      editingProfileBaseUrl: 'https://api.deepseek.com/v1',
+      draftBaseUrl: 'https://api.deepseek.com/v1',
+      probedModels: null,
+      storeModels,
+    })).toEqual([]);
+    expect(resolveDraftProfileModels({
+      isNewDraft: false,
+      editingProfileId: 'p1',
+      activeProfileId: 'p1',
+      editingProfileBaseUrl: 'https://api.openai.com/v1',
+      draftBaseUrl: 'https://api.deepseek.com/v1',
+      probedModels: null,
+      storeModels,
+    })).toEqual([]);
+    // Same origin but different API path must NOT reuse active catalog
+    expect(resolveDraftProfileModels({
+      isNewDraft: false,
+      editingProfileId: 'p1',
+      activeProfileId: 'p1',
+      editingProfileBaseUrl: 'https://example.invalid/catalog-a',
+      draftBaseUrl: 'https://example.invalid/catalog-b',
+      probedModels: null,
+      storeModels,
+    })).toEqual([]);
+    expect(resolveDraftProfileModels({
+      isNewDraft: false,
+      editingProfileId: 'p1',
+      activeProfileId: 'p1',
+      editingProfileBaseUrl: 'https://example.invalid/openai',
+      draftBaseUrl: 'https://example.invalid/openai/v1',
+      probedModels: null,
+      storeModels,
+    })).toEqual([]);
+    expect(resolveDraftProfileModels({
+      isNewDraft: false,
+      editingProfileId: 'p1',
+      activeProfileId: 'p1',
+      editingProfileBaseUrl: '',
+      draftBaseUrl: 'https://example.invalid/catalog-b',
+      probedModels: null,
+      storeModels,
+    })).toEqual([]);
+    // Equivalent normalized base URLs (trailing slash, host casing, default port, /v1 alias) keep storeModels
+    expect(resolveDraftProfileModels({
+      isNewDraft: false,
+      editingProfileId: 'p1',
+      activeProfileId: 'p1',
+      editingProfileBaseUrl: 'https://api.openai.com/v1',
+      draftBaseUrl: 'https://API.OPENAI.COM:443/v1/',
+      probedModels: null,
+      storeModels,
+    })).toEqual(storeModels);
+    expect(resolveDraftProfileModels({
+      isNewDraft: false,
+      editingProfileId: 'p1',
+      activeProfileId: 'p1',
+      editingProfileBaseUrl: 'https://example.invalid/catalog-a',
+      draftBaseUrl: 'https://example.invalid/catalog-a/',
+      probedModels: null,
+      storeModels,
+    })).toEqual(storeModels);
+    expect(resolveDraftProfileModels({
+      isNewDraft: true,
+      editingProfileId: '',
+      activeProfileId: 'p1',
+      draftBaseUrl: 'https://api.deepseek.com/v1',
+      probedModels: probed,
+      storeModels,
+    })).toEqual(probed);
   });
 });

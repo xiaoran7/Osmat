@@ -11,10 +11,16 @@ import {
   fetchActiveProductRuns, syncAndroidSessionOverlay,
   type ActiveRunDescriptor,
 } from './productSseClient';
+import { getActiveStoreMessages, STORE_TOAST_MESSAGES_ZH } from '../i18n/storeToastMessages';
 import { toPendingRuntimeApproval } from './nativeApprovalStore';
 
 export const BACKGROUND_RUN_DISCONNECT_TOAST =
-  '连接已断开，任务仍在后台运行，恢复连接或切回页面后将自动续接';
+  STORE_TOAST_MESSAGES_ZH.toastDisconnectedBackgroundRunning;
+
+export interface ApprovalSnapshotFence {
+  issued: number;
+  settled: Map<string, number>;
+}
 
 export interface ReconcileDetachedRunParams {
   connectionMode: ConnectionRuntimeMode;
@@ -38,6 +44,7 @@ export interface ReconcileDetachedRunParams {
   runAbortRef: MutableRefObject<AbortController | null>;
   setStreamingRun: Dispatch<SetStateAction<ActiveStreamingRun | null>>;
   setLastRunAborted?: Dispatch<SetStateAction<boolean>>;
+  approvalSnapshotRef?: MutableRefObject<ApprovalSnapshotFence>;
   upsertApproval: (approval: PendingRuntimeApproval) => void;
   clearRunApproval: (runIds: string[]) => void;
   pushToast: (message: string) => void;
@@ -56,7 +63,7 @@ export async function reconcileDetachedRunDisconnect(
     connectionMode, baseUrl, resolveBaseUrl, sessionId, runIds, myEpoch, runEpochRef,
     manualAbortedRef, deletedSessionIdsRef, signal, sawTerminal, streamError,
     processor, streamingRunRef, runAbortRef, setStreamingRun, setLastRunAborted,
-    upsertApproval, clearRunApproval, pushToast,
+    approvalSnapshotRef, upsertApproval, clearRunApproval, pushToast,
   } = params;
   const isRemoteMode = connectionMode === 'server-hub' || connectionMode === 'android-standalone';
   const wasDeleted = deletedSessionIdsRef.current.has(sessionId);
@@ -64,7 +71,10 @@ export async function reconcileDetachedRunDisconnect(
 
   let stillActive: ActiveRunDescriptor | undefined;
   let probeFailed = false;
+  let probeSnapshotId = 0;
+  const snapshots = approvalSnapshotRef?.current;
   if (isRemoteMode && myEpoch === runEpochRef.current && !sawTerminal && !wasAborted) {
+    if (snapshots) probeSnapshotId = ++snapshots.issued;
     try {
       const targetBase = baseUrl ?? resolveBaseUrl?.() ?? '';
       const runs = await fetchActiveProductRuns(targetBase, sessionId, true);
@@ -85,8 +95,9 @@ export async function reconcileDetachedRunDisconnect(
   } else {
     if (streamError != null && !abortedAfterProbe && myEpoch === runEpochRef.current) {
       const msg = streamError instanceof Error ? streamError.message : String(streamError);
-      pushToast(`连接中断：${msg}`);
-      processor.appendErrorTextIfEmpty(`连接中断：${msg}`);
+      const interrupted = getActiveStoreMessages().toastConnectionInterrupted(msg);
+      pushToast(interrupted);
+      processor.appendErrorTextIfEmpty(interrupted);
     }
     processor.finalizeTail();
   }
@@ -98,14 +109,15 @@ export async function reconcileDetachedRunDisconnect(
     setStreamingDeltaSnapshot(null);
     setStreamingRun(null);
     if (keepActiveState) {
-      if (stillActive) {
+      if (stillActive && (!snapshots || probeSnapshotId >= (snapshots.settled.get(sessionId) ?? 0))) {
+        snapshots?.settled.set(sessionId, probeSnapshotId);
         if (stillActive.pendingApproval) {
           upsertApproval(toPendingRuntimeApproval(stillActive.runId, sessionId, stillActive.pendingApproval));
         } else {
           clearRunApproval([...runIds, stillActive.runId]);
         }
       }
-      pushToast(BACKGROUND_RUN_DISCONNECT_TOAST);
+      pushToast(getActiveStoreMessages().toastDisconnectedBackgroundRunning);
     } else {
       clearRunApproval(runIds);
     }

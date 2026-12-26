@@ -442,7 +442,17 @@ export class OsmatAcpServer {
       emit(formatRpcResult(reqId, { stopReason: 'cancelled', sessionId: session.sessionId }));
       return out;
     }
-    const { text: rawPromptText, images: promptImages } = extractPromptPayload(params);
+    const { text: rawPromptText, images: promptImages, rawImageCount } = extractPromptPayload(params);
+    if (rawImageCount > (promptImages?.length ?? 0)) {
+      emit(
+        formatRpcError(
+          reqId,
+          -32602,
+          'Invalid params: image attachments must be PNG/JPEG/WebP/GIF within size limits.',
+        ),
+      );
+      return out;
+    }
     if (!rawPromptText && !promptImages?.length) {
       emit(formatRpcError(reqId, -32602, 'Invalid params: non-empty prompt is required.'));
       return out;
@@ -479,6 +489,7 @@ export class OsmatAcpServer {
     const modeOverride =
       typeof params.harnessMode === 'string' ? (params.harnessMode as HarnessMode) : session.harnessMode;
     const profile = analyzeTaskPrompt(promptText, 'desktop');
+    if (promptImages?.length) profile.hasVisualInput = true;
     const decision = routeTaskAndModel(model, profile, this.diyProfile, modeOverride);
     if (isReasoningEffort(requestedEffort) && model.supportedEfforts.includes(requestedEffort)) {
       decision.recommendedEffort = requestedEffort;
@@ -600,7 +611,7 @@ export class OsmatAcpServer {
         sessionId: session.sessionId,
         model,
         decision,
-        availableModels: getBuiltinModelCatalog(this.diyProfile.tierOverrides),
+        availableModels: [model],
         diy: this.diyProfile,
         streamTurn: this.streamTurn,
         tieredTools: true,
