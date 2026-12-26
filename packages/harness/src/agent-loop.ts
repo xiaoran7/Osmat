@@ -604,7 +604,8 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       const call = turnRes.toolCalls[callIdx]!;
 
       const prefetch = {
-        callIdx, toolCalls: turnRes.toolCalls, toolSchemaMap, deferredToolPool, decision, permissionPolicy, sessionAllowedTools,
+        callIdx, toolCalls: turnRes.toolCalls, toolSchemaMap, deferredToolPool, decision, permissionPolicy,
+        autoApprove: options.autoApprove, sessionAllowedTools,
         lastCallName, lastCallSig, lastCallInput, consecutiveRepeats, signal: batchAbort.signal,
       };
       planConcurrentReadonlyPrefetch({

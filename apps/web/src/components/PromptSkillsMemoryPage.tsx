@@ -20,6 +20,7 @@ import {
   IconAlertFence,
   IconArrowLeft,
   IconChevronRight,
+  IconClose,
   IconCodeLab,
   IconFileText,
   IconPlus,
@@ -166,22 +167,29 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
     if (activeTab === 'tools') void store.refreshCompiledPrompt(true);
   }, [activeTab, store.refreshCompiledPrompt]);
 
-  const handleRevokeAllowedTools = async () => {
+  const handleRevokeAllowedTools = async (targetTool?: string) => {
     const sid = store.activeSession?.sessionId;
     if (!sid || revokingAllowedToolsRef.current) return;
+    const nextAllowed = targetTool
+      ? (store.activeSession?.allowedTools ?? []).filter((item) => item !== targetTool)
+      : [];
     revokingAllowedToolsRef.current = true;
     setRevokingAllowedTools(true);
     try {
-      const updated = await updateProductSession(sid, { allowedTools: [] }).catch(() => null);
+      const updated = await updateProductSession(sid, { allowedTools: nextAllowed }).catch(() => null);
       if (!updated) {
         store.pushToast(
-          isEn
-            ? 'Failed to clear session pre-approved tools. Please retry.'
-            : '重置本会话工具免确认白名单失败，请重试',
+          targetTool
+            ? (isEn ? `Failed to revoke session approval for ${targetTool}. Please retry.` : `撤销 ${targetTool} 免确认失败，请重试`)
+            : (isEn ? 'Failed to clear session pre-approved tools. Please retry.' : '重置本会话工具免确认白名单失败，请重试'),
         );
         return;
       }
-      store.pushToast(isEn ? 'Cleared session pre-approved tools' : '已重置本会话工具免确认白名单');
+      store.pushToast(
+        targetTool
+          ? (isEn ? `Revoked session approval for ${targetTool}` : `已撤销 ${targetTool} 的本会话免确认`)
+          : (isEn ? 'Cleared session pre-approved tools' : '已重置本会话工具免确认白名单'),
+      );
       void store.refreshBootstrap();
     } finally {
       revokingAllowedToolsRef.current = false;
@@ -691,11 +699,29 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                   </div>
                 </div>
                 {store.activeSession?.allowedTools && store.activeSession.allowedTools.length > 0 ? (
-                  <div className="stat-tile" style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                    <span className="muted-text" style={{ fontSize: '0.78125rem' }}>
-                      {isEn ? 'Session pre-approved tools: ' : '本会话已免确认工具：'}
-                      <code style={{ color: 'var(--cds-clay-ink)' }}>{store.activeSession.allowedTools.join(', ')}</code>
-                    </span>
+                  <div className="stat-tile session-allowed-tools-bar" data-session-allowed-tools="true">
+                    <div className="session-allowed-tools-content">
+                      <span className="muted-text" style={{ fontSize: '0.78125rem' }}>
+                        {isEn ? 'Session pre-approved tools:' : '本会话已免确认工具：'}
+                      </span>
+                      <div className="session-allowed-tools-chips">
+                        {store.activeSession.allowedTools.map((toolName) => (
+                          <span key={toolName} className="session-allowed-tool-chip" data-allowed-tool={toolName}>
+                            <code>{toolName}</code>
+                            <button
+                              type="button"
+                              className="session-allowed-tool-remove"
+                              disabled={revokingAllowedTools}
+                              aria-label={isEn ? `Revoke ${toolName}` : `撤销 ${toolName} 免确认`}
+                              title={isEn ? `Revoke ${toolName}` : `撤销 ${toolName} 免确认`}
+                              onClick={() => { void handleRevokeAllowedTools(toolName); }}
+                            >
+                              <IconClose size={11} />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
                     <button
                       type="button"
                       className="btn btn-compact btn-subtle"

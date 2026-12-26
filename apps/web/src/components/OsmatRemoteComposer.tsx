@@ -5,7 +5,7 @@ import {
 import { expandSlashCommandPrompt } from '@osmat/harness';
 import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES, supportedReasoningEffort, type ModelStrengthProfile } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
-import { localComposerPermission } from '../lib/composerPermissions';
+import { AUTO_APPROVE_CATEGORIES, countEnabledAutoApprove, localComposerPermission } from '../lib/composerPermissions';
 import {
   clearAcceptedLocalDraft,
   formatQuotedPrompt,
@@ -486,8 +486,11 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
 
   const localPermissionControl = (
     <div ref={permWrapRef} className="composer-tier-wrap">
-      <ComposerPermissionButton mode={localComposerPermission(store.harnessMode).id}
-        isEn={isEn} open={openMenu === 'permission'} onClick={() => setOpenMenu(prev => prev === 'permission' ? null : 'permission')} />
+      <ComposerPermissionButton
+        mode={localComposerPermission(store.harnessMode).id}
+        autoApproveCount={countEnabledAutoApprove(store.settings?.autoApprove)} autoApproveTotal={AUTO_APPROVE_CATEGORIES.length}
+        isEn={isEn} open={openMenu === 'permission'} onClick={() => setOpenMenu(prev => prev === 'permission' ? null : 'permission')}
+      />
       {openMenu === 'permission' ? (
         <ComposerPermissionPopover store={store} isMobile={isMobile} anchorRef={permWrapRef} composerCardRef={formRef} onClose={() => setOpenMenu(null)} />
       ) : null}

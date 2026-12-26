@@ -249,6 +249,7 @@ export async function enforcePreToolApprovalGate(params: {
   const approvalReq = evaluateToolApprovalRequirement({
     call: params.call,
     policy: params.permissionPolicy,
+    autoApprove: params.options.autoApprove,
     sessionAllowedTools: params.sessionAllowedTools,
     extraToolAliases: params.extraToolAliases,
   });
