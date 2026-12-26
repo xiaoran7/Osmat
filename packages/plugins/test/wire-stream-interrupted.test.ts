@@ -277,4 +277,3 @@ describe('Anthropic cache breakpoints and assistant block merging', () => {
     expect(msgs[1]!.content.filter((b) => b.type === 'text').map((b) => b.text)).toEqual(['a1', 'a2', 'a3']);
   });
 });
-

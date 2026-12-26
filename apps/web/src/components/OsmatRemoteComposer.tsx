@@ -43,10 +43,7 @@ import { ComposerContextRing } from './ComposerContextRing';
 import { runningSendIntent } from '../lib/sendIntent';
 import { ComposerModelControl } from './ComposerEffortOptions';
 import { ComposerModelList } from './ComposerModelPopover';
-import {
-  ComposerRemoteLaunchPermissionControl,
-  RemoteModelControl,
-} from './ComposerRemoteControls';
+import { ComposerRemoteLaunchPermissionControl, RemoteModelControl } from './ComposerRemoteControls';
 import { ComposerRemoteAgentPopover, type RemoteLaunchTarget } from './ComposerRemoteTargetPicker';
 import { ComposerInput, ComposerPermissionButton, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
 import { ComposerAddMenuPopover, ComposerPermissionPopover } from './ComposerToolsPopovers';

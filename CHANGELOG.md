@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 整合权限浮层和模型发现变更，合并同模块导入，并保留网关账号切换后的草稿写入保护。
 - 新增输入框权限浮层严格模式（`Strict Mode` / `omo-guarded`）与自动模式五项分类自动审批矩阵（只读文件、工作区编辑、安全命令、联网访问、MCP 工具）：在 `@osmat/protocol` 新增可选 `AutoApproveSettings` 契约（默认五类均为 `true` 以保持默认自动模式既有免弹窗行为），在 `@osmat/harness` 的 `agent-loop-approval.ts` 对齐 `#699` 严格模式默认失败闭合语义与规范别名解析并补充 `classifyToolApprovalCategory` 及 `autoApprove` 分类门控（严格模式与高危/灾难性规则始终不可被 `autoApprove` 绕过，并同步约束只读工具并发预取），在服务端 `ProductSettings`/`.Osmat/config.json` 持久化并透传至 `runAdaptiveAgentLoop`，在前端自动模式展示分类开关与计数徽标、对齐 AgentHub 远端权限映射，并在 `PromptSkillsMemoryPage` 支持逐项撤销本会话免确认工具。
 - 修复本机直连实时快照（`fetchLiveSnapshot` / `fetchLiveSnapshotUncached`）未检测 `hostGeneration` 漂移与失效 Sidecar 状态缓存导致 Runner 重启后短时滞留旧代次、指令 409 及侧栏活跃会话误判空闲的问题（`apps/server/src/local-runner-direct.ts`）：对 `parsed.hostGeneration !== status.hostGeneration` 与 `detectBindingHostGenerationMismatch` 触发 `invalidateRunnerStatusCache()`，存在绑定代次失配时强刷已验证 Runner 状态并保留 `snapGeneration` 自失效并发安全，补充 `apps/server/test/local-runner-direct-events-gen.test.ts` 回归测试。
 - 修复工具列表渐进展开/筛选按钮（`.ah-activity-progressive-btn`）与差异折叠按钮（`.ah-diff-more-row button`）点击后未暂停聊天视口自动跟随的问题（保留差异复制按钮 `.ah-mini-copy-btn` 不暂停跟随），并为 AgentHub 远端与 Osmat 原生双轨中的独立思考过程卡片补齐 `data-message-id="thinking:<id>"` 锚点以防止加载历史与移动端缩放时阅读位置漂移。
