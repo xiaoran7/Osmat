@@ -16,7 +16,7 @@ import { tryLinkNodeModules } from '../src/worktree-git-helpers.js';
 import { WorktreeSlotManager } from '../src/worktree-slot-manager.js';
 
 const tempDirs: string[] = [];
-const closables: Array<{ close: () => void }> = [];
+const closables: Array<{ close: () => void | Promise<void> }> = [];
 const servers: OsmatServerHandle[] = [];
 
 function makeTempDir(prefix: string): string {
@@ -54,7 +54,7 @@ const okStreamTurn: WireStreamFn = async (req) => ({
 
 afterEach(async () => {
   for (const s of servers.splice(0)) await s.shutdown();
-  for (const c of closables.splice(0)) c.close();
+  for (const c of closables.splice(0)) await c.close();
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -247,6 +247,7 @@ describe('ACP session/prompt slot forwarding and fail-fast validation', () => {
     };
 
     const acp = new OsmatAcpServer(undefined, { dataDir, streamTurn: writeStreamTurn });
+    closables.push({ close: () => acp.dispose() });
     const createdMain = await acp.handleRpcLine(JSON.stringify({ id: 1, method: 'session/new', params: { cwd: repo } }));
     const mainSessionId = JSON.parse(createdMain[0]!).result.sessionId as string;
 
