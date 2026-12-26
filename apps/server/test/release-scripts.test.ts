@@ -593,6 +593,56 @@ describe('release-sync.mjs latest.json emission and freshness checks', () => {
     );
     rmSync(staleZipPath, { force: true });
 
+    // Valid 5-asset published manifest (ZIP + standalone desktop/driver EXEs + dual-ABI APKs) passes verification.
+    const desktopExeFile = `Osmat-v2.10.7-${RELEASE_ASSET_SUFFIXES.windowsDesktopApp}`;
+    const driverExeFile = `Osmat-v2.10.7-${RELEASE_ASSET_SUFFIXES.windowsDriver}`;
+    const desktopExePath = join(deliverablesDir, desktopExeFile);
+    const driverExePath = join(deliverablesDir, driverExeFile);
+    const desktopExeHash = sha256Of(desktopExePath);
+    const driverExeHash = sha256Of(driverExePath);
+    const fiveAssetEntries = [
+      { file: arm64File, sha256: arm64Hash },
+      { file: x86File, sha256: x86Hash },
+      { file: desktopExeFile, sha256: desktopExeHash },
+      { file: driverExeFile, sha256: driverExeHash },
+      { file: 'Osmat-v2.10.7-windows-x64.zip', sha256: validZipHash },
+    ];
+    writeFileSync(checksumPath, formatChecksumManifest(fiveAssetEntries), 'utf8');
+    writeFileSync(
+      latestPath,
+      JSON.stringify({
+        version: 'v2.10.7',
+        assets: {
+          windowsDesktop: { file: 'Osmat-v2.10.7-windows-x64.zip', size: validZipSize, sha256: validZipHash },
+          windowsDesktopApp: { file: desktopExeFile, size: readFileSync(desktopExePath).length, sha256: desktopExeHash },
+          windowsDriver: { file: driverExeFile, size: readFileSync(driverExePath).length, sha256: driverExeHash },
+          androidArm64: { file: arm64File, size: readFileSync(arm64Path).length, sha256: arm64Hash },
+          androidX86_64: { file: x86File, size: readFileSync(x86Path).length, sha256: x86Hash },
+        },
+      }),
+      'utf8',
+    );
+    expect(verifyReleaseChecksums({ rootDir, deliverablesDir }).entries).toEqual(fiveAssetEntries);
+
+    // Swapped standalone Windows EXE filenames fail fast even when files and SHA256.txt hashes match on disk.
+    writeFileSync(
+      latestPath,
+      JSON.stringify({
+        version: 'v2.10.7',
+        assets: {
+          windowsDesktop: { file: 'Osmat-v2.10.7-windows-x64.zip', size: validZipSize, sha256: validZipHash },
+          windowsDesktopApp: { file: driverExeFile, size: readFileSync(driverExePath).length, sha256: driverExeHash },
+          windowsDriver: { file: desktopExeFile, size: readFileSync(desktopExePath).length, sha256: desktopExeHash },
+          androidArm64: { file: arm64File, size: readFileSync(arm64Path).length, sha256: arm64Hash },
+          androidX86_64: { file: x86File, size: readFileSync(x86Path).length, sha256: x86Hash },
+        },
+      }),
+      'utf8',
+    );
+    expect(() => verifyReleaseChecksums({ rootDir, deliverablesDir })).toThrow(
+      /Asset filename mismatch in latest\.json for "windowsDesktopApp": expected "Osmat-v2\.10\.7-windows-x64-desktop\.exe", got "Osmat-v2\.10\.7-windows-x64-win-driver\.exe"/,
+    );
+
     // Unknown / typo target key in latest.json fails fast.
     writeFileSync(checksumPath, singleZipManifest, 'utf8');
     writeFileSync(

@@ -520,8 +520,8 @@ export function archiveDeliverables(options = {}) {
   ];
   const copied = [
     ...(isWindowsOnly ? [] : androidFiles.map(([, src, dstName]) => [src, dstName])),
-    [join(winDir, 'target/release/osmat-desktop.exe'), `Osmat-v${version}-windows-x64-desktop.exe`],
-    [join(winDir, 'target/release/osmat-win-driver.exe'), `Osmat-v${version}-windows-x64-win-driver.exe`],
+    [join(winDir, 'target/release/osmat-desktop.exe'), `Osmat-v${version}-${RELEASE_ASSET_SUFFIXES.windowsDesktopApp}`],
+    [join(winDir, 'target/release/osmat-win-driver.exe'), `Osmat-v${version}-${RELEASE_ASSET_SUFFIXES.windowsDriver}`],
   ];
 
   // Validate embedded version freshness and required inputs BEFORE copying or deleting anything.

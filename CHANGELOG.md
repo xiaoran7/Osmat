@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 加固发版清单目标绑定与归档前产物新鲜度校验（`scripts/release-checksums.mjs`、`scripts/bundle-desktop-hub.mjs`、`scripts/release-sync.mjs`）：导出共享 `RELEASE_ASSET_SUFFIXES` 并在 `verifyReleaseChecksums` 中按 `Object.entries(manifest.assets)` 严格校验目标键与 `Osmat-v<version>-<suffix>` 文件名绑定（拒绝交换 Android ABI、陈旧版本文件名及拼写错误目标键，同时保留 `--windows-only` 归档行为）；在 `bundle-desktop-hub.mjs` 首行横幅显式写入锚定版本戳 `formatHubBundleVersionStamp` 并在 `assertHubBundleVersion` 改为精确匹配该横幅以防依赖版本字面量误放行陈旧包；新增 `assertWindowsExecutableVersion` 在 `archiveDeliverables` 拷贝或清理旧产物前校验 `osmat-desktop.exe` 的 PE `VS_VERSIONINFO` UTF-16LE `FileVersion`/`ProductVersion` 元数据与 `osmat-win-driver.exe` 嵌入式版本信息，补充回归测试（`apps/server/test/release-scripts.test.ts`、`apps/web/test/client-release.test.ts`）。
+- 加固发版清单目标绑定与归档前产物新鲜度校验（`scripts/release-checksums.mjs`、`scripts/bundle-desktop-hub.mjs`、`scripts/release-sync.mjs`）：导出共享 `RELEASE_ASSET_SUFFIXES`（覆盖 `windowsDesktop`、`windowsDesktopApp`、`windowsDriver`、`androidArm64` 与 `androidX86_64` 五类产物精确文件名）并在 `verifyReleaseChecksums` 中按 `Object.entries(manifest.assets)` 严格校验目标键与 `Osmat-v<version>-<suffix>` 文件名绑定（同步兼容三件与五件清单及 `--windows-only` 归档，拒绝交换 Android ABI 或独立 EXE、陈旧版本文件名及拼写错误目标键）；在 `bundle-desktop-hub.mjs` 首行横幅显式写入锚定版本戳 `formatHubBundleVersionStamp` 并在 `assertHubBundleVersion` 改为精确匹配该横幅以防依赖版本字面量误放行陈旧包；新增 `assertWindowsExecutableVersion` 在 `archiveDeliverables` 拷贝或清理旧产物前校验 `osmat-desktop.exe` 的 PE `VS_VERSIONINFO` UTF-16LE `FileVersion`/`ProductVersion` 元数据与 `osmat-win-driver.exe` 嵌入式版本信息，补充回归测试（`apps/server/test/release-scripts.test.ts`、`apps/web/test/client-release.test.ts`）。
 
 ## [2.11.2] - 2026-12-26
 

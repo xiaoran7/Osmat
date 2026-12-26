@@ -13,6 +13,8 @@ export const SEMVER_CORE_RE = /^(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.(0|[1-9]\d{0
 export const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 export const RELEASE_ASSET_SUFFIXES = Object.freeze({
   windowsDesktop: 'windows-x64.zip',
+  windowsDesktopApp: 'windows-x64-desktop.exe',
+  windowsDriver: 'windows-x64-win-driver.exe',
   androidArm64: 'android-arm64-release.apk',
   androidX86_64: 'android-x86_64-release.apk',
 });
