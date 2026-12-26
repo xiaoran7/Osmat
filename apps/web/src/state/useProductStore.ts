@@ -49,8 +49,25 @@ import {
 } from './useProductStoreAux';
 import { pollActiveRunsApprovals, useBackgroundApprovalRefresh, useNativeApprovalState } from './nativeApprovalStore';
 import { applyConfirmedSessionPatch, createSessionPatchSequence, isHydratedEntriesStale, shouldReloadActiveSessionAfterBootstrap, type SessionPatchSequence } from './sessionPatchMerge';
+import { isPlatformGatewayBuild } from '../lib/platformGateway';
 
 export { resolveActiveQueuedPrompt };
+
+export function resolveInitialProductBootDefaults(): {
+  connectionMode: ConnectionRuntimeMode;
+  connectionLabel: string;
+  settings: ProductSettingsState;
+} {
+  if (!isPlatformGatewayBuild()) {
+    return { connectionMode: 'browser-local', connectionLabel: '正在连接服务…', settings: DEFAULT_PRODUCT_SETTINGS };
+  }
+  const origin = typeof window !== 'undefined' ? (window.location?.origin ?? '') : '';
+  return {
+    connectionMode: 'platform-gateway',
+    connectionLabel: '云端网关已连接',
+    settings: { ...DEFAULT_PRODUCT_SETTINGS, agentHubBaseUrl: origin, hasAgentHubAuth: true },
+  };
+}
 
 export function useProductStore(options?: {
   onOpenModelSettings?: () => void;
@@ -91,11 +108,16 @@ export function useProductStore(options?: {
     initialBootCacheRef.current = readCachedProductBootstrap();
   }
   const initialBoot = initialBootCacheRef.current;
+  const initialDefaultsRef = useRef<ReturnType<typeof resolveInitialProductBootDefaults> | null>(null);
+  if (!initialBoot && !initialDefaultsRef.current) {
+    initialDefaultsRef.current = resolveInitialProductBootDefaults();
+  }
+  const initialDefaults = initialDefaultsRef.current;
   const [initialComposer] = useState(() => initialBoot && localComposerDefaults(initialBoot));
 
   const [serverVersion, setServerVersion] = useState<string>(initialBoot?.serverVersion ?? '');
-  const [connectionMode, setConnectionMode] = useState<ConnectionRuntimeMode>(initialBoot?.connectionMode ?? 'browser-local');
-  const [connectionLabel, setConnectionLabel] = useState<string>(initialBoot?.connectionLabel ?? '正在连接服务…');
+  const [connectionMode, setConnectionMode] = useState<ConnectionRuntimeMode>(initialBoot?.connectionMode ?? initialDefaults!.connectionMode);
+  const [connectionLabel, setConnectionLabel] = useState<string>(initialBoot?.connectionLabel ?? initialDefaults!.connectionLabel);
   const [gatewayBaseUrl, setGatewayBaseUrl] = useState<string>(getStoredGatewayBaseUrl);
   const [hostCapabilities, setHostCapabilities] = useState<ProductHostCapabilities>(initialBoot?.hostCapabilities ?? DEFAULT_HOST_CAPABILITIES);
   const [osmatHome, setOsmatHome] = useState<OsmatHomeMetadata | null>(initialBoot?.osmatHome ?? null);
@@ -120,7 +142,7 @@ export function useProductStore(options?: {
   const [pendingRestoreSessionId, setPendingRestoreSessionIdState] = useState<string | null>(initialLocalSessionId);
   const [sessionFilter, setSessionFilter] = useState<SessionFilterKind>('all');
   const [sessionSearchQuery, setSessionSearchQuery] = useState<string>('');
-  const [settings, setSettings] = useState<ProductSettingsState>(initialBoot?.settings ?? DEFAULT_PRODUCT_SETTINGS);
+  const [settings, setSettings] = useState<ProductSettingsState>(initialBoot?.settings ?? initialDefaults!.settings);
   const [selectedModelId, setSelectedModelIdState] = useState(initialComposer?.modelId ?? DEFAULT_PRODUCT_SETTINGS.defaultModelId);
   const [strengthProfile, setStrengthProfileState] = useState<ModelStrengthProfile>(initialComposer?.strengthProfile ?? 'auto');
   const [harnessMode, setHarnessModeState] = useState<HarnessMode>(initialComposer?.harnessMode ?? DEFAULT_PRODUCT_SETTINGS.defaultHarnessMode);
@@ -170,7 +192,7 @@ export function useProductStore(options?: {
   const gatewayScopeSeqRef = useRef<number>(0);
   const bootstrapSeqRef = useRef<number>(0);
   const sessionPatchSeqRef = useRef<SessionPatchSequence>(createSessionPatchSequence());
-  const settingsRef = useRef<ProductSettingsState>(DEFAULT_PRODUCT_SETTINGS);
+  const settingsRef = useRef<ProductSettingsState>(settings);
   const workspaceExplicitlyClearedRef = useRef<boolean>(false);
   const sendPromptRef = useRef<
     (overrideText?: string, targetSessionId?: string, opts?: SendPromptOptions) => Promise<boolean>
