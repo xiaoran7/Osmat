@@ -16,6 +16,7 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -39,6 +40,7 @@ internal class MobileNodeRelayWorker(
 
     private val relayRunning = AtomicBoolean(false)
     private val authPaused = AtomicBoolean(false)
+    private val accountSwitchSuspendCount = AtomicInteger(0)
     private val networkAvailable = AtomicBoolean(true)
     private val screenInteractive = AtomicBoolean(true)
     private val resetGeneration = AtomicLong(0L)
@@ -62,6 +64,7 @@ internal class MobileNodeRelayWorker(
     fun start() {
         if (!relayRunning.compareAndSet(false, true)) return
         authPaused.set(false)
+        accountSwitchSuspendCount.set(0)
         commandExecutor = ThreadPoolExecutor(
             1,
             2,
@@ -93,18 +96,50 @@ internal class MobileNodeRelayWorker(
         signalWake()
     }
 
-    fun resetForAccountChange() {
+    fun suspendForAccountChange() {
         synchronized(seenCommandIds) {
             resetGeneration.incrementAndGet()
             seenCommandIds.clear()
         }
-        authPaused.set(false)
+        accountSwitchSuspendCount.incrementAndGet()
         runCatching { activeRelayAbortHook?.invoke() }
         signalWake()
         if (relayRunning.get()) {
             relayThread?.interrupt()
         }
     }
+
+    fun resumeAfterAccountChange() {
+        synchronized(seenCommandIds) {
+            resetGeneration.incrementAndGet()
+            seenCommandIds.clear()
+        }
+        val remaining = accountSwitchSuspendCount.updateAndGet { current ->
+            if (current > 0) current - 1 else 0
+        }
+        if (remaining == 0) {
+            authPaused.set(false)
+            signalWake()
+        }
+    }
+
+    fun resetForAccountChange() {
+        synchronized(seenCommandIds) {
+            resetGeneration.incrementAndGet()
+            seenCommandIds.clear()
+        }
+        authPaused.set(false)
+        accountSwitchSuspendCount.set(0)
+        runCatching { activeRelayAbortHook?.invoke() }
+        signalWake()
+        if (relayRunning.get()) {
+            relayThread?.interrupt()
+        }
+    }
+
+    private fun isAccountSwitchSuspended(): Boolean = accountSwitchSuspendCount.get() > 0
+
+    internal fun accountSwitchSuspendCountForTest(): Int = accountSwitchSuspendCount.get()
 
     fun currentResetGeneration(): Long = resetGeneration.get()
 
@@ -170,7 +205,12 @@ internal class MobileNodeRelayWorker(
             }
             val seqBefore = currentWakeSeq()
             val isScreenInteractive = screenInteractive.get()
-            if (!networkAvailable.get() || authPaused.get() || powerPolicy.shouldPauseRelay(isScreenInteractive)) {
+            if (
+                !networkAvailable.get() ||
+                authPaused.get() ||
+                isAccountSwitchSuspended() ||
+                powerPolicy.shouldPauseRelay(isScreenInteractive)
+            ) {
                 waitInterruptibly(0L, seqBefore)
                 errorBackoffMs = powerPolicy.initialErrorBackoffMs
                 continue
@@ -198,6 +238,13 @@ internal class MobileNodeRelayWorker(
                         add(JsonPrimitive("media"))
                     })
                 }.toString()
+                if (
+                    isAccountSwitchSuspended() ||
+                    resetGeneration.get() != seenGeneration ||
+                    powerPolicy.shouldPauseRelay(screenInteractive.get())
+                ) {
+                    continue
+                }
                 val hbGen = resetGeneration.get()
                 val hbNetGen = networkGeneration.get()
                 val hbScreenGen = screenGeneration.get()
@@ -207,6 +254,7 @@ internal class MobileNodeRelayWorker(
                     hbPayload,
                     isCancelled = {
                         !relayRunning.get() ||
+                            isAccountSwitchSuspended() ||
                             resetGeneration.get() != hbGen ||
                             networkGeneration.get() != hbNetGen ||
                             !networkAvailable.get() ||
@@ -215,7 +263,7 @@ internal class MobileNodeRelayWorker(
                     },
                     onAbortableConnection = { activeRelayAbortHook = it },
                 )
-                if (resetGeneration.get() != hbGen) {
+                if (isAccountSwitchSuspended() || resetGeneration.get() != hbGen) {
                     Thread.interrupted()
                     lastHeartbeatAtMs = 0L
                     errorBackoffMs = powerPolicy.initialErrorBackoffMs
@@ -248,6 +296,13 @@ internal class MobileNodeRelayWorker(
                 unsupportedBackoffMs = INITIAL_UNSUPPORTED_BACKOFF_MS
             }
 
+            if (
+                isAccountSwitchSuspended() ||
+                resetGeneration.get() != seenGeneration ||
+                powerPolicy.shouldPauseRelay(screenInteractive.get())
+            ) {
+                continue
+            }
             val pollGen = resetGeneration.get()
             val pollNetGen = networkGeneration.get()
             val pollScreenGen = screenGeneration.get()
@@ -259,6 +314,7 @@ internal class MobileNodeRelayWorker(
                 readTimeoutMs = LONG_POLL_READ_TIMEOUT_MS,
                 isCancelled = {
                     !relayRunning.get() ||
+                        isAccountSwitchSuspended() ||
                         resetGeneration.get() != pollGen ||
                         networkGeneration.get() != pollNetGen ||
                         !networkAvailable.get() ||
@@ -267,7 +323,7 @@ internal class MobileNodeRelayWorker(
                 },
                 onAbortableConnection = { activeRelayAbortHook = it },
             )
-            if (resetGeneration.get() != pollGen) {
+            if (isAccountSwitchSuspended() || resetGeneration.get() != pollGen) {
                 Thread.interrupted()
                 lastHeartbeatAtMs = 0L
                 errorBackoffMs = powerPolicy.initialErrorBackoffMs
@@ -317,7 +373,7 @@ internal class MobileNodeRelayWorker(
         inline: Boolean = true,
         expectedGeneration: Long = resetGeneration.get(),
     ): Boolean {
-        if (resetGeneration.get() != expectedGeneration) return false
+        if (isAccountSwitchSuspended() || resetGeneration.get() != expectedGeneration) return false
         val obj = runCatching { json.parseToJsonElement(pollBodyJson).asJsonObjectOrNull() }.getOrNull() ?: return false
         val pending = obj["command"].asJsonObjectOrNull() ?: return false
         val commandId = pending["command_id"].asStringOrNull()?.trim().orEmpty()

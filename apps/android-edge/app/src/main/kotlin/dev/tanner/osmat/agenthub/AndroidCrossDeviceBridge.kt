@@ -11,6 +11,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
@@ -296,22 +297,37 @@ class AndroidCrossDeviceBridge(
         val status = if (ok) {
             200
         } else {
-            val errCode = runCatching {
-                json.parseToJsonElement(payload).asJsonObjectOrNull()?.get("code").asStringOrNull()
+            val parsedErr = runCatching {
+                json.parseToJsonElement(payload).asJsonObjectOrNull()
             }.getOrNull()
-            when (errCode) {
-                "CROSS_DEVICE_TOOL_DISABLED" -> 403
-                "MISSING_RUNNER_ID",
-                "PROMPT_REQUIRED",
-                "HUB_SESSION_ID_REQUIRED",
-                "INVALID_SESSION_CURSOR",
-                "UNSUPPORTED_ACTION",
-                "INVALID_WORKSPACE",
-                -> 400
-                "RUNNER_OFFLINE",
-                "NO_ONLINE_PHONE_NODE",
-                -> 404
-                else -> 502
+            val statusPrim = parsedErr?.get("status") as? JsonPrimitive
+            val upstreamStatus = if (statusPrim != null && !statusPrim.isString) {
+                statusPrim.content.toIntOrNull()
+            } else {
+                null
+            }
+            val errCode = parsedErr?.get("code").asStringOrNull()
+            if (upstreamStatus != null && upstreamStatus in 400..599) {
+                upstreamStatus
+            } else {
+                when (errCode) {
+                    "CROSS_DEVICE_TOOL_DISABLED" -> 403
+                    "MISSING_RUNNER_ID",
+                    "PROMPT_REQUIRED",
+                    "HUB_SESSION_ID_REQUIRED",
+                    "INVALID_SESSION_CURSOR",
+                    "UNSUPPORTED_ACTION",
+                    "INVALID_WORKSPACE",
+                    "INVALID_WORKSPACE_ID",
+                    -> 400
+                    "RUNNER_OFFLINE",
+                    "RUNNER_NOT_FOUND",
+                    "NO_ONLINE_PHONE_NODE",
+                    -> 404
+                    "CLIENT_ABORTED" -> 499
+                    "UNSUPPORTED_GATEWAY_FEATURE" -> 501
+                    else -> 502
+                }
             }
         }
         respond(status, payload)
@@ -322,6 +338,10 @@ class AndroidCrossDeviceBridge(
     fun stopMobileNodeRelay() = relayWorker.stop()
 
     fun wakeRelay() = relayWorker.wake()
+
+    fun suspendRelayForAccountChange() = relayWorker.suspendForAccountChange()
+
+    fun resumeRelayAfterAccountChange() = relayWorker.resumeAfterAccountChange()
 
     fun resetRelayForAccountChange() = relayWorker.resetForAccountChange()
 

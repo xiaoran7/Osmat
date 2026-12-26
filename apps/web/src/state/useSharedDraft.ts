@@ -107,17 +107,6 @@ function writeDraftSyncState(storageKey: string, value: Sync): void {
   writeLocalJson(DRAFT_SYNC_LRU_KEY, ordered);
 }
 
-export function markSharedDraftDirty(
-  session: Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'>,
-  scope?: DraftScopeIdentity,
-): void {
-  const storageKey = buildDraftStorageKey(remoteQueuePath(session), scope);
-  bumpDraftEditGeneration(storageKey);
-  const existing = readDraftSyncState(storageKey);
-  if (existing?.dirty) return;
-  writeDraftSyncState(storageKey, { revision: existing?.revision ?? 0, dirty: true });
-}
-
 export function legacySessionDraftScopeKey(session: Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'>): string {
   return `ah:${session.runnerId}::${session.hubSessionId}`;
 }
@@ -172,6 +161,24 @@ function bumpDraftEditGeneration(storageKey: string): number {
   nextDraftEditGeneration += 1;
   draftEditGenerations.set(storageKey, nextDraftEditGeneration);
   return nextDraftEditGeneration;
+}
+
+function markStorageKeyDirty(storageKey: string, ensureEntry: boolean): void {
+  bumpDraftEditGeneration(storageKey);
+  const existing = readDraftSyncState(storageKey);
+  if (existing) {
+    if (!existing.dirty) writeDraftSyncState(storageKey, { revision: existing.revision, dirty: true });
+  } else if (ensureEntry) {
+    writeDraftSyncState(storageKey, { revision: 0, dirty: true });
+  }
+}
+
+export function markSharedDraftDirty(
+  targetSession: Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'>,
+  draftScope?: DraftScopeIdentity,
+  ensureEntry = true,
+): void {
+  markStorageKeyDirty(buildDraftStorageKey(remoteQueuePath(targetSession), draftScope), ensureEntry);
 }
 
 function notifyDraftCapabilityListeners(): void {
@@ -593,13 +600,7 @@ export function useSharedDraft(
     latest.current = value;
     const engine = engineRef.current;
     if (!enabled || !engine) {
-      bumpDraftEditGeneration(storage);
-      const existing = readDraftSyncState(storage);
-      if (existing) {
-        if (!existing.dirty) writeDraftSyncState(storage, { revision: existing.revision, dirty: true });
-      } else if (enabled) {
-        writeDraftSyncState(storage, { revision: 0, dirty: true });
-      }
+      markStorageKeyDirty(storage, enabled);
       return;
     }
     engine.notifyLocalChange(Boolean(conflictRef.current));

@@ -478,3 +478,10 @@ describe('InsightsActivityHeatmap accessibility & keyboard behavior', () => {
     expect(readout.props.children).toBe('');
   });
 });
+
+
+it('styles empty trend buckets according to the selected metric', () => {
+  const points = [{t: 1, calls: 3, tokens: 0, cost: 0, errors: 0}, {t: 2, calls: 0, tokens: 5, cost: 0, errors: 0}] as RemoteUsageSeriesPoint[];
+  const html = renderToStaticMarkup(createElement(InsightsTrendChart, { series: points, metric: 'calls', seriesMaxVal: 3 }));
+  expect([...html.matchAll(/class="ah-trend-bar-fill([^"]*)"/g)].map(match => match[1])).toEqual(['', ' is-empty']);
+});

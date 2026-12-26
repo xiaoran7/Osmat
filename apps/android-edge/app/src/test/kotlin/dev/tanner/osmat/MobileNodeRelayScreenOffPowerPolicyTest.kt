@@ -34,6 +34,7 @@ class MobileNodeRelayScreenOffPowerPolicyTest {
     private data class ParsedRequest(
         val method: String,
         val target: String,
+        val authorization: String,
         val body: String,
     )
 
@@ -53,6 +54,9 @@ class MobileNodeRelayScreenOffPowerPolicyTest {
         val parts = lines.firstOrNull().orEmpty().split(' ')
         val method = parts.getOrNull(0).orEmpty()
         val target = parts.getOrNull(1).orEmpty()
+        val authorization = lines.drop(1)
+            .firstOrNull { it.startsWith("Authorization:", ignoreCase = true) }
+            ?.substringAfter(':')?.trim().orEmpty()
         val contentLen = lines.drop(1)
             .firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
             ?.substringAfter(':')?.trim()?.toIntOrNull() ?: 0
@@ -68,7 +72,7 @@ class MobileNodeRelayScreenOffPowerPolicyTest {
         } else {
             ByteArray(0)
         }
-        return ParsedRequest(method, target, String(bodyBytes, StandardCharsets.UTF_8))
+        return ParsedRequest(method, target, authorization, String(bodyBytes, StandardCharsets.UTF_8))
     }
 
     private fun writeJsonResponse(sock: Socket, status: Int, body: String) {
@@ -425,6 +429,95 @@ class MobileNodeRelayScreenOffPowerPolicyTest {
                 recoveredHeartbeat.await(2, TimeUnit.SECONDS),
             )
             assertTrue("Expected at least 2 heartbeats across toggle recovery", heartbeatCount.get() >= 2)
+        } finally {
+            loopback.close()
+            stopServer()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun screenOffThenOnNeverResumesOldAccountLongPollDuringOrAfterAccountSwitch() {
+        val oldAccountPollEntered = CountDownLatch(1)
+        val newAccountHeartbeatSeen = CountDownLatch(1)
+        val newAccountPollSeen = CountDownLatch(1)
+        val requestsAfterSuspend = CopyOnWriteArrayList<String>()
+        val suspendActive = AtomicBoolean(false)
+
+        val (server, _, stopServer) = startMockServer { sock, req, stopLatch ->
+            val tag = "${req.authorization} ${req.target}"
+            if (suspendActive.get()) {
+                requestsAfterSuspend.add(tag)
+            }
+            when {
+                req.target.startsWith("/v3/remote/mobile-nodes/heartbeat") -> {
+                    writeJsonResponse(sock, 200, """{"ok":true}""")
+                    if (req.authorization == "Bearer tok-new-account") {
+                        newAccountHeartbeatSeen.countDown()
+                    }
+                }
+                req.target.startsWith("/v3/remote/mobile-nodes/") && req.target.contains("/poll") -> {
+                    if (req.authorization == "Bearer tok-old-account") {
+                        oldAccountPollEntered.countDown()
+                        sock.soTimeout = 5_000
+                        runCatching { sock.getInputStream().read() }
+                    } else {
+                        if (req.authorization == "Bearer tok-new-account") {
+                            newAccountPollSeen.countDown()
+                        }
+                        writeJsonResponse(sock, 200, """{"ok":true,"command":null}""")
+                        stopLatch.await(2, TimeUnit.SECONDS)
+                    }
+                }
+                else -> writeJsonResponse(sock, 401, """{"ok":false}""")
+            }
+        }
+
+        val tempDir = Files.createTempDirectory("osmat-relay-acct-screen-").toFile()
+        val secretKey = SecretKeySpec(ByteArray(32) { 0x52 }, "AES")
+        val configStore = SecureConfigStore(secretKey = secretKey, storageDir = tempDir)
+        configStore.saveAgentHubConfig(baseUrl = "http://127.0.0.1:${server.localPort}", token = "tok-old-account")
+        val loopback = LoopbackControlServer(
+            context = null,
+            requestedPort = 0,
+            configStore = configStore,
+            posixShell = EmbeddedPosixShell(workspaceRoot = tempDir),
+        )
+        try {
+            loopback.crossDeviceBridge.updateConfig(buildJsonObject { put("allowRemoteDeviceControl", true) })
+            loopback.startNativeKeepAliveStream()
+            assertTrue("Old account initial poll should start", oldAccountPollEntered.await(3, TimeUnit.SECONDS))
+
+            // 1. Suspend for account switch, then toggle screen off -> on while still suspended:
+            //    old account must stay completely silent (zero requests).
+            loopback.crossDeviceBridge.suspendRelayForAccountChange()
+            suspendActive.set(true)
+            loopback.notifyScreenInteractive(false)
+            loopback.notifyScreenInteractive(true)
+            Thread.sleep(450)
+            assertTrue(
+                "Screen off/on while account-switch suspended must not send any old-account relay traffic, got $requestsAfterSuspend",
+                requestsAfterSuspend.isEmpty(),
+            )
+
+            // 2. Turn screen off, swap credentials to new account and resume while still screen-off:
+            //    must remain silent until screen turns on, then poll ONLY with the new account token.
+            loopback.notifyScreenInteractive(false)
+            configStore.saveAgentHubConfig(baseUrl = "http://127.0.0.1:${server.localPort}", token = "tok-new-account")
+            loopback.crossDeviceBridge.resumeRelayAfterAccountChange()
+            Thread.sleep(450)
+            assertTrue(
+                "Resuming account switch while screen-off must stay paused, got $requestsAfterSuspend",
+                requestsAfterSuspend.isEmpty(),
+            )
+
+            loopback.notifyScreenInteractive(true)
+            assertTrue("Screen-on must send heartbeat for new account", newAccountHeartbeatSeen.await(2, TimeUnit.SECONDS))
+            assertTrue("Screen-on must resume long-poll for new account", newAccountPollSeen.await(2, TimeUnit.SECONDS))
+            assertTrue(
+                "No post-suspend relay request may carry the old account token, got $requestsAfterSuspend",
+                requestsAfterSuspend.none { it.startsWith("Bearer tok-old-account ") },
+            )
         } finally {
             loopback.close()
             stopServer()

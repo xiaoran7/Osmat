@@ -187,4 +187,41 @@ describe('OsmatRemoteHeader remote question fallback banner', () => {
     expect(approvalPriority.html).toContain('Workstation approval: run_shell');
     expect(approvalPriority.html).not.toContain('Workstation question:');
   });
+
+  it('hides bannerRemoteQuestion when store.pendingApprovals has a native approval even if store.pendingApproval is null', () => {
+    const question = {
+      questionId: 'q-103',
+      hubSessionId: 'hub-other',
+      runnerId: 'runner-1',
+      hostGeneration: 'gen-1',
+      turnId: 'turn-1',
+      header: 'Deploy target',
+      prompt: 'Choose environment',
+      options: [],
+      multiSelect: false,
+    };
+    const nativeApproval = {
+      id: 'native-app-1',
+      runId: 'run-1',
+      sessionId: 'local-sess-1',
+      toolName: 'run_shell',
+      title: 'Run shell command',
+      description: 'npm run deploy',
+      riskLevel: 'high',
+      createdAt: 1_700_000_000_000,
+    };
+
+    const rendered = renderHeaderTree({
+      locale: 'en',
+      store: {
+        pendingApproval: null,
+        pendingApprovals: [nativeApproval] as unknown as OsmatProductStore['pendingApprovals'],
+      },
+      agentHub: {
+        allPendingQuestions: [question],
+      },
+    });
+    expect(rendered.html).not.toContain('Workstation question:');
+    expect(rendered.html).not.toContain('remote-mobile-attention-banner');
+  });
 });
