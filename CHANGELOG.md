@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复跨会话搜索跳转（`apps/web/src/state/useSessionSearchJump.ts`）缺少单调序号围栏导致并发同会话跳转或中途清零后陈旧跳转回退缓存并覆盖分支与目标条目的问题：引入 `jumpSeqRef` 在每次 `jumpToSessionEntry` 与 `clearSearchJumpTarget` 递增序号，在 `loadHistory` 返回后读取 `sessionsRef.current` 缓存回退前及 `switchSessionBranchLeaf` 完成后写入 `searchJumpTarget` 前同步校验 `jumpSeqRef.current === seq` 与 `activeSessionIdRef.current === sid`，并在 `apps/web/test/cross-session-search.test.ts` 补充并发跳转、慢分支切换、中途清零与单次离线缓存回退回归单测。
+
 - 中英文首页新增桌面与手机实景、选包指引和首个任务示例。GitHub 增加双语故障、功能、文档表单及 PR 模板。移除旧桂花标识和内联单色图案，启动页与 README 统一使用 Osma 头像。
 
 - 优化 Web 端工作台 CSS 拆分、非首屏浮层/可选插件运行时/页内查找懒加载与双语/阶段词典按需拆分（`main.tsx`、`styles/workbenchStyles.ts`、`App.tsx`、`AppEntry.tsx`、`AppEntryGateway.tsx`、`OsmatErrorBoundary.tsx`、`AppDeferredOverlays.tsx`、`DeferredPluginRuntimes.tsx`、`OsmatRemoteTimeline.tsx`、`TimelineFindController.tsx`、`OsmatRemoteComposer.tsx`、`i18n/messages.ts`）：将 18 份工作台 CSS 迁入 `workbenchStyles.ts` 使未登录网关入口仅保留 `cds-tokens.css` 与 `platform-gateway.css`；`OsmatErrorBoundary` 解除对 `i18n/messages.ts` 静态依赖；按需懒加载 `LocalIntegrationPromptDialog`、`RemoteDesktopOverlayHost`、`AgentHubRemoteFolderModal`、`TimelineFindBar`/`timelineFindIndex` 与 `Dovet`/`Magpie` 插件运行时；将中英文核心词典与 5 组懒加载阶段子词典拆分为按活跃语言及模块注册加载，并保留 #923 各模块租户缓存注册与账号切换清理回归。
