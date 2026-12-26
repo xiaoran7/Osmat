@@ -205,6 +205,7 @@ export function createRunStreamEventProcessor(
   let assistantSegmentSeq = 0;
   let deltaRafId: number | null = null;
   let dirtyDelta = false;
+  let anchorParentId: string | null = null;
 
   const liveEntries: SessionTreeEntry[] = [...ctx.initialEntries];
   liveEntriesRef.current = liveEntries;
@@ -212,6 +213,7 @@ export function createRunStreamEventProcessor(
     (sessionsRef.current.find((s) => s.sessionId === ctx.sid)?.entries ?? []).map((e) => e.id),
   );
   for (const e of liveEntries) knownEntryIds.add(e.id);
+  const nextParentId = () => liveEntries.at(-1)?.id ?? anchorParentId;
 
   const updateRun = (fn: (prev: ActiveStreamingRun) => ActiveStreamingRun) => {
     if (ctx.myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(ctx.sid)) return;
@@ -237,6 +239,11 @@ export function createRunStreamEventProcessor(
     }
   };
 
+  const pausePendingDelta = () => {
+    if (deltaRafId !== null) { window.cancelAnimationFrame(deltaRafId); deltaRafId = null; }
+    dirtyDelta = false;
+  };
+
   const flushStreamDelta = () => {
     if (deltaRafId !== null) { window.cancelAnimationFrame(deltaRafId); deltaRafId = null; }
     if (!dirtyDelta) return;
@@ -246,6 +253,53 @@ export function createRunStreamEventProcessor(
     if (!cur || cur.sessionId !== ctx.sid) return;
     streamingRunRef.current = { ...cur, thinkingText: accThinking, assistantText: accText };
     setStreamingDeltaSnapshot(buildDeltaSnapshot());
+  };
+
+  const resyncFromSnapshot = (canonical: PersistentChatSession) => {
+    if (ctx.myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(ctx.sid)) return;
+    pausePendingDelta();
+    accText = '';
+    accThinking = '';
+    accToolSummaries = {};
+
+    const cur = streamingRunRef.current;
+    if (cur && cur.sessionId === ctx.sid) {
+      const toolResults = new Map<string, SessionTreeEntry>();
+      for (const entry of canonical.entries) {
+        if (entry.kind === 'tool_result' && entry.toolCallId) toolResults.set(entry.toolCallId, entry);
+      }
+      let toolsChanged = false;
+      const nextActiveTools = cur.activeTools.map((tool) => {
+        const result = toolResults.get(tool.id);
+        if (!result) return tool;
+        const nextStatus: ActiveStreamingRun['activeTools'][number]['status'] =
+          result.toolStatus && result.toolStatus !== 'running'
+            ? result.toolStatus
+            : result.isError ? 'failed' : 'completed';
+        const nextSummary = typeof result.content === 'string' ? result.content.slice(0, 120) : tool.summary;
+        if (tool.status === nextStatus && tool.summary === nextSummary) return tool;
+        toolsChanged = true;
+        return { ...tool, status: nextStatus, ...(nextSummary !== undefined ? { summary: nextSummary } : {}) };
+      });
+      const nextRun: ActiveStreamingRun = {
+        ...cur,
+        thinkingText: '',
+        assistantText: '',
+        ...(toolsChanged ? { activeTools: nextActiveTools } : {}),
+      };
+      streamingRunRef.current = nextRun;
+      if (toolsChanged) setStreamingRun(nextRun);
+      setStreamingDeltaSnapshot(buildDeltaSnapshot());
+    }
+
+    liveEntries.length = 0;
+    liveEntriesRef.current = liveEntries;
+    knownEntryIds.clear();
+    for (const entry of canonical.entries) knownEntryIds.add(entry.id);
+    anchorParentId =
+      (canonical.activeLeafId && knownEntryIds.has(canonical.activeLeafId) ? canonical.activeLeafId : null) ??
+      canonical.entries.at(-1)?.id ??
+      null;
   };
 
   const scheduleStreamDelta = () => {
@@ -267,7 +321,7 @@ export function createRunStreamEventProcessor(
     assistantSegmentSeq += 1;
     pushEntry({
       id: `${effectiveRunId}_assistant_t${assistantSegmentSeq}`,
-      parentId: liveEntries.at(-1)?.id ?? null,
+      parentId: nextParentId(),
       timestamp: new Date().toISOString(),
       kind: 'assistant',
       harnessMode: resolvedMode,
@@ -326,7 +380,7 @@ export function createRunStreamEventProcessor(
       }));
       pushEntry({
         id: ev.toolCallId,
-        parentId: liveEntries.at(-1)?.id ?? null,
+        parentId: nextParentId(),
         timestamp: new Date().toISOString(),
         kind: 'tool_call',
         harnessMode: resolvedMode,
@@ -355,7 +409,7 @@ export function createRunStreamEventProcessor(
       }));
       pushEntry({
         id: `${ev.toolCallId}_res`,
-        parentId: liveEntries.at(-1)?.id ?? null,
+        parentId: nextParentId(),
         timestamp: new Date().toISOString(),
         kind: 'tool_result',
         harnessMode: resolvedMode,
@@ -374,7 +428,7 @@ export function createRunStreamEventProcessor(
     } else if (ev.type === 'compaction_done') {
       flushStreamDelta();
       for (const entry of buildLiveCompactionEntries({
-        runId: effectiveRunId, parentId: liveEntries.at(-1)?.id ?? null, harnessMode: resolvedMode,
+        runId: effectiveRunId, parentId: nextParentId(), harnessMode: resolvedMode,
         trigger: ev.trigger, tokensBefore: ev.tokensBefore, tokensAfter: ev.tokensAfter,
         summary: ev.summary, compaction: ev.compaction, edits: ev.edits,
       })) pushEntry(entry);
@@ -446,9 +500,10 @@ export function createRunStreamEventProcessor(
 
   return {
     handleEvent,
+    pausePendingDelta,
+    resyncFromSnapshot,
     cancelPendingDelta: () => {
-      if (deltaRafId !== null) { window.cancelAnimationFrame(deltaRafId); deltaRafId = null; }
-      dirtyDelta = false;
+      pausePendingDelta();
       if (liveEntriesRef.current === liveEntries) liveEntriesRef.current = [];
     },
     finalizeTail: () => {
@@ -460,7 +515,7 @@ export function createRunStreamEventProcessor(
         const liveDag = streamingRunRef.current?.sessionId === ctx.sid ? streamingRunRef.current.liveDagNodes : undefined;
         pushEntry({
           id: `${effectiveRunId}_assistant`,
-          parentId: liveEntries.at(-1)?.id ?? null,
+          parentId: nextParentId(),
           timestamp: new Date().toISOString(),
           kind: 'assistant',
           harnessMode: resolvedMode,
