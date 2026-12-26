@@ -468,4 +468,41 @@ describe('workspace file autocomplete cache sequences and error propagation', ()
     expect(cache.getFiles('/ws').map((f) => f.path)).toEqual(['root.md', 'src/new.ts']);
   });
 
+  it('triggers lazy subdirectory loading for quoted spaced @dir/ queries in useComposerAutocompleteController', async () => {
+    const h = createHarness();
+    const listWorkspaceTree = vi.fn<OsmatProductStore['listWorkspaceTree']>(async (subPath) => {
+      if (!subPath) return [mkFile('My Docs', true)];
+      if (subPath === 'My Docs') return [mkFile('My Docs/spec v1.md')];
+      return [];
+    });
+
+    const store = {
+      connectionMode: 'server-hub' as const,
+      skills: [],
+      checkpoints: [],
+      listWorkspaceTree,
+      setComposerText: vi.fn(),
+      openWelcome: vi.fn(),
+      openContextSidebar: vi.fn(),
+      pushToast: vi.fn(),
+      sendPrompt: vi.fn(async () => true),
+    };
+
+    const draft = 'Check @"My Docs/';
+    renderWithHarness(h, () => useComposerAutocompleteController({
+      composerText: draft,
+      composerTextRef: { current: draft },
+      textareaRef: { current: null },
+      draftScopeKey: 'scope-spaced',
+      currentWsPath: '/ws',
+      disabled: false,
+      isCurrentSessionRunning: false,
+      isEn: true,
+      writeDraft: vi.fn(),
+      store,
+    }));
+    await Promise.resolve();
+    expect(listWorkspaceTree).toHaveBeenCalledWith('', { recursive: true, workspacePath: '/ws', throwOnError: true });
+    expect(listWorkspaceTree).toHaveBeenCalledWith('My Docs', { recursive: false, workspacePath: '/ws', throwOnError: true });
+  });
 });
