@@ -114,7 +114,7 @@ internal class AndroidCrossDevicePcClient(
                     isCancelled = isCancelled,
                     onAbortableConnection = onAbortableConnection,
                 )
-                if (!page.ok) return false to page.bodyJson
+                if (!page.ok) return false to normalizeReadSessionError(page)
                 val receipt = json.parseObjectOrNull(page.bodyJson)
                     ?: return false to """{"ok":false,"code":"GATEWAY_INVALID_CURSOR","message":"Gateway returned malformed read_session payload."}"""
                 val cursorPrim = receipt["cursor"] as? JsonPrimitive
@@ -147,6 +147,47 @@ internal class AndroidCrossDevicePcClient(
             "dispatch_session" -> executeDispatchSession(runnerId, encoded, args, isCancelled, onAbortableConnection)
             "cancel_session", "interrupt" -> executeCancelSession(runnerId, encoded, args, isCancelled, onAbortableConnection)
             else -> false to """{"ok":false,"code":"UNSUPPORTED_ACTION","message":"Unsupported pc_control action: $action"}"""
+        }
+    }
+
+    private fun normalizeReadSessionError(page: AgentHubGatewayClient.GatewayCallResult): String {
+        val parsed = json.parseObjectOrNull(page.bodyJson)
+        val upstreamCode = parsed?.get("code").asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: parsed?.get("error").asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "HTTP_${page.status}"
+        val upstreamError = parsed?.get("error").asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: upstreamCode
+        val rawMessage = parsed?.get("message").asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "Cannot read the delegated session."
+
+        fun buildPayload(message: String): String = buildJsonObject {
+            put("ok", false)
+            put("status", page.status)
+            put("code", upstreamCode)
+            put("error", upstreamError)
+            put("message", message)
+        }.toString()
+
+        val initial = buildPayload(rawMessage)
+        if (initial.length <= MAX_ERROR_PAYLOAD_CHARS) return initial
+        val budget = (MAX_ERROR_PAYLOAD_CHARS - buildPayload("").length).coerceAtLeast(0)
+        var trimmed = rawMessage.take(budget)
+        var candidate = buildPayload(trimmed)
+        while (candidate.length > MAX_ERROR_PAYLOAD_CHARS && trimmed.isNotEmpty()) {
+            val excess = candidate.length - MAX_ERROR_PAYLOAD_CHARS
+            trimmed = trimmed.dropLast(maxOf(1, excess))
+            candidate = buildPayload(trimmed)
+        }
+        return if (candidate.length <= MAX_ERROR_PAYLOAD_CHARS) {
+            candidate
+        } else {
+            buildJsonObject {
+                put("ok", false)
+                put("status", page.status)
+                put("code", upstreamCode.take(256))
+                put("error", upstreamError.take(256))
+                put("message", rawMessage.take(1_000))
+            }.toString().take(MAX_ERROR_PAYLOAD_CHARS)
         }
     }
 
@@ -619,6 +660,7 @@ internal class AndroidCrossDevicePcClient(
     )
 
     internal companion object {
+        private const val MAX_ERROR_PAYLOAD_CHARS = 12_000
         private val REMOTE_CONTROL_FALLBACK_STATUSES = setOf(404, 405, 501)
 
         internal fun isIndeterminateStatus(status: Int): Boolean =
