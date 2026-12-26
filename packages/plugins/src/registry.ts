@@ -57,13 +57,20 @@ const VALID_GUARDS = new Set<GuardrailId>([
 
 const KNOWN_PROFILE_KEYS = new Set<string>(Object.keys(DEFAULT_DIY_PROFILE));
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
+const ASCII_CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 
 export function cloneDiyProfile(source: OsmatDiyProfile = DEFAULT_DIY_PROFILE): OsmatDiyProfile {
+  const safe = source && typeof source === 'object' && !Array.isArray(source) ? source : DEFAULT_DIY_PROFILE;
   return {
-    ...source,
-    tierOverrides: { ...source.tierOverrides },
-    forcedGuards: [...source.forcedGuards],
-    enabledPlugins: [...source.enabledPlugins],
+    ...safe,
+    tierOverrides:
+      safe.tierOverrides && typeof safe.tierOverrides === 'object' && !Array.isArray(safe.tierOverrides)
+        ? { ...safe.tierOverrides }
+        : { ...DEFAULT_DIY_PROFILE.tierOverrides },
+    forcedGuards: Array.isArray(safe.forcedGuards) ? [...safe.forcedGuards] : [...DEFAULT_DIY_PROFILE.forcedGuards],
+    enabledPlugins: Array.isArray(safe.enabledPlugins)
+      ? [...safe.enabledPlugins]
+      : [...DEFAULT_DIY_PROFILE.enabledPlugins],
   };
 }
 
@@ -84,6 +91,15 @@ const UNICODE_WS_RE = /\s/;
 
 function isWsCode(cc: number): boolean {
   return cc === 32 || cc === 9 || cc === 10 || cc === 13 || (cc > 127 && UNICODE_WS_RE.test(String.fromCharCode(cc)));
+}
+
+function findLineCommentEnd(raw: string, from: number): number {
+  const len = raw.length;
+  for (let idx = from; idx < len; idx += 1) {
+    const cc = raw.charCodeAt(idx);
+    if (cc === 10 || cc === 13) return idx; // '\n' or '\r'
+  }
+  return len;
 }
 
 /**
@@ -117,8 +133,7 @@ export function stripJsoncToCleanJson(rawJsonc: string): string {
       const next = i + 1 < len ? rawJsonc.charCodeAt(i + 1) : 0;
       if (next === 47) { // '//'
         if (i > spanStart) chunks.push(rawJsonc.slice(spanStart, i));
-        const nl = rawJsonc.indexOf('\n', i + 2);
-        i = nl === -1 ? len : nl;
+        i = findLineCommentEnd(rawJsonc, i + 2);
         spanStart = i;
         continue;
       }
@@ -146,8 +161,7 @@ export function stripJsoncToCleanJson(rawJsonc: string): string {
         if (lcc === 47 && look + 1 < len) {
           const lnext = rawJsonc.charCodeAt(look + 1);
           if (lnext === 47) {
-            const nl = rawJsonc.indexOf('\n', look + 2);
-            look = nl === -1 ? len : nl;
+            look = findLineCommentEnd(rawJsonc, look + 2);
             continue;
           }
           if (lnext === 42) {
@@ -192,39 +206,17 @@ function pruneLeaf(list: DiyConfigDiagnostic[], path: string, message: string): 
 }
 
 /**
- * Parses JSONC DIY config, validates each leaf against `OsmatDiyProfile`,
- * and prunes only invalid leaves instead of crashing the whole configuration.
+ * Validates a parsed DIY profile object leaf-by-leaf against `OsmatDiyProfile`,
+ * pruning only invalid leaves instead of crashing on malformed snapshots or configs.
  */
-export function parseAndPruneDiyJsonc(
-  rawJsonc: string,
+export function validateAndPruneDiyProfile(
+  input: unknown,
   baseProfile: OsmatDiyProfile = DEFAULT_DIY_PROFILE,
 ): { profile: OsmatDiyProfile; diagnostics: DiyConfigDiagnostic[] } {
   const profile = cloneDiyProfile(baseProfile);
   const diagnostics: DiyConfigDiagnostic[] = [];
 
-  if (!rawJsonc.trim()) {
-    diagnostics.push({
-      path: '$',
-      message: 'Empty JSONC input; applied base DIY profile fallback.',
-      action: 'applied_fallback',
-    });
-    return { profile, diagnostics };
-  }
-
-  let parsedUnknown: unknown;
-  try {
-    parsedUnknown = JSON.parse(stripJsoncToCleanJson(rawJsonc));
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : 'Invalid JSONC syntax';
-    diagnostics.push({
-      path: '$',
-      message: `Malformed JSONC syntax (${reason}); restored safe base profile.`,
-      action: 'applied_fallback',
-    });
-    return { profile, diagnostics };
-  }
-
-  if (!parsedUnknown || typeof parsedUnknown !== 'object' || Array.isArray(parsedUnknown)) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
     diagnostics.push({
       path: '$',
       message: 'Root DIY config must be a JSON object; restored safe base profile.',
@@ -233,7 +225,7 @@ export function parseAndPruneDiyJsonc(
     return { profile, diagnostics };
   }
 
-  const record = parsedUnknown as Record<string, unknown>;
+  const record = input as Record<string, unknown>;
   for (const key of Object.keys(record)) {
     if (!KNOWN_PROFILE_KEYS.has(key)) {
       pruneLeaf(diagnostics, key, `Unknown DIY config property "${key}" was pruned.`);
@@ -242,10 +234,10 @@ export function parseAndPruneDiyJsonc(
 
   if ('profileName' in record) {
     const val = record.profileName;
-    if (typeof val === 'string' && val.trim().length > 0 && val.trim().length <= 80) {
+    if (typeof val === 'string' && !ASCII_CONTROL_CHAR_RE.test(val) && val.trim().length > 0 && val.trim().length <= 80) {
       profile.profileName = val.trim();
     } else {
-      pruneLeaf(diagnostics, 'profileName', 'Expected a non-empty string (<= 80 chars).');
+      pruneLeaf(diagnostics, 'profileName', 'Expected a non-empty string (<= 80 chars) without ASCII control characters.');
     }
   }
 
@@ -294,8 +286,12 @@ export function parseAndPruneDiyJsonc(
   }
 
   if ('liveApiKey' in record) {
-    if (typeof record.liveApiKey === 'string') profile.liveApiKey = record.liveApiKey;
-    else pruneLeaf(diagnostics, 'liveApiKey', 'Expected string for liveApiKey.');
+    const val = record.liveApiKey;
+    if (typeof val === 'string' && !ASCII_CONTROL_CHAR_RE.test(val)) {
+      profile.liveApiKey = val;
+    } else {
+      pruneLeaf(diagnostics, 'liveApiKey', 'Expected string without ASCII control characters for liveApiKey.');
+    }
   }
 
   if ('compactionThresholdPct' in record) {
@@ -403,4 +399,45 @@ export function parseAndPruneDiyJsonc(
   }
 
   return { profile, diagnostics };
+}
+
+/**
+ * Parses JSONC DIY config, validates each leaf against `OsmatDiyProfile`,
+ * and prunes only invalid leaves instead of crashing the whole configuration.
+ */
+export function parseAndPruneDiyJsonc(
+  rawJsonc: string,
+  baseProfile: OsmatDiyProfile = DEFAULT_DIY_PROFILE,
+): { profile: OsmatDiyProfile; diagnostics: DiyConfigDiagnostic[] } {
+  if (!rawJsonc.trim()) {
+    return {
+      profile: cloneDiyProfile(baseProfile),
+      diagnostics: [
+        {
+          path: '$',
+          message: 'Empty JSONC input; applied base DIY profile fallback.',
+          action: 'applied_fallback',
+        },
+      ],
+    };
+  }
+
+  let parsedUnknown: unknown;
+  try {
+    parsedUnknown = JSON.parse(stripJsoncToCleanJson(rawJsonc));
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'Invalid JSONC syntax';
+    return {
+      profile: cloneDiyProfile(baseProfile),
+      diagnostics: [
+        {
+          path: '$',
+          message: `Malformed JSONC syntax (${reason}); restored safe base profile.`,
+          action: 'applied_fallback',
+        },
+      ],
+    };
+  }
+
+  return validateAndPruneDiyProfile(parsedUnknown, baseProfile);
 }

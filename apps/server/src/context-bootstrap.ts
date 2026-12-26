@@ -12,6 +12,7 @@ import {
   buildOsmatHomeLayout,
   ensureOsmatHomeLayout,
   loadDiskSkillsFromOsmatHome,
+  readOsmatMemoryFileSafe,
   resolveDefaultOsmatHomeDir,
   syncCustomSkillsWithOsmatHome,
   type OsmatHomeLayout,
@@ -80,12 +81,14 @@ export function bootstrapScopedAgentContext(options: {
   const legacyMemoryPath = join(layout.rootDir, 'MEMORY.md');
   const legacyUserPath = join(layout.rootDir, 'USER.md');
   const loadMemoryStoreFromDisk = (): DeclarativeMemoryStore => {
-    const memoryRaw = existsSync(layout.memoryFile)
-      ? readFileSync(layout.memoryFile, 'utf8')
-      : (existsSync(legacyMemoryPath) ? readFileSync(legacyMemoryPath, 'utf8') : '');
-    const userRaw = existsSync(layout.userMemoryFile)
-      ? readFileSync(layout.userMemoryFile, 'utf8')
-      : (existsSync(legacyUserPath) ? readFileSync(legacyUserPath, 'utf8') : '');
+    const memoryRaw =
+      readOsmatMemoryFileSafe(layout.memoryFile, layout.configDiagnostics, 'memory/MEMORY.md')
+      ?? readOsmatMemoryFileSafe(legacyMemoryPath, layout.configDiagnostics, 'MEMORY.md')
+      ?? '';
+    const userRaw =
+      readOsmatMemoryFileSafe(layout.userMemoryFile, layout.configDiagnostics, 'memory/USER.md')
+      ?? readOsmatMemoryFileSafe(legacyUserPath, layout.configDiagnostics, 'USER.md')
+      ?? '';
     return new DeclarativeMemoryStore({ memoryRaw, userRaw });
   };
 
