@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复 Markdown `<details>` 分块拆分与 GFM 表格单元格分割的边界缺陷（`apps/web/src/components/MarkdownExtras.tsx`）：在 `splitMarkdownBlocksWithSettleOffset` 中以 `detailsDepth`、`detailsFenceMarker` 与 `detailsInHtmlComment` 替代布尔标志，忽略围栏代码块与独立行/行内多行 HTML 注释内的 `<details>`/`</details>`、支持嵌套 `<details>` 与同行 `<details><summary>` 及单行自闭合 `<details>` 并保持流式结算一致；在 `splitTableCells` 中按 GFM 4.10 统计 `|` 与反引号前的连续反斜杠奇偶性（行内代码内外均解转义奇数 `\|`，代码外偶数 `\\|` 保留反斜杠并分列，奇数转义反引号保持字面量）并仅在同行存在等长闭合反引号时进入代码态，新增回归测试 `apps/web/test/markdown-details-and-tables.test.ts`。
 - 切换账号后草稿失效时等待新的输入再写回。合并消息深链监听与登出清理时保留 URL 同步函数导入。Android 前台恢复同时校验通知权限变化与 WebView 探测目标，忽略过期回调。
 - 新增模块化存储提示词典与共享语言解析器（`apps/web/src/i18n/storeToastMessages.ts`、`apps/web/src/i18n/messages.ts`）：抽离 `resolveActiveLocale()` 与 `getActiveStoreMessages()` 并将 `STORE_TOAST_MESSAGES_ZH`/`STORE_TOAST_MESSAGES_EN` 合并进 `MESSAGES`，替换核心状态模块及 `productRunDisconnectReconciler.ts` 中硬编码中文 `pushToast`（含断连后台续接、归档提示 "Undo"/"撤销" 按钮及技能/工作区兜底错误），并接入 `useI18n()` 本地化 `ContextWorkspaceFilesPanel.tsx` 的远端文件错误、引用到对话按钮与引用提示（保留精确文件路径、技能名、分支名与服务端报错原文），补充 EN/ZH 行为回归测试 `apps/web/test/store-toast-i18n.test.ts` 与 `apps/web/test/panel-i18n-en-guard.test.ts` 词典零中文泄漏守卫。
 - 修复 `server-hub` 与 `android-standalone` 模式下远端新建对话（`createProductSession`）及 Android 分支（`branchProductSession`）失败时静默回退写入浏览器 `localStorage` 产生幽灵会话的问题：远端 `POST` 失败改为快速返回 `null`，`createNewSession` 与 `sendPrompt` 展示连接失败提示并保留欢迎页草稿、引用与图片附件，纯 `browser-local` 模式保持不变。
