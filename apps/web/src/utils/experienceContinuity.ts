@@ -522,6 +522,7 @@ export function useDraftPersistence(
         scopeKey,
         text: '',
         revision: getDraftScopeRevision(scopeKey),
+        awaitingScopeEdit: true,
       };
       return;
     }
