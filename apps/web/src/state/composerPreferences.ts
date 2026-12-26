@@ -29,9 +29,12 @@ export function resolveSelectedModelEffort(
   models: readonly ModelDescriptor[],
   modelId: string,
   effortLevel: ProductEffortLevel,
+  options?: { preserveOnEmptyCatalog?: boolean },
 ): ProductEffortLevel {
+  const validEffort: ProductEffortLevel = isReasoningEffort(effortLevel) ? effortLevel : '';
+  if (options?.preserveOnEmptyCatalog && models.length === 0) return validEffort;
   return supportedReasoningEffort(
-    isReasoningEffort(effortLevel) ? effortLevel : '',
+    validEffort,
     models.find((item) => item.id === modelId)?.supportedEfforts,
   );
 }
@@ -41,7 +44,18 @@ export function reconcileModelAndEffort(params: {
   selectedModelId: string;
   effortLevel: ProductEffortLevel;
   fallbackModelId: string;
+  preserveOnEmptyCatalog?: boolean;
 }): { modelId: string; effort: ProductEffortLevel; modelChanged: boolean; effortChanged: boolean } {
+  if (params.preserveOnEmptyCatalog && params.models.length === 0) {
+    const modelId = params.selectedModelId || params.fallbackModelId;
+    const effort: ProductEffortLevel = isReasoningEffort(params.effortLevel) ? params.effortLevel : '';
+    return {
+      modelId,
+      effort,
+      modelChanged: modelId !== params.selectedModelId,
+      effortChanged: effort !== params.effortLevel,
+    };
+  }
   const matched = params.models.find((item) => item.id === params.selectedModelId);
   const resolvedModel =
     matched ??
@@ -66,6 +80,7 @@ export function reconcileModelAndEffort(params: {
 export function applyBootstrapModelReconciliation(params: {
   models: readonly ModelDescriptor[];
   fallbackModelId: string;
+  preserveOnEmptyCatalog?: boolean;
   composerRef: { current: { agentId: string; modelId: string; effort: ProductEffortLevel } };
   activeSessionId: string;
   lastUsageBySession: Map<string, unknown>;
@@ -77,6 +92,7 @@ export function applyBootstrapModelReconciliation(params: {
     selectedModelId: params.composerRef.current.modelId,
     effortLevel: params.composerRef.current.effort,
     fallbackModelId: params.fallbackModelId,
+    preserveOnEmptyCatalog: params.preserveOnEmptyCatalog,
   });
   if (!rec.modelChanged && !rec.effortChanged) return;
   if (rec.modelChanged && params.activeSessionId) params.lastUsageBySession.delete(params.activeSessionId);
@@ -88,7 +104,12 @@ export function applyBootstrapModelReconciliation(params: {
 
 type LocalCatalog = Pick<OsmatProductStore, 'models' | 'agents' | 'settings' | 'workspaces' | 'hostCapabilities'>;
 
-export function localComposerDefaults(catalog: LocalCatalog, preferredAgent?: string, workspace?: string) {
+export function localComposerDefaults(
+  catalog: LocalCatalog,
+  preferredAgent?: string,
+  workspace?: string,
+  options?: { preserveOnEmptyCatalog?: boolean },
+) {
   const { models, agents, settings, workspaces, hostCapabilities } = catalog;
   const savedWorkspace = workspace ?? safeGetStorage('local', composerKey('workspace'));
   const workspacePath = savedWorkspace === '' || savedWorkspace === hostCapabilities.workspaceRoot
@@ -103,6 +124,7 @@ export function localComposerDefaults(catalog: LocalCatalog, preferredAgent?: st
     selectedModelId: savedModel,
     effortLevel: isReasoningEffort(savedEffort) ? savedEffort : '',
     fallbackModelId: settings.defaultModelId,
+    preserveOnEmptyCatalog: options?.preserveOnEmptyCatalog,
   });
   return {
     agentId, workspacePath, modelId, effort,

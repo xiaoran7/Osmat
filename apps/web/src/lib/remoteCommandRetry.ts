@@ -8,6 +8,7 @@ import {
   dispatchRemoteCommand,
   fetchRemoteSessionDetail,
   formatRemoteErrorCode,
+  makeClientCmdId,
   type RemoteCommandRecord,
   type RemoteRunnerInfo,
   type RemoteSessionDetail,
@@ -256,6 +257,7 @@ export function applyAcceptedTurnStartToSessions(
       controlConnected: true,
       ...(nextTurn ? { executionState: 'running', currentTurnId: turnId } : {}),
       ...(nextBindingStateAtMs !== undefined ? { bindingStateAtMs: nextBindingStateAtMs } : {}),
+      ...(shouldStamp ? { bindingCursor: undefined } : {}),
     };
   });
 }
@@ -316,6 +318,33 @@ export function buildSendPromptCommand(opts: {
           ...(opts.effort ? { effort: opts.effort } : {}),
         }),
     ...(opts.attachments && opts.attachments.length > 0 ? { attachments: opts.attachments } : {}),
+  };
+}
+
+export function resolveRetryPromptOptions(
+  prompt: Pick<
+    OptimisticRemotePrompt,
+    'acquireControl' | 'expectedTurnId' | 'permissionMode' | 'model' | 'effort' | 'attachments'
+  >,
+  liveSession?: Pick<RemoteSessionInfo, 'currentTurnId'> | null,
+): {
+  acquireControl: boolean;
+  expectedTurnId?: string;
+  permissionMode?: OptimisticRemotePrompt['permissionMode'];
+  model?: string;
+  effort?: string;
+  attachments?: OptimisticRemotePrompt['attachments'];
+} {
+  const expectedTurnId = prompt.expectedTurnId?.trim() || undefined;
+  const liveTurnId = liveSession?.currentTurnId?.trim() || undefined;
+  const staleExpectedTurn = Boolean(expectedTurnId && expectedTurnId !== liveTurnId);
+  return {
+    acquireControl: staleExpectedTurn ? true : (prompt.acquireControl ?? true),
+    expectedTurnId: staleExpectedTurn ? undefined : expectedTurnId,
+    ...(prompt.permissionMode ? { permissionMode: prompt.permissionMode } : {}),
+    ...(prompt.model ? { model: prompt.model } : {}),
+    ...(prompt.effort ? { effort: prompt.effort } : {}),
+    ...(prompt.attachments && prompt.attachments.length > 0 ? { attachments: prompt.attachments } : {}),
   };
 }
 
@@ -449,9 +478,9 @@ export function resolveRemoteCommandRetryStatus(
     return { action: 'resend', reason: 'detail_unavailable' };
   }
   const match = detail.commands.find(
-    ({ command }) =>
-      command.client_cmd_id === clientCmdId &&
-      (!hubSessionId || !command.hub_session_id || command.hub_session_id === hubSessionId),
+    (record) =>
+      record?.command?.client_cmd_id === clientCmdId &&
+      (!hubSessionId || !record.command.hub_session_id || record.command.hub_session_id === hubSessionId),
   );
   if (!match) {
     return { action: 'resend', reason: 'not_found' };
@@ -459,7 +488,7 @@ export function resolveRemoteCommandRetryStatus(
   if (!match.receipt) {
     return { action: 'reconcile', reason: 'in_flight', status: 'running' };
   }
-  const status = match.receipt.status.trim().toLowerCase();
+  const status = typeof match.receipt.status === 'string' ? match.receipt.status.trim().toLowerCase() : '';
   const turnId = match.receipt.result?.turn?.id;
   if (status === 'accepted' || status === 'running' || status === 'succeeded' || Boolean(turnId)) {
     return { action: 'reconcile', reason: 'committed', status, ...(turnId ? { turnId } : {}) };
@@ -494,6 +523,7 @@ export interface ExecuteUnknownOutcomeRetryParams {
   onReconciled?: (turnId?: string, binding?: RemoteSessionDetail['binding'], status?: string) => void;
   fetchDetail?: typeof fetchRemoteSessionDetail;
   dispatchCommand?: typeof dispatchRemoteCommand;
+  makeCmdId?: () => string;
 }
 
 export function createUnknownOutcomeRetryFences(params: {
@@ -535,6 +565,7 @@ export async function executeUnknownOutcomeRetry(
     onReconciled,
     fetchDetail = fetchRemoteSessionDetail,
     dispatchCommand = dispatchRemoteCommand,
+    makeCmdId = makeClientCmdId,
   } = params;
   if (!prompt.clientCmdId || inFlightIds.has(prompt.id)) return 'locked';
   if (!isConnectionCurrent()) return 'resent_failed';
@@ -544,6 +575,7 @@ export async function executeUnknownOutcomeRetry(
     return 'resent_failed';
   }
 
+  let activeClientCmdId = prompt.clientCmdId;
   let nextRetryCommand = prompt.retryCommand;
   inFlightIds.add(prompt.id);
   setOptimisticPrompts((prev) =>
@@ -555,7 +587,7 @@ export async function executeUnknownOutcomeRetry(
   );
 
   try {
-    const detail = await fetchDetail(prompt.runnerId, prompt.hubSessionId, undefined, true).catch(() => ({
+    const detail = await fetchDetail(prompt.runnerId, prompt.hubSessionId, undefined, false).catch(() => ({
       ok: false as const,
       status: 0,
       data: null,
@@ -601,18 +633,48 @@ export async function executeUnknownOutcomeRetry(
       return 'fallback';
     }
 
+    const unreconciledPriorAttempt =
+      decision.reason === 'detail_unavailable' ||
+      decision.reason === 'indeterminate' ||
+      decision.reason === 'not_found';
+    if (decision.reason === 'terminal_failure') {
+      activeClientCmdId = makeCmdId();
+      setOptimisticPrompts((prev) =>
+        prev.map((item) =>
+          item.id === prompt.id && item.clientCmdId === prompt.clientCmdId && item.status !== 'sent'
+            ? {
+                ...item,
+                status: 'sending',
+                clientCmdId: activeClientCmdId,
+                errorCode: undefined,
+                errorMessage: undefined,
+              }
+            : item,
+        ),
+      );
+    }
+
     const hostGeneration = currentHostGeneration || prompt.retryCommand.hostGeneration;
     const { command } = prompt.retryCommand;
     nextRetryCommand = { hostGeneration, command };
-    const result = await dispatchCommand(prompt.runnerId, prompt.hubSessionId, hostGeneration, command, prompt.clientCmdId);
+    const result = await dispatchCommand(prompt.runnerId, prompt.hubSessionId, hostGeneration, command, activeClientCmdId);
     if (!isConnectionCurrent()) return 'resent_failed';
     const turnId = result.data?.receipt?.result?.turn?.id;
+    const receipt = result.data?.receipt;
+    const receiptStatus = receipt?.status?.trim().toLowerCase();
+    const hasTerminalReceipt =
+      (receiptStatus === 'failed' || receiptStatus === 'rejected') &&
+      (!receipt?.client_cmd_id || receipt.client_cmd_id === activeClientCmdId);
+    const preserveUnknownOutcome =
+      isUnknownOutcomeError(result.errorCode) ||
+      (unreconciledPriorAttempt && !hasTerminalReceipt);
     setOptimisticPrompts((prev) =>
       prev.map((item) => {
         if (item.id !== prompt.id || item.status !== 'sending') return item;
         if (result.ok) {
           return {
             ...item,
+            clientCmdId: activeClientCmdId,
             status: 'sent',
             turnId: turnId ?? item.turnId,
             errorCode: undefined,
@@ -622,10 +684,15 @@ export async function executeUnknownOutcomeRetry(
         }
         return {
           ...item,
+          clientCmdId: activeClientCmdId,
           status: 'failed',
-          errorCode: result.errorCode,
+          errorCode: isUnknownOutcomeError(result.errorCode)
+            ? result.errorCode
+            : preserveUnknownOutcome
+              ? (prompt.errorCode ?? 'command_outcome_unknown')
+              : result.errorCode,
           errorMessage: result.errorMessage,
-          retryCommand: isUnknownOutcomeError(result.errorCode) ? nextRetryCommand : undefined,
+          retryCommand: preserveUnknownOutcome ? nextRetryCommand : undefined,
         };
       }),
     );
@@ -646,8 +713,9 @@ export async function executeUnknownOutcomeRetry(
         item.id === prompt.id && item.status === 'sending'
           ? {
               ...item,
+              clientCmdId: activeClientCmdId,
               status: 'failed',
-              errorCode: prompt.errorCode,
+              errorCode: prompt.errorCode ?? 'command_outcome_unknown',
               errorMessage: prompt.errorMessage,
               retryCommand: nextRetryCommand,
             }

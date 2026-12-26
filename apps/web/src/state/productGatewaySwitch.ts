@@ -14,15 +14,52 @@ import type {
   ActiveStreamingRun, OsmatHomeMetadata, ProductSettingsState,
   QueuedFollowUpItem,
 } from '../types/product';
-import { clearBootstrapSwrSnapshot } from './productAndroidBridge';
+import {
+  clearBootstrapSwrSnapshot, getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey,
+} from './productAndroidBridge';
 import {
   DEFAULT_HOST_CAPABILITIES, DEFAULT_PRODUCT_SETTINGS, getStoredGatewayBaseUrl,
   setStoredGatewayBaseUrl,
 } from './productApiClient';
 import { EMPTY_DECLARATIVE_MEMORY } from './productSseClient';
-import {
-  lastTurnUsageBySession, lastUsageBySession, setStreamingDeltaSnapshot,
-} from './ephemeralStores';
+import { resetEphemeralTenantStores } from './ephemeralStores';
+import { invalidateSessionDraftMirror } from '../utils/experienceContinuity';
+
+export interface GatewayScopeSnapshot {
+  gatewaySeq: number;
+  scopeKey: string;
+  scopeEpoch: number;
+  gatewayBaseUrl: string;
+}
+
+export interface GatewayScopeGuard {
+  readonly snapshot: GatewayScopeSnapshot;
+  isCurrent: () => boolean;
+}
+
+export function captureGatewayScopeGuard(
+  gatewayScopeSeqRef?: MutableRefObject<number>,
+): GatewayScopeGuard {
+  const read = (): GatewayScopeSnapshot => ({
+    gatewaySeq: gatewayScopeSeqRef?.current ?? 0,
+    scopeKey: resolveBootstrapSwrScopeKey(),
+    scopeEpoch: getBootstrapSwrScopeEpoch(),
+    gatewayBaseUrl: getStoredGatewayBaseUrl(),
+  });
+  const snapshot = read();
+  return {
+    snapshot,
+    isCurrent: () => {
+      const current = read();
+      return (
+        current.gatewaySeq === snapshot.gatewaySeq &&
+        current.scopeKey === snapshot.scopeKey &&
+        current.scopeEpoch === snapshot.scopeEpoch &&
+        current.gatewayBaseUrl === snapshot.gatewayBaseUrl
+      );
+    },
+  };
+}
 
 export interface GatewaySwitchResetDeps {
   runEpochRef: MutableRefObject<number>;
@@ -81,16 +118,15 @@ export function resetStateForGatewaySwitch(deps: GatewaySwitchResetDeps, url: st
   deps.setLastRunAborted(false);
   deps.streamingRunRef.current = null;
   deps.setStreamingRun(null);
-  setStreamingDeltaSnapshot(null);
   deps.liveEntriesRef.current = [];
   deps.activeRunSettledRef.current = null;
 
-  // 2. Clear queued prompts, pending approvals, and per-session token usage caches.
+  // 2. Clear queued prompts, pending approvals, ephemeral composer/usage/streaming stores, and draft scope.
   deps.queuedBySessionRef.current = {};
   deps.setQueuedBySession({});
   deps.clearAllApprovals();
-  lastUsageBySession.clear();
-  lastTurnUsageBySession.clear();
+  resetEphemeralTenantStores();
+  invalidateSessionDraftMirror();
 
   // 3. Reset all gateway-scoped state slices before persisting the new gateway URL.
   deps.setActiveSessionId('');

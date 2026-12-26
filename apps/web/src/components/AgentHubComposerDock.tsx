@@ -8,14 +8,41 @@ import { memo, useCallback, useEffect, useRef, useState, type ComponentProps, ty
 import { isCodexGoalCommand } from '../lib/agentSlashCommands';
 import { useSlashCommands } from '../state/productCommandsApi';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
+import {
+  exceedsRemoteCommandBudget,
+  formatQuotedPrompt,
+  REMOTE_PAYLOAD_TOO_LARGE_EN,
+  REMOTE_PAYLOAD_TOO_LARGE_ZH,
+} from '../lib/composerSubmitPreflight';
 import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { OptimisticRemoteAttachment } from '../state/agentHubFsm';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { formatRemoteQueueError, isIndeterminateRemoteQueueError } from '../state/useRemotePromptQueue';
 import { buildSessionDraftScopeKey, clearScopedSessionDraft, markSharedDraftDirty, readScopedSessionDraft, useSharedDraft, type DraftScopeIdentity } from '../state/useSharedDraft';
+import type { QuotedSnippet } from '../types/product';
 import { readSessionDraft, useDraftPersistence, writeSessionDraft } from '../utils/experienceContinuity';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { AgentHubComposer, type AgentHubComposerSubmitPayload } from './AgentHubComposer';
+import { ComposerQuotesTray } from './ComposerAuxiliaryBars';
+
+const MAX_REMOTE_QUOTE_SCOPES = 24;
+const remoteQuotesByScope = new Map<string, QuotedSnippet[]>();
+
+function readRemoteSessionQuotes(scopeKey: string): QuotedSnippet[] {
+  return remoteQuotesByScope.get(scopeKey) ?? [];
+}
+
+function writeRemoteSessionQuotes(scopeKey: string, next: QuotedSnippet[]): void {
+  if (next.length === 0) {
+    remoteQuotesByScope.delete(scopeKey);
+    return;
+  }
+  if (!remoteQuotesByScope.has(scopeKey) && remoteQuotesByScope.size >= MAX_REMOTE_QUOTE_SCOPES) {
+    const oldestKey = remoteQuotesByScope.keys().next().value;
+    if (oldestKey !== undefined) remoteQuotesByScope.delete(oldestKey);
+  }
+  remoteQuotesByScope.set(scopeKey, next);
+}
 
 type ComposerProps = ComponentProps<typeof AgentHubComposer>;
 
@@ -27,6 +54,7 @@ export interface ComposerDraftHandoff {
     expectedScopeKey: string,
     submittedAttachments?: readonly OptimisticRemoteAttachment[],
   ) => void;
+  addQuote?: (label: string, text: string) => void;
 }
 
 function isSameAttachment(a: OptimisticRemoteAttachment, b: OptimisticRemoteAttachment): boolean {
@@ -110,12 +138,42 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   const customCommands = useSlashCommands(session.workspacePath);
   const draftRef = useRef(promptDraft);
   draftRef.current = promptDraft;
+  const [quoteState, setQuoteState] = useState<{ scopeKey: string; items: QuotedSnippet[] }>(() => ({
+    scopeKey: sessionScopeKey,
+    items: readRemoteSessionQuotes(sessionScopeKey),
+  }));
+  const quotes = quoteState.scopeKey === sessionScopeKey ? quoteState.items : readRemoteSessionQuotes(sessionScopeKey);
+  const quotesRef = useRef(quotes);
+  quotesRef.current = quotes;
   const activeScopeKeyRef = useRef(sessionScopeKey);
   activeScopeKeyRef.current = sessionScopeKey;
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
+  }, []);
+
+  const addQuote = useCallback((label: string, text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    const scopeKey = activeScopeKeyRef.current;
+    const nextItem: QuotedSnippet = {
+      id: `rqt_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      label: label.trim() || (isEn ? 'Quote' : '引用片段'),
+      text: clean,
+    };
+    const next = [...readRemoteSessionQuotes(scopeKey), nextItem];
+    writeRemoteSessionQuotes(scopeKey, next);
+    quotesRef.current = next;
+    setQuoteState({ scopeKey, items: next });
+  }, [isEn]);
+
+  const removeQuote = useCallback((id: string) => {
+    const scopeKey = activeScopeKeyRef.current;
+    const next = readRemoteSessionQuotes(scopeKey).filter((q) => q.id !== id);
+    writeRemoteSessionQuotes(scopeKey, next);
+    quotesRef.current = next;
+    setQuoteState({ scopeKey, items: next });
   }, []);
 
   const queued = agentHub.queue?.items ?? [];
@@ -175,23 +233,65 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
           agentHub.queue.setAttachments((files) => removeMatchingAttachments(files, submittedAttachments));
         }
       },
+      addQuote,
     };
     return () => { draftHandoffRef.current = null; };
-  }, [activeDraftScopeKey, agentHub.queue, clearSharedDraft, draftHandoffRef, sessionScopeKey]);
+  }, [activeDraftScopeKey, addQuote, agentHub.queue, clearSharedDraft, draftHandoffRef, sessionScopeKey]);
 
   const handleComposerSubmit = useCallback(
     async (payload: AgentHubComposerSubmitPayload, queue = true) => {
       const original = draftRef.current;
-      const goal = canSendGoalNow && isCodexGoalCommand(payload.prompt);
-      const allowSteerNow = !goal && canSteer && !queue && !payload.prompt.startsWith('/');
+      const capturedScopeKey = sessionScopeKey;
+      const currentQuotes = quotesRef.current;
+      const rawIsGoal = (codexGoal || canSendGoalNow) && isCodexGoalCommand(payload.prompt);
+      if (rawIsGoal && (currentQuotes.length > 0 || (payload.attachments?.length ?? 0) > 0)) {
+        agentHub.pushToast?.(
+          payload.attachments?.length && currentQuotes.length > 0
+            ? (isEn ? 'Send images and quotes in a separate message.' : '图片和引用请单独发送')
+            : currentQuotes.length > 0
+              ? (isEn ? 'Send quotes in a separate message.' : '引用请单独发送')
+              : (isEn ? 'Send images in a separate message.' : '图片请单独发送'),
+        );
+        return;
+      }
+      const mergedPrompt = currentQuotes.length > 0
+        ? formatQuotedPrompt(payload.prompt, currentQuotes)
+        : payload.prompt;
+      if (currentQuotes.length > 0 && exceedsRemoteCommandBudget({
+        mode: 'send_prompt',
+        hubSessionId: session.hubSessionId,
+        hostGeneration: session.hostGeneration ?? null,
+        promptText: mergedPrompt,
+        attachments: payload.attachments,
+        model: payload.model,
+        effort: payload.effort,
+        permissionMode: payload.permissionMode,
+      })) {
+        agentHub.pushToast?.(isEn ? REMOTE_PAYLOAD_TOO_LARGE_EN : REMOTE_PAYLOAD_TOO_LARGE_ZH);
+        return;
+      }
+      const nextPayload: AgentHubComposerSubmitPayload = mergedPrompt === payload.prompt
+        ? payload
+        : { ...payload, prompt: mergedPrompt };
+      const goal = canSendGoalNow && isCodexGoalCommand(nextPayload.prompt);
+      const allowSteerNow = !goal && canSteer && !queue && !nextPayload.prompt.startsWith('/');
       if (desktopOccupied || (!goal && !canDeliverNow && !allowSteerNow && !canEnqueuePrompt)) {
         if (writeBlockedReason) agentHub.pushToast?.(writeBlockedReason);
         return;
       }
       const defer = !goal && !canDeliverNow && !allowSteerNow;
-      const accepted = defer ? await agentHub.queue.enqueue(payload) : await onDispatchPayload(payload, !goal && canSteer);
+      const accepted = defer ? await agentHub.queue.enqueue(nextPayload) : await onDispatchPayload(nextPayload, !goal && canSteer);
       if (!accepted) return;
       if (defer) triggerTactileFeedback('confirm');
+      if (currentQuotes.length > 0) {
+        const submittedIds = new Set(currentQuotes.map((q) => q.id));
+        const remaining = readRemoteSessionQuotes(capturedScopeKey).filter((q) => !submittedIds.has(q.id));
+        writeRemoteSessionQuotes(capturedScopeKey, remaining);
+        if (mountedRef.current && activeScopeKeyRef.current === capturedScopeKey) {
+          quotesRef.current = remaining;
+          setQuoteState({ scopeKey: capturedScopeKey, items: remaining });
+        }
+      }
       if (draftRef.current === original) {
         draftRef.current = '';
         setPromptDraft('');
@@ -201,7 +301,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
       }
       if (payload.attachments) agentHub.queue.setAttachments(files => files.filter(file => !payload.attachments?.includes(file)));
     },
-    [agentHub, canDeliverNow, canEnqueuePrompt, canSendGoalNow, canSteer, desktopOccupied, draftScope, onDispatchPayload, session, sessionScopeKey, sharedDraft, writeBlockedReason],
+    [agentHub, canDeliverNow, canEnqueuePrompt, canSendGoalNow, canSteer, codexGoal, desktopOccupied, draftScope, isEn, onDispatchPayload, session, sessionScopeKey, sharedDraft, writeBlockedReason],
   );
 
   const handleInterrupt = useCallback(() => {
@@ -217,13 +317,14 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
       runnerId: session.runnerId,
       hubSessionId: session.hubSessionId,
     },
+    targetDraftScope: DraftScopeIdentity | undefined = draftScope,
   ) => {
     const isSameActiveScope = mountedRef.current && activeScopeKeyRef.current === targetScopeKey;
     if (!isSameActiveScope) {
       if (text) {
         const persisted = readSessionDraft(targetScopeKey);
         writeSessionDraft(targetScopeKey, persisted ? `${persisted}\n${text}` : text);
-        markSharedDraftDirty(targetSession, draftScope);
+        markSharedDraftDirty(targetSession, targetDraftScope, syncDrafts);
       }
       if (attachments?.length) {
         agentHub.queue.setAttachments(files => [...files, ...attachments], targetSession);
@@ -239,7 +340,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     if (attachments?.length) {
       agentHub.queue.setAttachments(files => [...files, ...attachments]);
     }
-  }, [agentHub.queue, draftScope, session.hubSessionId, session.runnerId, sessionScopeKey]);
+  }, [agentHub.queue, draftScope, session.hubSessionId, session.runnerId, sessionScopeKey, syncDrafts]);
   const handleFlushQueuedNow = useCallback(() => {
     if (bufferedPayload && canSteer && session.currentTurnId) void agentHub.queue.steer(bufferedPayload.id, session.currentTurnId);
   }, [agentHub.queue, bufferedPayload, canSteer, session.currentTurnId]);
@@ -248,9 +349,10 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     const target = bufferedPayload;
     const capturedScopeKey = sessionScopeKey;
     const capturedTarget = { runnerId: session.runnerId, hubSessionId: session.hubSessionId };
+    const capturedDraftScope = draftScope;
     if (!await agentHub.queue.remove(target.id)) return;
-    appendQueuedToDraft(target.command.text, target.command.attachments, capturedScopeKey, capturedTarget);
-  }, [agentHub.queue, appendQueuedToDraft, bufferedPayload, session.hubSessionId, session.runnerId, sessionScopeKey]);
+    appendQueuedToDraft(target.command.text, target.command.attachments, capturedScopeKey, capturedTarget, capturedDraftScope);
+  }, [agentHub.queue, appendQueuedToDraft, bufferedPayload, draftScope, session.hubSessionId, session.runnerId, sessionScopeKey]);
   const handleRetryQueued = useCallback(async () => {
     if (!bufferedPayload || bufferedPayload.state !== 'failed' || retryingQueuedRef.current) return;
     const target = bufferedPayload;
@@ -280,12 +382,13 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     }
     const capturedScopeKey = sessionScopeKey;
     const capturedTarget = { runnerId: session.runnerId, hubSessionId: session.hubSessionId };
+    const capturedDraftScope = draftScope;
     retryingQueuedRef.current = true;
     try {
       const removed = await agentHub.queue.remove(target.id);
       if (!removed) return;
       if (!mountedRef.current || activeScopeKeyRef.current !== capturedScopeKey) {
-        appendQueuedToDraft(target.command.text, target.command.attachments, capturedScopeKey, capturedTarget);
+        appendQueuedToDraft(target.command.text, target.command.attachments, capturedScopeKey, capturedTarget, capturedDraftScope);
         return;
       }
       let accepted = false;
@@ -301,7 +404,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
         if (stillSameScope) triggerTactileFeedback('confirm');
         return;
       }
-      appendQueuedToDraft(target.command.text, target.command.attachments, capturedScopeKey, capturedTarget);
+      appendQueuedToDraft(target.command.text, target.command.attachments, capturedScopeKey, capturedTarget, capturedDraftScope);
       if (stillSameScope) {
         agentHub.pushToast?.(
           isEn
@@ -312,7 +415,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     } finally {
       retryingQueuedRef.current = false;
     }
-  }, [agentHub, appendQueuedToDraft, bufferedPayload, canEnqueuePrompt, canRetryQueueHeadNow, canSendGoalNow, canSteer, controlPending, desktopOccupied, fifoRetryBlockedReason, isEn, onDispatchPayload, queued.length, selectedIndex, session.hubSessionId, session.runnerId, sessionScopeKey, writeBlockedReason]);
+  }, [agentHub, appendQueuedToDraft, bufferedPayload, canEnqueuePrompt, canRetryQueueHeadNow, canSendGoalNow, canSteer, controlPending, desktopOccupied, draftScope, fifoRetryBlockedReason, isEn, onDispatchPayload, queued.length, selectedIndex, session.hubSessionId, session.runnerId, sessionScopeKey, writeBlockedReason]);
   const handleCancelQueued = useCallback(
     () => { if (bufferedPayload) void agentHub.queue.remove(bufferedPayload.id); },
     [agentHub.queue, bufferedPayload],
@@ -339,6 +442,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
           </span>
         </div>
       )}
+      <ComposerQuotesTray quotes={quotes} onRemove={removeQuote} />
       <AgentHubComposer
         session={session}
         stageVisible={stageVisible}
@@ -375,6 +479,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
         queuedPrompt={bufferedPayload?.command.text ?? ''}
         queuedAttachmentCount={bufferedPayload?.command.attachments?.length ?? 0}
         attachments={agentHub.queue.attachments}
+        hasQuotes={quotes.length > 0}
         setAttachments={agentHub.queue.setAttachments}
         onPromptDraftChange={setPromptDraft}
         onSubmitPrompt={handleComposerSubmit}

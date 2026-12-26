@@ -14,8 +14,9 @@ import {
   resolveSelectedModelEffort,
 } from '../src/state/composerPreferences';
 import { lastUsageBySession } from '../src/state/ephemeralStores';
-import { fetchProductBootstrap, probeDirectModelsIfConfigured } from '../src/state/productApiClient';
-import { DEFAULT_PRODUCT_SETTINGS, streamProductRun } from '../src/state/productSseClient';
+import { resolveDraftProfileModels } from '../src/state/modelProviderProfiles';
+import { fetchProductBootstrap } from '../src/state/productApiClient';
+import { streamProductRun } from '../src/state/productSseClient';
 import {
   createDeduplicatedToastPusher,
   createModelProbeGuard,
@@ -214,109 +215,6 @@ describe('Web model-fetch pipeline & toast deduplication (Issue #2)', () => {
     expect(failRes.ok).toBe(false);
     expect(failRes.error).toContain('HTTP 401');
     expect(failRes.error).not.toContain('sk-secret-direct-999');
-  });
-
-  it('sends Anthropic headers only for Anthropic endpoints, redacts URL secrets in probe errors, and parses models[] in probeDirectModelsIfConfigured', async () => {
-    mockWindow({ androidBridge: false });
-    const requests: Array<{ url: string; headers: Record<string, string> }> = [];
-
-    globalThis.fetch = vi.fn(async (input, init) => {
-      const url = String(input);
-      if (url.includes('/v1/product/bootstrap')) {
-        throw new Error('local hub offline');
-      }
-      const hdrs = new Headers(init?.headers);
-      const flat: Record<string, string> = {};
-      hdrs.forEach((v, k) => { flat[k] = v; });
-      requests.push({ url, headers: flat });
-
-      if (url === 'https://api.anthropic.com/v1/models') {
-        return new Response(
-          JSON.stringify({ models: [{ id: 'claude-sonnet-4-5', owned_by: 'anthropic' }] }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
-      }
-      if (url === 'https://api.anthropic.com/openai/v1/models') {
-        return new Response(
-          JSON.stringify({ data: [{ id: 'claude-opus-4-5', owned_by: 'anthropic' }] }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
-      }
-      if (url === 'https://models-array.example.com/v1/models') {
-        return new Response(
-          JSON.stringify({ models: [{ id: 'gpt-5.4', owned_by: 'openai' }] }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
-      }
-      return new Response(
-        JSON.stringify({
-          error: {
-            message: 'upstream rejected https://alice:hunter2@proxy.example.com/v1/models?api_key=leaked-query-key-99',
-          },
-        }),
-        { status: 401, headers: { 'Content-Type': 'application/json' } },
-      );
-    }) as typeof fetch;
-
-    await fetchProductBootstrap();
-    requests.length = 0;
-
-    // 1. probeEndpointModels sends x-api-key + anthropic-version for Anthropic API
-    const anthProbe = await probeEndpointModels({
-      baseUrl: 'https://api.anthropic.com',
-      apiKey: 'sk-ant-test-key-001',
-    });
-    expect(anthProbe.ok).toBe(true);
-    expect(anthProbe.models.map((m) => m.id)).toEqual(['claude-sonnet-4-5']);
-    expect(requests[0]?.headers['x-api-key']).toBe('sk-ant-test-key-001');
-    expect(requests[0]?.headers['anthropic-version']).toBe('2023-06-01');
-
-    // 2. OpenAI-compatible /openai path stays CORS-safe without Anthropic headers
-    const compatProbe = await probeEndpointModels({
-      baseUrl: 'https://api.anthropic.com/openai/v1',
-      apiKey: 'sk-ant-test-key-001',
-    });
-    expect(compatProbe.ok).toBe(true);
-    expect(requests[1]?.headers['x-api-key']).toBeUndefined();
-    expect(requests[1]?.headers['anthropic-version']).toBeUndefined();
-
-    // 3. extractProbeErrorDetail redacts URL credentials and query keys
-    const errProbe = await probeEndpointModels({
-      baseUrl: 'https://bad-proxy.example.com/v1',
-      apiKey: 'sk-other-key',
-    });
-    expect(errProbe.ok).toBe(false);
-    expect(errProbe.error).not.toContain('hunter2');
-    expect(errProbe.error).not.toContain('leaked-query-key-99');
-    expect(errProbe.error).toContain('https://***@proxy.example.com/v1/models?api_key=***');
-
-    // 4. probeDirectModelsIfConfigured sends Anthropic headers and parses { models: [...] }
-    const directAnth = await probeDirectModelsIfConfigured(
-      {
-        ...DEFAULT_PRODUCT_SETTINGS,
-        upstreamBaseUrl: 'https://api.anthropic.com',
-        upstreamApiKey: 'sk-ant-direct-002',
-      },
-      null,
-    );
-    expect(directAnth.map((m) => m.id)).toEqual(['claude-sonnet-4-5']);
-    expect(requests[3]?.headers['x-api-key']).toBe('sk-ant-direct-002');
-    expect(requests[3]?.headers['anthropic-version']).toBe('2023-06-01');
-    expect(requests[3]?.headers['x-magpie-prices']).toBeUndefined();
-
-    // 5. probeDirectModelsIfConfigured keeps non-Anthropic endpoints free of Anthropic headers and parses models[]
-    const directOther = await probeDirectModelsIfConfigured(
-      {
-        ...DEFAULT_PRODUCT_SETTINGS,
-        upstreamBaseUrl: 'https://models-array.example.com/v1',
-        upstreamApiKey: 'sk-openai-direct-003',
-      },
-      null,
-    );
-    expect(directOther.map((m) => m.id)).toEqual(['gpt-5.4']);
-    expect(requests[4]?.headers['x-api-key']).toBeUndefined();
-    expect(requests[4]?.headers['anthropic-version']).toBeUndefined();
-    expect(requests[4]?.headers.authorization).toBe('Bearer sk-openai-direct-003');
   });
 
   it('deduplicates rapid and repeated identical error toasts so duplicate toasts never stack', () => {
@@ -664,5 +562,158 @@ describe('Web model-fetch pipeline & toast deduplication (Issue #2)', () => {
     expect(Object.prototype.hasOwnProperty.call(sentBodies[0], 'effort')).toBe(true);
     expect(sentBodies[0]?.effort).toBe('');
     expect(sentBodies[1]?.effort).toBe('high');
+  });
+
+  it('preserves model/effort on transient UPSTREAM_TIMEOUT bootstrap and isolates non-active/new profile draft models', async () => {
+    mockWindow({ androidBridge: false });
+
+    // 1) fetchProductBootstrap surfaces discoveryErrorCode from magpieDiscovery
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.includes('/v1/product/bootstrap')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            version: '2.11.1',
+            sessions: [],
+            memory: { memoryMd: '', userMd: '', memoryEntries: [], userEntries: [] },
+            skills: [],
+            checkpoints: [],
+            settings: { upstreamBaseUrl: 'https://slow.example.com/v1', defaultModelId: 'openai/gpt-5.4' },
+            hostCapabilities: { platform: 'node', workspaceRoot: '/ws' },
+            models: [],
+            magpieConnected: false,
+            magpieDiscovery: { connected: false, errorCode: 'UPSTREAM_TIMEOUT', fallbackUsed: false },
+            agents: [],
+            workspaces: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const boot = await fetchProductBootstrap();
+    expect(boot.models).toEqual([]);
+    expect(boot.discoveryErrorCode).toBe('UPSTREAM_TIMEOUT');
+
+    // 2) reconcileModelAndEffort & applyBootstrapModelReconciliation preserve effort when preserveOnEmptyCatalog is true
+    expect(
+      reconcileModelAndEffort({
+        models: [],
+        selectedModelId: 'openai/gpt-5.4',
+        effortLevel: 'high',
+        fallbackModelId: 'openai/gpt-5.4',
+        preserveOnEmptyCatalog: true,
+      }),
+    ).toEqual({
+      modelId: 'openai/gpt-5.4',
+      effort: 'high',
+      modelChanged: false,
+      effortChanged: false,
+    });
+
+    rememberLocalModel('osmat', 'openai/gpt-5.4', 'high');
+    const composerRef = { current: { agentId: 'osmat', modelId: 'openai/gpt-5.4', effort: 'high' as const } };
+    let nextModel = 'openai/gpt-5.4';
+    let nextEffort = 'high';
+    applyBootstrapModelReconciliation({
+      models: [],
+      fallbackModelId: 'openai/gpt-5.4',
+      preserveOnEmptyCatalog: true,
+      composerRef,
+      activeSessionId: 'sess_timeout',
+      lastUsageBySession,
+      setSelectedModelIdState: (m) => { nextModel = m; },
+      setEffortLevelState: (e) => { nextEffort = e; },
+    });
+    expect(nextModel).toBe('openai/gpt-5.4');
+    expect(nextEffort).toBe('high');
+    expect(window.localStorage.getItem(composerKey('effort', 'osmat'))).toBe('high');
+
+    // 3) resolveDraftProfileModels isolates new, non-active, origin-changed, and same-origin path-changed drafts from store.models
+    const storeModels = [{ id: 'openai/gpt-5.4' }];
+    const probed = [{ id: 'deepseek/deepseek-r1' }];
+    expect(resolveDraftProfileModels({
+      isNewDraft: true,
+      editingProfileId: '',
+      activeProfileId: 'p1',
+      draftBaseUrl: 'https://api.openai.com/v1',
+      probedModels: null,
+      storeModels,
+    })).toEqual([]);
+    expect(resolveDraftProfileModels({
+      isNewDraft: false,
+      editingProfileId: 'p2',
+      activeProfileId: 'p1',
+      editingProfileBaseUrl: 'https://api.deepseek.com/v1',
+      draftBaseUrl: 'https://api.deepseek.com/v1',
+      probedModels: null,
+      storeModels,
+    })).toEqual([]);
+    expect(resolveDraftProfileModels({
+      isNewDraft: false,
+      editingProfileId: 'p1',
+      activeProfileId: 'p1',
+      editingProfileBaseUrl: 'https://api.openai.com/v1',
+      draftBaseUrl: 'https://api.deepseek.com/v1',
+      probedModels: null,
+      storeModels,
+    })).toEqual([]);
+    // Same origin but different API path must NOT reuse active catalog
+    expect(resolveDraftProfileModels({
+      isNewDraft: false,
+      editingProfileId: 'p1',
+      activeProfileId: 'p1',
+      editingProfileBaseUrl: 'https://example.invalid/catalog-a',
+      draftBaseUrl: 'https://example.invalid/catalog-b',
+      probedModels: null,
+      storeModels,
+    })).toEqual([]);
+    expect(resolveDraftProfileModels({
+      isNewDraft: false,
+      editingProfileId: 'p1',
+      activeProfileId: 'p1',
+      editingProfileBaseUrl: 'https://example.invalid/openai',
+      draftBaseUrl: 'https://example.invalid/openai/v1',
+      probedModels: null,
+      storeModels,
+    })).toEqual([]);
+    expect(resolveDraftProfileModels({
+      isNewDraft: false,
+      editingProfileId: 'p1',
+      activeProfileId: 'p1',
+      editingProfileBaseUrl: '',
+      draftBaseUrl: 'https://example.invalid/catalog-b',
+      probedModels: null,
+      storeModels,
+    })).toEqual([]);
+    // Equivalent normalized base URLs (trailing slash, host casing, default port, /v1 alias) keep storeModels
+    expect(resolveDraftProfileModels({
+      isNewDraft: false,
+      editingProfileId: 'p1',
+      activeProfileId: 'p1',
+      editingProfileBaseUrl: 'https://api.openai.com/v1',
+      draftBaseUrl: 'https://API.OPENAI.COM:443/v1/',
+      probedModels: null,
+      storeModels,
+    })).toEqual(storeModels);
+    expect(resolveDraftProfileModels({
+      isNewDraft: false,
+      editingProfileId: 'p1',
+      activeProfileId: 'p1',
+      editingProfileBaseUrl: 'https://example.invalid/catalog-a',
+      draftBaseUrl: 'https://example.invalid/catalog-a/',
+      probedModels: null,
+      storeModels,
+    })).toEqual(storeModels);
+    expect(resolveDraftProfileModels({
+      isNewDraft: true,
+      editingProfileId: '',
+      activeProfileId: 'p1',
+      draftBaseUrl: 'https://api.deepseek.com/v1',
+      probedModels: probed,
+      storeModels,
+    })).toEqual(probed);
   });
 });

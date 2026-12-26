@@ -12,6 +12,7 @@ import { AgentHubComposerDock } from '../src/components/AgentHubComposerDock';
 import { SettingsChatPanel } from '../src/components/SettingsChatAndNotifPanels';
 import { I18nProvider } from '../src/i18n/messages';
 import type { RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
+import { clearPlatformTenantCaches } from '../src/lib/platformCacheReset';
 import {
   getPendingPreferenceCount,
   getRemoteComposerSyncStatus,
@@ -735,5 +736,55 @@ describe('Shared draft sync (#94) — scoped isolation, single-POST writes & 404
       { action: 'save_draft', text: 'draft before upgrade', revision: 0 },
     ]);
     reconnectedEngine.stop();
+  });
+
+  it('clears draft and remote composer unsupported caches on clearPlatformTenantCaches() across account A -> B -> A re-login', async () => {
+    vi.useFakeTimers();
+    const endpoint = 'https://tenant-reset-gw.example.com';
+    const scopeA = { endpoint, account: 'acct-alice', explicitAccount: true };
+    const scopeB = { endpoint, account: 'acct-bob', explicitAccount: true };
+    const path = '/sessions/pc/hub-tenant/queue';
+    const session = { runnerId: 'pc', hubSessionId: 'hub-tenant', composer: null };
+    const choice = { model: 'o3', custom: false, effort: 'high', permissionMode: 'auto' as const };
+    const noop = () => {};
+    setRemotePreferenceScope(scopeA);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ error: 'route_not_found' }, { status: 404 })));
+    rememberRemoteSession('pc', 'hub-tenant', choice, { effort: 'high' });
+    await syncSessionChoice(session);
+    expect(getRemoteComposerSyncStatus(scopeA)).toBe('unsupported');
+    let serverUpgraded = false;
+    let draftCalls = 0;
+    const runDraft = async (text: string) => {
+      const eng = createSharedDraftSync({
+        path, storageKey: buildDraftStorageKey(path, scopeA), endpoint,
+        getText: () => text, setText: noop, onConflict: noop, onStatus: noop,
+        requestFn: async (_p, body) => {
+          draftCalls += 1;
+          if (!serverUpgraded) throw Object.assign(new Error('HTTP_404'), { status: 404, code: 'HTTP_404' });
+          const req = body as { action: string; text?: string };
+          return req.action === 'draft' ? { revision: 0, text: '' } : { revision: 1, text: req.text ?? '' };
+        },
+      });
+      eng.start();
+      await vi.advanceTimersByTimeAsync(0);
+      eng.stop();
+    };
+    await runDraft('alice draft');
+    expect(getDraftEndpointCapability(endpoint)).toBe('unsupported');
+    setRemotePreferenceScope(scopeB);
+    clearPlatformTenantCaches();
+    expect(getDraftEndpointCapability(endpoint)).toBe('unknown');
+    expect(getRemoteComposerSyncStatus(scopeA)).toBe('unknown');
+    expect(getRemoteComposerSyncStatus(scopeB)).toBe('unknown');
+    serverUpgraded = true;
+    draftCalls = 0;
+    setRemotePreferenceScope(scopeA);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ composer: { revision: 1, model: 'o3', effort: 'high', permissionMode: 'auto' } })));
+    rememberRemoteSession('pc', 'hub-tenant', choice, { effort: 'high' });
+    await syncSessionChoice(session);
+    expect(getRemoteComposerSyncStatus(scopeA)).toBe('supported');
+    await runDraft('alice upgraded');
+    expect(draftCalls).toBe(2);
+    expect(getDraftEndpointCapability(endpoint)).toBe('supported');
   });
 });

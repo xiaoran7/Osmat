@@ -16,7 +16,7 @@ import {
   parseAllUnifiedDiffs,
   type ParsedDiffStats,
 } from '../lib/universalDiffParser';
-import { IconCheck, IconChevronRight, IconCopy } from './Icons';
+import { IconCheck, IconChevronRight, IconCopy, IconQuote } from './Icons';
 import { UnifiedDiffViewer } from './UnifiedDiffViewer';
 import { inferToolCategory, ToolCodeSection, ToolGlyph, toolPreview } from './ToolActivitySummary';
 
@@ -152,11 +152,13 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
   isEn = false,
   compact = false,
   defaultOpen = false,
+  onQuote,
 }: {
   item: ConversationItem;
   isEn?: boolean;
   compact?: boolean;
   defaultOpen?: boolean;
+  onQuote?: (label: string, text: string) => void;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   const [hasOpened, setHasOpened] = useState(defaultOpen);
@@ -191,17 +193,18 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
   const fullDetail = !diffStats && !command && cleanDetail !== description ? cleanDetail : '';
   const hasBody = Boolean(diffStats || fullDetail || command || item.output?.trim() || description);
 
+  const toolPayload = [
+    command,
+    fullDetail,
+    description,
+    item.output,
+    diffSource === 'text' ? item.text : '',
+    diffSource === 'diff' || diffSource === 'rawInput' ? allDiffs.map(diff => diff.patch).join('\n') : '',
+  ].filter(Boolean).join('\n\n');
+
   const handleCopyOutput = async () => {
-    const payload = [
-      command,
-      fullDetail,
-      description,
-      item.output,
-      diffSource === 'text' ? item.text : '',
-      diffSource === 'diff' || diffSource === 'rawInput' ? allDiffs.map(diff => diff.patch).join('\n') : '',
-    ].filter(Boolean).join('\n\n');
-    if (!payload) return;
-    if (await copyTextUniversal(payload, displayLabel)) {
+    if (!toolPayload) return;
+    if (await copyTextUniversal(toolPayload, displayLabel)) {
       setCopied(true);
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
@@ -299,6 +302,16 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
                   {copied ? <IconCheck size={11} /> : <IconCopy size={11} />}
                   <span>{copied ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy details' : '复制详情')}</span>
                 </button>
+                {onQuote && toolPayload ? (
+                  <button
+                    type="button"
+                    className="ah-mini-copy-btn"
+                    onClick={() => onQuote(displayLabel, toolPayload.slice(0, 800))}
+                  >
+                    <IconQuote size={11} />
+                    <span>{isEn ? 'Quote' : '引用'}</span>
+                  </button>
+                ) : null}
               </div>
             </div>
           </div>

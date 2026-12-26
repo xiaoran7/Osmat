@@ -20,7 +20,11 @@ import { rejectUntrustedOrigin } from './http-security.js';
 import { isRemoteWorkspaceId, type LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
 import { tryHandleLocalRunnerFsRoute } from './local-runner-fs.js';
 import { listOsmatSessionCandidates, withLocalClaudeEfforts } from './local-runner-merge.js';
-import { isSyntheticLocalRunnerId, syntheticRunnerUnavailableResult } from './local-runner-protocol.js';
+import {
+  isSyntheticLocalRunnerId,
+  normalizeCommandReceiptResponse,
+  syntheticRunnerUnavailableResult,
+} from './local-runner-protocol.js';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import type { ProductStore } from './product-store.js';
 import { readJsonFileSafe } from './product-store-io.js';
@@ -516,7 +520,14 @@ export async function handleEmbeddedAgentHubRoute(
         return true;
       }
       const proxied = await agentHubClient.proxyJson('POST', `${safePath}${forwardSearch}`, body);
-      sendJson(res, proxied.status, proxied.body, mergeProxyHeaders(proxied));
+      const response = proxied.ok
+        ? normalizeCommandReceiptResponse(proxied.status, proxied.body, {
+          runnerId: targetRunnerId,
+          fallbackHubSessionId: body.hub_session_id,
+          fallbackCommandId: body.client_cmd_id,
+        })
+        : { status: proxied.status, body: proxied.body };
+      sendJson(res, response.status, response.body, mergeProxyHeaders(proxied));
       return true;
     }
 
@@ -525,11 +536,21 @@ export async function handleEmbeddedAgentHubRoute(
       return withClientAbort(res, async (signal) => {
         if (signal.aborted) return true;
         localDirect.prefetchLightSnapshot();
-        const proxied = await agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`, undefined, { signal });
+        const hasLocalFallback = Boolean(await localDirect.resolveLocalRunnerId());
+        if (signal.aborted) return true;
+        const proxyOpts = hasLocalFallback
+          ? { timeoutMs: LOCAL_FALLBACK_CLOUD_TIMEOUT_MS, maxRetries: 0, signal }
+          : { signal };
+        const proxied = await agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`, undefined, proxyOpts);
         if (signal.aborted) return true;
         const enriched = await localDirect.enrichRemoteSessionsResponse(proxied.status, proxied.body, false, proxied.retryAfterMs);
         if (!res.writableEnded && !res.destroyed && !signal.aborted) {
-          sendJson(res, enriched.status, enriched.body, enriched.status === 429 ? mergeProxyHeaders(proxied) : undefined);
+          sendJson(
+            res,
+            enriched.status,
+            enriched.body,
+            enriched.status === 429 || proxied.status === 429 ? mergeProxyHeaders(proxied) : undefined,
+          );
         }
         return true;
       });
@@ -621,9 +642,9 @@ export async function handleEmbeddedAgentHubRoute(
       const isSnapshotPreview = reqUrl.searchParams.get('osmat_snapshot') === '1';
       return withClientAbort(res, async (signal) => {
         const isLocalRunner = !gatewayHistory && reqRunner && await localDirect.matchesLocalRunnerId(reqRunner);
-        if (isLocalRunner && afterCur === 0 && reqHub) {
+        if (isLocalRunner && isSnapshotPreview && afterCur === 0 && reqHub) {
           const convSnap = await localDirect.fetchLocalConversationSnapshotFallback(
-            reqRunner, reqHub, hintProvider, hintNativeId, isSnapshotPreview,
+            reqRunner, reqHub, hintProvider, hintNativeId, true,
           );
           if (convSnap.handled) {
             if (!res.writableEnded && !res.destroyed && !signal.aborted) sendJson(res, convSnap.status, convSnap.body);
@@ -646,6 +667,16 @@ export async function handleEmbeddedAgentHubRoute(
           if (signal.aborted || localEv.status === 499) return true;
           const localEvents = Array.isArray(localEv.body?.events) ? localEv.body.events : [];
           if (localEv.handled) {
+            if (localEvents.length === 0 && localEv.body?.truncated !== true && afterCur === 0 && reqHub) {
+              const convSnap = await localDirect.fetchLocalConversationSnapshotFallback(
+                reqRunner, reqHub, hintProvider, hintNativeId, false,
+              );
+              if (signal.aborted) return true;
+              if (convSnap.handled) {
+                if (!res.writableEnded && !res.destroyed && !signal.aborted) sendJson(res, convSnap.status, convSnap.body);
+                return true;
+              }
+            }
             if (
               localEvents.length > 0 ||
               localEv.body?.truncated === true ||
@@ -690,10 +721,7 @@ export async function handleEmbeddedAgentHubRoute(
 
     if (method === 'GET' || method === 'DELETE') {
       const extraHeaders = safePath.endsWith('/desktop') ? { 'x-osmat-no-compress': '1' } : undefined;
-      const isCoalescedGet =
-        method === 'GET' &&
-        (safePath === '/v3/remote/sessions' || /^\/v3\/remote\/runners\/[^/]+\/hello$/i.test(safePath));
-      if (method === 'GET' && !isCoalescedGet) {
+      if (method === 'GET') {
         return withClientAbort(res, async (signal) => {
           if (signal.aborted) return true;
           const proxied = await agentHubClient.proxyJson('GET', `${safePath}${forwardSearch}`, undefined, { signal });
