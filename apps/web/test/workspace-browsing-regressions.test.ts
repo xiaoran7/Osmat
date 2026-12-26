@@ -285,6 +285,59 @@ describe('workspace isolation, error recovery, and folder navigation regressions
     expect(guard.isComposingKeyEvent({ key: 'Enter', nativeEvent: { isComposing: false, keyCode: 13 } })).toBe(false);
   });
 
+  it('forwards AbortSignal in browseProductDirectory and browseWorkspaceDir and returns offline message in browser-local mode', async () => {
+    let observedSignal: AbortSignal | null | undefined;
+    await connectServerHub(async (_url, init) => {
+      observedSignal = init?.signal;
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+      });
+    });
+
+    const directCtrl = new AbortController();
+    const directPending = browseProductDirectory('/tmp/slow', directCtrl.signal);
+    directCtrl.abort();
+    const directRes = await directPending;
+    expect(directRes.ok).toBe(false);
+    expect(observedSignal?.aborted).toBe(true);
+
+    let aux!: ReturnType<typeof useProductStoreAux>;
+    function Probe() {
+      aux = useProductStoreAux({
+        activeSessionIdRef: { current: 's1' },
+        selectedWorkspacePath: '',
+        setSelectedWorkspacePathState: vi.fn(),
+        setSessions: vi.fn(),
+        pushToast: vi.fn(),
+        addQuote: vi.fn(),
+        setHostCapabilities: vi.fn(),
+      });
+      return null;
+    }
+    renderToStaticMarkup(createElement(Probe));
+
+    observedSignal = null;
+    const auxCtrl = new AbortController();
+    const auxPending = aux.browseWorkspaceDir('/tmp/slow-aux', auxCtrl.signal);
+    auxCtrl.abort();
+    const auxRes = await auxPending;
+    expect(auxRes.ok).toBe(false);
+    expect(observedSignal?.aborted).toBe(true);
+
+    // Switch connection mode to browser-local by failing bootstrap probe
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('offline'); }));
+    await fetchProductBootstrap();
+    const offlineRes = await browseProductDirectory('/tmp/offline');
+    expect(offlineRes).toEqual({
+      ok: false,
+      currentPath: '/tmp/offline',
+      parentPath: null,
+      roots: [],
+      entries: [],
+      message: '本机服务未连接，无法浏览本地目录',
+    });
+  });
+
   it('surfaces offline browser-local error alert with retry instead of empty directory in ContextWorkspaceFilesPanel', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('ECONNREFUSED'); }));
     await fetchProductBootstrap();

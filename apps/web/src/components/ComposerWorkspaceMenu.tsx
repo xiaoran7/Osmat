@@ -11,7 +11,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { registerOverlayBackHandler } from './Primitives';
-import type { WorkspaceBrowseResult, WorkspaceDirectoryEntry } from '@osmat/protocol';
+import type { WorkspaceDirectoryEntry } from '@osmat/protocol';
 import {
   ensureDesktopLocalHub, getActiveCssZoom, isMobilePlatformContext, isTauriDesktopHost,
 } from '../utils/tauriHostBridge';
@@ -27,6 +27,7 @@ import type { OsmatProductStore } from '../types/product';
 import { DovetComposerPicker } from './DovetComposerPicker';
 import { computeWorkspacePopoverLayout, useComposerPopoverFocus, useComposerReflow } from './ComposerModelPopover';
 import { ComposerRemoteTargetPicker, type RemoteLaunchTarget } from './ComposerRemoteTargetPicker';
+import { ComposerWorkspaceBrowser } from './ComposerWorkspaceBrowser';
 import { ComposerWorkspaceGitCard } from './ComposerWorkspaceGitCard';
 import {
   confirmWorkspaceSelection,
@@ -76,53 +77,32 @@ export function ComposerWorkspaceMenu({
   const [targetScope, setTargetScope] = useState<'local' | 'agenthub'>(() =>
     isPlatformGateway || (allowRemoteCreate && remoteLaunchTarget) ? 'agenthub' : 'local',
   );
-  const [browseState, setBrowseState] = useState<WorkspaceBrowseResult | null>(null);
-  const [browsePath, setBrowsePath] = useState<string>();
   const [runnerParent, setRunnerParent] = useState<'menu' | 'workspaces'>('menu');
-  const [customPathInput, setCustomPathInput] = useState<string>(currentWsPath);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [highlightIdx, setHighlightIdx] = useState<number>(0);
   const [keyboardNavActive, setKeyboardNavActive] = useState<boolean>(false);
   const [reconnecting, setReconnecting] = useState<boolean>(false);
   const [refreshingGit, setRefreshingGit] = useState<boolean>(false);
-  const [submittingCustomPath, setSubmittingCustomPath] = useState<boolean>(false);
-  const [customPathError, setCustomPathError] = useState<string>('');
   const [boxStyle, setBoxStyle] = useState<CSSProperties | null>(null);
   const [isMobileSheet, setIsMobileSheet] = useState<boolean>(isMobile);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const imeGuard = useImeCompositionGuard({ scopeKey: dirMode });
   const submission = useRef<AbortController | null>(null);
-  useLayoutEffect(() => {
-    setSubmittingCustomPath(false);
-    return () => {
-      submission.current?.abort();
-      submission.current = null;
-    };
-  }, [dirMode, browsePath, store.activeSession?.sessionId]);
-  const customPathDirtyRef = useRef(false);
+  useLayoutEffect(() => () => {
+    submission.current?.abort();
+    submission.current = null;
+  }, [dirMode, store.activeSession?.sessionId]);
 
   useEffect(() => {
     setDirMode(initialMode);
   }, [initialMode]);
 
   useEffect(() => {
-    if (dirMode === 'browse') {
-      let active = true;
-      void store.browseWorkspaceDir(browsePath).then((res) => {
-        if (!active) return;
-        setBrowseState(res);
-        if (res.ok && res.currentPath && !customPathDirtyRef.current) {
-          setCustomPathInput(res.currentPath);
-        } else if (!res.ok && res.message) {
-          setCustomPathError(res.message);
-        }
-      });
-      return () => { active = false; };
-    } else if (dirMode === 'workspaces' && !isMobile) {
+    if (dirMode === 'workspaces' && !isMobile) {
       window.requestAnimationFrame(() => searchInputRef.current?.focus({ preventScroll: true }));
     }
-  }, [dirMode, browsePath, isMobile, store.browseWorkspaceDir]);
+  }, [dirMode, isMobile]);
   useEffect(() => {
     if (dirMode === initialMode) return;
     return registerOverlayBackHandler(() => setDirMode(dirMode === 'browse' ? 'workspaces' : dirMode === 'runners' ? runnerParent : 'menu'));
@@ -191,36 +171,6 @@ export function ComposerWorkspaceMenu({
       }
     },
   });
-
-  const loadBrowseDir = (targetPath?: string) => {
-    customPathDirtyRef.current = false;
-    setCustomPathError('');
-    setDirMode('browse');
-    if (targetPath) setCustomPathInput(targetPath);
-    setBrowsePath(targetPath);
-  };
-
-  const handleConfirmCustomPath = async () => {
-    imeGuard.reset();
-    const target = customPathInput.trim();
-    if (!target || submission.current) return;
-    const request = new AbortController();
-    submission.current = request;
-    setSubmittingCustomPath(true);
-    setCustomPathError('');
-    try {
-      const res = await store.selectWorkspacePath(target, request.signal);
-      if (request.signal.aborted) return;
-      if (!res.ok) return setCustomPathError(res.error ?? '');
-      onSelectRemoteLaunchTarget?.(null);
-      onClose();
-    } finally {
-      if (!request.signal.aborted) {
-        submission.current = null;
-        setSubmittingCustomPath(false);
-      }
-    }
-  };
 
   const handleReconnectLocalHub = async () => {
     setReconnecting(true);
@@ -658,7 +608,7 @@ export function ComposerWorkspaceMenu({
                   type="button"
                   className="composer-ws-footer-btn"
                   disabled={!canBrowseOrGit}
-                  onClick={() => loadBrowseDir(currentWsPath || undefined)}
+                  onClick={() => setDirMode('browse')}
                 >
                   <IconFolderPlus size={15} />
                   <span>{isEn ? 'New Project' : '添加项目目录'}</span>
@@ -680,82 +630,15 @@ export function ComposerWorkspaceMenu({
           )}
         </div>
       ) : (
-        <div className="composer-ws-browser">
-          <div className="composer-ws-head">
-            <strong>{t.browseFolders}</strong>
-            <button type="button" className="remote-card-mini-copy" onClick={() => setDirMode('workspaces')}>
-              <span>{t.backToList}</span>
-            </button>
-          </div>
-          {browseState?.roots && browseState.roots.length > 0 ? (
-            <div className="composer-ws-roots">
-              {browseState.roots.map((r) => (
-                <button key={r} type="button" className="remote-card-mini-copy" onClick={() => loadBrowseDir(r)}>
-                  <span>{r}</span>
-                </button>
-              ))}
-              {browseState.parentPath ? (
-                <button type="button" className="remote-card-mini-copy" onClick={() => loadBrowseDir(browseState.parentPath!)}>
-                  <span>{t.parentDir}</span>
-                </button>
-              ) : null}
-            </div>
-          ) : null}
-          <div className="composer-ws-input-row">
-            <input
-              type="text"
-              value={customPathInput}
-              disabled={submittingCustomPath}
-              onChange={(e) => {
-                customPathDirtyRef.current = true;
-                setCustomPathError('');
-                setCustomPathInput(e.target.value);
-              }}
-              {...imeGuard.inputProps}
-              onKeyDown={(e) => {
-                if (imeGuard.isComposingKeyEvent(e)) return;
-                if (e.key === 'Enter' && customPathInput.trim()) {
-                  e.preventDefault();
-                  void handleConfirmCustomPath();
-                }
-              }}
-              placeholder={isEn ? 'Folder path (auto-created if missing)…' : '输入或选择文件夹路径（不存在将自动创建）…'}
-              aria-label={t.pickWorkspace}
-            />
-            <button
-              type="button"
-              className="btn btn-compact btn-primary"
-              style={{ minHeight: 34, padding: '0 12px' }}
-              disabled={submittingCustomPath || !customPathInput.trim()}
-              onClick={() => void handleConfirmCustomPath()}
-            >
-              {submittingCustomPath ? (isEn ? 'Saving…' : '处理中…') : t.confirmBtn}
-            </button>
-          </div>
-          {customPathError && <div role="alert" className="muted-text">{customPathError}</div>}
-          <div className="composer-ws-dirs">
-            {(browseState?.entries ?? []).map((dir) => (
-              <button
-                key={dir.path}
-                type="button"
-                className="composer-ws-dir-row"
-                onClick={() => loadBrowseDir(dir.path)}
-              >
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-                  <IconFolder size={14} style={{ flexShrink: 0, opacity: 0.72 }} />
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{dir.name}</span>
-                  {dir.isGitRepo ? (
-                    <span className="composer-ws-git-tag">
-                      <IconBranch size={10} />
-                      <span>git</span>
-                    </span>
-                  ) : null}
-                </span>
-                <IconChevronRight size={13} />
-              </button>
-            ))}
-          </div>
-        </div>
+        <ComposerWorkspaceBrowser
+          initialPath={currentWsPath || undefined}
+          activeSessionId={store.activeSession?.sessionId}
+          browseWorkspaceDir={store.browseWorkspaceDir}
+          selectWorkspacePath={store.selectWorkspacePath}
+          onBack={() => setDirMode('workspaces')}
+          onClearRemoteTarget={() => onSelectRemoteLaunchTarget?.(null)}
+          onClose={onClose}
+        />
       )}
     </div>
   );

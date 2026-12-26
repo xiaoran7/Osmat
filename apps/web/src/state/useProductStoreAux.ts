@@ -471,7 +471,10 @@ export function useProductStoreAux(params: {
     return updated;
   }, [selectedWorkspacePath]);
 
-  const browseWorkspaceDir = useCallback((path?: string) => browseProductDirectory(path), []);
+  const browseWorkspaceDir = useCallback(
+    (path?: string, signal?: AbortSignal) => browseProductDirectory(path, signal),
+    [],
+  );
   const listWorkspaceTree = useCallback(
     (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void; signal?: AbortSignal; throwOnError?: boolean }) =>
       fetchProductWorkspaceFiles(
