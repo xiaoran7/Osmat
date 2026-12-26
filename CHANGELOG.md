@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 修复本地分离运行（detached run）在终态路径上的 SSE 连接挂起与非法 `runId` 活跃记录泄漏（`apps/server/src/product-store-helpers.ts`、`apps/server/src/product-run-registry.ts`、`apps/server/src/product-store.ts`、`apps/server/src/product-run-stream.ts`、`apps/server/src/routes-product-runtime.ts`）：`ProductRunRegistry.subscribeRun` 在 `ctrl.status` 为 `completed` 或 `failed` 时即标记 `finished: true` 并支持可选 `onFinish` 回调，在 `finishRun` 与 `terminateRunWithError` 清空订阅集前经 `try/catch` 逐一触发；`createDetachedRunEventSink` 与 `handleDetachedRunControlRoute` 在收到 `run_done`/`run_error` 或 `onFinish` 时幂等清理 15 秒心跳定时器、解绑 `close` 监听、退订并结束 HTTP 响应（保留客户端主动断连不中止后台运行的语义）；`POST /v1/runs/stream` 在注册运行前校验 `runId` 仅含可见 ASCII 非空白字符（非法字符返回 HTTP `400` `invalid_run_id`），并将 `registerRun`/`res.writeHead`/`createDetachedRunEventSink` 整体纳入 `try/finally` 确保异常时始终回收 `sink` 与 `activeRuns`，新增回归测试 `apps/server/test/detached-sse-terminal-lifecycle.test.ts`。
 - 修复 Node 工作区 `read_file` 跳过单行超过 50 KiB 的剩余内容。支持按行内 UTF-8 字节偏移续读，避免截断多字节字符，并防止将行片段用作编辑锚点或完整回滚快照。
 - 文件检查点回滚前会在工作区文件锁内核对当前内容和文件是否存在，发现冲突时返回 HTTP 409 并保留后续修改。新检查点区分删除文件和写入空文件，兼容旧记录。
 - 稳定服务端两处并发测试。Dovet SSE 等待真实消息到达后再检查连接和消息内容，本机 Runner 启停测试将模拟服务代次与快照请求计数分离，逐步检查缓存失效次数。

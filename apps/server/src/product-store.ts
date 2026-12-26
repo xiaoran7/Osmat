@@ -751,8 +751,8 @@ export class ProductStore {
     return this.runRegistry.pushRunEvent(runId, event, expectedCtrl);
   }
 
-  subscribeRunEvents(runId: string, afterSeq: number, listener: (seq: number, event: RunStreamSseEvent) => void) {
-    return this.runRegistry.subscribeRun(runId, afterSeq, listener);
+  subscribeRunEvents(runId: string, afterSeq: number, listener: (seq: number, event: RunStreamSseEvent) => void, onFinish?: () => void) {
+    return this.runRegistry.subscribeRun(runId, afterSeq, listener, onFinish);
   }
 
   setPendingApproval(runId: string, pending: PendingRunApprovalState, expectedCtrl?: ActiveRunController): void {
