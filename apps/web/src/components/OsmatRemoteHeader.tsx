@@ -5,18 +5,21 @@
  * Author: Tanner
  */
 import { memo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { formatShortcutLabel } from '../constants/keyboardShortcuts';
 import { useI18n } from '../i18n/messages';
 import { buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';
 import { getAgentBrandMeta, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { humanizeToolStatusLabel } from '../lib/liveTurnProgress';
 import { reconnectLabel } from '../lib/remoteTurnRetry';
 import { bindHeaderScrolledHost } from '../state/ephemeralStores';
+import { approvalAttemptKey, questionAttemptKey } from '../state/agentHubFsm';
 import { getNativeApprovalsList, selectPrimaryNativeApproval } from '../state/nativeApprovalStore';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
 import type { PrimaryStageId } from '../utils/experienceContinuity';
+import { scheduleRemoteInterventionFocus } from '../utils/interventionFocus';
 import { intentPreloadHandlers, preloadAllContextPanels, preloadDovetStage, preloadMagpieStage } from '../utils/viewPreloader';
 import {
   handleDesktopDragMouseDown,
@@ -84,6 +87,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
   const inMagpie = primaryStage === 'magpie' && Boolean(magpiePlugin?.config.enabled);
   const remoteSession = !inDovet && !inMagpie ? agentHub?.activeSession ?? null : null;
   const activeSession = remoteSession || inDovet || inMagpie ? null : store.activeSession;
+  const hasActiveChat = Boolean(activeSession || remoteSession);
   const sessionCheckpointCount = activeSession
     ? store.checkpoints.filter((c) => c.sessionId === activeSession.sessionId).length
     : 0;
@@ -342,9 +346,9 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
             </button>
           ) : null}
 
-          {activeSession && !isMobile ? (
+          {!isMobile && hasActiveChat ? (
             <>
-              {sessionCheckpointCount > 0 ? (
+              {activeSession && sessionCheckpointCount > 0 ? (
                 <button
                   type="button"
                   className={`header-action-pill ${store.rightSidebarOpen && store.rightSidebarTab === 'review' ? 'active' : ''}`}
@@ -362,22 +366,25 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
                 className={`header-action-pill ${store.findInChatOpen ? 'active' : ''}`}
                 onClick={() => store.setFindInChatOpen(!store.findInChatOpen)}
                 aria-label={t.findInChat}
-                title={`${t.findInChat} (Ctrl+F)`}
+                aria-pressed={store.findInChatOpen}
+                title={`${t.findInChat} (${formatShortcutLabel(['Mod', 'F'])})`}
               >
                 <IconSearch size={14} />
                 <span>{t.findInChat}</span>
               </button>
 
-              <button
-                type="button"
-                className="header-action-pill"
-                onClick={() => void store.exportSessionMarkdown(activeSession.sessionId)}
-                aria-label={t.exportMd}
-                title={t.exportMd}
-              >
-                <IconDownload size={15} />
-                <span>{t.exportShort}</span>
-              </button>
+              {activeSession ? (
+                <button
+                  type="button"
+                  className="header-action-pill"
+                  onClick={() => void store.exportSessionMarkdown(activeSession.sessionId)}
+                  aria-label={t.exportMd}
+                  title={t.exportMd}
+                >
+                  <IconDownload size={15} />
+                  <span>{t.exportShort}</span>
+                </button>
+              ) : null}
             </>
           ) : null}
 
@@ -391,6 +398,19 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
             >
               {resolvedTheme === 'dark' ? <IconSun size={16} /> : <IconMoon size={16} />}
             </button>
+
+            {isMobile && hasActiveChat ? (
+              <button
+                type="button"
+                className={`remote-icon-btn ${store.findInChatOpen ? 'active' : ''}`}
+                aria-label={t.findInChat}
+                aria-pressed={store.findInChatOpen}
+                title={t.findInChat}
+                onClick={() => store.setFindInChatOpen(!store.findInChatOpen)}
+              >
+                <IconSearch size={16} />
+              </button>
+            ) : null}
 
             {showHeaderNewChat ? (
               <button
@@ -462,7 +482,12 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
           </button>
         </div>
       ) : showInAppBanner && !store.drawerOpen && bannerRemoteApproval && agentHub ? (
-        <div className="remote-mobile-attention-banner is-urgent" role="region" aria-label="电脑工作站待审批" inert={inert || undefined}>
+        <div
+          className="remote-mobile-attention-banner is-urgent"
+          role="region"
+          aria-label={isEn ? 'Workstation approval pending' : '电脑工作站待审批'}
+          inert={inert || undefined}
+        >
           <span className="remote-mobile-attention-dot" aria-hidden="true" />
           <span className="remote-mobile-attention-text">
             {isEn ? 'Workstation approval: ' : '电脑工作站待审批：'}
@@ -474,7 +499,10 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
           <button
             type="button"
             className="remote-mobile-attention-btn"
-            onClick={() => onOpenRemoteSession(bannerRemoteApproval.runnerId, bannerRemoteApproval.hubSessionId)}
+            onClick={() => {
+              onOpenRemoteSession(bannerRemoteApproval.runnerId, bannerRemoteApproval.hubSessionId);
+              scheduleRemoteInterventionFocus('approval', approvalAttemptKey(bannerRemoteApproval.runnerId, bannerRemoteApproval));
+            }}
           >
             {isEn ? 'Review' : '前往审批'}
           </button>
@@ -498,7 +526,10 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
           <button
             type="button"
             className="remote-mobile-attention-btn"
-            onClick={() => onOpenRemoteSession(bannerRemoteQuestion.runnerId, bannerRemoteQuestion.hubSessionId)}
+            onClick={() => {
+              onOpenRemoteSession(bannerRemoteQuestion.runnerId, bannerRemoteQuestion.hubSessionId);
+              scheduleRemoteInterventionFocus('question', questionAttemptKey(bannerRemoteQuestion.runnerId, bannerRemoteQuestion));
+            }}
           >
             {isEn ? 'Answer' : '前往回复'}
           </button>

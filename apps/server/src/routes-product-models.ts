@@ -77,18 +77,7 @@ export async function handleModelProbeRoute(
             ? effMagpie.apiKey
             : '';
 
-  let extraHeaders: Record<string, string> | undefined;
-  if (
-    sameOriginWithPlugin &&
-    effectiveBase.toLowerCase().startsWith('https://') &&
-    effMagpie?.cfClientId &&
-    effMagpie?.cfClientSecret
-  ) {
-    extraHeaders = {
-      'CF-Access-Client-Id': effMagpie.cfClientId,
-      'CF-Access-Client-Secret': effMagpie.cfClientSecret,
-    };
-  }
+  const extraHeaders = options.magpiePluginStore?.modelHeaders(effectiveBase);
 
   const discovery = await discoverMagpieModelsReadOnly(store, effectiveBase, effectiveKey, options.fetchImpl, {
     useCache: false,

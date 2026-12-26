@@ -67,10 +67,32 @@ export function useNativeModalDialog(
     const dialog = dialogRef.current;
     if (!dialog) return;
 
+    let compositionActive = false;
+    let keydownComposing = false;
+    const handleCompositionStart = () => {
+      compositionActive = true;
+    };
+    const handleCompositionEnd = () => {
+      compositionActive = false;
+      keydownComposing = false;
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      keydownComposing = Boolean(event.isComposing || event.keyCode === 229);
+    };
+    const handleCancel = (event: Event) => {
+      if (compositionActive || keydownComposing) {
+        event.preventDefault();
+        keydownComposing = false;
+      }
+    };
     const handleClose = () => {
       if (resetReturnValueRef.current) dialog.returnValue = '';
       onCloseRef.current();
     };
+    dialog.addEventListener('compositionstart', handleCompositionStart);
+    dialog.addEventListener('compositionend', handleCompositionEnd);
+    dialog.addEventListener('keydown', handleKeyDown);
+    dialog.addEventListener('cancel', handleCancel);
     dialog.addEventListener('close', handleClose);
 
     let onPointerDown: ((event: PointerEvent) => void) | undefined;
@@ -100,6 +122,10 @@ export function useNativeModalDialog(
     }
 
     return () => {
+      dialog.removeEventListener('compositionstart', handleCompositionStart);
+      dialog.removeEventListener('compositionend', handleCompositionEnd);
+      dialog.removeEventListener('keydown', handleKeyDown);
+      dialog.removeEventListener('cancel', handleCancel);
       dialog.removeEventListener('close', handleClose);
       if (onPointerDown) dialog.removeEventListener('pointerdown', onPointerDown);
       if (onClick) dialog.removeEventListener('click', onClick);

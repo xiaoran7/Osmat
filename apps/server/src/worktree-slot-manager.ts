@@ -8,7 +8,7 @@
  * Author: Tanner
  */
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type {
@@ -18,7 +18,7 @@ import type {
   WorktreeSlotDiffPayload,
   WorktreeSlotRecord,
 } from '@osmat/protocol';
-import { tryLoadNodeSqlite, type SqliteDatabaseLike } from './product-sqlite-schema.js';
+import { openSqliteWithCorruptRecovery, tryLoadNodeSqlite, type SqliteDatabaseLike } from './product-sqlite-schema.js';
 import { resolveCanonicalRepoIdentity, type RepoArbiter } from './repo-arbiter.js';
 import {
   applySlotProbeUpdates,
@@ -35,6 +35,7 @@ import {
   safeUnlinkJunctionOrSymlink,
   sanitizeBranchSlug,
   tryLinkNodeModules,
+  verifyWorktreeGitState,
 } from './worktree-git-helpers.js';
 
 const MAX_DIFF_PATCH_CHARS = 160 * 1024;
@@ -93,12 +94,15 @@ export class WorktreeSlotManager {
         process.env.OSMAT_WORKTREES_DIR?.trim() ||
         join(tmpdir(), 'osmat-worktrees');
     }
-    this.db = new sqlite.DatabaseSync(this.dbPath);
-    if (this.dbPath !== ':memory:') {
-      try { chmodSync(this.dbPath, 0o600); } catch { /* Windows */ }
-    }
-    ensureSlotsSchema(this.db);
-    reconcileInterruptedMerges(this.db);
+    this.db = openSqliteWithCorruptRecovery({
+      sqlite,
+      dbPath: this.dbPath,
+      label: 'WorktreeSlotManager',
+      init: (db) => {
+        ensureSlotsSchema(db);
+        reconcileInterruptedMerges(db);
+      },
+    });
   }
 
   close(): void {
@@ -500,10 +504,14 @@ export class WorktreeSlotManager {
       const current = this.getSlot(slotId);
       if (result.code !== 'MAIN_BRANCH_MISMATCH' && result.code !== 'MAIN_WORKING_TREE_DIRTY') {
         if (current) {
+          const keepActive =
+            result.code === 'SLOT_DIRTY' ||
+            result.code === 'SLOT_BRANCH_MISMATCH' ||
+            result.code === 'SLOT_GIT_OPERATION_IN_PROGRESS';
           const conflict = result.code === 'REBASE_CONFLICT' || result.code === 'MERGE_FAILED';
           this.saveSlot({
             ...current,
-            status: result.code === 'SLOT_DIRTY' ? 'active' : conflict ? 'conflict' : 'error',
+            status: keepActive ? 'active' : conflict ? 'conflict' : 'error',
             linkedNodeModules: slot.linkedNodeModules,
             conflictFiles: result.conflictFiles,
             conflictIntents: result.conflictIntents,
@@ -567,6 +575,18 @@ export class WorktreeSlotManager {
         cleanedUp: false,
         code: 'MAIN_WORKING_TREE_DIRTY',
         error: `Main working tree has ${mainDirty.length} uncommitted file(s) (${mainDirty.slice(0, 4).join(', ')}). Commit or stash them before sequential merge.`,
+      };
+    }
+
+    const slotGitState = await verifyWorktreeGitState(slot.worktreePath, slot.branchName);
+    if (!slotGitState.ok) {
+      return {
+        ok: false,
+        slotId,
+        baseBranch: slot.baseBranch,
+        cleanedUp: false,
+        code: slotGitState.code,
+        error: slotGitState.error,
       };
     }
 
@@ -645,6 +665,10 @@ export class WorktreeSlotManager {
     }
 
     // 4. Merge rebased slot branch into main (--no-ff preserves clear task boundary & atomic revert)
+    const preMergeHeadRes = await execGit(slot.mainRepoPath, ['rev-parse', 'HEAD']);
+    if (!preMergeHeadRes.ok) throw new Error(preMergeHeadRes.stderr.trim());
+    const preMergeHead = preMergeHeadRes.stdout.trim();
+
     const mergeRes = await execGit(slot.mainRepoPath, [
       '-c', 'user.name=Tanner',
       '-c', 'user.email=tanner@osmat.local',
@@ -660,6 +684,19 @@ export class WorktreeSlotManager {
         cleanedUp: false,
         code: 'MERGE_FAILED',
         error: `Merge failed: ${mergeRes.stderr.trim()}`,
+      };
+    }
+
+    const postMergeHeadRes = await execGit(slot.mainRepoPath, ['rev-parse', 'HEAD']);
+    if (!postMergeHeadRes.ok) throw new Error(postMergeHeadRes.stderr.trim());
+    if (postMergeHeadRes.stdout.trim() === preMergeHead) {
+      return {
+        ok: false,
+        slotId,
+        baseBranch: slot.baseBranch,
+        cleanedUp: false,
+        code: 'MERGE_NO_NEW_COMMIT',
+        error: `Merge of "${slot.branchName}" produced no new commit on "${slot.baseBranch}".`,
       };
     }
 

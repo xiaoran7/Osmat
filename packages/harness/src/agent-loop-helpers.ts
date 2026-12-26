@@ -6,15 +6,18 @@ import {
   type SessionTreeEntry,
   type TodoChecklistItem,
   type WireConversationMessage,
+  type WireImageAttachment,
   type WireProtocol,
   type WireToolCall,
   type WireToolSchema,
+  type WireUserMessage,
 } from '@osmat/protocol';
 import { ESTIMATED_TOKENS_PER_IMAGE, estimateEntryTokens, projectSessionBranch } from './pi-sovereign.js';
 
 export {
   CATASTROPHIC_SHELL_RE,
   HIGH_RISK_SHELL_RE,
+  classifyToolApprovalCategory,
   evaluateToolApprovalRequirement,
   resolveCanonicalToolName,
   resolvePermissionPolicy,
@@ -181,6 +184,80 @@ export function resolveEffectiveLeafId(
   return trimmed.length > 0 ? trimmed : null;
 }
 
+export const IMAGE_OMITTED_PLACEHOLDER = '[Image omitted: model does not support image input]';
+
+export function resolveUserTextForWire(content: string, hasImages: boolean, allowImages: boolean): string {
+  return !allowImages && hasImages && content.trim().length === 0 ? IMAGE_OMITTED_PLACEHOLDER : content;
+}
+
+export function formatWirePromptContent(
+  prompt: string,
+  hasImages: boolean,
+  allowImages: boolean,
+  coordinationContext?: string,
+): string {
+  const basePromptContent = resolveUserTextForWire(prompt, hasImages, allowImages);
+  const trimmedCoord = coordinationContext?.trim();
+  return trimmedCoord ? `${basePromptContent}\n\n${trimmedCoord}` : basePromptContent;
+}
+
+export function normalizeSteerMessagesForWire(
+  cleaned: WireUserMessage[],
+  allowImages: boolean,
+): Array<{ content: string; images?: WireImageAttachment[] }> {
+  return cleaned.map((message) => {
+    const hasImages = Boolean(message.images?.length);
+    const content = resolveUserTextForWire(message.content, hasImages, allowImages);
+    return allowImages && hasImages ? { content, images: message.images } : { content };
+  });
+}
+
+export function buildToolExchangeRecords(params: {
+  call: WireToolCall;
+  status: 'completed' | 'blocked' | 'failed';
+  content: string;
+  isError: boolean;
+  allowImages: boolean;
+  diffStat?: { additions: number; deletions: number; patch?: string };
+  toolImages?: WireImageAttachment[];
+}): {
+  callEntry: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>;
+  resultEntry: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>;
+  wireMessage: WireConversationMessage;
+} {
+  const { call, status, content, isError, allowImages, diffStat, toolImages } = params;
+  const hasToolImages = Boolean(toolImages && toolImages.length > 0);
+  return {
+    callEntry: {
+      kind: 'tool_call',
+      title: `Tool Call (${call.name})`,
+      toolCallId: call.id,
+      toolName: call.name,
+      toolInput: call.input,
+      toolStatus: status,
+    },
+    resultEntry: {
+      kind: 'tool_result',
+      title: `Tool Result (${call.name})`,
+      toolCallId: call.id,
+      toolName: call.name,
+      toolStatus: status,
+      isError,
+      content,
+      ...(diffStat ? { diffStat } : {}),
+      ...(hasToolImages ? { images: toolImages } : {}),
+    },
+    wireMessage: {
+      role: 'tool_result',
+      toolCallId: call.id,
+      toolName: call.name,
+      content,
+      isError,
+      ...(allowImages && hasToolImages ? { images: toolImages } : {}),
+    },
+  };
+}
+
 /**
  * Reconstructs lossless multi-turn history from persisted `SessionTreeEntry[]`,
  * keeping `user` (with images), `assistant` (with `thinkingSignature` & `toolCalls`),
@@ -189,14 +266,19 @@ export function resolveEffectiveLeafId(
 export function seedPriorMessages(
   priorEntries?: SessionTreeEntry[],
   activeLeafId?: string | null,
+  allowImages = true,
 ): WireConversationMessage[] {
   if (!priorEntries || priorEntries.length === 0) return [];
   const leafId = resolveEffectiveLeafId(priorEntries, activeLeafId);
   if (leafId === null) return [];
-  return messagesFromProjection(projectSessionBranch(priorEntries, leafId).activeEntries);
+  return messagesFromProjection(projectSessionBranch(priorEntries, leafId).activeEntries, true, allowImages);
 }
 
-export function messagesFromProjection(activeEntries: SessionTreeEntry[], ensureLeadingUser = true): WireConversationMessage[] {
+export function messagesFromProjection(
+  activeEntries: SessionTreeEntry[],
+  ensureLeadingUser = true,
+  allowImages = true,
+): WireConversationMessage[] {
   const seeded: WireConversationMessage[] = [];
   let pendingCallIds = new Map<string, string>(); // callId -> toolName
 
@@ -262,7 +344,7 @@ export function messagesFromProjection(activeEntries: SessionTreeEntry[], ensure
           toolName: entry.toolName || expectedName,
           content: entry.content ?? '',
           isError: entry.isError ?? entry.toolStatus === 'failed',
-          ...(entry.images && entry.images.length > 0 ? { images: entry.images } : {}),
+          ...(allowImages && entry.images && entry.images.length > 0 ? { images: entry.images } : {}),
         });
       }
       continue;
@@ -274,12 +356,13 @@ export function messagesFromProjection(activeEntries: SessionTreeEntry[], ensure
 
     // Preserve guard user nudges as well so Anthropic signed-thinking assistant turns never merge adjacently.
     if (entry.kind === 'user') {
-      if (!entry.content && !(entry.images && entry.images.length > 0)) continue;
+      const hasImages = Boolean(entry.images && entry.images.length > 0);
+      if (!entry.content && !hasImages) continue;
       flushDanglingToolCalls();
       seeded.push({
         role: 'user',
-        content: entry.content ?? '',
-        ...(entry.images && entry.images.length > 0 ? { images: entry.images } : {}),
+        content: resolveUserTextForWire(entry.content ?? '', hasImages, allowImages),
+        ...(allowImages && hasImages ? { images: entry.images } : {}),
       });
       continue;
     }

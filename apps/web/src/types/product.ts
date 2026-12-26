@@ -3,7 +3,7 @@
  * Author: Tanner
  */
 import type {
-  CompiledSystemPrompt, DagNodeState, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
+  AutoApproveSettings, CompiledSystemPrompt, DagNodeState, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
   FileCheckpointRecord, HarnessMode, MemoryMutationResult, MemoryTargetFile,
   ModelDescriptor, ModelStrengthProfile, PersistentChatSession, ProductHostCapabilities, ReasoningEffort,
   SkillCategory, SkillDocument, SlashCommandDocument, TerminalEngineKind, TerminalExecResult, TodoChecklistItem,
@@ -55,6 +55,7 @@ export interface ProductSettingsState {
   smartPcActiveMute?: boolean;
   fcmEnabled?: boolean;
   notificationsEnabled?: boolean;
+  autoApprove?: AutoApproveSettings;
 }
 
 export type ProductSettingsPatch = Omit<Partial<ProductSettingsState>, 'modelProfiles'> & {
@@ -217,7 +218,7 @@ export interface OsmatProductStore {
     harnessMode?: HarnessMode;
     executionPlane?: ExecutionPlane;
     initialPrompt?: string;
-  }) => Promise<string>;
+  }) => Promise<string | null>;
   renameSession: (id: string, title: string) => Promise<void>;
   togglePinSession: (id: string) => Promise<void>;
   archiveSession: (id: string, archived?: boolean, fromMirror?: boolean) => Promise<boolean>;

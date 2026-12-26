@@ -1,6 +1,5 @@
 import type {
   WireConversationMessage,
-  WireImageAttachment,
   WireProtocol,
   WireTurnRequest,
   WireTurnResult,
@@ -17,17 +16,25 @@ import {
   resolveGeminiStreamUrl,
 } from './wire-gemini.js';
 import {
+  attachAnthropicUserCacheBreakpoint,
   createAnthropicToolIdNormalizer,
   isAnthropicEndpointBase,
   isGeminiEndpointBase,
   isOpenAiCompatEndpointBase,
   isOpenAiReasoningModel,
+  isWhitespaceOnlyAnthropicTextBlock,
+  mergeAnthropicAssistantBlocks,
+  modelSupportsImageInput,
   requiresOpenAiReasoningContentOnToolTurn,
+  resolveModelListUrl,
+  resolveWireUserText,
   supportsAnthropicExtendedThinking,
   supportsOpenAiReasoningContentField,
+  toAnthropicImageBlocks,
 } from './wire-protocol-helpers.js';
 import {
   describeFetchError,
+  type FetchErrorInfo,
   OSMAT_FRESH_SOCKET_SYMBOL,
   parseRetryAfterMs,
   redactSecretInErrorText,
@@ -79,15 +86,7 @@ export function resolveWireEndpointUrl(endpointBase: string, protocol: WireProto
   }
 }
 
-/** Takes the URL as configured: a bare `/openai` base serves `/models`, while `/openai/v1` keeps its version. */
-export function resolveModelListUrl(endpointBase: string): string {
-  const base = endpointBase
-    .trim()
-    .replace(/[?#].*$/, '')
-    .replace(/\/+$/, '')
-    .replace(/\/v1\/(?:models|chat\/completions|responses|messages)$/i, '/v1');
-  return /[^/]\/openai$/i.test(base) ? `${base}/models` : `${base.replace(/\/v1$/i, '')}/v1/models`;
-}
+export { resolveModelListUrl };
 
 export function buildWireRequestHeaders(params: {
   apiKey: string;
@@ -120,14 +119,6 @@ export function buildWireRequestHeaders(params: {
   return headers;
 }
 
-function toAnthropicImageBlocks(images?: WireImageAttachment[]): Array<Record<string, unknown>> {
-  if (!images || images.length === 0) return [];
-  return images.map((img) => ({
-    type: 'image',
-    source: { type: 'base64', media_type: img.mediaType, data: img.dataBase64 },
-  }));
-}
-
 function toAnthropicBlocks(content: string | Array<Record<string, unknown>>): Array<Record<string, unknown>> {
   if (Array.isArray(content)) return content;
   return content.length > 0 ? [{ type: 'text', text: content }] : [];
@@ -135,6 +126,7 @@ function toAnthropicBlocks(content: string | Array<Record<string, unknown>>): Ar
 
 function formatAnthropicMessages(
   messages: WireConversationMessage[],
+  allowImages = true,
 ): Array<Record<string, unknown>> {
   const rawToolIds: string[] = [];
   for (const msg of messages) {
@@ -155,7 +147,12 @@ function formatAnthropicMessages(
       out.push({ role, content });
       return;
     }
-    const mergedBlocks = [...toAnthropicBlocks(prev.content), ...toAnthropicBlocks(content)];
+    const mergedBlocks =
+      role === 'assistant'
+        ? mergeAnthropicAssistantBlocks(toAnthropicBlocks(prev.content), toAnthropicBlocks(content))
+        : [...toAnthropicBlocks(prev.content), ...toAnthropicBlocks(content)].filter(
+            (block) => !isWhitespaceOnlyAnthropicTextBlock(block),
+          );
     if (mergedBlocks.length > 0) {
       prev.content = mergedBlocks;
     }
@@ -168,7 +165,7 @@ function formatAnthropicMessages(
       const blocks: Array<Record<string, unknown>> = [];
       while (i < messages.length && messages[i]?.role === 'tool_result') {
         const tr = messages[i] as Extract<WireConversationMessage, { role: 'tool_result' }>;
-        const imgBlocks = toAnthropicImageBlocks(tr.images);
+        const imgBlocks = allowImages ? toAnthropicImageBlocks(tr.images) : [];
         blocks.push({
           type: 'tool_result',
           tool_use_id: normalizeToolId(tr.toolCallId),
@@ -182,14 +179,16 @@ function formatAnthropicMessages(
       }
       pushOrMerge('user', blocks);
     } else if (msg.role === 'user') {
-      const imgBlocks = toAnthropicImageBlocks(msg.images);
+      const hasImages = Boolean(msg.images?.length);
+      const imgBlocks = allowImages ? toAnthropicImageBlocks(msg.images) : [];
       if (imgBlocks.length > 0) {
         const userBlocks: Array<Record<string, unknown>> = [];
         if (msg.content.trim().length > 0) userBlocks.push({ type: 'text', text: msg.content });
         userBlocks.push(...imgBlocks);
         pushOrMerge('user', userBlocks);
-      } else if (msg.content.length > 0 || out.length === 0) {
-        pushOrMerge('user', msg.content);
+      } else {
+        const text = resolveWireUserText(msg.content, hasImages, allowImages);
+        if (text.trim().length > 0 || out.length === 0) pushOrMerge('user', text);
       }
       i += 1;
     } else {
@@ -232,9 +231,7 @@ function formatAnthropicMessages(
   const last = out.at(-1);
   if (last?.role === 'user') {
     const blocks = toAnthropicBlocks(last.content);
-    const tail = blocks.at(-1);
-    if (tail) {
-      tail.cache_control = { type: 'ephemeral' };
+    if (attachAnthropicUserCacheBreakpoint(blocks)) {
       last.content = blocks;
     }
   }
@@ -267,7 +264,7 @@ const OPENAI_RESPONSES_TOOLS_CACHE = new WeakMap<WireTurnRequest['tools'], Cache
 const OPENAI_COMPLETIONS_TOOLS_CACHE = new WeakMap<WireTurnRequest['tools'], CachedWireToolsEntry>();
 
 export function buildAnthropicMessagesBody(request: WireTurnRequest): Record<string, unknown> {
-  const nonEmptySystem = request.systemBlocks.filter(Boolean);
+  const nonEmptySystem = request.systemBlocks.filter((s) => s.trim().length > 0);
   const systemBlocks = nonEmptySystem.map((text, index) =>
     index === 0 || (index === 1 && nonEmptySystem.length >= 3)
       ? { type: 'text', text, cache_control: { type: 'ephemeral' } }
@@ -318,26 +315,28 @@ export function buildAnthropicMessagesBody(request: WireTurnRequest): Record<str
     stream: true,
     ...(enableThinking ? { thinking: { type: 'enabled', budget_tokens: budgetTokens } } : {}),
     ...(systemBlocks.length > 0 ? { system: systemBlocks } : {}),
-    messages: formatAnthropicMessages(request.messages),
+    messages: formatAnthropicMessages(request.messages, modelSupportsImageInput(request.model)),
     ...(tools.length > 0 ? { tools } : {}),
   };
 }
 
 export function buildOpenAiResponsesBody(request: WireTurnRequest): Record<string, unknown> {
+  const allowImages = modelSupportsImageInput(request.model);
   const input: Array<Record<string, unknown>> = [];
   let idx = 0;
   while (idx < request.messages.length) {
     const msg = request.messages[idx]!;
     if (msg.role === 'user') {
-      if (msg.images && msg.images.length > 0) {
+      const hasImages = Boolean(msg.images?.length);
+      if (allowImages && hasImages) {
         const parts: Array<Record<string, unknown>> = [];
         if (msg.content.length > 0) parts.push({ type: 'input_text', text: msg.content });
-        for (const img of msg.images) {
+        for (const img of msg.images!) {
           parts.push({ type: 'input_image', image_url: `data:${img.mediaType};base64,${img.dataBase64}` });
         }
         input.push({ role: 'user', content: parts });
       } else {
-        input.push({ role: 'user', content: msg.content });
+        input.push({ role: 'user', content: resolveWireUserText(msg.content, hasImages, allowImages) });
       }
       idx += 1;
     } else if (msg.role === 'assistant') {
@@ -356,7 +355,7 @@ export function buildOpenAiResponsesBody(request: WireTurnRequest): Record<strin
       while (idx < request.messages.length && request.messages[idx]?.role === 'tool_result') {
         const tr = request.messages[idx] as Extract<WireConversationMessage, { role: 'tool_result' }>;
         input.push({ type: 'function_call_output', call_id: tr.toolCallId, output: tr.content });
-        if (tr.images && tr.images.length > 0) {
+        if (allowImages && tr.images && tr.images.length > 0) {
           deferredVisualParts.push({ type: 'input_text', text: `[Visual output from tool ${tr.toolName}]` });
           for (const img of tr.images) {
             deferredVisualParts.push({
@@ -398,6 +397,7 @@ export function buildOpenAiResponsesBody(request: WireTurnRequest): Record<strin
 }
 
 export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<string, unknown> {
+  const allowImages = modelSupportsImageInput(request.model);
   const messages: Array<Record<string, unknown>> = [];
   const systemContent = request.systemBlocks.filter(Boolean).join('\n\n');
   if (systemContent.length > 0) messages.push({ role: 'system', content: systemContent });
@@ -406,15 +406,16 @@ export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<str
   while (idx < request.messages.length) {
     const msg = request.messages[idx]!;
     if (msg.role === 'user') {
-      if (msg.images && msg.images.length > 0) {
+      const hasImages = Boolean(msg.images?.length);
+      if (allowImages && hasImages) {
         const parts: Array<Record<string, unknown>> = [];
         if (msg.content.length > 0) parts.push({ type: 'text', text: msg.content });
-        for (const img of msg.images) {
+        for (const img of msg.images!) {
           parts.push({ type: 'image_url', image_url: { url: `data:${img.mediaType};base64,${img.dataBase64}` } });
         }
         messages.push({ role: 'user', content: parts });
       } else {
-        messages.push({ role: 'user', content: msg.content });
+        messages.push({ role: 'user', content: resolveWireUserText(msg.content, hasImages, allowImages) });
       }
       idx += 1;
     } else if (msg.role === 'assistant') {
@@ -455,7 +456,7 @@ export function buildOpenAiCompletionsBody(request: WireTurnRequest): Record<str
       while (idx < request.messages.length && request.messages[idx]?.role === 'tool_result') {
         const tr = request.messages[idx] as Extract<WireConversationMessage, { role: 'tool_result' }>;
         messages.push({ role: 'tool', tool_call_id: tr.toolCallId, content: tr.content });
-        if (tr.images && tr.images.length > 0) {
+        if (allowImages && tr.images && tr.images.length > 0) {
           deferredVisualParts.push({ type: 'text', text: `[Visual output from tool ${tr.toolName}]` });
           for (const img of tr.images) {
             deferredVisualParts.push({
@@ -576,17 +577,18 @@ function waitAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
   });
 }
 
-function isTransientWireNetworkError(err: unknown): boolean {
-  const info = describeFetchError(err);
-  const code = (info.code || '').toUpperCase();
-  if (
-    code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'EPIPE' ||
-    code === 'ECONNABORTED' || code === 'EAI_AGAIN' || code === 'ENETUNREACH' ||
-    code === 'EHOSTUNREACH' || code === 'UND_ERR_SOCKET' || code === 'UND_ERR_CONNECT_TIMEOUT'
-  ) {
-    return true;
-  }
-  return /socket|econnreset|etimedout|other side closed/i.test(info.detail);
+const TRANSIENT_WIRE_NET_CODES = new Set([
+  'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ECONNABORTED', 'EAI_AGAIN',
+  'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'ERR_STREAM_PREMATURE_CLOSE',
+  'Z_BUF_ERROR', 'FETCH_TIMEOUT',
+]);
+
+function isTransientWireNetworkError(info: FetchErrorInfo): boolean {
+  if (!info.retryable && !info.timedOut) return false;
+  if (info.timedOut) return true;
+  return TRANSIENT_WIRE_NET_CODES.has((info.code || '').toUpperCase()) ||
+    /socket|econnreset|etimedout|other side closed|premature close/i.test(info.detail);
 }
 
 export async function streamWireModelTurn(request: WireTurnRequest): Promise<WireTurnResult> {
@@ -759,13 +761,14 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
         usage: outcome.usage,
       };
     } catch (err) {
-      if (!request.signal?.aborted && attempt < WIRE_MAX_RETRIES && firstDeltaMs === undefined && isTransientWireNetworkError(err)) {
+      const info = describeFetchError(err, undefined, request.apiKey);
+      const transient = isTransientWireNetworkError(info);
+      if (!request.signal?.aborted && attempt < WIRE_MAX_RETRIES && firstDeltaMs === undefined && transient) {
         const base = WIRE_RETRY_DELAYS_MS[attempt] ?? 1500;
         const jittered = Math.round(base * (0.5 + Math.random() * 0.5));
         const waited = await waitAbortable(jittered, request.signal);
         if (waited) continue;
       }
-      const info = describeFetchError(err, undefined, request.apiKey);
       const safeDetail = redactSecretInErrorText(info.detail, request.apiKey);
       const errorMessage = request.signal?.aborted
         ? `Wire request aborted: ${safeDetail}`
@@ -779,7 +782,7 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
         firstDeltaMs ?? 0,
       );
       const interrupted = !request.signal?.aborted && firstDeltaMs !== undefined &&
-        (isTransientWireNetworkError(err) || /idle timeout|terminated/i.test(info.detail));
+        (transient || /idle timeout|terminated/i.test(info.detail));
       return interrupted ? { ...failed, streamInterrupted: true } : failed;
     }
   }

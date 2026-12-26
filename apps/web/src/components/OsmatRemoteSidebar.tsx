@@ -1,6 +1,7 @@
-import { memo, useEffect, useRef } from 'react';
+import { memo, useCallback, useEffect, useRef } from 'react';
 import { useI18n } from '../i18n/messages';
-import { getNativeApprovalsList } from '../state/nativeApprovalStore';
+import { getNativeApprovalsList, nativeApprovalKey } from '../state/nativeApprovalStore';
+import { useSidebarStoreSlice } from '../state/sidebarStoreSlice';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import type { PrimaryStageId } from '../utils/experienceContinuity';
@@ -70,20 +71,27 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
       : formatGatewayPhaseLabel(agentHub.gatewayPhase, locale))
     : formatLocalizedConnectionLabel(store, locale, t);
   const approvals = getNativeApprovalsList(store);
-  const openLocal = (sessionId?: string) => {
-    if (onSwitchStage) onSwitchStage('local', { clearRemote: true });
-    else agentHub.clearRemoteTarget();
-    if (sessionId) store.selectSession(sessionId);
-    else store.openWelcome();
-    if (isMobile) store.setDrawerOpen(false);
-  };
-  const openLocalEntry = (sessionId: string, entryId?: string, query?: string) => {
-    if (onSwitchStage) onSwitchStage('local', { clearRemote: true });
-    else agentHub.clearRemoteTarget();
-    if (store.jumpToSessionEntry) void store.jumpToSessionEntry(sessionId, entryId, query);
-    else store.selectSession(sessionId);
-    if (isMobile) store.setDrawerOpen(false);
-  };
+  const { productSlice, agentHubSlice } = useSidebarStoreSlice(store, agentHub);
+  const navDepsRef = useRef({ store, agentHub, onSwitchStage, isMobile });
+  navDepsRef.current = { store, agentHub, onSwitchStage, isMobile };
+
+  const openLocal = useCallback((sessionId?: string) => {
+    const { store: s, agentHub: ah, onSwitchStage: switchStage, isMobile: mobile } = navDepsRef.current;
+    if (switchStage) switchStage('local', { clearRemote: true });
+    else ah.clearRemoteTarget();
+    if (sessionId) s.selectSession(sessionId);
+    else s.openWelcome();
+    if (mobile) s.setDrawerOpen(false);
+  }, []);
+
+  const openLocalEntry = useCallback((sessionId: string, entryId?: string, query?: string) => {
+    const { store: s, agentHub: ah, onSwitchStage: switchStage, isMobile: mobile } = navDepsRef.current;
+    if (switchStage) switchStage('local', { clearRemote: true });
+    else ah.clearRemoteTarget();
+    if (s.jumpToSessionEntry) void s.jumpToSessionEntry(sessionId, entryId, query);
+    else s.selectSession(sessionId);
+    if (mobile) s.setDrawerOpen(false);
+  }, []);
 
   return (
     <>
@@ -129,9 +137,11 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
                 <span className="pill pill-danger">{approvals[0]!.toolName}</span>
               )}
             </div>
-            {approvals.map((approval) => (
+            {approvals.map((approval) => {
+              const approvalKey = nativeApprovalKey(approval);
+              return (
               <div
-                key={approval.id}
+                key={approvalKey}
                 className="remote-attention-item"
                 aria-busy={Boolean(approval.submitting)}
               >
@@ -151,20 +161,28 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
                       onClick={() => openLocal(approval.sessionId)}>{isEn ? 'Review' : '查看审批'}</button>
                   ) : null}
                   <button type="button" className="remote-attention-decline" disabled={!!approval.submitting}
-                    onClick={() => void store.resolvePendingApproval(false, false, approval.id)}>
+                    onClick={() => void store.resolvePendingApproval(false, false, approvalKey)}>
                     {approval.submitting === 'decline' ? (isEn ? 'Declining…' : '拒绝中…') : t.decline}
                   </button>
                   <button type="button" className="remote-attention-approve" disabled={!!approval.submitting}
-                    onClick={() => void store.resolvePendingApproval(true, false, approval.id)}>
+                    onClick={() => void store.resolvePendingApproval(true, false, approvalKey)}>
                     {approval.submitting === 'allow' || approval.submitting === 'session' ? (isEn ? 'Allowing…' : '允许中…') : t.allowExec}
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </section>
         ) : null}
-        <SidebarAgentHubPanel store={store} agentHub={agentHub} isMobile={isMobile}
-          onOpenLocalSession={openLocal} onOpenLocalSessionEntry={openLocalEntry} onOpenRemoteSession={onOpenRemoteSession} />
+        <SidebarAgentHubPanel
+          key={agentHub.endpointKey ?? 'none'}
+          productSlice={productSlice}
+          agentHubSlice={agentHubSlice}
+          isMobile={isMobile}
+          onOpenLocalSession={openLocal}
+          onOpenLocalSessionEntry={openLocalEntry}
+          onOpenRemoteSession={onOpenRemoteSession}
+        />
         <div className="remote-sidebar-footer">
           <div className="sidebar-footer-row">
             <button type="button" className="sidebar-quiet-status"

@@ -481,4 +481,57 @@ describe('workspace MCP symlink containment guard', () => {
       else process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
     }
   });
+
+  it('loads MCP config only once when workspace and global/env configs resolve to the same canonical file', () => {
+    const root = makeTempDir('osmat-mcp-same-file-');
+    const realWs = join(root, 'real-ws');
+    const linkWs = join(root, 'link-ws');
+    const homeDir = join(realWs, '.Osmat');
+    const externalEnvLink = join(root, 'env-mcp-link.json');
+    mkdirSync(homeDir, { recursive: true });
+    symlinkSync(realWs, linkWs, process.platform === 'win32' ? 'junction' : 'dir');
+
+    const sharedConfigPath = join(homeDir, 'mcp.json');
+    writeFileSync(
+      sharedConfigPath,
+      JSON.stringify({ mcpServers: { sharedSrv: { url: 'http://127.0.0.1:9600/shared' } } }),
+      'utf8',
+    );
+    symlinkSync(sharedConfigPath, externalEnvLink, 'file');
+
+    const prevEnvMcp = process.env.OSMAT_MCP_CONFIG;
+    delete process.env.OSMAT_MCP_CONFIG;
+    try {
+      // Even with workspace trust approved and allowProjectOverride enabled, same-file home+workspace loads once as 'home'.
+      expect(approveProjectMcpConfig(realWs, homeDir).ok).toBe(true);
+      const viaRealWs = loadLocalMcpServers({
+        osmatHomeDir: homeDir,
+        workspaceRoot: realWs,
+        allowProjectOverride: true,
+      });
+      expect(viaRealWs).toHaveLength(1);
+      expect(viaRealWs[0]).toMatchObject({ name: 'sharedSrv', source: 'home', url: 'http://127.0.0.1:9600/shared' });
+
+      const viaLinkWs = loadLocalMcpServers({
+        osmatHomeDir: homeDir,
+        workspaceRoot: linkWs,
+        allowProjectOverride: true,
+      });
+      expect(viaLinkWs).toHaveLength(1);
+      expect(viaLinkWs[0]).toMatchObject({ name: 'sharedSrv', source: 'home', url: 'http://127.0.0.1:9600/shared' });
+
+      // When OSMAT_MCP_CONFIG / configPath points via symlink to the same workspace mcp.json, it loads once as 'env'.
+      const viaEnvLink = loadLocalMcpServers({
+        configPath: externalEnvLink,
+        osmatHomeDir: join(root, 'other-home'),
+        workspaceRoot: linkWs,
+        allowProjectOverride: true,
+      });
+      expect(viaEnvLink).toHaveLength(1);
+      expect(viaEnvLink[0]).toMatchObject({ name: 'sharedSrv', source: 'env', url: 'http://127.0.0.1:9600/shared' });
+    } finally {
+      if (prevEnvMcp === undefined) delete process.env.OSMAT_MCP_CONFIG;
+      else process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
+    }
+  });
 });

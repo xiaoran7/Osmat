@@ -163,6 +163,38 @@ export function redactSecretsInErrorText(
   return redacted;
 }
 
+export function redactSecretsInValue(
+  value: unknown,
+  secrets?: ReadonlyArray<string | null | undefined>,
+  maxDepth = 12,
+): unknown {
+  const safeMaxDepth = Number.isFinite(maxDepth) ? Math.max(0, Math.floor(maxDepth)) : 12;
+  const ancestors = new Set<object>();
+
+  const walk = (cur: unknown, depth: number): unknown => {
+    if (typeof cur === 'string') return redactSecretsInErrorText(cur, secrets);
+    if (!cur || typeof cur !== 'object') return cur;
+    if (ancestors.has(cur)) return '[Circular]';
+    if (depth >= safeMaxDepth) return '[Truncated]';
+
+    ancestors.add(cur);
+    try {
+      if (Array.isArray(cur)) {
+        return cur.map((item) => walk(item, depth + 1));
+      }
+      const out: Record<string, unknown> = {};
+      for (const [key, val] of Object.entries(cur)) {
+        out[redactSecretsInErrorText(key, secrets)] = walk(val, depth + 1);
+      }
+      return out;
+    } finally {
+      ancestors.delete(cur);
+    }
+  };
+
+  return walk(value, 0);
+}
+
 export function describeFetchError(
   err: unknown,
   timeoutMs?: number,

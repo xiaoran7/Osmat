@@ -471,7 +471,7 @@ describe('Osmat platform-gateway helpers', () => {
     } as unknown as OsmatProductStore;
     const emptyAgentHub = {
       configured: true,
-      loading: false,
+      loading: false, lastSyncedAt: 42, fromCache: false, snapshotPartial: false,
       runners: [],
       onlineRunners: [],
       allPendingApprovals: [],

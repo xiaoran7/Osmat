@@ -662,7 +662,7 @@ describe('@osmat/harness — subagent session approval & denial audit propagatio
     expect(JSON.parse(outcome.content)).toEqual({ ok: false, error: 'child loop exploded' });
   });
 
-  it('routes parent abort during a rejecting subagent to finishAborted without emitting tool_end', async () => {
+  it('settles tool_end as failed before finishAborted on parent abort during a rejecting subagent', async () => {
     const diy = makeDiy();
     const prompt = 'Abort parent while delegated subagent is running';
     const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt(prompt, 'desktop'), diy, 'pi-sovereign');
@@ -708,11 +708,21 @@ describe('@osmat/harness — subagent session approval & denial audit propagatio
     });
 
     expect(result.ok).toBe(false);
-    expect(loopEvents.some((e) => e.type === 'tool_end' && e.toolCallId === 'call_abort_sub')).toBe(false);
+    const abortToolEndIdx = loopEvents.findIndex(
+      (e) => e.type === 'tool_end' && e.toolCallId === 'call_abort_sub',
+    );
+    expect(abortToolEndIdx).toBeGreaterThan(-1);
+    expect(loopEvents[abortToolEndIdx]).toMatchObject({
+      type: 'tool_end',
+      toolCallId: 'call_abort_sub',
+      status: 'failed',
+      isError: true,
+    });
     const runErrors = loopEvents.filter(
       (e): e is Extract<LiveLoopEvent, { type: 'run_error' }> => e.type === 'run_error',
     );
     expect(runErrors).toHaveLength(1);
     expect(runErrors[0]!.aborted).toBe(true);
+    expect(abortToolEndIdx).toBeLessThan(loopEvents.findIndex((e) => e.type === 'run_error'));
   });
 });

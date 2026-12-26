@@ -8,24 +8,38 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import { registerOverlayBackHandler } from './Primitives';
 import { createPortal } from 'react-dom';
-import type { WorkspaceTreeFileItem } from '@osmat/protocol';
-import { COMPOSER_PERMISSIONS, localComposerPermission } from '../lib/composerPermissions';
+import {
+  normalizeAutoApproveSettings,
+  type AutoApproveCategory,
+  type AutoApproveSettings,
+  type WorkspaceTreeFileItem,
+} from '@osmat/protocol';
+import {
+  AUTO_APPROVE_CATEGORIES,
+  COMPOSER_PERMISSIONS,
+  localComposerPermission,
+} from '../lib/composerPermissions';
 import { useI18n } from '../i18n/messages';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { useComposerPopoverFocus, useComposerPopoverStyle } from './ComposerModelPopover';
+import { DetailHelpToggletip } from './DetailHelpTip';
 import { DovetComposerPicker } from './DovetComposerPicker';
 import {
   IconCheck,
   IconChevronRight,
   IconDovet,
+  IconEdit,
   IconFileText,
   IconFolder,
+  IconGlobe,
   IconImage,
   IconLayers,
   IconPaperclip,
+  IconPlug,
   IconSpark,
   IconStop,
+  IconTerminal,
 } from './Icons';
 
 export function ComposerAddMenuPopover({
@@ -264,6 +278,21 @@ export function ComposerAddMenuPopover({
   );
 }
 
+function AutoApproveCategoryIcon({ category }: { category: AutoApproveCategory }) {
+  switch (category) {
+    case 'readOnlyFiles':
+      return <IconFileText size={14} />;
+    case 'workspaceEdits':
+      return <IconEdit size={14} />;
+    case 'safeShellCommands':
+      return <IconTerminal size={14} />;
+    case 'webAccess':
+      return <IconGlobe size={14} />;
+    case 'mcpTools':
+      return <IconPlug size={14} />;
+  }
+}
+
 export function ComposerPermissionPopover({
   store,
   isMobile,
@@ -281,8 +310,20 @@ export function ComposerPermissionPopover({
   const isEn = locale === 'en';
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const permission = localComposerPermission(store.harnessMode);
+  const persistedAutoApprove = normalizeAutoApproveSettings(store.settings?.autoApprove);
+  const [autoApproveDraft, setAutoApproveDraft] = useState<AutoApproveSettings>(persistedAutoApprove);
+  useEffect(() => {
+    setAutoApproveDraft(normalizeAutoApproveSettings(store.settings?.autoApprove));
+  }, [
+    store.settings?.autoApprove?.readOnlyFiles,
+    store.settings?.autoApprove?.workspaceEdits,
+    store.settings?.autoApprove?.safeShellCommands,
+    store.settings?.autoApprove?.webAccess,
+    store.settings?.autoApprove?.mcpTools,
+  ]);
+
   const boxStyle = useComposerPopoverStyle({
-    anchorRef, composerCardRef, isMobile, desiredDesktopWidth: 264, align: 'end',
+    anchorRef, composerCardRef, isMobile, desiredDesktopWidth: 296, align: 'end',
   });
   useComposerPopoverFocus({
     open: true,
@@ -293,6 +334,15 @@ export function ComposerPermissionPopover({
   });
 
   if (typeof document === 'undefined') return null;
+
+  const handleToggleCategory = (category: AutoApproveCategory) => {
+    const next: AutoApproveSettings = {
+      ...autoApproveDraft,
+      [category]: !autoApproveDraft[category],
+    };
+    setAutoApproveDraft(next);
+    void store.updateSettings({ autoApprove: next });
+  };
 
   return createPortal(
     <div
@@ -319,7 +369,7 @@ export function ComposerPermissionPopover({
               className="composer-tier-option"
               onClick={() => {
                 store.setHarnessMode(mode.harnessMode);
-                onClose();
+                if (mode.id !== 'auto') onClose();
               }}
             >
               <span className="composer-tier-option-main">
@@ -331,6 +381,42 @@ export function ComposerPermissionPopover({
           );
         })}
       </div>
+      {permission.id === 'auto' ? (
+        <div className="composer-auto-approve-section" data-auto-approve-matrix="true">
+          <div className="composer-tier-section-label">
+            {isEn ? 'Auto-approve categories' : '分类自动审批'}
+          </div>
+          <div className="composer-auto-approve-list">
+            {AUTO_APPROVE_CATEGORIES.map((item) => {
+              const checked = autoApproveDraft[item.key];
+              const label = isEn ? item.en : item.zh;
+              const detail = isEn ? item.helpEn : item.helpZh;
+              return (
+                <div key={item.key} className="composer-auto-approve-row">
+                  <span className="composer-auto-approve-meta">
+                    <span className="composer-auto-approve-icon">
+                      <AutoApproveCategoryIcon category={item.key} />
+                    </span>
+                    <span className="composer-auto-approve-label">{label}</span>
+                    <DetailHelpToggletip title={label} detail={detail} isEn={isEn} />
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={checked}
+                    aria-label={label}
+                    data-auto-approve-toggle={item.key}
+                    className={`composer-auto-approve-switch${checked ? ' is-on' : ''}`}
+                    onClick={() => handleToggleCategory(item.key)}
+                  >
+                    <span className="composer-auto-approve-thumb" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
     </div>,
     document.body,
   );

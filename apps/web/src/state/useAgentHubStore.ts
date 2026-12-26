@@ -41,7 +41,7 @@ import {
 } from './agentHubHistory';
 import { createRafBatcher, createTimerBag } from './ephemeralStores';
 import { verifiedLocalDeviceId } from '../lib/agenthubRunnerLabels';
-import { canReadLocalRunner, createSnapshotRequestRunner } from './agentHubSnapshot';
+import { canReadLocalRunner, createSnapshotRequestRunner, resolveVerifiedLocalDeviceProof, type VerifiedLocalDeviceProof } from './agentHubSnapshot';
 import { resolveGatewaySnapshotFeedback } from './agentHubGatewayFeedback';
 import { createAuthPauseGuard, startAuthGuardedInterval, startAuthGuardedPoller } from '../lib/remoteStreamGuard';
 import { bindRateLimitCooldown, createRateLimitCooldownTracker, resolveRateLimitedPollDelayMs, syncRateLimitFromFeedback } from '../lib/rateLimitCooldown';
@@ -106,7 +106,7 @@ export function useAgentHubStore(params: {
   const [sessions, setSessions] = useState<RemoteSessionInfo[]>(() => sanitizeColdCachedSessions(cached?.cachedAt, cached?.sessions));
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() => cached?.cachedAt ?? null);
   const [fromCache, setFromCache] = useState<boolean>(() => Boolean(cached));
-  const [verifiedLocalDevice, setVerifiedLocalDevice] = useState<{ endpointKey: string; id: string | null } | null>(null);
+  const [verifiedLocalDevice, setVerifiedLocalDevice] = useState<VerifiedLocalDeviceProof | null>(null);
   const verifiedLocalRunnerId = verifiedLocalDeviceId(verifiedLocalDevice, endpointKey);
   const [snapshotPartial, setSnapshotPartial] = useState<boolean>(false);
   const [activeTarget, setActiveTarget] = useState<ActiveRemoteTarget | null>(initial.changed ? null : initialTarget);
@@ -219,7 +219,8 @@ export function useAgentHubStore(params: {
     setGlobalApprovals({});
     setGlobalQuestions({});
     setOptimisticPrompts([]);
-    setFromCache(false); setVerifiedLocalDevice(null);
+    setFromCache(false);
+    setVerifiedLocalDevice(null);
     setSnapshotPartial(false);
     writeCache({ cachedAt: Date.now(), configured: false, cursor: 0, runners: [], sessions: [] });
   }, [commitActiveEvents, writeCache]);
@@ -251,7 +252,8 @@ export function useAgentHubStore(params: {
       setConfigured(true);
       setLoading(false);
       setSnapshotPartial(Boolean(snap.gateway));
-      if (!snap.gateway && !snap.error) setVerifiedLocalDevice({ endpointKey, id: canReadLocalRunner() ? snap.runners.find(r => r.localDirect && r.online)?.id ?? null : null });
+      const localProof = resolveVerifiedLocalDeviceProof(endpointKey, snap);
+      if (localProof) setVerifiedLocalDevice(localProof);
       const feedback = resolveGatewaySnapshotFeedback({
         gateway: snap.gateway, error: snap.error, currentBackoffAttempt: backoffAttemptRef.current,
         currentGlobalCursor: globalCursorRef.current, currentSnapshotCursor: snapshotCursorRef.current,
@@ -267,7 +269,7 @@ export function useAgentHubStore(params: {
       if (snap.archives !== undefined) {
         void syncRemoteArchives(snap.archives, snap.runners,
           (archiveScope, changes) => requestRemoteV3Json('/archives', { scope: archiveScope, changes }, undefined, undefined, AbortSignal.timeout(12_000)),
-          (kind) => onToastRef.current(formatArchiveSyncFailureToast(kind)), scope.endpoint);
+          (kind) => onToastRef.current(formatArchiveSyncFailureToast(kind)), scope.endpoint, scope.account);
       }
       if (!snap.gateway) syncPendingChoices(snap.sessions, scope);
       const prevRunners = runnersRef.current;

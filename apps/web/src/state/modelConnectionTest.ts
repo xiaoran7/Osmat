@@ -4,6 +4,7 @@
  * reports latency in milliseconds, redacts secrets, and returns clear localized (EN/ZH) feedback.
  * Author: Tanner
  */
+import { redactUrlSecretsInMessage } from '@osmat/plugins';
 import type { ModelDescriptor } from '@osmat/protocol';
 import { probeEndpointModels } from './productConfigActions';
 
@@ -28,13 +29,16 @@ function nowMs(): number {
 }
 
 export function redactSecretFromText(text: string, secret?: string): string {
-  let out = text.replace(/\b(Bearer\s+)[^\s'",;)}\]]+/gi, '$1***');
+  let out = redactUrlSecretsInMessage(text).replace(/\b(Bearer\s+)[^\s'",;)}\]]+/gi, '$1***');
   const trimmed = (secret ?? '').trim();
   if (trimmed.length >= 6) {
     out = out.split(trimmed).join('***');
   }
   return out;
 }
+
+const AUTH_STATUS_RE = /(?:^|[^\d:])(?:401|403)(?!\d)/;
+const NOT_FOUND_STATUS_RE = /(?:^|[^\d:])404(?!\d)/;
 
 function classifyFailure(
   rawError: string,
@@ -44,8 +48,7 @@ function classifyFailure(
   const lower = rawError.toLowerCase();
 
   if (
-    lower.includes('401') ||
-    lower.includes('403') ||
+    AUTH_STATUS_RE.test(lower) ||
     lower.includes('unauthorized') ||
     lower.includes('forbidden') ||
     lower.includes('invalid api key') ||
@@ -80,7 +83,7 @@ function classifyFailure(
     };
   }
 
-  if (lower.includes('404')) {
+  if (NOT_FOUND_STATUS_RE.test(lower)) {
     return {
       kind: 'unreachable',
       headline: isEn ? 'Endpoint not found (HTTP 404)' : '接口路径不存在（HTTP 404）',

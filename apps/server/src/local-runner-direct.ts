@@ -21,8 +21,10 @@ import {
   mergeLocalRunnerHelloCapabilities,
   mergeModelCatalogs,
   mergeRunnerWorkspaces,
+  normalizeLocalSessionBinding,
   normalizeModelsPayload,
   normalizeProviderHint,
+  normalizeProviderSessionKey,
   projectLocalRunnerCapabilities,
   unwrapDaemonResult,
 } from './local-runner-merge.js';
@@ -264,9 +266,11 @@ export class LocalOsmatRunnerDirectClient {
     if (this.inFlightLiveSnap) {
       return this.inFlightLiveSnap;
     }
-    const gen = this.snapGeneration;
-    const run = this.fetchLiveSnapshotUncached(verifiedStatus).then((snap) => {
-      if (snap && gen === this.snapGeneration) this.cachedLiveSnap = { at: Date.now(), snap };
+    let cacheGen = this.snapGeneration;
+    const run = this.fetchLiveSnapshotUncached(verifiedStatus, (beforeInv, afterInv) => {
+      if (cacheGen === beforeInv) cacheGen = afterInv;
+    }).then((snap) => {
+      if (snap && cacheGen === this.snapGeneration) this.cachedLiveSnap = { at: Date.now(), snap };
       return snap;
     }).finally(() => {
       if (this.inFlightLiveSnap === run) this.inFlightLiveSnap = null;
@@ -277,6 +281,7 @@ export class LocalOsmatRunnerDirectClient {
 
   private async fetchLiveSnapshotUncached(
     verifiedStatus?: VerifiedLocalRunnerStatus,
+    onSelfInvalidate?: (beforeInv: number, afterInv: number) => void,
   ): Promise<LocalRunnerLiveSnapshot | null> {
     const status = verifiedStatus ?? await this.getVerifiedLocalRunnerStatus();
     if (!status) return null;
@@ -289,7 +294,7 @@ export class LocalOsmatRunnerDirectClient {
     ]);
     if (!snapRes.ok) return null;
 
-    return parseLocalLiveSnapshot({
+    const parsed = parseLocalLiveSnapshot({
       status,
       statusResJson: statusRes.json,
       snapResJson: snapRes.json,
@@ -298,6 +303,25 @@ export class LocalOsmatRunnerDirectClient {
       modelsResJson: modelsRes.json,
       defaultRunnerId: LOCAL_UNBOUND_RUNNER_ID,
     });
+    if (!parsed) return null;
+
+    const statusDrifted = parsed.hostGeneration !== status.hostGeneration;
+    const bindingMismatch = detectBindingHostGenerationMismatch(parsed.hostGeneration, parsed.sessions);
+    if (statusDrifted || bindingMismatch) {
+      const beforeInv = this.snapGeneration;
+      this.invalidateRunnerStatusCache();
+      onSelfInvalidate?.(beforeInv, this.snapGeneration);
+      if (bindingMismatch) {
+        const refreshed = await this.getVerifiedLocalRunnerStatus();
+        if (refreshed) {
+          parsed.hostGeneration = refreshed.hostGeneration;
+          parsed.runnerId = refreshed.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID;
+          parsed.deviceName = refreshed.deviceName?.trim() || '本机 osmat-runner';
+          parsed.port = refreshed.port;
+        }
+      }
+    }
+    return parsed;
   }
 
   public async executeCommandDirect(
@@ -359,6 +383,11 @@ export class LocalOsmatRunnerDirectClient {
       signal,
     });
     if (result.status >= 200 && result.status < 300 && result.body.reset === true) {
+      const resetCursor =
+        typeof result.body.cursor === 'number' && Number.isSafeInteger(result.body.cursor)
+          ? result.body.cursor
+          : undefined;
+      this.replyDeltaCache.clearSession(localId, hubSessionId.trim(), resetCursor);
       this.invalidateSnapshotCaches();
     }
     return result;
@@ -566,6 +595,10 @@ export class LocalOsmatRunnerDirectClient {
     if (res.status === 499 || signal?.aborted) return clientAbortedHttpResult(false);
     if (!res.ok || !res.json) return { handled: false, status: res.status || 502, body: {} };
     const localId = status.deviceId?.trim() || LOCAL_UNBOUND_RUNNER_ID;
+    const unwrapped = unwrapDaemonResult(res.json);
+    if (Array.isArray(unwrapped?.events)) {
+      this.receiptBuffer.ingestRawEventReceipts(localId, unwrapped.events, hubSessionId);
+    }
     const translated = translateLocalEventsResponse(res.json, localId, afterCursor, clampedLimit, hubSessionId);
     if (translated.body.snapshot_required === true) {
       this.invalidateSnapshotCaches();
@@ -636,11 +669,16 @@ export class LocalOsmatRunnerDirectClient {
       if (live) {
         liveCursor = live.cursor;
         const targetId = providerSessionId || cleanHub;
+        const targetKey = normalizeProviderSessionKey(targetId);
         const cand = live.candidates?.find(
-          (candidate) => typeof candidate.provider_session_id === 'string' && candidate.provider_session_id.trim() === targetId,
+          (candidate) => targetKey && normalizeProviderSessionKey(candidate.provider_session_id) === targetKey,
         );
         if (cand) {
-          if (!providerSessionId) providerSessionId = targetId;
+          if (!providerSessionId) {
+            providerSessionId = typeof cand.provider_session_id === 'string' && cand.provider_session_id.trim()
+              ? cand.provider_session_id.trim()
+              : targetId;
+          }
           if (!provider) provider = normalizeProviderHint(cand.provider);
         }
       }
@@ -697,8 +735,24 @@ export class LocalOsmatRunnerDirectClient {
     }
     const light = await this.fetchLocalSnapshotLight(true);
     if (!light) return { handled: false, status: 503, body: {} };
-    const binding = light.sessions.find((s) => String(s.hub_session_id ?? '') === hubSessionId) ?? null;
-    if (!binding) return { handled: false, status: 404, body: {} };
+    const rawBinding = light.sessions.find((s) => String(s.hub_session_id ?? '') === hubSessionId) ?? null;
+    if (!rawBinding) return { handled: false, status: 404, body: {} };
+    const binding = normalizeLocalSessionBinding(rawBinding, light.hostGeneration);
+    if (this.receiptBuffer.hasPendingIndeterminate(light.runnerId, hubSessionId)) {
+      const eventsRes = await this.requestLocalApi(
+        light.port,
+        'GET',
+        '/api/events?after=0&limit=200',
+        undefined,
+        3_000,
+      );
+      if (eventsRes.ok && eventsRes.json) {
+        const unwrapped = unwrapDaemonResult(eventsRes.json);
+        if (Array.isArray(unwrapped?.events)) {
+          this.receiptBuffer.ingestRawEventReceipts(light.runnerId, unwrapped.events, hubSessionId);
+        }
+      }
+    }
     return {
       handled: true,
       status: 200,

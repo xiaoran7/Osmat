@@ -8,8 +8,15 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { getMessages, useI18n, type OsmatLocale } from '../i18n/messages';
 import {
+  asFiniteNonNegative,
+  formatOptionalCallsUnit,
+  formatOptionalCompactTokens,
+  formatOptionalCount,
+  formatOptionalTokensWithUnit,
+  formatOptionalUsd,
+} from '../lib/agenthubInsightsFormatting';
+import {
   formatCompactTokens,
-  formatUsd,
   type RemoteUsageDayPoint,
   type RemoteUsageSeriesPoint,
 } from '../lib/agenthubRemoteClient';
@@ -41,9 +48,9 @@ function formatMetricPrimary(
   metric: InsightsChartMetric,
   locale: OsmatLocale = 'zh',
 ): string {
-  if (metric === 'cost') return formatUsd(safeNonNegative(pt.cost));
-  if (metric === 'calls') return getMessages(locale).ahInsightsChartCallsUnit(safeNonNegative(pt.calls));
-  return `${formatCompactTokens(safeNonNegative(pt.tokens))} tok`;
+  if (metric === 'cost') return formatOptionalUsd(pt.cost);
+  if (metric === 'calls') return formatOptionalCallsUnit(pt.calls, locale);
+  return formatOptionalTokensWithUnit(pt.tokens);
 }
 
 export function formatTrendBucketTime(t: number | undefined | null, idx: number): string {
@@ -63,12 +70,9 @@ export function formatTrendBucketLabel(
 ): string {
   const m = getMessages(locale);
   const timeLabel = formatTrendBucketTime(pt.t, idx);
-  const calls = safeNonNegative(pt.calls);
-  const tokens = safeNonNegative(pt.tokens);
-  const cost = safeNonNegative(pt.cost);
-  const errors = safeNonNegative(pt.errors);
-  const base = `${timeLabel}: ${m.ahInsightsChartCallsUnit(calls)} · ${formatCompactTokens(tokens)} tok · ${formatUsd(cost)}`;
-  return errors > 0 ? `${base} · ${m.ahInsightsKpiErrors(errors)}` : base;
+  const errors = asFiniteNonNegative(pt.errors);
+  const base = `${timeLabel}: ${formatOptionalCallsUnit(pt.calls, locale)} · ${formatOptionalTokensWithUnit(pt.tokens)} · ${formatOptionalUsd(pt.cost)}`;
+  return errors !== null && errors > 0 ? `${base} · ${m.ahInsightsKpiErrors(errors)}` : base;
 }
 
 export function summarizeTrendSeries(
@@ -111,12 +115,9 @@ export function formatHeatmapDayLabel(
 ): string {
   const m = getMessages(locale);
   const dateLabel = typeof day.date === 'string' && day.date.trim() ? day.date.trim() : m.ahInsightsHeatmapDayFallback(idx + 1);
-  const calls = safeNonNegative(day.calls);
-  const tokens = safeNonNegative(day.tokens);
-  const cost = safeNonNegative(day.cost);
-  const errors = safeNonNegative(day.errors);
-  const base = `${dateLabel}: ${m.ahInsightsChartCallsUnit(calls)} · ${formatCompactTokens(tokens)} tok · ${formatUsd(cost)}`;
-  return errors > 0 ? `${base} · ${m.ahInsightsKpiErrors(errors)}` : base;
+  const errors = asFiniteNonNegative(day.errors);
+  const base = `${dateLabel}: ${formatOptionalCallsUnit(day.calls, locale)} · ${formatOptionalTokensWithUnit(day.tokens)} · ${formatOptionalUsd(day.cost)}`;
+  return errors !== null && errors > 0 ? `${base} · ${m.ahInsightsKpiErrors(errors)}` : base;
 }
 
 export function summarizeHeatmapDays(
@@ -303,10 +304,10 @@ export function InsightsTrendChart({
           {points.map((pt, idx) => (
             <tr key={`${pt.t ?? 'row'}-${idx}`}>
               <td>{formatTrendBucketTime(pt.t, idx)}</td>
-              <td>{safeNonNegative(pt.calls)}</td>
-              <td>{formatCompactTokens(safeNonNegative(pt.tokens))}</td>
-              <td>{formatUsd(safeNonNegative(pt.cost))}</td>
-              <td>{safeNonNegative(pt.errors)}</td>
+              <td>{formatOptionalCount(pt.calls)}</td>
+              <td>{formatOptionalCompactTokens(pt.tokens)}</td>
+              <td>{formatOptionalUsd(pt.cost)}</td>
+              <td>{formatOptionalCount(pt.errors)}</td>
             </tr>
           ))}
         </tbody>
@@ -422,9 +423,9 @@ export function InsightsActivityHeatmap({
           {days.map((day, idx) => (
             <tr key={`${day.date || 'day-row'}-${idx}`}>
               <td>{(day.date ?? '').trim() || m.ahInsightsHeatmapDayFallback(idx + 1)}</td>
-              <td>{safeNonNegative(day.calls)}</td>
-              <td>{formatCompactTokens(safeNonNegative(day.tokens))}</td>
-              <td>{formatUsd(safeNonNegative(day.cost))}</td>
+              <td>{formatOptionalCount(day.calls)}</td>
+              <td>{formatOptionalCompactTokens(day.tokens)}</td>
+              <td>{formatOptionalUsd(day.cost)}</td>
             </tr>
           ))}
         </tbody>

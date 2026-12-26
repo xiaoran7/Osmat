@@ -10,25 +10,28 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import type { WireToolSchema } from '@osmat/protocol';
 import {
   acquireStdioConnection,
   armHttpSessionIdleTimer,
+  attachStdioJsonRpcReader,
   buildMcpServerSignature,
   configureLocalMcpPool,
   deleteHttpSessionEntry,
   disposeLocalMcpPool,
   evictMcpServerFromPool,
   extractMcpTextContent,
-  formatMcpRpcError,
   getHttpSessionPool,
   getHttpSignatureVersion,
   getLocalMcpPoolStats,
+  isMcpJsonRpcResponse,
   isPlainRecord,
   normalizeMcpCallResponse,
   reconcileMcpPoolScope,
   setHttpSessionEntry,
   terminateMcpChildTree,
+  validateMcpInitializeResponse,
   type CachedHttpSession,
   type McpInvokeResult,
 } from './mcp-pool.js';
@@ -269,8 +272,8 @@ async function invokeOneShotStdioMcp(
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
-    let stdoutBuf = '';
     let stderrTail = '';
+    const stderrDecoder = new StringDecoder('utf8');
     const pending = new Map<number, (msg: Record<string, unknown>) => void>();
 
     const cleanup = () => {
@@ -291,39 +294,47 @@ async function invokeOneShotStdioMcp(
     }, timeoutMs);
     timer.unref?.();
 
-    const sendFrame = (obj: Record<string, unknown>) => {
-      if (!child.stdin || child.stdin.destroyed) return;
-      child.stdin.write(`${JSON.stringify(obj)}\n`);
+    const sendFrame = (obj: Record<string, unknown>): boolean => {
+      if (!child.stdin || child.stdin.destroyed || !child.stdin.writable) {
+        finish({ ok: false, error: `Failed to write to MCP stdio server "${cfg.name}".` });
+        return false;
+      }
+      try {
+        child.stdin.write(`${JSON.stringify(obj)}\n`);
+        return true;
+      } catch (err) {
+        finish({ ok: false, error: err instanceof Error ? err.message : String(err) });
+        return false;
+      }
     };
     const requestRpc = (id: number, rpcMethod: string, rpcParams: Record<string, unknown>): Promise<Record<string, unknown>> =>
       new Promise((res) => {
         pending.set(id, res);
-        sendFrame({ jsonrpc: '2.0', id, method: rpcMethod, params: rpcParams });
+        if (!sendFrame({ jsonrpc: '2.0', id, method: rpcMethod, params: rpcParams })) {
+          pending.delete(id);
+        }
       });
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutBuf += chunk.toString('utf8');
-      let nl = stdoutBuf.indexOf('\n');
-      while (nl !== -1) {
-        const line = stdoutBuf.slice(0, nl).trim();
-        stdoutBuf = stdoutBuf.slice(nl + 1);
-        if (line.startsWith('{')) {
-          try {
-            const msg = JSON.parse(line);
-            if (isPlainRecord(msg) && typeof msg.id === 'number') {
-              const handler = pending.get(msg.id);
-              if (handler) {
-                pending.delete(msg.id);
-                handler(msg);
-              }
-            }
-          } catch { /* ignore log lines on stdout */ }
-        }
-        nl = stdoutBuf.indexOf('\n');
+    attachStdioJsonRpcReader(child.stdout, (msg) => {
+      const handler = pending.get(msg.id);
+      if (handler) {
+        pending.delete(msg.id);
+        handler(msg);
       }
     });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderrTail = `${stderrTail}${chunk.toString('utf8')}`.slice(-2000);
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk);
+      if (text) stderrTail = `${stderrTail}${text}`.slice(-2000);
+    });
+    child.stderr?.on('end', () => {
+      const tail = stderrDecoder.end();
+      if (tail) stderrTail = `${stderrTail}${tail}`.slice(-2000);
+    });
+    child.stdin?.on('error', (err) => {
+      finish({ ok: false, error: `MCP stdio stdin error for "${cfg.name}": ${err.message}` });
+    });
+    child.stdout?.on('error', (err) => {
+      finish({ ok: false, error: `MCP stdio stdout error for "${cfg.name}": ${err.message}` });
     });
     child.once('error', (err) => finish({ ok: false, error: `Failed to spawn MCP server "${cfg.name}": ${err.message}` }));
     child.once('close', (code) => {
@@ -339,11 +350,12 @@ async function invokeOneShotStdioMcp(
           capabilities: {},
           clientInfo: { name: 'osmat', version: '2.6.8' },
         });
-        if (isPlainRecord(initRes.error)) {
-          finish({ ok: false, error: formatMcpRpcError(initRes.error, 'MCP initialize failed') });
+        const initError = validateMcpInitializeResponse(initRes);
+        if (initError) {
+          finish({ ok: false, error: initError });
           return;
         }
-        sendFrame({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
+        if (!sendFrame({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })) return;
         const callRes = await requestRpc(2, method, params);
         finish(normalizeMcpCallResponse(callRes));
       } catch (err) {
@@ -471,7 +483,10 @@ async function invokeHttpMcp(
     if (ct.includes('text/event-stream')) {
       if (isNotification) return { ok: true, status: res.status, sessionId: nextSessionId };
       const msgs = parseSseJsonRpcMessages(text);
-      const target = msgs.find((m) => m.id === payload.id);
+      const target =
+        typeof payload.id === 'number'
+          ? msgs.find((m) => isMcpJsonRpcResponse(m, payload.id as number))
+          : undefined;
       if (target) return { ok: true, status: res.status, msg: target, sessionId: nextSessionId };
       return {
         ok: false,
@@ -495,9 +510,6 @@ async function invokeHttpMcp(
     if (!call.msg) {
       return { ok: false, error: 'Missing JSON-RPC response payload from HTTP MCP server.' };
     }
-    if (!isPlainRecord(call.msg.error) && !Object.prototype.hasOwnProperty.call(call.msg, 'result')) {
-      return { ok: false, error: 'Malformed JSON-RPC response from HTTP MCP server: missing result.' };
-    }
     return normalizeMcpCallResponse(call.msg);
   };
 
@@ -512,9 +524,8 @@ async function invokeHttpMcp(
       }, undefined, signal);
       if (init.sessionId) activeSessionId = init.sessionId;
       if (!init.ok) return { ok: false, error: init.error };
-      if (init.msg && isPlainRecord(init.msg.error)) {
-        return { ok: false, error: formatMcpRpcError(init.msg.error) };
-      }
+      const initError = validateMcpInitializeResponse(init.msg);
+      if (initError) return { ok: false, error: initError };
       const initialized = await postRpc(
         { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
         activeSessionId,
@@ -565,9 +576,10 @@ async function invokeHttpMcp(
         });
         if (init.sessionId) activeSessionId = init.sessionId;
         if (!init.ok) return { ok: false, error: init.error };
-        if (init.msg && isPlainRecord(init.msg.error)) {
+        const initError = validateMcpInitializeResponse(init.msg);
+        if (initError) {
           if (activeSessionId) teardown(activeSessionId);
-          return { ok: false, error: formatMcpRpcError(init.msg.error) };
+          return { ok: false, error: initError };
         }
         const initialized = await postRpc(
           { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },

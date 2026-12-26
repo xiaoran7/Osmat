@@ -16,7 +16,7 @@ export interface UseAppGlobalShortcutsOptions {
   dovetEnabledRef: RefObject<boolean>;
   isCompactOverlay: boolean;
   isMobile: boolean;
-  localChatId: string | undefined;
+  hasActiveChat: boolean;
   shortcutsModalOpen: boolean;
   setShortcutsModalOpen: Dispatch<SetStateAction<boolean>>;
 }
@@ -28,7 +28,7 @@ export function useAppGlobalShortcuts({
   dovetEnabledRef,
   isCompactOverlay,
   isMobile,
-  localChatId,
+  hasActiveChat,
   shortcutsModalOpen,
   setShortcutsModalOpen,
 }: UseAppGlobalShortcutsOptions): void {
@@ -70,7 +70,7 @@ export function useAppGlobalShortcuts({
         checkpointsModalOpen: s.checkpointsModalOpen,
         shortcutsModalOpen,
         dovetEnabled: dovetEnabledRef.current,
-        hasLocalChat: Boolean(localChatId),
+        hasActiveChat,
       });
       if (!action) return;
 
@@ -102,7 +102,7 @@ export function useAppGlobalShortcuts({
     dovetEnabledRef,
     isCompactOverlay,
     isMobile,
-    localChatId,
+    hasActiveChat,
     setShortcutsModalOpen,
     shortcutsModalOpen,
     stageBackRef,

@@ -201,7 +201,7 @@
 :root[data-glass-active="true"] :is(
   .ah-hub-hero, .ah-runner-card,
   .ah-hub-empty-card, .ah-history-disclosure-btn,
-  .ah-context-strip, .ah-empty-stage, .ah-fencing-bar,
+  .ah-context-strip:not(.is-unified), .ah-empty-stage, .ah-fencing-bar,
   .ah-approval-card, .ah-question-card, .ah-hub-attention
 ) {
   background: var(--glass-panel-bg); border-color: var(--glass-border); box-shadow: var(--glass-rim-shadow);
@@ -368,6 +368,7 @@
 .ah-activity-panels > [aria-hidden="true"] { visibility: hidden; }
 .ah-activity-body > .cds-thinking { padding-inline: 10px; }
 .ah-activity-unified :is(button, summary, pre):focus-visible,
+.ah-tool-card :is(button, summary, pre):focus-visible,
 .cds-thinking :is(button, a):focus-visible,
 .remote-bg-tasks-block :is(button, code):focus-visible {
   outline: 2px solid var(--cds-clay-ink);
@@ -453,6 +454,7 @@
 }
 
 .ah-tool-card {
+  container-type: inline-size;
   border-radius: 12px;
   border: 1px solid var(--remote-line);
   background: var(--remote-surface);

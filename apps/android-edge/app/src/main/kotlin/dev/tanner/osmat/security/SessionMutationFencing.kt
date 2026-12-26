@@ -1,5 +1,9 @@
 package dev.tanner.osmat.security
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.util.UUID
 
 /**
@@ -62,6 +66,49 @@ sealed interface BranchSessionResult {
  */
 internal object SessionMutationFencing {
 
+    private val todoJson = Json { ignoreUnknownKeys = true }
+
+    internal fun parseTodoWriteResult(content: String): List<SecureConfigStore.StoredTodoItem>? {
+        if (content.isBlank()) return null
+        val obj = runCatching { todoJson.parseToJsonElement(content) as? JsonObject }.getOrNull() ?: return null
+        val okPrim = obj["ok"] as? JsonPrimitive
+        if (okPrim != null && !okPrim.isString && okPrim.content == "false") return null
+        val todosArr = obj["todos"] as? JsonArray ?: return null
+        return todosArr.mapIndexedNotNull { idx, elem ->
+            val rec = elem as? JsonObject ?: return@mapIndexedNotNull null
+            val id = (rec["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+                ?.takeIf { it.isNotEmpty() } ?: "todo_${idx + 1}"
+            val title = (rec["title"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: (rec["content"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                ?: return@mapIndexedNotNull null
+            val rawStatus = (rec["status"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
+            val status = if (rawStatus == "in_progress" || rawStatus == "completed") rawStatus else "pending"
+            SecureConfigStore.StoredTodoItem(id = id, title = title, status = status)
+        }
+    }
+
+    internal fun projectTodosForKeptPrefix(
+        sourceMessages: List<SecureConfigStore.StoredSessionMessage>,
+        keptMessages: List<SecureConfigStore.StoredSessionMessage>,
+        fallbackTodos: List<SecureConfigStore.StoredTodoItem>,
+    ): List<SecureConfigStore.StoredTodoItem> {
+        val toolCallNames = PcSessionContextSupport.buildToolCallNameIndex(sourceMessages)
+        fun extractTodoSnapshot(msg: SecureConfigStore.StoredSessionMessage): List<SecureConfigStore.StoredTodoItem>? {
+            if (!SessionStoreSupport.isToolRole(msg.role) || msg.isError) return null
+            if (PcSessionContextSupport.resolveStoredToolName(msg, toolCallNames) != "todo_write") return null
+            return parseTodoWriteResult(msg.content)
+        }
+        if (sourceMessages.none { extractTodoSnapshot(it) != null }) {
+            return fallbackTodos.toList()
+        }
+        for (i in keptMessages.lastIndex downTo 0) {
+            extractTodoSnapshot(keptMessages[i])?.let { return it }
+        }
+        return emptyList()
+    }
+
     fun createBranchResult(
         existing: List<SecureConfigStore.StoredSessionRecord>,
         source: SecureConfigStore.StoredSessionRecord,
@@ -90,7 +137,8 @@ internal object SessionMutationFencing {
             executionPlane = source.executionPlane,
             strengthProfile = source.strengthProfile,
             effort = source.effort,
-            todos = source.todos,
+            todos = projectTodosForKeptPrefix(source.messages, slicedMessages, source.todos),
+            allowedTools = source.allowedTools,
         )
         val mutable = existing.toMutableList()
         mutable.add(0, branched)

@@ -5,7 +5,12 @@
  * - `.Osmat` standard local agent directory reveal action
  * Author: Tanner
  */
-import { classifyMagpieModel, resolveModelListUrl, type RawMagpieModel } from '@osmat/plugins';
+import {
+  classifyMagpieModel,
+  redactUrlSecretsInMessage,
+  resolveModelListUrl,
+  type RawMagpieModel,
+} from '@osmat/plugins';
 import type {
   FcmPushSendResult,
   FcmPushStatusResponse,
@@ -21,6 +26,7 @@ import {
   updateProductSettings,
   withAndroidLoopbackAuth,
 } from './productApiClient';
+import { buildDirectModelProbeHeaders } from './productModelProbe';
 import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBridge';
 
 export function normalizeModelEndpointBase(rawUrl: string): string {
@@ -149,6 +155,7 @@ function extractProbeErrorDetail(
     (typeof nested?.message === 'string' && nested.message.trim()) ||
     (typeof data.error === 'string' && data.error.trim()) ||
     '';
+  detail = redactUrlSecretsInMessage(detail);
   if (secretToRedact && secretToRedact.length >= 6) {
     detail = detail.split(secretToRedact).join('***');
   }
@@ -306,8 +313,7 @@ export async function probeEndpointModels(params: {
   if (!cleanBase) {
     return { ok: false, models: [], error: '请先填写模型接口地址' };
   }
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (cleanKey) headers.Authorization = `Bearer ${cleanKey}`;
+  const headers = buildDirectModelProbeHeaders(cleanBase, cleanKey);
   const res = await fetchJsonWithTimeout(resolveModelListUrl(cleanBase), { headers, signal: params.signal }, 8_000);
   if (res.aborted) return { ok: false, models: [], aborted: true };
   if (res.ok) {
