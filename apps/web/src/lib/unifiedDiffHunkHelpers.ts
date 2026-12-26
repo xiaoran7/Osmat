@@ -68,3 +68,93 @@ export function isOutsideHunkFileHeader(rawLines: readonly string[], idx: number
   }
   return false;
 }
+
+export function stripLeadingUnifiedFileHeaders(lines: readonly string[]): string[] {
+  if (lines.length >= 2 && lines[0]!.startsWith('--- ') && lines[1]!.startsWith('+++ ')) {
+    return lines.slice(2);
+  }
+  return lines.slice();
+}
+
+export function hasValidUnifiedDiff(lines: readonly string[]): boolean {
+  return lines.some((line) => parseHunkHeader(line) !== null);
+}
+
+function countHunkBodyLines(bodyLines: readonly string[]): { oldCount: number; newCount: number } {
+  let oldCount = 0;
+  let newCount = 0;
+  for (const line of bodyLines) {
+    if (line.startsWith('\\ No newline') || line.startsWith('... (')) continue;
+    if (line.startsWith('+')) {
+      newCount += 1;
+    } else if (line.startsWith('-')) {
+      oldCount += 1;
+    } else {
+      oldCount += 1;
+      newCount += 1;
+    }
+  }
+  return { oldCount, newCount };
+}
+
+function formatNormalizedHunkHeader(
+  oldStart: number,
+  oldCount: number,
+  newStart: number,
+  newCount: number,
+  context = '',
+): string {
+  const base = `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`;
+  return context ? `${base} ${context}` : base;
+}
+
+export function normalizeCodexPatchHunks(rawBodyLines: readonly string[]): string[] {
+  const firstHunkIdx = rawBodyLines.findIndex((line) => line.startsWith('@@'));
+  if (firstHunkIdx < 0) {
+    const { oldCount, newCount } = countHunkBodyLines(rawBodyLines);
+    const oldStart = oldCount === 0 ? 0 : 1;
+    const newStart = newCount === 0 ? 0 : 1;
+    return [formatNormalizedHunkHeader(oldStart, oldCount, newStart, newCount), ...rawBodyLines];
+  }
+
+  const out: string[] = [];
+  let nextOldStart = 1;
+  let nextNewStart = 1;
+
+  if (firstHunkIdx > 0) {
+    const leadingBody = rawBodyLines.slice(0, firstHunkIdx);
+    const { oldCount, newCount } = countHunkBodyLines(leadingBody);
+    const oldStart = oldCount === 0 ? 0 : nextOldStart;
+    const newStart = newCount === 0 ? 0 : nextNewStart;
+    out.push(formatNormalizedHunkHeader(oldStart, oldCount, newStart, newCount), ...leadingBody);
+    nextOldStart += oldCount;
+    nextNewStart += newCount;
+  }
+
+  let idx = firstHunkIdx;
+  while (idx < rawBodyLines.length) {
+    const headerLine = rawBodyLines[idx]!;
+    let end = idx + 1;
+    while (end < rawBodyLines.length && !rawBodyLines[end]!.startsWith('@@')) {
+      end += 1;
+    }
+    const bodyLines = rawBodyLines.slice(idx + 1, end);
+    const parsed = parseHunkHeader(headerLine);
+    if (parsed) {
+      out.push(headerLine, ...bodyLines);
+      nextOldStart = Math.max(1, parsed.oldStart + parsed.oldCount);
+      nextNewStart = Math.max(1, parsed.newStart + parsed.newCount);
+    } else {
+      const { oldCount, newCount } = countHunkBodyLines(bodyLines);
+      const oldStart = oldCount === 0 ? 0 : nextOldStart;
+      const newStart = newCount === 0 ? 0 : nextNewStart;
+      const context = headerLine.slice(2).trim();
+      out.push(formatNormalizedHunkHeader(oldStart, oldCount, newStart, newCount, context), ...bodyLines);
+      nextOldStart += oldCount;
+      nextNewStart += newCount;
+    }
+    idx = end;
+  }
+
+  return out;
+}
