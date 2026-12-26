@@ -203,16 +203,17 @@ impl Drop for CatalogWorker {
 impl CatalogDiscovery {
     pub(crate) fn apply(&self, host: &mut NativeSessionHost<MultiProviderTransport>) {
         host.discovered_workspaces.clear();
+        let guard = WorkspaceGuard::default();
         let mut canon_cache: HashMap<PathBuf, bool> = HashMap::new();
         let mut is_allowed = |path: &std::path::Path| -> bool {
             if let Some(&allowed) = canon_cache.get(path) {
                 return allowed;
             }
-            let allowed = if is_forbidden_workspace_dir(path) {
+            let allowed = if guard.forbids(path) {
                 false
             } else {
                 let resolved = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-                !is_forbidden_workspace_dir(&resolved)
+                !guard.forbids(&resolved)
             };
             canon_cache.insert(path.to_path_buf(), allowed);
             allowed
@@ -223,6 +224,7 @@ impl CatalogDiscovery {
             }
         }
         if let Some(candidates) = self.raw["candidates"].as_array() {
+            let plugins = crate::plugins::list_installed_enabled();
             for item in candidates {
                 if let (Some(id), Some(cwd)) = (
                     item["provider_session_id"].as_str(),
@@ -237,6 +239,7 @@ impl CatalogDiscovery {
                         cwd,
                         item["provider"].as_str(),
                         item["model"].as_str(),
+                        &plugins,
                     );
                 }
             }
