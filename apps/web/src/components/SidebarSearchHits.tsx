@@ -72,6 +72,7 @@ export const SidebarSearchHits = memo(function SidebarSearchHits({
   const [hasMore, setHasMore] = useState(false);
   const [offset, setOffset] = useState(0);
   const [settledQuery, setSettledQuery] = useState('');
+  const isSettled = enabled && !loading && settledQuery === cleanQuery;
 
   const loadMoreAbortRef = useRef<AbortController | null>(null);
 
@@ -123,7 +124,7 @@ export const SidebarSearchHits = memo(function SidebarSearchHits({
   }, [cleanQuery, connectionMode, enabled]);
 
   const handleLoadMore = useCallback(() => {
-    if (!enabled || loadingMore || !hasMore) return;
+    if (!isSettled || loadingMore || !hasMore) return;
     loadMoreAbortRef.current?.abort();
     const ctrl = new AbortController();
     loadMoreAbortRef.current = ctrl;
@@ -145,12 +146,11 @@ export const SidebarSearchHits = memo(function SidebarSearchHits({
       setOffset((prev) => prev + res.hits.length);
       setHasMore(res.hits.length === res.limit);
     });
-  }, [cleanQuery, connectionMode, enabled, hasMore, loadingMore, offset]);
+  }, [cleanQuery, connectionMode, isSettled, hasMore, loadingMore, offset]);
 
   if (!enabled) return null;
 
-  const isSettled = !loading && settledQuery === cleanQuery;
-  const heading = hits.length > 0
+  const heading = isSettled && hits.length > 0
     ? (isEn ? `Message matches · ${hits.length}` : `消息匹配 · ${hits.length}`)
     : (isEn ? 'Message matches' : '消息匹配');
 
@@ -159,7 +159,7 @@ export const SidebarSearchHits = memo(function SidebarSearchHits({
       {hasMetadataMatches ? <div className="ah-sb-search-divider" aria-hidden="true" /> : null}
       <h3 className="ah-sb-search-heading">{heading}</h3>
 
-      {loading && hits.length === 0 ? (
+      {!isSettled ? (
         <div className="ah-sb-search-status" role="status">
           <span className="remote-session-shimmer-label">
             {isEn ? 'Searching messages…' : '正在检索历史消息…'}
@@ -173,7 +173,7 @@ export const SidebarSearchHits = memo(function SidebarSearchHits({
         </div>
       ) : null}
 
-      {hits.length > 0 ? (
+      {isSettled && hits.length > 0 ? (
         <div className="ah-sb-hit-list">
           {hits.map((hit) => {
             const key = `${hit.sessionId}:${hit.entryId ?? ''}`;

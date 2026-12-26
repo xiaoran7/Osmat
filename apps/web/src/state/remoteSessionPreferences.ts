@@ -278,6 +278,79 @@ export function rememberRemoteSession(
   writePendingStore(scopeKey, store);
 }
 
+function removeLocalItem(key: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage?.removeItem?.(key);
+  } catch {
+    /* ignore storage restrictions */
+  }
+}
+
+export function migrateRemoteSessionPreference(
+  runnerId: string,
+  fromHubSessionId: string,
+  toHubSessionId: string,
+  scope?: RemotePreferenceScope | string,
+): boolean {
+  if (!runnerId || !fromHubSessionId || !toHubSessionId || fromHubSessionId === toHubSessionId) return false;
+  const scopeKey = scope === undefined ? activeScopeKey : normalizePreferenceScopeKey(scope);
+  let migrated = false;
+
+  const fromKey = sessionStorageKey(scopeKey, runnerId, fromHubSessionId);
+  const toKey = sessionStorageKey(scopeKey, runnerId, toHubSessionId);
+  const fromSaved = readLocalJson<Saved | null>(fromKey, null);
+  if (fromSaved && typeof fromSaved === 'object' && !Array.isArray(fromSaved)) {
+    migrated = true;
+    const toSaved = readLocalJson<Saved | null>(toKey, null);
+    const hasToSaved = Boolean(toSaved && typeof toSaved === 'object' && !Array.isArray(toSaved));
+    const fromRev = typeof fromSaved.revision === 'number' && Number.isFinite(fromSaved.revision) ? fromSaved.revision : 0;
+    const toRev = hasToSaved && typeof toSaved!.revision === 'number' && Number.isFinite(toSaved!.revision)
+      ? toSaved!.revision
+      : 0;
+    if (Object.keys(fromSaved).length > 0 && (!hasToSaved || fromRev >= toRev)) {
+      const merged: Saved = hasToSaved ? { ...toSaved!, ...fromSaved } : { ...fromSaved };
+      if (fromSaved.revision !== undefined) {
+        merged.revision = fromSaved.revision;
+      } else if (hasToSaved && toSaved!.revision !== undefined) {
+        merged.revision = toSaved!.revision;
+      }
+      writeLocalJson(toKey, merged);
+    }
+    removeLocalItem(fromKey);
+  }
+
+  const store = readPendingStore(scopeKey);
+  const fromEntryId = pendingEntryId(runnerId, fromHubSessionId);
+  const toEntryId = pendingEntryId(runnerId, toHubSessionId);
+  const fromEntry = store.entries[fromEntryId];
+  if (fromEntry) {
+    migrated = true;
+    const toEntry = store.entries[toEntryId];
+    if (!toEntry) {
+      store.entries[toEntryId] = fromEntry;
+    } else {
+      const mergedPatch: Patch = { ...toEntry.patch };
+      const mergedTokens: FieldTokens = { ...toEntry.tokens };
+      for (const field of PATCH_FIELDS) {
+        const fromVal = fromEntry.patch[field];
+        if (fromVal === undefined) continue;
+        const fromTok = fromEntry.tokens[field] ?? 0;
+        const toTok = toEntry.tokens[field] ?? 0;
+        if (mergedPatch[field] === undefined || fromTok > toTok) {
+          (mergedPatch as Record<string, unknown>)[field] = fromVal;
+          mergedTokens[field] = fromTok;
+        }
+      }
+      store.entries[toEntryId] = { patch: mergedPatch, tokens: mergedTokens };
+    }
+    delete store.entries[fromEntryId];
+    writePendingStore(scopeKey, store);
+  }
+
+  return migrated;
+}
+
 export async function syncSessionChoice(
   session: Session,
   onFailure?: () => void,

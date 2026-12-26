@@ -74,14 +74,14 @@ internal class DovetSendDeduplicator(
 
         val future = ownFuture!!
         try {
-            val reconciled = if (shouldReconcile) runCatching { reconcile?.invoke() }.getOrNull() else null
+            val reconciled = if (shouldReconcile) reconcile?.invoke() else null
             val result = reconciled ?: action()
             synchronized(lock) {
                 val now = clockMs()
                 if (result.ok) {
                     uncertain.remove(key)
                     completed[key] = Completed(result, now + ttlMs)
-                } else if (isUncertainStatus(result.status)) {
+                } else if (reconciled != null || isUncertainStatus(result.status)) {
                     uncertain[key] = now + ttlMs
                 }
                 pruneLocked(now)
@@ -196,6 +196,27 @@ internal class DovetSendDeduplicator(
 
         private fun isUncertainStatus(status: Int): Boolean = status >= 500 || status == 408 || status == 0
 
+        private fun buildReconcileFailedResult(
+            status: Int,
+            detail: String?,
+            extraTextMsgId: Int? = null,
+        ): DovetGatewayClient.CallResult {
+            val resolvedStatus = if (status in 400..599) status else 503
+            val message = if (!detail.isNullOrBlank()) {
+                "无法确认 Dovet 投递状态（对账失败），请稍后重试：$detail"
+            } else {
+                "无法确认 Dovet 投递状态（对账失败），请稍后重试。"
+            }
+            val payload = buildJsonObject {
+                put("ok", false)
+                put("code", "DOVET_RECONCILE_FAILED")
+                put("error", "DOVET_RECONCILE_FAILED")
+                put("message", message)
+                extraTextMsgId?.let { put("textMessageId", it) }
+            }.toString()
+            return DovetGatewayClient.CallResult(false, resolvedStatus, payload)
+        }
+
         fun reconcileFromInbox(
             json: Json,
             inboxRes: DovetGatewayClient.CallResult,
@@ -206,15 +227,21 @@ internal class DovetSendDeduplicator(
             fallbackSenderName: String,
             extraTextMsgId: Int? = null,
         ): DovetGatewayClient.CallResult? {
-            if (!inboxRes.ok) return null
-            val items = json.parseObjectOrNull(inboxRes.bodyJson)?.get("items").arrOrNull() ?: return null
+            if (!inboxRes.ok) {
+                val detail = json.parseObjectOrNull(inboxRes.bodyJson)?.get("message").strOrNull()
+                    ?: if (inboxRes.status > 0) "HTTP ${inboxRes.status}" else null
+                return buildReconcileFailedResult(inboxRes.status, detail, extraTextMsgId)
+            }
+            val items = json.parseObjectOrNull(inboxRes.bodyJson)?.get("items").arrOrNull()
+                ?: return buildReconcileFailedResult(503, "收件箱响应缺少有效的 items 列表", extraTextMsgId)
             val match = items.firstOrNull { el ->
                 val obj = el.objOrNull() ?: return@firstOrNull false
                 obj["type"].strOrNull() == expectedType &&
                     obj["meta"].objOrNull()?.get("clientMessageId").strOrNull() == clientMessageId
             }?.objOrNull() ?: return null
 
-            val id = match["id"].intOrNull() ?: return null
+            val id = match["id"].intOrNull()
+                ?: return buildReconcileFailedResult(503, "收件箱匹配消息缺少有效 id", extraTextMsgId)
             val sender = match["sender"].strOrNull()?.ifBlank { fallbackSender } ?: fallbackSender
             val senderName = match["senderName"].strOrNull()?.ifBlank { fallbackSenderName } ?: fallbackSenderName
             val payload = buildJsonObject {

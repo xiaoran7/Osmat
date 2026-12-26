@@ -165,37 +165,35 @@ class DovetGatewayClient(
         val serverResp = httpRequest("GET", "$targetBase/server", headers = mapOf("Cache-Control" to "no-store"))
         val latencyMs = (System.currentTimeMillis() - started).coerceAtLeast(1L)
         if (!serverResp.ok) {
-            val payload = buildJsonObject {
-                put("ok", false)
-                put("serverUrl", targetBase)
-                put("baseUrl", targetBase)
-                put("latencyMs", latencyMs)
-                put("configSource", cfg.configSource())
-                put("error", "DOVET_UNREACHABLE")
-                put("message", serverResp.errorMessage ?: "无法连接 Dovet 中转服务")
-            }.toString()
-            return CallResult(false, 502, payload)
+            val errCode = if (serverResp.errorMessage == "DOVET_REDIRECT_BLOCKED") "DOVET_REDIRECT_BLOCKED" else "DOVET_UNREACHABLE"
+            val msg = serverResp.errorMessage ?: "无法连接 Dovet 中转服务"
+            return CallResult(false, 502, DovetHttpTransport.probeErrorBody(targetBase, latencyMs, cfg.configSource(), errCode, msg))
         }
-        val infoObj = json.parseObjectOrNull(serverResp.bodyText)
-        val infoCode = infoObj?.get("code").intOrNull()
+        val infoObj = json.parseObjectOrNull(serverResp.bodyText) ?: return CallResult(
+            false,
+            502,
+            DovetHttpTransport.probeErrorBody(targetBase, latencyMs, cfg.configSource(), "DOVET_INVALID_JSON", "探测 Dovet 服务返回了非 JSON 响应。"),
+        )
+        val infoCode = infoObj["code"].intOrNull()
         if (infoCode != null && infoCode >= 400) {
             return errorResult(if (infoCode in 400..599) infoCode else 502, "DOVET_UPSTREAM_ERROR", "Dovet 服务响应异常 ($infoCode)")
         }
-        val authRequired = infoObj?.get("auth").boolOrNull() == true
-        val protoVer = infoObj?.get("protocolVersion").intOrNull() ?: 1
-        val caps = infoObj?.get("capabilities").arrOrNull() ?: JsonArray(emptyList())
+        val authRequired = infoObj["auth"].boolOrNull() == true
+        val protoVer = infoObj["protocolVersion"].intOrNull() ?: 1
+        val caps = infoObj["capabilities"].arrOrNull() ?: JsonArray(emptyList())
 
         var authValid = !authRequired
         var roomsCount: Int? = null
         if (!authRequired || targetAuth.isNotBlank()) {
             val roomsResp = httpRequest("GET", "$targetBase/rooms", headers = buildHeaders(targetAuth, cfg.senderId, cfg.senderName))
-            val roomsObj = json.parseObjectOrNull(roomsResp.bodyText)
-            val envCode = roomsObj?.get("code").intOrNull()
-            if (roomsResp.status == 401 || roomsResp.status == 403 || envCode == 401 || envCode == 403) {
+            val (roomsObj, roomsErr) = DovetHttpTransport.parseEnvelope(json, roomsResp, "校验 Dovet 权限")
+            if (roomsErr != null) {
+                val probeErr = DovetHttpTransport.probeErrorFromEnvelope(json, roomsErr, targetBase, latencyMs, cfg.configSource())
+                if (probeErr != null) return CallResult(false, probeErr.first, probeErr.second)
                 authValid = false
-            } else if (roomsResp.ok && (envCode == null || envCode < 400)) {
+            } else {
                 authValid = true
-                roomsCount = roomsObj?.get("result").objOrNull()?.get("rooms").arrOrNull()?.size
+                roomsCount = roomsObj?.get("result").objOrNull()?.get("rooms").arrOrNull()?.size ?: 0
             }
         }
 

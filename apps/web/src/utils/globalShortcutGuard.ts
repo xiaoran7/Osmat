@@ -26,7 +26,7 @@ export interface GlobalShortcutKeyEventLike {
 
 export interface GlobalShortcutContext extends ModalShortcutGuardState {
   dovetEnabled: boolean;
-  hasLocalChat: boolean;
+  hasActiveChat: boolean;
 }
 
 export type GlobalShortcutAction =
@@ -103,7 +103,7 @@ export function resolveGlobalShortcutAction(
   context: GlobalShortcutContext,
   doc: ModalShortcutDocLike | null = getDefaultDocument(),
 ): GlobalShortcutAction {
-  if (event.defaultPrevented) return null;
+  if (event.defaultPrevented || event.isComposing || event.repeat) return null;
   const mod = event.ctrlKey || event.metaKey;
   const key = event.key.toLowerCase();
   const gate = evaluateModalShortcutGate(context, doc);
@@ -113,7 +113,6 @@ export function resolveGlobalShortcutAction(
   }
 
   if (mod && !event.shiftKey && !event.altKey && (event.key === '/' || event.code === 'Slash')) {
-    if (event.isComposing || event.repeat) return null;
     const hasCoveringModal =
       context.commandPaletteOpen ||
       context.checkpointsModalOpen ||
@@ -130,7 +129,7 @@ export function resolveGlobalShortcutAction(
     return null;
   }
 
-  if (event.altKey && !mod && !event.isComposing && !isEditableShortcutTarget(event.target)) {
+  if (event.altKey && !mod && !isEditableShortcutTarget(event.target)) {
     if (key === '1' || key === '2' || event.code === 'Digit1' || event.code === 'Digit2') {
       return 'focus-sidebar-search';
     }
@@ -144,7 +143,7 @@ export function resolveGlobalShortcutAction(
   if (mod && !event.shiftKey && !event.altKey && key === 'i') {
     return 'toggle-right-sidebar';
   }
-  if (mod && !event.altKey && key === 'f' && context.hasLocalChat) {
+  if (mod && !event.altKey && key === 'f' && context.hasActiveChat) {
     return 'toggle-find-in-chat';
   }
 

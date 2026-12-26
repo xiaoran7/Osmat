@@ -360,6 +360,13 @@ fn should_arm_hub_watchdog_after_failed_boot(stop_requested: bool, runtime_missi
 }
 
 pub fn ensure_local_hub_online() -> LocalHubBootStatus {
+    if !HUB_STOP_REQUESTED.load(Ordering::SeqCst) {
+        crate::hub_auth::reset_hub_watchdog_backoff();
+    }
+    ensure_local_hub_online_for_watchdog()
+}
+
+pub(crate) fn ensure_local_hub_online_for_watchdog() -> LocalHubBootStatus {
     let _boot_guard = hub_boot_lock().lock().unwrap_or_else(|e| e.into_inner());
     let hub_token = crate::hub_auth::local_hub_api_token().to_string();
     if HUB_STOP_REQUESTED.load(Ordering::SeqCst) {

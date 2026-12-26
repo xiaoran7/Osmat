@@ -11,15 +11,13 @@ import {
   fetchActiveProductRuns, syncAndroidSessionOverlay,
   type ActiveRunDescriptor,
 } from './productSseClient';
-import { toPendingRuntimeApproval } from './nativeApprovalStore';
+import { getActiveStoreMessages, STORE_TOAST_MESSAGES_ZH } from '../i18n/storeToastMessages';
+import { nativeApprovalKey, toPendingRuntimeApproval, type ApprovalSnapshotTracker } from './nativeApprovalStore';
 
 export const BACKGROUND_RUN_DISCONNECT_TOAST =
-  '连接已断开，任务仍在后台运行，恢复连接或切回页面后将自动续接';
+  STORE_TOAST_MESSAGES_ZH.toastDisconnectedBackgroundRunning;
 
-export interface ApprovalSnapshotFence {
-  issued: number;
-  settled: Map<string, number>;
-}
+export type ApprovalSnapshotFence = ApprovalSnapshotTracker;
 
 export interface ReconcileDetachedRunParams {
   connectionMode: ConnectionRuntimeMode;
@@ -45,7 +43,7 @@ export interface ReconcileDetachedRunParams {
   setLastRunAborted?: Dispatch<SetStateAction<boolean>>;
   approvalSnapshotRef?: MutableRefObject<ApprovalSnapshotFence>;
   upsertApproval: (approval: PendingRuntimeApproval) => void;
-  clearRunApproval: (runIds: string[]) => void;
+  clearRunApproval: (runIds: string[], sessionId?: string) => void;
   pushToast: (message: string) => void;
 }
 
@@ -94,8 +92,9 @@ export async function reconcileDetachedRunDisconnect(
   } else {
     if (streamError != null && !abortedAfterProbe && myEpoch === runEpochRef.current) {
       const msg = streamError instanceof Error ? streamError.message : String(streamError);
-      pushToast(`连接中断：${msg}`);
-      processor.appendErrorTextIfEmpty(`连接中断：${msg}`);
+      const interrupted = getActiveStoreMessages().toastConnectionInterrupted(msg);
+      pushToast(interrupted);
+      processor.appendErrorTextIfEmpty(interrupted);
     }
     processor.finalizeTail();
   }
@@ -108,16 +107,23 @@ export async function reconcileDetachedRunDisconnect(
     setStreamingRun(null);
     if (keepActiveState) {
       if (stillActive && (!snapshots || probeSnapshotId >= (snapshots.settled.get(sessionId) ?? 0))) {
-        snapshots?.settled.set(sessionId, probeSnapshotId);
         if (stillActive.pendingApproval) {
-          upsertApproval(toPendingRuntimeApproval(stillActive.runId, sessionId, stillActive.pendingApproval));
+          const nextApproval = toPendingRuntimeApproval(stillActive.runId, sessionId, stillActive.pendingApproval);
+          const approvalKey = nativeApprovalKey(nextApproval);
+          const settledByKey = approvalKey ? (snapshots?.settled.get(approvalKey) ?? 0) : 0;
+          if (!snapshots || probeSnapshotId >= settledByKey) {
+            snapshots?.settled.set(sessionId, probeSnapshotId);
+            if (approvalKey) snapshots?.settled.set(approvalKey, probeSnapshotId);
+            upsertApproval(nextApproval);
+          }
         } else {
-          clearRunApproval([...runIds, stillActive.runId]);
+          snapshots?.settled.set(sessionId, probeSnapshotId);
+          clearRunApproval([...runIds, stillActive.runId], sessionId);
         }
       }
-      pushToast(BACKGROUND_RUN_DISCONNECT_TOAST);
+      pushToast(getActiveStoreMessages().toastDisconnectedBackgroundRunning);
     } else {
-      clearRunApproval(runIds);
+      clearRunApproval(runIds, sessionId);
     }
   }
 

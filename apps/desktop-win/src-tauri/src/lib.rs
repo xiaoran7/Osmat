@@ -4,11 +4,13 @@
 mod desktop_actions;
 mod dictation;
 mod file_links;
+mod host_commands;
 pub mod host_runtime;
 pub mod hub_auth;
 pub mod power_wake;
 pub mod runner_runtime;
 pub mod single_instance;
+mod toast_activation;
 pub(crate) mod tray_and_selftest;
 pub mod win32_shell;
 mod window_events;
@@ -18,29 +20,16 @@ pub mod window_theme;
 
 pub use tray_and_selftest::SelfTestBenchmarkReport;
 
-use host_runtime::{
-    cached_verify_floor_job, ensure_local_hub_online, osmat_local_data_dir, stop_managed_hub_child,
-    LocalHubBootStatus,
-};
-use osmat_win_driver::{
-    build_doctor_report, capture_window_printwindow, init_per_monitor_dpi_v2, inspect_window_uia,
-    list_desktop_windows, DesktopHostDoctorReport, DesktopPrintWindowResult,
-    DesktopUiaInspectionResult, FloorJobVerificationResult, LiveDesktopWindowInfo,
-};
-use runner_runtime::{
-    ensure_osmat_runner_online_if_enabled, get_launch_at_login, get_osmat_runner_status,
-    migrate_legacy_agenthub_config, set_launch_at_login, set_runner_auto_start, start_osmat_runner,
-    stop_managed_runner, stop_osmat_runner_interactive, takeover_legacy_runner,
-    LegacyMigrationOutcome, OsmatRunnerStatus, RunnerActionOutcome,
-};
+use host_runtime::{ensure_local_hub_online, stop_managed_hub_child};
+use osmat_win_driver::init_per_monitor_dpi_v2;
+use runner_runtime::{ensure_osmat_runner_online_if_enabled, stop_managed_runner};
 use single_instance::{
-    load_or_create_instance_token, notify_single_instance_handoff_failed,
-    register_active_single_instance_server, send_single_instance_command_with_ack_retry,
-    should_notify_handoff_failure, shutdown_active_single_instance_server, SingleInstanceServer,
+    bind_single_instance_or_handoff, load_or_create_instance_token,
+    notify_single_instance_handoff_failed, register_active_single_instance_server,
+    send_single_instance_command_with_ack_retry, should_notify_handoff_failure,
+    shutdown_active_single_instance_server, SingleInstanceBindOutcome, SingleInstanceServer,
     SINGLE_INSTANCE_PORT,
 };
-use std::fs;
-use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
@@ -88,6 +77,7 @@ pub(crate) fn request_app_quit(app: &AppHandle) {
     }
     let handle = app.clone();
     thread::spawn(move || {
+        toast_activation::shutdown_toast_activator();
         let _ = release_main_webview(&handle);
         power_wake::unregister_system_power_listener();
         stop_managed_runner();
@@ -239,7 +229,7 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
     };
 
     if let Some(ref saved) = saved_placement {
-        if !window_state::apply_saved_window_placement(&win, saved) {
+        if !window_state::apply_saved_window_placement(app, &win, saved, gen) {
             let _ = win.center();
         }
     }
@@ -265,8 +255,11 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
 }
 
 pub(crate) fn spawn_release_main_webview(app: AppHandle) {
+    let Some(target_gen) = window_lifecycle::try_schedule_release() else {
+        return;
+    };
     thread::spawn(move || {
-        let _ = release_main_webview(&app);
+        let _ = release_main_webview_for_generation(&app, Some(target_gen));
     });
 }
 
@@ -275,10 +268,16 @@ pub fn release_main_webview(app: &AppHandle) -> bool {
         spawn_release_main_webview(app.clone());
         return true;
     }
+    release_main_webview_for_generation(app, None)
+}
+
+fn release_main_webview_for_generation(app: &AppHandle, expected_generation: Option<u64>) -> bool {
     let _guard = window_create_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    window_lifecycle::on_release_window();
+    if window_lifecycle::begin_release_window(expected_generation).is_none() {
+        return false;
+    }
     reset_emitted_maximized_state();
     clear_caption_hit_rects();
     if let Some(win) = app.get_webview_window("main") {
@@ -287,16 +286,30 @@ pub fn release_main_webview(app: &AppHandle) -> bool {
         let _ =
             window_state::request_pre_release_flush(&win, window_state::PRE_RELEASE_FLUSH_TIMEOUT);
         let destroy_token = window_lifecycle::begin_main_window_destroy();
-        if win.destroy().is_ok() {
-            let _ = window_lifecycle::wait_for_main_window_destroyed(
-                destroy_token,
-                window_lifecycle::WINDOW_DESTROY_TIMEOUT,
-            );
-            true
-        } else {
-            window_lifecycle::cancel_main_window_destroy(destroy_token);
-            false
+        match win.destroy() {
+            Ok(()) => {
+                if window_lifecycle::wait_for_main_window_destroyed(
+                    destroy_token,
+                    window_lifecycle::WINDOW_DESTROY_TIMEOUT,
+                ) {
+                    return true;
+                }
+                eprintln!(
+                    "Osmat main window destroy timed out after {}ms (expected_gen={expected_generation:?})",
+                    window_lifecycle::WINDOW_DESTROY_TIMEOUT.as_millis()
+                );
+            }
+            Err(err) => {
+                window_lifecycle::cancel_main_window_destroy(destroy_token);
+                eprintln!(
+                    "Osmat main window destroy failed (expected_gen={expected_generation:?}): {err}"
+                );
+            }
         }
+        if app.get_webview_window("main").is_some() {
+            window_lifecycle::restore_alive_after_release_failure();
+        }
+        false
     } else {
         window_state::set_pending_restore_maximized(false);
         true
@@ -412,155 +425,6 @@ fn osmat_window_set_zoom(app: AppHandle, factor: f64) -> bool {
     false
 }
 
-#[tauri::command]
-async fn osmat_host_doctor(app: AppHandle) -> Result<DesktopHostDoctorReport, String> {
-    let loaded = app.get_webview_window("main").is_some();
-    tauri::async_runtime::spawn_blocking(move || build_doctor_report(Some(loaded)))
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
-}
-
-#[tauri::command]
-async fn osmat_desktop_windows() -> Result<Vec<LiveDesktopWindowInfo>, String> {
-    tauri::async_runtime::spawn_blocking(list_desktop_windows)
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))?
-}
-
-#[tauri::command]
-async fn osmat_inspect_uia(
-    hwnd: usize,
-    max_nodes: Option<usize>,
-) -> Result<DesktopUiaInspectionResult, String> {
-    let cap = max_nodes.unwrap_or(40);
-    tauri::async_runtime::spawn_blocking(move || inspect_window_uia(hwnd, cap))
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
-}
-
-#[tauri::command]
-async fn osmat_capture_window(
-    hwnd: usize,
-    output_path: Option<String>,
-) -> Result<DesktopPrintWindowResult, String> {
-    let _ = output_path;
-    if hwnd == 0 {
-        return Err("Invalid HWND: 0".to_string());
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        let captures_dir = osmat_local_data_dir().join("captures");
-        fs::create_dir_all(&captures_dir)
-            .map_err(|e| format!("Failed to create jailed captures directory: {e}"))?;
-        let jailed_path = captures_dir.join(format!("window-{hwnd}.bmp"));
-        let result = capture_window_printwindow(hwnd, &jailed_path);
-        desktop_actions::prune_recent_bmp_captures(
-            &captures_dir,
-            Some(&jailed_path),
-            desktop_actions::MAX_RECENT_BMP_CAPTURES,
-        );
-        Ok(result)
-    })
-    .await
-    .map_err(|e| format!("spawn_blocking failed: {e}"))?
-}
-
-#[tauri::command]
-async fn osmat_verify_floor_job() -> Result<FloorJobVerificationResult, String> {
-    tauri::async_runtime::spawn_blocking(cached_verify_floor_job)
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
-}
-
-#[tauri::command]
-fn osmat_get_local_hub_token() -> String {
-    hub_auth::local_hub_api_token().to_string()
-}
-
-#[tauri::command]
-fn osmat_notify_desktop(
-    app: AppHandle,
-    title: String,
-    body: String,
-    target: Option<desktop_actions::DesktopNotificationTarget>,
-) -> bool {
-    desktop_actions::notify(&app, &title, &body, target).unwrap_or(false)
-}
-
-#[tauri::command]
-fn osmat_take_pending_notification_target() -> Option<desktop_actions::DesktopNotificationTarget> {
-    desktop_actions::take_pending_notification_target()
-}
-
-#[tauri::command]
-async fn osmat_ensure_local_hub() -> Result<LocalHubBootStatus, String> {
-    tauri::async_runtime::spawn_blocking(ensure_local_hub_online)
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
-}
-
-#[tauri::command]
-async fn osmat_runner_status() -> Result<OsmatRunnerStatus, String> {
-    tauri::async_runtime::spawn_blocking(get_osmat_runner_status)
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
-}
-
-#[tauri::command]
-async fn osmat_runner_start(workspace_path: Option<String>) -> Result<RunnerActionOutcome, String> {
-    tauri::async_runtime::spawn_blocking(move || start_osmat_runner(workspace_path))
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
-}
-
-#[tauri::command]
-async fn osmat_runner_stop() -> Result<RunnerActionOutcome, String> {
-    tauri::async_runtime::spawn_blocking(stop_osmat_runner_interactive)
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
-}
-
-#[tauri::command]
-async fn osmat_runner_set_auto_start(enabled: bool) -> Result<OsmatRunnerStatus, String> {
-    tauri::async_runtime::spawn_blocking(move || set_runner_auto_start(enabled))
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))?
-}
-
-#[tauri::command]
-async fn osmat_codex_control(action: String) -> Result<osmat_runner::control_cli::State, String> {
-    tauri::async_runtime::spawn_blocking(move || osmat_runner::control_cli::manage(&action))
-        .await
-        .map_err(|err| err.to_string())?
-        .map_err(|err| err.to_string())
-}
-
-#[tauri::command]
-async fn osmat_runner_migrate_legacy_config() -> Result<LegacyMigrationOutcome, String> {
-    tauri::async_runtime::spawn_blocking(migrate_legacy_agenthub_config)
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
-}
-
-#[tauri::command]
-async fn osmat_runner_takeover_legacy(
-    disable_legacy_autostart: Option<bool>,
-) -> Result<RunnerActionOutcome, String> {
-    let disable_autostart = disable_legacy_autostart.unwrap_or(true);
-    tauri::async_runtime::spawn_blocking(move || takeover_legacy_runner(disable_autostart))
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
-}
-
-#[tauri::command]
-fn osmat_get_launch_at_login() -> bool {
-    get_launch_at_login()
-}
-
-#[tauri::command]
-fn osmat_set_launch_at_login(enabled: bool) -> Result<bool, String> {
-    set_launch_at_login(enabled)
-}
-
 pub fn run_desktop_host() {
     window_lifecycle::register_ui_thread();
     let _ = init_per_monitor_dpi_v2();
@@ -576,33 +440,33 @@ pub fn run_desktop_host() {
     let instance_server = if is_self_test {
         None
     } else {
-        match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], SINGLE_INSTANCE_PORT))) {
-            Ok(listener) => {
+        match bind_single_instance_or_handoff(SINGLE_INSTANCE_PORT, || {
+            if opts.headless_tray {
+                send_single_instance_command_with_ack_retry("PING").is_some()
+            } else if let Some(ack) = send_single_instance_command_with_ack_retry("PING") {
+                let _ = allow_host_set_foreground(ack.host_pid);
+                send_single_instance_command_with_ack_retry("SHOW").is_some()
+            } else {
+                false
+            }
+        }) {
+            SingleInstanceBindOutcome::Bound(listener) => {
                 let token = load_or_create_instance_token();
                 let server = Arc::new(SingleInstanceServer::start(listener, token));
                 register_active_single_instance_server(Arc::clone(&server));
                 Some(server)
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
-                let handed_off = if opts.headless_tray {
-                    send_single_instance_command_with_ack_retry("PING").is_some()
-                } else if let Some(ack) = send_single_instance_command_with_ack_retry("PING") {
-                    let _ = allow_host_set_foreground(ack.host_pid);
-                    send_single_instance_command_with_ack_retry("SHOW").is_some()
-                } else {
-                    false
-                };
-                if !handed_off {
-                    eprintln!(
-                        "Osmat single-instance port 127.0.0.1:{SINGLE_INSTANCE_PORT} is already in use and IPC handoff failed after retries; exiting to prevent duplicate host."
-                    );
-                    if should_notify_handoff_failure(handed_off, opts.headless_tray) {
-                        notify_single_instance_handoff_failed(SINGLE_INSTANCE_PORT);
-                    }
+            SingleInstanceBindOutcome::HandedOff => return,
+            SingleInstanceBindOutcome::Blocked => {
+                eprintln!(
+                    "Osmat single-instance port 127.0.0.1:{SINGLE_INSTANCE_PORT} is already in use and IPC handoff failed after retries; exiting to prevent duplicate host."
+                );
+                if should_notify_handoff_failure(false, opts.headless_tray) {
+                    notify_single_instance_handoff_failed(SINGLE_INSTANCE_PORT);
                 }
                 return;
             }
-            Err(err) => {
+            SingleInstanceBindOutcome::BindError(err) => {
                 eprintln!(
                     "Osmat failed to bind single-instance port 127.0.0.1:{SINGLE_INSTANCE_PORT}: {err}"
                 );
@@ -673,26 +537,26 @@ pub fn run_desktop_host() {
             osmat_window_start_dragging,
             osmat_window_close,
             osmat_window_set_zoom,
-            osmat_host_doctor,
-            osmat_desktop_windows,
-            osmat_inspect_uia,
-            osmat_capture_window,
-            osmat_verify_floor_job,
-            osmat_ensure_local_hub,
-            osmat_get_local_hub_token,
-            osmat_notify_desktop,
-            osmat_take_pending_notification_target,
+            host_commands::osmat_host_doctor,
+            host_commands::osmat_desktop_windows,
+            host_commands::osmat_inspect_uia,
+            host_commands::osmat_capture_window,
+            host_commands::osmat_verify_floor_job,
+            host_commands::osmat_ensure_local_hub,
+            host_commands::osmat_get_local_hub_token,
+            host_commands::osmat_notify_desktop,
+            host_commands::osmat_take_pending_notification_target,
             desktop_actions::osmat_open_external,
             file_links::osmat_file_link,
-            osmat_runner_status,
-            osmat_codex_control,
-            osmat_runner_start,
-            osmat_runner_stop,
-            osmat_runner_set_auto_start,
-            osmat_runner_migrate_legacy_config,
-            osmat_runner_takeover_legacy,
-            osmat_get_launch_at_login,
-            osmat_set_launch_at_login,
+            host_commands::osmat_runner_status,
+            host_commands::osmat_codex_control,
+            host_commands::osmat_runner_start,
+            host_commands::osmat_runner_stop,
+            host_commands::osmat_runner_set_auto_start,
+            host_commands::osmat_runner_migrate_legacy_config,
+            host_commands::osmat_runner_takeover_legacy,
+            host_commands::osmat_get_launch_at_login,
+            host_commands::osmat_set_launch_at_login,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -710,6 +574,7 @@ pub fn run_desktop_host() {
                 eprintln!("Osmat power resume listener registration failed: win32 error {code}");
             }
             if let Some(server) = instance_server {
+                toast_activation::init_toast_activator(&handle);
                 let show_app = handle.clone();
                 let quit_app = handle.clone();
                 server.attach_callbacks(
@@ -745,9 +610,7 @@ pub fn run_desktop_host() {
                     let _ = ensure_local_hub_online();
                 });
                 if !opts.headless_tray {
-                    thread::spawn(move || {
-                        let _ = open_or_focus_main_window(&handle, true);
-                    });
+                    toast_activation::spawn_initial_workbench_open(handle, opts.toast_activated);
                 }
             }
             Ok(())
@@ -764,6 +627,7 @@ pub fn run_desktop_host() {
             ) {
                 window_lifecycle::ExitRequestedAction::PreventExit => api.prevent_exit(),
                 window_lifecycle::ExitRequestedAction::RunCleanupAndAllowExit => {
+                    toast_activation::shutdown_toast_activator();
                     shutdown_active_single_instance_server();
                     power_wake::unregister_system_power_listener();
                     stop_managed_runner();
@@ -772,11 +636,13 @@ pub fn run_desktop_host() {
                     QUIT_CLEANUP_DONE.store(true, Ordering::SeqCst);
                 }
                 window_lifecycle::ExitRequestedAction::AllowExit => {
+                    toast_activation::shutdown_toast_activator();
                     shutdown_active_single_instance_server();
                 }
             }
         }
         RunEvent::Exit => {
+            toast_activation::shutdown_toast_activator();
             shutdown_active_single_instance_server();
             power_wake::unregister_system_power_listener();
             if !QUIT_CLEANUP_STARTED.swap(true, Ordering::SeqCst) {

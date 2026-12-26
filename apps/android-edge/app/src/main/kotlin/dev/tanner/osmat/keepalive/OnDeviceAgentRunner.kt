@@ -109,6 +109,12 @@ class OnDeviceAgentRunner(
         onSseEvent: (event: String, dataJson: String) -> Unit,
     ): AgentRunSummary = withContext(Dispatchers.IO) {
         var sessionEpoch = params.initialSessionEpoch ?: configStore.getSessionEpoch(params.sessionId)
+        val currentJob = currentCoroutineContext()[Job]
+        val isWireCancelled: () -> Boolean = {
+            runControl?.isCancelled?.invoke() == true ||
+                currentJob?.isCancelled == true ||
+                Thread.currentThread().isInterrupted
+        }
         val checkCancelled: suspend () -> Unit = {
             if (runControl?.isCancelled?.invoke() == true) throw CancellationException("Run aborted by user.")
             currentCoroutineContext().ensureActive()
@@ -204,6 +210,8 @@ class OnDeviceAgentRunner(
             && resolvedApiKey == storedCfg.apiKey
         val recall = if (useDreams) dreams.context(effectivePrompt) else ""
         conversation.add(PhoneDirectWireClient.AgentMessage.User(content = effectivePrompt + recall, images = params.images))
+        val sessionAllowedTools = LinkedHashSet<String>(existingSession?.allowedTools.orEmpty())
+        val grantedAllowedToolsInRun = LinkedHashSet<String>()
         val pendingPersist = ArrayList<SecureConfigStore.StoredSessionMessage>(8)
         pendingPersist.add(SecureConfigStore.StoredSessionMessage(
             role = "user", content = effectivePrompt, timestampMs = System.currentTimeMillis(),
@@ -218,6 +226,7 @@ class OnDeviceAgentRunner(
                     todos = OnDeviceAgentHelpers.toStoredTodos(currentTodos), titleHint = effectivePrompt,
                     activeAccount = activeAgentHubAccount(),
                     expectedEpoch = sessionEpoch,
+                    allowedTools = grantedAllowedToolsInRun.takeIf { it.isNotEmpty() }?.toList(),
                 )
             }
             if (result.isSuccess) {
@@ -313,7 +322,6 @@ class OnDeviceAgentRunner(
         var boulderNudgeSent = false
         var steerSeq = 0
         var assistantSegmentSeq = 0
-        val sessionAllowedTools = HashSet<String>()
 
         fun addOpt(acc: Int?, delta: Int?): Int? = when {
             delta == null -> acc
@@ -368,7 +376,7 @@ class OnDeviceAgentRunner(
                         systemPrompt = systemPrompt, messages = sanitizeLiveConversation(), tools = contextTools.active.toList(),
                         protocol = resolvedProtocol, sessionId = params.sessionId, extraHeaders = mpExtraHeaders,
                         reasoningEffort = params.effort, thinkingBudgetTokens = thinkingBudget,
-                        isCancelled = runControl?.isCancelled, onAbortableConnection = runControl?.onAbortableConnection,
+                        isCancelled = isWireCancelled, onAbortableConnection = runControl?.onAbortableConnection,
                     ),
                     onThinkingDelta = { delta ->
                         emit("thinking_delta", buildJsonObject { put("type", "thinking_delta"); put("runId", params.runId); put("sessionId", params.sessionId); put("turn", turn); put("delta", delta) })
@@ -509,7 +517,7 @@ class OnDeviceAgentRunner(
                                 configStore.getSession(params.sessionId)?.messages.orEmpty() + pendingPersist
                             }
                         else -> runGuardedToolCall(
-                            params, runControl, sessionAllowedTools, turn, call,
+                            params, runControl, sessionAllowedTools, grantedAllowedToolsInRun, sessionEpoch, turn, call,
                             onTodoUpdated = { todos ->
                                 currentTodos = todos
                                 emit("todo_update", buildJsonObject { put("type", "todo_update"); put("runId", params.runId); put("sessionId", params.sessionId); put("todos", todos) })
@@ -637,6 +645,8 @@ class OnDeviceAgentRunner(
         params: AgentRunParams,
         runControl: AgentRunControl?,
         sessionAllowedTools: MutableSet<String>,
+        grantedAllowedToolsInRun: MutableSet<String>,
+        sessionEpoch: Long,
         turn: Int,
         call: PhoneDirectWireClient.AgentToolCall,
         onTodoUpdated: (JsonArray) -> Unit,
@@ -655,6 +665,12 @@ class OnDeviceAgentRunner(
             }
             if (dec.allowInSession && approvalReq.code != "HIGH_RISK_SHELL_APPROVAL") {
                 sessionAllowedTools.add(call.name)
+                grantedAllowedToolsInRun.add(call.name)
+                runCatching {
+                    configStore.persistSessionAllowedTools(params.sessionId, grantedAllowedToolsInRun.toList(), sessionEpoch)
+                }.onFailure { err ->
+                    runCatching { Log.w(LOG_TAG, "Failed to persist allowedTools for ${params.sessionId}", err) }
+                }
             }
         }
         val currentJob = currentCoroutineContext()[Job]

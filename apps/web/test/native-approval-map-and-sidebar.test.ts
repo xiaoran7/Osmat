@@ -20,7 +20,9 @@ import {
   type NativeApprovalMap,
 } from '../src/state/nativeApprovalStore';
 import { fetchProductBootstrap } from '../src/state/productApiClient';
+import { resetStateForGatewaySwitch, type GatewaySwitchResetDeps } from '../src/state/productGatewaySwitch';
 import { useProductRunActions, type ProductRunActionsDeps } from '../src/state/productRunActions';
+import { createRunStreamEventProcessor } from '../src/state/productRunStreamProcessor';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import type { ActiveStreamingRun, OsmatProductStore, PendingRuntimeApproval } from '../src/types/product';
 
@@ -80,24 +82,31 @@ async function activateServerHubMode(mockFetch: (input: RequestInfo | URL, init?
 }
 
 describe('keyed native approval store helpers', () => {
-  it('keys concurrent native approvals by sessionId (falling back to runId/id) and preserves submitting/failed UI state on identical poll', () => {
+  it('keys concurrent native approvals by composite (sessionId, runId, id), keeps parallel same-session and cross-session colliding IDs isolated, and preserves submitting/failed UI state on identical poll', () => {
     const a = makePending({ id: 'apr_a', approvalId: 'apr_a', runId: 'run_a', sessionId: 'sess_a' });
+    const a2 = makePending({ id: 'apr_a2', approvalId: 'apr_a2', runId: 'run_a', sessionId: 'sess_a', toolName: 'git_push' });
     const b = makePending({ id: 'apr_b', approvalId: 'apr_b', runId: 'run_b', sessionId: 'sess_b', toolName: 'file_write' });
     const fallbackRun = makePending({ id: 'apr_c', approvalId: 'apr_c', runId: 'run_c', sessionId: '' });
 
-    expect(nativeApprovalKey(fallbackRun)).toBe('run_c');
+    const keyA = nativeApprovalKey(a);
+    const keyA2 = nativeApprovalKey(a2);
+    const keyB = nativeApprovalKey(b);
+    expect(nativeApprovalKey(fallbackRun)).toBe(JSON.stringify(['', 'run_c', 'apr_c']));
+    expect(keyA).not.toBe(keyA2);
 
     let map: NativeApprovalMap = {};
     map = upsertNativeApproval(map, a);
+    map = upsertNativeApproval(map, a2);
     map = upsertNativeApproval(map, b);
-    expect(listNativeApprovals(map).map((item) => item.id)).toEqual(['apr_a', 'apr_b']);
+    expect(listNativeApprovals(map).map((item) => item.id)).toEqual(['apr_a', 'apr_a2', 'apr_b']);
 
     // Polling returns identical approval payload without UI flags; submitting/failed state must survive
-    map = markNativeApprovalSubmitting(map, 'apr_a', 'allow');
+    map = markNativeApprovalSubmitting(map, keyA, 'allow');
     expect(upsertNativeApproval(map, { ...a })).toBe(map);
-    map = markNativeApprovalFailed(map, 'apr_a');
-    expect(map.sess_a?.failed).toBe(true);
-    expect(map.sess_a?.submitting).toBeUndefined();
+    map = markNativeApprovalFailed(map, keyA);
+    expect(map[keyA]?.failed).toBe(true);
+    expect(map[keyA]?.submitting).toBeUndefined();
+    expect(map[keyA2]?.failed).toBeUndefined();
     expect(upsertNativeApproval(map, { ...a })).toBe(map);
 
     // Selectors prefer active session first, then first visible approval
@@ -106,13 +115,26 @@ describe('keyed native approval store helpers', () => {
     expect(selectPrimaryNativeApproval(list, 'sess_other')?.id).toBe('apr_a');
     expect(selectSessionNativeApproval(list, 'sess_b')?.id).toBe('apr_b');
     expect(selectSessionNativeApproval(list, 'sess_other')).toBeNull();
-    expect(findNativeApprovalById(list, 'apr_b', a)?.id).toBe('apr_b');
+    expect(findNativeApprovalById(list, keyB, a)?.id).toBe('apr_b');
 
     // Targeted removals keep the other session intact
-    map = removeNativeApprovalByResolvedEvent(map, { approvalId: 'apr_b', toolCallId: 'tc_x' });
-    expect(listNativeApprovals(map).map((item) => item.id)).toEqual(['apr_a']);
+    map = removeNativeApprovalByResolvedEvent(map, { approvalId: 'apr_b', toolCallId: 'tc_x', sessionId: 'sess_b', runId: 'run_b' });
+    expect(listNativeApprovals(map).map((item) => item.id)).toEqual(['apr_a', 'apr_a2']);
     map = removeNativeApprovalBySession(map, 'sess_a');
     expect(listNativeApprovals(map)).toEqual([]);
+
+    // Colliding fallback toolCallId across two sessions stays completely isolated
+    const sharedA = makePending({ id: 'tc_shared', approvalId: undefined, runId: 'run_a', sessionId: 'sess_a' });
+    const sharedB = makePending({ id: 'tc_shared', approvalId: undefined, runId: 'run_b', sessionId: 'sess_b' });
+    const sharedKeyA = nativeApprovalKey(sharedA);
+    const sharedKeyB = nativeApprovalKey(sharedB);
+    let colliding = upsertNativeApproval(upsertNativeApproval({}, sharedA), sharedB);
+    colliding = markNativeApprovalSubmitting(colliding, sharedKeyA, 'allow');
+    expect(colliding[sharedKeyA]?.submitting).toBe('allow');
+    expect(colliding[sharedKeyB]?.submitting).toBeUndefined();
+    colliding = removeNativeApprovalByResolvedEvent(colliding, { toolCallId: 'tc_shared', sessionId: 'sess_a', runId: 'run_a' });
+    expect(listNativeApprovals(colliding).map((item) => item.sessionId)).toEqual(['sess_b']);
+    expect(findNativeApprovalById(listNativeApprovals(colliding), sharedKeyB)?.sessionId).toBe('sess_b');
   });
 });
 
@@ -270,24 +292,25 @@ describe('concurrent native reattach hydration and targeted approval resolution'
     }
     renderToStaticMarkup(createElement(Harness));
 
+    const oldKey = nativeApprovalKey(old);
     const first = api.reattachActiveSessionRun('sess_bg');
     if (supersededBy === 'a newer response') {
       const second = api.reattachActiveSessionRun('sess_bg');
       queries[1]!(listed());
       await second;
     } else {
-      await api.resolvePendingApproval(true, false, 'apr_old');
+      await api.resolvePendingApproval(true, false, oldKey);
     }
-    expect(approvalMap.sess_bg).toBeUndefined();
+    expect(approvalMap[oldKey]).toBeUndefined();
 
     queries[0]!(stale());
     await first;
-    expect(approvalMap.sess_bg).toBeUndefined();
+    expect(approvalMap[oldKey]).toBeUndefined();
 
     const next = api.reattachActiveSessionRun('sess_bg');
     queries.at(-1)!(stale());
     await next;
-    expect(approvalMap.sess_bg?.id).toBe('apr_old');
+    expect(approvalMap[oldKey]?.id).toBe('apr_old');
   });
 
   it('resolves targeted approval by targetApprovalId while preserving other pending approvals and surfacing failures', async () => {
@@ -372,18 +395,204 @@ describe('concurrent native reattach hydration and targeted approval resolution'
       return api!;
     };
 
+    const keyA = nativeApprovalKey(apprA);
+    const keyB = nativeApprovalKey(apprB);
+
     // Failure on apr_b marks only apr_b as failed, keeps apr_a untouched, and never auto-approves
-    await captureActions().resolvePendingApproval(true, false, 'apr_b');
-    expect(approvalMap.sess_b?.failed).toBe(true);
-    expect(approvalMap.sess_a?.failed).toBeUndefined();
+    await captureActions().resolvePendingApproval(true, false, keyB);
+    expect(approvalMap[keyB]?.failed).toBe(true);
+    expect(approvalMap[keyA]?.failed).toBeUndefined();
     expect(resolvedCalls[0]?.url).toContain('/v1/approvals/apr_b');
 
     // Retry succeeds and removes only apr_b
     statusForTarget = 200;
-    await captureActions().resolvePendingApproval(true, false, 'apr_b');
-    expect(approvalMap.sess_b).toBeUndefined();
-    expect(approvalMap.sess_a?.id).toBe('apr_a');
-    expect(removeNativeApprovalById(approvalMap, 'apr_a')).toEqual({});
+    await captureActions().resolvePendingApproval(true, false, keyB);
+    expect(approvalMap[keyB]).toBeUndefined();
+    expect(approvalMap[keyA]?.id).toBe('apr_a');
+    expect(removeNativeApprovalById(approvalMap, keyA)).toEqual({});
+  });
+
+  it('fences in-flight resolvePendingApproval across gateway switch, clears approval refs, and scopes idle abortRun to active session', async () => {
+    const resolvers: Array<(res: Response) => void> = [];
+    await activateServerHubMode(async (input) => {
+      const url = String(input);
+      if (url.includes('/v1/product/bootstrap')) {
+        return new Response(JSON.stringify({ ok: true, sessions: [], models: [], settings: {} }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/v1/approvals/')) {
+        return new Promise<Response>((resolve) => { resolvers.push(resolve); });
+      }
+      return new Response('{}', { status: 404, headers: { 'Content-Type': 'application/json' } });
+    });
+
+    const apprShared = makePending({ id: 'tc_shared', approvalId: undefined, runId: 'run_1', sessionId: 'sess_1' });
+    const sharedKey = nativeApprovalKey(apprShared);
+    const bgApproval = makePending({ id: 'apr_bg', approvalId: 'apr_bg', runId: 'run_bg', sessionId: 'sess_bg' });
+    const bgKey = nativeApprovalKey(bgApproval);
+
+    let approvalMap: NativeApprovalMap = upsertNativeApproval({}, apprShared);
+    const runEpochRef = { current: 1 };
+    const approvalSnapshotRef = { current: { issued: 3, settled: new Map([[sharedKey, 3]]) } };
+    const submittingApprovalIdsRef = { current: new Set<string>() };
+    const activeSessionIdRef = { current: 'sess_1' };
+
+    const captureActions = () => {
+      let api!: ReturnType<typeof useProductRunActions>;
+      function Harness() {
+        const list = listNativeApprovals(approvalMap);
+        api = useProductRunActions({
+          connectionMode: 'server-hub',
+          settings: {},
+          pendingApproval: selectPrimaryNativeApproval(list, activeSessionIdRef.current),
+          pendingApprovals: list,
+          setPendingApprovals: (updater) => {
+            approvalMap = typeof updater === 'function' ? updater(approvalMap) : updater;
+          },
+          approvalSnapshotRef,
+          submittingApprovalIdsRef,
+          activeSessionIdRef,
+          sessionsRef: { current: [] },
+          streamingRunRef: { current: null },
+          queuedBySessionRef: { current: {} },
+          runAbortRef: { current: null },
+          manualAbortedRef: { current: false },
+          startingRunRef: { current: false },
+          runEpochRef,
+          activeRunSettledRef: { current: null },
+          deletedSessionIdsRef: { current: new Set<string>() },
+          setLastRunAborted: () => {},
+          pushToast: () => {},
+        } as unknown as ProductRunActionsDeps);
+        return null;
+      }
+      renderToStaticMarkup(createElement(Harness));
+      return api;
+    };
+
+    // Start Gateway A resolve (in flight)
+    const gwAPromise = captureActions().resolvePendingApproval(true, false, sharedKey);
+    expect(submittingApprovalIdsRef.current.has(sharedKey)).toBe(true);
+
+    // Switch to Gateway B: clears submittingApprovalIdsRef & approvalSnapshotRef.settled and increments runEpochRef
+    resetStateForGatewaySwitch({
+      runEpochRef,
+      runAbortRef: { current: null },
+      manualAbortedRef: { current: false },
+      setLastRunAborted: () => {},
+      streamingRunRef: { current: null },
+      setStreamingRun: () => {},
+      liveEntriesRef: { current: [] },
+      activeRunSettledRef: { current: null },
+      queuedBySessionRef: { current: {} },
+      setQueuedBySession: () => {},
+      clearAllApprovals: () => { approvalMap = {}; },
+      submittingApprovalIdsRef,
+      approvalSnapshotRef,
+      selectSessionAbortRef: { current: null },
+      selectSessionSeqRef: { current: 0 },
+      promptCompileSeqRef: { current: 0 },
+      setActiveSessionId: () => {},
+      sessionsRef: { current: [] },
+      setSessions: () => {},
+      setSessionsUnavailable: () => {},
+      settingsRef: { current: {} },
+      setSettings: () => {},
+      setWorkspaces: () => {},
+      setSelectedWorkspacePathState: () => {},
+      workspaceExplicitlyClearedRef: { current: false },
+      setHistory: () => {},
+      setCheckpoints: () => {},
+      setMemory: () => {},
+      setSkills: () => {},
+      setModels: () => {},
+      composerRef: { current: { models: [] } },
+      setOsmatHome: () => {},
+      setCompiledPrompt: () => {},
+      setServerVersion: () => {},
+      setHostCapabilities: () => {},
+      setMagpieConnected: () => {},
+      setAgents: () => {},
+      setAndroidStatus: () => {},
+      hydratedSessionLruRef: { current: [] },
+      deletedSessionIdsRef: { current: new Set<string>() },
+      setGatewayBaseUrl: () => {},
+    } as unknown as GatewaySwitchResetDeps, 'http://gateway-b.local:4390');
+
+    expect(runEpochRef.current).toBe(2);
+    expect(submittingApprovalIdsRef.current.size).toBe(0);
+    expect(approvalSnapshotRef.current.settled.size).toBe(0);
+    expect(approvalSnapshotRef.current.issued).toBe(4);
+
+    // Gateway B completes bootstrap and receives an approval with the same composite key; user clicks it immediately
+    await fetchProductBootstrap();
+    approvalMap = upsertNativeApproval({}, apprShared);
+    const gwBPromise = captureActions().resolvePendingApproval(true, false, sharedKey);
+    expect(resolvers).toHaveLength(2);
+    expect(submittingApprovalIdsRef.current.has(sharedKey)).toBe(true);
+
+    // Late Gateway A response arrives first: must NOT clear Gateway B's card, settled map, or submitting lock
+    resolvers[0]!(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    await gwAPromise;
+    expect(approvalMap[sharedKey]?.submitting).toBe('allow');
+    expect(submittingApprovalIdsRef.current.has(sharedKey)).toBe(true);
+    expect(approvalSnapshotRef.current.settled.size).toBe(0);
+
+    // Gateway B response completes cleanly
+    resolvers[1]!(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    await gwBPromise;
+    expect(approvalMap[sharedKey]).toBeUndefined();
+    expect(submittingApprovalIdsRef.current.has(sharedKey)).toBe(false);
+
+    // Idle abortRun clears only activeSessionIdRef.current and preserves background approvals
+    approvalMap = upsertNativeApproval(upsertNativeApproval({}, apprShared), bgApproval);
+    activeSessionIdRef.current = 'sess_1';
+    await captureActions().abortRun();
+    expect(approvalMap[sharedKey]).toBeUndefined();
+    expect(approvalMap[bgKey]?.id).toBe('apr_bg');
+
+    // Idle abortRun on Welcome screen (empty activeSessionId) leaves background approvals intact
+    activeSessionIdRef.current = '';
+    await captureActions().abortRun();
+    expect(approvalMap[bgKey]?.id).toBe('apr_bg');
+
+    // Stream approval_resolved event scopes removal to its own (sessionId, runId)
+    const streamCollisionA = makePending({ id: 'tc_dup', approvalId: undefined, runId: 'run_a', sessionId: 'sess_a' });
+    const streamCollisionB = makePending({ id: 'tc_dup', approvalId: undefined, runId: 'run_b', sessionId: 'sess_b' });
+    approvalMap = upsertNativeApproval(upsertNativeApproval({}, streamCollisionA), streamCollisionB);
+    const processor = createRunStreamEventProcessor(
+      {
+        activeSessionIdRef: { current: 'sess_a' },
+        liveEntriesRef: { current: [] },
+        sessionsRef: { current: [] },
+        streamingRunRef: { current: null },
+        runEpochRef: { current: 2 },
+        manualAbortedRef: { current: false },
+        deletedSessionIdsRef: { current: new Set() },
+        setSessions: () => {},
+        setStreamingRun: () => {},
+        setLastRunAborted: () => {},
+        setCheckpoints: () => {},
+        setCompiledPrompt: () => {},
+        setPendingApprovals: (updater) => {
+          approvalMap = typeof updater === 'function' ? updater(approvalMap) : updater;
+        },
+        pushToast: () => {},
+      },
+      {
+        sid: 'sess_a',
+        initialRunId: 'run_a',
+        myEpoch: 2,
+        initialModel: 'm',
+        initialMode: 'pi-sovereign',
+        initialEntries: [],
+        promptScopeKey: 'scope',
+      },
+    );
+    processor.handleEvent({ type: 'approval_resolved', toolCallId: 'tc_dup', approved: true } as Parameters<typeof processor.handleEvent>[0]);
+    expect(listNativeApprovals(approvalMap).map((item) => item.sessionId)).toEqual(['sess_b']);
   });
 });
 
@@ -490,14 +699,14 @@ describe('OsmatRemoteSidebar, OsmatRemoteHeader, and conversationList multi-appr
     expect(alerts).toHaveLength(1);
     expect(alerts[0]?.props.children).toBe('未收到确认，检查连接后可重试');
 
-    // Clicking Decline and Approve on second card passes targetApprovalId='apr_b'
+    // Clicking Decline and Approve on second card passes composite nativeApprovalKey(apprB)
     const approveBtn = findReactElements(items[1], (el) => el.type === 'button' && el.props.className === 'remote-attention-approve')[0];
     const declineBtns = findReactElements(items[1], (el) => el.type === 'button' && el.props.className === 'remote-attention-decline');
     const declineBtn = declineBtns.find((btn) => btn.props.children !== '查看审批');
     (approveBtn!.props.onClick as () => void)();
     (declineBtn!.props.onClick as () => void)();
-    expect(resolvePendingApproval).toHaveBeenNthCalledWith(1, true, false, 'apr_b');
-    expect(resolvePendingApproval).toHaveBeenNthCalledWith(2, false, false, 'apr_b');
+    expect(resolvePendingApproval).toHaveBeenNthCalledWith(1, true, false, nativeApprovalKey(apprB));
+    expect(resolvePendingApproval).toHaveBeenNthCalledWith(2, false, false, nativeApprovalKey(apprB));
 
     // Mobile header badge counts both native approvals
     const badge = findReactElements(headerTree, (el) => el.props.className === 'remote-mobile-menu-badge tabular')[0];

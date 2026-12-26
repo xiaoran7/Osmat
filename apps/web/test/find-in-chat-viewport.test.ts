@@ -173,6 +173,8 @@ describe('@osmat/web timelineFindIndex pure match indexer', () => {
     expect(stepFindMatchIndex(0, 3, -1)).toBe(2);
     expect(stepFindMatchIndex(1, 3, -1)).toBe(0);
     expect(stepFindMatchIndex(0, 0, 1)).toBe(0);
+    expect(stepFindMatchIndex(9, 4, 1)).toBe(0);
+    expect(stepFindMatchIndex(9, 4, -1)).toBe(2);
 
     // Collapsed tool output and parameters
     const toolOutIndex = buildTimelineFindIndex(blocks, 'TOOL_OUTPUT_ENOENT_TOKEN', true);

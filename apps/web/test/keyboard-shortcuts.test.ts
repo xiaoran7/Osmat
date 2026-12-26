@@ -74,7 +74,7 @@ function makeContext(overrides: Partial<GlobalShortcutContext> = {}): GlobalShor
     checkpointsModalOpen: false,
     shortcutsModalOpen: false,
     dovetEnabled: true,
-    hasLocalChat: true,
+    hasActiveChat: true,
     ...overrides,
   };
 }
@@ -286,7 +286,7 @@ describe('Keyboard shortcuts registry & platform formatting', () => {
     expect(filterShortcutGroups('nonexistent-shortcut-xyz')).toEqual([]);
   });
 
-  it('filters out unavailable mode shortcuts when dovetEnabled or hasLocalChat is false', () => {
+  it('filters out unavailable mode shortcuts when dovetEnabled or hasActiveChat is false', () => {
     const allIds = filterShortcutGroups('').flatMap((g) => g.entries).map((e) => e.id);
     expect(allIds).toContain('nav-open-dovet');
     expect(allIds).toContain('chat-find');
@@ -297,12 +297,12 @@ describe('Keyboard shortcuts registry & platform formatting', () => {
     expect(noDovetIds).toContain('chat-find');
     expect(filterShortcutGroups('dovet', { dovetEnabled: false })).toEqual([]);
 
-    const noLocalChatIds = filterShortcutGroups('', { hasLocalChat: false }).flatMap((g) => g.entries).map((e) => e.id);
-    expect(noLocalChatIds).toContain('nav-open-dovet');
-    expect(noLocalChatIds).not.toContain('chat-find');
-    expect(filterShortcutGroups('Ctrl+F', { hasLocalChat: false })).toEqual([]);
+    const noActiveChatIds = filterShortcutGroups('', { hasActiveChat: false }).flatMap((g) => g.entries).map((e) => e.id);
+    expect(noActiveChatIds).toContain('nav-open-dovet');
+    expect(noActiveChatIds).not.toContain('chat-find');
+    expect(filterShortcutGroups('Ctrl+F', { hasActiveChat: false })).toEqual([]);
 
-    const neitherIds = filterShortcutGroups('', { dovetEnabled: false, hasLocalChat: false }).flatMap((g) => g.entries).map((e) => e.id);
+    const neitherIds = filterShortcutGroups('', { dovetEnabled: false, hasActiveChat: false }).flatMap((g) => g.entries).map((e) => e.id);
     expect(neitherIds).not.toContain('nav-open-dovet');
     expect(neitherIds).not.toContain('chat-find');
   });
@@ -400,6 +400,22 @@ describe('Ctrl/Cmd+/ global shortcut guard and priority', () => {
         shortcutsOnlyDoc,
       ),
     ).toBeNull();
+  });
+
+  it('ignores repeat and IME-composing keydowns on Ctrl/Cmd+/ and Ctrl/Cmd+K', () => {
+    const ctx = makeContext();
+    const doc = makeDoc([]);
+    expect(resolveGlobalShortcutAction(makeKeyEvent({ key: '/', code: 'Slash', ctrlKey: true, repeat: true }), ctx, doc)).toBeNull();
+    expect(resolveGlobalShortcutAction(makeKeyEvent({ key: '/', code: 'Slash', metaKey: true, isComposing: true }), ctx, doc)).toBeNull();
+    expect(
+      resolveGlobalShortcutAction(
+        makeKeyEvent({ key: '/', code: 'Slash', ctrlKey: true, repeat: true }),
+        makeContext({ shortcutsModalOpen: true }),
+        makeDoc([{ kind: 'shortcuts' }]),
+      ),
+    ).toBeNull();
+    expect(resolveGlobalShortcutAction(makeKeyEvent({ key: 'k', ctrlKey: true, repeat: true }), ctx, doc)).toBeNull();
+    expect(resolveGlobalShortcutAction(makeKeyEvent({ key: 'k', metaKey: true, isComposing: true }), ctx, doc)).toBeNull();
   });
 });
 
@@ -542,7 +558,7 @@ describe('KeyboardShortcutsModal & CommandPaletteModal behavior', () => {
         onClose,
         platform: 'other',
         dovetEnabled: false,
-        hasLocalChat: false,
+        hasActiveChat: false,
       });
       const filteredText = collectText(filteredTree);
       expect(filteredText).not.toContain('Open Dovet transfer stage');

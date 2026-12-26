@@ -8,6 +8,7 @@
 import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useI18n } from '../i18n/messages';
 import { annotateUnifiedLines } from '../lib/universalDiffParser';
+import { forEachChatFindMatch, hasChatFindMatch } from '../utils/chatFindMatch';
 import { localPageUrl } from '../utils/externalLinks';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { IconMonitor } from './Icons';
@@ -20,9 +21,9 @@ import {
   isGfmSeparatorRow,
   parseColumnAlign,
   renderNestedListTree,
-  splitMarkdownBlocks,
   splitTableCells,
 } from './MarkdownExtras';
+import { NestedMarkdownBody } from './NestedMarkdownBody';
 import {
   extractDisplayMathBody,
   MathFormula,
@@ -78,31 +79,28 @@ const ALERT_META: Record<string, { zh: string; en: string; tone: 'note' | 'tip' 
   CAUTION: { zh: '高风险操作', en: 'Caution', tone: 'caution' },
 };
 
-const FIND_REGEX_CACHE = new Map<string, { re: RegExp; lower: string }>();
-
-function getFindMatcher(q: string): { re: RegExp; lower: string } {
-  let cached = FIND_REGEX_CACHE.get(q);
-  if (!cached) {
-    const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    cached = { re: new RegExp(`(${escaped})`, 'gi'), lower: q.toLowerCase() };
-    if (FIND_REGEX_CACHE.size >= 16) {
-      const oldest = FIND_REGEX_CACHE.keys().next().value;
-      if (oldest !== undefined) FIND_REGEX_CACHE.delete(oldest);
-    }
-    FIND_REGEX_CACHE.set(q, cached);
-  }
-  return cached;
-}
-
 export function highlightFind(text: string, query: string, keyBase: string): ReactNode {
   const q = query.trim();
   if (!q || !text) return text;
-  const { re, lower } = getFindMatcher(q);
-  return text.split(re).map((part, idx) =>
-    part.toLowerCase() === lower
-      ? <mark key={`${keyBase}-m-${idx}`} className="chat-find-mark">{part}</mark>
-      : part,
-  );
+  const nodes: ReactNode[] = [];
+  let lastEnd = 0;
+  let matchIdx = 0;
+  forEachChatFindMatch(text, q, (start, end) => {
+    if (start > lastEnd) {
+      nodes.push(text.slice(lastEnd, start));
+    }
+    nodes.push(
+      <mark key={`${keyBase}-m-${matchIdx++}`} className="chat-find-mark">
+        {text.slice(start, end)}
+      </mark>,
+    );
+    lastEnd = end;
+  });
+  if (matchIdx === 0) return text;
+  if (lastEnd < text.length) {
+    nodes.push(text.slice(lastEnd));
+  }
+  return nodes;
 }
 
 export const RemoteLinkContext = createContext<{ runnerId: string; showPage: (url: string) => void } | null>(null);
@@ -389,7 +387,7 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
     () => (isDiff ? annotateUnifiedLines(code.split('\n')).lines : null),
     [isDiff, code],
   );
-  const hasFindHit = Boolean(findQuery && code.toLowerCase().includes(findQuery.toLowerCase()));
+  const hasFindHit = Boolean(findQuery && hasChatFindMatch(code, findQuery));
   const highlightedNodes = useMemo(
     () => (!isStreaming && !isDiff && !hasFindHit ? getCachedHighlightedTokens(code, cleanLang) : null),
     [isStreaming, isDiff, hasFindHit, code, cleanLang],
@@ -501,7 +499,6 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
     const innerRaw = (detailsMatch[1] ?? '').trim();
     const summaryHit = /^<summary>([\s\S]*?)<\/summary>\s*([\s\S]*)$/i.exec(innerRaw);
     const bodyMd = summaryHit ? summaryHit[2]!.trim() : innerRaw;
-    const innerBlocks = bodyMd ? splitMarkdownBlocks(bodyMd) : [];
     const defaultOpen = /^<details\b[^>]*\bopen\b/i.test(trimmed);
     return (
       <details className="md-details" open={defaultOpen || undefined}>
@@ -510,20 +507,15 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
             ? renderInlineMarkdown(summaryHit[1]!.trim(), findQuery, `${blockKey}-ds`)
             : (locale === 'en' ? 'Details' : '展开详情')}
         </summary>
-        {innerBlocks.length > 0 ? (
-          <div className="md-details-body">
-            {innerBlocks.map((ib, idx) => (
-              <MarkdownBlockItem
-                key={`${blockKey}-db-${idx}`}
-                block={ib}
-                findQuery={findQuery}
-                blockKey={`${blockKey}-db-${idx}`}
-                isStreaming={isStreaming && idx === innerBlocks.length - 1}
-                nestDepth={nestDepth + 1}
-              />
-            ))}
-          </div>
-        ) : null}
+        <NestedMarkdownBody
+          content={bodyMd}
+          findQuery={findQuery}
+          keyBase={`${blockKey}-db-`}
+          isStreaming={isStreaming}
+          nestDepth={nestDepth}
+          BlockComponent={MarkdownBlockItem}
+          wrapperClassName="md-details-body"
+        />
       </details>
     );
   }
@@ -621,23 +613,19 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
       const key = alertHit[1]!.toUpperCase();
       const meta = ALERT_META[key] ?? ALERT_META.NOTE!;
       const rest = [alertHit[2], ...stripped.slice(1)].filter((s) => s !== undefined && s !== '').join('\n');
-      const innerAlertBlocks = rest && nestDepth < 2 ? splitMarkdownBlocks(rest) : [];
       return (
         <aside className={`md-alert md-alert-${meta.tone}`} role="note">
           <div className="md-alert-title">{locale === 'en' ? meta.en : meta.zh}</div>
-          {innerAlertBlocks.length > 0 ? (
-            <div className="md-alert-body">
-              {innerAlertBlocks.map((ib, idx) => (
-                <MarkdownBlockItem
-                  key={`${blockKey}-ab-${idx}`}
-                  block={ib}
-                  findQuery={findQuery}
-                  blockKey={`${blockKey}-ab-${idx}`}
-                  isStreaming={isStreaming && idx === innerAlertBlocks.length - 1}
-                  nestDepth={nestDepth + 1}
-                />
-              ))}
-            </div>
+          {rest.trim() && nestDepth < 2 ? (
+            <NestedMarkdownBody
+              content={rest}
+              findQuery={findQuery}
+              keyBase={`${blockKey}-ab-`}
+              isStreaming={isStreaming}
+              nestDepth={nestDepth}
+              BlockComponent={MarkdownBlockItem}
+              wrapperClassName="md-alert-body"
+            />
           ) : rest ? (
             <div className="md-alert-body">
               {renderInlineMarkdown(rest, findQuery, `${blockKey}-al`)}
@@ -647,24 +635,19 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
       );
     }
     const innerQuoteText = stripped.join('\n').trim();
-    const innerQuoteBlocks = innerQuoteText && nestDepth < 2 ? splitMarkdownBlocks(innerQuoteText) : [];
     return (
       <blockquote className="md-blockquote">
-        {innerQuoteBlocks.length > 0 ? (
-          innerQuoteBlocks.map((ib, idx) => (
-            <MarkdownBlockItem
-              key={`${blockKey}-qb-${idx}`}
-              block={ib}
-              findQuery={findQuery}
-              blockKey={`${blockKey}-qb-${idx}`}
-              isStreaming={isStreaming && idx === innerQuoteBlocks.length - 1}
-              nestDepth={nestDepth + 1}
-            />
-          ))
+        {innerQuoteText && nestDepth < 2 ? (
+          <NestedMarkdownBody
+            content={innerQuoteText}
+            findQuery={findQuery}
+            keyBase={`${blockKey}-qb-`}
+            isStreaming={isStreaming}
+            nestDepth={nestDepth}
+            BlockComponent={MarkdownBlockItem}
+          />
         ) : (
-          <>
-            {renderInlineMarkdown(innerQuoteText, findQuery, `${blockKey}-bq`)}
-          </>
+          renderInlineMarkdown(innerQuoteText, findQuery, `${blockKey}-bq`)
         )}
       </blockquote>
     );

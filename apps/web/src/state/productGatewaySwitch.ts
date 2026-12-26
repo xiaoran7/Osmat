@@ -21,9 +21,10 @@ import {
   DEFAULT_HOST_CAPABILITIES, DEFAULT_PRODUCT_SETTINGS, getStoredGatewayBaseUrl,
   setStoredGatewayBaseUrl,
 } from './productApiClient';
-import { EMPTY_DECLARATIVE_MEMORY } from './productSseClient';
+import { EMPTY_DECLARATIVE_MEMORY, resetStandaloneMemoryStore } from './productSseClient';
 import { resetEphemeralTenantStores } from './ephemeralStores';
 import { invalidateSessionDraftMirror } from '../utils/experienceContinuity';
+import type { ApprovalSnapshotTracker } from './nativeApprovalStore';
 
 export interface GatewayScopeSnapshot {
   gatewaySeq: number;
@@ -73,6 +74,8 @@ export interface GatewaySwitchResetDeps {
   queuedBySessionRef: MutableRefObject<Record<string, QueuedFollowUpItem[]>>;
   setQueuedBySession: Dispatch<SetStateAction<Record<string, QueuedFollowUpItem[]>>>;
   clearAllApprovals: () => void;
+  submittingApprovalIdsRef: MutableRefObject<Set<string>>;
+  approvalSnapshotRef: MutableRefObject<ApprovalSnapshotTracker>;
   selectSessionAbortRef: MutableRefObject<AbortController | null>;
   selectSessionSeqRef: MutableRefObject<number>;
   promptCompileSeqRef: MutableRefObject<number>;
@@ -125,6 +128,9 @@ export function resetStateForGatewaySwitch(deps: GatewaySwitchResetDeps, url: st
   deps.queuedBySessionRef.current = {};
   deps.setQueuedBySession({});
   deps.clearAllApprovals();
+  deps.submittingApprovalIdsRef.current.clear();
+  deps.approvalSnapshotRef.current.settled.clear();
+  deps.approvalSnapshotRef.current.issued += 1;
   resetEphemeralTenantStores();
   invalidateSessionDraftMirror();
 
@@ -154,8 +160,9 @@ export function resetStateForGatewaySwitch(deps: GatewaySwitchResetDeps, url: st
   deps.hydratedSessionLruRef.current = [];
   deps.deletedSessionIdsRef.current.clear();
 
-  // 4. Switch stored gateway URL and drop previous gateway's SWR snapshot.
+  // 4. Switch stored gateway URL and drop previous gateway's SWR snapshot and standalone memory cache.
   setStoredGatewayBaseUrl(url);
   clearBootstrapSwrSnapshot();
+  resetStandaloneMemoryStore();
   deps.setGatewayBaseUrl(getStoredGatewayBaseUrl());
 }

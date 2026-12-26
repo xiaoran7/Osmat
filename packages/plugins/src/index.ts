@@ -23,5 +23,6 @@ export {
   isAnthropicEndpointBase,
   isGeminiEndpointBase,
   isOpenAiCompatEndpointBase,
+  modelSupportsImageInput,
 } from './wire-protocol-helpers.js';
 export * from './wire-client.js';

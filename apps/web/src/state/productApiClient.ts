@@ -2,13 +2,13 @@
  * Osmat v2.1.1 Dual-Backend Product & Embedded AgentHub API Client (Zero Hardcoded Catalogs or Mock Paths).
  * Author: Tanner
  */
-import { classifyMagpieModel, resolveModelListUrl, type RawMagpieModel } from '@osmat/plugins';
-import type {
-  CompiledSystemPrompt, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
-  FileCheckpointRecord, HarnessMode, MemoryMutationResult, MemoryTargetFile,
-  ModelDescriptor, ModelStrengthProfile, NativeShizukuLiveStatus, NativeTermuxLiveStatus,
-  PersistentChatSession, ProductHostCapabilities, SessionTreeEntry, SkillDocument,
-  TerminalExecResult, TodoChecklistItem, WorkspaceDirectoryEntry,
+import {
+  resolveBranchTodos,
+  type CompiledSystemPrompt, type DeclarativeMemoryState, type EmbeddedAgentDescriptor, type ExecutionPlane,
+  type FileCheckpointRecord, type HarnessMode, type MemoryMutationResult, type MemoryTargetFile,
+  type ModelDescriptor, type ModelStrengthProfile, type NativeShizukuLiveStatus, type NativeTermuxLiveStatus,
+  type PersistentChatSession, type ProductHostCapabilities, type SessionTreeEntry, type SkillDocument,
+  type TerminalExecResult, type TodoChecklistItem, type WorkspaceDirectoryEntry,
 } from '@osmat/protocol';
 import type {
   ConnectionRuntimeMode, OsmatHomeMetadata, ProductSettingsPatch, ProductSettingsState, ShizukuControlAction, TermuxControlAction,
@@ -18,39 +18,31 @@ import {
   LS_PRODUCT_KEYS, type AndroidSessionOverlay, type ProductBootstrapPayload, type ProductTerminalExecParams,
   buildAndroidConfigUpdatePayload, buildAndroidHostCapabilities, bumpBootstrapSwrScopeEpoch,
   getAndroidLoopbackToken, getBootstrapSwrScopeEpoch, getDesktopHubToken, isAndroidLoopbackHostRuntime,
-  isAndroidLoopbackRequestUrl, isDesktopLocalHubRequestUrl, mapAndroidRecordToSession, parseAndroidProbedModels,
+  isAndroidLoopbackRequestUrl, isDesktopLocalHubRequestUrl, mapAndroidRecordToSession,
   patchAndroidSessionOverlay, readBootstrapSwrSnapshot, readLocalJson, removeAndroidSessionOverlay,
   resetAndroidLoopbackTokenCacheForTest, resolveBootstrapSwrScopeKey, resolveLoopbackStreamAuthHeaders, runProductTerminalExec, setDesktopHubToken, sortSessionsList, syncAndroidSessionOverlay,
   withAndroidLoopbackAuth, writeBootstrapSwrSnapshot, writeLocalJson,
 } from './productAndroidBridge';
 import {
-  DEFAULT_PRODUCT_SETTINGS, compileStandalonePrompt, formatSessionMarkdown,
-  getStandaloneMemoryStore, getStandaloneSkillsRegistry, mutateStandaloneMemory,
+  DEFAULT_PRODUCT_SETTINGS, EMPTY_DECLARATIVE_MEMORY, clearStandaloneMemoryStorage, compileStandalonePrompt,
+  formatSessionMarkdown, getStandaloneMemoryStore, getStandaloneSkillsRegistry, mutateStandaloneMemory,
   normalizeProductSettings, sanitizeSettingsForStorage,
   saveStandaloneSessionTurn, sliceEntriesForBranch,
 } from './productSseClient';
 import { fetchWithLoopbackTokenRetry } from './productSseReplayRecovery';
 import {
-  getActiveConnectionInfo, primeActiveConnectionFromBootstrap,
-  resetActiveConnectionInfo, setActiveConnectionInfo,
+  getActiveConnectionInfo, primeActiveConnectionFromBootstrap, resetActiveConnectionInfo, setActiveConnectionInfo,
 } from './productBootstrapConn';
+import { probeDirectModels } from './productModelProbe';
 import { getDesktopLocalHubToken, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import { isPlatformGatewayBuild } from '../lib/platformGateway';
 import { clientVersion } from '../lib/clientRelease';
 
 export {
-  DEFAULT_PRODUCT_SETTINGS,
-  getActiveConnectionInfo,
-  getAndroidLoopbackToken,
-  getDesktopHubToken,
-  isAndroidLoopbackHostRuntime,
-  isAndroidLoopbackRequestUrl,
-  isDesktopLocalHubRequestUrl,
-  resetAndroidLoopbackTokenCacheForTest,
-  resolveLoopbackStreamAuthHeaders,
-  sortSessionsList,
-  withAndroidLoopbackAuth,
-  type ProductBootstrapPayload,
+  DEFAULT_PRODUCT_SETTINGS, getActiveConnectionInfo, getAndroidLoopbackToken, getDesktopHubToken,
+  isAndroidLoopbackHostRuntime, isAndroidLoopbackRequestUrl, isDesktopLocalHubRequestUrl,
+  resetAndroidLoopbackTokenCacheForTest, resolveLoopbackStreamAuthHeaders, sortSessionsList,
+  withAndroidLoopbackAuth, type ProductBootstrapPayload,
 };
 export const GATEWAY_BASE_STORAGE_KEY = 'osmat-gateway-base';
 export const LOCAL_HUB_ORIGIN = 'http://127.0.0.1:4390';
@@ -142,30 +134,14 @@ export const persistLocalSessionTurn = (
   sessionId: string, incomingEntries: SessionTreeEntry[], todos?: TodoChecklistItem[], autoTitle?: string,
 ) => saveStandaloneSessionTurn(getActiveConnectionInfo().mode, sessionId, incomingEntries, todos, autoTitle);
 
-async function probeDirectModelsIfConfigured(
+export function probeDirectModelsIfConfigured(
   settings: ProductSettingsState,
   androidOrigin: string | null = (() => {
     const conn = getActiveConnectionInfo();
     return conn.mode === 'android-standalone' ? conn.hubOrigin : null;
   })(),
 ): Promise<ModelDescriptor[]> {
-  if (androidOrigin !== null) {
-    const probeUrl = androidOrigin ? `${androidOrigin}/v1/models/probe` : resolveHubApiUrl('/v1/models/probe');
-    const probed = await fetchJson(probeUrl, {}, 6_000);
-    const parsed = probed.ok ? parseAndroidProbedModels(probed.data) : [];
-    if (parsed.length > 0) return parsed;
-  }
-  const base = settings.upstreamBaseUrl.trim();
-  if (!base) return [];
-  const headers: Record<string, string> = { 'X-Magpie-Prices': '1', 'X-Magpie-Drawers': '1' };
-  if (settings.upstreamApiKey.trim()) headers.Authorization = `Bearer ${settings.upstreamApiKey.trim()}`;
-  const res = await fetchJson(resolveModelListUrl(base), { headers }, 3_500);
-  if (res.ok && Array.isArray(res.data?.data)) {
-    return (res.data.data as RawMagpieModel[])
-      .filter((m) => m && typeof m.id === 'string' && m.id.trim())
-      .map((m) => classifyMagpieModel(m));
-  }
-  return [];
+  return probeDirectModels(settings, { androidOrigin, fetchJson, resolveHubApiUrl });
 }
 
 export function readCachedProductBootstrap(): ProductBootstrapPayload | null {
@@ -282,6 +258,7 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
         };
         if (isScopeCurrent()) {
           setActiveConnectionInfo({ mode: 'android-standalone', hubOrigin: origin, androidOrigin: origin });
+          clearStandaloneMemoryStorage();
           writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(settings));
           if (rawList) writeCachedProductBootstrap(androidPayload, requestScope, requestEpoch);
         }
@@ -317,7 +294,7 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
         : [];
       const rawAgents = Array.isArray(res.data.agents) ? (res.data.agents as EmbeddedAgentDescriptor[]) : DEFAULT_BUILTIN_AGENTS;
       const rawWorkspaces = Array.isArray(res.data.workspaces) ? (res.data.workspaces as WorkspaceDirectoryEntry[]) : [];
-      const memoryState = (res.data.memory as DeclarativeMemoryState | undefined) ?? (await getStandaloneMemoryStore()).getState();
+      const memoryState = (res.data.memory as DeclarativeMemoryState | undefined) ?? EMPTY_DECLARATIVE_MEMORY;
       const skillsList = Array.isArray(res.data.skills) ? (res.data.skills as SkillDocument[]) : (await getStandaloneSkillsRegistry()).list();
       const hubPayload: ProductBootstrapPayload = {
         serverVersion: typeof res.data.version === 'string' ? res.data.version : '',
@@ -338,6 +315,7 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
       };
       if (isScopeCurrent()) {
         setActiveConnectionInfo({ mode: 'server-hub', hubOrigin: origin, androidOrigin: onAndroid ? '' : null });
+        clearStandaloneMemoryStorage();
         writeLocalJson(LS_PRODUCT_KEYS.settings, sanitizeSettingsForStorage(settings));
         writeCachedProductBootstrap(hubPayload, requestScope, requestEpoch);
       }
@@ -525,7 +503,7 @@ export async function createProductSession(opts?: {
   effort?: PersistentChatSession['effort'];
   strengthProfile?: ModelStrengthProfile; modelId?: string; harnessMode?: HarnessMode; executionPlane?: ExecutionPlane;
   allowedTools?: string[]; activeLeafId?: string | null; parentSessionId?: string; branchedFromEntryId?: string;
-}): Promise<PersistentChatSession> {
+}): Promise<PersistentChatSession | null> {
   const canPersist = captureApiScopeCheck();
   const cfg = normalizeProductSettings(null);
   const sessionId = opts?.sessionId?.trim() || `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -543,20 +521,20 @@ export async function createProductSession(opts?: {
     const res = await fetchJson(resolveHubApiUrl('/v1/sessions'), jsonPost('POST', {
       sessionId, title, workspacePath, agentId, strengthProfile, modelId, effort, harnessMode, executionPlane,
     }));
-    if (res.ok && res.data?.session) return res.data.session as PersistentChatSession;
-  } else if (mode === 'android-standalone') {
+    return res.ok && res.data?.session ? (res.data.session as PersistentChatSession) : null;
+  }
+  if (mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl('/v1/sessions'), jsonPost('POST', {
       id: sessionId, title, modelId, effort, harnessMode, executionPlane, strengthProfile,
     }));
-    if (res.ok && res.data?.session) {
-      if (!canPersist()) return mapAndroidRecordToSession(res.data.session as Record<string, unknown>, {});
-      const overlay = patchAndroidSessionOverlay(sessionId, {
-        title, workspacePath, agentId, ...(modelId ? { modelId } : {}), harnessMode, executionPlane, strengthProfile,
-      });
-      const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, overlay);
-      syncAndroidSessionOverlay(mapped);
-      return mapped;
-    }
+    if (!res.ok || !res.data?.session) return null;
+    if (!canPersist()) return mapAndroidRecordToSession(res.data.session as Record<string, unknown>, {});
+    const overlay = patchAndroidSessionOverlay(sessionId, {
+      title, workspacePath, agentId, ...(modelId ? { modelId } : {}), harnessMode, executionPlane, strengthProfile,
+    });
+    const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, overlay);
+    syncAndroidSessionOverlay(mapped);
+    return mapped;
   }
   const now = new Date().toISOString();
   const wsLabel = workspacePath ? workspacePath.split(/[/\\]/).pop() || workspacePath : '';
@@ -611,8 +589,10 @@ export async function deleteProductSession(sessionId: string): Promise<boolean> 
   const mode = getActiveConnectionInfo().mode;
   if (mode === 'server-hub' || mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), { method: 'DELETE' });
-    if (res.ok && mode === 'android-standalone' && canPersist()) removeAndroidSessionOverlay(sessionId);
-    return res.ok;
+    const alreadyGone = res.status === 404 && (res.data?.error === 'not_found' || res.data?.error === 'session_not_found');
+    const confirmed = res.ok || alreadyGone;
+    if (confirmed && mode === 'android-standalone' && canPersist()) removeAndroidSessionOverlay(sessionId);
+    return confirmed;
   }
   writeLocalJson(LS_PRODUCT_KEYS.sessions, readLocalJson<PersistentChatSession[]>(LS_PRODUCT_KEYS.sessions, []).filter((s) => s.sessionId !== sessionId));
   return true;
@@ -627,12 +607,10 @@ export async function branchProductSession(sessionId: string, entryId: string, f
   }
   if (mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}/branch`), jsonPost('POST', { entryId }));
-    if (res.ok && res.data?.session) {
-      if (!canPersist()) return null;
-      const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, readLocalJson(LS_PRODUCT_KEYS.androidOverlay, {}));
-      syncAndroidSessionOverlay(mapped);
-      return mapped;
-    }
+    if (!res.ok || !res.data?.session || !canPersist()) return null;
+    const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, readLocalJson(LS_PRODUCT_KEYS.androidOverlay, {}));
+    syncAndroidSessionOverlay(mapped);
+    return mapped;
   }
   if (!canPersist()) return null;
   const src = fallbackSource ?? (await fetchProductSession(sessionId));
@@ -640,6 +618,7 @@ export async function branchProductSession(sessionId: string, entryId: string, f
   const sliced = src ? sliceEntriesForBranch(src.entries, entryId) : null;
   if (!src || !sliced) return null;
   const resolvedEntryId = entryId?.trim() || sliced.at(-1)?.id;
+  const branchTodos = resolveBranchTodos(src.entries, resolvedEntryId ?? null, src.todos);
   const created = await createProductSession({
     title: `${src.title} (分支)`,
     modelId: src.modelId,
@@ -650,11 +629,11 @@ export async function branchProductSession(sessionId: string, entryId: string, f
     ...(resolvedEntryId ? { branchedFromEntryId: resolvedEntryId, activeLeafId: resolvedEntryId } : {}),
     ...(src.allowedTools && src.allowedTools.length > 0 ? { allowedTools: [...src.allowedTools] } : {}),
   });
-  if (!canPersist()) return null;
-  return persistLocalSessionTurn(created.sessionId, sliced, src.todos) ?? {
+  if (!created || !canPersist()) return null;
+  return persistLocalSessionTurn(created.sessionId, sliced, branchTodos) ?? {
     ...created,
     entries: sliced,
-    todos: src.todos,
+    todos: branchTodos,
     ...(resolvedEntryId ? { activeLeafId: resolvedEntryId } : {}),
   };
 }
@@ -698,7 +677,7 @@ export async function mutateProductMemory(params: {
     const res = await fetchJson(resolveHubApiUrl('/v1/memory'), jsonPost('POST', params));
     if (res.data && typeof res.data.ok === 'boolean' && res.data.state) return res.data as unknown as MemoryMutationResult;
   }
-  const { result, memoryMd, userMd } = await mutateStandaloneMemory(params);
+  const { result, memoryMd, userMd } = await mutateStandaloneMemory(params, mode);
   if (result.ok && mode === 'android-standalone') {
     await fetchJson(resolveHubApiUrl('/v1/memory'), jsonPost('POST', params.target === 'USER.md' ? { userMd } : { memoryMd }));
   }

@@ -12,7 +12,7 @@ import {
   splitTableCells,
   type NestedListItemNode,
 } from './MarkdownExtras';
-import { extractDisplayMathBody, INLINE_MATH_TOKEN_SOURCE } from './MarkdownMath';
+import { extractDisplayMathBody, extractInlineMathBody, INLINE_MATH_TOKEN_SOURCE } from './MarkdownMath';
 
 const MD_IMAGE_TOKEN_SOURCE = '!\\[([^\\]\\n]*)\\]\\(((?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
 const MD_LINK_TOKEN_SOURCE = '\\[([^\\]\\n]+)\\]\\((<[^<>\\n]+>|(?:\\/?[a-zA-Z]:[\\\\/][^()\\n]+)|(?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
@@ -106,9 +106,9 @@ export function scanInlineMarkdown(
       emit('code', raw.slice(1, -1));
     } else if (match[3] !== undefined) {
       emit('escape', match[3]);
-    } else if (raw.startsWith('$') && raw.endsWith('$') && raw.length >= 3) {
-      const tex = raw.slice(1, -1).trim();
-      if (tex && !/^\d[\d,.\s]*$/.test(tex)) {
+    } else if (raw.startsWith('$') && raw.endsWith('$') && raw.length >= 2) {
+      const tex = extractInlineMathBody(raw);
+      if (tex) {
         emit('math', tex);
       } else {
         emit('mathText', raw);

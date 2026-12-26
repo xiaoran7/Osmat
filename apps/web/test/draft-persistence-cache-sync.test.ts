@@ -79,6 +79,7 @@ import {
   useDraftPersistence,
   writeSessionDraft,
 } from '../src/utils/experienceContinuity';
+import { resetComposerDraftScopeForTest, syncComposerDraftScope } from '../src/components/ComposerAuxiliaryBars';
 import { clearAcceptedLocalDraft } from '../src/lib/composerSubmitPreflight';
 import { clearPlatformTenantCaches } from '../src/lib/platformCacheReset';
 
@@ -227,6 +228,27 @@ describe('shared draft cache sync and unmount flush regressions', () => {
     env.store.set(DRAFTS_KEY, newValue);
     env.dispatchStorage({ key: DRAFTS_KEY, oldValue, newValue });
   }
+
+  it.each([undefined, 'mine', ''] as const)('preserves newest local draft on scope switch (%s)', (localEdit) => {
+    resetComposerDraftScopeForTest();
+    try {
+      writeSessionDraft('local:a', 'old');
+      writeSessionDraft('local:b', 'target');
+      let text = 'old';
+      const setText = (next: string) => { text = next; };
+      syncComposerDraftScope('local:a', text, setText);
+      writeFromOtherTab({ 'local:a': 'new from tab B', 'local:b': 'target' });
+      if (localEdit !== undefined) {
+        text = localEdit;
+        syncComposerDraftScope('local:a', text, setText);
+      }
+      syncComposerDraftScope('local:b', text, setText);
+      expect(readSessionDraft('local:a')).toBe(localEdit === undefined ? 'new from tab B' : localEdit);
+      expect(text).toBe('target');
+    } finally {
+      resetComposerDraftScopeForTest();
+    }
+  });
 
   it.each(['debounce', 'unmount'] as const)(
     'keeps unsaved input when another tab saves a different session draft (%s flush)',

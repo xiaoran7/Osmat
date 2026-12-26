@@ -419,8 +419,12 @@ async function handleRequest(req) {
       : (typeof params.session_id === 'string' && params.session_id.trim() ? params.session_id.trim() : '');
     const sid = stripPrefix(rawWireSid);
     const wireSid = rawWireSid || addPrefix(sid);
-    const { text: prompt, images } = extractPromptPayload(params);
+    const { text: prompt, images, rawImageCount } = extractPromptPayload(params);
     const effort = typeof params._meta?.effort === 'string' ? params._meta.effort.trim() : '';
+    if (rawImageCount > (images?.length ?? 0)) {
+      sendErr(id, -32602, 'Invalid params: image attachments must be PNG/JPEG/WebP/GIF within size limits.');
+      return;
+    }
     if (!sid || (!prompt && !images?.length)) { sendErr(id, -32602, 'sessionId and prompt are required'); return; }
     const expectedCancelGen = typeof req._cancelGen === 'number' ? req._cancelGen : (cancelGenerations.get(sid) || 0);
     if (stdinClosed || (cancelGenerations.get(sid) || 0) !== expectedCancelGen) {

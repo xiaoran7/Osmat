@@ -5,7 +5,8 @@ import { buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import { splitThinkingContent } from '../lib/agenthubRemoteFold';
 import { stabilizeLiveProgressItems } from '../lib/remoteFoldLineage';
-import { buildTurnRenderBlocks, type TurnRenderBlock } from '../lib/agenthubTurnBlocks';
+import { buildTurnRenderBlocks, isStreamingTailAssistantBlock, type TurnRenderBlock } from '../lib/agenthubTurnBlocks';
+import { useRemoteTimelineFind } from '../lib/remoteChatFind';
 import { isLiveWaitingExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { AgentHubControlStrip, useSessionControl } from './AgentHubControlStrip';
 import { resolveCodexControlView } from '../lib/codexControlView';
@@ -23,6 +24,7 @@ import { buildSessionDraftScopeKey } from '../state/useSharedDraft';
 import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import { groupVisibleIntoTurns } from '../utils/chatViewportStage';
 import { readHistoryStart } from '../utils/experienceContinuity';
+import { useRemoteInterventionFocusHandoff } from '../utils/interventionFocus';
 import { approvalAttemptKey, questionAttemptKey, type MergedRemoteTranscriptItem } from '../state/agentHubFsm';
 import { setQuestionDraft, useQuestionDrafts } from '../state/questionDraftStore';
 import { localPageUrl } from '../utils/externalLinks';
@@ -37,8 +39,9 @@ import { AgentHubApprovalCard } from './AgentHubApprovalCard';
 import { AgentHubQuestionCard } from './AgentHubQuestionCard';
 import { IconAlertFence, IconPlay } from './Icons';
 import { LiveTurnProgress } from './LiveTurnProgress';
-import { RemoteLinkContext } from './MarkdownCodeAndBlocks';
+import { RemoteLinkContext, highlightFind } from './MarkdownCodeAndBlocks';
 import { RemotePageDialog } from './RemotePageDialog';
+import { TimelineFindBar } from './TimelineFindBar';
 import { JumpToLatest } from './TimelineMessageActions';
 import { buildContextualFollowups, formatEntryTime } from './TimelineToolGroupCard';
 
@@ -60,6 +63,10 @@ export interface AgentHubMainStageProps {
   session: RemoteSessionInfo;
   isMobile: boolean;
   chatPrefs?: OsmatChatUiPrefs;
+  findInChatOpen?: boolean;
+  findInChatQuery?: string;
+  onFindInChatOpenChange?: (open: boolean) => void;
+  onFindInChatQueryChange?: (query: string) => void;
   onOpenDesktop?: RemoteDesktopStore['openRemoteDesktop'];
   onScroll?: (event: UIEvent<HTMLDivElement>) => void;
 }
@@ -82,6 +89,10 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   session,
   isMobile,
   chatPrefs,
+  findInChatOpen = false,
+  findInChatQuery = '',
+  onFindInChatOpenChange,
+  onFindInChatQueryChange,
   onOpenDesktop,
   onScroll,
 }: AgentHubMainStageProps) {
@@ -104,6 +115,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const [expandClicks, setExpandClicks] = useState<number>(0);
   const [submission, setSubmission] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const stageInnerRef = useRef<HTMLDivElement | null>(null);
   const turnBlocksCacheRef = useRef<Map<string, {
     items: readonly MergedRemoteTranscriptItem[];
     optsKey: string;
@@ -181,6 +193,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     [allTurns, hiddenEarlierCount],
   );
   const waiting = isLiveWaitingExecutionState(session.executionState) || activePendingApprovals.length > 0 || activePendingQuestions.length > 0;
+  const { composerDockRef, interventionsRef } = useRemoteInterventionFocusHandoff(session.runnerId, activePendingApprovals, activePendingQuestions);
   const activeTurnKey = session.currentTurnId || '';
   const remoteTurnStartedAtMs = useMemo(
     () => resolveAnchoredRemoteTurnStart(sessionScopeKey, activeTurnKey, isRemoteRunning, session.lastActivityAtMs, undefined, { isWaiting: waiting }),
@@ -203,6 +216,13 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     contentVersion,
     submission,
     historyStart: hiddenEarlierCount,
+  });
+
+  const find = useRemoteTimelineFind({
+    turns: allTurns, findInChatOpen, findInChatQuery, showReasoning, showToolActivity, locale,
+    findLabel: t.findInChat, clearLabel: t.cancelBtn, closeLabel: t.closeMenu,
+    sessionScopeKey, hiddenEarlierCount, stageInnerRef, getScrollHost, viewportStage,
+    setWindowLimit, onFindInChatOpenChange, onFindInChatQueryChange,
   });
 
   const streamingRafRef = useRef<number | null>(null);
@@ -474,7 +494,9 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
           connected={agentHub.streamState === 'connected' || !!localOnline} offline={!agentHub.browserOnline || !session.online} />}
         <RemoteLinkContext.Provider value={remoteLinks}>
         <div ref={scrollRef} className="remote-scroll-area ah-stage-scroll" onScroll={onScroll}>
-          <div className="ah-stage-inner" id="osmat-stage-heading" tabIndex={-1} role="region" aria-label={readableWsPath}>
+          {findInChatOpen ? <TimelineFindBar {...find.findBarProps} /> : null}
+          <div ref={stageInnerRef} className="ah-stage-inner" id="osmat-stage-heading" tabIndex={-1} role="region" aria-label={readableWsPath}>
+            <div role="status" aria-live="polite" aria-atomic="true" className="visually-hidden">{find.announcedFindStatus}</div>
             <AgentHubSwarmPanel
               agentHub={agentHub}
               session={session}
@@ -545,9 +567,11 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                   const turnPrompt = turn.items.find(item => item.kind === 'user');
                   const continued = turnPrompt?.turnId && turnPrompt.turnId === turns[turnIdx + 1]?.items[0]?.turnId;
                   const retry = !active && !continued ? turn.retryPayload : undefined;
-                  const streaming = isLastTurn && isRemoteRunning && !retryingText &&
-                    !turn.items.some(item => item.kind === 'tool' && item.status === 'running') &&
-                    !agentHub.activePlanSteps.some(step => step.status === 'in_progress');
+                  const hasStreamingTailAssistant = isStreamingTailAssistantBlock(lastBlock, turnBlocks, {
+                    isLastTurn,
+                    isRemoteRunning,
+                    retryingText,
+                  });
                   const isStreamingAssistant =
                     isLastTurn && isRemoteRunning && lastBlock?.kind === 'message' &&
                     lastBlock.item.kind === 'assistant' && lastBlock.optimisticMeta?.phase === 'final_answer' &&
@@ -556,9 +580,10 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                   const lastAssistantBlock = lastAssistantBlockIdx >= 0 ? turnBlocks[lastAssistantBlockIdx] : undefined;
                   const followupBodyText =
                     showSuggestedReplies &&
+                    !find.findQuery &&
                     isLastTurn &&
                     !active &&
-                    !streaming &&
+                    !hasStreamingTailAssistant &&
                     !canOfferContinue &&
                     lastAssistantBlock?.kind === 'message' &&
                     lastAssistantBlock.item.kind === 'assistant' &&
@@ -574,22 +599,29 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                     >
                       {turnBlocks.map((block, blockIdx) => {
                         if (block.kind === 'system') {
+                          const systemHasFindMatch = Boolean(find.findQuery && find.findIndex.matchingBlockIds.has(block.id));
                           return (
                             <div key={block.id} data-message-id={block.id} className={`ah-system-notice${block.informational ? ' is-info' : ''}`}>
                               <IconAlertFence size={15} />
-                              <span>{block.text}</span>
+                              <span>{systemHasFindMatch ? highlightFind(block.text, find.findQuery, `ahs-${block.id}`) : block.text}</span>
                             </div>
                           );
                         }
                         if (block.kind === 'activity') {
+                          const activityHasFindMatch = Boolean(find.findQuery && find.findIndex.matchingBlockIds.has(block.key));
                           return (
                             <AgentHubActivityGroup
                               key={block.key}
+                              anchorId={block.key}
+                              blockId={block.key}
                               entries={block.entries}
                               isEn={isEn}
                               showReasoning={showReasoning}
                               showToolActivity={showToolActivity}
+                              unwrapSingle={!mergeAdjacentTools}
                               isTurnActive={isLastTurn && isRemoteRunning && block === lastBlock}
+                              findQuery={activityHasFindMatch ? find.findQuery : ''}
+                              revealTarget={find.getActivityRevealTarget(block.key)}
                               onQuote={handleQuote}
                             />
                           );
@@ -602,6 +634,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                           block.item.kind === 'assistant' &&
                           firstAssistantBlockIdx >= 0 &&
                           blockIdx > firstAssistantBlockIdx;
+                        const msgHasFindMatch = Boolean(find.findQuery && find.findIndex.matchingBlockIds.has(block.key));
                         return (
                           <AgentHubMessageCard
                             key={block.key}
@@ -614,10 +647,16 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                             runnerLabel={runnerLabel}
                             timestampLabel={timestampLabel || undefined}
                             showTimestamp={showTimestamps}
-                            isStreaming={streaming && block === lastBlock}
+                            isStreaming={isStreamingTailAssistantBlock(block, turnBlocks, {
+                              isLastTurn,
+                              isRemoteRunning,
+                              retryingText,
+                            })}
                             isMobile={isMobile}
                             isEn={isEn}
                             showReasoning={showReasoning}
+                            findQuery={msgHasFindMatch ? find.findQuery : undefined}
+                            thinkingRevealToken={find.getThinkingRevealToken(block.key)}
                             isContinuation={isContinuationAssistant}
                             showFooterActions={!progress && !active}
                             optimisticStatus={meta?.optimisticStatus}
@@ -690,8 +729,8 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
         )}
       </div>
 
-      <div className="remote-composer-dock ah-composer-dock">
-        <div className="ah-interventions">
+      <div ref={composerDockRef} className="remote-composer-dock ah-composer-dock">
+        <div ref={interventionsRef} className="ah-interventions">
           {activePendingApprovals.map(approval => (
             <AgentHubApprovalCard key={approvalAttemptKey(session.runnerId, approval)}
               approval={approval} session={session} agentHub={agentHub} isEn={isEn} busy={interventionsBlocked} />

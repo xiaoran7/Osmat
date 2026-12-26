@@ -2,13 +2,14 @@
 // Osmat — Persisted Main Window Placement (Multi-Monitor Clamping) & Bounded Pre-Release Flush Gate
 
 use crate::host_runtime::osmat_local_data_dir;
+use crate::window_lifecycle;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{PhysicalPosition, PhysicalSize, WebviewWindow, Window};
+use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, Window};
 
 pub const WINDOW_STATE_VERSION: u32 = 1;
 pub const WINDOW_STATE_FILENAME: &str = "window-state.json";
@@ -17,6 +18,11 @@ pub const DEFAULT_INNER_HEIGHT: f64 = 820.0;
 pub const MIN_INNER_WIDTH: f64 = 920.0;
 pub const MIN_INNER_HEIGHT: f64 = 620.0;
 pub const PRE_RELEASE_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
+const PLACEMENT_APPLY_TIMEOUT: Duration = Duration::from_secs(2);
+const SCALE_FACTOR_EPSILON: f64 = 1e-6;
+const DISPATCH_PENDING: u8 = 0;
+const DISPATCH_CLAIMED: u8 = 1;
+const DISPATCH_CANCELLED: u8 = 2;
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static PENDING_RESTORE_MAXIMIZED: AtomicBool = AtomicBool::new(false);
@@ -364,9 +370,130 @@ pub fn load_saved_window_placement() -> Option<WindowPlacement> {
     load_window_placement_from_path(&window_state_path())
 }
 
-/// Applies saved normal bounds while the window is hidden/cloaked, and defers
-/// `maximize()` until `uncloak_and_reveal_main` so Win32 never sets `WS_VISIBLE` early.
-pub fn apply_saved_window_placement(win: &WebviewWindow, saved: &WindowPlacement) -> bool {
+/// Returns `true` when both scale factors are finite positive numbers that differ beyond epsilon,
+/// indicating a cross-DPI monitor transition that requires re-anchoring window position.
+pub fn should_reapply_position_after_dpi_change(
+    scale_before: Option<f64>,
+    scale_after: Option<f64>,
+) -> bool {
+    match (scale_before, scale_after) {
+        (Some(before), Some(after)) => {
+            before.is_finite()
+                && after.is_finite()
+                && before > 0.0
+                && after > 0.0
+                && (after - before).abs() > SCALE_FACTOR_EPSILON
+        }
+        _ => false,
+    }
+}
+
+fn apply_placement_sequence<FScale, FPos, FSize>(
+    clamped: &WindowPlacement,
+    mut read_scale: FScale,
+    mut set_position: FPos,
+    mut set_size: FSize,
+) where
+    FScale: FnMut() -> Option<f64>,
+    FPos: FnMut(i32, i32),
+    FSize: FnMut(u32, u32),
+{
+    let _applying_guard = ApplyingPlacementGuard::enter();
+    let scale_before = read_scale();
+    set_position(clamped.x, clamped.y);
+    set_size(clamped.width, clamped.height);
+    let scale_after = read_scale();
+    if should_reapply_position_after_dpi_change(scale_before, scale_after) {
+        set_position(clamped.x, clamped.y);
+    }
+}
+
+fn apply_clamped_placement_on_ui_thread(win: &WebviewWindow, clamped: &WindowPlacement) {
+    apply_placement_sequence(
+        clamped,
+        || win.scale_factor().ok(),
+        |x, y| {
+            let _ = win.set_position(PhysicalPosition::new(x, y));
+        },
+        |w, h| {
+            let _ = win.set_size(PhysicalSize::new(w, h));
+        },
+    );
+}
+
+fn dispatch_placement_to_ui_thread<FDispatch, FGen, FApply>(
+    expected_gen: u64,
+    timeout: Duration,
+    dispatch: FDispatch,
+    current_gen: FGen,
+    apply_on_ui: FApply,
+) -> bool
+where
+    FDispatch: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> bool,
+    FGen: Fn() -> u64 + Send + 'static,
+    FApply: FnOnce() -> bool + Send + 'static,
+{
+    let state = Arc::new(AtomicU8::new(DISPATCH_PENDING));
+    let ui_state = Arc::clone(&state);
+    let (tx, rx) = mpsc::sync_channel(1);
+
+    let scheduled = dispatch(Box::new(move || {
+        if ui_state
+            .compare_exchange(
+                DISPATCH_PENDING,
+                DISPATCH_CLAIMED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let ok = if current_gen() == expected_gen {
+            apply_on_ui()
+        } else {
+            false
+        };
+        let _ = tx.send(ok);
+    }));
+
+    if !scheduled {
+        state.store(DISPATCH_CANCELLED, Ordering::SeqCst);
+        return false;
+    }
+
+    match rx.recv_timeout(timeout) {
+        Ok(ok) => ok,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            if state
+                .compare_exchange(
+                    DISPATCH_PENDING,
+                    DISPATCH_CANCELLED,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                false
+            } else {
+                // UI thread already claimed execution right at the timeout boundary; wait for its
+                // result so caller never races win.center() against an active geometry apply.
+                rx.recv().unwrap_or(false)
+            }
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => false,
+    }
+}
+
+/// Applies saved normal bounds synchronously on the main UI thread while the window is
+/// hidden/cloaked, and defers `maximize()` until `uncloak_and_reveal_main` so Win32 never
+/// sets `WS_VISIBLE` early.
+pub fn apply_saved_window_placement(
+    app: &AppHandle,
+    win: &WebviewWindow,
+    saved: &WindowPlacement,
+    expected_gen: u64,
+) -> bool {
     let monitors: Vec<MonitorWorkArea> = win
         .available_monitors()
         .unwrap_or_default()
@@ -393,10 +520,37 @@ pub fn apply_saved_window_placement(win: &WebviewWindow, saved: &WindowPlacement
     }
 
     set_pending_restore_maximized(clamped.maximized);
-    let _applying_guard = ApplyingPlacementGuard::enter();
-    let _ = win.set_position(PhysicalPosition::new(clamped.x, clamped.y));
-    let _ = win.set_size(PhysicalSize::new(clamped.width, clamped.height));
-    true
+
+    if window_lifecycle::is_ui_thread() {
+        if window_lifecycle::current_window_generation() != expected_gen {
+            set_pending_restore_maximized(false);
+            return false;
+        }
+        apply_clamped_placement_on_ui_thread(win, &clamped);
+        return true;
+    }
+
+    let handle = app.clone();
+    let label = win.label().to_string();
+    let applied = dispatch_placement_to_ui_thread(
+        expected_gen,
+        PLACEMENT_APPLY_TIMEOUT,
+        |task| app.run_on_main_thread(task).is_ok(),
+        window_lifecycle::current_window_generation,
+        move || {
+            if let Some(live_win) = handle.get_webview_window(&label) {
+                apply_clamped_placement_on_ui_thread(&live_win, &clamped);
+                true
+            } else {
+                false
+            }
+        },
+    );
+
+    if !applied {
+        set_pending_restore_maximized(false);
+    }
+    applied
 }
 
 /// Records window move/resize events strictly in memory (zero disk I/O on the Win32 UI thread).
