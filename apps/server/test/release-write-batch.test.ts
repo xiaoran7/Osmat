@@ -7,8 +7,7 @@ it('waits for remaining writes before surfacing a failed batch to retry', async 
   let settled = false;
   const batch = waitForWrites([Promise.reject(failed), other.promise]).finally(() => { settled = true; });
   const outcome = batch.catch(error => error);
-  await Promise.resolve();
-  await Promise.resolve();
+  await new Promise<void>(resolve => setImmediate(resolve));
   expect(settled).toBe(false);
   other.resolve();
   expect(await outcome).toBe(failed);
