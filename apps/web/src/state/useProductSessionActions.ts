@@ -4,6 +4,7 @@
  * Author: Tanner
  */
 import { useCallback, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import { firstPromptTitle } from '../lib/codexTranscript';
 import type {
   ExecutionPlane, HarnessMode, ModelStrengthProfile, PersistentChatSession,
@@ -131,7 +132,7 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     if (!scopeGuard.isCurrent()) return;
     if (!updated) {
       if (prevTitle !== undefined) setSessions((prev) => prev.map((s) => (s.sessionId === id ? { ...s, title: prevTitle } : s)));
-      pushToast('重命名对话失败，请检查服务连接');
+      pushToast(getActiveStoreMessages().toastRenameSessionFailed);
       return;
     }
     setSessions((prev) => applyConfirmedSessionPatch(prev, id, updated));
@@ -147,7 +148,7 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     if (!scopeGuard.isCurrent()) return;
     if (!updated) {
       setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === id ? { ...s, pinned: prevPinned } : s))));
-      pushToast('更新置顶状态失败，请检查服务连接');
+      pushToast(getActiveStoreMessages().toastPinSessionFailed);
       return;
     }
     setSessions((prev) => applyConfirmedSessionPatch(prev, id, updated, { sort: true }));
@@ -158,20 +159,22 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     const updated = await updateProductSession(id, { archived }).catch(() => null);
     if (!scopeGuard.isCurrent()) return false;
     if (!updated) {
-      if (!fromMirror) pushToast(archived ? '归档对话失败，请检查服务连接' : '恢复对话失败，请检查服务连接');
+      const m = getActiveStoreMessages();
+      if (!fromMirror) pushToast(archived ? m.toastArchiveSessionFailed : m.toastRestoreSessionFailed);
       return false;
     }
     setSessions((prev) => applyConfirmedSessionPatch(prev, id, updated, { fields: { archived }, sort: true }));
     if (fromMirror) return true;
     if (archived && activeSessionIdRef.current === id) setActiveSessionId('');
     else if (archived && pendingRestoreSessionIdRef.current === id) setPendingRestoreSessionId(null);
+    const m = getActiveStoreMessages();
     if (archived) {
-      pushToast('对话已移入归档', '撤销', () => {
+      pushToast(m.toastSessionArchived, m.toastUndoAction, () => {
         if (!scopeGuard.isCurrent()) return;
         void archiveSession(id, false);
       });
     } else {
-      pushToast('已恢复对话');
+      pushToast(m.toastSessionRestored);
     }
     return true;
   }, [gatewayScopeSeqRef, activeSessionIdRef, pendingRestoreSessionIdRef, setSessions, pushToast, setActiveSessionId, setPendingRestoreSessionId]);
@@ -208,10 +211,10 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
       deletedSessionIdsRef.current.delete(id);
       if (snapshot) setSessions((prev) => sortSessionsList([snapshot, ...prev.filter((s) => s.sessionId !== id)]));
       if (wasActive && !activeSessionIdRef.current) setActiveSessionId(id);
-      pushToast('删除对话失败，已恢复本地列表');
+      pushToast(getActiveStoreMessages().toastDeleteSessionFailed);
       return;
     }
-    pushToast('已删除该对话');
+    pushToast(getActiveStoreMessages().toastSessionDeleted);
   }, [
     connectionMode, gatewayScopeSeqRef, sessionsRef, activeSessionIdRef, pendingRestoreSessionIdRef,
     deletedSessionIdsRef, queuedBySessionRef, streamingRunRef, activeRunSettledRef,
@@ -231,13 +234,13 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const out = await exportProductSessionMarkdown(sessionId, sessionsRef.current.find((s) => s.sessionId === sessionId));
     if (!scopeGuard.isCurrent()) return;
-    if (!out) { pushToast('未找到可导出的对话'); return; }
+    if (!out) { pushToast(getActiveStoreMessages().toastExportSessionNotFound); return; }
     if (typeof document !== 'undefined') {
       const url = URL.createObjectURL(new Blob([out.markdown], { type: 'text/markdown;charset=utf-8' }));
       const a = Object.assign(document.createElement('a'), { href: url, download: out.filename });
       document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
     }
-    pushToast(`已导出 ${out.filename}`);
+    pushToast(getActiveStoreMessages().toastSessionExported(out.filename));
   }, [gatewayScopeSeqRef, sessionsRef, pushToast]);
 
   return {

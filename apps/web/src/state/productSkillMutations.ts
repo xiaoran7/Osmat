@@ -7,6 +7,7 @@
  */
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type { SkillCategory, SkillDocument } from '@osmat/protocol';
+import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import type { ConnectionRuntimeMode } from '../types/product';
 import {
   createProductSkill,
@@ -62,8 +63,6 @@ interface PendingToggleOverride {
   token: number;
   baseline: { enabled: boolean; confirmed: boolean };
 }
-
-const DEFAULT_TOGGLE_ERROR = '技能更新失败，请检查服务连接';
 
 function overlayPendingToggles(
   skills: SkillDocument[],
@@ -214,7 +213,7 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
         res = await api.toggleSkill(id, enabled, workspacePath);
       } catch (err) {
         if (isScopeCurrent(capturedScope)) {
-          rollbackToggle(id, token, toErrorMessage(err, DEFAULT_TOGGLE_ERROR));
+          rollbackToggle(id, token, toErrorMessage(err, getActiveStoreMessages().toastSkillUpdateFailed));
         }
         return;
       }
@@ -225,7 +224,7 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
         });
         return;
       }
-      rollbackToggle(id, token, res.error ?? DEFAULT_TOGGLE_ERROR);
+      rollbackToggle(id, token, res.error ?? getActiveStoreMessages().toastSkillUpdateFailed);
     });
   };
 
@@ -239,13 +238,14 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
       try {
         res = await api.createSkill(input, workspacePath);
       } catch (err) {
-        const error = toErrorMessage(err, '技能内容未通过安全检查');
+        const error = toErrorMessage(err, getActiveStoreMessages().toastSkillSecurityCheckFailed);
         if (isScopeCurrent(capturedScope)) pushToast(error);
         return { ok: false, error };
       }
       if (!isScopeCurrent(capturedScope)) return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
       if (res.ok) await commitConfirmedSkills(res.skills, capturedScope, startSeq);
-      pushToast(res.ok ? `已添加技能 "${input.name}"` : (res.error ?? '技能内容未通过安全检查'));
+      const m = getActiveStoreMessages();
+      pushToast(res.ok ? m.toastSkillAdded(input.name) : (res.error ?? m.toastSkillSecurityCheckFailed));
       return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
     });
   };
@@ -260,7 +260,7 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
       try {
         res = await api.patchSkill(id, patch, workspacePath);
       } catch (err) {
-        const error = toErrorMessage(err, DEFAULT_TOGGLE_ERROR);
+        const error = toErrorMessage(err, getActiveStoreMessages().toastSkillUpdateFailed);
         if (isScopeCurrent(capturedScope)) pushToast(error);
         return { ok: false, error };
       }
@@ -281,7 +281,7 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
       try {
         res = await api.deleteSkill(id, workspacePath);
       } catch (err) {
-        const error = toErrorMessage(err, '删除失败');
+        const error = toErrorMessage(err, getActiveStoreMessages().toastSkillDeleteFailed);
         if (isScopeCurrent(capturedScope)) pushToast(error);
         return { ok: false, error };
       }
@@ -291,7 +291,8 @@ export function createProductSkillMutations(deps: ProductSkillMutationsDeps): Pr
           pendingToggles.delete(id);
         });
       }
-      pushToast(res.ok ? '已删除自定义技能' : (res.error ?? '删除失败'));
+      const m = getActiveStoreMessages();
+      pushToast(res.ok ? m.toastSkillDeleted : (res.error ?? m.toastSkillDeleteFailed));
       return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
     });
   };

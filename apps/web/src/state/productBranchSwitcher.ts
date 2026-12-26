@@ -5,6 +5,7 @@
  */
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type { CompiledSystemPrompt, PersistentChatSession } from '@osmat/protocol';
+import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import type { MainPageId } from '../types/product';
 import { clearSessionRunUsage } from './ephemeralStores';
 import { branchProductSession, sortSessionsList, updateProductSession } from './productApiClient';
@@ -38,7 +39,7 @@ export async function runGuardedBranchFromEntry(params: {
       ? 'merge-only'
       : 'merge-and-activate';
   if (!branched) {
-    params.pushToast('无法从此处创建分支');
+    params.pushToast(getActiveStoreMessages().toastBranchCreateFailed);
     return;
   }
   params.setSessions((prev) =>
@@ -48,7 +49,7 @@ export async function runGuardedBranchFromEntry(params: {
     params.setActiveSessionId(branched.sessionId);
     params.setActivePageState('chat');
   }
-  params.pushToast('已创建分支对话');
+  params.pushToast(getActiveStoreMessages().toastBranchCreated);
 }
 
 export interface BranchSwitcherHooks {
@@ -76,7 +77,7 @@ export function createBranchSwitcher(
       const updated = await updateProductSession(sid, { activeLeafId: leaf }).catch(() => null);
       if (!scopeGuard.isCurrent()) return;
       if (!updated || updated.sessionId !== sid || updated.activeLeafId !== leaf) {
-        pushToast('切换分支失败，请重试');
+        pushToast(getActiveStoreMessages().toastBranchSwitchFailed);
         return;
       }
       clearSessionRunUsage(sid);
