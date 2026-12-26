@@ -309,23 +309,20 @@ class MainActivity : FragmentActivity() {
                 rootContainer?.requestLayout()
             }
             if (pausedAt > 0L && initialPageLoaded) {
-                val bgMs = (System.currentTimeMillis() - pausedAt).coerceAtLeast(0L)
                 val currentProbe = { webView === wv && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) }
                 WebViewRecoveryHelper.probeAfterResume(
                     webView = wv,
-                    backgroundDurationMs = bgMs,
+                    backgroundDurationMs = (System.currentTimeMillis() - pausedAt).coerceAtLeast(0L),
                     onHealthy = {
-                        if (currentProbe()) {
-                            consecutiveRecoveries = 0
-                            pushSafeAreaInsetsToWebView()
-                        }
+                        if (!currentProbe()) return@probeAfterResume
+                        consecutiveRecoveries = 0
+                        pushSafeAreaInsetsToWebView()
                     },
                     onNeedsRecovery = { if (currentProbe()) recoverWebViewSurface(recreate = true) },
                 )
             }
         }
     }
-
     override fun onPause() {
         dictation.onPause()
         lastPausedAtMs = System.currentTimeMillis()
