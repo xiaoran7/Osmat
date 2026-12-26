@@ -457,8 +457,11 @@ export function App() {
   const dovetEnabledRef = useRef(dovetPlugin.config.enabled);
   dovetEnabledRef.current = dovetPlugin.config.enabled;
   const localChatId = effectivePrimaryStage === 'local' && !agentHub.activeSession ? store.activeSession?.sessionId : undefined;
+  const showRemoteSession = effectivePrimaryStage === 'local' && agentHub.activeSession !== null;
+  const hasActiveChat = Boolean(localChatId) || showRemoteSession;
+  const activeKey = agentHub.activeSession ? `ah:${agentHub.activeSession.runnerId}::${agentHub.activeSession.hubSessionId}` : localChatId ?? '';
   const { setFindInChatOpen } = store;
-  useEffect(() => { setFindInChatOpen(false); }, [localChatId, setFindInChatOpen]);
+  useEffect(() => { setFindInChatOpen(false); }, [activeKey, setFindInChatOpen]);
 
   useAppGlobalShortcuts({
     storeRef,
@@ -467,7 +470,7 @@ export function App() {
     dovetEnabledRef,
     isCompactOverlay,
     isMobile,
-    localChatId,
+    hasActiveChat,
     shortcutsModalOpen,
     setShortcutsModalOpen,
   });
@@ -477,7 +480,6 @@ export function App() {
   );
 
   const rightDocked = store.rightSidebarOpen && !isMobile && !isCompactOverlay;
-  const showRemoteSession = effectivePrimaryStage === 'local' && agentHub.activeSession !== null;
   const showDovetStage = !showRemoteSession && effectivePrimaryStage === 'dovet';
   const showMagpieStage = !showRemoteSession && effectivePrimaryStage === 'magpie';
   const isLocalStageVisible = !showRemoteSession && !showDovetStage && !showMagpieStage && !store.settingsOpen;
@@ -489,7 +491,6 @@ export function App() {
   const chatVisible = effectivePrimaryStage === 'local' && !store.settingsOpen && !store.commandPaletteOpen &&
     !store.checkpointsModalOpen && !shortcutsModalOpen && !remoteDesktop.activeDesktopTarget && !remoteDesktop.detailTarget &&
     !(isMobile && (store.drawerOpen || store.rightSidebarOpen));
-  const activeKey = agentHub.activeSession ? `ah:${agentHub.activeSession.runnerId}::${agentHub.activeSession.hubSessionId}` : localChatId ?? '';
   const closeSettingsAndOverlays = useCallback(() => {
     storeRef.current.setSettingsOpen(false);
     remoteDesktop.dismissAllOverlays();
@@ -594,9 +595,9 @@ export function App() {
                       stageVisible={showRemoteSession && !store.settingsOpen}
                       agentHub={agentHub} session={agentHub.activeSession}
                       onOpenDesktop={remoteDesktop.openRemoteDesktop}
-                      isMobile={isMobile}
-                      chatPrefs={prefs.chat}
-                      onScroll={handleChatScroll}
+                      isMobile={isMobile} chatPrefs={prefs.chat} onScroll={handleChatScroll}
+                      findInChatOpen={store.findInChatOpen} findInChatQuery={store.findInChatQuery}
+                      onFindInChatOpenChange={store.setFindInChatOpen} onFindInChatQueryChange={store.setFindInChatQuery}
                     />
                   </LazyStageSlot>
                 </div>
@@ -716,6 +717,7 @@ export function App() {
             <CommandPaletteModal
               store={store}
               localChatId={localChatId}
+              hasActiveChat={hasActiveChat}
               agentHub={agentHub}
               isMobile={isMobile}
               themeMode={themeMode}
@@ -738,7 +740,7 @@ export function App() {
 
       {shortcutsModalOpen ? (
         <LazyStageSlot scope="keyboard-shortcuts" locale={prefs.locale} fallbackVariant="modal" onDismiss={() => setShortcutsModalOpen(false)}>
-          <KeyboardShortcutsModal open={shortcutsModalOpen} onClose={() => setShortcutsModalOpen(false)} dovetEnabled={dovetPlugin.config.enabled} hasLocalChat={Boolean(localChatId)} />
+          <KeyboardShortcutsModal open={shortcutsModalOpen} onClose={() => setShortcutsModalOpen(false)} dovetEnabled={dovetPlugin.config.enabled} hasActiveChat={hasActiveChat} />
         </LazyStageSlot>
       ) : null}
 

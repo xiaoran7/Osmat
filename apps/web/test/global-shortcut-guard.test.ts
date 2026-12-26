@@ -39,7 +39,7 @@ function makeContext(overrides: Partial<GlobalShortcutContext> = {}): GlobalShor
     commandPaletteOpen: false,
     checkpointsModalOpen: false,
     dovetEnabled: true,
-    hasLocalChat: true,
+    hasActiveChat: true,
     ...overrides,
   };
 }
@@ -154,10 +154,10 @@ describe('Global shortcut modal dialog guard', () => {
     expect(resolveGlobalShortcutAction(makeKeyEvent({ key: 'k', ctrlKey: true }), makeContext({ checkpointsModalOpen: true }))).toBeNull();
   });
 
-  it('preserves existing feature gating for Alt+3 (dovetEnabled) and Ctrl+F (hasLocalChat)', () => {
+  it('preserves existing feature gating for Alt+3 (dovetEnabled) and Ctrl+F (hasActiveChat)', () => {
     const doc = makeDoc([]);
     expect(resolveGlobalShortcutAction(makeKeyEvent({ key: '3', altKey: true }), makeContext({ dovetEnabled: false }), doc)).toBeNull();
-    expect(resolveGlobalShortcutAction(makeKeyEvent({ key: 'f', ctrlKey: true }), makeContext({ hasLocalChat: false }), doc)).toBeNull();
+    expect(resolveGlobalShortcutAction(makeKeyEvent({ key: 'f', ctrlKey: true }), makeContext({ hasActiveChat: false }), doc)).toBeNull();
   });
 
   it('blocks Ctrl+K/B/I/F and shell shortcuts when .rd-overlay is active while preserving remote key payload forwarding and Escape back consumption', () => {

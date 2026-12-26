@@ -8,7 +8,7 @@
  */
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { prefersReducedMotion } from '../utils/interactionPhysics';
-import { copyTextUniversal } from './MarkdownCodeAndBlocks';
+import { copyTextUniversal, highlightFind } from './MarkdownCodeAndBlocks';
 import type { ConversationItem } from '../lib/agenthubRemoteFold';
 import { isCommandPreview } from '../lib/liveTurnProgress';
 import {
@@ -152,19 +152,28 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
   isEn = false,
   compact = false,
   defaultOpen = false,
+  findQuery = '',
+  revealToken,
   onQuote,
 }: {
   item: ConversationItem;
   isEn?: boolean;
   compact?: boolean;
   defaultOpen?: boolean;
+  findQuery?: string;
+  revealToken?: number;
   onQuote?: (label: string, text: string) => void;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
-  const [hasOpened, setHasOpened] = useState(defaultOpen);
+  const [open, setOpen] = useState(() => defaultOpen || Boolean(revealToken));
+  const [hasOpened, setHasOpened] = useState(() => defaultOpen || Boolean(revealToken));
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   useEffect(() => () => { if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current); }, []);
+  useEffect(() => {
+    if (!revealToken) return;
+    setHasOpened(true);
+    setOpen(true);
+  }, [revealToken]);
   useEffect(() => {
     if (!open && hasOpened && prefersReducedMotion()) setHasOpened(false);
   }, [open, hasOpened]);
@@ -223,7 +232,7 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
         <span className="ah-tool-icon" aria-hidden="true"><ToolGlyph category={inferToolCategory(label)} size={16} /></span>
         <span className="ah-tool-label">
           <span className={compact ? 'ah-tool-kind-chip' : 'ah-tool-title'} title={label}>{displayLabel}</span>
-          {cleanDetail && <span className="ah-tool-cmd-preview mono" title={cleanDetail}>{preview}</span>}
+          {cleanDetail && <span className="ah-tool-cmd-preview mono" title={cleanDetail}>{findQuery ? highlightFind(preview, findQuery, `tp-${item.id}`) : preview}</span>}
         </span>
         {allDiffs.length > 0 ? (
           <span className="ah-diff-stat-pair tabular">
@@ -260,7 +269,7 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
             <div className="ah-tool-body">
               {diffSource !== 'command' && command && (
                 <ToolCodeSection label={inferToolCategory(label) === 'command'
-                  ? (isEn ? 'Command' : '命令') : (isEn ? 'Input' : '输入')} text={command} />
+                  ? (isEn ? 'Command' : '命令') : (isEn ? 'Input' : '输入')} text={command} findQuery={findQuery} />
               )}
               {allDiffs.length === 1 ? (
                 <UnifiedDiffViewer
@@ -292,10 +301,10 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
                   ))}
                 </div>
               )}
-              {fullDetail && <ToolCodeSection label={isEn ? 'Input' : '输入'} text={fullDetail} />}
-              {description && <p className="ah-tool-desc-copy">{description}</p>}
+              {fullDetail && <ToolCodeSection label={isEn ? 'Input' : '输入'} text={fullDetail} findQuery={findQuery} />}
+              {description && <p className="ah-tool-desc-copy">{findQuery ? highlightFind(description, findQuery, `td-${item.id}`) : description}</p>}
               {item.output?.trim() && diffSource !== 'output' && (
-                <ToolCodeSection label={isEn ? 'Output' : '输出'} text={item.output} output />
+                <ToolCodeSection label={isEn ? 'Output' : '输出'} text={item.output} output findQuery={findQuery} />
               )}
               <div className="ah-tool-foot-actions">
                 <button type="button" className={`ah-mini-copy-btn${copied ? ' is-copied' : ''}`} onClick={() => void handleCopyOutput()}>

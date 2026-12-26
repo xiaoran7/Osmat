@@ -1,6 +1,7 @@
 import { memo, useCallback, useMemo } from 'react';
 import type { ConversationActivityEntry } from '../lib/agenthubRemoteFold';
 import { AgentHubToolCard, formatCleanToolHeader } from './AgentHubToolCard';
+import type { ToolGroupRevealTarget } from './TimelineToolGroupCard';
 import { ToolActivityGroup } from './ToolActivitySummary';
 
 type ToolActivityItem = Extract<ConversationActivityEntry, { type: 'tool' }>['item'];
@@ -11,6 +12,7 @@ const describeToolItem = (item: ToolActivityItem) => {
 };
 
 export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
+  blockId,
   entries,
   isEn = false,
   showReasoning = true,
@@ -18,8 +20,11 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
   defaultExpanded = false,
   isTurnActive = false,
   anchorId,
+  findQuery = '',
+  revealTarget,
   onQuote,
 }: {
+  blockId?: string;
   entries: ReadonlyArray<ConversationActivityEntry>;
   isEn?: boolean;
   showReasoning?: boolean;
@@ -27,6 +32,8 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
   defaultExpanded?: boolean;
   isTurnActive?: boolean;
   anchorId?: string;
+  findQuery?: string;
+  revealTarget?: ToolGroupRevealTarget;
   onQuote?: (label: string, text: string) => void;
 }) {
   const { thoughts, tools, live } = useMemo(() => {
@@ -46,14 +53,33 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
   }, [entries, showReasoning, showToolActivity, isTurnActive]);
 
   const renderTool = useCallback(
-    (item: ToolActivityItem) => <AgentHubToolCard key={item.id} item={item} isEn={isEn} compact onQuote={onQuote} />,
-    [isEn, onQuote],
+    (item: ToolActivityItem) => (
+      <AgentHubToolCard
+        key={item.id}
+        item={item}
+        isEn={isEn}
+        compact
+        findQuery={findQuery}
+        revealToken={revealTarget?.toolItemId === item.id ? revealTarget.token : undefined}
+        onQuote={onQuote}
+      />
+    ),
+    [findQuery, isEn, onQuote, revealTarget],
   );
 
   return (
-    <ToolActivityGroup tools={tools} thoughts={thoughts} isThinkingLive={live} isEn={isEn}
+    <ToolActivityGroup
       anchorId={anchorId}
+      blockId={blockId}
+      tools={tools}
+      thoughts={thoughts}
+      isThinkingLive={live}
+      isEn={isEn}
       defaultExpanded={defaultExpanded}
+      findQuery={findQuery}
+      revealToken={revealTarget?.token}
+      revealThinking={Boolean(revealTarget?.inThinking)}
+      revealToolItemId={revealTarget?.toolItemId}
       describe={describeToolItem}
       renderTool={renderTool}
     />
