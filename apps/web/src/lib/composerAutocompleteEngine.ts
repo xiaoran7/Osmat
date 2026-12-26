@@ -67,15 +67,49 @@ export interface ActiveAtToken {
   quoted: boolean;
 }
 
+function isWhitespaceChar(text: string, index: number): boolean {
+  const ch = text.charCodeAt(index);
+  return ch === 32 || (ch >= 9 && ch <= 13) || (ch >= 0x80 && /\s/.test(text[index]!));
+}
+
 export function extractActiveAtToken(beforeCursor: string): ActiveAtToken | null {
-  const quotedMatch = /(^|\s)@"([^"@\r\n]*)$/.exec(beforeCursor);
-  const match = quotedMatch ?? /(^|\s)@(?!")([^\s@]*)$/.exec(beforeCursor);
-  if (!match) return null;
-  return {
-    tokenStart: match.index + (match[1]?.length ?? 0),
-    query: match[2] ?? '',
-    quoted: Boolean(quotedMatch),
-  };
+  const lineStart = Math.max(beforeCursor.lastIndexOf('\n'), beforeCursor.lastIndexOf('\r')) + 1;
+  let i = lineStart;
+  while (i < beforeCursor.length) {
+    if (beforeCursor.charCodeAt(i) === 64 && (i === lineStart || isWhitespaceChar(beforeCursor, i - 1))) {
+      if (beforeCursor.charCodeAt(i + 1) === 34) {
+        const closeQuote = beforeCursor.indexOf('"', i + 2);
+        if (closeQuote === -1) {
+          return {
+            tokenStart: i,
+            query: beforeCursor.slice(i + 2),
+            quoted: true,
+          };
+        }
+        i = closeQuote + 1;
+        continue;
+      }
+      let end = i + 1;
+      let hasInvalidAt = false;
+      while (end < beforeCursor.length && !isWhitespaceChar(beforeCursor, end)) {
+        if (beforeCursor.charCodeAt(end) === 64) hasInvalidAt = true;
+        end += 1;
+      }
+      if (end === beforeCursor.length) {
+        return hasInvalidAt
+          ? null
+          : {
+              tokenStart: i,
+              query: beforeCursor.slice(i + 1),
+              quoted: false,
+            };
+      }
+      i = end;
+      continue;
+    }
+    i += 1;
+  }
+  return null;
 }
 
 function findTokenEnd(text: string, cursor: number, quoted = false): number {
@@ -90,8 +124,7 @@ function findTokenEnd(text: string, cursor: number, quoted = false): number {
     return end;
   }
   while (end < text.length) {
-    const ch = text.charCodeAt(end);
-    if (ch === 32 || (ch >= 9 && ch <= 13) || (ch >= 0x80 && /\s/.test(text[end]!))) break;
+    if (isWhitespaceChar(text, end)) break;
     end += 1;
   }
   return end;

@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复输入框 `@file` 补全选择或输入含空格的工作区目录后菜单提前关闭且无法懒加载子目录的问题（`apps/web/src/lib/composerAutocompleteEngine.ts`、`apps/web/src/components/ComposerSlashAndFileMenu.tsx`）：导出共享引号感知解析器 `extractActiveAtToken`（优先匹配单行未闭合 `@"..."` 再回退未加引号 `@...`），扩展 `findTokenEnd` 支持引号模式扫描至闭合 `"` 或换行，含空格路径或引号态插入 `@"<path>/`（目录）与 `@"<path>" `（文件）并保持无空格路径原有未加引号输出，复用 `extractActiveAtToken` 驱动 `activeAtQuery` 懒加载含空格子目录，并在 `apps/web/test/composer-autocomplete-and-ime.test.ts` 补充回归测试。
+- 修复输入框 `@file` 补全选择或输入含空格的工作区目录后菜单提前关闭且无法懒加载子目录的问题（`apps/web/src/lib/composerAutocompleteEngine.ts`、`apps/web/src/components/ComposerSlashAndFileMenu.tsx`）：导出共享引号感知解析器 `extractActiveAtToken`（单行左向右扫描，允许引号内字面 `@` 并跳过已闭合 `@"..."` 避免误匹配内部 token，再解析未加引号 `@...`），扩展 `findTokenEnd` 支持引号模式扫描至闭合 `"` 或换行，含空格路径或引号态插入 `@"<path>/`（目录）与 `@"<path>" `（文件）并保持无空格路径原有未加引号输出，复用 `extractActiveAtToken` 驱动 `activeAtQuery` 懒加载含空格子目录，并在 `apps/web/test/composer-autocomplete-and-ime.test.ts` 与 `apps/web/test/workspace-file-autocomplete-cache.test.ts` 补充回归测试。
 
 ## [2.11.2] - 2026-12-26
 

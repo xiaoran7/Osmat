@@ -458,7 +458,7 @@ describe('workspace file autocomplete cache sequences and error propagation', ()
     };
 
     const draft = 'Check @"My Docs/';
-    renderWithHarness(h, () => useComposerAutocompleteController({
+    const controller = renderWithHarness(h, () => useComposerAutocompleteController({
       composerText: draft,
       composerTextRef: { current: draft },
       textareaRef: { current: null },
@@ -473,5 +473,22 @@ describe('workspace file autocomplete cache sequences and error propagation', ()
     await Promise.resolve();
     expect(listWorkspaceTree).toHaveBeenCalledWith('', { recursive: true, workspacePath: '/ws', throwOnError: true });
     expect(listWorkspaceTree).toHaveBeenCalledWith('My Docs', { recursive: false, workspacePath: '/ws', throwOnError: true });
+
+    const atDraft = 'Check @"My Docs/Meeting @Notes/';
+    controller.syncCursorFromTextarea({ selectionStart: atDraft.length, value: atDraft } as HTMLTextAreaElement);
+    renderWithHarness(h, () => useComposerAutocompleteController({
+      composerText: atDraft,
+      composerTextRef: { current: atDraft },
+      textareaRef: { current: null },
+      draftScopeKey: 'scope-spaced',
+      currentWsPath: '/ws',
+      disabled: false,
+      isCurrentSessionRunning: false,
+      isEn: true,
+      writeDraft: vi.fn(),
+      store,
+    }));
+    await Promise.resolve();
+    expect(listWorkspaceTree).toHaveBeenCalledWith('My Docs/Meeting @Notes', { recursive: false, workspacePath: '/ws', throwOnError: true });
   });
 });
