@@ -22,8 +22,15 @@ export interface SidebarArchiveDeps {
   archiveMany: (refs: ReadonlyArray<RemoteArchivableRef>) => number;
   unarchiveMany: (refs: ReadonlyArray<RemoteArchivableRef>) => number;
   archiveLocalSession: (id: string, archived?: boolean, fromMirror?: boolean) => Promise<boolean>;
+  deleteLocalSession?: (id: string, opts?: { silent?: boolean }) => Promise<boolean>;
   selectSession: (id: string) => void;
   pushToast: (message: string, actionLabel?: string, onAction?: () => void) => void;
+}
+
+export interface BatchDeleteResult {
+  deleted: number;
+  failed: number;
+  aborted: boolean;
 }
 
 export interface SidebarArchiveController {
@@ -31,6 +38,7 @@ export interface SidebarArchiveController {
   toggleRemoteArchive: (item: AgentHubSidebarItem) => void;
   archiveLocalSession: (sessionId: string, archived?: boolean, fromMirror?: boolean) => Promise<boolean>;
   applyBatchArchive: (picked: readonly Conversation[]) => Promise<void>;
+  applyBatchDelete: (picked: readonly Conversation[]) => Promise<BatchDeleteResult>;
 }
 
 export function createSidebarArchiveController(
@@ -179,10 +187,65 @@ export function createSidebarArchiveController(
     });
   };
 
+  const applyBatchDelete = async (picked: readonly Conversation[]): Promise<BatchDeleteResult> => {
+    const seenIds = new Set<string>();
+    const localIds: string[] = [];
+    for (const item of picked) {
+      if (item.kind === 'local' && !seenIds.has(item.session.sessionId)) {
+        seenIds.add(item.session.sessionId);
+        localIds.push(item.session.sessionId);
+      }
+    }
+    if (localIds.length === 0) return { deleted: 0, failed: 0, aborted: false };
+    triggerTactileFeedback('confirm');
+    const capturedScope = getScopedArchiveKey();
+    let deleted = 0;
+    let failed = 0;
+    for (const id of localIds) {
+      if (getScopedArchiveKey() !== capturedScope) {
+        return { deleted, failed, aborted: true };
+      }
+      const deleteLocalSession = getDeps().deleteLocalSession;
+      const ok = deleteLocalSession
+        ? await deleteLocalSession(id, { silent: true }).catch(() => false)
+        : false;
+      if (getScopedArchiveKey() !== capturedScope) {
+        return { deleted, failed, aborted: true };
+      }
+      if (ok) deleted += 1;
+      else failed += 1;
+    }
+    if (getScopedArchiveKey() !== capturedScope) {
+      return { deleted, failed, aborted: true };
+    }
+    const latest = getDeps();
+    if (failed === 0 && deleted > 0) {
+      latest.pushToast(
+        latest.isEn
+          ? (deleted === 1 ? 'Deleted 1 local conversation' : `Deleted ${deleted} local conversations`)
+          : `已永久删除 ${deleted} 个本地对话`,
+      );
+    } else if (deleted > 0 && failed > 0) {
+      latest.pushToast(
+        latest.isEn
+          ? `Deleted ${deleted}, failed ${failed}`
+          : `已删除 ${deleted} 个，${failed} 个删除失败`,
+      );
+    } else if (failed > 0) {
+      latest.pushToast(
+        latest.isEn
+          ? (failed === 1 ? 'Failed to delete conversation' : `Failed to delete ${failed} conversations`)
+          : `删除 ${failed} 个本地对话失败，请检查服务连接`,
+      );
+    }
+    return { deleted, failed, aborted: false };
+  };
+
   return {
     runLatestUndo,
     toggleRemoteArchive,
     archiveLocalSession,
     applyBatchArchive,
+    applyBatchDelete,
   };
 }

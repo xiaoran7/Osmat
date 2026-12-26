@@ -179,7 +179,8 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     return true;
   }, [gatewayScopeSeqRef, activeSessionIdRef, pendingRestoreSessionIdRef, setSessions, pushToast, setActiveSessionId, setPendingRestoreSessionId]);
 
-  const deleteSession = useCallback(async (id: string) => {
+  const deleteSession = useCallback(async (id: string, opts?: { silent?: boolean }): Promise<boolean> => {
+    const silent = Boolean(opts?.silent);
     const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const snapshot = sessionsRef.current.find((s) => s.sessionId === id);
     const wasActive = activeSessionIdRef.current === id;
@@ -203,18 +204,19 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
       const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
       await abortActiveProductRun(base, connectionMode, cur.runId);
       if (settling) await settling;
-      if (!scopeGuard.isCurrent()) return;
+      if (!scopeGuard.isCurrent()) return false;
     }
     const ok = await deleteProductSession(id).catch(() => false);
-    if (!scopeGuard.isCurrent()) return;
+    if (!scopeGuard.isCurrent()) return false;
     if (!ok) {
       deletedSessionIdsRef.current.delete(id);
       if (snapshot) setSessions((prev) => sortSessionsList([snapshot, ...prev.filter((s) => s.sessionId !== id)]));
       if (wasActive && !activeSessionIdRef.current) setActiveSessionId(id);
-      pushToast(getActiveStoreMessages().toastDeleteSessionFailed);
-      return;
+      if (!silent) pushToast(getActiveStoreMessages().toastDeleteSessionFailed);
+      return false;
     }
-    pushToast(getActiveStoreMessages().toastSessionDeleted);
+    if (!silent) pushToast(getActiveStoreMessages().toastSessionDeleted);
+    return true;
   }, [
     connectionMode, gatewayScopeSeqRef, sessionsRef, activeSessionIdRef, pendingRestoreSessionIdRef,
     deletedSessionIdsRef, queuedBySessionRef, streamingRunRef, activeRunSettledRef,

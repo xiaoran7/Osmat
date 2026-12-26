@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 新增侧边栏批量永久删除本地会话能力与确认弹窗（`apps/web/src/state/useProductSessionActions.ts`、`apps/web/src/state/sidebarStoreSlice.ts`、`apps/web/src/state/sidebarArchiveController.ts`、`apps/web/src/components/SidebarBatchBar.tsx`、`apps/web/src/components/SidebarAgentHubPanel.tsx`、`apps/web/src/styles/ux-v269.css`）：为 `deleteSession` 增加可选 `{ silent?: boolean }` 参数与 `Promise<boolean>` 返回值（不改变单行删除行为）；在 `sidebarArchiveController` 新增 `applyBatchDelete` 仅顺序删除已选本地会话、保留远端会话仅归档语义、内置网关/账号作用域切换中断守卫、仅发射单条汇总提示且不写入 `undoStack`；抽离 `SidebarBatchBar` 组件并在批量操作栏新增等宽数字 `删除 (N)` 按钮与基于 `BottomSheet` 的不可撤销确认弹窗（混合选中远端会话时明确说明排除项），新增单测 `apps/web/test/sidebar-bulk-delete.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
