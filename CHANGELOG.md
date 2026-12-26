@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复本地或远端工作站重启后 `mergeDedupedRemoteSessions` 允许旧代次（`host_generation`）运行态绑定覆盖新代次空闲会话并覆写显式 `binding.host_generation` 的问题：抽离纯辅助模块 `apps/server/src/local-runner-session-dedup.ts`（`buildRunnerHostGenerationMap` 与代次围栏比较器），在 `apps/server/src/local-runner-direct.ts` 的 `enrichRemoteSessionsResponse` 中传入各工作站实时 `host_generation` 映射以在远端会话去重时让实时匹配代次优先于非空失配代次，在 `apps/server/src/local-runner-merge.ts` 中对同 `hub_session_id` 与跨 `hub_session_id` 本机合并统一执行 `prevGenerationStale` 围栏并保留显式裁剪后的 `binding.host_generation`（仅在缺失或空白时回退 `liveHostGen`），新增行为回归测试 `apps/server/test/local-runner-host-generation.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

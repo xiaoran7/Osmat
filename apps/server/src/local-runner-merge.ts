@@ -7,6 +7,14 @@
 import { createHash } from 'node:crypto';
 import { readReasoningEfforts } from '@osmat/protocol';
 import { resolveCrossIdSessionPrecedence } from './local-runner-protocol.js';
+import {
+  isHostGenerationStale,
+  mergeRunnerHostGenerationMap,
+  readActivityAtMs,
+  readSessionHostGeneration,
+  remoteSessionPriorityScore,
+  shouldReplaceDedupedBaseSession,
+} from './local-runner-session-dedup.js';
 import type { ProductStore } from './product-store.js';
 
 export const REMOTE_WORKSPACE_ID_RE = /^ws-[A-Za-z0-9_-]{1,24}-[0-9a-f]{16}$/u;
@@ -315,18 +323,6 @@ export function normalizeProviderSessionKey(value: unknown): string {
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
 }
 
-function readActivityAtMs(entry: Record<string, unknown> | null | undefined): number {
-  if (!entry) return 0;
-  const b = asObj(entry.binding);
-  const nested = typeof b?.last_activity_at_ms === 'number' && Number.isFinite(b.last_activity_at_ms)
-    ? b.last_activity_at_ms
-    : 0;
-  const top = typeof entry.last_activity_at_ms === 'number' && Number.isFinite(entry.last_activity_at_ms)
-    ? entry.last_activity_at_ms
-    : 0;
-  return Math.max(nested, top);
-}
-
 function pickPreferredCandidateTitle(
   preferred: Record<string, unknown>,
   fallback: Record<string, unknown>,
@@ -487,14 +483,6 @@ function resolveMergedDesktopActive(
   return undefined;
 }
 
-function remoteSessionPriorityScore(entry: Record<string, unknown>): number {
-  const b = asObj(entry.binding);
-  const state = String(b?.execution_state ?? entry.execution_state ?? '').trim().toLowerCase();
-  const ctrl = Boolean(b?.control_connected ?? entry.control_connected);
-  const running = state === 'running' || state === 'awaiting_permission' || state === 'awaiting_input';
-  return (ctrl ? 4 : 0) + (running ? 2 : 0) + (entry.online === true ? 1 : 0);
-}
-
 const IDLE_OR_TERMINAL_EXECUTION_STATE_RE =
   /^(?:idle|completed|done|failed|error|interrupted|stopped|cancelled|canceled|exited|terminated)$/i;
 
@@ -569,7 +557,15 @@ export function mergeDedupedRemoteSessions(
   liveHostGeneration: string,
   liveSessions: ReadonlyArray<Record<string, unknown>>,
   pathToWsId: ReadonlyMap<string, string>,
+  runnerHostGenerations?: ReadonlyMap<string, string>,
 ): Array<Record<string, unknown>> {
+  const trimmedRunnerId = liveRunnerId.trim();
+  const liveHostGen = liveHostGeneration.trim();
+  const effectiveRunnerHostGenerations = mergeRunnerHostGenerationMap(
+    runnerHostGenerations,
+    trimmedRunnerId,
+    liveHostGen,
+  );
   const sessionIdxByKey = new Map<string, number>();
   const sessionIdxByProviderKey = new Map<string, number>();
   const merged: Array<Record<string, unknown>> = [];
@@ -595,12 +591,7 @@ export function mergeDedupedRemoteSessions(
 
     if (existingIdx !== undefined) {
       const existing = merged[existingIdx]!;
-      const nextScore = remoteSessionPriorityScore(s);
-      const prevScore = remoteSessionPriorityScore(existing);
-      if (
-        nextScore > prevScore ||
-        (nextScore === prevScore && readActivityAtMs(s) > readActivityAtMs(existing))
-      ) {
+      if (shouldReplaceDedupedBaseSession(existing, s, effectiveRunnerHostGenerations.get(rid.trim()))) {
         merged[existingIdx] = s;
         if (hubKey) sessionIdxByKey.set(hubKey, existingIdx);
         if (provKey) sessionIdxByProviderKey.set(provKey, existingIdx);
@@ -613,8 +604,6 @@ export function mergeDedupedRemoteSessions(
     if (provKey) sessionIdxByProviderKey.set(provKey, nextIdx);
   }
 
-  const trimmedRunnerId = liveRunnerId.trim();
-  const liveHostGen = liveHostGeneration.trim();
   const matchedBaseIndices = new Set<number>();
   for (const binding of liveSessions) {
     const hid = typeof binding.hub_session_id === 'string' ? binding.hub_session_id : '';
@@ -642,8 +631,8 @@ export function mergeDedupedRemoteSessions(
       const incomingStale = prevActivityMs > 0 && incomingActivityMs > 0 && incomingActivityMs < prevActivityMs;
       const incomingNewer = prevActivityMs > 0 && incomingActivityMs > prevActivityMs;
       const maxActivityMs = Math.max(prevActivityMs, incomingActivityMs);
-      const rawPrevGen = prevBinding.host_generation ?? prev.host_generation;
-      const prevHostGen = typeof rawPrevGen === 'string' ? rawPrevGen.trim() : '';
+      const prevHostGen = readSessionHostGeneration(prev);
+      const prevGenerationStale = isHostGenerationStale(prevHostGen, liveHostGen);
       const crossIdPrecedence = sameHubId
         ? null
         : resolveCrossIdSessionPrecedence({
@@ -678,7 +667,9 @@ export function mergeDedupedRemoteSessions(
         if (provKey) sessionIdxByProviderKey.set(provKey, existingIdx);
         continue;
       }
-      const effectiveIncomingStale = incomingStale && !crossIdPrecedence?.prevGenerationStale;
+      const effectiveIncomingStale = incomingStale && !prevGenerationStale;
+      const bindingHostGen = typeof binding.host_generation === 'string' ? binding.host_generation.trim() : '';
+      const resolvedHostGen = bindingHostGen || liveHostGen || (binding.host_generation !== undefined ? prevHostGen : '');
       const freshExecState = prevBinding.execution_state ?? prev.execution_state;
       const freshControl = prevBinding.control_connected ?? prev.control_connected;
       const freshTurnId = prevBinding.current_turn_id !== undefined ? prevBinding.current_turn_id : prev.current_turn_id;
@@ -691,7 +682,7 @@ export function mergeDedupedRemoteSessions(
         binding,
         resolvedControlConnected,
         effectiveIncomingStale,
-        incomingNewer,
+        incomingNewer || prevGenerationStale,
       );
       const resolvedExecState = effectiveIncomingStale
         ? (prev.execution_state ?? prevBinding.execution_state ?? binding.execution_state)
@@ -708,7 +699,7 @@ export function mergeDedupedRemoteSessions(
         hub_session_id: hid,
         provider: typeof prev.provider === 'string' && prev.provider ? prev.provider : provider,
         online: true,
-        ...(liveHostGen ? { host_generation: liveHostGen } : {}),
+        ...(resolvedHostGen ? { host_generation: resolvedHostGen } : {}),
         execution_state: resolvedExecState,
         control_connected: resolvedControlConnected,
         ...(resolvedDesktopActive !== undefined ? { desktop_active: resolvedDesktopActive } : {}),
@@ -724,7 +715,7 @@ export function mergeDedupedRemoteSessions(
         binding: {
           ...prevBinding,
           ...binding,
-          ...(liveHostGen ? { host_generation: liveHostGen } : {}),
+          ...(resolvedHostGen ? { host_generation: resolvedHostGen } : {}),
           ...(effectiveIncomingStale && freshExecState !== undefined ? { execution_state: freshExecState } : {}),
           ...(effectiveIncomingStale && freshControl !== undefined ? { control_connected: freshControl } : {}),
           ...(resolvedDesktopActive !== undefined ? { desktop_active: resolvedDesktopActive } : {}),
