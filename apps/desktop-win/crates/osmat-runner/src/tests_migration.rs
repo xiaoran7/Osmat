@@ -12,10 +12,11 @@ use std::thread;
 use crate::config::{
     discover_osmat_runner_binary_full, discover_osmat_runner_binary_in,
     discover_osmat_runner_binary_in_for_triple, has_valid_runner_identity, inspect_runner_meta,
-    load_runner_prefs_from, migrate_legacy_config_between, migrate_legacy_runtime_state_between,
-    read_candidate_local_web_tokens,
+    load_runner_prefs_from, read_candidate_local_web_tokens,
 };
 use crate::discovery::resolve_local_hub_endpoint_with;
+use crate::lifecycle::{parse_cli_args, CliCommand};
+use crate::migration::{migrate_legacy_config_between, migrate_legacy_runtime_state_between};
 use crate::process_probe::probe_runner_http_api_status;
 
 #[test]
@@ -59,9 +60,10 @@ fn guards_cross_device_and_unattributed_legacy_migration() {
     assert_eq!(meta.device_name.as_deref(), Some("Osmat-PC"));
     assert_eq!(meta.bound_gateway.as_deref(), Some("https://osmat.test"));
     assert!(!meta.legacy_migration_available);
-    let (migrated, skipped) = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
-    assert!(migrated.is_empty());
-    assert_eq!(skipped.len(), 3);
+    let report = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
+    assert!(report.migrated.is_empty());
+    assert_eq!(report.skipped.len(), 3);
+    assert!(report.errors.is_empty());
 
     // 2. Local identity present, legacy identity missing, and legacy config lacks device_id:
     // unproven legacy files must not overwrite or shadow local config, and remain preserved on disk.
@@ -73,9 +75,10 @@ fn guards_cross_device_and_unattributed_legacy_migration() {
     assert_eq!(meta_unattributed.device_name.as_deref(), Some("Osmat-PC"));
     assert_eq!(meta_unattributed.bound_gateway.as_deref(), Some("https://osmat.test"));
     assert!(!meta_unattributed.legacy_migration_available);
-    let (mig_unattr, skip_unattr) = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
-    assert!(mig_unattr.is_empty());
-    assert_eq!(skip_unattr, vec!["device.json".to_string(), "binding.json".to_string()]);
+    let report_unattr = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
+    assert!(report_unattr.migrated.is_empty());
+    assert_eq!(report_unattr.skipped, vec!["device.json".to_string(), "binding.json".to_string()]);
+    assert!(report_unattr.errors.is_empty());
     assert!(legacy_dir.join("device.json").is_file());
     assert!(legacy_dir.join("binding.json").is_file());
     assert_eq!(
@@ -86,9 +89,10 @@ fn guards_cross_device_and_unattributed_legacy_migration() {
     // 3. First-time migration into an empty osmat_dir is unaffected even without legacy identity.json
     let empty_osmat = base.join("empty-osmat");
     fs::create_dir_all(&empty_osmat).unwrap();
-    let (mig_first, skip_first) = migrate_legacy_config_between(&empty_osmat, &legacy_dir);
-    assert_eq!(mig_first, vec!["device.json".to_string(), "binding.json".to_string()]);
-    assert!(skip_first.is_empty());
+    let report_first = migrate_legacy_config_between(&empty_osmat, &legacy_dir);
+    assert_eq!(report_first.migrated, vec!["device.json".to_string(), "binding.json".to_string()]);
+    assert!(report_first.skipped.is_empty());
+    assert!(report_first.errors.is_empty());
 
     let _ = fs::remove_dir_all(&base);
 }
@@ -318,12 +322,13 @@ fn guards_camel_case_device_id_and_runtime_state_token_db_migration() {
     write_newer(&legacy_dir.join("agenthub.db-wal"), b"other-wal");
     write_newer(&legacy_dir.join("agenthub.db-shm"), b"other-shm");
 
-    let (migrated, skipped) = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
-    assert!(migrated.is_empty());
-    assert!(skipped.contains(&"identity.json".to_string()));
-    assert!(skipped.contains(&"device.json".to_string()));
-    assert!(skipped.contains(&"local-web.token".to_string()));
-    assert!(skipped.contains(&"agenthub.db".to_string()));
+    let report = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
+    assert!(report.migrated.is_empty());
+    assert!(report.skipped.contains(&"identity.json".to_string()));
+    assert!(report.skipped.contains(&"device.json".to_string()));
+    assert!(report.skipped.contains(&"local-web.token".to_string()));
+    assert!(report.skipped.contains(&"agenthub.db".to_string()));
+    assert!(report.errors.is_empty());
     assert_eq!(
         fs::read_to_string(osmat_dir.join("local-web.token")).unwrap(),
         "osmat-tok-keep\n"
@@ -334,11 +339,12 @@ fn guards_camel_case_device_id_and_runtime_state_token_db_migration() {
 
     // 2. Unattributed legacy (no identity.json) must also block token and db copy
     fs::remove_file(legacy_dir.join("identity.json")).unwrap();
-    let (mig_unattr, skip_unattr) =
+    let report_unattr =
         migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
-    assert!(mig_unattr.is_empty());
-    assert!(skip_unattr.contains(&"local-web.token".to_string()));
-    assert!(skip_unattr.contains(&"agenthub.db".to_string()));
+    assert!(report_unattr.migrated.is_empty());
+    assert!(report_unattr.skipped.contains(&"local-web.token".to_string()));
+    assert!(report_unattr.skipped.contains(&"agenthub.db".to_string()));
+    assert!(report_unattr.errors.is_empty());
     assert!(!osmat_dir.join("agenthub.db").exists());
 
     // 3. Same-device legacy allows token (stripping BOM) and db (-wal/-shm) copy
@@ -350,13 +356,83 @@ fn guards_camel_case_device_id_and_runtime_state_token_db_migration() {
         &legacy_dir.join("local-web.token"),
         "\u{feff}same-dev-tok\n".as_bytes(),
     );
-    let (mig_same, _) = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
-    assert!(mig_same.contains(&"local-web.token".to_string()));
-    assert!(mig_same.contains(&"agenthub.db".to_string()));
+    let report_same = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
+    assert!(report_same.migrated.contains(&"local-web.token".to_string()));
+    assert!(report_same.migrated.contains(&"agenthub.db".to_string()));
+    assert!(report_same.errors.is_empty());
     let copied_tok = fs::read_to_string(osmat_dir.join("local-web.token")).unwrap();
     assert_eq!(copied_tok, "same-dev-tok\n");
     assert!(!copied_tok.starts_with('\u{feff}'));
     assert!(osmat_dir.join("agenthub.db").is_file());
     assert!(osmat_dir.join("agenthub.db-wal").is_file());
     assert!(osmat_dir.join("agenthub.db-shm").is_file());
+}
+
+#[test]
+fn migration_records_dir_creation_and_write_io_failures_in_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let legacy_dir = temp.path().join(".agenthub");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::write(legacy_dir.join("identity.json"), r#"{"device_id":"dev-err-1"}"#).unwrap();
+    fs::write(legacy_dir.join("device.json"), r#"{"device_name":"Err-PC"}"#).unwrap();
+    fs::write(legacy_dir.join("agenthub.db"), b"sqlite-bytes").unwrap();
+
+    // 1. Target directory blocked by a regular file -> create_dir_all fails into errors
+    let blocked_target = temp.path().join("file-blocker");
+    fs::write(&blocked_target, b"not-a-dir").unwrap();
+    let dir_err_report = migrate_legacy_config_between(&blocked_target, &legacy_dir);
+    assert!(!dir_err_report.errors.is_empty());
+    assert!(dir_err_report.migrated.is_empty());
+    assert!(dir_err_report.skipped.is_empty());
+
+    // 2. Destination file path occupied by a directory -> atomic rename & DB copy fail into errors (not skipped)
+    let osmat_dir = temp.path().join("osmat-blocked-files");
+    fs::create_dir_all(osmat_dir.join("device.json")).unwrap();
+    fs::create_dir_all(osmat_dir.join("agenthub.db")).unwrap();
+    let write_err_report = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
+    assert!(write_err_report.migrated.contains(&"identity.json".to_string()));
+    assert!(!write_err_report.skipped.contains(&"device.json".to_string()));
+    assert!(!write_err_report.skipped.contains(&"agenthub.db".to_string()));
+    assert!(write_err_report.errors.iter().any(|e| e.starts_with("device.json:")));
+    assert!(write_err_report.errors.iter().any(|e| e.starts_with("agenthub.db:")));
+}
+
+#[test]
+fn cli_args_parser_accepts_non_utf8_os_string_workspace_paths() {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[cfg(unix)]
+    let non_utf8_ws: OsString = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xFF, b'w', b's'])
+    };
+    #[cfg(windows)]
+    let non_utf8_ws: OsString = {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[b'C' as u16, b':' as u16, b'\\' as u16, 0xD800, b'w' as u16])
+    };
+
+    let parsed = parse_cli_args([
+        OsString::from("osmat-runner-native"),
+        OsString::from("launch-spec"),
+        non_utf8_ws.clone(),
+    ]);
+    assert_eq!(
+        parsed,
+        CliCommand::LaunchSpec {
+            workspaces: vec![PathBuf::from(&non_utf8_ws)]
+        }
+    );
+
+    let mig = parse_cli_args([
+        OsString::from("osmat-runner-native"),
+        OsString::from("migrate-legacy"),
+        non_utf8_ws.clone(),
+        OsString::from("--include-db"),
+    ]);
+    assert_eq!(mig, CliCommand::MigrateLegacy { include_db: true });
+
+    let bad_cmd = parse_cli_args([OsString::from("osmat-runner-native"), non_utf8_ws]);
+    assert_eq!(bad_cmd, CliCommand::Usage);
 }
