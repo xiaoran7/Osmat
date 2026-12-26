@@ -106,6 +106,7 @@ internal object MagpiePluginConfigSupport {
         val originChanged = prevOrigin != nextOrigin
         val credOriginChanged = prevCfg.credentialOrigin.isNotEmpty() && prevCfg.credentialOrigin != nextOrigin
         val clearStaleCreds = originChanged || credOriginChanged
+        val enablingReusePrimary = nextReuse && !prevCfg.reusePrimaryEndpoint
 
         val effKey = unmaskedSecret(apiKey)
         val effCf = unmaskedSecret(cfClientSecret)
@@ -127,7 +128,8 @@ internal object MagpiePluginConfigSupport {
             if (!cfClientId.isNullOrBlank()) putSecret(keys.cfId, cfClientId.trim())
             if (!clearCfSecret && !effCf.isNullOrBlank()) putSecret(keys.cfSecret, effCf.trim())
         } else {
-            updateSecretField(putSecret, removeSecret, keys.apiKey, effKey, clearApiKey)
+            val clearKeyOnReuse = enablingReusePrimary && effKey.isNullOrBlank()
+            updateSecretField(putSecret, removeSecret, keys.apiKey, effKey, clearApiKey || clearKeyOnReuse)
             cfClientId?.let { putSecret(keys.cfId, it.trim()) }
             updateSecretField(putSecret, removeSecret, keys.cfSecret, effCf, clearCfSecret)
         }

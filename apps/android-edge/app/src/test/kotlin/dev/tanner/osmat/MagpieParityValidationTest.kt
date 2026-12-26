@@ -3,9 +3,11 @@ package dev.tanner.osmat
 import com.sun.net.httpserver.HttpServer
 import dev.tanner.osmat.keepalive.LoopbackControlServer
 import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
+import dev.tanner.osmat.magpie.MagpiePayloadNormalizer
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -559,6 +561,120 @@ class MagpieParityValidationTest {
             }
         } finally {
             server.stop(0)
+        }
+    }
+
+    @Test
+    fun `prefers primary key on reusePrimaryEndpoint, reflects rotation, and clears stale plugin key on toggle`() {
+        val lastAuth = AtomicReference<String>("")
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            server.createContext("/v1/magpie/limit") { ex ->
+                lastAuth.set(ex.requestHeaders.getFirst("Authorization").orEmpty())
+                val b = """{"ok":true}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
+            }
+            server.createContext("/api/hello") { ex ->
+                val b = """{"service":"magpie","version":"1.0"}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
+            }
+            server.createContext("/") { ex ->
+                val b = """{"ok":true}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
+            }
+            server.start()
+            val base = "http://127.0.0.1:${server.address.port}"
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey())
+            store.saveGatewayConfig(apiBaseUrl = base, apiKey = "mp-primary-v1")
+            store.saveMagpiePluginConfig(
+                enabled = true,
+                reusePrimaryEndpoint = false,
+                baseUrl = base,
+                apiKey = "mp-stale-plugin",
+                cfClientId = "cf-id-keep",
+                cfClientSecret = "cf-secret-keep",
+            )
+            val client = MagpieCloudGatewayClient(store)
+            assertEquals("mp-stale-plugin", client.resolveEffectiveConnection().apiKey)
+
+            // Toggling reusePrimaryEndpoint false -> true clears stored plugin apiKey while preserving same-origin CF creds
+            val toggled = store.saveMagpiePluginConfig(reusePrimaryEndpoint = true)
+            assertEquals("", toggled.apiKey)
+            assertEquals("cf-id-keep", toggled.cfClientId)
+            assertEquals("cf-secret-keep", toggled.cfClientSecret)
+            assertEquals("mp-primary-v1", client.resolveEffectiveConnection().apiKey)
+
+            // Clear CF creds so loopback http:// probe is allowed by HTTPS-for-CF policy, then verify live Authorization header
+            store.saveMagpiePluginConfig(cfClientId = "", clearCfSecret = true)
+            assertTrue(client.probe().ok)
+            assertEquals("Bearer mp-primary-v1", lastAuth.get())
+
+            // Rotating primary gateway key takes effect immediately on normal calls
+            store.saveGatewayConfig(apiKey = "mp-primary-v2")
+            assertEquals("mp-primary-v2", client.resolveEffectiveConnection().apiKey)
+            assertTrue(client.probe().ok)
+            assertEquals("Bearer mp-primary-v2", lastAuth.get())
+
+            // Even if a plugin apiKey is stored on the same origin, primary key takes precedence while non-empty
+            store.saveMagpiePluginConfig(reusePrimaryEndpoint = true, apiKey = "mp-plugin-fallback")
+            assertEquals("mp-primary-v2", client.resolveEffectiveConnection().apiKey)
+            assertTrue(client.probe().ok)
+            assertEquals("Bearer mp-primary-v2", lastAuth.get())
+
+            // When primary key is cleared, same-origin plugin key serves as fallback
+            store.saveGatewayConfig(clearApiKey = true)
+            assertEquals("mp-plugin-fallback", client.resolveEffectiveConnection().apiKey)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `aggregates 30d and all usage windows from series when totals are absent while preserving explicit totals`() {
+        val now = Instant.parse("2026-12-25T12:00:00Z")
+        val nowMs = now.toEpochMilli()
+        val d5 = now.minus(5, ChronoUnit.DAYS).truncatedTo(ChronoUnit.DAYS).toString()
+        val d20 = now.minus(20, ChronoUnit.DAYS).truncatedTo(ChronoUnit.DAYS).toString()
+        val d45 = now.minus(45, ChronoUnit.DAYS).truncatedTo(ChronoUnit.DAYS).toString()
+
+        val seriesOnly = Json.parseToJsonElement(
+            """{"series":[
+                {"time":"$d5","calls":2,"input":100,"output":50,"cost":0.10,"errors":1},
+                {"time":"$d20","calls":3,"input":200,"output":100,"cost":0.20,"errors":0},
+                {"time":"$d45","calls":10,"input":1000,"output":500,"cost":1.00,"errors":2}
+            ]}""",
+        ).jsonObject
+
+        val win30d = MagpiePayloadNormalizer.normalizeUsageSummary(seriesOnly, "30d", nowMs)
+        assertEquals(5L, win30d["requests"]?.jsonPrimitive?.longOrNull)
+        assertEquals(300L, win30d["inputTokens"]?.jsonPrimitive?.longOrNull)
+        assertEquals(150L, win30d["outputTokens"]?.jsonPrimitive?.longOrNull)
+        assertEquals(450L, win30d["totalTokens"]?.jsonPrimitive?.longOrNull)
+        assertEquals(0.30, win30d["costUsd"]?.jsonPrimitive?.doubleOrNull ?: -1.0, 1e-6)
+        assertEquals(1L, win30d["errors"]?.jsonPrimitive?.longOrNull)
+
+        val winAll = MagpiePayloadNormalizer.normalizeUsageSummary(seriesOnly, "all", nowMs)
+        assertEquals(15L, winAll["requests"]?.jsonPrimitive?.longOrNull)
+        assertEquals(1300L, winAll["inputTokens"]?.jsonPrimitive?.longOrNull)
+        assertEquals(650L, winAll["outputTokens"]?.jsonPrimitive?.longOrNull)
+        assertEquals(1950L, winAll["totalTokens"]?.jsonPrimitive?.longOrNull)
+        assertEquals(1.30, winAll["costUsd"]?.jsonPrimitive?.doubleOrNull ?: -1.0, 1e-6)
+        assertEquals(3L, winAll["errors"]?.jsonPrimitive?.longOrNull)
+
+        val withExplicitTotals = Json.parseToJsonElement(
+            """{"totals":{"requests":99,"input_tokens":5000,"output_tokens":1000,"cost_usd":9.99,"errors":0},
+                "series":[{"time":"$d5","calls":2,"input":100,"output":50,"cost":0.10}]}""",
+        ).jsonObject
+        for (win in listOf("30d", "all")) {
+            val res = MagpiePayloadNormalizer.normalizeUsageSummary(withExplicitTotals, win, nowMs)
+            assertEquals(99L, res["requests"]?.jsonPrimitive?.longOrNull)
+            assertEquals(5000L, res["inputTokens"]?.jsonPrimitive?.longOrNull)
+            assertEquals(1000L, res["outputTokens"]?.jsonPrimitive?.longOrNull)
+            assertEquals(6000L, res["totalTokens"]?.jsonPrimitive?.longOrNull)
+            assertEquals(9.99, res["costUsd"]?.jsonPrimitive?.doubleOrNull ?: -1.0, 1e-6)
         }
     }
 }
