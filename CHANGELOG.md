@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 SQLite 旧版 JSON 迁移遇到损坏、空白或非数组 `product-sessions.json` 时静默隔离并提交 `legacy_json_migrated = "1"` 空迁移（导致后续启动误删用户修复文件）的问题（`apps/server/src/product-store-io.ts`）：在 `loadPersistedSessions` 开启 `strictSessionFiles: true` 时改用 `readJsonFileStrict` 与 `validateJsonArray` 快速失败并抛出 `CorruptJsonFileError`，重复启动仅保留一份 `0o600` `.corrupt.*.bak` 备份且保留原文件待修复或移除，不写入 `legacy_json_migrated` 也不触发 `cleanupLegacySessionsFile`（非严格调用方保持原有隔离语义），补充回归测试（`apps/server/test/corrupt-json-quarantine.test.ts`）。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
