@@ -29,6 +29,7 @@ self.addEventListener('activate', (event) => {
 });
 
 const OPEN_REMOTE_SESSION_MESSAGE = 'osmat:open-remote-session';
+const PUSH_SUBSCRIPTION_CHANGED_MESSAGE = 'osmat:push-subscription-changed';
 
 function readTrimmedString(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -93,6 +94,7 @@ self.addEventListener('push', (event) => {
     self.registration.showNotification(title, {
       body,
       tag,
+      renotify: true,
       icon: '/icons/osma-icon-192.png',
       badge: '/icons/osma-icon-64.png',
       data: deepLink,
@@ -172,4 +174,127 @@ self.addEventListener('notificationclick', (event) => {
       return undefined;
     }),
   );
+});
+
+function base64UrlToUint8Array(base64Url) {
+  const padded = base64Url.padEnd(Math.ceil(base64Url.length / 4) * 4, '=');
+  const raw = atob(padded.replace(/-/g, '+').replace(/_/g, '/'));
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) {
+    bytes[i] = raw.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function resolveApplicationServerKey(event) {
+  const existingKey =
+    event &&
+    event.oldSubscription &&
+    event.oldSubscription.options &&
+    event.oldSubscription.options.applicationServerKey;
+  if (existingKey) {
+    if (typeof existingKey === 'string') {
+      const trimmed = existingKey.trim();
+      if (trimmed) return base64UrlToUint8Array(trimmed);
+    } else if (typeof existingKey.byteLength === 'number' && existingKey.byteLength > 0) {
+      return existingKey;
+    }
+  }
+  const keyRes = await fetch('/v1/push/key', { credentials: 'same-origin' });
+  if (!keyRes.ok) return null;
+  const data = await keyRes.json();
+  const publicKey = readTrimmedString(data && data.public_key);
+  if (!publicKey) return null;
+  return base64UrlToUint8Array(publicKey);
+}
+
+async function rollbackSubscription(sub) {
+  if (sub && typeof sub.unsubscribe === 'function') {
+    await sub.unsubscribe().catch(() => {});
+  }
+}
+
+async function handlePushSubscriptionChange(event) {
+  const oldEndpoint = readTrimmedString(event && event.oldSubscription && event.oldSubscription.endpoint);
+  let nextSub = event && event.newSubscription ? event.newSubscription : null;
+
+  if (!nextSub) {
+    const pushManager = self.registration && self.registration.pushManager;
+    if (!pushManager || typeof pushManager.subscribe !== 'function') return;
+    try {
+      const applicationServerKey = await resolveApplicationServerKey(event);
+      if (!applicationServerKey) return;
+      nextSub = await pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey,
+      });
+    } catch {
+      return;
+    }
+  }
+  if (!nextSub) return;
+
+  let serialized = {};
+  if (typeof nextSub.toJSON === 'function') {
+    try {
+      serialized = nextSub.toJSON() || {};
+    } catch {
+      serialized = {};
+    }
+  }
+  const endpoint = readTrimmedString(serialized.endpoint || nextSub.endpoint);
+  const keys = serialized.keys && typeof serialized.keys === 'object' ? serialized.keys : {};
+  const p256dh = readTrimmedString(keys.p256dh);
+  const auth = readTrimmedString(keys.auth);
+  if (!endpoint) {
+    await rollbackSubscription(nextSub);
+    return;
+  }
+
+  const synced = await fetch('/v1/push/subscriptions', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      endpoint,
+      keys: { p256dh, auth },
+    }),
+  })
+    .then((res) => Boolean(res && res.ok))
+    .catch(() => false);
+  if (!synced) {
+    await rollbackSubscription(nextSub);
+    return;
+  }
+
+  if (oldEndpoint && oldEndpoint !== endpoint) {
+    await fetch('/v1/push/subscriptions', {
+      method: 'DELETE',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ endpoint: oldEndpoint }),
+    }).catch(() => {});
+  }
+
+  if (self.clients && typeof self.clients.matchAll === 'function') {
+    const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const client of clients) {
+      try {
+        if (new URL(client.url).origin !== self.location.origin) continue;
+      } catch {
+        continue;
+      }
+      if (typeof client.postMessage === 'function') {
+        client.postMessage({
+          type: PUSH_SUBSCRIPTION_CHANGED_MESSAGE,
+          endpoint,
+          oldEndpoint,
+        });
+      }
+    }
+  }
+}
+
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil(handlePushSubscriptionChange(event));
 });
