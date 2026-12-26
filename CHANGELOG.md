@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 发版前复审修复 JSON 写入失败时旧批次覆盖重试数据、相同 ID 模型描述变更遗漏 Bootstrap 缓存失效、Markdown 注释/公式流式状态优先级错误、趋势指标空态判断及双端明确包含缓存字段的用量重复计算。
+
 - 发版前复审修复摘要与 LRU 驱逐导致的本机会话消息统计漏计、旧版平铺会话待办投影丢失、纯空行文件差异计数错误，以及相对路径大小写敏感文件的差异视图错误合并。补充独立合成回归测试。
 
 - 修复 `GET /v1/product/bootstrap` 在等数量模型替换、副工作区 Git 状态变更及纯内存 `POST /v1/memory` 写入时 ETag 未失效导致返回陈旧 `304` 或缓存 `200` 的问题（`apps/server/src/routes-product.ts`、`apps/server/src/product-store.ts`）：将 `forceRefresh` 透传给 `workspaceBrowser.listWorkspaces(forceRefresh)`，在 `dynHash` 中纳入已发现模型 ID 与工作区元数据（`id`、`path`、`label`、`exists`、`isGitRepo`、`gitBranch`、`gitDirtyCount`、`gitAhead`、`gitBehind`、`gitRepoName`、`gitLastCommitHash`、`gitLastCommitSubject`），并使 `ProductStore.persistMemoryFiles` 在未配置 `dataDir` 的纯内存模式下同样递增修订号（保持写盘受 `dataDir` 门控与写盘失败快速抛错），新增回归测试 `apps/server/test/bootstrap-etag.test.ts`。
