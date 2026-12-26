@@ -89,7 +89,7 @@ class MainActivity : FragmentActivity() {
     private var consecutiveRecoveries: Int = 0
     private var shouldClearHistoryOnNextFinish: Boolean = false
     private var requestedNotifPermThisLaunch: Boolean = false
-    private var lastKnownNotifGranted: Boolean = false
+    private var lastKnownNotifPermState: String? = null
     @Volatile private var pendingDeepLinkSessionKey: String? = null
     internal val dictation = OsmatDictation(this) { payload ->
         val view = webView
@@ -106,7 +106,10 @@ class MainActivity : FragmentActivity() {
 
     internal val notifPermLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (OsmatNotificationHelper.onPermissionResult(this, granted)) pushNotifPermissionToWebView()
+            if (OsmatNotificationHelper.onPermissionResult(this, granted)) {
+                lastKnownNotifPermState = OsmatNotificationHelper.getNotificationPermissionState(this)
+                pushNotifPermissionToWebView()
+            }
             if (granted) pushFcmTokenReadyToWebView()
         }
 
@@ -151,7 +154,7 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         configureEdgeToEdgeWindow()
         requestedNotifPermThisLaunch = savedInstanceState?.getBoolean(STATE_NOTIF_PERM_REQUESTED, false) == true
-        lastKnownNotifGranted = OsmatNotificationHelper.isNotificationPermissionGranted(this)
+        lastKnownNotifPermState = OsmatNotificationHelper.getNotificationPermissionState(this)
         pendingDeepLinkSessionKey = savedInstanceState?.getString(STATE_PENDING_DEEP_LINK)
         if (savedInstanceState == null && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
             captureDeepLinkIntent(intent, dispatchNow = false)
@@ -283,34 +286,38 @@ class MainActivity : FragmentActivity() {
             bindKeepAliveService()
         }
         OsmatNotificationHelper.applyStartupKeepAlive(applicationContext, keepAliveService)
-        val grantedNow = OsmatNotificationHelper.isNotificationPermissionGranted(this)
-        if (grantedNow && !lastKnownNotifGranted) OsmatPushManager.syncAfterPermissionGrantedAsync(applicationContext)
+        val permStateNow = OsmatNotificationHelper.getNotificationPermissionState(this)
+        val prevPermState = lastKnownNotifPermState
+        if (OsmatNotificationHelper.shouldSyncPushOnPermissionTransition(prevPermState, permStateNow)) {
+            OsmatPushManager.syncAfterPermissionGrantedAsync(applicationContext)
+        }
         OsmatProactivePermissionCoordinator.onActivityResumed(this, notifPermLauncher, requestedNotifPermThisLaunch) {
             requestedNotifPermThisLaunch = true
         }
-        lastKnownNotifGranted = grantedNow
-        pushNotifPermissionToWebView()
-        val pausedAt = lastPausedAtMs
-        lastPausedAtMs = 0L
-        val wv = webView
-        if (wv != null) {
-            runCatching {
-                wv.onResume()
-                wv.resumeTimers()
-                wv.invalidate()
-                wv.postInvalidateOnAnimation()
-                wv.scrollBy(0, 0)
-                rootContainer?.requestLayout()
-            }
-            if (pausedAt > 0L && initialPageLoaded) {
-                val bgMs = (System.currentTimeMillis() - pausedAt).coerceAtLeast(0L)
-                WebViewRecoveryHelper.probeAfterResume(
-                    webView = wv,
-                    backgroundDurationMs = bgMs,
-                    onHealthy = { consecutiveRecoveries = 0; pushSafeAreaInsetsToWebView() },
-                    onNeedsRecovery = { recoverWebViewSurface(recreate = true) },
-                )
-            }
+        lastKnownNotifPermState = permStateNow
+        if (OsmatNotificationHelper.shouldDispatchPermissionChange(prevPermState, permStateNow)) pushNotifPermissionToWebView()
+        val pausedAt = lastPausedAtMs.also { lastPausedAtMs = 0L }
+        val wv = webView ?: return
+        runCatching {
+            wv.onResume()
+            wv.resumeTimers()
+            wv.invalidate()
+            wv.postInvalidateOnAnimation()
+            wv.scrollBy(0, 0)
+            rootContainer?.requestLayout()
+        }
+        if (pausedAt > 0L && initialPageLoaded) {
+            val currentProbe = { webView === wv && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) }
+            WebViewRecoveryHelper.probeAfterResume(
+                webView = wv,
+                backgroundDurationMs = (System.currentTimeMillis() - pausedAt).coerceAtLeast(0L),
+                onHealthy = {
+                    if (!currentProbe()) return@probeAfterResume
+                    consecutiveRecoveries = 0
+                    pushSafeAreaInsetsToWebView()
+                },
+                onNeedsRecovery = { if (currentProbe()) recoverWebViewSurface(recreate = true) },
+            )
         }
     }
 

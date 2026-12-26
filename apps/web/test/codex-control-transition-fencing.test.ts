@@ -74,6 +74,8 @@ vi.mock('react', async (importOriginal) => {
 
 import {
   applyConfirmedControlWithOutcome,
+  commitConfirmedControl,
+  isAlreadyConvergedControl,
   resolveCodexControlView,
   resolveSessionControlTransition,
   type SessionControlEffectSnapshot,
@@ -517,5 +519,259 @@ describe('Codex control transition convergence, release settling, and receipt fe
     expect(readSessionDraft(siblingDraftKey, draftScope)).toBe('');
     expect(prompts[0]?.hubSessionId).toBe('hub-1');
     expect(setControlPhase.mock.calls.at(-1)?.[0]).toBe('readonly');
+  });
+
+  it('accepts already-converged acquire and release receipts without mutating newer bindingStateAtMs, while rejecting conflicting newer states', async () => {
+    const newerAt = Date.now() + 60_000;
+    const confirmedAt = Date.now();
+    const convergedAcquired: RemoteSessionInfo = {
+      ...baseSession,
+      controlConnected: true,
+      executionState: 'idle',
+      desktopActive: false,
+      currentTurnId: null,
+      bindingStateAtMs: newerAt,
+    };
+    const acquiredList = [convergedAcquired];
+    const acqBinding = {
+      hubSessionId: 'hub-1',
+      hostGeneration: 'g1',
+      providerSessionId: threadId.toUpperCase(),
+      controlConnected: true,
+      executionState: 'idle',
+      currentTurnId: null,
+    };
+    expect(isAlreadyConvergedControl(acquiredList, 'pc', acqBinding)).toBe(true);
+    const acqOutcome = applyConfirmedControlWithOutcome(acquiredList, 'pc', acqBinding, confirmedAt);
+    expect(acqOutcome.accepted).toBe(true);
+    expect(acqOutcome.sessions).toBe(acquiredList);
+    expect(acqOutcome.sessions[0]?.bindingStateAtMs).toBe(newerAt);
+
+    const setSessionsSpy = vi.fn();
+    const sessionsRef = { current: acquiredList };
+    expect(commitConfirmedControl(sessionsRef, setSessionsSpy, 'pc', { ...acqBinding, confirmedAt })).toBe(true);
+    expect(setSessionsSpy).not.toHaveBeenCalled();
+    expect(sessionsRef.current).toBe(acquiredList);
+
+    const convergedReleased: RemoteSessionInfo = {
+      ...baseSession,
+      controlConnected: false,
+      executionState: 'unknown',
+      desktopActive: false,
+      currentTurnId: null,
+      bindingStateAtMs: newerAt,
+    };
+    const releasedList = [convergedReleased];
+    const relBinding = { ...acqBinding, controlConnected: false, executionState: 'unknown' };
+    expect(isAlreadyConvergedControl(releasedList, 'pc', relBinding)).toBe(true);
+    const relOutcome = applyConfirmedControlWithOutcome(releasedList, 'pc', relBinding, confirmedAt);
+    expect(relOutcome.accepted).toBe(true);
+    expect(relOutcome.sessions).toBe(releasedList);
+    expect(relOutcome.sessions[0]?.bindingStateAtMs).toBe(newerAt);
+
+    // Conflicting newer states and intermediate states must NOT be treated as converged.
+    for (const conflict of [
+      { ...convergedAcquired, controlConnected: false },
+      { ...convergedAcquired, currentTurnId: 'turn-2' },
+      { ...convergedAcquired, executionState: 'running' },
+      { ...convergedAcquired, desktopActive: true },
+      { ...convergedAcquired, hostGeneration: 'g2' },
+    ]) {
+      expect(applyConfirmedControlWithOutcome([conflict], 'pc', acqBinding, confirmedAt).accepted).toBe(false);
+    }
+    for (const conflict of [
+      { ...convergedReleased, controlConnected: true },
+      { ...convergedReleased, desktopActive: true },
+      { ...convergedReleased, executionState: 'running' },
+      { ...convergedReleased, currentTurnId: 'turn-2' },
+    ]) {
+      expect(applyConfirmedControlWithOutcome([conflict], 'pc', relBinding, confirmedAt).accepted).toBe(false);
+    }
+    expect(isAlreadyConvergedControl([{ ...convergedReleased, executionState: 'releasing_control' }], 'pc', relBinding)).toBe(false);
+    expect(isAlreadyConvergedControl([{ ...convergedReleased, executionState: 'connecting' }], 'pc', relBinding)).toBe(false);
+
+    // End-to-end: SSE-before-receipt sibling takeover migrates drafts/prompts and returns ownerId.
+    const storage = makeLocalStorageStub();
+    vi.stubGlobal('localStorage', storage);
+    vi.stubGlobal('window', { localStorage: storage, location: { origin: 'http://127.0.0.1', pathname: '/' } });
+    const fromDraftKey = 'ah:pc::hub-1';
+    const toDraftKey = 'ah:pc::hub-sibling';
+    const convergedSibling: RemoteSessionInfo = {
+      ...baseSession,
+      hubSessionId: 'hub-sibling',
+      controlConnected: true,
+      executionState: 'idle',
+      desktopActive: false,
+      bindingStateAtMs: newerAt,
+    };
+    vi.stubGlobal('fetch', async (url: string, options?: RequestInit) => {
+      if (url.endsWith('/sessions')) {
+        return Response.json({
+          runners: [{
+            runner_id: 'pc', online: true,
+            hello: { host_generation: 'g1', discovery: { candidates: [{ provider_session_id: threadId, provider: 'codex', desktop_active: false, execution_state: 'idle' }] } },
+          }],
+          sessions: [
+            { runner_id: 'pc', provider: 'codex', online: true, binding: { hub_session_id: 'hub-1', provider_session_id: threadId, workspace_path: '/repo/osmat', host_generation: 'g1', execution_state: 'idle', control_connected: false, current_turn_id: null } },
+            { runner_id: 'pc', provider: 'codex', online: true, binding: { hub_session_id: 'hub-sibling', provider_session_id: threadId, workspace_path: '/repo/osmat', host_generation: 'g1', execution_state: 'idle', control_connected: true, current_turn_id: null } },
+          ],
+        });
+      }
+      const { client_cmd_id } = JSON.parse(String(options?.body ?? '{}'));
+      return Response.json({
+        receipt: {
+          client_cmd_id, status: 'accepted',
+          result: { binding: { hub_session_id: 'hub-1', provider_session_id: threadId, workspace_path: '/repo/osmat', host_generation: 'g1', execution_state: 'unknown', control_connected: false, current_turn_id: null } },
+        },
+      });
+    });
+
+    const h = createHookHarness();
+    const acqSessionsRef = { current: [baseSession, convergedSibling] };
+    const acqSetSessions = vi.fn();
+    let prompts: OptimisticRemotePrompt[] = [{
+      id: 'p1', runnerId: 'pc', hubSessionId: 'hub-1', text: 'retry me', createdAt: 1, status: 'failed', errorCode: 'native_writer_busy',
+    }];
+    const setOptimisticPrompts = vi.fn((u: OptimisticRemotePrompt[] | ((p: OptimisticRemotePrompt[]) => OptimisticRemotePrompt[])) => {
+      prompts = typeof u === 'function' ? u(prompts) : u;
+    });
+    const migrateAttachments = vi.fn();
+    const actions = renderHook(h, () => useAgentHubActions({
+      runners: [runner], sessionsRef: acqSessionsRef, navigationEpochRef: { current: 1 },
+      activeSession: baseSession, activeRunner: runner, canonicalItems: [], optimisticPrompts: prompts,
+      setOptimisticPrompts, setSessions: acqSetSessions, setActiveTarget: vi.fn(), setControlPhase: vi.fn(),
+      setGlobalApprovals: vi.fn(), setGlobalQuestions: vi.fn(), refreshSnapshot: vi.fn(async () => {}),
+      refreshActiveHistory: vi.fn(async () => {}), idempotencyRef: { current: createIdempotencyGuard() },
+      timersRef: { current: createTimerBag() }, onToastRef: { current: vi.fn() }, migrateAttachments,
+    }));
+
+    const ownerId = await actions.changeSessionControl('acquire', new AbortController().signal, vi.fn(), () => writeSessionDraft(fromDraftKey, 'carry me'));
+    expect(ownerId).toBe('hub-sibling');
+    expect(acqSetSessions).not.toHaveBeenCalled();
+    expect(acqSessionsRef.current[1]?.bindingStateAtMs).toBe(newerAt);
+    expect(readSessionDraft(toDraftKey)).toBe('carry me');
+    expect(readSessionDraft(fromDraftKey)).toBe('');
+    expect(prompts[0]?.hubSessionId).toBe('hub-sibling');
+    expect(migrateAttachments).toHaveBeenCalledWith({ runnerId: 'pc', hubSessionId: 'hub-1' }, { runnerId: 'pc', hubSessionId: 'hub-sibling' });
+
+    // End-to-end: SSE-before-receipt same-session release returns hubSessionId without mutating sessions.
+    const relH = createHookHarness();
+    const relSessionsRef = { current: [convergedReleased] };
+    const relSetSessions = vi.fn();
+    const relActions = renderHook(relH, () => useAgentHubActions({
+      runners: [runner], sessionsRef: relSessionsRef, navigationEpochRef: { current: 1 },
+      activeSession: { ...baseSession, controlConnected: true, executionState: 'idle' }, activeRunner: runner,
+      canonicalItems: [], optimisticPrompts: [], setOptimisticPrompts: vi.fn(), setSessions: relSetSessions,
+      setActiveTarget: vi.fn(), setControlPhase: vi.fn(), setGlobalApprovals: vi.fn(), setGlobalQuestions: vi.fn(),
+      refreshSnapshot: vi.fn(async () => {}), refreshActiveHistory: vi.fn(async () => {}),
+      idempotencyRef: { current: createIdempotencyGuard() }, timersRef: { current: createTimerBag() },
+      onToastRef: { current: vi.fn() },
+    }));
+    const releasedId = await relActions.changeSessionControl('release', new AbortController().signal, vi.fn());
+    expect(releasedId).toBe('hub-1');
+    expect(relSetSessions).not.toHaveBeenCalled();
+    expect(relSessionsRef.current[0]?.bindingStateAtMs).toBe(newerAt);
+  });
+
+  it('requires isIdleState for canRelease across non-Codex agents (claude, gemini, opencode)', () => {
+    const viewFor = (agent: string, executionState: string) => resolveCodexControlView({
+      session: { ...baseSession, agent, controlConnected: true, executionState },
+      runner,
+      sessions: [],
+      controlPhase: 'controlled',
+      browserOnline: true,
+      fromCache: false,
+      isEn: true,
+      waiting: false,
+      isRemoteRunning: false,
+      releasing: false,
+      hasQueued: false,
+      hasPendingOptimisticPrompt: false,
+      cmdBusy: false,
+      controlPending: false,
+      controlNotice: '',
+      controlReleased: false,
+    });
+
+    for (const agent of ['claude', 'gemini', 'opencode']) {
+      expect(viewFor(agent, 'unknown').canRelease).toBe(false);
+      expect(viewFor(agent, 'connecting').canRelease).toBe(false);
+      expect(viewFor(agent, 'idle').canRelease).toBe(true);
+      expect(viewFor(agent, 'completed').canRelease).toBe(true);
+      expect(viewFor(agent, 'error').canRelease).toBe(true);
+    }
+  });
+
+  it('guards launchingKey cleanup in launchWorkspaceSession against clobbering another workstation resumeCandidate', async () => {
+    const runnerA: RemoteRunnerInfo = { ...runner, id: 'pc-a', hostGeneration: 'ga', candidates: [] };
+    const runnerB: RemoteRunnerInfo = { ...runner, id: 'pc-b', hostGeneration: 'gb', candidates: [] };
+    const candB = {
+      provider: 'claude',
+      providerSessionId: 'cand-b-123',
+      title: 'Claude Resume',
+      workspacePath: '/repo/osmat',
+      executionState: 'idle',
+      desktopActive: false,
+      resumable: true,
+    };
+
+    let resolveA!: (res: Response) => void;
+    let resolveB!: (res: Response) => void;
+    vi.stubGlobal('fetch', vi.fn((url: string, options?: RequestInit) => {
+      const body = JSON.parse(String(options?.body ?? '{}'));
+      if (url.includes('/pc-a/')) {
+        return new Promise<Response>((resolve) => {
+          resolveA = (r) => resolve(r);
+          void body;
+        });
+      }
+      return new Promise<Response>((resolve) => {
+        resolveB = (r) => resolve(r);
+      });
+    }));
+
+    const h = createHookHarness();
+    const sessionsRef = { current: [] as RemoteSessionInfo[] };
+    const renderActions = () => renderHook(h, () => useAgentHubActions({
+      runners: [runnerA, runnerB],
+      sessionsRef,
+      navigationEpochRef: { current: 1 },
+      activeSession: null,
+      activeRunner: null,
+      canonicalItems: [],
+      optimisticPrompts: [],
+      setOptimisticPrompts: vi.fn(),
+      setSessions: vi.fn(),
+      setActiveTarget: vi.fn(),
+      setControlPhase: vi.fn(),
+      setGlobalApprovals: vi.fn(),
+      setGlobalQuestions: vi.fn(),
+      refreshSnapshot: vi.fn(async () => {}),
+      refreshActiveHistory: vi.fn(async () => {}),
+      idempotencyRef: { current: createIdempotencyGuard() },
+      timersRef: { current: createTimerBag() },
+      onToastRef: { current: vi.fn() },
+    }));
+
+    let api = renderActions();
+    const launchPromise = api.launchWorkspaceSession(runnerA, '/repo/osmat', 'Osmat', { agentType: 'codex' });
+    api = renderActions();
+    expect(api.launchingKey).toBe('pc-a');
+
+    const resumePromise = api.resumeCandidate(runnerB, candB);
+    api = renderActions();
+    expect(api.launchingKey).toBe('cand-b-123');
+
+    // Workstation A finishes while Workstation B is still resuming: launchingKey must stay on Workstation B.
+    resolveA(Response.json({ receipt: { status: 'accepted', result: {} } }));
+    await launchPromise;
+    api = renderActions();
+    expect(api.launchingKey).toBe('cand-b-123');
+
+    // Workstation B finishes: launchingKey clears cleanly.
+    resolveB(Response.json({ receipt: { status: 'rejected', code: 'session_not_found' } }));
+    await resumePromise;
+    api = renderActions();
+    expect(api.launchingKey).toBeNull();
   });
 });

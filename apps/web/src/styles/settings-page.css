@@ -254,7 +254,7 @@
   max-width: 100% !important;
 }
 
-@media (max-width: 700px) {
+@media (max-width: 700px), (pointer: coarse) and (max-height: 700px) {
   .settings-md-detail { padding: 14px calc(14px + var(--safe-right)) calc(32px + var(--safe-bottom)) calc(14px + var(--safe-left)); }
   .settings-two-col { grid-template-columns: 1fr; }
 }

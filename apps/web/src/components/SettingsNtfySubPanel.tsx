@@ -57,7 +57,7 @@ export function SettingsNtfySubPanel({
           onChange={onToggleEnabled}
         />
         <SettingsDivider />
-        <form onSubmit={onSave} className="settings-inline-pad settings-inline-form">
+        <form noValidate onSubmit={onSave} className="settings-inline-pad settings-inline-form">
           <div className="settings-two-col">
             <div className="settings-form-field">
               <label htmlFor={`${baseId}-ntfy-srv`}>{isEn ? 'Server URL' : '推送服务地址'}</label>

@@ -11,11 +11,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FormEvent, ReactElement, ReactNode } from 'react';
 
 const hookSlots: unknown[] = [];
+const effectCleanups = new Map<number, () => void>();
 let hookCursor = 0;
 
 function resetHooks(): void {
+  for (const cleanup of effectCleanups.values()) cleanup();
+  effectCleanups.clear();
   hookSlots.length = 0;
   hookCursor = 0;
+}
+
+function depsChanged(prev: unknown[] | undefined, next: unknown[] | undefined): boolean {
+  if (!prev || !next || prev.length !== next.length) return true;
+  return prev.some((v, i) => !Object.is(v, next[i]));
 }
 
 vi.mock('react', async () => {
@@ -41,16 +49,28 @@ vi.mock('react', async () => {
       }
       return hookSlots[idx] as { current: T };
     },
-    useEffect: () => {},
+    useEffect: (effect: () => void | (() => void), deps?: unknown[]) => {
+      const idx = hookCursor++;
+      const prev = hookSlots[idx] as { deps?: unknown[] } | undefined;
+      if (!prev || depsChanged(prev.deps, deps)) {
+        effectCleanups.get(idx)?.();
+        effectCleanups.delete(idx);
+        hookSlots[idx] = { deps };
+        const cleanup = effect();
+        if (typeof cleanup === 'function') effectCleanups.set(idx, cleanup);
+      }
+    },
     useCallback: <T extends (...args: never[]) => unknown>(fn: T) => fn,
     useContext: <T,>(ctx: { _currentValue?: T }) => ctx._currentValue as T,
   };
 });
 
 import {
+  prepareTestPushNotification,
   resolveNotificationChannelStatus,
   resolveNtfySaveToast,
   resolveTestAlertFallbackToast,
+  resolveTestPushToast,
   validateNtfyServerUrl,
 } from '../src/state/notificationValidation';
 import { dispatchOsmatNotification } from '../src/state/notificationsBridge';
@@ -58,11 +78,27 @@ import { SettingsNotificationsPanel } from '../src/components/SettingsNotificati
 import { SettingsNtfySubPanel } from '../src/components/SettingsNtfySubPanel';
 import { SettingsFcmPushPanel } from '../src/components/SettingsFcmPushPanel';
 import { SettingsNavRow, SettingsSwitchRow } from '../src/components/Primitives';
+import { consumeTopOverlayBack, hasActiveOverlayBack } from '../src/utils/overlayBackStack';
 import { DEFAULT_UI_PREFS, type OsmatUiPreferences } from '../src/state/uiPreferences';
 import type { OsmatProductStore } from '../src/types/product';
 
 const origFetch = globalThis.fetch;
 const origWindow = globalThis.window;
+const origDocument = globalThis.document;
+
+function stubWindowAndDocument(extraWindow: Record<string, unknown> = {}): void {
+  (globalThis as unknown as { window?: unknown }).window = {
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    ...extraWindow,
+  };
+  (globalThis as unknown as { document?: unknown }).document = {
+    hidden: false,
+    hasFocus: () => true,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+}
 
 function findElements(
   node: ReactNode,
@@ -106,8 +142,10 @@ describe('ntfy URL validation, test alert gating, badge gating, and server-hub F
 
   afterEach(() => {
     resetHooks();
+    while (hasActiveOverlayBack()) consumeTopOverlayBack();
     globalThis.fetch = origFetch;
     (globalThis as unknown as { window?: unknown }).window = origWindow;
+    (globalThis as unknown as { document?: unknown }).document = origDocument;
     vi.restoreAllMocks();
   });
 
@@ -122,7 +160,7 @@ describe('ntfy URL validation, test alert gating, badge gating, and server-hub F
 
     const fetchSpy = vi.fn();
     globalThis.fetch = fetchSpy as unknown as typeof fetch;
-    (globalThis as unknown as { window?: unknown }).window = {};
+    stubWindowAndDocument();
 
     const res = await dispatchOsmatNotification(
       'Test',
@@ -159,14 +197,36 @@ describe('ntfy URL validation, test alert gating, badge gating, and server-hub F
     expect(resolveTestAlertFallbackToast({ inTauriDesktop: true, showMobileOnly: false, isEn: true })).not.toContain('browser');
     expect(resolveTestAlertFallbackToast({ inTauriDesktop: false, showMobileOnly: true, isEn: true })).toContain('Android');
     expect(resolveTestAlertFallbackToast({ inTauriDesktop: false, showMobileOnly: false, isEn: true })).toContain('browser');
+
+    const preparedMain = prepareTestPushNotification({
+      mode: 'main',
+      savedNotif: { ntfyEnabled: false, ntfyServer: 'http://127.0.0.1:9100', ntfyTopic: 'saved', ntfyToken: 'tk_s' },
+      drafts: { ntfyServer: 'http://127.0.0.1:9999', ntfyTopic: 'draft', ntfyToken: 'tk_d' },
+      isEn: true,
+    });
+    expect(preparedMain.ok).toBe(true);
+    if (preparedMain.ok) {
+      expect(preparedMain.nextNotif.ntfyEnabled).toBe(false);
+      expect(preparedMain.nextNotif.ntfyServer).toBe('http://127.0.0.1:9100');
+    }
+
+    expect(
+      resolveTestPushToast({
+        mode: 'ntfy',
+        res: { localShown: true, ntfySent: false, ntfyError: 'HTTP 502' },
+        inTauriDesktop: true,
+        showMobileOnly: false,
+        isEn: true,
+      }),
+    ).toBe('ntfy failed: HTTP 502');
   });
 
-  it('honors ntfyEnabled: false in handleSendTestPush, rejects invalid URL in handleSaveNtfy, and blocks empty-topic enable', async () => {
+  it('honors ntfyEnabled: false in main Test Alert, rejects invalid URL in handleSaveNtfy, and blocks empty-topic enable', async () => {
     const fetchSpy = vi.fn();
     globalThis.fetch = fetchSpy as unknown as typeof fetch;
-    (globalThis as unknown as { window?: unknown }).window = {
+    stubWindowAndDocument({
       __TAURI_INTERNALS__: { invoke: vi.fn(async () => false) },
-    };
+    });
 
     let prefs: OsmatUiPreferences = {
       ...DEFAULT_UI_PREFS,
@@ -189,20 +249,20 @@ describe('ntfy URL validation, test alert gating, badge gating, and server-hub F
       return SettingsNotificationsPanel({ store, prefs, updateUiPrefs, settingsOpen: true, isMobile: false });
     };
 
-    // Navigate into ntfy sub-view
+    // 1. Main-panel Test Alert with ntfyEnabled=false must send ZERO ntfy fetch calls and show desktop-appropriate fallback
     let tree = render();
-    const ntfyNav = findElements(tree, (el) => el.type === SettingsNavRow).at(-1)!;
-    (ntfyNav.props.onClick as () => void)();
-
-    tree = render();
-    const subPanel = findElements(tree, (el) => el.type === SettingsNtfySubPanel)[0]!;
-
-    // 1. Test Alert with ntfyEnabled=false must send ZERO ntfy fetch calls and show desktop-appropriate fallback
-    (subPanel.props.onSendTest as () => void)();
+    const mainTestBtn = findElements(tree, (el) => el.type === 'button')[0]!;
+    (mainTestBtn.props.onClick as () => void)();
     await new Promise((r) => setTimeout(r, 0));
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(toasts.at(-1)).toBeTruthy();
     expect(toasts.at(-1)).not.toContain('浏览器');
+
+    // Navigate into ntfy sub-view
+    const ntfyNav = findElements(tree, (el) => el.type === SettingsNavRow).at(-1)!;
+    (ntfyNav.props.onClick as () => void)();
+    tree = render();
+    const subPanel = findElements(tree, (el) => el.type === SettingsNtfySubPanel)[0]!;
 
     // 2. Saving while ntfyEnabled stays false must NOT claim "已保存并开启"
     (subPanel.props.onSave as (e: FormEvent<HTMLFormElement>) => void)({ preventDefault: () => {} } as FormEvent<HTMLFormElement>);
@@ -227,10 +287,189 @@ describe('ntfy URL validation, test alert gating, badge gating, and server-hub F
     expect(toasts.at(-1)).toContain('Topic');
   });
 
-  it('gates FCM and ntfy badges when master alerts are off and syncs notificationsEnabled & fcmEnabled in server-hub mode', async () => {
-    (globalThis as unknown as { window?: unknown }).window = {
+  it('validates and dispatches sub-panel ntfy Send Test honestly even when saved ntfyEnabled is false', async () => {
+    const fetchSpy = vi.fn(async () => ({ ok: true, status: 200 }));
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+    stubWindowAndDocument({
       __TAURI_INTERNALS__: { invoke: vi.fn(async () => true) },
+    });
+
+    let prefs: OsmatUiPreferences = {
+      ...DEFAULT_UI_PREFS,
+      notifications: {
+        ...DEFAULT_UI_PREFS.notifications,
+        enabled: true,
+        fcmEnabled: false,
+        ntfyEnabled: false,
+        ntfyServer: 'http://127.0.0.1:9100',
+        ntfyTopic: '',
+        ntfyToken: '',
+      },
     };
+    const { store, toasts } = makeFakeStore();
+    const updateUiPrefs = (fn: (prev: OsmatUiPreferences) => OsmatUiPreferences) => {
+      prefs = fn(prefs);
+    };
+
+    const render = () => {
+      hookCursor = 0;
+      return SettingsNotificationsPanel({ store, prefs, updateUiPrefs, settingsOpen: true, isMobile: false });
+    };
+
+    let tree = render();
+    const ntfyNav = findElements(tree, (el) => el.type === SettingsNavRow).at(-1)!;
+    (ntfyNav.props.onClick as () => void)();
+    tree = render();
+    let subPanel = findElements(tree, (el) => el.type === SettingsNtfySubPanel)[0]!;
+
+    // 1. Empty topic on sub-panel Send Test -> validation toast, zero fetch calls
+    (subPanel.props.onChangeTopic as (v: string) => void)('   ');
+    tree = render();
+    subPanel = findElements(tree, (el) => el.type === SettingsNtfySubPanel)[0]!;
+    (subPanel.props.onSendTest as () => void)();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(toasts.at(-1)).toContain('Topic');
+
+    // 2. Disabled/unsaved sub-panel Send Test with invalid URL (ftp://...) -> URL error toast, zero fetch calls
+    (subPanel.props.onChangeTopic as (v: string) => void)('draft-alerts');
+    (subPanel.props.onChangeServer as (v: string) => void)('ftp://invalid.local');
+    tree = render();
+    subPanel = findElements(tree, (el) => el.type === SettingsNtfySubPanel)[0]!;
+    (subPanel.props.onSendTest as () => void)();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(toasts.at(-1)).toContain('http://');
+
+    // 3. Disabled/unsaved sub-panel Send Test with valid local stubbed URL -> dispatches with ntfyEnabled: true
+    (subPanel.props.onChangeServer as (v: string) => void)('http://127.0.0.1:9456/');
+    (subPanel.props.onChangeToken as (v: string) => void)('tk_draft_test');
+    tree = render();
+    subPanel = findElements(tree, (el) => el.type === SettingsNtfySubPanel)[0]!;
+    (subPanel.props.onSendTest as () => void)();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [targetUrl, init] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+    expect(targetUrl).toBe('http://127.0.0.1:9456');
+    expect((init.headers as Record<string, string>).Authorization).toBe('Bearer tk_draft_test');
+    expect(JSON.parse(String(init.body)).topic).toBe('draft-alerts');
+    expect(toasts.at(-1)).toContain('ntfy 远程推送已送达');
+
+    // 4. Failed stubbed ntfy push reports ntfy failure explicitly even when local alert succeeds
+    fetchSpy.mockResolvedValueOnce({ ok: false, status: 503 });
+    (subPanel.props.onSendTest as () => void)();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(toasts.at(-1)).toContain('HTTP 503');
+    expect(toasts.at(-1)).not.toBe('已发送测试提醒');
+  });
+
+  it('resets dirty ntfy drafts on Back and Escape/overlay-back so main Test Alert never leaks saved Bearer tokens', async () => {
+    const fetchSpy = vi.fn(async () => ({ ok: true, status: 200 }));
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+    stubWindowAndDocument({
+      __TAURI_INTERNALS__: { invoke: vi.fn(async () => true) },
+    });
+
+    let prefs: OsmatUiPreferences = {
+      ...DEFAULT_UI_PREFS,
+      notifications: {
+        ...DEFAULT_UI_PREFS.notifications,
+        enabled: true,
+        fcmEnabled: false,
+        ntfyEnabled: true,
+        ntfyServer: 'http://127.0.0.1:9100',
+        ntfyTopic: 'saved-topic',
+        ntfyToken: 'tk_saved_secret',
+      },
+    };
+    const { store } = makeFakeStore();
+    const updateUiPrefs = (fn: (prev: OsmatUiPreferences) => OsmatUiPreferences) => {
+      prefs = fn(prefs);
+    };
+
+    const render = () => {
+      hookCursor = 0;
+      return SettingsNotificationsPanel({ store, prefs, updateUiPrefs, settingsOpen: true, isMobile: false });
+    };
+
+    // Case A: Click Back after typing an abandoned untrusted server draft
+    let tree = render();
+    (findElements(tree, (el) => el.type === SettingsNavRow).at(-1)!.props.onClick as () => void)();
+    tree = render();
+    let subPanel = findElements(tree, (el) => el.type === SettingsNtfySubPanel)[0]!;
+    (subPanel.props.onChangeServer as (v: string) => void)('http://127.0.0.1:9999');
+    (subPanel.props.onChangeTopic as (v: string) => void)('abandoned-topic');
+    tree = render();
+    subPanel = findElements(tree, (el) => el.type === SettingsNtfySubPanel)[0]!;
+    (subPanel.props.onBack as () => void)();
+
+    // Main-panel Test Alert must hit ONLY the saved host with the saved token
+    tree = render();
+    const mainTestBtn = findElements(tree, (el) => el.type === 'button')[0]!;
+    (mainTestBtn.props.onClick as () => void)();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [urlAfterBack, initAfterBack] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit];
+    expect(urlAfterBack).toBe('http://127.0.0.1:9100');
+    expect((initAfterBack.headers as Record<string, string>).Authorization).toBe('Bearer tk_saved_secret');
+    expect(JSON.parse(String(initAfterBack.body)).topic).toBe('saved-topic');
+
+    // Re-entering ntfy sub-panel confirms drafts were restored from saved prefs
+    (findElements(tree, (el) => el.type === SettingsNavRow).at(-1)!.props.onClick as () => void)();
+    tree = render();
+    subPanel = findElements(tree, (el) => el.type === SettingsNtfySubPanel)[0]!;
+    expect(subPanel.props.ntfyServerDraft).toBe('http://127.0.0.1:9100');
+    expect(subPanel.props.ntfyTopicDraft).toBe('saved-topic');
+
+    // Case B: Escape / hardware back via registerOverlayBackHandler also resets dirty drafts
+    (subPanel.props.onChangeServer as (v: string) => void)('http://127.0.0.1:9888');
+    (subPanel.props.onChangeToken as (v: string) => void)('tk_other');
+    tree = render();
+    expect(consumeTopOverlayBack()).toBe(true);
+
+    tree = render();
+    const mainTestBtnAfterEsc = findElements(tree, (el) => el.type === 'button')[0]!;
+    (mainTestBtnAfterEsc.props.onClick as () => void)();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    const [urlAfterEsc, initAfterEsc] = fetchSpy.mock.calls[1] as unknown as [string, RequestInit];
+    expect(urlAfterEsc).toBe('http://127.0.0.1:9100');
+    expect((initAfterEsc.headers as Record<string, string>).Authorization).toBe('Bearer tk_saved_secret');
+
+    // Re-entering ntfy sub-panel confirms Escape restored saved drafts
+    (findElements(tree, (el) => el.type === SettingsNavRow).at(-1)!.props.onClick as () => void)();
+    tree = render();
+    subPanel = findElements(tree, (el) => el.type === SettingsNtfySubPanel)[0]!;
+    expect(subPanel.props.ntfyServerDraft).toBe('http://127.0.0.1:9100');
+    expect(subPanel.props.ntfyTokenDraft).toBe('tk_saved_secret');
+  });
+
+  it('renders SettingsNtfySubPanel form with noValidate so handleSaveNtfy controls validation feedback', () => {
+    const tree = SettingsNtfySubPanel({
+      baseId: 'ntfy-test',
+      ntfyEnabled: false,
+      ntfyServerDraft: 'ftp://bad.example',
+      ntfyTopicDraft: 'demo-topic',
+      ntfyTokenDraft: '',
+      busy: false,
+      onBack: () => {},
+      onToggleEnabled: () => {},
+      onChangeServer: () => {},
+      onChangeTopic: () => {},
+      onChangeToken: () => {},
+      onSave: () => {},
+      onSendTest: () => {},
+    });
+    const forms = findElements(tree, (el) => el.type === 'form');
+    expect(forms).toHaveLength(1);
+    expect(forms[0]!.props.noValidate).toBe(true);
+  });
+
+  it('gates FCM and ntfy badges when master alerts are off and syncs notificationsEnabled & fcmEnabled in server-hub mode', async () => {
+    stubWindowAndDocument({
+      __TAURI_INTERNALS__: { invoke: vi.fn(async () => true) },
+    });
 
     let prefs: OsmatUiPreferences = {
       ...DEFAULT_UI_PREFS,

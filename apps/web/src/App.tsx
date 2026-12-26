@@ -159,7 +159,7 @@ export function App() {
     resetAppearance,
     customMediaObjectUrl,
     setCustomMediaObjectUrl,
-  } = useUiPreferences(themeMode);
+  } = useUiPreferences(themeMode, setThemeMode);
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
 

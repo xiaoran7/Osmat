@@ -190,7 +190,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   appendEntry({
     kind: 'system_delta',
     title: `System Delta (${decision.resolvedMode})`,
-    systemDelta: buildPiSystemDelta(baseSections, nextSections, [], currentToolNames()),
+    systemDelta: { ...buildPiSystemDelta(baseSections, nextSections, [], currentToolNames()), toolsAdded: currentToolNames() },
     content: `Activated ${decision.resolvedMode} with ${activeTools.length} tools (prefix=${activePrompt.stablePrefixHash}).`,
   });
 
