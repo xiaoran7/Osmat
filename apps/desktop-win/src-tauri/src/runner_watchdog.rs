@@ -110,7 +110,7 @@ pub(super) fn spawn_runner_watchdog_once() {
                 &legacy_agenthub_home_dir(),
             );
             let conflict_now = live_now.port_occupied_by_other;
-            if !conflict_now && live_now.http_unauthorized {
+            if !conflict_now && (live_now.http_unauthorized || live_now.http_host_not_running) {
                 wd.record_idle();
                 continue;
             }
@@ -149,7 +149,9 @@ pub(super) fn spawn_runner_watchdog_once() {
                 &osmat_runner_home_dir(),
                 &legacy_agenthub_home_dir(),
             );
-            if !live_after.port_occupied_by_other && live_after.http_unauthorized {
+            if !live_after.port_occupied_by_other
+                && (live_after.http_unauthorized || live_after.http_host_not_running)
+            {
                 wd.record_idle();
                 continue;
             }

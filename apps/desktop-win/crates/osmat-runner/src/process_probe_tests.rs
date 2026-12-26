@@ -98,6 +98,18 @@ fn classifies_daemon_starting_as_not_reachable_and_not_occupied() {
 }
 
 #[test]
+fn expired_host_is_neither_ready_starting_nor_a_port_conflict() {
+    let probe = serve_bytes_once(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"type\":\"error\",\"result\":{\"code\":\"host_not_running\",\"remote_transport\":\"relay\"}}",
+        0,
+    );
+    assert!(!probe.reachable);
+    assert!(!probe.starting);
+    assert!(probe.host_not_running);
+    assert!(!probe.port_occupied_by_other);
+}
+
+#[test]
 fn keeps_other_errors_and_generic_json_occupied_and_genuine_status_reachable() {
     let other_err = serve_bytes_once(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 45\r\n\r\n{\"type\":\"error\",\"result\":{\"code\":\"other_err\"}}",

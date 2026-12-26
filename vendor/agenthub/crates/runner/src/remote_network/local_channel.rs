@@ -1,7 +1,7 @@
 use super::*;
 
 const LOCAL_HOST_SEND_TIMEOUT: Duration = Duration::from_secs(2);
-const LOCAL_HOST_QUERY_TIMEOUT: Duration = Duration::from_secs(25);
+pub(super) const LOCAL_HOST_QUERY_TIMEOUT: Duration = Duration::from_secs(25);
 
 fn send_local_command(
     sender: &SyncSender<LocalHostCommand>,
@@ -64,9 +64,6 @@ pub enum LocalHostCommand {
         server_url: Option<String>,
         identity: DeviceIdentity,
         respond_to: SyncSender<Result<bool, String>>,
-    },
-    QueryStatus {
-        respond_to: SyncSender<(String, Vec<PathBuf>, bool, bool)>,
     },
 }
 
@@ -222,16 +219,6 @@ impl LocalHostClient {
         )?;
         rx.recv_timeout(LOCAL_HOST_QUERY_TIMEOUT)
             .map_err(|_| "set_remote_timeout".to_string())?
-    }
-
-    pub fn status(&self) -> Result<(String, Vec<PathBuf>, bool, bool), String> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        send_local_command(
-            &self.sender,
-            LocalHostCommand::QueryStatus { respond_to: tx },
-        )?;
-        rx.recv_timeout(LOCAL_HOST_QUERY_TIMEOUT)
-            .map_err(|_| "query_timeout".to_string())
     }
 
     pub fn subscribe(&self, capacity: usize) -> (LocalEventSubscription, Receiver<HostEvent>) {
