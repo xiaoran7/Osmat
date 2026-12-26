@@ -63,7 +63,6 @@ import {
   supportsCrossSessionSearch,
   type SessionSearchHit,
 } from '../state/sessionSearchClient';
-import { SIDEBAR_WINDOW_THRESHOLD } from '../hooks/useSidebarWindowing';
 import { SidebarAttentionStrip } from './SidebarAttentionStrip';
 import { SidebarSearchHits } from './SidebarSearchHits';
 import { SidebarSessionRow } from './SidebarSessionRow';
@@ -713,9 +712,6 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                   />
                 );
               };
-              if (visibleItems.length <= SIDEBAR_WINDOW_THRESHOLD) {
-                return visibleItems.map((item) => renderRow(item));
-              }
               return (
                 <SidebarVirtualList
                   items={visibleItems}
