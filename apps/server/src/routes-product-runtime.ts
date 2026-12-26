@@ -408,14 +408,16 @@ export async function handleProductRuntimeRoute(
             ? body.activeLeafId.trim()
             : undefined)
         : undefined;
+      const persistModel = body.persistModel !== false;
       const shouldRetitle = !session.title.trim() || session.title === 'New Session' || session.title === '新建对话' || session.title === 'Untitled';
       session = productStore.updateSession(session.sessionId, {
         ...(shouldRetitle ? { title: autoTitle } : {}),
         ...(requestedWsPath ? { workspacePath: requestedWsPath } : {}),
         ...(explicitActiveLeaf !== undefined ? { activeLeafId: explicitActiveLeaf } : {}),
-        ...(explicitBodyEffort !== undefined ? { effort: explicitBodyEffort } : {}),
+        ...(persistModel && explicitBodyEffort !== undefined ? { effort: explicitBodyEffort } : {}),
         agentId: requestedAgentId, strengthProfile,
-        modelId: requestedModelId, harnessMode: requestedMode, executionPlane: requestedPlane,
+        ...(persistModel ? { modelId: requestedModelId } : {}),
+        harnessMode: requestedMode, executionPlane: requestedPlane,
       }) ?? session;
     }
 

@@ -80,7 +80,7 @@ export type NormalizedRunStreamEvent = RunStreamSseEvent & { runId?: string; fin
 
 export interface StreamProductRunParams {
   connectionMode: ConnectionRuntimeMode; streamUrl: string; runId: string; sessionId: string;
-  prompt: string; images?: WireImageAttachment[]; modelId: string; agentId?: string; workspacePath?: string;
+  prompt: string; images?: WireImageAttachment[]; modelId: string; persistModel?: boolean; agentId?: string; workspacePath?: string;
   strengthProfile?: ModelStrengthProfile; harnessMode: HarnessMode; permissionPolicy?: PermissionPolicy;
   truncateBeforeEntryId?: string; branchParentId?: string | null; executionPlane: ExecutionPlane;
   effort: ProductEffortLevel; settings: ProductSettingsState; hostCapabilities: ProductHostCapabilities;
@@ -587,6 +587,7 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
       ...(params.permissionPolicy ? { permissionPolicy: params.permissionPolicy } : {}),
       ...(params.truncateBeforeEntryId ? { truncateBeforeEntryId: params.truncateBeforeEntryId } : {}),
       ...(params.branchParentId !== undefined ? { branchParentId: params.branchParentId } : {}),
+      ...(params.persistModel !== undefined ? { persistModel: params.persistModel } : {}),
       contextPolicy: parseContextPolicy(readStoredUiPrefs().chat.contextPolicy),
       enableApprovals: true,
       harnessMode: params.harnessMode, executionPlane: params.executionPlane, effort: params.effort ?? '',

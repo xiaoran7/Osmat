@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 新增消息更多菜单（`MessageMoreMenu`）行内"换模型重试…" / "Retry with model…"选择器，允许在不修改当前会话默认 `modelId` 与 `effort` 的前提下以指定模型生成同级兄弟分支回复：服务端 `POST /v1/runs/stream`（`apps/server/src/routes-product-runtime.ts`）新增可选 `persistModel`（默认 `true`），为 `false` 时跳过向会话写回 `modelId`/`effort` 并在推理档位不兼容时安全裁剪；前端抽离 `apps/web/src/state/productRunBranchActions.ts` 保持单文件低于 800 行门禁，扩展 `regenerateFromEntry(entryId, { modelId })`、`sendPrompt` 与 `streamProductRun` 透传 `modelId` 及 `persistModel: false`，并在配置不少于 2 个模型时于菜单门户内就近展开模型列表（无嵌套 teleport、无彩色 Emoji），补充服务端与 Web 回归测试（`apps/server/test/branch-isolation.test.ts`、`apps/web/test/timeline-edit-branch-actions.test.ts`）。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
