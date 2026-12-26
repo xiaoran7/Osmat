@@ -23,6 +23,8 @@ import { getUnconnectedAgentHubFleet } from '@osmat/plugins';
 import { prepareCheckpoint } from '../../../packages/harness/src/agent-context.js';
 import { OsmatAcpServer } from '../src/acp-server.js';
 import { attachAcpStdioServer } from '../src/acp-session-helpers.js';
+import { LocalOsmatRunnerDirectClient } from '../src/local-runner-direct.js';
+import { mergeDedupedRemoteSessions } from '../src/local-runner-merge.js';
 import { buildOsmatAcpBridgeScript } from '../src/osmat-acp-plugin-bridge.js';
 import { SERVER_VERSION } from '../src/routes-v2.js';
 
@@ -734,5 +736,46 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
       await new Promise<void>((r) => mockHub.close(() => r()));
       await rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('blocks non-preview disk snapshot on active local turns and enforces generation-first merge precedence', async () => {
+    let execState = 'running';
+    let convHits = 0;
+    const client = new LocalOsmatRunnerDirectClient({
+      runnerSidecar: {
+        getStatus: async () => ({ running: true, port: 4200, deviceId: 'runner_gate', hostGeneration: 'gen-2' }),
+        getCandidateLocalWebTokens: () => [],
+      } as never,
+      productStore: {} as never,
+      fetchImpl: async (url) => {
+        const path = new URL(String(url)).pathname;
+        if (path === '/api/snapshot') {
+          return Response.json({ cursor: 120, sessions: [{ hub_session_id: 'hub_1', provider_session_id: '01950000-0000-7000-8000-000000000901', agent: 'codex', execution_state: execState }] });
+        }
+        if (path === '/api/conversation') {
+          convHits += 1;
+          return Response.json({ result: [{ id: 'd1', kind: 'assistant', text: 'disk' }] });
+        }
+        return Response.json({}, { status: 404 });
+      },
+    });
+    const activeFallback = await client.fetchLocalConversationSnapshotFallback('runner_gate', 'hub_1', 'codex', '01950000-0000-7000-8000-000000000901', false);
+    expect(activeFallback.handled).toBe(false);
+    expect(convHits).toBe(0);
+    const activePreview = await client.fetchLocalConversationSnapshotFallback('runner_gate', 'hub_1', 'codex', '01950000-0000-7000-8000-000000000901', true);
+    expect(activePreview.handled).toBe(true);
+    expect(activePreview.body.cursor).toBe(0);
+    execState = 'idle';
+    client.invalidateSnapshotCaches();
+    const idleFallback = await client.fetchLocalConversationSnapshotFallback('runner_gate', 'hub_1', 'codex', '01950000-0000-7000-8000-000000000901', false);
+    expect(idleFallback.handled).toBe(true);
+    expect(idleFallback.body.cursor).toBe(120);
+    const merged = mergeDedupedRemoteSessions(
+      [{ runner_id: 'dev_1', hub_session_id: 'hub-old', provider_session_id: 'codex_1', host_generation: 'gen-1', control_connected: true, execution_state: 'running', current_turn_id: 'turn-dead', last_activity_at_ms: 1000, binding: { hub_session_id: 'hub-old', provider_session_id: 'codex_1', host_generation: 'gen-1', control_connected: true, execution_state: 'running', current_turn_id: 'turn-dead', last_activity_at_ms: 1000 } }],
+      'dev_1', 'gen-2',
+      [{ hub_session_id: 'hub-new', provider_session_id: 'codex_1', control_connected: false, execution_state: 'idle', last_activity_at_ms: 2000 }],
+      new Map(),
+    );
+    expect(merged[0]).toMatchObject({ hub_session_id: 'hub-new', host_generation: 'gen-2', control_connected: false, execution_state: 'idle', current_turn_id: null });
   });
 });

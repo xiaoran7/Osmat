@@ -102,7 +102,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
           (a.runnerId && a.runnerId !== remoteSession.runnerId),
       ) ?? null
     : null;
-  const bannerRemoteQuestion = !store.pendingApproval && !bannerRemoteApproval
+  const bannerRemoteQuestion = !primaryNativeApproval && !bannerRemoteApproval
     ? agentHub?.allPendingQuestions.find(
         (q) =>
           !remoteSession ||

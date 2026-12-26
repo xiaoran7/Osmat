@@ -7,22 +7,23 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+import { AgentHubActivityGroup } from '../src/components/AgentHubActivityGroup';
 import { AgentHubMainStage } from '../src/components/AgentHubMainStage';
 import { AgentHubMessageCard } from '../src/components/AgentHubMessageCard';
 import { CommandPaletteModal } from '../src/components/CommandPaletteAndCheckpoints';
 import { KeyboardShortcutsModal } from '../src/components/KeyboardShortcutsModal';
 import { OsmatRemoteHeader } from '../src/components/OsmatRemoteHeader';
-import { TimelineFindBar } from '../src/components/TimelineFindBar';
 import { filterShortcutGroups } from '../src/constants/keyboardShortcuts';
 import { I18nProvider } from '../src/i18n/messages';
 import type { RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import { buildTurnRenderBlocks } from '../src/lib/agenthubTurnBlocks';
-import { filterRemoteTurnsByFindQuery } from '../src/lib/remoteChatFind';
+import { buildRemoteTimelineFindIndex } from '../src/lib/remoteChatFind';
 import type { MergedRemoteTranscriptItem } from '../src/state/agentHubFsm';
 import { DEFAULT_UI_PREFS } from '../src/state/uiPreferences';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import type { OsmatProductStore } from '../src/types/product';
 import { resolveGlobalShortcutAction } from '../src/utils/globalShortcutGuard';
+import { resolveMatchAnchorMessageId, stepFindMatchIndex } from '../src/utils/timelineFindIndex';
 
 function makeRemoteSession(overrides: Partial<RemoteSessionInfo> = {}): RemoteSessionInfo {
   return {
@@ -330,9 +331,9 @@ describe('Remote and mobile in-chat find parity', () => {
     expect(mobileWelcomeHtml).not.toContain('aria-label="Find"');
   });
 
-  it('filters remote turns respecting showReasoning and showToolActivity preferences', () => {
+  it('indexes remote turns non-destructively respecting showReasoning and showToolActivity preferences', () => {
     const items: MergedRemoteTranscriptItem[] = [
-      { id: 'u1', kind: 'user', text: 'Check build error' },
+      { id: 'u1', kind: 'user', text: 'Check build error and error logs' },
       {
         id: 't1',
         kind: 'tool',
@@ -351,23 +352,34 @@ describe('Remote and mobile in-chat find parity', () => {
     const blocksWithAll = buildTurnRenderBlocks(items, { showReasoning: true, showToolActivity: true });
     const turns = [{ key: 'turn-0', turnIndex: 0, items, blocks: blocksWithAll }];
 
+    const multiUser = buildRemoteTimelineFindIndex(turns, 'error', { showReasoning: true, showToolActivity: true });
+    expect(multiUser.totalCount).toBe(2);
+    expect(multiUser.matches[0]).toMatchObject({ entryId: 'u1', blockIndex: 0, localOccurrenceIndex: 0 });
+    expect(multiUser.matches[1]).toMatchObject({ entryId: 'u1', blockIndex: 0, localOccurrenceIndex: 1 });
+    expect(stepFindMatchIndex(0, multiUser.totalCount, 1)).toBe(1);
+    expect(stepFindMatchIndex(0, multiUser.totalCount, -1)).toBe(1);
+
     expect(
-      filterRemoteTurnsByFindQuery(turns, 'secret-chain-thought', { showReasoning: false, showToolActivity: true })
-        .matchCount,
+      buildRemoteTimelineFindIndex(turns, 'secret-chain-thought', { showReasoning: false, showToolActivity: true })
+        .totalCount,
     ).toBe(0);
+    const thinkingIndex = buildRemoteTimelineFindIndex(turns, 'secret-chain-thought', {
+      showReasoning: true,
+      showToolActivity: true,
+    });
+    expect(thinkingIndex.totalCount).toBe(1);
+    expect(thinkingIndex.matches[0]?.inThinking).toBe(true);
+
     expect(
-      filterRemoteTurnsByFindQuery(turns, 'secret-chain-thought', { showReasoning: true, showToolActivity: true })
-        .matchCount,
-    ).toBe(1);
-    expect(
-      filterRemoteTurnsByFindQuery(turns, 'TS2345', { showReasoning: true, showToolActivity: false }).matchCount,
+      buildRemoteTimelineFindIndex(turns, 'TS2345', { showReasoning: true, showToolActivity: false }).totalCount,
     ).toBe(0);
-    expect(
-      filterRemoteTurnsByFindQuery(turns, 'TS2345', { showReasoning: true, showToolActivity: true }).matchCount,
-    ).toBe(1);
+    const toolIndex = buildRemoteTimelineFindIndex(turns, 'TS2345', { showReasoning: true, showToolActivity: true });
+    expect(toolIndex.totalCount).toBe(1);
+    expect(toolIndex.matches[0]).toMatchObject({ blockKind: 'tool_group', toolItemId: 't1', inThinking: false });
+    expect(resolveMatchAnchorMessageId(toolIndex.matches[0]!)).toBe('tool:t1');
   });
 
-  it('highlights matches in AgentHubMessageCard for user text, assistant Markdown, and visible thinking', () => {
+  it('highlights matches in AgentHubMessageCard and reveals collapsed thinking/activity via revealToken', () => {
     const userHtml = renderToStaticMarkup(
       createElement(
         I18nProvider,
@@ -398,28 +410,52 @@ describe('Remote and mobile in-chat find parity', () => {
           isEn: true,
           showReasoning: true,
           findQuery: 'timeout',
+          thinkingRevealToken: 1,
         }),
       ),
     );
     const markMatches = assistantHtml.match(/<mark class="chat-find-mark">timeout<\/mark>/g) ?? [];
     expect(markMatches.length).toBeGreaterThanOrEqual(2);
+
+    const activityHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {} },
+        createElement(AgentHubActivityGroup, {
+          blockId: 'act-1',
+          entries: [
+            {
+              type: 'tool',
+              item: {
+                id: 't-reveal',
+                kind: 'tool',
+                title: 'run_command',
+                command: 'npm run verify',
+                output: 'found needle-in-tool',
+                text: '',
+                status: 'completed',
+              },
+            },
+          ],
+          isEn: true,
+          findQuery: 'needle-in-tool',
+          revealTarget: { token: 1, toolItemId: 't-reveal', inThinking: false },
+        }),
+      ),
+    );
+    expect(activityHtml).toContain('data-find-block-id="act-1"');
+    expect(activityHtml).toContain('data-message-id="tool:t-reveal"');
+    expect(activityHtml).toContain('<mark class="chat-find-mark">needle-in-tool</mark>');
   });
 
-  it('mounts TimelineFindBar in AgentHubMainStage, expands earlier turns, highlights matches, and handles empty matches', () => {
+  it('reuses #742 non-destructive TimelineFindBar in AgentHubMainStage with stepping controls, counts, and intact turns', () => {
     const session = makeRemoteSession();
-    const items: MergedRemoteTranscriptItem[] = [];
-    for (let i = 0; i < 30; i += 1) {
-      items.push({
-        id: `u-${i}`,
-        kind: 'user',
-        text: i === 0 ? 'Locate ancient needle-token in turn zero' : `Regular prompt ${i}`,
-      });
-      items.push({
-        id: `a-${i}`,
-        kind: 'assistant',
-        text: i === 0 ? 'Confirmed `needle-token` in early logs.' : `Regular reply ${i}`,
-      });
-    }
+    const items: MergedRemoteTranscriptItem[] = [
+      { id: 'u-0', kind: 'user', text: 'Locate needle-token in turn zero' },
+      { id: 'a-0', kind: 'assistant', text: 'Confirmed `needle-token` in early logs.' },
+      { id: 'u-1', kind: 'user', text: 'Regular follow-up prompt' },
+      { id: 'a-1', kind: 'assistant', text: 'Regular follow-up reply' },
+    ];
     const agentHub = makeAgentHubStore(session, items);
 
     const matchedHtml = renderToStaticMarkup(
@@ -436,14 +472,18 @@ describe('Remote and mobile in-chat find parity', () => {
         }),
       ),
     );
+    expect(matchedHtml).toContain('class="timeline-find-bar-slot"');
     expect(matchedHtml).toContain('class="timeline-find-bar"');
     expect(matchedHtml).toContain('role="search"');
-    expect(matchedHtml).toContain('<span class="pill tabular" aria-hidden="true">2</span>');
+    expect(matchedHtml).toContain('aria-label="Previous match"');
+    expect(matchedHtml).toContain('aria-label="Next match"');
+    expect(matchedHtml).toContain('<span class="pill tabular timeline-find-count" aria-hidden="true">1 / 2</span>');
     expect(matchedHtml).toContain(
       '<div role="status" aria-live="polite" aria-atomic="true" class="visually-hidden">2 matches for &quot;needle-token&quot;</div>',
     );
     expect(matchedHtml).toContain('<mark class="chat-find-mark">needle-token</mark>');
-    expect(matchedHtml).not.toContain('earlier turns');
+    // Non-destructive find keeps non-matching turns intact in the timeline.
+    expect(matchedHtml).toContain('Regular follow-up reply');
 
     const emptyHtml = renderToStaticMarkup(
       createElement(
@@ -459,30 +499,13 @@ describe('Remote and mobile in-chat find parity', () => {
         }),
       ),
     );
-    expect(emptyHtml).toContain('class="remote-notice"');
+    expect(emptyHtml).toContain('<span class="pill tabular timeline-find-count" aria-hidden="true">0 / 0</span>');
     expect(emptyHtml).toContain('No matches for &quot;no-such-phrase-xyz&quot;');
+    expect(emptyHtml).toContain('Regular follow-up reply');
     expect(emptyHtml).not.toContain('ah-idle-empty-hint');
-
-    const customSlotHtml = renderToStaticMarkup(
-      createElement(
-        I18nProvider,
-        { locale: 'en', setLocale: () => {} },
-        createElement(TimelineFindBar, {
-          open: true,
-          query: 'alpha',
-          matchCount: 3,
-          countLabel: '1 / 3',
-          navigationSlot: createElement('span', { className: 'find-nav-slot' }, 'nav'),
-          onQueryChange: () => {},
-          onClose: () => {},
-        }),
-      ),
-    );
-    expect(customSlotHtml).toContain('<span class="pill tabular" aria-hidden="true">1 / 3</span>');
-    expect(customSlotHtml).toContain('class="find-nav-slot"');
   });
 
-  it('does not treat a matched historical turn as active or streaming while a newer remote turn is running', () => {
+  it('keeps all turns intact and preserves real running tail turn when finding matches in historical turns', () => {
     const runningSession = makeRemoteSession({
       executionState: 'running',
       currentTurnId: 'turn-b',
@@ -517,38 +540,23 @@ describe('Remote and mobile in-chat find parity', () => {
         }),
       ),
     );
-    expect(historicalMatchHtml).toContain('data-turn-index="0"');
-    expect(historicalMatchHtml).not.toContain('data-turn-index="1"');
+    // Non-destructive find retains both historical turn A and running tail turn B.
+    const turnAIdx = historicalMatchHtml.indexOf('data-turn-index="0"');
+    const turnBIdx = historicalMatchHtml.indexOf('data-turn-index="1"');
+    expect(turnAIdx).toBeGreaterThan(-1);
+    expect(turnBIdx).toBeGreaterThan(turnAIdx);
+    expect(historicalMatchHtml).toContain('<span class="pill tabular timeline-find-count" aria-hidden="true">1 / 2</span>');
     expect(historicalMatchHtml).toContain('<mark class="chat-find-mark">needle-token</mark>');
     // Completed historical turn A must NOT be styled as in-progress/streaming and must keep footer actions.
-    expect(historicalMatchHtml).not.toContain('ah-msg-row is-assistant is-progress');
-    expect(historicalMatchHtml).toContain('class="message-footer"');
-    // True session running status must still render outside historical turn A's turn group.
-    const progressIdx = historicalMatchHtml.indexOf('class="remote-live-progress"');
-    const footerIdx = historicalMatchHtml.indexOf('class="message-footer"');
-    expect(progressIdx).toBeGreaterThan(footerIdx);
-    expect(historicalMatchHtml.slice(0, progressIdx)).not.toContain('remote-live-progress');
+    const turnASlice = historicalMatchHtml.slice(turnAIdx, turnBIdx);
+    expect(turnASlice).not.toContain('ah-msg-row is-assistant is-progress');
+    expect(turnASlice).not.toContain('remote-live-progress');
+    expect(turnASlice).toContain('class="message-footer"');
+    // True session running status stays on real tail turn B.
+    const turnBSlice = historicalMatchHtml.slice(turnBIdx);
+    expect(turnBSlice).toContain('class="remote-live-progress"');
 
-    // When the search matches the actual running tail turn B, turn B keeps active/live status.
-    const activeMatchHtml = renderToStaticMarkup(
-      createElement(
-        I18nProvider,
-        { locale: 'en', setLocale: () => {} },
-        createElement(AgentHubMainStage, {
-          agentHub,
-          session: runningSession,
-          isMobile: false,
-          chatPrefs: DEFAULT_UI_PREFS.chat,
-          findInChatOpen: true,
-          findInChatQuery: 'Deploy production',
-        }),
-      ),
-    );
-    expect(activeMatchHtml).not.toContain('data-turn-index="0"');
-    expect(activeMatchHtml).toContain('data-turn-index="1"');
-    expect(activeMatchHtml).toContain('class="remote-live-progress"');
-
-    // When nothing matches during an active run, true live status is still shown alongside the no-match notice.
+    // When nothing matches during an active run, all turns and true live status remain intact.
     const emptyWhileRunningHtml = renderToStaticMarkup(
       createElement(
         I18nProvider,
@@ -563,7 +571,10 @@ describe('Remote and mobile in-chat find parity', () => {
         }),
       ),
     );
+    expect(emptyWhileRunningHtml).toContain('<span class="pill tabular timeline-find-count" aria-hidden="true">0 / 0</span>');
     expect(emptyWhileRunningHtml).toContain('No matches for &quot;no-match-while-running&quot;');
+    expect(emptyWhileRunningHtml).toContain('data-turn-index="0"');
+    expect(emptyWhileRunningHtml).toContain('data-turn-index="1"');
     expect(emptyWhileRunningHtml).toContain('class="remote-live-progress"');
   });
 });

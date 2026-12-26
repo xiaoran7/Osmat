@@ -1,7 +1,7 @@
 import { memo, useCallback, useMemo } from 'react';
 import type { ConversationActivityEntry } from '../lib/agenthubRemoteFold';
-import { activityEntryMatchesFindQuery } from '../lib/remoteChatFind';
 import { AgentHubToolCard, formatCleanToolHeader } from './AgentHubToolCard';
+import type { ToolGroupRevealTarget } from './TimelineToolGroupCard';
 import { ToolActivityGroup } from './ToolActivitySummary';
 
 type ToolActivityItem = Extract<ConversationActivityEntry, { type: 'tool' }>['item'];
@@ -12,15 +12,18 @@ const describeToolItem = (item: ToolActivityItem) => {
 };
 
 export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
+  blockId,
   entries,
   isEn = false,
   showReasoning = true,
   showToolActivity = true,
   defaultExpanded = false,
   isTurnActive = false,
-  findQuery,
+  findQuery = '',
+  revealTarget,
   onQuote,
 }: {
+  blockId?: string;
   entries: ReadonlyArray<ConversationActivityEntry>;
   isEn?: boolean;
   showReasoning?: boolean;
@@ -28,18 +31,15 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
   defaultExpanded?: boolean;
   isTurnActive?: boolean;
   findQuery?: string;
+  revealTarget?: ToolGroupRevealTarget;
   onQuote?: (label: string, text: string) => void;
 }) {
-  const { thoughts, tools, live, hasFindMatch } = useMemo(() => {
+  const { thoughts, tools, live } = useMemo(() => {
     const thoughts: string[] = [];
     const tools: ToolActivityItem[] = [];
     let live = false;
-    let hasFindMatch = false;
     for (let idx = 0; idx < entries.length; idx += 1) {
       const entry = entries[idx]!;
-      if (findQuery && !hasFindMatch && activityEntryMatchesFindQuery(entry, findQuery, { showReasoning, showToolActivity })) {
-        hasFindMatch = true;
-      }
       if (entry.type === 'thinking') {
         if (!showReasoning) continue;
         const clean = entry.text.trim();
@@ -47,21 +47,36 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
         if (isTurnActive && entry.unclosed && idx === entries.length - 1) live = true;
       } else if (showToolActivity) tools.push(entry.item);
     }
-    return { thoughts, tools, live, hasFindMatch };
-  }, [entries, findQuery, showReasoning, showToolActivity, isTurnActive]);
+    return { thoughts, tools, live };
+  }, [entries, showReasoning, showToolActivity, isTurnActive]);
 
   const renderTool = useCallback(
     (item: ToolActivityItem) => (
-      <AgentHubToolCard key={item.id} item={item} isEn={isEn} compact findQuery={findQuery} onQuote={onQuote} />
+      <AgentHubToolCard
+        key={item.id}
+        item={item}
+        isEn={isEn}
+        compact
+        findQuery={findQuery}
+        revealToken={revealTarget?.toolItemId === item.id ? revealTarget.token : undefined}
+        onQuote={onQuote}
+      />
     ),
-    [findQuery, isEn, onQuote],
+    [findQuery, isEn, onQuote, revealTarget],
   );
 
   return (
-    <ToolActivityGroup tools={tools} thoughts={thoughts} isThinkingLive={live} isEn={isEn}
+    <ToolActivityGroup
+      blockId={blockId}
+      tools={tools}
+      thoughts={thoughts}
+      isThinkingLive={live}
+      isEn={isEn}
       defaultExpanded={defaultExpanded}
       findQuery={findQuery}
-      hasFindMatch={hasFindMatch}
+      revealToken={revealTarget?.token}
+      revealThinking={Boolean(revealTarget?.inThinking)}
+      revealToolItemId={revealTarget?.toolItemId}
       describe={describeToolItem}
       renderTool={renderTool}
     />

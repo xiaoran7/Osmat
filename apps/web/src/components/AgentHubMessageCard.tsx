@@ -67,6 +67,7 @@ export interface AgentHubMessageCardProps {
   isEn?: boolean;
   showReasoning?: boolean;
   findQuery?: string;
+  thinkingRevealToken?: number;
   isContinuation?: boolean;
   showFooterActions?: boolean;
   optimisticStatus?: 'sending' | 'sent' | 'failed';
@@ -99,6 +100,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
   isEn = false,
   showReasoning = true,
   findQuery,
+  thinkingRevealToken,
   isContinuation = false,
   showFooterActions = false,
   optimisticStatus,
@@ -238,7 +240,13 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
 
       <div className="ah-assistant-body">
         {visibleThinking ? (
-          <AgentHubThinkingAccordion text={visibleThinking} isLive={parsed.isThinkingLive} isEn={isEn} findQuery={findQuery} />
+          <AgentHubThinkingAccordion
+            text={visibleThinking}
+            isLive={parsed.isThinkingLive}
+            isEn={isEn}
+            findQuery={findQuery}
+            revealToken={thinkingRevealToken}
+          />
         ) : null}
         {parsed.cleanText.trim() ? (
           <MarkdownView

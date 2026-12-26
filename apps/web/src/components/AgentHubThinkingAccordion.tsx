@@ -5,7 +5,6 @@
  * Author: Tanner
  */
 import { memo, useEffect, useRef, useState } from 'react';
-import { textMatchesFindQuery } from '../lib/remoteChatFind';
 import { IconCheck, IconChevronRight, IconCopy } from './Icons';
 import { copyTextUniversal } from './MarkdownCodeAndBlocks';
 import { MarkdownView } from './MarkdownView';
@@ -19,6 +18,7 @@ export interface AgentHubThinkingAccordionProps {
   onOpenChange?: (open: boolean) => void;
   isEn?: boolean;
   findQuery?: string;
+  revealToken?: number;
 }
 
 export const AgentHubThinkingAccordion = memo(function AgentHubThinkingAccordion({
@@ -29,18 +29,22 @@ export const AgentHubThinkingAccordion = memo(function AgentHubThinkingAccordion
   defaultOpen = false,
   onOpenChange,
   isEn = false,
-  findQuery,
+  findQuery = '',
+  revealToken,
 }: AgentHubThinkingAccordionProps) {
-  const clean = text.trim();
-  const hasFindMatch = textMatchesFindQuery(clean, findQuery);
-  const [open, setOpen] = useState(defaultOpen || hasFindMatch);
+  const [open, setOpen] = useState(() => defaultOpen || Boolean(revealToken));
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
   useEffect(() => () => { if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current); }, []);
   useEffect(() => {
-    if (hasFindMatch) setOpen(true);
-  }, [hasFindMatch]);
+    if (!revealToken) return;
+    setOpen(true);
+    onOpenChangeRef.current?.(true);
+  }, [revealToken]);
 
+  const clean = text.trim();
   if (!clean && !isLive) return null;
 
   const titleLabel = isLive

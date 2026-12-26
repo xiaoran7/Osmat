@@ -137,7 +137,9 @@ export function useComposerVoice(
             onToast?.(copy.empty);
             return;
           }
-          const { value, cursor } = insertDictation(field.value, field.selectionEnd, event.text);
+          const end = typeof field.selectionEnd === 'number' ? field.selectionEnd : field.value.length;
+          const start = typeof field.selectionStart === 'number' ? field.selectionStart : end;
+          const { value, cursor } = insertDictation(field.value, start, event.text, end);
           onChange(value);
           requestAnimationFrame(() => {
             if (textareaRef.current !== field || field.value !== value) return;

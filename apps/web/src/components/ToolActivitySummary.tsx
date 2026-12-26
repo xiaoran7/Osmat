@@ -78,12 +78,22 @@ function ToolActivitySummary({ steps, expanded, isEn, onToggle }: {
   );
 }
 
-export function ToolCodeSection({ label, text, output = false, findQuery }: { label: string; text: string; output?: boolean; findQuery?: string }) {
+export function ToolCodeSection({
+  label,
+  text,
+  output = false,
+  findQuery = '',
+}: {
+  label: string;
+  text: string;
+  output?: boolean;
+  findQuery?: string;
+}) {
   return (
     <div className="ah-tool-section">
       <div className="ah-tool-section-label">{label}</div>
       <ScrollableCodeRegion className={output ? 'ah-output-pre mono' : 'ah-code-pre mono'} aria-label={label}>
-        {findQuery ? highlightFind(text, findQuery, `tool-${label}`) : text}
+        {findQuery ? highlightFind(text, findQuery, label) : text}
       </ScrollableCodeRegion>
     </div>
   );
@@ -103,35 +113,45 @@ interface ActivityProps<T extends ActivityItem> {
 }
 
 export function ToolActivityGroup<T extends ActivityItem>({
-  thoughts, isThinkingLive, defaultExpanded, findQuery, hasFindMatch = false, describe, ...props
+  thoughts, isThinkingLive, defaultExpanded, describe, blockId, findQuery = '', revealToken, revealThinking = false, revealToolItemId, ...props
 }: ActivityProps<T> & {
   thoughts: readonly string[];
   isThinkingLive?: boolean;
   defaultExpanded: boolean;
-  findQuery?: string;
-  hasFindMatch?: boolean;
   describe: (item: T) => { name: string; detail?: string };
+  blockId?: string;
+  findQuery?: string;
+  revealToken?: number;
+  revealThinking?: boolean;
+  revealToolItemId?: string;
 }) {
   const { tools, isEn } = props;
-  const [expanded, setExpanded] = useState(defaultExpanded || hasFindMatch);
+  const [expanded, setExpanded] = useState(() => defaultExpanded || Boolean(revealToken));
   const [closing, setClosing] = useState(false);
-  const [readingThought, setReadingThought] = useState(false);
+  const [readingThought, setReadingThought] = useState(() => Boolean(revealToken && revealThinking));
   useEffect(() => {
-    if (hasFindMatch) setExpanded(true);
-  }, [hasFindMatch]);
+    if (!revealToken) return;
+    setClosing(false);
+    setExpanded(true);
+    if (revealThinking) setReadingThought(true);
+  }, [revealToken, revealThinking]);
+
   const thinking = thoughts.length ? (
     <AgentHubThinkingAccordion text={thoughts.join('\n\n---\n\n')} segmentCount={thoughts.length}
-      isLive={isThinkingLive} isEn={isEn} defaultOpen={readingThought} findQuery={findQuery}
+      isLive={isThinkingLive} isEn={isEn} defaultOpen={readingThought}
+      findQuery={findQuery} revealToken={revealThinking ? revealToken : undefined}
       onOpenChange={open => {
         setReadingThought(open);
         // Keep a standalone thought open when the first tool joins it.
         if (!tools.length) setExpanded(open);
       }} />
   ) : null;
-  if (!tools.length) return thinking;
+  if (!tools.length) {
+    return blockId && thinking ? <div data-find-block-id={blockId}>{thinking}</div> : thinking;
+  }
 
   return (
-    <div className={`ah-activity-unified${expanded ? ' is-open' : ''}`}>
+    <div className={`ah-activity-unified${expanded ? ' is-open' : ''}`} data-find-block-id={blockId}>
       <ToolActivitySummary
         steps={tools.map(item => ({ id: item.id, status: item.status, ...describe(item) }))}
         expanded={expanded} isEn={isEn}
@@ -146,7 +166,7 @@ export function ToolActivityGroup<T extends ActivityItem>({
             if (event.target === event.currentTarget && event.propertyName === 'grid-template-rows') setClosing(false);
           }}>
           <div className="osmat-disclosure-inner">
-            <ToolActivityPanel {...props} thinking={thinking} />
+            <ToolActivityPanel {...props} thinking={thinking} revealToken={revealToken} revealToolItemId={revealToolItemId} />
           </div>
         </div>
       )}
@@ -180,8 +200,8 @@ function DiffFileItem({ diff, defaultOpen, isEn }: { diff: ParsedDiffStats; defa
 }
 
 function ToolActivityPanel<T extends ActivityItem>({
-  tools, thinking, isEn, renderTool, includeBlocked,
-}: ActivityProps<T> & { thinking: ReactNode }) {
+  tools, thinking, isEn, renderTool, includeBlocked, revealToken, revealToolItemId,
+}: ActivityProps<T> & { thinking: ReactNode; revealToken?: number; revealToolItemId?: string }) {
   const diffs = useMemo(() => aggregateFileDiffs(
     tools.flatMap(tool => extractAllToolDiffs(tool)?.diffs ?? []),
   ), [tools]);
@@ -189,7 +209,24 @@ function ToolActivityPanel<T extends ActivityItem>({
   const [showDiff, setShowDiff] = useState(false);
   const [failedOnly, setFailedOnly] = useState(false);
   // Keep the first row of the open list mounted as new calls arrive.
-  const [first, setFirst] = useState(() => tools.length > LONG_LIST ? tools.length - INITIAL_TOOLS : 0);
+  const [first, setFirst] = useState(() => {
+    const base = tools.length > LONG_LIST ? tools.length - INITIAL_TOOLS : 0;
+    if (!revealToolItemId) return base;
+    const idx = tools.findIndex(item => item.id === revealToolItemId);
+    return idx >= 0 ? Math.min(base, idx) : base;
+  });
+  useEffect(() => {
+    if (!revealToken) return;
+    setShowDiff(false);
+    if (!revealToolItemId) return;
+    const idx = tools.findIndex(item => item.id === revealToolItemId);
+    if (idx < 0) return;
+    setFirst(prev => Math.min(prev, idx));
+    const item = tools[idx];
+    if (item && item.status !== 'failed' && item.status !== 'blocked') {
+      setFailedOnly(false);
+    }
+  }, [revealToken, revealToolItemId, tools]);
   const failures = tools.filter(item => item.status === 'failed' || item.status === 'blocked');
   const filtering = failedOnly && failures.length > 0;
   const start = tools.length > LONG_LIST ? Math.min(first, tools.length - INITIAL_TOOLS) : 0;

@@ -10,7 +10,6 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { prefersReducedMotion } from '../utils/interactionPhysics';
 import { copyTextUniversal, highlightFind } from './MarkdownCodeAndBlocks';
 import type { ConversationItem } from '../lib/agenthubRemoteFold';
-import { toolItemMatchesFindQuery } from '../lib/remoteChatFind';
 import { isCommandPreview } from '../lib/liveTurnProgress';
 import {
   extractAllToolDiffs,
@@ -153,7 +152,8 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
   isEn = false,
   compact = false,
   defaultOpen = false,
-  findQuery,
+  findQuery = '',
+  revealToken,
   onQuote,
 }: {
   item: ConversationItem;
@@ -161,20 +161,19 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
   compact?: boolean;
   defaultOpen?: boolean;
   findQuery?: string;
+  revealToken?: number;
   onQuote?: (label: string, text: string) => void;
 }) {
-  const hasFindMatch = toolItemMatchesFindQuery(item, findQuery);
-  const [open, setOpen] = useState(defaultOpen || hasFindMatch);
-  const [hasOpened, setHasOpened] = useState(defaultOpen || hasFindMatch);
+  const [open, setOpen] = useState(() => defaultOpen || Boolean(revealToken));
+  const [hasOpened, setHasOpened] = useState(() => defaultOpen || Boolean(revealToken));
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   useEffect(() => () => { if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current); }, []);
   useEffect(() => {
-    if (hasFindMatch) {
-      setHasOpened(true);
-      setOpen(true);
-    }
-  }, [hasFindMatch]);
+    if (!revealToken) return;
+    setHasOpened(true);
+    setOpen(true);
+  }, [revealToken]);
   useEffect(() => {
     if (!open && hasOpened && prefersReducedMotion()) setHasOpened(false);
   }, [open, hasOpened]);
@@ -232,7 +231,7 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
       >
         <span className="ah-tool-icon" aria-hidden="true"><ToolGlyph category={inferToolCategory(label)} size={16} /></span>
         <span className="ah-tool-label">
-          <span className={compact ? 'ah-tool-kind-chip' : 'ah-tool-title'} title={label}>{findQuery ? highlightFind(displayLabel, findQuery, `tl-${item.id}`) : displayLabel}</span>
+          <span className={compact ? 'ah-tool-kind-chip' : 'ah-tool-title'} title={label}>{displayLabel}</span>
           {cleanDetail && <span className="ah-tool-cmd-preview mono" title={cleanDetail}>{findQuery ? highlightFind(preview, findQuery, `tp-${item.id}`) : preview}</span>}
         </span>
         {allDiffs.length > 0 ? (
