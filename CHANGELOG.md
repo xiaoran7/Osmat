@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 Android 端 `memory_manage` 工具在省略 `operation` 或传入非小写/含空白读操作（如 `"READ"`、`" Read "`）时误删返回 `"content"` 并跳过 `query` 行过滤的问题（`apps/android-edge/app/src/main/kotlin/dev/tanner/osmat/keepalive/OnDeviceAgentHelpers.kt`）：在调用 `configStore.manageMemory` 前统一将 `operation` 规范化为 `(args["operation"].strOrNull() ?: "read").trim().lowercase(Locale.ROOT)` 并复用于读/写响应分支（保持空串与纯空白操作校验失败及写操作剥离 `"content"` 语义不变），补充 JVM 回归单测 `AndroidMemoryManageToolTest.kt`。
+
 - 中英文首页新增桌面与手机实景、选包指引和首个任务示例。GitHub 增加双语故障、功能、文档表单及 PR 模板。移除旧桂花标识和内联单色图案，启动页与 README 统一使用 Osma 头像。
 
 - 优化 Web 端工作台 CSS 拆分、非首屏浮层/可选插件运行时/页内查找懒加载与双语/阶段词典按需拆分（`main.tsx`、`styles/workbenchStyles.ts`、`App.tsx`、`AppEntry.tsx`、`AppEntryGateway.tsx`、`OsmatErrorBoundary.tsx`、`AppDeferredOverlays.tsx`、`DeferredPluginRuntimes.tsx`、`OsmatRemoteTimeline.tsx`、`TimelineFindController.tsx`、`OsmatRemoteComposer.tsx`、`i18n/messages.ts`）：将 18 份工作台 CSS 迁入 `workbenchStyles.ts` 使未登录网关入口仅保留 `cds-tokens.css` 与 `platform-gateway.css`；`OsmatErrorBoundary` 解除对 `i18n/messages.ts` 静态依赖；按需懒加载 `LocalIntegrationPromptDialog`、`RemoteDesktopOverlayHost`、`AgentHubRemoteFolderModal`、`TimelineFindBar`/`timelineFindIndex` 与 `Dovet`/`Magpie` 插件运行时；将中英文核心词典与 5 组懒加载阶段子词典拆分为按活跃语言及模块注册加载，并保留 #923 各模块租户缓存注册与账号切换清理回归。
