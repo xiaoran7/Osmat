@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复实时 SSE 流式会话条目 ID 漂移、`server-hub` 报错幽灵分支与重发残留旧用量问题：在 `@osmat/protocol`（`v2-product.ts`）为 `RunStreamSseEvent` 增加向后兼容的可选字段 `run_start.userEntryId`、`tool_start.entryId`、`tool_end.entryId` 与 `tool_end.tokenEstimate`；在 `@osmat/harness`（`agent-loop.ts`、`agent-loop-turn-helpers.ts`）发射规范服务端条目 ID 与完整输出 `tokenEstimate` 并经 `productSseClient.ts` 透传；在 `productRunStreamProcessor.ts` 收到 `run_start.userEntryId` 时重键乐观用户条目（同步更新 `activeLeafId` 与子条目 `parentId`）并采用服务端工具条目 ID 与 `tokenEstimate`，确保 `ComposerContextRing` 在 `fold_outputs` 与全量压缩 `firstKeptEntryId` 下实时口径与冷刷新一致；抽离 `productRunReconciliation.ts` 修复 `server-hub` `run_error` 对账（优先匹配 `adoptedUserEntryId`，兼容旧网关结构回退），消除重复根用户分支与 Token 漏计；在 `productRunActions.ts` 的 `branchParentId`/`truncateBeforeEntryId` 重发路径即时调用 `clearSessionRunUsage` 清理上一分支残留用量，补充回归单测。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

@@ -18,13 +18,14 @@ import type {
   PendingRuntimeApproval, ProductEffortLevel, ProductSettingsState, QueuedFollowUpItem,
   QuotedSnippet,
 } from '../types/product';
-import { getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
+import { clearSessionRunUsage, getComposerText, setComposerTextValue, setStreamingDeltaSnapshot } from './ephemeralStores';
 import {
-  getSessionActiveBranchEntries, knownSessionEntryCount, mergeSessionEntriesPreservingLive,
+  getSessionActiveBranchEntries, knownSessionEntryCount,
   resolveAttachmentScopeKey, resolveSubmittedUserParentId, settleSessionQueue,
 } from './productSessionTree';
+import { settlePostRunSession } from './productRunReconciliation';
 import {
-  createProductSession, fetchProductSession, getActiveConnectionInfo, persistLocalSessionTurn,
+  createProductSession, fetchProductSession, getActiveConnectionInfo,
   resolveHubApiUrl, resolveProductApprovalDetailed, sortSessionsList,
 } from './productApiClient';
 import {
@@ -246,6 +247,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     let backendAlreadyTruncated = false;
     let fallbackMode: ResolvedHarnessMode = 'pi-sovereign';
     let userEntry!: SessionTreeEntry;
+    let preRunEntryIds = new Set<string>();
     let abortCtrl!: AbortController;
     let resolveRunSettled!: () => void;
     let runSettledPromise!: Promise<void>;
@@ -307,11 +309,15 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         );
       }
 
+      if (opts?.truncateBeforeEntryId || opts?.branchParentId !== undefined) {
+        clearSessionRunUsage(sid);
+      }
       myEpoch = ++runEpochRef.current;
       runId = `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
       const nowIso = new Date().toISOString();
       const curSession = sessionsRef.current.find((s) => s.sessionId === sid);
       const baseEntries = curSession?.entries ?? [];
+      preRunEntryIds = new Set(baseEntries.map((e) => e.id));
       const rawBranch = curSession ? getSessionActiveBranchEntries(baseEntries, curSession.activeLeafId) : [];
       const activeBranchEntries = (() => {
         if (!opts?.truncateBeforeEntryId) return rawBranch;
@@ -437,40 +443,15 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         sawTerminal, streamError, processor, streamingRunRef, runAbortRef, setStreamingRun,
         setLastRunAborted, approvalSnapshotRef, upsertApproval, clearRunApproval, pushToast,
       });
-      const { liveEntries, accTodos, mutatedStateTools, sawRunError } = processor.getState();
+      const { liveEntries, accTodos, mutatedStateTools, sawRunError, adoptedUserEntryId } = processor.getState();
       try {
         if (myEpoch === runEpochRef.current && !keepActiveState && !deletedSessionIdsRef.current.has(sid)) {
-          if (connectionMode === 'server-hub') {
-            const canonical = await fetchProductSession(sid);
-            if (myEpoch === runEpochRef.current) {
-              if (!deletedSessionIdsRef.current.has(sid) && canonical) {
-                const keepLive = sawRunError && !canonical.entries.some((e) => e.id === userEntry.id);
-                const nextSess = keepLive
-                  ? { ...canonical, entries: mergeSessionEntriesPreservingLive(canonical.entries, liveEntries), activeLeafId: liveEntries.at(-1)?.id ?? userEntry.id }
-                  : canonical;
-                if (nextSess.entries.length > 0) {
-                  setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === sid ? nextSess : s))));
-                }
-              }
-              if (runAgentId !== 'osmat') void refreshAgentHub(false);
-              if (mutatedStateTools) void refreshBootstrap();
-            }
-          } else if (connectionMode === 'android-standalone') {
-            persistLocalSessionTurn(sid, liveEntries, accTodos, autoTitle);
-            const canonical = await fetchProductSession(sid);
-            if (myEpoch === runEpochRef.current) {
-              if (!deletedSessionIdsRef.current.has(sid) && canonical && canonical.entries.length > 0) {
-                syncAndroidSessionOverlay(canonical);
-                setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === sid ? canonical : s))));
-              }
-              if (mutatedStateTools) void refreshBootstrap();
-            }
-          } else {
-            const saved = persistLocalSessionTurn(sid, liveEntries, accTodos, autoTitle);
-            if (myEpoch === runEpochRef.current && !deletedSessionIdsRef.current.has(sid) && saved) {
-              setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === sid ? saved : s))));
-            }
-          }
+          await settlePostRunSession({
+            connectionMode, sessionId: sid, myEpoch, runEpochRef, deletedSessionIdsRef,
+            liveEntries, accTodos, autoTitle, mutatedStateTools, sawRunError,
+            userEntry, adoptedUserEntryId, preRunEntryIds, runAgentId,
+            setSessions, refreshAgentHub, refreshBootstrap,
+          });
         }
       } finally {
         resolveRunSettled();
