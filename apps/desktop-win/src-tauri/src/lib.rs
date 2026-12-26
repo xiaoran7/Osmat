@@ -23,9 +23,10 @@ use host_runtime::{
     stop_managed_hub_child, LocalHubBootStatus,
 };
 use single_instance::{
-    load_or_create_instance_token, notify_single_instance_handoff_failed,
-    register_active_single_instance_server, send_single_instance_command_with_ack_retry,
-    should_notify_handoff_failure, shutdown_active_single_instance_server, SingleInstanceServer,
+    bind_single_instance_or_handoff, load_or_create_instance_token,
+    notify_single_instance_handoff_failed, register_active_single_instance_server,
+    send_single_instance_command_with_ack_retry, should_notify_handoff_failure,
+    shutdown_active_single_instance_server, SingleInstanceBindOutcome, SingleInstanceServer,
     SINGLE_INSTANCE_PORT,
 };
 use runner_runtime::{
@@ -41,7 +42,6 @@ use osmat_win_driver::{
     DesktopUiaInspectionResult, FloorJobVerificationResult, LiveDesktopWindowInfo,
 };
 use std::fs;
-use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
@@ -579,33 +579,33 @@ pub fn run_desktop_host() {
     let instance_server = if is_self_test {
         None
     } else {
-        match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], SINGLE_INSTANCE_PORT))) {
-            Ok(listener) => {
+        match bind_single_instance_or_handoff(SINGLE_INSTANCE_PORT, || {
+            if opts.headless_tray {
+                send_single_instance_command_with_ack_retry("PING").is_some()
+            } else if let Some(ack) = send_single_instance_command_with_ack_retry("PING") {
+                let _ = allow_host_set_foreground(ack.host_pid);
+                send_single_instance_command_with_ack_retry("SHOW").is_some()
+            } else {
+                false
+            }
+        }) {
+            SingleInstanceBindOutcome::Bound(listener) => {
                 let token = load_or_create_instance_token();
                 let server = Arc::new(SingleInstanceServer::start(listener, token));
                 register_active_single_instance_server(Arc::clone(&server));
                 Some(server)
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
-                let handed_off = if opts.headless_tray {
-                    send_single_instance_command_with_ack_retry("PING").is_some()
-                } else if let Some(ack) = send_single_instance_command_with_ack_retry("PING") {
-                    let _ = allow_host_set_foreground(ack.host_pid);
-                    send_single_instance_command_with_ack_retry("SHOW").is_some()
-                } else {
-                    false
-                };
-                if !handed_off {
-                    eprintln!(
-                        "Osmat single-instance port 127.0.0.1:{SINGLE_INSTANCE_PORT} is already in use and IPC handoff failed after retries; exiting to prevent duplicate host."
-                    );
-                    if should_notify_handoff_failure(handed_off, opts.headless_tray) {
-                        notify_single_instance_handoff_failed(SINGLE_INSTANCE_PORT);
-                    }
+            SingleInstanceBindOutcome::HandedOff => return,
+            SingleInstanceBindOutcome::Blocked => {
+                eprintln!(
+                    "Osmat single-instance port 127.0.0.1:{SINGLE_INSTANCE_PORT} is already in use and IPC handoff failed after retries; exiting to prevent duplicate host."
+                );
+                if should_notify_handoff_failure(false, opts.headless_tray) {
+                    notify_single_instance_handoff_failed(SINGLE_INSTANCE_PORT);
                 }
                 return;
             }
-            Err(err) => {
+            SingleInstanceBindOutcome::BindError(err) => {
                 eprintln!(
                     "Osmat failed to bind single-instance port 127.0.0.1:{SINGLE_INSTANCE_PORT}: {err}"
                 );
