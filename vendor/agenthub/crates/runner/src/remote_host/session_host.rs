@@ -503,6 +503,7 @@ impl<T: NativeTransport> NativeSessionHost<T> {
     }
 
     pub fn discover(&mut self) -> Result<Value, NativeError> {
+        let guard = crate::remote_network::WorkspaceGuard::default();
         let mut candidates = Vec::new();
         let mut seen_ids = std::collections::HashSet::new();
         let mut cursor: Option<String> = None;
@@ -543,7 +544,7 @@ impl<T: NativeTransport> NativeSessionHost<T> {
                     const MAX_DISCOVERED_WORKSPACE_KEYS: usize = 4096;
                     let resolved = dunce::canonicalize(PathBuf::from(raw_cwd))
                         .unwrap_or_else(|_| PathBuf::from(raw_cwd));
-                    if !crate::remote_network::is_forbidden_workspace_dir(&resolved) {
+                    if !guard.forbids(&resolved) {
                         let ws_id =
                             crate::privacy::workspace_id_for_path(&resolved.to_string_lossy());
                         if !self.discovered_workspaces.contains_key(&ws_id)
@@ -580,7 +581,7 @@ impl<T: NativeTransport> NativeSessionHost<T> {
                         .insert(raw_cwd.to_string(), resolved.clone());
                     resolved
                 };
-                if raw_cwd != "." && crate::remote_network::is_forbidden_workspace_dir(&cwd) {
+                if raw_cwd != "." && guard.forbids(&cwd) {
                     continue;
                 }
                 let title = thread["name"]

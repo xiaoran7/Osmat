@@ -90,9 +90,11 @@ describe('AgentHub multi-route reads', () => {
 
   it('preserves every binding on takeover, even when a cached preview of the same thread is idle', async () => {
     let state = 'idle';
+    let modelReads = 0;
     const base = await start(async input => {
       const binding = { hub_session_id: 'chat', provider_session_id: 'native', execution_state: state };
       switch (new URL(String(input)).pathname) {
+        case '/api/models': modelReads++; return Response.json({ data: [] });
         case '/api/status': return Response.json({ host_generation: 'gen' });
         case '/api/snapshot': return Response.json({ sessions: [
           binding, { ...binding, hub_session_id: 'preview', execution_state: 'idle' },
@@ -102,8 +104,10 @@ describe('AgentHub multi-route reads', () => {
       }
     });
     await fetch(`${base}/runners/${deskIdentity.device_id}/hello?osmat_local=1`);
+    expect(modelReads).toBe(1);
     state = 'running';
     const fresh = await (await fetch(base + '/sessions?osmat_local=live')).json();
+    expect(modelReads).toBe(1);
     expect(fresh).toMatchObject({
       sessions: [
         { binding: { hub_session_id: 'chat', execution_state: 'running' } },

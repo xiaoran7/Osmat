@@ -268,7 +268,7 @@ export class LocalOsmatRunnerDirectClient {
       return this.inFlightLiveSnap;
     }
     let cacheGen = this.snapGeneration;
-    const run = this.fetchLiveSnapshotUncached(verifiedStatus, (beforeInv, afterInv) => {
+    const run = this.fetchLiveSnapshotUncached('catalog', verifiedStatus, (beforeInv, afterInv) => {
       if (cacheGen === beforeInv) cacheGen = afterInv;
     }).then((snap) => {
       if (snap && cacheGen === this.snapGeneration) this.cachedLiveSnap = { at: Date.now(), snap };
@@ -281,6 +281,7 @@ export class LocalOsmatRunnerDirectClient {
   }
 
   private async fetchLiveSnapshotUncached(
+    purpose: 'catalog' | 'takeover',
     verifiedStatus?: VerifiedLocalRunnerStatus,
     onSelfInvalidate?: (beforeInv: number, afterInv: number) => void,
   ): Promise<LocalRunnerLiveSnapshot | null> {
@@ -291,7 +292,7 @@ export class LocalOsmatRunnerDirectClient {
       this.requestLocalApi(port, 'GET', '/api/status', undefined, 2_000),
       this.requestLocalApi(port, 'GET', '/api/snapshot', undefined, 2_500),
       this.requestLocalApi(port, 'GET', '/api/discover', undefined, 8_000),
-      this.requestLocalApi(port, 'GET', '/api/models', undefined, 2_500),
+      purpose === 'catalog' ? this.requestLocalApi(port, 'GET', '/api/models', undefined, 2_500) : null,
     ]);
     if (!snapRes.ok) return null;
 
@@ -301,7 +302,7 @@ export class LocalOsmatRunnerDirectClient {
       snapResJson: snapRes.json,
       discoverResOk: discoverRes.ok,
       discoverResJson: discoverRes.json,
-      modelsResJson: modelsRes.json,
+      modelsResJson: modelsRes?.json,
       defaultRunnerId: LOCAL_UNBOUND_RUNNER_ID,
     });
     if (!parsed) return null;
@@ -420,7 +421,7 @@ export class LocalOsmatRunnerDirectClient {
       ? (cloudBody.runners as Array<Record<string, unknown>>).map((r) => ({ ...r }))
       : [];
     // A takeover needs bindings, pending requests and discovery from the same uncached read.
-    const fresh = mode === 'live' ? await this.fetchLiveSnapshotUncached() : undefined;
+    const fresh = mode === 'live' ? await this.fetchLiveSnapshotUncached('takeover') : undefined;
     if (fresh === null) return { status: cloudStatus, body: cloudBody };
     let verifiedStatus: VerifiedLocalRunnerStatus | undefined;
     let hasLocalRunner = false;

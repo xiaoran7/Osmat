@@ -84,6 +84,7 @@ impl MultiProviderTransport {
         cwd: &str,
         provider: Option<&str>,
         model: Option<&str>,
+        plugins: &[crate::plugins::InstalledPluginRecord],
     ) {
         let provider_id = |prefix| id.trim_start_matches(prefix).to_owned();
         if id.starts_with("claude_") {
@@ -113,7 +114,7 @@ impl MultiProviderTransport {
                 self.antigravity_cached_models
                     .insert_if_room(provider_id("antigravity_"), model.to_owned());
             }
-        } else if let Some(plugin) = crate::plugins::find_enabled_plugin_for_session(id) {
+        } else if let Some(plugin) = plugins.iter().find(|p| p.manifest.matches_session_id(id)) {
             let prefix = plugin.manifest.effective_session_prefix();
             if !self.acp_cached_cwds.contains_key(id) {
                 self.acp_cached_cwds
@@ -309,6 +310,7 @@ impl MultiProviderTransport {
                             .unwrap_or(0);
                         std::cmp::Reverse(ms)
                     });
+                    let plugins = crate::plugins::list_installed_enabled();
                     for item in items.iter() {
                         if let (Some(id), Some(cwd)) = (item["id"].as_str(), item["cwd"].as_str()) {
                             let provider = item["provider"].as_str();
@@ -317,6 +319,7 @@ impl MultiProviderTransport {
                                 cwd,
                                 provider,
                                 item["model"].as_str(),
+                                &plugins,
                             );
                             if let Some(subs) = item.get("subagents").and_then(Value::as_array) {
                                 for sub in subs {
@@ -330,6 +333,7 @@ impl MultiProviderTransport {
                                             cwd,
                                             provider,
                                             sub.get("model").and_then(Value::as_str),
+                                            &plugins,
                                         );
                                     }
                                 }
@@ -392,5 +396,27 @@ impl MultiProviderTransport {
                 result
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovered_plugin_alias_uses_only_the_current_batch() {
+        let mut transport = MultiProviderTransport::new(None);
+        let plugin = serde_json::from_value(json!({
+            "id": "example", "version": "1", "enabled": true, "install_dir": ".", "installed_at": "",
+            "manifest": {
+                "id": "example", "name": "Example", "version": "1",
+                "session_prefixes": ["legacy_"], "runtime": {"command": "example"}
+            }
+        })).unwrap();
+        transport.remember_discovered_session("legacy_1", "work", None, None, &[plugin]);
+        assert!(transport.acp_cached_cwds.contains_key("legacy_1"));
+        assert!(transport.acp_cached_cwds.contains_key("example_legacy_1"));
+        transport.remember_discovered_session("legacy_2", "work", None, None, &[]);
+        assert!(!transport.acp_cached_cwds.contains_key("legacy_2"));
     }
 }
