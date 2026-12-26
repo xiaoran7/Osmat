@@ -119,8 +119,25 @@ const desktopErrors: Record<string, string> = {
   input_unconfirmed: '未收到电脑的确认，文字可能已输入，请核对后再发送',
 };
 
+const BUSINESS_NOT_FOUND_RE = /(?:^|_)(?:session|device|runner)_not_found$/i;
+
+function isBusinessNotFoundCode(code: string): boolean {
+  return BUSINESS_NOT_FOUND_RE.test(code.trim());
+}
+
+function formatBusinessNotFoundMessage(code: string): string {
+  const lower = code.trim().toLowerCase();
+  if (lower.endsWith('runner_not_found')) {
+    return '目标工作站执行器不存在或已解绑，请刷新设备列表后重试';
+  }
+  if (lower.endsWith('device_not_found')) {
+    return '目标工作站不存在或已解绑，请刷新设备列表后重试';
+  }
+  return '目标会话或工作站不存在，请刷新后重试';
+}
+
 export function describeDesktopError(code: string): string {
-  return desktopErrors[code] ?? `远端输入失败 (${code})`;
+  return desktopErrors[code] ?? (isBusinessNotFoundCode(code) ? formatBusinessNotFoundMessage(code) : `远端输入失败 (${code})`);
 }
 
 async function callRunnerDesktopRpc<T extends Record<string, unknown>>(
@@ -146,19 +163,21 @@ async function callRunnerDesktopRpc<T extends Record<string, unknown>>(
     if (res.ok && raw && raw.ok !== false) {
       return { ok: true, data: raw as T, status: res.status };
     }
-    const errCode = typeof raw?.error === 'string' ? raw.error : '';
+    const errCode = typeof raw?.error === 'string' ? raw.error.trim() : '';
+    const businessNotFound = isBusinessNotFoundCode(errCode);
     const unsupported =
-      res.status === 404 ||
+      (res.status === 404 && !businessNotFound) ||
       res.status === 501 ||
       errCode === 'host_rpc_unsupported' ||
       errCode === 'unsupported_platform' ||
       errCode === 'NOT_IMPLEMENTED';
     const offline = res.status === 503 || errCode === 'runner_offline';
+    const rawMessage = typeof raw?.message === 'string' ? raw.message.trim() : '';
     const fallbackMessage = unsupported
       ? '该工作站的 osmat-runner 版本较旧，升级本机 Osmat 后即可通过 Runner 通道零配置远控'
       : offline
         ? '目标工作站当前离线或 Runner 通道未就绪，请确认电脑端 Osmat 已运行'
-        : (typeof raw?.message === 'string' && raw.message) || errCode || `远控请求失败 (HTTP ${res.status})`;
+        : rawMessage || (businessNotFound ? formatBusinessNotFoundMessage(errCode) : errCode || `远控请求失败 (HTTP ${res.status})`);
     return {
       ok: false,
       unsupported,
@@ -489,20 +508,22 @@ export async function fetchRemoteRunnerSystemStatus(
       const snapshot = sanitizeDeviceSystemSnapshot(raw.system ?? raw, 'agenthub-runner');
       if (snapshot) return { ok: true, snapshot, receivedAtMs: Date.now() };
     }
-    const errCode = typeof raw?.error === 'string' ? raw.error : '';
+    const errCode = typeof raw?.error === 'string' ? raw.error.trim() : '';
+    const businessNotFound = isBusinessNotFoundCode(errCode);
     const unsupported =
-      res.status === 404 ||
+      (res.status === 404 && !businessNotFound) ||
       res.status === 501 ||
       errCode === 'host_rpc_unsupported' ||
       errCode === 'unsupported_insights_action' ||
       errCode === 'NOT_IMPLEMENTED';
+    const rawMessage = typeof raw?.message === 'string' ? raw.message.trim() : '';
     return {
       ok: false,
       snapshot: null,
       unsupported,
       error: unsupported
         ? '该工作站的 osmat-runner 暂未上报硬件遥测，升级本机 Osmat 后即可实时展示 CPU / 内存 / 磁盘'
-        : (typeof raw?.message === 'string' ? raw.message : errCode || `查询失败 (HTTP ${res.status})`),
+        : rawMessage || (businessNotFound ? formatBusinessNotFoundMessage(errCode) : errCode || `查询失败 (HTTP ${res.status})`),
     };
   } catch (err) {
     return classifyTelemetryCatch(err, '网络异常，无法读取设备状态', signal, deadline);
