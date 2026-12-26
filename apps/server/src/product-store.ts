@@ -8,7 +8,7 @@
  * Author: Tanner
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { deriveBranchPreview, hasTodoWriteEntries, projectActiveBranchEntries, resolveBranchTodos, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
@@ -21,6 +21,7 @@ import {
   ensureOsmatHomeLayout,
   loadDiskSkillsFromOsmatHome,
   readOsmatConfigOverrides,
+  readOsmatMemoryFileSafe,
   syncCustomSkillsWithOsmatHome,
   syncOsmatConfigFile,
   type OsmatHomeLayout,
@@ -158,16 +159,16 @@ export class ProductStore {
       syncOsmatConfigFile(homeLayout, this.settings);
     }
 
-    const memoryPath = homeLayout ? homeLayout.memoryFile : (this.dataDir ? join(this.dataDir, 'MEMORY.md') : null);
-    const userPath = homeLayout ? homeLayout.userMemoryFile : (this.dataDir ? join(this.dataDir, 'USER.md') : null);
-    const legacyMemPath = this.dataDir ? join(this.dataDir, 'MEMORY.md') : null;
-    const legacyUserPath = this.dataDir ? join(this.dataDir, 'USER.md') : null;
-    const memoryRaw = memoryPath && existsSync(memoryPath)
-      ? readFileSync(memoryPath, 'utf8')
-      : (legacyMemPath && existsSync(legacyMemPath) ? readFileSync(legacyMemPath, 'utf8') : '');
-    const userRaw = userPath && existsSync(userPath)
-      ? readFileSync(userPath, 'utf8')
-      : (legacyUserPath && existsSync(legacyUserPath) ? readFileSync(legacyUserPath, 'utf8') : '');
+    const memoryRaw = homeLayout
+      ? (readOsmatMemoryFileSafe(homeLayout.memoryFile, homeLayout.configDiagnostics, 'memory/MEMORY.md')
+        ?? readOsmatMemoryFileSafe(join(homeLayout.rootDir, 'MEMORY.md'), homeLayout.configDiagnostics, 'MEMORY.md')
+        ?? '')
+      : '';
+    const userRaw = homeLayout
+      ? (readOsmatMemoryFileSafe(homeLayout.userMemoryFile, homeLayout.configDiagnostics, 'memory/USER.md')
+        ?? readOsmatMemoryFileSafe(join(homeLayout.rootDir, 'USER.md'), homeLayout.configDiagnostics, 'USER.md')
+        ?? '')
+      : '';
     this.memoryStore = new DeclarativeMemoryStore({ memoryRaw, userRaw });
     const diskSkills = homeLayout ? loadDiskSkillsFromOsmatHome(homeLayout.skillsDir, 'global') : null;
     this.skillsRegistry = new SkillsRegistry(mergeSeedSkills(loadedSkills, diskSkills, { hasDiskSkillsDir: skillsDirExisted }));

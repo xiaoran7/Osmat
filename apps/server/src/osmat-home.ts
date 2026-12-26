@@ -156,6 +156,40 @@ function formatConfigDiagnostic(d: OsmatConfigDiagnostic): string {
   return d.field ? `${d.field} (${d.code}): ${d.message}` : `${d.code}: ${d.message}`;
 }
 
+export function readOsmatMemoryFileSafe(
+  filePath: string,
+  diagnostics?: OsmatConfigDiagnostic[],
+  field?: string,
+): string | null {
+  const diagField = field ?? basename(filePath);
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) {
+      const diagnostic: OsmatConfigDiagnostic = {
+        code: 'MEMORY_PATH_NOT_FILE',
+        field: diagField,
+        message: 'memory path is not a regular file',
+      };
+      diagnostics?.push(diagnostic);
+      console.warn(`[osmat-home] Memory read warning (${filePath}): ${formatConfigDiagnostic(diagnostic)}`);
+      return null;
+    }
+    return readFileSync(filePath, 'utf8');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return null;
+    const reason = code || (err instanceof Error ? err.message : String(err));
+    const diagnostic: OsmatConfigDiagnostic = {
+      code: 'MEMORY_READ_ERROR',
+      field: diagField,
+      message: `failed to read memory file (${reason})`,
+    };
+    diagnostics?.push(diagnostic);
+    console.warn(`[osmat-home] Memory read warning (${filePath}): ${formatConfigDiagnostic(diagnostic)}`);
+    return null;
+  }
+}
+
 function validateConfigBaseUrl(
   field: 'upstreamBaseUrl' | 'agentHubBaseUrl',
   value: unknown,
@@ -351,11 +385,11 @@ export function ensureOsmatHomeLayout(
   const legacyMemory = join(layout.rootDir, 'MEMORY.md');
   const legacyUser = join(layout.rootDir, 'USER.md');
   if (!existsSync(layout.memoryFile)) {
-    const seed = existsSync(legacyMemory) ? readFileSync(legacyMemory, 'utf8') : '';
+    const seed = readOsmatMemoryFileSafe(legacyMemory, layout.configDiagnostics, 'MEMORY.md') ?? '';
     writeAtomicUtf8Sync(layout.memoryFile, seed, true);
   }
   if (!existsSync(layout.userMemoryFile)) {
-    const seed = existsSync(legacyUser) ? readFileSync(legacyUser, 'utf8') : '';
+    const seed = readOsmatMemoryFileSafe(legacyUser, layout.configDiagnostics, 'USER.md') ?? '';
     writeAtomicUtf8Sync(layout.userMemoryFile, seed, true);
   }
 

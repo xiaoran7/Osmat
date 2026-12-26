@@ -150,9 +150,18 @@ export function rowToSessionMeta(row: Record<string, unknown>): SessionSummaryRo
     } catch { /* ignore */ }
   }
   const activeLeafId = typeof row.active_leaf_id === 'string' ? row.active_leaf_id || null : undefined;
-  const allowedTools = row.allowed_tools_json === '[]'
-    ? []
-    : normalizeAllowedTools(JSON.parse(String(row.allowed_tools_json)));
+  let allowedTools: string[] = [];
+  if (row.allowed_tools_json !== '[]') {
+    try {
+      allowedTools = normalizeAllowedTools(JSON.parse(String(row.allowed_tools_json)));
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[product-sqlite] Malformed allowed_tools_json for session "${String(row.session_id)}"; falling back to empty allowedTools (${reason})`,
+      );
+      allowedTools = [];
+    }
+  }
   return {
     sessionId: String(row.session_id),
     title: String(row.title ?? '新建对话'),

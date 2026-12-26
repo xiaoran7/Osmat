@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固服务端启动读取、SQLite 会话行解析与 JSONC DIY 配置校验：在 `apps/server/src/osmat-home.ts` 新增共享 `readOsmatMemoryFileSafe` 辅助函数（`statSync().isFile()` + `try/catch` 隔离 `EISDIR`/`EACCES`、输出告警并写入 `OsmatConfigDiagnostic`），复用于 `ensureOsmatHomeLayout`、`ProductStore`（`apps/server/src/product-store.ts`）与 `bootstrapScopedAgentContext`（`apps/server/src/context-bootstrap.ts`），保留可读旧版根目录记忆迁移且绝不覆盖已有目录；在 `apps/server/src/product-sqlite-schema.ts` 的 `rowToSessionMeta` 中为 `allowed_tools_json` 补齐 `try/catch` 隔离畸形 JSON/非数组数据并按最小权限回退 `[]`（保持 `isCorruptSqliteError` 不变，避免单行坏列误隔离健康数据库）；在 `packages/plugins/src/registry.ts` 与 `apps/server/src/store.ts` 中加固 `cloneDiyProfile`、抽离同构 `validateAndPruneDiyProfile` 校验 `OsmatHubStore.applySnapshot` 的 `diyProfile` 快照并打印叶子级告警，修复 `stripJsoncToCleanJson` 在纯 CR（`\r`）换行下 `//` 注释吞噬全文的问题（保留字符串内 `//`），并在 `parseAndPruneDiyJsonc` 中按叶子剪枝拒绝 `profileName` 与 `liveApiKey` 的 ASCII 控制字符（保留 `customSystemPreamble` 多行文本），补充服务端与插件回归测试（`apps/server/test/startup-resilience-guards.test.ts`、`packages/plugins/test/plugins.test.ts`）。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
