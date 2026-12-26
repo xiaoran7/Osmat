@@ -103,7 +103,7 @@ export function commitAgentHubAttachmentsWithBudget(options: CommitAgentHubAttac
     onCommitted,
     isScopeStale,
   } = options;
-  if (incoming.length === 0) return false;
+  if (incoming.length === 0 || isScopeStale?.()) return false;
   const fitsEnvelope = (staged: ReadonlyArray<RemoteAttachmentPayload>): boolean =>
     !exceedsRemoteCommandBudget(
       {
@@ -123,45 +123,68 @@ export function commitAgentHubAttachmentsWithBudget(options: CommitAgentHubAttac
     return false;
   }
 
+  type CommitOutcome =
+    | { status: 'stale' }
+    | { status: 'committed'; list: RemoteAttachmentPayload[] }
+    | { status: 'overflow'; list: RemoteAttachmentPayload[] };
+
   let invokedSynchronously = true;
-  const syncResult: {
-    status: 'pending' | 'committed' | 'overflow';
-    list: RemoteAttachmentPayload[] | null;
-  } = { status: 'pending', list: null };
-  let deferredSettled = false;
+  const syncResult: { outcome: CommitOutcome | null } = { outcome: null };
+  let deferredOutcome: CommitOutcome | null = null;
+  let deferredFlushScheduled = false;
+  let emittedStatus: 'none' | 'committed' | 'overflow' = 'none';
 
   setAttachments((prev) => {
+    if (isScopeStale?.()) {
+      if (invokedSynchronously) {
+        syncResult.outcome = { status: 'stale' };
+      } else {
+        deferredOutcome = { status: 'stale' };
+      }
+      return prev;
+    }
     const fits = fitsEnvelope(prev);
     const nextList = fits ? [...prev, ...incoming] : prev;
+    const outcome: CommitOutcome = { status: fits ? 'committed' : 'overflow', list: nextList };
     if (invokedSynchronously) {
-      syncResult.status = fits ? 'committed' : 'overflow';
-      syncResult.list = nextList;
-    } else if (!deferredSettled) {
-      deferredSettled = true;
-      queueMicrotask(() => {
-        if (isScopeStale?.()) return;
-        attachmentsRef.current = nextList;
-        if (fits) {
-          onCommitted?.();
-        } else {
-          onToast?.(remoteAttachmentBudgetOverflowToast(isEn));
-        }
-      });
+      syncResult.outcome = outcome;
+    } else {
+      deferredOutcome = outcome;
+      if (!deferredFlushScheduled) {
+        deferredFlushScheduled = true;
+        queueMicrotask(() => {
+          deferredFlushScheduled = false;
+          const settled = deferredOutcome;
+          deferredOutcome = null;
+          if (!settled || settled.status === 'stale' || isScopeStale?.()) return;
+          attachmentsRef.current = settled.list;
+          if (settled.status === 'committed') {
+            if (emittedStatus !== 'committed') {
+              emittedStatus = 'committed';
+              onCommitted?.();
+            }
+          } else if (emittedStatus !== 'overflow') {
+            emittedStatus = 'overflow';
+            onToast?.(remoteAttachmentBudgetOverflowToast(isEn));
+          }
+        });
+      }
     }
     return nextList;
   });
   invokedSynchronously = false;
 
-  if (syncResult.status === 'overflow') {
-    attachmentsRef.current = syncResult.list!;
-    onToast?.(remoteAttachmentBudgetOverflowToast(isEn));
-    return false;
-  }
-  if (syncResult.status === 'committed') {
-    attachmentsRef.current = syncResult.list!;
+  if (syncResult.outcome) {
+    if (syncResult.outcome.status === 'stale' || isScopeStale?.()) return false;
+    attachmentsRef.current = syncResult.outcome.list;
+    if (syncResult.outcome.status === 'overflow') {
+      onToast?.(remoteAttachmentBudgetOverflowToast(isEn));
+      return false;
+    }
     onCommitted?.();
     return true;
   }
+  if (isScopeStale?.()) return false;
   // Deferred React updater: optimistically sync ref until React flushes the queued updater.
   attachmentsRef.current = [...attachmentsRef.current, ...incoming];
   return true;

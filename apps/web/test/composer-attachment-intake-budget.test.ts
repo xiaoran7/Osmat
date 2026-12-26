@@ -7,6 +7,9 @@
  * 3. Mid-read `appendQueuedToDraft` overflow guard + explicit toast (outside pure state updaters,
  *    both synchronous and deferred/StrictMode React updaters, plus `attachFilesToComposerQuotes`).
  * 4. Mid-read `syncRemoveRemoteAttachmentById` freeing budget so valid incoming files commit cleanly.
+ * 5. Stale session scope checked before enqueuing in deferred `setAttachments` updaters.
+ * 6. Replayed / abandoned deferred updaters emit feedback only for the final actual commit,
+ *    including the #929 delayed `setAttachments` StrictMode scenario.
  * Author: Tanner
  */
 import { describe, expect, it, vi } from 'vitest';
@@ -404,5 +407,208 @@ describe('Attachment intake fail-fast and live commit-time budget re-validation'
     expect(img2.getReads()).toBe(1);
     expect(liveRemoteImages.map((img) => img.name)).toEqual(['shot-1.png', 'shot-2.png']);
     expect(remoteToasts.some((m) => m.includes('10 MiB'))).toBe(false);
+  });
+
+  it('5. rejects stale-session attachments before enqueuing when deferred setAttachments updater runs after session switch', async () => {
+    const incoming = makeAttachment('session-a.png', 1024);
+    const sessionBExisting = makeAttachment('session-b.png', 512);
+    const session = { hubSessionId: 'hub_session_a', hostGeneration: 'gen-1' };
+
+    let currentScope = 'runner_a\0hub_session_a\0codex';
+    const expectedScope = currentScope;
+    const attachmentsRef = { current: [] as RemoteAttachmentPayload[] };
+    const queuedUpdaters: Array<(prev: RemoteAttachmentPayload[]) => RemoteAttachmentPayload[]> = [];
+    const setAttachments = vi.fn(
+      (action: RemoteAttachmentPayload[] | ((prev: RemoteAttachmentPayload[]) => RemoteAttachmentPayload[])) => {
+        queuedUpdaters.push(typeof action === 'function' ? action : () => action);
+      },
+    );
+    const onToast = vi.fn();
+    const onCommitted = vi.fn();
+
+    const committed = commitAgentHubAttachmentsWithBudget({
+      attachmentsRef,
+      setAttachments,
+      incoming: [incoming],
+      getPromptDraft: () => 'inspect',
+      session,
+      isEn: true,
+      onToast,
+      onCommitted,
+      isScopeStale: () => currentScope !== expectedScope,
+    });
+    expect(committed).toBe(true);
+    expect(queuedUpdaters).toHaveLength(1);
+
+    // Switch to session B before React executes the queued updater.
+    currentScope = 'runner_a\0hub_session_b\0codex';
+    const sessionBState: RemoteAttachmentPayload[] = [sessionBExisting];
+    attachmentsRef.current = sessionBState;
+
+    const result = queuedUpdaters[0]!(sessionBState);
+    expect(result).toBe(sessionBState);
+    expect(result).toEqual([sessionBExisting]);
+
+    await Promise.resolve();
+    expect(attachmentsRef.current).toBe(sessionBState);
+    expect(onCommitted).not.toHaveBeenCalled();
+    expect(onToast).not.toHaveBeenCalled();
+
+    // Direct call after scope is already stale exits immediately without queueing or toasting.
+    const lateCommitted = commitAgentHubAttachmentsWithBudget({
+      attachmentsRef,
+      setAttachments,
+      incoming: [incoming],
+      getPromptDraft: () => 'inspect',
+      session,
+      isEn: true,
+      onToast,
+      onCommitted,
+      isScopeStale: () => currentScope !== expectedScope,
+    });
+    expect(lateCommitted).toBe(false);
+    expect(setAttachments).toHaveBeenCalledTimes(1);
+    expect(onCommitted).not.toHaveBeenCalled();
+    expect(onToast).not.toHaveBeenCalled();
+  });
+
+  it('6. emits feedback only for the final actual commit across replayed, abandoned, and #929 delayed StrictMode updaters', async () => {
+    const session = { hubSessionId: 'hub_replay', hostGeneration: 'gen-1' };
+    const incoming = makeAttachment('incoming.png', 5_500_000);
+    const restored = makeAttachment('restored.png', 5_500_000);
+
+    // 6a. Replay: pass 1 fits, pass 2 overflows -> only overflow toast fires, 0 onCommitted.
+    {
+      const attachmentsRef = { current: [] as RemoteAttachmentPayload[] };
+      let updater!: (prev: RemoteAttachmentPayload[]) => RemoteAttachmentPayload[];
+      const onToast = vi.fn();
+      const onCommitted = vi.fn();
+      commitAgentHubAttachmentsWithBudget({
+        attachmentsRef,
+        setAttachments: (action) => { updater = typeof action === 'function' ? action : () => action; },
+        incoming: [incoming],
+        getPromptDraft: () => 'check',
+        session,
+        isEn: true,
+        onToast,
+        onCommitted,
+      });
+      const pass1 = updater([]);
+      expect(pass1).toEqual([incoming]);
+      const prevOverflow = [restored];
+      const pass2 = updater(prevOverflow);
+      expect(pass2).toBe(prevOverflow);
+      await Promise.resolve();
+      expect(attachmentsRef.current).toBe(prevOverflow);
+      expect(onCommitted).toHaveBeenCalledTimes(0);
+      expect(onToast).toHaveBeenCalledTimes(1);
+    }
+
+    // 6b. Replay: pass 1 overflows, pass 2 fits -> only onCommitted fires, 0 onToast.
+    {
+      const attachmentsRef = { current: [] as RemoteAttachmentPayload[] };
+      let updater!: (prev: RemoteAttachmentPayload[]) => RemoteAttachmentPayload[];
+      const onToast = vi.fn();
+      const onCommitted = vi.fn();
+      commitAgentHubAttachmentsWithBudget({
+        attachmentsRef,
+        setAttachments: (action) => { updater = typeof action === 'function' ? action : () => action; },
+        incoming: [incoming],
+        getPromptDraft: () => 'check',
+        session,
+        isEn: true,
+        onToast,
+        onCommitted,
+      });
+      const prevOverflow = [restored];
+      expect(updater(prevOverflow)).toBe(prevOverflow);
+      const pass2 = updater([]);
+      expect(pass2).toEqual([incoming]);
+      await Promise.resolve();
+      expect(attachmentsRef.current).toEqual([incoming]);
+      expect(onCommitted).toHaveBeenCalledTimes(1);
+      expect(onToast).toHaveBeenCalledTimes(0);
+    }
+
+    // 6c. Abandoned / stale on replay: pass 1 fits, scope turns stale before pass 2 / commit -> 0 feedback.
+    {
+      let stale = false;
+      const attachmentsRef = { current: [] as RemoteAttachmentPayload[] };
+      let updater!: (prev: RemoteAttachmentPayload[]) => RemoteAttachmentPayload[];
+      const onToast = vi.fn();
+      const onCommitted = vi.fn();
+      commitAgentHubAttachmentsWithBudget({
+        attachmentsRef,
+        setAttachments: (action) => { updater = typeof action === 'function' ? action : () => action; },
+        incoming: [incoming],
+        getPromptDraft: () => 'check',
+        session,
+        isEn: true,
+        onToast,
+        onCommitted,
+        isScopeStale: () => stale,
+      });
+      expect(updater([])).toEqual([incoming]);
+      stale = true;
+      const otherSessionPrev = [restored];
+      expect(updater(otherSessionPrev)).toBe(otherSessionPrev);
+      await Promise.resolve();
+      expect(onCommitted).toHaveBeenCalledTimes(0);
+      expect(onToast).toHaveBeenCalledTimes(0);
+    }
+
+    // 6d. #929 delayed setAttachments spy + StrictMode double-invocation: feedback fires once after microtask.
+    {
+      const attachmentsRef = { current: [] as RemoteAttachmentPayload[] };
+      const setAttachments = vi.fn();
+      const onToast = vi.fn();
+      let insideUpdater = false;
+      const onCommitted = vi.fn(() => {
+        expect(insideUpdater).toBe(false);
+      });
+      const smallFile = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'strictmode.png', { type: 'image/png' });
+      const ok = await enqueueAgentHubAttachments([smallFile], {
+        queue: createSerializedAttachmentQueue(),
+        expectedScopeKey: 'scope_a',
+        getCurrentScopeKey: () => 'scope_a',
+        getAttachments: () => attachmentsRef.current,
+        getPromptDraft: () => '',
+        commitAttachments: (next) =>
+          commitAgentHubAttachmentsWithBudget({
+            attachmentsRef,
+            setAttachments,
+            incoming: next,
+            getPromptDraft: () => '',
+            session,
+            isEn: true,
+            onToast,
+            onCommitted,
+            isScopeStale: () => false,
+          }),
+        session,
+        isEn: true,
+        onToast,
+        readFile: async () => ({
+          name: 'strictmode.png',
+          media_type: 'image/png',
+          encoding: 'base64',
+          data: 'iVBORw==',
+        }),
+      });
+      expect(ok).toBe(true);
+      expect(setAttachments).toHaveBeenCalledTimes(1);
+      const updater = setAttachments.mock.calls[0]![0] as (prev: RemoteAttachmentPayload[]) => RemoteAttachmentPayload[];
+      insideUpdater = true;
+      const first = updater([]);
+      const second = updater([]);
+      insideUpdater = false;
+      expect(first).toEqual([{ name: 'strictmode.png', media_type: 'image/png', encoding: 'base64', data: 'iVBORw==' }]);
+      expect(second).toEqual([{ name: 'strictmode.png', media_type: 'image/png', encoding: 'base64', data: 'iVBORw==' }]);
+      // Not emitted synchronously inside the pure state updater.
+      expect(onCommitted).toHaveBeenCalledTimes(0);
+      await Promise.resolve();
+      expect(onCommitted).toHaveBeenCalledTimes(1);
+      expect(onToast).toHaveBeenCalledTimes(0);
+    }
   });
 });
