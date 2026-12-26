@@ -325,9 +325,35 @@ function toolIdentityMatches(item: Record<string, unknown>, entry: HistoryItem):
   return itemArgs !== null;
 }
 
+function matchesEntryIdForTurn(
+  entry: HistoryItem,
+  itemId: string,
+  turnId: string | undefined,
+): boolean {
+  if (entry.id !== itemId) return false;
+  return !(turnId && entry.turn_id) || entry.turn_id === turnId;
+}
+
+function scopedItemKey(itemId: string, turnId: string | undefined): string {
+  return turnId ? `${turnId}\0${itemId}` : itemId;
+}
+
+function extractFrameTurnId(
+  event: ReturnType<typeof toCoreRemoteEvent>['payload']['event'],
+  currentTurnId?: string,
+): string | undefined {
+  const params = event?.raw?.params;
+  const fromParams = params ? extractEventTurnId(params) : undefined;
+  if (fromParams) return fromParams;
+  const fromBinding = event?.binding?.current_turn_id;
+  if (typeof fromBinding === 'string' && fromBinding.length > 0) return fromBinding;
+  return currentTurnId;
+}
+
 interface ConfirmedEventAnalysis {
   confirmedCompletedIndices: Set<number>;
   confirmedIndexByItemId: Map<string, number>;
+  turnByIndex: Array<string | undefined>;
   lastConfirmedCompleted: number;
 }
 
@@ -345,7 +371,10 @@ function analyzeConfirmedEvents(
       if (prevEntry.kind !== 'tool' || prevEntry.status === 'running') continue;
       if (prevEntry.id) {
         const byId = items.findIndex((entry, idx) =>
-          !claimedToolIndices.has(idx) && entry.kind === 'tool' && entry.status !== 'running' && entry.id === prevEntry.id,
+          !claimedToolIndices.has(idx) &&
+          entry.kind === 'tool' &&
+          entry.status !== 'running' &&
+          matchesEntryIdForTurn(entry, prevEntry.id!, prevEntry.turn_id),
         );
         if (byId >= 0) {
           claimedToolIndices.add(byId);
@@ -367,37 +396,50 @@ function analyzeConfirmedEvents(
 
   const confirmedCompletedIndices = new Set<number>();
   const confirmedIndexByItemId = new Map<string, number>();
+  const turnByIndex: Array<string | undefined> = new Array(events.length);
   let lastConfirmedCompleted = -1;
-  const markConfirmed = (index: number, itemId: string | undefined) => {
+  let currentTurnId: string | undefined;
+  const markConfirmed = (index: number, itemId: string | undefined, turn: string | undefined) => {
     confirmedCompletedIndices.add(index);
-    if (itemId) confirmedIndexByItemId.set(itemId, index);
+    if (itemId) confirmedIndexByItemId.set(scopedItemKey(itemId, turn), index);
     lastConfirmedCompleted = index;
   };
 
   for (let i = 0; i < events.length; i++) {
     const event = toCoreRemoteEvent(events[i]!).payload.event;
+    if (event?.kind === 'turn/started') {
+      currentTurnId = extractFrameTurnId(event);
+      turnByIndex[i] = currentTurnId;
+      continue;
+    }
+    if (event?.kind === 'turn/completed' || event?.kind === 'turn/failed') {
+      turnByIndex[i] = extractFrameTurnId(event, currentTurnId);
+      currentTurnId = undefined;
+      continue;
+    }
+    const turn = extractFrameTurnId(event, currentTurnId);
+    turnByIndex[i] = turn;
     if (event?.kind !== 'item/completed') continue;
     const params = event.raw?.params;
     const item = params?.item as Record<string, unknown> | undefined;
     if (!params || !item) continue;
-    const turn = extractEventTurnId(params);
     const itemId = extractFrameItemId(params);
     if (isCompletedMessageItem(item)) {
       const role = item.type === 'agentMessage' ? 'assistant' : 'user';
       const text = typeof item.text === 'string' ? item.text : '';
-      const matched = items.some(entry => (itemId && entry.id === itemId) ||
+      const matched = items.some(entry => (itemId && matchesEntryIdForTurn(entry, itemId, turn)) ||
         (turn && entry.turn_id === turn && entry.role === role && text && entry.text === text));
-      if (matched) markConfirmed(i, itemId);
+      if (matched) markConfirmed(i, itemId, turn);
       continue;
     }
     if (!isToolItemPayload(item)) continue;
     if (itemId) {
       const byId = items.findIndex(entry =>
-        entry.kind === 'tool' && entry.status !== 'running' && entry.id === itemId,
+        entry.kind === 'tool' && entry.status !== 'running' && matchesEntryIdForTurn(entry, itemId, turn),
       );
       if (byId >= 0) {
         claimedToolIndices.add(byId);
-        markConfirmed(i, itemId);
+        markConfirmed(i, itemId, turn);
         continue;
       }
     }
@@ -412,10 +454,10 @@ function analyzeConfirmedEvents(
     );
     if (byFallback >= 0) {
       claimedToolIndices.add(byFallback);
-      markConfirmed(i, itemId);
+      markConfirmed(i, itemId, turn);
     }
   }
-  return { confirmedCompletedIndices, confirmedIndexByItemId, lastConfirmedCompleted };
+  return { confirmedCompletedIndices, confirmedIndexByItemId, turnByIndex, lastConfirmedCompleted };
 }
 
 function isFrameConfirmed(
@@ -427,7 +469,7 @@ function isFrameConfirmed(
   if (event?.kind === 'item/completed') return analysis.confirmedCompletedIndices.has(index);
   const itemId = extractFrameItemId(event?.raw?.params);
   if (itemId) {
-    const confirmedIdx = analysis.confirmedIndexByItemId.get(itemId);
+    const confirmedIdx = analysis.confirmedIndexByItemId.get(scopedItemKey(itemId, analysis.turnByIndex[index]));
     return confirmedIdx !== undefined && index <= confirmedIdx;
   }
   return index <= analysis.lastConfirmedCompleted;
@@ -450,15 +492,6 @@ export function confirmedMessageIndex(
     if (hasTranscriptContent([events[i]!])) break;
   }
   return lastConfirmed;
-}
-
-function unconfirmedTailEvents(
-  events: RemoteEventEnvelope[],
-  items: HistoryItem[],
-  before?: HistoryItem[] | null,
-): RemoteEventEnvelope[] {
-  const analysis = analyzeConfirmedEvents(events, items, before);
-  return events.filter((frame, index) => !isFrameConfirmed(frame, index, analysis));
 }
 
 function hasNonEmptyBody(entry: HistoryItem): boolean {
@@ -541,35 +574,38 @@ function hasAdvancedToNewerTurn(
   return allTurnsAppearBeforeIndex(after, streamTurns, lastAfterTurnIndex);
 }
 
+interface ScopedTailFrame {
+  frame: RemoteEventEnvelope;
+  turnId: string | undefined;
+}
+
 function snapshotConfirmsStreamingTail(
   before: HistoryItem[] | null,
   after: HistoryItem[],
-  missing: RemoteEventEnvelope[],
+  missing: readonly ScopedTailFrame[],
 ): boolean {
   const streamTurns = new Set<string>();
   const itemlessStreamTurns = new Set<string>();
-  const streamItemIds = new Set<string>();
+  const streamItems = new Map<string, { itemId: string; turnId: string | undefined }>();
   let streamDeltaText = '';
-  for (const frame of missing) {
-    if (!hasTranscriptContent([frame])) continue;
+  for (const { frame, turnId } of missing) {
     const params = toCoreRemoteEvent(frame).payload.event?.raw?.params;
     if (!params) continue;
-    const turnId = extractEventTurnId(params);
     const itemId = extractFrameItemId(params);
     if (turnId) {
       streamTurns.add(turnId);
       if (!itemId) itemlessStreamTurns.add(turnId);
     }
-    if (itemId) streamItemIds.add(itemId);
+    if (itemId) streamItems.set(scopedItemKey(itemId, turnId), { itemId, turnId });
     if (typeof params.delta === 'string') streamDeltaText += params.delta;
   }
 
-  if (streamItemIds.size > 0) {
+  if (streamItems.size > 0) {
     let allConfirmed = true;
     let allUnconfirmedAreTrimmedTools = true;
-    for (const itemId of streamItemIds) {
-      const entry = after.find(item => item.id === itemId);
-      const prior = before?.find(item => item.id === itemId);
+    for (const { itemId, turnId } of streamItems.values()) {
+      const entry = after.find(item => matchesEntryIdForTurn(item, itemId, turnId));
+      const prior = before?.find(item => matchesEntryIdForTurn(item, itemId, turnId));
       const confirmed = Boolean(
         entry && (!prior ? hasNonEmptyBody(entry) : !sameEventValue(entry, prior)),
       );
@@ -589,7 +625,7 @@ function snapshotConfirmsStreamingTail(
     }
     if (streamTurns.size > 0 && hasAdvancedToNewerTurn(before, after, streamTurns)) return true;
     // Gateway-trimmed tools keep output: "" across snapshots. Allow same-turn progression
-    // only when every unconfirmed streamItemId is already present as a trimmed tool.
+    // only when every unconfirmed streamItem is already present as a trimmed tool.
     if (allUnconfirmedAreTrimmedTools && streamTurns.size > 0) {
       return hasSameTurnProgression(before, after, streamTurns);
     }
@@ -628,17 +664,19 @@ export function missingStreamContent(events: RemoteEventEnvelope[], snapshot: Re
   const tail = index < 0 ? events : events.slice(index + 1);
   if (!hasTranscriptContent(tail)) return false;
   const before = index >= 0 ? extractSnapshotItemsArray(events[index]) : null;
-  const missing = unconfirmedTailEvents(tail, after, before);
-  if (!hasTranscriptContent(missing)) return false;
-  if (before && sameEventValue(before, after)) return true;
-  const completedFrames: RemoteEventEnvelope[] = [];
-  const streamingMissing: RemoteEventEnvelope[] = [];
-  for (const frame of missing) {
-    if (!hasTranscriptContent([frame])) continue;
+  const analysis = analyzeConfirmedEvents(tail, after, before);
+  const completedFrames: ScopedTailFrame[] = [];
+  const streamingMissing: ScopedTailFrame[] = [];
+  for (let i = 0; i < tail.length; i++) {
+    const frame = tail[i]!;
+    if (isFrameConfirmed(frame, i, analysis) || !hasTranscriptContent([frame])) continue;
     const ev = toCoreRemoteEvent(frame).payload.event;
-    if (ev?.kind === 'item/completed') completedFrames.push(frame);
-    else streamingMissing.push(frame);
+    const scoped: ScopedTailFrame = { frame, turnId: analysis.turnByIndex[i] };
+    if (ev?.kind === 'item/completed') completedFrames.push(scoped);
+    else streamingMissing.push(scoped);
   }
+  if (!completedFrames.length && !streamingMissing.length) return false;
+  if (before && sameEventValue(before, after)) return true;
   if (!completedFrames.length) return !snapshotConfirmsStreamingTail(before, after, streamingMissing);
   if (!before) return true;
   const lastTurnIndex = findLastTurnIndex(after);
@@ -646,9 +684,7 @@ export function missingStreamContent(events: RemoteEventEnvelope[], snapshot: Re
   if (lastTurn && before.some(item => item.turn_id === lastTurn)) return true;
   if (lastTurn) {
     const completedTurns = new Set<string>();
-    for (const frame of completedFrames) {
-      const params = toCoreRemoteEvent(frame).payload.event?.raw?.params;
-      const turnId = params ? extractEventTurnId(params) : undefined;
+    for (const { turnId } of completedFrames) {
       if (turnId) completedTurns.add(turnId);
     }
     if (completedTurns.has(lastTurn)) return true;
@@ -657,7 +693,7 @@ export function missingStreamContent(events: RemoteEventEnvelope[], snapshot: Re
   } else {
     let hasCompletedMessage = false;
     let hasCompletedAssistantMessage = false;
-    for (const frame of completedFrames) {
+    for (const { frame } of completedFrames) {
       const item = toCoreRemoteEvent(frame).payload.event?.raw?.params?.item as Record<string, unknown> | undefined;
       if (isCompletedMessageItem(item)) hasCompletedMessage = true;
       if (item?.type === 'agentMessage') hasCompletedAssistantMessage = true;
