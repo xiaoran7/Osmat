@@ -80,7 +80,11 @@ pub fn compute_osmat_runner_doctor_ok(
     host_doctor_ok: bool,
     live: &LocalRunnerLiveProbe,
 ) -> bool {
-    system_ok && host_doctor_ok && !live.port_occupied_by_other && !live.duplicate_runners_detected
+    system_ok
+        && host_doctor_ok
+        && !live.http_host_not_running
+        && !live.port_occupied_by_other
+        && !live.duplicate_runners_detected
 }
 
 /// Collects a full in-process runner doctor report by linking `osmat-win-driver` natively

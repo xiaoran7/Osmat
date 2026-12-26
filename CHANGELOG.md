@@ -7,6 +7,10 @@
 ## [Unreleased]
 
 - 修复 `DovetRelayClient`（`packages/plugins/src/dovet-client.ts`）将调用方主动取消误报为超时或 502 不可达的问题：在 `request()` 与 `openFileStream()` 的 `onCallerAbort` 及 `reader.read()` 捕获分支先检查调用方 `AbortSignal` 状态并通过 `describeCallerAbort` 统一抛出 `499` `DOVET_ABORTED`（`causeCode: "ABORT_ERR"`），保持真实请求/响应头超时（`502` `DOVET_UNREACHABLE` / `FETCH_TIMEOUT`）与流空闲超时（`504` `DOVET_STREAM_IDLE_TIMEOUT` / `ETIMEDOUT`）语义不变，补充 `packages/plugins/test/dovet-client.test.ts` 回归测试。
+- 修复 Windows 本机工作站在 Runner 初始化期间反复离线、会话无法加载的问题（#756）。启动时最多回收 512 个 SQLite 空闲页，余量由运行中的 Runner 分批回收。仅当进程明确报告 "daemon_starting" 时才延长等待，总计最多 30 秒，无响应仍按 8 秒处理。
+- 修复会话读写繁忙时状态探测阻塞导致工作站反复离线的问题。主循环会更新健康状态，超过 25 秒无进展时报告异常。
+- 修复本机 Hub 和 Windows 宿主将 Runner 心跳过期误报为端口冲突的问题。心跳过期时暂停绑定，保护外部进程，恢复后重新识别在线状态。
+
 - README 改用默认纯色工作台的桌面和手机视口截图，随阅读主题切换浅色和深色。
 
 - 中英文首页新增桌面与手机实景、选包指引和首个任务示例。GitHub 增加双语故障、功能、文档表单及 PR 模板。移除旧桂花标识和内联单色图案，启动页与 README 统一使用 Osma 头像。
