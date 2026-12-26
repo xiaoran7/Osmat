@@ -65,6 +65,7 @@ import {
   type SessionSearchHit,
 } from '../state/sessionSearchClient';
 import { SidebarAttentionStrip } from './SidebarAttentionStrip';
+import { SidebarBatchBar } from './SidebarBatchBar';
 import { SidebarSearchHits } from './SidebarSearchHits';
 import { SidebarSessionRow } from './SidebarSessionRow';
 import { SidebarVirtualList } from './SidebarVirtualList';
@@ -371,6 +372,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     archiveMany: archiveStore.archiveMany,
     unarchiveMany: archiveStore.unarchiveMany,
     archiveLocalSession: product.archiveSession,
+    deleteLocalSession: product.deleteSession,
     selectSession: product.selectSession,
     pushToast: product.pushToast,
   };
@@ -440,6 +442,16 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     [device, localRunner?.id, selectedAgentId, tabPool],
   );
 
+  const handleApplyBatchDelete = async () => {
+    const picked = selectedVisibleItems;
+    if (!picked.some((item) => item.kind === 'local')) return;
+    const result = await archiveControllerRef.current?.applyBatchDelete(picked);
+    if (!result?.aborted) {
+      setBatchSelectedKeys(new Set());
+      setBatchMode(false);
+    }
+  };
+
   const handleSelectSearchHit = useCallback((hit: SessionSearchHit) => {
     if (!searchScope.enabled || !searchScope.allowedSessionIds?.has(hit.sessionId)) return;
     triggerTactileFeedback('tick');
@@ -483,8 +495,14 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     if (isMobile) product.setDrawerOpen(false);
   }, [hub.selectRemoteSession, isMobile, onOpenRemoteSession, product.setDrawerOpen]);
   const showDeviceTagOnRow = device === 'all' && deviceCount > 1;
-  const selectedBatchCount = selectedVisibleItems.length;
-  const allVisibleSelected = visibleItems.length > 0 && selectedBatchCount === visibleItems.length;
+  const toggleAllVisibleBatch = () => {
+    setBatchSelectedKeys(
+      visibleItems.length > 0 && selectedVisibleItems.length === visibleItems.length
+        ? new Set()
+        : new Set(visibleItems.map(conversationSelectionKey)),
+    );
+  };
+  const localSelectedCount = selectedVisibleItems.filter((item) => item.kind === 'local').length;
 
   return (
     <div className="ah-sb-panel">
@@ -610,7 +628,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
             type="button"
             className={`ah-sb-batch-toggle${batchMode ? ' active' : ''}`}
             disabled={displayedPool.length === 0 && !batchMode}
-            title={isEn ? 'Batch archive or restore sessions' : '批量归档或恢复会话（不改动磁盘文件）'}
+            title={isEn ? 'Batch archive, restore, or delete local sessions' : '批量归档、恢复或删除本地会话'}
             onClick={() => {
               triggerTactileFeedback('tick');
               setBatchMode((prev) => !prev);
@@ -623,33 +641,18 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
         </div>
 
         {batchMode ? (
-          <div className="ah-sb-batch-bar">
-            <button
-              type="button"
-              className="ah-sb-batch-link"
-              onClick={() => {
-                if (allVisibleSelected) {
-                  setBatchSelectedKeys(new Set());
-                } else {
-                  setBatchSelectedKeys(new Set(visibleItems.map(conversationSelectionKey)));
-                }
-              }}
-            >
-              {allVisibleSelected
-                ? (isEn ? 'Clear' : '取消全选')
-                : (isEn ? `Select visible (${visibleItems.length})` : `全选当前 (${visibleItems.length})`)}
-            </button>
-            <button
-              type="button"
-              className="ah-sb-batch-apply"
-              disabled={selectedBatchCount === 0}
-              onClick={handleApplyBatchArchive}
-            >
-              {showArchived
-                ? (isEn ? `Restore (${selectedBatchCount})` : `恢复已选 (${selectedBatchCount})`)
-                : (isEn ? `Archive (${selectedBatchCount})` : `归档已选 (${selectedBatchCount})`)}
-            </button>
-          </div>
+          <SidebarBatchBar
+            isEn={isEn}
+            showArchived={showArchived}
+            visibleCount={visibleItems.length}
+            selectedCount={selectedVisibleItems.length}
+            localSelectedCount={localSelectedCount}
+            remoteSelectedCount={selectedVisibleItems.length - localSelectedCount}
+            allVisibleSelected={visibleItems.length > 0 && selectedVisibleItems.length === visibleItems.length}
+            onToggleSelectAll={toggleAllVisibleBatch}
+            onApplyArchive={() => { void handleApplyBatchArchive(); }}
+            onConfirmDelete={handleApplyBatchDelete}
+          />
         ) : null}
       </div>
 

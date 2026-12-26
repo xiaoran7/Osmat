@@ -46,8 +46,8 @@ export interface SidebarProductSlice {
   togglePinSession: (id: string) => Promise<void>;
   exportSessionMarkdown: (sessionId: string) => Promise<void>;
   exportSession: (sessionId: string, action: 'markdown' | 'json' | 'copy-markdown') => Promise<void>;
-  deleteSession: (id: string) => Promise<void>;
-  refreshBootstrap: () => Promise<unknown>;
+  deleteSession: (id: string, opts?: { silent?: boolean }) => Promise<boolean>;
+  refreshBootstrap: () => Promise<void>;
   jumpToSessionEntry: (sessionId: string, entryId?: string, query?: string) => Promise<void>;
 }
 
@@ -102,7 +102,7 @@ export function extractSidebarProductSlice(store: OsmatProductStore): SidebarPro
     togglePinSession: store.togglePinSession ?? ASYNC_NOOP,
     exportSessionMarkdown: store.exportSessionMarkdown ?? ASYNC_NOOP,
     exportSession: store.exportSession ?? ((id) => (store.exportSessionMarkdown ?? ASYNC_NOOP)(id)),
-    deleteSession: store.deleteSession ?? ASYNC_NOOP,
+    deleteSession: store.deleteSession ?? ASYNC_FALSE,
     refreshBootstrap: store.refreshBootstrap ?? ASYNC_NOOP,
     jumpToSessionEntry: store.jumpToSessionEntry ?? (async (id: string) => { store.selectSession?.(id); }),
   };
@@ -168,8 +168,8 @@ export function useSidebarStoreSlice(
           : storeRef.current.exportSessionMarkdown
             ? storeRef.current.exportSessionMarkdown(sessionId)
             : Promise.resolve(),
-      deleteSession: (id: string) =>
-        storeRef.current.deleteSession ? storeRef.current.deleteSession(id) : Promise.resolve(),
+      deleteSession: (id: string, opts?: { silent?: boolean }) =>
+        storeRef.current.deleteSession ? storeRef.current.deleteSession(id, opts) : Promise.resolve(false),
       refreshBootstrap: () =>
         storeRef.current.refreshBootstrap ? storeRef.current.refreshBootstrap() : Promise.resolve(),
       jumpToSessionEntry: (sessionId: string, entryId?: string, query?: string) =>
