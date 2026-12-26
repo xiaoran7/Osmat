@@ -36,7 +36,7 @@ pub(crate) fn update_emitted_maximized_state(slot: &AtomicU8, maximized: bool) -
 
 pub(crate) fn emit_window_maximized_event(webview: &WebviewWindow, maximized: bool) {
     let flag = if maximized { "true" } else { "false" };
-    let _ = webview.eval(&format!(
+    let _ = webview.eval(format!(
         "window.dispatchEvent(new CustomEvent('osmat-window-maximized',{{detail:{{maximized:{flag}}}}}))"
     ));
 }
@@ -53,13 +53,13 @@ pub(crate) fn emit_window_dpi_event(webview: &WebviewWindow, dpi: u32, scale_fac
     } else {
         (dpi as f64) / 96.0
     };
-    let _ = webview.eval(&format!(
+    let _ = webview.eval(format!(
         "window.dispatchEvent(new CustomEvent('osmat-window-dpi-changed',{{detail:{{dpi:{dpi},scaleFactor:{safe_scale}}}}}))"
     ));
 }
 
 pub(crate) fn emit_window_zoom_event(webview: &WebviewWindow, zoom: f64) {
-    let _ = webview.eval(&format!(
+    let _ = webview.eval(format!(
         "window.dispatchEvent(new CustomEvent('osmat-window-zoom-changed',{{detail:{{zoom:{zoom}}}}}))"
     ));
 }
@@ -92,12 +92,36 @@ mod tests {
 
     #[test]
     fn resolve_toggled_maximized_state_verifies_os_state_without_inverting_on_error() {
-        assert!(resolve_toggled_maximized_state::<&str>(false, Ok(()), Ok(true)));
-        assert!(!resolve_toggled_maximized_state::<&str>(false, Ok(()), Ok(false)));
-        assert!(!resolve_toggled_maximized_state::<&str>(false, Err("denied"), Ok(false)));
-        assert!(!resolve_toggled_maximized_state::<&str>(false, Err("denied"), Err("query")));
-        assert!(!resolve_toggled_maximized_state::<&str>(true, Ok(()), Ok(false)));
-        assert!(resolve_toggled_maximized_state::<&str>(true, Err("denied"), Err("query")));
+        assert!(resolve_toggled_maximized_state::<&str>(
+            false,
+            Ok(()),
+            Ok(true)
+        ));
+        assert!(!resolve_toggled_maximized_state::<&str>(
+            false,
+            Ok(()),
+            Ok(false)
+        ));
+        assert!(!resolve_toggled_maximized_state::<&str>(
+            false,
+            Err("denied"),
+            Ok(false)
+        ));
+        assert!(!resolve_toggled_maximized_state::<&str>(
+            false,
+            Err("denied"),
+            Err("query")
+        ));
+        assert!(!resolve_toggled_maximized_state::<&str>(
+            true,
+            Ok(()),
+            Ok(false)
+        ));
+        assert!(resolve_toggled_maximized_state::<&str>(
+            true,
+            Err("denied"),
+            Err("query")
+        ));
     }
 
     #[test]

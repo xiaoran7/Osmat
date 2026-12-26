@@ -11,13 +11,15 @@ import { buildBgProcessToolsRuntime, sharedBgProcessManager as manager } from '.
 import { createOsmatServer } from '../src/index.js';
 
 const dirs: string[] = [];
+const acpServers: OsmatAcpServer[] = [];
 function tempDir() {
   const dir = mkdtempSync(join(tmpdir(), 'osmat-shell-'));
   dirs.push(dir);
   return dir;
 }
 
-afterEach(() => {
+afterEach(async () => {
+  for (const acp of acpServers.splice(0)) await acp.dispose();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -81,6 +83,7 @@ it.each([
     results.clear();
 
     const acp = new OsmatAcpServer({ ...DEFAULT_DIY_PROFILE, defaultExecutionPlane: 'phone-direct-api' }, { dataDir, streamTurn });
+    acpServers.push(acp);
     const created = await acp.handleRpcLine(JSON.stringify({
       id: 1,
       method: 'session/new',
@@ -317,6 +320,7 @@ it('blocks bg_process start and stop in readonly mode over HTTP and ACP without 
     results.clear();
 
     const acp = new OsmatAcpServer({ ...DEFAULT_DIY_PROFILE, defaultExecutionPlane: 'phone-direct-api' }, { dataDir, streamTurn });
+    acpServers.push(acp);
     const created = await acp.handleRpcLine(JSON.stringify({ id: 1, method: 'session/new', params: { cwd: workspaceDir } }));
     const sessionId = JSON.parse(created[0]!).result.sessionId;
     await acp.handleRpcLine(JSON.stringify({

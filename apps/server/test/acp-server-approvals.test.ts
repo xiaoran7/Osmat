@@ -90,6 +90,7 @@ describe('OsmatAcpServer fail-closed tool approval policy', () => {
       dataDir,
       streamTurn,
     });
+    cleanups.push(() => acp.dispose());
 
     const [newRes] = await sendRpc(acp, 1, 'session/new', { cwd: wsDir, model: 'anthropic/claude-opus-4-6' });
     const sessionId = (newRes?.result as { sessionId: string }).sessionId;
@@ -151,6 +152,7 @@ describe('OsmatAcpServer fail-closed tool approval policy', () => {
       dataDir,
       streamTurn,
     });
+    cleanups.push(() => acp.dispose());
 
     const [newRes] = await sendRpc(acp, 1, 'session/new', {
       cwd: wsDir,
@@ -204,6 +206,7 @@ describe('OsmatAcpServer fail-closed tool approval policy', () => {
       dataDir,
       streamTurn,
     });
+    cleanups.push(() => acp.dispose());
 
     const [newRes] = await sendRpc(acp, 1, 'session/new', { cwd: wsDir, model: 'anthropic/claude-opus-4-6' });
     const sessionId = (newRes?.result as { sessionId: string }).sessionId;

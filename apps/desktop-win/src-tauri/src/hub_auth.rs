@@ -29,7 +29,9 @@ pub fn local_hub_api_token() -> &'static str {
 
 pub fn local_hub_shutdown_token() -> &'static str {
     static SHUTDOWN_TOKEN: OnceLock<String> = OnceLock::new();
-    SHUTDOWN_TOKEN.get_or_init(generate_csprng_hex_token).as_str()
+    SHUTDOWN_TOKEN
+        .get_or_init(generate_csprng_hex_token)
+        .as_str()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,7 +320,9 @@ mod tests {
             let mut req_buf = [0u8; 1024];
             let n = conn.read(&mut req_buf).unwrap_or(0);
             let req = String::from_utf8_lossy(&req_buf[..n]).to_string();
-            let resp = if req.contains("X-Osmat-Token: api123") && req.contains("X-Osmat-Shutdown-Token: shut456") {
+            let resp = if req.contains("X-Osmat-Token: api123")
+                && req.contains("X-Osmat-Shutdown-Token: shut456")
+            {
                 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
             } else {
                 "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
@@ -361,13 +365,17 @@ mod tests {
                         let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
                     }
                     1 => {
-                        let _ = conn.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+                        let _ = conn
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
                     }
                     2 => {
-                        let _ = conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                        let _ =
+                            conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
                     }
                     3 => {
-                        let _ = conn.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+                        let _ = conn.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                        );
                     }
                     4 => {
                         thread::sleep(Duration::from_millis(180));
@@ -379,12 +387,30 @@ mod tests {
             }
         });
 
-        assert_eq!(probe_local_hub_token(port, "tok", 500), HubTokenProbeOutcome::Accepted);
-        assert_eq!(probe_local_hub_token(port, "tok", 500), HubTokenProbeOutcome::Rejected);
-        assert_eq!(probe_local_hub_token(port, "tok", 500), HubTokenProbeOutcome::Rejected);
-        assert_eq!(probe_local_hub_token(port, "tok", 500), HubTokenProbeOutcome::TransientError);
-        assert_eq!(probe_local_hub_token(port, "tok", 80), HubTokenProbeOutcome::TransientError);
-        assert_eq!(probe_local_hub_token(port, "tok", 500), HubTokenProbeOutcome::TransientError);
+        assert_eq!(
+            probe_local_hub_token(port, "tok", 500),
+            HubTokenProbeOutcome::Accepted
+        );
+        assert_eq!(
+            probe_local_hub_token(port, "tok", 500),
+            HubTokenProbeOutcome::Rejected
+        );
+        assert_eq!(
+            probe_local_hub_token(port, "tok", 500),
+            HubTokenProbeOutcome::Rejected
+        );
+        assert_eq!(
+            probe_local_hub_token(port, "tok", 500),
+            HubTokenProbeOutcome::TransientError
+        );
+        assert_eq!(
+            probe_local_hub_token(port, "tok", 80),
+            HubTokenProbeOutcome::TransientError
+        );
+        assert_eq!(
+            probe_local_hub_token(port, "tok", 500),
+            HubTokenProbeOutcome::TransientError
+        );
         let _ = handle.join();
     }
 

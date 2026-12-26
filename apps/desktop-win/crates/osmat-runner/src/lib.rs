@@ -17,10 +17,10 @@ pub use config::{
     build_unified_runner_launch_spec, configured_runner_port, default_user_home_dir,
     discover_osmat_runner_binary_full, discover_osmat_runner_binary_in,
     ensure_runner_identity_initialized, has_valid_runner_identity, inspect_runner_meta,
-    is_ephemeral_workspace_path, legacy_agenthub_home_dir, load_runner_prefs_from,
-    osmat_home_root, osmat_runner_home_dir, read_freshest_local_web_token,
-    redact_diagnostic_endpoint_url, save_runner_prefs_to, OsmatRunnerPrefs, RunnerPublicMeta,
-    UnifiedRunnerLaunchSpec, DEFAULT_RUNNER_PORT,
+    is_ephemeral_workspace_path, legacy_agenthub_home_dir, load_runner_prefs_from, osmat_home_root,
+    osmat_runner_home_dir, read_freshest_local_web_token, redact_diagnostic_endpoint_url,
+    save_runner_prefs_to, OsmatRunnerPrefs, RunnerPublicMeta, UnifiedRunnerLaunchSpec,
+    DEFAULT_RUNNER_PORT,
 };
 pub use discovery::{
     discover_local_agent_providers, file_modified_epoch_ms, filter_clean_workspaces,
@@ -51,13 +51,12 @@ pub use remote_control::{collect_remote_control_status, OsmatRunnerRemoteControl
 pub use watchdog::{
     classify_runner_lifecycle_state, format_cooldown_last_error, resolve_runner_status_last_error,
     run_auto_ensure_runner_online, should_auto_ensure_runner_online,
-    should_reap_unresponsive_managed_pid, sleep_interruptible,
-    try_arm_watchdog_after_failed_boot, try_arm_watchdog_and_clear_stop,
-    try_arm_watchdog_if_not_stopped, try_clear_stop_on_auto_start, try_disarm_watchdog_for_stop,
-    validate_legacy_takeover_preconditions, AutoEnsureAction, RunnerWatchdogState,
-    WatchdogRestartDecision, COOLDOWN_LAST_ERROR_MSG, COOLDOWN_RETRY_SECS, FAST_BACKOFFS_MS,
-    HEALTHY_RESET_SECS, MANAGED_PROBE_FAILURE_THRESHOLD, MANAGED_STARTING_GRACE_SECS,
-    MANAGED_UNRESPONSIVE_LAST_ERROR_MSG,
+    should_reap_unresponsive_managed_pid, sleep_interruptible, try_arm_watchdog_after_failed_boot,
+    try_arm_watchdog_and_clear_stop, try_arm_watchdog_if_not_stopped, try_clear_stop_on_auto_start,
+    try_disarm_watchdog_for_stop, validate_legacy_takeover_preconditions, AutoEnsureAction,
+    RunnerWatchdogState, WatchdogRestartDecision, COOLDOWN_LAST_ERROR_MSG, COOLDOWN_RETRY_SECS,
+    FAST_BACKOFFS_MS, HEALTHY_RESET_SECS, MANAGED_PROBE_FAILURE_THRESHOLD,
+    MANAGED_STARTING_GRACE_SECS, MANAGED_UNRESPONSIVE_LAST_ERROR_MSG,
 };
 
 use serde::Serialize;
@@ -115,5 +114,7 @@ pub fn build_osmat_runner_doctor() -> OsmatRunnerDoctorReport {
 mod probe_watchdog_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_http_probe;
 #[cfg(test)]
 mod tests_migration;

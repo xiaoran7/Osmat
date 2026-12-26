@@ -25,6 +25,7 @@ describe('ACP stateful redaction, codemode taint, history filter, and approval d
   it('propagates codemode memory_read taint and redacts unkeyed outputs on live stream and history', async () => {
     const tmpDir = await mkdtemp(join(tmpdir(), 'osmat-acp-cm-taint-'));
     const wsDir = await mkdtemp(join(tmpdir(), 'osmat-acp-cm-ws-'));
+    let server: OsmatAcpServer | undefined;
     try {
       const secretMem = 'TOP_SECRET_MEMORY_TOKEN_9911';
       const secretUser = 'TOP_SECRET_USER_TOKEN_8822';
@@ -54,7 +55,7 @@ describe('ACP stateful redaction, codemode taint, history filter, and approval d
 
       // 2) End-to-end OsmatAcpServer with >600-char unkeyed codemode output (triggers outputPreview slice)
       let turn = 0;
-      const server = new OsmatAcpServer(undefined, {
+      server = new OsmatAcpServer(undefined, {
         dataDir: tmpDir,
         streamTurn: async (req) => {
           turn += 1;
@@ -132,6 +133,7 @@ describe('ACP stateful redaction, codemode taint, history filter, and approval d
         view: 'GET /v1/memory',
       });
     } finally {
+      await server?.dispose();
       await rm(tmpDir, { recursive: true, force: true });
       await rm(wsDir, { recursive: true, force: true });
     }

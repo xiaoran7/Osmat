@@ -4,3 +4,46 @@ set -eu
 npm run check:lines
 npm run check:css
 npm run check:versions
+
+STAGED_RUST_FILES=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACM -- 'apps/desktop-win/' | grep '\.rs$' || true)
+if [ -n "$STAGED_RUST_FILES" ]; then
+  if command -v rustfmt >/dev/null 2>&1; then
+    TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/osmat-pre-commit-rustfmt.XXXXXX")
+    cleanup() {
+      rm -rf "$TMP_DIR"
+    }
+    trap cleanup EXIT INT TERM
+    STAGED_TMP="$TMP_DIR/staged.rs"
+    FORMATTED_TMP="$TMP_DIR/formatted.rs"
+    FMT_FAILED=0
+    while IFS= read -r rs_file; do
+      [ -n "$rs_file" ] || continue
+      if ! git show ":$rs_file" > "$STAGED_TMP"; then
+        echo "[FAIL] Failed to read staged Rust file from Git index: $rs_file" >&2
+        FMT_FAILED=1
+        continue
+      fi
+      if ! rustfmt --edition 2021 < "$STAGED_TMP" > "$FORMATTED_TMP"; then
+        echo "[FAIL] rustfmt failed on staged Rust file: $rs_file" >&2
+        FMT_FAILED=1
+        continue
+      fi
+      if ! cmp -s "$STAGED_TMP" "$FORMATTED_TMP"; then
+        echo "[FAIL] Staged Rust file is not formatted: $rs_file" >&2
+        if command -v diff >/dev/null 2>&1; then
+          diff -u -L "staged:$rs_file" -L "rustfmt:$rs_file" "$STAGED_TMP" "$FORMATTED_TMP" >&2 || true
+        fi
+        FMT_FAILED=1
+      fi
+    done <<EOF
+$STAGED_RUST_FILES
+EOF
+    if [ "$FMT_FAILED" -ne 0 ]; then
+      echo "[FAIL] Unformatted Rust files detected in staged index under apps/desktop-win/." >&2
+      echo "       Run: cd apps/desktop-win && npm run fmt:rust" >&2
+      exit 1
+    fi
+  else
+    echo "[WARN] rustfmt not found in PATH; skipping Rust format check." >&2
+  fi
+fi

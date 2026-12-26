@@ -61,9 +61,12 @@ fn main() -> ExitCode {
         CliCommand::LaunchSpec { workspaces } => {
             let osmat_dir = osmat_runner_home_dir();
             let legacy_dir = legacy_agenthub_home_dir();
-            let exe_dir = env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
-            let bin = discover_osmat_runner_binary_full(exe_dir.as_deref(), &osmat_dir, &legacy_dir)
-                .unwrap_or_else(|| osmat_dir.join("osmat-runner.exe"));
+            let exe_dir = env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(PathBuf::from));
+            let bin =
+                discover_osmat_runner_binary_full(exe_dir.as_deref(), &osmat_dir, &legacy_dir)
+                    .unwrap_or_else(|| osmat_dir.join("osmat-runner.exe"));
             let spec = build_unified_runner_launch_spec(
                 &bin,
                 &osmat_dir,
@@ -81,7 +84,8 @@ fn main() -> ExitCode {
             print_json_with_ok(&rc, rc.ok)
         }
         CliCommand::Discover => {
-            let report = discover_local_agent_providers(&default_user_home_dir(), &osmat_home_root());
+            let report =
+                discover_local_agent_providers(&default_user_home_dir(), &osmat_home_root());
             print_json(&report)
         }
         CliCommand::MigrateLegacy { include_db } => {

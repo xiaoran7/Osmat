@@ -246,7 +246,11 @@ pub(crate) const MAX_RECENT_BMP_CAPTURES: usize = 16;
 const RUN_REG_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_REG_VALUE_NAME: &str = "OsmatDesktop";
 
-pub(crate) fn prune_recent_bmp_captures(captures_dir: &Path, keep_path: Option<&Path>, max_files: usize) {
+pub(crate) fn prune_recent_bmp_captures(
+    captures_dir: &Path,
+    keep_path: Option<&Path>,
+    max_files: usize,
+) {
     let Ok(entries) = fs::read_dir(captures_dir) else {
         return;
     };
@@ -291,12 +295,14 @@ pub fn format_launch_at_login_command(exe_path: &Path) -> String {
 
 #[cfg(any(windows, test))]
 fn decode_reg_sz_utf16(bytes: &[u8]) -> Option<String> {
-    if bytes.len() < 2 || bytes.len() % 2 != 0 {
+    if bytes.len() < 2 || !bytes.len().is_multiple_of(2) {
         return None;
     }
     let mut units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_le_bytes(*chunk))
         .collect();
     if let Some(nul_pos) = units.iter().position(|&unit| unit == 0) {
         units.truncate(nul_pos);
@@ -355,11 +361,7 @@ fn launch_at_login_exe_matches(entry_exe: &Path, expected_exe: &Path) -> bool {
 }
 
 #[cfg(any(windows, test))]
-fn is_valid_launch_at_login_entry(
-    is_reg_sz: bool,
-    raw_utf16: &[u8],
-    expected_exe: &Path,
-) -> bool {
+fn is_valid_launch_at_login_entry(is_reg_sz: bool, raw_utf16: &[u8], expected_exe: &Path) -> bool {
     if !is_reg_sz {
         return false;
     }
@@ -478,7 +480,9 @@ pub fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
             )
         };
         if open_res.is_err() {
-            return Err(format!("Failed to open or create HKCU Run key: {open_res:?}"));
+            return Err(format!(
+                "Failed to open or create HKCU Run key: {open_res:?}"
+            ));
         }
         let cmd_str = format_launch_at_login_command(&exe);
         let wide = to_wide_null(&cmd_str);
@@ -489,7 +493,13 @@ pub fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
             )
         };
         let res = unsafe {
-            RegSetValueExW(hkey, PCWSTR(value_name.as_ptr()), Some(0), REG_SZ, Some(bytes))
+            RegSetValueExW(
+                hkey,
+                PCWSTR(value_name.as_ptr()),
+                Some(0),
+                REG_SZ,
+                Some(bytes),
+            )
         };
         unsafe {
             let _ = RegCloseKey(hkey);
@@ -653,14 +663,20 @@ mod tests {
         let missing_exe = dir.join("removed.exe");
 
         let valid_cmd = format_launch_at_login_command(&existing_exe);
-        assert_eq!(parse_launch_at_login_exe(&valid_cmd), Some(existing_exe.clone()));
+        assert_eq!(
+            parse_launch_at_login_exe(&valid_cmd),
+            Some(existing_exe.clone())
+        );
         assert!(is_valid_cmd(true, &valid_cmd, &existing_exe));
         // Non-REG_SZ type must be rejected even when the binary exists and matches.
         assert!(!is_valid_cmd(false, &valid_cmd, &existing_exe));
 
         // Relocated or deleted portable binary must report disabled.
         let missing_cmd = format_launch_at_login_command(&missing_exe);
-        assert_eq!(parse_launch_at_login_exe(&missing_cmd), Some(missing_exe.clone()));
+        assert_eq!(
+            parse_launch_at_login_exe(&missing_cmd),
+            Some(missing_exe.clone())
+        );
         assert!(!is_valid_cmd(true, &missing_cmd, &missing_exe));
         assert!(!is_valid_cmd(true, &missing_cmd, &existing_exe));
 
@@ -672,9 +688,17 @@ mod tests {
             "\"C:\\Osmat\\osmat-desktop.exe\"",
             "\"C:\\Osmat\\osmat-desktop.exe\" --other",
         ] {
-            assert_eq!(parse_launch_at_login_exe(bad), None, "should reject {bad:?}");
+            assert_eq!(
+                parse_launch_at_login_exe(bad),
+                None,
+                "should reject {bad:?}"
+            );
         }
-        assert!(!is_valid_launch_at_login_entry(true, &[0u8; 3], &existing_exe));
+        assert!(!is_valid_launch_at_login_entry(
+            true,
+            &[0u8; 3],
+            &existing_exe
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -723,15 +747,13 @@ mod tests {
 
     #[test]
     fn normalize_exe_path_strips_verbatim_prefixes_and_normalizes_slashes() {
-        let plain = normalize_exe_path_for_compare(Path::new(
-            r"C:\Program Files\Osmat\osmat-desktop.exe",
-        ));
+        let plain =
+            normalize_exe_path_for_compare(Path::new(r"C:\Program Files\Osmat\osmat-desktop.exe"));
         let verbatim = normalize_exe_path_for_compare(Path::new(
             r"\\?\C:\Program Files\Osmat\osmat-desktop.exe",
         ));
-        let forward_slash = normalize_exe_path_for_compare(Path::new(
-            "C:/Program Files/Osmat/osmat-desktop.exe",
-        ));
+        let forward_slash =
+            normalize_exe_path_for_compare(Path::new("C:/Program Files/Osmat/osmat-desktop.exe"));
         assert_eq!(verbatim, plain);
         assert_eq!(forward_slash, plain);
 

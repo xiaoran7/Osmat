@@ -2,8 +2,8 @@
 // Osmat v0.5.0 (M2) — Non-Focus-Stealing Window Enumeration & IUIAutomation Tree Inspection
 
 use crate::safety_gate::{
-    collect_self_set_and_exe_map, evaluate_window_gate,
-    extract_exe_basename_lower, get_process_integrity, get_self_pid_and_integrity_cached,
+    collect_self_set_and_exe_map, evaluate_window_gate, extract_exe_basename_lower,
+    get_process_integrity, get_self_pid_and_integrity_cached,
 };
 use crate::uia_walk::walk_safe_uia_tree;
 pub use crate::window_capture::{
@@ -17,8 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use windows::core::{Interface, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
     IUIAutomationValuePattern, UIA_InvokePatternId, UIA_SelectionItemPatternId,
@@ -146,10 +145,33 @@ fn read_hwnd_class_name(hwnd: HWND) -> String {
 
 /// Null-terminated UTF-16 `"Windows.UI.Core.CoreWindow"` for `FindWindowExW`.
 const CORE_WINDOW_CLASS_W: &[u16] = &[
-    b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16, b's' as u16,
-    b'.' as u16, b'U' as u16, b'I' as u16, b'.' as u16, b'C' as u16, b'o' as u16, b'r' as u16,
-    b'e' as u16, b'.' as u16, b'C' as u16, b'o' as u16, b'r' as u16, b'e' as u16, b'W' as u16,
-    b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16, 0,
+    b'W' as u16,
+    b'i' as u16,
+    b'n' as u16,
+    b'd' as u16,
+    b'o' as u16,
+    b'w' as u16,
+    b's' as u16,
+    b'.' as u16,
+    b'U' as u16,
+    b'I' as u16,
+    b'.' as u16,
+    b'C' as u16,
+    b'o' as u16,
+    b'r' as u16,
+    b'e' as u16,
+    b'.' as u16,
+    b'C' as u16,
+    b'o' as u16,
+    b'r' as u16,
+    b'e' as u16,
+    b'W' as u16,
+    b'i' as u16,
+    b'n' as u16,
+    b'd' as u16,
+    b'o' as u16,
+    b'w' as u16,
+    0,
 ];
 
 fn collect_uwp_hosted_child_hwnds(parent_hwnd: HWND) -> Vec<(u32, String)> {
@@ -182,12 +204,9 @@ fn collect_uwp_hosted_child_hwnds(parent_hwnd: HWND) -> Vec<(u32, String)> {
         // 2. Also scan any other direct child HWNDs hosted under `ApplicationFrameWindow`.
         let mut any_after: Option<HWND> = None;
         for _ in 0..64 {
-            let Ok(child) = FindWindowExW(
-                Some(parent_hwnd),
-                any_after,
-                PCWSTR::null(),
-                PCWSTR::null(),
-            ) else {
+            let Ok(child) =
+                FindWindowExW(Some(parent_hwnd), any_after, PCWSTR::null(), PCWSTR::null())
+            else {
                 break;
             };
             if child.0.is_null() {
@@ -224,7 +243,11 @@ fn build_window_info(hwnd: HWND, ctx: &mut EnumCtx) -> Option<LiveDesktopWindowI
         }
         let width_i64 = (rect.right as i64) - (rect.left as i64);
         let height_i64 = (rect.bottom as i64) - (rect.top as i64);
-        if width_i64 <= 0 || height_i64 <= 0 || width_i64 > i32::MAX as i64 || height_i64 > i32::MAX as i64 {
+        if width_i64 <= 0
+            || height_i64 <= 0
+            || width_i64 > i32::MAX as i64
+            || height_i64 > i32::MAX as i64
+        {
             return None;
         }
         let (width, height) = (width_i64 as i32, height_i64 as i32);
@@ -361,7 +384,10 @@ pub fn list_desktop_windows() -> Result<Vec<LiveDesktopWindowInfo>, String> {
         out: Vec::with_capacity(32),
     };
     unsafe {
-        let _ = EnumWindows(Some(enum_windows_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
+        let _ = EnumWindows(
+            Some(enum_windows_proc),
+            LPARAM(&mut ctx as *mut EnumCtx as isize),
+        );
     }
     Ok(ctx.out)
 }
@@ -381,7 +407,10 @@ pub(crate) fn check_hwnd_with_existing_snapshot(
     }
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() {
-            return Err(format!("HWND 0x{:x} is not a valid live window", hwnd.0 as usize));
+            return Err(format!(
+                "HWND 0x{:x} is not a valid live window",
+                hwnd.0 as usize
+            ));
         }
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -391,7 +420,14 @@ pub(crate) fn check_hwnd_with_existing_snapshot(
             .unwrap_or_else(|| query_process_exe_name(pid));
         let class_name = read_hwnd_class_name(hwnd);
         let (_, target_rid) = resolve_target_integrity(pid);
-        let gate = evaluate_window_gate(&exe_name, &class_name, pid, target_rid, self_rid, self_set_pids);
+        let gate = evaluate_window_gate(
+            &exe_name,
+            &class_name,
+            pid,
+            target_rid,
+            self_rid,
+            self_set_pids,
+        );
         if !gate.gate_allowed {
             return Err(gate
                 .blocked_reason
@@ -413,9 +449,9 @@ pub(crate) fn check_hwnd_with_existing_snapshot(
                     self_set_pids,
                 );
                 if !child_gate.gate_allowed {
-                    return Err(child_gate
-                        .blocked_reason
-                        .unwrap_or_else(|| "Blocked hosted CoreWindow by safety gate".to_string()));
+                    return Err(child_gate.blocked_reason.unwrap_or_else(|| {
+                        "Blocked hosted CoreWindow by safety gate".to_string()
+                    }));
                 }
             }
         }
@@ -431,7 +467,10 @@ pub(crate) fn check_hwnd_safety_gate_with_snapshot(
         return Err("HWND 0x0 is not a valid live window".to_string());
     }
     if unsafe { !IsWindow(Some(hwnd)).as_bool() } {
-        return Err(format!("HWND 0x{:x} is not a valid live window", hwnd.0 as usize));
+        return Err(format!(
+            "HWND 0x{:x} is not a valid live window",
+            hwnd.0 as usize
+        ));
     }
     let (_, self_rid) = get_self_pid_and_integrity_cached();
     let (self_set_pids, exe_by_pid) = collect_self_set_and_exe_map();
@@ -498,11 +537,20 @@ pub fn inspect_window_uia(hwnd_val: usize, max_nodes: usize) -> DesktopUiaInspec
         }
     };
 
-    let cap = if max_nodes == 0 { 40 } else { max_nodes.min(200) };
+    let cap = if max_nodes == 0 {
+        40
+    } else {
+        max_nodes.min(200)
+    };
     let fg_before = unsafe { GetForegroundWindow() };
 
     let mut nodes = Vec::with_capacity(cap);
-    let walk_result = walk_safe_uia_tree(hwnd, cap, &self_set_pids, &exe_by_pid, |child, ref_id| unsafe {
+    let walk_result = walk_safe_uia_tree(
+        hwnd,
+        cap,
+        &self_set_pids,
+        &exe_by_pid,
+        |child, ref_id| unsafe {
             // Fail-closed: if CachedIsPassword fails over COM, treat field as password and redact.
             let is_password = child
                 .CachedIsPassword()
@@ -540,8 +588,12 @@ pub fn inspect_window_uia(hwnd_val: usize, max_nodes: usize) -> DesktopUiaInspec
                     || child.GetCachedPattern(UIA_SelectionItemPatternId).is_ok(),
                 supports_value: child.GetCachedPattern(UIA_ValuePatternId).is_ok(),
                 is_password,
-                value: if is_password { None } else {
-                    child.GetCachedPattern(UIA_ValuePatternId).ok()
+                value: if is_password {
+                    None
+                } else {
+                    child
+                        .GetCachedPattern(UIA_ValuePatternId)
+                        .ok()
                         .and_then(|u| u.cast::<IUIAutomationValuePattern>().ok())
                         .and_then(|v| v.CachedValue().ok())
                         .map(|b| b.to_string().chars().take(200).collect::<String>())
@@ -549,7 +601,8 @@ pub fn inspect_window_uia(hwnd_val: usize, max_nodes: usize) -> DesktopUiaInspec
                 },
             });
             Ok(ControlFlow::<(), ()>::Continue(()))
-    })
+        },
+    )
     .map(|_| nodes);
 
     let fg_unchanged = unsafe { fg_before == GetForegroundWindow() };
