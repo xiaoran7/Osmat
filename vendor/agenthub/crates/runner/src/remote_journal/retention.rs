@@ -20,6 +20,10 @@ pub(crate) fn extract_snapshot_hub_id(local_payload: &Value) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
+// Limit startup to 2 MiB at the default page size. Normal writes keep
+// reclaiming the backlog after the daemon starts serving requests.
+const STARTUP_VACUUM_PAGES: usize = 512;
+
 /// Backfills `local_event_stats` and `local_snapshot_cursors` for legacy databases,
 /// deduplicates superseded `history/snapshot` rows per session, enforces count + byte
 /// retention caps, and reclaims freed pages on startup.
@@ -101,12 +105,7 @@ pub(crate) fn initialize_and_compact_local_events(
         .query_row("PRAGMA freelist_count;", [], |row| row.get(0))
         .unwrap_or(0);
     if freelist >= 1 {
-        {
-            let mut stmt = connection.prepare("PRAGMA incremental_vacuum;")?;
-            let mut rows = stmt.query([])?;
-            while rows.next()?.is_some() {}
-        }
-        let _ = connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
+        reclaim_incremental_pages(connection, STARTUP_VACUUM_PAGES)?;
     } else {
         let _ = connection.execute_batch("PRAGMA shrink_memory;");
     }
@@ -262,4 +261,41 @@ pub(crate) fn reclaim_freelist_if_needed(connection: &Connection, min_pages: i64
     if freelist >= min_pages {
         let _ = reclaim_incremental_pages(connection, pages);
     }
+}
+
+#[test]
+fn startup_bounds_reclamation_and_preserves_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("journal.db");
+    let journal = RemoteJournal::open(&db).unwrap();
+    let free_pages = |journal: &RemoteJournal| -> i64 {
+        journal
+            .connection
+            .pragma_query_value(None, "freelist_count", |r| r.get(0))
+            .unwrap()
+    };
+    journal
+        .connection
+        .execute_batch(
+            "CREATE TABLE scratch(data BLOB);
+         INSERT INTO scratch VALUES (zeroblob(8388608));
+         INSERT INTO remote_sessions VALUES ('hub', 'native', '{}');
+         DROP TABLE scratch;",
+        )
+        .unwrap();
+    let before = free_pages(&journal);
+    assert!(before > STARTUP_VACUUM_PAGES as i64);
+    drop(journal);
+
+    let reopened = RemoteJournal::open(&db).unwrap();
+    assert_eq!(before - free_pages(&reopened), STARTUP_VACUUM_PAGES as i64);
+    let id: String = reopened
+        .connection
+        .query_row(
+            "SELECT native_id FROM remote_sessions WHERE hub_id='hub'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(id, "native");
 }
