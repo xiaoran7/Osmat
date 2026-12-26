@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 将 Windows 桌面端 `osmat_notify_desktop`、`osmat_get_launch_at_login` 与 `osmat_set_launch_at_login` 三个 Tauri IPC 命令迁移至 `tauri::async_runtime::spawn_blocking` 异步阻塞线程池执行（`apps/desktop-win/src-tauri/src/host_commands.rs`），避免通知图标落盘、HKCU 注册表读写与 WinRT Toast IPC 阻塞 WebView2 UI 线程，保持既有 IPC 返回契约并补充 Rust 单元测试。
 - 修复 Windows 本机工作站在 Runner 初始化期间反复离线、会话无法加载的问题（#756）。启动时最多回收 512 个 SQLite 空闲页，余量由运行中的 Runner 分批回收。仅当进程明确报告 "daemon_starting" 时才延长等待，总计最多 30 秒，无响应仍按 8 秒处理。
 - 修复会话读写繁忙时状态探测阻塞导致工作站反复离线的问题。主循环会更新健康状态，超过 25 秒无进展时报告异常。
 - 修复本机 Hub 和 Windows 宿主将 Runner 心跳过期误报为端口冲突的问题。心跳过期时暂停绑定，保护外部进程，恢复后重新识别在线状态。

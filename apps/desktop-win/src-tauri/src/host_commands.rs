@@ -83,14 +83,34 @@ pub(crate) fn osmat_get_local_hub_token() -> String {
     hub_auth::local_hub_api_token().to_string()
 }
 
+async fn run_blocking_bool<F>(task: F) -> bool
+where
+    F: FnOnce() -> bool + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .unwrap_or(false)
+}
+
+async fn run_blocking_result<T, F>(task: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|e| format!("spawn_blocking failed: {e}"))?
+}
+
 #[tauri::command]
-pub(crate) fn osmat_notify_desktop(
+pub(crate) async fn osmat_notify_desktop(
     app: AppHandle,
     title: String,
     body: String,
     target: Option<desktop_actions::DesktopNotificationTarget>,
 ) -> bool {
-    desktop_actions::notify(&app, &title, &body, target).unwrap_or(false)
+    run_blocking_bool(move || desktop_actions::notify(&app, &title, &body, target).unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
@@ -166,11 +186,70 @@ pub(crate) async fn osmat_runner_takeover_legacy(
 }
 
 #[tauri::command]
-pub(crate) fn osmat_get_launch_at_login() -> bool {
-    get_launch_at_login()
+pub(crate) async fn osmat_get_launch_at_login() -> bool {
+    run_blocking_bool(get_launch_at_login).await
 }
 
 #[tauri::command]
-pub(crate) fn osmat_set_launch_at_login(enabled: bool) -> Result<bool, String> {
-    set_launch_at_login(enabled)
+pub(crate) async fn osmat_set_launch_at_login(enabled: bool) -> Result<bool, String> {
+    run_blocking_result(move || set_launch_at_login(enabled)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn run_blocking_bool_executes_off_caller_thread_and_handles_join_error() {
+        tauri::async_runtime::block_on(async {
+            let caller_id = thread::current().id();
+            let ran_off_thread =
+                run_blocking_bool(move || thread::current().id() != caller_id).await;
+            assert!(ran_off_thread);
+
+            assert!(!run_blocking_bool(|| false).await);
+            assert!(
+                !run_blocking_bool(|| -> bool {
+                    panic!("simulated blocking bool failure");
+                })
+                .await
+            );
+        });
+    }
+
+    #[test]
+    fn run_blocking_result_executes_off_caller_thread_and_preserves_contracts() {
+        tauri::async_runtime::block_on(async {
+            let caller_id = thread::current().id();
+            let worker_id = run_blocking_result(move || Ok(thread::current().id()))
+                .await
+                .expect("blocking task should return worker thread id");
+            assert_ne!(worker_id, caller_id);
+
+            assert_eq!(run_blocking_result(|| Ok(true)).await, Ok(true));
+            assert_eq!(run_blocking_result(|| Ok(false)).await, Ok(false));
+            assert_eq!(
+                run_blocking_result::<bool, _>(|| Err("registry error".to_string())).await,
+                Err("registry error".to_string())
+            );
+
+            let join_err = run_blocking_result::<bool, _>(|| {
+                panic!("simulated blocking result failure");
+            })
+            .await
+            .expect_err("panicking blocking task should map to spawn_blocking error");
+            assert!(
+                join_err.starts_with("spawn_blocking failed: "),
+                "unexpected join error message: {join_err}"
+            );
+        });
+    }
+
+    #[test]
+    fn osmat_get_launch_at_login_matches_sync_reader() {
+        let expected = get_launch_at_login();
+        let actual = tauri::async_runtime::block_on(osmat_get_launch_at_login());
+        assert_eq!(actual, expected);
+    }
 }
