@@ -205,6 +205,7 @@ export function createRunStreamEventProcessor(
   let assistantSegmentSeq = 0;
   let deltaRafId: number | null = null;
   let dirtyDelta = false;
+  let anchorParentId: string | null = null;
 
   const liveEntries: SessionTreeEntry[] = [...ctx.initialEntries];
   liveEntriesRef.current = liveEntries;
@@ -212,6 +213,7 @@ export function createRunStreamEventProcessor(
     (sessionsRef.current.find((s) => s.sessionId === ctx.sid)?.entries ?? []).map((e) => e.id),
   );
   for (const e of liveEntries) knownEntryIds.add(e.id);
+  const nextParentId = () => liveEntries.at(-1)?.id ?? anchorParentId;
 
   const updateRun = (fn: (prev: ActiveStreamingRun) => ActiveStreamingRun) => {
     if (ctx.myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(ctx.sid)) return;
@@ -267,7 +269,7 @@ export function createRunStreamEventProcessor(
     assistantSegmentSeq += 1;
     pushEntry({
       id: `${effectiveRunId}_assistant_t${assistantSegmentSeq}`,
-      parentId: liveEntries.at(-1)?.id ?? null,
+      parentId: nextParentId(),
       timestamp: new Date().toISOString(),
       kind: 'assistant',
       harnessMode: resolvedMode,
@@ -326,7 +328,7 @@ export function createRunStreamEventProcessor(
       }));
       pushEntry({
         id: ev.toolCallId,
-        parentId: liveEntries.at(-1)?.id ?? null,
+        parentId: nextParentId(),
         timestamp: new Date().toISOString(),
         kind: 'tool_call',
         harnessMode: resolvedMode,
@@ -355,7 +357,7 @@ export function createRunStreamEventProcessor(
       }));
       pushEntry({
         id: `${ev.toolCallId}_res`,
-        parentId: liveEntries.at(-1)?.id ?? null,
+        parentId: nextParentId(),
         timestamp: new Date().toISOString(),
         kind: 'tool_result',
         harnessMode: resolvedMode,
@@ -374,7 +376,7 @@ export function createRunStreamEventProcessor(
     } else if (ev.type === 'compaction_done') {
       flushStreamDelta();
       for (const entry of buildLiveCompactionEntries({
-        runId: effectiveRunId, parentId: liveEntries.at(-1)?.id ?? null, harnessMode: resolvedMode,
+        runId: effectiveRunId, parentId: nextParentId(), harnessMode: resolvedMode,
         trigger: ev.trigger, tokensBefore: ev.tokensBefore, tokensAfter: ev.tokensAfter,
         summary: ev.summary, compaction: ev.compaction, edits: ev.edits,
       })) pushEntry(entry);
@@ -453,7 +455,7 @@ export function createRunStreamEventProcessor(
     accToolSummaries = {};
     setStreamingDeltaSnapshot(buildDeltaSnapshot());
 
-    liveEntries.splice(0, liveEntries.length, ...canonical.entries);
+    liveEntries.length = 0;
     liveEntriesRef.current = liveEntries;
     knownEntryIds.clear();
     const segmentPrefix = `${effectiveRunId}_assistant_t`;
@@ -482,6 +484,10 @@ export function createRunStreamEventProcessor(
         }
       }
     }
+    anchorParentId =
+      (canonical.activeLeafId && knownEntryIds.has(canonical.activeLeafId) ? canonical.activeLeafId : null) ??
+      canonical.entries.at(-1)?.id ??
+      null;
 
     accTodos = canonical.todos;
     updateRun((p) => ({
@@ -518,7 +524,7 @@ export function createRunStreamEventProcessor(
         const liveDag = streamingRunRef.current?.sessionId === ctx.sid ? streamingRunRef.current.liveDagNodes : undefined;
         pushEntry({
           id: `${effectiveRunId}_assistant`,
-          parentId: liveEntries.at(-1)?.id ?? null,
+          parentId: nextParentId(),
           timestamp: new Date().toISOString(),
           kind: 'assistant',
           harnessMode: resolvedMode,

@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复弱网断连触发 HTTP 410 `replay_gap` 后流处理器残留陈旧工具运行态与已落盘增量文本的问题（`apps/web/src/state/productRunStreamProcessor.ts`、`apps/web/src/state/productRunDisconnectReconciler.ts`、`apps/web/src/state/productRunActions.ts`）：在 `createRunStreamEventProcessor` 新增 `reconcileCanonicalSnapshot(canonical)`，于 `resyncSessionSnapshotOnReplayGap` 拉取权威快照后原位取消待执行 RAF、清空瞬态 `accText`/`accThinking`/`accToolSummaries` 与增量快照、按 `canonical.entries` 重建 `liveEntries`/`knownEntryIds` 并推进 `assistantSegmentSeq`，同步将快照中已落盘终态的工具在 `streamingRun.activeTools` 收口（保留仍在运行的工具）并对齐 `canonical.todos`，在 `sendPrompt` 与 `reattachActiveSessionRun` 两处 `onReplayGap` 回调统一接入，补充回归测试 `apps/web/test/replay-gap-snapshot-reconcile.test.ts`。
+- 修复弱网断连触发 HTTP 410 `replay_gap` 后流处理器残留陈旧工具运行态、已落盘增量文本与分叉会话父节点错接的问题（`apps/web/src/state/productRunStreamProcessor.ts`、`apps/web/src/state/productRunDisconnectReconciler.ts`、`apps/web/src/state/productRunActions.ts`）：在 `createRunStreamEventProcessor` 新增 `reconcileCanonicalSnapshot(canonical)`，于 `resyncSessionSnapshotOnReplayGap` 拉取权威快照后原位取消待执行 RAF、清空瞬态 `accText`/`accThinking`/`accToolSummaries` 与增量快照、原位清空 `liveEntries` 并按 `canonical.entries` 重建 `knownEntryIds` 与推进 `assistantSegmentSeq`，将后续 `tool_call`/`tool_result`/`assistant` 的 `parentId` 锚定到 `canonical.activeLeafId`（缺失时回退至末条条目），同步收口已落盘终态工具并对齐 `canonical.todos`，在 `sendPrompt` 与 `reattachActiveSessionRun` 两处 `onReplayGap` 回调统一接入，补充回归测试 `apps/web/test/replay-gap-snapshot-reconcile.test.ts`。
 
 ## [2.11.2] - 2026-12-26
 

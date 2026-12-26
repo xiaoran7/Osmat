@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getStreamingDeltaSnapshot, setStreamingDeltaSnapshot } from '../src/state/ephemeralStores';
 import { createRunStreamEventProcessor } from '../src/state/productRunStreamProcessor';
 import { resyncSessionSnapshotOnReplayGap } from '../src/state/productRunDisconnectReconciler';
+import { getSessionActiveBranchEntries } from '../src/state/productSessionTree';
 import { runAttachActiveRunLoop } from '../src/state/productSseReplayRecovery';
 import type { NormalizedRunStreamEvent } from '../src/state/productSseClient';
 import type { ActiveStreamingRun } from '../src/types/product';
@@ -22,7 +23,12 @@ vi.mock('../src/state/productApiClient', () => ({
   sortSessionsList: (sessions: PersistentChatSession[]) => sessions,
 }));
 
-function makeSession(sessionId: string, entries: SessionTreeEntry[] = [], todos: PersistentChatSession['todos'] = []): PersistentChatSession {
+function makeSession(
+  sessionId: string,
+  entries: SessionTreeEntry[] = [],
+  todos: PersistentChatSession['todos'] = [],
+  activeLeafId?: string | null,
+): PersistentChatSession {
   return {
     sessionId,
     title: 'Replay Gap Test',
@@ -36,7 +42,7 @@ function makeSession(sessionId: string, entries: SessionTreeEntry[] = [], todos:
     updatedAt: '2026-12-25T00:00:00.000Z',
     entries,
     todos,
-    activeLeafId: entries.at(-1)?.id ?? null,
+    activeLeafId: activeLeafId === undefined ? (entries.at(-1)?.id ?? null) : activeLeafId,
   };
 }
 
@@ -399,7 +405,8 @@ describe('HTTP 410 replay_gap canonical snapshot reconciliation', () => {
     expect(h.liveEntriesRef.current).toEqual([]);
     h.processor.reconcileCanonicalSnapshot(canonical);
 
-    expect(h.liveEntriesRef.current).toHaveLength(4);
+    expect(h.liveEntriesRef.current).toBe(h.processor.getState().liveEntries);
+    expect(h.liveEntriesRef.current).toHaveLength(0);
     expect(getStreamingDeltaSnapshot()).toEqual({
       runId,
       sessionId: sid,
@@ -475,12 +482,10 @@ describe('HTTP 410 replay_gap canonical snapshot reconciliation', () => {
       input: { command: 'echo hi' },
     });
 
-    const afterFirstGapIds = h.processor.getState().liveEntries.map((e) => e.id);
-    expect(afterFirstGapIds).toEqual([
-      `${runId}_assistant_t1`,
-      `${runId}_assistant_t2`,
-      `${runId}_assistant_t3`,
-      'tc_2',
+    const afterFirstGapEntries = h.processor.getState().liveEntries;
+    expect(afterFirstGapEntries.map((e) => ({ id: e.id, parentId: e.parentId }))).toEqual([
+      { id: `${runId}_assistant_t3`, parentId: `${runId}_assistant_t2` },
+      { id: 'tc_2', parentId: `${runId}_assistant_t3` },
     ]);
 
     const canonical2 = makeSession(sid, [
@@ -533,6 +538,15 @@ describe('HTTP 410 replay_gap canonical snapshot reconciliation', () => {
     ]);
 
     // Re-emitting an already-known tool_call id must not duplicate in liveEntries
+    h.processor.handleEvent({
+      type: 'tool_start',
+      runId,
+      sessionId: sid,
+      turn: 5,
+      toolCallId: 'tc_2',
+      toolName: 'exec_shell',
+      input: { command: 'echo hi' },
+    });
     h.processor.handleEvent({ type: 'text_delta', runId, sessionId: sid, turn: 5, delta: 'Step 5' });
     h.processor.handleEvent({
       type: 'tool_start',
@@ -544,9 +558,166 @@ describe('HTTP 410 replay_gap canonical snapshot reconciliation', () => {
       input: { path: 'README.md' },
     });
 
-    const finalIds = h.processor.getState().liveEntries.map((e) => e.id);
-    expect(finalIds.slice(-2)).toEqual([`${runId}_assistant_t5`, 'tc_3']);
-    expect(new Set(finalIds).size).toBe(finalIds.length);
+    const finalEntries = h.processor.getState().liveEntries;
+    expect(finalEntries.map((e) => ({ id: e.id, parentId: e.parentId }))).toEqual([
+      { id: `${runId}_assistant_t5`, parentId: `${runId}_assistant_t4` },
+      { id: 'tc_3', parentId: `${runId}_assistant_t5` },
+    ]);
+  });
+
+  it('anchors post-gap tool_result, assistant segments, and tool_call to canonical.activeLeafId when branched tree tail is another branch', async () => {
+    const sid = 'sess-gap-branched';
+    const runId = 'run-branched';
+    const h = makeHarness(sid, runId);
+
+    h.processor.handleEvent({
+      type: 'tool_start',
+      runId,
+      sessionId: sid,
+      turn: 1,
+      toolCallId: 'tc_active',
+      toolName: 'exec_shell',
+      input: { command: 'npm test' },
+    });
+
+    // Full session tree returned by fetchProductSession:
+    // Branch A (active): u1 -> run-branched_assistant_t1 -> tc_active (activeLeafId)
+    // Branch B (sibling appended later in entries[]): u1 -> branch_b_user -> branch_b_assistant (entries.at(-1))
+    const canonicalBranched = makeSession(
+      sid,
+      [
+        {
+          id: 'u1',
+          parentId: null,
+          timestamp: '2026-12-25T00:00:00.000Z',
+          kind: 'user',
+          harnessMode: 'pi-sovereign',
+          content: 'Branch root',
+        },
+        {
+          id: `${runId}_assistant_t1`,
+          parentId: 'u1',
+          timestamp: '2026-12-25T00:00:01.000Z',
+          kind: 'assistant',
+          harnessMode: 'pi-sovereign',
+          content: 'Working on active branch',
+        },
+        {
+          id: 'tc_active',
+          parentId: `${runId}_assistant_t1`,
+          timestamp: '2026-12-25T00:00:02.000Z',
+          kind: 'tool_call',
+          harnessMode: 'pi-sovereign',
+          toolCallId: 'tc_active',
+          toolName: 'exec_shell',
+          toolStatus: 'running',
+        },
+        {
+          id: 'branch_b_user',
+          parentId: 'u1',
+          timestamp: '2026-12-25T00:00:03.000Z',
+          kind: 'user',
+          harnessMode: 'pi-sovereign',
+          content: 'Alternate branch prompt',
+        },
+        {
+          id: 'branch_b_assistant',
+          parentId: 'branch_b_user',
+          timestamp: '2026-12-25T00:00:04.000Z',
+          kind: 'assistant',
+          harnessMode: 'pi-sovereign',
+          content: 'Alternate branch reply',
+        },
+      ],
+      [],
+      'tc_active',
+    );
+    expect(canonicalBranched.entries.at(-1)?.id).toBe('branch_b_assistant');
+    expect(canonicalBranched.activeLeafId).toBe('tc_active');
+
+    fetchProductSessionMock.mockResolvedValueOnce(canonicalBranched);
+    await resyncSessionSnapshotOnReplayGap({
+      connectionMode: 'server-hub',
+      sessionId: sid,
+      myEpoch: 1,
+      runEpochRef: h.runEpochRef,
+      deletedSessionIdsRef: h.deletedSessionIdsRef,
+      signal: new AbortController().signal,
+      setSessions: h.setSessions,
+      cancelPendingDelta: h.processor.cancelPendingDelta,
+      reconcileSnapshot: h.processor.reconcileCanonicalSnapshot,
+    });
+
+    // Post-gap events must attach to activeLeafId ('tc_active') and preserve segment seq (t2), never 'branch_b_assistant'
+    h.processor.handleEvent({
+      type: 'tool_end',
+      runId,
+      sessionId: sid,
+      turn: 1,
+      toolCallId: 'tc_active',
+      toolName: 'exec_shell',
+      status: 'completed',
+      isError: false,
+      outputPreview: 'all green',
+      durationMs: 120,
+    });
+    h.processor.handleEvent({ type: 'text_delta', runId, sessionId: sid, turn: 2, delta: 'Next step' });
+    h.processor.handleEvent({
+      type: 'tool_start',
+      runId,
+      sessionId: sid,
+      turn: 2,
+      toolCallId: 'tc_next',
+      toolName: 'read_file',
+      input: { path: 'src/index.ts' },
+    });
+    h.processor.handleEvent({
+      type: 'tool_end',
+      runId,
+      sessionId: sid,
+      turn: 2,
+      toolCallId: 'tc_next',
+      toolName: 'read_file',
+      status: 'completed',
+      isError: false,
+      outputPreview: 'export {}',
+      durationMs: 15,
+    });
+    h.processor.handleEvent({ type: 'text_delta', runId, sessionId: sid, turn: 3, delta: 'Done on active branch' });
+    h.processor.handleEvent({
+      type: 'run_done',
+      runId,
+      sessionId: sid,
+      turnsExecuted: 3,
+      resolvedModel: 'anthropic/claude-opus-4-6',
+      finalText: 'Done on active branch',
+      usage: { inputTokens: 10, outputTokens: 5 },
+    });
+    h.processor.finalizeTail();
+
+    const session = h.getSessions()[0]!;
+    const live = h.processor.getState().liveEntries;
+    expect(live.map((e) => ({ id: e.id, parentId: e.parentId }))).toEqual([
+      { id: 'tc_active_res', parentId: 'tc_active' },
+      { id: `${runId}_assistant_t2`, parentId: 'tc_active_res' },
+      { id: 'tc_next', parentId: `${runId}_assistant_t2` },
+      { id: 'tc_next_res', parentId: 'tc_next' },
+      { id: `${runId}_assistant`, parentId: 'tc_next_res' },
+    ]);
+
+    const activeBranchIds = getSessionActiveBranchEntries(session.entries, session.activeLeafId).map((e) => e.id);
+    expect(activeBranchIds).toEqual([
+      'u1',
+      `${runId}_assistant_t1`,
+      'tc_active',
+      'tc_active_res',
+      `${runId}_assistant_t2`,
+      'tc_next',
+      'tc_next_res',
+      `${runId}_assistant`,
+    ]);
+    expect(activeBranchIds).not.toContain('branch_b_user');
+    expect(activeBranchIds).not.toContain('branch_b_assistant');
   });
 
   it('ignores reconciliation when epoch is stale, session is deleted, or fetch returns null', async () => {
