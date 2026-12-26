@@ -11,7 +11,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import type { WireToolSchema } from '@osmat/protocol';
+import type { LocalMcpConfigSource, WireToolSchema } from '@osmat/protocol';
 import {
   acquireStdioConnection,
   armHttpSessionIdleTimer,
@@ -41,7 +41,7 @@ import { createProxyAwareServerFetch } from './outbound-http.js';
 
 export { configureLocalMcpPool, disposeLocalMcpPool, getLocalMcpPoolStats };
 
-export type LocalMcpConfigSource = 'env' | 'home' | 'project';
+export type { LocalMcpConfigSource };
 
 export interface LocalMcpLoadOptions {
   configPath?: string;
