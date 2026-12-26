@@ -93,6 +93,7 @@ export function filterPaletteEntries(entries: readonly PaletteEntry[], query: st
 export function CommandPaletteModal({
   store,
   localChatId,
+  hasActiveChat,
   agentHub,
   isMobile = false,
   themeMode,
@@ -106,6 +107,7 @@ export function CommandPaletteModal({
 }: {
   store: OsmatProductStore;
   localChatId?: string;
+  hasActiveChat?: boolean;
   agentHub?: AgentHubGlobalStore;
   isMobile?: boolean;
   themeMode: OsmatThemeMode;
@@ -308,11 +310,14 @@ export function CommandPaletteModal({
       },
     ];
 
-    if (localChatId) {
+    const canFindInChat = hasActiveChat ?? Boolean(localChatId);
+    if (canFindInChat) {
       list.push({
         id: 'act-find', group: 'actions', label: t.cmdkFindInChat, badge: formatShortcutLabel(['Mod', 'F']), keywords: 'find search 查找 搜索',
         run: () => { close(); store.setFindInChatOpen(true); },
       });
+    }
+    if (localChatId) {
       list.push({
         id: 'act-export', group: 'actions', label: t.cmdkExportMarkdown, keywords: 'export markdown md 导出',
         run: () => { close(); void store.exportSessionMarkdown(localChatId); },
@@ -337,7 +342,7 @@ export function CommandPaletteModal({
       });
     }
     return list;
-  }, [store, localChatId, agentHub, resolvedTheme, isPlatformGateway, showMobileOnly, t, onOpenAgentHubSidebar, onOpenSettingsUsage, onOpenSettingsRunner, onOpenRemoteSession, onToggleQuickTheme, onOpenShortcuts, onSwitchStage]);
+  }, [store, localChatId, hasActiveChat, agentHub, resolvedTheme, isPlatformGateway, showMobileOnly, t, onOpenAgentHubSidebar, onOpenSettingsUsage, onOpenSettingsRunner, onOpenRemoteSession, onToggleQuickTheme, onOpenShortcuts, onSwitchStage]);
 
   const messageEntries = useMemo<PaletteEntry[]>(() => {
     const clean = query.trim();

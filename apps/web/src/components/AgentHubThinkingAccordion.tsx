@@ -5,6 +5,7 @@
  * Author: Tanner
  */
 import { memo, useEffect, useRef, useState } from 'react';
+import { textMatchesFindQuery } from '../lib/remoteChatFind';
 import { IconCheck, IconChevronRight, IconCopy } from './Icons';
 import { copyTextUniversal } from './MarkdownCodeAndBlocks';
 import { MarkdownView } from './MarkdownView';
@@ -17,6 +18,7 @@ export interface AgentHubThinkingAccordionProps {
   defaultOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
   isEn?: boolean;
+  findQuery?: string;
 }
 
 export const AgentHubThinkingAccordion = memo(function AgentHubThinkingAccordion({
@@ -27,13 +29,18 @@ export const AgentHubThinkingAccordion = memo(function AgentHubThinkingAccordion
   defaultOpen = false,
   onOpenChange,
   isEn = false,
+  findQuery,
 }: AgentHubThinkingAccordionProps) {
-  const [open, setOpen] = useState(defaultOpen);
+  const clean = text.trim();
+  const hasFindMatch = textMatchesFindQuery(clean, findQuery);
+  const [open, setOpen] = useState(defaultOpen || hasFindMatch);
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   useEffect(() => () => { if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current); }, []);
+  useEffect(() => {
+    if (hasFindMatch) setOpen(true);
+  }, [hasFindMatch]);
 
-  const clean = text.trim();
   if (!clean && !isLive) return null;
 
   const titleLabel = isLive
@@ -98,7 +105,7 @@ export const AgentHubThinkingAccordion = memo(function AgentHubThinkingAccordion
       <div className={`cds-thinking-body${open ? ' open' : ''}`} aria-hidden={!open} inert={!open}>
         <div className="cds-thinking-body-inner">
           <div className="cds-thinking-text">
-            {open && <MarkdownView content={clean} keyPrefix="thinking" isStreaming={isLive} />}
+            {open && <MarkdownView content={clean} findQuery={findQuery} keyPrefix="thinking" isStreaming={isLive} />}
           </div>
         </div>
       </div>

@@ -1,7 +1,8 @@
-import { useId, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import { aggregateFileDiffs, extractAllToolDiffs, type DiffableToolItem, type ParsedDiffStats } from '../lib/universalDiffParser';
 import { prefersReducedMotion } from '../utils/interactionPhysics';
 import { AgentHubThinkingAccordion } from './AgentHubThinkingAccordion';
+import { highlightFind } from './MarkdownCodeAndBlocks';
 import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 import { UnifiedDiffViewer } from './UnifiedDiffViewer';
 import { IconChevronRight, IconCodeLab, IconEdit, IconFileText, IconGlobe, IconPlugins, IconSearch, IconTerminal } from './Icons';
@@ -77,11 +78,13 @@ function ToolActivitySummary({ steps, expanded, isEn, onToggle }: {
   );
 }
 
-export function ToolCodeSection({ label, text, output = false }: { label: string; text: string; output?: boolean }) {
+export function ToolCodeSection({ label, text, output = false, findQuery }: { label: string; text: string; output?: boolean; findQuery?: string }) {
   return (
     <div className="ah-tool-section">
       <div className="ah-tool-section-label">{label}</div>
-      <ScrollableCodeRegion className={output ? 'ah-output-pre mono' : 'ah-code-pre mono'} aria-label={label}>{text}</ScrollableCodeRegion>
+      <ScrollableCodeRegion className={output ? 'ah-output-pre mono' : 'ah-code-pre mono'} aria-label={label}>
+        {findQuery ? highlightFind(text, findQuery, `tool-${label}`) : text}
+      </ScrollableCodeRegion>
     </div>
   );
 }
@@ -100,20 +103,25 @@ interface ActivityProps<T extends ActivityItem> {
 }
 
 export function ToolActivityGroup<T extends ActivityItem>({
-  thoughts, isThinkingLive, defaultExpanded, describe, ...props
+  thoughts, isThinkingLive, defaultExpanded, findQuery, hasFindMatch = false, describe, ...props
 }: ActivityProps<T> & {
   thoughts: readonly string[];
   isThinkingLive?: boolean;
   defaultExpanded: boolean;
+  findQuery?: string;
+  hasFindMatch?: boolean;
   describe: (item: T) => { name: string; detail?: string };
 }) {
   const { tools, isEn } = props;
-  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [expanded, setExpanded] = useState(defaultExpanded || hasFindMatch);
   const [closing, setClosing] = useState(false);
   const [readingThought, setReadingThought] = useState(false);
+  useEffect(() => {
+    if (hasFindMatch) setExpanded(true);
+  }, [hasFindMatch]);
   const thinking = thoughts.length ? (
     <AgentHubThinkingAccordion text={thoughts.join('\n\n---\n\n')} segmentCount={thoughts.length}
-      isLive={isThinkingLive} isEn={isEn} defaultOpen={readingThought}
+      isLive={isThinkingLive} isEn={isEn} defaultOpen={readingThought} findQuery={findQuery}
       onOpenChange={open => {
         setReadingThought(open);
         // Keep a standalone thought open when the first tool joins it.

@@ -6,6 +6,7 @@ import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import { splitThinkingContent } from '../lib/agenthubRemoteFold';
 import { stabilizeLiveProgressItems } from '../lib/remoteFoldLineage';
 import { buildTurnRenderBlocks, type TurnRenderBlock } from '../lib/agenthubTurnBlocks';
+import { filterRemoteTurnsByFindQuery } from '../lib/remoteChatFind';
 import { isLiveWaitingExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { AgentHubControlStrip, useSessionControl } from './AgentHubControlStrip';
 import { resolveCodexControlView } from '../lib/codexControlView';
@@ -37,8 +38,9 @@ import { AgentHubApprovalCard } from './AgentHubApprovalCard';
 import { AgentHubQuestionCard } from './AgentHubQuestionCard';
 import { IconAlertFence, IconPlay } from './Icons';
 import { LiveTurnProgress } from './LiveTurnProgress';
-import { RemoteLinkContext } from './MarkdownCodeAndBlocks';
+import { RemoteLinkContext, highlightFind } from './MarkdownCodeAndBlocks';
 import { RemotePageDialog } from './RemotePageDialog';
+import { TimelineFindBar } from './TimelineFindBar';
 import { JumpToLatest } from './TimelineMessageActions';
 import { buildContextualFollowups, formatEntryTime } from './TimelineToolGroupCard';
 
@@ -60,6 +62,10 @@ export interface AgentHubMainStageProps {
   session: RemoteSessionInfo;
   isMobile: boolean;
   chatPrefs?: OsmatChatUiPrefs;
+  findInChatOpen?: boolean;
+  findInChatQuery?: string;
+  onFindInChatOpenChange?: (open: boolean) => void;
+  onFindInChatQueryChange?: (query: string) => void;
   onOpenDesktop?: RemoteDesktopStore['openRemoteDesktop'];
   onScroll?: (event: UIEvent<HTMLDivElement>) => void;
 }
@@ -82,6 +88,10 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   session,
   isMobile,
   chatPrefs,
+  findInChatOpen = false,
+  findInChatQuery = '',
+  onFindInChatOpenChange,
+  onFindInChatQueryChange,
   onOpenDesktop,
   onScroll,
 }: AgentHubMainStageProps) {
@@ -172,14 +182,23 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     },
     [activeItems, session.agent, mergeAdjacentTools, showReasoning, showToolActivity, isRemoteRunning],
   );
-  const hiddenEarlierCount = Math.min(
-    readHistoryStart(sessionScopeKey) ?? allTurns.length,
-    Math.max(0, allTurns.length - windowLimit),
+  const findQuery = findInChatOpen ? findInChatQuery.trim() : '';
+  const { turns: matchedTurns, matchCount: findMatchCount } = useMemo(
+    () => filterRemoteTurnsByFindQuery(allTurns, findQuery, { showReasoning, showToolActivity }),
+    [allTurns, findQuery, showReasoning, showToolActivity],
   );
+  const hiddenEarlierCount = findQuery
+    ? 0
+    : Math.min(
+        readHistoryStart(sessionScopeKey) ?? matchedTurns.length,
+        Math.max(0, matchedTurns.length - windowLimit),
+      );
   const turns = useMemo(
-    () => (hiddenEarlierCount > 0 ? allTurns.slice(hiddenEarlierCount) : allTurns),
-    [allTurns, hiddenEarlierCount],
+    () => (hiddenEarlierCount > 0 ? matchedTurns.slice(hiddenEarlierCount) : matchedTurns),
+    [matchedTurns, hiddenEarlierCount],
   );
+  const latestSessionTurn = allTurns.at(-1);
+  const latestSessionTurnInView = Boolean(latestSessionTurn && turns.at(-1) === latestSessionTurn);
   const waiting = isLiveWaitingExecutionState(session.executionState) || activePendingApprovals.length > 0 || activePendingQuestions.length > 0;
   const activeTurnKey = session.currentTurnId || '';
   const remoteTurnStartedAtMs = useMemo(
@@ -198,8 +217,9 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const viewportStage = useOsmatChatViewportStage({
     getScrollHost,
     sessionScopeKey,
-    hasItems: allTurns.length > 0,
+    hasItems: matchedTurns.length > 0,
     isLoading: loadingHistory && allTurns.length === 0,
+    isSearchActive: Boolean(findQuery),
     contentVersion,
     submission,
     historyStart: hiddenEarlierCount,
@@ -442,6 +462,16 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const localOnline = resolvedRunner?.localDirect && resolvedRunner.online;
   const disconnected = agentHub.streamState === 'disconnected' && isRemoteRunning;
   const retryingText = isRemoteRunning && !waiting ? reconnectLabel(agentHub, isEn) : null;
+  const latestSessionLastBlock = latestSessionTurn?.blocks.at(-1);
+  const hasLiveSessionProgress = isRemoteRunning || waiting || waitingForReply || agentHub.hasPendingOptimisticPrompt;
+  const latestSessionStreamingAssistant = Boolean(
+    isRemoteRunning &&
+    latestSessionLastBlock?.kind === 'message' &&
+    latestSessionLastBlock.item.kind === 'assistant' &&
+    latestSessionLastBlock.optimisticMeta?.phase === 'final_answer' &&
+    activeItems.at(-1)?.kind === 'assistant' &&
+    splitThinkingContent(latestSessionLastBlock.answerText ?? latestSessionLastBlock.item.text, true).cleanText.trim(),
+  );
   const renderProgress = (streamingAnswer: boolean) => (
     waiting && !activePendingApprovals.length && !activePendingQuestions.length ? (
       <div role="status" className="remote-live-status-plain">
@@ -483,8 +513,16 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
               isEn={isEn}
             />
 
+            <TimelineFindBar
+              open={findInChatOpen}
+              query={findInChatQuery}
+              matchCount={findMatchCount}
+              onQueryChange={(next) => onFindInChatQueryChange?.(next)}
+              onClose={() => onFindInChatOpenChange?.(false)}
+            />
+
             {turns.length === 0 ? (
-              isRenderingEmpty ? (
+              findQuery ? (hasLiveSessionProgress ? renderProgress(latestSessionStreamingAssistant) : null) : isRenderingEmpty ? (
                 <div className="ah-rendering-stage" role="status" aria-busy="true">
                   <span className="osmat-text-shimmer is-inline">
                     {isEn ? 'Loading session…' : '正在加载会话…'}
@@ -529,7 +567,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                   </div>
                 ) : null}
                 {turns.map((turn, turnIdx) => {
-                  const isLastTurn = turnIdx === turns.length - 1;
+                  const isSessionLastTurn = turn === latestSessionTurn;
                   const turnBlocks = turn.blocks;
                   let firstAssistantBlockIdx = -1;
                   let lastAssistantBlockIdx = -1;
@@ -541,22 +579,19 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                     }
                   }
                   const lastBlock = turnBlocks.at(-1);
-                  const active = isLastTurn && (isRemoteRunning || waiting || waitingForReply);
+                  const active = isSessionLastTurn && (isRemoteRunning || waiting || waitingForReply);
                   const turnPrompt = turn.items.find(item => item.kind === 'user');
-                  const continued = turnPrompt?.turnId && turnPrompt.turnId === turns[turnIdx + 1]?.items[0]?.turnId;
+                  const nextSessionTurn = findQuery ? allTurns[allTurns.indexOf(turn) + 1] : turns[turnIdx + 1];
+                  const continued = Boolean(turnPrompt?.turnId && turnPrompt.turnId === nextSessionTurn?.items[0]?.turnId);
                   const retry = !active && !continued ? turn.retryPayload : undefined;
-                  const streaming = isLastTurn && isRemoteRunning && !retryingText &&
+                  const streaming = isSessionLastTurn && isRemoteRunning && !retryingText &&
                     !turn.items.some(item => item.kind === 'tool' && item.status === 'running') &&
                     !agentHub.activePlanSteps.some(step => step.status === 'in_progress');
-                  const isStreamingAssistant =
-                    isLastTurn && isRemoteRunning && lastBlock?.kind === 'message' &&
-                    lastBlock.item.kind === 'assistant' && lastBlock.optimisticMeta?.phase === 'final_answer' &&
-                    activeItems.at(-1)?.kind === 'assistant' &&
-                    Boolean(splitThinkingContent(lastBlock.answerText ?? lastBlock.item.text, true).cleanText.trim());
                   const lastAssistantBlock = lastAssistantBlockIdx >= 0 ? turnBlocks[lastAssistantBlockIdx] : undefined;
                   const followupBodyText =
                     showSuggestedReplies &&
-                    isLastTurn &&
+                    !findQuery &&
+                    isSessionLastTurn &&
                     !active &&
                     !streaming &&
                     !canOfferContinue &&
@@ -577,7 +612,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                           return (
                             <div key={block.id} data-message-id={block.id} className={`ah-system-notice${block.informational ? ' is-info' : ''}`}>
                               <IconAlertFence size={15} />
-                              <span>{block.text}</span>
+                              <span>{findQuery ? highlightFind(block.text, findQuery, `ahs-${block.id}`) : block.text}</span>
                             </div>
                           );
                         }
@@ -589,7 +624,8 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                               isEn={isEn}
                               showReasoning={showReasoning}
                               showToolActivity={showToolActivity}
-                              isTurnActive={isLastTurn && isRemoteRunning && block === lastBlock}
+                              isTurnActive={isSessionLastTurn && isRemoteRunning && block === lastBlock}
+                              findQuery={findQuery || undefined}
                               onQuote={handleQuote}
                             />
                           );
@@ -618,6 +654,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                             isMobile={isMobile}
                             isEn={isEn}
                             showReasoning={showReasoning}
+                            findQuery={findQuery || undefined}
                             isContinuation={isContinuationAssistant}
                             showFooterActions={!progress && !active}
                             optimisticStatus={meta?.optimisticStatus}
@@ -636,9 +673,9 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                           />
                         );
                       })}
-                      {isLastTurn ? (
+                      {isSessionLastTurn ? (
                         <>
-                          {renderProgress(isStreamingAssistant)}
+                          {renderProgress(latestSessionStreamingAssistant)}
                           {canOfferContinue ? (
                             <div className="ah-continue-chip-row">
                               <button
@@ -678,6 +715,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                     </div>
                   );
                 })}
+                {!latestSessionTurnInView && hasLiveSessionProgress ? renderProgress(latestSessionStreamingAssistant) : null}
               </div>
             )}
 
