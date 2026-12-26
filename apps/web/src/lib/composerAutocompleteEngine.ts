@@ -157,7 +157,10 @@ export function resolveComposerAutocomplete(params: {
           ];
 
     const customCommandItems: ComposerAutocompleteItem[] = (customCommands ?? [])
-      .filter((cmd) => cmd.id && !BUILTIN_SLASH_COMMAND_IDS.has(cmd.id))
+      .filter((cmd) => {
+        const key = cmd.id.trim().toLowerCase();
+        return Boolean(key) && !BUILTIN_SLASH_COMMAND_IDS.has(key) && (localOsmat || !seenRemoteCommands.has(key));
+      })
       .map((cmd) => ({
         id: `cmd-custom:${cmd.id}`,
         mode: 'slash' as const,

@@ -32,7 +32,11 @@ import { RemoteContextButton } from './RemoteContextButton';
 import { useRemoteComposerPreferences } from '../state/useRemoteComposerPreferences';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import { isRasterImageAttachment } from '@xiaoran7/agenthub-remote-core/fold';
-import { isCodexGoalCommand, type NativeSlashCommand } from '../lib/agentSlashCommands';
+import {
+  buildRemoteReservedSlashCommandIds,
+  isCodexGoalCommand,
+  type NativeSlashCommand,
+} from '../lib/agentSlashCommands';
 import {
   resolveRemoteAgentModelOptions,
   type RemoteAgentModelChoice,
@@ -256,6 +260,10 @@ export const AgentHubComposer = memo(function AgentHubComposer({
       ? modelOptions : resolveRemoteAgentModelOptions(null, session.agent, { isEn, currentModelId: session.model }),
     stageVisible, () => onToast?.(isEn ? 'Saved here. Sync will retry later.' : '已保存在本机，稍后重试同步'),
   );
+  const reservedSlashCommandIds = useMemo(
+    () => buildRemoteReservedSlashCommandIds(codexGoal, nativeCommands),
+    [codexGoal, nativeCommands],
+  );
   const isGoalDraft = Boolean(codexGoal && isCodexGoalCommand(promptDraft));
   const allowSteer = canSteer && !promptDraft.trimStart().startsWith('/');
   const queueDefault = runningSendIntent(runningSend) === 'queue';
@@ -413,7 +421,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
     const text = promptDraft.trim();
     if (!text && attachments.length === 0 && !hasQuotes) return;
     const prompt = text
-      ? expandSlashCommandPrompt(text, customCommands ?? []).text
+      ? expandSlashCommandPrompt(text, customCommands ?? [], reservedSlashCommandIds).text
       : (hasQuotes ? '' : (isEn ? 'Inspect the attached file(s).' : '请查看附件内容。'));
     if ((isGoalDraft || (codexGoal && isCodexGoalCommand(prompt))) && (attachments.length > 0 || hasQuotes)) {
       onToast?.(
