@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 为自定义技能（`apps/web/src/components/PromptSkillsMemoryPage.tsx`）与全局斜杠命令（`apps/web/src/components/CommandsHubTab.tsx`）的删除操作增加行内两步确认与失败内联报错：抽离共享组件 `apps/web/src/components/InlineConfirmDelete.tsx`（复用 `btn-compact`/`btn-danger`/`btn-subtle` 与 `IconTrash`，支持中英文文案），点击取消、进入编辑、切换条目/页签或触发 `registerOverlayBackHandler` 时自动复位确认态；自定义技能详情页在编辑表单外新增 `role="alert"` 内联错误条展示 `store.deleteSkill` 失败原因（保留详情页打开），全局命令删除失败同样保持详情页打开并内联展示 `res.error`，内置技能与只读项目技能/命令保持无删除入口，新增回归测试 `apps/web/test/inline-delete-guard.test.ts`。
 - MCP 无换行尾帧测试在写入完成后结束子进程，保证 Windows 管道收到 EOF，验证尾帧解码。
 - 整合权限浮层和模型发现变更，合并同模块导入，并保留网关账号切换后的草稿写入保护。
 - 新增输入框权限浮层严格模式（`Strict Mode` / `omo-guarded`）与自动模式五项分类自动审批矩阵（只读文件、工作区编辑、安全命令、联网访问、MCP 工具）：在 `@osmat/protocol` 新增可选 `AutoApproveSettings` 契约（默认五类均为 `true` 以保持默认自动模式既有免弹窗行为），在 `@osmat/harness` 的 `agent-loop-approval.ts` 对齐 `#699` 严格模式默认失败闭合语义与规范别名解析并补充 `classifyToolApprovalCategory` 及 `autoApprove` 分类门控（严格模式与高危/灾难性规则始终不可被 `autoApprove` 绕过，并同步约束只读工具并发预取），在服务端 `ProductSettings`/`.Osmat/config.json` 持久化并透传至 `runAdaptiveAgentLoop`，在前端自动模式展示分类开关与计数徽标、对齐 AgentHub 远端权限映射，并在 `PromptSkillsMemoryPage` 支持逐项撤销本会话免确认工具。

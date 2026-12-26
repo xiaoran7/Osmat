@@ -26,6 +26,7 @@ import {
   IconPlus,
 } from './Icons';
 import { SkillInstallPanel } from './SkillInstallPanel';
+import { InlineConfirmDelete } from './InlineConfirmDelete';
 import { ModernSwitch, ZeroShiftTabs, registerOverlayBackHandler, type TabSpec } from './Primitives';
 
 type HubTabId = 'skills' | 'commands' | 'tools' | 'memory';
@@ -143,7 +144,9 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   const [editAutoLoad, setEditAutoLoad] = useState<boolean>(false);
   const [savingEdit, setSavingEdit] = useState<boolean>(false);
   const [deletingSkill, setDeletingSkill] = useState<boolean>(false);
+  const [confirmDelete, setConfirmDelete] = useState<boolean>(false);
   const [editError, setEditError] = useState<string>('');
+  const [deleteError, setDeleteError] = useState<string>('');
   const [revokingAllowedTools, setRevokingAllowedTools] = useState<boolean>(false);
   const revokingAllowedToolsRef = useRef<boolean>(false);
   const isAndroidStandalone = store.connectionMode === 'android-standalone';
@@ -261,7 +264,9 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
     setLoadingEdit(false);
     setSavingEdit(false);
     setDeletingSkill(false);
+    setConfirmDelete(false);
     setEditError('');
+    setDeleteError('');
     return () => editRequest.current?.abort();
   }, [activeTab, selectedSkillId, store.connectionMode, store.gatewayBaseUrl]);
 
@@ -278,7 +283,9 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   useEffect(() => {
     if (!creatingMode && !selectedSkill) return;
     return registerOverlayBackHandler(() => {
-      if (editingSkill) {
+      if (confirmDelete) {
+        setConfirmDelete(false);
+      } else if (editingSkill) {
         editRequest.current?.abort();
         setEditingId(null);
         setEditError('');
@@ -289,7 +296,7 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
         setSkillError('');
       }
     });
-  }, [creatingMode, editingSkill, selectedSkill]);
+  }, [confirmDelete, creatingMode, editingSkill, selectedSkill]);
 
   const displayedTools = useMemo(
     () =>
@@ -351,7 +358,9 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
             setSelectedSkillId(null);
             setCreatingMode(false);
             setEditingId(null);
+            setConfirmDelete(false);
             setEditError('');
+            setDeleteError('');
           }}
           minHeight={420}
         >
@@ -437,8 +446,10 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                   editRequest.current?.abort();
                   const request = new AbortController();
                   editRequest.current = request;
+                  setConfirmDelete(false);
                   setLoadingEdit(true);
                   setEditError('');
+                  setDeleteError('');
                   const target = await loadSkillForEdit(selectedSkill, request.signal, store.selectedWorkspacePath);
                   if (request.signal.aborted) return;
                   setLoadingEdit(false);
@@ -490,7 +501,7 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                         <strong>{selectedSkill.name}</strong>
                         <span className={scopeBadge.className}>{scopeBadge.label}</span>
                       </div>
-                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                         <ModernSwitch
                           checked={selectedSkill.enabled}
                           disabled={selectedSkill.scanStatus === 'blocked' || isProjectSkill}
@@ -503,35 +514,53 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                               type="button"
                               className="btn btn-compact btn-subtle"
                               disabled={loadingEdit || savingEdit || deletingSkill}
-                              onClick={() => (editingSkill ? setEditingId(null) : void startEditCustomSkill())}
+                              onClick={() => {
+                                setConfirmDelete(false);
+                                if (editingSkill) setEditingId(null);
+                                else void startEditCustomSkill();
+                              }}
                             >
                               {loadingEdit ? (isEn ? 'Loading…' : '加载中…') : editingSkill ? (isEn ? 'Cancel' : '取消编辑') : (isEn ? 'Edit' : '编辑')}
                             </button>
-                            <button
-                              type="button"
-                              className="btn btn-compact btn-danger"
-                              disabled={deletingSkill || loadingEdit || savingEdit}
-                              onClick={async () => {
+                            <InlineConfirmDelete
+                              confirming={confirmDelete}
+                              busy={deletingSkill}
+                              disabled={loadingEdit || savingEdit}
+                              isEn={isEn}
+                              onArm={() => {
+                                setDeleteError('');
+                                setConfirmDelete(true);
+                              }}
+                              onCancel={() => setConfirmDelete(false)}
+                              onConfirm={async () => {
                                 if (deletingSkill) return;
                                 setDeletingSkill(true);
+                                setConfirmDelete(false);
+                                setDeleteError('');
                                 try {
                                   const res = await store.deleteSkill(selectedSkill.id);
                                   if (res.ok) {
                                     setEditingId(null);
                                     setSelectedSkillId(null);
                                     void store.refreshCompiledPrompt(true);
+                                  } else {
+                                    setDeleteError(res.error || (isEn ? 'Could not delete skill. Try again.' : '删除技能失败，请重试'));
                                   }
                                 } finally {
                                   setDeletingSkill(false);
                                 }
                               }}
-                            >
-                              {deletingSkill ? (isEn ? 'Deleting…' : '删除中…') : (isEn ? 'Delete' : '删除')}
-                            </button>
+                            />
                           </>
                         ) : null}
                       </div>
                     </div>
+
+                    {deleteError ? (
+                      <div role="alert" style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.78125rem', color: 'var(--danger-ink)' }}>
+                        <IconAlertFence size={14} /><span>{deleteError}</span>
+                      </div>
+                    ) : null}
 
                     {editingSkill && !selectedSkill.builtin && !isProjectSkill ? (
                       <form onSubmit={(e) => void submitEditCustomSkill(e)} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
