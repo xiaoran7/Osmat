@@ -17,6 +17,8 @@ export interface AgentHubThinkingAccordionProps {
   defaultOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
   isEn?: boolean;
+  findQuery?: string;
+  revealToken?: number;
 }
 
 export const AgentHubThinkingAccordion = memo(function AgentHubThinkingAccordion({
@@ -27,11 +29,20 @@ export const AgentHubThinkingAccordion = memo(function AgentHubThinkingAccordion
   defaultOpen = false,
   onOpenChange,
   isEn = false,
+  findQuery = '',
+  revealToken,
 }: AgentHubThinkingAccordionProps) {
-  const [open, setOpen] = useState(defaultOpen);
+  const [open, setOpen] = useState(() => defaultOpen || Boolean(revealToken));
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
   useEffect(() => () => { if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current); }, []);
+  useEffect(() => {
+    if (!revealToken) return;
+    setOpen(true);
+    onOpenChangeRef.current?.(true);
+  }, [revealToken]);
 
   const clean = text.trim();
   if (!clean && !isLive) return null;
@@ -98,7 +109,7 @@ export const AgentHubThinkingAccordion = memo(function AgentHubThinkingAccordion
       <div className={`cds-thinking-body${open ? ' open' : ''}`} aria-hidden={!open} inert={!open}>
         <div className="cds-thinking-body-inner">
           <div className="cds-thinking-text">
-            {open && <MarkdownView content={clean} keyPrefix="thinking" isStreaming={isLive} />}
+            {open && <MarkdownView content={clean} findQuery={findQuery} keyPrefix="thinking" isStreaming={isLive} />}
           </div>
         </div>
       </div>

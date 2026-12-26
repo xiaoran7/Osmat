@@ -369,6 +369,7 @@ describe('Welcome setup banner and no_model error recovery', () => {
               runners: [],
               onlineRunners: [],
               allPendingApprovals: [],
+              allPendingQuestions: [],
               refreshSnapshot: vi.fn(async () => {}),
               ...agentHub,
             } as unknown as AgentHubGlobalStore,
@@ -420,6 +421,32 @@ describe('Welcome setup banner and no_model error recovery', () => {
     });
     expect(urgentHtml).toContain('class="welcome-urgent-inline-copy"');
     expect(urgentHtml).toContain(`title="exec_command · ${longCommand}"`);
+
+    // (e) Pending question urgent strip also exposes full preview title and coexists with gateway-error banner
+    const longQuestionPrompt = 'Confirm applying database migration 20261226_add_index across production replicas?';
+    const questionWithGatewayErrorHtml = renderGatewayWelcome('zh', {
+      error: '502 Bad Gateway',
+      runners: [onlineRunner],
+      onlineRunners: [onlineRunner],
+      allPendingApprovals: [],
+      allPendingQuestions: [
+        {
+          questionId: 'q-1',
+          runnerId: 'r2',
+          hubSessionId: 's-2',
+          header: '生产迁移确认',
+          prompt: longQuestionPrompt,
+          sessionTitle: 'DB migration',
+          options: [],
+          multiSelect: false,
+        } as unknown as AgentHubGlobalStore['allPendingQuestions'][number],
+      ],
+    });
+    expect(questionWithGatewayErrorHtml).toContain('welcome-gateway-banner');
+    expect(questionWithGatewayErrorHtml).toContain('网关连接异常');
+    expect(questionWithGatewayErrorHtml).toContain('welcome-urgent-inline');
+    expect(questionWithGatewayErrorHtml).toContain(`title="生产迁移确认 · ${longQuestionPrompt}"`);
+    expect(questionWithGatewayErrorHtml).toContain('立即回复');
 
     // Click dispatch: gateway-error invokes refreshSnapshot (with settings fallback), offline/unpaired open workstation settings
     const refreshSnapshot = vi.fn(async () => {});

@@ -58,6 +58,7 @@ object ShizukuUiTreeParser {
         val uiTreeNote: String? = null,
         val allRawPackages: Set<String> = emptySet(),
         val allRawVisibleTexts: List<String> = emptyList(),
+        val allRawActivities: Set<String> = emptySet(),
     ) {
         fun findById(id: Int): ParsedUiElement? = elements.firstOrNull { it.id == id }
 
@@ -93,6 +94,13 @@ object ShizukuUiTreeParser {
                 return if (packageName.isNotBlank()) setOf(packageName) else emptySet()
             }
             return if (packageName.isNotBlank()) allRawPackages + packageName else allRawPackages
+        }
+
+        fun allActivities(): Set<String> {
+            if (allRawActivities.isEmpty()) {
+                return if (activity.isNotBlank()) setOf(activity) else emptySet()
+            }
+            return if (activity.isNotBlank()) allRawActivities + activity else allRawActivities
         }
 
         fun allVisibleLabels(): List<String> {

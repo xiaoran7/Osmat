@@ -114,6 +114,7 @@ export function applyConfirmedControlToSessions(
       executionState: confirmed.executionState,
       currentTurnId: confirmed.currentTurnId,
       bindingStateAtMs: Math.max(confirmedAt, existingBindingAtMs),
+      bindingCursor: undefined,
       ...(confirmed.controlConnected ? { desktopActive: false } : {}),
     };
   });
@@ -126,6 +127,7 @@ export function applyConfirmedControlToSessions(
     {
       ...confirmed,
       bindingStateAtMs: confirmedAt,
+      bindingCursor: undefined,
       ...(confirmed.controlConnected ? { desktopActive: false } : {}),
     },
   ];
