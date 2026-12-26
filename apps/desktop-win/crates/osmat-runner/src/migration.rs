@@ -159,16 +159,14 @@ pub fn migrate_legacy_runtime_state_between(
                                     align_mtime_if_newer(&token_src, &token_dst);
                                     report.migrated.push(LOCAL_WEB_TOKEN_FILE.to_string());
                                 }
-                                Err(err) => report
-                                    .errors
-                                    .push(format!("{LOCAL_WEB_TOKEN_FILE}: {err}")),
+                                Err(err) => {
+                                    report.errors.push(format!("{LOCAL_WEB_TOKEN_FILE}: {err}"))
+                                }
                             }
                         }
                     }
                 }
-                Err(err) => report
-                    .errors
-                    .push(format!("{LOCAL_WEB_TOKEN_FILE}: {err}")),
+                Err(err) => report.errors.push(format!("{LOCAL_WEB_TOKEN_FILE}: {err}")),
             }
         }
     }

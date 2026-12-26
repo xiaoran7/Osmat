@@ -263,7 +263,11 @@ fn auto_ensure_state_machine_aborts_when_manual_stop_arrives_during_status_probe
                     MockStatus {
                         binary_found: true,
                         running: probed_running,
-                        state: if probed_running { "managed_running" } else { "stopped" },
+                        state: if probed_running {
+                            "managed_running"
+                        } else {
+                            "stopped"
+                        },
                     }
                 } else {
                     MockStatus {
@@ -295,10 +299,22 @@ fn auto_ensure_state_machine_aborts_when_manual_stop_arrives_during_status_probe
         assert_eq!(action, AutoEnsureAction::Skipped);
         assert_eq!(status.state, "stopped");
         assert!(!status.running);
-        assert_eq!(arm_calls, 0, "auto-ensure must not arm watchdog after concurrent stop");
-        assert_eq!(start_calls, 0, "auto-ensure must not start runner after concurrent stop");
-        assert!(stop_requested.load(Ordering::SeqCst), "auto path must never clear manual stop");
-        assert!(!watchdog_armed.load(Ordering::SeqCst), "watchdog must remain disarmed");
+        assert_eq!(
+            arm_calls, 0,
+            "auto-ensure must not arm watchdog after concurrent stop"
+        );
+        assert_eq!(
+            start_calls, 0,
+            "auto-ensure must not start runner after concurrent stop"
+        );
+        assert!(
+            stop_requested.load(Ordering::SeqCst),
+            "auto path must never clear manual stop"
+        );
+        assert!(
+            !watchdog_armed.load(Ordering::SeqCst),
+            "watchdog must remain disarmed"
+        );
     }
 
     // Automatic arming helper must never clear `stop_requested` even if invoked directly
@@ -426,7 +442,10 @@ fn watchdog_starting_grace_allows_brief_startup_but_reaps_permanently_stuck_pid(
             "expired starting grace must fall through to probe failure"
         );
         let reached_threshold = wd.record_managed_probe_failure();
-        assert_eq!(reached_threshold, step + 1 == MANAGED_PROBE_FAILURE_THRESHOLD);
+        assert_eq!(
+            reached_threshold,
+            step + 1 == MANAGED_PROBE_FAILURE_THRESHOLD
+        );
     }
 
     // Lock-held confirm still observing `starting` for the same PID must NOT suppress reap
@@ -585,9 +604,18 @@ fn takeover_preconditions_abort_on_port_conflict_and_non_legacy_occupants() {
     assert_eq!(err_mixed.0, "NON_LEGACY_PORT_OCCUPANT");
 
     for http in [
-        RunnerHttpStatusProbe { reachable: true, ..RunnerHttpStatusProbe::default() },
-        RunnerHttpStatusProbe { starting: true, ..RunnerHttpStatusProbe::default() },
-        RunnerHttpStatusProbe { unauthorized: true, ..RunnerHttpStatusProbe::default() },
+        RunnerHttpStatusProbe {
+            reachable: true,
+            ..RunnerHttpStatusProbe::default()
+        },
+        RunnerHttpStatusProbe {
+            starting: true,
+            ..RunnerHttpStatusProbe::default()
+        },
+        RunnerHttpStatusProbe {
+            unauthorized: true,
+            ..RunnerHttpStatusProbe::default()
+        },
     ] {
         let unseen = build_local_runner_live_probe(4200, http, Vec::new(), Vec::new());
         let err_unseen = validate_legacy_takeover_preconditions(&unseen).unwrap_err();
@@ -603,7 +631,10 @@ fn takeover_preconditions_abort_on_port_conflict_and_non_legacy_occupants() {
         vec![legacy.clone()],
         Vec::new(),
     );
-    assert_eq!(validate_legacy_takeover_preconditions(&ok_live).unwrap(), vec![legacy]);
+    assert_eq!(
+        validate_legacy_takeover_preconditions(&ok_live).unwrap(),
+        vec![legacy]
+    );
 }
 
 #[test]

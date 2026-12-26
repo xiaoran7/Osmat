@@ -37,7 +37,11 @@ pub(crate) struct CachedUiaSession {
 impl CachedUiaSession {
     pub(crate) fn refs(
         &self,
-    ) -> (&IUIAutomation, &IUIAutomationTreeWalker, &IUIAutomationCacheRequest) {
+    ) -> (
+        &IUIAutomation,
+        &IUIAutomationTreeWalker,
+        &IUIAutomationCacheRequest,
+    ) {
         (
             self.uia.as_ref().expect("uia present"),
             self.walker.as_ref().expect("walker present"),
@@ -48,7 +52,9 @@ impl CachedUiaSession {
     pub(crate) fn focus_refs(&self) -> (&IUIAutomation, &IUIAutomationCacheRequest) {
         (
             self.uia.as_ref().expect("uia present"),
-            self.focus_cache_req.as_ref().expect("focus_cache_req present"),
+            self.focus_cache_req
+                .as_ref()
+                .expect("focus_cache_req present"),
         )
     }
 }
@@ -183,13 +189,19 @@ mod tests {
                 Ok(())
             });
             THREAD_UIA.with(|cell| {
-                assert!(cell.borrow().is_none(), "Foreign STA session must not be cached in TLS");
+                assert!(
+                    cell.borrow().is_none(),
+                    "Foreign STA session must not be cached in TLS"
+                );
             });
             CoUninitialize();
             res
         })
         .join()
         .expect("sta join");
-        assert!(sta.is_ok(), "STA RPC_E_CHANGED_MODE UIA init failed: {sta:?}");
+        assert!(
+            sta.is_ok(),
+            "STA RPC_E_CHANGED_MODE UIA init failed: {sta:?}"
+        );
     }
 }

@@ -30,7 +30,9 @@ pub(crate) struct Dictation(Mutex<DictationState>);
 
 impl Dictation {
     fn lock_state(&self) -> MutexGuard<'_, DictationState> {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn cancel(&self) {
@@ -54,11 +56,7 @@ impl Dictation {
         }
     }
 
-    fn start_worker(
-        &self,
-        id: String,
-        run: impl FnOnce(mpsc::Receiver<Signal>) + Send + 'static,
-    ) {
+    fn start_worker(&self, id: String, run: impl FnOnce(mpsc::Receiver<Signal>) + Send + 'static) {
         let (sender, receiver) = mpsc::channel();
         let mut state = self.lock_state();
         if let Some((_, prior_sender)) = state.active.take() {
@@ -126,7 +124,7 @@ pub(crate) fn osmat_start_dictation(
     state.start_worker(id.clone(), move |receiver| {
         let emit = |phase: &str, text: &str| {
             let detail = json!({ "id": id, "phase": phase, "text": text });
-            let _ = window.eval(&format!(
+            let _ = window.eval(format!(
                 "window.dispatchEvent(new CustomEvent('osmat-dictation',{{detail:{detail}}}))"
             ));
         };
@@ -134,7 +132,7 @@ pub(crate) fn osmat_start_dictation(
             let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
                 .ok()
                 .and_then(|()| {
-                    let result = listen(&language, receiver, &emit);
+                    let result = listen(&language, receiver, emit);
                     unsafe { CoUninitialize() };
                     result
                 });
@@ -272,11 +270,11 @@ fn recognize(
             context.WaitForNotifyEvent(CONTROL_POLL_MS)?;
             let step = drain_queued_events(
                 &receiver,
-                || unsafe { engine.SetRecoState(SPRST_INACTIVE) },
+                || engine.SetRecoState(SPRST_INACTIVE),
                 || {
                     let mut event = SPEVENT::default();
                     let mut count = 0;
-                    unsafe { context.GetEvents(1, &mut event, &mut count)? };
+                    context.GetEvents(1, &mut event, &mut count)?;
                     Ok((count > 0).then_some(event))
                 },
                 |event| {
@@ -292,19 +290,17 @@ fn recognize(
                     if event.lParam.0 == 0 || event._bitfield >> 16 != SPET_LPARAM_IS_OBJECT.0 {
                         return Ok(DrainStep::Continue);
                     }
-                    let result = unsafe { ISpRecoResult::from_raw(event.lParam.0 as _) };
+                    let result = ISpRecoResult::from_raw(event.lParam.0 as _);
                     let mut phrase = PWSTR::null();
                     let mut attributes = 0;
-                    unsafe {
-                        result.GetText(
-                            0,
-                            SPPR_ALL_ELEMENTS.0 as u32,
-                            true,
-                            &mut phrase,
-                            Some(&mut attributes),
-                        )?;
-                    }
-                    let value = unsafe { take_text(phrase)? };
+                    result.GetText(
+                        0,
+                        SPPR_ALL_ELEMENTS.0 as u32,
+                        true,
+                        &mut phrase,
+                        Some(&mut attributes),
+                    )?;
+                    let value = take_text(phrase)?;
                     let join = phrase_separator(previous, attributes);
                     let preview = format!("{text}{join}{value}");
                     emit("partial", &preview);
@@ -493,7 +489,14 @@ mod tests {
         assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
         assert_eq!(
             *log.lock().unwrap(),
-            vec!["w1-start", "w1-end", "w2-cancelled-early", "w3-start", "w3-end", "w4-run"]
+            vec![
+                "w1-start",
+                "w1-end",
+                "w2-cancelled-early",
+                "w3-start",
+                "w3-end",
+                "w4-run"
+            ]
         );
     }
 

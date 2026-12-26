@@ -135,8 +135,15 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
+          rustup component add rustfmt clippy
           rustc --version
           cargo --version
+          rustfmt --version
+          cargo clippy --version
+
+      - name: Check Rust formatting
+        working-directory: apps/desktop-win
+        run: cargo fmt --all -- --check
 
       - name: Cache Cargo registry and build targets
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -166,6 +173,10 @@ jobs:
         env:
           OSMAT_ALLOW_DEBUG_DRIVER: '1'
         run: npm run build:hub
+
+      - name: Run Rust clippy lints
+        working-directory: apps/desktop-win
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Windows Rust workspace tests
         working-directory: apps/desktop-win

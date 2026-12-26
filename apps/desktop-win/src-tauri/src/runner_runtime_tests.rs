@@ -249,8 +249,14 @@ fn poll_managed_child_reaps_job_cage_eagerly_on_dead_child() {
     }));
 
     assert!(poll_managed_child_or_reap_cage(&child_slot, &cage_slot).is_none());
-    assert!(child_slot.lock().unwrap().is_none(), "dead child handle must be cleared");
-    assert!(cage_slot.lock().unwrap().is_none(), "job cage must be taken and dropped");
+    assert!(
+        child_slot.lock().unwrap().is_none(),
+        "dead child handle must be cleared"
+    );
+    assert!(
+        cage_slot.lock().unwrap().is_none(),
+        "job cage must be taken and dropped"
+    );
     assert_eq!(*terminated.lock().unwrap(), vec![1]);
     assert!(dropped.load(Ordering::SeqCst));
 }
@@ -277,7 +283,10 @@ fn reaps_orphaned_job_cage_before_port_conflict_and_reprobes_status() {
         },
     );
 
-    assert!(reprobed, "must re-probe status after reaping orphaned job cage");
+    assert!(
+        reprobed,
+        "must re-probe status after reaping orphaned job cage"
+    );
     assert!(!conflict);
     assert!(!status.port_occupied_by_other);
     assert!(cage_slot.lock().unwrap().is_none());
@@ -310,10 +319,16 @@ fn interactive_stop_protects_external_runner_and_reaps_lingering_cage_when_stopp
         || stub_runner_status("external_running", false),
     );
     assert!(!external_res.ok);
-    assert_eq!(external_res.error.as_deref(), Some("EXTERNAL_RUNNER_PROTECTED"));
+    assert_eq!(
+        external_res.error.as_deref(),
+        Some("EXTERNAL_RUNNER_PROTECTED")
+    );
     assert!(recorded_err.is_some());
     assert!(!woke);
-    assert!(cage_slot.lock().unwrap().is_some(), "external stop must not reap cage");
+    assert!(
+        cage_slot.lock().unwrap().is_some(),
+        "external stop must not reap cage"
+    );
     assert!(terminated.lock().unwrap().is_empty());
 
     let mut refreshed = false;
@@ -332,7 +347,10 @@ fn interactive_stop_protects_external_runner_and_reaps_lingering_cage_when_stopp
     );
     assert!(stopped_res.ok);
     assert!(woke);
-    assert!(refreshed, "reaping lingering cage should refresh returned status");
+    assert!(
+        refreshed,
+        "reaping lingering cage should refresh returned status"
+    );
     assert!(!stopped_res.status.port_occupied_by_other);
     assert!(cage_slot.lock().unwrap().is_none());
     assert_eq!(*terminated.lock().unwrap(), vec![1]);
@@ -344,11 +362,15 @@ fn launch_env_hygiene_strips_agent_platform_identity_and_handles_empty_node_bina
     use std::ffi::OsStr;
 
     assert!(!runner_process_hygiene::has_effective_env_value(None));
-    assert!(!runner_process_hygiene::has_effective_env_value(Some(OsStr::new(""))));
-    assert!(!runner_process_hygiene::has_effective_env_value(Some(OsStr::new("   \t "))));
-    assert!(runner_process_hygiene::has_effective_env_value(Some(OsStr::new(
-        "C:\\node\\node.exe"
-    ))));
+    assert!(!runner_process_hygiene::has_effective_env_value(Some(
+        OsStr::new("")
+    )));
+    assert!(!runner_process_hygiene::has_effective_env_value(Some(
+        OsStr::new("   \t ")
+    )));
+    assert!(runner_process_hygiene::has_effective_env_value(Some(
+        OsStr::new("C:\\node\\node.exe")
+    )));
 
     let bundled = Path::new("C:\\Osmat\\resources\\node\\node.exe");
     let mut cmd_empty_node = Command::new("cmd.exe");
@@ -365,16 +387,13 @@ fn launch_env_hygiene_strips_agent_platform_identity_and_handles_empty_node_bina
     )));
     assert!(envs_empty.contains(&(
         OsStr::new("AGENT_PLATFORM_IDENTITY"),
-        Some(OsStr::new("C:\\Users\\tanner\\.Osmat\\runner\\identity.json"))
+        Some(OsStr::new(
+            "C:\\Users\\tanner\\.Osmat\\runner\\identity.json"
+        ))
     )));
 
     let mut cmd_strip_only = Command::new("cmd.exe");
-    apply_runner_launch_env_hygiene(
-        &mut cmd_strip_only,
-        Some(OsStr::new("")),
-        None,
-        None,
-    );
+    apply_runner_launch_env_hygiene(&mut cmd_strip_only, Some(OsStr::new("")), None, None);
     let envs_strip: Vec<_> = cmd_strip_only.get_envs().collect();
     assert!(envs_strip.contains(&(OsStr::new("AGENT_PLATFORM_IDENTITY"), None)));
     assert!(envs_strip.contains(&(OsStr::new("NODE_BINARY"), None)));
@@ -388,7 +407,9 @@ fn launch_env_hygiene_strips_agent_platform_identity_and_handles_empty_node_bina
     );
     let envs_explicit: Vec<_> = cmd_explicit_node.get_envs().collect();
     assert!(
-        !envs_explicit.iter().any(|(k, _)| *k == OsStr::new("NODE_BINARY")),
+        !envs_explicit
+            .iter()
+            .any(|(k, _)| *k == OsStr::new("NODE_BINARY")),
         "non-empty inherited NODE_BINARY must be preserved"
     );
     assert!(envs_explicit.contains(&(OsStr::new("AGENT_PLATFORM_IDENTITY"), None)));

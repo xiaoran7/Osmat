@@ -1,9 +1,10 @@
 // Author: Tanner
 // Osmat v2.4.4 — Lightweight Tauri v2 + WebView2 Host (Single-Instance Wakeup, Hub Auto-Boot, SW_SHOWNORMAL Reveal)
 
-mod dictation;
 mod desktop_actions;
+mod dictation;
 mod file_links;
+mod host_commands;
 pub mod host_runtime;
 pub mod hub_auth;
 pub mod power_wake;
@@ -19,10 +20,9 @@ pub mod window_theme;
 
 pub use tray_and_selftest::SelfTestBenchmarkReport;
 
-use host_runtime::{
-    cached_verify_floor_job, ensure_local_hub_online, osmat_local_data_dir,
-    stop_managed_hub_child, LocalHubBootStatus,
-};
+use host_runtime::{ensure_local_hub_online, stop_managed_hub_child};
+use osmat_win_driver::init_per_monitor_dpi_v2;
+use runner_runtime::{ensure_osmat_runner_online_if_enabled, stop_managed_runner};
 use single_instance::{
     bind_single_instance_or_handoff, load_or_create_instance_token,
     notify_single_instance_handoff_failed, register_active_single_instance_server,
@@ -30,30 +30,17 @@ use single_instance::{
     shutdown_active_single_instance_server, SingleInstanceBindOutcome, SingleInstanceServer,
     SINGLE_INSTANCE_PORT,
 };
-use runner_runtime::{
-    ensure_osmat_runner_online_if_enabled, get_launch_at_login, get_osmat_runner_status,
-    migrate_legacy_agenthub_config, set_launch_at_login, set_runner_auto_start, start_osmat_runner,
-    stop_managed_runner, stop_osmat_runner_interactive, takeover_legacy_runner,
-    LegacyMigrationOutcome, OsmatRunnerStatus, RunnerActionOutcome,
-};
-use tray_and_selftest::{parse_launch_options, setup_tray_icon, spawn_self_test_runner};
-use osmat_win_driver::{
-    build_doctor_report, capture_window_printwindow, init_per_monitor_dpi_v2, inspect_window_uia,
-    list_desktop_windows, DesktopHostDoctorReport, DesktopPrintWindowResult,
-    DesktopUiaInspectionResult, FloorJobVerificationResult, LiveDesktopWindowInfo,
-};
-use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tray_and_selftest::{parse_launch_options, setup_tray_icon, spawn_self_test_runner};
 use win32_shell::{
     allow_host_set_foreground, clear_caption_hit_rects, force_reveal_and_focus_hwnd_raw,
     get_zoom_factor, install_window_shell_hooks_raw, sanitize_zoom_factor, set_caption_hit_rects,
     set_zoom_factor, CssRect,
 };
-use window_theme::{init_theme_preference, initial_window_bg_color};
 use window_events::{
     emit_window_zoom_event, handle_main_window_metric_event, notify_maximized_state_if_changed,
     reset_emitted_maximized_state, resolve_toggled_maximized_state,
@@ -61,6 +48,7 @@ use window_events::{
 use window_lifecycle::{
     write_recovery_crash_log, ExistingWindowAction, FALLBACK_UNCLOAK_TIMEOUT_MS,
 };
+use window_theme::{init_theme_preference, initial_window_bg_color};
 
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static QUIT_CLEANUP_STARTED: AtomicBool = AtomicBool::new(false);
@@ -144,7 +132,9 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
     if QUIT_REQUESTED.load(Ordering::SeqCst) {
         return Ok(false);
     }
-    let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = window_create_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if QUIT_REQUESTED.load(Ordering::SeqCst) {
         return Ok(false);
     }
@@ -166,16 +156,23 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
     let saved_placement = window_state::load_saved_window_placement();
     let init_script = format!("window.__OSMAT_WINDOW_GEN__ = {gen};");
     let build_once = || {
-        let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-            .title("Osmat")
-            .disable_drag_drop_handler()
-            .decorations(false)
-            .inner_size(window_state::DEFAULT_INNER_WIDTH, window_state::DEFAULT_INNER_HEIGHT)
-            .min_inner_size(window_state::MIN_INNER_WIDTH, window_state::MIN_INNER_HEIGHT)
-            .visible(false)
-            .focused(activate_focus)
-            .background_color(initial_bg)
-            .initialization_script(&init_script);
+        let mut builder =
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                .title("Osmat")
+                .disable_drag_drop_handler()
+                .decorations(false)
+                .inner_size(
+                    window_state::DEFAULT_INNER_WIDTH,
+                    window_state::DEFAULT_INNER_HEIGHT,
+                )
+                .min_inner_size(
+                    window_state::MIN_INNER_WIDTH,
+                    window_state::MIN_INNER_HEIGHT,
+                )
+                .visible(false)
+                .focused(activate_focus)
+                .background_color(initial_bg)
+                .initialization_script(&init_script);
         if saved_placement.is_none() {
             builder = builder.center();
         }
@@ -240,11 +237,16 @@ pub fn open_or_focus_main_window(app: &AppHandle, activate_focus: bool) -> Resul
     let fallback_handle = app.clone();
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(FALLBACK_UNCLOAK_TIMEOUT_MS));
-        let _g = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _g = window_create_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !QUIT_REQUESTED.load(Ordering::SeqCst) {
             if let Some(claim) = window_lifecycle::claim_initial_reveal(Some(gen)) {
-                let _ =
-                    uncloak_and_reveal_main(&fallback_handle, claim.generation, claim.activate_focus);
+                let _ = uncloak_and_reveal_main(
+                    &fallback_handle,
+                    claim.generation,
+                    claim.activate_focus,
+                );
             }
         }
     });
@@ -269,11 +271,10 @@ pub fn release_main_webview(app: &AppHandle) -> bool {
     release_main_webview_for_generation(app, None)
 }
 
-fn release_main_webview_for_generation(
-    app: &AppHandle,
-    expected_generation: Option<u64>,
-) -> bool {
-    let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
+fn release_main_webview_for_generation(app: &AppHandle, expected_generation: Option<u64>) -> bool {
+    let _guard = window_create_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if window_lifecycle::begin_release_window(expected_generation).is_none() {
         return false;
     }
@@ -282,7 +283,8 @@ fn release_main_webview_for_generation(
     if let Some(win) = app.get_webview_window("main") {
         window_state::capture_and_persist_window_placement(&win);
         window_state::set_pending_restore_maximized(false);
-        let _ = window_state::request_pre_release_flush(&win, window_state::PRE_RELEASE_FLUSH_TIMEOUT);
+        let _ =
+            window_state::request_pre_release_flush(&win, window_state::PRE_RELEASE_FLUSH_TIMEOUT);
         let destroy_token = window_lifecycle::begin_main_window_destroy();
         match win.destroy() {
             Ok(()) => {
@@ -321,7 +323,9 @@ async fn osmat_first_frame_ready(
     window_gen: Option<u64>,
 ) -> Result<u64, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = window_create_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = window_create_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let next = seq.unwrap_or_else(|| FIRST_FRAME_SEQ.fetch_add(1, Ordering::SeqCst) + 1);
         FIRST_FRAME_SEQ.store(next, Ordering::SeqCst);
         if !QUIT_REQUESTED.load(Ordering::SeqCst) {
@@ -378,7 +382,11 @@ fn osmat_window_is_maximized(app: AppHandle) -> bool {
 fn osmat_window_toggle_maximize(app: AppHandle) -> bool {
     if let Some(win) = app.get_webview_window("main") {
         let maximized = win.is_maximized().unwrap_or(false);
-        let toggle_res = if maximized { win.unmaximize() } else { win.maximize() };
+        let toggle_res = if maximized {
+            win.unmaximize()
+        } else {
+            win.maximize()
+        };
         let actual = resolve_toggled_maximized_state(maximized, toggle_res, win.is_maximized());
         notify_maximized_state_if_changed(&win, actual);
         return actual;
@@ -415,155 +423,6 @@ fn osmat_window_set_zoom(app: AppHandle, factor: f64) -> bool {
         }
     }
     false
-}
-
-#[tauri::command]
-async fn osmat_host_doctor(app: AppHandle) -> Result<DesktopHostDoctorReport, String> {
-    let loaded = app.get_webview_window("main").is_some();
-    tauri::async_runtime::spawn_blocking(move || build_doctor_report(Some(loaded)))
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
-}
-
-#[tauri::command]
-async fn osmat_desktop_windows() -> Result<Vec<LiveDesktopWindowInfo>, String> {
-    tauri::async_runtime::spawn_blocking(list_desktop_windows)
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))?
-}
-
-#[tauri::command]
-async fn osmat_inspect_uia(
-    hwnd: usize,
-    max_nodes: Option<usize>,
-) -> Result<DesktopUiaInspectionResult, String> {
-    let cap = max_nodes.unwrap_or(40);
-    tauri::async_runtime::spawn_blocking(move || inspect_window_uia(hwnd, cap))
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
-}
-
-#[tauri::command]
-async fn osmat_capture_window(
-    hwnd: usize,
-    output_path: Option<String>,
-) -> Result<DesktopPrintWindowResult, String> {
-    let _ = output_path;
-    if hwnd == 0 {
-        return Err("Invalid HWND: 0".to_string());
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        let captures_dir = osmat_local_data_dir().join("captures");
-        fs::create_dir_all(&captures_dir)
-            .map_err(|e| format!("Failed to create jailed captures directory: {e}"))?;
-        let jailed_path = captures_dir.join(format!("window-{hwnd}.bmp"));
-        let result = capture_window_printwindow(hwnd, &jailed_path);
-        desktop_actions::prune_recent_bmp_captures(
-            &captures_dir,
-            Some(&jailed_path),
-            desktop_actions::MAX_RECENT_BMP_CAPTURES,
-        );
-        Ok(result)
-    })
-    .await
-    .map_err(|e| format!("spawn_blocking failed: {e}"))?
-}
-
-#[tauri::command]
-async fn osmat_verify_floor_job() -> Result<FloorJobVerificationResult, String> {
-    tauri::async_runtime::spawn_blocking(cached_verify_floor_job)
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
-}
-
-#[tauri::command]
-fn osmat_get_local_hub_token() -> String {
-    hub_auth::local_hub_api_token().to_string()
-}
-
-#[tauri::command]
-fn osmat_notify_desktop(
-    app: AppHandle,
-    title: String,
-    body: String,
-    target: Option<desktop_actions::DesktopNotificationTarget>,
-) -> bool {
-    desktop_actions::notify(&app, &title, &body, target).unwrap_or(false)
-}
-
-#[tauri::command]
-fn osmat_take_pending_notification_target() -> Option<desktop_actions::DesktopNotificationTarget> {
-    desktop_actions::take_pending_notification_target()
-}
-
-#[tauri::command]
-async fn osmat_ensure_local_hub() -> Result<LocalHubBootStatus, String> {
-    tauri::async_runtime::spawn_blocking(ensure_local_hub_online)
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
-}
-
-#[tauri::command]
-async fn osmat_runner_status() -> Result<OsmatRunnerStatus, String> {
-    tauri::async_runtime::spawn_blocking(get_osmat_runner_status)
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
-}
-
-#[tauri::command]
-async fn osmat_runner_start(workspace_path: Option<String>) -> Result<RunnerActionOutcome, String> {
-    tauri::async_runtime::spawn_blocking(move || start_osmat_runner(workspace_path))
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
-}
-
-#[tauri::command]
-async fn osmat_runner_stop() -> Result<RunnerActionOutcome, String> {
-    tauri::async_runtime::spawn_blocking(stop_osmat_runner_interactive)
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
-}
-
-#[tauri::command]
-async fn osmat_runner_set_auto_start(enabled: bool) -> Result<OsmatRunnerStatus, String> {
-    tauri::async_runtime::spawn_blocking(move || set_runner_auto_start(enabled))
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))?
-}
-
-#[tauri::command]
-async fn osmat_codex_control(action: String) -> Result<osmat_runner::control_cli::State, String> {
-    tauri::async_runtime::spawn_blocking(move || osmat_runner::control_cli::manage(&action))
-        .await
-        .map_err(|err| err.to_string())?
-        .map_err(|err| err.to_string())
-}
-
-#[tauri::command]
-async fn osmat_runner_migrate_legacy_config() -> Result<LegacyMigrationOutcome, String> {
-    tauri::async_runtime::spawn_blocking(migrate_legacy_agenthub_config)
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
-}
-
-#[tauri::command]
-async fn osmat_runner_takeover_legacy(
-    disable_legacy_autostart: Option<bool>,
-) -> Result<RunnerActionOutcome, String> {
-    let disable_autostart = disable_legacy_autostart.unwrap_or(true);
-    tauri::async_runtime::spawn_blocking(move || takeover_legacy_runner(disable_autostart))
-        .await
-        .map_err(|e| format!("spawn_blocking failed: {e}"))
-}
-
-#[tauri::command]
-fn osmat_get_launch_at_login() -> bool {
-    get_launch_at_login()
-}
-
-#[tauri::command]
-fn osmat_set_launch_at_login(enabled: bool) -> Result<bool, String> {
-    set_launch_at_login(enabled)
 }
 
 pub fn run_desktop_host() {
@@ -678,26 +537,26 @@ pub fn run_desktop_host() {
             osmat_window_start_dragging,
             osmat_window_close,
             osmat_window_set_zoom,
-            osmat_host_doctor,
-            osmat_desktop_windows,
-            osmat_inspect_uia,
-            osmat_capture_window,
-            osmat_verify_floor_job,
-            osmat_ensure_local_hub,
-            osmat_get_local_hub_token,
-            osmat_notify_desktop,
-            osmat_take_pending_notification_target,
+            host_commands::osmat_host_doctor,
+            host_commands::osmat_desktop_windows,
+            host_commands::osmat_inspect_uia,
+            host_commands::osmat_capture_window,
+            host_commands::osmat_verify_floor_job,
+            host_commands::osmat_ensure_local_hub,
+            host_commands::osmat_get_local_hub_token,
+            host_commands::osmat_notify_desktop,
+            host_commands::osmat_take_pending_notification_target,
             desktop_actions::osmat_open_external,
             file_links::osmat_file_link,
-            osmat_runner_status,
-            osmat_codex_control,
-            osmat_runner_start,
-            osmat_runner_stop,
-            osmat_runner_set_auto_start,
-            osmat_runner_migrate_legacy_config,
-            osmat_runner_takeover_legacy,
-            osmat_get_launch_at_login,
-            osmat_set_launch_at_login,
+            host_commands::osmat_runner_status,
+            host_commands::osmat_codex_control,
+            host_commands::osmat_runner_start,
+            host_commands::osmat_runner_stop,
+            host_commands::osmat_runner_set_auto_start,
+            host_commands::osmat_runner_migrate_legacy_config,
+            host_commands::osmat_runner_takeover_legacy,
+            host_commands::osmat_get_launch_at_login,
+            host_commands::osmat_set_launch_at_login,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -707,7 +566,7 @@ pub fn run_desktop_host() {
                 let eval_handle = resume_handle.clone();
                 thread::spawn(move || {
                     if let Some(win) = eval_handle.get_webview_window("main") {
-                        let _ = win.eval(&power_wake::build_power_resumed_bridge_script());
+                        let _ = win.eval(power_wake::build_power_resumed_bridge_script());
                     }
                 });
             });

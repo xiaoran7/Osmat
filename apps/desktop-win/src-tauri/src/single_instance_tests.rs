@@ -10,11 +10,23 @@ fn authenticated_ipc_parser_enforces_token_and_command_allowlist() {
     let tok = generate_instance_token();
     assert!(is_valid_instance_token(&tok));
 
-    assert_eq!(parse_authenticated_ipc_line(&format!("SHOW {tok}\n"), &tok), Some("SHOW"));
-    assert_eq!(parse_authenticated_ipc_line(&format!("quit {tok}\r\n"), &tok), Some("quit"));
+    assert_eq!(
+        parse_authenticated_ipc_line(&format!("SHOW {tok}\n"), &tok),
+        Some("SHOW")
+    );
+    assert_eq!(
+        parse_authenticated_ipc_line(&format!("quit {tok}\r\n"), &tok),
+        Some("quit")
+    );
     assert_eq!(parse_authenticated_ipc_line("SHOW\n", &tok), None);
-    assert_eq!(parse_authenticated_ipc_line("SHOW wrongtoken\n", &tok), None);
-    assert_eq!(parse_authenticated_ipc_line(&format!("EXEC {tok}\n"), &tok), None);
+    assert_eq!(
+        parse_authenticated_ipc_line("SHOW wrongtoken\n", &tok),
+        None
+    );
+    assert_eq!(
+        parse_authenticated_ipc_line(&format!("EXEC {tok}\n"), &tok),
+        None
+    );
 }
 
 #[test]
@@ -39,7 +51,10 @@ fn eager_listener_buffers_show_before_attach_and_replays_on_attach() {
     let tok = generate_instance_token();
     let server = SingleInstanceServer::start(listener, tok.clone());
 
-    assert_eq!(send_authenticated_command_to_port(port, "PING", "wrongtoken"), None);
+    assert_eq!(
+        send_authenticated_command_to_port(port, "PING", "wrongtoken"),
+        None
+    );
     let ping_ack = send_authenticated_command_to_port(port, "PING", &tok);
     assert_eq!(
         ping_ack,
@@ -130,18 +145,27 @@ fn atomic_token_write_produces_valid_token_without_temp_files() {
     assert_eq!(load_or_create_instance_token_in(&base), created);
 
     let token_file = instance_token_path_in(&base);
-    assert_eq!(read_instance_token_from(&token_file).as_deref(), Some(created.as_str()));
+    assert_eq!(
+        read_instance_token_from(&token_file).as_deref(),
+        Some(created.as_str())
+    );
 
     let leftover_tmp = fs::read_dir(&base)
         .expect("read_dir")
         .filter_map(|e| e.ok())
         .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
-    assert!(!leftover_tmp, "atomic write must not leave temporary files behind");
+    assert!(
+        !leftover_tmp,
+        "atomic write must not leave temporary files behind"
+    );
 
     // Replacing an existing token atomically overwrites cleanly.
     let replacement = generate_instance_token();
     write_instance_token_atomic(&token_file, &replacement).expect("atomic overwrite");
-    assert_eq!(read_instance_token_from(&token_file).as_deref(), Some(replacement.as_str()));
+    assert_eq!(
+        read_instance_token_from(&token_file).as_deref(),
+        Some(replacement.as_str())
+    );
 
     let _ = fs::remove_dir_all(&base);
 }
@@ -159,8 +183,8 @@ fn probe_retry_backoff_succeeds_when_listener_and_token_become_ready() {
 
     let srv = thread::spawn(move || {
         thread::sleep(Duration::from_millis(80));
-        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
-            .expect("delayed bind");
+        let listener =
+            TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).expect("delayed bind");
         let tok = load_or_create_instance_token_in(&token_dir_for_srv);
         let server = SingleInstanceServer::start(listener, tok);
         thread::sleep(Duration::from_millis(300));
@@ -308,7 +332,9 @@ fn quit_releases_listener_port_before_ack_even_while_quit_callback_blocks() {
     server.shutdown();
     match rebound.accept() {
         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-        other => panic!("unexpected connection on rebound listener after old server shutdown: {other:?}"),
+        other => {
+            panic!("unexpected connection on rebound listener after old server shutdown: {other:?}")
+        }
     }
     drop(rebound);
 }

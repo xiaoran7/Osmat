@@ -227,8 +227,9 @@ pub(crate) fn verify_keyboard_send_safety(
             })
         },
         |pid_res| {
-            let pid = pid_res
-                .map_err(|e| format!("Gate4_UiaProcessIdUnavailable: CachedProcessId failed: {e}"))?;
+            let pid = pid_res.map_err(|e| {
+                format!("Gate4_UiaProcessIdUnavailable: CachedProcessId failed: {e}")
+            })?;
             let mut pid_gate = UiaPidGate::new(&self_set_pids, &exe_by_pid, self_rid);
             pid_gate.verify_elem_pid(Ok(pid))
         },
@@ -349,10 +350,16 @@ mod tests {
                     Ok(())
                 },
             );
-            assert!(res.is_ok(), "normal non-password focus should pass: {res:?}");
+            assert!(
+                res.is_ok(),
+                "normal non-password focus should pass: {res:?}"
+            );
             assert!(!focus_hwnd_checked);
             assert_eq!(pid_checked, Some(1234));
-            assert_eq!(fg_checks, 2, "foreground must be checked before and after UIA");
+            assert_eq!(
+                fg_checks, 2,
+                "foreground must be checked before and after UIA"
+            );
             assert_eq!(gui_queries, 2, "hwndFocus must be re-queried after UIA");
         }
     }

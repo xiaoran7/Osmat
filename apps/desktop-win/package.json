@@ -11,6 +11,9 @@
     "build:driver": "cargo build --release --manifest-path Cargo.toml -p osmat-win-driver",
     "build:host": "npm run build:resources && cargo build --release --manifest-path Cargo.toml -p osmat-desktop",
     "build:host:bundled": "npm run build:host",
+    "fmt:rust": "cargo fmt --all",
+    "fmt:rust:check": "cargo fmt --all -- --check",
+    "lint:rust": "cargo clippy --workspace --all-targets -- -D warnings",
     "test:rust": "cargo test --workspace && cargo test --manifest-path ../../vendor/agenthub/Cargo.toml --locked --no-default-features --lib",
     "build:resources": "npm --prefix ../.. run build && npm run build:driver && npm run build:hub && npm run stage:runner"
   }

@@ -32,7 +32,10 @@ struct CliErrorEnvelope {
 
 fn parse_u64_arg(raw: &str) -> Result<u64, String> {
     let trimmed = raw.trim();
-    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
         u64::from_str_radix(hex, 16).map_err(|e| format!("Invalid hex integer '{raw}': {e}"))
     } else {
         trimmed
@@ -45,7 +48,10 @@ fn emit_json<T: Serialize>(value: &T) {
     let stdout = io::stdout();
     let mut out = BufWriter::with_capacity(16 * 1024, stdout.lock());
     if let Err(e) = serde_json::to_writer(&mut out, value) {
-        let _ = write!(out, "{{\"ok\":false,\"error\":\"json encode failed: {e}\"}}");
+        let _ = write!(
+            out,
+            "{{\"ok\":false,\"error\":\"json encode failed: {e}\"}}"
+        );
     }
     let _ = out.write_all(b"\n");
     let _ = out.flush();
@@ -117,9 +123,9 @@ fn main() {
                         let Some(val) = args.get(i) else {
                             emit_err_and_exit("--max-nodes requires a value");
                         };
-                        max_nodes = val
-                            .parse::<usize>()
-                            .unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --max-nodes: {e}")));
+                        max_nodes = val.parse::<usize>().unwrap_or_else(|e| {
+                            emit_err_and_exit(format!("Invalid --max-nodes: {e}"))
+                        });
                     }
                     other => emit_err_and_exit(format!("Unknown inspect-uia flag: {other}")),
                 }
@@ -178,18 +184,23 @@ fn main() {
             while i < args.len() {
                 if args[i] == "--hwnd" {
                     i += 1;
-                    let val = args.get(i).unwrap_or_else(|| emit_err_and_exit("--hwnd requires a value"));
+                    let val = args
+                        .get(i)
+                        .unwrap_or_else(|| emit_err_and_exit("--hwnd requires a value"));
                     hwnd = Some(parse_u64_arg(val).unwrap_or_else(|e| emit_err_and_exit(e)));
                 } else {
                     emit_err_and_exit(format!("Unknown focus-window flag: {}", args[i]));
                 }
                 i += 1;
             }
-            let hwnd_val = hwnd.unwrap_or_else(|| emit_err_and_exit("focus-window requires --hwnd <u64>"));
+            let hwnd_val =
+                hwnd.unwrap_or_else(|| emit_err_and_exit("focus-window requires --hwnd <u64>"));
             let res = focus_desktop_window(hwnd_val as usize);
             let ok = res.ok;
             emit_json(&res);
-            if !ok { std::process::exit(1); }
+            if !ok {
+                std::process::exit(1);
+            }
         }
         "invoke-uia" | "set-value-uia" => {
             let mut hwnd: Option<u64> = None;
@@ -200,27 +211,45 @@ fn main() {
                 match args[i].as_str() {
                     "--hwnd" => {
                         i += 1;
-                        let val = args.get(i).unwrap_or_else(|| emit_err_and_exit("--hwnd requires a value"));
+                        let val = args
+                            .get(i)
+                            .unwrap_or_else(|| emit_err_and_exit("--hwnd requires a value"));
                         hwnd = Some(parse_u64_arg(val).unwrap_or_else(|e| emit_err_and_exit(e)));
                     }
-                    "--ref" => { i += 1; selector.ref_id = args.get(i).cloned(); }
-                    "--automation-id" => { i += 1; selector.automation_id = args.get(i).cloned(); }
-                    "--name" => { i += 1; selector.name = args.get(i).cloned(); }
-                    "--value" => { i += 1; value = args.get(i); }
+                    "--ref" => {
+                        i += 1;
+                        selector.ref_id = args.get(i).cloned();
+                    }
+                    "--automation-id" => {
+                        i += 1;
+                        selector.automation_id = args.get(i).cloned();
+                    }
+                    "--name" => {
+                        i += 1;
+                        selector.name = args.get(i).cloned();
+                    }
+                    "--value" => {
+                        i += 1;
+                        value = args.get(i);
+                    }
                     other => emit_err_and_exit(format!("Unknown {subcmd} flag: {other}")),
                 }
                 i += 1;
             }
-            let hwnd_val = hwnd.unwrap_or_else(|| emit_err_and_exit(format!("{subcmd} requires --hwnd <u64>")));
+            let hwnd_val = hwnd
+                .unwrap_or_else(|| emit_err_and_exit(format!("{subcmd} requires --hwnd <u64>")));
             let res = if subcmd == "invoke-uia" {
                 invoke_window_uia(hwnd_val as usize, &selector)
             } else {
-                let value = value.unwrap_or_else(|| emit_err_and_exit("set-value-uia requires --value <text>"));
+                let value = value
+                    .unwrap_or_else(|| emit_err_and_exit("set-value-uia requires --value <text>"));
                 set_value_window_uia(hwnd_val as usize, &selector, value)
             };
             let ok = res.ok;
             emit_json(&res);
-            if !ok { std::process::exit(1); }
+            if !ok {
+                std::process::exit(1);
+            }
         }
         "click-point" => {
             let mut hwnd: Option<u64> = None;
@@ -230,23 +259,57 @@ fn main() {
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--hwnd" => { i += 1; hwnd = Some(parse_u64_arg(args.get(i).unwrap_or_else(|| emit_err_and_exit("--hwnd requires a value"))).unwrap_or_else(|e| emit_err_and_exit(e))); }
-                    "--x" => { i += 1; x = Some(args.get(i).unwrap_or_else(|| emit_err_and_exit("--x requires i32")).parse::<i32>().unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --x: {e}")))); }
-                    "--y" => { i += 1; y = Some(args.get(i).unwrap_or_else(|| emit_err_and_exit("--y requires i32")).parse::<i32>().unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --y: {e}")))); }
-                    "--button" => { i += 1; button = args.get(i).cloned().unwrap_or_else(|| emit_err_and_exit("--button requires a value")); }
+                    "--hwnd" => {
+                        i += 1;
+                        hwnd =
+                            Some(
+                                parse_u64_arg(args.get(i).unwrap_or_else(|| {
+                                    emit_err_and_exit("--hwnd requires a value")
+                                }))
+                                .unwrap_or_else(|e| emit_err_and_exit(e)),
+                            );
+                    }
+                    "--x" => {
+                        i += 1;
+                        x = Some(
+                            args.get(i)
+                                .unwrap_or_else(|| emit_err_and_exit("--x requires i32"))
+                                .parse::<i32>()
+                                .unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --x: {e}"))),
+                        );
+                    }
+                    "--y" => {
+                        i += 1;
+                        y = Some(
+                            args.get(i)
+                                .unwrap_or_else(|| emit_err_and_exit("--y requires i32"))
+                                .parse::<i32>()
+                                .unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --y: {e}"))),
+                        );
+                    }
+                    "--button" => {
+                        i += 1;
+                        button = args
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| emit_err_and_exit("--button requires a value"));
+                    }
                     other => emit_err_and_exit(format!("Unknown click-point flag: {other}")),
                 }
                 i += 1;
             }
             let res = click_window_point(
-                hwnd.unwrap_or_else(|| emit_err_and_exit("click-point requires --hwnd <u64>")) as usize,
+                hwnd.unwrap_or_else(|| emit_err_and_exit("click-point requires --hwnd <u64>"))
+                    as usize,
                 x.unwrap_or_else(|| emit_err_and_exit("click-point requires --x <i32>")),
                 y.unwrap_or_else(|| emit_err_and_exit("click-point requires --y <i32>")),
                 &button,
             );
             let ok = res.ok;
             emit_json(&res);
-            if !ok { std::process::exit(1); }
+            if !ok {
+                std::process::exit(1);
+            }
         }
         "scroll-point" => {
             let mut hwnd: Option<u64> = None;
@@ -257,17 +320,61 @@ fn main() {
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--hwnd" => { i += 1; hwnd = Some(parse_u64_arg(args.get(i).unwrap_or_else(|| emit_err_and_exit("--hwnd requires a value"))).unwrap_or_else(|e| emit_err_and_exit(e))); }
-                    "--x" => { i += 1; x = Some(args.get(i).unwrap_or_else(|| emit_err_and_exit("--x requires i32")).parse::<i32>().unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --x: {e}")))); }
-                    "--y" => { i += 1; y = Some(args.get(i).unwrap_or_else(|| emit_err_and_exit("--y requires i32")).parse::<i32>().unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --y: {e}")))); }
-                    "--delta-y" => { i += 1; delta_y = args.get(i).unwrap_or_else(|| emit_err_and_exit("--delta-y requires i32")).parse::<i32>().unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --delta-y: {e}"))); }
-                    "--delta-x" => { i += 1; delta_x = args.get(i).unwrap_or_else(|| emit_err_and_exit("--delta-x requires i32")).parse::<i32>().unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --delta-x: {e}"))); }
+                    "--hwnd" => {
+                        i += 1;
+                        hwnd =
+                            Some(
+                                parse_u64_arg(args.get(i).unwrap_or_else(|| {
+                                    emit_err_and_exit("--hwnd requires a value")
+                                }))
+                                .unwrap_or_else(|e| emit_err_and_exit(e)),
+                            );
+                    }
+                    "--x" => {
+                        i += 1;
+                        x = Some(
+                            args.get(i)
+                                .unwrap_or_else(|| emit_err_and_exit("--x requires i32"))
+                                .parse::<i32>()
+                                .unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --x: {e}"))),
+                        );
+                    }
+                    "--y" => {
+                        i += 1;
+                        y = Some(
+                            args.get(i)
+                                .unwrap_or_else(|| emit_err_and_exit("--y requires i32"))
+                                .parse::<i32>()
+                                .unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --y: {e}"))),
+                        );
+                    }
+                    "--delta-y" => {
+                        i += 1;
+                        delta_y = args
+                            .get(i)
+                            .unwrap_or_else(|| emit_err_and_exit("--delta-y requires i32"))
+                            .parse::<i32>()
+                            .unwrap_or_else(|e| {
+                                emit_err_and_exit(format!("Invalid --delta-y: {e}"))
+                            });
+                    }
+                    "--delta-x" => {
+                        i += 1;
+                        delta_x = args
+                            .get(i)
+                            .unwrap_or_else(|| emit_err_and_exit("--delta-x requires i32"))
+                            .parse::<i32>()
+                            .unwrap_or_else(|e| {
+                                emit_err_and_exit(format!("Invalid --delta-x: {e}"))
+                            });
+                    }
                     other => emit_err_and_exit(format!("Unknown scroll-point flag: {other}")),
                 }
                 i += 1;
             }
             let res = scroll_window_point(
-                hwnd.unwrap_or_else(|| emit_err_and_exit("scroll-point requires --hwnd <u64>")) as usize,
+                hwnd.unwrap_or_else(|| emit_err_and_exit("scroll-point requires --hwnd <u64>"))
+                    as usize,
                 x.unwrap_or_else(|| emit_err_and_exit("scroll-point requires --x <i32>")),
                 y.unwrap_or_else(|| emit_err_and_exit("scroll-point requires --y <i32>")),
                 delta_y,
@@ -275,7 +382,9 @@ fn main() {
             );
             let ok = res.ok;
             emit_json(&res);
-            if !ok { std::process::exit(1); }
+            if !ok {
+                std::process::exit(1);
+            }
         }
         "drag-point" => {
             let mut hwnd: Option<u64> = None;
@@ -286,17 +395,63 @@ fn main() {
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--hwnd" => { i += 1; hwnd = Some(parse_u64_arg(args.get(i).unwrap_or_else(|| emit_err_and_exit("--hwnd requires a value"))).unwrap_or_else(|e| emit_err_and_exit(e))); }
-                    "--x" => { i += 1; x = Some(args.get(i).unwrap_or_else(|| emit_err_and_exit("--x requires i32")).parse::<i32>().unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --x: {e}")))); }
-                    "--y" => { i += 1; y = Some(args.get(i).unwrap_or_else(|| emit_err_and_exit("--y requires i32")).parse::<i32>().unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --y: {e}")))); }
-                    "--to-x" => { i += 1; to_x = Some(args.get(i).unwrap_or_else(|| emit_err_and_exit("--to-x requires i32")).parse::<i32>().unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --to-x: {e}")))); }
-                    "--to-y" => { i += 1; to_y = Some(args.get(i).unwrap_or_else(|| emit_err_and_exit("--to-y requires i32")).parse::<i32>().unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --to-y: {e}")))); }
+                    "--hwnd" => {
+                        i += 1;
+                        hwnd =
+                            Some(
+                                parse_u64_arg(args.get(i).unwrap_or_else(|| {
+                                    emit_err_and_exit("--hwnd requires a value")
+                                }))
+                                .unwrap_or_else(|e| emit_err_and_exit(e)),
+                            );
+                    }
+                    "--x" => {
+                        i += 1;
+                        x = Some(
+                            args.get(i)
+                                .unwrap_or_else(|| emit_err_and_exit("--x requires i32"))
+                                .parse::<i32>()
+                                .unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --x: {e}"))),
+                        );
+                    }
+                    "--y" => {
+                        i += 1;
+                        y = Some(
+                            args.get(i)
+                                .unwrap_or_else(|| emit_err_and_exit("--y requires i32"))
+                                .parse::<i32>()
+                                .unwrap_or_else(|e| emit_err_and_exit(format!("Invalid --y: {e}"))),
+                        );
+                    }
+                    "--to-x" => {
+                        i += 1;
+                        to_x = Some(
+                            args.get(i)
+                                .unwrap_or_else(|| emit_err_and_exit("--to-x requires i32"))
+                                .parse::<i32>()
+                                .unwrap_or_else(|e| {
+                                    emit_err_and_exit(format!("Invalid --to-x: {e}"))
+                                }),
+                        );
+                    }
+                    "--to-y" => {
+                        i += 1;
+                        to_y = Some(
+                            args.get(i)
+                                .unwrap_or_else(|| emit_err_and_exit("--to-y requires i32"))
+                                .parse::<i32>()
+                                .unwrap_or_else(|e| {
+                                    emit_err_and_exit(format!("Invalid --to-y: {e}"))
+                                }),
+                        );
+                    }
                     other => emit_err_and_exit(format!("Unknown drag-point flag: {other}")),
                 }
                 i += 1;
             }
             let res = drag_window_point(
-                hwnd.unwrap_or_else(|| emit_err_and_exit("drag-point requires --hwnd <u64>")) as usize,
+                hwnd.unwrap_or_else(|| emit_err_and_exit("drag-point requires --hwnd <u64>"))
+                    as usize,
                 x.unwrap_or_else(|| emit_err_and_exit("drag-point requires --x <i32>")),
                 y.unwrap_or_else(|| emit_err_and_exit("drag-point requires --y <i32>")),
                 to_x.unwrap_or_else(|| emit_err_and_exit("drag-point requires --to-x <i32>")),
@@ -304,7 +459,9 @@ fn main() {
             );
             let ok = res.ok;
             emit_json(&res);
-            if !ok { std::process::exit(1); }
+            if !ok {
+                std::process::exit(1);
+            }
         }
         "send-keys" => {
             let mut hwnd: Option<u64> = None;
@@ -313,18 +470,39 @@ fn main() {
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--hwnd" => { i += 1; hwnd = Some(parse_u64_arg(args.get(i).unwrap_or_else(|| emit_err_and_exit("--hwnd requires a value"))).unwrap_or_else(|e| emit_err_and_exit(e))); }
-                    "--keys" => { i += 1; keys = args.get(i).cloned().unwrap_or_default(); }
-                    "--mode" => { i += 1; mode = args.get(i).cloned().unwrap_or_else(|| emit_err_and_exit("--mode requires a value")); }
+                    "--hwnd" => {
+                        i += 1;
+                        hwnd =
+                            Some(
+                                parse_u64_arg(args.get(i).unwrap_or_else(|| {
+                                    emit_err_and_exit("--hwnd requires a value")
+                                }))
+                                .unwrap_or_else(|e| emit_err_and_exit(e)),
+                            );
+                    }
+                    "--keys" => {
+                        i += 1;
+                        keys = args.get(i).cloned().unwrap_or_default();
+                    }
+                    "--mode" => {
+                        i += 1;
+                        mode = args
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| emit_err_and_exit("--mode requires a value"));
+                    }
                     other => emit_err_and_exit(format!("Unknown send-keys flag: {other}")),
                 }
                 i += 1;
             }
-            let hwnd_val = hwnd.unwrap_or_else(|| emit_err_and_exit("send-keys requires --hwnd <u64>"));
+            let hwnd_val =
+                hwnd.unwrap_or_else(|| emit_err_and_exit("send-keys requires --hwnd <u64>"));
             let res = send_window_keys(hwnd_val as usize, &keys, &mode);
             let ok = res.ok;
             emit_json(&res);
-            if !ok { std::process::exit(1); }
+            if !ok {
+                std::process::exit(1);
+            }
         }
         "verify-floor-job" => {
             let res = verify_floor_job_kernel_reap();
@@ -407,7 +585,10 @@ mod tests {
             .expect("current PID must exist in Toolhelp32 snapshot");
 
         let self_set = collect_self_set_pids();
-        assert!(self_set.contains(&my_pid), "SelfSet must contain current PID");
+        assert!(
+            self_set.contains(&my_pid),
+            "SelfSet must contain current PID"
+        );
         assert!(
             self_set.contains(&parent_pid),
             "SelfSet must contain immediate parent PID ({parent_pid})"
@@ -444,14 +625,8 @@ mod tests {
         assert!(consent.is_protected_blacklisted);
         assert_eq!(consent.selected_route, "BLOCKED_FAIL_CLOSED");
 
-        let uipi = evaluate_window_gate(
-            "notepad.exe",
-            "Notepad",
-            99_993,
-            0x3000,
-            0x2000,
-            &self_set,
-        );
+        let uipi =
+            evaluate_window_gate("notepad.exe", "Notepad", 99_993, 0x3000, 0x2000, &self_set);
         assert!(!uipi.gate_allowed);
         assert_eq!(uipi.selected_route, "BLOCKED_FAIL_CLOSED");
 
