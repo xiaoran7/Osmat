@@ -12,15 +12,12 @@ import {
   type ActiveRunDescriptor,
 } from './productSseClient';
 import { getActiveStoreMessages, STORE_TOAST_MESSAGES_ZH } from '../i18n/storeToastMessages';
-import { toPendingRuntimeApproval } from './nativeApprovalStore';
+import { nativeApprovalKey, toPendingRuntimeApproval, type ApprovalSnapshotTracker } from './nativeApprovalStore';
 
 export const BACKGROUND_RUN_DISCONNECT_TOAST =
   STORE_TOAST_MESSAGES_ZH.toastDisconnectedBackgroundRunning;
 
-export interface ApprovalSnapshotFence {
-  issued: number;
-  settled: Map<string, number>;
-}
+export type ApprovalSnapshotFence = ApprovalSnapshotTracker;
 
 export interface ReconcileDetachedRunParams {
   connectionMode: ConnectionRuntimeMode;
@@ -46,7 +43,7 @@ export interface ReconcileDetachedRunParams {
   setLastRunAborted?: Dispatch<SetStateAction<boolean>>;
   approvalSnapshotRef?: MutableRefObject<ApprovalSnapshotFence>;
   upsertApproval: (approval: PendingRuntimeApproval) => void;
-  clearRunApproval: (runIds: string[]) => void;
+  clearRunApproval: (runIds: string[], sessionId?: string) => void;
   pushToast: (message: string) => void;
 }
 
@@ -110,16 +107,23 @@ export async function reconcileDetachedRunDisconnect(
     setStreamingRun(null);
     if (keepActiveState) {
       if (stillActive && (!snapshots || probeSnapshotId >= (snapshots.settled.get(sessionId) ?? 0))) {
-        snapshots?.settled.set(sessionId, probeSnapshotId);
         if (stillActive.pendingApproval) {
-          upsertApproval(toPendingRuntimeApproval(stillActive.runId, sessionId, stillActive.pendingApproval));
+          const nextApproval = toPendingRuntimeApproval(stillActive.runId, sessionId, stillActive.pendingApproval);
+          const approvalKey = nativeApprovalKey(nextApproval);
+          const settledByKey = approvalKey ? (snapshots?.settled.get(approvalKey) ?? 0) : 0;
+          if (!snapshots || probeSnapshotId >= settledByKey) {
+            snapshots?.settled.set(sessionId, probeSnapshotId);
+            if (approvalKey) snapshots?.settled.set(approvalKey, probeSnapshotId);
+            upsertApproval(nextApproval);
+          }
         } else {
-          clearRunApproval([...runIds, stillActive.runId]);
+          snapshots?.settled.set(sessionId, probeSnapshotId);
+          clearRunApproval([...runIds, stillActive.runId], sessionId);
         }
       }
       pushToast(getActiveStoreMessages().toastDisconnectedBackgroundRunning);
     } else {
-      clearRunApproval(runIds);
+      clearRunApproval(runIds, sessionId);
     }
   }
 

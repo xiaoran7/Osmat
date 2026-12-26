@@ -286,6 +286,9 @@ internal object DovetHttpTransport {
         if (resp.status == 401 || resp.status == 403) {
             return resp.status to errorBody("DOVET_AUTH_FAILED", "Dovet 访问密码错误或未授权。")
         }
+        if (resp.errorMessage == "DOVET_REDIRECT_BLOCKED") {
+            return 502 to errorBody("DOVET_REDIRECT_BLOCKED", "$fallback (DOVET_REDIRECT_BLOCKED)")
+        }
         val status = if (resp.status in 400..599) resp.status else 502
         return status to errorBody("DOVET_UPSTREAM_ERROR", "$fallback (${resp.errorMessage ?: "HTTP $status"})")
     }
@@ -296,6 +299,37 @@ internal object DovetHttpTransport {
         put("error", message)
         put("message", message)
     }.toString()
+
+    fun probeErrorBody(
+        serverUrl: String,
+        latencyMs: Long,
+        configSource: String,
+        error: String,
+        message: String,
+    ): String = buildJsonObject {
+        put("ok", false)
+        put("serverUrl", serverUrl)
+        put("baseUrl", serverUrl)
+        put("latencyMs", latencyMs)
+        put("configSource", configSource)
+        put("error", error)
+        put("message", message)
+    }.toString()
+
+    fun probeErrorFromEnvelope(
+        json: Json,
+        err: Pair<Int, String>,
+        serverUrl: String,
+        latencyMs: Long,
+        configSource: String,
+    ): Pair<Int, String>? {
+        val (status, body) = err
+        val errObj = json.parseObjectOrNull(body)
+        val code = errObj?.get("code").strOrNull() ?: "DOVET_UPSTREAM_ERROR"
+        if (code == "DOVET_AUTH_FAILED") return null
+        val msg = errObj?.get("message").strOrNull() ?: "校验 Dovet 权限失败"
+        return status to probeErrorBody(serverUrl, latencyMs, configSource, code, msg)
+    }
 
     fun uploadChunkedStream(
         json: Json,

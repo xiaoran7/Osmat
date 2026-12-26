@@ -14,6 +14,7 @@ import { AgentHubBrandIcon } from './AgentHubBrandIcon';
 import type { AgentHubComposerSubmitPayload } from './AgentHubComposer';
 import { AgentHubThinkingAccordion } from './AgentHubThinkingAccordion';
 import { MessageActionRow } from './TimelineMessageActions';
+import { highlightFind } from './MarkdownCodeAndBlocks';
 import { copyTextUniversal, MarkdownView } from './MarkdownView';
 import { TurnDuration } from './LiveTurnProgress';
 import { RemoteMessageImages } from './RemoteMessageImages';
@@ -65,6 +66,8 @@ export interface AgentHubMessageCardProps {
   isMobile?: boolean;
   isEn?: boolean;
   showReasoning?: boolean;
+  findQuery?: string;
+  thinkingRevealToken?: number;
   isContinuation?: boolean;
   showFooterActions?: boolean;
   optimisticStatus?: 'sending' | 'sent' | 'failed';
@@ -96,6 +99,8 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
   isMobile = false,
   isEn = false,
   showReasoning = true,
+  findQuery,
+  thinkingRevealToken,
   isContinuation = false,
   showFooterActions = false,
   optimisticStatus,
@@ -147,7 +152,11 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
                   : isEn ? `${missingImageCount} images without previews` : `${missingImageCount} 张图片暂无预览`}
               </div>
             ) : null}
-            {hasText ? <div className="ah-user-text">{parsed.cleanText}</div> : null}
+            {hasText ? (
+              <div className="ah-user-text">
+                {findQuery ? highlightFind(parsed.cleanText, findQuery, `ahu-${item.id}`) : parsed.cleanText}
+              </div>
+            ) : null}
             {showStatus ? (
               <div className="ah-opt-status-row">
                 {optimisticStatus === 'sending' ? (
@@ -234,11 +243,18 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
 
       <div className="ah-assistant-body">
         {visibleThinking ? (
-          <AgentHubThinkingAccordion text={visibleThinking} isLive={parsed.isThinkingLive} isEn={isEn} />
+          <AgentHubThinkingAccordion
+            text={visibleThinking}
+            isLive={parsed.isThinkingLive}
+            isEn={isEn}
+            findQuery={findQuery}
+            revealToken={thinkingRevealToken}
+          />
         ) : null}
         {parsed.cleanText.trim() ? (
           <MarkdownView
             content={parsed.cleanText}
+            findQuery={findQuery}
             keyPrefix={item.id}
             isStreaming={isStreaming && !parsed.isThinkingLive}
           />

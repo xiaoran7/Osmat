@@ -5,7 +5,7 @@ import {
 import { expandSlashCommandPrompt } from '@osmat/harness';
 import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES, supportedReasoningEffort, type ModelStrengthProfile } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
-import { localComposerPermission } from '../lib/composerPermissions';
+import { AUTO_APPROVE_CATEGORIES, countEnabledAutoApprove, localComposerPermission } from '../lib/composerPermissions';
 import {
   clearAcceptedLocalDraft,
   formatQuotedPrompt,
@@ -21,7 +21,7 @@ import {
 } from '../lib/agenthubWorkspaceFormat';
 import { useRemoteComposerPreferences, useRemoteLaunchTarget } from '../state/useRemoteComposerPreferences';
 import { useComposerText } from '../state/ephemeralStores';
-import { getNativeApprovalsList, selectSessionNativeApproval } from '../state/nativeApprovalStore';
+import { getNativeApprovalsList, nativeApprovalKey, selectSessionNativeApproval } from '../state/nativeApprovalStore';
 import { triggerOsmatHaptic, type RunningSendMode } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
@@ -43,10 +43,7 @@ import { ComposerContextRing } from './ComposerContextRing';
 import { runningSendIntent } from '../lib/sendIntent';
 import { ComposerModelControl } from './ComposerEffortOptions';
 import { ComposerModelList } from './ComposerModelPopover';
-import {
-  ComposerRemoteLaunchPermissionControl,
-  RemoteModelControl,
-} from './ComposerRemoteControls';
+import { ComposerRemoteLaunchPermissionControl, RemoteModelControl } from './ComposerRemoteControls';
 import { ComposerRemoteAgentPopover, type RemoteLaunchTarget } from './ComposerRemoteTargetPicker';
 import { ComposerInput, ComposerPermissionButton, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
 import { ComposerAddMenuPopover, ComposerPermissionPopover } from './ComposerToolsPopovers';
@@ -162,7 +159,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
       composerTextRef.current = next;
       setComposerText(next);
     });
-  }, [draftScopeKey, setComposerText]);
+  }, [draftScopeKey, composerText, setComposerText]);
   useDraftPersistence(draftScopeKey, composerText, composerTextRef);
 
   useEffect(() => {
@@ -362,7 +359,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   if (collapsed) {
     return (
       <>
-        <ComposerApprovalBanner approval={visibleApproval} onResolve={(ok, allow) => void store.resolvePendingApproval(ok, allow, visibleApproval?.id)} />
+        <ComposerApprovalBanner approval={visibleApproval} onResolve={(ok, allow) => void store.resolvePendingApproval(ok, allow, visibleApproval ? nativeApprovalKey(visibleApproval) : undefined)} />
         <div className="composer-folded-row">
           <ComposerFoldedPill
             onExpand={() => {
@@ -486,8 +483,11 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
 
   const localPermissionControl = (
     <div ref={permWrapRef} className="composer-tier-wrap">
-      <ComposerPermissionButton mode={localComposerPermission(store.harnessMode).id}
-        isEn={isEn} open={openMenu === 'permission'} onClick={() => setOpenMenu(prev => prev === 'permission' ? null : 'permission')} />
+      <ComposerPermissionButton
+        mode={localComposerPermission(store.harnessMode).id}
+        autoApproveCount={countEnabledAutoApprove(store.settings?.autoApprove)} autoApproveTotal={AUTO_APPROVE_CATEGORIES.length}
+        isEn={isEn} open={openMenu === 'permission'} onClick={() => setOpenMenu(prev => prev === 'permission' ? null : 'permission')}
+      />
       {openMenu === 'permission' ? (
         <ComposerPermissionPopover store={store} isMobile={isMobile} anchorRef={permWrapRef} composerCardRef={formRef} onClose={() => setOpenMenu(null)} />
       ) : null}
@@ -496,7 +496,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
 
   return (
     <>
-      <ComposerApprovalBanner approval={visibleApproval} onResolve={(ok, allow) => void store.resolvePendingApproval(ok, allow, visibleApproval?.id)} />
+      <ComposerApprovalBanner approval={visibleApproval} onResolve={(ok, allow) => void store.resolvePendingApproval(ok, allow, visibleApproval ? nativeApprovalKey(visibleApproval) : undefined)} />
       <ComposerQuotesTray quotes={store.quotes} onRemove={store.removeQuote} />
       <ComposerQueuedBar
         queuedPrompt={store.queuedPrompt}

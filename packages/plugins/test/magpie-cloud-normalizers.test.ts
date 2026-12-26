@@ -8,9 +8,11 @@ import {
   normalizeBucketList,
   normalizeQuotaCard,
   normalizeQuotaWindow,
+  normalizeRequestRow,
   normalizeUsageSummary,
-  resolveUsageTotalTokens,
   parseMcpRpcResponse,
+  resolveOptionalUsageTotalTokens,
+  resolveUsageTotalTokens,
   summarizeUsageWindowFromSeries,
 } from '../src/magpie-cloud-normalizers.js';
 
@@ -138,6 +140,124 @@ describe('@osmat/plugins Magpie pure payload normalizers', () => {
         'req-1',
       ),
     ).toEqual({});
+  });
+
+  it('handles Anthropic warm cache reads (7500), inclusive-input cache writes (5000), and exact 24h/7d rolling cutoffs', () => {
+    // Anthropic warm cache read: input=4000, output=500, cache_read=3000, cache_write=0 => 7500 (not 4500)
+    expect(
+      resolveUsageTotalTokens({ provider: 'anthropic' }, 4000, 500, 3000, 0),
+    ).toBe(7500);
+    expect(
+      resolveOptionalUsageTotalTokens({ model: 'claude-sonnet-4-6' }, 4000, 500, 3000, 0),
+    ).toBe(7500);
+    const anthropicReq = normalizeRequestRow(
+      {
+        id: 'req-claude-warm',
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-6',
+        input_tokens: 4000,
+        output_tokens: 500,
+        cache_read_tokens: 3000,
+        cache_write_tokens: 0,
+      },
+      0,
+    );
+    expect(anthropicReq.totalTokens).toBe(7500);
+
+    // Inclusive-input providers (OpenAI / Gemini) with cache_write > 0 => 5000 (not 6000)
+    expect(
+      resolveUsageTotalTokens({ provider: 'openai' }, 4000, 1000, 0, 1000),
+    ).toBe(5000);
+    expect(
+      resolveUsageTotalTokens({ provider: 'gemini' }, 4000, 1000, 500, 1000),
+    ).toBe(5000);
+    const openaiReq = normalizeRequestRow(
+      {
+        id: 'req-openai-write',
+        provider: 'openai',
+        model: 'gpt-5',
+        input_tokens: 4000,
+        output_tokens: 1000,
+        cache_read_tokens: 500,
+        cache_write_tokens: 1000,
+      },
+      1,
+    );
+    expect(openaiReq.totalTokens).toBe(5000);
+
+    const summary = normalizeUsageSummary(
+      {
+        provider: 'anthropic',
+        totals: { input_tokens: 4000, output_tokens: 500, cache_read_tokens: 3000, cache_write_tokens: 0 },
+      },
+      '30d',
+    );
+    expect(summary.totalTokens).toBe(7500);
+
+    // Exact rolling 24h and 7d cutoffs (must NOT include an extra day via + 86_400_000)
+    const nowMs = Date.parse('2026-12-25T12:00:00Z');
+    const seriesPayload = {
+      series: [
+        // 8 days + 1ms before now => outside 7d
+        { time: '2026-12-17T11:59:59Z', calls: 10, input: 1000, output: 100, cost: 1.0 },
+        // 7 days + 1s before now => outside 7d (previously included by + 86_400_000 bug!)
+        { time: '2026-12-18T11:59:59Z', calls: 5, input: 500, output: 50, cost: 0.5 },
+        // Exactly 7 days before now => inside 7d, outside 24h
+        { time: '2026-12-18T12:00:00Z', calls: 2, input: 200, output: 20, cost: 0.2 },
+        // 24h + 1s before now => outside 24h (previously included by + 86_400_000 bug!)
+        { time: '2026-12-24T11:59:59Z', calls: 3, input: 300, output: 30, cost: 0.3 },
+        // Exactly 24h before now => inside 24h and 7d
+        { time: '2026-12-24T12:00:00Z', calls: 1, input: 100, output: 10, cost: 0.1 },
+      ],
+    };
+
+    const agg24h = summarizeUsageWindowFromSeries(seriesPayload, '24h', nowMs);
+    expect(agg24h).toMatchObject({ requests: 1, totalTokens: 110, costUsd: 0.1 });
+
+    const agg7d = summarizeUsageWindowFromSeries(seriesPayload, '7d', nowMs);
+    expect(agg7d).toMatchObject({ requests: 6, totalTokens: 660 });
+    expect(agg7d?.costUsd).toBeCloseTo(0.6, 6);
+  });
+
+  it('preserves verifiable cache lower bound when inclusive providers omit input_tokens', () => {
+    // Missing input & output with non-zero cacheRead on inclusive provider must not become 0
+    expect(resolveOptionalUsageTotalTokens({ provider: 'openai' }, null, null, 200, null)).toBe(200);
+    // Missing input with output=30 and cacheRead=200 must not drop below known cacheRead (200 + 30 = 230)
+    expect(resolveOptionalUsageTotalTokens({ provider: 'openai' }, null, 30, 200, null)).toBe(230);
+    // Missing input with cacheWrite only on inclusive provider preserves verifiable lower bound
+    expect(resolveOptionalUsageTotalTokens({ provider: 'gemini' }, null, null, null, 150)).toBe(150);
+    // Known input >= cacheRead still uses inclusive input + output without double-counting
+    expect(resolveOptionalUsageTotalTokens({ provider: 'openai' }, 100, 0, 50, null)).toBe(100);
+    expect(resolveOptionalUsageTotalTokens({ provider: 'openai' }, 100, 30, 50, null)).toBe(130);
+    // All token fields omitted still resolves to null (unknown)
+    expect(resolveOptionalUsageTotalTokens({ provider: 'openai' }, null, null, null, null)).toBeNull();
+
+    // Provider-specific fixtures through normalizeRequestRow & normalizeBucketList
+    const openaiMissingInputReq = normalizeRequestRow(
+      { id: 'req-openai-no-in', provider: 'openai', model: 'gpt-5', cache_read_tokens: 200 },
+      0,
+    );
+    expect(openaiMissingInputReq.inputTokens).toBeNull();
+    expect(openaiMissingInputReq.totalTokens).toBe(200);
+
+    const openaiOutOnlyReq = normalizeRequestRow(
+      { id: 'req-openai-out-only', provider: 'openai', model: 'gpt-5', output_tokens: 30, cache_read_tokens: 200 },
+      1,
+    );
+    expect(openaiOutOnlyReq.totalTokens).toBe(230);
+
+    const buckets = normalizeBucketList([
+      { provider: 'openai', cache_read_tokens: 200 },
+      { model: 'gpt-5', output_tokens: 30, cache_read_tokens: 200 },
+      { model: 'gemini-2.5-pro', input_tokens: 100, output_tokens: 30, cache_read_tokens: 50 },
+      { model: 'claude-sonnet-4-6', output_tokens: 30, cache_read_tokens: 200 },
+    ]);
+    expect(buckets.map((b) => [b.key, b.totalTokens])).toEqual([
+      ['openai', 200],
+      ['gpt-5', 230],
+      ['gemini-2.5-pro', 130],
+      ['claude-sonnet-4-6', 230],
+    ]);
   });
 
   it('aggregates 30d and all windows from series-only usage payloads while preserving explicit top-level totals', () => {
@@ -280,5 +400,58 @@ it('honors explicitly inclusive cache accounting even when cache writes are pres
   expect(resolveUsageTotalTokens({ separate_cache: false }, 100, 20, 40, 30)).toBe(120);
   expect(resolveUsageTotalTokens({ separateCache: false }, 0, 20, 40, 30)).toBe(60);
   expect(resolveUsageTotalTokens({ separate_cache: true }, 100, 20, 40, 30)).toBe(190);
+  expect(resolveUsageTotalTokens({ separate_cache: false, separateCache: true }, 100, 20, 40, 30)).toBe(190);
+  expect(resolveUsageTotalTokens({ separate_cache: true, separateCache: false }, 100, 20, 40, 30)).toBe(190);
+  expect(resolveUsageTotalTokens({ separate_cache: false, separateCache: false }, 100, 20, 40, 30)).toBe(120);
+  expect(resolveUsageTotalTokens({ separate_cache: false, provider: 'anthropic' }, 100, 20, 40, 30)).toBe(120);
   expect(resolveUsageTotalTokens({ separate_cache: false, total_tokens: 123 }, 100, 20, 40, 30)).toBe(123);
+});
+
+it('separates whole-day bucket overlap from exact event-timestamp cutoffs and preserves unknown requests', () => {
+  const middayMs = Date.parse('2026-12-25T12:00:00Z');
+  const midnightMs = Date.parse('2026-12-25T00:00:00Z');
+
+  // 1. Whole-day buckets (YYYY-MM-DD): half-open [ts, ts + DAY_MS) overlaps [cutoffMs, nowMs] iff ts + DAY_MS > cutoffMs
+  const dayBucketPayload = {
+    series: [
+      { time: '2026-11-24', calls: 10, input: 1000, output: 100 },
+      { time: '2026-11-25', calls: 7, input: 700, output: 70 },
+      { time: '2026-12-17', calls: 5, input: 500, output: 50 },
+      { time: '2026-12-18', calls: 4, input: 400, output: 40 },
+      { time: '2026-12-23', calls: 3, input: 300, output: 30 },
+      { time: '2026-12-24', calls: 2, input: 200, output: 20 },
+      { time: '2026-12-25', calls: 1, input: 100, output: 10 },
+    ],
+  };
+  expect(normalizeUsageSummary(dayBucketPayload, '24h', middayMs).requests).toBe(3);
+  expect(normalizeUsageSummary(dayBucketPayload, '7d', middayMs).requests).toBe(10);
+  expect(normalizeUsageSummary(dayBucketPayload, '30d', middayMs).requests).toBe(22);
+  expect(normalizeUsageSummary(dayBucketPayload, 'all', middayMs).requests).toBe(32);
+  // Exact midnight boundary: 2026-12-23 ends at 2026-12-24T00:00:00Z == cutoffMs, so excluded from 24h
+  expect(normalizeUsageSummary(dayBucketPayload, '24h', midnightMs).requests).toBe(3);
+
+  // 2. Event timestamps (ISO datetime): exact ts >= cutoffMs without + DAY_MS extension
+  const eventPayload = {
+    series: [
+      { time: '2026-11-25T11:59:59Z', calls: 10, input: 1000, output: 100 },
+      { time: '2026-11-25T12:00:00Z', calls: 7, input: 700, output: 70 },
+      { time: '2026-12-18T11:59:59Z', calls: 5, input: 500, output: 50 },
+      { time: '2026-12-18T12:00:00Z', calls: 4, input: 400, output: 40 },
+      { time: '2026-12-24T11:59:59Z', calls: 3, input: 300, output: 30 },
+      { time: '2026-12-24T12:00:00Z', calls: 1, input: 100, output: 10 },
+    ],
+  };
+  expect(normalizeUsageSummary(eventPayload, '24h', middayMs).requests).toBe(1);
+  expect(normalizeUsageSummary(eventPayload, '7d', middayMs).requests).toBe(8);
+  expect(normalizeUsageSummary(eventPayload, '30d', middayMs).requests).toBe(20);
+  expect(normalizeUsageSummary(eventPayload, 'all', middayMs).requests).toBe(30);
+
+  // 3. Unknown request count stays null (not coerced to 0) when series omits calls/requests
+  const unknownReq = normalizeUsageSummary(
+    { series: [{ time: '2026-12-24', input: 200, output: 50, costUsd: 0.25 }] },
+    '24h',
+    middayMs,
+  );
+  expect(unknownReq.requests).toBeNull();
+  expect(unknownReq.totalTokens).toBe(250);
 });

@@ -11,7 +11,7 @@ export interface SidebarOpenSessionDeps {
   selectLocalSession: (sessionId: string) => void;
   setDrawerOpen: (open: boolean) => void;
   selectRemoteSession: (runnerId: string, hubSessionId: string) => void;
-  runners: AgentHubGlobalStore['runners'];
+  runners: readonly AgentHubGlobalStore['runners'][number][];
   resumeCandidate: AgentHubGlobalStore['resumeCandidate'];
 }
 

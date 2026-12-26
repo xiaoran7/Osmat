@@ -72,6 +72,7 @@ export interface AndroidSessionOverlay {
   workspaceLabel?: string;
   entries?: SessionTreeEntry[];
   todos?: TodoChecklistItem[];
+  allowedTools?: string[];
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -459,6 +460,11 @@ export function sliceEntriesByTruncateOpts(
   return truncateSessionTreeEntries(entries, opts)?.entries ?? entries.slice();
 }
 
+function parseAndroidAllowedTools(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return Array.from(new Set(raw.map((item) => (typeof item === 'string' ? item.trim() : '')).filter(Boolean)));
+}
+
 export function mapAndroidRecordToSession(
   raw: Record<string, unknown>,
   overlay: Record<string, AndroidSessionOverlay>,
@@ -525,6 +531,9 @@ export function mapAndroidRecordToSession(
     (typeof meta.workspacePath === 'string' && meta.workspacePath.trim()) ||
     undefined;
 
+  const rawAllowedTools = parseAndroidAllowedTools(raw.allowedTools);
+  const allowedTools = rawAllowedTools ?? meta.allowedTools;
+
   const entryCount = typeof raw.entryCount === 'number' && Number.isFinite(raw.entryCount) ? raw.entryCount : undefined;
   const lastPreview = typeof raw.lastPreview === 'string' ? raw.lastPreview : undefined;
 
@@ -540,6 +549,7 @@ export function mapAndroidRecordToSession(
     ...(activeLeafId !== undefined ? { activeLeafId } : {}),
     ...(typeof raw.parentSessionId === 'string' && raw.parentSessionId ? { parentSessionId: raw.parentSessionId } : {}),
     ...(typeof raw.branchedFromEntryId === 'string' && raw.branchedFromEntryId ? { branchedFromEntryId: raw.branchedFromEntryId } : {}),
+    ...(allowedTools && allowedTools.length > 0 ? { allowedTools } : {}),
     modelId,
     harnessMode: rawHarness ?? meta.harnessMode ?? 'auto',
     effort: isReasoningEffort(raw.effort) ? raw.effort : '',
@@ -572,6 +582,11 @@ export function syncAndroidSessionOverlay(session: PersistentChatSession): void 
     todos: session.todos,
   };
   if (session.entries.length > 0) delete overlay[session.sessionId]!.entries;
+  if (session.allowedTools && session.allowedTools.length > 0) {
+    overlay[session.sessionId]!.allowedTools = [...session.allowedTools];
+  } else {
+    delete overlay[session.sessionId]!.allowedTools;
+  }
   writeLocalJson(LS_PRODUCT_KEYS.androidOverlay, overlay);
 }
 

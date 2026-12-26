@@ -239,6 +239,7 @@ export async function executeLiveOmoDagPrelude(params: {
 
   const effectiveEndpoint = options.endpointBase || options.diy.liveApiEndpoint;
   const profile = analyzeTaskPrompt(options.prompt, surface);
+  if (options.images?.length) profile.hasVisualInput = true;
   let dag = planFrontierDag(profile, options.model, available, effectiveEndpoint);
   const emitDag = (snapshot: DagNodeState[]): void => {
     options.onLoopEvent?.({

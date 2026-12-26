@@ -104,7 +104,22 @@ describe('Wire client direct native vs OpenAI-compatible endpoint routing', () =
     expect(seenUrls[1]).toBe('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
   });
 
-  it('lists models from the versioned Google OpenAI-compat base without inserting /v1', () => {
+  it('lists models from native Gemini /v1beta and versioned OpenAI-compat bases accurately', () => {
+    expect(resolveModelListUrl('https://generativelanguage.googleapis.com/v1beta')).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models',
+    );
+    expect(resolveModelListUrl('https://generativelanguage.googleapis.com/v1beta/')).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models',
+    );
+    expect(resolveModelListUrl('https://generativelanguage.googleapis.com')).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models',
+    );
+    expect(resolveModelListUrl('https://generativelanguage.googleapis.com/v1beta/models')).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models',
+    );
+    expect(resolveModelListUrl('https://gemini-proxy.example/v1beta')).toBe(
+      'https://gemini-proxy.example/v1beta/models',
+    );
     expect(resolveModelListUrl('https://generativelanguage.googleapis.com/v1beta/openai/')).toBe(
       'https://generativelanguage.googleapis.com/v1beta/openai/models',
     );
@@ -112,5 +127,34 @@ describe('Wire client direct native vs OpenAI-compatible endpoint routing', () =
     expect(resolveModelListUrl('https://openai')).toBe('https://openai/v1/models');
     expect(resolveModelListUrl('https://gateway.example/openai/v1/')).toBe('https://gateway.example/openai/v1/models');
     expect(resolveModelListUrl('https://api.openai.com')).toBe('https://api.openai.com/v1/models');
+  });
+
+  it('maps Gemini inputTokenLimit, outputTokenLimit, thinking, and native wire protocol metadata', () => {
+    const geminiPro = classifyMagpieModel({
+      id: 'gemini-2.5-pro',
+      display_name: 'Gemini 2.5 Pro',
+      inputTokenLimit: 1_048_576,
+      outputTokenLimit: 65_536,
+      thinking: true,
+      supportedGenerationMethods: ['generateContent', 'countTokens'],
+    });
+    expect(geminiPro.contextWindow).toBe(1_048_576);
+    expect(geminiPro.maxOutputTokens).toBe(65_536);
+    expect(geminiPro.reasoning).toBe(true);
+    expect(geminiPro.contextWindowUnknown).toBeUndefined();
+    expect(geminiPro.maxOutputTokensUnknown).toBeUndefined();
+    expect(geminiPro.reasoningUnknown).toBeUndefined();
+    expect(geminiPro.preferredWireApi).toBe('gemini-generate-content');
+
+    const geminiNonThinking = classifyMagpieModel({
+      id: 'gemini-2.0-flash',
+      inputTokenLimit: 1_048_576,
+      outputTokenLimit: 8_192,
+      thinking: false,
+    });
+    expect(geminiNonThinking.reasoning).toBe(false);
+    expect(geminiNonThinking.reasoningUnknown).toBeUndefined();
+    expect(geminiNonThinking.supportedEffortsUnknown).toBeUndefined();
+    expect(geminiNonThinking.preferredWireApi).toBe('gemini-generate-content');
   });
 });

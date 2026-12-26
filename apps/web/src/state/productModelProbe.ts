@@ -7,6 +7,7 @@ import {
   classifyMagpieModel,
   isAnthropicEndpointBase,
   isGeminiEndpointBase,
+  normalizeRawMagpieModel,
   resolveModelListUrl,
   type RawMagpieModel,
 } from '@osmat/plugins';
@@ -46,30 +47,6 @@ export function buildDirectModelProbeHeaders(
   return headers;
 }
 
-function normalizeDirectProbeRawModel(item: unknown): RawMagpieModel | null {
-  if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
-  const rec = item as Record<string, unknown>;
-  const id =
-    typeof rec.id === 'string' && rec.id.trim()
-      ? rec.id.trim()
-      : typeof rec.model === 'string' && rec.model.trim()
-        ? rec.model.trim()
-        : typeof rec.name === 'string' && rec.name.trim()
-          ? rec.name.trim().replace(/^models\//i, '')
-          : '';
-  if (!id) return null;
-  return {
-    ...(rec as unknown as RawMagpieModel),
-    id,
-    ...(rec.display_name === undefined && typeof rec.displayName === 'string'
-      ? { display_name: rec.displayName }
-      : {}),
-    ...(rec.owned_by === undefined && typeof rec.provider === 'string'
-      ? { owned_by: rec.provider }
-      : {}),
-  };
-}
-
 export async function probeDirectModels(
   settings: ProductSettingsState,
   deps: {
@@ -97,7 +74,7 @@ export async function probeDirectModels(
       : null;
   if (res.ok && rawModels) {
     return rawModels
-      .map(normalizeDirectProbeRawModel)
+      .map(normalizeRawMagpieModel)
       .filter((m): m is RawMagpieModel => m !== null)
       .map((m) => classifyMagpieModel(m));
   }
