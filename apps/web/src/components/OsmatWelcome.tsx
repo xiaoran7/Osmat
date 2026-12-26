@@ -7,6 +7,7 @@
 import { memo, type ReactNode } from 'react';
 import { useI18n } from '../i18n/messages';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
+import { selectUrgentRemoteIntervention } from '../state/agentHubInterventionOrder';
 import type { OsmatProductStore } from '../types/product';
 import { intentPreloadHandlers, preloadSettingsPage } from '../utils/viewPreloader';
 import { BrandLogo } from './BrandLogo';
@@ -57,7 +58,11 @@ export const OsmatWelcome = memo(function OsmatWelcome({
     !agentHub!.loading &&
     agentHub!.onlineRunners.length === 0;
 
-  const firstUrgentApproval = agentHub?.allPendingApprovals[0] ?? null;
+  const urgentSummary = selectUrgentRemoteIntervention(
+    agentHub?.allPendingApprovals,
+    agentHub?.allPendingQuestions,
+  );
+  const topUrgent = urgentSummary.top;
 
   return (
     <div className="remote-welcome is-minimal-home">
@@ -97,25 +102,42 @@ export const OsmatWelcome = memo(function OsmatWelcome({
         </button>
       ) : null}
 
-      {firstUrgentApproval ? (
+      {topUrgent ? (
         <div className="welcome-urgent-inline">
           <span className="welcome-urgent-inline-copy">
             <IconShieldKey size={14} />
-            <span>
-              <strong>{firstUrgentApproval.toolName || (isEn ? 'Pending approval' : '远端待审批')}</strong>
-              {' · '}
-              {firstUrgentApproval.commandPreview ||
-                firstUrgentApproval.sessionTitle ||
-                agentHub?.runners.find((r) => r.id === firstUrgentApproval.runnerId)?.deviceName ||
-                firstUrgentApproval.runnerId}
-            </span>
+            {topUrgent.kind === 'approval' ? (
+              <span>
+                <strong>{topUrgent.item.toolName || (isEn ? 'Pending approval' : '远端待审批')}</strong>
+                {' · '}
+                {topUrgent.item.commandPreview ||
+                  topUrgent.item.sessionTitle ||
+                  agentHub?.runners.find((r) => r.id === topUrgent.item.runnerId)?.deviceName ||
+                  topUrgent.item.runnerId}
+              </span>
+            ) : (
+              <span>
+                <strong>{topUrgent.item.header || (isEn ? 'Pending question' : '远端待回复')}</strong>
+                {' · '}
+                {(topUrgent.item.prompt && topUrgent.item.prompt !== topUrgent.item.header
+                  ? topUrgent.item.prompt
+                  : null) ||
+                  topUrgent.item.sessionTitle ||
+                  agentHub?.runners.find((r) => r.id === topUrgent.item.runnerId)?.deviceName ||
+                  topUrgent.item.runnerId}
+              </span>
+            )}
           </span>
           <button
             type="button"
             className="btn btn-compact btn-primary"
-            onClick={() => onOpenRemoteSession?.(firstUrgentApproval.runnerId, firstUrgentApproval.hubSessionId)}
+            onClick={() => onOpenRemoteSession?.(topUrgent.item.runnerId, topUrgent.item.hubSessionId)}
           >
-            <span>{isEn ? 'Review' : '立即审批'}</span>
+            <span>
+              {topUrgent.kind === 'approval'
+                ? (isEn ? 'Review' : '立即审批')
+                : (isEn ? 'Answer' : '立即回复')}
+            </span>
           </button>
         </div>
       ) : null}

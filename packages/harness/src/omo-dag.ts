@@ -49,6 +49,91 @@ export function parseEscalationSignal(
   };
 }
 
+function isTermuxLocalModel(model: ModelDescriptor): boolean {
+  return model.id.trim().toLowerCase().startsWith('local/') || model.provider.trim().toLowerCase() === 'termux-local';
+}
+
+function isVirtualGroupModel(model: ModelDescriptor): boolean {
+  return Boolean(model.isVirtualGroup) || model.id.trim().toLowerCase().startsWith('group/') || model.provider.trim().toLowerCase() === 'magpie-group';
+}
+
+function isOpenAiCompatPath(endpointBase?: string): boolean {
+  return Boolean(endpointBase && /\/openai(?:\/|$)/i.test(endpointBase.trim()));
+}
+
+function isDirectSingleProviderEndpoint(endpointBase?: string): boolean {
+  const clean = (endpointBase ?? '').trim();
+  if (!clean) return false;
+  if (isOpenAiCompatPath(clean)) return true;
+  try {
+    const parsed = new URL(/^https?:\/\//i.test(clean) ? clean : `https://${clean}`);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'api.openai.com' ||
+      host === 'api.anthropic.com' ||
+      host === 'generativelanguage.googleapis.com' ||
+      host.endsWith('.openai.azure.com')
+    );
+  } catch {
+    const lower = clean.toLowerCase();
+    return (
+      lower.includes('api.openai.com') ||
+      lower.includes('api.anthropic.com') ||
+      lower.includes('generativelanguage.googleapis.com') ||
+      lower.includes('.openai.azure.com')
+    );
+  }
+}
+
+function normalizeModelProvider(model: ModelDescriptor): string {
+  const raw = (model.provider || '').trim().toLowerCase();
+  const fromId = model.id.includes('/') ? (model.id.split('/')[0] ?? '').trim().toLowerCase() : '';
+  const candidate = raw && raw !== 'unknown' ? raw : fromId;
+  if (candidate === 'gemini' || candidate === 'google-gemini' || candidate === 'google-ai') return 'google';
+  if (candidate === 'azure-openai' || candidate === 'openai-compat') return 'openai';
+  return candidate;
+}
+
+function isCompatibleWireApi(
+  primaryWireApi: ModelDescriptor['preferredWireApi'],
+  candidateWireApi: ModelDescriptor['preferredWireApi'],
+  endpointBase?: string,
+): boolean {
+  if (candidateWireApi === primaryWireApi) return true;
+  const isOpenAiFamily = (api: ModelDescriptor['preferredWireApi']): boolean =>
+    api === 'openai-responses' || api === 'openai-completions';
+  if (isOpenAiCompatPath(endpointBase)) {
+    return candidateWireApi === 'openai-completions' && isOpenAiFamily(primaryWireApi);
+  }
+  return isOpenAiFamily(primaryWireApi) && isOpenAiFamily(candidateWireApi);
+}
+
+/**
+ * Pure isomorphic compatibility filter for OMO-DAG candidate models:
+ * - Excludes `termux-local` (`local/*`) and virtual group (`group/*`) models unless `primaryModel` belongs to them.
+ * - On direct single-provider endpoints, restricts candidates to the same normalized provider and compatible wire API.
+ */
+function filterCompatibleDagModels(
+  primaryModel: ModelDescriptor,
+  availableModels: readonly ModelDescriptor[],
+  endpointBase?: string,
+): ModelDescriptor[] {
+  const primaryIsLocal = isTermuxLocalModel(primaryModel);
+  const primaryIsGroup = isVirtualGroupModel(primaryModel);
+  const directEndpoint = isDirectSingleProviderEndpoint(endpointBase);
+  const primaryProvider = directEndpoint ? normalizeModelProvider(primaryModel) : '';
+
+  return availableModels.filter((candidate) => {
+    if (isTermuxLocalModel(candidate) && !primaryIsLocal) return false;
+    if (isVirtualGroupModel(candidate) && !primaryIsGroup) return false;
+    if (directEndpoint) {
+      if (normalizeModelProvider(candidate) !== primaryProvider) return false;
+      if (!isCompatibleWireApi(primaryModel.preferredWireApi, candidate.preferredWireApi, endpointBase)) return false;
+    }
+    return true;
+  });
+}
+
 /**
  * Dynamically binds a real `ModelDescriptor` from `availableModels` to a DAG category
  * based on `tier` and `tierScore`, falling back safely to `primaryModel`.
@@ -57,9 +142,12 @@ export function resolveModelForDagCategory(
   category: TaskCategory,
   primaryModel: ModelDescriptor,
   availableModels?: ModelDescriptor[],
+  endpointBase?: string,
 ): ModelDescriptor {
   if (!availableModels || availableModels.length === 0) return primaryModel;
-  const sortedAsc = [...availableModels].sort((a, b) => a.tierScore - b.tierScore);
+  const compatible = filterCompatibleDagModels(primaryModel, availableModels, endpointBase);
+  if (compatible.length === 0) return primaryModel;
+  const sortedAsc = [...compatible].sort((a, b) => a.tierScore - b.tierScore);
   const sortedDesc = [...sortedAsc].reverse();
 
   if (category === 'quick' || category === 'unspecified-low') {
@@ -90,20 +178,21 @@ export function planFrontierDag(
   profile: TaskProfile,
   primaryModel: ModelDescriptor,
   availableModels?: ModelDescriptor[],
+  endpointBase?: string,
 ): DagNodeState[] {
   const hasLiveModels = Boolean(availableModels && availableModels.length > 0);
   const fastWorkerModel = hasLiveModels
-    ? resolveModelForDagCategory('quick', primaryModel, availableModels).id
+    ? resolveModelForDagCategory('quick', primaryModel, availableModels, endpointBase).id
     : primaryModel.tier === 'fast_weak'
       ? primaryModel.id
       : 'haiku-4.5-fast';
   const workhorseModel = hasLiveModels
-    ? resolveModelForDagCategory('deep-low', primaryModel, availableModels).id
+    ? resolveModelForDagCategory('deep-low', primaryModel, availableModels, endpointBase).id
     : primaryModel.tier === 'frontier'
       ? 'sonnet-4.6-workhorse'
       : primaryModel.id;
   const frontierModel = hasLiveModels
-    ? resolveModelForDagCategory('ultrabrain', primaryModel, availableModels).id
+    ? resolveModelForDagCategory('ultrabrain', primaryModel, availableModels, endpointBase).id
     : primaryModel.id;
 
   const exploreCategory: TaskCategory = profile.hasVisualInput

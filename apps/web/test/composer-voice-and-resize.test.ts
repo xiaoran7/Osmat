@@ -147,6 +147,7 @@ import type { RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import { DEFAULT_PRODUCT_SETTINGS } from '../src/state/productApiClient';
 import { setComposerTextValue } from '../src/state/ephemeralStores';
 import type { OsmatProductStore } from '../src/types/product';
+import { insertDictation } from '../src/utils/dictation';
 import { createImeCompositionGuard } from '../src/utils/useImeCompositionGuard';
 import { useTextareaAutoResize } from '../src/utils/useTextareaAutoResize';
 
@@ -656,5 +657,99 @@ describe('OsmatRemoteComposer Cmd+Enter (metaKey) parity', () => {
     expect(cmdSteer.preventDefault).toHaveBeenCalledTimes(1);
     expect(runningStore.steerActiveRun).toHaveBeenCalledTimes(1);
     unmountHarness(runningHarness);
+  });
+});
+
+describe('Dictation selection replacement & Android finishDictation throw guards', () => {
+  it('replaces highlighted selection ranges in insertDictation and ComposerToolbar useComposerVoice', () => {
+    // Pure helper: replaces [start, end) while preserving backward-compatible 3-arg insertion
+    expect(insertDictation('hello old world', 6, 'new', 9))
+      .toEqual({ value: 'hello new world', cursor: 9 });
+    expect(insertDictation('helloOLDworld', 5, 'new', 8))
+      .toEqual({ value: 'hello new world', cursor: 9 });
+    expect(insertDictation('hello world', 5, 'there')).toEqual({ value: 'hello there world', cursor: 11 });
+
+    // ComposerToolbar useComposerVoice passes selectionStart & selectionEnd to replace highlighted draft text
+    installFakeDomEvents();
+    const textarea = makeFakeTextarea(40, 'replace THIS text');
+    Object.defineProperty(textarea, 'selectionStart', { value: 8, configurable: true });
+    Object.defineProperty(textarea, 'selectionEnd', { value: 12, configurable: true });
+    const textareaRef = { current: textarea };
+    const onChange = vi.fn((next: string) => { textarea.value = next; });
+    let capturedNotify!: (ev: { phase: string; text?: string }) => void;
+    startDictationMock.mockImplementation((_lang: string, notify: (ev: { phase: string; text?: string }) => void) => {
+      capturedNotify = notify;
+      return { stop: vi.fn(), cancel: vi.fn() };
+    });
+
+    const h = createHarness();
+    const voice = runHarness(h, () => useComposerVoice('local:sel', textareaRef, 'en', onChange, vi.fn()));
+    const micBtn = findElement(voice.controls, (el) => el.type === 'button')!;
+    (micBtn.props.onClick as () => void)();
+    capturedNotify({ phase: 'final', text: 'spoken' });
+
+    expect(onChange).toHaveBeenCalledWith('replace spoken text');
+    expect(textarea.setSelectionRange).toHaveBeenCalledWith(14, 14);
+    unmountHarness(h);
+  });
+
+  it('guards synchronous Android finishDictation throws on stop and cancel without freezing or crashing cleanup', async () => {
+    vi.useFakeTimers();
+    try {
+      const actualDictation = await vi.importActual<typeof import('../src/utils/dictation')>('../src/utils/dictation');
+      const listeners = new Map<string, Set<(e: Event) => void>>();
+      const finishDictation = vi.fn(() => { throw new Error('webview bridge unavailable'); });
+      const startAndroid = vi.fn();
+      vi.stubGlobal('window', {
+        OsmatAndroidBridge: { startDictation: startAndroid, finishDictation },
+        addEventListener: (type: string, fn: (e: Event) => void) => {
+          let set = listeners.get(type);
+          if (!set) { set = new Set(); listeners.set(type, set); }
+          set.add(fn);
+        },
+        removeEventListener: (type: string, fn: (e: Event) => void) => {
+          listeners.get(type)?.delete(fn);
+        },
+        matchMedia: () => ({ matches: false }),
+        requestAnimationFrame: (cb: () => void) => { cb(); return 1; },
+      });
+      vi.stubGlobal('document', {
+        hidden: false, addEventListener: vi.fn(), removeEventListener: vi.fn(),
+      });
+      vi.stubGlobal('navigator', { languages: ['en-US'] });
+
+      // 1. stop() with partial preview: catches throw, clears 6s timer, emits final preview
+      const eventsWithPreview: Array<{ phase: string; text?: string }> = [];
+      const s1 = actualDictation.startDictation('en-US', (ev) => eventsWithPreview.push(ev));
+      const id1 = startAndroid.mock.calls[0]?.[0] as string;
+      for (const fn of [...(listeners.get('osmat-dictation') ?? [])]) {
+        fn({ detail: { id: id1, phase: 'partial', text: 'partial words' } } as unknown as Event);
+      }
+      expect(() => s1.stop()).not.toThrow();
+      expect(eventsWithPreview.at(-1)).toEqual({ phase: 'final', text: 'partial words' });
+      vi.advanceTimersByTime(7000);
+      expect(eventsWithPreview.filter((e) => e.phase === 'final' || e.phase === 'error')).toHaveLength(1);
+
+      // 2. stop() without preview: catches throw, clears 6s timer, emits error
+      const eventsNoPreview: Array<{ phase: string; text?: string }> = [];
+      const s2 = actualDictation.startDictation('en-US', (ev) => eventsNoPreview.push(ev));
+      expect(() => s2.stop()).not.toThrow();
+      expect(eventsNoPreview.at(-1)?.phase).toBe('error');
+      vi.advanceTimersByTime(7000);
+      expect(eventsNoPreview.filter((e) => e.phase === 'error')).toHaveLength(1);
+
+      // 3. cancel() inside useComposerVoice useLayoutEffect cleanup on scope change must not throw
+      startDictationMock.mockImplementation((lang: string, notify: (ev: unknown) => void) =>
+        actualDictation.startDictation(lang, notify as Parameters<typeof actualDictation.startDictation>[1]));
+      const h = createHarness();
+      const textareaRef = { current: makeFakeTextarea(40, '') };
+      const v1 = runHarness(h, () => useComposerVoice('local:s1', textareaRef, 'en', vi.fn(), vi.fn()));
+      const micBtn = findElement(v1.controls, (el) => el.type === 'button')!;
+      (micBtn.props.onClick as () => void)();
+      expect(() => runHarness(h, () => useComposerVoice('local:s2', textareaRef, 'en', vi.fn(), vi.fn()))).not.toThrow();
+      unmountHarness(h);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

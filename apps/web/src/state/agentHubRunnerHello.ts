@@ -1,0 +1,115 @@
+/**
+ * Per-runner `/hello` hydration orchestration and eligibility helper (`agentHubRunnerHello.ts`).
+ * Author: Tanner
+ */
+import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
+import {
+  fetchRemoteRunnerHello,
+  type RemoteRunnerInfo,
+  type RemoteSessionInfo,
+} from '../lib/agenthubRemoteClient';
+import {
+  isStaleHelloResponse,
+  mergeHelloRunners,
+  reconcileRunnerInterventions,
+} from './agentHubDiff';
+import {
+  interventionKey,
+  questionKey,
+  type CachedAgentHubSnapshot,
+  type GlobalRemoteApproval,
+  type GlobalRemoteQuestion,
+} from './agentHubFsm';
+import type { RunnerHelloTracker } from './agentHubHelloTracker';
+import { pruneQuestionDraftsForRunners } from './questionDraftStore';
+
+export interface RunnerHelloHydrationDeps {
+  helloEpochRef: MutableRefObject<number>;
+  helloTrackerRef: MutableRefObject<RunnerHelloTracker>;
+  timersRef: MutableRefObject<{ schedule(key: string, fn: () => void, delayMs: number): void }>;
+  runnersRef: MutableRefObject<RemoteRunnerInfo[]>;
+  sessionsRef: MutableRefObject<RemoteSessionInfo[]>;
+  globalCursorRef: MutableRefObject<number>;
+  fromCacheRef: MutableRefObject<boolean>;
+  shouldSkipRemote: () => boolean;
+  setRunners: Dispatch<SetStateAction<RemoteRunnerInfo[]>>;
+  setGlobalApprovals: Dispatch<SetStateAction<Record<string, GlobalRemoteApproval>>>;
+  setGlobalQuestions: Dispatch<SetStateAction<Record<string, GlobalRemoteQuestion>>>;
+  writeCache: (snapshot: CachedAgentHubSnapshot) => void;
+}
+
+export function selectRunnersNeedingHello(
+  runners: readonly RemoteRunnerInfo[],
+  tracker: Pick<RunnerHelloTracker, 'isStale'>,
+  now: number,
+  forceHello: boolean,
+  pending: boolean,
+): string[] {
+  return runners
+    .filter((r) => {
+      if (!r.online || (pending && !r.localDirect)) return false;
+      if (forceHello || !r.hasFullDiscovery || !r.models) return true;
+      return tracker.isStale(r.id, now);
+    })
+    .map((r) => r.id);
+}
+
+export function hydrateRunnersHello(
+  runnerIds: readonly string[],
+  force: boolean,
+  localOnly: boolean,
+  deps: RunnerHelloHydrationDeps,
+): void {
+  const {
+    helloEpochRef, helloTrackerRef, timersRef, runnersRef, sessionsRef,
+    globalCursorRef, fromCacheRef, shouldSkipRemote, setRunners, setGlobalApprovals, setGlobalQuestions, writeCache,
+  } = deps;
+  if (!localOnly && shouldSkipRemote()) return;
+  const epoch = helloEpochRef.current;
+  const now = Date.now();
+  for (const id of runnerIds) {
+    if (!id) continue;
+    const attempt = helloTrackerRef.current.beginAttempt(id, now, force);
+    if (!attempt.allowed) {
+      timersRef.current.schedule(`hello-trailing:${id}`, () => {
+        if (epoch !== helloEpochRef.current) return;
+        hydrateRunnersHello([id], true, localOnly, deps);
+      }, attempt.retryAfterMs);
+      continue;
+    }
+    const expectedGen = runnersRef.current.find(runner => runner.id === id)?.hostGeneration ?? '';
+    const helloStartCursor = globalCursorRef.current;
+    void fetchRemoteRunnerHello(id, AbortSignal.timeout(15_000), localOnly).catch(() => null).then(res => {
+      if (epoch !== helloEpochRef.current) return;
+      const current = runnersRef.current.find(runner => runner.id === id);
+      const rawRunner = current?.online && res?.ok && res.runner.id === id ? res.runner : null;
+      const staleGen = Boolean(rawRunner && current && isStaleHelloResponse(current, rawRunner, expectedGen));
+      const runner = staleGen ? null : rawRunner;
+      const isLatest = helloTrackerRef.current.finishAttempt(id, attempt.token, Boolean(runner), Date.now());
+      if (!current?.online || staleGen) return;
+      if (!isLatest && !(runner && localOnly && current.discoveryPending)) return;
+      if (!runner && !current.discoveryPending) return;
+      const updatedById = new Map([[id, runner ?? current]]);
+      const nextRunners = mergeHelloRunners(runnersRef.current, updatedById, new Map([[id, expectedGen]]));
+      if (nextRunners !== runnersRef.current) {
+        runnersRef.current = nextRunners;
+        setRunners(nextRunners);
+        pruneQuestionDraftsForRunners(nextRunners);
+        if (!localOnly && !fromCacheRef.current) writeCache({
+          cachedAt: Date.now(),
+          configured: true,
+          cursor: globalCursorRef.current,
+          runners: nextRunners,
+          sessions: sessionsRef.current,
+        });
+      }
+      if (runner) {
+        const helloOpts = { stale: helloStartCursor < globalCursorRef.current, prevGenById: new Map([[id, current.hostGeneration ?? expectedGen]]) };
+        setGlobalApprovals((prev) => reconcileRunnerInterventions(prev, updatedById, (fresh) =>
+          (fresh.pendingApprovals ?? []).map((app) => [interventionKey(fresh.id, app.hubSessionId, app.approvalId), { ...app, runnerId: fresh.id }]), helloOpts));
+        setGlobalQuestions((prev) => reconcileRunnerInterventions(prev, updatedById, (fresh) =>
+          (fresh.pendingQuestions ?? []).map((q) => [questionKey(fresh.id, q), { ...q, runnerId: fresh.id }]), helloOpts));
+      }
+    });
+  }
+}

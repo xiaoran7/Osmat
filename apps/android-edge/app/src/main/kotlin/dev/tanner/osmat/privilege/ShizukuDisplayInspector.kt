@@ -17,16 +17,19 @@ internal object ShizukuDisplayInspector {
 
     private val DISPLAY_HEADER_REGEX = Regex("""^\s*Display\s+#(\d+)\b""")
     private val COMPONENT_TOKEN_REGEX = Regex("""([A-Za-z0-9_.$]+/[A-Za-z0-9_.$]+)""")
+    private const val TOP_RESUMED_MARKER = "topResumedActivity="
     private val RESUMED_LINE_MARKERS = listOf(
-        "topResumedActivity=",
+        TOP_RESUMED_MARKER,
         "ResumedActivity:",
         "mResumedActivity:",
         "mFocusedApp=",
     )
 
-    fun parseTopComponentForDisplay(dumpsysOutput: String, targetDisplayId: Int): Pair<String, String>? {
-        if (dumpsysOutput.isBlank() || targetDisplayId < 0) return null
+    fun parseVisibleComponentsForDisplay(dumpsysOutput: String, targetDisplayId: Int): List<Pair<String, String>> {
+        if (dumpsysOutput.isBlank() || targetDisplayId < 0) return emptyList()
         var currentDisplayId: Int? = null
+        val topResumed = LinkedHashSet<Pair<String, String>>()
+        val otherResumed = LinkedHashSet<Pair<String, String>>()
 
         for (rawLine in dumpsysOutput.lineSequence()) {
             val headerMatch = DISPLAY_HEADER_REGEX.find(rawLine)
@@ -43,12 +46,24 @@ internal object ShizukuDisplayInspector {
                 val cls = rawComponent.substringAfter('/')
                 if (pkg.isNotBlank() && cls.isNotBlank()) {
                     val normalizedCls = if (cls.startsWith('.')) "$pkg$cls" else cls
-                    return pkg to "$pkg/$normalizedCls"
+                    val entry = pkg to "$pkg/$normalizedCls"
+                    if (rawLine.contains(TOP_RESUMED_MARKER)) {
+                        topResumed.add(entry)
+                    } else {
+                        otherResumed.add(entry)
+                    }
                 }
             }
         }
-        return null
+        if (topResumed.isEmpty()) return otherResumed.toList()
+        val combined = LinkedHashSet<Pair<String, String>>(topResumed.size + otherResumed.size)
+        combined.addAll(topResumed)
+        combined.addAll(otherResumed)
+        return combined.toList()
     }
+
+    fun parseTopComponentForDisplay(dumpsysOutput: String, targetDisplayId: Int): Pair<String, String>? =
+        parseVisibleComponentsForDisplay(dumpsysOutput, targetDisplayId).firstOrNull()
 }
 
 internal class BinderStepBackend(

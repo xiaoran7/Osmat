@@ -11,6 +11,7 @@ import {
   formatToolContentForAcp,
   isMemoryBearingPayload,
   isMemoryToolName,
+  normalizeKnownMemoryTarget,
   redactMemoryToolInput,
 } from './acp-memory-redaction.js';
 import type { AcpUpdateKind } from './acp-server.js';
@@ -58,6 +59,14 @@ function findReferencedMemoryTarget(val: unknown, depth = 0): 'MEMORY.md' | 'USE
   return undefined;
 }
 
+function extractEnvelopeMemoryTarget(val: unknown): 'MEMORY.md' | 'USER.md' | undefined {
+  if (val !== null && typeof val === 'object' && !Array.isArray(val)) {
+    const rec = val as Record<string, unknown>;
+    if (rec.redacted === true) return normalizeKnownMemoryTarget(rec.name);
+  }
+  return undefined;
+}
+
 export function createAcpLoopStreamGuard(pushUpdate: AcpPushUpdateFn): AcpLoopStreamGuard {
   let currentTurn = 0;
   let pendingTurnText = '';
@@ -93,7 +102,8 @@ export function createAcpLoopStreamGuard(pushUpdate: AcpPushUpdateFn): AcpLoopSt
     }
     if (ev.type === 'tool_start') {
       const redactedInput = redactMemoryToolInput(ev.toolName, ev.input);
-      const referencedTarget = findReferencedMemoryTarget(ev.input);
+      const referencedTarget =
+        findReferencedMemoryTarget(ev.input) ?? extractEnvelopeMemoryTarget(redactedInput);
       if (isMemoryToolName(ev.toolName) || referencedTarget !== undefined || redactedInput !== ev.input) {
         markTainted(ev.toolCallId, referencedTarget);
       }
@@ -119,12 +129,13 @@ export function createAcpLoopStreamGuard(pushUpdate: AcpPushUpdateFn): AcpLoopSt
       const overlapHit = !deltaHit && Boolean(overlap) && isMemoryBearingPayload(overlap);
       if (deltaHit || overlapHit) {
         const hitText = deltaHit ? ev.delta : overlap;
-        markTainted(callId, findReferencedMemoryTarget(hitText));
+        const envelope = buildRedactedMemoryEnvelope(ev.toolName, hitText);
+        markTainted(callId, findReferencedMemoryTarget(hitText) ?? normalizeKnownMemoryTarget(envelope.name));
         pushUpdate('tool_call_update', {
           toolCallId: callId,
           toolName: ev.toolName,
           status: 'in_progress',
-          content: [{ type: 'content', content: { type: 'text', text: JSON.stringify(buildRedactedMemoryEnvelope(ev.toolName, hitText)) } }],
+          content: [{ type: 'content', content: { type: 'text', text: JSON.stringify(envelope) } }],
         });
         return;
       }

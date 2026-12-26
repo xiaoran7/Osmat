@@ -4,7 +4,7 @@
  * whenever an AgentHub workstation/agent target is selected — matching AgentHub Web parity.
  * Author: Tanner
  */
-import { useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import {
   formatRemoteModelTriggerLabel,
@@ -50,6 +50,10 @@ function RemoteModelList({
   const [query, setQuery] = useState('');
   const menu = useRef<HTMLDivElement>(null);
   const imeGuard = useImeCompositionGuard({ scopeKey: agentLabel });
+
+  useEffect(() => {
+    setQuery('');
+  }, [agentLabel, options]);
 
   const trimmed = query.trim();
   const filtered = useMemo(() => {
