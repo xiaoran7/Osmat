@@ -14,6 +14,8 @@ describe('local usage count on summaries and cache eviction', () => {
     const rows = [session('a', 0, 12), session('b', 0, 8), session('c', 6)];
     expect(rows.reduce((total, row) => total + knownSessionEntryCount(row), 0)).toBe(26);
     expect(knownSessionEntryCount(session('new', 7, 4))).toBe(7);
+    const shortened = { ...session('short', 12, 12), entries: session('short', 3).entries, entryCount: 3 };
+    expect(knownSessionEntryCount(shortened)).toBe(3);
     for (const invalid of [NaN, -1, Infinity, 1.5]) expect(knownSessionEntryCount(session('x', 2, invalid))).toBe(2);
   });
 
