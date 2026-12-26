@@ -1,47 +1,42 @@
-name: Feature request
-description: Suggest an idea or improvement for Osmat
-title: "[Feature]: "
-labels: ["enhancement"]
+name: Feature request · 功能建议
+description: Describe a task that could be easier. 描述你想更顺手完成的事。
+title: "[Feature] "
+labels: [enhancement]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for suggesting an improvement to Osmat!
+        [Search existing ideas · 搜索已有建议](https://github.com/xiaoran7/Osmat/issues?q=is%3Aissue+label%3Aenhancement). English or Chinese · 中英文均可。
   - type: textarea
     id: problem
     attributes:
-      label: Problem or use case
-      description: What are you trying to do, and what is difficult or impossible today? Please describe the use case rather than only the solution.
+      label: What are you trying to do? · 使用场景
+      description: Where does the current workflow get in your way? 现在卡在哪一步？
+      placeholder: "When I switch between two workstations, I lose track of which one is waiting for approval. 切换工作站后，我常常找不到刚才待审批的会话。"
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed feature
-      description: What would you like Osmat to do? How would it work from a user's point of view?
+      label: What should change? · 期望的操作和结果
+      placeholder: "Select a pending approval to open its session directly. 点击待审批项就能进入对应会话。"
     validations:
       required: true
   - type: dropdown
     id: platform
     attributes:
-      label: Platform(s)
-      description: Which platform does this apply to?
+      label: Where would you use it? · 使用平台
+      multiple: true
       options:
         - Android
         - Windows
         - Web
-        - Relay / gateway / runner
-        - All platforms
-        - Other / not sure
-    validations:
-      required: true
+        - Self-hosted Hub · 自建服务
+        - AgentHub / Runner · 远程工作站
+        - Dovet Relay · 文件互传
+        - Other / unsure · 其他或不确定
   - type: textarea
     id: alternatives
     attributes:
-      label: Alternatives considered
-      description: Have you tried a workaround or another approach? What did you consider, and why does it fall short?
-  - type: textarea
-    id: additional
-    attributes:
-      label: Additional context
-      description: Examples, mockups, links, or anything else that helps explain the request.
+      label: Workarounds or examples · 现有办法或参考案例
+      description: Links and redacted mockups are welcome. 可附链接或已脱敏的示意图。

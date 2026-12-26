@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 中英文首页新增桌面与手机实景、选包指引和首个任务示例。GitHub 增加双语故障、功能、文档表单及 PR 模板。移除旧桂花标识和内联单色图案，启动页与 README 统一使用 Osma 头像。
+
 - 优化 Web 端工作台 CSS 拆分、非首屏浮层/可选插件运行时/页内查找懒加载与双语/阶段词典按需拆分（`main.tsx`、`styles/workbenchStyles.ts`、`App.tsx`、`AppEntry.tsx`、`AppEntryGateway.tsx`、`OsmatErrorBoundary.tsx`、`AppDeferredOverlays.tsx`、`DeferredPluginRuntimes.tsx`、`OsmatRemoteTimeline.tsx`、`TimelineFindController.tsx`、`OsmatRemoteComposer.tsx`、`i18n/messages.ts`）：将 18 份工作台 CSS 迁入 `workbenchStyles.ts` 使未登录网关入口仅保留 `cds-tokens.css` 与 `platform-gateway.css`；`OsmatErrorBoundary` 解除对 `i18n/messages.ts` 静态依赖；按需懒加载 `LocalIntegrationPromptDialog`、`RemoteDesktopOverlayHost`、`AgentHubRemoteFolderModal`、`TimelineFindBar`/`timelineFindIndex` 与 `Dovet`/`Magpie` 插件运行时；将中英文核心词典与 5 组懒加载阶段子词典拆分为按活跃语言及模块注册加载，并保留 #923 各模块租户缓存注册与账号切换清理回归。
 - 新增版本化 JSON 配置备份导出与预校验恢复工作流（`osmat.backup.v1`）：在 `apps/server/src/config-backup.ts` 与 `apps/server/src/routes-config-backup.ts`（接入 `routes-product.ts`）提供 `GET /v1/config/backup`（默认脱敏 `upstreamApiKey`、各模型服务商 `apiKey`、`agentHubToken`/`agentHubCookie`/`agentHubCfClientSecret`、模型与网关 URL、全局 MCP 敏感 `env`/`headers`/`url`/`args`，仅在显式 `includeSecrets=true` 时导出明文凭据，严格排除 `memory/MEMORY.md` 与 `memory/USER.md`）及 `POST /v1/config/restore`（支持 `dryRun` 预检摘要、`merge`/`replace` 两种策略、合并模式下仅在同目标前提下保留既有本地凭据并在目标变更时要求重新配置、复用 `osmat-home.ts` URL/禁 `:3430` 校验、`MAX_PROFILES = 32`、全局 MCP 与斜杠命令校验并通过 `writeAtomicUtf8Sync` 原子写盘与失败全量回滚，校验失败返回 HTTP 400 且零写盘）；在 `apps/web/src/components/SettingsBackupCard.tsx`（挂载于设置 -> 系统面板）提供中英双语导出（排除 IndexedDB 壁纸二进制并默认脱敏 `ntfyToken`）、含凭据导出安全告警、文件预检 diff 摘要与确认恢复交互，补充服务端与前端单测（`config-backup-restore.test.ts`、`config-backup-mcp-target-binding.test.ts`、`settings-backup-card.test.ts`）。
 - 修复磁盘重试测试偶发读取空文件的问题，等到 JSONL 事件行写完再检查恢复顺序。
