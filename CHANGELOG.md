@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固本机执行器卡片（`AgentHubRunnerSidecarCard.tsx`、`WindowsControlPanel.tsx`、`desktopDriverClient.ts`）与浅色语义对比度：拆分按动作隔离的 `busyAction` 与 `aria-busy` 并在 `agentHubPanelMessages.ts` 补齐迁移中双语文案；全部变更操作前中止在途 `loadStatus()` 并递增序列号、为 HTTP 变更补充 15 秒有界超时与卸载中止清理；稳定 `WindowsControlPanel` 挂载键、补齐卸载中止守卫、将 `aria-live="polite"` 收窄至非报错状态区并将 `error`/`report.error` 移至外层 `role="alert"`（`--danger-ink`）、将移除 CLI 注册升级为 `btn-danger` 行内两步确认（含 `devicesTerminalMessages.ts` 确认/取消文案）；将自启复选框替换为 `SettingsSwitchRow`；调暗浅色 `--remote-green`（`#1b6e49`）、`--remote-amber`/`--warn-ink`（`#9a4506`）与 `--remote-red`（`#b82d37`）使 `#ffffff`/`#f7f9fc` 合成对比度 `>= 4.5:1`，并在 `@media (pointer: coarse)` 下将 `.btn.btn-compact` 提升至 `44px`，补充回归测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。

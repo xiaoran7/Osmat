@@ -120,7 +120,7 @@
     min-block-size: 40px;
   }
   .btn.btn-compact {
-    min-block-size: var(--osmat-btn-h-md);
+    min-block-size: 44px;
   }
 }
 
