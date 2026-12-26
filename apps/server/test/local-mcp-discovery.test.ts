@@ -186,7 +186,9 @@ describe('discoverLocalMcpConfigs', () => {
       expect(byName.has('fs-dup')).toBe(false); // Deduplicated against filesystem
       expect(byName.get('filesystem')?.envKeys).toEqual(['FS_TOKEN', 'MODE']);
       expect(byName.get('filesystem')?.conflict.global).toBe(false);
+      expect(byName.get('filesystem')?.conflict.workspace).toBe(false);
       expect(byName.get('github')?.conflict.global).toBe(true);
+      expect(byName.get('github')?.conflict.workspace).toBe(false);
       expect(byName.get('docs')?.headerKeys).toEqual(['Authorization', 'X-Org']);
       expect(byName.get('docs')?.transport).toBe('http');
       expect(byName.get('vscode-sql')?.sourceId).toBe('vscode');
@@ -195,6 +197,168 @@ describe('discoverLocalMcpConfigs', () => {
       expect(byName.get('oc-local')?.envKeys).toEqual(['GIT_SECRET']);
       expect(byName.get('codex_docs')?.url).toBe('https://codex-mcp.example.com/mcp');
       expect(byName.get('codex_docs')?.headerKeys).toEqual(['Authorization']);
+    } finally {
+      if (prevEnvMcp !== undefined) process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
+    }
+  });
+
+  it('falls back to Codex mcp.json when config.toml has only non-MCP settings and preserves TOML precedence when MCP servers exist', async () => {
+    const home = makeTempDir('osmat-codex-fb-home-');
+    const osmatHome = makeTempDir('osmat-codex-fb-osmat-');
+    const env = { XDG_CONFIG_HOME: join(home, '.config') };
+    const codexDir = join(home, '.codex');
+    mkdirSync(codexDir, { recursive: true });
+
+    // General Codex CLI settings with no [mcp_servers.*] entries
+    writeFileSync(
+      join(codexDir, 'config.toml'),
+      ['model = "o3"', 'approval_policy = "on-request"', ''].join('\n'),
+      'utf8',
+    );
+    writeJson(join(codexDir, 'mcp.json'), {
+      mcpServers: {
+        codex_json_srv: {
+          command: 'npx',
+          args: ['-y', '@example/codex-mcp'],
+          env: { CODEX_API_TOKEN: 'codex-json-secret' },
+          disabled: true,
+        },
+      },
+    });
+
+    const prevEnvMcp = process.env.OSMAT_MCP_CONFIG;
+    delete process.env.OSMAT_MCP_CONFIG;
+    try {
+      // 1. Discovery falls back to mcp.json
+      const fallbackDisc = discoverLocalMcpConfigs({
+        homeDir: home,
+        env,
+        platform: 'linux',
+        osmatHomeDir: osmatHome,
+      });
+      const codexSummary = fallbackDisc.sources.find((s) => s.sourceId === 'codex');
+      expect(codexSummary?.found).toBe(true);
+      expect(codexSummary?.serverCount).toBe(1);
+      expect(codexSummary?.skippedMalformed).toBeUndefined();
+      const candidate = fallbackDisc.candidates.find((c) => c.sourceId === 'codex' && c.name === 'codex_json_srv');
+      expect(candidate?.command).toBe('npx');
+      expect(candidate?.envKeys).toEqual(['CODEX_API_TOKEN']);
+      expect(JSON.stringify(fallbackDisc)).not.toContain('codex-json-secret');
+
+      // 2. Import also reads from fallback mcp.json
+      const imp = await importDiscoveredLocalMcpServers(
+        {
+          scope: 'global',
+          selections: [{ sourceId: 'codex', serverName: 'codex_json_srv' }],
+        },
+        { homeDir: home, env, platform: 'linux', osmatHomeDir: osmatHome },
+      );
+      expect(imp.ok).toBe(true);
+      if (imp.ok) {
+        expect(imp.imported).toEqual(['codex_json_srv']);
+      }
+      const saved = JSON.parse(readFileSync(join(osmatHome, 'mcp.json'), 'utf8')) as {
+        mcpServers: Record<string, Record<string, unknown>>;
+      };
+      expect(saved.mcpServers.codex_json_srv?.env).toEqual({ CODEX_API_TOKEN: 'codex-json-secret' });
+
+      // 3. When config.toml defines valid MCP servers, it takes precedence over mcp.json
+      writeFileSync(
+        join(codexDir, 'config.toml'),
+        [
+          'model = "o3"',
+          '[mcp_servers.codex_toml_srv]',
+          'url = "https://toml-precedence.example.com/mcp"',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+      const precedenceDisc = discoverLocalMcpConfigs({
+        homeDir: home,
+        env,
+        platform: 'linux',
+        osmatHomeDir: osmatHome,
+      });
+      const codexCandidates = precedenceDisc.candidates.filter((c) => c.sourceId === 'codex');
+      expect(codexCandidates.map((c) => c.name)).toEqual(['codex_toml_srv']);
+
+      // 4. config.toml with zero MCP servers + malformed mcp.json reports skippedMalformed: true
+      writeFileSync(join(codexDir, 'config.toml'), 'model = "o3"\n', 'utf8');
+      writeFileSync(join(codexDir, 'mcp.json'), '{ broken json', 'utf8');
+      const malformedDisc = discoverLocalMcpConfigs({
+        homeDir: home,
+        env,
+        platform: 'linux',
+        osmatHomeDir: osmatHome,
+      });
+      const malformedSummary = malformedDisc.sources.find((s) => s.sourceId === 'codex');
+      expect(malformedSummary?.found).toBe(true);
+      expect(malformedSummary?.serverCount).toBe(0);
+      expect(malformedSummary?.skippedMalformed).toBe(true);
+
+      // 5. config.toml with zero MCP servers + missing mcp.json reports found: true, serverCount: 0, not malformed
+      rmSync(join(codexDir, 'mcp.json'));
+      const emptyDisc = discoverLocalMcpConfigs({
+        homeDir: home,
+        env,
+        platform: 'linux',
+        osmatHomeDir: osmatHome,
+      });
+      const emptySummary = emptyDisc.sources.find((s) => s.sourceId === 'codex');
+      expect(emptySummary?.found).toBe(true);
+      expect(emptySummary?.serverCount).toBe(0);
+      expect(emptySummary?.skippedMalformed).toBeUndefined();
+    } finally {
+      if (prevEnvMcp !== undefined) process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
+    }
+  });
+
+  it('reports conflict.workspace as false when workspaceRoot is omitted and true only when workspace mcp.json defines the server', () => {
+    const home = makeTempDir('osmat-ws-conflict-home-');
+    const osmatHome = makeTempDir('osmat-ws-conflict-osmat-');
+    const wsDir = makeTempDir('osmat-ws-conflict-ws-');
+    const env = { XDG_CONFIG_HOME: join(home, '.config') };
+
+    writeJson(join(osmatHome, 'mcp.json'), {
+      mcpServers: {
+        global_only: { command: 'node', args: ['global.mjs'] },
+      },
+    });
+    writeJson(join(wsDir, '.Osmat', 'mcp.json'), {
+      mcpServers: {
+        ws_only: { command: 'node', args: ['ws.mjs'] },
+      },
+    });
+    writeJson(join(home, '.cursor', 'mcp.json'), {
+      mcpServers: {
+        global_only: { command: 'node', args: ['ext-global.mjs'] },
+        ws_only: { command: 'node', args: ['ext-ws.mjs'] },
+      },
+    });
+
+    const prevEnvMcp = process.env.OSMAT_MCP_CONFIG;
+    delete process.env.OSMAT_MCP_CONFIG;
+    try {
+      const withoutWs = discoverLocalMcpConfigs({
+        homeDir: home,
+        env,
+        platform: 'linux',
+        osmatHomeDir: osmatHome,
+      });
+      const withoutWsByName = new Map(withoutWs.candidates.map((c) => [c.name, c]));
+      expect(withoutWsByName.get('global_only')?.conflict).toEqual({ global: true, workspace: false });
+      expect(withoutWsByName.get('ws_only')?.conflict).toEqual({ global: false, workspace: false });
+
+      const withWs = discoverLocalMcpConfigs({
+        homeDir: home,
+        env,
+        platform: 'linux',
+        osmatHomeDir: osmatHome,
+        workspaceRoot: wsDir,
+      });
+      const withWsByName = new Map(withWs.candidates.map((c) => [c.name, c]));
+      expect(withWsByName.get('global_only')?.conflict).toEqual({ global: true, workspace: false });
+      expect(withWsByName.get('ws_only')?.conflict).toEqual({ global: false, workspace: true });
     } finally {
       if (prevEnvMcp !== undefined) process.env.OSMAT_MCP_CONFIG = prevEnvMcp;
     }

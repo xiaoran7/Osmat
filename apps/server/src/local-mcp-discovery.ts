@@ -390,15 +390,11 @@ function normalizeServerEntry(rawName: string, rawVal: unknown): NormalizedServe
   return null;
 }
 
-function readSourceServers(
-  source: LocalMcpSourceDescriptor,
+function readSourceFile(
+  filePath: string,
+  format: 'json' | 'toml',
+  sourceId: LocalMcpSourceId,
 ): { found: boolean; malformed: boolean; entries: NormalizedServerEntry[] } {
-  let filePath = source.path;
-  let format = source.format;
-  if (!existsSync(filePath) && source.fallbackJsonPath && existsSync(source.fallbackJsonPath)) {
-    filePath = source.fallbackJsonPath;
-    format = 'json';
-  }
   if (!existsSync(filePath)) {
     return { found: false, malformed: false, entries: [] };
   }
@@ -425,7 +421,7 @@ function readSourceServers(
     }
     if (isPlainRecord(parsed.mcpServers)) rawMap = parsed.mcpServers;
     else if (isPlainRecord(parsed.servers)) rawMap = parsed.servers;
-    else if (source.id === 'opencode' && isPlainRecord(parsed.mcp)) rawMap = parsed.mcp;
+    else if (sourceId === 'opencode' && isPlainRecord(parsed.mcp)) rawMap = parsed.mcp;
     else rawMap = {};
   }
 
@@ -435,6 +431,17 @@ function readSourceServers(
     if (normalized) entries.push(normalized);
   }
   return { found: true, malformed: false, entries };
+}
+
+function readSourceServers(
+  source: LocalMcpSourceDescriptor,
+): { found: boolean; malformed: boolean; entries: NormalizedServerEntry[] } {
+  const primary = readSourceFile(source.path, source.format, source.id);
+  if (primary.malformed || primary.entries.length > 0 || !source.fallbackJsonPath) {
+    return primary;
+  }
+  const fallback = readSourceFile(source.fallbackJsonPath, 'json', source.id);
+  return fallback.found ? fallback : primary;
 }
 
 function readExistingServerNames(filePath: string | null): Set<string> {
@@ -459,10 +466,11 @@ export function discoverLocalMcpConfigs(options: LocalMcpDiscoveryOptions = {}):
   const globalPath = resolveGlobalMcpConfigPath(options.osmatHomeDir);
   const workspacePath = resolveWorkspaceMcpConfigPath(options.workspaceRoot);
   const globalNames = readExistingServerNames(globalPath);
-  const workspaceNames =
-    workspacePath && resolve(workspacePath) !== resolve(globalPath)
-      ? readExistingServerNames(workspacePath)
-      : globalNames;
+  const workspaceNames = !workspacePath
+    ? new Set<string>()
+    : resolve(workspacePath) === resolve(globalPath)
+      ? globalNames
+      : readExistingServerNames(workspacePath);
 
   const sources: LocalMcpDiscoveredSourceSummary[] = [];
   const candidates: LocalMcpDiscoveredCandidate[] = [];
