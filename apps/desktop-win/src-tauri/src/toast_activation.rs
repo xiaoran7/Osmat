@@ -236,11 +236,14 @@ fn cold_start_signal() -> &'static ColdStartActivationSignal {
     SIGNAL.get_or_init(ColdStartActivationSignal::new)
 }
 
-/// When cold-started with `--toast-activated`, waits briefly for Windows to invoke
-/// `INotificationActivationCallback::Activate` before falling back to opening the workbench.
-pub(crate) fn spawn_cold_start_fallback(app: AppHandle) {
+/// Opens the workbench window on startup, or waits briefly for Windows to invoke
+/// `INotificationActivationCallback::Activate` before falling back when cold-started
+/// with `--toast-activated`.
+pub(crate) fn spawn_initial_workbench_open(app: AppHandle, toast_activated: bool) {
     thread::spawn(move || {
-        if !cold_start_signal().wait_until_handled(COLD_START_ACTIVATION_TIMEOUT) {
+        if !toast_activated
+            || !cold_start_signal().wait_until_handled(COLD_START_ACTIVATION_TIMEOUT)
+        {
             let _ = open_or_focus_main_window(&app, true);
         }
     });
@@ -330,9 +333,20 @@ fn activator_server_slot() -> &'static Mutex<Option<ToastActivatorServer>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
+/// Refreshes HKCU `CustomActivator` / `LocalServer32` registration and starts the COM
+/// toast activator thread, logging any non-fatal setup error to stderr.
+pub(crate) fn init_toast_activator(app: &AppHandle) {
+    if let Err(err) = register_toast_activator_registry(&app.config().identifier) {
+        eprintln!("Osmat toast activator registry setup failed: {err}");
+    }
+    if let Err(err) = start_toast_activator(app.clone()) {
+        eprintln!("Osmat toast COM activator registration failed: {err}");
+    }
+}
+
 /// Registers the COM `IClassFactory` for `TOAST_ACTIVATOR_CLSID` on a dedicated MTA thread
 /// so Windows Notification Platform callbacks never block Tauri's WebView2 STA message loop.
-pub(crate) fn start_toast_activator(app: AppHandle) -> Result<(), String> {
+fn start_toast_activator(app: AppHandle) -> Result<(), String> {
     let mut slot = activator_server_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner());

@@ -689,14 +689,7 @@ pub fn run_desktop_host() {
                 eprintln!("Osmat power resume listener registration failed: win32 error {code}");
             }
             if let Some(server) = instance_server {
-                if let Err(err) =
-                    toast_activation::register_toast_activator_registry(&handle.config().identifier)
-                {
-                    eprintln!("Osmat toast activator registry setup failed: {err}");
-                }
-                if let Err(err) = toast_activation::start_toast_activator(handle.clone()) {
-                    eprintln!("Osmat toast COM activator registration failed: {err}");
-                }
+                toast_activation::init_toast_activator(&handle);
                 let show_app = handle.clone();
                 let quit_app = handle.clone();
                 server.attach_callbacks(
@@ -732,13 +725,7 @@ pub fn run_desktop_host() {
                     let _ = ensure_local_hub_online();
                 });
                 if !opts.headless_tray {
-                    if opts.toast_activated {
-                        toast_activation::spawn_cold_start_fallback(handle);
-                    } else {
-                        thread::spawn(move || {
-                            let _ = open_or_focus_main_window(&handle, true);
-                        });
-                    }
+                    toast_activation::spawn_initial_workbench_open(handle, opts.toast_activated);
                 }
             }
             Ok(())
