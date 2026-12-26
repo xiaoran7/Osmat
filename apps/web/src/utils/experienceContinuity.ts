@@ -602,6 +602,23 @@ export function readMessageAnchor(scopeKey: string): MessageAnchor | undefined {
   return typeof val === 'object' ? val.anchor : undefined;
 }
 
+export function migrateScrollPosition(fromScopeKey: string, toScopeKey: string): boolean {
+  if (!fromScopeKey || !toScopeKey || fromScopeKey === toScopeKey) return false;
+  hydrateScrollMap();
+  const source = memoryScrollMap.get(fromScopeKey);
+  if (source === undefined || memoryScrollMap.has(toScopeKey)) return false;
+  memoryScrollMap.delete(fromScopeKey);
+  memoryScrollMap.set(toScopeKey, source);
+  while (memoryScrollMap.size > MAX_SCROLL_ENTRIES) {
+    const first = memoryScrollMap.keys().next().value;
+    if (first !== undefined) memoryScrollMap.delete(first);
+    else break;
+  }
+  scrollDirty = true;
+  scheduleScrollPersistence();
+  return true;
+}
+
 export function clearScrollPositions(prefix: string): void {
   hydrateScrollMap();
   for (const key of memoryScrollMap.keys()) {
