@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 发版前复审修复工作站尚未完整同步时欢迎页错误提示未绑定或全部离线的问题。
+
 - 为 Android 移动端节点中继（`MobileNodeRelayWorker`）补齐息屏感知电源策略：新增 `MobileNodeRelayPowerPolicy.kt`（息屏暂停空闲心跳与长轮询，息屏错误退避上限与 `NativeAgentHubScreenBackoffPolicy` 对齐为 120s），经 `OsmatKeepAliveService`（含冷启动初始息屏态与 `ACTION_SCREEN_ON` / `ACTION_SCREEN_OFF` / `ACTION_USER_PRESENT`）与 `LoopbackControlServer.notifyScreenInteractive` 同步转发至 `NativeAgentHubKeepAliveStream` 与 `AndroidCrossDeviceBridge`，息屏即时中止在途空闲长轮询并挂起循环（已在 `commandExecutor` 执行中的指令仍正常完成并回传结果），亮屏或解锁即时递增代次、重置心跳与退避并立即唤醒，新增 JVM 单元测试 `MobileNodeRelayScreenOffPowerPolicyTest.kt`。
 - 对齐桌面端 `osmat-runner` 状态字段与 Tauri IPC 结果封装（`osmat-runner/src/lifecycle.rs`、`runner_runtime.rs`、`tauriRunnerBridge.ts`、`AgentHubRunnerSidecarCard.tsx`）：Rust `OsmatRunnerStatus` 补齐 `portOccupiedByOther` 字段并同步至 TypeScript `DesktopOsmatRunnerStatus`（含 `runningBinaryPath`、`runningBinaryKind`、`unifiedHomeActive`、`legacyAutostartEntries`），抽离 `apps/web/src/utils/tauriRunnerBridge.ts` 返回类型化 `{ ok: true, data } | { ok: false, error }` 结果并保留后台非抛错 `getDesktopOsmatRunnerStatus()`；端口被非 Runner 进程占用时展示 `pill-warn` 告警徽章并禁用启动按钮，仅在 `runningBinaryKind === 'legacy-agenthub-runner'` 时显示旧版接管按钮，Tauri IPC 失败直接展示错误提示且不再回退至 Node Hub HTTP 路由。
 - 为自定义技能（`apps/web/src/components/PromptSkillsMemoryPage.tsx`）与全局斜杠命令（`apps/web/src/components/CommandsHubTab.tsx`）的删除操作增加行内两步确认与失败内联报错：抽离共享组件 `apps/web/src/components/InlineConfirmDelete.tsx`（复用 `btn-compact`/`btn-danger`/`btn-subtle` 与 `IconTrash`，支持中英文文案），点击取消、进入编辑、切换条目/页签或触发 `registerOverlayBackHandler` 时自动复位确认态；自定义技能详情页在编辑表单外新增 `role="alert"` 内联错误条展示 `store.deleteSkill` 失败原因（保留详情页打开），全局命令删除失败同样保持详情页打开并内联展示 `res.error`，内置技能与只读项目技能/命令保持无删除入口，新增回归测试 `apps/web/test/inline-delete-guard.test.ts`。
