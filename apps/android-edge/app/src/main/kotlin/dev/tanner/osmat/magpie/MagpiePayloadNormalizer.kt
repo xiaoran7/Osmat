@@ -169,9 +169,10 @@ internal object MagpiePayloadNormalizer {
     }
 
     private fun resolveCacheAccountingMode(raw: JsonObject, contextHint: String? = null): String {
-        val sep = raw["separate_cache"].boolOrNull() ?: raw["separateCache"].boolOrNull()
-        if (sep == true) return "exclusive"
-        if (sep == false) return "inclusive"
+        val separateSnake = raw["separate_cache"].boolOrNull()
+        val separateCamel = raw["separateCache"].boolOrNull()
+        if (separateSnake == true || separateCamel == true) return "exclusive"
+        if (separateSnake == false || separateCamel == false) return "inclusive"
         val explicitMode = firstNonEmptyStr(raw, "cache_accounting", "cacheAccounting")?.lowercase()
         if (explicitMode == "exclusive" || explicitMode == "separate") return "exclusive"
         if (explicitMode == "inclusive") return "inclusive"

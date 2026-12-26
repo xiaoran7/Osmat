@@ -215,6 +215,7 @@ export interface RemoteSessionInfo {
   parentProviderSessionId?: string;
   currentTurnId?: string | null;
   bindingStateAtMs?: number;
+  bindingCursor?: number;
   model?: string;
   totalTokens?: number;
   lastActivityAtMs?: number;
@@ -237,6 +238,7 @@ export interface RemotePendingApproval {
   diff?: string;
   description?: string;
   riskLevel?: 'low' | 'medium' | 'high';
+  createdAtMs?: number;
   decision?: { approved: boolean; status: 'pending' | 'failed'; clientCmdId?: string };
 }
 
@@ -254,6 +256,7 @@ export interface RemotePendingQuestion {
   header?: string;
   options: RemoteQuestionOption[];
   multiSelect: boolean;
+  createdAtMs?: number;
   answerState?: { status: 'pending' | 'failed' | 'rejected'; clientCmdId?: string; error?: string };
 }
 

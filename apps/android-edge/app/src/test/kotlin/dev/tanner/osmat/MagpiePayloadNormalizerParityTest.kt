@@ -145,5 +145,50 @@ class MagpiePayloadNormalizerParityTest {
         assertEquals(200L, missingInputBuckets[0]["totalTokens"]!!.jsonPrimitive.longOrNull)
         assertEquals(230L, missingInputBuckets[1]["totalTokens"]!!.jsonPrimitive.longOrNull)
         assertEquals(130L, missingInputBuckets[2]["totalTokens"]!!.jsonPrimitive.longOrNull)
+
+        // 5. Simultaneous separate_cache / separateCache precedence parity with TS & main (true wins over false)
+        assertEquals(
+            190.0,
+            MagpiePayloadNormalizer.resolveUsageTotalTokens(
+                buildJsonObject {
+                    put("separate_cache", false)
+                    put("separateCache", true)
+                },
+                100.0,
+                20.0,
+                40.0,
+                30.0,
+            ),
+            0.0001,
+        )
+        assertEquals(
+            190.0,
+            MagpiePayloadNormalizer.resolveUsageTotalTokens(
+                buildJsonObject {
+                    put("separate_cache", true)
+                    put("separateCache", false)
+                },
+                100.0,
+                20.0,
+                40.0,
+                30.0,
+            ),
+            0.0001,
+        )
+        assertEquals(
+            120.0,
+            MagpiePayloadNormalizer.resolveUsageTotalTokens(
+                buildJsonObject {
+                    put("separate_cache", false)
+                    put("separateCache", false)
+                    put("provider", "anthropic")
+                },
+                100.0,
+                20.0,
+                40.0,
+                30.0,
+            ),
+            0.0001,
+        )
     }
 }
