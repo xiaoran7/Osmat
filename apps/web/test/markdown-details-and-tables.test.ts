@@ -18,6 +18,7 @@ import {
   type StreamingMarkdownCache,
 } from '../src/components/MarkdownView';
 import { I18nProvider } from '../src/i18n/messages';
+import { visitMarkdownHighlightSegments } from '../src/components/markdownInlineParser';
 
 function renderMd(content: string, keyPrefix = 'native-md', locale: 'zh' | 'en' = 'zh'): string {
   return renderToStaticMarkup(
@@ -361,6 +362,31 @@ describe('GFM table cell splitting (splitTableCells) and MarkdownView SSR', () =
     expect(renderMd(doc)).toContain('preserve this item');
     const literal = [table, '| > literal | - literal |', '| a \\| b | `c|d` |'].join('\n');
     expect(splitMarkdownBlocks(literal)).toEqual([literal]);
+  });
+
+  it('preserves visible and searchable text when header and delimiter widths differ', () => {
+    for (const doc of [
+      '| A |\n| - | - |\n| B | preserve me |',
+      '| A | B |\n| - |\n| C | preserve me |',
+      '| a \\| b | `c|d` |\n| - |\n| C | preserve me |',
+    ]) {
+      const html = renderMd(doc);
+      expect(html).not.toContain('<table');
+      expect(html).toContain('preserve me');
+      const segments: string[] = [];
+      visitMarkdownHighlightSegments(doc, (segment) => segments.push(segment));
+      expect(segments.join('')).toContain('preserve me');
+      for (const step of [1, 5]) assertStreamingParity(doc, step);
+    }
+
+    for (const doc of [
+      '| A |\n| - |\n| B |',
+      '| A |  |\n| - | - |\n| B | preserve me |',
+      '| a \\| b | `c|d` |\n| - | - |\n| B | preserve me |',
+    ]) {
+      expect(renderMd(doc)).toContain('<table');
+      assertStreamingParity(doc, 5);
+    }
   });
 
 });

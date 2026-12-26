@@ -367,7 +367,7 @@ export function splitMarkdownBlocksWithSettleOffset(
     const isList = BLOCK_LIST_START_RE.test(trimmed);
     const isIndented = line.startsWith('  ') || line.startsWith('\t');
     const nextLine = lines[i + 1];
-    const startsTable = line.includes('|') && nextLine !== undefined && isGfmSeparatorRow(nextLine);
+    const startsTable = nextLine !== undefined && isGfmTableHeader(line, nextLine);
 
     if (bufKind === 'table' && (!line.includes('|') || isQuote || isList)) {
       flush();
@@ -491,6 +491,11 @@ export function isGfmSeparatorRow(line: string): boolean {
   if (!trimmed.includes('|') && !/^:?-{3,}:?$/.test(trimmed)) return false;
   const cells = splitTableCells(trimmed);
   return cells.length >= 1 && cells.every((c) => /^:?-{1,}:?$/.test(c));
+}
+
+/** Reject malformed tables so all text remains visible and searchable. */
+export function isGfmTableHeader(header: string, separator: string): boolean {
+  return header.includes('|') && isGfmSeparatorRow(separator) && splitTableCells(header).length === splitTableCells(separator).length;
 }
 
 export function parseColumnAlign(cell: string): 'left' | 'center' | 'right' {
