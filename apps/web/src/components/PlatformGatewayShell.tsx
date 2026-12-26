@@ -25,7 +25,7 @@ import {
 } from '../lib/platformGateway';
 import { clearPlatformTenantCaches } from '../lib/platformCacheReset';
 import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT } from '../utils/experienceContinuity';
-import { attachPreAppWebPushDeepLinkSync } from '../lib/remoteDeepLink';
+import { attachPreAppWebPushDeepLinkSync, syncRemoteDeepLinkTargetToWindow } from '../lib/remoteDeepLink';
 import {
   applyFetchedPlatformAccount,
   performPlatformSignOut,
