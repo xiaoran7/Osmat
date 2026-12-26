@@ -442,7 +442,7 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                   setLoadingEdit(true);
                   setEditError('');
                   setDeleteError('');
-                  const target = await loadSkillForEdit(selectedSkill, request.signal);
+                  const target = await loadSkillForEdit(selectedSkill, request.signal, store.selectedWorkspacePath);
                   if (request.signal.aborted) return;
                   setLoadingEdit(false);
                   if (!target) {

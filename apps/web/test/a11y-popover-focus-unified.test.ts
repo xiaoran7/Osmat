@@ -103,6 +103,7 @@ import { CommandPaletteModal } from '../src/components/CommandPaletteAndCheckpoi
 import { ContextUsageButton } from '../src/components/ComposerContextRing';
 import { useComposerPopoverFocus } from '../src/components/ComposerModelPopover';
 import { ComposerAddMenuPopover } from '../src/components/ComposerToolsPopovers';
+import { CdsSelect } from '../src/components/CdsSelect';
 import type { OsmatProductStore } from '../src/types/product';
 
 class FakeElement {
@@ -495,4 +496,28 @@ describe('Unified useComposerPopoverFocus regressions', () => {
       globalThis.fetch = originalFetch;
     }
   });
+});
+
+
+it('keeps dropdown aria focus in range when options shrink', () => {
+  const { makeEl } = setupFakeDom();
+  const h = createHookHarness();
+  const onChange = vi.fn();
+  const options = ['all', 'b', 'c', 'd'].map(value => ({ value, label: value }));
+  const render = (rows = options) => {
+    const tree = renderWithHarness(h, () => CdsSelect({ value:'all', options: rows, onChange, label: 'Devices' }));
+    const root = buildFakeTree(tree, makeEl);
+    flushEffects(h);
+    return findNode(root, node => node.props.role === 'combobox')!;
+  };
+  let trigger = render();
+  (trigger.props.onClick as () => void)();
+  trigger = render();
+  (trigger.props.onKeyDown as (e: unknown) => void)({key:'End', preventDefault:vi.fn()});
+  expect(render().props['aria-activedescendant']).toBe('test-a11y-id-opt-3');
+  trigger = render(options.slice(0,2));
+  expect(trigger.props['aria-activedescendant']).toBe('test-a11y-id-opt-0');
+  (trigger.props.onKeyDown as (e: unknown) => void)({key:'Enter', preventDefault:vi.fn()});
+  expect(onChange).toHaveBeenCalledWith('all');
+  unmountHarness(h);
 });
