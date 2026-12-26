@@ -504,6 +504,7 @@ describe('AgentHubComposer unmount & StrictMode attachment scope lifecycle', () 
     expect(updater([])).toEqual([
       { name: 'strictmode.png', media_type: 'image/png', encoding: 'base64', data: 'iVBORw==' },
     ]);
+    await flushMicrotasks();
     expect(triggerTactileFeedbackSpy).toHaveBeenCalledTimes(1);
     expect(triggerTactileFeedbackSpy).toHaveBeenCalledWith('tick');
     expect(mounted.onToast).not.toHaveBeenCalled();
