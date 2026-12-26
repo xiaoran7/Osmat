@@ -268,7 +268,7 @@ fn startup_bounds_reclamation_and_preserves_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("journal.db");
     let journal = RemoteJournal::open(&db).unwrap();
-    let free_pages = |journal: &RemoteJournal| -> usize {
+    let free_pages = |journal: &RemoteJournal| -> i64 {
         journal
             .connection
             .pragma_query_value(None, "freelist_count", |r| r.get(0))
@@ -284,11 +284,11 @@ fn startup_bounds_reclamation_and_preserves_sessions() {
         )
         .unwrap();
     let before = free_pages(&journal);
-    assert!(before > STARTUP_VACUUM_PAGES);
+    assert!(before > STARTUP_VACUUM_PAGES as i64);
     drop(journal);
 
     let reopened = RemoteJournal::open(&db).unwrap();
-    assert_eq!(before - free_pages(&reopened), STARTUP_VACUUM_PAGES);
+    assert_eq!(before - free_pages(&reopened), STARTUP_VACUUM_PAGES as i64);
     let id: String = reopened
         .connection
         .query_row(
