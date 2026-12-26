@@ -19,6 +19,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
 import {
+  RELEASE_ASSET_SUFFIXES,
   SEMVER_CORE_RE,
   SHA256_HEX_RE,
   checksumManifestName,
@@ -26,6 +27,7 @@ import {
   verifyReleaseChecksums,
   writeChecksumManifestAtomic,
 } from './release-checksums.mjs';
+import { formatHubBundleVersionStamp } from './bundle-desktop-hub.mjs';
 
 export { verifyReleaseChecksums };
 
@@ -33,11 +35,6 @@ const ROOT = process.cwd();
 const args = process.argv.slice(2);
 const windowsOnly = args.includes('--windows-only');
 
-const RELEASE_ASSET_SUFFIXES = {
-  windowsDesktop: 'windows-x64.zip',
-  androidArm64: 'android-arm64-release.apk',
-  androidX86_64: 'android-x86_64-release.apk',
-};
 const ANDROID_ASSET_KEYS = ['androidArm64', 'androidX86_64'];
 
 function run(cmd, cmdArgs, cwd = ROOT) {
@@ -186,10 +183,6 @@ function verifyAll() {
   }
 }
 
-function escapeRegExp(text) {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 function isVersionBoundaryByte(byte) {
   return (byte >= 0x30 && byte <= 0x39) || byte === 0x2e;
 }
@@ -274,15 +267,76 @@ function readZipEntry(zipPath, targetName) {
   throw new Error(`Missing ${targetName} inside APK archive: ${zipPath}`);
 }
 
-function assertHubBundleVersion(hubPath, expectedVersion) {
+export function assertHubBundleVersion(hubPath, expectedVersion) {
   if (!existsSync(hubPath) || statSync(hubPath).size <= 0) {
     throw new Error(`Missing desktop hub bundle: ${hubPath}`);
   }
   const content = readFileSync(hubPath, 'utf8');
-  const quotedRe = new RegExp(`(["'])${escapeRegExp(expectedVersion)}\\1`);
-  if (!quotedRe.test(content)) {
+  const expectedStamp = formatHubBundleVersionStamp(expectedVersion);
+  const firstLine = content.split('\n', 1)[0]?.replace(/\r$/, '') ?? '';
+  if (firstLine !== expectedStamp) {
     throw new Error(
-      `Stale desktop hub bundle (${hubPath}): embedded version does not match package.json v${expectedVersion}. Rebuild desktop hub first.`,
+      `Stale desktop hub bundle (${hubPath}): missing anchored version stamp "${expectedStamp}". Rebuild desktop hub first.`,
+    );
+  }
+}
+
+function extractPeVersionInfoStrings(buf) {
+  const found = [];
+  for (const key of ['FileVersion', 'ProductVersion']) {
+    const keyBuf = Buffer.from(`${key}\0`, 'utf16le');
+    let offset = 6;
+    while ((offset = buf.indexOf(keyBuf, offset)) !== -1) {
+      const structStart = offset - 6;
+      const wLength = buf.readUInt16LE(structStart);
+      const wValueLength = buf.readUInt16LE(structStart + 2);
+      const wType = buf.readUInt16LE(structStart + 4);
+      let valStart = offset + keyBuf.length;
+      if (valStart + 2 <= buf.length && buf.readUInt16LE(valStart) === 0) {
+        valStart += 2;
+      }
+      const structEnd = Math.min(buf.length, structStart + wLength);
+      if (wType === 1 && wValueLength > 0 && wValueLength <= 64 && wLength >= valStart - structStart + 2 && valStart < structEnd) {
+        let valEnd = valStart;
+        while (valEnd + 2 <= structEnd && buf.readUInt16LE(valEnd) !== 0) {
+          valEnd += 2;
+        }
+        if (valEnd > valStart) {
+          const value = buf.subarray(valStart, valEnd).toString('utf16le').trim();
+          if (value) found.push({ key, value });
+        }
+      }
+      offset += 2;
+    }
+  }
+  return found;
+}
+
+export function assertWindowsExecutableVersion(exePath, expectedVersion, options = {}) {
+  if (!existsSync(exePath) || statSync(exePath).size <= 0) {
+    throw new Error(`Missing Windows executable: ${exePath}`);
+  }
+  const buf = readFileSync(exePath);
+  const peVersions = extractPeVersionInfoStrings(buf);
+  if (peVersions.length > 0) {
+    const expectedQuad = `${expectedVersion}.0`;
+    for (const { key, value } of peVersions) {
+      if (value !== expectedVersion && value !== expectedQuad) {
+        throw new Error(
+          `Stale Windows executable (${exePath}): PE ${key} "${value}" does not match package.json v${expectedVersion}. Rebuild Windows desktop release first.`,
+        );
+      }
+    }
+    return;
+  }
+  if (options.requirePeVersionInfo) {
+    throw new Error(
+      `Stale Windows executable (${exePath}): missing PE VS_VERSIONINFO FileVersion/ProductVersion for v${expectedVersion}. Rebuild Windows desktop release first.`,
+    );
+  }
+  if (!bufferContainsVersionUtf8(buf, expectedVersion) && !bufferContainsVersionUtf16Le(buf, expectedVersion)) {
+    throw new Error(
+      `Stale Windows executable (${exePath}): embedded version does not match package.json v${expectedVersion}. Rebuild Windows desktop release first.`,
     );
   }
 }
@@ -314,7 +368,7 @@ function validateReleaseManifest(manifest, expectedVersion, requiredTargets = ['
     throw new Error('Invalid latest.json assets: expected object.');
   }
   for (const key of Object.keys(manifest.assets)) {
-    if (!(key in RELEASE_ASSET_SUFFIXES)) {
+    if (!Object.hasOwn(RELEASE_ASSET_SUFFIXES, key)) {
       throw new Error(`Unexpected asset key in latest.json: "${key}".`);
     }
   }
@@ -472,6 +526,8 @@ export function archiveDeliverables(options = {}) {
 
   // Validate embedded version freshness and required inputs BEFORE copying or deleting anything.
   assertHubBundleVersion(join(winDir, 'target/release/hub/osmat-hub.mjs'), version);
+  assertWindowsExecutableVersion(join(winDir, 'target/release/osmat-desktop.exe'), version, { requirePeVersionInfo: true });
+  assertWindowsExecutableVersion(join(winDir, 'target/release/osmat-win-driver.exe'), version, { requirePeVersionInfo: false });
   if (!isWindowsOnly) {
     for (const [, apkPath] of androidFiles) {
       assertApkVersion(apkPath, version);
