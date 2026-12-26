@@ -354,6 +354,7 @@ export function mergeLoadedSessionIntoList(
   fresh: PersistentChatSession,
   before: PersistentChatSession | undefined,
   live: readonly SessionTreeEntry[] | null,
+  isEntriesStale?: (entries: readonly SessionTreeEntry[]) => boolean,
 ): { sessions: PersistentChatSession[]; resolved: PersistentChatSession } {
   const id = fresh.sessionId;
   let resolved: PersistentChatSession = fresh;
@@ -365,7 +366,7 @@ export function mergeLoadedSessionIntoList(
           resolved = mergeStreamingSessionHistory(fresh, session, live);
           return resolved;
         }
-        if (session.activeLeafId !== before?.activeLeafId && session.entries.length) {
+        if (session.activeLeafId !== before?.activeLeafId && session.entries.length && !isEntriesStale?.(session.entries)) {
           if (!before?.entries.length && session.entries[0]?.kind !== 'user') {
             resolved = mergeStreamingSessionHistory(fresh, session, session.entries);
             return resolved;

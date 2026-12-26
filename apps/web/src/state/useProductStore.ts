@@ -48,7 +48,7 @@ import {
   useDesktopLocalHubWakeup, useProductLayoutState, useProductStoreAux, useProductToasts,
 } from './useProductStoreAux';
 import { pollActiveRunsApprovals, useBackgroundApprovalRefresh, useNativeApprovalState } from './nativeApprovalStore';
-import { applyConfirmedSessionPatch, createSessionPatchSequence, type SessionPatchSequence } from './sessionPatchMerge';
+import { applyConfirmedSessionPatch, createSessionPatchSequence, isHydratedEntriesStale, shouldReloadActiveSessionAfterBootstrap, type SessionPatchSequence } from './sessionPatchMerge';
 
 export { resolveActiveQueuedPrompt };
 
@@ -277,9 +277,9 @@ export function useProductStore(options?: {
     setHistory(null);
     recordHydratedSession(hydratedSessionLruRef.current, id);
     const live = streamingRunRef.current?.sessionId === id ? liveEntriesRef.current : null;
-    const resolvedSession = mergeLoadedSessionIntoList(sessionsRef.current, fresh, before, live).resolved;
+    const resolvedSession = mergeLoadedSessionIntoList(sessionsRef.current, fresh, before, live, isHydratedEntriesStale).resolved;
     setSessions(previous => {
-      const merged = mergeLoadedSessionIntoList(previous, fresh, before, live);
+      const merged = mergeLoadedSessionIntoList(previous, fresh, before, live, isHydratedEntriesStale);
       return pruneCachedSessionEntries(hydratedSessionLruRef.current, sortSessionsList(merged.sessions), id, streamingRunRef.current?.sessionId ?? null, getActiveConnectionInfo().mode !== 'browser-local');
     });
     return resolvedSession;
@@ -327,8 +327,16 @@ export function useProductStore(options?: {
     setServerVersion(boot.serverVersion);
     connectionModeRef.current = boot.connectionMode;
     setConnectionMode(boot.connectionMode); setConnectionLabel(boot.connectionLabel);
+    const currentActiveId = activeSessionIdRef.current;
+    const beforeActive = currentActiveId ? sessionsRef.current.find((s) => s.sessionId === currentActiveId) : undefined;
     setSessionsUnavailable(Boolean(boot.sessionsUnavailable));
-    if (!boot.sessionsUnavailable) setSessions((prev) => mergeBootstrapSessionsPreservingEntries(prev, boot.sessions, { deletedSessionIds: deletedSessionIdsRef.current }));
+    if (!boot.sessionsUnavailable) {
+      setSessions((prev) => mergeBootstrapSessionsPreservingEntries(prev, boot.sessions, {
+        preserveEntriesSessionId: currentActiveId || undefined,
+        streamingSessionId: streamingRunRef.current?.sessionId,
+        deletedSessionIds: deletedSessionIdsRef.current,
+      }));
+    }
     setMemory(boot.memory);
     if (skillsSyncSeqRef.current === startSkillsSeq || boot.connectionMode !== startConnectionMode) {
       setSkills(reconcileSkills(boot.skills));
@@ -378,14 +386,17 @@ export function useProductStore(options?: {
         setSelectedWorkspacePathState((prev) => prev || defaultWs);
       }
     }
-    const currentActiveId = activeSessionIdRef.current;
-    if (
-      currentActiveId
-      && !deletedSessionIdsRef.current.has(currentActiveId)
-      && historyRef.current?.id === currentActiveId
-      && historyRef.current.state === 'failed'
-      && !boot.sessionsUnavailable
-    ) {
+    if (shouldReloadActiveSessionAfterBootstrap({
+      activeSessionId: currentActiveId,
+      sessionsUnavailable: boot.sessionsUnavailable,
+      deletedSessionIds: deletedSessionIdsRef.current,
+      streamingSessionId: streamingRunRef.current?.sessionId,
+      startingRun: startingRunRef.current,
+      historyFailed: historyRef.current?.id === currentActiveId && historyRef.current.state === 'failed',
+      beforeActive,
+      incomingActive: currentActiveId ? boot.sessions.find((s) => s.sessionId === currentActiveId) : undefined,
+      currentActive: beforeActive,
+    })) {
       void loadHistory(currentActiveId);
     } else if ((firstBootstrap || pendingRestoreSessionIdRef.current) && !currentActiveId) {
       try {

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复 `useProductStore` 中 `refreshBootstrap` 在服务端 `updatedAt` 或 `activeLeafId` 变化时清空当前激活会话消息记录且不触发历史重载的问题（`apps/web/src/state/sessionPatchMerge.ts`、`apps/web/src/state/useProductStore.ts`）：在合并 `boot.sessions` 前捕获当前激活会话快照并传入 `preserveEntriesSessionId` 与 `streamingSessionId`（保护流式运行中的实时消息不被摘要覆盖或丢失），抽离 `shouldReloadActiveSessionAfterBootstrap` 复用 `shouldReloadActiveSessionOnWake` 与既有 `historyRef.state === 'failed'` 判定在无活跃/启动中运行时自动调用 `loadHistory` 补齐最新历史，新增回归测试 `apps/web/test/bootstrap-refresh-preserve-entries.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
