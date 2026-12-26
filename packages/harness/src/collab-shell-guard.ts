@@ -10,6 +10,7 @@ import { evaluateGitCommandPolicy, parseGitInvocation } from './collab-git-parse
 import {
   collectShellStdinScripts,
   inspectScriptInterpreterStdin,
+  matchInlineScriptFlag,
   NODE_WRITE_RE,
   PERL_RUBY_WRITE_RE,
   PYTHON_WRITE_RE,
@@ -179,11 +180,33 @@ function inspectCommandMutation(
     return NO_MUTATION;
   }
 
-  if (cmd === 'node' || cmd === 'python' || cmd === 'python3' || cmd === 'ruby') {
-    const codeFlags = cmd === 'node' ? new Set(['-e', '--eval', '-p', '--print']) : cmd === 'ruby' ? new Set(['-e']) : new Set(['-c']);
-    const re = cmd === 'node' ? NODE_WRITE_RE : cmd === 'ruby' ? PERL_RUBY_WRITE_RE : PYTHON_WRITE_RE;
+  if (cmd === 'python' || cmd === 'python3') {
     for (let i = 0; i < args.length; i += 1) {
-      if (codeFlags.has(args[i]!.value) && i + 1 < args.length && re.test(args[i + 1]!.value)) {
+      const v = args[i]!.value;
+      if (v === '--' || v === '-' || !v.startsWith('-')) break;
+      const match = matchInlineScriptFlag(cmd, v);
+      if (match) {
+        const code = match.attachedCode !== undefined ? match.attachedCode : i + 1 < args.length ? args[i + 1]!.value : undefined;
+        if (code !== undefined && PYTHON_WRITE_RE.test(code)) {
+          return makeMutation('inline_script_write', [], `Inline ${cmd} script performs file mutation.`);
+        }
+        break;
+      }
+      if (/^-[bBdEiIOqsSuvx]*m/.test(v)) break;
+      if (v === '--check-hash-based-pycs' || /^-[bBdEiIOqsSuvx]*[WX]$/.test(v)) i += 1;
+    }
+    return NO_MUTATION;
+  }
+
+  if (cmd === 'node' || cmd === 'ruby') {
+    const re = cmd === 'node' ? NODE_WRITE_RE : PERL_RUBY_WRITE_RE;
+    for (let i = 0; i < args.length; i += 1) {
+      const v = args[i]!.value;
+      if (v === '--') break;
+      const match = matchInlineScriptFlag(cmd, v);
+      if (!match) continue;
+      const code = match.attachedCode !== undefined ? match.attachedCode : i + 1 < args.length ? args[++i]!.value : undefined;
+      if (code !== undefined && re.test(code)) {
         return makeMutation('inline_script_write', [], `Inline ${cmd} script performs file mutation.`);
       }
     }
@@ -234,16 +257,20 @@ function inspectCommandMutation(
         continue;
       }
       if (!endOpts && v.startsWith('-') && v.length > 1) {
-        if (v === '-i' || /^-[a-zA-Z]*i/.test(v)) inPlace = true;
-        if ((v === '-e' || v === '-E' || /^-[a-zA-Z]*[eE]$/.test(v)) && i + 1 < args.length) {
-          if (PERL_RUBY_WRITE_RE.test(args[++i]!.value)) inlineWrite = true;
+        const match = matchInlineScriptFlag('perl', v);
+        if (match) {
+          if (match.perlInPlace) inPlace = true;
+          const code = match.attachedCode !== undefined ? match.attachedCode : i + 1 < args.length ? args[++i]!.value : undefined;
+          if (code !== undefined && PERL_RUBY_WRITE_RE.test(code)) inlineWrite = true;
+        } else if (v === '-i' || /^-[aclnpstTuUwW]*i/.test(v)) {
+          inPlace = true;
         }
         continue;
       }
       pos.push(tok);
     }
     if (!inPlace && !inlineWrite) return NO_MUTATION;
-    if (inlineWrite && !inPlace) return makeMutation('inline_script_write', [], 'Inline perl script performs file mutation.');
+    if (inlineWrite) return makeMutation('inline_script_write', [], 'Inline perl script performs file mutation.');
     return makeMutation('perl_in_place', pos, pos.length === 0 || viaXargs ? 'perl -i has dynamic or missing target files.' : undefined);
   }
 
