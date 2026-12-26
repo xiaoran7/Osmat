@@ -18,6 +18,7 @@ import {
   type StreamingMarkdownCache,
 } from '../src/components/MarkdownView';
 import { I18nProvider } from '../src/i18n/messages';
+import { visitMarkdownHighlightSegments } from '../src/components/markdownInlineParser';
 
 function renderMd(content: string, keyPrefix = 'native-md', locale: 'zh' | 'en' = 'zh'): string {
   return renderToStaticMarkup(
@@ -345,4 +346,58 @@ describe('GFM table cell splitting (splitTableCells) and MarkdownView SSR', () =
       expect(html).toContain('<code class="md-inline-code">foo\\</code>');
     }
   });
+  it('keeps pipe-containing quotes and lists after a table as distinct blocks', () => {
+    const table = ['| Field | Value |', '| --- | --- |', '| Status | Ready |'].join('\n');
+    const quote = '> Review | important | preserve this caveat';
+    const list = '- Item | value | preserve this item';
+    for (const block of [quote, list]) {
+      const doc = [table, block].join('\n');
+      expect(splitMarkdownBlocks(doc)).toEqual([table, block]);
+      expect(renderMd(doc)).toContain(block === quote ? 'preserve this caveat' : 'preserve this item');
+      for (const step of [1, 5]) assertStreamingParity(doc, step);
+    }
+    const doc = [table, quote, list].join('\n');
+    expect(splitMarkdownBlocks(doc)).toEqual([table, quote, list]);
+    expect(renderMd(doc)).toContain('<blockquote class="md-blockquote">');
+    expect(renderMd(doc)).toContain('preserve this item');
+    const literal = [table, '| > literal | - literal |', '| a \\| b | `c|d` |'].join('\n');
+    expect(splitMarkdownBlocks(literal)).toEqual([literal]);
+  });
+
+  it('keeps a valid table delimiter that also looks like a list item', () => {
+    const list = '- Item | value | preserve this item';
+    for (const table of ['A | B\n- | -\nx | y', '| A |\n---\n| x |']) {
+      const doc = [table, list].join('\n');
+      expect(splitMarkdownBlocks(doc)).toEqual([table, list]);
+      expect(renderMd(doc)).toContain('<table');
+      expect(renderMd(doc)).toContain('preserve this item');
+      for (const step of [1, 5]) assertStreamingParity(doc, step);
+    }
+  });
+
+  it('preserves visible and searchable text when header and delimiter widths differ', () => {
+    for (const doc of [
+      '| A |\n| - | - |\n| B | preserve me |',
+      '| A | B |\n| - |\n| C | preserve me |',
+      '| a \\| b | `c|d` |\n| - |\n| C | preserve me |',
+    ]) {
+      const html = renderMd(doc);
+      expect(html).not.toContain('<table');
+      expect(html).toContain('preserve me');
+      const segments: string[] = [];
+      visitMarkdownHighlightSegments(doc, (segment) => segments.push(segment));
+      expect(segments.join('')).toContain('preserve me');
+      for (const step of [1, 5]) assertStreamingParity(doc, step);
+    }
+
+    for (const doc of [
+      '| A |\n| - |\n| B |',
+      '| A |  |\n| - | - |\n| B | preserve me |',
+      '| a \\| b | `c|d` |\n| - | - |\n| B | preserve me |',
+    ]) {
+      expect(renderMd(doc)).toContain('<table');
+      assertStreamingParity(doc, 5);
+    }
+  });
+
 });

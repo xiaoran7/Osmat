@@ -18,7 +18,7 @@ import {
   EXTENDED_LANG_LABELS,
   MarkdownSafeImage,
   highlightCodeTokens,
-  isGfmSeparatorRow,
+  isGfmTableHeader,
   parseColumnAlign,
   renderNestedListTree,
   splitTableCells,
@@ -561,7 +561,7 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
 
   const lines = block.split('\n');
 
-  if (lines.length >= 2 && lines[0]!.includes('|') && isGfmSeparatorRow(lines[1]!)) {
+  if (lines.length >= 2 && isGfmTableHeader(lines[0]!, lines[1]!)) {
     const headers = splitTableCells(lines[0]!);
     const aligns = splitTableCells(lines[1]!).map(parseColumnAlign);
     const rows = lines.slice(2).filter((l) => l.trim().includes('|')).map(splitTableCells);

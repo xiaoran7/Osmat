@@ -215,6 +215,7 @@ export function nestSubagentSidebarItems(
 
   // Resolve each item to its root parent (cycle-safe, max 8 hops)
   const resolvedParentByItemKey = new Map<string, { rootKey: string; depth: number; meta?: RemoteSubagentInfo }>();
+  const unresolvedParentCanonicalKeys = new Set<string>();
   for (const item of items) {
     const first = findDirectParent(item);
     if (!first) continue;
@@ -233,9 +234,12 @@ export function nestSubagentSidebarItems(
       curr = next.parent;
       depth = Math.min(8, depth + 1);
     }
-    if (!cycle && curr.key !== item.key) {
-      resolvedParentByItemKey.set(item.key, { rootKey: curr.key, depth, meta: first.meta });
+    // Cycles and chains beyond the cap keep concrete rows visible without synthesized copies.
+    if (cycle || curr.key === item.key || findDirectParent(curr)) {
+      for (const ck of canonicalSubagentLookupKeys(item.runnerId, item.providerSessionId, item.agent)) unresolvedParentCanonicalKeys.add(ck);
+      continue;
     }
+    resolvedParentByItemKey.set(item.key, { rootKey: curr.key, depth, meta: first.meta });
   }
 
   // Group nested child items under their root parent, deduplicating against parent.subagents[]
@@ -302,7 +306,7 @@ export function nestSubagentSidebarItems(
     const rootCanonicals = getRootCanonicals(rootKey);
     for (const sub of ownerItem.subagents) {
       const childKeys = canonicalSubagentLookupKeys(ownerItem.runnerId, sub.providerSessionId, ownerItem.agent, sub.id);
-      if (childKeys.some((ck) => seen.has(ck) || rootCanonicals.has(ck))) continue;
+      if (childKeys.some((ck) => seen.has(ck) || rootCanonicals.has(ck) || unresolvedParentCanonicalKeys.has(ck))) continue;
       for (const ck of childKeys) seen.add(ck);
       const status = deriveSubagentStatus(sub.executionState, ownerItem.runnerOnline, 0, isEn);
       const depth = Math.min(8, Math.max(baseDepth + 1, sub.depth ?? baseDepth + 1));

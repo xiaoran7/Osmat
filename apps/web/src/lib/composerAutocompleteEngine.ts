@@ -308,6 +308,7 @@ export function createWorkspaceFilesCacheController(
 ): WorkspaceFilesCacheController {
   let state: WorkspaceFilesState = { path: initialPath, files: [] };
   let activeWorkspacePath = initialPath;
+  let activeCacheKey: string | null = null;
   let workspaceEpoch = 0;
   let rootReqSeq = 0;
   let subDirReqSeq = 0;
@@ -325,6 +326,7 @@ export function createWorkspaceFilesCacheController(
   const resetTracking = (nextWorkspacePath: string) => {
     workspaceEpoch += 1;
     activeWorkspacePath = nextWorkspacePath;
+    activeCacheKey = null;
     loadedCacheKey = '';
     inFlightRootKey = '';
     fetchedSubDirs.clear();
@@ -346,8 +348,10 @@ export function createWorkspaceFilesCacheController(
         if (state.files.length > 0 || state.path !== '') setState({ path: '', files: [] });
         return;
       }
-      if (activeWorkspacePath !== workspacePath) {
+      if (activeWorkspacePath !== workspacePath || activeCacheKey !== cacheKey) {
         resetTracking(workspacePath);
+        activeCacheKey = cacheKey;
+        if (state.path !== workspacePath || state.files.length > 0) setState({ path: workspacePath, files: [] });
       }
       const epoch = workspaceEpoch;
       const tasks: Promise<void>[] = [];
