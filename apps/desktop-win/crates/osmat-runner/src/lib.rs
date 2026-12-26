@@ -7,6 +7,7 @@ pub mod config;
 pub mod control_cli;
 pub mod discovery;
 pub mod lifecycle;
+pub mod migration;
 pub mod process_probe;
 pub mod remote_control;
 pub mod watchdog;
@@ -16,10 +17,9 @@ pub use config::{
     discover_osmat_runner_binary_full, discover_osmat_runner_binary_in,
     ensure_runner_identity_initialized, has_valid_runner_identity, inspect_runner_meta,
     is_ephemeral_workspace_path, legacy_agenthub_home_dir, load_runner_prefs_from,
-    migrate_legacy_config_between, migrate_legacy_runtime_state_between, osmat_home_root,
-    osmat_runner_home_dir, read_freshest_local_web_token, redact_diagnostic_endpoint_url,
-    save_runner_prefs_to, OsmatRunnerPrefs,
-    RunnerPublicMeta, UnifiedRunnerLaunchSpec, DEFAULT_RUNNER_PORT,
+    osmat_home_root, osmat_runner_home_dir, read_freshest_local_web_token,
+    redact_diagnostic_endpoint_url, save_runner_prefs_to, OsmatRunnerPrefs, RunnerPublicMeta,
+    UnifiedRunnerLaunchSpec, DEFAULT_RUNNER_PORT,
 };
 pub use discovery::{
     discover_local_agent_providers, file_modified_epoch_ms, filter_clean_workspaces,
@@ -27,20 +27,24 @@ pub use discovery::{
     DiscoveredProviderSummary, LocalOsmatHubSessionsProbe, RunnerDiscoveryReport,
 };
 pub use lifecycle::{
-    apply_runner_auto_start_pref, collect_requested_workspaces, read_runner_boot_log_tail,
-    run_atomic_runner_restart, wait_for_managed_runner_ready, LegacyMigrationOutcome,
-    OsmatRunnerStatus, RunnerActionOutcome, RunnerStartWaitOutcome, RUNNER_PREFS_SAVE_FAILED_MSG,
+    apply_runner_auto_start_pref, collect_requested_workspaces, parse_cli_args,
+    read_runner_boot_log_tail, run_atomic_runner_restart, wait_for_managed_runner_ready,
+    CliCommand, LegacyMigrationOutcome, OsmatRunnerStatus, RunnerActionOutcome,
+    RunnerStartWaitOutcome, RUNNER_PREFS_SAVE_FAILED_MSG,
+};
+pub use migration::{
+    migrate_legacy_config_between, migrate_legacy_runtime_state_between, LegacyMigrationReport,
 };
 pub use osmat_win_driver::{
     build_doctor_report, collect_system_snapshot, DesktopHostDoctorReport, DeviceSystemSnapshot,
 };
 pub use process_probe::{
-    backup_and_disable_legacy_startup_files, classify_runner_executable,
-    default_windows_startup_dir, disable_legacy_startup_after_start, format_port_conflict_message,
-    list_running_runner_processes, probe_local_runner_live, probe_runner_http_api_status,
-    probe_runner_http_api_status_with_tokens, scan_legacy_autostart_entries_in,
-    terminate_verified_legacy_runner, DetectedRunnerProcess, LocalRunnerLiveProbe,
-    RunnerHttpStatusProbe,
+    backup_and_disable_legacy_startup_files, build_local_runner_live_probe,
+    classify_runner_executable, default_windows_startup_dir, disable_legacy_startup_after_start,
+    format_port_conflict_message, list_running_runner_processes, probe_local_runner_live,
+    probe_runner_http_api_status, probe_runner_http_api_status_with_tokens,
+    scan_legacy_autostart_entries_in, terminate_verified_legacy_runner, DetectedRunnerProcess,
+    LocalRunnerLiveProbe, RunnerHttpStatusProbe,
 };
 pub use remote_control::{collect_remote_control_status, OsmatRunnerRemoteControlStatus};
 pub use watchdog::{
@@ -49,9 +53,10 @@ pub use watchdog::{
     should_reap_unresponsive_managed_pid, sleep_interruptible,
     try_arm_watchdog_after_failed_boot, try_arm_watchdog_and_clear_stop,
     try_arm_watchdog_if_not_stopped, try_clear_stop_on_auto_start, try_disarm_watchdog_for_stop,
-    AutoEnsureAction, RunnerWatchdogState, WatchdogRestartDecision, COOLDOWN_LAST_ERROR_MSG,
-    COOLDOWN_RETRY_SECS, FAST_BACKOFFS_MS, HEALTHY_RESET_SECS, MANAGED_PROBE_FAILURE_THRESHOLD,
-    MANAGED_STARTING_GRACE_SECS, MANAGED_UNRESPONSIVE_LAST_ERROR_MSG,
+    validate_legacy_takeover_preconditions, AutoEnsureAction, RunnerWatchdogState,
+    WatchdogRestartDecision, COOLDOWN_LAST_ERROR_MSG, COOLDOWN_RETRY_SECS, FAST_BACKOFFS_MS,
+    HEALTHY_RESET_SECS, MANAGED_PROBE_FAILURE_THRESHOLD, MANAGED_STARTING_GRACE_SECS,
+    MANAGED_UNRESPONSIVE_LAST_ERROR_MSG,
 };
 
 use serde::Serialize;
@@ -70,6 +75,14 @@ pub struct OsmatRunnerDoctorReport {
     pub host_doctor: DesktopHostDoctorReport,
 }
 
+pub fn compute_osmat_runner_doctor_ok(
+    system_ok: bool,
+    host_doctor_ok: bool,
+    live: &LocalRunnerLiveProbe,
+) -> bool {
+    system_ok && host_doctor_ok && !live.port_occupied_by_other && !live.duplicate_runners_detected
+}
+
 /// Collects a full in-process runner doctor report by linking `osmat-win-driver` natively
 /// (zero child-process spawning, zero mock telemetry).
 pub fn build_osmat_runner_doctor() -> OsmatRunnerDoctorReport {
@@ -85,7 +98,7 @@ pub fn build_osmat_runner_doctor() -> OsmatRunnerDoctorReport {
     let system = collect_system_snapshot();
     let host_doctor = build_doctor_report(None);
     OsmatRunnerDoctorReport {
-        ok: system.ok && host_doctor.ok,
+        ok: compute_osmat_runner_doctor_ok(system.ok, host_doctor.ok, &live),
         version: env!("CARGO_PKG_VERSION").to_string(),
         port,
         meta,

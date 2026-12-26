@@ -288,31 +288,31 @@ fn reset_epoch_bump_clears_managed_probe_failures() {
 #[test]
 fn classifies_hung_managed_child_as_stopped_while_preserving_external_running() {
     assert_eq!(
-        classify_runner_lifecycle_state(Some(100), true, Some(100), true),
+        classify_runner_lifecycle_state(Some(100), true, false, Some(100), false, true),
         "managed_running"
     );
     assert_eq!(
-        classify_runner_lifecycle_state(Some(100), false, Some(100), true),
+        classify_runner_lifecycle_state(Some(100), false, false, Some(100), false, true),
         "stopped"
     );
     assert_eq!(
-        classify_runner_lifecycle_state(Some(100), false, None, false),
+        classify_runner_lifecycle_state(Some(100), false, false, None, false, false),
         "stopped"
     );
     assert_eq!(
-        classify_runner_lifecycle_state(None, false, Some(47524), true),
+        classify_runner_lifecycle_state(None, false, false, Some(47524), false, true),
         "external_running"
     );
     assert_eq!(
-        classify_runner_lifecycle_state(None, true, None, true),
+        classify_runner_lifecycle_state(None, true, false, None, false, true),
         "external_running"
     );
     assert_eq!(
-        classify_runner_lifecycle_state(None, false, None, true),
+        classify_runner_lifecycle_state(None, false, false, None, false, true),
         "stopped"
     );
     assert_eq!(
-        classify_runner_lifecycle_state(None, false, None, false),
+        classify_runner_lifecycle_state(None, false, false, None, false, false),
         "binary_missing"
     );
 

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 加固 Windows 桌面端 `osmat-runner` 接管守卫、401 探活分类、迁移报错与 CLI 退出码（`process_probe.rs`、`watchdog.rs`、`migration.rs`、`lifecycle.rs`、`lib.rs`、`main.rs`、`runner_runtime.rs`、`tauriRunnerBridge.ts`）：为 `RunnerHttpStatusProbe`/`LocalRunnerLiveProbe` 增加 `unauthorized`/`http_unauthorized` 并将外部 401/403 Runner 归类为 `external_running` 且保持看门狗空闲避免无限拉起；移除 `port_occupied_by_other` 在存在其他 Runner PID 时的遮蔽；接管前经 `validate_legacy_takeover_preconditions` 拦截 `RUNNER_PORT_CONFLICT`/`NON_LEGACY_PORT_OCCUPANT`，校验 `WaitForSingleObject` 返回值并等待端口与旧版 PID 均退出（超时返回 `LEGACY_STOP_FAILED`），且仅在 `managed_by_osmat` 为真时禁用旧版自启动；`doctor.ok` 纳入端口冲突与重复 Runner 检查；抽离 `migration.rs` 返回含 `errors` 的 `LegacyMigrationReport` 并在桌面桥接与 CLI 诚实返回 `ok: false` 与非零退出码，CLI 改用 `env::args_os()` 避免非 UTF-8 路径参数崩溃。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
