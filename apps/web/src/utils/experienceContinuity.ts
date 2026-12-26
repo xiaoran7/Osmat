@@ -83,7 +83,7 @@ export function flushPendingScrollPersistence(): void {
     scrollPersistTimer = null;
   }
   if (!scrollDirty) {
-    if (!scrollMapHydrated && safeGetStorage('local', SCROLL_STORAGE_KEY) !== null) {
+    if (!scrollMapHydrated && (safeGetStorage('local', SCROLL_STORAGE_KEY) ?? safeGetStorage('session', SCROLL_STORAGE_KEY)) !== null) {
       return;
     }
     safeSetStorage('session', SCROLL_STORAGE_KEY, JSON.stringify(Object.fromEntries(memoryScrollMap)));
@@ -207,7 +207,7 @@ let persistedDraftMirrorHydrated = false;
 let draftMirrorRevision = 0;
 let draftGlobalRevision = 0;
 let draftInvalidationEpoch = 0;
-let lastActiveDraftScopeKey: string | null = null;
+let lastActiveDraft: { key: string; text: string; revision: number } | null = null;
 const draftScopeRevisions = new Map<string, number>();
 let boundDraftStorageWindow: Window | null = null;
 
@@ -244,7 +244,7 @@ function clearDraftMirrorCache(): void {
 }
 
 export function resetComposerDraftScope(): void {
-  lastActiveDraftScopeKey = null;
+  lastActiveDraft = null;
 }
 
 export function syncComposerDraftScope(
@@ -252,18 +252,24 @@ export function syncComposerDraftScope(
   currentText: string,
   setComposerText: (next: string) => void,
 ): void {
-  if (lastActiveDraftScopeKey === nextScopeKey) return;
-  const previous = lastActiveDraftScopeKey;
-  lastActiveDraftScopeKey = nextScopeKey;
-  if (previous === null && currentText) return;
-  if (previous !== null) writeSessionDraft(previous, currentText);
-  const restored = readSessionDraft(nextScopeKey);
+  const previous = lastActiveDraft;
+  if (previous?.key === nextScopeKey) {
+    if (previous.text !== currentText) {
+      lastActiveDraft = { key: nextScopeKey, text: currentText, revision: getDraftScopeRevision(nextScopeKey) };
+    }
+    return;
+  }
+  if (previous && (previous.text !== currentText || previous.revision === getDraftScopeRevision(previous.key))) {
+    writeSessionDraft(previous.key, currentText);
+  }
+  const restored = previous === null && currentText ? currentText : readSessionDraft(nextScopeKey);
+  lastActiveDraft = { key: nextScopeKey, text: restored, revision: getDraftScopeRevision(nextScopeKey) };
   if (restored !== currentText) setComposerText(restored);
 }
 
 export function invalidateSessionDraftMirror(): void {
   clearDraftMirrorCache();
-  lastActiveDraftScopeKey = null;
+  lastActiveDraft = null;
   draftInvalidationEpoch += 1;
 }
 
@@ -309,7 +315,7 @@ export function resetSessionDraftCacheForTest(): void {
   draftMirrorRevision = 0;
   draftGlobalRevision = 0;
   draftInvalidationEpoch = 0;
-  lastActiveDraftScopeKey = null;
+  lastActiveDraft = null;
   draftScopeRevisions.clear();
 }
 

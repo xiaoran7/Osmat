@@ -2,9 +2,7 @@
  * Osmat v2.1.1 Dual-Backend Product & Embedded AgentHub API Client (Zero Hardcoded Catalogs or Mock Paths).
  * Author: Tanner
  */
-import {
-  classifyMagpieModel, isGeminiEndpointBase, normalizeRawMagpieModel, resolveModelListUrl, type RawMagpieModel,
-} from '@osmat/plugins';
+import { classifyMagpieModel, isGeminiEndpointBase, normalizeRawMagpieModel, resolveModelListUrl, type RawMagpieModel } from '@osmat/plugins';
 import type {
   CompiledSystemPrompt, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
   FileCheckpointRecord, HarnessMode, MemoryMutationResult, MemoryTargetFile,
@@ -12,6 +10,7 @@ import type {
   PersistentChatSession, ProductHostCapabilities, SessionTreeEntry, SkillDocument,
   TerminalExecResult, TodoChecklistItem, WorkspaceDirectoryEntry,
 } from '@osmat/protocol';
+import { resolveBranchTodos } from '@osmat/protocol';
 import type {
   ConnectionRuntimeMode, OsmatHomeMetadata, ProductSettingsPatch, ProductSettingsState, ShizukuControlAction, TermuxControlAction,
 } from '../types/product';
@@ -28,8 +27,7 @@ import {
 import {
   DEFAULT_PRODUCT_SETTINGS, EMPTY_DECLARATIVE_MEMORY, clearStandaloneMemoryStorage, compileStandalonePrompt,
   formatSessionMarkdown, getStandaloneMemoryStore, getStandaloneSkillsRegistry, mutateStandaloneMemory,
-  normalizeProductSettings, sanitizeSettingsForStorage,
-  saveStandaloneSessionTurn, sliceEntriesForBranch,
+  normalizeProductSettings, sanitizeSettingsForStorage, saveStandaloneSessionTurn, sliceEntriesForBranch,
 } from './productSseClient';
 import { fetchWithLoopbackTokenRetry } from './productSseReplayRecovery';
 import {
@@ -642,6 +640,7 @@ export async function branchProductSession(sessionId: string, entryId: string, f
   const sliced = src ? sliceEntriesForBranch(src.entries, entryId) : null;
   if (!src || !sliced) return null;
   const resolvedEntryId = entryId?.trim() || sliced.at(-1)?.id;
+  const branchTodos = resolveBranchTodos(src.entries, resolvedEntryId ?? null, src.todos);
   const created = await createProductSession({
     title: `${src.title} (分支)`,
     modelId: src.modelId,
@@ -653,10 +652,10 @@ export async function branchProductSession(sessionId: string, entryId: string, f
     ...(src.allowedTools && src.allowedTools.length > 0 ? { allowedTools: [...src.allowedTools] } : {}),
   });
   if (!created || !canPersist()) return null;
-  return persistLocalSessionTurn(created.sessionId, sliced, src.todos) ?? {
+  return persistLocalSessionTurn(created.sessionId, sliced, branchTodos) ?? {
     ...created,
     entries: sliced,
-    todos: src.todos,
+    todos: branchTodos,
     ...(resolvedEntryId ? { activeLeafId: resolvedEntryId } : {}),
   };
 }

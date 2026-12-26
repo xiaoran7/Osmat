@@ -26,6 +26,7 @@ export type McpInvokeResult = { ok: boolean; result?: unknown; error?: string };
 
 const MCP_PROTOCOL_VERSION = '2025-03-26';
 const DEFAULT_INIT_TIMEOUT_MS = 25_000;
+const DEFAULT_ABORT_GRACE_MS = 1_500;
 const DEFAULT_POOL_IDLE_TTL_MS = 120_000;
 const DEFAULT_MAX_STDIO_POOL_ENTRIES = 16;
 const DEFAULT_MAX_HTTP_SESSION_ENTRIES = 64;
@@ -196,6 +197,8 @@ export class PooledStdioConnection {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private abortGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  private hasUnverifiedAbort = false;
   private inFlight = 0;
   private closed = false;
   private initialized = false;
@@ -216,6 +219,10 @@ export class PooledStdioConnection {
     });
 
     attachStdioJsonRpcReader(this.child.stdout, (msg) => {
+      if (isPlainRecord(msg.error) || Object.prototype.hasOwnProperty.call(msg, 'result')) {
+        this.hasUnverifiedAbort = false;
+        this.clearAbortGraceTimer();
+      }
       const handler = this.pending.get(msg.id);
       if (handler) {
         this.pending.delete(msg.id);
@@ -279,6 +286,28 @@ export class PooledStdioConnection {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
+  }
+
+  private clearAbortGraceTimer(): void {
+    if (this.abortGraceTimer !== null) {
+      clearTimeout(this.abortGraceTimer);
+      this.abortGraceTimer = null;
+    }
+  }
+
+  private armAbortGraceTimer(timeoutMs: number): void {
+    this.clearAbortGraceTimer();
+    if (this.closed) return;
+    const graceMs = Math.max(1, Math.min(timeoutMs, DEFAULT_ABORT_GRACE_MS));
+    this.abortGraceTimer = setTimeout(() => {
+      this.abortGraceTimer = null;
+      if (!this.closed && this.hasUnverifiedAbort && this.inFlight === 0) {
+        this.failAndEvict(
+          `MCP stdio server "${this.serverName}" did not respond within ${graceMs}ms after request cancellation.`,
+        );
+      }
+    }, graceMs);
+    this.abortGraceTimer.unref?.();
   }
 
   private armIdleTimer(): void {
@@ -370,14 +399,29 @@ export class PooledStdioConnection {
         if (callTimer !== null) { clearTimeout(callTimer); callTimer = null; }
         signal?.removeEventListener('abort', onAbort);
         this.inFlight = Math.max(0, this.inFlight - 1);
+        if (!this.closed && this.inFlight === 0 && this.hasUnverifiedAbort && this.abortGraceTimer === null) {
+          this.armAbortGraceTimer(timeoutMs);
+        }
         if (!this.closed && this.inFlight === 0 && this.initialized) this.armIdleTimer();
         resolveDone(res);
       };
 
       const onAbort = () => {
         if (activeRpcId !== null) {
-          this.pending.delete(activeRpcId);
+          const cancelledId = activeRpcId;
           activeRpcId = null;
+          this.pending.delete(cancelledId);
+          const sent = this.sendFrame({
+            jsonrpc: '2.0',
+            method: 'notifications/cancelled',
+            params: { requestId: cancelledId, reason: 'MCP stdio request aborted.' },
+          });
+          if (!sent) {
+            this.failAndEvict(`Failed to send cancellation to MCP stdio server "${this.serverName}".`);
+          } else {
+            this.hasUnverifiedAbort = true;
+            this.armAbortGraceTimer(timeoutMs);
+          }
         }
         finish({ ok: false, error: 'MCP stdio request aborted.' });
       };
@@ -410,7 +454,9 @@ export class PooledStdioConnection {
   failAndEvict(reason: string): Promise<void> {
     if (this.closed) return this.disposePromise ?? Promise.resolve();
     this.closed = true;
+    this.hasUnverifiedAbort = false;
     this.clearIdleTimer();
+    this.clearAbortGraceTimer();
     this.onEvict(this);
     const err = new Error(reason);
     const waiters = [...this.pending.values()];
