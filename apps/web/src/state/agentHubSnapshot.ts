@@ -28,19 +28,6 @@ export function resolveVerifiedLocalDeviceProof(
   };
 }
 
-export function selectRunnersNeedingHello(
-  runners: readonly RemoteSessionsSnapshot['runners'][number][],
-  opts: { pending: boolean; forceHello: boolean; isStale: (runnerId: string) => boolean },
-): string[] {
-  return runners
-    .filter((r) => {
-      if (!r.online || (opts.pending && !r.localDirect)) return false;
-      if (opts.forceHello || !r.hasFullDiscovery || !r.models) return true;
-      return opts.isStale(r.id);
-    })
-    .map((r) => r.id);
-}
-
 export async function readSessionSnapshots(
   signal: AbortSignal,
   localFirst: boolean,

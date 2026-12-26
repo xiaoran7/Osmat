@@ -8,7 +8,7 @@
 import { useMemo, useRef } from 'react';
 import type { PersistentChatSession } from '@osmat/protocol';
 import type { RemoteRunnerInfo, RemoteSessionInfo } from '../lib/agenthubRemoteClient';
-import type { ActiveRemoteTarget, AgentHubGlobalStore, GlobalRemoteApproval } from './useAgentHubStore';
+import type { ActiveRemoteTarget, AgentHubGlobalStore, GlobalRemoteApproval, GlobalRemoteQuestion } from './useAgentHubStore';
 import type { ConnectionRuntimeMode, OsmatProductStore, PendingRuntimeApproval, SessionFilterKind } from '../types/product';
 
 const EMPTY_SESSIONS: readonly PersistentChatSession[] = [];
@@ -16,6 +16,7 @@ const EMPTY_REMOTE_RUNNERS: readonly RemoteRunnerInfo[] = [];
 const EMPTY_REMOTE_SESSIONS: readonly RemoteSessionInfo[] = [];
 const EMPTY_APPROVALS: PendingRuntimeApproval[] = [];
 const EMPTY_REMOTE_APPROVALS: readonly GlobalRemoteApproval[] = [];
+const EMPTY_REMOTE_QUESTIONS: readonly GlobalRemoteQuestion[] = [];
 const NOOP = () => {};
 const ASYNC_NOOP = async () => {};
 const ASYNC_NULL = async () => null;
@@ -61,6 +62,7 @@ export interface SidebarAgentHubSlice {
   activeSessionAgent?: string;
   hasActiveRetry: boolean;
   allPendingApprovals: readonly GlobalRemoteApproval[];
+  allPendingQuestions: readonly GlobalRemoteQuestion[];
   pendingCountForSession: (runnerId: string, hubSessionId: string) => number;
   warmRemoteSession: (runnerId: string, hubSessionId: string) => void;
   selectRemoteSession: (runnerId: string, hubSessionId: string) => void;
@@ -110,6 +112,7 @@ export function extractSidebarAgentHubSlice(agentHub: AgentHubGlobalStore): Side
     activeSessionAgent: agentHub.activeSession?.agent,
     hasActiveRetry: agentHub.activeRetry?.sinceMs !== undefined,
     allPendingApprovals: agentHub.allPendingApprovals ?? EMPTY_REMOTE_APPROVALS,
+    allPendingQuestions: agentHub.allPendingQuestions ?? EMPTY_REMOTE_QUESTIONS,
     pendingCountForSession: agentHub.pendingCountForSession ?? ZERO_PENDING,
     warmRemoteSession: agentHub.warmRemoteSession ?? NOOP,
     selectRemoteSession: agentHub.selectRemoteSession ?? NOOP,
@@ -227,6 +230,7 @@ export function useSidebarStoreSlice(
   const activeSessionAgent = agentHub.activeSession?.agent;
   const hasActiveRetry = agentHub.activeRetry?.sinceMs !== undefined;
   const allPendingApprovals = agentHub.allPendingApprovals ?? EMPTY_REMOTE_APPROVALS;
+  const allPendingQuestions = agentHub.allPendingQuestions ?? EMPTY_REMOTE_QUESTIONS;
   const pendingCountForSession = agentHub.pendingCountForSession ?? ZERO_PENDING;
 
   const agentHubSlice = useMemo<SidebarAgentHubSlice>(
@@ -242,6 +246,7 @@ export function useSidebarStoreSlice(
       activeSessionAgent,
       hasActiveRetry,
       allPendingApprovals,
+      allPendingQuestions,
       pendingCountForSession,
       ...hubActions,
     }),
@@ -257,6 +262,7 @@ export function useSidebarStoreSlice(
       activeSessionAgent,
       hasActiveRetry,
       allPendingApprovals,
+      allPendingQuestions,
       pendingCountForSession,
       hubActions,
     ],

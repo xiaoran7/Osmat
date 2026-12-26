@@ -507,4 +507,224 @@ describe('useAgentHubStore verifiedLocalRunnerId producer & sidebar integration'
     expect(localMounted.get().verifiedLocalRunnerId).toBeNull();
     localMounted.unmount();
   });
+
+  it('preserves deterministic pending approval/question order in attention strip under large windowed lists and clears them on endpoint switch', async () => {
+    vi.useFakeTimers();
+    try {
+      setupBrowserGlobals('http://127.0.0.1:3430/');
+
+    const sessions: RemoteSessionInfo[] = Array.from({ length: 60 }, (_, idx) => {
+      const id = `hub-s-${String(idx).padStart(2, '0')}`;
+      return {
+        runnerId: 'local-1',
+        hubSessionId: id,
+        agent: 'codex',
+        title: `Remote Session ${idx}`,
+        cwd: `/work/proj-${idx}`,
+        online: true,
+        controlConnected: true,
+        hostGeneration: 'gen-1',
+        currentTurnId: idx === 40 ? 'turn-2' : 'turn-1',
+        executionState: idx === 5 || idx === 12 || idx === 40 ? 'running' : 'idle',
+        updatedAtMs: 1_700_000_000_000 + (60 - idx) * 1_000,
+      } as unknown as RemoteSessionInfo;
+    });
+
+    const localRunner: RemoteRunnerInfo = makeRunner({
+      id: 'local-1',
+      deviceName: 'Workstation',
+      online: true,
+      localDirect: true,
+      hostGeneration: 'gen-1',
+      hasFullDiscovery: true,
+      pendingApprovals: [
+        {
+          approvalId: 'appr-late',
+          hubSessionId: 'hub-s-40',
+          hostGeneration: 'gen-1',
+          turnId: 'turn-2',
+          toolName: 'bash_late',
+          createdAtMs: 1_700_000_050_000,
+          sessionTitle: 'Late Approval Session',
+        },
+        {
+          approvalId: 'appr-early',
+          hubSessionId: 'hub-s-12',
+          hostGeneration: 'gen-1',
+          turnId: 'turn-1',
+          toolName: 'bash_early',
+          createdAtMs: 1_700_000_010_000,
+          sessionTitle: 'Early Approval Session',
+        },
+      ],
+      pendingQuestions: [
+        {
+          questionId: 'q-late',
+          hubSessionId: 'hub-s-40',
+          hostGeneration: 'gen-1',
+          turnId: 'turn-2',
+          header: 'Late Question',
+          prompt: 'Which target?',
+          createdAtMs: 1_700_000_040_000,
+          sessionTitle: 'Late Question Session',
+        },
+        {
+          questionId: 'q-early',
+          hubSessionId: 'hub-s-05',
+          hostGeneration: 'gen-1',
+          turnId: 'turn-1',
+          header: 'Early Question',
+          prompt: 'Confirm branch?',
+          createdAtMs: 1_700_000_005_000,
+          sessionTitle: 'Early Question Session',
+        },
+      ],
+    });
+
+    snapshotQueue.handler = async () => ({
+      configured: true,
+      cursor: 10,
+      runners: [localRunner],
+      sessions,
+    });
+
+    const nativeStore = {
+      sessions: [],
+      sessionsUnavailable: false,
+      activeSessionId: '',
+      sessionFilter: 'all',
+      sessionSearchQuery: '',
+      connectionMode: 'browser-local',
+      pendingApproval: null,
+      pendingApprovals: [],
+      setSessionSearchQuery: vi.fn(),
+      setSessionFilter: vi.fn(),
+      selectSession: vi.fn(),
+      setDrawerOpen: vi.fn(),
+      pushToast: vi.fn(),
+      archiveSession: vi.fn(async () => true),
+      renameSession: vi.fn(async () => {}),
+      togglePinSession: vi.fn(async () => {}),
+      exportSessionMarkdown: vi.fn(async () => {}),
+      deleteSession: vi.fn(async () => {}),
+      refreshBootstrap: vi.fn(async () => {}),
+    } as unknown as OsmatProductStore;
+    let authFingerprint = 'fp-endpoint-1';
+    const mounted = reactHarness.mount(() => {
+      const hub = useAgentHubStore({
+        native: { sessions: nativeStore.sessions, selectSession: nativeStore.selectSession },
+        agentHubBaseUrl: 'http://127.0.0.1:3430',
+        agentHubAuthFingerprint: authFingerprint,
+        onToast: vi.fn(),
+      });
+      const slices = useSidebarStoreSlice(nativeStore, hub);
+      return { hub, slices };
+    });
+
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(500);
+    await flushMicrotasks();
+
+    // 1. Store and narrow slice expose deterministically sorted approvals & questions (oldest first)
+    const { hub, slices: beforeSlices } = mounted.get();
+    expect(hub.verifiedLocalRunnerId).toBe('local-1');
+    expect(beforeSlices.agentHubSlice.allPendingApprovals.map((a) => a.approvalId)).toEqual(['appr-early', 'appr-late']);
+    expect(beforeSlices.agentHubSlice.allPendingQuestions.map((q) => q.questionId)).toEqual(['q-early', 'q-late']);
+
+    // 2. Switching endpoint clears verifiedLocalRunnerId AND stale approvals/questions
+    snapshotQueue.handler = () => new Promise(() => {});
+    authFingerprint = 'fp-endpoint-2';
+    const switched = mounted.rerender();
+    await flushMicrotasks();
+    const afterSlices = mounted.get().slices;
+    expect(switched.hub.verifiedLocalRunnerId).toBeNull();
+    expect(afterSlices.agentHubSlice.verifiedLocalRunnerId).toBeNull();
+    expect(afterSlices.agentHubSlice.allPendingApprovals).toEqual([]);
+    expect(afterSlices.agentHubSlice.allPendingQuestions).toEqual([]);
+    mounted.unmount();
+
+    // 3. Render SidebarAgentHubPanel via narrow slices only (no monolithic agentHub/store prop)
+    const onOpenRemoteSession = vi.fn();
+    const html = renderToStaticMarkup(
+      createElement(I18nProvider, {
+        locale: 'en',
+        setLocale: () => {},
+        children: createElement(SidebarAgentHubPanel, {
+          productSlice: beforeSlices.productSlice,
+          agentHubSlice: beforeSlices.agentHubSlice,
+          onOpenRemoteSession,
+        }),
+      }),
+    );
+
+    // Pinned attention strip surfaces combined count (4 pending: 2 approval, 2 question)
+    // and deterministic top item (earliest approval: bash_early)
+    expect(html).toContain('ah-sb-attention-strip');
+    expect(html).toContain('待处理审批与提问');
+    expect(html).toContain('bash_early');
+
+    // Verify jump action invokes onOpenRemoteSession with the earliest approval's session
+    // and pending sessions appear ahead of idle sessions in deterministic order
+    const PanelInner = (SidebarAgentHubPanel as unknown as { type: (p: Record<string, unknown>) => ReactNode }).type;
+    let capturedTree: ReactNode = null;
+    function CaptureAttention() {
+      capturedTree = PanelInner({
+        productSlice: beforeSlices.productSlice,
+        agentHubSlice: beforeSlices.agentHubSlice,
+        onOpenRemoteSession,
+      });
+      return null;
+    }
+    const captureMount = reactHarness.mount(() => {
+      renderToStaticMarkup(createElement(I18nProvider, { locale: 'en', setLocale: () => {}, children: createElement(CaptureAttention) }));
+      return capturedTree;
+    });
+    const findAttentionStrip = (node: ReactNode): Record<string, unknown> | null => {
+      if (!node || typeof node !== 'object') return null;
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const hit = findAttentionStrip(item);
+          if (hit) return hit;
+        }
+        return null;
+      }
+      const el = node as ReactElement<Record<string, unknown>>;
+      if (el.props && 'approvals' in el.props && 'questions' in el.props && typeof el.props.onJump === 'function') {
+        return el.props;
+      }
+      return findAttentionStrip(el.props?.children as ReactNode);
+    };
+    const stripProps = findAttentionStrip(captureMount.get());
+    expect(stripProps).not.toBeNull();
+    (stripProps!.onJump as (r: string, s: string) => void)('local-1', 'hub-s-12');
+    expect(onOpenRemoteSession).toHaveBeenCalledWith('local-1', 'hub-s-12');
+
+    // Pending sessions appear ahead of idle sessions in deterministic order
+    // (approval sessions first, then question-only sessions, ahead of newer idle sessions)
+    const rows = collectSidebarRows(captureMount.get());
+    const topThreeKeys = rows.slice(0, 3).map((r) => conversationSelectionKey(r));
+    expect(topThreeKeys).toEqual([
+      'bound:local-1:hub-s-12',
+      'bound:local-1:hub-s-40',
+      'bound:local-1:hub-s-05',
+    ]);
+    captureMount.unmount();
+
+    // 4. After endpoint switch, stale attention strip is completely cleared
+    const switchedHtml = renderToStaticMarkup(
+      createElement(I18nProvider, {
+        locale: 'en',
+        setLocale: () => {},
+        children: createElement(SidebarAgentHubPanel, {
+          productSlice: afterSlices.productSlice,
+          agentHubSlice: afterSlices.agentHubSlice,
+          onOpenRemoteSession,
+        }),
+      }),
+    );
+    expect(switchedHtml).not.toContain('ah-sb-attention-strip');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
