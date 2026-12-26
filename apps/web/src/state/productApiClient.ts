@@ -31,6 +31,7 @@ import {
   normalizeProductSettings, sanitizeSettingsForStorage,
   saveStandaloneSessionTurn, sliceEntriesForBranch,
 } from './productSseClient';
+import { fetchWithLoopbackTokenRetry } from './productSseReplayRecovery';
 import {
   getActiveConnectionInfo, primeActiveConnectionFromBootstrap,
   resetActiveConnectionInfo, setActiveConnectionInfo,
@@ -120,9 +121,8 @@ export async function fetchProductJson(url: string, init: RequestInit = {}, time
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const authedInit = withAndroidLoopbackAuth(url, init);
-    const signal = authedInit.signal ? AbortSignal.any([authedInit.signal, ctrl.signal]) : ctrl.signal;
-    const res = await fetch(url, { ...authedInit, signal });
+    const signal = init.signal ? AbortSignal.any([init.signal, ctrl.signal]) : ctrl.signal;
+    const res = await fetchWithLoopbackTokenRetry(url, { ...init, signal });
     if (!(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
       return { ok: false, status: res.status, data: null as Record<string, unknown> | null };
     }
