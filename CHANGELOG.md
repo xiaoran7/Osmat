@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复陈旧运行回调（`onTodoUpdate`、`onAllowToolInSession`）缺少代次与活跃归属围栏导致覆盖会话状态，以及 SSE 回放缓冲区（`appendBufferedEvent`）在非增量事件占满 1024 条后先入队再淘汰引发新增量自淘汰与误报 HTTP 410 `replay_gap` 的问题（`apps/server/src/product-store.ts`、`apps/server/src/routes-product-runtime.ts`、`apps/server/src/product-run-registry.ts`），新增回归测试 `apps/server/test/runtime-fencing-and-replay.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
