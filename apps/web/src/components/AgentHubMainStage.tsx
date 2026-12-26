@@ -24,6 +24,7 @@ import { buildSessionDraftScopeKey } from '../state/useSharedDraft';
 import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import { groupVisibleIntoTurns } from '../utils/chatViewportStage';
 import { readHistoryStart } from '../utils/experienceContinuity';
+import { useRemoteInterventionFocusHandoff } from '../utils/interventionFocus';
 import { approvalAttemptKey, questionAttemptKey, type MergedRemoteTranscriptItem } from '../state/agentHubFsm';
 import { setQuestionDraft, useQuestionDrafts } from '../state/questionDraftStore';
 import { localPageUrl } from '../utils/externalLinks';
@@ -200,6 +201,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const latestSessionTurn = allTurns.at(-1);
   const latestSessionTurnInView = Boolean(latestSessionTurn && turns.at(-1) === latestSessionTurn);
   const waiting = isLiveWaitingExecutionState(session.executionState) || activePendingApprovals.length > 0 || activePendingQuestions.length > 0;
+  const { composerDockRef, interventionsRef } = useRemoteInterventionFocusHandoff(session.runnerId, activePendingApprovals, activePendingQuestions);
   const activeTurnKey = session.currentTurnId || '';
   const remoteTurnStartedAtMs = useMemo(
     () => resolveAnchoredRemoteTurnStart(sessionScopeKey, activeTurnKey, isRemoteRunning, session.lastActivityAtMs, undefined, { isWaiting: waiting }),
@@ -728,8 +730,8 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
         )}
       </div>
 
-      <div className="remote-composer-dock ah-composer-dock">
-        <div className="ah-interventions">
+      <div ref={composerDockRef} className="remote-composer-dock ah-composer-dock">
+        <div ref={interventionsRef} className="ah-interventions">
           {activePendingApprovals.map(approval => (
             <AgentHubApprovalCard key={approvalAttemptKey(session.runnerId, approval)}
               approval={approval} session={session} agentHub={agentHub} isEn={isEn} busy={interventionsBlocked} />

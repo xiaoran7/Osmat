@@ -426,7 +426,7 @@ export function settleApprovalDispatch(
 ): ApprovalSettlement {
   const outcome = classifyApprovalDispatchResult(res);
   if (outcome === 'pending') {
-    return { outcome, succeeded: true, tactile: 'tick', removeApproval: false };
+    return { outcome, succeeded: false, tactile: 'tick', removeApproval: false };
   }
   if (outcome === 'already_resolved') {
     clearApprovalCmdIds(cmdIds, key);
