@@ -1,4 +1,5 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef, type RefObject } from 'react';
+import { approvalAttemptKey, questionAttemptKey } from '../state/agentHubFsm';
 
 export const INTERVENTION_ATTR = 'data-osmat-intervention';
 export const INTERVENTION_KEY_ATTR = 'data-intervention-key';
@@ -133,4 +134,29 @@ export function useInterventionFocusHandoff(options: {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [signature]);
+}
+
+export function useRemoteInterventionFocusHandoff(
+  runnerId: string,
+  approvals: ReadonlyArray<Parameters<typeof approvalAttemptKey>[1]>,
+  questions: ReadonlyArray<Parameters<typeof questionAttemptKey>[1]>,
+): {
+  composerDockRef: RefObject<HTMLDivElement | null>;
+  interventionsRef: RefObject<HTMLDivElement | null>;
+} {
+  const composerDockRef = useRef<HTMLDivElement | null>(null);
+  const interventionsRef = useRef<HTMLDivElement | null>(null);
+  const activeKeys = useMemo(
+    () => [
+      ...approvals.map((approval) => approvalAttemptKey(runnerId, approval)),
+      ...questions.map((question) => questionAttemptKey(runnerId, question)),
+    ],
+    [approvals, questions, runnerId],
+  );
+  useInterventionFocusHandoff({
+    activeKeys,
+    getContainer: () => interventionsRef.current,
+    getFallbackTarget: () => composerDockRef.current?.querySelector<HTMLTextAreaElement>('textarea') ?? null,
+  });
+  return { composerDockRef, interventionsRef };
 }
