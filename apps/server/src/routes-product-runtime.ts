@@ -655,7 +655,6 @@ export async function handleProductRuntimeRoute(
         return true;
       }
       const isRunStillAuthoritative = (): boolean =>
-        !runSignal.aborted &&
         productStore.getSessionEpoch(session!.sessionId) === runEpoch &&
         productStore.getActiveRun(session!.sessionId) === runCtrl;
 
