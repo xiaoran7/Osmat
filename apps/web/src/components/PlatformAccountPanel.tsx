@@ -100,6 +100,28 @@ export async function resizeAvatarToDataUrl(file: File): Promise<string> {
   }
 }
 
+export function useBusyKeys() {
+  const [counts, setCounts] = useState<Record<string, number>>({});
+  const isBusy = (key: string) => (counts[key] ?? 0) > 0;
+  const hasBusyPrefix = (prefix: string) =>
+    Object.entries(counts).some(([key, count]) => count > 0 && key.startsWith(prefix));
+  const runWithBusyKey = useCallback(async <T,>(key: string, task: () => Promise<T>): Promise<T> => {
+    setCounts((prev) => ({ ...prev, [key]: (prev[key] ?? 0) + 1 }));
+    try {
+      return await task();
+    } finally {
+      setCounts((prev) => {
+        const next = (prev[key] ?? 0) - 1;
+        if (next > 0) return { ...prev, [key]: next };
+        if (!(key in prev)) return prev;
+        const { [key]: _removed, ...rest } = prev;
+        return rest;
+      });
+    }
+  }, []);
+  return { isBusy, hasBusyPrefix, runWithBusyKey };
+}
+
 export function PlatformAccountPanel({
   store,
   onWorkspaceSwitched,
@@ -114,7 +136,7 @@ export function PlatformAccountPanel({
   const [sessions, setSessions] = useState<PlatformWebSession[] | null>(null);
   const [sessionsError, setSessionsError] = useState('');
   const [sessionsLoading, setSessionsLoading] = useState(false);
-  const [busyKey, setBusyKey] = useState<string>('');
+  const { isBusy, hasBusyPrefix, runWithBusyKey } = useBusyKeys();
   const [workspaceError, setWorkspaceError] = useState<{ message: string; ownerId: string; refreshOnly: boolean } | null>(null);
   const [pwOpen, setPwOpen] = useState(false);
   const [currentPassword, setCurrentPassword] = useState('');
@@ -125,7 +147,7 @@ export function PlatformAccountPanel({
   const curPwRef = useRef<HTMLInputElement | null>(null);
   const newPwRef = useRef<HTMLInputElement | null>(null);
   const workspaceSwitchingRef = useRef(false);
-  const workspaceBusy = busyKey.startsWith('ws:');
+  const workspaceBusy = hasBusyPrefix('ws:');
   const pwErrorId = `${baseId}-pw-error`;
   const curPwInvalid = Boolean(pwError) && (pwErrorField === 'current' || pwErrorField === 'form');
   const newPwInvalid = Boolean(pwError) && (pwErrorField === 'new' || pwErrorField === 'form');
@@ -159,49 +181,58 @@ export function PlatformAccountPanel({
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file) return;
-    setBusyKey('avatar');
-    try {
-      const dataUrl = await resizeAvatarToDataUrl(file);
-      const saved = await updatePlatformAvatar(dataUrl);
-      setAccount({ ...account, user: { ...account.user, ...(saved ? { avatar_data_url: saved } : {}) } });
-      store.pushToast(isEn ? 'Avatar updated' : '头像已更新');
-    } catch (err) {
-      store.pushToast(platformAccountErrorMessage(err, isEn));
-    } finally {
-      setBusyKey('');
-    }
+    const startUserId = account.user.user_id;
+    await runWithBusyKey('avatar', async () => {
+      try {
+        const dataUrl = await resizeAvatarToDataUrl(file);
+        const saved = await updatePlatformAvatar(dataUrl);
+        setAccount((prev) => (
+          prev && prev.user.user_id === startUserId
+            ? { ...prev, user: { ...prev.user, ...(saved ? { avatar_data_url: saved } : {}) } }
+            : prev
+        ));
+        store.pushToast(isEn ? 'Avatar updated' : '头像已更新');
+      } catch (err) {
+        store.pushToast(platformAccountErrorMessage(err, isEn));
+      }
+    });
   };
 
   const handleClearAvatar = async () => {
-    setBusyKey('avatar');
-    try {
-      await updatePlatformAvatar(null);
-      const { avatar_data_url: _removed, ...restUser } = account.user;
-      setAccount({ ...account, user: restUser });
-      store.pushToast(isEn ? 'Avatar removed' : '头像已移除');
-    } catch (err) {
-      store.pushToast(platformAccountErrorMessage(err, isEn));
-    } finally {
-      setBusyKey('');
-    }
+    const startUserId = account.user.user_id;
+    await runWithBusyKey('avatar', async () => {
+      try {
+        await updatePlatformAvatar(null);
+        setAccount((prev) => {
+          if (!prev || prev.user.user_id !== startUserId) return prev;
+          const { avatar_data_url: _removed, ...restUser } = prev.user;
+          return { ...prev, user: restUser };
+        });
+        store.pushToast(isEn ? 'Avatar removed' : '头像已移除');
+      } catch (err) {
+        store.pushToast(platformAccountErrorMessage(err, isEn));
+      }
+    });
   };
 
   const handleResendVerify = async () => {
-    setBusyKey('verify');
-    try {
-      const res = await requestPlatformEmailVerification();
-      store.pushToast(
-        res.verified
-          ? (isEn ? 'Email is already verified' : '邮箱已经验证')
-          : res.accepted
-            ? (isEn ? 'Verification email sent' : '验证邮件已发送')
-            : (isEn ? 'No new email was required' : '暂无需重新发送'),
-      );
-    } catch (err) {
-      store.pushToast(platformAccountErrorMessage(err, isEn));
-    } finally {
-      setBusyKey('');
-    }
+    await runWithBusyKey('verify', async () => {
+      try {
+        const res = await requestPlatformEmailVerification();
+        store.pushToast(
+          res.verified
+            ? (isEn ? 'Email is already verified' : '邮箱已经验证')
+            : res.accepted
+              ? (isEn ? 'Verification email sent' : '验证邮件已发送')
+              : (isEn ? 'No new email was required' : '暂无需重新发送'),
+        );
+        if (res.verified) {
+          await refreshAccount().catch(() => null);
+        }
+      } catch (err) {
+        store.pushToast(platformAccountErrorMessage(err, isEn));
+      }
+    });
   };
 
   const handleChangePassword = async (e: FormEvent<HTMLFormElement>) => {
@@ -219,50 +250,49 @@ export function PlatformAccountPanel({
       newPwRef.current?.focus();
       return;
     }
-    setBusyKey('password');
-    try {
-      const revoked = await changePlatformPassword({ current_password: currentPassword, new_password: newPassword });
-      setCurrentPassword('');
-      setNewPassword('');
-      setPwOpen(false);
-      store.pushToast(
-        revoked > 0
-          ? (isEn ? `Password updated (${revoked} other sessions signed out)` : `密码已更新，已撤销 ${revoked} 个其他登录会话`)
-          : (isEn ? 'Password updated' : '密码已更新'),
-      );
-      void loadSessions();
-    } catch (err) {
-      setPwError(platformAccountErrorMessage(err, isEn));
-      setPwErrorField('form');
-    } finally {
-      setBusyKey('');
-    }
+    await runWithBusyKey('password', async () => {
+      try {
+        const revoked = await changePlatformPassword({ current_password: currentPassword, new_password: newPassword });
+        setCurrentPassword('');
+        setNewPassword('');
+        setPwOpen(false);
+        store.pushToast(
+          revoked > 0
+            ? (isEn ? `Password updated (${revoked} other sessions signed out)` : `密码已更新，已撤销 ${revoked} 个其他登录会话`)
+            : (isEn ? 'Password updated' : '密码已更新'),
+        );
+        void loadSessions();
+      } catch (err) {
+        setPwError(platformAccountErrorMessage(err, isEn));
+        setPwErrorField('form');
+      }
+    });
   };
 
   const handleSwitchWorkspace = async (ownerId: string, refreshOnly = false) => {
     if (workspaceBusy || workspaceSwitchingRef.current) return;
     workspaceSwitchingRef.current = true;
-    setBusyKey(`ws:${ownerId}`);
     setWorkspaceError(null);
     let switched = refreshOnly;
-    try {
-      if (!refreshOnly) {
-        await switchPlatformWorkspace(ownerId);
-        clearPlatformTenantCaches();
-        switched = true;
+    await runWithBusyKey(`ws:${ownerId}`, async () => {
+      try {
+        if (!refreshOnly) {
+          await switchPlatformWorkspace(ownerId);
+          clearPlatformTenantCaches();
+          switched = true;
+        }
+        const refreshed = await refreshAccount();
+        if (!refreshed) return;
+        onWorkspaceSwitched?.();
+        store.pushToast(isEn ? 'Workspace switched' : '已切换工作区');
+      } catch (err) {
+        const message = platformAccountErrorMessage(err, isEn);
+        setWorkspaceError({ message, ownerId, refreshOnly: switched });
+        store.pushToast(message);
+      } finally {
+        workspaceSwitchingRef.current = false;
       }
-      const refreshed = await refreshAccount();
-      if (!refreshed) return;
-      onWorkspaceSwitched?.();
-      store.pushToast(isEn ? 'Workspace switched' : '已切换工作区');
-    } catch (err) {
-      const message = platformAccountErrorMessage(err, isEn);
-      setWorkspaceError({ message, ownerId, refreshOnly: switched });
-      store.pushToast(message);
-    } finally {
-      workspaceSwitchingRef.current = false;
-      setBusyKey('');
-    }
+    });
   };
 
   return (
@@ -287,7 +317,7 @@ export function PlatformAccountPanel({
             <button
               type="button"
               className="btn btn-compact btn-subtle"
-              disabled={busyKey === 'avatar'}
+              disabled={isBusy('avatar')}
               onClick={() => avatarInputRef.current?.click()}
             >
               {isEn ? 'Avatar' : '更换头像'}
@@ -296,7 +326,7 @@ export function PlatformAccountPanel({
               <button
                 type="button"
                 className="btn btn-compact btn-subtle"
-                disabled={busyKey === 'avatar'}
+                disabled={isBusy('avatar')}
                 onClick={() => void handleClearAvatar()}
               >
                 {isEn ? 'Remove' : '移除'}
@@ -317,10 +347,10 @@ export function PlatformAccountPanel({
               <button
                 type="button"
                 className="btn btn-compact btn-subtle"
-                disabled={busyKey === 'verify'}
+                disabled={isBusy('verify')}
                 onClick={() => void handleResendVerify()}
               >
-                {busyKey === 'verify' ? (isEn ? 'Sending…' : '发送中…') : (isEn ? 'Send verification' : '发送验证邮件')}
+                {isBusy('verify') ? (isEn ? 'Sending…' : '发送中…') : (isEn ? 'Send verification' : '发送验证邮件')}
               </button>
             </div>
           </>
@@ -427,8 +457,8 @@ export function PlatformAccountPanel({
             </div>
             {pwError ? <p id={pwErrorId} className="osmat-auth-alert is-error" role="alert">{pwError}</p> : null}
             <div className="platform-inline-actions">
-              <button type="submit" className="btn btn-compact btn-primary" disabled={busyKey === 'password'}>
-                {busyKey === 'password' ? (isEn ? 'Saving…' : '保存中…') : (isEn ? 'Update password' : '更新密码')}
+              <button type="submit" className="btn btn-compact btn-primary" disabled={isBusy('password')}>
+                {isBusy('password') ? (isEn ? 'Saving…' : '保存中…') : (isEn ? 'Update password' : '更新密码')}
               </button>
             </div>
           </form>
@@ -441,19 +471,16 @@ export function PlatformAccountPanel({
               <button
                 type="button"
                 className="btn btn-compact btn-subtle"
-                disabled={busyKey === 'revoke-other'}
-                onClick={async () => {
-                  setBusyKey('revoke-other');
+                disabled={isBusy('revoke-other')}
+                onClick={() => void runWithBusyKey('revoke-other', async () => {
                   try {
                     const count = await revokeOtherPlatformWebSessions();
                     store.pushToast(isEn ? `Signed out ${count} other sessions` : `已注销 ${count} 个其他会话`);
                     void loadSessions();
                   } catch (err) {
                     store.pushToast(platformAccountErrorMessage(err, isEn));
-                  } finally {
-                    setBusyKey('');
                   }
-                }}
+                })}
               >
                 {isEn ? 'Revoke others' : '注销其他设备'}
               </button>
@@ -495,19 +522,16 @@ export function PlatformAccountPanel({
                     <button
                       type="button"
                       className="btn btn-compact btn-subtle"
-                      disabled={busyKey === sess.session_id}
-                      onClick={async () => {
-                        setBusyKey(sess.session_id);
+                      disabled={isBusy(sess.session_id)}
+                      onClick={() => void runWithBusyKey(sess.session_id, async () => {
                         try {
                           await revokePlatformWebSession(sess.session_id);
                           setSessions((prev) => prev?.filter((item) => item.session_id !== sess.session_id) ?? []);
                           store.pushToast(isEn ? 'Session revoked' : '会话已撤销');
                         } catch (err) {
                           store.pushToast(platformAccountErrorMessage(err, isEn));
-                        } finally {
-                          setBusyKey('');
                         }
-                      }}
+                      })}
                     >
                       {isEn ? 'Revoke' : '撤销'}
                     </button>
