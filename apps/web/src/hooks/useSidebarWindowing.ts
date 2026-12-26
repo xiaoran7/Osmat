@@ -17,6 +17,10 @@ export interface SidebarWindowRange {
   windowed: boolean;
   startIndex: number;
   endIndex: number;
+  pinnedBeforeIndex: number;
+  pinnedAfterIndex: number;
+  pinnedBeforeSpacerHeight: number;
+  pinnedAfterSpacerHeight: number;
   topSpacerHeight: number;
   bottomSpacerHeight: number;
   totalHeight: number;
@@ -53,6 +57,10 @@ export function computeSidebarWindowRange(params: ComputeSidebarWindowParams): S
       windowed: false,
       startIndex: 0,
       endIndex: count,
+      pinnedBeforeIndex: -1,
+      pinnedAfterIndex: -1,
+      pinnedBeforeSpacerHeight: 0,
+      pinnedAfterSpacerHeight: 0,
       topSpacerHeight: 0,
       bottomSpacerHeight: 0,
       totalHeight: 0,
@@ -90,21 +98,34 @@ export function computeSidebarWindowRange(params: ComputeSidebarWindowParams): S
   }
   const lastVisible = lo;
 
-  let startIndex = Math.max(0, firstVisible - overscan);
-  let endIndex = Math.min(count, lastVisible + 1 + overscan);
+  const startIndex = Math.max(0, firstVisible - overscan);
+  const endIndex = Math.min(count, lastVisible + 1 + overscan);
 
-  if (pinnedIndex >= 0 && pinnedIndex < count) {
-    if (pinnedIndex < startIndex) startIndex = pinnedIndex;
-    if (pinnedIndex >= endIndex) endIndex = pinnedIndex + 1;
+  let pinnedBeforeIndex = -1;
+  let pinnedAfterIndex = -1;
+  let pinnedBeforeSpacerHeight = 0;
+  let pinnedAfterSpacerHeight = 0;
+  let topSpacerHeight = Math.max(0, Math.round(offsets[startIndex]!));
+  let bottomSpacerHeight = Math.max(0, Math.round(totalHeight - offsets[endIndex]!));
+
+  if (pinnedIndex >= 0 && pinnedIndex < startIndex) {
+    pinnedBeforeIndex = pinnedIndex;
+    pinnedBeforeSpacerHeight = Math.max(0, Math.round(offsets[pinnedIndex]!));
+    topSpacerHeight = Math.max(0, Math.round(offsets[startIndex]! - offsets[pinnedIndex + 1]!));
+  } else if (pinnedIndex >= endIndex && pinnedIndex < count) {
+    pinnedAfterIndex = pinnedIndex;
+    bottomSpacerHeight = Math.max(0, Math.round(offsets[pinnedIndex]! - offsets[endIndex]!));
+    pinnedAfterSpacerHeight = Math.max(0, Math.round(totalHeight - offsets[pinnedIndex + 1]!));
   }
-
-  const topSpacerHeight = Math.max(0, Math.round(offsets[startIndex]!));
-  const bottomSpacerHeight = Math.max(0, Math.round(totalHeight - offsets[endIndex]!));
 
   return {
     windowed: true,
     startIndex,
     endIndex,
+    pinnedBeforeIndex,
+    pinnedAfterIndex,
+    pinnedBeforeSpacerHeight,
+    pinnedAfterSpacerHeight,
     topSpacerHeight,
     bottomSpacerHeight,
     totalHeight: Math.round(totalHeight),

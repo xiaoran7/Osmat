@@ -80,7 +80,9 @@ vi.mock('react', async (importOriginal) => {
   };
 });
 
+import { createElement, type ReactElement, type ReactNode } from 'react';
 import { computeSidebarWindowRange, useSidebarWindowing } from '../src/hooks/useSidebarWindowing';
+import { SidebarVirtualList } from '../src/components/SidebarVirtualList';
 
 function createHarness(): HookHarness {
   return { refs: [], memos: [], states: [], refIdx: 0, memoIdx: 0, stateIdx: 0 };
@@ -224,6 +226,149 @@ describe('useSidebarWindowing ref measurement recomputation', () => {
       expect(afterRemount.endIndex).toBe(expected.endIndex);
       expect(afterRemount.bottomSpacerHeight).toBe(expected.bottomSpacerHeight);
       expect(afterRemount.totalHeight).toBe(expected.totalHeight);
+    } finally {
+      stubs.restore();
+    }
+  });
+
+  it('keeps off-viewport focused row pinned separately without degenerating to full-list mount on 1,000 rows', () => {
+    const itemKeys = Array.from({ length: 1_000 }, (_, i) => `row-${i}`);
+
+    // 1. Pinned first row (index 0) while scrolled to the bottom of 1,000 rows
+    const bottomRange = computeSidebarWindowRange({
+      itemKeys,
+      heights: new Map(),
+      scrollTop: 46_400,
+      viewportHeight: 600,
+      pinnedIndex: 0,
+    });
+    expect(bottomRange.windowed).toBe(true);
+    expect(bottomRange.pinnedBeforeIndex).toBe(0);
+    expect(bottomRange.pinnedBeforeSpacerHeight).toBe(0);
+    expect(bottomRange.pinnedAfterIndex).toBe(-1);
+    expect(bottomRange.pinnedAfterSpacerHeight).toBe(0);
+    expect(bottomRange.startIndex).toBeGreaterThan(970);
+    expect(bottomRange.endIndex).toBe(1_000);
+    expect(bottomRange.endIndex - bottomRange.startIndex).toBeLessThan(35);
+    expect(bottomRange.topSpacerHeight).toBeGreaterThan(40_000);
+    expect(bottomRange.bottomSpacerHeight).toBe(0);
+    // Exact height conservation: row 0 (44 + 3) + topSpacer + visible rows (21 * 47 - 3) === totalHeight
+    const visibleHeight = (bottomRange.endIndex - bottomRange.startIndex) * 47 - 3;
+    expect(47 + bottomRange.topSpacerHeight + visibleHeight).toBe(bottomRange.totalHeight);
+
+    // 2. Pinned non-zero off-viewport row above (index 5) splits top spacer accurately
+    const offsetPinnedRange = computeSidebarWindowRange({
+      itemKeys,
+      heights: new Map(),
+      scrollTop: 46_400,
+      viewportHeight: 600,
+      pinnedIndex: 5,
+    });
+    expect(offsetPinnedRange.pinnedBeforeIndex).toBe(5);
+    expect(offsetPinnedRange.pinnedBeforeSpacerHeight).toBe(5 * 47);
+    expect(offsetPinnedRange.pinnedBeforeSpacerHeight + 47 + offsetPinnedRange.topSpacerHeight + visibleHeight).toBe(
+      offsetPinnedRange.totalHeight,
+    );
+
+    // 3. Symmetric case: pinned last row (index 999) while scrolled to top
+    const topRange = computeSidebarWindowRange({
+      itemKeys,
+      heights: new Map(),
+      scrollTop: 0,
+      viewportHeight: 600,
+      pinnedIndex: 999,
+    });
+    expect(topRange.startIndex).toBe(0);
+    expect(topRange.endIndex).toBeLessThan(35);
+    expect(topRange.pinnedBeforeIndex).toBe(-1);
+    expect(topRange.pinnedAfterIndex).toBe(999);
+    expect(topRange.pinnedAfterSpacerHeight).toBe(0);
+    expect(topRange.bottomSpacerHeight).toBeGreaterThan(40_000);
+
+    // 4. End-to-end SidebarVirtualList: focus row-0, scroll to bottom of 1,000 rows, verify bounded mount & flat array identity
+    const stubs = installDomStubs();
+    try {
+      const items = itemKeys.map((id) => ({ id }));
+      let scrollListener: (() => void) | null = null;
+      const scrollEl = {
+        scrollTop: 0,
+        clientHeight: 600,
+        addEventListener: vi.fn((event: string, fn: () => void) => {
+          if (event === 'scroll') scrollListener = fn;
+        }),
+        removeEventListener: vi.fn(),
+      } as unknown as HTMLElement;
+      const scrollContainerRef = { current: scrollEl };
+      const listHarness = createHarness();
+      const renderList = () =>
+        runWithHarness(listHarness, () =>
+          SidebarVirtualList({
+            items,
+            getKey: (it) => it.id,
+            renderItem: (it, key) => createElement('div', { key }, it.id),
+            scrollContainerRef,
+          }),
+        ) as ReactElement<{ children?: ReactNode }>;
+
+      // Initial mount at top + settle viewportHeight effect
+      renderList();
+      const topTree = renderList();
+      const topChildren = topTree.props.children as ReactElement<{
+        'data-row-key'?: string;
+        'data-virtual-spacer'?: string;
+        onFocusCapture?: () => void;
+        onBlurCapture?: (e: { currentTarget: HTMLElement; relatedTarget: EventTarget | null }) => void;
+      }>[];
+      expect(Array.isArray(topChildren)).toBe(true);
+
+      const firstRowEl = topChildren.find((el) => el.props['data-row-key'] === 'row-0');
+      expect(firstRowEl).toBeDefined();
+
+      // Retain keyboard focus on row-0
+      firstRowEl!.props.onFocusCapture?.();
+
+      // Scroll via wheel to the bottom of the 1,000-row list
+      (scrollEl as { scrollTop: number }).scrollTop = 46_400;
+      expect(scrollListener).not.toBeNull();
+      scrollListener!();
+      stubs.flushRaf();
+
+      const bottomTree = renderList();
+      const bottomChildren = bottomTree.props.children as ReactElement<{
+        'data-row-key'?: string;
+        'data-virtual-spacer'?: string;
+        onBlurCapture?: (e: { currentTarget: HTMLElement; relatedTarget: EventTarget | null }) => void;
+      }>[];
+      expect(Array.isArray(bottomChildren)).toBe(true);
+
+      const mountedRows = bottomChildren.filter((el) => Boolean(el.props['data-row-key']));
+      const mountedKeys = mountedRows.map((el) => el.props['data-row-key']);
+
+      // Bounded mount: ~1 pinned + ~21 visible rows, never degenerating to 1,000
+      expect(mountedRows.length).toBeGreaterThan(10);
+      expect(mountedRows.length).toBeLessThan(35);
+      // Focused first row stays mounted at slot 0 with the exact same React key
+      expect(mountedKeys[0]).toBe('row-0');
+      expect(bottomChildren[0]?.key).toBe('row-0');
+      // Bottom viewport rows are mounted while middle rows stay unmounted
+      expect(mountedKeys).toContain('row-999');
+      expect(mountedKeys).not.toContain('row-500');
+      // Top spacer sits between pinned row-0 and the bottom viewport slice
+      expect(bottomChildren[1]?.props['data-virtual-spacer']).toBe('top');
+
+      // Blurring row-0 unmounts the off-viewport row cleanly
+      bottomChildren[0]!.props.onBlurCapture?.({
+        currentTarget: { contains: () => false } as unknown as HTMLElement,
+        relatedTarget: null,
+      });
+      const afterBlurTree = renderList();
+      const afterBlurChildren = afterBlurTree.props.children as ReactElement<{ 'data-row-key'?: string }>[];
+      const afterBlurKeys = afterBlurChildren
+        .filter((el) => Boolean(el.props['data-row-key']))
+        .map((el) => el.props['data-row-key']);
+      expect(afterBlurKeys).not.toContain('row-0');
+      expect(afterBlurKeys).toContain('row-999');
+      expect(afterBlurKeys.length).toBeLessThan(35);
     } finally {
       stubs.restore();
     }

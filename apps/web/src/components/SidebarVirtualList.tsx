@@ -43,6 +43,10 @@ export function SidebarVirtualList<T>({
     windowed,
     startIndex,
     endIndex,
+    pinnedBeforeIndex,
+    pinnedAfterIndex,
+    pinnedBeforeSpacerHeight,
+    pinnedAfterSpacerHeight,
     topSpacerHeight,
     bottomSpacerHeight,
     measureRowRef,
@@ -74,7 +78,7 @@ export function SidebarVirtualList<T>({
   }, []);
 
   const handleBlurCapture = useCallback((key: string, currentTarget: HTMLElement, relatedTarget: EventTarget | null) => {
-    if (relatedTarget instanceof Node && currentTarget.contains(relatedTarget)) return;
+    if (typeof Node !== 'undefined' && relatedTarget instanceof Node && currentTarget.contains(relatedTarget)) return;
     setFocusedKey((prev) => (prev === key ? null : prev));
   }, []);
 
@@ -86,41 +90,74 @@ export function SidebarVirtualList<T>({
     );
   }
 
-  const slice = items.slice(startIndex, endIndex);
-  return (
-    <>
-      {topSpacerHeight > 0 ? (
-        <div
-          className="ah-sb-virtual-spacer"
-          data-virtual-spacer="top"
-          aria-hidden="true"
-          style={{ height: topSpacerHeight, flexShrink: 0 }}
-        />
-      ) : null}
-      {slice.map((item, offset) => {
-        const key = itemKeys[startIndex + offset]!;
-        return (
-          <div
-            key={key}
-            className="ah-sb-virtual-row"
-            data-row-key={key}
-            style={VIRTUAL_ROW_STYLE}
-            ref={getRowRef(key)}
-            onFocusCapture={() => handleFocusCapture(key)}
-            onBlurCapture={(e) => handleBlurCapture(key, e.currentTarget, e.relatedTarget)}
-          >
-            {renderItem(item, key)}
-          </div>
-        );
-      })}
-      {bottomSpacerHeight > 0 ? (
-        <div
-          className="ah-sb-virtual-spacer"
-          data-virtual-spacer="bottom"
-          aria-hidden="true"
-          style={{ height: bottomSpacerHeight, flexShrink: 0 }}
-        />
-      ) : null}
-    </>
+  const renderVirtualRow = (item: T, key: string) => (
+    <div
+      key={key}
+      className="ah-sb-virtual-row"
+      data-row-key={key}
+      style={VIRTUAL_ROW_STYLE}
+      ref={getRowRef(key)}
+      onFocusCapture={() => handleFocusCapture(key)}
+      onBlurCapture={(e) => handleBlurCapture(key, e.currentTarget, e.relatedTarget)}
+    >
+      {renderItem(item, key)}
+    </div>
   );
+
+  const nodes: ReactNode[] = [];
+  if (pinnedBeforeSpacerHeight > 0) {
+    nodes.push(
+      <div
+        key="__virtual_spacer_pinned_before__"
+        className="ah-sb-virtual-spacer"
+        data-virtual-spacer="pinned-before"
+        aria-hidden="true"
+        style={{ height: pinnedBeforeSpacerHeight, flexShrink: 0 }}
+      />,
+    );
+  }
+  if (pinnedBeforeIndex >= 0 && pinnedBeforeIndex < items.length) {
+    nodes.push(renderVirtualRow(items[pinnedBeforeIndex]!, itemKeys[pinnedBeforeIndex]!));
+  }
+  if (topSpacerHeight > 0) {
+    nodes.push(
+      <div
+        key="__virtual_spacer_top__"
+        className="ah-sb-virtual-spacer"
+        data-virtual-spacer="top"
+        aria-hidden="true"
+        style={{ height: topSpacerHeight, flexShrink: 0 }}
+      />,
+    );
+  }
+  for (let i = startIndex; i < endIndex; i += 1) {
+    nodes.push(renderVirtualRow(items[i]!, itemKeys[i]!));
+  }
+  if (bottomSpacerHeight > 0) {
+    nodes.push(
+      <div
+        key="__virtual_spacer_bottom__"
+        className="ah-sb-virtual-spacer"
+        data-virtual-spacer="bottom"
+        aria-hidden="true"
+        style={{ height: bottomSpacerHeight, flexShrink: 0 }}
+      />,
+    );
+  }
+  if (pinnedAfterIndex >= 0 && pinnedAfterIndex < items.length) {
+    nodes.push(renderVirtualRow(items[pinnedAfterIndex]!, itemKeys[pinnedAfterIndex]!));
+  }
+  if (pinnedAfterSpacerHeight > 0) {
+    nodes.push(
+      <div
+        key="__virtual_spacer_pinned_after__"
+        className="ah-sb-virtual-spacer"
+        data-virtual-spacer="pinned-after"
+        aria-hidden="true"
+        style={{ height: pinnedAfterSpacerHeight, flexShrink: 0 }}
+      />,
+    );
+  }
+
+  return <>{nodes}</>;
 }
