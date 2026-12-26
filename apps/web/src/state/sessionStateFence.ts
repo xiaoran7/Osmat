@@ -1,5 +1,5 @@
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteFold';
-import { isAnyLiveExecutionState } from '../lib/agenthubSessionTree';
+import { isAnyLiveExecutionState, sameProviderSessionId } from '../lib/agenthubSessionTree';
 
 /**
  * Returns true when a remote session represents active execution (`running`, waiting states,
@@ -63,7 +63,7 @@ export function reconcileSessionSnapshot(
   if (
     old &&
     old.hostGeneration === incoming.hostGeneration &&
-    (old.providerSessionId === incoming.providerSessionId || !incoming.providerSessionId)
+    (sameProviderSessionId(old.providerSessionId, incoming.providerSessionId) || !incoming.providerSessionId?.trim())
   ) {
     const oldAtMs = resolveEffectiveBindingStateAtMs(old);
     const goingOffline = old.online && !incoming.online;
