@@ -506,7 +506,6 @@ describe('Shared locale resolver & modular store toast catalog', () => {
         activeSessionIdRef: { current: 'sess-1' },
         selectSessionSeqRef: { current: 0 },
         gatewayScopeSeqRef: { current: 0 },
-        captureGatewayScope: () => ({ scopeKey: 'k', scopeEpoch: 1, gatewayBaseUrl: '' }),
         setSessions: vi.fn(),
         setActiveSessionId: vi.fn(),
         setActivePageState: vi.fn(),

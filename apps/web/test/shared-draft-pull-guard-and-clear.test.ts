@@ -216,6 +216,34 @@ function findElement(
   return children ? findElement(children, predicate) : null;
 }
 
+function createMockDraftServer(initial: SharedDraftSnapshot, opts?: { deferDraft?: boolean }) {
+  let draft: SharedDraftSnapshot = { ...initial };
+  const calls: object[] = [];
+  let conflicts = 0;
+  let resolveDraft!: (snap: SharedDraftSnapshot) => void;
+  const requestFn = async (_p: string, body: object): Promise<SharedDraftSnapshot> => {
+    calls.push(body);
+    const req = body as { action: string; text?: string; revision?: number };
+    if (req.action === 'draft') {
+      return opts?.deferDraft ? new Promise<SharedDraftSnapshot>((r) => { resolveDraft = r; }) : { ...draft };
+    }
+    if (req.revision !== draft.revision) {
+      conflicts += 1;
+      throw Object.assign(new Error('draft_conflict'), { status: 409, code: 'draft_conflict', payload: { ...draft } });
+    }
+    draft = { revision: draft.revision + 1, text: req.text ?? '' };
+    return { ...draft };
+  };
+  return {
+    calls,
+    requestFn,
+    resolveDraft: (snap: SharedDraftSnapshot = draft) => { resolveDraft({ ...snap }); },
+    getDraft: () => draft,
+    setDraft: (next: SharedDraftSnapshot) => { draft = { ...next }; },
+    getConflicts: () => conflicts,
+  };
+}
+
 describe('Shared draft pull guard & clear cleanup regressions', () => {
   beforeEach(() => {
     resetDraftEndpointCapabilities();
@@ -260,9 +288,8 @@ describe('Shared draft pull guard & clear cleanup regressions', () => {
     let inputActive = true;
     let lastStatus: SharedDraftStatus = 'idle';
     let conflict: SharedDraftSnapshot | null = null;
-    const calls: object[] = [];
     const setText = vi.fn((next: string) => { text = next; });
-    let serverDraft: SharedDraftSnapshot = { revision: 2, text: 'remote updated draft' };
+    const server = createMockDraftServer({ revision: 2, text: 'remote updated draft' });
 
     window.localStorage.setItem(buildDraftStorageKey(path, scope), JSON.stringify({ revision: 1, dirty: false }));
 
@@ -275,16 +302,7 @@ describe('Shared draft pull guard & clear cleanup regressions', () => {
       isInputActive: () => inputActive,
       onConflict: (c) => { conflict = c; },
       onStatus: (s) => { lastStatus = s; },
-      requestFn: async (_p, body) => {
-        calls.push(body);
-        const req = body as { action: string; text?: string; revision?: number };
-        if (req.action === 'draft') return { ...serverDraft };
-        if (req.revision !== serverDraft.revision) {
-          throw Object.assign(new Error('draft_conflict'), { status: 409, code: 'draft_conflict', payload: { ...serverDraft } });
-        }
-        serverDraft = { revision: serverDraft.revision + 1, text: req.text ?? '' };
-        return { ...serverDraft };
-      },
+      requestFn: server.requestFn,
     });
 
     engine.start();
@@ -292,12 +310,12 @@ describe('Shared draft pull guard & clear cleanup regressions', () => {
     // Pull must be deferred while input is active: textarea value untouched
     expect(setText).not.toHaveBeenCalled();
     expect(text).toBe('local draft');
-    expect(calls).toEqual([{ action: 'draft' }]);
+    expect(server.calls).toEqual([{ action: 'draft' }]);
 
     // While input stays active across debounce windows, no redundant draft fetches are sent
     await vi.advanceTimersByTimeAsync(1_950);
     expect(setText).not.toHaveBeenCalled();
-    expect(calls).toHaveLength(1);
+    expect(server.calls).toHaveLength(1);
 
     // Once active input ends, deferred pull reconciles without manual reload
     inputActive = false;
@@ -308,7 +326,7 @@ describe('Shared draft pull guard & clear cleanup regressions', () => {
     expect(conflict).toBeNull();
 
     // If user commits a local edit while another pull is deferred, conflict is preserved instead of clobbering
-    serverDraft = { revision: 3, text: 'other device edit' };
+    server.setDraft({ revision: 3, text: 'other device edit' });
     inputActive = true;
     await engine.reconcile();
     expect(text).toBe('remote updated draft');
@@ -530,8 +548,7 @@ describe('Shared draft pull guard & clear cleanup regressions', () => {
       let text2 = 'hello';
       let conflict2: SharedDraftSnapshot | null = null;
       let status2: SharedDraftStatus = 'idle';
-      const calls2: object[] = [];
-      let conflictCount = 0;
+      const server2 = createMockDraftServer(serverDraft);
 
       const engine2 = createSharedDraftSync({
         path,
@@ -541,31 +558,21 @@ describe('Shared draft pull guard & clear cleanup regressions', () => {
         setText: (v) => { text2 = v; },
         onConflict: (c) => { conflict2 = c; },
         onStatus: (s) => { status2 = s; },
-        requestFn: async (_p, body) => {
-          calls2.push(body);
-          const req = body as { action: string; text?: string; revision?: number };
-          if (req.action === 'draft') return { ...serverDraft };
-          if (req.revision !== serverDraft.revision) {
-            conflictCount += 1;
-            throw Object.assign(new Error('draft_conflict'), { status: 409, code: 'draft_conflict', payload: { ...serverDraft } });
-          }
-          serverDraft = { revision: serverDraft.revision + 1, text: req.text ?? '' };
-          return { ...serverDraft };
-        },
+        requestFn: server2.requestFn,
       });
 
       engine2.start();
       await vi.advanceTimersByTimeAsync(0);
-      calls2.length = 0;
+      server2.calls.length = 0;
 
       text2 = 'hello world';
       engine2.notifyLocalChange(false);
       await vi.advanceTimersByTimeAsync(650);
 
-      expect(conflictCount).toBe(0);
+      expect(server2.getConflicts()).toBe(0);
       expect(conflict2).toBeNull();
       expect(status2).toBe('synced');
-      expect(calls2).toEqual([{ action: 'save_draft', text: 'hello world', revision: 1 }]);
+      expect(server2.calls).toEqual([{ action: 'save_draft', text: 'hello world', revision: 1 }]);
       expect(JSON.parse(store.get(storageKey) ?? 'null')).toEqual({ revision: 2, dirty: false });
       engine2.stop();
     }
@@ -614,78 +621,52 @@ describe('Shared draft pull guard & clear cleanup regressions', () => {
     const path = '/sessions/pc/hub-unmount-guard/queue';
     const storageKey = buildDraftStorageKey(path, scope);
 
-    // 1. Stale late ack never regresses a higher revision already persisted in localStorage
-    store.set(storageKey, JSON.stringify({ revision: 0, dirty: true }));
-    let resolveStale!: (snap: SharedDraftSnapshot) => void;
-    const staleEngine = createSharedDraftSync({
-      path,
-      storageKey,
-      endpoint: scope.endpoint,
-      getText: () => 'v1',
-      setText: vi.fn(),
-      onConflict: vi.fn(),
-      onStatus: vi.fn(),
-      requestFn: async () => new Promise<SharedDraftSnapshot>((resolve) => { resolveStale = resolve; }),
-    });
-    staleEngine.start();
-    await vi.advanceTimersByTimeAsync(0);
-    staleEngine.stop();
+    const startAndStopDeferredSave = async (textVal: string, onConflict = vi.fn(), onStatus = vi.fn()) => {
+      store.set(storageKey, JSON.stringify({ revision: 0, dirty: true }));
+      let resolveSave!: (snap: SharedDraftSnapshot) => void;
+      const engine = createSharedDraftSync({
+        path,
+        storageKey,
+        endpoint: scope.endpoint,
+        getText: () => textVal,
+        setText: vi.fn(),
+        onConflict,
+        onStatus,
+        requestFn: async () => new Promise<SharedDraftSnapshot>((resolve) => { resolveSave = resolve; }),
+      });
+      engine.start();
+      await vi.advanceTimersByTimeAsync(0);
+      const statusCallsBeforeStop = onStatus.mock.calls.length;
+      engine.stop();
+      return { resolveSave, statusCallsBeforeStop };
+    };
 
+    // 1. Stale late ack never regresses a higher revision already persisted in localStorage
+    const stale = await startAndStopDeferredSave('v1');
     store.set(storageKey, JSON.stringify({ revision: 3, dirty: false }));
-    resolveStale({ revision: 1, text: 'v1' });
+    stale.resolveSave({ revision: 1, text: 'v1' });
     await Promise.resolve();
     await Promise.resolve();
     expect(JSON.parse(store.get(storageKey) ?? 'null')).toEqual({ revision: 3, dirty: false });
 
     // 2. Existing dirty flag on the same revision is preserved
-    store.set(storageKey, JSON.stringify({ revision: 0, dirty: true }));
-    let resolveSameRev!: (snap: SharedDraftSnapshot) => void;
-    const sameRevEngine = createSharedDraftSync({
-      path,
-      storageKey,
-      endpoint: scope.endpoint,
-      getText: () => 'v1',
-      setText: vi.fn(),
-      onConflict: vi.fn(),
-      onStatus: vi.fn(),
-      requestFn: async () => new Promise<SharedDraftSnapshot>((resolve) => { resolveSameRev = resolve; }),
-    });
-    sameRevEngine.start();
-    await vi.advanceTimersByTimeAsync(0);
-    sameRevEngine.stop();
-
+    const sameRev = await startAndStopDeferredSave('v1');
     store.set(storageKey, JSON.stringify({ revision: 1, dirty: true }));
-    resolveSameRev({ revision: 1, text: 'v1' });
+    sameRev.resolveSave({ revision: 1, text: 'v1' });
     await Promise.resolve();
     await Promise.resolve();
     expect(JSON.parse(store.get(storageKey) ?? 'null')).toEqual({ revision: 1, dirty: true });
 
     // 3. Mismatched saved.text after unmount skips both remember(...) and UI conflict callbacks
-    store.set(storageKey, JSON.stringify({ revision: 0, dirty: true }));
     const onConflict = vi.fn();
     const onStatus = vi.fn();
-    let resolveMismatch!: (snap: SharedDraftSnapshot) => void;
-    const mismatchEngine = createSharedDraftSync({
-      path,
-      storageKey,
-      endpoint: scope.endpoint,
-      getText: () => 'local-v1',
-      setText: vi.fn(),
-      onConflict,
-      onStatus,
-      requestFn: async () => new Promise<SharedDraftSnapshot>((resolve) => { resolveMismatch = resolve; }),
-    });
-    mismatchEngine.start();
-    await vi.advanceTimersByTimeAsync(0);
-    const statusCallsBeforeStop = onStatus.mock.calls.length;
-    mismatchEngine.stop();
-
-    resolveMismatch({ revision: 2, text: 'other-device-text' });
+    const mismatch = await startAndStopDeferredSave('local-v1', onConflict, onStatus);
+    mismatch.resolveSave({ revision: 2, text: 'other-device-text' });
     await Promise.resolve();
     await Promise.resolve();
     expect(JSON.parse(store.get(storageKey) ?? 'null')).toEqual({ revision: 0, dirty: true });
     expect(onConflict).not.toHaveBeenCalled();
-    expect(onStatus.mock.calls.length).toBe(statusCallsBeforeStop);
+    expect(onStatus.mock.calls.length).toBe(mismatch.statusCallsBeforeStop);
   });
 
   it('preserves dirty for a newly mounted same-scope edit when an unmounted save_draft receipt returns, and pushes on next reconcile', async () => {
@@ -719,8 +700,7 @@ describe('Shared draft pull guard & clear cleanup regressions', () => {
     let text2 = 'A';
     let conflict2: SharedDraftSnapshot | null = null;
     let status2: SharedDraftStatus = 'idle';
-    const calls2: object[] = [];
-    let conflictCount2 = 0;
+    const server2 = createMockDraftServer(serverDraft);
 
     const engine2 = createSharedDraftSync({
       path,
@@ -730,17 +710,7 @@ describe('Shared draft pull guard & clear cleanup regressions', () => {
       setText: (v) => { text2 = v; },
       onConflict: (c) => { conflict2 = c; },
       onStatus: (s) => { status2 = s; },
-      requestFn: async (_p, body) => {
-        calls2.push(body);
-        const req = body as { action: string; text?: string; revision?: number };
-        if (req.action === 'draft') return { ...serverDraft };
-        if (req.revision !== serverDraft.revision) {
-          conflictCount2 += 1;
-          throw Object.assign(new Error('draft_conflict'), { status: 409, code: 'draft_conflict', payload: { ...serverDraft } });
-        }
-        serverDraft = { revision: serverDraft.revision + 1, text: req.text ?? '' };
-        return { ...serverDraft };
-      },
+      requestFn: server2.requestFn,
     });
 
     text2 = 'B';
@@ -748,24 +718,81 @@ describe('Shared draft pull guard & clear cleanup regressions', () => {
     expect(JSON.parse(store.get(storageKey) ?? 'null')).toEqual({ revision: 1, dirty: true });
 
     // Old in-flight save_draft('A', rev=1) settles with rev=2 while new instance holds unsaved 'B'
-    serverDraft = { revision: 2, text: 'A' };
-    resolveOldSave({ ...serverDraft });
+    server2.setDraft({ revision: 2, text: 'A' });
+    resolveOldSave({ ...server2.getDraft() });
     await Promise.resolve();
     await Promise.resolve();
 
     const persistedAfterOldAck = JSON.parse(store.get(storageKey) ?? 'null') as { revision: number; dirty: boolean } | null;
     expect(persistedAfterOldAck).toEqual({ revision: 2, dirty: true });
-    expect(draftAction(text2, serverDraft, persistedAfterOldAck)).toBe('push');
+    expect(draftAction(text2, server2.getDraft(), persistedAfterOldAck)).toBe('push');
 
     // Reconcile on the new instance pushes 'B' at rev=2 instead of pulling 'A' over 'B'
     await engine2.reconcile();
     expect(text2).toBe('B');
-    expect(conflictCount2).toBe(0);
+    expect(server2.getConflicts()).toBe(0);
     expect(conflict2).toBeNull();
     expect(status2).toBe('synced');
-    expect(calls2).toEqual([{ action: 'save_draft', text: 'B', revision: 2 }]);
-    expect(serverDraft).toEqual({ revision: 3, text: 'B' });
+    expect(server2.calls).toEqual([{ action: 'save_draft', text: 'B', revision: 2 }]);
+    expect(server2.getDraft()).toEqual({ revision: 3, text: 'B' });
     expect(JSON.parse(store.get(storageKey) ?? 'null')).toEqual({ revision: 3, dirty: false });
     engine2.stop();
+  });
+
+  async function runInFlightInitialPullEdit(remoteBeforeEdit: SharedDraftSnapshot) {
+    vi.useFakeTimers();
+    const { store } = stubStorageWindow();
+    const scope = { endpoint: 'https://gw.example.com', account: 'user:alice', explicitAccount: true };
+    const path = `/sessions/pc/hub-init-pull-${remoteBeforeEdit.text ? 'diverge' : 'empty'}/queue`;
+    const storageKey = buildDraftStorageKey(path, scope);
+    const server = createMockDraftServer(remoteBeforeEdit, { deferDraft: true });
+    let text = '';
+    let conflict: SharedDraftSnapshot | null = null;
+    let status: SharedDraftStatus = 'idle';
+    const engine = createSharedDraftSync({
+      path,
+      storageKey,
+      endpoint: scope.endpoint,
+      getText: () => text,
+      setText: (v) => { text = v; },
+      onConflict: (c) => { conflict = c; },
+      onStatus: (s) => { status = s; },
+      requestFn: server.requestFn,
+    });
+    engine.start();
+    await vi.advanceTimersByTimeAsync(0);
+    text = 'fix auth race';
+    engine.notifyLocalChange(false);
+    server.resolveDraft();
+    await vi.advanceTimersByTimeAsync(650);
+    engine.stop();
+    return { text, conflict, status, server, persisted: JSON.parse(store.get(storageKey) ?? 'null') };
+  }
+
+  it('adopts matching remote.revision when typing during in-flight initial pull against empty remote draft', async () => {
+    const res = await runInFlightInitialPullEdit({ text: '', revision: 3 });
+    expect(res.text).toBe('fix auth race');
+    expect(res.server.getConflicts()).toBe(0);
+    expect(res.conflict).toBeNull();
+    expect(res.status).toBe('synced');
+    expect(res.server.calls).toEqual([
+      { action: 'draft' },
+      { action: 'save_draft', text: 'fix auth race', revision: 3 },
+    ]);
+    expect(res.server.getDraft()).toEqual({ revision: 4, text: 'fix auth race' });
+    expect(res.persisted).toEqual({ revision: 4, dirty: false });
+  });
+
+  it('preserves conflict when typing during in-flight initial pull against diverging non-empty remote draft', async () => {
+    const res = await runInFlightInitialPullEdit({ text: 'from phone', revision: 3 });
+    expect(res.text).toBe('fix auth race');
+    expect(res.server.getConflicts()).toBe(1);
+    expect(res.conflict).toEqual({ text: 'from phone', revision: 3 });
+    expect(res.status).toBe('conflict');
+    expect(res.server.calls).toEqual([
+      { action: 'draft' },
+      { action: 'save_draft', text: 'fix auth race', revision: 0 },
+    ]);
+    expect(res.server.getDraft()).toEqual({ text: 'from phone', revision: 3 });
   });
 });

@@ -16,13 +16,14 @@ import type {
 import {
   clearSessionQueueInRecord, migrateScopedItemsInRecord, WELCOME_ATTACHMENT_SCOPE,
 } from './productSessionTree';
-import { getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './productAndroidBridge';
 import {
   createProductSession, deleteProductSession, exportProductSessionMarkdown,
-  getActiveConnectionInfo, getStoredGatewayBaseUrl, resolveHubApiUrl,
+  getActiveConnectionInfo, resolveHubApiUrl,
   sortSessionsList, updateProductSession,
 } from './productApiClient';
 import { runGuardedBranchFromEntry } from './productBranchSwitcher';
+import { captureGatewayScopeGuard } from './productGatewaySwitch';
+import { applyConfirmedSessionPatch } from './sessionPatchMerge';
 import { abortActiveProductRun } from './productSseClient';
 import type { SendPromptOptions } from './productRunActions';
 import { clearSessionRunUsage, setStreamingDeltaSnapshot } from './ephemeralStores';
@@ -86,6 +87,7 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     title?: string; workspacePath?: string; agentId?: string; strengthProfile?: ModelStrengthProfile;
     modelId?: string; harnessMode?: HarnessMode; executionPlane?: ExecutionPlane; initialPrompt?: string;
   }) => {
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const created = await createProductSession({
       title: opts?.title ?? (firstPromptTitle(opts?.initialPrompt ?? '') || '新建对话'),
       workspacePath: opts?.workspacePath ?? (selectedWorkspacePath || undefined),
@@ -96,6 +98,7 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
       harnessMode: opts?.harnessMode ?? harnessMode,
       executionPlane: opts?.executionPlane ?? executionPlane,
     });
+    if (!scopeGuard.isCurrent()) return '';
     deletedSessionIdsRef.current.delete(created.sessionId);
     if (!activeSessionIdRef.current) {
       if (quotesByScopeRef.current[WELCOME_ATTACHMENT_SCOPE]?.length) {
@@ -111,52 +114,69 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     return created.sessionId;
   }, [
     selectedWorkspacePath, selectedAgentId, strengthProfile, selectedModelId, effortLevel,
-    harnessMode, executionPlane, deletedSessionIdsRef, activeSessionIdRef, quotesByScopeRef,
-    imagesByScopeRef, setQuotesByScope, setImagesByScope, setSessions, setActiveSessionId,
-    setActivePageState, setDrawerOpen, sendPromptRef,
+    harnessMode, executionPlane, gatewayScopeSeqRef, deletedSessionIdsRef, activeSessionIdRef,
+    quotesByScopeRef, imagesByScopeRef, setQuotesByScope, setImagesByScope, setSessions,
+    setActiveSessionId, setActivePageState, setDrawerOpen, sendPromptRef,
   ]);
 
   const renameSession = useCallback(async (id: string, title: string) => {
     const clean = title.trim(); if (!clean) return;
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const prevTitle = sessionsRef.current.find((s) => s.sessionId === id)?.title;
     setSessions((prev) => prev.map((s) => (s.sessionId === id ? { ...s, title: clean } : s)));
     const updated = await updateProductSession(id, { title: clean }).catch(() => null);
+    if (!scopeGuard.isCurrent()) return;
     if (!updated) {
       if (prevTitle !== undefined) setSessions((prev) => prev.map((s) => (s.sessionId === id ? { ...s, title: prevTitle } : s)));
       pushToast(getActiveStoreMessages().toastRenameSessionFailed);
+      return;
     }
-  }, [sessionsRef, setSessions, pushToast]);
+    setSessions((prev) => applyConfirmedSessionPatch(prev, id, updated));
+  }, [gatewayScopeSeqRef, sessionsRef, setSessions, pushToast]);
 
   const togglePinSession = useCallback(async (id: string) => {
     const target = sessionsRef.current.find((s) => s.sessionId === id); if (!target) return;
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const prevPinned = Boolean(target.pinned);
     const pinned = !prevPinned;
     setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === id ? { ...s, pinned } : s))));
     const updated = await updateProductSession(id, { pinned }).catch(() => null);
+    if (!scopeGuard.isCurrent()) return;
     if (!updated) {
       setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === id ? { ...s, pinned: prevPinned } : s))));
       pushToast(getActiveStoreMessages().toastPinSessionFailed);
+      return;
     }
-  }, [sessionsRef, setSessions, pushToast]);
+    setSessions((prev) => applyConfirmedSessionPatch(prev, id, updated, { sort: true }));
+  }, [gatewayScopeSeqRef, sessionsRef, setSessions, pushToast]);
 
   const archiveSession = useCallback(async (id: string, archived = true, fromMirror = false) => {
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const updated = await updateProductSession(id, { archived }).catch(() => null);
+    if (!scopeGuard.isCurrent()) return false;
     if (!updated) {
       const m = getActiveStoreMessages();
       if (!fromMirror) pushToast(archived ? m.toastArchiveSessionFailed : m.toastRestoreSessionFailed);
       return false;
     }
-    setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === id ? { ...s, archived } : s))));
+    setSessions((prev) => applyConfirmedSessionPatch(prev, id, updated, { fields: { archived }, sort: true }));
     if (fromMirror) return true;
     if (archived && activeSessionIdRef.current === id) setActiveSessionId('');
     else if (archived && pendingRestoreSessionIdRef.current === id) setPendingRestoreSessionId(null);
     const m = getActiveStoreMessages();
-    if (archived) pushToast(m.toastSessionArchived, m.toastUndoAction, () => { void archiveSession(id, false); });
-    else pushToast(m.toastSessionRestored);
+    if (archived) {
+      pushToast(m.toastSessionArchived, m.toastUndoAction, () => {
+        if (!scopeGuard.isCurrent()) return;
+        void archiveSession(id, false);
+      });
+    } else {
+      pushToast(m.toastSessionRestored);
+    }
     return true;
-  }, [activeSessionIdRef, pendingRestoreSessionIdRef, setSessions, pushToast, setActiveSessionId, setPendingRestoreSessionId]);
+  }, [gatewayScopeSeqRef, activeSessionIdRef, pendingRestoreSessionIdRef, setSessions, pushToast, setActiveSessionId, setPendingRestoreSessionId]);
 
   const deleteSession = useCallback(async (id: string) => {
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const snapshot = sessionsRef.current.find((s) => s.sessionId === id);
     const wasActive = activeSessionIdRef.current === id;
     deletedSessionIdsRef.current.add(id);
@@ -179,8 +199,10 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
       const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
       await abortActiveProductRun(base, connectionMode, cur.runId);
       if (settling) await settling;
+      if (!scopeGuard.isCurrent()) return;
     }
     const ok = await deleteProductSession(id).catch(() => false);
+    if (!scopeGuard.isCurrent()) return;
     if (!ok) {
       deletedSessionIdsRef.current.delete(id);
       if (snapshot) setSessions((prev) => sortSessionsList([snapshot, ...prev.filter((s) => s.sessionId !== id)]));
@@ -190,7 +212,7 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     }
     pushToast(getActiveStoreMessages().toastSessionDeleted);
   }, [
-    connectionMode, sessionsRef, activeSessionIdRef, pendingRestoreSessionIdRef,
+    connectionMode, gatewayScopeSeqRef, sessionsRef, activeSessionIdRef, pendingRestoreSessionIdRef,
     deletedSessionIdsRef, queuedBySessionRef, streamingRunRef, activeRunSettledRef,
     runEpochRef, manualAbortedRef, runAbortRef, setQueuedBySession, clearQuotes,
     clearImageAttachments, clearSessionApproval, setSessions, setActiveSessionId,
@@ -200,17 +222,14 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
   const branchFromEntry = useCallback(async (sessionId: string, entryId: string) => {
     await runGuardedBranchFromEntry({
       sessionId, entryId, sessionsRef, activeSessionIdRef, selectSessionSeqRef, gatewayScopeSeqRef,
-      captureGatewayScope: () => ({
-        scopeKey: resolveBootstrapSwrScopeKey(),
-        scopeEpoch: getBootstrapSwrScopeEpoch(),
-        gatewayBaseUrl: getStoredGatewayBaseUrl(),
-      }),
       setSessions, setActiveSessionId, setActivePageState, pushToast,
     });
   }, [sessionsRef, activeSessionIdRef, selectSessionSeqRef, gatewayScopeSeqRef, setSessions, setActiveSessionId, setActivePageState, pushToast]);
 
   const exportSessionMarkdown = useCallback(async (sessionId: string) => {
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const out = await exportProductSessionMarkdown(sessionId, sessionsRef.current.find((s) => s.sessionId === sessionId));
+    if (!scopeGuard.isCurrent()) return;
     if (!out) { pushToast(getActiveStoreMessages().toastExportSessionNotFound); return; }
     if (typeof document !== 'undefined') {
       const url = URL.createObjectURL(new Blob([out.markdown], { type: 'text/markdown;charset=utf-8' }));
@@ -218,7 +237,7 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
       document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
     }
     pushToast(getActiveStoreMessages().toastSessionExported(out.filename));
-  }, [sessionsRef, pushToast]);
+  }, [gatewayScopeSeqRef, sessionsRef, pushToast]);
 
   return {
     createNewSession,

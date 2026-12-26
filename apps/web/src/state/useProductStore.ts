@@ -34,7 +34,7 @@ import {
 } from './productApiClient';
 import { useCompiledPromptSync } from './useCompiledPromptSync';
 import { fetchActiveProductRuns } from './productSseClient';
-import { resetStateForGatewaySwitch } from './productGatewaySwitch';
+import { captureGatewayScopeGuard, resetStateForGatewaySwitch } from './productGatewaySwitch';
 import { useProductRunActions, type SendPromptOptions } from './productRunActions';
 import { useProductSessionActions } from './useProductSessionActions';
 import {
@@ -48,6 +48,7 @@ import {
   useDesktopLocalHubWakeup, useProductLayoutState, useProductStoreAux, useProductToasts,
 } from './useProductStoreAux';
 import { useBackgroundApprovalRefresh, useNativeApprovalState } from './nativeApprovalStore';
+import { applyConfirmedSessionPatch, createSessionPatchSequence, type SessionPatchSequence } from './sessionPatchMerge';
 
 export { resolveActiveQueuedPrompt };
 
@@ -165,6 +166,7 @@ export function useProductStore(options?: {
   const selectSessionSeqRef = useRef<number>(0);
   const gatewayScopeSeqRef = useRef<number>(0);
   const bootstrapSeqRef = useRef<number>(0);
+  const sessionPatchSeqRef = useRef<SessionPatchSequence>(createSessionPatchSequence());
   const settingsRef = useRef<ProductSettingsState>(DEFAULT_PRODUCT_SETTINGS);
   const workspaceExplicitlyClearedRef = useRef<boolean>(false);
   const sendPromptRef = useRef<
@@ -242,7 +244,7 @@ export function useProductStore(options?: {
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
   } = useProductStoreAux({
     connectionMode, bootstrapSeq, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
-    setSessions, activeSessionIdRef, setCompiledPrompt: setCompiledPromptProxy, refreshCompiledPromptRef, setHostCapabilities, addQuote, pushToast,
+    setSessions, activeSessionIdRef, gatewayScopeSeqRef, sessionPatchSeqRef, setCompiledPrompt: setCompiledPromptProxy, refreshCompiledPromptRef, setHostCapabilities, addQuote, pushToast,
   });
   const agents = rawAgents.length > 0 ? rawAgents : DEFAULT_BUILTIN_AGENTS;
   const commandsRef = useRef(commands);
@@ -314,7 +316,7 @@ export function useProductStore(options?: {
     connectionModeRef.current = boot.connectionMode;
     setConnectionMode(boot.connectionMode); setConnectionLabel(boot.connectionLabel);
     setSessionsUnavailable(Boolean(boot.sessionsUnavailable));
-    if (!boot.sessionsUnavailable) setSessions((prev) => mergeBootstrapSessionsPreservingEntries(prev, boot.sessions, deletedSessionIdsRef.current));
+    if (!boot.sessionsUnavailable) setSessions((prev) => mergeBootstrapSessionsPreservingEntries(prev, boot.sessions, { deletedSessionIds: deletedSessionIdsRef.current }));
     setMemory(boot.memory);
     if (skillsSyncSeqRef.current === startSkillsSeq || boot.connectionMode !== startConnectionMode) {
       setSkills(reconcileSkills(boot.skills));
@@ -472,8 +474,15 @@ export function useProductStore(options?: {
   const syncActiveSessionConfig = useCallback((patch: Partial<Pick<PersistentChatSession, 'modelId' | 'effort' | 'agentId' | 'strengthProfile' | 'harnessMode' | 'executionPlane'>>) => {
     const sid = activeSessionIdRef.current;
     if (!sid) return;
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
+    const token = sessionPatchSeqRef.current.next(sid);
     setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, ...patch } : s)));
-    void updateProductSession(sid, patch);
+    void updateProductSession(sid, patch)
+      .then((updated) => {
+        if (!updated || !scopeGuard.isCurrent() || !sessionPatchSeqRef.current.isCurrent(sid, token)) return;
+        setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated));
+      })
+      .catch(() => {});
   }, []);
 
   const setEffortLevel = useCallback((effort: ProductEffortLevel) => {
@@ -651,7 +660,9 @@ export function useProductStore(options?: {
   });
 
   const rollbackCheckpoint = useCallback(async (checkpointId: string) => {
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const res = await rollbackProductCheckpoint(checkpointId);
+    if (!scopeGuard.isCurrent()) return;
     const m = getActiveStoreMessages();
     if (!res.ok || !res.checkpoint) { pushToast(res.error ?? m.toastRollbackFailed); return; }
     setCheckpoints((prev) => prev.map((c) => (c.checkpointId === checkpointId ? res.checkpoint! : c)));
@@ -659,7 +670,9 @@ export function useProductStore(options?: {
   }, [pushToast]);
 
   const updateSettings = useCallback(async (patch: ProductSettingsPatch): Promise<boolean> => {
-    const outcome = await updateProductSettings(patch, settingsRef.current);
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
+    const outcome = await updateProductSettings(patch, settingsRef.current, scopeGuard.isCurrent);
+    if (!scopeGuard.isCurrent()) return false;
     setSettings(outcome.settings);
     const m = getActiveStoreMessages();
     if (outcome.ok) {

@@ -8,7 +8,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
 import type {
-  EmbeddedAgentDescriptor, ExecutionPlane, HarnessMode, MemoryTargetFile, ModelStrengthProfile, WireStreamFn,
+  EmbeddedAgentDescriptor, ExecutionPlane, HarnessMode, MemoryTargetFile, ModelStrengthProfile,
+  WireStreamFn, WorkspaceDirectoryEntry,
 } from '@osmat/protocol';
 import { estimateTextTokens, isReasoningEffort, projectActiveBranchEntries } from '@osmat/protocol';
 import type { AdbCommandRunner } from './android-apk-inspector.js';
@@ -109,6 +110,25 @@ function getBuiltinOsmatAgent(): EmbeddedAgentDescriptor {
   };
 }
 
+function buildBootstrapWorkspacesSig(workspaces: ReadonlyArray<WorkspaceDirectoryEntry>): string {
+  return workspaces
+    .map((w) => [
+      w.id,
+      w.path,
+      w.label,
+      w.exists ? '1' : '0',
+      w.isGitRepo === undefined ? '' : w.isGitRepo ? '1' : '0',
+      w.gitBranch ?? '',
+      w.gitDirtyCount ?? '',
+      w.gitAhead ?? '',
+      w.gitBehind ?? '',
+      w.gitRepoName ?? '',
+      w.gitLastCommitHash ?? '',
+      w.gitLastCommitSubject ?? '',
+    ].join('\x1f'))
+    .join('\x1e');
+}
+
 export async function handleOsmatProductRoute(
   req: IncomingMessage,
   res: ServerResponse,
@@ -139,10 +159,10 @@ export async function handleOsmatProductRoute(
         extraHeaders: options.magpiePluginStore?.modelHeaders(resolveEffectiveUpstreamBase(effectiveMagpieUrl)),
       }),
       probeHostCapabilities(fastMode ? { ...options, skipAdbProbe: true } : options),
-      options.workspaceBrowser ? options.workspaceBrowser.listWorkspaces() : Promise.resolve([]),
+      options.workspaceBrowser ? options.workspaceBrowser.listWorkspaces(forceRefresh) : Promise.resolve([]),
       productStore.syncDiskSkillsIfStaleAsync(forceRefresh),
     ]);
-    const wsSig = workspaces.map((w) => w.path).join('|');
+    const wsSig = buildBootstrapWorkspacesSig(workspaces);
     const modelsSig = discovery.models.map((m) => m.id).join('|');
     const dynHash = createHash('sha256')
       .update(`${discovery.errorCode ?? ''}\0${discovery.endpoint ?? ''}\0${modelsSig}\0${hostCapabilities.gitBranch ?? ''}\0${wsSig}`)
