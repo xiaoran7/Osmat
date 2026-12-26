@@ -6,7 +6,7 @@
  * memory or storage.
  * Author: Tanner
  */
-import type { EmbeddedAgentDescriptor, ProductHostCapabilities } from '@osmat/protocol';
+import type { DeclarativeMemoryState, EmbeddedAgentDescriptor, ProductHostCapabilities } from '@osmat/protocol';
 import type { ProductSettingsState } from '../types/product';
 import type { ProductBootstrapPayload } from './productAndroidBridge';
 import { knownSessionEntryCount } from './productSessionTree';
@@ -60,6 +60,18 @@ export function resolveBootstrapSwrScopeKey(overrides?: {
   return JSON.stringify([normalizedGateway, normalizedOrigin, normalizedTenant]);
 }
 
+function redactBootstrapMemory(raw?: Partial<DeclarativeMemoryState> | null): DeclarativeMemoryState {
+  return {
+    memoryEntries: [],
+    userEntries: [],
+    memoryChars: typeof raw?.memoryChars === 'number' && Number.isFinite(raw.memoryChars) ? raw.memoryChars : 0,
+    memoryLimit: typeof raw?.memoryLimit === 'number' && Number.isFinite(raw.memoryLimit) ? raw.memoryLimit : 2200,
+    userChars: typeof raw?.userChars === 'number' && Number.isFinite(raw.userChars) ? raw.userChars : 0,
+    userLimit: typeof raw?.userLimit === 'number' && Number.isFinite(raw.userLimit) ? raw.userLimit : 1375,
+    updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : '',
+  };
+}
+
 export function readBootstrapSwrSnapshot(deps: {
   normalizeSettings: (raw: Partial<ProductSettingsState>) => ProductSettingsState;
   defaultCaps: ProductHostCapabilities;
@@ -80,9 +92,7 @@ export function readBootstrapSwrSnapshot(deps: {
       ...(typeof parsed.hubOrigin === 'string' ? { hubOrigin: parsed.hubOrigin } : {}),
       ...(parsed.androidOrigin === null || typeof parsed.androidOrigin === 'string' ? { androidOrigin: parsed.androidOrigin } : {}),
       sessions: parsed.sessions,
-      memory: parsed.memory ?? {
-        memoryEntries: [], userEntries: [], memoryChars: 0, memoryLimit: 2200, userChars: 0, userLimit: 1375, updatedAt: '',
-      },
+      memory: redactBootstrapMemory(parsed.memory),
       skills: Array.isArray(parsed.skills) ? parsed.skills : [],
       checkpoints: Array.isArray(parsed.checkpoints) ? parsed.checkpoints : [],
       settings: deps.normalizeSettings(parsed.settings),
@@ -135,7 +145,7 @@ export function writeBootstrapSwrSnapshot(
       ...(typeof payload.hubOrigin === 'string' ? { hubOrigin: payload.hubOrigin } : {}),
       ...(payload.androidOrigin === null || typeof payload.androidOrigin === 'string' ? { androidOrigin: payload.androidOrigin } : {}),
       sessions: slimSessions,
-      memory: payload.memory,
+      memory: redactBootstrapMemory(payload.memory),
       skills: payload.skills.slice(0, 40),
       checkpoints: slimCheckpoints,
       settings: sanitizeSettings(payload.settings),

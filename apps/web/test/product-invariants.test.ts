@@ -100,6 +100,19 @@ describe('Osmat Product Invariants & Anti-Regression Guardrails', () => {
 
     const acrylicCss = readRepoFile('apps/web/src/styles/acrylic-and-backdrop.css');
     expect(acrylicCss).not.toMatch(/\.remote-message\.assistant\s*\{[^}]*border-left:\s*3px\s+solid/);
+    expect(acrylicCss).toMatch(
+      /:root\[data-has-backdrop="true"\]\[data-surface="solid"\]\s+:is\(\s*\.welcome-gateway-banner,\s*\.welcome-urgent-inline\s*\)\s*\{[^}]*background:\s*color-mix\(in oklab,\s*var\(--remote-amber\)\s+12%,\s*var\(--remote-surface\)\);[^}]*border-color:\s*var\(--amber-border\);[^}]*color:\s*var\(--remote-ink\);[^}]*text-shadow:\s*none;/s,
+    );
+    expect(acrylicCss).toContain(':root[data-glass-active="true"][data-has-backdrop="true"] .welcome-gateway-banner');
+
+    const shellSettingsCss = readRepoFile('apps/web/src/styles/shell-settings-v26.css');
+    expect(shellSettingsCss).toMatch(
+      /\.welcome-urgent-inline-copy\s*\{[^}]*min-width:\s*0;[^}]*flex:\s*1;\s*\}/s,
+    );
+    expect(shellSettingsCss).toMatch(/\.welcome-urgent-inline-copy\s*>\s*svg\s*\{\s*flex-shrink:\s*0;\s*\}/s);
+    expect(shellSettingsCss).toMatch(
+      /\.welcome-urgent-inline-copy\s*>\s*span\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,
+    );
 
     const mainTsx = readRepoFile('apps/web/src/main.tsx');
     const uxPatchImports = mainTsx.match(/ux-v\d+\.css/g) ?? [];

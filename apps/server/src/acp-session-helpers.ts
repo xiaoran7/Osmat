@@ -21,6 +21,7 @@ export const DEFAULT_ACP_IMAGE_PROMPT = '请分析附带的图片。';
 export interface AcpPromptPayload {
   text: string;
   images?: WireImageAttachment[];
+  rawImageCount: number;
 }
 
 export function asObject(val: unknown): Record<string, unknown> {
@@ -76,6 +77,7 @@ function normalizePromptImageBlock(
 
 export function extractPromptPayload(params: Record<string, unknown>): AcpPromptPayload {
   let text = '';
+  let rawImageCount = 0;
   const rawImages: Array<{ mediaType: string; dataBase64: string; name?: string }> = [];
   if (typeof params.prompt === 'string') {
     text = params.prompt.trim();
@@ -89,8 +91,14 @@ export function extractPromptPayload(params: Record<string, unknown>): AcpPrompt
       if (item && typeof item === 'object' && !Array.isArray(item)) {
         const rec = item as Record<string, unknown>;
         if (typeof rec.text === 'string' && rec.text) textParts.push(rec.text);
+        const type = typeof rec.type === 'string' ? rec.type.trim().toLowerCase() : '';
         const img = normalizePromptImageBlock(rec);
-        if (img) rawImages.push(img);
+        if (img) {
+          rawImageCount += 1;
+          rawImages.push(img);
+        } else if (type === 'image') {
+          rawImageCount += 1;
+        }
       }
     }
     text = textParts.join('\n').trim();
@@ -99,12 +107,13 @@ export function extractPromptPayload(params: Record<string, unknown>): AcpPrompt
   }
   if (Array.isArray(params.images)) {
     for (const item of params.images) {
+      rawImageCount += 1;
       const img = normalizePromptImageBlock(item);
       if (img) rawImages.push(img);
     }
   }
   const images = rawImages.length > 0 ? sanitizeIncomingImages(rawImages) : undefined;
-  return images ? { text, images } : { text };
+  return images ? { text, images, rawImageCount } : { text, rawImageCount };
 }
 
 /**
@@ -156,6 +165,7 @@ function sanitizeAcpImages(raw) {
 
 function extractPromptPayload(params) {
   let text = '';
+  let rawImageCount = 0;
   const rawImages = [];
   if (typeof params?.prompt === 'string') {
     text = params.prompt.trim();
@@ -168,8 +178,14 @@ function extractPromptPayload(params) {
       }
       if (item && typeof item === 'object' && !Array.isArray(item)) {
         if (typeof item.text === 'string' && item.text) parts.push(item.text);
+        const type = typeof item.type === 'string' ? item.type.trim().toLowerCase() : '';
         const img = normalizePromptImageBlock(item);
-        if (img) rawImages.push(img);
+        if (img) {
+          rawImageCount += 1;
+          rawImages.push(img);
+        } else if (type === 'image') {
+          rawImageCount += 1;
+        }
       }
     }
     text = parts.join('\\n').trim();
@@ -178,12 +194,13 @@ function extractPromptPayload(params) {
   }
   if (Array.isArray(params?.images)) {
     for (const item of params.images) {
+      rawImageCount += 1;
       const img = normalizePromptImageBlock(item);
       if (img) rawImages.push(img);
     }
   }
   const images = rawImages.length > 0 ? sanitizeAcpImages(rawImages) : undefined;
-  return images ? { text, images } : { text };
+  return images ? { text, images, rawImageCount } : { text, rawImageCount };
 }`;
 }
 

@@ -29,6 +29,9 @@ const SAMPLE_PNG_B64 =
 const SAMPLE_JPEG_B64 = '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
 const SAMPLE_WEBP_B64 = 'UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=';
 
+const IMAGE_VALIDATION_ERROR =
+  'Invalid params: image attachments must be PNG/JPEG/WebP/GIF within size limits.';
+
 describe('ACP prompt payload extraction (unit)', () => {
   it('extracts ACP, Anthropic, and WireImageAttachment image blocks alongside text', () => {
     const payload = extractPromptPayload({
@@ -40,6 +43,7 @@ describe('ACP prompt payload extraction (unit)', () => {
       ],
     });
     expect(payload.text).toBe('Diagnose these screenshots');
+    expect(payload.rawImageCount).toBe(3);
     expect(payload.images).toEqual([
       { mediaType: 'image/png', dataBase64: SAMPLE_PNG_B64 },
       { mediaType: 'image/jpeg', dataBase64: SAMPLE_JPEG_B64 },
@@ -47,18 +51,45 @@ describe('ACP prompt payload extraction (unit)', () => {
     ]);
   });
 
-  it('filters unsupported MIME types and rejects oversized single or total image payloads', () => {
-    const unsupported = extractPromptPayload({
-      prompt: [{ type: 'image', mimeType: 'image/svg+xml', data: 'PHN2Zz48L3N2Zz4=' }],
-    });
-    expect(unsupported).toEqual({ text: '' });
+  it('tracks rawImageCount for unsupported MIME types, malformed blocks, params.images, and oversized payloads', () => {
+    expect(
+      extractPromptPayload({
+        prompt: [{ type: 'image', mimeType: 'image/svg+xml', data: 'PHN2Zz48L3N2Zz4=' }],
+      }),
+    ).toEqual({ text: '', rawImageCount: 1 });
+
+    expect(
+      extractPromptPayload({
+        prompt: [{ type: 'image', mimeType: 'image/heic', data: SAMPLE_PNG_B64 }],
+      }),
+    ).toEqual({ text: '', rawImageCount: 1 });
+
+    expect(
+      extractPromptPayload({
+        prompt: [
+          { type: 'text', text: 'Check this' },
+          { type: 'image' },
+        ],
+        images: [{ mediaType: 'image/png' }],
+      }),
+    ).toEqual({ text: 'Check this', rawImageCount: 2 });
 
     const overSingle = Buffer.alloc(MAX_IMAGE_FILE_BYTES + 1, 1).toString('base64');
     expect(
       extractPromptPayload({
         prompt: [{ type: 'image', mimeType: 'image/png', data: overSingle }],
       }),
-    ).toEqual({ text: '' });
+    ).toEqual({ text: '', rawImageCount: 1 });
+
+    expect(
+      extractPromptPayload({
+        prompt: [
+          { type: 'text', text: 'Fix this bug' },
+          { type: 'image', mimeType: 'image/png', data: SAMPLE_PNG_B64 },
+          { type: 'image', mimeType: 'image/png', data: overSingle },
+        ],
+      }),
+    ).toEqual({ text: 'Fix this bug', rawImageCount: 2 });
 
     const chunkBytes = Math.floor(MAX_IMAGE_FILE_BYTES - 1024);
     const chunkB64 = Buffer.alloc(chunkBytes, 2).toString('base64');
@@ -68,7 +99,10 @@ describe('ACP prompt payload extraction (unit)', () => {
       mimeType: 'image/png',
       data: chunkB64,
     }));
-    expect(extractPromptPayload({ prompt: overTotalBlocks })).toEqual({ text: '' });
+    expect(extractPromptPayload({ prompt: overTotalBlocks })).toEqual({
+      text: '',
+      rawImageCount: countToExceedTotal,
+    });
   });
 });
 
@@ -174,13 +208,16 @@ describe('OsmatAcpServer image forwarding', () => {
       ],
     });
 
-    // 4) Empty prompt and invalid-image-only prompt -> -32602
+    // 4) Empty prompt preserves empty-prompt -32602; invalid/mixed images return image validation -32602
     const [emptyRes] = await server.handleRpcLine(
       JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId, prompt: [] } }),
     );
-    expect(JSON.parse(emptyRes!)).toMatchObject({ id: 5, error: { code: -32602 } });
+    expect(JSON.parse(emptyRes!)).toMatchObject({
+      id: 5,
+      error: { code: -32602, message: 'Invalid params: non-empty prompt is required.' },
+    });
 
-    const [invalidImgRes] = await server.handleRpcLine(
+    const [svgImgRes] = await server.handleRpcLine(
       JSON.stringify({
         jsonrpc: '2.0',
         id: 6,
@@ -191,8 +228,120 @@ describe('OsmatAcpServer image forwarding', () => {
         },
       }),
     );
-    expect(JSON.parse(invalidImgRes!)).toMatchObject({ id: 6, error: { code: -32602 } });
+    expect(JSON.parse(svgImgRes!)).toMatchObject({
+      id: 6,
+      error: { code: -32602, message: IMAGE_VALIDATION_ERROR },
+    });
+
+    const [heicImgRes] = await server.handleRpcLine(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'session/prompt',
+        params: {
+          sessionId,
+          prompt: [{ type: 'image', mimeType: 'image/heic', data: SAMPLE_PNG_B64 }],
+        },
+      }),
+    );
+    expect(JSON.parse(heicImgRes!)).toMatchObject({
+      id: 7,
+      error: { code: -32602, message: IMAGE_VALIDATION_ERROR },
+    });
+
+    const overSingle = Buffer.alloc(MAX_IMAGE_FILE_BYTES + 1, 1).toString('base64');
+    const [mixedOversizedRes] = await server.handleRpcLine(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 8,
+        method: 'session/prompt',
+        params: {
+          sessionId,
+          prompt: [
+            { type: 'text', text: 'Fix this bug' },
+            { type: 'image', mimeType: 'image/png', data: SAMPLE_PNG_B64 },
+            { type: 'image', mimeType: 'image/png', data: overSingle },
+          ],
+        },
+      }),
+    );
+    expect(JSON.parse(mixedOversizedRes!)).toMatchObject({
+      id: 8,
+      error: { code: -32602, message: IMAGE_VALIDATION_ERROR },
+    });
+
+    const [malformedImgRes] = await server.handleRpcLine(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 9,
+        method: 'session/prompt',
+        params: {
+          sessionId,
+          prompt: [
+            { type: 'text', text: 'Fix this bug' },
+            { type: 'image', mimeType: 'image/png' },
+          ],
+        },
+      }),
+    );
+    expect(JSON.parse(malformedImgRes!)).toMatchObject({
+      id: 9,
+      error: { code: -32602, message: IMAGE_VALIDATION_ERROR },
+    });
     expect(capturedTurns).toHaveLength(3);
+  });
+
+  it('routes omo-dag dag-explore to multimodal-looker for valid image prompts without visual keywords', async () => {
+    const server = new OsmatAcpServer(undefined, {
+      streamTurn: async (req) => {
+        req.onEvent?.({ type: 'text_delta', delta: 'ok' });
+        return {
+          ok: true,
+          protocolUsed: 'anthropic-messages',
+          stopReason: 'end_turn',
+          text: 'ok',
+          thinking: '',
+          toolCalls: [],
+          resolvedModel: req.model.id,
+          resolvedProvider: 'anthropic',
+          ttftMs: 1,
+          usage: { inputTokens: 10, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+
+    const [newLine] = await server.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: '.' } }),
+    );
+    const sessionId = (JSON.parse(newLine!) as { result: { sessionId: string } }).result.sessionId;
+
+    const lines = await server.handleRpcLine(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'session/prompt',
+        params: {
+          sessionId,
+          harnessMode: 'omo-dag',
+          prompt: [
+            { type: 'text', text: 'Fix this bug' },
+            { type: 'image', mimeType: 'image/png', data: SAMPLE_PNG_B64 },
+          ],
+        },
+      }),
+    );
+    expect(JSON.parse(lines.at(-1)!)).toMatchObject({
+      id: 2,
+      result: { stopReason: 'end_turn', sessionId },
+    });
+    const session = (
+      server as unknown as {
+        sessions: Map<string, { entries: Array<{ dagSnapshot?: Array<{ id: string; category: string }> }> }>;
+      }
+    ).sessions.get(sessionId);
+    const dagEntry = session?.entries.find((e) => Array.isArray(e.dagSnapshot));
+    const exploreNode = dagEntry?.dagSnapshot?.find((n) => n.id === 'dag-explore');
+    expect(exploreNode?.category).toBe('multimodal-looker');
   });
 });
 
@@ -324,7 +473,7 @@ describe('ACP plugin bridge image forwarding', () => {
         ],
       });
 
-      // 4) Empty prompt and invalid-image-only prompt -> -32602 without calling hub
+      // 4) Empty prompt preserves empty-prompt -32602; invalid/mixed images return image validation -32602 without calling hub
       send({
         jsonrpc: '2.0',
         id: 4,
@@ -332,7 +481,7 @@ describe('ACP plugin bridge image forwarding', () => {
         params: { sessionId: 'osmat_sess_img', prompt: '' },
       });
       const r4 = await waitForId(4);
-      expect(r4.error).toMatchObject({ code: -32602 });
+      expect(r4.error).toMatchObject({ code: -32602, message: 'sessionId and prompt are required' });
 
       send({
         jsonrpc: '2.0',
@@ -344,7 +493,51 @@ describe('ACP plugin bridge image forwarding', () => {
         },
       });
       const r5 = await waitForId(5);
-      expect(r5.error).toMatchObject({ code: -32602 });
+      expect(r5.error).toMatchObject({ code: -32602, message: IMAGE_VALIDATION_ERROR });
+
+      send({
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'session/prompt',
+        params: {
+          sessionId: 'osmat_sess_img',
+          prompt: [{ type: 'image', mimeType: 'image/heic', data: SAMPLE_PNG_B64 }],
+        },
+      });
+      const r6 = await waitForId(6);
+      expect(r6.error).toMatchObject({ code: -32602, message: IMAGE_VALIDATION_ERROR });
+
+      const overSingle = Buffer.alloc(MAX_IMAGE_FILE_BYTES + 1, 1).toString('base64');
+      send({
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'session/prompt',
+        params: {
+          sessionId: 'osmat_sess_img',
+          prompt: [
+            { type: 'text', text: 'Fix this bug' },
+            { type: 'image', mimeType: 'image/png', data: SAMPLE_PNG_B64 },
+            { type: 'image', mimeType: 'image/png', data: overSingle },
+          ],
+        },
+      });
+      const r7 = await waitForId(7);
+      expect(r7.error).toMatchObject({ code: -32602, message: IMAGE_VALIDATION_ERROR });
+
+      send({
+        jsonrpc: '2.0',
+        id: 8,
+        method: 'session/prompt',
+        params: {
+          sessionId: 'osmat_sess_img',
+          prompt: [
+            { type: 'text', text: 'Fix this bug' },
+            { type: 'image' },
+          ],
+        },
+      });
+      const r8 = await waitForId(8);
+      expect(r8.error).toMatchObject({ code: -32602, message: IMAGE_VALIDATION_ERROR });
       expect(postedBodies).toHaveLength(3);
     } finally {
       child.stdin.end();
