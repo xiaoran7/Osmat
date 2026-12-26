@@ -345,4 +345,22 @@ describe('GFM table cell splitting (splitTableCells) and MarkdownView SSR', () =
       expect(html).toContain('<code class="md-inline-code">foo\\</code>');
     }
   });
+  it('keeps pipe-containing quotes and lists after a table as distinct blocks', () => {
+    const table = ['| Field | Value |', '| --- | --- |', '| Status | Ready |'].join('\n');
+    const quote = '> Review | important | preserve this caveat';
+    const list = '- Item | value | preserve this item';
+    for (const block of [quote, list]) {
+      const doc = [table, block].join('\n');
+      expect(splitMarkdownBlocks(doc)).toEqual([table, block]);
+      expect(renderMd(doc)).toContain(block === quote ? 'preserve this caveat' : 'preserve this item');
+      for (const step of [1, 5]) assertStreamingParity(doc, step);
+    }
+    const doc = [table, quote, list].join('\n');
+    expect(splitMarkdownBlocks(doc)).toEqual([table, quote, list]);
+    expect(renderMd(doc)).toContain('<blockquote class="md-blockquote">');
+    expect(renderMd(doc)).toContain('preserve this item');
+    const literal = [table, '| > literal | - literal |', '| a \\| b | `c|d` |'].join('\n');
+    expect(splitMarkdownBlocks(literal)).toEqual([literal]);
+  });
+
 });

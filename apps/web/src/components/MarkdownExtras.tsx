@@ -369,7 +369,7 @@ export function splitMarkdownBlocksWithSettleOffset(
     const nextLine = lines[i + 1];
     const startsTable = line.includes('|') && nextLine !== undefined && isGfmSeparatorRow(nextLine);
 
-    if (bufKind === 'table' && !line.includes('|')) {
+    if (bufKind === 'table' && (!line.includes('|') || isQuote || isList)) {
       flush();
     } else if (bufKind === 'quote' && !isQuote) {
       flush();
