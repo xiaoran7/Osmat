@@ -217,7 +217,7 @@ export interface OsmatProductStore {
     harnessMode?: HarnessMode;
     executionPlane?: ExecutionPlane;
     initialPrompt?: string;
-  }) => Promise<string>;
+  }) => Promise<string | null>;
   renameSession: (id: string, title: string) => Promise<void>;
   togglePinSession: (id: string) => Promise<void>;
   archiveSession: (id: string, archived?: boolean, fromMirror?: boolean) => Promise<boolean>;

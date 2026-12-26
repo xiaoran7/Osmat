@@ -12,6 +12,8 @@ import { asObj } from './local-runner-merge.js';
 const DEFAULT_DELTA_CACHE_CAPACITY = 256;
 
 interface DeltaCacheEntry {
+  runnerId: string;
+  hubSessionId: string;
   segments: Map<number, string>;
 }
 
@@ -37,7 +39,7 @@ export class LocalReplyDeltaCache {
     if (!Number.isSafeInteger(cursor) || cursor < 0 || !delta) return;
     const key = deltaCacheKey(runnerId, hubSessionId, itemId);
     const existing = this.entries.get(key);
-    const entry: DeltaCacheEntry = existing ?? { segments: new Map<number, string>() };
+    const entry: DeltaCacheEntry = existing ?? { runnerId, hubSessionId, segments: new Map<number, string>() };
     if (!entry.segments.has(cursor)) {
       entry.segments.set(cursor, delta);
     }
@@ -75,6 +77,28 @@ export class LocalReplyDeltaCache {
       prefix += text;
     }
     return prefix;
+  }
+
+  public clearSession(runnerId: string, hubSessionId: string, maxRetainedCursor?: number): void {
+    if (maxRetainedCursor !== undefined) {
+      let regressed = false;
+      for (const entry of this.entries.values()) {
+        if (entry.runnerId !== runnerId || entry.hubSessionId !== hubSessionId) continue;
+        for (const cursor of entry.segments.keys()) {
+          if (cursor > maxRetainedCursor) {
+            regressed = true;
+            break;
+          }
+        }
+        if (regressed) break;
+      }
+      if (!regressed) return;
+    }
+    for (const [key, entry] of this.entries) {
+      if (entry.runnerId === runnerId && entry.hubSessionId === hubSessionId) {
+        this.entries.delete(key);
+      }
+    }
   }
 
   public clear(): void {

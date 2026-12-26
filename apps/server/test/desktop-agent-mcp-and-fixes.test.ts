@@ -773,4 +773,27 @@ describe('Desktop Agent Audit Fixes, Local MCP Client & Multi-Provider Web Searc
       error: 'Windows desktop inspection driver is not attached in this runtime.',
     });
   });
+
+  it('invalidates cold isolatedPreviewCaches on POST /v1/memory without needing invalidate: true', async () => {
+    const wsDir = makeTempDir('osmat-cold-mem-ws-');
+    const srv = createOsmatServer({ port: 0, workspaceDir: wsDir, dataDir: makeTempDir('osmat-cold-mem-data-'), skipAdbProbe: true });
+    const { url } = await srv.start(0, '127.0.0.1');
+    try {
+      const compile = () => fetch(`${url}/v1/prompt/compile`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: 'cold_mem_preview', workspacePath: wsDir, modelId: 'gpt-5.4', harnessMode: 'pi-sovereign' }),
+      }).then((r) => r.json() as Promise<{ ok: boolean; fromCache: boolean; prompt: { combinedText: string } }>);
+      expect((await compile()).fromCache).toBe(false);
+      expect((await compile()).fromCache).toBe(true);
+      await fetch(`${url}/v1/memory`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'add', target: 'USER.md', content: 'Prefer concise diffs.' }),
+      });
+      const after = await compile();
+      expect(after.fromCache).toBe(false);
+      expect(after.prompt.combinedText).toContain('Prefer concise diffs.');
+    } finally {
+      await srv.shutdown();
+    }
+  });
 });
