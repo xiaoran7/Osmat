@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复同名工作站远程操控界面丢失设备区分后缀的问题：`RemoteDesktopOverlayHost` 通过 `resolveLiveDeviceDetailTarget` 实时解析 `activeDesktopTarget`（保持 `deviceKey` 稳定不重挂载），在 `agenthubRunnerLabels.ts` 新增共享辅助函数 `formatDeviceTargetLabel` 并在 `RemoteDesktopStage` 顶栏标题、对话框 `aria-label` 与 `RemoteDesktopStatusCard` 中统一展示区分标识（支持中英文及 `Local`/`本机`），同时在 `RemoteDesktopTopbar` 切换单窗口标题时保留工作站区分徽标与完整提示（无重名时不冗余展示）。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
