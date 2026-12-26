@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复欢迎页首条消息在 `createProductSession` 请求在途期间切换至已有会话后，新建会话返回无条件抢占焦点并中止目标会话历史加载的问题（`apps/web/src/state/productRunActions.ts`）：保留新会话加入会话列表并在后台继续运行，仅在 `activeSessionIdRef.current === initialSid` 时调用 `setActiveSessionId(sid)`，并将 `setActivePageState('chat')` 收窄至 `!targetSessionId && activeSessionIdRef.current === sid`，补充回归测试 `apps/web/test/create-session-focus-guard.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
