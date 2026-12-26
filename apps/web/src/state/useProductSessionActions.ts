@@ -6,6 +6,12 @@
 import { useCallback, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import { firstPromptTitle } from '../lib/codexTranscript';
+import {
+  deliverSessionExport,
+  formatLocalSessionExport,
+  resolveFullLocalSession,
+  type SessionExportAction,
+} from '../lib/sessionExport';
 import type {
   ExecutionPlane, HarnessMode, ModelStrengthProfile, PersistentChatSession,
 } from '@osmat/protocol';
@@ -243,6 +249,25 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     pushToast(getActiveStoreMessages().toastSessionExported(out.filename));
   }, [gatewayScopeSeqRef, sessionsRef, pushToast]);
 
+  const exportSession = useCallback(async (sessionId: string, action: SessionExportAction) => {
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
+    const full = await resolveFullLocalSession(sessionId, sessionsRef.current);
+    if (!scopeGuard.isCurrent()) return;
+    const m = getActiveStoreMessages();
+    if (!full) {
+      pushToast(m.toastExportSessionNotFound);
+      return;
+    }
+    const formatted = formatLocalSessionExport(full);
+    const delivered = await deliverSessionExport(action, formatted);
+    if (!scopeGuard.isCurrent()) return;
+    if (action === 'copy-markdown') {
+      pushToast(delivered.ok ? m.toastSessionCopiedMarkdown : m.toastSessionCopyFailed);
+      return;
+    }
+    if (delivered.filename) pushToast(m.toastSessionExported(delivered.filename));
+  }, [gatewayScopeSeqRef, sessionsRef, pushToast]);
+
   return {
     createNewSession,
     renameSession,
@@ -251,5 +276,6 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     deleteSession,
     branchFromEntry,
     exportSessionMarkdown,
+    exportSession,
   };
 }

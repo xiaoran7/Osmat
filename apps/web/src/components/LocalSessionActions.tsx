@@ -8,7 +8,7 @@ import { registerOverlayBackHandler } from './Primitives';
 
 export type LocalSessionStoreActions = Pick<
   OsmatProductStore,
-  'renameSession' | 'togglePinSession' | 'exportSessionMarkdown' | 'archiveSession' | 'deleteSession'
+  'renameSession' | 'togglePinSession' | 'exportSessionMarkdown' | 'exportSession' | 'archiveSession' | 'deleteSession'
 >;
 
 type SessionProps = { store: LocalSessionStoreActions; session: PersistentChatSession };
@@ -115,6 +115,14 @@ export function LocalSessionActions({ session, store, onRename }: SessionProps &
           <button type="button" role="menuitem" className="session-menu-item"
             onClick={event => { event?.stopPropagation?.(); closeAndRestoreFocus(); void store.exportSessionMarkdown(id); }}>
             {t.exportMd}
+          </button>
+          <button type="button" role="menuitem" className="session-menu-item"
+            onClick={event => { event?.stopPropagation?.(); closeAndRestoreFocus(); void store.exportSession?.(id, 'json'); }}>
+            {t.exportJson}
+          </button>
+          <button type="button" role="menuitem" className="session-menu-item"
+            onClick={event => { event?.stopPropagation?.(); closeAndRestoreFocus(); void store.exportSession?.(id, 'copy-markdown'); }}>
+            {t.copyAsMarkdown}
           </button>
           <button type="button" role="menuitem" className="session-menu-item"
             onClick={event => { event?.stopPropagation?.(); closeMenu(); void store.archiveSession(id, !session.archived); }}>

@@ -229,6 +229,7 @@ export interface OsmatProductStore {
   clearSearchJumpTarget?: () => void;
   jumpToSessionEntry?: (sessionId: string, entryId?: string, query?: string) => Promise<void>;
   exportSessionMarkdown: (sessionId: string) => Promise<void>;
+  exportSession?: (sessionId: string, action: 'markdown' | 'json' | 'copy-markdown') => Promise<void>;
 
   // Composer, Tiering, Streaming, Steer & Quotes
   selectedModelId: string;

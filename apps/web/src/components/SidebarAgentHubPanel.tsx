@@ -7,6 +7,7 @@ import {
   type AgentHubSidebarSubItem,
 } from '../lib/agenthubSessionTree';
 import { formatAgentHubBannerError } from '../lib/agenthubWorkspaceFormat';
+import { runRemoteSessionExport, type SessionExportAction } from '../lib/sessionExport';
 import {
   combineConversations,
   conversationSelectionKey,
@@ -397,15 +398,28 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   const handleStartRename = useCallback((sessionId: string) => setRenamingId(sessionId), []);
   const handleCloseRename = useCallback(() => setRenamingId(null), []);
 
+  const handleExportRemote = useCallback((item: AgentHubSidebarItem, action: SessionExportAction) => {
+    const activeCtx = hub.getActiveRemoteExportContext?.();
+    const bound = item.boundSession ?? (item.hubSessionId ? hub.sessions.find(s => s.runnerId === item.runnerId && s.hubSessionId === item.hubSessionId) : undefined);
+    return runRemoteSessionExport(action, {
+      session: bound ?? null, runnerId: item.runnerId, runnerOnline: item.runnerOnline,
+      runners: hub.runners, sessions: hub.sessions, verifiedLocalRunnerId: hub.verifiedLocalRunnerId,
+      activeTarget: activeCtx?.activeTarget ?? hub.activeTarget, activeItems: activeCtx?.activeItems,
+      activePlanSteps: activeCtx?.activePlanSteps, streamConnected: hub.streamConnected,
+      pushToast: product.pushToast, isEn,
+    });
+  }, [hub, product.pushToast, isEn]);
+
   const localActions = useMemo(
     () => ({
       renameSession: product.renameSession,
       togglePinSession: product.togglePinSession,
       exportSessionMarkdown: product.exportSessionMarkdown,
+      exportSession: product.exportSession,
       archiveSession: handleLocalArchiveSession,
       deleteSession: product.deleteSession,
     }),
-    [product.renameSession, product.togglePinSession, product.exportSessionMarkdown, handleLocalArchiveSession, product.deleteSession],
+    [product.renameSession, product.togglePinSession, product.exportSessionMarkdown, product.exportSession, handleLocalArchiveSession, product.deleteSession],
   );
 
   const handleApplyBatchArchive = async () => {
@@ -707,6 +721,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                     onWarm={scheduleWarm}
                     onCancelWarm={cancelWarm}
                     onToggleArchive={handleToggleSingleArchive}
+                    onExportRemote={handleExportRemote}
                     onStartRename={handleStartRename}
                     onCloseRename={handleCloseRename}
                   />

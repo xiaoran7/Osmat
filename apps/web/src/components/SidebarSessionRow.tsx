@@ -1,9 +1,11 @@
 import { memo } from 'react';
 import type { AgentHubSidebarItem, AgentHubSidebarSubItem } from '../lib/agenthubSessionTree';
 import { conversationSelectionKey, type Conversation } from '../lib/conversationList';
+import type { SessionExportAction } from '../lib/sessionExport';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
-import { IconArchive, IconCheck, IconChevronRight, IconRestore } from './Icons';
+import { IconCheck, IconChevronRight } from './Icons';
 import { LocalSessionActions, SessionRenameInput, type LocalSessionStoreActions } from './LocalSessionActions';
+import { RemoteSessionRowMenu } from './SessionExportMenu';
 
 export interface SidebarSessionRowProps {
   item: Conversation;
@@ -25,6 +27,7 @@ export interface SidebarSessionRowProps {
   onWarm: (item: Conversation, immediate?: boolean) => void;
   onCancelWarm: () => void;
   onToggleArchive: (item: AgentHubSidebarItem) => void;
+  onExportRemote?: (item: AgentHubSidebarItem, action: SessionExportAction) => void | Promise<unknown>;
   onStartRename: (sessionId: string) => void;
   onCloseRename: () => void;
 }
@@ -49,6 +52,7 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
   onWarm,
   onCancelWarm,
   onToggleArchive,
+  onExportRemote,
   onStartRename,
   onCloseRename,
 }: SidebarSessionRowProps) {
@@ -158,18 +162,12 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
                 {item.pendingCount}
               </span>
             ) : null}
-            <button
-              type="button"
-              className="ah-tree-copy-btn"
-              aria-label={showArchived ? (isEn ? 'Restore session' : '恢复会话') : (isEn ? 'Archive session' : '归档会话')}
-              title={showArchived ? (isEn ? 'Restore to list' : '取消归档') : (isEn ? 'Archive (hide without deleting files)' : '归档会话（保留原文件）')}
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggleArchive(item);
-              }}
-            >
-              {showArchived ? <IconRestore size={12} /> : <IconArchive size={12} />}
-            </button>
+            <RemoteSessionRowMenu
+              title={item.title}
+              showArchived={showArchived}
+              onExport={(action) => onExportRemote?.(item, action)}
+              onToggleArchive={() => onToggleArchive(item)}
+            />
           </div>
         ) : null}
       </div>
