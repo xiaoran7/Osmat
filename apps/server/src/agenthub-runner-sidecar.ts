@@ -417,6 +417,9 @@ export class AgentHubRunnerSidecarManager {
     if (isRunnerSupervisedByHost()) {
       return buildHostSupervisedStartBlockedResult(current);
     }
+    if (current.hostNotRunning && !current.managedByOsmat) {
+      return buildExternalRunnerProtectedResult(current);
+    }
     if (this.runnerStarting) {
       return waitForStartingRunner({
         timeoutMs: this.startupTimeoutMs,
@@ -558,7 +561,7 @@ export class AgentHubRunnerSidecarManager {
     }
     if (!reapedManaged) {
       const current = await this.getStatus(true);
-      if (current.state === 'external_running') {
+      if (current.state === 'external_running' || current.hostNotRunning) {
         return buildExternalRunnerProtectedResult(current);
       }
       return { ok: true, statusCode: 200, status: current, message: '本机托管 Runner 未在运行' };
