@@ -33,8 +33,7 @@ import {
 } from './productSseClient';
 import { fetchWithLoopbackTokenRetry } from './productSseReplayRecovery';
 import {
-  getActiveConnectionInfo, primeActiveConnectionFromBootstrap,
-  resetActiveConnectionInfo, setActiveConnectionInfo,
+  getActiveConnectionInfo, primeActiveConnectionFromBootstrap, resetActiveConnectionInfo, setActiveConnectionInfo,
 } from './productBootstrapConn';
 import { getDesktopLocalHubToken, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import { isPlatformGatewayBuild } from '../lib/platformGateway';
