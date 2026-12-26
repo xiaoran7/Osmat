@@ -1,4 +1,4 @@
-import type { ModelDescriptor } from '@osmat/protocol';
+import type { ModelDescriptor, WireImageAttachment } from '@osmat/protocol';
 
 /**
  * Isomorphic SSE frame payload recovery and Anthropic tool ID normalization helpers.
@@ -186,5 +186,54 @@ export function resolveWireUserText(
   return !allowImages && hasImages && content.trim().length === 0
     ? WIRE_IMAGE_OMITTED_PLACEHOLDER
     : content;
+}
+
+export function toAnthropicImageBlocks(images?: WireImageAttachment[]): Array<Record<string, unknown>> {
+  if (!images || images.length === 0) return [];
+  return images.map((img) => ({
+    type: 'image',
+    source: { type: 'base64', media_type: img.mediaType, data: img.dataBase64 },
+  }));
+}
+
+export function isWhitespaceOnlyAnthropicTextBlock(block: Record<string, unknown>): boolean {
+  return block.type === 'text' && (typeof block.text !== 'string' || block.text.trim().length === 0);
+}
+
+/**
+ * Merges consecutive Anthropic assistant blocks, hoisting `thinking` and
+ * `redacted_thinking` blocks ahead of `text` / `tool_use` blocks while
+ * preserving relative order inside each group.
+ */
+export function mergeAnthropicAssistantBlocks(
+  existing: ReadonlyArray<Record<string, unknown>>,
+  incoming: ReadonlyArray<Record<string, unknown>>,
+): Array<Record<string, unknown>> {
+  const thinking: Array<Record<string, unknown>> = [];
+  const rest: Array<Record<string, unknown>> = [];
+  for (const block of existing) {
+    if (block.type === 'thinking' || block.type === 'redacted_thinking') thinking.push(block);
+    else rest.push(block);
+  }
+  for (const block of incoming) {
+    if (block.type === 'thinking' || block.type === 'redacted_thinking') thinking.push(block);
+    else rest.push(block);
+  }
+  return [...thinking, ...rest];
+}
+
+/**
+ * Walks backward over Anthropic user content blocks, skipping whitespace-only
+ * `text` blocks, and attaches `cache_control: { type: 'ephemeral' }` to the
+ * last eligible block only. Returns `true` when a breakpoint was attached.
+ */
+export function attachAnthropicUserCacheBreakpoint(blocks: Array<Record<string, unknown>>): boolean {
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const block = blocks[i]!;
+    if (isWhitespaceOnlyAnthropicTextBlock(block)) continue;
+    block.cache_control = { type: 'ephemeral' };
+    return true;
+  }
+  return false;
 }
 

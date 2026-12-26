@@ -23,6 +23,17 @@
       return null;
     }
   };
+  var isValidExternalMediaUrl = function (raw) {
+    if (typeof raw !== "string") return false;
+    var trimmed = raw.trim();
+    if (!trimmed || !/^https?:\/\//i.test(trimmed)) return false;
+    try {
+      var parsedUrl = new URL(trimmed);
+      return parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:";
+    } catch {
+      return false;
+    }
+  };
 
   try {
     var params = null;
@@ -94,6 +105,9 @@
       if (!oldDefault) {
         if (["default", "preset", "diy", "media"].includes(bg.mode)) bgMode = bg.mode;
         if (parsed.surfaceStyle === "acrylic" || parsed.surfaceStyle === "liquid") surfaceStyle = parsed.surfaceStyle;
+      }
+      if (bgMode === "media" && !Boolean(bg.hasStoredBlob) && !isValidExternalMediaUrl(bg.mediaExternalUrl)) {
+        bgMode = "none";
       }
       var rawAlpha = typeof bg.glassAlpha === "number" ? bg.glassAlpha : 0.72;
       glassAlpha = ver < 2 || (ver < 6 && surfaceStyle !== "solid" && rawAlpha < 0.56)

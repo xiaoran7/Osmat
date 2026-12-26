@@ -85,6 +85,9 @@ export function CdsSelect({
     [options, value]
   );
   const selectedOption = selectedIndex >= 0 ? options[selectedIndex] : options[0];
+  const effectiveActiveIndex = activeIndex >= 0 && activeIndex < options.length
+    ? activeIndex
+    : selectedIndex >= 0 ? selectedIndex : options.length > 0 ? 0 : -1;
 
   const measure = useCallback(() => {
     const btn = triggerRef.current;
@@ -216,10 +219,12 @@ export function CdsSelect({
   }, [open, closeMenu]);
 
   useLayoutEffect(() => {
-    if (!open || activeIndex < 0) return;
-    const el = menuRef.current?.querySelector<HTMLElement>(`[data-opt-idx="${activeIndex}"]`);
+    if (!open) return;
+    if (effectiveActiveIndex < 0) { closeMenu(false); return; }
+    if (effectiveActiveIndex !== activeIndex) setActiveIndex(effectiveActiveIndex);
+    const el = menuRef.current?.querySelector<HTMLElement>(`[data-opt-idx="${effectiveActiveIndex}"]`);
     el?.scrollIntoView({ block: 'nearest' });
-  }, [open, activeIndex]);
+  }, [open, activeIndex, effectiveActiveIndex, closeMenu]);
 
   const handleKeyDown = (event: ReactKeyboardEvent) => {
     if (disabled || options.length === 0) return;
@@ -244,14 +249,14 @@ export function CdsSelect({
       setActiveIndex(options.length - 1);
     } else if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
-      commitIndex(activeIndex >= 0 ? activeIndex : 0);
+      commitIndex(effectiveActiveIndex);
     } else if (event.key === 'Tab') {
       closeMenu(false);
     }
   };
 
   const activeDescendant =
-    open && activeIndex >= 0 ? `${listId}-opt-${activeIndex}` : undefined;
+    open && effectiveActiveIndex >= 0 ? `${listId}-opt-${effectiveActiveIndex}` : undefined;
 
   return (
     <>
@@ -317,7 +322,7 @@ export function CdsSelect({
             >
               {options.map((opt, idx) => {
                 const isSelected = opt.value === value;
-                const isActive = idx === activeIndex;
+                const isActive = idx === effectiveActiveIndex;
                 return (
                   <button
                     key={`${opt.value}-${idx}`}

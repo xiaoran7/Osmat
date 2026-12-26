@@ -5,6 +5,7 @@
  * Author: Tanner
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import { composerKey } from './composerPreferences';
 import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT, safeSetStorage } from '../utils/experienceContinuity';
 import { ensureDesktopLocalHub, isTauriDesktopHost } from '../utils/tauriHostBridge';
@@ -416,13 +417,13 @@ export function useProductStoreAux(params: {
           setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated));
         }).catch(() => {});
       }
-      pushToast('已切换为不使用工作区');
+      pushToast(getActiveStoreMessages().toastWorkspaceCleared);
       return { ok: true };
     }
     const res = await selectProductWorkspace(clean, signal);
     if (seq !== selection.current || sid !== activeSessionIdRef.current || signal?.aborted) return { ok: false };
     if (!res.ok || !res.workspace) {
-      const error = res.error ?? '目录不可用';
+      const error = res.error ?? getActiveStoreMessages().toastWorkspaceUnavailable;
       pushToast(error);
       return { ok: false, error };
     }
@@ -441,11 +442,11 @@ export function useProductStoreAux(params: {
         setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated));
       }).catch(() => {});
     }
-    const gitSuffix = res.workspace.gitBranch ? ` (${res.workspace.gitBranch})` : '';
+    const m = getActiveStoreMessages();
     pushToast(
       res.created
-        ? `已自动创建并切换工作区：${res.workspace.label}${gitSuffix}`
-        : `已切换工作区：${res.workspace.label}${gitSuffix}`,
+        ? m.toastWorkspaceCreatedAndSwitched(res.workspace.label, res.workspace.gitBranch)
+        : m.toastWorkspaceSwitched(res.workspace.label, res.workspace.gitBranch),
     );
     return { ok: true };
   }, [activeSessionIdRef, cancelTerminalCommand, gatewayScopeSeqRef, pushToast, setSelectedWorkspacePathState, setSessions, workspaceExplicitlyClearedRef]);

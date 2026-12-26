@@ -175,6 +175,41 @@ describe('buildCanvasKeyInputPayload & isCanvasFocusReleaseShortcut', () => {
     }
   });
 
+  it('routes Shift+Space as a key shortcut while preserving plain Space and shifted printable characters', () => {
+    expect(buildCanvasKeyInputPayload(makeKeyEvent({ key: ' ', code: 'Space', shiftKey: true }))).toEqual({
+      kind: 'key',
+      key: ' ',
+      code: 'Space',
+      state: 'press',
+      ctrl: false,
+      alt: false,
+      shift: true,
+      meta: false,
+    });
+    expect(buildCanvasKeyInputPayload(makeKeyEvent({ key: ' ', code: '', shiftKey: true }))).toEqual({
+      kind: 'key',
+      key: ' ',
+      code: '',
+      state: 'press',
+      ctrl: false,
+      alt: false,
+      shift: true,
+      meta: false,
+    });
+    expect(buildCanvasKeyInputPayload(makeKeyEvent({ key: ' ', code: 'Space', shiftKey: false }))).toEqual({
+      kind: 'text',
+      text: ' ',
+    });
+    expect(buildCanvasKeyInputPayload(makeKeyEvent({ key: 'A', code: 'KeyA', shiftKey: true }))).toEqual({
+      kind: 'text',
+      text: 'A',
+    });
+    expect(buildCanvasKeyInputPayload(makeKeyEvent({ key: '!', code: 'Digit1', shiftKey: true }))).toEqual({
+      kind: 'text',
+      text: '!',
+    });
+  });
+
   it('forwards all runner-supported navigation, function, space, and alphanumeric key shortcuts', () => {
     const namedKeys = [
       'Enter',

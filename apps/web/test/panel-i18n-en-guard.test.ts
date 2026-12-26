@@ -34,6 +34,10 @@ import {
   MESSAGES,
   type OsmatLocale,
 } from '../src/i18n/messages';
+import {
+  STORE_TOAST_MESSAGES_EN,
+  STORE_TOAST_MESSAGES_ZH,
+} from '../src/i18n/storeToastMessages';
 import type { RemoteRunnerInfo, RemoteUsageDigest } from '../src/lib/agenthubRemoteClient';
 import { formatMagpieMcpTestOutput } from '../src/lib/magpieStageHelpers';
 import type { MagpiePluginStore } from '../src/state/useMagpiePluginStore';
@@ -269,6 +273,25 @@ describe('Modular i18n catalog parity', () => {
       assertNoUnexpectedCjk(MESSAGES.en[key], `MESSAGES.en.${key}`);
       expect(MESSAGES.zh[key]).toMatch(CJK_RE);
     }
+  });
+
+  it('keeps zero CJK characters in every STORE_TOAST_MESSAGES_EN entry and preserves dynamic values', () => {
+    expect(Object.keys(STORE_TOAST_MESSAGES_EN).sort()).toEqual(
+      Object.keys(STORE_TOAST_MESSAGES_ZH).sort(),
+    );
+    for (const [key, entry] of Object.entries(STORE_TOAST_MESSAGES_EN)) {
+      if (typeof entry === 'function') {
+        const rendered = (entry as (...args: string[]) => string)('src/app.ts', 'feature/i18n');
+        expect(rendered.length).toBeGreaterThan(0);
+        expect(rendered).toContain('src/app.ts');
+        assertNoUnexpectedCjk(rendered, `STORE_TOAST_MESSAGES_EN.${key}`);
+      } else {
+        expect(entry.length).toBeGreaterThan(0);
+        assertNoUnexpectedCjk(entry, `STORE_TOAST_MESSAGES_EN.${key}`);
+      }
+    }
+    expect(STORE_TOAST_MESSAGES_EN.toastCreateSessionFailed()).not.toMatch(CJK_RE);
+    expect(STORE_TOAST_MESSAGES_EN.toastWorkspaceSwitched('Osmat', 'main')).toContain('Osmat (main)');
   });
 });
 

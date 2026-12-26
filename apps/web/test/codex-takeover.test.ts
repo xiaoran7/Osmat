@@ -28,6 +28,7 @@ import {
   readSessionDraft,
   writeSessionDraft,
 } from '../src/utils/experienceContinuity';
+import { assertTakeoverMigratesScrollContinuity } from './helpers/takeoverAndStripTestHelpers';
 
 const id = '01234567-1234-4321-9123-123456789abc';
 const session: RemoteSessionInfo = {
@@ -788,5 +789,9 @@ describe('Codex handoff', () => {
     expect(shouldRejectRegressiveBackgroundSnapshot(prev, newerIdlessTail, true)).toBe(false);
     expect(shouldRejectRegressiveBackgroundSnapshot(prev, olderTailId, true)).toBe(true);
     expect(shouldRejectRegressiveBackgroundSnapshot(idlessFull, idlessPrefix, true)).toBe(true);
+  });
+
+  it('migrates scroll position, historyStart, and message anchor on takeover without overwriting target', () => {
+    assertTakeoverMigratesScrollContinuity();
   });
 });

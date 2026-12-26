@@ -1,6 +1,5 @@
 import type {
   WireConversationMessage,
-  WireImageAttachment,
   WireProtocol,
   WireTurnRequest,
   WireTurnResult,
@@ -17,16 +16,20 @@ import {
   resolveGeminiStreamUrl,
 } from './wire-gemini.js';
 import {
+  attachAnthropicUserCacheBreakpoint,
   createAnthropicToolIdNormalizer,
   isAnthropicEndpointBase,
   isGeminiEndpointBase,
   isOpenAiCompatEndpointBase,
   isOpenAiReasoningModel,
+  isWhitespaceOnlyAnthropicTextBlock,
+  mergeAnthropicAssistantBlocks,
   modelSupportsImageInput,
   requiresOpenAiReasoningContentOnToolTurn,
   resolveWireUserText,
   supportsAnthropicExtendedThinking,
   supportsOpenAiReasoningContentField,
+  toAnthropicImageBlocks,
 } from './wire-protocol-helpers.js';
 import {
   describeFetchError,
@@ -122,14 +125,6 @@ export function buildWireRequestHeaders(params: {
   return headers;
 }
 
-function toAnthropicImageBlocks(images?: WireImageAttachment[]): Array<Record<string, unknown>> {
-  if (!images || images.length === 0) return [];
-  return images.map((img) => ({
-    type: 'image',
-    source: { type: 'base64', media_type: img.mediaType, data: img.dataBase64 },
-  }));
-}
-
 function toAnthropicBlocks(content: string | Array<Record<string, unknown>>): Array<Record<string, unknown>> {
   if (Array.isArray(content)) return content;
   return content.length > 0 ? [{ type: 'text', text: content }] : [];
@@ -158,7 +153,12 @@ function formatAnthropicMessages(
       out.push({ role, content });
       return;
     }
-    const mergedBlocks = [...toAnthropicBlocks(prev.content), ...toAnthropicBlocks(content)];
+    const mergedBlocks =
+      role === 'assistant'
+        ? mergeAnthropicAssistantBlocks(toAnthropicBlocks(prev.content), toAnthropicBlocks(content))
+        : [...toAnthropicBlocks(prev.content), ...toAnthropicBlocks(content)].filter(
+            (block) => !isWhitespaceOnlyAnthropicTextBlock(block),
+          );
     if (mergedBlocks.length > 0) {
       prev.content = mergedBlocks;
     }
@@ -194,7 +194,7 @@ function formatAnthropicMessages(
         pushOrMerge('user', userBlocks);
       } else {
         const text = resolveWireUserText(msg.content, hasImages, allowImages);
-        if (text.length > 0 || out.length === 0) pushOrMerge('user', text);
+        if (text.trim().length > 0 || out.length === 0) pushOrMerge('user', text);
       }
       i += 1;
     } else {
@@ -237,9 +237,7 @@ function formatAnthropicMessages(
   const last = out.at(-1);
   if (last?.role === 'user') {
     const blocks = toAnthropicBlocks(last.content);
-    const tail = blocks.at(-1);
-    if (tail) {
-      tail.cache_control = { type: 'ephemeral' };
+    if (attachAnthropicUserCacheBreakpoint(blocks)) {
       last.content = blocks;
     }
   }
@@ -272,7 +270,7 @@ const OPENAI_RESPONSES_TOOLS_CACHE = new WeakMap<WireTurnRequest['tools'], Cache
 const OPENAI_COMPLETIONS_TOOLS_CACHE = new WeakMap<WireTurnRequest['tools'], CachedWireToolsEntry>();
 
 export function buildAnthropicMessagesBody(request: WireTurnRequest): Record<string, unknown> {
-  const nonEmptySystem = request.systemBlocks.filter(Boolean);
+  const nonEmptySystem = request.systemBlocks.filter((s) => s.trim().length > 0);
   const systemBlocks = nonEmptySystem.map((text, index) =>
     index === 0 || (index === 1 && nonEmptySystem.length >= 3)
       ? { type: 'text', text, cache_control: { type: 'ephemeral' } }
