@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复切换远端会话卸载 `AgentHubComposer` 后 `sessionScopeKeyRef` 未失效导致在途异步 `FileReader` 附件读取绕过 `agentHubAttachmentIntake.ts` 全部 `isScopeStale()` 作用域围栏的问题（`apps/web/src/components/AgentHubComposer.tsx`）：为 `sessionScopeKeyRef` 补齐依赖 `[sessionScopeKey]` 的同步与卸载置空 `useEffect`（兼容 React StrictMode 挂载-清理-再挂载周期），并在 `addFiles` 入口拦截空 `expectedScopeKey` 防止卸载后迟到 DOM 事件误放行；在 `apps/web/test/composer-remote-attachments.test.ts` 补充卸载拦截与 StrictMode 回归测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
