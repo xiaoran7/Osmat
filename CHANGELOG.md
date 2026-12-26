@@ -7,6 +7,7 @@
 ## [Unreleased]
 
 - 修复本地 MCP 发现与导入的两处边界缺陷（`apps/server/src/local-mcp-discovery.ts`）：在 `readSourceServers` 抽离 `readSourceFile` 辅助函数，当 Codex 的 `config.toml` 不存在或不含任何有效 MCP 服务定义时回退读取 `~/.codex/mcp.json`（保留 `config.toml` 含有效 MCP 服务时的优先权及主/回退文件损坏时的 `skippedMalformed: true` 标记）；在 `discoverLocalMcpConfigs` 中当 `workspacePath` 为 `null` 时将 `workspaceNames` 置为空集合而非复用 `globalNames`，避免未传工作区根时对全局已存在服务误报 `conflict.workspace: true`，并在 `apps/server/test/local-mcp-discovery.test.ts` 补充回归单测。
+- README 改用默认纯色工作台的桌面和手机视口截图，随阅读主题切换浅色和深色。
 
 - 中英文首页新增桌面与手机实景、选包指引和首个任务示例。GitHub 增加双语故障、功能、文档表单及 PR 模板。移除旧桂花标识和内联单色图案，启动页与 README 统一使用 Osma 头像。
 
