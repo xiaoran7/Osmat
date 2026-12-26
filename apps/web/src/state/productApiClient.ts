@@ -611,8 +611,10 @@ export async function deleteProductSession(sessionId: string): Promise<boolean> 
   const mode = getActiveConnectionInfo().mode;
   if (mode === 'server-hub' || mode === 'android-standalone') {
     const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), { method: 'DELETE' });
-    if (res.ok && mode === 'android-standalone' && canPersist()) removeAndroidSessionOverlay(sessionId);
-    return res.ok;
+    const alreadyGone = res.status === 404 && (res.data?.error === 'not_found' || res.data?.error === 'session_not_found');
+    const confirmed = res.ok || alreadyGone;
+    if (confirmed && mode === 'android-standalone' && canPersist()) removeAndroidSessionOverlay(sessionId);
+    return confirmed;
   }
   writeLocalJson(LS_PRODUCT_KEYS.sessions, readLocalJson<PersistentChatSession[]>(LS_PRODUCT_KEYS.sessions, []).filter((s) => s.sessionId !== sessionId));
   return true;
