@@ -8,8 +8,14 @@ import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { DovetRelayError } from '@osmat/plugins';
 import { buildDovetAgentToolsRuntime } from '../src/dovet-agent-tools.js';
-import { derivePartClientMessageId, DOVET_CLIENT_MSG_ID_MAX_LEN, normalizeClientMessageId } from '../src/dovet-send-dedup.js';
+import {
+  DovetSendDeduplicator,
+  derivePartClientMessageId,
+  DOVET_CLIENT_MSG_ID_MAX_LEN,
+  normalizeClientMessageId,
+} from '../src/dovet-send-dedup.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
@@ -496,5 +502,276 @@ describe('@osmat/server Dovet send idempotency, shared upload abort ref-counting
     expect(expectedFileKey.length).toBe(128);
     expect(stored.some((m) => (m.meta as Record<string, unknown> | undefined)?.clientMessageId === expectedTextKey)).toBe(true);
     expect(stored.some((m) => (m.meta as Record<string, unknown> | undefined)?.clientMessageId === expectedFileKey)).toBe(true);
+  });
+
+  it('fails closed with DOVET_RECONCILE_FAILED when GET /messages returns 503 after dropped receipt, then recovers with 1 copy', async () => {
+    const dataDir = makeDir('osmat-dovet-failclosed-data-');
+    const wsDir = makeDir('osmat-dovet-failclosed-ws-');
+    writeFileSync(join(wsDir, 'report.txt'), 'synthetic-payload', 'utf8');
+
+    const stored: Array<Record<string, unknown>> = [];
+    let nextId = 100;
+    let textPosts = 0;
+    let finishPosts = 0;
+    let dropNextText = false;
+    let dropNextFinish = false;
+    let failMessagesStatus = 0;
+    const chunks = new Map<string, { name: string; size: number }>();
+
+    const mockFetch: typeof fetch = (async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const meta = headers['X-Dovet-Meta']
+        ? (JSON.parse(decodeURIComponent(headers['X-Dovet-Meta'])) as Record<string, unknown>)
+        : undefined;
+
+      if (url.includes('/messages') && method === 'GET') {
+        if (failMessagesStatus > 0) {
+          return new Response('Service Unavailable', { status: failMessagesStatus });
+        }
+        return new Response(JSON.stringify({ code: 200, result: { room: 'osmat', items: stored, hasMore: false, total: stored.length } }), { status: 200 });
+      }
+      if (url.includes('/text') && method === 'POST') {
+        textPosts += 1;
+        const id = nextId++;
+        stored.push({ id, type: 'text', room: 'osmat', sender: 'osmat', senderName: 'Osma', text: String(init?.body ?? ''), time: 1765000400, meta });
+        if (dropNextText) {
+          dropNextText = false;
+          return new Response('Bad Gateway', { status: 502 });
+        }
+        return new Response(JSON.stringify({ code: 200, result: { id, room: 'osmat', url: `${url}/${id}` } }), { status: 200 });
+      }
+      if (url.endsWith('/upload/chunk') && method === 'POST') {
+        const upId = `cccccccccccccccccccccccccccc${String(nextId).padStart(4, '0')}`;
+        chunks.set(upId, { name: String(init?.body ?? 'report.txt'), size: 0 });
+        return new Response(JSON.stringify({ code: 200, result: { uuid: upId } }), { status: 200 });
+      }
+      const chunkMatch = url.match(/\/upload\/chunk\/([0-9a-f]{32})$/i);
+      if (chunkMatch && method === 'POST') {
+        const rec = chunks.get(chunkMatch[1]!);
+        if (rec && init?.body instanceof Uint8Array) rec.size += init.body.byteLength;
+        return new Response(JSON.stringify({ code: 200, result: {} }), { status: 200 });
+      }
+      const finMatch = url.match(/\/upload\/finish\/([0-9a-f]{32})/i);
+      if (finMatch && method === 'POST') {
+        finishPosts += 1;
+        const upId = finMatch[1]!;
+        const rec = chunks.get(upId);
+        const id = nextId++;
+        stored.push({ id, type: 'file', room: 'osmat', sender: 'osmat', senderName: 'Osma', name: rec?.name ?? 'report.txt', size: rec?.size ?? 17, cache: upId, time: 1765000401, meta });
+        if (dropNextFinish) {
+          dropNextFinish = false;
+          return new Response('Bad Gateway', { status: 502 });
+        }
+        return new Response(JSON.stringify({ code: 200, result: { id, room: 'osmat', name: rec?.name ?? 'report.txt', cache: upId, size: rec?.size ?? 17 } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: 200, result: {} }), { status: 200 });
+    }) as typeof fetch;
+
+    const srv = createOsmatServer({ port: 0, dataDir, workspaceDir: wsDir, skipAdbProbe: true, fetchImpl: mockFetch });
+    servers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+    await fetch(`${url}/v1/plugins/dovet/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ enabled: true, serverUrl: 'https://relay-fc.example.org', defaultRoom: 'osmat' }),
+    });
+
+    // 1. Text send: dropped receipt (502) -> retry during GET /messages 503 fails closed -> retry after recovery returns original ID
+    dropNextText = true;
+    const t1 = await fetch(`${url}/v1/plugins/dovet/text`, {
+      method: 'POST',
+      headers: { ...JSON_HEADERS, 'X-Dovet-Idempotency-Key': 'fc-text-1' },
+      body: JSON.stringify({ text: 'once-only', room: 'osmat', clientMessageId: 'fc-text-1' }),
+    });
+    expect(t1.status).toBe(502);
+    expect(textPosts).toBe(1);
+    const originalTextId = stored[0]!.id as number;
+
+    failMessagesStatus = 503;
+    const t2 = await fetch(`${url}/v1/plugins/dovet/text`, {
+      method: 'POST',
+      headers: { ...JSON_HEADERS, 'X-Dovet-Idempotency-Key': 'fc-text-1' },
+      body: JSON.stringify({ text: 'once-only', room: 'osmat', clientMessageId: 'fc-text-1' }),
+    });
+    expect(t2.status).toBe(503);
+    const t2Body = (await t2.json()) as { ok?: boolean; code?: string };
+    expect(t2Body.ok).toBe(false);
+    expect(t2Body.code).toBe('DOVET_RECONCILE_FAILED');
+    expect(textPosts).toBe(1);
+    expect(stored.filter((m) => m.type === 'text')).toHaveLength(1);
+
+    failMessagesStatus = 0;
+    const t3 = await fetch(`${url}/v1/plugins/dovet/text`, {
+      method: 'POST',
+      headers: { ...JSON_HEADERS, 'X-Dovet-Idempotency-Key': 'fc-text-1' },
+      body: JSON.stringify({ text: 'once-only', room: 'osmat', clientMessageId: 'fc-text-1' }),
+    });
+    expect(t3.status).toBe(200);
+    const t3Body = (await t3.json()) as { ok?: boolean; textMessageId?: number };
+    expect(t3Body.ok).toBe(true);
+    expect(t3Body.textMessageId).toBe(originalTextId);
+    expect(textPosts).toBe(1);
+    expect(stored.filter((m) => m.type === 'text')).toHaveLength(1);
+
+    // 2. File upload: dropped finish receipt (502) -> retry during GET /messages 503 fails closed -> retry after recovery returns original ID
+    dropNextFinish = true;
+    const u1 = await fetch(`${url}/v1/plugins/dovet/upload`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Dovet-Filename': 'report.txt',
+        'X-Dovet-Room': 'osmat',
+        'X-Dovet-Idempotency-Key': 'fc-file-1',
+      },
+      body: new TextEncoder().encode('synthetic-payload'),
+    });
+    expect(u1.status).toBe(502);
+    expect(finishPosts).toBe(1);
+    const originalFileId = stored.find((m) => m.type === 'file')!.id as number;
+
+    failMessagesStatus = 503;
+    const u2 = await fetch(`${url}/v1/plugins/dovet/upload`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Dovet-Filename': 'report.txt',
+        'X-Dovet-Room': 'osmat',
+        'X-Dovet-Idempotency-Key': 'fc-file-1',
+      },
+      body: new TextEncoder().encode('synthetic-payload'),
+    });
+    expect(u2.status).toBe(503);
+    const u2Body = (await u2.json()) as { ok?: boolean; code?: string };
+    expect(u2Body.ok).toBe(false);
+    expect(u2Body.code).toBe('DOVET_RECONCILE_FAILED');
+    expect(finishPosts).toBe(1);
+    expect(stored.filter((m) => m.type === 'file')).toHaveLength(1);
+
+    failMessagesStatus = 0;
+    const u3 = await fetch(`${url}/v1/plugins/dovet/upload`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Dovet-Filename': 'report.txt',
+        'X-Dovet-Room': 'osmat',
+        'X-Dovet-Idempotency-Key': 'fc-file-1',
+      },
+      body: new TextEncoder().encode('synthetic-payload'),
+    });
+    expect(u3.status).toBe(200);
+    const u3Body = (await u3.json()) as { ok?: boolean; fileMessageId?: number };
+    expect(u3Body.ok).toBe(true);
+    expect(u3Body.fileMessageId).toBe(originalFileId);
+    expect(finishPosts).toBe(1);
+    expect(stored.filter((m) => m.type === 'file')).toHaveLength(1);
+
+    // 3. Agent dovet_deliver preserves textMessageId when file reconciliation fails after text succeeds
+    const agentRt = buildDovetAgentToolsRuntime({
+      dovetPluginStore: srv.dovetPluginStore,
+      workspaceRoot: wsDir,
+      sessionId: 'sess-fc',
+      fetchImpl: mockFetch,
+    });
+    dropNextFinish = true;
+    const d1 = await agentRt!.execute({
+      name: 'dovet_deliver',
+      input: { text: 'combo-note', path: 'report.txt', clientMessageId: 'fc-combo-1' },
+    });
+    expect(d1?.ok).toBe(false);
+    const d1Body = JSON.parse(d1!.content) as { textMessageId?: number };
+    expect(typeof d1Body.textMessageId).toBe('number');
+
+    failMessagesStatus = 503;
+    const d2 = await agentRt!.execute({
+      name: 'dovet_deliver',
+      input: { text: 'combo-note', path: 'report.txt', clientMessageId: 'fc-combo-1' },
+    });
+    expect(d2?.ok).toBe(false);
+    const d2Body = JSON.parse(d2!.content) as { code?: string; textMessageId?: number };
+    expect(d2Body.code).toBe('DOVET_RECONCILE_FAILED');
+    expect(d2Body.textMessageId).toBe(d1Body.textMessageId);
+    expect(finishPosts).toBe(2);
+
+    failMessagesStatus = 0;
+    const d3 = await agentRt!.execute({
+      name: 'dovet_deliver',
+      input: { text: 'combo-note', path: 'report.txt', clientMessageId: 'fc-combo-1' },
+    });
+    expect(d3?.ok).toBe(true);
+    expect(finishPosts).toBe(2);
+    expect(JSON.parse(d3!.content).textMessageId).toBe(d1Body.textMessageId);
+  });
+
+  it('clears inFlight on reconcile hit, reconcile error, and abort, and runs fresh after TTL', async () => {
+    let clock = 1_000;
+    const dedup = new DovetSendDeduplicator({ ttlMs: 5_000, now: () => clock });
+    const inFlightMap = (dedup as unknown as { inFlight: Map<string, unknown> }).inFlight;
+
+    // 1. Reconcile hit cleans inFlight and post-TTL call runs fresh
+    const hitKey = { serverUrl: 'https://r.example.org', room: 'osmat', operation: 'text' as const, clientMessageId: 'in-hit' };
+    await expect(dedup.run(hitKey, async () => { throw new Error('dropped'); }, async () => null)).rejects.toThrow('dropped');
+    expect(inFlightMap.size).toBe(0);
+
+    const hitRes = await dedup.run(hitKey, async () => ({ id: 999 }), async () => ({ id: 101 }));
+    expect(hitRes).toEqual({ id: 101 });
+    expect(inFlightMap.size).toBe(0);
+
+    clock += 6_000;
+    let freshRuns = 0;
+    const postTtl = await dedup.run(hitKey, async () => { freshRuns += 1; return { id: 202 }; }, async () => null);
+    expect(postTtl).toEqual({ id: 202 });
+    expect(freshRuns).toBe(1);
+    expect(inFlightMap.size).toBe(0);
+
+    // 2. Reconcile error (even with 401/429 status) cleans inFlight and keeps uncertain active for next retry
+    const errKey = { serverUrl: 'https://r.example.org', room: 'osmat', operation: 'text' as const, clientMessageId: 'in-err' };
+    await expect(dedup.run(errKey, async () => { throw new Error('dropped'); }, async () => null)).rejects.toThrow('dropped');
+    let execCount = 0;
+    await expect(
+      dedup.run(
+        errKey,
+        async () => { execCount += 1; return { id: 999 }; },
+        async () => { throw new DovetRelayError('DOVET_RECONCILE_FAILED', 'rate limited', 429); },
+      ),
+    ).rejects.toMatchObject({ code: 'DOVET_RECONCILE_FAILED', status: 429 });
+    expect(inFlightMap.size).toBe(0);
+    expect(execCount).toBe(0);
+
+    const recovered = await dedup.run(
+      errKey,
+      async () => { execCount += 1; return { id: 999 }; },
+      async () => ({ id: 303 }),
+    );
+    expect(recovered).toEqual({ id: 303 });
+    expect(execCount).toBe(0);
+    expect(inFlightMap.size).toBe(0);
+
+    // 3. Abort during reconcile cleans inFlight and keeps uncertain active without invoking execute
+    const abortKey = { serverUrl: 'https://r.example.org', room: 'osmat', operation: 'text' as const, clientMessageId: 'in-abort' };
+    await expect(dedup.run(abortKey, async () => { throw new Error('dropped'); }, async () => null)).rejects.toThrow('dropped');
+    const callerAbort = new AbortController();
+    let releaseRec: (() => void) | null = null;
+    const recStarted = new Promise<void>((resolve) => {
+      releaseRec = resolve;
+    });
+    let abortExecCalls = 0;
+    const p = dedup.run(
+      abortKey,
+      async () => { abortExecCalls += 1; return { id: 404 }; },
+      async () => {
+        await recStarted;
+        return null;
+      },
+      { signal: callerAbort.signal },
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    callerAbort.abort(new Error('client_disconnected'));
+    await expect(p).rejects.toThrow('client_disconnected');
+    releaseRec?.();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(abortExecCalls).toBe(0);
+    expect(inFlightMap.size).toBe(0);
   });
 });
