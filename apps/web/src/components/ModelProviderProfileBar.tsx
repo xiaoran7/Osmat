@@ -10,7 +10,7 @@ import {
   getPresetHint,
   type ModelProviderPresetId,
 } from '../constants/modelProviderPresets';
-import type { ModelProviderProfile } from '../state/modelProviderProfiles';
+import { MAX_MODEL_PROFILES, type ModelProviderProfile } from '../state/modelProviderProfiles';
 import { IconCheck, IconCopy, IconPlus, IconTrash } from './Icons';
 import { ModelVendorIcon } from './ModelVendorIcon';
 
@@ -54,6 +54,10 @@ export function ModelProviderProfileBar({
 }) {
   const activePreset = getModelProviderPreset(selectedPresetId);
   const canModifySelected = !isNewDraft && profiles.some((p) => p.id === editingProfileId);
+  const atProfileLimit = profiles.length >= MAX_MODEL_PROFILES;
+  const limitTitle = atProfileLimit
+    ? (isEn ? `Maximum ${MAX_MODEL_PROFILES} profiles reached` : `已达 ${MAX_MODEL_PROFILES} 个配置上限`)
+    : undefined;
 
   return (
     <div className="model-profile-bar">
@@ -64,7 +68,8 @@ export function ModelProviderProfileBar({
             <button
               type="button"
               className="remote-card-mini-copy"
-              disabled={busy}
+              disabled={busy || atProfileLimit}
+              title={limitTitle}
               onClick={onNewProfile}
             >
               <IconPlus size={12} />
@@ -75,7 +80,8 @@ export function ModelProviderProfileBar({
                 <button
                   type="button"
                   className="remote-card-mini-copy"
-                  disabled={busy}
+                  disabled={busy || atProfileLimit}
+                  title={limitTitle}
                   onClick={() => onDuplicateProfile(editingProfileId)}
                 >
                   <IconCopy size={12} />
