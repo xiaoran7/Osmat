@@ -24,6 +24,7 @@ import {
   type DirectSseBatchResult,
   type RemoteEventsBatchResponse,
   type SnapshotBindingUpdate as CoreSnapshotBindingUpdate,
+  type StreamChangeMeta,
   type StreamFrame,
 } from '@xiaoran7/agenthub-remote-core/transport';
 import {
@@ -52,7 +53,7 @@ import {
 import { sanitizeSessionTitle } from './agenthubSessionTree';
 import { parseParentProviderSessionId } from './agenthubSubagentTree';
 import { classifyRemoteCommandResult, isBrowserOffline } from './remoteCommandRetry';
-import { createGuardedStreamFetch, parseDirectSseBatch } from './remoteStreamGuard';
+import { createGuardedStreamFetch, parseDirectSseBatch, type GuardedStreamFetch } from './remoteStreamGuard';
 import { dispatchPlatformAuthExpired, isPlatformGatewayBuild } from './platformGateway';
 import {
   parseSnapshotGateway,
@@ -78,8 +79,15 @@ export {
   type GatewayState,
   type RemoteEventsBatchResponse,
   type RemoteGatewayStatus,
+  type StreamChangeMeta,
   type StreamFrame,
 };
+
+const activeStreamGuards = new Set<GuardedStreamFetch>();
+
+export function resetRemoteStreamAuthBlocks(): void {
+  for (const guard of activeStreamGuards) guard.resetAuthBlock();
+}
 
 export function reviveRemoteStreams(staleThresholdMs = 20_000): boolean {
   return reviveContentStreams({ staleThresholdMs });
@@ -710,7 +718,7 @@ export function subscribeRemoteStream(
   afterCursor: number,
   onEvent: (env: RemoteEventEnvelope) => void,
   onStatus?: (state: 'connected' | 'disconnected') => void,
-  onResync?: () => void,
+  onResync?: (meta?: StreamChangeMeta) => void,
   onBindingUpdates?: (updates: SnapshotBindingUpdate[]) => void,
   onReadyRunners?: (runnerIds: string[]) => void,
   onFrames?: (frames: readonly StreamFrame[]) => void,
@@ -722,6 +730,7 @@ export function subscribeRemoteStream(
     ? fullStreamUrl.slice(0, -streamSuffix.length)
     : '';
   const guardedFetch = createGuardedStreamFetch();
+  activeStreamGuards.add(guardedFetch);
   const unsub = followContentStream({
     gatewayBase,
     streamPath: streamSuffix,
@@ -732,9 +741,9 @@ export function subscribeRemoteStream(
     onConnected(connected) {
       onStatus?.(connected ? 'connected' : 'disconnected');
     },
-    onChange(frames) {
+    onChange(frames, meta) {
       if (!frames || frames.length === 0) {
-        onResync?.();
+        onResync?.(meta);
         return;
       }
       onFrames?.(frames);
@@ -771,6 +780,10 @@ export function subscribeRemoteStream(
       }
     },
   });
+  const cleanup = () => {
+    activeStreamGuards.delete(guardedFetch);
+    unsub();
+  };
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     const onTokenReady = () => {
       guardedFetch.resetAuthBlock();
@@ -779,8 +792,8 @@ export function subscribeRemoteStream(
     window.addEventListener('osmat:hub-token-ready', onTokenReady);
     return () => {
       window.removeEventListener('osmat:hub-token-ready', onTokenReady);
-      unsub();
+      cleanup();
     };
   }
-  return unsub;
+  return cleanup;
 }
