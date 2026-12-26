@@ -10,6 +10,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { makeSyntheticRunnerIdentity } from './helpers/synthetic-identity.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 import { ensureOsmatAcpPluginInstalled } from '../src/osmat-acp-plugin-bridge.js';
@@ -158,10 +159,11 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
 
     const localToken = 'tok_local_runner_secret_123';
     const localCsrf = 'csrf_local_runner_456';
-    const localDeviceId = 'dev_local_pc_001';
+    const localIdentity = makeSyntheticRunnerIdentity();
+    const localDeviceId = localIdentity.device_id;
     const liveHostGen = 'gen-live-9999';
     writeFileSync(join(runnerDir, 'local-web.token'), `${localToken}\n`, 'utf8');
-    writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify({ device_id: localDeviceId }), 'utf8');
+    writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify(localIdentity), 'utf8');
     writeFileSync(join(runnerDir, 'device.json'), JSON.stringify({ device_name: 'demo-pc' }), 'utf8');
 
     const executedLocally: Array<{ auth: string; csrf: string; origin: string; body: Record<string, unknown> }> = [];
@@ -531,12 +533,13 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
 
     const localToken = 'tok_ws_preserve_123';
     const localCsrf = 'abcdef0123456789abcdef0123456789';
-    const localDeviceId = 'dev_local_pc_ws_001';
+    const localIdentity = makeSyntheticRunnerIdentity();
+    const localDeviceId = localIdentity.device_id;
     const liveHostGen = 'gen-ws-preserve-1';
     const validWsId = 'ws-Demospace-0123456789abcdef';
     let cloudCommands = 0;
     writeFileSync(join(runnerDir, 'local-web.token'), `${localToken}\n`, 'utf8');
-    writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify({ device_id: localDeviceId }), 'utf8');
+    writeFileSync(join(runnerDir, 'identity.json'), JSON.stringify(localIdentity), 'utf8');
     writeFileSync(join(runnerDir, 'device.json'), JSON.stringify({ device_name: 'demo-pc' }), 'utf8');
 
     const stubRunner = createServer((req, res) => {
