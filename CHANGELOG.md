@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复切换 Osmat 网关（`saveGatewayBaseUrl`）时残留旧网关暂存附件与输入框模型/代理状态的问题（`apps/web/src/state/productGatewaySwitch.ts`、`apps/web/src/state/useProductStore.ts`）：扩展 `GatewaySwitchResetDeps` 与 `resetStateForGatewaySwitch`，在切换网关前同步清空 `imagesByScope`/`imagesByScopeRef` 与 `quotesByScope`/`quotesByScopeRef`、将 `bootstrappedOnceRef` 重置为 `false` 以便新网关触发 `firstBootstrap` 对账，并将 `selectedAgentId`、`selectedModelId`、`effortLevel`、`harnessMode`、`strengthProfile`、`executionPlane` 及 `composerRef.current` 重置为 `DEFAULT_PRODUCT_SETTINGS` 默认态（同时覆盖目标网关可达与不可达回退 `browser-local` 两条路径），在 `apps/web/test/gateway-switch-isolation.test.ts` 补充行为回归测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
