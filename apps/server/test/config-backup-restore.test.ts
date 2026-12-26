@@ -11,9 +11,11 @@ import { createOsmatServer } from '../src/index.js';
 import {
   OSMAT_BACKUP_SCHEMA,
   OSMAT_BACKUP_SCHEMA_VERSION,
+  previewOrApplyConfigRestore,
   REDACTED_SECRET_PLACEHOLDER,
   type OsmatConfigBackupBundle,
 } from '../src/config-backup.js';
+import { writeAtomicUtf8Sync } from '../src/product-store-io.js';
 
 const tempDirs: string[] = [];
 const serversToClose: Array<() => Promise<void>> = [];
@@ -485,5 +487,249 @@ describe('versioned config backup and previewed restore', () => {
     expect(readFileSync(join(dataDir, 'config.json'), 'utf8')).toBe(configSnap);
     expect(readFileSync(join(dataDir, 'mcp.json'), 'utf8')).toBe(mcpSnap);
     expect(readFileSync(join(dataDir, 'commands', 'keep.md'), 'utf8')).toBe(cmdSnap);
+  });
+
+  it('redacts placeholder secrets in model baseUrl, hub URL, MCP url query params, and MCP CLI args by default', async () => {
+    const dataDir = makeTempDir('osmat-redact-url-args-');
+    const wsDir = makeTempDir('osmat-redact-ws-');
+    const { inst, baseUrl } = await startIsolatedServer(dataDir, wsDir);
+
+    inst.productStore.updateSettings({
+      agentHubBaseUrl: 'https://hub.example.test?token=placeholder_hub_qtok_456&env=prod',
+      modelProfilePatches: [
+        {
+          id: 'prof_query',
+          name: 'Query Auth Provider',
+          presetId: 'custom',
+          baseUrl: 'https://api.example.test/v1?api_key=placeholder_model_qkey_123&region=us',
+          apiKey: 'sk-placeholder-profile-key-000',
+          defaultModelId: 'gpt-5',
+        },
+      ],
+      activeModelProfileId: 'prof_query',
+    });
+    await inst.productStore.flush();
+
+    writeFileSync(
+      join(dataDir, 'mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          cliTool: {
+            command: 'npx',
+            args: [
+              '-y',
+              '@modelcontextprotocol/server-github',
+              '--mode=readonly',
+              '--api-key',
+              'placeholder_cli_key_aaa',
+              '--token=placeholder_cli_tok_bbb',
+              '-H',
+              'Authorization: Bearer placeholder_cli_hdr_ccc',
+              '--endpoint=https://mcp.example.test/sse?access_token=placeholder_cli_url_ddd&v=1',
+              'sk-placeholder_standalone_eee',
+            ],
+            extraSecretField: 'placeholder_unknown_field_fff',
+          },
+          remoteQuery: {
+            url: 'https://docs.example.test/mcp?api_key=placeholder_mcp_url_key_789&mode=readonly',
+          },
+        },
+      }, null, 2),
+      'utf8',
+    );
+
+    const redactedRes = await fetch(`${baseUrl}/v1/config/backup`);
+    expect(redactedRes.status).toBe(200);
+    const redactedText = await redactedRes.text();
+    for (const leaked of [
+      'placeholder_hub_qtok_456',
+      'placeholder_model_qkey_123',
+      'sk-placeholder-profile-key-000',
+      'placeholder_cli_key_aaa',
+      'placeholder_cli_tok_bbb',
+      'placeholder_cli_hdr_ccc',
+      'placeholder_cli_url_ddd',
+      'sk-placeholder_standalone_eee',
+      'placeholder_unknown_field_fff',
+      'placeholder_mcp_url_key_789',
+    ]) {
+      expect(redactedText).not.toContain(leaked);
+    }
+
+    const redacted = JSON.parse(redactedText) as OsmatConfigBackupBundle;
+    expect(redacted.settings.upstreamBaseUrl).toBe(`https://api.example.test/v1?api_key=${REDACTED_SECRET_PLACEHOLDER}&region=us`);
+    expect(redacted.settings.modelProfiles[0]?.baseUrl).toBe(`https://api.example.test/v1?api_key=${REDACTED_SECRET_PLACEHOLDER}&region=us`);
+    expect(redacted.settings.agentHubBaseUrl).toBe(`https://hub.example.test/?token=${REDACTED_SECRET_PLACEHOLDER}&env=prod`);
+    expect(redacted.mcpServers.remoteQuery?.url).toBe(`https://docs.example.test/mcp?api_key=${REDACTED_SECRET_PLACEHOLDER}&mode=readonly`);
+    expect(redacted.mcpServers.cliTool?.args).toEqual([
+      '-y',
+      '@modelcontextprotocol/server-github',
+      '--mode=readonly',
+      '--api-key',
+      REDACTED_SECRET_PLACEHOLDER,
+      `--token=${REDACTED_SECRET_PLACEHOLDER}`,
+      '-H',
+      `Authorization: ${REDACTED_SECRET_PLACEHOLDER}`,
+      `--endpoint=https://mcp.example.test/sse?access_token=${REDACTED_SECRET_PLACEHOLDER}&v=1`,
+      REDACTED_SECRET_PLACEHOLDER,
+    ]);
+    expect((redacted.mcpServers.cliTool as Record<string, unknown>).extraSecretField).toBeUndefined();
+
+    // Opt-in includeSecrets=true preserves raw values
+    const fullRes = await fetch(`${baseUrl}/v1/config/backup?includeSecrets=true`);
+    expect(fullRes.status).toBe(200);
+    const full = (await fullRes.json()) as OsmatConfigBackupBundle;
+    expect(full.settings.modelProfiles[0]?.baseUrl).toContain('placeholder_model_qkey_123');
+    expect(full.settings.agentHubBaseUrl).toContain('placeholder_hub_qtok_456');
+    expect(full.mcpServers.remoteQuery?.url).toContain('placeholder_mcp_url_key_789');
+    expect(full.mcpServers.cliTool?.args).toContain('placeholder_cli_key_aaa');
+    expect(full.mcpServers.cliTool?.args).toContain('--token=placeholder_cli_tok_bbb');
+  });
+
+  it('rolls back settings, mcp.json, and commands when a mid-restore write fails', async () => {
+    const dataDir = makeTempDir('osmat-rollback-dst-');
+    const wsDir = makeTempDir('osmat-rollback-ws-');
+    const { inst, baseUrl } = await startIsolatedServer(dataDir, wsDir);
+
+    inst.productStore.updateSettings({
+      startInstruction: 'Original instruction',
+      agentHubBaseUrl: 'https://hub-orig.example.test',
+      agentHubToken: 'orig_hub_token_111',
+      modelProfilePatches: [
+        {
+          id: 'prof_orig',
+          name: 'Original Provider',
+          presetId: 'openai',
+          baseUrl: 'https://api.openai.com/v1',
+          apiKey: 'sk-orig-live-key-111',
+          defaultModelId: 'gpt-4.1',
+        },
+      ],
+      activeModelProfileId: 'prof_orig',
+    });
+    await inst.productStore.flush();
+
+    const origMcp = '{\n  "mcpServers": {\n    "orig": {\n      "command": "node",\n      "args": ["orig.js"]\n    }\n  }\n}\n';
+    writeFileSync(join(dataDir, 'mcp.json'), origMcp, 'utf8');
+    mkdirSync(join(dataDir, 'commands'), { recursive: true });
+    const origKeepCmd = '---\ndescription: Keep\n---\nOriginal keep body.\n';
+    const origOldCmd = '---\ndescription: Old\n---\nOriginal old body.\n';
+    writeFileSync(join(dataDir, 'commands', 'keep.md'), origKeepCmd, 'utf8');
+    writeFileSync(join(dataDir, 'commands', 'old-cmd.md'), origOldCmd, 'utf8');
+
+    const incomingBundle: OsmatConfigBackupBundle = {
+      $schema: OSMAT_BACKUP_SCHEMA,
+      schemaVersion: OSMAT_BACKUP_SCHEMA_VERSION,
+      exportedAt: '2026-12-25T00:00:00.000Z',
+      serverVersion: '2.11.2',
+      secretsIncluded: true,
+      settings: {
+        startInstruction: 'New instruction that must roll back',
+        defaultModelId: 'gpt-5',
+        defaultHarnessMode: 'omo-dag',
+        defaultExecutionPlane: 'hybrid-auto',
+        upstreamBaseUrl: 'https://api.deepseek.com',
+        upstreamApiKey: 'sk-new-key-999',
+        modelProfiles: [
+          {
+            id: 'prof_new',
+            name: 'New Provider',
+            presetId: 'deepseek',
+            baseUrl: 'https://api.deepseek.com',
+            apiKey: 'sk-new-key-999',
+            defaultModelId: 'deepseek-chat',
+          },
+        ],
+        activeModelProfileId: 'prof_new',
+        agentHubBaseUrl: 'https://hub-new.example.test',
+        agentHubToken: 'new_hub_token_999',
+        agentHubCookie: '',
+        agentHubCfClientId: '',
+        agentHubCfClientSecret: '',
+        sidebarPages: ['chat'],
+        smartPcActiveMute: false,
+        fcmEnabled: false,
+        notificationsEnabled: false,
+        autoApprove: {
+          readFiles: true,
+          editFiles: false,
+          safeCommands: false,
+          networkRequests: false,
+          mcpTools: false,
+        },
+      },
+      mcpServers: {
+        replacement: { command: 'node', args: ['new.js'] },
+      },
+      commands: [
+        { id: 'keep', description: 'Updated Keep', body: 'Updated body.' },
+        { id: 'second-cmd', description: 'Second', body: 'Second body.' },
+      ],
+    };
+
+    const assertOriginalState = () => {
+      const s = inst.productStore.getSettings();
+      expect(s.startInstruction).toBe('Original instruction');
+      expect(s.agentHubBaseUrl).toBe('https://hub-orig.example.test');
+      expect(s.agentHubToken).toBe('orig_hub_token_111');
+      expect(s.modelProfiles?.map((p) => p.id)).toEqual(['prof_orig']);
+      expect(s.modelProfiles?.[0]?.apiKey).toBe('sk-orig-live-key-111');
+      expect(readFileSync(join(dataDir, 'mcp.json'), 'utf8')).toBe(origMcp);
+      expect(readFileSync(join(dataDir, 'commands', 'keep.md'), 'utf8')).toBe(origKeepCmd);
+      expect(readFileSync(join(dataDir, 'commands', 'old-cmd.md'), 'utf8')).toBe(origOldCmd);
+      expect(existsSync(join(dataDir, 'commands', 'second-cmd.md'))).toBe(false);
+    };
+
+    // 1) Failure while writing mcp.json after settings were updated & flushed
+    await expect(
+      previewOrApplyConfigRestore(
+        {
+          productStore: inst.productStore,
+          serverVersion: '2.11.2',
+          osmatHomeDir: dataDir,
+          writeFile: (filePath, content, restrictMode) => {
+            if (filePath.endsWith('mcp.json')) throw new Error('EIO: simulated mcp.json write failure');
+            writeAtomicUtf8Sync(filePath, content, restrictMode);
+          },
+        },
+        incomingBundle,
+        { dryRun: false, mode: 'replace' },
+      ),
+    ).rejects.toThrow('simulated mcp.json write failure');
+    assertOriginalState();
+
+    // 2) Failure midway through commands write (after settings, mcp.json, and keep.md were written)
+    await expect(
+      previewOrApplyConfigRestore(
+        {
+          productStore: inst.productStore,
+          serverVersion: '2.11.2',
+          osmatHomeDir: dataDir,
+          writeFile: (filePath, content, restrictMode) => {
+            if (filePath.endsWith('second-cmd.md')) throw new Error('ENOSPC: simulated command write failure');
+            writeAtomicUtf8Sync(filePath, content, restrictMode);
+          },
+        },
+        incomingBundle,
+        { dryRun: false, mode: 'replace' },
+      ),
+    ).rejects.toThrow('simulated command write failure');
+    assertOriginalState();
+
+    // 3) Real FS failure via HTTP POST /v1/config/restore (command target blocked by non-empty directory)
+    const blockingDir = join(dataDir, 'commands', 'second-cmd.md');
+    mkdirSync(blockingDir, { recursive: true });
+    writeFileSync(join(blockingDir, 'blocker'), 'block', 'utf8');
+    const httpFailRes = await fetch(`${baseUrl}/v1/config/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bundle: incomingBundle, dryRun: false, mode: 'replace' }),
+    });
+    expect(httpFailRes.status).toBe(500);
+    const httpFailJson = (await httpFailRes.json()) as { ok: boolean; error: string };
+    expect(httpFailJson.ok).toBe(false);
+    expect(httpFailJson.error).toBe('restore_write_failed');
+    rmSync(blockingDir, { recursive: true, force: true });
+    assertOriginalState();
   });
 });

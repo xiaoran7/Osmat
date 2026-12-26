@@ -112,8 +112,10 @@ export interface ConfigRestorePreview {
 }
 
 const ASCII_CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
-export const SENSITIVE_KEY_RE = /(?:key|token|secret|pass|pwd|auth|cookie|cred|bearer|private|signature|cert|dsn|connection_string)/i;
+export const SENSITIVE_KEY_RE = /(?:key|token|secret|pass|pwd|auth|cookie|cred|bearer|private|signature|cert|dsn|connection_string|(?:^|[-_])sig(?:$|[-_]))/i;
 const SENSITIVE_VALUE_RE = /^(?:bearer\s+\S+|basic\s+\S+|sk-[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9_-]{8,}|xox[baprs]-[a-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,})/i;
+const HEADER_FLAG_RE = /^(?:-H|--headers?)$/i;
+const URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 export function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -141,6 +143,148 @@ export function redactStringMap(
     const sensitive = Boolean(val.trim()) && (SENSITIVE_KEY_RE.test(key) || SENSITIVE_VALUE_RE.test(val.trim()));
     out[key] = !includeSecrets && sensitive ? REDACTED_SECRET_PLACEHOLDER : val;
   }
+  return out;
+}
+
+function unencodeRedactedPlaceholder(text: string): string {
+  return text.replace(/%5BREDACTED%5D/gi, REDACTED_SECRET_PLACEHOLDER);
+}
+
+function redactKeyValueSegment(segment: string): { value: string; changed: boolean } {
+  const params = new URLSearchParams(segment);
+  const next = new URLSearchParams();
+  let changed = false;
+  for (const [k, v] of params.entries()) {
+    const sensitive = Boolean(v.trim()) && (SENSITIVE_KEY_RE.test(k) || SENSITIVE_VALUE_RE.test(v.trim()));
+    if (sensitive) {
+      next.append(k, REDACTED_SECRET_PLACEHOLDER);
+      changed = true;
+    } else {
+      next.append(k, v);
+    }
+  }
+  return { value: unencodeRedactedPlaceholder(next.toString()), changed };
+}
+
+export function redactUrlSecrets(rawUrl: string, includeSecrets: boolean): string {
+  if (includeSecrets) return rawUrl;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return rawUrl;
+  try {
+    const parsed = new URL(trimmed);
+    let changed = false;
+    if (parsed.username !== '') {
+      parsed.username = REDACTED_SECRET_PLACEHOLDER;
+      changed = true;
+    }
+    if (parsed.password !== '') {
+      parsed.password = REDACTED_SECRET_PLACEHOLDER;
+      changed = true;
+    }
+    if (parsed.search) {
+      const redactedQuery = redactKeyValueSegment(parsed.search.slice(1));
+      if (redactedQuery.changed) {
+        parsed.search = `?${redactedQuery.value}`;
+        changed = true;
+      }
+    }
+    if (parsed.hash.length > 1 && parsed.hash.includes('=')) {
+      const redactedHash = redactKeyValueSegment(parsed.hash.slice(1));
+      if (redactedHash.changed) {
+        parsed.hash = `#${redactedHash.value}`;
+        changed = true;
+      }
+    }
+    return changed ? unencodeRedactedPlaceholder(parsed.toString()) : rawUrl;
+  } catch {
+    if (SENSITIVE_VALUE_RE.test(trimmed)) return REDACTED_SECRET_PLACEHOLDER;
+    return rawUrl.replace(/([?&][^=&#]+=)([^&#]+)/g, (full, prefix: string, val: string) => {
+      const key = prefix.slice(1, -1);
+      if (val.trim() && (SENSITIVE_KEY_RE.test(key) || SENSITIVE_VALUE_RE.test(val.trim()))) {
+        return `${prefix}${REDACTED_SECRET_PLACEHOLDER}`;
+      }
+      return full;
+    });
+  }
+}
+
+function redactHeaderArgValue(rawHeader: string): string {
+  const colonIdx = rawHeader.indexOf(':');
+  if (colonIdx > 0) {
+    const headerName = rawHeader.slice(0, colonIdx).trim();
+    const headerVal = rawHeader.slice(colonIdx + 1).trim();
+    if (headerVal && (SENSITIVE_KEY_RE.test(headerName) || SENSITIVE_VALUE_RE.test(headerVal))) {
+      return `${rawHeader.slice(0, colonIdx)}: ${REDACTED_SECRET_PLACEHOLDER}`;
+    }
+    return rawHeader;
+  }
+  return SENSITIVE_VALUE_RE.test(rawHeader.trim()) ? REDACTED_SECRET_PLACEHOLDER : rawHeader;
+}
+
+export function redactCliArgs(
+  args: readonly string[] | undefined,
+  includeSecrets: boolean,
+): string[] | undefined {
+  if (!args) return undefined;
+  if (includeSecrets) return [...args];
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (HEADER_FLAG_RE.test(arg) && i + 1 < args.length) {
+      out.push(arg, redactHeaderArgValue(args[i + 1]!));
+      i += 1;
+      continue;
+    }
+    const eqMatch = /^(--?[a-zA-Z0-9_.-]+|[A-Za-z_][A-Za-z0-9_.-]*)=(.+)$/.exec(arg);
+    if (eqMatch) {
+      const keyPart = eqMatch[1]!;
+      const valPart = eqMatch[2]!;
+      if (HEADER_FLAG_RE.test(keyPart)) {
+        out.push(`${keyPart}=${redactHeaderArgValue(valPart)}`);
+      } else if (valPart.trim() && (SENSITIVE_KEY_RE.test(keyPart) || SENSITIVE_VALUE_RE.test(valPart.trim()))) {
+        out.push(`${keyPart}=${REDACTED_SECRET_PLACEHOLDER}`);
+      } else if (URL_SCHEME_RE.test(valPart.trim())) {
+        out.push(`${keyPart}=${redactUrlSecrets(valPart, false)}`);
+      } else {
+        out.push(arg);
+      }
+      continue;
+    }
+    if (/^--?[a-zA-Z0-9_.-]+$/.test(arg) && SENSITIVE_KEY_RE.test(arg) && i + 1 < args.length) {
+      const nextVal = args[i + 1]!;
+      if (nextVal.trim() && (!nextVal.startsWith('--') || SENSITIVE_VALUE_RE.test(nextVal.trim()))) {
+        out.push(arg, REDACTED_SECRET_PLACEHOLDER);
+        i += 1;
+        continue;
+      }
+    }
+    if (URL_SCHEME_RE.test(arg.trim())) {
+      out.push(redactUrlSecrets(arg, false));
+      continue;
+    }
+    if (SENSITIVE_VALUE_RE.test(arg.trim())) {
+      out.push(REDACTED_SECRET_PLACEHOLDER);
+      continue;
+    }
+    out.push(arg);
+  }
+  return out;
+}
+
+export function sanitizeMcpServerEntryForBackup(
+  entry: ConfigBackupMcpServerEntry,
+  includeSecrets: boolean,
+): ConfigBackupMcpServerEntry {
+  const out: ConfigBackupMcpServerEntry = {};
+  if (typeof entry.command === 'string') out.command = entry.command;
+  if (Array.isArray(entry.args)) out.args = redactCliArgs(entry.args, includeSecrets);
+  if (typeof entry.cwd === 'string') out.cwd = entry.cwd;
+  if (entry.env) out.env = redactStringMap(entry.env, includeSecrets);
+  if (typeof entry.url === 'string') out.url = redactUrlSecrets(entry.url, includeSecrets);
+  if (entry.headers) out.headers = redactStringMap(entry.headers, includeSecrets);
+  if (typeof entry.disabled === 'boolean') out.disabled = entry.disabled;
+  if (typeof entry.enabled === 'boolean') out.enabled = entry.enabled;
+  if (typeof entry.timeoutMs === 'number') out.timeoutMs = entry.timeoutMs;
   return out;
 }
 

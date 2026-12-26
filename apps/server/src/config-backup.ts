@@ -7,7 +7,7 @@
  * - Validates entire bundle before any disk/store write and persists files atomically via `writeAtomicUtf8Sync`.
  * Author: Tanner
  */
-import { mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { normalizeAutoApproveSettings } from '@osmat/protocol';
 import { serializeSlashCommandMarkdown } from '@osmat/harness';
@@ -33,7 +33,8 @@ import {
   OSMAT_BACKUP_SCHEMA_VERSION,
   REDACTED_SECRET_PLACEHOLDER,
   redactSecretValue,
-  redactStringMap,
+  redactUrlSecrets,
+  sanitizeMcpServerEntryForBackup,
   SENSITIVE_KEY_RE,
   validateConfigBackupBundle,
   type ConfigBackupCommandEntry,
@@ -61,6 +62,7 @@ export interface ConfigBackupContext {
   productStore: ProductStore;
   serverVersion: string;
   osmatHomeDir?: string | null;
+  writeFile?: (filePath: string, content: string, restrictMode?: boolean) => void;
 }
 
 function resolveHomeDir(ctx: ConfigBackupContext): string {
@@ -100,7 +102,7 @@ export async function buildConfigBackupBundle(
     id: p.id,
     name: p.name,
     presetId: p.presetId,
-    baseUrl: p.baseUrl,
+    baseUrl: redactUrlSecrets(p.baseUrl, includeSecrets),
     apiKey: redactSecretValue(p.apiKey, includeSecrets),
     defaultModelId: p.defaultModelId,
     ...(p.updatedAt ? { updatedAt: p.updatedAt } : {}),
@@ -109,10 +111,7 @@ export async function buildConfigBackupBundle(
   const rawMcpServers = readGlobalMcpServersMap(homeDir);
   const mcpServers: Record<string, ConfigBackupMcpServerEntry> = {};
   for (const [name, entry] of Object.entries(rawMcpServers)) {
-    const copy: ConfigBackupMcpServerEntry = { ...entry };
-    if (entry.env) copy.env = redactStringMap(entry.env, includeSecrets);
-    if (entry.headers) copy.headers = redactStringMap(entry.headers, includeSecrets);
-    mcpServers[name] = copy;
+    mcpServers[name] = sanitizeMcpServerEntryForBackup(entry, includeSecrets);
   }
 
   const diskCommands = await loadDiskSlashCommandsAsync(resolveCommandsDir(ctx), 'global');
@@ -133,11 +132,11 @@ export async function buildConfigBackupBundle(
       defaultModelId: current.defaultModelId,
       defaultHarnessMode: current.defaultHarnessMode,
       defaultExecutionPlane: current.defaultExecutionPlane,
-      upstreamBaseUrl: current.upstreamBaseUrl,
+      upstreamBaseUrl: redactUrlSecrets(current.upstreamBaseUrl, includeSecrets),
       upstreamApiKey: redactSecretValue(current.upstreamApiKey, includeSecrets),
       modelProfiles: profiles,
       activeModelProfileId: current.activeModelProfileId ?? '',
-      agentHubBaseUrl: current.agentHubBaseUrl,
+      agentHubBaseUrl: redactUrlSecrets(current.agentHubBaseUrl, includeSecrets),
       agentHubToken: redactSecretValue(current.agentHubToken, includeSecrets),
       agentHubCookie: redactSecretValue(current.agentHubCookie, includeSecrets),
       agentHubCfClientId: current.agentHubCfClientId,
@@ -209,7 +208,9 @@ async function computeRestorePlan(
   const redactedFields: string[] = [];
   const warnings: ConfigRestorePreview['warnings'] = [];
 
+  if (bundle.settings.upstreamBaseUrl.includes(REDACTED_SECRET_PLACEHOLDER)) redactedFields.push('settings.upstreamBaseUrl');
   if (bundle.settings.upstreamApiKey === REDACTED_SECRET_PLACEHOLDER) redactedFields.push('settings.upstreamApiKey');
+  if (bundle.settings.agentHubBaseUrl.includes(REDACTED_SECRET_PLACEHOLDER)) redactedFields.push('settings.agentHubBaseUrl');
   if (bundle.settings.agentHubToken === REDACTED_SECRET_PLACEHOLDER) redactedFields.push('settings.agentHubToken');
   if (bundle.settings.agentHubCookie === REDACTED_SECRET_PLACEHOLDER) redactedFields.push('settings.agentHubCookie');
   if (bundle.settings.agentHubCfClientSecret === REDACTED_SECRET_PLACEHOLDER) redactedFields.push('settings.agentHubCfClientSecret');
@@ -247,6 +248,7 @@ async function computeRestorePlan(
 
   incomingProfiles.forEach((inc, idx) => {
     const prev = existingById.get(inc.id);
+    if (inc.baseUrl.includes(REDACTED_SECRET_PLACEHOLDER)) redactedFields.push(`settings.modelProfiles[${idx}].baseUrl`);
     const redacted = inc.apiKey === REDACTED_SECRET_PLACEHOLDER;
     if (redacted) redactedFields.push(`settings.modelProfiles[${idx}].apiKey`);
 
@@ -413,9 +415,15 @@ async function computeRestorePlan(
   }
   for (const [name, incomingEntry] of Object.entries(bundle.mcpServers)) {
     const prevEntry = existingMcp[name];
-    const resolvedEntry: ConfigBackupMcpServerEntry = { ...incomingEntry };
+    const resolvedEntry: ConfigBackupMcpServerEntry = sanitizeMcpServerEntryForBackup(incomingEntry, true);
     if (incomingEntry.env) resolvedEntry.env = mergeMcpSecretMap(incomingEntry.env, prevEntry?.env, mode, `mcpServers.${name}.env`, redactedFields, warnings);
     if (incomingEntry.headers) resolvedEntry.headers = mergeMcpSecretMap(incomingEntry.headers, prevEntry?.headers, mode, `mcpServers.${name}.headers`, redactedFields, warnings);
+    if (typeof incomingEntry.url === 'string' && incomingEntry.url.includes(REDACTED_SECRET_PLACEHOLDER)) {
+      redactedFields.push(`mcpServers.${name}.url`);
+    }
+    if (Array.isArray(incomingEntry.args) && incomingEntry.args.some((a) => a.includes(REDACTED_SECRET_PLACEHOLDER))) {
+      redactedFields.push(`mcpServers.${name}.args`);
+    }
     nextMcpServers[name] = resolvedEntry;
     if (!prevEntry) mcpAdded += 1;
     else if (JSON.stringify(prevEntry) === JSON.stringify(resolvedEntry)) mcpUnchanged += 1;
@@ -496,10 +504,98 @@ function isSubpath(rootReal: string, candidate: string): boolean {
   return rel === '' || (rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\') && !isAbsolute(rel));
 }
 
+interface CommandFileSnapshot {
+  filePath: string;
+  existed: boolean;
+  content?: string;
+}
+
+function buildSettingsRollbackPatch(
+  prev: ProductSettings,
+): Partial<ProductSettings> & { modelProfilePatches?: ModelProviderProfilePatch[] } {
+  const prevProfiles = prev.modelProfiles ?? [];
+  return {
+    startInstruction: prev.startInstruction,
+    defaultModelId: prev.defaultModelId,
+    defaultHarnessMode: prev.defaultHarnessMode,
+    defaultExecutionPlane: prev.defaultExecutionPlane,
+    upstreamBaseUrl: prev.upstreamBaseUrl,
+    upstreamApiKey: prev.upstreamApiKey,
+    ...(prevProfiles.length > 0 || (!prev.upstreamBaseUrl && !prev.upstreamApiKey && !prev.defaultModelId)
+      ? {
+          modelProfilePatches: prevProfiles.map((p) => ({
+            id: p.id,
+            name: p.name,
+            presetId: p.presetId,
+            baseUrl: p.baseUrl,
+            defaultModelId: p.defaultModelId,
+            ...(p.apiKey ? { apiKey: p.apiKey } : { clearApiKey: true }),
+            ...(p.updatedAt ? { updatedAt: p.updatedAt } : {}),
+          })),
+        }
+      : {}),
+    activeModelProfileId: prev.activeModelProfileId ?? '',
+    agentHubBaseUrl: prev.agentHubBaseUrl,
+    agentHubToken: prev.agentHubToken,
+    agentHubCookie: prev.agentHubCookie,
+    agentHubCfClientId: prev.agentHubCfClientId,
+    agentHubCfClientSecret: prev.agentHubCfClientSecret,
+    sidebarPages: [...prev.sidebarPages],
+    smartPcActiveMute: prev.smartPcActiveMute,
+    fcmEnabled: prev.fcmEnabled,
+    notificationsEnabled: prev.notificationsEnabled,
+    autoApprove: normalizeAutoApproveSettings(prev.autoApprove),
+  };
+}
+
+function snapshotCommandsForRestore(
+  commandsDir: string,
+  commandsToWrite: readonly ConfigBackupCommandEntry[],
+  commandIdsToRemove: readonly string[],
+): CommandFileSnapshot[] {
+  const ids = new Set<string>();
+  for (const cmd of commandsToWrite) ids.add(cmd.id);
+  for (const id of commandIdsToRemove) ids.add(id);
+  const snapshots: CommandFileSnapshot[] = [];
+  for (const id of ids) {
+    const filePath = resolve(commandsDir, `${id}.md`);
+    if (existsSync(filePath)) {
+      try {
+        const stat = lstatSync(filePath);
+        if (stat.isFile()) {
+          snapshots.push({ filePath, existed: true, content: readFileSync(filePath, 'utf8') });
+          continue;
+        }
+      } catch { /* fall through */ }
+    }
+    snapshots.push({ filePath, existed: false });
+  }
+  return snapshots;
+}
+
+function restoreCommandSnapshots(snapshots: readonly CommandFileSnapshot[], commandsDir: string, commandsDirExisted: boolean): void {
+  for (const snap of snapshots) {
+    try {
+      if (snap.existed && snap.content !== undefined) {
+        mkdirSync(dirname(snap.filePath), { recursive: true });
+        writeAtomicUtf8Sync(snap.filePath, snap.content, false);
+      } else if (existsSync(snap.filePath) && lstatSync(snap.filePath).isFile()) {
+        rmSync(snap.filePath, { force: true });
+      }
+    } catch { /* best-effort rollback */ }
+  }
+  if (!commandsDirExisted && existsSync(commandsDir)) {
+    try {
+      if (readdirSync(commandsDir).length === 0) rmSync(commandsDir, { recursive: true, force: true });
+    } catch { /* ignore */ }
+  }
+}
+
 function writeGlobalCommandsAtomic(
   commandsDir: string,
   commandsToWrite: readonly ConfigBackupCommandEntry[],
   commandIdsToRemove: readonly string[],
+  writeFile: (filePath: string, content: string, restrictMode?: boolean) => void = writeAtomicUtf8Sync,
 ): void {
   if (commandsToWrite.length === 0 && commandIdsToRemove.length === 0) return;
   mkdirSync(commandsDir, { recursive: true });
@@ -507,7 +603,7 @@ function writeGlobalCommandsAtomic(
   for (const cmd of commandsToWrite) {
     const filePath = resolve(rootReal, `${cmd.id}.md`);
     if (!isSubpath(rootReal, filePath)) continue;
-    writeAtomicUtf8Sync(filePath, serializeSlashCommandMarkdown({ description: cmd.description, body: cmd.body }), false);
+    writeFile(filePath, serializeSlashCommandMarkdown({ description: cmd.description, body: cmd.body }), false);
   }
   if (commandIdsToRemove.length > 0) {
     const removeSet = new Set(commandIdsToRemove);
@@ -516,9 +612,7 @@ function writeGlobalCommandsAtomic(
       if (!ent.name.toLowerCase().endsWith('.md') || ent.name.toLowerCase() === 'readme.md') continue;
       if (!removeSet.has(ent.name.slice(0, -3))) continue;
       const filePath = join(commandsDir, ent.name);
-      try {
-        if (isSubpath(rootReal, realpathSync(filePath))) rmSync(filePath, { force: true });
-      } catch { /* ignore */ }
+      if (isSubpath(rootReal, realpathSync(filePath))) rmSync(filePath, { force: true });
     }
   }
 }
@@ -561,15 +655,57 @@ export async function previewOrApplyConfigRestore(
     };
   }
 
+  const writeFile = ctx.writeFile ?? writeAtomicUtf8Sync;
   const prevSettings = ctx.productStore.getSettings();
-  ctx.productStore.updateSettings(planned.plan.settingsPatch);
-  await ctx.productStore.flush();
-  const nextSettings = ctx.productStore.getSettings();
-
   const globalMcpPath = resolveGlobalMcpConfigPath(resolveHomeDir(ctx));
-  mkdirSync(dirname(globalMcpPath), { recursive: true });
-  writeAtomicUtf8Sync(globalMcpPath, mcpValidation.normalizedJson, false);
-  writeGlobalCommandsAtomic(resolveCommandsDir(ctx), planned.plan.commandsToWrite, planned.plan.commandIdsToRemove);
+  const prevMcpExists = existsSync(globalMcpPath) && lstatSync(globalMcpPath).isFile();
+  const prevMcpContent = prevMcpExists ? readFileSync(globalMcpPath, 'utf8') : undefined;
+  const commandsDir = resolveCommandsDir(ctx);
+  const commandsDirExisted = existsSync(commandsDir);
+  const prevCommandSnapshots = snapshotCommandsForRestore(
+    commandsDir,
+    planned.plan.commandsToWrite,
+    planned.plan.commandIdsToRemove,
+  );
+
+  let settingsAttempted = false;
+  let mcpAttempted = false;
+  let commandsAttempted = false;
+  let nextSettings = prevSettings;
+
+  try {
+    settingsAttempted = true;
+    ctx.productStore.updateSettings(planned.plan.settingsPatch);
+    await ctx.productStore.flush();
+    nextSettings = ctx.productStore.getSettings();
+
+    mcpAttempted = true;
+    mkdirSync(dirname(globalMcpPath), { recursive: true });
+    writeFile(globalMcpPath, mcpValidation.normalizedJson, false);
+
+    commandsAttempted = true;
+    writeGlobalCommandsAtomic(commandsDir, planned.plan.commandsToWrite, planned.plan.commandIdsToRemove, writeFile);
+  } catch (err) {
+    if (commandsAttempted) {
+      restoreCommandSnapshots(prevCommandSnapshots, commandsDir, commandsDirExisted);
+    }
+    if (mcpAttempted) {
+      try {
+        if (prevMcpExists && prevMcpContent !== undefined) {
+          writeAtomicUtf8Sync(globalMcpPath, prevMcpContent, false);
+        } else if (existsSync(globalMcpPath) && lstatSync(globalMcpPath).isFile()) {
+          rmSync(globalMcpPath, { force: true });
+        }
+      } catch { /* best-effort rollback */ }
+    }
+    if (settingsAttempted) {
+      try {
+        ctx.productStore.updateSettings(buildSettingsRollbackPatch(prevSettings));
+        await ctx.productStore.flush();
+      } catch { /* best-effort rollback */ }
+    }
+    throw err;
+  }
 
   const agentHubAccountChanged =
     nextSettings.agentHubBaseUrl !== prevSettings.agentHubBaseUrl ||

@@ -105,15 +105,32 @@ export async function handleConfigBackupRoute(
     const mode: ConfigRestoreMode = rawMode;
 
     const rawBundle = Object.prototype.hasOwnProperty.call(body, 'bundle') ? body.bundle : body;
-    const outcome = await previewOrApplyConfigRestore(
-      {
-        productStore: options.productStore,
-        serverVersion: SERVER_VERSION,
-        osmatHomeDir: options.productStore.osmatHome?.rootDir,
-      },
-      rawBundle,
-      { dryRun, mode },
-    );
+    let outcome: Awaited<ReturnType<typeof previewOrApplyConfigRestore>>;
+    try {
+      outcome = await previewOrApplyConfigRestore(
+        {
+          productStore: options.productStore,
+          serverVersion: SERVER_VERSION,
+          osmatHomeDir: options.productStore.osmatHome?.rootDir,
+        },
+        rawBundle,
+        { dryRun, mode },
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendJson(
+        res,
+        500,
+        {
+          ok: false,
+          error: 'restore_write_failed',
+          message: `Config restore failed during disk write and was rolled back: ${msg}`,
+          messageZh: `配置恢复写入失败并已回滚到原状态：${msg}`,
+        },
+        { 'Cache-Control': 'no-store' },
+      );
+      return true;
+    }
 
     if (!outcome.ok) {
       sendJson(res, 400, {
