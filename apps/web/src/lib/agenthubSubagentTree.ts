@@ -418,28 +418,66 @@ export function resolveRemoteSubagentFamily(
   const currentPid = currentSession.providerSessionId?.trim();
   if (!runnerId || !currentPid) return null;
   const runner = runners.find((r) => r.id === runnerId);
+  const runnerOnline = runner ? runner.online : currentSession.online !== false;
+  const isMemberOnline = (bound?: RemoteSessionInfo): boolean => {
+    if (!runnerOnline) return false;
+    if (bound && (!runner ? !bound.online : Boolean(bound.gatewayHistory && !bound.online))) return false;
+    return true;
+  };
+  const pickExecState = (state: string | undefined): string | undefined => {
+    const trimmed = state?.trim();
+    return trimmed && trimmed.toLowerCase() !== 'unknown' ? trimmed : undefined;
+  };
   const currentKeys = new Set(canonicalSubagentLookupKeys(runnerId, currentPid, currentSession.agent));
 
   const runnerSessions = sessions.filter((s) => s.runnerId === runnerId);
   const runnerCandidates = runner?.candidates ?? [];
 
+  const boundByCanonical = new Map<string, RemoteSessionInfo>();
+  for (const s of runnerSessions) {
+    for (const k of canonicalSubagentLookupKeys(runnerId, s.providerSessionId, s.agent)) {
+      if (!boundByCanonical.has(k)) boundByCanonical.set(k, s);
+    }
+  }
+  const candByCanonical = new Map<string, RemoteDiscoveryCandidate>();
+  for (const c of runnerCandidates) {
+    for (const k of canonicalSubagentLookupKeys(runnerId, c.providerSessionId, c.provider)) {
+      if (!candByCanonical.has(k)) candByCanonical.set(k, c);
+    }
+  }
   const findBoundByCanonical = (pid: string, provider?: string, rawId?: string) => {
-    const keys = new Set(canonicalSubagentLookupKeys(runnerId, pid, provider, rawId));
-    return runnerSessions.find((s) =>
-      canonicalSubagentLookupKeys(runnerId, s.providerSessionId, s.agent).some((k) => keys.has(k)),
-    );
+    for (const k of canonicalSubagentLookupKeys(runnerId, pid, provider, rawId)) {
+      const hit = boundByCanonical.get(k);
+      if (hit) return hit;
+    }
+    return undefined;
   };
   const findCandByCanonical = (pid: string, provider?: string, rawId?: string) => {
-    const keys = new Set(canonicalSubagentLookupKeys(runnerId, pid, provider, rawId));
-    return runnerCandidates.find((c) =>
-      canonicalSubagentLookupKeys(runnerId, c.providerSessionId, c.provider).some((k) => keys.has(k)),
-    );
+    for (const k of canonicalSubagentLookupKeys(runnerId, pid, provider, rawId)) {
+      const hit = candByCanonical.get(k);
+      if (hit) return hit;
+    }
+    return undefined;
   };
   const resolveDeclaredSubs = (
     bound: RemoteSessionInfo | undefined,
     cand: RemoteDiscoveryCandidate | undefined,
-  ): ReadonlyArray<RemoteSubagentInfo> =>
-    bound?.subagents?.length ? bound.subagents : (cand?.subagents ?? []);
+  ): ReadonlyArray<RemoteSubagentInfo> => {
+    const boundSubs = bound?.subagents ?? [];
+    const candSubs = cand?.subagents ?? [];
+    if (boundSubs.length === 0) return candSubs;
+    if (candSubs.length === 0) return boundSubs;
+    const provider = bound?.agent || cand?.provider;
+    const seen = new Set<string>();
+    const merged: RemoteSubagentInfo[] = [];
+    for (const sub of [...boundSubs, ...candSubs]) {
+      const keys = canonicalSubagentLookupKeys(runnerId, sub.providerSessionId, provider, sub.id);
+      if (keys.some((k) => seen.has(k))) continue;
+      for (const k of keys) seen.add(k);
+      merged.push(sub);
+    }
+    return merged;
+  };
 
   interface FamilyParentRef {
     pid: string;
@@ -527,9 +565,12 @@ export function resolveRemoteSubagentFamily(
       for (const sub of node.declaredSubs) {
         const bound = findBoundByCanonical(sub.providerSessionId, node.agent, sub.id);
         const cand = findCandByCanonical(sub.providerSessionId, node.agent, sub.id);
-        const execState = (bound?.executionState && bound.executionState !== 'unknown'
-          ? bound.executionState
-          : sub.executionState) ?? 'idle';
+        const execState =
+          pickExecState(bound?.executionState) ??
+          pickExecState(cand?.executionState) ??
+          sub.executionState ??
+          'idle';
+        const memberOnline = isMemberOnline(bound);
         const memberAgent = bound?.agent || cand?.provider || node.agent;
         addMember({
           providerSessionId: bound?.providerSessionId || sub.providerSessionId,
@@ -538,10 +579,10 @@ export function resolveRemoteSubagentFamily(
           kind: sub.kind,
           model: bound?.model ?? sub.model,
           executionState: execState,
-          isRunning: RUNNING_EXECUTION_STATE_RE.test(execState),
-          isWaiting: WAITING_EXECUTION_STATE_RE.test(execState),
+          isRunning: memberOnline && (RUNNING_EXECUTION_STATE_RE.test(execState) || Boolean(bound?.desktopActive || cand?.desktopActive)),
+          isWaiting: memberOnline && WAITING_EXECUTION_STATE_RE.test(execState),
           depth: Math.min(8, Math.max(nextDepth, sub.depth ?? nextDepth)),
-          lastActivityAtMs: Math.max(bound?.lastActivityAtMs ?? 0, sub.lastActivityAtMs ?? 0) || undefined,
+          lastActivityAtMs: Math.max(bound?.lastActivityAtMs ?? 0, cand?.lastActivityAtMs ?? 0, sub.lastActivityAtMs ?? 0) || undefined,
           hubSessionId: bound?.hubSessionId,
         }, memberAgent, resolveDeclaredSubs(bound, cand), sub.id);
       }
@@ -552,35 +593,36 @@ export function resolveRemoteSubagentFamily(
         if (!pid) continue;
         const pRef = s.parentProviderSessionId || inferClaudeSubagentParentId(pid);
         if (!pRef || !canonicalSubagentLookupKeys(runnerId, pRef, s.agent).some((k) => nodeKeys.has(k))) continue;
-        const execState = s.executionState || 'idle';
+        const cand = findCandByCanonical(pid, s.agent);
+        const execState = pickExecState(s.executionState) ?? pickExecState(cand?.executionState) ?? 'idle';
+        const memberOnline = isMemberOnline(s);
         addMember({
           providerSessionId: pid,
           title: s.title,
           model: s.model,
           executionState: execState,
-          isRunning: RUNNING_EXECUTION_STATE_RE.test(execState),
-          isWaiting: WAITING_EXECUTION_STATE_RE.test(execState),
+          isRunning: memberOnline && (RUNNING_EXECUTION_STATE_RE.test(execState) || Boolean(s.desktopActive || cand?.desktopActive)),
+          isWaiting: memberOnline && WAITING_EXECUTION_STATE_RE.test(execState),
           depth: nextDepth,
-          lastActivityAtMs: s.lastActivityAtMs,
+          lastActivityAtMs: Math.max(s.lastActivityAtMs ?? 0, cand?.lastActivityAtMs ?? 0) || undefined,
           hubSessionId: s.hubSessionId,
-        }, s.agent, resolveDeclaredSubs(s, findCandByCanonical(pid, s.agent)));
+        }, s.agent, resolveDeclaredSubs(s, cand));
       }
 
       for (const c of runnerCandidates) {
         const pRef = c.parentProviderSessionId || inferClaudeSubagentParentId(c.providerSessionId);
         if (!pRef || !canonicalSubagentLookupKeys(runnerId, pRef, c.provider).some((k) => nodeKeys.has(k))) continue;
         const bound = findBoundByCanonical(c.providerSessionId, c.provider);
-        const execState = (bound?.executionState && bound.executionState !== 'unknown'
-          ? bound.executionState
-          : c.executionState) ?? 'idle';
+        const execState = pickExecState(bound?.executionState) ?? pickExecState(c.executionState) ?? 'idle';
+        const memberOnline = isMemberOnline(bound);
         const memberAgent = bound?.agent || c.provider;
         addMember({
           providerSessionId: bound?.providerSessionId || c.providerSessionId,
           title: bound?.title || c.title || c.providerSessionId.slice(0, 12),
           model: bound?.model ?? c.model,
           executionState: execState,
-          isRunning: RUNNING_EXECUTION_STATE_RE.test(execState),
-          isWaiting: WAITING_EXECUTION_STATE_RE.test(execState),
+          isRunning: memberOnline && (RUNNING_EXECUTION_STATE_RE.test(execState) || Boolean(bound?.desktopActive || c.desktopActive)),
+          isWaiting: memberOnline && WAITING_EXECUTION_STATE_RE.test(execState),
           depth: nextDepth,
           lastActivityAtMs: Math.max(bound?.lastActivityAtMs ?? 0, c.lastActivityAtMs ?? 0) || undefined,
           hubSessionId: bound?.hubSessionId,

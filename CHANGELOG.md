@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复远端 AgentHub 子代理家族解析（`apps/web/src/lib/agenthubSubagentTree.ts`）在离线工作站误报运行态、部分绑定子代理丢弃候选子代理以及忽略 `desktopActive`/`cand.executionState` 的问题：在 `resolveRemoteSubagentFamily` 中按工作站在线状态（缺失 Runner 时回退 `currentSession.online !== false`）及与 `agenthubSessionTree.ts` 一致的 `gatewayHistory && !online` 围栏门控三路 BFS 成员循环的 `isRunning` 与 `isWaiting`；将 `resolveDeclaredSubs` 改为基于 `canonicalSubagentLookupKeys` 对 `bound.subagents` 与 `cand.subagents` 取并集去重（保留绑定元数据并保留仅存在于候选列表的子代理）；三路循环统一采纳非 `unknown` 的 `cand.executionState` 回退、`bound.desktopActive` / `cand.desktopActive` 与 `cand.lastActivityAtMs`，并在 `apps/web/test/subagent-family-resolution.test.ts` 补充行为回归测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
