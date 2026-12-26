@@ -32,7 +32,14 @@ import {
   resolveJailedWorkspaceFile,
 } from './dovet-workspace-bridge.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
-import { HttpPayloadError, hasSameUrlOrigin, readJsonBody, sendJson } from './routes-v2.js';
+import { maskSecretKey } from './product-store.js';
+import {
+  HttpPayloadError,
+  hasSameUrlOrigin,
+  isMaskedApiKeyPlaceholder,
+  readJsonBody,
+  sendJson,
+} from './routes-v2.js';
 import type { RegisteredWorkspaceBrowser } from './workspace-browser.js';
 import type { NodeWorkspaceOperations } from './workspace-ops.js';
 
@@ -348,10 +355,15 @@ export async function handleDovetPluginRoute(
       const body = await readJsonBody(req);
       const prevRaw = ctx.dovetPluginStore.getRawConfig();
       const prevEff = ctx.dovetPluginStore.resolveEffectiveConnection();
+      const rawAuthCode = typeof body.authCode === 'string' ? body.authCode : '';
+      const isMaskedAuth =
+        Boolean(rawAuthCode) &&
+        (isMaskedApiKeyPlaceholder(rawAuthCode, maskSecretKey(prevRaw.authCode)) ||
+          isMaskedApiKeyPlaceholder(rawAuthCode, maskSecretKey(prevEff.authCode)));
       const updated = ctx.dovetPluginStore.updateConfig({
         ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
         ...(typeof body.serverUrl === 'string' ? { serverUrl: body.serverUrl } : {}),
-        ...(typeof body.authCode === 'string' ? { authCode: body.authCode } : {}),
+        ...(rawAuthCode && !isMaskedAuth ? { authCode: rawAuthCode } : {}),
         ...(body.clearAuthCode === true ? { clearAuthCode: true } : {}),
         ...(typeof body.defaultRoom === 'string' ? { defaultRoom: body.defaultRoom } : {}),
         ...(typeof body.senderId === 'string' ? { senderId: body.senderId } : {}),
@@ -376,15 +388,21 @@ export async function handleDovetPluginRoute(
 
     if (method === 'POST' && pathname === '/v1/plugins/dovet/probe') {
       const body = await readJsonBody(req);
+      const storedRaw = ctx.dovetPluginStore.getRawConfig();
       const eff = ctx.dovetPluginStore.resolveEffectiveConnection();
       const hasOverrideUrl = typeof body.serverUrl === 'string' && body.serverUrl.trim().length > 0;
       const serverUrl = hasOverrideUrl ? normalizeDovetServerUrl(body.serverUrl as string) : eff.serverUrl;
       const canReuseStoredAuth = !hasOverrideUrl || (Boolean(eff.serverUrl) && hasSameUrlOrigin(serverUrl, eff.serverUrl));
+      const rawAuthCode = typeof body.authCode === 'string' ? body.authCode.replace(/[\r\n]/g, '').trim() : '';
+      const isMaskedAuth =
+        Boolean(rawAuthCode) &&
+        (isMaskedApiKeyPlaceholder(rawAuthCode, maskSecretKey(storedRaw.authCode)) ||
+          isMaskedApiKeyPlaceholder(rawAuthCode, maskSecretKey(eff.authCode)));
       const authCode =
         body.clearAuthCode === true
           ? ''
-          : typeof body.authCode === 'string' && body.authCode.trim()
-            ? body.authCode.replace(/[\r\n]/g, '').trim()
+          : rawAuthCode && !isMaskedAuth
+            ? rawAuthCode
             : (canReuseStoredAuth ? eff.authCode : '');
       const client = new DovetRelayClient({
         serverUrl,
