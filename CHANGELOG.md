@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 优化 `RepoArbiter` 协作仲裁 SQLite 热路径性能（`apps/server/src/repo-arbiter-schema.ts`、`apps/server/src/repo-arbiter.ts`）：在 `COLLAB_DDL_SQL` 中补齐 `idx_write_leases_expires`、`idx_resource_locks_expires` 与 `idx_change_ledger_repo_created` 索引（`CREATE INDEX IF NOT EXISTS` 幂等升级既有库）；新增基于 `WeakMap<SqliteDatabaseLike, Map<string, SqliteStatementLike>>` 的 `prepareCachedStatement` 语句缓存并复用于 `pruneCollabLiveness`、`releaseInstanceOwnedRows` 与 `RepoArbiter` 热路径；通过内部未清理租约查询辅助函数将受保护编辑周期内的 `pruneExpired` 扫表次数从 4 次去重为 1 次（保持公开 `pruneExpired(nowIso?)` 不节流）；将 `recordFileChange` 中无索引的 `NOT IN` 账本裁剪替换为基于覆盖索引的截断游标查询（`created_at DESC, rowid DESC` 精确保持 `MAX_LEDGER_PER_REPO = 1000` 同毫秒 `rowid` 决胜语义），新增回归测试 `apps/server/test/repo-arbiter-sqlite-perf.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
