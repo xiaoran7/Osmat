@@ -233,10 +233,9 @@ export function MagpieStageUsageTab({
   const isEn = locale === 'en';
   const isUsageHealthy = usageHealthy ?? Boolean(usage && usage.ok !== false);
   const windowMismatch = usageWindowMismatch ?? Boolean(usage?.window && usage.window !== win);
-  const windowSuffix = windowMismatch
+  const windowSuffix = isUsageHealthy && windowMismatch
     ? (usage?.window ? m.mpStaleSnapshotSuffix(usage.window) : usageWindowLabel ? ` (${usageWindowLabel})` : '')
     : '';
-
   return (
     <div className="mp-pane">
       <div className="mp-pane-head">
