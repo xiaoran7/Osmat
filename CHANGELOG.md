@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 优化服务端 `symbol_search`（`apps/server/src/code-intel-and-edit.ts`）重复检索性能：在 `searchWorkspaceSymbols` 中新增按解析后绝对路径为键、上限 2,000 条并按 `(size, mtimeMs)` 校验的内存 LRU 符号大纲缓存（命中时刷新访问顺序并跳过磁盘读取与 `extractCodeOutlineFromText` 同步 AST 解析；冷查询未通过 `matchesSymbolQueryPrefilter` 的文件不入缓存；`stat` 失败或超出 512 KiB / 空文件限制时自动清理陈旧条目），保持返回结构、排序、`maxResults` 截断与 `AbortSignal` 取消语义不变，并在 `apps/server/test/code-intel-and-edit.test.ts` 补充缓存命中、修改失效、删除清理、跨工作区隔离与 LRU 淘汰回归测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
