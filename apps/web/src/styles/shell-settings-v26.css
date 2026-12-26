@@ -127,6 +127,12 @@
   gap: 8px;
   min-width: 0;
   flex: 1;
+}
+.welcome-urgent-inline-copy > svg {
+  flex-shrink: 0;
+}
+.welcome-urgent-inline-copy > span {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
