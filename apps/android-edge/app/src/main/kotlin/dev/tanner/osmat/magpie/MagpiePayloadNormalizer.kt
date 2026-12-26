@@ -35,6 +35,7 @@ import kotlin.math.abs
 internal object MagpiePayloadNormalizer {
 
     private const val DAY_MS = 86_400_000L
+    private val DATE_ONLY_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}$")
     private val HTML_PREFIX_REGEX = Regex("^<(?:!doctype\\s+html|html\\b)", RegexOption.IGNORE_CASE)
     private val SSE_BLOCK_SPLIT_REGEX = Regex("\\r?\\n\\r?\\n")
     private val SSE_LINE_SPLIT_REGEX = Regex("\\r?\\n")
@@ -544,10 +545,12 @@ internal object MagpiePayloadNormalizer {
         val cutoffMs = if (isAll) Long.MIN_VALUE else nowMs - daysBack * DAY_MS
         var parseableCount = 0
         val selected = series.filter { entry ->
-            val ts = parseIsoTimestampMs(entry.objOrNull()?.get("time").strOrNull())
+            val rawTime = entry.objOrNull()?.get("time").strOrNull()?.trim().orEmpty()
+            val ts = parseIsoTimestampMs(rawTime)
             if (ts == null) return@filter false
             parseableCount += 1
-            isAll || ts + DAY_MS >= cutoffMs
+            if (isAll) return@filter true
+            if (DATE_ONLY_REGEX.matches(rawTime)) ts + DAY_MS > cutoffMs else ts >= cutoffMs
         }
         if (parseableCount == 0) return null
         if (selected.isEmpty()) {

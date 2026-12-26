@@ -677,4 +677,53 @@ class MagpieParityValidationTest {
             assertEquals(9.99, res["costUsd"]?.jsonPrimitive?.doubleOrNull ?: -1.0, 1e-6)
         }
     }
+
+    @Test
+    fun `separates whole-day bucket overlap from exact event-timestamp cutoffs and preserves unknown requests`() {
+        val middayMs = Instant.parse("2026-12-25T12:00:00Z").toEpochMilli()
+        val midnightMs = Instant.parse("2026-12-25T00:00:00Z").toEpochMilli()
+
+        // 1. Whole-day buckets (YYYY-MM-DD): half-open [ts, ts + DAY_MS) overlaps [cutoffMs, nowMs] iff ts + DAY_MS > cutoffMs
+        val dayBucketPayload = Json.parseToJsonElement(
+            """{"series":[
+                {"time":"2026-11-24","calls":10,"input":1000,"output":100},
+                {"time":"2026-11-25","calls":7,"input":700,"output":70},
+                {"time":"2026-12-17","calls":5,"input":500,"output":50},
+                {"time":"2026-12-18","calls":4,"input":400,"output":40},
+                {"time":"2026-12-23","calls":3,"input":300,"output":30},
+                {"time":"2026-12-24","calls":2,"input":200,"output":20},
+                {"time":"2026-12-25","calls":1,"input":100,"output":10}
+            ]}""",
+        ).jsonObject
+        assertEquals(3L, MagpiePayloadNormalizer.normalizeUsageSummary(dayBucketPayload, "24h", middayMs)["requests"]?.jsonPrimitive?.longOrNull)
+        assertEquals(10L, MagpiePayloadNormalizer.normalizeUsageSummary(dayBucketPayload, "7d", middayMs)["requests"]?.jsonPrimitive?.longOrNull)
+        assertEquals(22L, MagpiePayloadNormalizer.normalizeUsageSummary(dayBucketPayload, "30d", middayMs)["requests"]?.jsonPrimitive?.longOrNull)
+        assertEquals(32L, MagpiePayloadNormalizer.normalizeUsageSummary(dayBucketPayload, "all", middayMs)["requests"]?.jsonPrimitive?.longOrNull)
+        // Exact midnight boundary: 2026-12-23 ends at 2026-12-24T00:00:00Z == cutoffMs, so 24h includes only 2026-12-24 + 2026-12-25
+        assertEquals(3L, MagpiePayloadNormalizer.normalizeUsageSummary(dayBucketPayload, "24h", midnightMs)["requests"]?.jsonPrimitive?.longOrNull)
+
+        // 2. Event timestamps (ISO datetime): exact ts >= cutoffMs without + DAY_MS extension
+        val eventPayload = Json.parseToJsonElement(
+            """{"series":[
+                {"time":"2026-11-25T11:59:59Z","calls":10,"input":1000,"output":100},
+                {"time":"2026-11-25T12:00:00Z","calls":7,"input":700,"output":70},
+                {"time":"2026-12-18T11:59:59Z","calls":5,"input":500,"output":50},
+                {"time":"2026-12-18T12:00:00Z","calls":4,"input":400,"output":40},
+                {"time":"2026-12-24T11:59:59Z","calls":3,"input":300,"output":30},
+                {"time":"2026-12-24T12:00:00Z","calls":1,"input":100,"output":10}
+            ]}""",
+        ).jsonObject
+        assertEquals(1L, MagpiePayloadNormalizer.normalizeUsageSummary(eventPayload, "24h", middayMs)["requests"]?.jsonPrimitive?.longOrNull)
+        assertEquals(8L, MagpiePayloadNormalizer.normalizeUsageSummary(eventPayload, "7d", middayMs)["requests"]?.jsonPrimitive?.longOrNull)
+        assertEquals(20L, MagpiePayloadNormalizer.normalizeUsageSummary(eventPayload, "30d", middayMs)["requests"]?.jsonPrimitive?.longOrNull)
+        assertEquals(30L, MagpiePayloadNormalizer.normalizeUsageSummary(eventPayload, "all", middayMs)["requests"]?.jsonPrimitive?.longOrNull)
+
+        // 3. Unknown request count stays null (not coerced to 0) when series omits calls/requests
+        val unknownReqPayload = Json.parseToJsonElement(
+            """{"series":[{"time":"2026-12-24","input":200,"output":50,"costUsd":0.25}]}""",
+        ).jsonObject
+        val unknownSummary = MagpiePayloadNormalizer.normalizeUsageSummary(unknownReqPayload, "24h", middayMs)
+        assertEquals(kotlinx.serialization.json.JsonNull, unknownSummary["requests"])
+        assertEquals(250L, unknownSummary["totalTokens"]?.jsonPrimitive?.longOrNull)
+    }
 }

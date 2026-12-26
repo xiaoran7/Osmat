@@ -317,9 +317,13 @@ export function extractMcpRpcError(rawError: unknown, fallback: string): string 
  * Aggregates real per-window usage totals (`24h` | `7d` | `30d` | `all`) from Magpie's `series` array
  * when the upstream endpoint returns series buckets for usage telemetry.
  */
+const DAY_MS = 24 * 60 * 60 * 1000;
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
 export function summarizeUsageWindowFromSeries(
   rawUsage: Record<string, unknown>,
   window: string,
+  nowMs = Date.now(),
 ): {
   requests: number | null;
   inputTokens: number | null;
@@ -340,15 +344,16 @@ export function summarizeUsageWindowFromSeries(
   const daysBack = win === '24h' || win === '1d' ? 1 : win === '7d' ? 7 : win === '30d' ? 30 : 0;
   if (!isAll && daysBack === 0) return null;
 
-  const cutoffMs = isAll ? Number.NEGATIVE_INFINITY : Date.now() - daysBack * 24 * 60 * 60 * 1000;
-  // Series buckets are daily midnight timestamps in local timezone; include buckets whose end-of-day is >= cutoffMs
+  const cutoffMs = isAll ? Number.NEGATIVE_INFINITY : nowMs - daysBack * DAY_MS;
   let parseableCount = 0;
   const selected = series.filter((entry) => {
     const eo = asObj(entry);
-    const ts = Date.parse(asStr(eo.time));
+    const rawTime = asStr(eo.time).trim();
+    const ts = Date.parse(rawTime);
     if (!Number.isFinite(ts)) return false;
     parseableCount += 1;
-    return isAll || ts + 24 * 60 * 60 * 1000 >= cutoffMs;
+    if (isAll) return true;
+    return DATE_ONLY_RE.test(rawTime) ? ts + DAY_MS > cutoffMs : ts >= cutoffMs;
   });
   if (parseableCount === 0) return null;
   if (selected.length === 0) {
@@ -455,12 +460,16 @@ export function summarizeUsageWindowFromSeries(
   };
 }
 
-export function normalizeUsageSummary(raw: unknown, window: string): MagpieUsageSummaryResponse {
+export function normalizeUsageSummary(
+  raw: unknown,
+  window: string,
+  nowMs = Date.now(),
+): MagpieUsageSummaryResponse {
   const o = asObj(raw);
   const win = window.trim().toLowerCase();
   const preferTopLevelTotals = win === '30d' || win === 'all';
   if (!preferTopLevelTotals) {
-    const windowed = summarizeUsageWindowFromSeries(o, window);
+    const windowed = summarizeUsageWindowFromSeries(o, window, nowMs);
     if (windowed) {
       return {
         ok: true,
@@ -490,7 +499,7 @@ export function normalizeUsageSummary(raw: unknown, window: string): MagpieUsage
     costUsd !== null ||
     errors !== null;
   if (preferTopLevelTotals && !hasExplicitTotals) {
-    const windowed = summarizeUsageWindowFromSeries(o, window);
+    const windowed = summarizeUsageWindowFromSeries(o, window, nowMs);
     if (windowed) {
       return {
         ok: true,
