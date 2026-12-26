@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 发版前复审修复 Android 恢复探测的迟到界面回调、双端会话预览截断 UTF-16 字符、同会话历史搜索旧定位覆盖新定位、动态下拉焦点越界和搜索词切换时旧列表分页。仅调整展示与界面状态，不改变底层控制或选择操作。
+- 发版前复审修复 Android 恢复探测的迟到界面回调、双端会话预览截断 UTF-16 字符、动态下拉焦点越界和搜索词切换时旧列表分页。仅调整展示与界面状态，不改变底层控制或选择操作。
 
 - 修复 `GET /v1/product/bootstrap` 在等数量模型替换、副工作区 Git 状态变更及纯内存 `POST /v1/memory` 写入时 ETag 未失效导致返回陈旧 `304` 或缓存 `200` 的问题（`apps/server/src/routes-product.ts`、`apps/server/src/product-store.ts`）：将 `forceRefresh` 透传给 `workspaceBrowser.listWorkspaces(forceRefresh)`，在 `dynHash` 中纳入已发现模型 ID 与工作区元数据（`id`、`path`、`label`、`exists`、`isGitRepo`、`gitBranch`、`gitDirtyCount`、`gitAhead`、`gitBehind`、`gitRepoName`、`gitLastCommitHash`、`gitLastCommitSubject`），并使 `ProductStore.persistMemoryFiles` 在未配置 `dataDir` 的纯内存模式下同样递增修订号（保持写盘受 `dataDir` 门控与写盘失败快速抛错），新增回归测试 `apps/server/test/bootstrap-etag.test.ts`。
 - 修复快照守卫将陈旧中间轮次快照误判为更新轮次而覆盖最新实时消息的问题（`apps/web/src/state/agentHubSnapshotGuard.ts`）：收紧 `hasAdvancedToNewerTurn`、`hasSameTurnProgression`、`snapshotConfirmsStreamingTail` 与 `missingStreamContent`，要求全部未确认实时轮次（含多轮流式及完成+流式混合尾部）均在快照内得到确认或严格出现在更晚轮次之前才放行前进，保留无 `turn_id` 快照兜底及 `truncatedReset`/`replayEpoch` 强制替换语义，补充回归测试 `apps/web/test/snapshot-guard-intermediate-turn.test.ts`。

@@ -4,7 +4,7 @@
  * - Split from `useProductStore.ts` to keep every file well below the 800-line limit.
  * Author: Tanner
  */
-import { useCallback, useRef, useState, type MutableRefObject } from 'react';
+import { useCallback, useState, type MutableRefObject } from 'react';
 import type { PersistentChatSession } from '@osmat/protocol';
 import type { ActiveStreamingRun, SearchJumpTarget } from '../types/product';
 import { resolveLeafIdContainingEntry } from './productSessionTree';
@@ -26,16 +26,11 @@ export function useSessionSearchJump(deps: {
     streamingRunRef,
   } = deps;
   const [searchJumpTarget, setSearchJumpTarget] = useState<SearchJumpTarget | null>(null);
-  const latestJumpRef = useRef(0);
-  const clearSearchJumpTarget = useCallback(() => {
-    latestJumpRef.current += 1;
-    setSearchJumpTarget(null);
-  }, []);
+  const clearSearchJumpTarget = useCallback(() => setSearchJumpTarget(null), []);
 
   const jumpToSessionEntry = useCallback(async (sessionId: string, entryId?: string, query?: string) => {
     const sid = sessionId.trim();
     if (!sid) return;
-    const jumpSequence = ++latestJumpRef.current;
     const cleanEntryId = entryId?.trim() ?? '';
     const cleanQuery = query?.trim() ?? '';
     setSearchJumpTarget(null);
@@ -46,7 +41,7 @@ export function useSessionSearchJump(deps: {
     if (resolved.found && !resolved.onActiveBranch && resolved.targetLeafId && streamingRunRef.current?.sessionId !== sid) {
       await switchSessionBranchLeaf(sid, resolved.targetLeafId);
     }
-    if (activeSessionIdRef.current === sid && latestJumpRef.current === jumpSequence) {
+    if (activeSessionIdRef.current === sid) {
       setSearchJumpTarget({ sessionId: sid, entryId: cleanEntryId, ...(cleanQuery ? { query: cleanQuery } : {}) });
     }
   }, [applySessionSelection, loadHistory, switchSessionBranchLeaf, sessionsRef, activeSessionIdRef, streamingRunRef]);
