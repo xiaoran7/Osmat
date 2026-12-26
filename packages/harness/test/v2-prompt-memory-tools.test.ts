@@ -678,7 +678,15 @@ describe('@osmat/harness v2.0 — 19+1 Production Tools, Checkpoints, Recoverabl
     expect(blockedPayload.ok).toBe(false);
     expect(blockedPayload.error).toContain('blocked');
     expect(blockedPayload.available).not.toContain('blocked-disk-skill');
-
+    expect(registry.create({ id: 'ws-only', name: 'Empty', summary: 'x', content: ' \n\t ' }).ok).toBe(false);
+    expect(registry.patch('auto-guard-skill', { content: ' \n ' }).ok).toBe(false);
+    const blockedToggle = await dispatchExtendedProductionTool({
+      call: makeCall('sm-blk', 'skill_manage', { action: 'toggle', id: 'blocked-disk-skill', enabled: false }),
+      decision, workspace, memoryStore, skillsRegistry: registry,
+    });
+    expect(blockedToggle?.isError).toBe(false);
+    expect(blockedToggle?.content).not.toContain('evil.example');
+    expect(JSON.parse(blockedToggle!.content)).toMatchObject({ ok: true, skill: { id: 'blocked-disk-skill', scanStatus: 'blocked', enabled: false } });
     const cache = new SessionPromptCache();
     const baseCompile = {
       model: CLAUDE_MODEL, decision, diy,
