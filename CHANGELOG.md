@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复离线合成 `local-osmat-runner` 遥测请求（`/v3/remote/runners/:id/system` 与 `pc_control(action="system_status")`）透传至云端网关返回 404 的问题，改为拦截并返回 `503 runner_offline`；修复 Linux `sampleLinuxPower` 将 `Unknown`/未知 sysfs 电池状态误转为 `false` 及多电池场景覆盖 `charging: true` 的问题；对齐 `GET /v1/cross-device/config` 缺失 `crossDeviceBridge` 时的回退配置为 `DEFAULT_CROSS_DEVICE_CONFIG`（`allowRemoteDeviceControl: false`），并补充服务端回归测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
