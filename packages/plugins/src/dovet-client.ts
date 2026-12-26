@@ -49,6 +49,23 @@ export interface DovetFileStreamResult {
 
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 60_000;
 
+function describeCallerAbort(reason: unknown): string {
+  if (typeof reason === 'string') {
+    const trimmed = reason.trim();
+    return trimmed ? trimmed.slice(0, 180) : 'request aborted';
+  }
+  if (reason && typeof reason === 'object' && 'message' in reason && typeof (reason as { message?: unknown }).message === 'string') {
+    const trimmed = (reason as { message: string }).message.trim();
+    return trimmed ? trimmed.slice(0, 180) : 'request aborted';
+  }
+  return 'request aborted';
+}
+
+function createCallerAbortError(action: string, reason: unknown): DovetRelayError {
+  const detail = describeCallerAbort(reason);
+  return new DovetRelayError('DOVET_ABORTED', `${action}已取消: ${detail}`, 499, detail, 'ABORT_ERR');
+}
+
 export interface DovetRelayClientOptions {
   serverUrl: string;
   authCode?: string;
@@ -138,6 +155,9 @@ export class DovetRelayClient {
         clearTimeoutOnHeaders,
       });
     } catch (err) {
+      if (callerSignal?.aborted) {
+        throw createCallerAbortError(action, callerSignal.reason);
+      }
       const info = describeFetchError(err, timeout);
       throw new DovetRelayError('DOVET_UNREACHABLE', `${action} 网络连接失败: ${info.detail}`, 502, info.detail, info.code);
     }
@@ -160,16 +180,41 @@ export class DovetRelayClient {
     return resp;
   }
 
-  private async readJsonEnvelope(resp: Response, action: string): Promise<Record<string, unknown>> {
+  private async readJsonEnvelope(
+    resp: Response,
+    action: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    if (signal?.aborted) {
+      await resp.body?.cancel().catch(() => undefined);
+      throw createCallerAbortError(action, signal.reason);
+    }
     let parsed: Record<string, unknown>;
+    let onAbort: (() => void) | undefined;
     try {
-      const raw = (await resp.json()) as unknown;
+      const jsonPromise = resp.json() as Promise<unknown>;
+      const raw = signal
+        ? await new Promise<unknown>((resolve, reject) => {
+            onAbort = () => reject(createCallerAbortError(action, signal.reason));
+            signal.addEventListener('abort', onAbort, { once: true });
+            jsonPromise.then(resolve, reject);
+          })
+        : await jsonPromise;
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
         throw new Error('non-object JSON');
       }
       parsed = raw as Record<string, unknown>;
-    } catch {
+    } catch (err) {
+      if (signal?.aborted) {
+        throw err instanceof DovetRelayError && err.code === 'DOVET_ABORTED'
+          ? err
+          : createCallerAbortError(action, signal.reason);
+      }
       throw new DovetRelayError('DOVET_INVALID_JSON', `${action} 返回了非 JSON 响应。`, 502);
+    } finally {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
     }
     if (typeof parsed.code === 'number' && parsed.code >= 400) {
       const msg = typeof parsed.msg === 'string' && parsed.msg.trim() ? parsed.msg.trim() : `${action} 被中转拒绝`;
@@ -363,7 +408,7 @@ export class DovetRelayClient {
       undefined,
       params.signal,
     );
-    const json = await this.readJsonEnvelope(resp, '发送文本到 Dovet');
+    const json = await this.readJsonEnvelope(resp, '发送文本到 Dovet', params.signal);
     const resObj = (json.result && typeof json.result === 'object' ? json.result : {}) as Record<string, unknown>;
     return {
       ok: true,
@@ -420,7 +465,7 @@ export class DovetRelayClient {
       undefined,
       params.signal,
     );
-    const initJson = await this.readJsonEnvelope(initResp, '初始化分片上传');
+    const initJson = await this.readJsonEnvelope(initResp, '初始化分片上传', params.signal);
     const initRes = (initJson.result && typeof initJson.result === 'object' ? initJson.result : {}) as Record<string, unknown>;
     const uuid = typeof initRes.uuid === 'string' ? initRes.uuid.trim() : '';
     if (!DOVET_CACHE_UUID_RE.test(uuid)) {
@@ -442,7 +487,7 @@ export class DovetRelayClient {
         60_000,
         params.signal,
       );
-      await this.readJsonEnvelope(chunkResp, '上传文件分片');
+      await this.readJsonEnvelope(chunkResp, '上传文件分片', params.signal);
     }
 
     const finResp = await this.request(
@@ -452,7 +497,7 @@ export class DovetRelayClient {
       30_000,
       params.signal,
     );
-    const finJson = await this.readJsonEnvelope(finResp, '完成文件上传');
+    const finJson = await this.readJsonEnvelope(finResp, '完成文件上传', params.signal);
     const finRes = (finJson.result && typeof finJson.result === 'object' ? finJson.result : {}) as Record<string, unknown>;
     const finalName = typeof finRes.name === 'string' && finRes.name.trim() ? finRes.name.trim() : safeName;
     const cache = typeof finRes.cache === 'string' && finRes.cache.trim() ? finRes.cache.trim() : uuid;
@@ -562,9 +607,7 @@ export class DovetRelayClient {
     };
 
     const onCallerAbort = (): void => {
-      const reason = signal?.reason ?? new DOMException('Request aborted', 'AbortError');
-      const info = describeFetchError(reason, idleTimeoutMs);
-      failStream(new DovetRelayError('DOVET_ABORTED', `下载 Dovet 文件已取消: ${info.detail}`, 499, info.detail, info.code));
+      failStream(createCallerAbortError('下载 Dovet 文件', signal?.reason));
     };
 
     const stream = new ReadableStream<Uint8Array>({
@@ -606,6 +649,10 @@ export class DovetRelayClient {
           } catch (err) {
             clearIdleTimer();
             if (closed) return;
+            if (signal?.aborted) {
+              onCallerAbort();
+              return;
+            }
             const info = describeFetchError(err, idleTimeoutMs);
             failStream(new DovetRelayError('DOVET_UNREACHABLE', `下载 Dovet 文件流中断: ${info.detail}`, 502, info.detail, info.code));
             return;
