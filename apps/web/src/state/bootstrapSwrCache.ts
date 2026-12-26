@@ -9,6 +9,7 @@
 import type { DeclarativeMemoryState, EmbeddedAgentDescriptor, ProductHostCapabilities } from '@osmat/protocol';
 import type { ProductSettingsState } from '../types/product';
 import type { ProductBootstrapPayload } from './productAndroidBridge';
+import { knownSessionEntryCount } from './productSessionTree';
 
 export const BOOTSTRAP_SWR_KEY = 'osmat.v25.bootstrap-swr';
 const GATEWAY_BASE_STORAGE_KEY = 'osmat-gateway-base';
@@ -132,7 +133,7 @@ export function writeBootstrapSwrSnapshot(
     const scopeKey = resolveBootstrapSwrScopeKey();
     if (expectedScopeKey !== undefined && expectedScopeKey !== scopeKey) return;
     if (expectedEpoch !== undefined && expectedEpoch !== bootstrapScopeEpoch) return;
-    const slimSessions = payload.sessions.slice(0, 64).map((s) => ({ ...s, entries: [] }));
+    const slimSessions = payload.sessions.slice(0, 64).map((s) => ({ ...s, entryCount: knownSessionEntryCount(s), entries: [] }));
     const slimCheckpoints = payload.checkpoints.slice(0, 32).map((c) => ({
       ...c, beforeContent: '', afterContent: '', diffPatch: '',
     }));
