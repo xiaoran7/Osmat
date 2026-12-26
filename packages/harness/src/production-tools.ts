@@ -216,6 +216,23 @@ function defaultPhoneActHint(code: string): string {
   }
 }
 
+function normalizeMobileToolOutcome(
+  res: { ok?: unknown; recoverable?: unknown },
+  extra?: { guardTriggered?: string; images?: WireImageAttachment[] },
+): ToolDispatchOutcome {
+  const meta = {
+    ...(extra?.guardTriggered ? { guardTriggered: extra.guardTriggered } : {}),
+    ...(extra?.images ? { images: extra.images } : {}),
+  };
+  const content = JSON.stringify(res);
+  if (res.ok === false) {
+    return res.recoverable === true
+      ? { toolStatus: 'completed', isError: false, recoverable: true, ...meta, content }
+      : { toolStatus: 'failed', isError: true, ...meta, content };
+  }
+  return { toolStatus: 'completed', isError: false, ...meta, content };
+}
+
 function stripHtmlToReadableText(rawHtml: string): string {
   return rawHtml
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
@@ -266,7 +283,7 @@ export async function dispatchDesktopTool(
   if (name === 'desktop_inspect') {
     const action: DesktopInspectAction =
       input.action === 'inspect_uia' || input.action === 'capture_window' ? input.action : 'list_windows';
-    const hwnd = typeof input.hwnd === 'string' && input.hwnd.trim() ? input.hwnd.trim() : undefined;
+    const hwnd = (typeof input.hwnd === 'string' || typeof input.hwnd === 'number' ? String(input.hwnd).trim() : '') || undefined;
     if (hostHandlers?.desktopInspect) {
       const res = { ...(await hostHandlers.desktopInspect({ action, hwnd })) };
       const ok = res.ok !== false;
@@ -281,7 +298,7 @@ export async function dispatchDesktopTool(
       }
       return { toolStatus: ok ? 'completed' : 'failed', isError: !ok, ...(images ? { images } : {}), content: JSON.stringify(res) };
     }
-    return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: false, action, driverAvailable: false, detail: 'Windows Desktop UIA/PrintWindow host driver is not attached.' }) };
+    return { toolStatus: 'failed', isError: true, content: JSON.stringify({ ok: false, action, driverAvailable: false, error: 'Windows desktop inspection driver is not attached in this runtime.' }) };
   }
 
   const validActs = new Set<DesktopActAction>(['focus_window', 'invoke_uia', 'set_value_uia', 'click_point', 'scroll_point', 'drag_point', 'send_keys']);
@@ -370,10 +387,19 @@ export async function dispatchExtendedProductionTool(params: {
     const subPath = typeof input.subPath === 'string' ? normalizeSearchSubPath(input.subPath) || undefined : undefined;
     const maxResults = Math.max(1, Math.min(500, typeof input.maxResults === 'number' ? input.maxResults : 50));
 
+    if (isRegex) {
+      try {
+        new RegExp(query);
+      } catch (err) {
+        return { toolStatus: 'failed', isError: true, content: `Invalid regex "${query}": ${err instanceof Error ? err.message : String(err)}` };
+      }
+    }
+
     if (hostHandlers?.grepSearch) {
       const hostRes = await hostHandlers.grepSearch({ query, isRegex, subPath, maxResults, signal });
       const matches = Array.isArray(hostRes) ? hostRes : hostRes.matches;
-      return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: true, query, count: matches.length, matches }) };
+      const truncated = Array.isArray(hostRes) ? false : Boolean(hostRes.truncated);
+      return { toolStatus: 'completed', isError: false, content: JSON.stringify({ ok: true, query, count: matches.length, truncated, matches }) };
     }
 
     if (!isRegex && query.indexOf('\n') !== -1) {
@@ -548,9 +574,7 @@ export async function dispatchExtendedProductionTool(params: {
     const packageName = String(input.packageName ?? '').trim();
     const displayMode = input.displayMode === 'main_screen' ? 'main_screen' : 'virtual_display';
     if (hostHandlers?.phoneScreenLaunch) {
-      const res = await hostHandlers.phoneScreenLaunch({ packageName, displayMode });
-      const ok = res.ok !== false;
-      return { toolStatus: ok ? 'completed' : 'failed', isError: !ok, content: JSON.stringify(res) };
+      return normalizeMobileToolOutcome(await hostHandlers.phoneScreenLaunch({ packageName, displayMode }));
     }
     return {
       toolStatus: 'completed',
@@ -587,13 +611,7 @@ export async function dispatchExtendedProductionTool(params: {
           images = [{ mediaType, dataBase64: b64, name: `phone-screen.${screenshotExtForMime(mediaType)}` }];
         }
       }
-      return {
-        toolStatus: 'completed',
-        isError: false,
-        ...(guardTriggered ? { guardTriggered } : {}),
-        ...(images ? { images } : {}),
-        content: JSON.stringify(rawRes),
-      };
+      return normalizeMobileToolOutcome(rawRes, { guardTriggered, images });
     }
     return {
       toolStatus: 'completed',
@@ -626,7 +644,7 @@ export async function dispatchExtendedProductionTool(params: {
 
     if (hostHandlers?.phoneScreenAct) {
       const res = await hostHandlers.phoneScreenAct({ actions, displayId });
-      const code = String(res.code ?? (res.ok ? 'OK' : 'EXECUTION_FAILED'));
+      const code = String(res.code ?? (res.ok !== false ? 'OK' : 'EXECUTION_FAILED'));
 
       if (code === 'CASHIER_HARD_FENCE_BLOCKED' || res.cashierBlocked === true) {
         const reason =
@@ -642,16 +660,11 @@ export async function dispatchExtendedProductionTool(params: {
         };
       }
 
-      if (!res.ok && (res.recoverable === true || RECOVERABLE_PHONE_ACT_CODES.has(code))) {
-        return {
-          toolStatus: 'completed',
-          isError: false,
-          recoverable: true,
-          content: JSON.stringify({ ...res, ok: false, recoverable: true, code, hint: res.hint ?? defaultPhoneActHint(code) }),
-        };
-      }
-
-      return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(res) };
+      const payload =
+        res.ok === false && (res.recoverable === true || RECOVERABLE_PHONE_ACT_CODES.has(code))
+          ? { ...res, ok: false, recoverable: true, code, hint: res.hint ?? defaultPhoneActHint(code) }
+          : res;
+      return normalizeMobileToolOutcome(payload);
     }
 
     return {

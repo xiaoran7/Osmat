@@ -14,7 +14,9 @@ import { handleEmbeddedAgentHubRoute, type AgentHubRouteContext } from '../src/r
 import {
   extractFrameHubSessionId,
   isHostGenerationMismatchCode,
+  isLocalBindingTurnActive,
   mapLocalFallbackEventFrames,
+  resolveCrossIdSessionPrecedence,
   translateLocalEventsResponse,
   translateLocalExecuteResponse,
 } from '../src/local-runner-protocol.js';
@@ -151,6 +153,16 @@ describe('local-runner-protocol pure helpers', () => {
     expect(invalidCursor.body.server_cursor).toBe(42);
     expect(invalidCursor.body.truncated).toBe(true);
     expect(invalidCursor.body.snapshot_required).toBe(true);
+  });
+
+  it('detects active local turns and enforces generation-first cross-ID precedence', () => {
+    expect(isLocalBindingTurnActive({ execution_state: 'running' })).toBe(true);
+    expect(isLocalBindingTurnActive({ execution_state: 'awaiting_permission' })).toBe(true);
+    expect(isLocalBindingTurnActive({ execution_state: 'idle', current_turn_id: 'turn-1' })).toBe(true);
+    expect(isLocalBindingTurnActive({ execution_state: 'idle', current_turn_id: null })).toBe(false);
+    const base = { incomingStale: false, incomingNewer: false, prevPriorityScore: 7, incomingPriorityScore: 1 };
+    expect(resolveCrossIdSessionPrecedence({ ...base, prevHostGen: 'gen-1', liveHostGen: 'gen-2' })).toEqual({ keepExisting: false, stampLiveHostGen: false, prevGenerationStale: true });
+    expect(resolveCrossIdSessionPrecedence({ ...base, prevHostGen: 'gen-2', liveHostGen: 'gen-2' })).toEqual({ keepExisting: true, stampLiveHostGen: true, prevGenerationStale: false });
   });
 });
 

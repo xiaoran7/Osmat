@@ -27,6 +27,10 @@ import {
   IconLayers,
   IconRefresh,
 } from './Icons';
+import {
+  CheckpointRollbackButton,
+  useCheckpointRollbackController,
+} from './CheckpointRollbackControl';
 import { UnifiedDiffViewer } from './UnifiedDiffViewer';
 import { useCheckpointDiffs } from '../state/useCheckpointDiffs';
 
@@ -126,6 +130,7 @@ function ContextReviewPanelImpl({
   const [gitError, setGitError] = useState<string | null>(null);
   const gitAbortRef = useRef<AbortController | null>(null);
   const gitReqSeqRef = useRef<number>(0);
+  const rollback = useCheckpointRollbackController(store.rollbackCheckpoint);
 
   const activeRemote = agentHub?.activeSession ?? null;
   const activeRunner =
@@ -528,15 +533,18 @@ function ContextReviewPanelImpl({
                     >
                       <span>{open ? (isEn ? 'Hide diff' : '收起对比') : (isEn ? 'View diff' : '查看对比')}</span>
                     </button>
-                    {!cp.rolledBack ? (
-                      <button
-                        type="button"
-                        className="remote-card-mini-copy"
-                        onClick={() => void store.rollbackCheckpoint(cp.checkpointId)}
-                      >
-                        <span>{isEn ? 'Rollback' : '恢复原文件'}</span>
-                      </button>
-                    ) : null}
+                    <CheckpointRollbackButton
+                      checkpointId={cp.checkpointId}
+                      rolledBack={cp.rolledBack}
+                      confirming={rollback.isConfirming(cp.checkpointId)}
+                      busy={rollback.isBusy(cp.checkpointId)}
+                      isEn={isEn}
+                      variant="sidebar"
+                      hideWhenRestored
+                      onRequestConfirm={rollback.requestConfirm}
+                      onCancelConfirm={rollback.cancelConfirm}
+                      onConfirmRollback={(id) => { void rollback.confirmRollback(id); }}
+                    />
                   </div>
                 </div>
                 {open && parsed ? (

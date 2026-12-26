@@ -24,6 +24,7 @@ export interface UseCompiledPromptSyncParams {
   bootstrapped: boolean;
   activeSessionId: string;
   activeLeafId?: string | null;
+  isActiveSessionRunning?: boolean;
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
   selectedModelId: string;
   strengthProfile: ModelStrengthProfile;
@@ -52,6 +53,7 @@ export function useCompiledPromptSync(params: UseCompiledPromptSyncParams): UseC
     bootstrapped,
     activeSessionId,
     activeLeafId,
+    isActiveSessionRunning = false,
     sessionsRef,
     selectedModelId,
     strengthProfile,
@@ -70,6 +72,8 @@ export function useCompiledPromptSync(params: UseCompiledPromptSyncParams): UseC
   const [compiledPrompt, setCompiledPrompt] = useState<CompiledSystemPrompt | null>(null);
   const promptCompileSeqRef = useRef<number>(0);
   const prevSessionIdRef = useRef<string>(activeSessionId);
+  const isActiveSessionRunningRef = useRef<boolean>(isActiveSessionRunning);
+  isActiveSessionRunningRef.current = isActiveSessionRunning;
 
   const resetCompiledPrompt = useCallback(() => {
     promptCompileSeqRef.current += 1;
@@ -98,7 +102,7 @@ export function useCompiledPromptSync(params: UseCompiledPromptSyncParams): UseC
         models,
         invalidate,
       });
-      if (seq === promptCompileSeqRef.current) {
+      if (seq === promptCompileSeqRef.current && !isActiveSessionRunningRef.current) {
         setCompiledPrompt(
           tagCompiledPromptPreview(compiled, {
             sessionId: activeSessionId,
@@ -139,8 +143,9 @@ export function useCompiledPromptSync(params: UseCompiledPromptSyncParams): UseC
   }, [activeSessionId, resetCompiledPrompt]);
 
   useEffect(() => {
-    if (!bootstrapped) return;
+    if (!bootstrapped || isActiveSessionRunningRef.current) return;
     const timer = setTimeout(() => {
+      if (isActiveSessionRunningRef.current) return;
       void refreshCompiledPrompt(false);
     }, debounceMs);
     return () => clearTimeout(timer);

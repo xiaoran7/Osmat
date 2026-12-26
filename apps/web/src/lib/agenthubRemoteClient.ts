@@ -23,7 +23,7 @@ import {
   reviveContentStreams,
   type DirectSseBatchResult,
   type RemoteEventsBatchResponse,
-  type SnapshotBindingUpdate,
+  type SnapshotBindingUpdate as CoreSnapshotBindingUpdate,
   type StreamFrame,
 } from '@xiaoran7/agenthub-remote-core/transport';
 import {
@@ -63,6 +63,10 @@ import {
 import type { SharedComposer } from './composerPermissions';
 
 export * from './agenthubRemoteFold';
+export type SnapshotBindingUpdate = CoreSnapshotBindingUpdate & {
+  cursor?: number;
+};
+
 export {
   computeResumeStartCursor,
   extractReadyRunnerIds,
@@ -74,7 +78,6 @@ export {
   type GatewayState,
   type RemoteEventsBatchResponse,
   type RemoteGatewayStatus,
-  type SnapshotBindingUpdate,
   type StreamFrame,
 };
 
@@ -313,27 +316,30 @@ export async function fetchRemoteSessionDetail(runnerId: string, hubSessionId: s
   );
 }
 
-export async function fetchRemoteUsageSummary(period: UsagePeriod, force = false) {
+export async function fetchRemoteUsageSummary(period: UsagePeriod, force = false, signal?: AbortSignal) {
   return fetchRemoteJson<RemoteUsageSummaryResponse>(
     `/v3/remote/usage/summary?period=${encodeURIComponent(period)}${force ? '&force=1' : ''}`,
+    signal ? { signal } : undefined,
   );
 }
 
-export async function fetchRemoteRunnerUsage(runnerId: string, period: UsagePeriod, force = false) {
+export async function fetchRemoteRunnerUsage(runnerId: string, period: UsagePeriod, force = false, signal?: AbortSignal) {
   return fetchRemoteJson<RemoteRunnerUsageResponse>(
     `/v3/remote/runners/${encodeURIComponent(runnerId)}/usage?period=${encodeURIComponent(period)}${force ? '&force=1' : ''}`,
+    signal ? { signal } : undefined,
   );
 }
 
-export async function fetchRemoteRunnerCapabilities(runnerId: string, force = false) {
+export async function fetchRemoteRunnerCapabilities(runnerId: string, force = false, signal?: AbortSignal) {
   return fetchRemoteJson<RemoteCapabilitiesResponse>(
     `/v3/remote/runners/${encodeURIComponent(runnerId)}/capabilities${force ? '?force=1' : ''}`,
+    signal ? { signal } : undefined,
   );
 }
 
-export async function fetchRemotePlugins(runnerId?: string, force = false) {
+export async function fetchRemotePlugins(runnerId?: string, force = false, signal?: AbortSignal) {
   const qs = [runnerId ? `runner=${encodeURIComponent(runnerId)}` : '', force ? 'force=1' : ''].filter(Boolean).join('&');
-  return fetchRemoteJson<RemotePluginsResponse>(`/v3/remote/plugins${qs ? `?${qs}` : ''}`);
+  return fetchRemoteJson<RemotePluginsResponse>(`/v3/remote/plugins${qs ? `?${qs}` : ''}`, signal ? { signal } : undefined);
 }
 
 export async function toggleRemotePlugin(pluginId: string, enabled: boolean) {
@@ -683,6 +689,20 @@ function extractFrameCursorNum(frame: StreamFrame): number {
   }
 }
 
+export function extractCursorBindingUpdates(frames?: readonly StreamFrame[]): SnapshotBindingUpdate[] {
+  if (!frames || frames.length === 0) return [];
+  const updates: SnapshotBindingUpdate[] = [];
+  for (const frame of frames) {
+    const extracted = extractSnapshotBindingUpdates([frame]);
+    if (extracted.length === 0) continue;
+    const cursor = extractFrameCursorNum(frame);
+    for (const upd of extracted) {
+      updates.push(cursor > 0 ? { ...upd, cursor } : upd);
+    }
+  }
+  return updates;
+}
+
 /**
  * Opens a resilient shared SSE stream via `@xiaoran7/agenthub-remote-core/transport` (`followContentStream`).
  */
@@ -728,7 +748,7 @@ export function subscribeRemoteStream(
           const cursor = extractFrameCursorNum(frame);
           return cursor === 0 || cursor > floorCursor;
         }) : frames;
-        const updates = extractSnapshotBindingUpdates(freshFrames);
+        const updates = extractCursorBindingUpdates(freshFrames);
         if (updates.length > 0) onBindingUpdates(updates);
       }
       for (const frame of frames) {

@@ -3,7 +3,13 @@ import { computeDeterministicPrefixHash } from '@osmat/harness/prefix-hash';
 import { clearAgentHubInsightsCache } from '../lib/agenthubInsightsCache';
 import { usePlatformGateway } from '../lib/platformGateway';
 import { getStoredGatewayBaseUrl } from './productApiClient';
-import { readCachedAgentHubSnapshot, writeCachedAgentHubSnapshot, type CachedAgentHubSnapshot } from './agentHubFsm';
+import {
+  clearApprovalCommandAttempts,
+  clearQuestionCommandAttempts,
+  readCachedAgentHubSnapshot,
+  writeCachedAgentHubSnapshot,
+  type CachedAgentHubSnapshot,
+} from './agentHubFsm';
 import { clearCachedRemoteSessionEvents } from './agentHubPreload';
 import { disconnectArchiveSync } from './archivedSessionsStore';
 import { clearAllQuestionDrafts } from './questionDraftStore';
@@ -35,7 +41,8 @@ export function computeAgentHubAccountIdentity(
   settings: AgentHubEndpointSettings,
   tenant?: AgentHubTenantScope,
 ): string | undefined {
-  if (settings.agentHubBaseUrl === undefined && settings.hasAgentHubAuth === undefined) {
+  const hasTenantIdentity = Boolean(tenant?.enabled && (tenant.userId?.trim() || tenant.workspaceOwnerId?.trim()));
+  if (settings.agentHubBaseUrl === undefined && settings.hasAgentHubAuth === undefined && !hasTenantIdentity) {
     return undefined;
   }
   const authIdentity = settings.agentHubAuthFingerprint || settings.agentHubTokenMasked || '';
@@ -120,5 +127,7 @@ export function resetRemoteConnectionCaches(): void {
   resetDraftEndpointCapabilities();
   clearCachedRemoteSessionEvents();
   clearAgentHubInsightsCache();
+  clearApprovalCommandAttempts();
+  clearQuestionCommandAttempts();
   clearAllQuestionDrafts();
 }

@@ -139,7 +139,7 @@ describe('mergeDedupedRemoteSessions occupancy reconciliation', () => {
           provider: 'codex',
           control_connected: false,
           execution_state: 'idle',
-          last_activity_at_ms: 1_700_000_060_000,
+          last_activity_at_ms: 1_700_000_050_000,
         },
         {
           hub_session_id: 'hub-local-prepended-ctrl',

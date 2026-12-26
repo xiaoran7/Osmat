@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { requestRemoteV3Json, type RemoteSessionInfo } from '../lib/agenthubRemoteClient';
-import { readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
+import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT, readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
 import { readLocalJson, writeLocalJson } from './productAndroidBridge';
 import { remoteQueuePath } from './useRemotePromptQueue';
 
@@ -26,6 +26,9 @@ export interface ClassifiedDraftError {
 
 const DEFAULT_ENDPOINT_SCOPE = 'default';
 const ANONYMOUS_ACCOUNT_SCOPE = 'anonymous';
+const DRAFT_SYNC_KEY_PREFIX = 'osmat.draft-sync:';
+const DRAFT_SYNC_LRU_KEY = 'osmat.draft-sync-lru';
+const MAX_DRAFT_SYNC_ENTRIES = 64;
 const DRAFT_POLL_INTERVAL_MS = 20_000;
 const DRAFT_DEBOUNCE_MS = 650;
 const DRAFT_TIMEOUT_MS = 12_000;
@@ -56,11 +59,52 @@ export function hasExplicitDraftAccount(scope?: DraftScopeIdentity): boolean {
 }
 
 export function buildDraftStorageKey(path: string, scope?: DraftScopeIdentity): string {
-  return `osmat.draft-sync:${JSON.stringify([
+  return `${DRAFT_SYNC_KEY_PREFIX}${JSON.stringify([
     normalizeDraftEndpoint(scope?.endpoint),
     normalizeDraftAccount(scope?.account),
     path,
   ])}`;
+}
+
+function readDraftSyncState(storageKey: string): Sync | null {
+  return readLocalJson<Sync | null>(storageKey, null);
+}
+
+function writeDraftSyncState(storageKey: string, value: Sync): void {
+  writeLocalJson(storageKey, value);
+  if (typeof window === 'undefined') return;
+  let storage: Storage | undefined;
+  try { storage = window.localStorage; } catch { return; }
+  if (!storage) return;
+
+  const tracked = readLocalJson<string[]>(DRAFT_SYNC_LRU_KEY, []).filter(
+    (key) => typeof key === 'string' && key.startsWith(DRAFT_SYNC_KEY_PREFIX) && key !== storageKey,
+  );
+  const existingTracked = new Set<string>(tracked);
+  const untrackedLegacy: string[] = [];
+  if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+    try {
+      for (let i = 0; i < storage.length; i += 1) {
+        const key = storage.key(i);
+        if (key && key.startsWith(DRAFT_SYNC_KEY_PREFIX) && key !== storageKey && !existingTracked.has(key)) {
+          untrackedLegacy.push(key);
+        }
+      }
+    } catch { /* ignore storage enumeration restrictions */ }
+  }
+  const ordered = [
+    ...untrackedLegacy,
+    ...tracked.filter((key) => {
+      try { return storage!.getItem(key) !== null; } catch { return true; }
+    }),
+    storageKey,
+  ];
+  while (ordered.length > MAX_DRAFT_SYNC_ENTRIES) {
+    const oldest = ordered.shift();
+    if (!oldest) break;
+    try { storage.removeItem?.(oldest); } catch { /* ignore */ }
+  }
+  writeLocalJson(DRAFT_SYNC_LRU_KEY, ordered);
 }
 
 export function legacySessionDraftScopeKey(session: Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'>): string {
@@ -105,6 +149,7 @@ export function clearScopedSessionDraft(
 
 const endpointCapabilities = new Map<string, DraftEndpointCapability>();
 const capabilityListeners = new Set<() => void>();
+let capabilityResetGen = 0;
 const draftEditGenerations = new Map<string, number>();
 let nextDraftEditGeneration = 0;
 
@@ -116,6 +161,24 @@ function bumpDraftEditGeneration(storageKey: string): number {
   nextDraftEditGeneration += 1;
   draftEditGenerations.set(storageKey, nextDraftEditGeneration);
   return nextDraftEditGeneration;
+}
+
+function markStorageKeyDirty(storageKey: string, ensureEntry: boolean): void {
+  bumpDraftEditGeneration(storageKey);
+  const existing = readDraftSyncState(storageKey);
+  if (existing) {
+    if (!existing.dirty) writeDraftSyncState(storageKey, { revision: existing.revision, dirty: true });
+  } else if (ensureEntry) {
+    writeDraftSyncState(storageKey, { revision: 0, dirty: true });
+  }
+}
+
+export function markSharedDraftDirty(
+  targetSession: Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'>,
+  draftScope?: DraftScopeIdentity,
+  ensureEntry = true,
+): void {
+  markStorageKeyDirty(buildDraftStorageKey(remoteQueuePath(targetSession), draftScope), ensureEntry);
 }
 
 function notifyDraftCapabilityListeners(): void {
@@ -134,6 +197,7 @@ export function setDraftEndpointCapability(endpoint: string | undefined, capabil
 }
 
 export function resetDraftEndpointCapabilities(): void {
+  capabilityResetGen += 1;
   if (endpointCapabilities.size === 0) return;
   endpointCapabilities.clear();
   notifyDraftCapabilityListeners();
@@ -237,13 +301,13 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
   let sync: Sync | null = null;
 
   const refreshFromStorage = (): Sync | null => {
-    sync = readLocalJson<Sync | null>(storageKey, null);
+    sync = readDraftSyncState(storageKey);
     return sync;
   };
   const remember = (revision: number, dirty: boolean) => {
     if (sync && sync.revision === revision && sync.dirty === dirty) return;
     sync = { revision, dirty };
-    writeLocalJson(storageKey, sync);
+    writeDraftSyncState(storageKey, sync);
   };
   const clearDeferredPull = () => {
     if (deferredPullTimer !== null) { clearTimeout(deferredPullTimer); deferredPullTimer = null; }
@@ -313,11 +377,13 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
     onStatus('syncing', null);
     const initial = getText();
     const editGen = getDraftEditGeneration(storageKey);
+    const resetGen = capabilityResetGen;
     const currentSync = refreshFromStorage();
     let deferPull = false;
     try {
       if (currentSync !== null && currentSync.dirty) {
         const saved = await request(path, { action: 'save_draft', text: initial, revision: currentSync.revision });
+        if (resetGen !== capabilityResetGen) return;
         const matched = persistSavedRevision(saved, initial, editGen);
         if (!active) return;
         setDraftEndpointCapability(endpoint, 'supported');
@@ -332,9 +398,20 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       }
 
       const remote = await request(path, { action: 'draft' });
-      if (!active) return;
+      if (!active || resetGen !== capabilityResetGen) return;
       setDraftEndpointCapability(endpoint, 'supported');
-      if (initial !== getText()) return;
+      if (initial !== getText()) {
+        const latestSync = refreshFromStorage();
+        if (
+          remote.text === initial
+          && remote.revision > 0
+          && (currentSync === null || currentSync.revision === 0)
+          && (latestSync === null || latestSync.revision === 0)
+        ) {
+          remember(remote.revision, true);
+        }
+        return;
+      }
       const action = draftAction(initial, remote, refreshFromStorage());
       if (action === 'conflict') {
         blocked = true;
@@ -356,6 +433,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       }
       if (action === 'push') {
         const saved = await request(path, { action: 'save_draft', text: initial, revision: remote.revision });
+        if (resetGen !== capabilityResetGen) return;
         const matched = persistSavedRevision(saved, initial, editGen);
         if (!active) return;
         if (!matched) {
@@ -370,7 +448,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       onConflict(null);
       onStatus('synced', null);
     } catch (error) {
-      if (!active) return;
+      if (!active || resetGen !== capabilityResetGen) return;
       const classified = classifyDraftError(error);
       if (classified.kind === 'unsupported') {
         setDraftEndpointCapability(endpoint, 'unsupported');
@@ -387,10 +465,10 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
         }
         try {
           const remote = await request(path, { action: 'draft' });
-          if (!active) return;
+          if (!active || resetGen !== capabilityResetGen) return;
           handleConflictSnapshot(remote, initial);
         } catch (followUp) {
-          if (!active) return;
+          if (!active || resetGen !== capabilityResetGen) return;
           const next = classifyDraftError(followUp);
           onStatus(next.kind === 'unsupported' ? 'unsupported' : 'error', next.kind);
         }
@@ -399,7 +477,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       onStatus('error', classified.kind);
     } finally {
       busy = false;
-      if (active && !blocked) {
+      if (active && !blocked && resetGen === capabilityResetGen) {
         if (initial !== getText()) schedule();
         else if (deferPull) scheduleDeferredPull();
       }
@@ -407,6 +485,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
   };
 
   const refresh = () => { void reconcile(); };
+  const onPowerResumed = () => { if (isBrowserOnline()) refresh(); };
   const onStorage = (e: StorageEvent) => {
     if (e.key !== null && e.key !== storageKey) return;
     sync = null;
@@ -423,6 +502,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', refresh);
     if (typeof window !== 'undefined') {
       window.addEventListener('online', refresh);
+      window.addEventListener(OSMAT_POWER_RESUMED_EVENT, onPowerResumed);
       window.addEventListener('storage', onStorage);
     }
   };
@@ -455,6 +535,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', refresh);
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', refresh);
+      window.removeEventListener(OSMAT_POWER_RESUMED_EVENT, onPowerResumed);
       window.removeEventListener('storage', onStorage);
     }
   };
@@ -519,13 +600,7 @@ export function useSharedDraft(
     latest.current = value;
     const engine = engineRef.current;
     if (!enabled || !engine) {
-      bumpDraftEditGeneration(storage);
-      const existing = readLocalJson<Sync | null>(storage, null);
-      if (existing) {
-        if (!existing.dirty) writeLocalJson(storage, { revision: existing.revision, dirty: true });
-      } else if (enabled) {
-        writeLocalJson(storage, { revision: 0, dirty: true });
-      }
+      markStorageKeyDirty(storage, enabled);
       return;
     }
     engine.notifyLocalChange(Boolean(conflictRef.current));

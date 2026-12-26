@@ -1,7 +1,6 @@
 import { createReadStream } from 'node:fs';
 import { stat as fsStat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { MobileScenarioId, WireStreamFn } from '@osmat/protocol';
@@ -15,15 +14,15 @@ import {
   getUnconnectedAgentHubFleet, parseAndPruneDiyJsonc, simulateMagpieRoute,
 } from '@osmat/plugins';
 import {
-  inspectAndroidEdgeBuild, inspectApkZipBuffer, inspectApkZipFile, listConnectedAdbDevicesFast,
+  inspectAndroidEdgeBuild, inspectApkZipBuffer, inspectApkZipFile,
   probeConnectedAdbDevices, PURIFIED_ANDROID_EDGE_MODULES,
   type AdbCommandRunner, type AdbExecInvocation, type AndroidApkInspectorOptions,
 } from './android-apk-inspector.js';
 import { createAdbPhoneHandlers, parseUiAutomatorXml } from './adb-screen-executor.js';
-import { stopAllBackgroundProcesses } from './bg-process-manager.js';
 import { AgentHubGatewayClient } from './agenthub-client.js';
 import { AgentHubRunnerSidecarManager } from './agenthub-runner-sidecar.js';
 import { CrossDeviceBridge } from './cross-device-bridge.js';
+import { createLocalPhoneExecutorAdapter } from './cross-device-local-phone-adapter.js';
 import { DesktopActivityTracker, createDesktopPcActivityProvider } from './desktop-activity-tracker.js';
 import { DesktopNativeBridge, type DesktopNativeBridgeOptions, type DriverExecInvocation } from './desktop-bridge.js';
 import { DesktopSystemTelemetryService, probeOpenUuConfigMetadata } from './desktop-system-telemetry.js';
@@ -31,9 +30,8 @@ import { StaticAssetCache } from './http-perf.js';
 import { DovetPluginStore } from './dovet-plugin-store.js';
 import { FcmPushService, OSMAT_FCM_CHANNEL_ID, buildSignedGoogleJwtAssertion, type FcmPushServiceOptions } from './fcm-push.js';
 import { LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
+import { createHubLifecycle, isMatchingEntryPath } from './hub-lifecycle.js';
 import { MagpiePluginStore } from './magpie-plugin-store.js';
-import { disposeLocalMcpPool } from './mcp-client.js';
-import { ensureOsmatAcpPluginInstalled, removeLocalHubRuntimeFile, writeLocalHubRuntimeFile } from './osmat-acp-plugin-bridge.js';
 import { OsmatDiskPersistence, type PersistedHubSnapshot } from './persistence.js';
 import { migrateLegacyRunnerConfig, resolveDefaultOsmatHomeDir, syncRunnerGatewayHint, type LegacyRunnerMigrationResult, type OsmatHomeLayout } from './osmat-home.js';
 import { killProcessTreeSafe } from './process-tree.js';
@@ -43,7 +41,7 @@ import {
   createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal,
   executeSafeWebFetch, stripHtmlToCleanText, validateSafePublicUrl,
 } from './production-executors.js';
-import { disposeQuickJsWarmPool, executeQuickJsWasiCodemode, type QuickJsCodemodeOptions } from './quickjs-runner.js';
+import { executeQuickJsWasiCodemode, type QuickJsCodemodeOptions } from './quickjs-runner.js';
 import { handleEmbeddedAgentHubRoute } from './routes-agenthub-v3.js';
 import { handleDovetPluginRoute } from './routes-dovet-plugin.js';
 import { handleMagpiePluginRoute } from './routes-magpie-plugin.js';
@@ -249,7 +247,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     defaultWorkspaceRoot: workspace.rootDir,
     dataDir: options.dataDir,
   });
-  const collab = new CollabRuntime({ dataDir: options.dataDir, workspace, workspaceBrowser });
+  const collab = new CollabRuntime({ dataDir: options.dataDir, workspace, workspaceBrowser, isRunActive: (runId) => Boolean(productStore.getActiveRun(runId)) });
   const magpiePluginStore = new MagpiePluginStore({
     dataDir: options.dataDir, productStore, fallbackMagpieUrl: options.magpieUrl,
   });
@@ -280,72 +278,14 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     (baseUrl, authFingerprint) => (authFingerprint ? runnerSidecar.hasConfirmedBindingFor(baseUrl, authFingerprint).routes : []));
   const localRunnerDirect = new LocalOsmatRunnerDirectClient({ runnerSidecar, productStore, fetchImpl: options.fetchImpl });
   const sessionCwds = new Map<string, string>();
-  const adbCrossDeviceHandlers = createServerHostToolHandlers({
-    workspace,
-    desktopBridge,
-    sessionId: 'cross-device-adb',
-    sessionCwds,
-    skipAdbProbe: options.skipAdbProbe,
-    adbBinPath: options.adbBinPath,
-    adbRunner: options.adbRunner,
-    fetchImpl: options.fetchImpl,
-  });
-  const VALID_MEDIA_ACTIONS = new Set(['status', 'play_pause', 'next', 'previous', 'volume_up', 'volume_down']);
   const crossDeviceBridge = new CrossDeviceBridge(
     agentHubClient,
     systemTelemetry,
-    {
-      isAvailable: async () => {
-        if (options.skipAdbProbe) return false;
-        const devs = await listConnectedAdbDevicesFast({
-          skipAdbProbe: options.skipAdbProbe,
-          adbBinPath: options.adbBinPath,
-          adbRunner: options.adbRunner,
-        }).catch(() => []);
-        return devs.some((d) => d.state === 'device');
-      },
-      invoke: async (action, params) => {
-        if (action === 'observe' && adbCrossDeviceHandlers.phoneScreenObserve) {
-          const data = await adbCrossDeviceHandlers.phoneScreenObserve({
-            displayId: typeof params.displayId === 'number' ? params.displayId : 0,
-            includeScreenshot: params.includeScreenshot === true,
-          });
-          return { ok: data.ok !== false, data };
-        }
-        if (action === 'act' && adbCrossDeviceHandlers.phoneScreenAct) {
-          const actions = Array.isArray(params.actions) ? params.actions.map(String) : [];
-          const data = await adbCrossDeviceHandlers.phoneScreenAct({
-            actions,
-            displayId: typeof params.displayId === 'number' ? params.displayId : 0,
-          });
-          return { ok: data.ok !== false, data };
-        }
-        if (action === 'launch' && adbCrossDeviceHandlers.phoneScreenLaunch) {
-          const packageName = typeof params.packageName === 'string' ? params.packageName.trim() : '';
-          const data = await adbCrossDeviceHandlers.phoneScreenLaunch({
-            packageName,
-            displayMode: params.displayMode === 'virtual_display' ? 'virtual_display' : 'main_screen',
-          });
-          return { ok: data.ok !== false, data };
-        }
-        if (action === 'media' && adbCrossDeviceHandlers.androidMediaControl) {
-          const rawCandidate =
-            typeof params.mediaAction === 'string' && params.mediaAction.trim()
-              ? params.mediaAction.trim()
-              : typeof params.action === 'string' && params.action.trim() && params.action.trim() !== 'media'
-                ? params.action.trim()
-                : 'status';
-          if (!VALID_MEDIA_ACTIONS.has(rawCandidate)) {
-            return { ok: false, code: 'INVALID_MEDIA_ACTION', message: `Unsupported mediaAction: "${rawCandidate}".` };
-          }
-          const data = await adbCrossDeviceHandlers.androidMediaControl({
-            action: rawCandidate as 'status' | 'play_pause' | 'next' | 'previous' | 'volume_up' | 'volume_down',
-          });
-          return { ok: data.ok !== false, data };
-        }
-        return { ok: false, code: 'UNSUPPORTED_ADB_ACTION', message: `Action "${action}" requires an online same-account Osmat Android node.` };
-      },
-    },
+    createLocalPhoneExecutorAdapter({
+      skipAdbProbe: options.skipAdbProbe,
+      adbBinPath: options.adbBinPath,
+      adbRunner: options.adbRunner,
+    }),
     options.dataDir ?? null,
     localRunnerDirect,
   );
@@ -380,7 +320,12 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     fetchImpl: options.fetchImpl,
   };
   const m2Options = { desktopBridge, workspace, localRunnerDirect };
-  const m3Options = { apkSearchDir: options.apkSearchDir, skipAdbProbe: options.skipAdbProbe };
+  const m3Options = {
+    apkSearchDir: options.apkSearchDir,
+    skipAdbProbe: options.skipAdbProbe,
+    adbBinPath: options.adbBinPath,
+    adbRunner: options.adbRunner,
+  };
   const configuredPort = options.port ?? (Number(process.env.PORT) || 4390);
   const defaultStaticDir = resolve(fileURLToPath(new URL('.', import.meta.url)), '../../web/dist');
   const staticDir = resolve(options.staticDir ?? defaultStaticDir);
@@ -500,13 +445,13 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
       if (await handleMagpiePluginRoute(req, res, reqUrl, { magpiePluginStore, fetchImpl: options.fetchImpl, onConfigChanged: () => { invalidatePromptCache(); invalidateMagpieDiscoveryCache(store); } })) return;
       if (await handleCollabRoute(req, res, reqUrl, collab)) return;
       if (await handleDovetPluginRoute(req, res, reqUrl, { dovetPluginStore, workspace, workspaceBrowser, dataDir: options.dataDir, sseCleanups, fetchImpl: options.fetchImpl, onConfigChanged: invalidatePromptCache })) return;
-      if (await handleEmbeddedAgentHubRoute(req, res, reqUrl, { workspaceBrowser, agentHubClient, runnerSidecar, localRunnerDirect, systemTelemetry, desktopActivity, crossDeviceBridge, productStore, store, magpieUrl: options.magpieUrl, fetchImpl: options.fetchImpl })) return;
+      if (await handleEmbeddedAgentHubRoute(req, res, reqUrl, { workspaceBrowser, agentHubClient, runnerSidecar, localRunnerDirect, systemTelemetry, desktopActivity, crossDeviceBridge, productStore, store, magpiePluginStore, magpieUrl: options.magpieUrl, fetchImpl: options.fetchImpl })) return;
       if (await handleOsmatProductRoute(req, res, reqUrl, store, productOptions)) return;
       if (await handleOsmatM4Route(req, res, reqUrl, store, { workspaceRoot: workspace.rootDir })) return;
       if (await handleOsmatM3Route(req, res, reqUrl, store, m3Options)) return;
       if (await handleOsmatM2Route(req, res, reqUrl, store, m2Options)) return;
       if (await handleOsmatM1Route(req, res, reqUrl, store, m1Options)) return;
-      if (await handleOsmatV2Route(req, res, reqUrl, store, { magpieUrl: options.magpieUrl, workspace, productStore, fetchImpl: options.fetchImpl })) return;
+      if (await handleOsmatV2Route(req, res, reqUrl, store, { magpieUrl: options.magpieUrl, workspace, productStore, magpiePluginStore, fetchImpl: options.fetchImpl })) return;
 
       if (req.method === 'GET' && pathname === '/v1/runs') {
         sendJson(res, 200, { ok: true, runs: store.listRuns(), sessions: store.listSessionSummaries() });
@@ -680,38 +625,21 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     for (const cleanup of [...sseCleanups]) cleanup();
   });
 
-  let stopRemoteControlAnnounce: (() => void) | null = null;
-  let shutdownPromise: Promise<void> | null = null;
-  const shutdown = () => {
-    if (shutdownPromise) return shutdownPromise;
-    shutdownPromise = (async () => {
-      stopRemoteControlAnnounce?.();
-      stopRemoteControlAnnounce = null;
-      automation.dispose(); productStore.abortAllActiveRuns();
-      removeLocalHubRuntimeFile(options.dataDir);
-      for (const cleanup of [...sseCleanups]) cleanup();
-      server.closeAllConnections?.();
-      let closeErr: unknown = null;
-      try {
-        if (server.listening) {
-          await new Promise<void>((resolveStop, rejectStop) => {
-            server.close((err) => (err && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING' ? rejectStop(err) : resolveStop()));
-          });
-        }
-      } catch (err) {
-        closeErr = err;
-      } finally {
-        productStore.abortAllActiveRuns();
-        const cleanupResults = await Promise.allSettled([runnerSidecar.shutdown(), stopAllBackgroundProcesses(), disposeLocalMcpPool()]);
-        await Promise.all([store.flush(), productStore.flush()]);
-        productStore.close();
-        collab.close(); disposeQuickJsWarmPool();
-        if (closeErr) throw closeErr;
-        for (const result of cleanupResults) if (result.status === 'rejected') throw result.reason;
-      }
-    })();
-    return shutdownPromise;
-  };
+  const { start, shutdown } = createHubLifecycle({
+    server,
+    configuredPort,
+    dataDir: options.dataDir,
+    apiToken: options.apiToken,
+    autoStartRunner: options.autoStartRunner,
+    workspaceRootDir: workspace.rootDir,
+    sseCleanups,
+    automation,
+    store,
+    productStore,
+    collab,
+    runnerSidecar,
+    crossDeviceBridge,
+  });
   shutdownHubFn = shutdown;
 
   return Object.assign(server, {
@@ -726,32 +654,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
     fcmPush,
     configuredPort,
     staticDir,
-    start: (port = configuredPort, host = '127.0.0.1') =>
-      new Promise<{ port: number; url: string }>((resolveStart, rejectStart) => {
-        server.once('error', rejectStart);
-        server.listen(port, host, () => {
-          server.removeListener('error', rejectStart);
-          const addr = server.address() as AddressInfo | null;
-          const boundPort = addr?.port ?? port;
-          const boundUrl = `http://${host}:${boundPort}`;
-          const hubToken = (options.apiToken ?? process.env.OSMAT_API_TOKEN ?? '').trim();
-          writeLocalHubRuntimeFile(options.dataDir, { url: boundUrl, pid: process.pid, version: SERVER_VERSION, token: hubToken || undefined });
-          if (!process.env.VITEST && process.env.OSMAT_DISABLE_ACP_PLUGIN_SYNC !== '1') {
-            ensureOsmatAcpPluginInstalled({ version: SERVER_VERSION, dataDir: options.dataDir });
-          }
-          const shouldAutoStart =
-            options.autoStartRunner === true ||
-            (options.autoStartRunner !== false && process.env.OSMAT_AUTO_START_RUNNER === '1');
-          if (shouldAutoStart) {
-            void runnerSidecar.autoStartIfAvailable(workspace.rootDir).catch(() => { /* best effort */ });
-          }
-          if (!process.env.VITEST) {
-            stopRemoteControlAnnounce = crossDeviceBridge.startPeriodicRemoteControlAnnounce(async () => (await runnerSidecar.getStatus()).deviceId);
-          }
-          automation.start();
-          resolveStart({ port: boundPort, url: boundUrl });
-        });
-      }),
+    start,
     shutdown,
   });
 }
@@ -765,8 +668,7 @@ function shutdownAndExit(shutdown: () => Promise<void>, exitCode = 0): void {
   });
 }
 
-const isMainModule =
-  process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+const isMainModule = isMatchingEntryPath(process.argv[1], fileURLToPath(import.meta.url));
 
 if (isMainModule) {
   const dataDir = process.env.OSMAT_DATA_DIR?.trim() || resolveDefaultOsmatHomeDir();

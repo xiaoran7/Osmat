@@ -40,6 +40,12 @@ import type {
 import { isAnyLiveExecutionState, isCodexNativeThreadId, preserveFinishedCodexTurn, resolveWireWorkspaceId, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
 import { computeResumeStartCursor } from '../lib/agenthubRemoteClient';
 import { reconcileSessionSnapshot, resolveEffectiveBindingStateAtMs } from './sessionStateFence';
+import {
+  normalizeRunnerInterventions,
+  pendingApprovalsEqual,
+  pendingQuestionsEqual,
+  reconcileRunnerInterventionEntries,
+} from './agentHubInterventionOrder';
 
 export { resolveEffectiveBindingStateAtMs };
 
@@ -54,6 +60,8 @@ export interface AgentHubGlobalStore {
   controlPhase: AgentHubControlPhase;
   lastSyncedAt: number | null;
   fromCache: boolean;
+  /** Display-only identity from the last complete local snapshot, never persisted. */
+  verifiedLocalRunnerId?: string | null;
   snapshotPartial?: boolean;
   runners: RemoteRunnerInfo[];
   onlineRunners: RemoteRunnerInfo[];
@@ -242,8 +250,8 @@ function runnerEqual(a: RemoteRunnerInfo, b: RemoteRunnerInfo): boolean {
     a.attachRunning === b.attachRunning &&
     a.hasFullDiscovery === b.hasFullDiscovery &&
     Boolean(a.discoveryPending) === Boolean(b.discoveryPending) &&
-    JSON.stringify(a.pendingApprovals) === JSON.stringify(b.pendingApprovals) &&
-    JSON.stringify(a.pendingQuestions) === JSON.stringify(b.pendingQuestions) &&
+    pendingApprovalsEqual(a.pendingApprovals, b.pendingApprovals) &&
+    pendingQuestionsEqual(a.pendingQuestions, b.pendingQuestions) &&
     stringArraysEqual(a.workspaces, b.workspaces) &&
     stringRecordsEqual(a.workspaceLabels, b.workspaceLabels) &&
     availableAgentsEqual(a.availableAgents, b.availableAgents) &&
@@ -323,7 +331,7 @@ export function stabilizeRunners(
       return old;
     }
     allSame = false;
-    return r;
+    return normalizeRunnerInterventions(r);
   });
   return allSame ? prev : stabilized;
 }
@@ -340,6 +348,7 @@ function sessionEqual(a: RemoteSessionInfo, b: RemoteSessionInfo): boolean {
     a.workspacePath === b.workspacePath &&
     a.executionState === b.executionState &&
     a.bindingStateAtMs === b.bindingStateAtMs &&
+    a.bindingCursor === b.bindingCursor &&
     a.controlConnected === b.controlConnected &&
     a.hostGeneration === b.hostGeneration &&
     a.online === b.online &&
@@ -359,13 +368,14 @@ export function stabilizeSessions(
   prev: RemoteSessionInfo[],
   next: RemoteSessionInfo[],
   snapshotStartedAt?: number,
+  snapshotCursor?: number,
 ): RemoteSessionInfo[] {
   if (prev === next) return prev;
   const prevByKey = new Map(prev.map((s) => [`${s.runnerId}::${s.hubSessionId}`, s]));
   let allSame = prev.length === next.length;
   const stabilized = next.map((incoming, idx) => {
     const old = prevByKey.get(`${incoming.runnerId}::${incoming.hubSessionId}`);
-    const session = preserveFinishedCodexTurn(old, reconcileSessionSnapshot(old, incoming, snapshotStartedAt));
+    const session = preserveFinishedCodexTurn(old, reconcileSessionSnapshot(old, incoming, snapshotStartedAt, snapshotCursor));
     if (old && sessionEqual(old, session)) {
       if (prev[idx] !== old) allSame = false;
       return old;
@@ -438,6 +448,8 @@ function transcriptItemEqual(a: MergedRemoteTranscriptItem, b: MergedRemoteTrans
     a.optimisticErrorCode === b.optimisticErrorCode &&
     a.optimisticId === b.optimisticId &&
     a.optimisticError === b.optimisticError &&
+    a.optimisticRawText === b.optimisticRawText &&
+    a.optimisticAttachments === b.optimisticAttachments &&
     sameTranscriptImages(a.images, b.images)
   );
 }
@@ -554,21 +566,15 @@ export function mergeHelloRunners(
 /**
  * Reconciles pending approvals or questions for refreshed runners while keeping reference stability.
  */
-export function reconcileRunnerInterventions<T extends { runnerId: string }>(
+export function reconcileRunnerInterventions<
+  T extends { runnerId: string; hostGeneration?: string; turnId?: string; firstSeenAtMs?: number },
+>(
   prev: Record<string, T>,
   updatedById: ReadonlyMap<string, RemoteRunnerInfo>,
   extractItems: (runner: RemoteRunnerInfo) => Array<[string, T]>,
+  opts?: { stale?: boolean; prevGenById?: ReadonlyMap<string, string> },
 ): Record<string, T> {
-  const next: Record<string, T> = {};
-  for (const [id, item] of Object.entries(prev)) {
-    if (!updatedById.has(item.runnerId)) next[id] = item;
-  }
-  for (const fresh of updatedById.values()) {
-    for (const [id, entry] of extractItems(fresh)) {
-      next[id] = entry;
-    }
-  }
-  return stabilizeRecordMap(prev, next);
+  return stabilizeRecordMap(prev, reconcileRunnerInterventionEntries(prev, updatedById, extractItems, opts));
 }
 
 /** Exponential backoff schedule (3s -> 6s -> 12s -> 24s -> 30s) for silent background recovery. */

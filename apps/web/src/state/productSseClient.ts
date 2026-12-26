@@ -18,6 +18,10 @@ import type { ConnectionRuntimeMode, MainPageId, ProductEffortLevel, ProductSett
 import { getSessionActiveBranchEntries } from './productSessionTree';
 import { resolveUnifiedWebEndpointAndProfiles, sanitizeProfilesForStorage } from './modelProviderProfiles';
 import {
+  buildAttachEventsHeaders, fetchWithHeaderTimeout, fetchWithLoopbackTokenRetry, runAttachActiveRunLoop,
+  type OnReplayGapCallback, type ReplayGapInfo,
+} from './productSseReplayRecovery';
+import {
   LS_PRODUCT_KEYS, type AndroidSessionOverlay,
   getAndroidLoopbackToken, getDesktopHubToken, isAndroidLoopbackHostRuntime,
   isAndroidLoopbackRequestUrl, isDesktopLocalHubRequestUrl, mapAndroidRecordToSession,
@@ -79,8 +83,9 @@ export interface StreamProductRunParams {
   truncateBeforeEntryId?: string; branchParentId?: string | null; executionPlane: ExecutionPlane;
   effort: ProductEffortLevel; settings: ProductSettingsState; hostCapabilities: ProductHostCapabilities;
   models: ModelDescriptor[]; signal: AbortSignal; onEvent: (event: NormalizedRunStreamEvent) => void;
-  idleTimeoutMs?: number;
+  onReplayGap?: OnReplayGapCallback; idleTimeoutMs?: number;
 }
+export type { OnReplayGapCallback, ReplayGapInfo };
 
 let localPromptCache: SessionPromptCache | null = null;
 let localMemoryStore: DeclarativeMemoryStore | null = null;
@@ -457,17 +462,6 @@ export function normalizeIncomingFrame(
 
 const RUN_SSE_IDLE_TIMEOUT_MS = 45_000;
 
-async function fetchWithHeaderTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(new DOMException('SSE header timed out', 'TimeoutError')), timeoutMs);
-  const signal = init.signal ? AbortSignal.any([init.signal, ctrl.signal]) : ctrl.signal;
-  try {
-    return await fetch(url, { ...init, signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 async function consumeSseResponse(
   res: Response,
   fallbackSid: string,
@@ -561,7 +555,7 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
   }
 
   const headers: Record<string, string> = { 'Content-Type': 'application/json', Accept: 'text/event-stream' };
-  const reqInit = withAndroidLoopbackAuth(params.streamUrl, {
+  const baseInit: RequestInit = {
     method: 'POST', headers, signal: params.signal,
     body: JSON.stringify({
       runId: params.runId, sessionId: params.sessionId, prompt: params.prompt, modelId: params.modelId,
@@ -578,8 +572,12 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
       upstreamBaseUrl: params.settings.upstreamBaseUrl, apiBaseUrl: params.settings.upstreamBaseUrl,
       ...(params.settings.upstreamApiKey ? { upstreamApiKey: params.settings.upstreamApiKey, apiKey: params.settings.upstreamApiKey } : {}),
     }),
-  });
-  const res = await fetchWithHeaderTimeout(params.streamUrl, reqInit, 30_000);
+  };
+  const res = await fetchWithLoopbackTokenRetry(
+    params.streamUrl,
+    baseInit,
+    (targetUrl, reqInit) => fetchWithHeaderTimeout(targetUrl, reqInit, 30_000),
+  );
   const headerRunId = res.headers.get('x-osmat-run-id')?.trim() || '';
   const headerSid = res.headers.get('x-osmat-session-id')?.trim() || params.sessionId;
   if (!res.ok) {
@@ -629,6 +627,7 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
     signal: params.signal,
     onEvent: wrappedEmit,
     onEventId: (seq) => { if (seq > lastSeq) lastSeq = seq; },
+    onReplayGap: params.onReplayGap,
     idleTimeoutMs: params.idleTimeoutMs,
     initialLastSeq: lastSeq,
   });
@@ -640,10 +639,10 @@ export async function steerActiveProductRun(baseUrl: string, mode: ConnectionRun
   if (mode !== 'server-hub' && mode !== 'android-standalone') return false;
   const url = `${baseUrl}/v1/runs/${encodeURIComponent(runId)}/steer`;
   try {
-    const res = await fetch(url, withAndroidLoopbackAuth(url, {
+    const res = await fetchWithLoopbackTokenRetry(url, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(18_000),
       body: JSON.stringify({ message: text, images }),
-    }));
+    });
     return res.ok;
   } catch { return false; }
 }
@@ -651,7 +650,7 @@ export async function steerActiveProductRun(baseUrl: string, mode: ConnectionRun
 export async function abortActiveProductRun(baseUrl: string, mode: ConnectionRuntimeMode, runId: string): Promise<boolean> {
   if (mode !== 'server-hub' && mode !== 'android-standalone') return true;
   const url = `${baseUrl}/v1/runs/${encodeURIComponent(runId)}/abort`;
-  try { return (await fetch(url, withAndroidLoopbackAuth(url, { method: 'POST', signal: AbortSignal.timeout(10_000) }))).ok; }
+  try { return (await fetchWithLoopbackTokenRetry(url, { method: 'POST', signal: AbortSignal.timeout(10_000) })).ok; }
   catch { return false; }
 }
 
@@ -676,7 +675,7 @@ export async function fetchActiveProductRuns(baseUrl: string, sessionId?: string
   const qs = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
   const url = `${baseUrl}/v1/runs/active${qs}`;
   try {
-    const res = await fetch(url, withAndroidLoopbackAuth(url, { signal: AbortSignal.timeout(10_000) }));
+    const res = await fetchWithLoopbackTokenRetry(url, { signal: AbortSignal.timeout(10_000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = (await res.json()) as { runs?: ActiveRunDescriptor[] };
     return Array.isArray(data.runs) ? data.runs : [];
@@ -686,64 +685,22 @@ export async function fetchActiveProductRuns(baseUrl: string, sessionId?: string
   }
 }
 
-export async function attachActiveProductRunStream(params: {
+export function attachActiveProductRunStream(params: {
   eventsUrl: string; sessionId: string; modelId: string; signal: AbortSignal;
-  onEvent: (event: NormalizedRunStreamEvent) => void;
-  onEventId?: (seq: number) => void;
-  idleTimeoutMs?: number;
-  initialLastSeq?: number;
+  onEvent: (event: NormalizedRunStreamEvent) => void; onEventId?: (seq: number) => void;
+  onReplayGap?: OnReplayGapCallback; idleTimeoutMs?: number; initialLastSeq?: number;
 }): Promise<boolean> {
-  let lastSeq =
-    typeof params.initialLastSeq === 'number' && Number.isSafeInteger(params.initialLastSeq) && params.initialLastSeq > 0
-      ? params.initialLastSeq
-      : 0;
-  let sawTerminal = false;
-  const wrappedEmit = (ev: NormalizedRunStreamEvent) => {
-    if (ev.type === 'run_done' || ev.type === 'run_error') sawTerminal = true;
-    params.onEvent(ev);
-  };
-  const waitRetry = (attempt: number) => new Promise<void>((resolve) => {
-    if (params.signal.aborted) { resolve(); return; }
-    const waitMs = Math.round(800 * 2 ** Math.min(attempt, 3) * (0.5 + Math.random() * 0.5));
-    const onAbort = () => { clearTimeout(t); resolve(); };
-    const t = setTimeout(() => { params.signal.removeEventListener('abort', onAbort); resolve(); }, waitMs);
-    params.signal.addEventListener('abort', onAbort, { once: true });
+  return runAttachActiveRunLoop({
+    ...params,
+    defaultIdleTimeoutMs: RUN_SSE_IDLE_TIMEOUT_MS,
+    buildRequestInit: (url, lastSeq, signal) => withAndroidLoopbackAuth(url, {
+      method: 'GET',
+      headers: buildAttachEventsHeaders(lastSeq),
+      signal,
+    }),
+    fetchWithTimeout: fetchWithHeaderTimeout,
+    consumeSse: consumeSseResponse,
   });
-  let consecutiveFailures = 0;
-  for (let totalAttempts = 0; totalAttempts < 8; totalAttempts += 1) {
-    if (params.signal.aborted) return false;
-    const url = lastSeq > 0
-      ? (/([?&]after=)\d+/.test(params.eventsUrl)
-        ? params.eventsUrl.replace(/([?&]after=)\d+/, `$1${lastSeq}`)
-        : `${params.eventsUrl}${params.eventsUrl.includes('?') ? '&' : '?'}after=${lastSeq}`)
-      : params.eventsUrl;
-    const headers: Record<string, string> = { Accept: 'text/event-stream', ...(lastSeq > 0 ? { 'Last-Event-ID': String(lastSeq) } : {}) };
-    const reqInit = withAndroidLoopbackAuth(url, { method: 'GET', headers, signal: params.signal });
-    try {
-      const res = await fetchWithHeaderTimeout(url, reqInit, 20_000);
-      if (!res.ok) {
-        if ((res.status === 429 || res.status >= 500) && consecutiveFailures < 2 && totalAttempts < 7) {
-          consecutiveFailures += 1;
-          await waitRetry(consecutiveFailures - 1);
-          continue;
-        }
-        return false;
-      }
-      await consumeSseResponse(res, params.sessionId, params.modelId, wrappedEmit, params.idleTimeoutMs ?? RUN_SSE_IDLE_TIMEOUT_MS, (seq) => {
-        if (seq > lastSeq) { lastSeq = seq; consecutiveFailures = 0; params.onEventId?.(seq); }
-      });
-      if (sawTerminal) return true;
-      if (params.signal.aborted || consecutiveFailures >= 2 || totalAttempts >= 7) return false;
-      consecutiveFailures += 1;
-      await waitRetry(consecutiveFailures - 1);
-    } catch (err) {
-      if (params.signal.aborted) return false;
-      if (sawTerminal || consecutiveFailures >= 2 || totalAttempts >= 7) throw err;
-      consecutiveFailures += 1;
-      await waitRetry(consecutiveFailures - 1);
-    }
-  }
-  return false;
 }
 
 export async function truncateProductSessionEntries(
@@ -753,15 +710,12 @@ export async function truncateProductSessionEntries(
   if (mode === 'server-hub' || mode === 'android-standalone') {
     const url = `${baseUrl}/v1/sessions/${encodeURIComponent(sessionId)}/truncate`;
     try {
-      const res = await fetch(
-        url,
-        withAndroidLoopbackAuth(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(opts),
-          signal: AbortSignal.timeout(15_000),
-        }),
-      );
+      const res = await fetchWithLoopbackTokenRetry(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(opts),
+        signal: AbortSignal.timeout(15_000),
+      });
       if (!res.ok) return null;
       const data = (await res.json()) as { session?: Record<string, unknown> };
       if (!data.session) return null;
@@ -783,9 +737,10 @@ export async function truncateProductSessionEntries(
     const cur = sessions[idx]!;
     const pruned = truncateSessionTreeEntries(cur.entries, opts);
     if (!pruned) return null;
-    const updated: PersistentChatSession = {
+    const updated: PersistentChatSession & { entryCount: number } = {
       ...cur,
       entries: pruned.entries,
+      entryCount: pruned.entries.length,
       updatedAt: new Date().toISOString(),
     };
     if (pruned.activeLeafId !== undefined) updated.activeLeafId = pruned.activeLeafId;

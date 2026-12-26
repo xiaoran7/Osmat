@@ -38,6 +38,7 @@ import { extractCodeOutlineFromText, searchWorkspaceSymbols } from './code-intel
 import { createProxyAwareServerFetch } from './outbound-http.js';
 import { killProcessTreeSafe } from './process-tree.js';
 import { executeSafeWebFetch, executeSafeWebSearch, stripHtmlToCleanText, validateSafePublicUrl } from './ssrf-fetch.js';
+import { Utf8TailRing } from './utf8-output.js';
 
 export { executeSafeWebFetch, executeSafeWebSearch, stripHtmlToCleanText, validateSafePublicUrl };
 
@@ -52,33 +53,6 @@ const BINARY_SKIP_EXTS = new Set([
   '.exe', '.dll', '.so', '.dylib', '.bin', '.wasm', '.node', '.o', '.a', '.lib',
   '.db', '.sqlite', '.sqlite3', '.db-wal', '.db-shm', '.pyc', '.class',
 ]);
-
-class TerminalByteRing {
-  private readonly chunks: Buffer[] = [];
-  private totalBytes = 0;
-  constructor(private readonly maxBytes: number) {}
-  push(chunk: Buffer): void {
-    if (chunk.length === 0) return;
-    if (chunk.length >= this.maxBytes) {
-      this.chunks.length = 0;
-      this.chunks.push(chunk.subarray(chunk.length - this.maxBytes));
-      this.totalBytes = this.maxBytes;
-      return;
-    }
-    this.chunks.push(chunk);
-    this.totalBytes += chunk.length;
-    while (this.totalBytes > this.maxBytes && this.chunks.length > 1) {
-      const dropped = this.chunks.shift()!;
-      this.totalBytes -= dropped.length;
-    }
-  }
-  toUtf8(): string {
-    if (this.chunks.length === 0) return '';
-    const joined = this.chunks.length === 1 ? this.chunks[0]! : Buffer.concat(this.chunks, this.totalBytes);
-    const slice = joined.length > this.maxBytes ? joined.subarray(joined.length - this.maxBytes) : joined;
-    return slice.toString('utf8');
-  }
-}
 
 export function createMultiProtocolWireStreamer(override?: WireStreamFn, fetchImpl?: typeof fetch): WireStreamFn {
   if (override) return override;
@@ -346,7 +320,7 @@ export async function executeInteractiveTerminal(
 
   const isWin = process.platform === 'win32';
   const wrappedScript = isWin
-    ? `$global:LASTEXITCODE = 0\n${command}\n$__osmat_ec = if ($global:LASTEXITCODE -ne 0) { [int]$global:LASTEXITCODE } elseif ($?) { 0 } else { 1 }\n[Console]::Out.WriteLine("${PWD_SENTINEL}$((Get-Location).Path)")\nexit $__osmat_ec`
+    ? `$__u8 = [System.Text.UTF8Encoding]::new($false); [Console]::InputEncoding = $__u8; [Console]::OutputEncoding = $__u8; $OutputEncoding = $__u8; $global:LASTEXITCODE = 0\n${command}\n$__osmat_ec = if ($global:LASTEXITCODE -ne 0) { [int]$global:LASTEXITCODE } elseif ($?) { 0 } else { 1 }\n[Console]::Out.WriteLine("${PWD_SENTINEL}$((Get-Location).Path)")\nexit $__osmat_ec`
     : `${command}\n__osmat_ec=$?\nprintf '\\n${PWD_SENTINEL}%s\\n' "$(pwd)"\nexit $__osmat_ec`;
 
   const child = spawn(
@@ -356,8 +330,8 @@ export async function executeInteractiveTerminal(
   );
 
   return new Promise<TerminalExecResult>((resolveExec) => {
-    const stdoutRing = new TerminalByteRing(MAX_TERMINAL_OUTPUT_BYTES);
-    const stderrRing = new TerminalByteRing(MAX_TERMINAL_OUTPUT_BYTES);
+    const stdoutRing = new Utf8TailRing(MAX_TERMINAL_OUTPUT_BYTES);
+    const stderrRing = new Utf8TailRing(MAX_TERMINAL_OUTPUT_BYTES);
     let timedOut = false;
     let settled = false;
     let killed = false;
@@ -572,9 +546,8 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
       try {
         matcher = isRegex ? new RegExp(query) : new RegExp(escaped, 'i');
         preFilter = isRegex ? new RegExp(query, 'm') : matcher;
-      } catch {
-        matcher = new RegExp(escaped, 'i');
-        preFilter = matcher;
+      } catch (err) {
+        throw new Error(`Invalid regex "${query}": ${err instanceof Error ? err.message : String(err)}`);
       }
 
       const cleanSub = normalizeSearchSubPath(subPath);
@@ -673,6 +646,13 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
       });
       if (!readRes.ok) {
         return { ok: false, path, symbols: [], error: readRes.error ?? `Failed to read "${path}".` };
+      }
+      if (readRes.truncated) {
+        const st = await stat(join(options.workspace.rootDir, readRes.path)).catch(() => null);
+        const error = st && st.size > 8 * 1024 * 1024
+          ? `File "${readRes.path}" (${Math.round(st.size / (1024 * 1024))} MiB) exceeds 8 MiB code_outline limit.`
+          : `File "${readRes.path}" appears to be binary (contains NUL bytes) and cannot be outlined as UTF-8 text.`;
+        return { ok: false, path: readRes.path, symbols: [], error };
       }
       const outlined = extractCodeOutlineFromText(readRes.path, readRes.content);
       return { ok: true, path: readRes.path, language: outlined.language, totalLines: outlined.totalLines, symbols: outlined.symbols };

@@ -4,7 +4,7 @@ import {
 } from '../lib/agenthubRemoteClient';
 import { isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { extractEventTurnId, latestContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
-import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
+import { resolveIncrementalContextUsage, toCoreRemoteEvent } from '../lib/remoteFoldLineage';
 import { interruptedTurnIds } from '../lib/remoteFollowUps';
 import {
   extractSnapshotItemsArray, finalAnswerTurn, hasTranscriptContent, historyFetchWindow, resolveAutoPreviewPlan,
@@ -12,6 +12,7 @@ import {
 } from './agentHubDiff';
 import { confirmedMessageIndex, hasLoadedSnapshot, missingStreamContent } from './agentHubSnapshotGuard';
 import { cachePreparedTranscript, peekRemoteSession, type CachedRemoteSessionEntry } from './agentHubPreload';
+import { normalizePositiveCursor } from './sessionStateFence';
 import type { ActiveRemoteTarget } from './useAgentHubActions';
 
 export type HistorySource = () => {
@@ -83,8 +84,14 @@ export function resolveActiveContextUsage(
 ) {
   if (!activeSession) return null;
   const candidate = activeRunner?.candidates.find(item => item.providerSessionId === activeSession.providerSessionId);
-  const events = activeTarget && historyVisible ? activeEvents.map(toCoreRemoteEvent) : [];
-  return latestContextUsage(events, candidate ? {
+  if (activeTarget && historyVisible) {
+    return resolveIncrementalContextUsage(
+      `${activeTarget.runnerId}::${activeTarget.hubSessionId}`,
+      activeEvents,
+      candidate,
+    );
+  }
+  return latestContextUsage([], candidate ? {
     provider_session_id: candidate.providerSessionId, workspace_path: candidate.workspacePath,
     title: candidate.title, context_used_tokens: candidate.contextUsed, context_window_tokens: candidate.contextWindow,
   } : null);
@@ -409,9 +416,15 @@ export function reconcileHistoryRefresh(params: {
   runnerId: string;
 }) {
   const { result, cachedHit, liveEvents, isBackground, currentSession, detailRequestedAt, runnerId } = params;
+  const detailCursor = normalizePositiveCursor(result.detail?.cursor);
   const bindingUpdate =
     result.detail?.binding && resolveEffectiveBindingStateAtMs(currentSession) <= detailRequestedAt
-      ? { runnerId, binding: result.detail.binding, provider: result.detail.provider }
+      ? {
+          runnerId,
+          binding: result.detail.binding,
+          provider: result.detail.provider,
+          ...(detailCursor !== undefined ? { cursor: detailCursor } : {}),
+        }
       : null;
   const merged = mergeHistoryWithLiveEvents(result, cachedHit, liveEvents);
   const nextEvents =
@@ -446,9 +459,15 @@ export function resolvePreloadedAdoption(params: {
     return null;
   }
   const snapshot = cachedHit.bindingSnapshot;
+  const snapshotCursor = normalizePositiveCursor(snapshot?.cursor);
   const bindingUpdate =
     snapshot && resolveEffectiveBindingStateAtMs(currentSession) <= snapshot.requestedAt
-      ? { runnerId: snapshot.runnerId, binding: snapshot.binding, provider: snapshot.provider }
+      ? {
+          runnerId: snapshot.runnerId,
+          binding: snapshot.binding,
+          provider: snapshot.provider,
+          ...(snapshotCursor !== undefined ? { cursor: snapshotCursor } : {}),
+        }
       : null;
   return {
     events: cachedHit.events,

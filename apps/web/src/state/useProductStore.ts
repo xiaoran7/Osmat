@@ -23,6 +23,7 @@ import {
 } from './productSessionTree';
 import { useSessionSearchJump } from './useSessionSearchJump';
 import { getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './productAndroidBridge';
+import { resetActiveConnectionInfo } from './productBootstrapConn';
 import {
   DEFAULT_BUILTIN_AGENTS, DEFAULT_HOST_CAPABILITIES, DEFAULT_PRODUCT_SETTINGS,
   fetchProductBootstrap, fetchProductSession, getActiveConnectionInfo,
@@ -32,7 +33,7 @@ import {
 } from './productApiClient';
 import { useCompiledPromptSync } from './useCompiledPromptSync';
 import { fetchActiveProductRuns } from './productSseClient';
-import { resetStateForGatewaySwitch } from './productGatewaySwitch';
+import { captureGatewayScopeGuard, resetStateForGatewaySwitch } from './productGatewaySwitch';
 import { useProductRunActions, type SendPromptOptions } from './productRunActions';
 import { useProductSessionActions } from './useProductSessionActions';
 import {
@@ -46,6 +47,7 @@ import {
   useDesktopLocalHubWakeup, useProductLayoutState, useProductStoreAux, useProductToasts,
 } from './useProductStoreAux';
 import { useBackgroundApprovalRefresh, useNativeApprovalState } from './nativeApprovalStore';
+import { applyConfirmedSessionPatch, createSessionPatchSequence, type SessionPatchSequence } from './sessionPatchMerge';
 
 export { resolveActiveQueuedPrompt };
 
@@ -105,7 +107,13 @@ export function useProductStore(options?: {
   const [sessions, setSessions] = useState<PersistentChatSession[]>(initialBoot?.sessions ?? []);
   // Until the first live list arrives, cached sessions are for display only.
   const [sessionsUnavailable, setSessionsUnavailable] = useState<boolean>();
-  const [history, setHistory] = useState<{ id: string; state: 'loading' | 'failed' } | null>(null);
+  const [history, setHistoryState] = useState<{ id: string; state: 'loading' | 'failed' } | null>(null);
+  const historyRef = useRef<{ id: string; state: 'loading' | 'failed' } | null>(null);
+  const setHistory = useCallback<Dispatch<SetStateAction<{ id: string; state: 'loading' | 'failed' } | null>>>((next) => {
+    const resolved = typeof next === 'function' ? next(historyRef.current) : next;
+    historyRef.current = resolved;
+    setHistoryState(resolved);
+  }, []);
   const initialLocalSessionId = options?.initialLocalSessionId?.trim() || null;
   const [activeSessionId, setActiveSessionIdState] = useState<string>('');
   const [pendingRestoreSessionId, setPendingRestoreSessionIdState] = useState<string | null>(initialLocalSessionId);
@@ -157,6 +165,7 @@ export function useProductStore(options?: {
   const selectSessionSeqRef = useRef<number>(0);
   const gatewayScopeSeqRef = useRef<number>(0);
   const bootstrapSeqRef = useRef<number>(0);
+  const sessionPatchSeqRef = useRef<SessionPatchSequence>(createSessionPatchSequence());
   const settingsRef = useRef<ProductSettingsState>(DEFAULT_PRODUCT_SETTINGS);
   const workspaceExplicitlyClearedRef = useRef<boolean>(false);
   const sendPromptRef = useRef<
@@ -228,14 +237,17 @@ export function useProductStore(options?: {
     agents: rawAgents, setAgents, workspaces, setWorkspaces, switchSessionBranchLeaf,
     refreshAgentHub, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
     memory, setMemory, mutateMemory, skills, setSkills, skillsSyncSeqRef, connectionModeRef, reconcileSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
+    commands, refreshCommands, createCommand, patchCommand, deleteCommand,
     terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
     commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat,
     androidStatus, setAndroidStatus, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
   } = useProductStoreAux({
     connectionMode, bootstrapSeq, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
-    setSessions, activeSessionIdRef, setCompiledPrompt: setCompiledPromptProxy, refreshCompiledPromptRef, setHostCapabilities, addQuote, pushToast,
+    setSessions, activeSessionIdRef, gatewayScopeSeqRef, sessionPatchSeqRef, setCompiledPrompt: setCompiledPromptProxy, refreshCompiledPromptRef, setHostCapabilities, addQuote, pushToast,
   });
   const agents = rawAgents.length > 0 ? rawAgents : DEFAULT_BUILTIN_AGENTS;
+  const commandsRef = useRef(commands);
+  commandsRef.current = commands;
   useEffect(() => {
     if (activeSessionId) return;
     const mode = readLocalMode(selectedAgentId, selectedWorkspacePath, settings.defaultHarnessMode);
@@ -270,11 +282,20 @@ export function useProductStore(options?: {
   }, []);
 
   const applyRestoredSessionConfig = useCallback((s: PersistentChatSession, trackClearedWorkspace = false) => {
+    const nextModelId = (s.modelId || trackClearedWorkspace) ? s.modelId : composerRef.current.modelId;
+    const nextEffort = resolveSelectedModelEffort(
+      composerRef.current.models,
+      nextModelId,
+      s.effort ?? '',
+      { preserveOnEmptyCatalog: true },
+    );
+    const nextAgentId = s.agentId || 'osmat';
+    Object.assign(composerRef.current, { agentId: nextAgentId, modelId: nextModelId, effort: nextEffort });
     if (s.modelId || trackClearedWorkspace) setSelectedModelIdState(s.modelId);
-    setEffortLevelState(s.effort ?? '');
+    setEffortLevelState(nextEffort);
     setHarnessModeState(s.harnessMode);
     setExecutionPlaneState(s.executionPlane);
-    setSelectedAgentIdState(s.agentId || 'osmat');
+    setSelectedAgentIdState(nextAgentId);
     setStrengthProfileState(s.strengthProfile ?? 'auto');
     if (s.workspacePath) {
       if (trackClearedWorkspace) workspaceExplicitlyClearedRef.current = false;
@@ -303,7 +324,7 @@ export function useProductStore(options?: {
     connectionModeRef.current = boot.connectionMode;
     setConnectionMode(boot.connectionMode); setConnectionLabel(boot.connectionLabel);
     setSessionsUnavailable(Boolean(boot.sessionsUnavailable));
-    if (!boot.sessionsUnavailable) setSessions((prev) => mergeBootstrapSessionsPreservingEntries(prev, boot.sessions));
+    if (!boot.sessionsUnavailable) setSessions((prev) => mergeBootstrapSessionsPreservingEntries(prev, boot.sessions, { deletedSessionIds: deletedSessionIdsRef.current }));
     setMemory(boot.memory);
     if (skillsSyncSeqRef.current === startSkillsSeq || boot.connectionMode !== startConnectionMode) {
       setSkills(reconcileSkills(boot.skills));
@@ -311,10 +332,22 @@ export function useProductStore(options?: {
     setBootstrapSeq((n) => n + 1);
     setCheckpoints(boot.checkpoints); setSettings(boot.settings); setHostCapabilities(boot.hostCapabilities);
     setOsmatHome(boot.osmatHome ?? null);
-    composerRef.current.models = boot.models;
-    setModels(boot.models); setMagpieConnected(boot.magpieConnected); setAndroidStatus(boot.androidStatus);
+    const isTransientTimeout = boot.models.length === 0 && boot.discoveryErrorCode === 'UPSTREAM_TIMEOUT';
+    const keepPriorCatalog = isTransientTimeout
+      && composerRef.current.models.length > 0
+      && boot.settings.upstreamBaseUrl === settingsRef.current.upstreamBaseUrl;
+    const effectiveModels = keepPriorCatalog ? composerRef.current.models : boot.models;
+    composerRef.current.models = effectiveModels;
+    setModels(effectiveModels);
+    if (!keepPriorCatalog) setMagpieConnected(boot.magpieConnected);
+    setAndroidStatus(boot.androidStatus);
     setAgents(boot.agents); setWorkspaces(boot.workspaces);
-    const defaults = localComposerDefaults(boot);
+    const defaults = localComposerDefaults(
+      { ...boot, models: effectiveModels },
+      undefined,
+      undefined,
+      { preserveOnEmptyCatalog: isTransientTimeout },
+    );
     const defaultWs = defaults.workspacePath;
     if (defaultWs) setTerminalCwd(defaultWs);
     const firstBootstrap = !bootstrappedOnceRef.current;
@@ -328,8 +361,9 @@ export function useProductStore(options?: {
       if (boot.hostCapabilities.platform === 'android') setTerminalEngine('builtin-shell');
     } else {
       applyBootstrapModelReconciliation({
-        models: boot.models,
+        models: effectiveModels,
         fallbackModelId: defaults.modelId,
+        preserveOnEmptyCatalog: isTransientTimeout,
         composerRef,
         activeSessionId: activeSessionIdRef.current,
         lastUsageBySession,
@@ -340,7 +374,16 @@ export function useProductStore(options?: {
         setSelectedWorkspacePathState((prev) => prev || defaultWs);
       }
     }
-    if ((firstBootstrap || pendingRestoreSessionIdRef.current) && !activeSessionIdRef.current) {
+    const currentActiveId = activeSessionIdRef.current;
+    if (
+      currentActiveId
+      && !deletedSessionIdsRef.current.has(currentActiveId)
+      && historyRef.current?.id === currentActiveId
+      && historyRef.current.state === 'failed'
+      && !boot.sessionsUnavailable
+    ) {
+      void loadHistory(currentActiveId);
+    } else if ((firstBootstrap || pendingRestoreSessionIdRef.current) && !currentActiveId) {
       try {
         const qSession = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('session')?.trim() : null;
         const resolved = resolveBootstrapLocalSession({
@@ -386,6 +429,7 @@ export function useProductStore(options?: {
     } catch (err) {
       if (!isCurrentBootstrap()) return;
       console.warn('[osmat] Failed to refresh bootstrap:', err);
+      resetActiveConnectionInfo();
       setConnectionMode('browser-local');
       setConnectionLabel('未连接本机服务');
       if (!bootstrappedOnceRef.current) {
@@ -400,7 +444,9 @@ export function useProductStore(options?: {
 
   const activeSession = useMemo(() => sessions.find((s) => s.sessionId === activeSessionId) ?? null, [sessions, activeSessionId]);
   const { compiledPrompt, setCompiledPrompt, promptCompileSeqRef, refreshCompiledPrompt, resetCompiledPrompt } = useCompiledPromptSync({
-    bootstrapped, activeSessionId, activeLeafId: activeSession?.activeLeafId, sessionsRef,
+    bootstrapped, activeSessionId, activeLeafId: activeSession?.activeLeafId,
+    isActiveSessionRunning: Boolean(activeSessionId && streamingRun?.sessionId === activeSessionId),
+    sessionsRef,
     selectedModelId, strengthProfile, selectedWorkspacePath, harnessMode, executionPlane,
     startInstruction: settings.startInstruction, memory, skills, hostCapabilities, models,
     refreshCompiledPromptRef,
@@ -449,8 +495,15 @@ export function useProductStore(options?: {
   const syncActiveSessionConfig = useCallback((patch: Partial<Pick<PersistentChatSession, 'modelId' | 'effort' | 'agentId' | 'strengthProfile' | 'harnessMode' | 'executionPlane'>>) => {
     const sid = activeSessionIdRef.current;
     if (!sid) return;
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
+    const token = sessionPatchSeqRef.current.next(sid);
     setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, ...patch } : s)));
-    void updateProductSession(sid, patch);
+    void updateProductSession(sid, patch)
+      .then((updated) => {
+        if (!updated || !scopeGuard.isCurrent() || !sessionPatchSeqRef.current.isCurrent(sid, token)) return;
+        setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated));
+      })
+      .catch(() => {});
   }, []);
 
   const setEffortLevel = useCallback((effort: ProductEffortLevel) => {
@@ -544,9 +597,9 @@ export function useProductStore(options?: {
     setSessions, setStreamingRun, setLastRunAborted, setQueuedBySession, setCheckpoints,
     setCompiledPrompt, setActiveSessionId, enqueuePrompt, removeQueuedPrompt, pushToast, refreshAgentHub,
     onOpenModelSettings: openModelSettings,
-    refreshBootstrap, activeSessionIdRef, sessionsRef, streamingRunRef, queuedBySessionRef,
+    refreshBootstrap, activeSessionIdRef, promptCompileSeqRef, sessionsRef, streamingRunRef, queuedBySessionRef,
     runAbortRef, manualAbortedRef, startingRunRef, runEpochRef, activeRunSettledRef,
-    deletedSessionIdsRef, sendPromptRef,
+    deletedSessionIdsRef, sendPromptRef, commandsRef,
   });
 
   const saveGatewayBaseUrl = useCallback(async (url: string) => {
@@ -595,6 +648,7 @@ export function useProductStore(options?: {
 
   useEffect(() => registerWakeFreshnessListeners({
     connectionMode,
+    bootstrapped,
     sessionsRef,
     activeSessionIdRef,
     streamingRunRef,
@@ -603,7 +657,7 @@ export function useProductStore(options?: {
     setSessions,
     reattachActiveSessionRun: (sid) => reattachActiveSessionRunRef.current(sid),
     loadHistory,
-  }), [connectionMode, loadHistory]);
+  }), [bootstrapped, connectionMode, loadHistory]);
 
   const {
     createNewSession,
@@ -626,14 +680,18 @@ export function useProductStore(options?: {
   });
 
   const rollbackCheckpoint = useCallback(async (checkpointId: string) => {
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const res = await rollbackProductCheckpoint(checkpointId);
+    if (!scopeGuard.isCurrent()) return;
     if (!res.ok || !res.checkpoint) { pushToast(res.error ?? '回滚失败'); return; }
     setCheckpoints((prev) => prev.map((c) => (c.checkpointId === checkpointId ? res.checkpoint! : c)));
     pushToast(`已恢复文件 ${res.checkpoint.filePath}`);
   }, [pushToast]);
 
   const updateSettings = useCallback(async (patch: ProductSettingsPatch): Promise<boolean> => {
-    const outcome = await updateProductSettings(patch, settingsRef.current);
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
+    const outcome = await updateProductSettings(patch, settingsRef.current, scopeGuard.isCurrent);
+    if (!scopeGuard.isCurrent()) return false;
     setSettings(outcome.settings);
     if (outcome.ok) {
       pushToast('设置已保存');
@@ -670,6 +728,7 @@ export function useProductStore(options?: {
     enqueuePrompt, removeQueuedPrompt, promoteQueuedPromptToSteer, abortRun, pendingApproval, pendingApprovals,
     resolvePendingApproval, retryLastTurn, regenerateFromEntry, editUserEntryAndRerun, checkpoints, rollbackCheckpoint, settings, updateSettings, compiledPrompt,
     refreshCompiledPrompt, memory, mutateMemory, skills, toggleSkill, createSkill, patchSkill, deleteSkill,
+    commands, refreshCommands, createCommand, patchCommand, deleteCommand,
     terminalEngine, setTerminalEngine, terminalCwd, terminalBusy, terminalHistory, commandHistoryRing,
     execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat, androidStatus, refreshAndroidStatus,
     invokeShizukuAction, invokeTermuxAction, invokeMediaAction, toasts, pushToast, dismissToast, pauseToast, resumeToast,
@@ -691,7 +750,7 @@ export function useProductStore(options?: {
     sendPrompt, steerActiveRun, enqueuePrompt, removeQueuedPrompt, promoteQueuedPromptToSteer, abortRun, pendingApproval, pendingApprovals, resolvePendingApproval,
     retryLastTurn, regenerateFromEntry, editUserEntryAndRerun, checkpoints,
     rollbackCheckpoint, settings, updateSettings, compiledPrompt, refreshCompiledPrompt, memory, mutateMemory, skills,
-    toggleSkill, createSkill, patchSkill, deleteSkill, terminalEngine, terminalCwd, terminalBusy, terminalHistory,
+    toggleSkill, createSkill, patchSkill, deleteSkill, commands, refreshCommands, createCommand, patchCommand, deleteCommand, terminalEngine, terminalCwd, terminalBusy, terminalHistory,
     commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat, androidStatus,
     refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction, toasts, pushToast, dismissToast, pauseToast, resumeToast,
   ]);

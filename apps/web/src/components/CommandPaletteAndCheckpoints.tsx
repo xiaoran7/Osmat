@@ -10,6 +10,7 @@ import {
 import { formatShortcutLabel } from '../constants/keyboardShortcuts';
 import { useI18n } from '../i18n/messages';
 import { getAgentBrandMeta } from '../lib/agenthubSessionTree';
+import { annotateUnifiedLines, parseAllUnifiedDiffs } from '../lib/universalDiffParser';
 import {
   DEFAULT_SESSION_SEARCH_LIMIT,
   searchProductSessions,
@@ -28,9 +29,13 @@ import {
   IconChat, IconClose, IconDownload, IconLayers, IconMonitor, IconMoon, IconPhone,
   IconPlus, IconRefresh, IconSliders, IconSpark, IconSun,
 } from './Icons';
+import {
+  CheckpointRollbackButton,
+  useCheckpointRollbackController,
+} from './CheckpointRollbackControl';
 import { resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
-import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 import { highlightMatch } from './TimelineToolGroupCard';
+import { UnifiedDiffViewer } from './UnifiedDiffViewer';
 
 export type PaletteGroupKey = 'remote' | 'pages' | 'actions' | 'sessions' | 'messages' | 'skills';
 export type PaletteCapBucket = 'remoteSessions' | 'localSessions';
@@ -223,7 +228,7 @@ export function CommandPaletteModal({
               id: 'ah-sidebar',
               group: 'pages',
               label: t.cmdkOpenAllChats,
-              badge: 'Alt+1',
+              badge: formatShortcutLabel(['Alt', '1']),
               keywords: 'agenthub workstation runner remote pc conversations chats 工作站 电脑 远端 列表 全部对话',
               run: () => { close(); onOpenAgentHubSidebar(); },
             },
@@ -232,7 +237,7 @@ export function CommandPaletteModal({
       {
         id: 'nav-overview', group: 'pages',
         label: isPlatformGateway ? t.cmdkOverviewGateway : showMobileOnly ? t.cmdkOverviewMobile : t.cmdkOverviewDesktop,
-        badge: 'Ctrl+I', keywords: 'overview sidebar context panel 概览 侧栏 右侧',
+        badge: formatShortcutLabel(['Mod', 'I']), keywords: 'overview sidebar context panel 概览 侧栏 右侧',
         run: () => { close(); store.openContextSidebar('overview'); },
       },
       ...(!isPlatformGateway
@@ -305,7 +310,7 @@ export function CommandPaletteModal({
 
     if (localChatId) {
       list.push({
-        id: 'act-find', group: 'actions', label: t.cmdkFindInChat, badge: 'Ctrl+F', keywords: 'find search 查找 搜索',
+        id: 'act-find', group: 'actions', label: t.cmdkFindInChat, badge: formatShortcutLabel(['Mod', 'F']), keywords: 'find search 查找 搜索',
         run: () => { close(); store.setFindInChatOpen(true); },
       });
       list.push({
@@ -493,12 +498,15 @@ export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
   const isEn = locale === 'en';
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [scope, setScope] = useState<'session' | 'all'>('session');
-  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
-  const inFlightRollbackIdsRef = useRef<Set<string>>(new Set());
+  const rollback = useCheckpointRollbackController(store.rollbackCheckpoint);
 
   useNativeModalDialog(dialogRef, store.checkpointsModalOpen, () => store.setCheckpointsModalOpen(false), {
     resetReturnValue: true,
   });
+
+  useEffect(() => {
+    if (!store.checkpointsModalOpen) rollback.cancelConfirm();
+  }, [store.checkpointsModalOpen, rollback.cancelConfirm]);
 
   const sessionId = store.activeSession?.sessionId ?? '';
   const sessionList = useMemo(
@@ -507,29 +515,6 @@ export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
   );
   const effectiveList = scope === 'session' && sessionId ? sessionList : store.checkpoints;
   const diffs = useCheckpointDiffs(effectiveList, scope === 'session' ? sessionId : '', store.checkpointsModalOpen);
-
-  const handleRollback = async (checkpointId: string) => {
-    if (inFlightRollbackIdsRef.current.has(checkpointId)) return;
-    inFlightRollbackIdsRef.current.add(checkpointId);
-    setBusyIds((prev) => {
-      const next = new Set(prev);
-      next.add(checkpointId);
-      return next;
-    });
-    try {
-      await store.rollbackCheckpoint(checkpointId);
-    } catch {
-      // Store handles user-facing error feedback; prevent unhandled rejection on click handler.
-    } finally {
-      inFlightRollbackIdsRef.current.delete(checkpointId);
-      setBusyIds((prev) => {
-        if (!prev.has(checkpointId)) return prev;
-        const next = new Set(prev);
-        next.delete(checkpointId);
-        return next;
-      });
-    }
-  };
 
   return (
     <dialog ref={dialogRef} className="v2-dialog checkpoints-dialog" aria-labelledby="osmat-checkpoints-title" {...({ closedby: 'any' } as Record<string, string>)}>
@@ -575,24 +560,38 @@ export function CheckpointsModal({ store }: { store: OsmatProductStore }) {
                   </span>
                   {cp.rolledBack ? <span className="pill pill-muted">{t.checkpointsRolledBack}</span> : null}
                 </div>
-                <button type="button" className="btn btn-compact btn-primary" disabled={cp.rolledBack || busyIds.has(cp.checkpointId)} onClick={() => void handleRollback(cp.checkpointId)}>
-                  <span>{cp.rolledBack ? t.checkpointsRestored : busyIds.has(cp.checkpointId) ? t.checkpointsRollingBack : t.checkpointsRollbackBtn}</span>
-                </button>
+                <CheckpointRollbackButton
+                  checkpointId={cp.checkpointId}
+                  rolledBack={cp.rolledBack}
+                  confirming={rollback.isConfirming(cp.checkpointId)}
+                  busy={rollback.isBusy(cp.checkpointId)}
+                  isEn={isEn}
+                  variant="modal"
+                  rollbackLabel={t.checkpointsRollbackBtn}
+                  restoredLabel={t.checkpointsRestored}
+                  rollingBackLabel={t.checkpointsRollingBack}
+                  onRequestConfirm={rollback.requestConfirm}
+                  onCancelConfirm={rollback.cancelConfirm}
+                  onConfirmRollback={(id) => { void rollback.confirmRollback(id); }}
+                />
               </div>
-              {diffs.patch(cp) ? (
-                <ScrollableCodeRegion
-                  as="div"
-                  className="tool-bounded-scroll"
-                  style={{ maxHeight: 200, display: 'flex', flexDirection: 'column', gap: 2 }}
-                  aria-label={isEn ? `Checkpoint diff for ${cp.filePath}` : `检查点差异：${cp.filePath}`}
-                >
-                  {diffs.patch(cp).split('\n').map((ln, idx) => {
-                    const add = ln.startsWith('+') && !ln.startsWith('+++');
-                    const del = ln.startsWith('-') && !ln.startsWith('---');
-                    return <div key={idx} className={add ? 'remote-diff-chunk add' : del ? 'remote-diff-chunk del' : ''} style={{ padding: '1px 6px', borderRadius: 4 }}>{ln || ' '}</div>;
-                  })}
-                </ScrollableCodeRegion>
-              ) : null}
+              {(() => {
+                const patch = diffs.patch(cp);
+                if (!patch) return null;
+                const parsed = parseAllUnifiedDiffs(patch, cp.filePath)[0];
+                const lines = parsed?.lines ?? annotateUnifiedLines(patch.split(/\r?\n/)).lines;
+                return (
+                  <UnifiedDiffViewer
+                    lines={lines}
+                    patch={patch}
+                    maxInitialLines={140}
+                    isEn={isEn}
+                    showCopy
+                    compact
+                    ariaLabel={isEn ? `Checkpoint diff for ${cp.filePath}` : `检查点差异：${cp.filePath}`}
+                  />
+                );
+              })()}
             </section>
           ))
         )}

@@ -6,8 +6,9 @@ import { killProcessTreeSafe } from './process-tree.js';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
-import { lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import type {
   WorkspaceEditInput, WorkspaceEditResult, WorkspaceFileEntry,
   WorkspaceOperations, WorkspaceReadResult, WorkspaceShellResult, WorkspaceWriteResult,
@@ -23,6 +24,7 @@ import {
   type ProtectedDataDirContext,
   resolveJailedWorkspacePath,
 } from './workspace-jail.js';
+import { decodeUtf8Tail, Utf8TailRing } from './utf8-output.js';
 
 const MAX_READ_LINES = 2_000;
 const MAX_SLICE_BYTES = 50 * 1024;
@@ -66,41 +68,6 @@ function countLinesInBuffer(buf: Buffer): number | undefined {
   return lines;
 }
 
-class TailByteRing {
-  private readonly chunks: Buffer[] = [];
-  private totalBytes = 0;
-  overflow = false;
-  constructor(private readonly maxBytes: number) {}
-  push(chunk: Buffer): void {
-    if (chunk.length === 0) return;
-    if (chunk.length >= this.maxBytes) {
-      this.chunks.length = 0;
-      this.chunks.push(chunk.subarray(chunk.length - this.maxBytes));
-      this.totalBytes = this.maxBytes;
-      this.overflow = true;
-      return;
-    }
-    this.chunks.push(chunk);
-    this.totalBytes += chunk.length;
-    while (this.totalBytes > this.maxBytes && this.chunks.length > 1) {
-      const dropped = this.chunks.shift()!;
-      this.totalBytes -= dropped.length;
-      this.overflow = true;
-    }
-  }
-  toUtf8(): string {
-    if (this.chunks.length === 0) return '';
-    const joined = this.chunks.length === 1 ? this.chunks[0]! : Buffer.concat(this.chunks, this.totalBytes);
-    let slice = joined.length > this.maxBytes ? joined.subarray(joined.length - this.maxBytes) : joined;
-    if (this.overflow || joined.length > this.maxBytes) {
-      let skip = 0;
-      while (skip < 3 && skip < slice.length && (slice[skip]! & 0xc0) === 0x80) skip += 1;
-      if (skip > 0) slice = slice.subarray(skip);
-    }
-    return slice.toString('utf8');
-  }
-}
-
 const failRead = (path: string, error: string, notFound?: boolean): WorkspaceReadResult => ({
   ok: false, path, content: '', totalLines: 0, returnedLines: 0, startLine: 1, endLine: 0, truncated: false, lineEnding: 'LF', readToken: '', error,
   ...(notFound ? { notFound: true } : {}),
@@ -135,8 +102,11 @@ function tailSliceString(raw: string, maxLines: number, maxBytes: number): { tex
   let truncated = false;
   const lines = text.split(/\r?\n/);
   if (lines.length > maxLines) { text = lines.slice(lines.length - maxLines).join('\n'); truncated = true; }
-  const byteLen = Buffer.byteLength(text, 'utf8');
-  if (byteLen > maxBytes) { text = Buffer.from(text, 'utf8').subarray(byteLen - maxBytes).toString('utf8'); truncated = true; }
+  const encoded = Buffer.from(text, 'utf8');
+  if (encoded.length > maxBytes) {
+    text = decodeUtf8Tail(encoded.subarray(encoded.length - maxBytes), true);
+    truncated = true;
+  }
   return { text, truncated };
 }
 
@@ -216,9 +186,21 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
       }
       writeTarget = realTarget;
     }
+    let existingMode: number | undefined;
+    if (process.platform !== 'win32') {
+      try {
+        existingMode = (await stat(writeTarget)).mode & 0o777;
+      } catch (err) {
+        const code = typeof err === 'object' && err !== null && 'code' in err ? (err as { code?: unknown }).code : undefined;
+        if (code !== 'ENOENT') throw err;
+      }
+    }
     const tmpPath = `${writeTarget}.osmat-${randomUUID().slice(0, 8)}.tmp`;
     try {
       await writeFile(tmpPath, rawContent, { encoding: 'utf8', signal });
+      if (existingMode !== undefined) {
+        await chmod(tmpPath, existingMode);
+      }
       signal?.throwIfAborted();
       await rename(tmpPath, writeTarget);
     } catch (err) {
@@ -634,19 +616,27 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
     const startedAt = performance.now();
 
     return new Promise<WorkspaceShellResult>((resolveExec) => {
-      const stdoutRing = new TailByteRing(MAX_SHELL_BUFFER_CHARS);
-      const stderrRing = new TailByteRing(MAX_SHELL_BUFFER_CHARS);
+      const stdoutRing = new Utf8TailRing(MAX_SHELL_BUFFER_CHARS);
+      const stderrRing = new Utf8TailRing(MAX_SHELL_BUFFER_CHARS);
+      const stdoutDecoder = params.onOutputDelta ? new StringDecoder('utf8') : null;
+      const stderrDecoder = params.onOutputDelta ? new StringDecoder('utf8') : null;
       let timedOut = false;
       let treeKilled = false;
       let settled = false;
 
       child.stdout?.on('data', (c: Buffer) => {
         stdoutRing.push(c);
-        if (params.onOutputDelta && c.length > 0) params.onOutputDelta('stdout', c.toString('utf8'));
+        if (!settled && stdoutDecoder && params.onOutputDelta && c.length > 0) {
+          const text = stdoutDecoder.write(c);
+          if (text.length > 0) params.onOutputDelta('stdout', text);
+        }
       });
       child.stderr?.on('data', (c: Buffer) => {
         stderrRing.push(c);
-        if (params.onOutputDelta && c.length > 0) params.onOutputDelta('stderr', c.toString('utf8'));
+        if (!settled && stderrDecoder && params.onOutputDelta && c.length > 0) {
+          const text = stderrDecoder.write(c);
+          if (text.length > 0) params.onOutputDelta('stderr', text);
+        }
       });
 
       const finish = (exitCode: number, error?: string) => {
@@ -654,6 +644,12 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
         settled = true;
         clearTimeout(timer);
         params.signal?.removeEventListener('abort', onAbort);
+        if (params.onOutputDelta) {
+          const tailOut = stdoutDecoder?.end() ?? '';
+          if (tailOut.length > 0) params.onOutputDelta('stdout', tailOut);
+          const tailErr = stderrDecoder?.end() ?? '';
+          if (tailErr.length > 0) params.onOutputDelta('stderr', tailErr);
+        }
         this.invalidateFilePathsCache();
         const stdoutBuf = stdoutRing.toUtf8();
         const stderrBuf = stderrRing.toUtf8();

@@ -17,15 +17,24 @@ import {
 } from '../lib/agenthubRemoteClient';
 import { isTerminalExecutionState } from '../lib/agenthubSessionTree';
 import { clearQuestionDraftsForResolved, clearQuestionDraftsForTurn } from './questionDraftStore';
+import {
+  ensurePrevFirstSeenOrder,
+  preserveFirstSeenAtMs,
+  sortPendingApprovals,
+  sortPendingQuestions,
+  stampFirstSeenAtMs,
+} from './agentHubInterventionOrder';
 
 export interface GlobalRemoteApproval extends RemotePendingApproval {
   runnerId: string;
   sessionTitle?: string;
+  firstSeenAtMs?: number;
 }
 
 export interface GlobalRemoteQuestion extends RemotePendingQuestion {
   runnerId: string;
   sessionTitle?: string;
+  firstSeenAtMs?: number;
 }
 
 export function interventionKey(runnerId: string, hubSessionId: string, id: string): string {
@@ -92,6 +101,45 @@ function lookupApprovalCommandAttempt(
   return recorded;
 }
 
+export interface QuestionCommandAttempt {
+  runnerId: string;
+  hubSessionId: string;
+  questionId: string;
+  hostGeneration?: string;
+  turnId?: string;
+}
+
+const MAX_QUESTION_CMD_ATTEMPTS = 256;
+const questionCmdAttempts = new Map<string, QuestionCommandAttempt>();
+
+export function rememberQuestionCommandAttempt(clientCmdId: string, attempt: QuestionCommandAttempt): void {
+  if (!clientCmdId) return;
+  questionCmdAttempts.delete(clientCmdId);
+  questionCmdAttempts.set(clientCmdId, attempt);
+  if (questionCmdAttempts.size > MAX_QUESTION_CMD_ATTEMPTS) {
+    const oldest = questionCmdAttempts.keys().next().value;
+    if (oldest !== undefined) questionCmdAttempts.delete(oldest);
+  }
+}
+
+export function clearQuestionCommandAttempts(): void {
+  questionCmdAttempts.clear();
+}
+
+function lookupQuestionCommandAttempt(
+  clientCmdId: unknown,
+  runnerId: string,
+  hubSessionId: string,
+  questionId: string,
+): QuestionCommandAttempt | undefined {
+  if (typeof clientCmdId !== 'string' || !clientCmdId) return undefined;
+  const recorded = questionCmdAttempts.get(clientCmdId);
+  if (!recorded || recorded.questionId !== questionId) return undefined;
+  if (runnerId && recorded.runnerId && recorded.runnerId !== runnerId) return undefined;
+  if (hubSessionId && recorded.hubSessionId && recorded.hubSessionId !== hubSessionId) return undefined;
+  return recorded;
+}
+
 export function approvalAttemptKey(
   runnerId: string,
   a: Pick<RemotePendingApproval, 'hubSessionId' | 'approvalId' | 'hostGeneration' | 'turnId'>,
@@ -134,7 +182,9 @@ function extractCommandTurnId(
   return typeof turn === 'string' && turn ? turn : undefined;
 }
 
-export function reconcileSnapshotInterventions<T extends { runnerId: string; hostGeneration?: string }>(
+export function reconcileSnapshotInterventions<
+  T extends { runnerId: string; hostGeneration?: string; turnId?: string; firstSeenAtMs?: number },
+>(
   prev: Record<string, T>,
   prevRunners: ReadonlyArray<RemoteRunnerInfo>,
   incomingRunners: ReadonlyArray<RemoteRunnerInfo>,
@@ -142,6 +192,7 @@ export function reconcileSnapshotInterventions<T extends { runnerId: string; hos
   opts: { snapshotStale: boolean; gatewayPartial: boolean },
   extractEntries: (runner: RemoteRunnerInfo) => Array<[string, T]>,
 ): Record<string, T> {
+  const stampedPrev = ensurePrevFirstSeenOrder(prev);
   const prevById = new Map(prevRunners.map((r) => [r.id, r]));
   const rawById = new Map(incomingRunners.map((r) => [r.id, r]));
   const nextById = new Map(nextRunners.map((r) => [r.id, r]));
@@ -155,7 +206,7 @@ export function reconcileSnapshotInterventions<T extends { runnerId: string; hos
     else if (!opts.snapshotStale && !opts.gatewayPartial && rawR?.hasFullDiscovery) authoritative.add(runner.id);
   }
   const next: Record<string, T> = {};
-  for (const [key, item] of Object.entries(prev)) {
+  for (const [key, item] of Object.entries(stampedPrev)) {
     const nextR = nextById.get(item.runnerId);
     if (!nextR && !opts.gatewayPartial) continue;
     if (clearRunner.has(item.runnerId) || authoritative.has(item.runnerId)) continue;
@@ -167,10 +218,17 @@ export function reconcileSnapshotInterventions<T extends { runnerId: string; hos
     const rawR = rawById.get(runner.id);
     if (!rawR) continue;
     for (const [key, entry] of extractEntries(rawR)) {
-      if (authoritative.has(runner.id) || !(key in next)) next[key] = entry;
+      if (authoritative.has(runner.id) || !(key in next)) {
+        next[key] = preserveFirstSeenAtMs(stampedPrev[key], entry);
+      }
     }
   }
   return next;
+}
+
+function readRawCreatedAtMs(raw: Record<string, unknown>): number | undefined {
+  const candidate = raw.created_at_ms ?? raw.createdAtMs;
+  return typeof candidate === 'number' && Number.isFinite(candidate) ? candidate : undefined;
 }
 
 export function parseRawApproval(
@@ -179,7 +237,9 @@ export function parseRawApproval(
   fallbackHubId = '',
 ): GlobalRemoteApproval | null {
   const base = mapCoreApproval(raw, fallbackHubId);
-  return base ? { ...base, runnerId } : null;
+  if (!base) return null;
+  const createdAtMs = base.createdAtMs ?? readRawCreatedAtMs(raw);
+  return { ...base, runnerId, ...(createdAtMs !== undefined ? { createdAtMs } : {}) };
 }
 
 export function parseRawQuestion(
@@ -188,7 +248,9 @@ export function parseRawQuestion(
   fallbackHubId = '',
 ): GlobalRemoteQuestion | null {
   const base = mapCoreQuestion(raw, fallbackHubId);
-  return base ? { ...base, runnerId } : null;
+  if (!base) return null;
+  const createdAtMs = base.createdAtMs ?? readRawCreatedAtMs(raw);
+  return { ...base, runnerId, ...(createdAtMs !== undefined ? { createdAtMs } : {}) };
 }
 
 export function extractInitialGlobalInterventions(
@@ -201,10 +263,11 @@ export function extractInitialGlobalInterventions(
   const questions: Record<string, GlobalRemoteQuestion> = {};
   for (const runner of runners) {
     for (const app of runner.pendingApprovals ?? []) {
-      approvals[interventionKey(runner.id, app.hubSessionId, app.approvalId)] = { ...app, runnerId: runner.id };
+      approvals[interventionKey(runner.id, app.hubSessionId, app.approvalId)] =
+        stampFirstSeenAtMs<GlobalRemoteApproval>({ ...app, runnerId: runner.id });
     }
     for (const q of runner.pendingQuestions ?? []) {
-      questions[questionKey(runner.id, q)] = { ...q, runnerId: runner.id };
+      questions[questionKey(runner.id, q)] = stampFirstSeenAtMs<GlobalRemoteQuestion>({ ...q, runnerId: runner.id });
     }
   }
   return { approvals, questions };
@@ -287,15 +350,19 @@ export function applyGlobalStreamFrameToInterventions(
     if (Array.isArray(payload.pending_approvals)) {
       const incoming = payload.pending_approvals as Array<Record<string, unknown>>;
       setApprovals((prev) => {
+        const stampedPrev = ensurePrevFirstSeenOrder(prev);
         const next: Record<string, GlobalRemoteApproval> = {};
         if (frameRunner) {
-          for (const [id, item] of Object.entries(prev)) {
+          for (const [id, item] of Object.entries(stampedPrev)) {
             if (item.runnerId !== frameRunner) next[id] = item;
           }
         }
         for (const raw of incoming) {
           const parsed = parseRawApproval(raw, String(raw.runner_id ?? frameRunner));
-          if (parsed) next[interventionKey(parsed.runnerId, parsed.hubSessionId, parsed.approvalId)] = parsed;
+          if (parsed) {
+            const key = interventionKey(parsed.runnerId, parsed.hubSessionId, parsed.approvalId);
+            next[key] = preserveFirstSeenAtMs(stampedPrev[key], parsed);
+          }
         }
         return next;
       });
@@ -303,15 +370,19 @@ export function applyGlobalStreamFrameToInterventions(
     if (Array.isArray(payload.pending_questions)) {
       const incoming = payload.pending_questions as Array<Record<string, unknown>>;
       setQuestions((prev) => {
+        const stampedPrev = ensurePrevFirstSeenOrder(prev);
         const next: Record<string, GlobalRemoteQuestion> = {};
         if (frameRunner) {
-          for (const [id, item] of Object.entries(prev)) {
+          for (const [id, item] of Object.entries(stampedPrev)) {
             if (item.runnerId !== frameRunner) next[id] = item;
           }
         }
         for (const raw of incoming) {
           const parsed = parseRawQuestion(raw, String(raw.runner_id ?? frameRunner));
-          if (parsed) next[questionKey(parsed.runnerId, parsed)] = parsed;
+          if (parsed) {
+            const key = questionKey(parsed.runnerId, parsed);
+            next[key] = preserveFirstSeenAtMs(stampedPrev[key], parsed);
+          }
         }
         return next;
       });
@@ -339,16 +410,19 @@ export function applyGlobalStreamFrameToInterventions(
     }
     const id = deliveredQuestionId(receipt.status, resObj);
     if (id && frameRunner) {
-      const generation = receiptBinding?.host_generation ?? resObj.host_generation ?? receipt.host_generation ?? payload.host_generation;
-      const turn = receiptBinding?.current_turn_id ?? resObj.turn_id ?? (resObj.turn as { id?: string } | undefined)?.id ?? receipt.turn_id;
+      const recorded = lookupQuestionCommandAttempt(receipt.client_cmd_id, frameRunner, receiptHubSid, id);
+      const generation = recorded?.hostGeneration ?? resObj.host_generation ?? receipt.host_generation ?? receiptBinding?.host_generation ?? payload.host_generation;
+      const turn = recorded?.turnId ?? resObj.turn_id ?? (resObj.turn as { id?: string } | undefined)?.id ?? receipt.turn_id ?? receiptBinding?.current_turn_id;
       setQuestions(prev => removeQuestion(prev, frameRunner, id, q => isRemoteFrameForSession(frame, q) &&
-        (!generation || generation === q.hostGeneration) && (!turn || turn === q.turnId)));
+        isFenceConfirmed(generation, q.hostGeneration) &&
+        isFenceConfirmed(turn, q.turnId)));
       clearQuestionDraftsForResolved(
         frameRunner,
         receiptHubSid,
         id,
         typeof generation === 'string' ? generation : undefined,
         typeof turn === 'string' ? turn : undefined,
+        true,
       );
     }
   }
@@ -365,7 +439,10 @@ export function applyGlobalStreamFrameToInterventions(
   if (kind === 'approval_requested' && native.approval && typeof native.approval === 'object') {
     const parsed = parseRawApproval(native.approval as Record<string, unknown>, evRunnerId, hubSid);
     if (parsed) {
-      setApprovals((prev) => ({ ...prev, [interventionKey(parsed.runnerId, parsed.hubSessionId, parsed.approvalId)]: parsed }));
+      setApprovals((prev) => {
+        const key = interventionKey(parsed.runnerId, parsed.hubSessionId, parsed.approvalId);
+        return { ...prev, [key]: preserveFirstSeenAtMs(prev[key], parsed) };
+      });
     }
   } else if (kind === 'approval_resolved' && typeof native.approval_id === 'string') {
     const id = native.approval_id;
@@ -379,19 +456,24 @@ export function applyGlobalStreamFrameToInterventions(
     const parsed = parseRawQuestion(native.question as Record<string, unknown>, evRunnerId, hubSid);
     if (parsed) {
       onWarnHaptic();
-      setQuestions((prev) => ({ ...prev, [questionKey(evRunnerId, parsed)]: parsed }));
+      setQuestions((prev) => {
+        const key = questionKey(evRunnerId, parsed);
+        return { ...prev, [key]: preserveFirstSeenAtMs(prev[key], parsed) };
+      });
     }
   } else if (kind === 'question_resolved' && typeof native.question_id === 'string') {
     const id = native.question_id;
+    const generation = native.host_generation ?? binding?.host_generation ?? payload.host_generation;
+    const turn = native.turn_id ?? (native.turn as { id?: string } | undefined)?.id ?? binding?.current_turn_id;
     setQuestions(prev => removeQuestion(prev, evRunnerId, id, q => (!hubSid || q.hubSessionId === hubSid) &&
-      (!binding?.host_generation || binding.host_generation === q.hostGeneration) &&
-      (!binding?.current_turn_id || binding.current_turn_id === q.turnId)));
+      sameOptionalFence(generation, q.hostGeneration) &&
+      sameOptionalFence(turn, q.turnId)));
     clearQuestionDraftsForResolved(
       evRunnerId,
       hubSid,
       id,
-      typeof binding?.host_generation === 'string' ? binding.host_generation : undefined,
-      typeof binding?.current_turn_id === 'string' ? binding.current_turn_id : undefined,
+      typeof generation === 'string' ? generation : undefined,
+      typeof turn === 'string' ? turn : undefined,
     );
   } else if (kind === 'turn/completed' && hubSid) {
     const raw = native.raw as { params?: { turn?: { id?: string } } } | undefined;
@@ -483,13 +565,11 @@ export function mergeGlobalPendingApprovals(
         (receipt?.result?.binding as { host_generation?: string } | undefined)?.host_generation ||
         (receipt?.result as { host_generation?: string } | undefined)?.host_generation;
       const cmdTurn = recorded?.turnId || extractCommandTurnId(command, receipt);
-      if (!sameOptionalFence(cmdGen, app.hostGeneration) || !sameOptionalFence(cmdTurn, app.turnId)) continue;
+      // Real Runner `resolve_approval` receipts (`session_host_exec.rs`) omit `turn_id`.
+      // Defer to the authoritative snapshot when turn or generation cannot be confirmed.
+      if (!isFenceConfirmed(cmdGen, app.hostGeneration) || !isFenceConfirmed(cmdTurn, app.turnId)) continue;
       if (receipt?.status === 'accepted' && !(receipt.result && 'response_sent' in receipt.result && receipt.result.response_sent === false)) {
-        // Real Runner `resolve_approval` receipts (`session_host_exec.rs`) omit `turn_id`.
-        // Defer to the authoritative snapshot when turn or generation cannot be confirmed.
-        if (isFenceConfirmed(cmdGen, app.hostGeneration) && isFenceConfirmed(cmdTurn, app.turnId)) {
-          merged.delete(key);
-        }
+        merged.delete(key);
       } else {
         const nextStatus: 'pending' | 'failed' = !receipt || receipt.status === 'indeterminate' ? 'pending' : 'failed';
         const nextCmdId = command.client_cmd_id || undefined;
@@ -509,7 +589,7 @@ export function mergeGlobalPendingApprovals(
       }
     }
   }
-  return Array.from(merged.values());
+  return sortPendingApprovals(Array.from(merged.values()));
 }
 
 export function mergeGlobalPendingQuestions(
@@ -539,17 +619,51 @@ export function mergeGlobalPendingQuestions(
     for (const { command, receipt } of commands) {
       const action = command.command;
       if (action.action !== 'answer_question' || command.hub_session_id !== activeTarget.hubSessionId) continue;
-      const questionId = deliveredQuestionId(receipt?.status, receipt?.result);
-      if (!questionId || questionId !== action.question_id) continue;
-      const key = questionKey(activeTarget.runnerId, { hubSessionId: command.hub_session_id, questionId });
+      const key = questionKey(activeTarget.runnerId, { hubSessionId: command.hub_session_id, questionId: action.question_id });
       const current = merged.get(key);
-      const turn = receipt?.result?.turn?.id;
-      if (!current || current.hostGeneration !== command.host_generation || (turn && turn !== current.turnId)) continue;
-      const replay = activePendingQuestions.find(q => q.questionId === questionId && q.hubSessionId === current.hubSessionId);
-      if (!replay || replay.turnId === current.turnId) merged.delete(key);
+      if (!current || current.runnerId !== activeTarget.runnerId || current.hubSessionId !== command.hub_session_id) continue;
+      const recorded = lookupQuestionCommandAttempt(command.client_cmd_id, activeTarget.runnerId, command.hub_session_id, action.question_id);
+      const cmdGen =
+        recorded?.hostGeneration ||
+        command.host_generation ||
+        (receipt?.result?.binding as { host_generation?: string } | undefined)?.host_generation ||
+        (receipt?.result as { host_generation?: string } | undefined)?.host_generation;
+      const cmdTurn = recorded?.turnId || extractCommandTurnId(command, receipt);
+      if (!isFenceConfirmed(cmdGen, current.hostGeneration) || !isFenceConfirmed(cmdTurn, current.turnId)) continue;
+      if (deliveredQuestionId(receipt?.status, receipt?.result) === action.question_id) {
+        merged.delete(key);
+      } else {
+        const nextStatus: 'pending' | 'failed' | 'rejected' =
+          !receipt || receipt.status === 'indeterminate' || receipt.status === 'accepted'
+            ? 'pending'
+            : receipt.status === 'rejected' ? 'rejected' : 'failed';
+        const nextCmdId = command.client_cmd_id || undefined;
+        const rec = receipt as { message?: unknown; error?: unknown } | null | undefined;
+        const nextError = typeof rec?.message === 'string' && rec.message
+          ? rec.message
+          : typeof rec?.error === 'string' && rec.error ? rec.error : undefined;
+        const prevState = current.answerState;
+        if (
+          !prevState ||
+          prevState.status !== nextStatus ||
+          prevState.clientCmdId !== nextCmdId ||
+          prevState.error !== nextError
+        ) {
+          merged.set(key, {
+            ...current,
+            answerState: {
+              status: nextStatus,
+              ...(nextCmdId ? { clientCmdId: nextCmdId } : {}),
+              ...(nextError ? { error: nextError } : {}),
+            },
+          });
+        }
+      }
     }
   }
-  return Array.from(merged.values(), q => ({
-    ...q, sessionTitle: sessionTitleMap.get(`${q.runnerId}::${q.hubSessionId}`),
-  }));
+  return sortPendingQuestions(
+    Array.from(merged.values(), q => ({
+      ...q, sessionTitle: sessionTitleMap.get(`${q.runnerId}::${q.hubSessionId}`),
+    })),
+  );
 }

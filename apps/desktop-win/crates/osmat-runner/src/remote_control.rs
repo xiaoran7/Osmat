@@ -2,7 +2,8 @@
 // Osmat Native Runner — Remote Control Host Readiness & Unified Platform Binding Probe (`remote_control.rs`)
 
 use crate::config::{
-    inspect_runner_meta, legacy_agenthub_home_dir, osmat_runner_home_dir, RunnerPublicMeta,
+    inspect_runner_meta, legacy_agenthub_home_dir, osmat_runner_home_dir, strip_utf8_bom,
+    RunnerPublicMeta,
 };
 use osmat_win_driver::collect_system_snapshot;
 use osmat_win_driver::system_telemetry::sanitize_openuu_endpoint_url;
@@ -27,7 +28,7 @@ pub struct OsmatRunnerRemoteControlStatus {
 
 fn read_gateway_sync_hint(runner_dir: &Path) -> Option<String> {
     let raw = fs::read_to_string(runner_dir.join("gateway-sync.json")).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let val: serde_json::Value = serde_json::from_str(strip_utf8_bom(&raw)).ok()?;
     val.get("gatewayUrl")
         .and_then(|v| v.as_str())
         .and_then(|s| sanitize_openuu_endpoint_url(Some(s)))
@@ -80,8 +81,65 @@ mod tests {
             Some("http://100.64.0.10:3340".to_string())
         );
         assert_eq!(sanitize_openuu_endpoint_url(Some("https://relay.1kb.ren")), None);
+        assert_eq!(sanitize_openuu_endpoint_url(Some("https://relay.1kb.ren\t/api")), None);
+        assert_eq!(sanitize_openuu_endpoint_url(Some("https://1kb.\tren/")), None);
+        assert_eq!(sanitize_openuu_endpoint_url(Some("https://openuu.org\r\n/coord")), None);
         assert_eq!(sanitize_openuu_endpoint_url(Some("https://n1.iroh.link")), None);
         assert_eq!(sanitize_openuu_endpoint_url(Some("https://user:pass@coord.example.com")), None);
         assert_eq!(sanitize_openuu_endpoint_url(Some("file:///C:/Windows")), None);
+    }
+
+    #[test]
+    fn read_gateway_sync_hint_tolerates_utf8_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("gateway-sync.json"),
+            "\u{feff}{\"gatewayUrl\":\"https://coord.example.com/\"}",
+        )
+        .unwrap();
+        assert_eq!(
+            read_gateway_sync_hint(dir.path()).as_deref(),
+            Some("https://coord.example.com")
+        );
+    }
+
+    #[test]
+    fn gateway_sync_hint_and_bound_gateway_strip_secrets_and_reject_control_chars() {
+        let base = std::env::temp_dir().join(format!("osmat-rc-redact-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let osmat_dir = base.join("osmat");
+        let legacy_dir = base.join("legacy");
+        fs::create_dir_all(&osmat_dir).unwrap();
+        fs::create_dir_all(&legacy_dir).unwrap();
+
+        fs::write(
+            osmat_dir.join("gateway-sync.json"),
+            r#"{"gatewayUrl":"https://relay.1kb.ren\t/api"}"#,
+        )
+        .unwrap();
+        assert_eq!(read_gateway_sync_hint(&osmat_dir), None);
+
+        fs::write(
+            osmat_dir.join("gateway-sync.json"),
+            r#"{"gatewayUrl":"https://hub.example.test:8443/v1?token=secret#frag"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_gateway_sync_hint(&osmat_dir).as_deref(),
+            Some("https://hub.example.test:8443/v1")
+        );
+
+        fs::write(
+            osmat_dir.join("binding.json"),
+            r#"{"gateway":"https://user:pass@hub.example.test:8443/api?key=1#frag"}"#,
+        )
+        .unwrap();
+        let meta = inspect_runner_meta(&osmat_dir, &legacy_dir);
+        assert_eq!(
+            meta.bound_gateway.as_deref(),
+            Some("https://hub.example.test:8443/api")
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -15,6 +15,7 @@ import { ArbiterWorkspaceOps } from '../src/arbiter-workspace-ops.js';
 import { bootstrapScopedAgentContext } from '../src/context-bootstrap.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 import { disposeLocalMcpPool } from '../src/mcp-client.js';
+import { approveProjectMcpConfig } from '../src/mcp-trust.js';
 import { buildOsmatAcpBridgeScript, writeLocalHubRuntimeFile } from '../src/osmat-acp-plugin-bridge.js';
 import { createServerHostToolHandlers } from '../src/production-executors.js';
 import { RepoArbiter } from '../src/repo-arbiter.js';
@@ -290,6 +291,7 @@ describe('ACP Scoped Workspace Registration, Context Bootstrap & Memory Redactio
     writeFileSync(join(home1, 'mcp.json'), JSON.stringify({ mcpServers: { home1Mcp: { url: 'https://home1.example.test/mcp' } } }), 'utf8');
     writeFileSync(join(proj1, 'AGENTS.md'), '# Project 1 Rules\nProj1RuleAlpha\n', 'utf8');
     writeFileSync(join(proj1, '.Osmat', 'mcp.json'), JSON.stringify({ mcpServers: { proj1Mcp: { url: 'https://proj1.example.test/mcp' } } }), 'utf8');
+    approveProjectMcpConfig(proj1, home1);
 
     mkdirSync(join(home2, 'memory'), { recursive: true });
     mkdirSync(join(home2, 'skills'), { recursive: true });
@@ -300,6 +302,7 @@ describe('ACP Scoped Workspace Registration, Context Bootstrap & Memory Redactio
     writeFileSync(join(home2, 'mcp.json'), JSON.stringify({ mcpServers: { home2Mcp: { url: 'https://home2.example.test/mcp' } } }), 'utf8');
     writeFileSync(join(proj2, 'AGENTS.md'), '# Project 2 Rules\nProj2RuleBeta\n', 'utf8');
     writeFileSync(join(proj2, '.Osmat', 'mcp.json'), JSON.stringify({ mcpServers: { proj2Mcp: { url: 'https://proj2.example.test/mcp' } } }), 'utf8');
+    approveProjectMcpConfig(proj2, home2);
 
     const captured1: WireTurnRequest[] = [];
     const captured2: WireTurnRequest[] = [];
@@ -349,8 +352,8 @@ describe('ACP Scoped Workspace Registration, Context Bootstrap & Memory Redactio
       },
     });
 
-    const s1 = (JSON.parse((await acp1.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: proj1, harnessMode: 'omo-guarded' } })))[0]!) as { result: { sessionId: string } }).result.sessionId;
-    const s2 = (JSON.parse((await acp2.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: proj2, harnessMode: 'omo-guarded' } })))[0]!) as { result: { sessionId: string } }).result.sessionId;
+    const s1 = (JSON.parse((await acp1.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: proj1 } })))[0]!) as { result: { sessionId: string } }).result.sessionId;
+    const s2 = (JSON.parse((await acp2.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: proj2 } })))[0]!) as { result: { sessionId: string } }).result.sessionId;
     await acp1.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: s1, prompt: 'Check project 1 context' } }));
     await acp2.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: s2, prompt: 'Check project 2 context' } }));
 

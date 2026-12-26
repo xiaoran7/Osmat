@@ -10,7 +10,16 @@ import type { RemoteEvent } from '@xiaoran7/agenthub-remote-core/fold';
 import { promptWithFiles, restorePromptImages, sentImages } from './remotePromptImages';
 import { codexDisplayItem } from '../lib/codexTranscript';
 import { preserveFinishedCodexTurn, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
-import { isActiveSessionState, resolveEffectiveBindingStateAtMs } from './sessionStateFence';
+import {
+  isActiveSessionState,
+  isFenceableStateTransition,
+  isOwnedOrTurnBearingSession,
+  maxPositiveCursor,
+  normalizePositiveCursor,
+  resolveEffectiveBindingCursor,
+  resolveEffectiveBindingStateAtMs,
+  shouldRejectBindingUpdate,
+} from './sessionStateFence';
 import type { ComposerPermission } from '../lib/composerPermissions';
 import { promptWithReceipt } from '../lib/remoteCommandRetry';
 import type {
@@ -24,6 +33,7 @@ export {
   applyGlobalStreamFrameToInterventions,
   approvalAttemptKey,
   clearApprovalCommandAttempts,
+  clearQuestionCommandAttempts,
   extractInitialGlobalInterventions,
   interventionKey,
   isRemoteFrameForSession,
@@ -36,11 +46,13 @@ export {
   questionKey,
   reconcileSnapshotInterventions,
   rememberApprovalCommandAttempt,
+  rememberQuestionCommandAttempt,
   removeApproval,
   removeQuestion,
   type ApprovalCommandAttempt,
   type GlobalRemoteApproval,
   type GlobalRemoteQuestion,
+  type QuestionCommandAttempt,
 } from './agentHubInterventions';
 
 export type AgentHubGatewayPhase =
@@ -64,7 +76,7 @@ export type ControlFsmEvent =
   | { type: 'BEGIN_RELEASE' }
   | { type: 'BEGIN_INTERRUPT' }
   | { type: 'CMD_OK'; action: 'acquire' | 'release' | 'interrupt' }
-  | { type: 'CMD_FAIL'; fallbackControlled: boolean };
+  | { type: 'CMD_FAIL'; action?: 'acquire' | 'release' | 'interrupt' | 'prompt' | 'command'; fallbackControlled: boolean };
 
 export interface OptimisticRemoteAttachment {
   name: string;
@@ -137,6 +149,9 @@ export function transitionControlFsm(
       if (event.action === 'release') return 'readonly';
       return current === 'interrupting' ? 'controlled' : current;
     case 'CMD_FAIL':
+      if (current === 'interrupting' && event.action && event.action !== 'interrupt') {
+        return current;
+      }
       return event.fallbackControlled ? 'controlled' : 'readonly';
   }
 }
@@ -231,6 +246,8 @@ export interface MergedRemoteTranscriptItem extends RemoteTranscriptItem {
   optimisticId?: string;
   optimisticError?: string;
   optimisticErrorCode?: string;
+  optimisticRawText?: string;
+  optimisticAttachments?: OptimisticRemoteAttachment[];
 }
 
 function normalizeOptimisticMatchText(raw: string): string {
@@ -358,6 +375,8 @@ export function mergeOptimisticTranscript(
       optimisticId: opt.id,
       optimisticErrorCode: opt.errorCode,
       ...(opt.errorMessage ? { optimisticError: opt.errorMessage } : {}),
+      ...(opt.rawText !== undefined ? { optimisticRawText: opt.rawText } : {}),
+      ...(opt.attachments?.length ? { optimisticAttachments: opt.attachments } : {}),
     });
   }
 
@@ -396,6 +415,7 @@ export function applyBindingUpdatesToSessions(
       ? sanitizeSessionTitle(rawTitle, '') : '';
     const nextProviderSid = upd.binding.provider_session_id || undefined;
     const nextTurnId = upd.binding.current_turn_id ?? null;
+    const updCursor = normalizePositiveCursor(upd.cursor);
 
     if (idx < 0) {
       const wsLabel =
@@ -403,7 +423,11 @@ export function applyBindingUpdatesToSessions(
         nextWs.split(/[/\\]/).filter(Boolean).pop() ||
         '';
       const title = incomingTitle || (wsLabel ? `${wsLabel} · ${hubSid.slice(-6)}` : hubSid);
-      const isFenceableNew = nextCtrl || Boolean(nextTurnId?.trim()) || nextExec === 'releasing_control';
+      const isFenceableNew = isOwnedOrTurnBearingSession({
+        controlConnected: nextCtrl,
+        currentTurnId: nextTurnId,
+        executionState: nextExec,
+      });
       const newBindingStateAtMs = isFenceableNew ? (observedAtMs ?? Date.now()) : undefined;
       ensureMutable().unshift({
         hubSessionId: hubSid,
@@ -419,6 +443,7 @@ export function applyBindingUpdatesToSessions(
         ...(nextProviderSid ? { providerSessionId: nextProviderSid } : {}),
         currentTurnId: nextTurnId,
         ...(newBindingStateAtMs !== undefined ? { bindingStateAtMs: newBindingStateAtMs } : {}),
+        ...(isFenceableNew && updCursor !== undefined ? { bindingCursor: updCursor } : {}),
       });
       continue;
     }
@@ -435,23 +460,36 @@ export function applyBindingUpdatesToSessions(
     // A completed release is reported as unknown. Fence out older reads even though the execution state is empty.
     const controlChanged = cur.controlConnected !== nextCtrl || cur.executionState === 'releasing_control';
     const curBindingAt = resolveEffectiveBindingStateAtMs(cur);
-    const isActiveOwned =
-      isActiveSessionState({ executionState: resolvedExec, currentTurnId: nextTurnId }) &&
-      (nextCtrl || Boolean(nextTurnId?.trim()));
+    const curCursor = resolveEffectiveBindingCursor(cur);
+    const nextStateView = { executionState: resolvedExec, currentTurnId: nextTurnId, controlConnected: nextCtrl, desktopActive: false };
+    const isActiveOwned = isActiveSessionState(nextStateView) && (nextCtrl || Boolean(nextTurnId?.trim()));
+    const isFenceableTransition =
+      isFenceableStateTransition(cur, nextStateView) ||
+      cur.bindingStateAtMs !== undefined;
     const effectiveObservedAtMs = observedAtMs ?? (isActiveOwned || controlChanged ? Date.now() : undefined);
     const sameBindingIdentity =
       cur.hostGeneration === nextHostGen &&
       (cur.providerSessionId === nextProviderSid || !nextProviderSid);
-    if (effectiveObservedAtMs !== undefined && sameBindingIdentity && curBindingAt > effectiveObservedAtMs) {
+    if (sameBindingIdentity && shouldRejectBindingUpdate(cur, nextStateView, effectiveObservedAtMs, updCursor)) {
       continue;
     }
     const shouldStamp =
       effectiveObservedAtMs !== undefined &&
+      isFenceableTransition &&
       ((stateChanged && (nextExec !== 'unknown' || controlChanged)) ||
         (cur.bindingStateAtMs === undefined && isActiveOwned && nextExec !== 'unknown'));
     const bindingStateAtMs = shouldStamp
       ? Math.max(curBindingAt, effectiveObservedAtMs)
       : cur.bindingStateAtMs;
+    const bindingCursor = sameBindingIdentity
+      ? (updCursor === undefined && stateChanged
+          ? undefined
+          : isFenceableTransition || curCursor !== undefined
+            ? (stateChanged || isActiveOwned || updCursor !== undefined
+                ? maxPositiveCursor(curCursor, updCursor)
+                : curCursor)
+            : cur.bindingCursor)
+      : (isFenceableTransition ? updCursor : undefined);
     if (
       cur.executionState !== resolvedExec ||
       cur.controlConnected !== nextCtrl ||
@@ -462,6 +500,7 @@ export function applyBindingUpdatesToSessions(
       cur.providerSessionId !== resolvedProviderSid ||
       cur.currentTurnId !== nextTurnId ||
       cur.bindingStateAtMs !== bindingStateAtMs ||
+      cur.bindingCursor !== bindingCursor ||
       cur.desktopActive
     ) {
       ensureMutable()[idx] = preserveFinishedCodexTurn(cur, {
@@ -471,6 +510,7 @@ export function applyBindingUpdatesToSessions(
         executionState: resolvedExec,
         desktopActive: false,
         bindingStateAtMs,
+        bindingCursor,
         controlConnected: nextCtrl,
         workspacePath: nextWorkspacePath,
         hostGeneration: nextHostGen,

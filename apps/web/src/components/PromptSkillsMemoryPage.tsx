@@ -11,6 +11,7 @@ import { analyzeTaskPrompt, buildHarnessToolSchemas, routeTaskAndModel } from '@
 import { DEFAULT_DIY_PROFILE, classifyMagpieModel } from '@osmat/plugins';
 import type { CompiledPromptToolDescriptor, SkillCategory, SkillDocument } from '@osmat/protocol';
 import { WorkspaceMemoryPanel } from './WorkspaceMemoryPanel';
+import { CommandsHubTab } from './CommandsHubTab';
 import { useI18n } from '../i18n/messages';
 import { loadSkillForEdit, updateProductSession } from '../state/productApiClient';
 import type { OsmatProductStore } from '../types/product';
@@ -26,7 +27,7 @@ import {
 import { SkillInstallPanel } from './SkillInstallPanel';
 import { ModernSwitch, ZeroShiftTabs, registerOverlayBackHandler, type TabSpec } from './Primitives';
 
-type HubTabId = 'skills' | 'tools' | 'memory';
+type HubTabId = 'skills' | 'commands' | 'tools' | 'memory';
 
 const FALLBACK_TOOL_DESCRIPTIONS = {
   glob_files: '按路径模式快速查找工作区内的匹配文件',
@@ -142,6 +143,8 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   const [savingEdit, setSavingEdit] = useState<boolean>(false);
   const [deletingSkill, setDeletingSkill] = useState<boolean>(false);
   const [editError, setEditError] = useState<string>('');
+  const [revokingAllowedTools, setRevokingAllowedTools] = useState<boolean>(false);
+  const revokingAllowedToolsRef = useRef<boolean>(false);
   const isAndroidStandalone = store.connectionMode === 'android-standalone';
   const showMobileOnly = isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile);
   const hasAdbDevices = (store.hostCapabilities.adbDevicesCount ?? 0) > 0;
@@ -162,6 +165,29 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   useEffect(() => {
     if (activeTab === 'tools') void store.refreshCompiledPrompt(true);
   }, [activeTab, store.refreshCompiledPrompt]);
+
+  const handleRevokeAllowedTools = async () => {
+    const sid = store.activeSession?.sessionId;
+    if (!sid || revokingAllowedToolsRef.current) return;
+    revokingAllowedToolsRef.current = true;
+    setRevokingAllowedTools(true);
+    try {
+      const updated = await updateProductSession(sid, { allowedTools: [] }).catch(() => null);
+      if (!updated) {
+        store.pushToast(
+          isEn
+            ? 'Failed to clear session pre-approved tools. Please retry.'
+            : '重置本会话工具免确认白名单失败，请重试',
+        );
+        return;
+      }
+      store.pushToast(isEn ? 'Cleared session pre-approved tools' : '已重置本会话工具免确认白名单');
+      void store.refreshBootstrap();
+    } finally {
+      revokingAllowedToolsRef.current = false;
+      setRevokingAllowedTools(false);
+    }
+  };
 
   const handleCreateSkill = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -300,9 +326,10 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   );
   const tabs = useMemo<ReadonlyArray<TabSpec<HubTabId>>>(() => [
     { id: 'skills', label: isEn ? 'Skills' : '技能库', badge: `${visibleSkills.filter((s) => s.enabled).length}` },
+    { id: 'commands', label: isEn ? 'Commands' : '命令', badge: `${store.commands?.length ?? 0}` },
     { id: 'tools', label: isEn ? 'Tools' : '工具范围' },
     ...(store.connectionMode === 'server-hub' || isAndroidStandalone ? [{ id: 'memory' as const, label: isEn ? 'Memory' : '记忆' }] : []),
-  ], [isEn, visibleSkills, store.connectionMode, isAndroidStandalone]);
+  ], [isEn, visibleSkills, store.commands, store.connectionMode, isAndroidStandalone]);
 
   return (
     <div className="product-subpage-inner">
@@ -321,6 +348,9 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
           minHeight={420}
         >
           {(tab) => {
+            if (tab === 'commands') {
+              return activeTab === tab ? <CommandsHubTab store={store} isEn={isEn} /> : null;
+            }
             if (tab === 'memory') {
               const root = isAndroidStandalone ? '' : store.activeSession?.workspacePath || store.selectedWorkspacePath || '';
               return activeTab === tab
@@ -669,16 +699,15 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                     <button
                       type="button"
                       className="btn btn-compact btn-subtle"
-                      onClick={() => {
-                        const sid = store.activeSession?.sessionId;
-                        if (!sid) return;
-                        void updateProductSession(sid, { allowedTools: [] }).then(() => {
-                          store.pushToast(isEn ? 'Cleared session pre-approved tools' : '已重置本会话工具免确认白名单');
-                          void store.refreshBootstrap();
-                        });
-                      }}
+                      disabled={revokingAllowedTools}
+                      aria-busy={revokingAllowedTools || undefined}
+                      onClick={() => { void handleRevokeAllowedTools(); }}
                     >
-                      <span>{isEn ? 'Revoke All' : '重置免确认'}</span>
+                      <span>
+                        {revokingAllowedTools
+                          ? (isEn ? 'Revoking...' : '重置中...')
+                          : (isEn ? 'Revoke All' : '重置免确认')}
+                      </span>
                     </button>
                   </div>
                 ) : null}

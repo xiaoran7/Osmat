@@ -8,7 +8,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
@@ -231,7 +231,7 @@ describe('@osmat/server Magpie config validation and credential safety', () => {
     servers.push(srv);
     const { url } = await srv.start(0, '127.0.0.1');
 
-    // 1. Seed valid standalone config, then point primary gateway to URL with embedded userinfo
+    // 1. Seed valid standalone config, then simulate a primary URL with embedded userinfo (e.g. env/legacy)
     const standaloneRes = await fetch(`${url}/v1/plugins/magpie/config`, {
       method: 'PATCH',
       headers: JSON_HEADERS,
@@ -243,9 +243,13 @@ describe('@osmat/server Magpie config validation and credential safety', () => {
     });
     expect(standaloneRes.status).toBe(200);
 
-    srv.productStore.updateSettings({
-      upstreamBaseUrl: 'https://demo:placeholder@relay.example/v1',
-      upstreamApiKey: 'sk-primary-userinfo',
+    const origGetSettings = srv.productStore.getSettings.bind(srv.productStore);
+    let forcedPrimaryUrl: string | null = 'https://demo:placeholder@relay.example/v1';
+    vi.spyOn(srv.productStore, 'getSettings').mockImplementation(() => {
+      const base = origGetSettings();
+      return forcedPrimaryUrl === null
+        ? base
+        : { ...base, upstreamBaseUrl: forcedPrimaryUrl, upstreamApiKey: 'sk-primary-userinfo' };
     });
 
     // Switching standalone -> reusePrimaryEndpoint=true must be rejected with sanitized 400
@@ -272,7 +276,7 @@ describe('@osmat/server Magpie config validation and credential safety', () => {
     expect(afterSwitchCfg.config.baseUrl).toBe('http://127.0.0.1:3425');
 
     // 2. When already reusing primary (disabled), enabling must be rejected with sanitized 400
-    srv.productStore.updateSettings({ upstreamBaseUrl: '' });
+    forcedPrimaryUrl = '';
     const resetReuseRes = await fetch(`${url}/v1/plugins/magpie/config`, {
       method: 'PATCH',
       headers: JSON_HEADERS,
@@ -280,7 +284,7 @@ describe('@osmat/server Magpie config validation and credential safety', () => {
     });
     expect(resetReuseRes.status).toBe(200);
 
-    srv.productStore.updateSettings({ upstreamBaseUrl: 'https://demo:placeholder@relay.example/v1' });
+    forcedPrimaryUrl = 'https://demo:placeholder@relay.example/v1';
     const enableRes = await fetch(`${url}/v1/plugins/magpie/config`, {
       method: 'PATCH',
       headers: JSON_HEADERS,
@@ -310,7 +314,7 @@ describe('@osmat/server Magpie config validation and credential safety', () => {
     expect(disableRes.status).toBe(200);
 
     // Also allow disabling when previously enabled on a valid primary URL that was later mutated to embed userinfo
-    srv.productStore.updateSettings({ upstreamBaseUrl: 'https://valid-relay.example/v1' });
+    forcedPrimaryUrl = 'https://valid-relay.example/v1';
     expect(
       (
         await fetch(`${url}/v1/plugins/magpie/config`, {
@@ -320,7 +324,7 @@ describe('@osmat/server Magpie config validation and credential safety', () => {
         })
       ).status,
     ).toBe(200);
-    srv.productStore.updateSettings({ upstreamBaseUrl: 'https://demo:placeholder@relay.example/v1' });
+    forcedPrimaryUrl = 'https://demo:placeholder@relay.example/v1';
     const disableFromEnabledRes = await fetch(`${url}/v1/plugins/magpie/config`, {
       method: 'PATCH',
       headers: JSON_HEADERS,
@@ -332,5 +336,98 @@ describe('@osmat/server Magpie config validation and credential safety', () => {
     };
     expect(afterDisableCfg.config.enabled).toBe(false);
     expect(upstreamCalls).toBe(0);
+  });
+
+  it('clears stale standalone apiKey and prefers primary.upstreamApiKey when switching same-origin Magpie plugin to reusePrimaryEndpoint', async () => {
+    const dataDir = makeDir('osmat-mp-reuse-data-');
+    const wsDir = makeDir('osmat-mp-reuse-ws-');
+    const seenAuth: Array<{ auth: string | null; cfId: string | null; cfSec: string | null }> = [];
+
+    const mockFetch: typeof fetch = (async (_input, init) => {
+      const headers = new Headers(init?.headers);
+      const auth = headers.get('Authorization');
+      const cfId = headers.get('CF-Access-Client-Id');
+      const cfSec = headers.get('CF-Access-Client-Secret');
+      seenAuth.push({ auth, cfId, cfSec });
+      if (auth !== 'Bearer sk-primary-valid') {
+        return new Response(JSON.stringify({ error: { code: 'invalid_api_key', message: 'invalid api key' } }), { status: 401 });
+      }
+      if (cfId !== 'cf-reuse-id' || cfSec !== 'cf-reuse-sec') {
+        return new Response(JSON.stringify({ error: 'cf_access_required' }), { status: 403 });
+      }
+      return new Response(JSON.stringify({ data: [{ id: 'openai/gpt-5', owned_by: 'openai' }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const srv = createOsmatServer({
+      port: 0,
+      dataDir,
+      workspaceDir: wsDir,
+      skipAdbProbe: true,
+      autoStartRunner: false,
+      fetchImpl: mockFetch,
+    });
+    servers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    // Primary gateway configured on same HTTPS origin with valid primary key
+    srv.productStore.updateSettings({
+      upstreamBaseUrl: 'https://gw-reuse.example.com',
+      upstreamApiKey: 'sk-primary-valid',
+    });
+
+    // 1. Configure standalone Magpie plugin on the same origin with a stale standalone key + CF Access headers
+    const standaloneRes = await fetch(`${url}/v1/plugins/magpie/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        enabled: true,
+        reusePrimaryEndpoint: false,
+        baseUrl: 'https://gw-reuse.example.com',
+        apiKey: 'sk-stale-standalone',
+        cfClientId: 'cf-reuse-id',
+        cfClientSecret: 'cf-reuse-sec',
+      }),
+    });
+    expect(standaloneRes.status).toBe(200);
+
+    const standaloneModelsRes = await fetch(`${url}/v1/plugins/magpie/models`);
+    expect(standaloneModelsRes.status).toBe(401);
+
+    // 2. Preview probe with reusePrimaryEndpoint: true succeeds with primary key
+    seenAuth.length = 0;
+    const probeRes = await fetch(`${url}/v1/plugins/magpie/probe`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ reusePrimaryEndpoint: true }),
+    });
+    expect(probeRes.status).toBe(200);
+    expect(seenAuth.every((r) => r.auth === 'Bearer sk-primary-valid')).toBe(true);
+
+    // 3. Save reusePrimaryEndpoint: true without explicit apiKey -> clears stale standalone key, keeps CF Access headers
+    const saveReuseRes = await fetch(`${url}/v1/plugins/magpie/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ reusePrimaryEndpoint: true }),
+    });
+    expect(saveReuseRes.status).toBe(200);
+    const saveReuseJson = (await saveReuseRes.json()) as {
+      config: { reusePrimaryEndpoint: boolean; cfClientId: string; hasCfSecret: boolean; hasApiKey: boolean };
+    };
+    expect(saveReuseJson.config.reusePrimaryEndpoint).toBe(true);
+    expect(saveReuseJson.config.cfClientId).toBe('cf-reuse-id');
+    expect(saveReuseJson.config.hasCfSecret).toBe(true);
+    expect(saveReuseJson.config.hasApiKey).toBe(true);
+
+    // 4. Subsequent saved plugin requests authenticate with primary.upstreamApiKey (HTTP 200 instead of HTTP 401)
+    seenAuth.length = 0;
+    const reusedModelsRes = await fetch(`${url}/v1/plugins/magpie/models`);
+    expect(reusedModelsRes.status).toBe(200);
+    expect(seenAuth.length).toBeGreaterThan(0);
+    expect(
+      seenAuth.every((r) => r.auth === 'Bearer sk-primary-valid' && r.cfId === 'cf-reuse-id' && r.cfSec === 'cf-reuse-sec'),
+    ).toBe(true);
   });
 });

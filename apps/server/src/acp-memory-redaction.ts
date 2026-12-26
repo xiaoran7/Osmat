@@ -8,8 +8,11 @@
 
 const MEMORY_MANAGE_TOOL_RE = /^(?:extra__)?memory_manage(?:__[a-z0-9_-]+)?$/i;
 const TRUNCATED_MEMORY_MARKER_RE =
-  /(?:\\*"target\\*"\s*:\s*\\*"(?:MEMORY|USER)\.md\\*"|\\*"(?:memoryMd|userMd|memories|memoryEntries|userEntries|memoryName|memoryBody)\\*"\s*:|\\*"redacted\\*"\s*:\s*true\b)/;
-const TRUNCATED_TARGET_RE = /\\*"target\\*"\s*:\s*\\*"(MEMORY\.md|USER\.md)\\*"/;
+  /(?:\\*"target\\*"\s*:\s*\\*"(?:memory|user)\.md\\*"|\\*"(?:memoryMd|userMd|memories|memoryEntries|userEntries|memoryName|memoryBody)\\*"\s*:|\\*"memoryTargets\\*"\s*:\s*\[|\\*"(?:redacted|memoryTainted)\\*"\s*:\s*true\b)/i;
+const TRUNCATED_BARE_TARGET_RE = /\\*"target\\*"\s*:\s*\\*"(?:memory|user)\\*"/i;
+const TRUNCATED_MEMORY_FIELD_RE = /\\*"(?:entries|content|oldText|markdown)\\*"\s*:/;
+const TRUNCATED_TARGET_RE =
+  /(?:\\*"target\\*"\s*:\s*\\*"((?:memory|user)(?:\.md)?)\\*"|\\*"memoryTargets\\*"\s*:\s*\[\s*\\*"((?:memory|user)(?:\.md)?)\\*")/i;
 const ALLOWED_REDACTED_ENVELOPE_KEYS = new Set(['redacted', 'name', 'summary', 'view']);
 const SAFE_MEMORY_ACTION_RE = /^(?:read|add|patch|remove|list|search|update|delete|clear)$/i;
 const TRUSTED_REDACTED_SUMMARY_RE =
@@ -48,7 +51,7 @@ function resolveDefaultMemoryName(toolName: string | undefined): string {
     : 'MEMORY.md';
 }
 
-function normalizeKnownMemoryTarget(raw: unknown): 'MEMORY.md' | 'USER.md' | undefined {
+export function normalizeKnownMemoryTarget(raw: unknown): 'MEMORY.md' | 'USER.md' | undefined {
   if (typeof raw !== 'string') return undefined;
   const lower = raw.trim().toLowerCase();
   if (lower === 'memory.md' || lower === 'memory') return 'MEMORY.md';
@@ -98,9 +101,24 @@ function rebuildTrustedRedactedEnvelope(
   };
 }
 
+function hasMemoryTargetField(rec: Record<string, unknown>): boolean {
+  if (!normalizeKnownMemoryTarget(rec.target)) return false;
+  if (typeof rec.target === 'string' && rec.target.trim().toLowerCase().endsWith('.md')) return true;
+  return (
+    Array.isArray(rec.entries) ||
+    typeof rec.content === 'string' ||
+    typeof rec.oldText === 'string' ||
+    typeof rec.markdown === 'string'
+  );
+}
+
 function hasDirectMemoryMarker(rec: Record<string, unknown>): boolean {
   if (rec.redacted === true) return true;
-  if (rec.target === 'MEMORY.md' || rec.target === 'USER.md') return true;
+  if (rec.memoryTainted === true) return true;
+  if (Array.isArray(rec.memoryTargets) && rec.memoryTargets.some((t) => normalizeKnownMemoryTarget(t) !== undefined)) {
+    return true;
+  }
+  if (hasMemoryTargetField(rec)) return true;
   if (typeof rec.memoryMd === 'string' || typeof rec.userMd === 'string') return true;
   if (Array.isArray(rec.memories) || Array.isArray(rec.memoryEntries) || Array.isArray(rec.userEntries)) return true;
   if (typeof rec.memoryName === 'string' || typeof rec.memoryBody === 'string') return true;
@@ -111,17 +129,19 @@ function hasTruncatedMemoryMarker(rawText: string | undefined): boolean {
   if (!rawText) return false;
   const trimmed = rawText.trim();
   if (!trimmed) return false;
-  return TRUNCATED_MEMORY_MARKER_RE.test(trimmed);
+  if (TRUNCATED_MEMORY_MARKER_RE.test(trimmed)) return true;
+  return TRUNCATED_BARE_TARGET_RE.test(trimmed) && TRUNCATED_MEMORY_FIELD_RE.test(trimmed);
 }
 
 function extractTruncatedTarget(rawText: string | undefined): string | undefined {
   if (!rawText) return undefined;
-  return TRUNCATED_TARGET_RE.exec(rawText)?.[1];
+  const m = TRUNCATED_TARGET_RE.exec(rawText);
+  return m?.[1] ?? m?.[2];
 }
 
 function buildResidualMemoryMarkerRecord(rawText: string | undefined): Record<string, unknown> | null {
   if (!hasTruncatedMemoryMarker(rawText)) return null;
-  const target = extractTruncatedTarget(rawText);
+  const target = normalizeKnownMemoryTarget(extractTruncatedTarget(rawText));
   return target ? { target } : { memoryBody: '' };
 }
 
@@ -225,10 +245,6 @@ export function isMemoryBearingPayload(rawText: string | undefined): boolean {
   return findMemoryBearingRecordFromRaw(rawText).memoryRecord !== null;
 }
 
-export function isMemoryBearingToolOrPayload(toolName: string | undefined, rawText?: string): boolean {
-  return isMemoryToolName(toolName) || isMemoryBearingPayload(rawText);
-}
-
 function sanitizeShortLabel(raw: unknown, fallback: string, maxLen: number): string {
   if (typeof raw !== 'string') return fallback;
   const clean = raw.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -253,8 +269,12 @@ export function buildRedactedMemoryEnvelope(
     ? (fromRaw.memoryRecord ?? fromRaw.topRecord)
     : ((rawTextOrRecord !== undefined ? findMemoryBearingRecord(rawTextOrRecord, defaultName) : null) ?? directRec);
 
+  const firstMemoryTarget = Array.isArray(parsed?.memoryTargets)
+    ? parsed.memoryTargets.map((t) => normalizeKnownMemoryTarget(t)).find((t): t is 'MEMORY.md' | 'USER.md' => t !== undefined)
+    : undefined;
   const name =
     normalizeKnownMemoryTarget(parsed?.target) ??
+    firstMemoryTarget ??
     normalizeKnownMemoryTarget(parsed?.name) ??
     normalizeKnownMemoryTarget(extractTruncatedTarget(rawString)) ??
     defaultName;
@@ -320,8 +340,10 @@ export function redactMemoryToolInput(
  */
 export function buildAcpBridgeRedactionSnippet(): string {
   return `const MEMORY_MANAGE_TOOL_RE = /^(?:extra__)?memory_manage(?:__[a-z0-9_-]+)?$/i;
-const TRUNCATED_MEMORY_MARKER_RE = /(?:\\\\*"target\\\\*"\\s*:\\s*\\\\*"(?:MEMORY|USER)\\.md\\\\*"|\\\\*"(?:memoryMd|userMd|memories|memoryEntries|userEntries|memoryName|memoryBody)\\\\*"\\s*:|\\\\*"redacted\\\\*"\\s*:\\s*true\\b)/;
-const TRUNCATED_TARGET_RE = /\\\\*"target\\\\*"\\s*:\\s*\\\\*"(MEMORY\\.md|USER\\.md)\\\\*"/;
+const TRUNCATED_MEMORY_MARKER_RE = /(?:\\\\*"target\\\\*"\\s*:\\s*\\\\*"(?:memory|user)\\.md\\\\*"|\\\\*"(?:memoryMd|userMd|memories|memoryEntries|userEntries|memoryName|memoryBody)\\\\*"\\s*:|\\\\*"memoryTargets\\\\*"\\s*:\\s*\\[|\\\\*"(?:redacted|memoryTainted)\\\\*"\\s*:\\s*true\\b)/i;
+const TRUNCATED_BARE_TARGET_RE = /\\\\*"target\\\\*"\\s*:\\s*\\\\*"(?:memory|user)\\\\*"/i;
+const TRUNCATED_MEMORY_FIELD_RE = /\\\\*"(?:entries|content|oldText|markdown)\\\\*"\\s*:/;
+const TRUNCATED_TARGET_RE = /(?:\\\\*"target\\\\*"\\s*:\\s*\\\\*"((?:memory|user)(?:\\.md)?)\\\\*"|\\\\*"memoryTargets\\\\*"\\s*:\\s*\\[\\s*\\\\*"((?:memory|user)(?:\\.md)?)\\\\*")/i;
 const ALLOWED_REDACTED_ENVELOPE_KEYS = new Set(['redacted', 'name', 'summary', 'view']);
 const SAFE_MEMORY_ACTION_RE = /^(?:read|add|patch|remove|list|search|update|delete|clear)$/i;
 const TRUSTED_REDACTED_SUMMARY_RE = /^Private memory(?: (?:(?:read|add|patch|remove|list|search|update|delete|clear) )?\\((?:(?:ok|failed)(?:, \\d+ entries)?|\\d+ (?:items|entries))(?:, body redacted)?\\)| (?:(?:read|add|patch|remove|list|search|update|delete|clear) )?\\(body redacted\\)| (?:output|call) redacted by default)$/;
@@ -385,10 +407,23 @@ function rebuildTrustedRedactedEnvelope(obj, defaultName) {
   return { redacted: true, name, summary, view: DEFAULT_MEMORY_VIEW };
 }
 
+function hasMemoryTargetField(obj) {
+  if (!normalizeKnownMemoryTarget(obj.target)) return false;
+  if (typeof obj.target === 'string' && obj.target.trim().toLowerCase().endsWith('.md')) return true;
+  return Boolean(
+    Array.isArray(obj.entries) ||
+    typeof obj.content === 'string' ||
+    typeof obj.oldText === 'string' ||
+    typeof obj.markdown === 'string',
+  );
+}
+
 function hasDirectMemoryMarker(obj) {
   return Boolean(
     obj.redacted === true ||
-    obj.target === 'MEMORY.md' || obj.target === 'USER.md' ||
+    obj.memoryTainted === true ||
+    (Array.isArray(obj.memoryTargets) && obj.memoryTargets.some((t) => normalizeKnownMemoryTarget(t) !== undefined)) ||
+    hasMemoryTargetField(obj) ||
     typeof obj.memoryMd === 'string' || typeof obj.userMd === 'string' ||
     Array.isArray(obj.memories) || Array.isArray(obj.memoryEntries) || Array.isArray(obj.userEntries) ||
     typeof obj.memoryName === 'string' || typeof obj.memoryBody === 'string',
@@ -399,17 +434,19 @@ function hasTruncatedMemoryMarker(raw) {
   if (typeof raw !== 'string') return false;
   const trimmed = raw.trim();
   if (!trimmed) return false;
-  return TRUNCATED_MEMORY_MARKER_RE.test(trimmed);
+  if (TRUNCATED_MEMORY_MARKER_RE.test(trimmed)) return true;
+  return TRUNCATED_BARE_TARGET_RE.test(trimmed) && TRUNCATED_MEMORY_FIELD_RE.test(trimmed);
 }
 
 function extractTruncatedTarget(raw) {
   if (typeof raw !== 'string') return undefined;
-  return TRUNCATED_TARGET_RE.exec(raw)?.[1];
+  const m = TRUNCATED_TARGET_RE.exec(raw);
+  return m?.[1] || m?.[2];
 }
 
 function buildResidualMemoryMarkerRecord(raw) {
   if (!hasTruncatedMemoryMarker(raw)) return null;
-  const target = extractTruncatedTarget(raw);
+  const target = normalizeKnownMemoryTarget(extractTruncatedTarget(raw));
   return target ? { target } : { memoryBody: '' };
 }
 
@@ -473,8 +510,12 @@ function formatToolContentForAcp(toolName, rawText) {
     : buildResidualMemoryMarkerRecord(text);
   if (!isMemTool && !memRec) return text;
   const src = memRec || topObj;
+  const firstMemoryTarget = Array.isArray(src?.memoryTargets)
+    ? src.memoryTargets.map((t) => normalizeKnownMemoryTarget(t)).find((t) => t !== undefined)
+    : undefined;
   const name =
     normalizeKnownMemoryTarget(src?.target) ||
+    firstMemoryTarget ||
     normalizeKnownMemoryTarget(src?.name) ||
     normalizeKnownMemoryTarget(extractTruncatedTarget(text)) ||
     defaultName;

@@ -7,6 +7,7 @@ import type { HarnessDecision, ModelDescriptor, WireTurnRequest, WireTurnResult 
 import {
   analyzeTaskPrompt,
   compileThreeTierSystemPrompt,
+  dispatchDesktopTool,
   resolvePermissionPolicy,
   routeTaskAndModel,
   runAdaptiveAgentLoop,
@@ -19,8 +20,9 @@ import { DesktopNativeBridge } from '../src/desktop-bridge.js';
 import { composeExtraToolRuntimes } from '../src/dovet-agent-tools.js';
 import { createOsmatServer } from '../src/index.js';
 import { buildLocalMcpToolsRuntime, disposeLocalMcpPool, loadLocalMcpServers, resolveLocalMcpConfigPath } from '../src/mcp-client.js';
+import { approveProjectMcpConfig } from '../src/mcp-trust.js';
 import { ProductStore } from '../src/product-store.js';
-import { createServerHostToolHandlers } from '../src/production-executors.js';
+import { createDesktopHandlers, createServerHostToolHandlers } from '../src/production-executors.js';
 import { resolveWorkspaceSkills } from '../src/skill-sync.js';
 import { executeSafeWebSearch } from '../src/ssrf-fetch.js';
 import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
@@ -621,7 +623,22 @@ describe('Desktop Agent Audit Fixes, Local MCP Client & Multi-Provider Web Searc
 
       expect(resolveLocalMcpConfigPath({ osmatHomeDir: homeB })).toBe(join(homeB, 'mcp.json'));
       expect(resolveLocalMcpConfigPath({ osmatHomeDir: homeB, workspaceRoot: projA })).toBe(join(projA, '.Osmat', 'mcp.json'));
+      // Unapproved project configs are skipped until explicitly trusted
       expect(loadLocalMcpServers({ osmatHomeDir: homeA, workspaceRoot: projA }).map((s) => `${s.name}:${s.source}`)).toEqual([
+        'sharedSrv:home',
+        'disabledByProj:home',
+        'homeAOnly:home',
+      ]);
+      approveProjectMcpConfig(projA, homeA);
+      approveProjectMcpConfig(projB, homeB);
+      // Approved project configs cannot silently overwrite or disable global servers
+      expect(loadLocalMcpServers({ osmatHomeDir: homeA, workspaceRoot: projA }).map((s) => `${s.name}:${s.source}`)).toEqual([
+        'sharedSrv:home',
+        'disabledByProj:home',
+        'homeAOnly:home',
+        'projAOnly:project',
+      ]);
+      expect(loadLocalMcpServers({ osmatHomeDir: homeA, workspaceRoot: projA, allowProjectOverride: true }).map((s) => `${s.name}:${s.source}`)).toEqual([
         'sharedSrv:project',
         'homeAOnly:home',
         'projAOnly:project',
@@ -638,9 +655,9 @@ describe('Desktop Agent Audit Fixes, Local MCP Client & Multi-Provider Web Searc
       // Streamable HTTP lifecycle (one-shot pooled:false sends immediate DELETE, pooled sends DELETE on dispose)
       const rtOneShot = buildLocalMcpToolsRuntime({ osmatHomeDir: homeA, workspaceRoot: projA, pooled: false });
       expect(rtOneShot).not.toBeNull();
-      const listRes = await rtOneShot!.execute({ name: 'local_mcp', input: { server: 'sharedSrv', action: 'list_tools' } });
+      const listRes = await rtOneShot!.execute({ name: 'local_mcp', input: { server: 'projAOnly', action: 'list_tools' } });
       expect(listRes?.ok).toBe(true);
-      expect(JSON.parse(listRes!.content)).toMatchObject({ ok: true, server: 'sharedSrv', source: 'project' });
+      expect(JSON.parse(listRes!.content)).toMatchObject({ ok: true, server: 'projAOnly', source: 'project' });
       expect(lifecycleLog.map((e) => e.rpcMethod ?? e.method)).toEqual([
         'initialize',
         'notifications/initialized',
@@ -690,5 +707,70 @@ describe('Desktop Agent Audit Fixes, Local MCP Client & Multi-Provider Web Searc
     } finally {
       try { httpSrv.close(); } catch { /* already closed */ }
     }
+  });
+
+  it('normalizes numeric and trimmed string hwnd in desktop_inspect and fails honestly when unattached', async () => {
+    const received: Array<{ action: string; hwnd?: string }> = [];
+    const driver = new DesktopNativeBridge({
+      driverBinPath: process.execPath,
+      runnerOverride: async (inv) => {
+        if (inv.subcommand === 'capture-window') {
+          const outIdx = inv.args.indexOf('--out');
+          if (outIdx >= 0 && inv.args[outIdx + 1]) {
+            writeFileSync(inv.args[outIdx + 1]!, buildTinyBmpBuffer(2, 2));
+          }
+        }
+        return { stdout: JSON.stringify({ ok: true, subcommand: inv.subcommand }), stderr: '', exitCode: 0 };
+      },
+    });
+    const baseHandlers = createDesktopHandlers(driver);
+    const handlers = {
+      desktopInspect: async (req: { action: 'list_windows' | 'inspect_uia' | 'capture_window'; hwnd?: string }) => {
+        received.push(req);
+        return baseHandlers.desktopInspect!(req);
+      },
+    };
+
+    const uiaNum = await dispatchDesktopTool('desktop_inspect', { action: 'inspect_uia', hwnd: 4242 }, handlers, true);
+    expect(uiaNum.toolStatus).toBe('completed');
+    expect(uiaNum.isError).toBe(false);
+    expect(JSON.parse(uiaNum.content)).toMatchObject({ ok: true, action: 'inspect_uia' });
+
+    const capNum = await dispatchDesktopTool('desktop_inspect', { action: 'capture_window', hwnd: 4242 }, handlers, true);
+    expect(capNum.toolStatus).toBe('completed');
+    expect(capNum.isError).toBe(false);
+    expect(capNum.images?.[0]?.name).toBe('window-4242.png');
+
+    const uiaTrimmed = await dispatchDesktopTool('desktop_inspect', { action: 'inspect_uia', hwnd: '  4242  ' }, handlers, true);
+    expect(uiaTrimmed.toolStatus).toBe('completed');
+    expect(uiaTrimmed.isError).toBe(false);
+
+    const listBlank = await dispatchDesktopTool('desktop_inspect', { action: 'list_windows', hwnd: '   ' }, handlers, true);
+    expect(listBlank.toolStatus).toBe('completed');
+    expect(listBlank.isError).toBe(false);
+
+    expect(received).toEqual([
+      { action: 'inspect_uia', hwnd: '4242' },
+      { action: 'capture_window', hwnd: '4242' },
+      { action: 'inspect_uia', hwnd: '4242' },
+      { action: 'list_windows', hwnd: undefined },
+    ]);
+
+    for (const invalidHwnd of [0, -1, Number.NaN]) {
+      const invalid = await dispatchDesktopTool('desktop_inspect', { action: 'inspect_uia', hwnd: invalidHwnd }, baseHandlers, false);
+      expect(invalid.toolStatus).toBe('failed');
+      expect(invalid.isError).toBe(true);
+      expect(JSON.parse(invalid.content)).toMatchObject({ ok: false, action: 'inspect_uia', error: 'Valid positive integer hwnd is required.' });
+    }
+
+    const unattached = await dispatchDesktopTool('desktop_inspect', { action: 'inspect_uia', hwnd: 4242 }, undefined, true);
+    expect(unattached.toolStatus).toBe('failed');
+    expect(unattached.isError).toBe(true);
+    expect(JSON.parse(unattached.content)).toEqual({
+      ok: false,
+      action: 'inspect_uia',
+      driverAvailable: false,
+      error: 'Windows desktop inspection driver is not attached in this runtime.',
+    });
   });
 });

@@ -7,7 +7,7 @@
  * - Safe image component with lazy loading and graceful fallback
  * Author: Tanner
  */
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { normalizeLatexDelimiters } from '@xiaoran7/agenthub-remote-core/chat-ux';
 
 export interface MarkdownBlockSplitResult {
@@ -179,15 +179,6 @@ export function splitMarkdownBlocksWithSettleOffset(
       continue;
     }
 
-    if (fenceHit) {
-      flush();
-      if (hasNewline && blocks.length > settledCount) markSettled(cursor);
-      fenceMarker = fenceHit[1]!;
-      buf.push(line);
-      cursor = nextCursor;
-      continue;
-    }
-
     if (inMathBlock) {
       buf.push(line);
       if (
@@ -198,6 +189,24 @@ export function splitMarkdownBlocksWithSettleOffset(
         flush();
         if (hasNewline) markSettled(nextCursor);
       }
+      cursor = nextCursor;
+      continue;
+    }
+
+    if (inHtmlComment) {
+      if (lineTrimmed.includes('-->')) {
+        inHtmlComment = false;
+        if (hasNewline) markSettled(nextCursor);
+      }
+      cursor = nextCursor;
+      continue;
+    }
+
+    if (fenceHit) {
+      flush();
+      if (hasNewline && blocks.length > settledCount) markSettled(cursor);
+      fenceMarker = fenceHit[1]!;
+      buf.push(line);
       cursor = nextCursor;
       continue;
     }
@@ -223,15 +232,6 @@ export function splitMarkdownBlocksWithSettleOffset(
       if (hasNewline && blocks.length > settledCount) markSettled(cursor);
       inMathBlock = true;
       buf.push(line);
-      cursor = nextCursor;
-      continue;
-    }
-
-    if (inHtmlComment) {
-      if (lineTrimmed.includes('-->')) {
-        inHtmlComment = false;
-        if (hasNewline) markSettled(nextCursor);
-      }
       cursor = nextCursor;
       continue;
     }
@@ -411,7 +411,7 @@ export interface ListGroupNode {
 
 const LIST_ITEM_RE = /^(\s*)(?:([-*+])|(\d+)[.)])\s+(?:\[([ xX])\]\s+)?(.*)$/;
 
-function buildListTree(lines: string[]): NestedListItemNode[] {
+export function buildListTree(lines: string[]): NestedListItemNode[] {
   const flat: NestedListItemNode[] = [];
   for (const raw of lines) {
     const m = LIST_ITEM_RE.exec(raw);
@@ -634,6 +634,10 @@ export function highlightCodeTokens(code: string, cleanLang: string): ReactNode 
 
 export function MarkdownSafeImage({ src, alt }: { src: string; alt: string }) {
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
 
   if (failed) {
     return (

@@ -211,13 +211,34 @@ function digestExtraHeaders(extraHeaders?: Record<string, string>): string {
   return hash.digest('hex').slice(0, 16);
 }
 
-export function invalidateMagpieDiscoveryCache(store?: OsmatHubStore): void {
+function formatSafeDiscoveryEndpoint(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return `${parsed.origin}${parsed.pathname}`;
+    }
+  } catch {
+    // Fall back to sanitized error URL below
+  }
+  return redactUrlSecretsInMessage(sanitizeUrlForError(rawUrl));
+}
+
+export function invalidateMagpieDiscoveryCache(
+  store?: OsmatHubStore,
+  options?: { preserveStale?: boolean },
+): void {
   if (store) {
     const state = magpieDiscoveryCacheStates.get(store);
     if (!state) return;
     state.epoch += 1;
-    state.cache.clear();
     state.inFlight.clear();
+    if (options?.preserveStale) {
+      for (const entry of state.cache.values()) {
+        entry.freshUntil = 0;
+      }
+    } else {
+      state.cache.clear();
+    }
     return;
   }
   globalMagpieDiscoveryEpoch += 1;
@@ -263,20 +284,19 @@ export async function discoverMagpieModelsReadOnly(
     };
   }
   const endpoint = resolveModelListUrl(resolveConfiguredUpstreamUrl(configuredMagpieUrl));
-  const safeEndpoint = redactUrlSecretsInMessage(sanitizeUrlForError(endpoint));
+  const safeEndpoint = formatSafeDiscoveryEndpoint(endpoint);
   const diyProfile = store.getDiyProfile();
   const explicitKey = (configuredApiKey ?? '').replace(/[\r\n]+/g, '').trim();
   const bearerKey = explicitKey || (cacheOptions?.omitDefaultPlaceholderKey ? '' : 'magpie-osmat');
-  const useCache = cacheOptions?.useCache !== false && (fetchImpl === undefined || fetchImpl === fetch);
+  const isDefaultFetch = fetchImpl === undefined || fetchImpl === fetch;
+  const useCache = cacheOptions?.useCache !== false && isDefaultFetch;
   const allowStale = Boolean(cacheOptions?.allowStale);
   const timeoutMs = cacheOptions?.timeoutMs ?? 3_500;
-  const timeoutTier = timeoutMs <= 1_500 ? 'fast' : timeoutMs <= 5_000 ? 'normal' : 'slow';
   const keyDigest = createHash('sha256').update(bearerKey).digest('hex').slice(0, 16);
   const headersDigest = digestExtraHeaders(cacheOptions?.extraHeaders);
   const cacheKey = `${endpoint}|${keyDigest}|${headersDigest}|${JSON.stringify(diyProfile.tierOverrides)}`;
-  const flightKey = `${cacheKey}|${timeoutTier}`;
 
-  const runProbe = async (): Promise<MagpieDiscoveryOutcome> => {
+  const runProbe = async (probeTimeoutMs = timeoutMs): Promise<MagpieDiscoveryOutcome> => {
     try {
       const headers: Record<string, string> = {
         Accept: 'application/json',
@@ -296,13 +316,13 @@ export async function discoverMagpieModelsReadOnly(
       const response = await effectiveFetch(endpoint, {
         headers,
         redirect: 'manual',
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(probeTimeoutMs),
       });
       if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel().catch(() => undefined);
         return {
           connected: false,
-          endpoint,
+          endpoint: safeEndpoint,
           discoveredCount: 0,
           fallbackUsed: false,
           upstreamStatus: response.status,
@@ -324,7 +344,7 @@ export async function discoverMagpieModelsReadOnly(
                 : `模型网关返回错误 (HTTP ${response.status})${detail ? `：${detail}` : ''}。`;
         return {
           connected: false,
-          endpoint,
+          endpoint: safeEndpoint,
           discoveredCount: 0,
           fallbackUsed: false,
           upstreamStatus: response.status,
@@ -340,7 +360,7 @@ export async function discoverMagpieModelsReadOnly(
       } catch {
         return {
           connected: false,
-          endpoint,
+          endpoint: safeEndpoint,
           discoveredCount: 0,
           fallbackUsed: false,
           upstreamStatus: response.status,
@@ -354,7 +374,7 @@ export async function discoverMagpieModelsReadOnly(
       if (!rawList) {
         return {
           connected: false,
-          endpoint,
+          endpoint: safeEndpoint,
           discoveredCount: 0,
           fallbackUsed: false,
           upstreamStatus: response.status,
@@ -370,7 +390,7 @@ export async function discoverMagpieModelsReadOnly(
       if (chatModels.length === 0) {
         return {
           connected: false,
-          endpoint,
+          endpoint: safeEndpoint,
           discoveredCount: 0,
           fallbackUsed: false,
           upstreamStatus: response.status,
@@ -385,10 +405,10 @@ export async function discoverMagpieModelsReadOnly(
       );
       return {
         connected: true,
-        endpoint,
+        endpoint: safeEndpoint,
         discoveredCount: models.length,
         fallbackUsed: false,
-        note: `Read-only discovered ${models.length} chat model(s) from ${endpoint}.`,
+        note: `Read-only discovered ${models.length} chat model(s) from ${safeEndpoint}.`,
         models,
       };
     } catch (err) {
@@ -405,27 +425,41 @@ export async function discoverMagpieModelsReadOnly(
     }
   };
 
-  const launchCachedProbe = (cacheState: MagpieDiscoveryCacheState): Promise<MagpieDiscoveryOutcome> => {
+  const storeCacheResult = (
+    cacheState: MagpieDiscoveryCacheState,
+    result: MagpieDiscoveryOutcome,
+    capturedEpoch: number,
+    capturedGlobalEpoch: number,
+    evictOnFailure = false,
+  ): MagpieDiscoveryOutcome => {
+    if (capturedEpoch === cacheState.epoch && capturedGlobalEpoch === globalMagpieDiscoveryEpoch) {
+      if (result.connected) {
+        const now = Date.now();
+        cacheState.cache.set(cacheKey, {
+          result,
+          freshUntil: now + MAGPIE_DISCOVERY_TTL_MS,
+          staleUntil: now + MAGPIE_DISCOVERY_STALE_MS,
+        });
+        if (cacheState.cache.size > 16) {
+          const oldest = cacheState.cache.keys().next().value;
+          if (oldest !== undefined) cacheState.cache.delete(oldest);
+        }
+      } else if (evictOnFailure) {
+        cacheState.cache.delete(cacheKey);
+      }
+    }
+    return result;
+  };
+
+  const launchCachedProbe = (cacheState: MagpieDiscoveryCacheState, probeTimeoutMs = timeoutMs): Promise<MagpieDiscoveryOutcome> => {
+    const tier = probeTimeoutMs <= 1_500 ? 'fast' : probeTimeoutMs <= 5_000 ? 'normal' : 'slow';
+    const flightKey = `${cacheKey}|${tier}`;
     const existing = cacheState.inFlight.get(flightKey);
     if (existing) return existing;
     const capturedEpoch = cacheState.epoch;
     const capturedGlobalEpoch = globalMagpieDiscoveryEpoch;
-    const promise = runProbe()
-      .then((result) => {
-        if (result.connected && capturedEpoch === cacheState.epoch && capturedGlobalEpoch === globalMagpieDiscoveryEpoch) {
-          const now = Date.now();
-          cacheState.cache.set(cacheKey, {
-            result,
-            freshUntil: now + MAGPIE_DISCOVERY_TTL_MS,
-            staleUntil: now + MAGPIE_DISCOVERY_STALE_MS,
-          });
-          if (cacheState.cache.size > 16) {
-            const oldest = cacheState.cache.keys().next().value;
-            if (oldest !== undefined) cacheState.cache.delete(oldest);
-          }
-        }
-        return result;
-      })
+    const promise = runProbe(probeTimeoutMs)
+      .then((result) => storeCacheResult(cacheState, result, capturedEpoch, capturedGlobalEpoch))
       .finally(() => {
         if (cacheState.inFlight.get(flightKey) === promise) {
           cacheState.inFlight.delete(flightKey);
@@ -441,10 +475,16 @@ export async function discoverMagpieModelsReadOnly(
     const cached = cacheState.cache.get(cacheKey);
     if (cached && cached.freshUntil > now) return cached.result;
     if (allowStale && cached && cached.staleUntil > now) {
-      void launchCachedProbe(cacheState);
+      void launchCachedProbe(cacheState, Math.max(timeoutMs, 3_500));
       return cached.result;
     }
     return launchCachedProbe(cacheState);
+  }
+  if (isDefaultFetch && cacheOptions?.useCache === false) {
+    const cacheState = getMagpieDiscoveryCacheState(store);
+    const capturedEpoch = cacheState.epoch;
+    const capturedGlobalEpoch = globalMagpieDiscoveryEpoch;
+    return storeCacheResult(cacheState, await runProbe(), capturedEpoch, capturedGlobalEpoch, true);
   }
   return runProbe();
 }
@@ -513,6 +553,7 @@ export async function resolveModelDescriptor(params: {
   upstreamBaseUrl: string;
   upstreamApiKey: string;
   probeLiveMagpie: boolean;
+  extraHeaders?: Record<string, string>;
   fetchImpl?: typeof fetch;
 }): Promise<ModelDescriptor> {
   const diy = params.store.getDiyProfile();
@@ -524,6 +565,7 @@ export async function resolveModelDescriptor(params: {
       params.upstreamBaseUrl,
       params.upstreamApiKey,
       params.fetchImpl,
+      params.extraHeaders ? { extraHeaders: params.extraHeaders } : undefined,
     );
     const liveHit = discovered.models.find((m) => m.id === params.requestedModelId);
     if (liveHit) {

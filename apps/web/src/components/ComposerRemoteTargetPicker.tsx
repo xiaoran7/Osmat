@@ -9,7 +9,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
-import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
+import { buildRunnerDeviceLabelMap, formatLocalDeviceLabel, uniqueRunnerDevices } from '../lib/agenthubRunnerLabels';
 import {
   buildCleanRunnerWorkspaces,
   resolveEffectiveRemoteAgent,
@@ -19,6 +19,7 @@ import {
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import { isMobilePlatformContext } from '../utils/tauriHostBridge';
+import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
 import { useComposerPopoverFocus, useComposerPopoverStyle } from './ComposerModelPopover';
 import {
@@ -70,15 +71,15 @@ export function ComposerRemoteTargetPicker({
   const isMobileHost = isMobilePlatformContext(store.hostCapabilities?.platform, store.connectionMode, isMobile);
   const allRunners = useMemo<RemoteRunnerInfo[]>(() => {
     const raw = agentHub?.runners ?? [];
-    return [...raw].sort((a, b) => {
+    return uniqueRunnerDevices(raw, agentHub?.verifiedLocalRunnerId).sort((a, b) => {
       if (a.online !== b.online) return a.online ? -1 : 1;
       return (a.deviceName || a.id).localeCompare(b.deviceName || b.id);
     });
-  }, [agentHub?.runners]);
+  }, [agentHub?.runners, agentHub?.verifiedLocalRunnerId]);
 
   const runnerLabelById = useMemo(
-    () => buildDeviceDisplayLabelMap(allRunners.map((r) => ({ id: r.id, name: r.deviceName }))),
-    [allRunners],
+    () => buildRunnerDeviceLabelMap(allRunners, isEn, agentHub?.verifiedLocalRunnerId),
+    [allRunners, isEn, agentHub?.verifiedLocalRunnerId],
   );
 
   const [pickedRunnerId, setPickedRunnerId] = useState<string>(
@@ -90,6 +91,7 @@ export function ComposerRemoteTargetPicker({
     if (allRunners.length === 0) return null;
     return allRunners.find((r) => r.id === pickedRunnerId) ?? allRunners[0] ?? null;
   }, [allRunners, pickedRunnerId]);
+  const imeGuard = useImeCompositionGuard({ scopeKey: activeRunner?.id ?? null });
 
   const shouldExcludeOsmat = useCallback(
     (runner: RemoteRunnerInfo | null | undefined) => !isMobileHost && Boolean(runner?.localDirect),
@@ -314,7 +316,13 @@ export function ComposerRemoteTargetPicker({
           <input
             type="search"
             value={wsSearch}
+            {...imeGuard.inputProps}
             onChange={(e) => setWsSearch(e.target.value)}
+            onKeyDown={(e) => {
+              if (imeGuard.isComposingKeyEvent(e)) {
+                e.stopPropagation?.();
+              }
+            }}
             placeholder={isEn ? 'Filter folders…' : '筛选工作目录…'}
             aria-label={isEn ? 'Filter workstation folders' : '筛选工作站目录'}
           />
@@ -415,6 +423,7 @@ function unavailableReason(choice: RemoteAgentChoice, isEn: boolean) {
 export function ComposerRemoteAgentPopover({
   runners,
   localAgents,
+  verifiedLocalRunnerId,
   hideLocalAgents = false,
   currentRunnerId,
   currentAgentId,
@@ -429,6 +438,7 @@ export function ComposerRemoteAgentPopover({
 }: {
   runners: readonly RemoteRunnerInfo[];
   localAgents: OsmatProductStore['agents'];
+  verifiedLocalRunnerId?: string | null;
   hideLocalAgents?: boolean;
   currentRunnerId?: string;
   currentAgentId: string;
@@ -452,11 +462,11 @@ export function ComposerRemoteAgentPopover({
     triggerRef: anchorRef,
     onEscape: onClose,
   });
-  const devices = [...runners].sort((left, right) =>
-    Number(Boolean(right.localDirect)) - Number(Boolean(left.localDirect)) || Number(right.online) - Number(left.online));
+  const devices = uniqueRunnerDevices(runners, verifiedLocalRunnerId).sort((left, right) =>
+    Number(right.id === verifiedLocalRunnerId) - Number(left.id === verifiedLocalRunnerId) || Number(right.online) - Number(left.online));
   const runnerLabelById = useMemo(
-    () => buildDeviceDisplayLabelMap(devices.map((r) => ({ id: r.id, name: r.deviceName }))),
-    [devices],
+    () => buildRunnerDeviceLabelMap(devices, isEn, verifiedLocalRunnerId),
+    [devices, isEn, verifiedLocalRunnerId],
   );
   const runnerGroups = devices.flatMap((runner) => {
     const choices = resolveRunnerRemoteAgents(runner, { excludeOsmat: desktop && runner.localDirect, includeUnavailable: true });
@@ -467,6 +477,8 @@ export function ComposerRemoteAgentPopover({
   const emptyRunners = runnerGroups.filter((group) => group.choices.length === 0);
   const hasLocalOptions = !hideLocalAgents && localAgents.length > 0;
   const hasAnyOptions = hasLocalOptions || populatedRunners.length > 0;
+  const localRunner = devices.find(runner => runner.id === verifiedLocalRunnerId);
+  const localLabel = localRunner ? runnerLabelById.get(localRunner.id) : formatLocalDeviceLabel(undefined, isEn);
 
   const option = (id: string, label: string, reason: string | undefined, select: () => void, runnerId?: string) => {
     const selected = runnerId === currentRunnerId && currentAgentId === id;
@@ -496,7 +508,7 @@ export function ComposerRemoteAgentPopover({
         <div className="composer-tier-list" role="listbox" aria-label={isEn ? 'Choose agent' : '选择 Agent'}>
           {hasLocalOptions ? (
             <div role="group" aria-labelledby={`${listboxId}-grp-local`}>
-              <div id={`${listboxId}-grp-local`} className="composer-tier-section-label" role="presentation">{isEn ? 'This device' : '本机'}</div>
+              <div id={`${listboxId}-grp-local`} className="composer-tier-section-label" role="presentation">{localLabel}</div>
               {localAgents.map(agent => option(agent.id, agent.label,
                 agent.available ? undefined : (isEn ? 'Unavailable' : '暂不可用'), () => onSelectLocal(agent.id)))}
             </div>
@@ -504,14 +516,15 @@ export function ComposerRemoteAgentPopover({
           {populatedRunners.map(({ runner, choices, offline }) => {
             const labelId = `${listboxId}-grp-${runner.id}`;
             const runnerLabel = runnerLabelById.get(runner.id) ?? (runner.deviceName || runner.id);
+            const sharesNativeHeading = hasLocalOptions && runner.id === localRunner?.id;
             return (
               <div
                 key={runner.id}
                 role="group"
-                aria-labelledby={!runner.localDirect ? labelId : undefined}
-                aria-label={runner.localDirect ? runnerLabel : undefined}
+                aria-labelledby={!sharesNativeHeading ? labelId : undefined}
+                aria-label={sharesNativeHeading ? runnerLabel : undefined}
               >
-                {!runner.localDirect ? <div id={labelId} className="composer-tier-section-label" role="presentation">{runnerLabel}</div> : null}
+                {!sharesNativeHeading ? <div id={labelId} className="composer-tier-section-label" role="presentation">{runnerLabel}</div> : null}
                 {choices.map(choice => option(choice.id, choice.label, offline ?? unavailableReason(choice, isEn),
                   () => onSelectRemote(runner, choice), runner.id))}
               </div>
@@ -521,11 +534,9 @@ export function ComposerRemoteAgentPopover({
       ) : null}
       {emptyRunners.map(({ runner, offline }) => (
         <div key={`empty-${runner.id}`} className="composer-tier-list">
-          {!runner.localDirect ? (
-            <div className="composer-tier-section-label">
-              {runnerLabelById.get(runner.id) ?? (runner.deviceName || runner.id)}
-            </div>
-          ) : null}
+          <div className="composer-tier-section-label">
+            {runnerLabelById.get(runner.id) ?? (runner.deviceName || runner.id)}
+          </div>
           <div className="composer-ctx-empty">{offline ?? (isEn ? 'No agents reported' : '尚未获取到 Agent 列表')}</div>
         </div>
       ))}

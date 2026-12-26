@@ -4,10 +4,9 @@
  */
 import type { RemoteRunnerInfo, RemoteSessionInfo } from './agenthubRemoteClient';
 import { idleCodexBinding, isIdleState } from './codexTakeover';
-import { transitionControlFsm, type AgentHubControlPhase } from '../state/agentHubFsm';
+import { transitionControlFsm, type AgentHubControlPhase, type OptimisticRemotePrompt } from '../state/agentHubFsm';
 import {
   isActiveSessionState,
-  reconcileSessionSnapshot,
   resolveEffectiveBindingStateAtMs,
 } from '../state/sessionStateFence';
 
@@ -115,6 +114,7 @@ export function applyConfirmedControlToSessions(
       executionState: confirmed.executionState,
       currentTurnId: confirmed.currentTurnId,
       bindingStateAtMs: Math.max(confirmedAt, existingBindingAtMs),
+      bindingCursor: undefined,
       ...(confirmed.controlConnected ? { desktopActive: false } : {}),
     };
   });
@@ -127,9 +127,53 @@ export function applyConfirmedControlToSessions(
     {
       ...confirmed,
       bindingStateAtMs: confirmedAt,
+      bindingCursor: undefined,
       ...(confirmed.controlConnected ? { desktopActive: false } : {}),
     },
   ];
+}
+
+export interface ConfirmedControlApplication {
+  sessions: RemoteSessionInfo[];
+  accepted: boolean;
+}
+
+export function applyConfirmedControlWithOutcome(
+  sessions: readonly RemoteSessionInfo[],
+  runnerId: string,
+  confirmed: ConfirmedControlBinding | RemoteSessionInfo,
+  confirmedAt: number,
+): ConfirmedControlApplication {
+  const next = applyConfirmedControlToSessions(sessions, runnerId, confirmed, confirmedAt);
+  return { sessions: next, accepted: next !== sessions };
+}
+
+export function commitConfirmedControl(
+  sessionsRef: { current: RemoteSessionInfo[] },
+  setSessions: (updater: (prev: RemoteSessionInfo[]) => RemoteSessionInfo[]) => void,
+  runnerId: string,
+  { confirmedAt, ...binding }: (ConfirmedControlBinding | RemoteSessionInfo) & { confirmedAt: number },
+): boolean {
+  const applied = applyConfirmedControlWithOutcome(sessionsRef.current, runnerId, binding, confirmedAt);
+  sessionsRef.current = applied.sessions;
+  if (applied.accepted) setSessions((prev) => applyConfirmedControlToSessions(prev, runnerId, binding, confirmedAt));
+  return applied.accepted;
+}
+
+export function migrateNativeWriterBusyPrompts(
+  prompts: readonly OptimisticRemotePrompt[],
+  runnerId: string,
+  fromHubSessionId: string,
+  toHubSessionId: string,
+): OptimisticRemotePrompt[] {
+  return prompts.map((item) =>
+    item.runnerId === runnerId &&
+    item.hubSessionId === fromHubSessionId &&
+    item.status === 'failed' &&
+    item.errorCode === 'native_writer_busy'
+      ? { ...item, hubSessionId: toHubSessionId }
+      : item,
+  );
 }
 
 export function resolveControlPhaseAfterCancel(
@@ -150,6 +194,8 @@ export function workstationRestartNotice(isEn: boolean): string {
   return isEn ? WORKSTATION_RESTART_NOTICE_EN : WORKSTATION_RESTART_NOTICE_ZH;
 }
 
+export type SessionControlMode = 'acquire' | 'release';
+
 export interface SessionControlEffectSnapshot {
   runnerId: string;
   hubSessionId: string;
@@ -157,6 +203,7 @@ export interface SessionControlEffectSnapshot {
   visible: boolean | undefined;
   generation: string | undefined;
   controlConnected: boolean;
+  executionState?: string | null;
   currentTurnId: string | null | undefined;
   desktopActive: boolean | undefined;
 }
@@ -166,12 +213,14 @@ export interface SessionControlTransition {
   clearProgress: boolean;
   notice: 'keep' | 'clear' | 'restart';
   clearReleased: boolean;
+  converged?: boolean;
 }
 
 export function resolveSessionControlTransition(
   prev: SessionControlEffectSnapshot | null,
   next: SessionControlEffectSnapshot,
   hasActiveRequest: boolean,
+  activeMode: SessionControlMode | null = null,
 ): SessionControlTransition {
   if (!prev) {
     return { abortActive: false, clearProgress: false, notice: 'keep', clearReleased: false };
@@ -187,6 +236,15 @@ export function resolveSessionControlTransition(
   const clearReleased = Boolean(next.controlConnected || next.currentTurnId || next.desktopActive);
   if (prev.generation !== next.generation && hasActiveRequest && next.visible !== false) {
     return { abortActive: true, clearProgress: true, notice: 'restart', clearReleased };
+  }
+  const nextExecutionState = next.executionState?.trim().toLowerCase() ?? '';
+  const converged =
+    hasActiveRequest &&
+    nextExecutionState !== 'releasing_control' &&
+    ((activeMode === 'acquire' && next.controlConnected) ||
+      (activeMode === 'release' && !next.controlConnected));
+  if (converged) {
+    return { abortActive: true, clearProgress: true, notice: 'clear', clearReleased, converged: true };
   }
   const controlStateChanged =
     prev.controlConnected !== next.controlConnected ||
@@ -221,12 +279,6 @@ export function syncControlPhaseForSession(
     releasingControl,
   });
 }
-
-/**
- * Preserves binding timestamp fencing while keeping `incoming.desktopActive` intact
- * for snapshots taken at or after the last observed binding state update.
- */
-export const stabilizeSessionBinding = reconcileSessionSnapshot;
 
 /**
  * Pure selector deriving Codex desktop occupancy, control strip status note,

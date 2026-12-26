@@ -10,13 +10,13 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { deriveBranchPreview, hasTodoWriteEntries, resolveBranchTodos, resolveEffectiveSessionLeafId, truncateSessionTreeEntries } from '@osmat/protocol';
+import { deriveBranchPreview, hasTodoWriteEntries, projectActiveBranchEntries, resolveBranchTodos, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryState, FileCheckpointRecord,
   MemoryMutationResult, MemoryTargetFile, PersistentChatSession, RunStreamSseEvent,
   SessionTreeEntry, SkillCategory, SkillDocument, TodoChecklistItem, ToolApprovalDecision, WireUserMessage,
 } from '@osmat/protocol';
-import { DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry, sessionBranch } from '@osmat/harness';
+import { DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry } from '@osmat/harness';
 import {
   ensureOsmatHomeLayout,
   loadDiskSkillsFromOsmatHome,
@@ -288,6 +288,7 @@ export class ProductStore {
   }
 
   persistMemoryFiles(target?: MemoryTargetFile): void {
+    this.bumpRevision();
     if (!this.dataDir) return;
     const mirrorLegacyRoot = basename(this.dataDir).toLowerCase() !== '.osmat';
     if (!target || target === 'MEMORY.md') {
@@ -300,7 +301,6 @@ export class ProductStore {
       if (this.osmatHome) writeAtomicUtf8Sync(this.osmatHome.userMemoryFile, serialized, true);
       if (mirrorLegacyRoot) writeAtomicUtf8Sync(join(this.dataDir, 'USER.md'), serialized, true);
     }
-    this.bumpRevision();
   }
 
   persistSkills(): void {
@@ -355,7 +355,7 @@ export class ProductStore {
     const full = this.getOrLoadSessionRef(cleanId);
     if (!full) return undefined;
     const sourceEntries = opts?.activeBranchOnly
-      ? sessionBranch(full.entries, resolveEffectiveSessionLeafId(full.entries, full.activeLeafId))
+      ? projectActiveBranchEntries(full.entries, full.activeLeafId)
       : full.entries;
     const totalEntries = sourceEntries.length;
     const offset = Math.max(0, opts?.offset ?? 0);
@@ -537,14 +537,14 @@ export class ProductStore {
     opts: { keepCount?: number; beforeEntryId?: string; afterEntryId?: string },
   ): PersistentChatSession | undefined {
     const cleanId = sessionId.trim();
-    this.bumpSessionEpoch(cleanId);
-    this.runRegistry.abortSessionRun(cleanId);
     const existing = this.getOrLoadSessionRef(cleanId);
     const meta = this.sessionMeta.get(cleanId);
     if (!existing || !meta) return undefined;
     const hadTodoWrites = hasTodoWriteEntries(existing.entries);
     const pruned = truncateSessionTreeEntries(existing.entries, opts);
     if (!pruned) return undefined;
+    this.bumpSessionEpoch(cleanId);
+    this.runRegistry.abortSessionRun(cleanId);
     existing.entries = pruned.entries;
     if (pruned.activeLeafId !== undefined) {
       existing.activeLeafId = pruned.activeLeafId;

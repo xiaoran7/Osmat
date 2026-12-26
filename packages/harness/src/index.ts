@@ -163,14 +163,36 @@ export {
 
 export {
   CATASTROPHIC_SHELL_RE,
+  HIGH_RISK_SHELL_RE,
   evaluateToolApprovalRequirement,
+  resolveCanonicalToolName,
+  resolvePermissionPolicy,
+} from './agent-loop-approval.js';
+
+export {
   findFirstKeptEntryId,
   isContextOverflowError,
   isManualCompactUserEntry,
   isGuardNudgeEntry,
   rehydratePriorReadState,
   resolveEffectiveLeafId,
-  resolvePermissionPolicy,
   seedPriorMessages,
   validateToolCallArguments,
 } from './agent-loop-helpers.js';
+
+export {
+  BUILTIN_SLASH_COMMAND_IDS,
+  MAX_SLASH_COMMAND_SLUG_LEN,
+  SLASH_COMMAND_SLUG_RE,
+  expandSlashCommandPrompt,
+  expandSlashCommandTemplate,
+  isValidSlashCommandSlug,
+  parseSlashCommandMarkdown,
+  serializeSlashCommandMarkdown,
+  validateSlashCommandSlug,
+} from './slash-commands.js';
+export type {
+  ParsedSlashCommandMarkdown,
+  SlashCommandExpansionResult,
+  SlashCommandSlugValidation,
+} from './slash-commands.js';

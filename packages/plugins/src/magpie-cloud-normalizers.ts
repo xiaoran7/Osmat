@@ -51,7 +51,9 @@ export function normalizeQuotaWindow(raw: unknown): MagpieQuotaWindow {
       ? Math.max(0, Math.min(100, (ratioNumerator / limit) * 100))
       : limit === undefined && amount === undefined && rawUsed !== undefined && rawUsed >= 0 && rawUsed <= 100
         ? rawUsed
-        : undefined);
+        : explicitRemPct !== undefined
+          ? Math.max(0, Math.min(100, 100 - explicitRemPct))
+          : undefined);
   const remainingPct = explicitRemPct ?? (usedPct !== undefined ? Math.max(0, Math.min(100, 100 - usedPct)) : undefined);
   return {
     label: nonEmptyStr(o.label) || nonEmptyStr(o.name) || nonEmptyStr(o.window) || undefined,
@@ -76,7 +78,11 @@ export function normalizeQuotaCard(raw: unknown, idx: number): MagpieQuotaCard {
   const primaryWin = windows.find((w) => !w.aside) ?? windows[0];
   const explicitCardUsedPct = asOptNum(o.used_pct ?? o.usedPct);
   const explicitCardRemPct = asOptNum(o.remaining_pct ?? o.remainingPct);
-  const usedPct = explicitCardUsedPct ?? primaryWin?.usedPct;
+  const usedPct =
+    explicitCardUsedPct ??
+    (explicitCardRemPct !== undefined
+      ? Math.max(0, Math.min(100, 100 - explicitCardRemPct))
+      : primaryWin?.usedPct);
   const remainingPct =
     explicitCardRemPct ??
     (explicitCardUsedPct !== undefined
@@ -137,6 +143,10 @@ export function resolveUsageTotalTokens(
 ): number {
   const explicit = asOptNum(raw.total_tokens ?? raw.totalTokens ?? raw.tokens);
   if (explicit !== undefined) return explicit;
+  if (raw.separate_cache !== true && raw.separateCache !== true &&
+      (raw.separate_cache === false || raw.separateCache === false)) {
+    return Math.max(input, cacheRead, cacheWrite) + output;
+  }
   if (raw.separate_cache === true || raw.separateCache === true || cacheWrite > 0 || cacheRead > input) {
     return input + output + cacheRead + cacheWrite;
   }
@@ -304,8 +314,8 @@ export function extractMcpRpcError(rawError: unknown, fallback: string): string 
 }
 
 /**
- * Aggregates real per-window usage totals (`24h` | `7d` | `30d`) from Magpie's `series` array
- * when the upstream endpoint always returns a full 30-day series regardless of `?window=`.
+ * Aggregates real per-window usage totals (`24h` | `7d` | `30d` | `all`) from Magpie's `series` array
+ * when the upstream endpoint returns series buckets for usage telemetry.
  */
 export function summarizeUsageWindowFromSeries(
   rawUsage: Record<string, unknown>,
@@ -326,12 +336,11 @@ export function summarizeUsageWindowFromSeries(
   const series = Array.isArray(rawUsage.series) ? rawUsage.series : null;
   if (!series || series.length === 0) return null;
   const win = window.trim().toLowerCase();
-  if (win === '30d' || win === 'all') return null;
+  const isAll = win === 'all';
+  const daysBack = win === '24h' || win === '1d' ? 1 : win === '7d' ? 7 : win === '30d' ? 30 : 0;
+  if (!isAll && daysBack === 0) return null;
 
-  const daysBack = win === '24h' || win === '1d' ? 1 : win === '7d' ? 7 : 0;
-  if (daysBack === 0) return null;
-
-  const cutoffMs = Date.now() - daysBack * 24 * 60 * 60 * 1000;
+  const cutoffMs = isAll ? Number.NEGATIVE_INFINITY : Date.now() - daysBack * 24 * 60 * 60 * 1000;
   // Series buckets are daily midnight timestamps in local timezone; include buckets whose end-of-day is >= cutoffMs
   let parseableCount = 0;
   const selected = series.filter((entry) => {
@@ -339,7 +348,7 @@ export function summarizeUsageWindowFromSeries(
     const ts = Date.parse(asStr(eo.time));
     if (!Number.isFinite(ts)) return false;
     parseableCount += 1;
-    return ts + 24 * 60 * 60 * 1000 >= cutoffMs;
+    return isAll || ts + 24 * 60 * 60 * 1000 >= cutoffMs;
   });
   if (parseableCount === 0) return null;
   if (selected.length === 0) {
@@ -448,30 +457,59 @@ export function summarizeUsageWindowFromSeries(
 
 export function normalizeUsageSummary(raw: unknown, window: string): MagpieUsageSummaryResponse {
   const o = asObj(raw);
-  const windowed = summarizeUsageWindowFromSeries(o, window);
-  if (windowed) {
-    return {
-      ok: true,
-      window,
-      ...windowed,
-    };
+  const win = window.trim().toLowerCase();
+  const preferTopLevelTotals = win === '30d' || win === 'all';
+  if (!preferTopLevelTotals) {
+    const windowed = summarizeUsageWindowFromSeries(o, window);
+    if (windowed) {
+      return {
+        ok: true,
+        window,
+        ...windowed,
+      };
+    }
   }
   const totals = asObj(o.totals ?? o.summary ?? o);
   const input = asOptNum(totals.input_tokens ?? totals.inputTokens ?? totals.input) ?? null;
   const output = asOptNum(totals.output_tokens ?? totals.outputTokens ?? totals.output) ?? null;
   const cacheRead = asOptNum(totals.cache_read_tokens ?? totals.cacheReadTokens ?? totals.cache_read) ?? null;
   const cacheWrite = asOptNum(totals.cache_write_tokens ?? totals.cacheWriteTokens ?? totals.cache_write) ?? null;
+  const requests = asOptNum(totals.requests ?? totals.calls ?? totals.count) ?? null;
+  const totalTokens = resolveOptionalUsageTotalTokens(totals, input, output, cacheRead, cacheWrite);
+  const costUsd = asOptNum(totals.cost_usd ?? totals.costUsd ?? totals.cost) ?? null;
+  const errors = asOptNum(totals.errors) ?? null;
+  const hasExplicitTotals =
+    Object.keys(asObj(o.totals)).length > 0 ||
+    Object.keys(asObj(o.summary)).length > 0 ||
+    requests !== null ||
+    input !== null ||
+    output !== null ||
+    cacheRead !== null ||
+    cacheWrite !== null ||
+    totalTokens !== null ||
+    costUsd !== null ||
+    errors !== null;
+  if (preferTopLevelTotals && !hasExplicitTotals) {
+    const windowed = summarizeUsageWindowFromSeries(o, window);
+    if (windowed) {
+      return {
+        ok: true,
+        window,
+        ...windowed,
+      };
+    }
+  }
   return {
     ok: true,
     window,
-    requests: asOptNum(totals.requests ?? totals.calls ?? totals.count) ?? null,
+    requests,
     inputTokens: input,
     outputTokens: output,
     cacheReadTokens: cacheRead,
     cacheWriteTokens: cacheWrite,
-    totalTokens: resolveOptionalUsageTotalTokens(totals, input, output, cacheRead, cacheWrite),
-    costUsd: asOptNum(totals.cost_usd ?? totals.costUsd ?? totals.cost) ?? null,
-    errors: asOptNum(totals.errors) ?? null,
+    totalTokens,
+    costUsd,
+    errors,
     byModel: normalizeBucketList(o.by_model ?? o.byModel ?? o.models).slice(0, 24),
     byProvider: normalizeBucketList(o.by_provider ?? o.byProvider ?? o.providers).slice(0, 24),
     byAccount: normalizeBucketList(o.by_account ?? o.byAccount ?? o.accounts).slice(0, 24),

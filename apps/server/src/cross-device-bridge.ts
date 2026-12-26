@@ -22,6 +22,8 @@ import {
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { readJsonFileSafe, writeAtomicUtf8Sync } from './product-store-io.js';
 
+const LOCAL_FALLBACK_CLOUD_TIMEOUT_MS = 2_500;
+
 export interface CrossDeviceConfig {
   enablePcControlTools: boolean;
   enablePhoneControlTools: boolean;
@@ -64,7 +66,7 @@ export interface CrossDevicePeerSummary {
 }
 
 export interface LocalPhoneExecutorAdapter {
-  isAvailable(): Promise<boolean>;
+  isAvailable(options?: { signal?: AbortSignal }): Promise<boolean>;
   invoke(
     action: string,
     params: Record<string, unknown>,
@@ -175,15 +177,35 @@ export class CrossDeviceBridge {
   ): Promise<{ ok: boolean; pcs: CrossDevicePeerSummary[]; phones: CrossDevicePeerSummary[]; warning?: string }> {
     const pcs: CrossDevicePeerSummary[] = [];
     const phones: CrossDevicePeerSummary[] = [];
+    if (options?.signal?.aborted) {
+      return { ok: false, pcs, phones, warning: 'CLIENT_ABORTED' };
+    }
     const status = this.agentHubClient.getStatusSummary();
-    const proxyOpts = options?.signal ? { signal: options.signal } : {};
+    const signalOpts = options?.signal ? { signal: options.signal } : {};
     let warning: string | undefined;
     let sessions: { status: number; body: Record<string, unknown> } = { status: 503, body: {} };
+    let localAdbAvailable: boolean | undefined;
 
     if (status.configured && status.hasAuth) {
+      const [localRunnerId, adbAvailable] = await Promise.all([
+        this.localRunnerDirect && typeof this.localRunnerDirect.resolveLocalRunnerId === 'function'
+          ? this.localRunnerDirect.resolveLocalRunnerId().catch(() => null)
+          : Promise.resolve(null),
+        this.localPhoneAdapter
+          ? this.localPhoneAdapter.isAvailable(signalOpts).catch(() => false)
+          : Promise.resolve(false),
+      ]);
+      localAdbAvailable = adbAvailable;
+      if (options?.signal?.aborted) {
+        return { ok: false, pcs, phones, warning: 'CLIENT_ABORTED' };
+      }
+      const hasLocalFallback = Boolean(localRunnerId) || adbAvailable;
+      const cloudProxyOpts = hasLocalFallback
+        ? { timeoutMs: LOCAL_FALLBACK_CLOUD_TIMEOUT_MS, maxRetries: 0, ...signalOpts }
+        : signalOpts;
       const [sessionsRes, mobileRes] = await Promise.all([
-        this.agentHubClient.proxyJson('GET', '/v3/remote/sessions', undefined, proxyOpts),
-        this.agentHubClient.proxyJson('GET', '/v3/remote/mobile-nodes', undefined, proxyOpts),
+        this.agentHubClient.proxyJson('GET', '/v3/remote/sessions', undefined, cloudProxyOpts),
+        this.agentHubClient.proxyJson('GET', '/v3/remote/mobile-nodes', undefined, cloudProxyOpts),
       ]);
       sessions = sessionsRes;
       if (!sessionsRes.ok) {
@@ -206,6 +228,9 @@ export class CrossDeviceBridge {
       }
     }
 
+    if (options?.signal?.aborted) {
+      return { ok: false, pcs, phones, warning: 'CLIENT_ABORTED' };
+    }
     if (this.localRunnerDirect) {
       sessions = await this.localRunnerDirect.enrichRemoteSessionsResponse(sessions.status, sessions.body, 'catalog');
     }
@@ -230,7 +255,13 @@ export class CrossDeviceBridge {
     if (options?.signal?.aborted) {
       return { ok: false, pcs, phones, warning: 'CLIENT_ABORTED' };
     }
-    if (this.localPhoneAdapter && (await this.localPhoneAdapter.isAvailable().catch(() => false))) {
+    const hasLocalPhone = localAdbAvailable !== undefined
+      ? localAdbAvailable
+      : Boolean(this.localPhoneAdapter && (await this.localPhoneAdapter.isAvailable(signalOpts).catch(() => false)));
+    if (hasLocalPhone) {
+      if (options?.signal?.aborted) {
+        return { ok: false, pcs, phones, warning: 'CLIENT_ABORTED' };
+      }
       if (!phones.some((p) => p.transport === 'local-adb')) {
         phones.push({
           id: 'local-adb',
@@ -425,7 +456,13 @@ export class CrossDeviceBridge {
         };
       }
       if (toolName === 'pc_list_devices') {
+        if (signal?.aborted) {
+          return { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' };
+        }
         const peers = await this.listPeers({ signal });
+        if (!peers.ok || signal?.aborted) {
+          return { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' };
+        }
         return { ok: true, data: { pcs: peers.pcs, count: peers.pcs.length, warning: peers.warning } };
       }
       return executePcControlAction({
@@ -446,7 +483,13 @@ export class CrossDeviceBridge {
         };
       }
       if (toolName === 'remote_phone_list') {
+        if (signal?.aborted) {
+          return { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' };
+        }
         const peers = await this.listPeers({ signal });
+        if (!peers.ok || signal?.aborted) {
+          return { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' };
+        }
         return { ok: true, data: { phones: peers.phones, count: peers.phones.length, warning: peers.warning } };
       }
       if (signal?.aborted) {
@@ -457,7 +500,7 @@ export class CrossDeviceBridge {
       const params = (asObject(input.params) ?? input) as Record<string, unknown>;
 
       const peers = await this.listPeers({ signal });
-      if (signal?.aborted) {
+      if (!peers.ok || signal?.aborted) {
         return { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' };
       }
       const chosen = nodeId

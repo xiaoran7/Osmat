@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import {
   PLATFORM_AUTH_EXPIRED_EVENT,
+  PlatformAccountError,
   PlatformGatewayContext,
   confirmPlatformPasswordReset,
   fetchPlatformAccount,
@@ -23,10 +24,8 @@ import {
   type PlatformAccountView,
 } from '../lib/platformGateway';
 import { clearPlatformTenantCaches } from '../lib/platformCacheReset';
-import {
-  parseServiceWorkerDeepLinkMessage,
-  syncRemoteDeepLinkTargetToWindow,
-} from '../lib/remoteDeepLink';
+import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT } from '../utils/experienceContinuity';
+import { attachPreAppWebPushDeepLinkSync } from '../lib/remoteDeepLink';
 import {
   applyFetchedPlatformAccount,
   performPlatformSignOut,
@@ -329,6 +328,9 @@ export function AccountGateView({
         : await loginPlatformAccount({ email: cleanEmail, password });
       onAuthenticated(acc);
     } catch (err) {
+      if (needsSetup && err instanceof PlatformAccountError && err.code === 'admin_already_exists') {
+        setNeedsSetup(false);
+      }
       setError(platformAccountErrorMessage(err, isEn));
       setErrorField('form');
     } finally {
@@ -579,26 +581,12 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
   const isVerifyEmailRoute = enabled && (pathname === '/verify-email' || pathname.startsWith('/verify-email/'));
   const isResetPasswordRoute = enabled && (pathname === '/reset-password' || pathname.startsWith('/reset-password/'));
   const isGatewayErrorView = enabled && !isVerifyEmailRoute && !isResetPasswordRoute && bootError !== null && !account;
-  const shouldSyncPreAuthDeepLink = enabled && !isVerifyEmailRoute && !isResetPasswordRoute && !account;
+  const shouldSyncPreAppDeepLink = enabled && !isVerifyEmailRoute && !isResetPasswordRoute;
 
   useEffect(() => {
-    if (
-      !shouldSyncPreAuthDeepLink ||
-      typeof window === 'undefined' ||
-      typeof navigator === 'undefined' ||
-      !('serviceWorker' in navigator) ||
-      !navigator.serviceWorker
-    ) {
-      return;
-    }
-    const onMessage = (event: MessageEvent) => {
-      const target = parseServiceWorkerDeepLinkMessage(event.data, window.location.origin);
-      if (!target) return;
-      syncRemoteDeepLinkTargetToWindow(target);
-    };
-    navigator.serviceWorker.addEventListener('message', onMessage);
-    return () => navigator.serviceWorker.removeEventListener('message', onMessage);
-  }, [shouldSyncPreAuthDeepLink]);
+    if (!shouldSyncPreAppDeepLink) return;
+    return attachPreAppWebPushDeepLinkSync();
+  }, [shouldSyncPreAppDeepLink]);
 
   useDocumentMetadata({
     locale,
@@ -631,11 +619,14 @@ export function PlatformGatewayShell({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!isGatewayErrorView || typeof window === 'undefined') return;
-    const onOnline = () => {
-      void loadBootAccount();
-    };
+    const onOnline = () => { void loadBootAccount(); };
+    const onPowerResumed = () => { if (isBrowserOnline()) void loadBootAccount(); };
     window.addEventListener('online', onOnline);
-    return () => window.removeEventListener('online', onOnline);
+    window.addEventListener(OSMAT_POWER_RESUMED_EVENT, onPowerResumed);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener(OSMAT_POWER_RESUMED_EVENT, onPowerResumed);
+    };
   }, [isGatewayErrorView, loadBootAccount]);
 
   const prevAccountRef = useRef<PlatformAccountView | null | undefined>(account);

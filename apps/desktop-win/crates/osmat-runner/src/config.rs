@@ -107,12 +107,16 @@ pub fn legacy_agenthub_home_dir() -> PathBuf {
     default_user_home_dir().join(".agenthub")
 }
 
+pub(crate) fn strip_utf8_bom(raw: &str) -> &str {
+    raw.strip_prefix('\u{feff}').unwrap_or(raw)
+}
+
 pub fn load_runner_prefs_from(base_dir: &Path) -> OsmatRunnerPrefs {
     let path = base_dir.join(RUNNER_PREFS_FILE);
     let Ok(raw) = fs::read_to_string(&path) else {
         return OsmatRunnerPrefs::default();
     };
-    serde_json::from_str::<OsmatRunnerPrefs>(&raw).unwrap_or_default()
+    serde_json::from_str::<OsmatRunnerPrefs>(strip_utf8_bom(&raw)).unwrap_or_default()
 }
 
 pub fn save_runner_prefs_to(base_dir: &Path, prefs: &OsmatRunnerPrefs) -> bool {
@@ -125,7 +129,7 @@ pub fn save_runner_prefs_to(base_dir: &Path, prefs: &OsmatRunnerPrefs) -> bool {
 
 fn read_json_object(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
     let raw = fs::read_to_string(path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let val: serde_json::Value = serde_json::from_str(strip_utf8_bom(&raw)).ok()?;
     val.as_object().cloned()
 }
 
@@ -134,7 +138,7 @@ fn read_valid_runner_json(
     require_device_id: bool,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     let obj = read_json_object(path)?;
-    if require_device_id && read_non_empty_str(Some(&obj), &["device_id"]).is_none() {
+    if require_device_id && read_non_empty_str(Some(&obj), &["device_id", "deviceId"]).is_none() {
         return None;
     }
     Some(obj)
@@ -168,6 +172,55 @@ fn align_mtime_if_newer(src: &Path, dst: &Path) {
             }
         }
     }
+}
+
+/// Redacts embedded `user:pass@` credentials, `?query`, and `#fragment` from diagnostic
+/// endpoint URLs while rejecting ASCII control characters and internal whitespace.
+pub fn redact_diagnostic_endpoint_url(raw: &str) -> Option<String> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let no_qf = trimmed.split(&['?', '#'][..]).next().unwrap_or(trimmed);
+    let (scheme, rest) = no_qf.split_once("://")?;
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "https" | "http" | "wss" | "ws"
+    ) {
+        return None;
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    if host_port.is_empty() || host_port.contains('\\') || host_port.contains('@') {
+        return None;
+    }
+    if let Some(inner) = host_port.strip_prefix('[') {
+        let (host, after) = inner.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        if !after.is_empty() {
+            let port_str = after.strip_prefix(':')?;
+            if port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+                return None;
+            }
+        }
+    } else if let Some((host, port_str)) = host_port.split_once(':') {
+        if host.is_empty() || port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+            return None;
+        }
+    }
+    let clean_path = path.trim_end_matches('/');
+    Some(format!("{scheme}://{host_port}{clean_path}"))
 }
 
 fn read_non_empty_str(
@@ -273,7 +326,7 @@ pub fn read_candidate_local_web_tokens(osmat_dir: &Path, legacy_dir: &Path) -> V
     let mut tokens = Vec::new();
     for p in order {
         if let Ok(raw) = fs::read_to_string(p) {
-            let trimmed = raw.trim();
+            let trimmed = strip_utf8_bom(&raw).trim();
             if !trimmed.is_empty() && !tokens.iter().any(|t| t == trimmed) {
                 tokens.push(trimmed.to_string());
             }
@@ -326,8 +379,12 @@ pub fn inspect_runner_meta(osmat_dir: &Path, legacy_dir: &Path) -> RunnerPublicM
     let device_id = read_non_empty_str(identity.as_ref(), &["device_id", "deviceId"]);
     let device_name = read_non_empty_str(device.as_ref(), &["device_name", "name", "deviceName"]);
     let bound_gateway =
-        read_non_empty_str(binding.as_ref(), &["gateway", "server", "gateway_url", "gatewayUrl"]);
-    let preferred_gateways = read_string_array(binding.as_ref(), "preferred_gateways");
+        read_non_empty_str(binding.as_ref(), &["gateway", "server", "gateway_url", "gatewayUrl"])
+            .and_then(|s| redact_diagnostic_endpoint_url(&s));
+    let preferred_gateways = read_string_array(binding.as_ref(), "preferred_gateways")
+        .into_iter()
+        .filter_map(|s| redact_diagnostic_endpoint_url(&s))
+        .collect();
     let unified_home_active = has_valid_runner_identity(osmat_dir);
 
     RunnerPublicMeta {
@@ -376,7 +433,10 @@ pub fn migrate_legacy_config_between(osmat_dir: &Path, legacy_dir: &Path) -> (Ve
             skipped.push(file.to_string());
             continue;
         }
-        match fs::read(&src).and_then(|bytes| write_atomic_bytes(&dst, &bytes)) {
+        match fs::read(&src).and_then(|bytes| {
+            let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            write_atomic_bytes(&dst, clean)
+        }) {
             Ok(()) => {
                 align_mtime_if_newer(&src, &dst);
                 migrated.push(file.to_string());
@@ -387,6 +447,17 @@ pub fn migrate_legacy_config_between(osmat_dir: &Path, legacy_dir: &Path) -> (Ve
     (migrated, skipped)
 }
 
+fn is_legacy_runtime_state_compatible(osmat_dir: &Path, legacy_dir: &Path) -> bool {
+    let osmat_identity = read_valid_runner_json(&osmat_dir.join("identity.json"), true);
+    let Some(osmat_id) = read_non_empty_str(osmat_identity.as_ref(), &["device_id", "deviceId"])
+    else {
+        return true;
+    };
+    let legacy_identity = read_valid_runner_json(&legacy_dir.join("identity.json"), true);
+    let legacy_id = read_non_empty_str(legacy_identity.as_ref(), &["device_id", "deviceId"]);
+    legacy_id.as_deref() == Some(osmat_id.as_str())
+}
+
 /// Extends lossless migration with `local-web.token` and optional one-time `agenthub.db` copy
 /// (safe to copy DB only when no legacy runner process is actively writing its SQLite WAL).
 pub fn migrate_legacy_runtime_state_between(
@@ -395,20 +466,24 @@ pub fn migrate_legacy_runtime_state_between(
     include_db: bool,
 ) -> (Vec<String>, Vec<String>) {
     let (mut migrated, mut skipped) = migrate_legacy_config_between(osmat_dir, legacy_dir);
+    let runtime_compatible = is_legacy_runtime_state_compatible(osmat_dir, legacy_dir);
 
     let token_src = legacy_dir.join(LOCAL_WEB_TOKEN_FILE);
     let token_dst = osmat_dir.join(LOCAL_WEB_TOKEN_FILE);
     if token_src.is_file() && token_src != token_dst {
-        if let Ok(raw) = fs::read_to_string(&token_src) {
-            if !raw.trim().is_empty() {
+        if !runtime_compatible {
+            skipped.push(LOCAL_WEB_TOKEN_FILE.to_string());
+        } else if let Ok(raw) = fs::read_to_string(&token_src) {
+            let clean = strip_utf8_bom(&raw);
+            if !clean.trim().is_empty() {
                 let dst_has_token = fs::read_to_string(&token_dst)
-                    .map(|s| !s.trim().is_empty())
+                    .map(|s| !strip_utf8_bom(&s).trim().is_empty())
                     .unwrap_or(false);
-                if !dst_has_token || is_file_strictly_newer(&token_src, &token_dst) {
-                    if write_atomic_bytes(&token_dst, raw.as_bytes()).is_ok() {
-                        align_mtime_if_newer(&token_src, &token_dst);
-                        migrated.push(LOCAL_WEB_TOKEN_FILE.to_string());
-                    }
+                if (!dst_has_token || is_file_strictly_newer(&token_src, &token_dst))
+                    && write_atomic_bytes(&token_dst, clean.as_bytes()).is_ok()
+                {
+                    align_mtime_if_newer(&token_src, &token_dst);
+                    migrated.push(LOCAL_WEB_TOKEN_FILE.to_string());
                 }
             }
         }
@@ -417,7 +492,11 @@ pub fn migrate_legacy_runtime_state_between(
     if include_db {
         let db_src = legacy_dir.join(RUNNER_DB_FILE);
         let db_dst = osmat_dir.join(RUNNER_DB_FILE);
-        if db_src.is_file() && !db_dst.is_file() {
+        if !runtime_compatible {
+            if db_src.is_file() && db_src != db_dst {
+                skipped.push(RUNNER_DB_FILE.to_string());
+            }
+        } else if db_src.is_file() && !db_dst.is_file() {
             if fs::copy(&db_src, &db_dst).is_ok() {
                 migrated.push(RUNNER_DB_FILE.to_string());
                 for suffix in ["-wal", "-shm"] {
@@ -600,129 +679,8 @@ pub fn build_unified_runner_launch_spec(
     }
 }
 
-const HOST_WINDOWS_TRIPLE_SUFFIX: &str = if cfg!(target_arch = "aarch64") {
-    "aarch64-pc-windows-msvc.exe"
-} else {
-    "x86_64-pc-windows-msvc.exe"
+#[cfg(test)]
+pub(crate) use crate::binary_discovery::discover_osmat_runner_binary_in_for_triple;
+pub use crate::binary_discovery::{
+    discover_osmat_runner_binary_full, discover_osmat_runner_binary_in,
 };
-
-fn join_parts(base: &Path, parts: &[&str]) -> PathBuf {
-    parts.iter().fold(base.to_path_buf(), |acc, part| acc.join(part))
-}
-
-fn find_dev_staged_runner_for_triple(start: &Path, triple_suffix: &str) -> Option<PathBuf> {
-    let mut cur = Some(start);
-    for _ in 0..8 {
-        let dir = cur?;
-        let mut candidates = vec![
-            join_parts(dir, &["apps", "desktop-win", "src-tauri", "resources", "runner", "osmat-runner.exe"]),
-            join_parts(dir, &["src-tauri", "resources", "runner", "osmat-runner.exe"]),
-        ];
-        for prefix in ["osmat-runner", "agenthub-runner"] {
-            let bin = format!("{prefix}-{triple_suffix}");
-            candidates.push(join_parts(dir, &["apps", "desktop-win", "src-tauri", "binaries", &bin]));
-            candidates.push(join_parts(dir, &["src-tauri", "binaries", &bin]));
-        }
-        for candidate in candidates {
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-        cur = dir.parent();
-    }
-    None
-}
-
-fn find_dev_staged_runner(start: &Path) -> Option<PathBuf> {
-    find_dev_staged_runner_for_triple(start, HOST_WINDOWS_TRIPLE_SUFFIX)
-}
-
-pub(crate) fn discover_osmat_runner_binary_in_for_triple(
-    exe_dir: Option<&Path>,
-    osmat_runner_dir: &Path,
-    legacy_dir: &Path,
-    triple_suffix: &str,
-) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(dir) = exe_dir {
-        candidates.push(join_parts(dir, &["runner", "osmat-runner.exe"]));
-        candidates.push(join_parts(dir, &["resources", "runner", "osmat-runner.exe"]));
-        candidates.push(dir.join("osmat-runner.exe"));
-        candidates.push(join_parts(dir, &["binaries", "osmat-runner.exe"]));
-        let osmat_bin = format!("osmat-runner-{triple_suffix}");
-        candidates.push(join_parts(dir, &["binaries", &osmat_bin]));
-        candidates.push(dir.join(&osmat_bin));
-    }
-    candidates.push(osmat_runner_dir.join("osmat-runner.exe"));
-    if let Some(dir) = exe_dir {
-        candidates.push(dir.join("agenthub-runner.exe"));
-        candidates.push(join_parts(dir, &["binaries", "agenthub-runner.exe"]));
-        let legacy_bin = format!("agenthub-runner-{triple_suffix}");
-        candidates.push(join_parts(dir, &["binaries", &legacy_bin]));
-        candidates.push(dir.join(&legacy_bin));
-    }
-    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
-        return Some(found);
-    }
-    if let Some(dir) = exe_dir {
-        if let Some(dev_bin) = find_dev_staged_runner_for_triple(dir, triple_suffix) {
-            return Some(dev_bin);
-        }
-    }
-    for candidate in [
-        osmat_runner_dir.join("agenthub-runner.exe"),
-        legacy_dir.join("agenthub-runner.exe"),
-    ] {
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-pub fn discover_osmat_runner_binary_in(
-    exe_dir: Option<&Path>,
-    osmat_runner_dir: &Path,
-    legacy_dir: &Path,
-) -> Option<PathBuf> {
-    discover_osmat_runner_binary_in_for_triple(
-        exe_dir,
-        osmat_runner_dir,
-        legacy_dir,
-        HOST_WINDOWS_TRIPLE_SUFFIX,
-    )
-}
-
-pub fn discover_osmat_runner_binary_full(
-    exe_dir: Option<&Path>,
-    osmat_runner_dir: &Path,
-    legacy_dir: &Path,
-) -> Option<PathBuf> {
-    for env_key in ["OSMAT_RUNNER_BIN", "OSMAT_AGENTHUB_RUNNER_BIN"] {
-        if let Some(raw) = env::var_os(env_key).filter(|v| !v.is_empty()) {
-            let p = PathBuf::from(raw);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    if let Some(found) = discover_osmat_runner_binary_in(exe_dir, osmat_runner_dir, legacy_dir) {
-        return Some(found);
-    }
-    if let Ok(cwd) = env::current_dir() {
-        if let Some(dev_bin) = find_dev_staged_runner(&cwd) {
-            return Some(dev_bin);
-        }
-    }
-    if let Some(path_var) = env::var_os("PATH") {
-        for name in ["osmat-runner.exe", "agenthub-runner.exe"] {
-            for dir in env::split_paths(&path_var) {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
-}

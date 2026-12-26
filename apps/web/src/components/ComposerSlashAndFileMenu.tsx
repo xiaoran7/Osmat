@@ -5,6 +5,7 @@
  */
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { formatRemoteAgentDisplayName } from '../lib/agenthubWorkspaceFormat';
+import type { NativeSlashCommand } from '../lib/agentSlashCommands';
 import {
   applyAutocompleteSelectionToText,
   applyAutocompleteSelectionWithCursor,
@@ -45,15 +46,16 @@ export function useComposerAutocompleteController(params: {
   disabled: boolean;
   agentId?: string;
   codexGoal?: boolean;
+  nativeCommands?: ReadonlyArray<NativeSlashCommand>;
   disableFileMention?: boolean;
   isCurrentSessionRunning: boolean;
-  store: Pick<OsmatProductStore, 'skills' | 'checkpoints' | 'listWorkspaceTree' | 'setComposerText' | 'openWelcome' | 'openContextSidebar' | 'pushToast' | 'sendPrompt'> & Partial<Pick<OsmatProductStore, 'connectionMode'>>;
+  store: Pick<OsmatProductStore, 'skills' | 'checkpoints' | 'listWorkspaceTree' | 'setComposerText' | 'openWelcome' | 'openContextSidebar' | 'pushToast' | 'sendPrompt'> & Partial<Pick<OsmatProductStore, 'connectionMode' | 'commands' | 'refreshCommands'>>;
   isEn: boolean;
   writeDraft: (scope: string, text: string) => void;
 }) {
   const {
     composerText, composerTextRef, textareaRef, draftScopeKey, currentWsPath,
-    disabled, agentId, codexGoal, disableFileMention = false, isCurrentSessionRunning, store, isEn, writeDraft,
+    disabled, agentId, codexGoal, nativeCommands, disableFileMention = false, isCurrentSessionRunning, store, isEn, writeDraft,
   } = params;
   const [cursorIndex, setCursorIndex] = useState<number>(composerText.length);
   const [acIndex, setAcIndex] = useState<number>(0);
@@ -101,10 +103,20 @@ export function useComposerAutocompleteController(params: {
       isEn,
       agentId,
       codexGoal,
+      nativeCommands,
+      customCommands: store.commands ?? [],
       disableFileMention,
     })),
-    [disabled, composerText, effectiveCursor, store.skills, wsFilesCache, isEn, agentId, codexGoal, disableFileMention],
+    [disabled, composerText, effectiveCursor, store.skills, store.commands, wsFilesCache, isEn, agentId, codexGoal, nativeCommands, disableFileMention],
   );
+  const slashActive = !disabled && /^\/[^\s]*$/.test(composerText.slice(0, effectiveCursor));
+  const wasSlashActiveRef = useRef(false);
+  useEffect(() => {
+    if (slashActive && !wasSlashActiveRef.current) {
+      void store.refreshCommands?.();
+    }
+    wasSlashActiveRef.current = slashActive;
+  }, [slashActive, store.refreshCommands]);
   const activeAtQuery = useMemo(() => {
     if (disabled || disableFileMention) return null;
     const m = /(^|\s)@([^\s@]*)$/.exec(composerText.slice(0, effectiveCursor));
@@ -182,6 +194,7 @@ export function useComposerAutocompleteController(params: {
     acMatch,
     acIndex,
     setAcIndex,
+    setCursorIndex,
     dismissAutocomplete,
     syncCursorFromTextarea,
     applyAutocompleteItem,
@@ -332,8 +345,15 @@ export const ComposerSlashAndFileMenu = memo(function ComposerSlashAndFileMenu({
                   {item.description}
                 </span>
               </span>
-              {match.mode === 'file' && item.badge ? (
-                <span className="pill" style={{ fontSize: 10.5, flexShrink: 0 }}>
+              {(match.mode === 'file' || item.id.startsWith('cmd-custom:')) && item.badge ? (
+                <span
+                  className={
+                    item.id.startsWith('cmd-custom:')
+                      ? (item.badge === 'Project' || item.badge === '项目' ? 'pill pill-ok' : 'pill pill-muted')
+                      : 'pill'
+                  }
+                  style={{ fontSize: 10.5, flexShrink: 0 }}
+                >
                   {item.badge}
                 </span>
               ) : null}

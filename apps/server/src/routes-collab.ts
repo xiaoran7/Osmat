@@ -34,6 +34,7 @@ export interface CollabRuntimeOptions {
   worktreesRoot?: string;
   workspace: NodeWorkspaceOperations;
   workspaceBrowser?: RegisteredWorkspaceBrowser;
+  isRunActive?: (runId: string) => boolean;
 }
 
 export interface PrepareRunWorkspaceInput {
@@ -49,6 +50,20 @@ export interface PrepareRunWorkspaceInput {
   slotId?: string;
 }
 
+export interface CollabToolRestriction {
+  mode: CollabDispatchMode;
+  slotId?: string;
+}
+
+export function formatCollabIsolationError(
+  toolName: 'board' | 'schedule_manage' | 'team',
+  action: string,
+  restriction: CollabToolRestriction,
+): string {
+  const scope = restriction.slotId ? `${restriction.mode}, slot ${restriction.slotId}` : restriction.mode;
+  return `BLOCKED (COLLAB_ISOLATION): Cannot run ${toolName}(action="${action}") under restricted collaboration mode (${scope}). Only read-only inspection is allowed.`;
+}
+
 export interface PrepareRunWorkspaceResult {
   ok: boolean;
   error?: string;
@@ -61,6 +76,7 @@ export interface PrepareRunWorkspaceResult {
   coordinationContext: string;
   repoKey: string;
   mode: CollabDispatchMode;
+  restricted: boolean;
   slotId?: string;
   shellError?: (command: string, cwd?: string) => string | undefined;
   release: () => void;
@@ -96,7 +112,7 @@ export class CollabRuntime {
   constructor(options: CollabRuntimeOptions) {
     this.defaultWorkspace = options.workspace;
     this.workspaceBrowser = options.workspaceBrowser;
-    this.arbiter = new RepoArbiter(options.dataDir);
+    this.arbiter = new RepoArbiter(options.dataDir, { isRunActive: options.isRunActive });
     this.slots = new WorktreeSlotManager({
       dataDir: options.dataDir,
       worktreesRoot: options.worktreesRoot,
@@ -113,8 +129,12 @@ export class CollabRuntime {
   }
 
   close(): void {
-    this.slots.close();
-    this.arbiter.close();
+    try {
+      this.arbiter.releaseInstanceOwned();
+    } finally {
+      this.slots.close();
+      this.arbiter.close();
+    }
   }
 
   probeFile(workspace: string, path: string, hash: string) {
@@ -225,6 +245,7 @@ export class CollabRuntime {
         coordinationContext: '',
         repoKey: resolveCanonicalRepoIdentity(input.workspaceRoot).repoKey,
         mode: input.collabMode ?? 'isolated_worktree',
+        restricted: true,
         release: () => {},
       };
     }
@@ -235,7 +256,12 @@ export class CollabRuntime {
       ? 'isolated_worktree'
       : input.collabMode ?? 'scoped_shared';
 
-    const hasExplicitScope = Boolean(input.writeScope && input.writeScope.allowGlobs.length > 0);
+    const hasExplicitScope = Boolean(Array.isArray(input.writeScope?.allowGlobs) && input.writeScope.allowGlobs.length > 0);
+    const restricted =
+      mode === 'readonly' ||
+      mode === 'isolated_worktree' ||
+      input.collabMode === 'scoped_shared' ||
+      hasExplicitScope;
     const effectiveScope: WriteScopeSpec =
       mode === 'readonly'
         ? { allowGlobs: [] }
@@ -259,6 +285,7 @@ export class CollabRuntime {
       // Only enforce hard overlap rejection on lease acquisition when caller explicitly declared collabMode/writeScope;
       // otherwise allow run to proceed under Intent-CAS + destructive git protection so normal chats never brick unexpectedly.
       force: !(input.collabMode === 'scoped_shared' || hasExplicitScope),
+      ownerInstanceId: this.arbiter.ownerInstanceId,
     });
 
     if (!leaseOutcome.ok) {
@@ -271,6 +298,7 @@ export class CollabRuntime {
         coordinationContext: '',
         repoKey: identity.repoKey,
         mode,
+        restricted,
         release: () => {},
       };
     }
@@ -287,6 +315,7 @@ export class CollabRuntime {
       intentSummary: input.intentSummary ?? input.taskTitle,
     });
 
+    const acquiredLeaseId = leaseOutcome.lease?.leaseId;
     return {
       ok: true,
       effectiveRoot,
@@ -295,9 +324,10 @@ export class CollabRuntime {
       coordinationContext,
       repoKey: identity.repoKey,
       mode,
+      restricted,
       slotId: matchedSlot?.slotId,
       release: () => {
-        this.arbiter.releaseLease(input.runId);
+        this.arbiter.releaseLease(input.runId, acquiredLeaseId);
       },
     };
   }
@@ -443,6 +473,8 @@ export async function handleCollabRoute(
       writeScope: parseWriteScopeInput(body.writeScope),
       ttlMs: typeof body.ttlMs === 'number' ? body.ttlMs : undefined,
       force: body.force === true,
+      ownerPid: typeof body.ownerPid === 'number' && Number.isInteger(body.ownerPid) && body.ownerPid > 0 ? body.ownerPid : null,
+      ownerInstanceId: null,
     });
     sendJson(res, out.ok ? 200 : 409, out);
     return true;
@@ -503,6 +535,8 @@ export async function handleCollabRoute(
       holderRunId,
       holderLabel: typeof body.holderLabel === 'string' ? body.holderLabel : undefined,
       ttlMs: typeof body.ttlMs === 'number' ? body.ttlMs : undefined,
+      ownerPid: typeof body.ownerPid === 'number' && Number.isInteger(body.ownerPid) && body.ownerPid > 0 ? body.ownerPid : null,
+      ownerInstanceId: null,
     });
     sendJson(res, out.ok ? 200 : 409, out);
     return true;

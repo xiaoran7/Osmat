@@ -20,6 +20,7 @@ import {
   IconCopy,
   IconEdit,
   IconMoreHorizontal,
+  IconQuote,
   IconRefresh,
 } from './Icons';
 import { createCopyFeedbackController } from './AgentHubMessageCard';
@@ -57,9 +58,10 @@ function messageMenuStyle(anchor: DOMRect, align: 'start' | 'end') {
 }
 
 export function MessageMoreMenu({
-  isEn, align, buttonClass, timestampLabel, modelLabel, edit, editDisabled, branch, branchDisabled, branchLabel, retry, retryDisabled, children,
+  isEn, align, buttonClass, timestampLabel, modelLabel, quote, quoteLabel, edit, editDisabled, branch, branchDisabled, branchLabel, retry, retryDisabled, children,
 }: {
   isEn: boolean; align: 'start' | 'end'; buttonClass: string; timestampLabel?: string; modelLabel?: string;
+  quote?: () => void; quoteLabel?: string;
   edit?: () => void; editDisabled?: boolean;
   branch?: () => void; branchDisabled?: boolean; branchLabel?: string;
   retry?: () => void; retryDisabled?: boolean;
@@ -113,6 +115,11 @@ export function MessageMoreMenu({
             </div>
           ) : null}
           {children}
+          {quote ? (
+            <button type="button" className="msg-more-item" onClick={() => { setAnchor(null); quote(); }}>
+              <IconQuote size={13} /><span>{quoteLabel ?? (isEn ? 'Quote' : '引用')}</span>
+            </button>
+          ) : null}
           {edit ? (
             <button type="button" className="msg-more-item" disabled={editDisabled} onClick={() => { setAnchor(null); edit(); }}>
               <IconEdit size={13} /><span>{isEn ? 'Edit' : '编辑'}</span>
@@ -151,6 +158,8 @@ interface MessageActionRowProps {
   timestampLabel?: string;
   modelLabel?: string;
   retryDisabled?: boolean;
+  isEn?: boolean;
+  copyAriaLabel?: string;
 }
 
 function sameRenderedBranchInfo(a?: BranchSiblingInfo | null, b?: BranchSiblingInfo | null): boolean {
@@ -177,17 +186,23 @@ function areMessageActionRowPropsEqual(prev: MessageActionRowProps, next: Messag
     prev.timestampLabel === next.timestampLabel &&
     prev.modelLabel === next.modelLabel &&
     prev.retryDisabled === next.retryDisabled &&
+    prev.isEn === next.isEn &&
+    prev.copyAriaLabel === next.copyAriaLabel &&
     sameRenderedBranchInfo(prev.branchSiblingInfo, next.branchSiblingInfo)
   );
 }
 
 export const MessageActionRow = memo(function MessageActionRow({
-  content, quoteLabel, entryId, onQuote: _onQuote, onBranchEntry,
+  content, quoteLabel, entryId, onQuote, onBranchEntry,
   onSendToDovet: _onSendToDovet, onRegenerate, onEditResend, onRetry, onRetryEntry,
   branchSiblingInfo, onSwitchBranch, align = 'start', timestampLabel, modelLabel, retryDisabled = false, compact = false,
+  isEn: isEnProp, copyAriaLabel,
 }: MessageActionRowProps) {
   const { locale, t } = useI18n();
-  const isEn = locale === 'en';
+  const isEn = isEnProp ?? (locale === 'en');
+  const copyBtnText = isEnProp === undefined ? t.copyBtn : (isEn ? 'Copy' : '复制');
+  const copiedBtnText = isEnProp === undefined ? t.copiedBtn : (isEn ? 'Copied' : '已复制');
+  const branchBtnText = isEnProp === undefined ? t.branchBtn : (isEn ? 'Branch here' : '从此处分支');
   const [copied, setCopied] = useState(false);
   const copyCtrlRef = useRef<ReturnType<typeof createCopyFeedbackController> | null>(null);
   useEffect(() => {
@@ -200,8 +215,15 @@ export const MessageActionRow = memo(function MessageActionRow({
   }, []);
 
   const hasContent = /\S/.test(content);
+  const quoteHandler = useMemo(() => {
+    if (!onQuote || !hasContent) return undefined;
+    return () => {
+      onQuote(quoteLabel, content);
+    };
+  }, [onQuote, hasContent, quoteLabel, content]);
   const editDisabled = retryDisabled || !hasContent;
   const branchDisabled = retryDisabled || !hasContent;
+  const quoteActionLabel = isEn ? 'Quote' : '引用';
   const editLabel = isEn ? 'Edit' : '编辑';
   const editHandler = useMemo(() => {
     if (!onEditResend) return undefined;
@@ -265,12 +287,23 @@ export const MessageActionRow = memo(function MessageActionRow({
         <button
           type="button"
           className={compact ? 'msg-more-item' : `msg-action-btn is-icon-only${copied ? ' is-copied' : ''}`}
-          aria-label={copied ? t.copiedBtn : t.copyBtn}
-          title={copied ? t.copiedBtn : t.copyBtn}
+          aria-label={copied ? copiedBtnText : (copyAriaLabel ?? copyBtnText)}
+          title={copied ? copiedBtnText : copyBtnText}
           onClick={() => { void copyCtrlRef.current?.copy(content, quoteLabel); }}
         >
           {copied ? <IconCheck size={15} /> : <IconCopy size={15} />}
-          {compact && (copied ? t.copiedBtn : t.copyBtn)}
+          {compact && (copied ? copiedBtnText : copyBtnText)}
+        </button>
+      ) : null}
+      {!compact && quoteHandler ? (
+        <button
+          type="button"
+          className="msg-action-btn is-icon-only"
+          aria-label={quoteActionLabel}
+          title={quoteActionLabel}
+          onClick={quoteHandler}
+        >
+          <IconQuote size={15} />
         </button>
       ) : null}
       {!compact && editHandler ? (
@@ -297,11 +330,13 @@ export const MessageActionRow = memo(function MessageActionRow({
           buttonClass="msg-action-btn is-icon-only"
           timestampLabel={timestampLabel}
           modelLabel={modelLabel}
+          quote={compact ? quoteHandler : undefined}
+          quoteLabel={quoteActionLabel}
           edit={compact ? editHandler : undefined}
           editDisabled={editDisabled}
           branch={branchHandler}
           branchDisabled={branchDisabled}
-          branchLabel={t.branchBtn}
+          branchLabel={branchBtnText}
           retry={retryHandler}
           retryDisabled={retryDisabled}
         >

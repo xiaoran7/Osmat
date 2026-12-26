@@ -54,6 +54,54 @@ describe('TeamService', () => {
     service.dispose();
   });
 
+  it('keeps done state and skips redelivery when superseded after posting [done]', async () => {
+    const h = harness();
+    const service = h.open();
+    h.busy.add('lead');
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: '改接口' });
+    service.post(team.id, 'a', '[done] 接口改好了');
+    await h.finish('s-a', { ok: false, superseded: true });
+    service.tick();
+    expect(h.started.filter((run) => run.sessionId === 's-a')).toHaveLength(1);
+    expect(service.get(team.id).members[1]).toMatchObject({ state: 'done', briefed: true });
+    expect(service.get(team.id).runsLeft).toBe(59);
+    service.dispose();
+  });
+
+  it('settles to idle without redelivering when superseded after a non-[done] board post', async () => {
+    const h = harness();
+    const service = h.open();
+    h.busy.add('lead');
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: '改接口' });
+    service.post(team.id, 'a', '@coordinator 需要确认字段名');
+    await h.finish('s-a', { ok: false, superseded: true });
+    service.tick();
+    expect(h.started.filter((run) => run.sessionId === 's-a')).toHaveLength(1);
+    expect(service.get(team.id).members[1]).toMatchObject({ state: 'idle', briefed: true });
+    expect(service.get(team.id).runsLeft).toBe(59);
+    service.dispose();
+  });
+
+  it('still wakes a done worker when the coordinator posts a new @name follow-up', async () => {
+    const h = harness();
+    const service = h.open();
+    h.busy.add('lead');
+    const team = service.create('lead', { title: 'x' });
+    service.spawn(team.id, { name: 'a', task: '改接口' });
+    service.post(team.id, 'a', '[done] 接口改好了');
+    await h.finish('s-a', { ok: false, superseded: true });
+    expect(service.get(team.id).members[1]!.state).toBe('done');
+    service.post(team.id, 'coordinator', '@a 补充单测');
+    const runsA = h.started.filter((run) => run.sessionId === 's-a');
+    expect(runsA).toHaveLength(2);
+    expect(runsA[1]!.prompt).toContain('补充单测');
+    expect(runsA[1]!.prompt).not.toContain('You are "a", a member of an agent team');
+    expect(service.get(team.id).members[1]!.state).toBe('running');
+    service.dispose();
+  });
+
   it('runs members in the team workspace whatever their conversation was switched to', async () => {
     const h = harness();
     const service = h.open();

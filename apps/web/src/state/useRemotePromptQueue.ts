@@ -10,6 +10,7 @@ import { isTerminalExecutionState } from '../lib/agenthubSessionTree';
 import type { SendRemotePromptOptions } from './useAgentHubActions';
 import type { OptimisticRemotePrompt } from './agentHubFsm';
 import { rememberSentImages } from './remotePromptImages';
+import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT } from '../utils/experienceContinuity';
 
 export type RemoteDraft = Pick<SendRemotePromptOptions, 'attachments' | 'model' | 'effort' | 'permissionMode'> & { prompt: string };
 type Target = Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'>;
@@ -160,6 +161,22 @@ function parseQueueSessionTarget(path: string): { detailPath: string; hubSession
   }
 }
 
+export function hasAcceptedEnqueueReceipt(
+  detail: Pick<RemoteSessionDetail, 'commands'> | null | undefined,
+  clientCmdId: string,
+  hubSessionId: string,
+): boolean {
+  if (!detail || !Array.isArray(detail.commands)) return false;
+  return detail.commands.some(({ command, receipt }) => {
+    if (!command || command.client_cmd_id !== clientCmdId) return false;
+    if (command.hub_session_id && command.hub_session_id !== hubSessionId) return false;
+    const action = command.command;
+    if (!action || action.action !== 'send_prompt') return false;
+    const status = receipt?.status?.trim().toLowerCase();
+    return status === 'accepted' || status === 'succeeded';
+  });
+}
+
 function hasAcceptedSteerReceipt(
   detail: Pick<RemoteSessionDetail, 'commands'> | null | undefined,
   clientCmdId: string,
@@ -275,7 +292,7 @@ export async function executeRemoteQueueRequest(
                 ) {
                   return true;
                 }
-                if (body.action === 'steer' && !present && body.turn) {
+                if (!present && (body.action === 'enqueue' || (body.action === 'steer' && body.turn))) {
                   const sessionTarget = parseQueueSessionTarget(path);
                   if (sessionTarget) {
                     const detail = await requestJson<RemoteSessionDetail>(
@@ -286,7 +303,10 @@ export async function executeRemoteQueueRequest(
                       AbortSignal.timeout(18_000),
                       false,
                     );
-                    if (deps.isCurrentScope() && hasAcceptedSteerReceipt(detail, body.id, body.turn, sessionTarget.hubSessionId)) {
+                    const accepted = body.action === 'enqueue'
+                      ? hasAcceptedEnqueueReceipt(detail, body.id, sessionTarget.hubSessionId)
+                      : hasAcceptedSteerReceipt(detail, body.id, body.turn!, sessionTarget.hubSessionId);
+                    if (deps.isCurrentScope() && accepted) {
                       return true;
                     }
                   }
@@ -395,14 +415,17 @@ export function useRemotePromptQueue(
   useEffect(() => {
     if (!ready || !path) return;
     const refresh = () => { if (!document.hidden) void request({ action: 'list' }); };
+    const onPowerResumed = () => { if (isBrowserOnline()) refresh(); };
     refresh();
     const timer = window.setInterval(refresh, items.length ? 3500 : 18000);
     document.addEventListener('visibilitychange', refresh);
     window.addEventListener('online', refresh);
+    window.addEventListener(OSMAT_POWER_RESUMED_EVENT, onPowerResumed);
     return () => {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', refresh);
       window.removeEventListener('online', refresh);
+      window.removeEventListener(OSMAT_POWER_RESUMED_EVENT, onPowerResumed);
     };
   }, [idle, items.length, online, path, ready, request]);
   const enqueue = useCallback(async (draft: RemoteDraft) => {

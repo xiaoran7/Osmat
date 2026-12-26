@@ -2,6 +2,7 @@ import {
   memo, useEffect, useLayoutEffect, useMemo, useRef, useState,
   type FormEvent, type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
+import { expandSlashCommandPrompt } from '@osmat/harness';
 import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES, supportedReasoningEffort, type ModelStrengthProfile } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { localComposerPermission } from '../lib/composerPermissions';
@@ -58,6 +59,16 @@ import { registerOverlayBackHandler } from './Primitives';
 
 export { resetComposerDraftScopeForTest, syncComposerDraftScope };
 
+function buildTargetScopeKey(
+  draftScopeKey: string,
+  runnerId: string,
+  workspacePath: string,
+  remoteAgentId: string,
+  localAgentId: string,
+): string {
+  return JSON.stringify([draftScopeKey, runnerId, workspacePath, remoteAgentId, localAgentId || 'osmat']);
+}
+
 export interface OsmatRemoteComposerProps {
   store: OsmatProductStore;
   agentHub?: AgentHubGlobalStore;
@@ -82,6 +93,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   const isEn = locale === 'en';
   const composerText = useComposerText();
   const [openMenu, setOpenMenu] = useState<'add' | 'workspace' | 'git' | 'model' | 'remote-agent' | 'remote-model' | 'remote-permission' | 'context' | 'permission' | null>(null);
+  const preserveWorkspaceScopeRef = useRef<string | null>(null);
   const [delegateRunner, setDelegateRunner] = useState<RemoteRunnerInfo | null>(null);
   const [launchingRemote, setLaunchingRemote] = useState<boolean>(false);
   const launchingRemoteRef = useRef<boolean>(false);
@@ -107,6 +119,14 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     [activeRemoteLaunch, agentHub],
   );
   const activeRemoteAgentId = activeRemoteLaunch?.agentType ?? '';
+  const draftScopeKey = `local:${store.activeSession?.sessionId || 'welcome'}`;
+  const targetScopeKey = buildTargetScopeKey(
+    draftScopeKey,
+    activeRemoteLaunch?.runnerId ?? '',
+    activeRemoteLaunch?.workspacePath ?? '',
+    activeRemoteAgentId,
+    store.selectedAgentId,
+  );
   useEffect(() => {
     if (!stageVisible || !desktop || agentHub?.fromCache || !activeRemoteRunner?.localDirect || activeRemoteAgentId !== 'osmat' || !activeRemoteLaunch) return;
     const folder = buildCleanRunnerWorkspaces(activeRemoteRunner).find(item =>
@@ -116,9 +136,11 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     if (folder) {
       if (folder.displayPath !== normalizeReadableWorkspacePath(store.selectedWorkspacePath)) void store.selectWorkspacePath(folder.displayPath);
     } else {
+      const nextScopeKey = buildTargetScopeKey(draftScopeKey, '', '', '', 'osmat');
+      preserveWorkspaceScopeRef.current = nextScopeKey !== targetScopeKey ? nextScopeKey : null;
       setOpenMenu('workspace');
     }
-  }, [activeRemoteAgentId, activeRemoteLaunch, activeRemoteRunner, agentHub?.fromCache, desktop, stageVisible, store, setRemoteLaunchTarget]);
+  }, [activeRemoteAgentId, activeRemoteLaunch, activeRemoteRunner, agentHub?.fromCache, desktop, draftScopeKey, stageVisible, store, setRemoteLaunchTarget, targetScopeKey]);
   const activeRemoteAgentLabel = useMemo(
     () =>
       activeRemoteLaunch
@@ -129,7 +151,6 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   const hasCustomAdvanced = store.selectedAgentId !== 'osmat' || store.strengthProfile !== 'auto';
   const [advOpen, setAdvOpen] = useState<boolean>(hasCustomAdvanced);
 
-  const draftScopeKey = `local:${store.activeSession?.sessionId || 'welcome'}`;
   const draftScopeKeyRef = useRef<string>(draftScopeKey);
   draftScopeKeyRef.current = draftScopeKey;
   const composerTextRef = useRef<string>(composerText);
@@ -235,13 +256,11 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     store.activeSession && store.streamingRun?.sessionId === store.activeSession.sessionId,
   );
   const attachedImages = store.attachedImages ?? [];
-  const {
-    dragHover, setDragHover, handleFileInputChange, handleDragOver, handleDrop, handleTextareaPaste,
-  } = useOsmatComposerAttachmentIntake({
-    store, isEn, attachedImages, draftScopeKey, draftScopeKeyRef, composerTextRef, textareaRef,
-    activeRemoteLaunch, activeRemoteRunner, activeRemoteAgentId, remoteModelId,
-    effectiveRemoteEffort, remotePermissionMode,
-  });
+  const intakeScopeKey = activeRemoteLaunch
+    ? `${draftScopeKey}|remote:${activeRemoteLaunch.runnerId}|${activeRemoteLaunch.workspacePath}|${activeRemoteLaunch.agentType}`
+    : `${draftScopeKey}|local`;
+  const intakeScopeKeyRef = useRef<string>(intakeScopeKey);
+  intakeScopeKeyRef.current = intakeScopeKey;
   const canSendIdle = Boolean(composerText.trim() || store.quotes.length || attachedImages.length);
   const imeGuard = useImeCompositionGuard({ scopeKey: stageVisible ? draftScopeKey : null });
   const voice = useComposerVoice(
@@ -259,8 +278,22 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     }
   }, [stageVisible, collapsed, imeGuard]);
 
+  const activeAutocompleteAgentId = activeRemoteLaunch ? activeRemoteAgentId : (store.selectedAgentId || 'osmat');
+  const prevTargetScopeKeyRef = useRef<string>(targetScopeKey);
   useEffect(() => {
-    if (!openMenu) return;
+    if (prevTargetScopeKeyRef.current === targetScopeKey) return;
+    prevTargetScopeKeyRef.current = targetScopeKey;
+    const preservedScope = preserveWorkspaceScopeRef.current;
+    preserveWorkspaceScopeRef.current = null;
+    if (preservedScope === targetScopeKey) return;
+    setOpenMenu(null);
+  }, [targetScopeKey]);
+
+  useEffect(() => {
+    if (!openMenu) {
+      preserveWorkspaceScopeRef.current = null;
+      return;
+    }
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       const targetEl = target instanceof Element ? target : null;
@@ -292,14 +325,29 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     store.pendingApproval,
   );
 
+  const remoteNativeCommands = activeRemoteLaunch
+    && agentHub?.activeSession?.runnerId === activeRemoteLaunch.runnerId
+    && agentHub.activeSession.agent === activeRemoteAgentId
+    ? agentHub.activeNativeCommands
+    : undefined;
   const {
-    acMatch, acIndex, setAcIndex, dismissAutocomplete, syncCursorFromTextarea, applyAutocompleteItem,
+    acMatch, acIndex, setAcIndex, setCursorIndex, dismissAutocomplete, syncCursorFromTextarea, applyAutocompleteItem,
   } = useComposerAutocompleteController({
     composerText, composerTextRef, textareaRef, draftScopeKey, currentWsPath,
-    disabled: collapsed || voice.active, agentId: activeRemoteLaunch ? activeRemoteAgentId : 'osmat',
+    disabled: collapsed || voice.active, agentId: activeAutocompleteAgentId,
     codexGoal: activeRemoteAgentId === 'codex' && activeRemoteRunner?.codexGoal,
+    nativeCommands: remoteNativeCommands,
     disableFileMention: Boolean(activeRemoteLaunch), isCurrentSessionRunning, store, isEn,
     writeDraft: writeSessionDraft,
+  });
+  const {
+    dragHover, setDragHover, handleFileInputChange, handleDragOver, handleDrop, handleTextareaPaste,
+  } = useOsmatComposerAttachmentIntake({
+    store, isEn, attachedImages, draftScopeKey, draftScopeKeyRef, intakeScopeKey, intakeScopeKeyRef,
+    composerTextRef, textareaRef,
+    onPasteCursorChange: (nextCursor) => { setAcIndex(0); setCursorIndex(nextCursor); },
+    activeRemoteLaunch, activeRemoteRunner, activeRemoteAgentId, remoteModelId,
+    effectiveRemoteEffort, remotePermissionMode,
   });
   const acCombobox = useComboboxAria({
     open: Boolean(acMatch && acMatch.items.length > 0),
@@ -332,7 +380,8 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
 
   const dispatchMidRunPrompt = (rawText: string, alternate = false) => {
     imeGuard.reset();
-    const text = rawText.trim();
+    const trimmed = rawText.trim();
+    const text = trimmed ? expandSlashCommandPrompt(trimmed, store.commands ?? []).text : '';
     if (!canSendIdle || !checkLocalImages()) return;
     const activeSid = store.activeSession?.sessionId;
     const fullText = formatQuotedPrompt(text, store.quotes);
@@ -510,7 +559,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
               </button>
               {openMenu === 'remote-agent' && (
                 <ComposerRemoteAgentPopover
-                  runners={agentHub?.runners ?? []} localAgents={store.agents} desktop={desktop}
+                  runners={agentHub?.runners ?? []} localAgents={store.agents} desktop={desktop} verifiedLocalRunnerId={agentHub?.verifiedLocalRunnerId}
                   hideLocalAgents={isPlatformGateway}
                   currentRunnerId={activeRemoteLaunch?.runnerId} currentAgentId={activeRemoteAgentId || store.selectedAgentId}
                   isEn={isEn} isMobile={isMobile} anchorRef={agentWrapRef} onClose={() => setOpenMenu(null)}
@@ -534,6 +583,18 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
                       displayPath: folder?.displayPath, label: folder?.name ?? t.pickWorkspace,
                     };
                     setRemoteLaunchTarget({ ...target, agentType: choice.id, agentLabel: choice.shortLabel });
+                    if (!target.workspacePath) {
+                      const nextScopeKey = buildTargetScopeKey(
+                        draftScopeKey,
+                        target.runnerId,
+                        target.workspacePath,
+                        choice.id,
+                        store.selectedAgentId,
+                      );
+                      preserveWorkspaceScopeRef.current = nextScopeKey !== targetScopeKey ? nextScopeKey : null;
+                    } else {
+                      preserveWorkspaceScopeRef.current = null;
+                    }
                     setOpenMenu(target.workspacePath ? null : 'workspace');
                   }}
                 />
@@ -595,7 +656,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
 
           <ComposerSlashAndFileMenu
             match={acMatch} activeIndex={acIndex} onHoverIndex={setAcIndex} onSelect={applyAutocompleteItem} isEn={isEn}
-            agentId={activeRemoteLaunch ? activeRemoteAgentId : 'osmat'}
+            agentId={activeAutocompleteAgentId}
             agentLabel={activeRemoteLaunch ? activeRemoteAgentLabel : undefined}
             listboxId={acCombobox.listboxId}
             getOptionId={acCombobox.getOptionId}
