@@ -288,6 +288,125 @@ export function sanitizeMcpServerEntryForBackup(
   return out;
 }
 
+const ENCODED_REDACTED_RE = /%5BREDACTED%5D/i;
+
+export function hasRedactedPlaceholder(value: string): boolean {
+  return value.includes(REDACTED_SECRET_PLACEHOLDER) || ENCODED_REDACTED_RE.test(value);
+}
+
+function resolveRedactedKeyValueSegment(
+  incomingSegment: string,
+  existingSegment: string,
+): { ok: true; value: string } | { ok: false } {
+  const incParams = new URLSearchParams(incomingSegment);
+  const prevParams = new URLSearchParams(existingSegment);
+  const prevByKey = new Map<string, string[]>();
+  for (const [k, v] of prevParams.entries()) {
+    const list = prevByKey.get(k);
+    if (list) list.push(v);
+    else prevByKey.set(k, [v]);
+  }
+  const seen = new Map<string, number>();
+  const next = new URLSearchParams();
+  for (const [k, v] of incParams.entries()) {
+    const idx = seen.get(k) ?? 0;
+    seen.set(k, idx + 1);
+    if (v === REDACTED_SECRET_PLACEHOLDER) {
+      const prevVal = prevByKey.get(k)?.[idx];
+      if (!prevVal || !prevVal.trim() || hasRedactedPlaceholder(prevVal)) return { ok: false };
+      next.append(k, prevVal);
+    } else if (hasRedactedPlaceholder(v)) {
+      return { ok: false };
+    } else {
+      next.append(k, v);
+    }
+  }
+  return { ok: true, value: next.toString() };
+}
+
+export function resolveRedactedUrl(
+  incomingUrl: string,
+  existingUrl: string | undefined,
+  mode: ConfigRestoreMode,
+): { ok: true; value: string; hadRedacted: boolean } | { ok: false; hadRedacted: true } {
+  if (!hasRedactedPlaceholder(incomingUrl)) return { ok: true, value: incomingUrl, hadRedacted: false };
+  if (mode !== 'merge' || !existingUrl?.trim()) return { ok: false, hadRedacted: true };
+  let incParsed: URL;
+  let prevParsed: URL;
+  try {
+    incParsed = new URL(incomingUrl.trim());
+    prevParsed = new URL(existingUrl.trim());
+  } catch {
+    return { ok: false, hadRedacted: true };
+  }
+  if (incParsed.origin !== prevParsed.origin || incParsed.pathname !== prevParsed.pathname) {
+    return { ok: false, hadRedacted: true };
+  }
+  if (hasRedactedPlaceholder(incParsed.username)) {
+    const prevUser = prevParsed.username;
+    if (decodeURIComponent(incParsed.username) !== REDACTED_SECRET_PLACEHOLDER || !prevUser || hasRedactedPlaceholder(prevUser)) {
+      return { ok: false, hadRedacted: true };
+    }
+    incParsed.username = prevUser;
+  }
+  if (hasRedactedPlaceholder(incParsed.password)) {
+    const prevPass = prevParsed.password;
+    if (decodeURIComponent(incParsed.password) !== REDACTED_SECRET_PLACEHOLDER || !prevPass || hasRedactedPlaceholder(prevPass)) {
+      return { ok: false, hadRedacted: true };
+    }
+    incParsed.password = prevPass;
+  }
+  if (incParsed.search && hasRedactedPlaceholder(incParsed.search)) {
+    const resolvedSearch = resolveRedactedKeyValueSegment(incParsed.search.slice(1), prevParsed.search.slice(1));
+    if (!resolvedSearch.ok) return { ok: false, hadRedacted: true };
+    incParsed.search = resolvedSearch.value ? `?${resolvedSearch.value}` : '';
+  }
+  if (incParsed.hash.length > 1 && hasRedactedPlaceholder(incParsed.hash)) {
+    if (!incParsed.hash.includes('=') || !prevParsed.hash.includes('=')) return { ok: false, hadRedacted: true };
+    const resolvedHash = resolveRedactedKeyValueSegment(incParsed.hash.slice(1), prevParsed.hash.slice(1));
+    if (!resolvedHash.ok) return { ok: false, hadRedacted: true };
+    incParsed.hash = resolvedHash.value ? `#${resolvedHash.value}` : '';
+  }
+  const resolved = incParsed.toString();
+  if (hasRedactedPlaceholder(resolved)) return { ok: false, hadRedacted: true };
+  return { ok: true, value: resolved, hadRedacted: true };
+}
+
+export function resolveRedactedCliArgs(
+  incomingEntry: ConfigBackupMcpServerEntry,
+  prevEntry: ConfigBackupMcpServerEntry | undefined,
+  mode: ConfigRestoreMode,
+): { ok: true; value: string[] | undefined; hadRedacted: boolean } | { ok: false; hadRedacted: true } {
+  if (!Array.isArray(incomingEntry.args)) return { ok: true, value: undefined, hadRedacted: false };
+  const hadRedacted = incomingEntry.args.some((a) => hasRedactedPlaceholder(a));
+  if (!hadRedacted) return { ok: true, value: [...incomingEntry.args], hadRedacted: false };
+  if (mode !== 'merge' || !prevEntry || !Array.isArray(prevEntry.args)) return { ok: false, hadRedacted: true };
+  const sameCommand =
+    typeof incomingEntry.command === 'string' &&
+    incomingEntry.command.trim() !== '' &&
+    prevEntry.command === incomingEntry.command;
+  const sameCwd = (prevEntry.cwd ?? '') === (incomingEntry.cwd ?? '');
+  if (!sameCommand || !sameCwd) return { ok: false, hadRedacted: true };
+
+  const prevRedacted = redactCliArgs(prevEntry.args, false) ?? [];
+  const incRedacted = redactCliArgs(incomingEntry.args, false) ?? [];
+  if (prevRedacted.length !== incRedacted.length || !prevRedacted.every((v, i) => v === incRedacted[i])) {
+    return { ok: false, hadRedacted: true };
+  }
+  const resolved: string[] = [];
+  for (let i = 0; i < incomingEntry.args.length; i += 1) {
+    const incArg = incomingEntry.args[i]!;
+    if (hasRedactedPlaceholder(incArg)) {
+      const prevArg = prevEntry.args[i]!;
+      if (!prevArg || hasRedactedPlaceholder(prevArg)) return { ok: false, hadRedacted: true };
+      resolved.push(prevArg);
+    } else {
+      resolved.push(incArg);
+    }
+  }
+  return { ok: true, value: resolved, hadRedacted: true };
+}
+
 function pushUrlDiagnostics(path: string, value: unknown, issues: ConfigBackupValidationIssue[]): void {
   const diags: OsmatConfigDiagnostic[] = [];
   validateConfigBaseUrl(path, value, diags);

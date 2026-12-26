@@ -584,6 +584,64 @@ describe('versioned config backup and previewed restore', () => {
     expect(full.mcpServers.remoteQuery?.url).toContain('placeholder_mcp_url_key_789');
     expect(full.mcpServers.cliTool?.args).toContain('placeholder_cli_key_aaa');
     expect(full.mcpServers.cliTool?.args).toContain('--token=placeholder_cli_tok_bbb');
+
+    // Export -> merge -> read back mcp.json & settings preserves local secrets for same service & target
+    const mergeRes = await fetch(`${baseUrl}/v1/config/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bundle: redacted, dryRun: false, mode: 'merge' }),
+    });
+    expect(mergeRes.status).toBe(200);
+    const mergedMcpText = readFileSync(join(dataDir, 'mcp.json'), 'utf8');
+    expect(mergedMcpText).not.toContain(REDACTED_SECRET_PLACEHOLDER);
+    const mergedMcp = JSON.parse(mergedMcpText) as {
+      mcpServers: Record<string, { url?: string; args?: string[] }>;
+    };
+    expect(mergedMcp.mcpServers.remoteQuery?.url).toBe('https://docs.example.test/mcp?api_key=placeholder_mcp_url_key_789&mode=readonly');
+    expect(mergedMcp.mcpServers.cliTool?.args).toEqual([
+      '-y',
+      '@modelcontextprotocol/server-github',
+      '--mode=readonly',
+      '--api-key',
+      'placeholder_cli_key_aaa',
+      '--token=placeholder_cli_tok_bbb',
+      '-H',
+      'Authorization: Bearer placeholder_cli_hdr_ccc',
+      '--endpoint=https://mcp.example.test/sse?access_token=placeholder_cli_url_ddd&v=1',
+      'sk-placeholder_standalone_eee',
+    ]);
+    const mergedSettings = inst.productStore.getSettings();
+    expect(mergedSettings.modelProfiles?.[0]?.baseUrl).toContain('placeholder_model_qkey_123');
+    expect(mergedSettings.agentHubBaseUrl).toContain('placeholder_hub_qtok_456');
+
+    // Unmatched target or replace mode with redacted URL/args must require reconfiguration without writing [REDACTED]
+    const mutatedBundle: OsmatConfigBackupBundle = {
+      ...redacted,
+      mcpServers: {
+        remoteQuery: { url: `https://other.example.test/mcp?api_key=${REDACTED_SECRET_PLACEHOLDER}&mode=readonly` },
+        cliTool: {
+          command: 'npx',
+          args: ['-y', '@other/different-server', `--token=${REDACTED_SECRET_PLACEHOLDER}`],
+        },
+      },
+    };
+    const mismatchRes = await fetch(`${baseUrl}/v1/config/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bundle: mutatedBundle, dryRun: false, mode: 'merge' }),
+    });
+    expect(mismatchRes.status).toBe(400);
+    const mismatchJson = (await mismatchRes.json()) as { issues: Array<{ code: string; path: string }> };
+    expect(mismatchJson.issues.some((i) => i.code === 'REDACTED_MCP_URL_REQUIRES_RECONFIGURE' && i.path === 'mcpServers.remoteQuery.url')).toBe(true);
+    expect(mismatchJson.issues.some((i) => i.code === 'REDACTED_MCP_ARGS_REQUIRES_RECONFIGURE' && i.path === 'mcpServers.cliTool.args')).toBe(true);
+
+    const replaceRedactedRes = await fetch(`${baseUrl}/v1/config/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bundle: redacted, dryRun: false, mode: 'replace' }),
+    });
+    expect(replaceRedactedRes.status).toBe(400);
+    expect(readFileSync(join(dataDir, 'mcp.json'), 'utf8')).toBe(mergedMcpText);
   });
 
   it('rolls back settings, mcp.json, and commands when a mid-restore write fails', async () => {

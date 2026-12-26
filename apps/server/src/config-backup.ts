@@ -34,6 +34,8 @@ import {
   REDACTED_SECRET_PLACEHOLDER,
   redactSecretValue,
   redactUrlSecrets,
+  resolveRedactedCliArgs,
+  resolveRedactedUrl,
   sanitizeMcpServerEntryForBackup,
   SENSITIVE_KEY_RE,
   validateConfigBackupBundle,
@@ -207,10 +209,34 @@ async function computeRestorePlan(
 
   const redactedFields: string[] = [];
   const warnings: ConfigRestorePreview['warnings'] = [];
+  const reconfigureIssues: ConfigBackupValidationIssue[] = [];
 
-  if (bundle.settings.upstreamBaseUrl.includes(REDACTED_SECRET_PLACEHOLDER)) redactedFields.push('settings.upstreamBaseUrl');
+  const resolvedUpstreamUrl = resolveRedactedUrl(bundle.settings.upstreamBaseUrl, current.upstreamBaseUrl, mode);
+  if (resolvedUpstreamUrl.hadRedacted) redactedFields.push('settings.upstreamBaseUrl');
+  if (!resolvedUpstreamUrl.ok) {
+    reconfigureIssues.push({
+      code: 'REDACTED_URL_REQUIRES_RECONFIGURE',
+      path: 'settings.upstreamBaseUrl',
+      message: 'settings.upstreamBaseUrl contains redacted credential(s) that cannot be safely matched to the local target; reconfigure this URL or import a backup with credentials.',
+      messageZh: 'settings.upstreamBaseUrl 包含已脱敏凭据且无法安全匹配本机目标，请重新配置或导入含凭据的备份。',
+    });
+  }
+  const nextUpstreamBaseUrl = resolvedUpstreamUrl.ok ? resolvedUpstreamUrl.value : bundle.settings.upstreamBaseUrl;
+
   if (bundle.settings.upstreamApiKey === REDACTED_SECRET_PLACEHOLDER) redactedFields.push('settings.upstreamApiKey');
-  if (bundle.settings.agentHubBaseUrl.includes(REDACTED_SECRET_PLACEHOLDER)) redactedFields.push('settings.agentHubBaseUrl');
+
+  const resolvedHubUrl = resolveRedactedUrl(bundle.settings.agentHubBaseUrl, current.agentHubBaseUrl, mode);
+  if (resolvedHubUrl.hadRedacted) redactedFields.push('settings.agentHubBaseUrl');
+  if (!resolvedHubUrl.ok) {
+    reconfigureIssues.push({
+      code: 'REDACTED_URL_REQUIRES_RECONFIGURE',
+      path: 'settings.agentHubBaseUrl',
+      message: 'settings.agentHubBaseUrl contains redacted credential(s) that cannot be safely matched to the local target; reconfigure this URL or import a backup with credentials.',
+      messageZh: 'settings.agentHubBaseUrl 包含已脱敏凭据且无法安全匹配本机目标，请重新配置或导入含凭据的备份。',
+    });
+  }
+  const nextAgentHubBaseUrl = resolvedHubUrl.ok ? resolvedHubUrl.value : bundle.settings.agentHubBaseUrl;
+
   if (bundle.settings.agentHubToken === REDACTED_SECRET_PLACEHOLDER) redactedFields.push('settings.agentHubToken');
   if (bundle.settings.agentHubCookie === REDACTED_SECRET_PLACEHOLDER) redactedFields.push('settings.agentHubCookie');
   if (bundle.settings.agentHubCfClientSecret === REDACTED_SECRET_PLACEHOLDER) redactedFields.push('settings.agentHubCfClientSecret');
@@ -248,7 +274,17 @@ async function computeRestorePlan(
 
   incomingProfiles.forEach((inc, idx) => {
     const prev = existingById.get(inc.id);
-    if (inc.baseUrl.includes(REDACTED_SECRET_PLACEHOLDER)) redactedFields.push(`settings.modelProfiles[${idx}].baseUrl`);
+    const resolvedBaseUrl = resolveRedactedUrl(inc.baseUrl, prev?.baseUrl, mode);
+    if (resolvedBaseUrl.hadRedacted) redactedFields.push(`settings.modelProfiles[${idx}].baseUrl`);
+    if (!resolvedBaseUrl.ok) {
+      reconfigureIssues.push({
+        code: 'REDACTED_URL_REQUIRES_RECONFIGURE',
+        path: `settings.modelProfiles[${idx}].baseUrl`,
+        message: `Model profile "${inc.name || inc.id}" baseUrl contains redacted credential(s) that cannot be safely matched to the local target; reconfigure it or import a backup with credentials.`,
+        messageZh: `模型配置 "${inc.name || inc.id}" 的 baseUrl 包含已脱敏凭据且无法安全匹配本机目标，请重新配置或导入含凭据的备份。`,
+      });
+    }
+    const nextBaseUrl = resolvedBaseUrl.ok ? resolvedBaseUrl.value : inc.baseUrl;
     const redacted = inc.apiKey === REDACTED_SECRET_PLACEHOLDER;
     if (redacted) redactedFields.push(`settings.modelProfiles[${idx}].apiKey`);
 
@@ -257,7 +293,7 @@ async function computeRestorePlan(
       const sameNonSecret =
         prev.name === inc.name &&
         prev.presetId === inc.presetId &&
-        prev.baseUrl === inc.baseUrl &&
+        prev.baseUrl === nextBaseUrl &&
         prev.defaultModelId === inc.defaultModelId &&
         (!hasExplicitNewKey || prev.apiKey === inc.apiKey);
       if (sameNonSecret && (mode === 'merge' || hasExplicitNewKey || !prev.apiKey)) profUnchanged += 1;
@@ -279,7 +315,7 @@ async function computeRestorePlan(
         id: inc.id,
         name: inc.name,
         presetId: inc.presetId,
-        baseUrl: inc.baseUrl,
+        baseUrl: nextBaseUrl,
         defaultModelId: inc.defaultModelId,
         ...(hasExplicitNewKey ? { apiKey: inc.apiKey } : { clearApiKey: true }),
         ...(inc.updatedAt ? { updatedAt: inc.updatedAt } : {}),
@@ -292,7 +328,7 @@ async function computeRestorePlan(
           message: `Profile "${inc.name || inc.id}" has a redacted API key with no local key to preserve.`,
           messageZh: `配置 "${inc.name || inc.id}" 的 API Key 已脱敏且本地无既有密钥，恢复后需手动填写。`,
         });
-      } else if (redacted && prev?.apiKey && extractValidProfileOrigin(prev.baseUrl) !== extractValidProfileOrigin(inc.baseUrl)) {
+      } else if (redacted && prev?.apiKey && extractValidProfileOrigin(prev.baseUrl) !== extractValidProfileOrigin(nextBaseUrl)) {
         warnings.push({
           code: 'PROFILE_ORIGIN_CHANGED_KEY_CLEARED',
           path: `settings.modelProfiles[${idx}].apiKey`,
@@ -304,7 +340,7 @@ async function computeRestorePlan(
         id: inc.id,
         name: inc.name,
         presetId: inc.presetId,
-        baseUrl: inc.baseUrl,
+        baseUrl: nextBaseUrl,
         defaultModelId: inc.defaultModelId,
         ...(hasExplicitNewKey ? { apiKey: inc.apiKey } : {}),
         ...(inc.updatedAt ? { updatedAt: inc.updatedAt } : {}),
@@ -326,7 +362,7 @@ async function computeRestorePlan(
 
   const sameHubOrigin =
     Boolean(extractNormalizedOrigin(current.agentHubBaseUrl)) &&
-    extractNormalizedOrigin(current.agentHubBaseUrl) === extractNormalizedOrigin(bundle.settings.agentHubBaseUrl);
+    extractNormalizedOrigin(current.agentHubBaseUrl) === extractNormalizedOrigin(nextAgentHubBaseUrl);
   const explicitHubToken = !isRedactedOrEmpty(bundle.settings.agentHubToken, current.agentHubToken) ? bundle.settings.agentHubToken : '';
   const explicitHubCookie = !isRedactedOrEmpty(bundle.settings.agentHubCookie) ? bundle.settings.agentHubCookie : '';
   const explicitHubCfSecret = !isRedactedOrEmpty(bundle.settings.agentHubCfClientSecret, current.agentHubCfClientSecret) ? bundle.settings.agentHubCfClientSecret : '';
@@ -364,10 +400,10 @@ async function computeRestorePlan(
     defaultModelId: bundle.settings.defaultModelId,
     defaultHarnessMode: bundle.settings.defaultHarnessMode,
     defaultExecutionPlane: bundle.settings.defaultExecutionPlane,
-    upstreamBaseUrl: bundle.settings.upstreamBaseUrl,
+    upstreamBaseUrl: nextUpstreamBaseUrl,
     modelProfilePatches: profilePatches,
     activeModelProfileId: nextActiveId,
-    agentHubBaseUrl: bundle.settings.agentHubBaseUrl,
+    agentHubBaseUrl: nextAgentHubBaseUrl,
     agentHubToken: nextHubToken,
     agentHubCookie: nextHubCookie,
     agentHubCfClientId: bundle.settings.agentHubCfClientId,
@@ -385,9 +421,9 @@ async function computeRestorePlan(
     ['defaultModelId', current.defaultModelId, bundle.settings.defaultModelId],
     ['defaultHarnessMode', current.defaultHarnessMode, bundle.settings.defaultHarnessMode],
     ['defaultExecutionPlane', current.defaultExecutionPlane, bundle.settings.defaultExecutionPlane],
-    ['upstreamBaseUrl', current.upstreamBaseUrl, bundle.settings.upstreamBaseUrl],
+    ['upstreamBaseUrl', current.upstreamBaseUrl, nextUpstreamBaseUrl],
     ['activeModelProfileId', current.activeModelProfileId ?? '', nextActiveId],
-    ['agentHubBaseUrl', current.agentHubBaseUrl, bundle.settings.agentHubBaseUrl],
+    ['agentHubBaseUrl', current.agentHubBaseUrl, nextAgentHubBaseUrl],
     ['agentHubCfClientId', current.agentHubCfClientId, bundle.settings.agentHubCfClientId],
     ['smartPcActiveMute', current.smartPcActiveMute, bundle.settings.smartPcActiveMute],
     ['fcmEnabled', current.fcmEnabled, bundle.settings.fcmEnabled],
@@ -418,16 +454,42 @@ async function computeRestorePlan(
     const resolvedEntry: ConfigBackupMcpServerEntry = sanitizeMcpServerEntryForBackup(incomingEntry, true);
     if (incomingEntry.env) resolvedEntry.env = mergeMcpSecretMap(incomingEntry.env, prevEntry?.env, mode, `mcpServers.${name}.env`, redactedFields, warnings);
     if (incomingEntry.headers) resolvedEntry.headers = mergeMcpSecretMap(incomingEntry.headers, prevEntry?.headers, mode, `mcpServers.${name}.headers`, redactedFields, warnings);
-    if (typeof incomingEntry.url === 'string' && incomingEntry.url.includes(REDACTED_SECRET_PLACEHOLDER)) {
-      redactedFields.push(`mcpServers.${name}.url`);
+    if (typeof incomingEntry.url === 'string') {
+      const resolvedUrl = resolveRedactedUrl(incomingEntry.url, prevEntry?.url, mode);
+      if (resolvedUrl.hadRedacted) redactedFields.push(`mcpServers.${name}.url`);
+      if (resolvedUrl.ok) {
+        resolvedEntry.url = resolvedUrl.value;
+      } else {
+        reconfigureIssues.push({
+          code: 'REDACTED_MCP_URL_REQUIRES_RECONFIGURE',
+          path: `mcpServers.${name}.url`,
+          message: `MCP server "${name}" URL contains redacted credential(s) that cannot be safely matched to the local target; reconfigure this server or import a backup with credentials.`,
+          messageZh: `MCP 服务 "${name}" 的 URL 包含已脱敏凭据且无法安全匹配本机目标，请重新配置该服务或导入含凭据的备份。`,
+        });
+      }
     }
-    if (Array.isArray(incomingEntry.args) && incomingEntry.args.some((a) => a.includes(REDACTED_SECRET_PLACEHOLDER))) {
-      redactedFields.push(`mcpServers.${name}.args`);
+    if (Array.isArray(incomingEntry.args)) {
+      const resolvedArgs = resolveRedactedCliArgs(incomingEntry, prevEntry, mode);
+      if (resolvedArgs.hadRedacted) redactedFields.push(`mcpServers.${name}.args`);
+      if (resolvedArgs.ok) {
+        resolvedEntry.args = resolvedArgs.value;
+      } else {
+        reconfigureIssues.push({
+          code: 'REDACTED_MCP_ARGS_REQUIRES_RECONFIGURE',
+          path: `mcpServers.${name}.args`,
+          message: `MCP server "${name}" args contain redacted credential(s) that cannot be safely matched to the local target; reconfigure this server or import a backup with credentials.`,
+          messageZh: `MCP 服务 "${name}" 的启动参数包含已脱敏凭据且无法安全匹配本机目标，请重新配置该服务或导入含凭据的备份。`,
+        });
+      }
     }
     nextMcpServers[name] = resolvedEntry;
     if (!prevEntry) mcpAdded += 1;
     else if (JSON.stringify(prevEntry) === JSON.stringify(resolvedEntry)) mcpUnchanged += 1;
     else mcpUpdated += 1;
+  }
+
+  if (reconfigureIssues.length > 0) {
+    return { ok: false, issues: reconfigureIssues };
   }
 
   const existingCommands = await loadDiskSlashCommandsAsync(resolveCommandsDir(ctx), 'global');
