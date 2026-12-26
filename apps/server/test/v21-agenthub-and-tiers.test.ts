@@ -13,8 +13,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
-import { describeGatewayFetchError, resolveAgentHubProxyUrl } from '../src/agenthub-client.js';
+import { describeGatewayFetchError, resolveAgentHubProxyUrl, type AgentHubGatewayClient } from '../src/agenthub-client.js';
+import { DEFAULT_CROSS_DEVICE_CONFIG } from '../src/cross-device-bridge.js';
+import { executePcControlAction } from '../src/cross-device-pc-actions.js';
 import { createOsmatServer, type AdbExecInvocation, type OsmatServerHandle } from '../src/index.js';
+import { LOCAL_UNBOUND_RUNNER_ID } from '../src/local-runner-protocol.js';
+import type { AgentHubRouteContext } from '../src/routes-agenthub-v3.js';
+import { handleCrossDeviceRoute, handleRemoteRunnerSystemRoute } from '../src/routes-agenthub-v3-helpers.js';
 
 describe('Osmat Real AgentHub Remote v3 Gateway Proxy & Pi/OMO Tiering', () => {
   const tempDirs: string[] = [];
@@ -540,5 +545,98 @@ describe('Osmat Real AgentHub Remote v3 Gateway Proxy & Pi/OMO Tiering', () => {
     const delRes = await fetch(`${url}/v3/remote/runners/dev_demo-pc/sessions/s1`, { method: 'DELETE' });
     expect(delRes.status).toBe(200);
     expect(deleteHits).toBe(1);
+  });
+
+  it('guards local-osmat-runner telemetry from cloud proxying and aligns fallback cross-device config default', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'osmat-v21-local-guard-data-'));
+    const workspaceDir = mkdtempSync(join(tmpdir(), 'osmat-v21-local-guard-ws-'));
+    tempDirs.push(dataDir, workspaceDir);
+
+    let cloudHits = 0;
+    const gateway = createServer((_req: IncomingMessage, res: ServerResponse) => {
+      cloudHits += 1;
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'runner_not_found' }));
+    });
+    await new Promise<void>((done) => gateway.listen(0, '127.0.0.1', () => done()));
+    cleanups.push(() => new Promise<void>((done) => gateway.close(() => done())));
+    const gwUrl = `http://127.0.0.1:${(gateway.address() as AddressInfo).port}`;
+
+    server = createOsmatServer({ port: 0, dataDir, workspaceDir, skipAdbProbe: true });
+    server.productStore.updateSettings({ agentHubBaseUrl: gwUrl, agentHubToken: 'tok-local-guard' });
+    const { url } = await server.start(0);
+
+    // 1. Offline synthetic local runner /system returns 503 runner_offline with zero cloud gateway calls.
+    const sysRes = await fetch(`${url}/v3/remote/runners/${LOCAL_UNBOUND_RUNNER_ID}/system`);
+    expect(sysRes.status).toBe(503);
+    expect(await sysRes.json()).toEqual({ ok: false, local_direct: true, error: 'runner_offline' });
+    expect(cloudHits).toBe(0);
+
+    // 2. executePcControlAction(system_status) for local-osmat-runner returns 503 runner_offline with zero proxy calls.
+    let proxyCalls = 0;
+    const fakeAgentHubClient = {
+      proxyJson: async () => {
+        proxyCalls += 1;
+        return { ok: false, status: 404, body: { error: 'runner_not_found' } };
+      },
+    } as unknown as AgentHubGatewayClient;
+    const pcActionRes = await executePcControlAction({
+      agentHubClient: fakeAgentHubClient,
+      resolveRemoteControl: async () => ({
+        ok: false, source: 'manual', runnerId: LOCAL_UNBOUND_RUNNER_ID, deviceName: '', deviceCode: '',
+        tailnetCoordUrl: '', tailnetRelayUrl: '', publicCoordUrl: '', publicRelayUrl: '', hostRunning: false, requiresPin: true,
+      }),
+      input: { action: 'system_status', runnerId: LOCAL_UNBOUND_RUNNER_ID },
+    });
+    expect(pcActionRes).toEqual({
+      ok: false,
+      code: 'runner_offline',
+      error: 'runner_offline',
+      status: 503,
+      message: 'Local osmat-runner is offline.',
+    });
+    expect(proxyCalls).toBe(0);
+
+    // 3. Online local runner still serves 200 local telemetry snapshot before the synthetic guard runs.
+    const helperRes = await new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
+      const srv = createServer(async (req, res) => {
+        try {
+          const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+          const ctx = {
+            agentHubClient: fakeAgentHubClient,
+            localRunnerDirect: { matchesLocalRunnerId: async (id: string) => id === LOCAL_UNBOUND_RUNNER_ID },
+            systemTelemetry: { getSnapshot: async () => ({ ok: true, source: 'osmat-node', hostname: 'local-host' }) },
+          } as unknown as AgentHubRouteContext;
+          if (reqUrl.pathname === '/v1/cross-device/config') {
+            await handleCrossDeviceRoute(req, res, reqUrl.pathname, req.method ?? 'GET', ctx);
+            return;
+          }
+          await handleRemoteRunnerSystemRoute(res, reqUrl, reqUrl.pathname, reqUrl.search, LOCAL_UNBOUND_RUNNER_ID, ctx);
+        } catch (err) {
+          reject(err);
+        }
+      });
+      srv.listen(0, '127.0.0.1', async () => {
+        try {
+          const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+          const onlineResp = await fetch(`${base}/v3/remote/runners/${LOCAL_UNBOUND_RUNNER_ID}/system`);
+          const onlineBody = (await onlineResp.json()) as Record<string, unknown>;
+          // 4. GET /v1/cross-device/config without crossDeviceBridge returns DEFAULT_CROSS_DEVICE_CONFIG (allowRemoteDeviceControl: false).
+          const cfgResp = await fetch(`${base}/v1/cross-device/config`);
+          expect(cfgResp.status).toBe(200);
+          const cfgBody = (await cfgResp.json()) as { ok: boolean; config: Record<string, unknown> };
+          expect(cfgBody).toEqual({ ok: true, config: DEFAULT_CROSS_DEVICE_CONFIG });
+          expect(cfgBody.config.allowRemoteDeviceControl).toBe(false);
+          resolve({ status: onlineResp.status, body: onlineBody });
+        } catch (err) {
+          reject(err);
+        } finally {
+          srv.close();
+        }
+      });
+    });
+    expect(helperRes.status).toBe(200);
+    expect(helperRes.body).toEqual({ ok: true, source: 'osmat-node', hostname: 'local-host' });
+    expect(proxyCalls).toBe(0);
   });
 });
