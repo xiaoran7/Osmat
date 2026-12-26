@@ -5,7 +5,7 @@
 import { killProcessTreeSafe } from './process-tree.js';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { chmod, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -581,7 +581,19 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
 
   resolveSubdirInJail(rawSubdir?: string): string {
     if (!rawSubdir?.trim()) return this.rootDir;
-    return this.resolveJailedPath(rawSubdir, true).absPath;
+    const { absPath } = this.resolveJailedPath(rawSubdir, true);
+    try {
+      if (!statSync(absPath).isDirectory()) {
+        throw new Error(`Working directory is not a directory: ${rawSubdir}`);
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') throw new Error(`Working directory does not exist: ${rawSubdir}`);
+      if (code === 'ENOTDIR') throw new Error(`Working directory is not a directory: ${rawSubdir}`);
+      if (err instanceof Error && err.message.startsWith('Working directory ')) throw err;
+      throw new Error(`Working directory is not accessible: ${rawSubdir} (${errMsg(err)})`);
+    }
+    return absPath;
   }
 
   async execShell(params: {
@@ -608,12 +620,21 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
     const isWin = process.platform === 'win32';
     const winScript =
       `$__u8 = [System.Text.UTF8Encoding]::new($false); [Console]::InputEncoding = $__u8; [Console]::OutputEncoding = $__u8; $OutputEncoding = $__u8; $global:LASTEXITCODE = 0\n${command}\n$__ec = if ($global:LASTEXITCODE -ne 0) { [int]$global:LASTEXITCODE } elseif ($?) { 0 } else { 1 }\nexit $__ec`;
-    const child = spawn(
-      isWin ? 'powershell.exe' : '/bin/sh',
-      isWin ? ['-NoProfile', '-NonInteractive', '-Command', winScript] : ['-c', command],
-      { cwd: execCwd, windowsHide: true, detached: !isWin, stdio: ['ignore', 'pipe', 'pipe'] },
-    );
     const startedAt = performance.now();
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(
+        isWin ? 'powershell.exe' : '/bin/sh',
+        isWin ? ['-NoProfile', '-NonInteractive', '-Command', winScript] : ['-c', command],
+        { cwd: execCwd, windowsHide: true, detached: !isWin, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+    } catch (err) {
+      return {
+        ok: false, command, exitCode: 1, stdout: '', stderr: '', truncated: false,
+        durationMs: Math.round(performance.now() - startedAt),
+        timedOut: false, treeKilled: false, windowsHideApplied: true, error: errMsg(err),
+      };
+    }
 
     return new Promise<WorkspaceShellResult>((resolveExec) => {
       const stdoutRing = new Utf8TailRing(MAX_SHELL_BUFFER_CHARS);

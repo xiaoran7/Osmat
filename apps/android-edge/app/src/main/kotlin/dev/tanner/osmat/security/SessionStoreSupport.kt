@@ -83,7 +83,11 @@ internal object SessionStoreSupport {
             val msg = record.messages[i]
             if ((msg.role == "assistant" || msg.role == "user") && msg.content.isNotEmpty()) {
                 val collapsed = msg.content.replace(WHITESPACE_REGEX, " ").trim()
-                if (collapsed.isNotEmpty()) return collapsed.take(140)
+                if (collapsed.isNotEmpty()) {
+                    val end = minOf(140, collapsed.length)
+                    val safeEnd = if (end < collapsed.length && Character.isHighSurrogate(collapsed[end - 1]) && Character.isLowSurrogate(collapsed[end])) end - 1 else end
+                    return collapsed.substring(0, safeEnd)
+                }
             }
         }
         return ""

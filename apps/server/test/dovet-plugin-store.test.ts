@@ -332,4 +332,50 @@ describe('DovetPluginStore origin binding, atomic updates & env URL resilience',
     expect(patchJson.config.senderName).toBe('ResilientHost');
     expect(patchJson.config.effectiveServerUrl).toBe('https://relay-saved.example.com');
   });
+
+  it('ignores masked authCodePreview placeholders on same-origin edits, origin switches, and effective env/local secrets', () => {
+    const dataDir = makeDir('osmat-dovet-mask-store-');
+    const store = new DovetPluginStore({ dataDir, localConfigPaths: [], env: {} });
+    const initial = store.updateConfig({
+      enabled: true,
+      serverUrl: 'https://relay-a.example.com',
+      authCode: 'real-secret-9999',
+    });
+    expect(initial.authCodePreview).toBe('real••••9999');
+
+    // Same-origin edit echoing authCodePreview must preserve the stored secret
+    const sameOrigin = store.updateConfig({
+      enabled: true,
+      senderName: 'RenamedHost',
+      authCode: initial.authCodePreview,
+    });
+    expect(sameOrigin.senderName).toBe('RenamedHost');
+    expect(store.getRawConfig().authCode).toBe('real-secret-9999');
+    expect(store.resolveEffectiveConnection().authCode).toBe('real-secret-9999');
+
+    // Origin change echoing authCodePreview must NOT bypass clearStaleAuth
+    const switched = store.updateConfig({
+      serverUrl: 'https://relay-b.example.com',
+      authCode: initial.authCodePreview,
+    });
+    expect(switched.effectiveServerUrl).toBe('https://relay-b.example.com');
+    expect(switched.hasAuthCode).toBe(false);
+    expect(store.getRawConfig().authCode).toBe('');
+    const persisted = JSON.parse(readFileSync(join(dataDir, 'dovet-plugin.json'), 'utf8')) as Record<string, unknown>;
+    expect(persisted.authCode).toBe('');
+    expect(persisted.credentialOrigin).toBe('');
+
+    // Effective secret from env: echoing its masked preview must not overwrite empty stored authCode
+    const envDir = makeDir('osmat-dovet-mask-env-');
+    const envStore = new DovetPluginStore({
+      dataDir: envDir,
+      localConfigPaths: [],
+      env: { OSMAT_DOVET_URL: 'https://relay-env.example.com', OSMAT_DOVET_AUTH_CODE: 'env-secret-8888' },
+    });
+    const envPublic = envStore.getPublicConfig();
+    expect(envPublic.authCodePreview).toBe('env-••••8888');
+    envStore.updateConfig({ enabled: true, authCode: envPublic.authCodePreview });
+    expect(envStore.getRawConfig().authCode).toBe('');
+    expect(envStore.resolveEffectiveConnection().authCode).toBe('env-secret-8888');
+  });
 });

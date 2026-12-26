@@ -104,8 +104,8 @@ vi.mock('react', async (importOriginal) => {
   };
 });
 
-import { clearBootstrapSwrSnapshot, setBootstrapSwrTenantScope } from '../src/state/productAndroidBridge';
-import { setStoredGatewayBaseUrl } from '../src/state/productApiClient';
+import { clearBootstrapSwrSnapshot, LS_PRODUCT_KEYS, setBootstrapSwrTenantScope } from '../src/state/productAndroidBridge';
+import { resetAndroidLoopbackTokenCacheForTest, setStoredGatewayBaseUrl } from '../src/state/productApiClient';
 import { useProductStore } from '../src/state/useProductStore';
 import type { OsmatProductStore } from '../src/types/product';
 
@@ -357,5 +357,98 @@ describe('useProductStore branchFromEntry navigation & gateway scope guards', ()
     expect(store.sessions.map((s) => s.sessionId)).toContain('sess-branch-ok');
     expect(store.toasts.some((t) => t.message === '已创建分支对话')).toBe(true);
     unmountHarness(h);
+  });
+
+  it('returns null, shows toast, preserves welcome quotes/images, and avoids phantom session on createNewSession failure', async () => {
+    stubBrowserWindow();
+    const sessA = makeSession('sess-a', 'Session A', '2026-12-24T00:02:00Z');
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/v1/product/bootstrap')) return Promise.resolve(makeBootstrapResponse([sessA]));
+      if (url.endsWith('/v1/sessions') && method === 'POST') return Promise.resolve(Response.json({ ok: false }, { status: 500 }));
+      if (url.includes('/v1/runs/active')) return Promise.resolve(Response.json({ ok: true, runs: [] }));
+      return Promise.resolve(Response.json({ ok: true }));
+    }));
+
+    const h = createHarness();
+    let store = renderStore(h);
+    await flushMicrotasks();
+    store = renderStore(h);
+    expect(store.activeSessionId).toBe('');
+
+    store.addQuote('assistant', 'keep this quote');
+    store.addImageAttachments([{ id: 'img-1', name: 'diagram.png', mediaType: 'image/png', dataBase64: 'aGVsbG8=', previewUrl: 'data:image/png;base64,aGVsbG8=' }]);
+    store = renderStore(h);
+    expect(store.quotes).toHaveLength(1);
+    expect(store.attachedImages).toHaveLength(1);
+
+    const createdId = await store.createNewSession({ title: 'Should Fail' });
+    await flushMicrotasks();
+    store = renderStore(h);
+
+    expect(createdId).toBeNull();
+    expect(store.activeSessionId).toBe('');
+    expect(store.sessions.map((s) => s.sessionId)).toEqual(['sess-a']);
+    expect(store.quotes.map((q) => q.text)).toEqual(['keep this quote']);
+    expect(store.attachedImages.map((img) => img.name)).toEqual(['diagram.png']);
+    expect(store.toasts.some((t) => t.message === '新建对话失败，请检查服务连接')).toBe(true);
+    expect(window.localStorage.getItem(LS_PRODUCT_KEYS.sessions)).toBeNull();
+    unmountHarness(h);
+  });
+
+  it('shows error toast and does not create phantom local branch when android-standalone branch fails', async () => {
+    resetAndroidLoopbackTokenCacheForTest();
+    stubBrowserWindow('http://127.0.0.1:4391');
+    (window as unknown as { OsmatAndroidBridge?: { getLoopbackToken: () => string } }).OsmatAndroidBridge = {
+      getLoopbackToken: () => 'tok_branch_fail',
+    };
+    const sessA = makeSession('sess-a', 'Session A', '2026-12-24T00:02:00Z');
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/v1/android/status')) {
+        return Promise.resolve(Response.json({ ok: true, version: '2.11.1', config: { defaultModel: 'm1' } }));
+      }
+      if (url.includes('/v1/sessions/sess-a/branch') && method === 'POST') {
+        return Promise.resolve(Response.json({ ok: false, error: 'branch_failed' }, { status: 500 }));
+      }
+      if (url.includes('/v1/sessions/sess-a') && method === 'GET') {
+        return Promise.resolve(Response.json({
+          ok: true,
+          session: { id: sessA.sessionId, title: sessA.title, modelId: sessA.modelId, entries: sessA.entries, updatedAt: sessA.updatedAt },
+        }));
+      }
+      if (url.includes('/v1/sessions') && method === 'GET') {
+        return Promise.resolve(Response.json({
+          ok: true,
+          sessions: [{ id: sessA.sessionId, title: sessA.title, modelId: sessA.modelId, entries: sessA.entries, updatedAt: sessA.updatedAt }],
+        }));
+      }
+      if (url.endsWith('/v1/memory')) return Promise.resolve(Response.json({ ok: true, memoryMd: '', userMd: '' }));
+      if (url.endsWith('/v1/skills')) return Promise.resolve(Response.json({ ok: true, skills: [] }));
+      if (url.endsWith('/v1/models/probe')) return Promise.resolve(Response.json({ ok: true, models: [] }));
+      if (url.includes('/v1/runs/active')) return Promise.resolve(Response.json({ ok: true, runs: [] }));
+      return Promise.resolve(Response.json({ ok: true }));
+    }));
+
+    const h = createHarness();
+    let store = renderStore(h, 'sess-a');
+    await store.refreshBootstrap();
+    await flushMicrotasks();
+    store = renderStore(h, 'sess-a');
+    expect(store.connectionMode).toBe('android-standalone');
+    expect(store.activeSessionId).toBe('sess-a');
+
+    await store.branchFromEntry('sess-a', 'sess-a_u1');
+    await flushMicrotasks();
+    store = renderStore(h, 'sess-a');
+
+    expect(store.activeSessionId).toBe('sess-a');
+    expect(store.sessions.map((s) => s.sessionId)).toEqual(['sess-a']);
+    expect(store.toasts.some((t) => t.message === '无法从此处创建分支')).toBe(true);
+    expect(window.localStorage.getItem(LS_PRODUCT_KEYS.sessions)).toBeNull();
+    unmountHarness(h);
+    resetAndroidLoopbackTokenCacheForTest();
   });
 });

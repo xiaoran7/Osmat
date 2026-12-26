@@ -4,7 +4,7 @@
  */
 import { DEFAULT_DIY_PROFILE, classifyMagpieModel } from '@osmat/plugins';
 import { readStoredUiPrefs } from './uiPreferences';
-import { hasTodoWriteEntries, isHarnessMode, parseContextPolicy, resolveBranchTodos, truncateSessionTreeEntries } from '@osmat/protocol';
+import { isHarnessMode, parseContextPolicy, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry,
 } from '@osmat/harness';
@@ -14,6 +14,7 @@ import type {
   PermissionPolicy, PersistentChatSession, ProductHostCapabilities, RunStreamSseEvent, SessionTreeEntry,
   SkillCategory, SkillDocument, TodoChecklistItem, TodoChecklistStatus, WireImageAttachment, WireTokenUsage,
 } from '@osmat/protocol';
+import { hasTodoWriteEntries, resolveBranchTodos } from '@osmat/protocol';
 import type { ConnectionRuntimeMode, MainPageId, ProductEffortLevel, ProductSettingsState } from '../types/product';
 import { getSessionActiveBranchEntries } from './productSessionTree';
 import { resolveUnifiedWebEndpointAndProfiles, sanitizeProfilesForStorage } from './modelProviderProfiles';

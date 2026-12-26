@@ -692,9 +692,16 @@ export class AgentHubGatewayClient {
       const writeChunk = async (chunk: Uint8Array): Promise<void> => {
         if (chunk.byteLength > 0 && !res.write(chunk) && !abort.signal.aborted && !res.writableEnded) {
           await new Promise<void>((resolveDrain) => {
-            const onDone = (): void => { res.off('drain', onDone); res.off('close', onDone); resolveDrain(); };
+            const onDone = (): void => {
+              res.off('drain', onDone);
+              res.off('close', onDone);
+              abort.signal.removeEventListener('abort', onDone);
+              resolveDrain();
+            };
             res.once('drain', onDone);
             res.once('close', onDone);
+            abort.signal.addEventListener('abort', onDone, { once: true });
+            if (abort.signal.aborted || res.writableEnded) onDone();
           });
         }
       };

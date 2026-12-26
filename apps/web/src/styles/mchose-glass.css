@@ -282,7 +282,7 @@
   .sidebar-empty-card, .remote-attention-queue, .remote-account-card, .tool-group-pill,
   .dovet-empty, .dovet-composer, .mp-card, .mp-kpi-tile, .mp-probe-box,
   .ah-hub-hero, .ah-runner-card, .ah-hub-empty-card, .ah-history-disclosure-btn,
-  .ah-context-strip, .ah-empty-stage, .ah-fencing-bar, .ah-approval-card, .ah-question-card,
+  .ah-context-strip:not(.is-unified), .ah-empty-stage, .ah-fencing-bar, .ah-approval-card, .ah-question-card,
   .ah-hub-attention, .local-int-card, .dev-metric-card, .dev-sys-list, .dev-route-form, .remote-plan-checklist
 ) {
   background: var(--mg-card); border-color: var(--mg-border);
