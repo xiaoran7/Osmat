@@ -107,6 +107,49 @@ function writeDraftSyncState(storageKey: string, value: Sync): void {
   writeLocalJson(DRAFT_SYNC_LRU_KEY, ordered);
 }
 
+function removeDraftSyncState(storageKey: string): void {
+  if (typeof window === 'undefined') return;
+  let storage: Storage | undefined;
+  try { storage = window.localStorage; } catch { return; }
+  if (!storage) return;
+  try { storage.removeItem?.(storageKey); } catch { /* ignore */ }
+  const tracked = readLocalJson<string[]>(DRAFT_SYNC_LRU_KEY, []);
+  const nextTracked = tracked.filter((key) => typeof key === 'string' && key !== storageKey);
+  if (nextTracked.length !== tracked.length) {
+    writeLocalJson(DRAFT_SYNC_LRU_KEY, nextTracked);
+  }
+}
+
+export function migrateSharedDraftSyncState(
+  runnerId: string,
+  fromHubSessionId: string,
+  toHubSessionId: string,
+  scope?: DraftScopeIdentity,
+): boolean {
+  if (!runnerId || !fromHubSessionId || !toHubSessionId || fromHubSessionId === toHubSessionId) return false;
+  const fromKey = buildDraftStorageKey(remoteQueuePath({ runnerId, hubSessionId: fromHubSessionId }), scope);
+  const toKey = buildDraftStorageKey(remoteQueuePath({ runnerId, hubSessionId: toHubSessionId }), scope);
+  if (fromKey === toKey) return false;
+  const fromSync = readDraftSyncState(fromKey);
+  if (!fromSync || typeof fromSync !== 'object') return false;
+  const fromRev = typeof fromSync.revision === 'number' && Number.isFinite(fromSync.revision) ? fromSync.revision : 0;
+  const fromDirty = Boolean(fromSync.dirty);
+  const toSync = readDraftSyncState(toKey);
+  const hasToSync = Boolean(toSync && typeof toSync === 'object');
+  const toRev = hasToSync && typeof toSync!.revision === 'number' && Number.isFinite(toSync!.revision)
+    ? toSync!.revision
+    : 0;
+  const toDirty = hasToSync && Boolean(toSync!.dirty);
+
+  removeDraftSyncState(fromKey);
+  if (!hasToSync || fromRev >= toRev) {
+    const nextDirty = hasToSync && toRev === fromRev ? (toDirty || fromDirty) : fromDirty;
+    writeDraftSyncState(toKey, { revision: fromRev, dirty: nextDirty });
+    bumpDraftEditGeneration(toKey);
+  }
+  return true;
+}
+
 export function legacySessionDraftScopeKey(session: Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'>): string {
   return `ah:${session.runnerId}::${session.hubSessionId}`;
 }

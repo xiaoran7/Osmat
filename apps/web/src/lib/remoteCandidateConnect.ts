@@ -23,8 +23,13 @@ import {
   type RemoteCommandRetryDecision,
 } from './remoteCommandRetry';
 import { migrateCachedRemoteSessionEvents } from '../state/agentHubPreload';
-import { buildSessionDraftScopeKey, type DraftScopeIdentity } from '../state/useSharedDraft';
-import { migrateScrollPosition, migrateSessionDraft } from '../utils/experienceContinuity';
+import { migrateRemoteSessionPreference } from '../state/remoteSessionPreferences';
+import {
+  buildSessionDraftScopeKey,
+  migrateSharedDraftSyncState,
+  type DraftScopeIdentity,
+} from '../state/useSharedDraft';
+import { migrateScrollPosition, migrateSessionDraft, readSessionDraft } from '../utils/experienceContinuity';
 
 export function createOptimisticCandidateSession(
   runner: RemoteRunnerInfo,
@@ -130,7 +135,14 @@ export function migrateRemoteHubIdentityState(params: {
   flushDraft?.();
   const draftKey = (id: string) =>
     draftScope ? buildSessionDraftScopeKey({ runnerId, hubSessionId: id }, draftScope) : `ah:${runnerId}::${id}`;
-  migrateSessionDraft(draftKey(fromHubSessionId), draftKey(toHubSessionId));
+  const fromDraftKey = draftKey(fromHubSessionId);
+  const toDraftKey = draftKey(toHubSessionId);
+  const hasTargetDraft = Boolean(readSessionDraft(toDraftKey));
+  migrateSessionDraft(fromDraftKey, toDraftKey);
+  if (!hasTargetDraft) {
+    migrateSharedDraftSyncState(runnerId, fromHubSessionId, toHubSessionId, draftScope);
+  }
+  migrateRemoteSessionPreference(runnerId, fromHubSessionId, toHubSessionId, draftScope);
   migrateScrollPosition(`ah:${runnerId}::${fromHubSessionId}`, `ah:${runnerId}::${toHubSessionId}`);
   migrateAttachments?.(
     { runnerId, hubSessionId: fromHubSessionId },
