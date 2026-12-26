@@ -308,13 +308,14 @@ export function translateLocalExecuteResponse(
         body: {
           ok: false,
           local_direct: true,
+          indeterminate: true,
           error: 'command_outcome_unknown',
           message: '工作站回执未收到，正在核对会话',
           ...(fallbackCmdId ? { commandId: fallbackCmdId } : {}),
         },
       },
       invalidateRunnerStatus: false,
-      invalidateSnapshots: false,
+      invalidateSnapshots: true,
     };
   }
 

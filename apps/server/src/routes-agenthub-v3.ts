@@ -29,6 +29,7 @@ import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import type { ProductStore } from './product-store.js';
 import { readJsonFileSafe } from './product-store-io.js';
 import {
+  extractRemoteV3RunnerId,
   handleCrossDeviceRoute,
   handleDesktopSystemStatusRoute,
   handleRemoteRunnerSystemRoute,
@@ -468,6 +469,9 @@ export async function handleEmbeddedAgentHubRoute(
 
     if (method === 'GET' && /^\/v3\/remote\/runners\/[^/]+\/desktop\/stream$/.test(safePath)) {
       if (rejectUntrustedOrigin(req, res)) return true;
+      if (isSyntheticLocalRunnerId(extractRemoteV3RunnerId(safePath, reqUrl))) {
+        return sendSyntheticRunnerUnavailable(res);
+      }
       await agentHubClient.proxySseStream(req, res, forwardSearch, safePath);
       return true;
     }
@@ -717,6 +721,13 @@ export async function handleEmbeddedAgentHubRoute(
     const systemMatch = method === 'GET' ? /^\/v3\/remote\/runners\/([^/]+)\/system$/i.exec(safePath) : null;
     if (systemMatch) {
       return handleRemoteRunnerSystemRoute(res, reqUrl, safePath, forwardSearch, decodeURIComponent(systemMatch[1]!), ctx);
+    }
+
+    if (
+      (method === 'GET' || method === 'DELETE' || method === 'POST' || method === 'PUT' || method === 'PATCH') &&
+      isSyntheticLocalRunnerId(extractRemoteV3RunnerId(safePath, reqUrl))
+    ) {
+      return sendSyntheticRunnerUnavailable(res);
     }
 
     if (method === 'GET' || method === 'DELETE') {
