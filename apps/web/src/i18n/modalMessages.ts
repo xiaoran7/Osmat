@@ -47,9 +47,6 @@ export const MODAL_MESSAGES_ZH = {
   cmdkExportMarkdown: '导出当前会话为 Markdown (.md)',
   cmdkExportJson: '导出当前会话为 JSON (.json)',
   cmdkCopyMarkdown: '复制当前会话为 Markdown',
-  exportMenuAria: '导出会话',
-  exportJson: '导出 JSON',
-  copyAsMarkdown: '复制为 Markdown',
 
   cmdkBadgeArchived: '已归档',
   cmdkBadgePinned: '已置顶',
@@ -126,9 +123,6 @@ export const MODAL_MESSAGES_EN = {
   cmdkExportMarkdown: 'Export current session as Markdown (.md)',
   cmdkExportJson: 'Export current session as JSON (.json)',
   cmdkCopyMarkdown: 'Copy current session as Markdown',
-  exportMenuAria: 'Export session',
-  exportJson: 'Export JSON',
-  copyAsMarkdown: 'Copy as Markdown',
 
   cmdkBadgeArchived: 'Archived',
   cmdkBadgePinned: 'Pinned',
