@@ -174,10 +174,6 @@ fn probe_runner_http_api(port: u16, timeout_ms: u64) -> RunnerHttpStatusProbe {
     )
 }
 
-pub fn probe_runner_http_status(port: u16, timeout_ms: u64) -> bool {
-    probe_runner_http_api(port, timeout_ms).reachable
-}
-
 fn is_managed_runner_alive() -> Option<u32> {
     poll_managed_child_or_reap_cage(managed_runner_child(), runner_job_cage())
 }
@@ -471,7 +467,7 @@ fn start_osmat_runner_locked(
         &APP_SHUTTING_DOWN,
         &RUNNER_STOP_REQUESTED,
         || is_managed_runner_alive().is_some(),
-        || probe_runner_http_status(current.port, 500),
+        || probe_runner_http_api(current.port, 500),
         thread::sleep,
     ) {
         RunnerStartWaitOutcome::Ready => {

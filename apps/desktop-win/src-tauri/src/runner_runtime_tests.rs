@@ -23,7 +23,7 @@ fn probes_external_runner_status_and_formats_login_command() {
             let _ = stream.write_all(resp.as_bytes());
         }
     });
-    assert!(probe_runner_http_status(port, 400));
+    assert!(probe_runner_http_api(port, 400).reachable);
     let _ = srv.join();
 
     let base = env::temp_dir().join(format!("osmat-runner-prefs-{}", std::process::id()));
