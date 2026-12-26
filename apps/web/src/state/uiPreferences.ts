@@ -80,7 +80,7 @@ export interface OsmatBackgroundPrefs {
   mediaKind: 'image' | 'video' | null;
   mediaExternalUrl: string;
   hasStoredBlob: boolean;
-  mediaRevision?: number;
+  mediaRevision?: string;
 }
 
 export interface OsmatNotificationPrefs {
@@ -155,10 +155,36 @@ const IDB_NAME = 'osmat_media_store_v1';
 const IDB_STORE = 'wallpapers';
 const IDB_KEY = 'custom_backdrop_blob';
 
-export function nextMediaRevision(current?: number): number {
-  return typeof current === 'number' && Number.isFinite(current) && current >= 0
-    ? Math.floor(current) + 1
-    : 1;
+let mediaRevisionSeq = 0;
+
+function normalizeMediaRevision(raw: unknown): string {
+  if (typeof raw === 'string') return raw.trim();
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    return String(Math.floor(raw));
+  }
+  return '';
+}
+
+function randomMediaRevisionEntropy(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    const bytes = new Uint8Array(8);
+    globalThis.crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  return Math.random().toString(36).slice(2, 10);
+}
+
+export function nextMediaRevision(current?: string | number): string {
+  const prev = normalizeMediaRevision(current);
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    mediaRevisionSeq += 1;
+    const candidate = `${Date.now().toString(36)}-${mediaRevisionSeq.toString(36)}-${randomMediaRevisionEntropy()}`;
+    if (candidate !== prev) return candidate;
+  }
+  return `${prev || 'rev'}-${++mediaRevisionSeq}`;
 }
 
 function readStorageThemeMode(): OsmatThemeMode {
@@ -193,7 +219,7 @@ export const DEFAULT_UI_PREFS: OsmatUiPreferences = {
     mediaKind: null,
     mediaExternalUrl: '',
     hasStoredBlob: false,
-    mediaRevision: 0,
+    mediaRevision: '',
   },
   notifications: {
     enabled: true,
@@ -366,10 +392,7 @@ export function readStoredUiPrefs(): OsmatUiPreferences {
         mode: migratedMode,
         mediaExternalUrl: cleanMediaUrl,
         hasStoredBlob: Boolean(rawBg.hasStoredBlob && (migratedMode === 'media' || rawBg.mediaKind)),
-        mediaRevision:
-          typeof rawBg.mediaRevision === 'number' && Number.isFinite(rawBg.mediaRevision) && rawBg.mediaRevision >= 0
-            ? Math.floor(rawBg.mediaRevision)
-            : 0,
+        mediaRevision: normalizeMediaRevision(rawBg.mediaRevision),
         glassAlpha: migratedAlpha,
         acrylicBlurPx: migratedBlur,
         veilPct: typeof rawBg.veilPct === 'number' ? rawBg.veilPct : DEFAULT_UI_PREFS.background.veilPct,
@@ -553,7 +576,7 @@ export function useUiPreferences(
     persisterRef.current = createUiPrefsPersister(PREFS_DEBOUNCE_MS);
   }
   const currentObjectUrlRef = useRef<string>('');
-  const loadedMediaRevisionRef = useRef<number | null>(null);
+  const loadedMediaRevisionRef = useRef<string | null>(null);
   const loadSeqRef = useRef<number>(0);
 
   const flushPendingUiPrefs = useCallback(() => {
@@ -578,7 +601,7 @@ export function useUiPreferences(
       URL.revokeObjectURL(currentObjectUrlRef.current);
     }
     currentObjectUrlRef.current = nextUrl;
-    loadedMediaRevisionRef.current = nextUrl ? (latestPrefsRef.current.background.mediaRevision ?? 0) : null;
+    loadedMediaRevisionRef.current = nextUrl ? (latestPrefsRef.current.background.mediaRevision ?? '') : null;
     setCustomMediaObjectUrlState(nextUrl);
   }, []);
 
@@ -650,7 +673,7 @@ export function useUiPreferences(
     };
   }, []);
 
-  const mediaRevision = prefs.background.mediaRevision ?? 0;
+  const mediaRevision = prefs.background.mediaRevision ?? '';
 
   useEffect(() => {
     if (prefs.background.mode === 'media' && prefs.background.hasStoredBlob) {

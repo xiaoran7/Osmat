@@ -10,20 +10,48 @@ import vm from 'node:vm';
 import type { ReactElement } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-const effectCleanups: Array<() => void> = [];
-let hookIndex = 0;
-let hookSlots: unknown[] = [];
+interface HookContext {
+  slots: unknown[];
+  index: number;
+  cleanups: Array<() => void>;
+}
+
+const extraHookContexts: HookContext[] = [];
+const defaultHookCtx: HookContext = { slots: [], index: 0, cleanups: [] };
+let activeHookCtx: HookContext = defaultHookCtx;
+
+function createHookContext(): HookContext {
+  const ctx: HookContext = { slots: [], index: 0, cleanups: [] };
+  extraHookContexts.push(ctx);
+  return ctx;
+}
+
+function withHookContext<T>(ctx: HookContext, fn: () => T): T {
+  const prev = activeHookCtx;
+  activeHookCtx = ctx;
+  ctx.index = 0;
+  try {
+    return fn();
+  } finally {
+    activeHookCtx = prev;
+  }
+}
 
 function resetHookRuntime() {
-  while (effectCleanups.length > 0) {
-    effectCleanups.pop()?.();
+  for (const ctx of [defaultHookCtx, ...extraHookContexts]) {
+    while (ctx.cleanups.length > 0) {
+      ctx.cleanups.pop()?.();
+    }
+    ctx.slots = [];
+    ctx.index = 0;
   }
-  hookSlots = [];
-  hookIndex = 0;
+  extraHookContexts.length = 0;
+  activeHookCtx = defaultHookCtx;
 }
 
 function beginRender() {
-  hookIndex = 0;
+  activeHookCtx = defaultHookCtx;
+  defaultHookCtx.index = 0;
 }
 
 function depsEqual(prev: readonly unknown[] | undefined, next: readonly unknown[] | undefined): boolean {
@@ -40,36 +68,39 @@ vi.mock('react', async (importOriginal) => {
     ...actual,
     memo: <T,>(component: T) => component,
     useState: <T,>(initial: T | (() => T)) => {
-      const idx = hookIndex++;
-      if (!(idx in hookSlots)) {
-        hookSlots[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
+      const ctx = activeHookCtx;
+      const idx = ctx.index++;
+      if (!(idx in ctx.slots)) {
+        ctx.slots[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
       }
       const setter = (next: T | ((prev: T) => T)) => {
-        const prev = hookSlots[idx] as T;
-        hookSlots[idx] = typeof next === 'function' ? (next as (p: T) => T)(prev) : next;
+        const prev = ctx.slots[idx] as T;
+        ctx.slots[idx] = typeof next === 'function' ? (next as (p: T) => T)(prev) : next;
       };
-      return [hookSlots[idx] as T, setter] as const;
+      return [ctx.slots[idx] as T, setter] as const;
     },
     useRef: <T,>(initial: T) => {
-      const idx = hookIndex++;
-      if (!(idx in hookSlots)) {
-        hookSlots[idx] = { current: initial };
+      const ctx = activeHookCtx;
+      const idx = ctx.index++;
+      if (!(idx in ctx.slots)) {
+        ctx.slots[idx] = { current: initial };
       }
-      return hookSlots[idx] as { current: T };
+      return ctx.slots[idx] as { current: T };
     },
     useCallback: <T extends (...args: never[]) => unknown>(fn: T) => fn,
     useContext: () => ({ locale: 'zh', t: new Proxy({}, { get: (_target, prop) => String(prop) }) }),
     useId: () => 'test-id',
     useMemo: <T,>(fn: () => T) => fn(),
     useEffect: (fn: () => void | (() => void), deps?: readonly unknown[]) => {
-      const idx = hookIndex++;
-      const prev = hookSlots[idx] as { deps?: readonly unknown[]; cleanup?: () => void } | undefined;
+      const ctx = activeHookCtx;
+      const idx = ctx.index++;
+      const prev = ctx.slots[idx] as { deps?: readonly unknown[]; cleanup?: () => void } | undefined;
       if (!prev || !depsEqual(prev.deps, deps)) {
         prev?.cleanup?.();
         const cleanup = fn();
         const entry = { deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined };
-        hookSlots[idx] = entry;
-        if (entry.cleanup) effectCleanups.push(entry.cleanup);
+        ctx.slots[idx] = entry;
+        if (entry.cleanup) ctx.cleanups.push(entry.cleanup);
       }
     },
   };
@@ -143,6 +174,55 @@ function runThemeBoot(initialStorage: Record<string, string>) {
     URL,
   });
   return { dataset, cssVars };
+}
+
+function createMockIndexedDb(onGet: (resolve: (blob: Blob | null) => void) => void) {
+  return {
+    open: () => {
+      const openReq: Record<string, unknown> = {};
+      const db = {
+        objectStoreNames: { contains: () => true },
+        createObjectStore: vi.fn(),
+        close: vi.fn(),
+        transaction: () => ({
+          objectStore: () => ({
+            get: () => {
+              const getReq: Record<string, unknown> = {};
+              onGet((blob) => {
+                getReq.result = blob;
+                (getReq.onsuccess as (() => void) | undefined)?.();
+              });
+              return getReq;
+            },
+          }),
+        }),
+      };
+      queueMicrotask(() => {
+        openReq.result = db;
+        (openReq.onsuccess as (() => void) | undefined)?.();
+      });
+      return openReq;
+    },
+  };
+}
+
+function stubDocument(dataset: Record<string, string> = { theme: 'light' }, cssVars?: Map<string, string>) {
+  vi.stubGlobal('document', {
+    visibilityState: 'visible',
+    hidden: false,
+    documentElement: {
+      lang: 'zh-CN',
+      dataset,
+      style: {
+        setProperty: (k: string, v: string) => {
+          cssVars?.set(k, v);
+        },
+      },
+    },
+    querySelector: () => null,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  });
 }
 
 function findElementByType(node: unknown, targetType: string): ReactElement<Record<string, unknown>> | null {
@@ -271,17 +351,7 @@ describe('Cross-tab appearance sync, pre-paint media fallback & media retry reco
         listeners.get(type)?.delete(cb);
       },
     });
-    vi.stubGlobal('document', {
-      visibilityState: 'visible',
-      documentElement: {
-        lang: 'zh-CN',
-        dataset,
-        style: { setProperty: (k: string, v: string) => { cssVars.set(k, v); } },
-      },
-      querySelector: () => null,
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    });
+    stubDocument(dataset, cssVars);
     vi.stubGlobal('localStorage', storage);
 
     let activeTheme: OsmatThemeMode = 'light';
@@ -344,35 +414,7 @@ describe('Cross-tab appearance sync, pre-paint media fallback & media retry reco
     const createdUrls: string[] = [];
     const revokedUrls: string[] = [];
 
-    const mockIndexedDb = {
-      open: () => {
-        const openReq: Record<string, unknown> = {};
-        const db = {
-          objectStoreNames: { contains: () => true },
-          createObjectStore: vi.fn(),
-          close: vi.fn(),
-          transaction: () => ({
-            objectStore: () => ({
-              get: () => {
-                const getReq: Record<string, unknown> = {};
-                pendingGets.push((blob) => {
-                  getReq.result = blob;
-                  (getReq.onsuccess as (() => void) | undefined)?.();
-                });
-                return getReq;
-              },
-            }),
-          }),
-        };
-        queueMicrotask(() => {
-          openReq.result = db;
-          (openReq.onsuccess as (() => void) | undefined)?.();
-        });
-        return openReq;
-      },
-    };
-
-    vi.stubGlobal('indexedDB', mockIndexedDb);
+    vi.stubGlobal('indexedDB', createMockIndexedDb((resolve) => pendingGets.push(resolve)));
     vi.stubGlobal('URL', {
       ...URL,
       createObjectURL: vi.fn(() => {
@@ -396,23 +438,13 @@ describe('Cross-tab appearance sync, pre-paint media fallback & media retry reco
         listeners.get(type)?.delete(cb);
       },
     });
-    vi.stubGlobal('document', {
-      visibilityState: 'visible',
-      documentElement: {
-        lang: 'zh-CN',
-        dataset: { theme: 'light' },
-        style: { setProperty: () => {} },
-      },
-      querySelector: () => null,
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    });
+    stubDocument();
     vi.stubGlobal('localStorage', storage);
 
-    // Legacy record without mediaRevision safely defaults to 0
+    // Legacy record without mediaRevision safely defaults to ''
     beginRender();
     let hook = useUiPreferences('light');
-    expect(hook.prefs.background.mediaRevision).toBe(0);
+    expect(hook.prefs.background.mediaRevision).toBe('');
     await new Promise((r) => setTimeout(r, 0));
     expect(pendingGets).toHaveLength(1);
     pendingGets.shift()!(new Blob(['img-v1'], { type: 'image/png' }));
@@ -423,7 +455,9 @@ describe('Cross-tab appearance sync, pre-paint media fallback & media retry reco
     expect(hook.customMediaObjectUrl).toBe('blob:wallpaper-1');
     expect(revokedUrls).toEqual([]);
 
-    // Another tab replaces wallpaper in IndexedDB and bumps mediaRevision
+    // Another tab replaces wallpaper in IndexedDB and generates a new mediaRevision token
+    const nextRev = nextMediaRevision(hook.prefs.background.mediaRevision);
+    expect(nextRev).not.toBe('');
     store.set(
       UI_PREFS_STORAGE_KEY,
       JSON.stringify({
@@ -434,7 +468,7 @@ describe('Cross-tab appearance sync, pre-paint media fallback & media retry reco
           hasStoredBlob: true,
           mediaKind: 'image',
           mediaExternalUrl: '',
-          mediaRevision: nextMediaRevision(hook.prefs.background.mediaRevision),
+          mediaRevision: nextRev,
         },
       }),
     );
@@ -444,7 +478,7 @@ describe('Cross-tab appearance sync, pre-paint media fallback & media retry reco
 
     beginRender();
     hook = useUiPreferences('light');
-    expect(hook.prefs.background.mediaRevision).toBe(1);
+    expect(hook.prefs.background.mediaRevision).toBe(nextRev);
     await new Promise((r) => setTimeout(r, 0));
     expect(pendingGets).toHaveLength(1);
     // Old object URL must remain valid while replacement blob is still loading
@@ -465,21 +499,174 @@ describe('Cross-tab appearance sync, pre-paint media fallback & media retry reco
     expect(pendingGets).toHaveLength(0);
   });
 
+  it('converges two tabs saving different blobs with identical metadata from the same starting revision', async () => {
+    const initialPayload = JSON.stringify({
+      paletteVer: 2,
+      background: {
+        mode: 'media',
+        glassSchemaVer: 7,
+        hasStoredBlob: true,
+        mediaKind: 'image',
+        mediaExternalUrl: '',
+        mediaRevision: 3,
+      },
+    });
+    const store = new Map<string, string>([
+      ['osmat-theme', 'light'],
+      [UI_PREFS_STORAGE_KEY, initialPayload],
+    ]);
+    const tabListeners: Record<'A' | 'B', Set<(evt: unknown) => void>> = {
+      A: new Set(),
+      B: new Set(),
+    };
+    const queuedEvents: Record<'A' | 'B', Array<{ key: string | null }>> = { A: [], B: [] };
+    let activeTab: 'A' | 'B' = 'A';
+
+    const sharedStorage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        const nextVal = String(value);
+        const prevVal = store.get(key) ?? null;
+        store.set(key, nextVal);
+        // Real browser Storage spec: storage event fires on peer tabs ONLY when value actually changes
+        if (prevVal !== nextVal) {
+          const peer: 'A' | 'B' = activeTab === 'A' ? 'B' : 'A';
+          queuedEvents[peer].push({ key });
+        }
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      clear: () => {
+        store.clear();
+      },
+    };
+
+    const blobLabels = new WeakMap<Blob, string>();
+    const makeLabeledBlob = (label: string) => {
+      const b = new Blob([label], { type: 'image/png' });
+      blobLabels.set(b, label);
+      return b;
+    };
+    let persistedBlob: Blob | null = makeLabeledBlob('img-v0');
+    let urlCounter = 0;
+    const revokedUrls: string[] = [];
+
+    vi.stubGlobal('indexedDB', createMockIndexedDb((resolve) => queueMicrotask(() => resolve(persistedBlob))));
+    vi.stubGlobal('URL', {
+      ...URL,
+      createObjectURL: vi.fn((blob: Blob) => `blob:${blobLabels.get(blob) ?? 'unknown'}-${++urlCounter}`),
+      revokeObjectURL: vi.fn((url: string) => {
+        revokedUrls.push(url);
+      }),
+    });
+    vi.stubGlobal('window', {
+      location: { search: '' },
+      localStorage: sharedStorage,
+      matchMedia: () => ({ matches: false }),
+      addEventListener: (type: string, cb: (evt: unknown) => void) => {
+        if (type === 'storage') tabListeners[activeTab].add(cb);
+      },
+      removeEventListener: (type: string, cb: (evt: unknown) => void) => {
+        if (type === 'storage') {
+          tabListeners.A.delete(cb);
+          tabListeners.B.delete(cb);
+        }
+      },
+    });
+    stubDocument();
+    vi.stubGlobal('localStorage', sharedStorage);
+
+    const ctxA = createHookContext();
+    const ctxB = createHookContext();
+    const renderTab = (tab: 'A' | 'B') => {
+      activeTab = tab;
+      return withHookContext(tab === 'A' ? ctxA : ctxB, () => useUiPreferences('light'));
+    };
+
+    // Both tabs start from the same legacy numeric revision 3 (normalized to '3') and load img-v0
+    let tabA = renderTab('A');
+    let tabB = renderTab('B');
+    expect(tabA.prefs.background.mediaRevision).toBe('3');
+    expect(tabB.prefs.background.mediaRevision).toBe('3');
+    await new Promise((r) => setTimeout(r, 0));
+    tabA = renderTab('A');
+    tabB = renderTab('B');
+    expect(tabA.customMediaObjectUrl).toMatch(/^blob:img-v0-/);
+    expect(tabB.customMediaObjectUrl).toMatch(/^blob:img-v0-/);
+
+    // Tab A saves blobA to shared IndexedDB and updates prefs with identical metadata
+    const blobA = makeLabeledBlob('img-tab-a');
+    persistedBlob = blobA;
+    activeTab = 'A';
+    tabA.updateUiPrefs((prev) => ({
+      ...prev,
+      background: {
+        ...prev.background,
+        mode: 'media',
+        mediaKind: 'image',
+        hasStoredBlob: true,
+        mediaExternalUrl: '',
+        mediaRevision: nextMediaRevision(prev.background.mediaRevision),
+      },
+    }));
+    const urlA = URL.createObjectURL(blobA);
+    tabA.setCustomMediaObjectUrl(urlA);
+    const serializedAfterA = store.get(UI_PREFS_STORAGE_KEY)!;
+    tabA = renderTab('A');
+    const revA = tabA.prefs.background.mediaRevision;
+
+    // Concurrently (before Tab B consumes Tab A's storage event), Tab B still has revision '3',
+    // saves blobB to the same IndexedDB key, and updates prefs with identical metadata
+    const blobB = makeLabeledBlob('img-tab-b');
+    persistedBlob = blobB;
+    activeTab = 'B';
+    tabB.updateUiPrefs((prev) => ({
+      ...prev,
+      background: {
+        ...prev.background,
+        mode: 'media',
+        mediaKind: 'image',
+        hasStoredBlob: true,
+        mediaExternalUrl: '',
+        mediaRevision: nextMediaRevision(prev.background.mediaRevision),
+      },
+    }));
+    const urlB = URL.createObjectURL(blobB);
+    tabB.setCustomMediaObjectUrl(urlB);
+    const serializedAfterB = store.get(UI_PREFS_STORAGE_KEY)!;
+    tabB = renderTab('B');
+    const revB = tabB.prefs.background.mediaRevision;
+
+    // Distinct commit tokens guarantee different serialized payloads and a real storage event to Tab A
+    expect(revA).not.toBe('3');
+    expect(revB).not.toBe('3');
+    expect(revA).not.toBe(revB);
+    expect(serializedAfterB).not.toBe(serializedAfterA);
+    expect(queuedEvents.A).toEqual([{ key: UI_PREFS_STORAGE_KEY }]);
+
+    // Deliver the storage event to Tab A and verify it reloads blobB instead of skipping
+    activeTab = 'A';
+    while (queuedEvents.A.length > 0) {
+      const evt = queuedEvents.A.shift()!;
+      for (const cb of [...tabListeners.A]) cb(evt);
+    }
+    tabA = renderTab('A');
+    expect(tabA.prefs.background.mediaRevision).toBe(revB);
+    await new Promise((r) => setTimeout(r, 0));
+    tabA = renderTab('A');
+
+    expect(tabA.customMediaObjectUrl).toMatch(/^blob:img-tab-b-/);
+    expect(tabB.customMediaObjectUrl).toBe(urlB);
+    expect(revokedUrls).toContain(urlA);
+  });
+
   it('clears failedMediaSrc in DynamicBackdrop when mediaRevision increments for the same external URL', () => {
     const dataset: Record<string, string> = { theme: 'dark' };
     vi.stubGlobal('window', {
       matchMedia: () => ({ matches: false }),
     });
-    vi.stubGlobal('document', {
-      hidden: false,
-      documentElement: {
-        lang: 'zh-CN',
-        dataset,
-        style: { setProperty: () => {} },
-      },
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    });
+    stubDocument(dataset);
 
     const basePrefs: OsmatUiPreferences = {
       ...DEFAULT_UI_PREFS,
@@ -489,7 +676,7 @@ describe('Cross-tab appearance sync, pre-paint media fallback & media retry reco
         mediaKind: 'image',
         hasStoredBlob: false,
         mediaExternalUrl: 'https://cdn.example.com/retry.jpg',
-        mediaRevision: 1,
+        mediaRevision: 'rev-1',
       },
     };
     applyUiPrefsToDom(basePrefs);
@@ -555,7 +742,7 @@ describe('Cross-tab appearance sync, pre-paint media fallback & media retry reco
         mediaKind: 'image',
         hasStoredBlob: false,
         mediaExternalUrl: 'https://cdn.example.com/retry.jpg',
-        mediaRevision: 1,
+        mediaRevision: 'rev-1',
       },
     };
     const updateUiPrefs = vi.fn((updater: (prev: OsmatUiPreferences) => OsmatUiPreferences) => {
@@ -599,7 +786,8 @@ describe('Cross-tab appearance sync, pre-paint media fallback & media retry reco
     await new Promise((r) => setTimeout(r, 0));
 
     expect(currentPrefs.background.mediaExternalUrl).toBe('https://cdn.example.com/retry.jpg');
-    expect(currentPrefs.background.mediaRevision).toBe(2);
+    expect(currentPrefs.background.mediaRevision).toBeTruthy();
+    expect(currentPrefs.background.mediaRevision).not.toBe('rev-1');
 
     const recoveredTree = renderSheet();
     const recoveredImg = findElementByType(recoveredTree, 'img');
