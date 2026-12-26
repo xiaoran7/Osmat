@@ -388,7 +388,8 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
   const displayLang = EXTENDED_LANG_LABELS[cleanLang] ?? (cleanLang || (locale === 'en' ? 'Text' : '文本'));
   const previewKind = getCodePreviewKind(cleanLang);
   const canPreview = previewKind !== null && !isStreaming;
-  const [previewMode, setPreviewMode] = useState(true);
+  const defaultPreviewMode = previewKind === 'mermaid' || previewKind === 'svg';
+  const [previewOverride, setPreviewOverride] = useState<boolean | null>(null);
   const isDiff = cleanLang === 'diff' || cleanLang === 'patch';
   const annotatedDiffLines = useMemo(
     () => (isDiff ? annotateUnifiedLines(code.split('\n')).lines : null),
@@ -396,8 +397,12 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
   );
   const hasFindHit = Boolean(findQuery && hasChatFindMatch(code, findQuery));
   useEffect(() => {
-    if (hasFindHit) setPreviewMode(false);
+    setPreviewOverride(null);
+  }, [previewKind]);
+  useEffect(() => {
+    if (hasFindHit) setPreviewOverride(false);
   }, [hasFindHit]);
+  const previewMode = previewOverride ?? defaultPreviewMode;
   const showPreview = canPreview && previewMode;
   const highlightedNodes = useMemo(
     () => (!isStreaming && !isDiff && !hasFindHit ? getCachedHighlightedTokens(code, cleanLang) : null),
@@ -460,7 +465,7 @@ export const FencedCodeBlock = memo(function FencedCodeBlock({
               type="button"
               className={`remote-card-mini-copy${showPreview ? ' is-active' : ''}`}
               aria-pressed={showPreview}
-              onClick={() => setPreviewMode((prev) => !prev)}
+              onClick={() => setPreviewOverride(!previewMode)}
             >
               <span>{showPreview ? t.codeBtn : t.previewBtn}</span>
             </button>

@@ -2,7 +2,7 @@
  * Osmat — Lazy Inline Preview for Mermaid, SVG, and Sandboxed HTML Fenced Blocks (`MarkdownCodePreview.tsx`).
  * - Lazy-loads `mermaid` via dynamic `import('mermaid')` with `securityLevel: 'strict'` and `data-theme` sync
  * - Sanitizes `svg` through a strict DOM tag/attribute/URL allowlist before rendering
- * - Renders `html`/`htm` strictly inside `<iframe sandbox="allow-scripts">` (never `allow-same-origin`)
+ * - Renders `html`/`htm` strictly inside `<iframe sandbox="">` (scripts disabled) with a strict CSP blocking external network resources
  * - Falls back cleanly to raw source with a concise localized notice on load/parse/sanitization failure
  * Author: Tanner
  */
@@ -380,14 +380,47 @@ function SvgPreview({ code, fallbackCode }: { code: string; fallbackCode: ReactN
   );
 }
 
+const HTML_PREVIEW_CSP = [
+  "default-src 'none'",
+  "script-src 'none'",
+  "style-src 'unsafe-inline'",
+  'img-src data:',
+  'font-src data:',
+  "connect-src 'none'",
+  "frame-src 'none'",
+  "media-src 'none'",
+  "object-src 'none'",
+  "form-action 'none'",
+  "base-uri 'none'",
+].join('; ');
+
+const HTML_PREVIEW_CSP_META = `<meta http-equiv="Content-Security-Policy" content="${HTML_PREVIEW_CSP}">`;
+const META_REFRESH_RE = /<meta\b[^>]*http-equiv\s*=\s*(?:['"]\s*refresh\b[^'"]*['"]|refresh\b)[^>]*>/gi;
+const LEADING_DOCTYPE_RE = /^(\s*<!doctype\b[^>]*>)/i;
+
+/**
+ * Wraps raw HTML markup with a strict Content-Security-Policy meta tag positioned
+ * before any user markup (immediately after a leading DOCTYPE if present) and strips
+ * `<meta http-equiv="refresh">` so static previews cannot execute scripts or load
+ * external network resources.
+ */
+export function buildSandboxedHtmlSrcDoc(rawHtml: string): string {
+  const withoutRefresh = rawHtml.replace(META_REFRESH_RE, '');
+  if (LEADING_DOCTYPE_RE.test(withoutRefresh)) {
+    return withoutRefresh.replace(LEADING_DOCTYPE_RE, `$1${HTML_PREVIEW_CSP_META}`);
+  }
+  return `<!DOCTYPE html><meta charset="utf-8">${HTML_PREVIEW_CSP_META}${withoutRefresh}`;
+}
+
 function HtmlPreview({ code }: { code: string }) {
   const { locale } = useI18n();
+  const srcDoc = useMemo(() => buildSandboxedHtmlSrcDoc(code), [code]);
   return (
     <div className="md-code-preview md-code-preview-html">
       <iframe
         className="md-code-preview-iframe"
-        srcDoc={code}
-        sandbox="allow-scripts"
+        srcDoc={srcDoc}
+        sandbox=""
         referrerPolicy="no-referrer"
         loading="lazy"
         title={locale === 'en' ? 'HTML preview' : 'HTML 预览'}
