@@ -32,7 +32,7 @@ import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 import type { RemoteLaunchTarget } from './ComposerRemoteTargetPicker';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { getSessionActiveBranchEntries } from '../state/productSessionTree';
-import { readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
+import { getDraftScopeRevision, readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
 import { AgentHubRemoteFolderModal } from './AgentHubRemoteFolderModal';
 import { IconClose, IconPlus, IconQuote, IconShieldKey } from './Icons';
 import { RemoteMessageImages } from './RemoteMessageImages';
@@ -129,10 +129,10 @@ function formatBytesCompact(size: number): string {
  * the Session dock composer (or vice versa) always flushes the outgoing scope first and
  * restores `readSessionDraft(incomingScope)` without clobbering target drafts.
  */
-let lastActiveDraftScopeKey: string | null = null;
+let lastActiveDraft: { key: string; text: string; revision: number } | null = null;
 
 export function resetComposerDraftScopeForTest(): void {
-  lastActiveDraftScopeKey = null;
+  lastActiveDraft = null;
 }
 
 export function syncComposerDraftScope(
@@ -140,12 +140,18 @@ export function syncComposerDraftScope(
   currentText: string,
   setComposerText: (next: string) => void,
 ): void {
-  if (lastActiveDraftScopeKey === nextScopeKey) return;
-  const previous = lastActiveDraftScopeKey;
-  lastActiveDraftScopeKey = nextScopeKey;
-  if (previous === null && currentText) return;
-  if (previous !== null) writeSessionDraft(previous, currentText);
-  const restored = readSessionDraft(nextScopeKey);
+  const previous = lastActiveDraft;
+  if (previous?.key === nextScopeKey) {
+    if (previous.text !== currentText) {
+      lastActiveDraft = { key: nextScopeKey, text: currentText, revision: getDraftScopeRevision(nextScopeKey) };
+    }
+    return;
+  }
+  if (previous && (previous.text !== currentText || previous.revision === getDraftScopeRevision(previous.key))) {
+    writeSessionDraft(previous.key, currentText);
+  }
+  const restored = previous === null && currentText ? currentText : readSessionDraft(nextScopeKey);
+  lastActiveDraft = { key: nextScopeKey, text: restored, revision: getDraftScopeRevision(nextScopeKey) };
   if (restored !== currentText) setComposerText(restored);
 }
 

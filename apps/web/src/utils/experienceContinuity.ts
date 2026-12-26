@@ -83,7 +83,7 @@ export function flushPendingScrollPersistence(): void {
     scrollPersistTimer = null;
   }
   if (!scrollDirty) {
-    if (!scrollMapHydrated && safeGetStorage('local', SCROLL_STORAGE_KEY) !== null) {
+    if (!scrollMapHydrated && (safeGetStorage('local', SCROLL_STORAGE_KEY) ?? safeGetStorage('session', SCROLL_STORAGE_KEY)) !== null) {
       return;
     }
     safeSetStorage('session', SCROLL_STORAGE_KEY, JSON.stringify(Object.fromEntries(memoryScrollMap)));
@@ -220,7 +220,7 @@ function bumpDraftScopeRevision(scopeKey: string): void {
   }
 }
 
-function getDraftScopeRevision(scopeKey: string): number {
+export function getDraftScopeRevision(scopeKey: string): number {
   return Math.max(draftGlobalRevision, draftScopeRevisions.get(scopeKey) ?? 0);
 }
 
