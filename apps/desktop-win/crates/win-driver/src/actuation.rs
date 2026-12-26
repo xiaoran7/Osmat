@@ -1,21 +1,19 @@
 // Author: Tanner
 // Osmat v2.6.5 — Safety-Gated Windows Desktop Actuation (UIA Invoke/Value, Focus, Click, SendInput)
 
-use crate::safety_gate::get_self_pid_and_integrity_cached;
 use crate::uia_and_capture::check_hwnd_safety_gate_with_snapshot;
-use crate::uia_pid_gate::UiaPidGate;
 use crate::uia_selector::{matches_uia_selector, verify_value_readback_utf16};
-use crate::uia_session::with_thread_uia;
+use crate::uia_walk::walk_safe_uia_tree;
 use serde::Serialize;
-use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::ops::ControlFlow;
 use windows::core::{BSTR, Interface};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::Accessibility::{
     IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, UIA_E_ELEMENTNOTAVAILABLE,
-    UIA_InvokePatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    IUIAutomationTogglePattern, IUIAutomationValuePattern, UIA_InvokePatternId,
+    UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -132,7 +130,6 @@ fn find_safe_uia_element(
     max_nodes: usize,
 ) -> Result<(IUIAutomationElement, String), String> {
     let (self_set_pids, exe_by_pid) = check_hwnd_safety_gate_with_snapshot(hwnd)?;
-    let (_, self_rid) = get_self_pid_and_integrity_cached();
     let cap = max_nodes.clamp(1, 200);
     let target_ref = selector.ref_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let target_auto = selector.automation_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -141,84 +138,40 @@ fn find_safe_uia_element(
         return Err("At least one selector (refId, automationId, or name) is required.".to_string());
     }
 
-    with_thread_uia(|session| unsafe {
-        let (uia, walker, cache_req) = session.refs();
-        let mut pid_gate = UiaPidGate::new(&self_set_pids, &exe_by_pid, self_rid);
-
-        let root = uia
-            .ElementFromHandleBuildCache(hwnd, cache_req)
-            .map_err(|e| format!("ElementFromHandleBuildCache failed: {e}"))?;
-        pid_gate.verify_elem_pid(root.CachedProcessId())?;
-
-        let mut visited = 0usize;
-        let mut queue: VecDeque<IUIAutomationElement> = VecDeque::with_capacity(cap.min(64) + 1);
-        queue.push_back(root);
-
-        while let Some(parent) = queue.pop_front() {
-            if visited >= cap {
-                break;
-            }
-            let Ok(mut child) = walker.GetFirstChildElementBuildCache(&parent, cache_req) else {
-                continue;
+    let found = walk_safe_uia_tree(hwnd, cap, &self_set_pids, &exe_by_pid, |child, ref_label| unsafe {
+            let is_password = child.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true);
+            let elem_name = if is_password {
+                String::new()
+            } else {
+                child.CachedName().map(|b| b.to_string()).unwrap_or_default()
             };
-            loop {
-                let child_pid_res = child.CachedProcessId();
-                if let Err(ref e) = child_pid_res {
-                    if e.code().0 == UIA_E_ELEMENTNOTAVAILABLE as i32 {
-                        match walker.GetNextSiblingElementBuildCache(&child, cache_req) {
-                            Ok(next) => {
-                                child = next;
-                                continue;
-                            }
-                            Err(_) => break,
-                        }
-                    }
+            let elem_auto = child.CachedAutomationId().map(|b| b.to_string()).unwrap_or_default();
+
+            let matched = matches_uia_selector(
+                target_ref,
+                target_auto,
+                target_name,
+                &ref_label,
+                &elem_auto,
+                &elem_name,
+            );
+
+            if matched {
+                if is_password {
+                    return Err("BLOCKED_PASSWORD_FIELD: Actuating password UIA elements is strictly forbidden.".to_string());
                 }
-                pid_gate.verify_elem_pid(child_pid_res)?;
-                visited += 1;
-                let ref_label = format!("@e{visited}");
-                let is_password = child.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true);
-                let elem_name = if is_password {
-                    String::new()
+                let desc = if !elem_name.is_empty() {
+                    format!("{ref_label} ({elem_name})")
                 } else {
-                    child.CachedName().map(|b| b.to_string()).unwrap_or_default()
+                    ref_label
                 };
-                let elem_auto = child.CachedAutomationId().map(|b| b.to_string()).unwrap_or_default();
-
-                let matched = matches_uia_selector(
-                    target_ref,
-                    target_auto,
-                    target_name,
-                    &ref_label,
-                    &elem_auto,
-                    &elem_name,
-                );
-
-                if matched {
-                    if is_password {
-                        return Err("BLOCKED_PASSWORD_FIELD: Actuating password UIA elements is strictly forbidden.".to_string());
-                    }
-                    let desc = if !elem_name.is_empty() {
-                        format!("{ref_label} ({elem_name})")
-                    } else {
-                        ref_label
-                    };
-                    return Ok((child, desc));
-                }
-
-                if visited >= cap {
-                    break;
-                }
-                if queue.len() < cap {
-                    queue.push_back(child.clone());
-                }
-                match walker.GetNextSiblingElementBuildCache(&child, cache_req) {
-                    Ok(next) => child = next,
-                    Err(_) => break,
-                }
+                return Ok(ControlFlow::Break((child.clone(), desc)));
             }
-        }
-        Err("Target UIA element not found in window tree. Re-run inspect-uia for fresh @eN refs.".to_string())
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
+    found.ok_or_else(|| {
+        "Target UIA element not found in window tree. Re-run inspect-uia for fresh @eN refs.".to_string()
     })
 }
 
