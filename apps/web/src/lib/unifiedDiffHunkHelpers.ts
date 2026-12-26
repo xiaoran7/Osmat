@@ -97,38 +97,38 @@ function countHunkBodyLines(bodyLines: readonly string[]): { oldCount: number; n
   return { oldCount, newCount };
 }
 
-function formatNormalizedHunkHeader(
-  oldStart: number,
-  oldCount: number,
-  newStart: number,
-  newCount: number,
-  context = '',
-): string {
-  const base = `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`;
-  return context ? `${base} ${context}` : base;
+export interface NormalizedCodexHunks {
+  lines: string[];
+  hunkBudgets: Map<number, HunkBudget>;
 }
 
-export function normalizeCodexPatchHunks(rawBodyLines: readonly string[]): string[] {
+export function normalizeCodexPatchHunks(
+  rawBodyLines: readonly string[],
+  status: 'added' | 'modified' | 'deleted' = 'modified',
+): NormalizedCodexHunks {
+  const out: string[] = [];
+  const hunkBudgets = new Map<number, HunkBudget>();
   const firstHunkIdx = rawBodyLines.findIndex((line) => line.startsWith('@@'));
+
+  const pushHeaderlessBlock = (bodyLines: readonly string[]): void => {
+    const { oldCount, newCount } = countHunkBodyLines(bodyLines);
+    if (status === 'added' || status === 'deleted') {
+      const oldStart = oldCount === 0 ? 0 : 1;
+      const newStart = newCount === 0 ? 0 : 1;
+      out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`, ...bodyLines);
+    } else {
+      hunkBudgets.set(out.length, { oldRemaining: oldCount, newRemaining: newCount });
+      out.push('@@', ...bodyLines);
+    }
+  };
+
   if (firstHunkIdx < 0) {
-    const { oldCount, newCount } = countHunkBodyLines(rawBodyLines);
-    const oldStart = oldCount === 0 ? 0 : 1;
-    const newStart = newCount === 0 ? 0 : 1;
-    return [formatNormalizedHunkHeader(oldStart, oldCount, newStart, newCount), ...rawBodyLines];
+    pushHeaderlessBlock(rawBodyLines);
+    return { lines: out, hunkBudgets };
   }
 
-  const out: string[] = [];
-  let nextOldStart = 1;
-  let nextNewStart = 1;
-
   if (firstHunkIdx > 0) {
-    const leadingBody = rawBodyLines.slice(0, firstHunkIdx);
-    const { oldCount, newCount } = countHunkBodyLines(leadingBody);
-    const oldStart = oldCount === 0 ? 0 : nextOldStart;
-    const newStart = newCount === 0 ? 0 : nextNewStart;
-    out.push(formatNormalizedHunkHeader(oldStart, oldCount, newStart, newCount), ...leadingBody);
-    nextOldStart += oldCount;
-    nextNewStart += newCount;
+    pushHeaderlessBlock(rawBodyLines.slice(0, firstHunkIdx));
   }
 
   let idx = firstHunkIdx;
@@ -139,22 +139,15 @@ export function normalizeCodexPatchHunks(rawBodyLines: readonly string[]): strin
       end += 1;
     }
     const bodyLines = rawBodyLines.slice(idx + 1, end);
-    const parsed = parseHunkHeader(headerLine);
-    if (parsed) {
+    if (parseHunkHeader(headerLine)) {
       out.push(headerLine, ...bodyLines);
-      nextOldStart = Math.max(1, parsed.oldStart + parsed.oldCount);
-      nextNewStart = Math.max(1, parsed.newStart + parsed.newCount);
     } else {
       const { oldCount, newCount } = countHunkBodyLines(bodyLines);
-      const oldStart = oldCount === 0 ? 0 : nextOldStart;
-      const newStart = newCount === 0 ? 0 : nextNewStart;
-      const context = headerLine.slice(2).trim();
-      out.push(formatNormalizedHunkHeader(oldStart, oldCount, newStart, newCount, context), ...bodyLines);
-      nextOldStart += oldCount;
-      nextNewStart += newCount;
+      hunkBudgets.set(out.length, { oldRemaining: oldCount, newRemaining: newCount });
+      out.push(headerLine, ...bodyLines);
     }
     idx = end;
   }
 
-  return out;
+  return { lines: out, hunkBudgets };
 }
