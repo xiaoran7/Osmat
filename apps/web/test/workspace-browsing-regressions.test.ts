@@ -1,7 +1,7 @@
-import { createElement } from 'react';
+import { createElement, type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { I18nProvider } from '../src/i18n/messages';
+import { I18nProvider, MESSAGES } from '../src/i18n/messages';
 import { fetchSessionFiles } from '../src/lib/agenthubRemoteClient';
 import {
   browseProductDirectory,
@@ -18,6 +18,10 @@ import { createImeCompositionGuard } from '../src/utils/useImeCompositionGuard';
 import type { OsmatProductStore } from '../src/types/product';
 
 afterEach(() => {
+  vi.doUnmock('react');
+  vi.doUnmock('../src/i18n/messages');
+  vi.doUnmock('../src/components/ScrollableCodeRegion');
+  vi.resetModules();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -280,4 +284,300 @@ describe('workspace isolation, error recovery, and folder navigation regressions
     expect(guard.isComposingKeyEvent({ key: 'Enter', nativeEvent: { isComposing: false, keyCode: 13 } })).toBe(true);
     expect(guard.isComposingKeyEvent({ key: 'Enter', nativeEvent: { isComposing: false, keyCode: 13 } })).toBe(false);
   });
+
+  it('surfaces offline browser-local error alert with retry instead of empty directory in ContextWorkspaceFilesPanel', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('ECONNREFUSED'); }));
+    await fetchProductBootstrap();
+
+    const listCalls: Array<{ subPath?: string; throwOnError?: boolean }> = [];
+    const listWorkspaceTree: OsmatProductStore['listWorkspaceTree'] = vi.fn(async (subPath, opts) => {
+      listCalls.push({ subPath, throwOnError: opts?.throwOnError });
+      return fetchProductWorkspaceFiles('/tmp/offline-ws', subPath, opts?.recursive, opts?.onTruncated, opts?.signal, opts?.throwOnError);
+    });
+    const store = makeMinimalStore({
+      connectionMode: 'browser-local',
+      selectedWorkspacePath: '/tmp/offline-ws',
+      listWorkspaceTree,
+    });
+
+    const panel = await mountFilesPanel();
+    panel.render({ store, refresh: 0 });
+    await flushMicrotasks();
+    const tree = panel.render({ store, refresh: 0 });
+
+    expect(listCalls).toEqual([{ subPath: undefined, throwOnError: true }]);
+    const alerts = findAlerts(tree);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain('无法读取目录');
+    expect(alerts[0]).toContain('本机服务未连接，无法读取工作区目录');
+    expect(extractText(tree)).not.toContain('当前目录为空');
+
+    const retryBtn = findButtonContaining(tree, '重试');
+    expect(retryBtn).toBeDefined();
+    (retryBtn!.props.onClick as () => void)();
+    panel.render({ store, refresh: 0 });
+    await flushMicrotasks();
+    expect(listCalls).toHaveLength(2);
+    expect(listCalls[1]).toEqual({ subPath: undefined, throwOnError: true });
+    panel.unmount();
+  });
+
+  it('keeps and reloads open file preview in place on refresh while subPath, workspace switches, and unmount abort and clear it', async () => {
+    const dirItems = [
+      { path: 'src', name: 'src', isDir: true, sizeBytes: 0, updatedAt: '' },
+      { path: 'README.md', name: 'README.md', isDir: false, sizeBytes: 256, updatedAt: '' },
+    ];
+    const subDirItems = [
+      { path: 'src/index.ts', name: 'index.ts', isDir: false, sizeBytes: 128, updatedAt: '' },
+    ];
+    const listWorkspaceTree = vi.fn<OsmatProductStore['listWorkspaceTree']>(async (subPath) =>
+      subPath === 'src' ? subDirItems : dirItems,
+    );
+
+    type ReadResult = { ok: boolean; path: string; content: string; truncated: boolean };
+    const readSignals: AbortSignal[] = [];
+    const pendingReads: Array<{ resolve: (value: ReadResult) => void; signal?: AbortSignal }> = [];
+    let readCallIdx = 0;
+    const readWorkspaceFile = vi.fn<OsmatProductStore['readWorkspaceFile']>((path, signal) => {
+      if (signal) readSignals.push(signal);
+      readCallIdx += 1;
+      if (readCallIdx === 1) {
+        return Promise.resolve({ ok: true, path, content: 'v1 content', truncated: false });
+      }
+      if (readCallIdx === 2) {
+        return new Promise<ReadResult>((resolve) => { pendingReads.push({ resolve, signal }); });
+      }
+      if (readCallIdx === 3) {
+        return Promise.resolve({ ok: false, path, content: '预览重载失败', truncated: false });
+      }
+      return new Promise<ReadResult>((resolve) => { pendingReads.push({ resolve, signal }); });
+    });
+
+    const pushToast = vi.fn();
+    let store = makeMinimalStore({
+      selectedWorkspacePath: '/tmp/ws-a',
+      listWorkspaceTree,
+      readWorkspaceFile,
+      pushToast,
+    });
+
+    const panel = await mountFilesPanel();
+    panel.render({ store, refresh: 0 });
+    await flushMicrotasks();
+    let tree = panel.render({ store, refresh: 0 });
+
+    // Open README.md
+    const readmeBtn = findButtonContaining(tree, 'README.md');
+    expect(readmeBtn).toBeDefined();
+    (readmeBtn!.props.onClick as () => void)();
+    await flushMicrotasks();
+    tree = panel.render({ store, refresh: 0 });
+    expect(extractText(tree)).toContain('v1 content');
+
+    // Refresh = 1: reload directory & reload README.md in place without clearing existing preview while pending
+    panel.render({ store, refresh: 1 });
+    await flushMicrotasks();
+    tree = panel.render({ store, refresh: 1 });
+    expect(listWorkspaceTree).toHaveBeenCalledTimes(2);
+    expect(readWorkspaceFile).toHaveBeenCalledTimes(2);
+    expect(extractText(tree)).toContain('v1 content');
+    expect(extractText(tree)).not.toContain('正在读取文件内容');
+
+    // Resolve in-place reload -> preview updates to v2 content
+    pendingReads.shift()!.resolve({ ok: true, path: 'README.md', content: 'v2 content', truncated: false });
+    await flushMicrotasks();
+    tree = panel.render({ store, refresh: 1 });
+    expect(extractText(tree)).toContain('v2 content');
+
+    // Refresh = 2: reload fails -> pushToast fires and existing preview is preserved
+    panel.render({ store, refresh: 2 });
+    await flushMicrotasks();
+    tree = panel.render({ store, refresh: 2 });
+    expect(pushToast).toHaveBeenCalledWith('预览重载失败');
+    expect(extractText(tree)).toContain('v2 content');
+
+    // Refresh = 3 starts an in-flight preview reload, then entering subdirectory aborts and clears it
+    panel.render({ store, refresh: 3 });
+    await flushMicrotasks();
+    tree = panel.render({ store, refresh: 3 });
+    const subDirAbortSignal = readSignals[readSignals.length - 1]!;
+    expect(subDirAbortSignal.aborted).toBe(false);
+
+    const srcDirBtn = findButtonContaining(tree, 'src');
+    expect(srcDirBtn).toBeDefined();
+    (srcDirBtn!.props.onClick as () => void)();
+    panel.render({ store, refresh: 3 });
+    await flushMicrotasks();
+    tree = panel.render({ store, refresh: 3 });
+    expect(subDirAbortSignal.aborted).toBe(true);
+    expect(extractText(tree)).not.toContain('v2 content');
+
+    // Open src/index.ts (pending), then switch workspace -> aborts and clears preview
+    const indexBtn = findButtonContaining(tree, 'index.ts');
+    expect(indexBtn).toBeDefined();
+    (indexBtn!.props.onClick as () => void)();
+    await flushMicrotasks();
+    tree = panel.render({ store, refresh: 3 });
+    const workspaceSwitchSignal = readSignals[readSignals.length - 1]!;
+    expect(workspaceSwitchSignal.aborted).toBe(false);
+    expect(extractText(tree)).toContain('src/index.ts');
+
+    store = makeMinimalStore({
+      selectedWorkspacePath: '/tmp/ws-b',
+      listWorkspaceTree,
+      readWorkspaceFile,
+      pushToast,
+    });
+    panel.render({ store, refresh: 3 });
+    await flushMicrotasks();
+    tree = panel.render({ store, refresh: 3 });
+    expect(workspaceSwitchSignal.aborted).toBe(true);
+    expect(extractText(tree)).not.toContain('src/index.ts');
+
+    // Open a file in ws-b (pending), then unmount -> aborts in-flight preview request
+    const wsBFileBtn = findButtonContaining(tree, 'index.ts');
+    expect(wsBFileBtn).toBeDefined();
+    (wsBFileBtn!.props.onClick as () => void)();
+    await flushMicrotasks();
+    const unmountSignal = readSignals[readSignals.length - 1]!;
+    expect(unmountSignal.aborted).toBe(false);
+
+    panel.unmount();
+    expect(unmountSignal.aborted).toBe(true);
+  });
 });
+
+type AnyEl = ReactElement<Record<string, unknown>>;
+
+function extractText(node: ReactNode): string {
+  if (node == null || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(extractText).join('');
+  if (typeof node === 'object') {
+    const el = node as AnyEl;
+    if (typeof el.type === 'function') {
+      return extractText((el.type as (props: Record<string, unknown>) => ReactNode)(el.props));
+    }
+    return extractText(el.props?.children as ReactNode);
+  }
+  return '';
+}
+
+function collectElements(node: ReactNode, out: AnyEl[] = []): AnyEl[] {
+  if (!node || typeof node !== 'object') return out;
+  if (Array.isArray(node)) {
+    for (const child of node) collectElements(child, out);
+    return out;
+  }
+  const el = node as AnyEl;
+  if (typeof el.type === 'function') {
+    collectElements((el.type as (props: Record<string, unknown>) => ReactNode)(el.props), out);
+    return out;
+  }
+  if (el.props) {
+    out.push(el);
+    collectElements(el.props.children as ReactNode, out);
+  }
+  return out;
+}
+
+function findButtonContaining(tree: ReactNode, text: string): AnyEl | undefined {
+  return collectElements(tree).find(
+    (el) => el.type === 'button' && extractText(el.props.children as ReactNode).includes(text),
+  );
+}
+
+function findAlerts(tree: ReactNode): string[] {
+  return collectElements(tree)
+    .filter((el) => el.props.role === 'alert')
+    .map((el) => extractText(el.props.children as ReactNode).trim());
+}
+
+async function flushMicrotasks(ticks = 8): Promise<void> {
+  for (let i = 0; i < ticks; i += 1) await Promise.resolve();
+}
+
+async function mountFilesPanel() {
+  vi.resetModules();
+  const refs: Array<{ current: unknown }> = [];
+  const states: Array<{ value: unknown }> = [];
+  const callbacks: Array<{ deps?: unknown[]; fn: unknown }> = [];
+  const effects: Array<{ deps?: unknown[]; cleanup?: (() => void) | void }> = [];
+  let pendingEffects: Array<() => void> = [];
+  let refIdx = 0;
+  let stateIdx = 0;
+  let cbIdx = 0;
+  let effectIdx = 0;
+
+  const depsChanged = (prev?: unknown[], next?: unknown[]) =>
+    !prev || !next || prev.length !== next.length || next.some((d, i) => !Object.is(d, prev[i]));
+
+  vi.doMock('react', async () => {
+    const actual = await vi.importActual<typeof import('react')>('react');
+    return {
+      ...actual,
+      useRef: <T,>(init: T) => {
+        const idx = refIdx++;
+        if (!refs[idx]) refs[idx] = { current: init };
+        return refs[idx];
+      },
+      useState: <T,>(init: T | (() => T)) => {
+        const idx = stateIdx++;
+        if (!states[idx]) states[idx] = { value: typeof init === 'function' ? (init as () => T)() : init };
+        return [
+          states[idx]!.value as T,
+          (next: T | ((prev: T) => T)) => {
+            states[idx]!.value = typeof next === 'function' ? (next as (p: T) => T)(states[idx]!.value as T) : next;
+          },
+        ] as const;
+      },
+      useCallback: <T,>(fn: T, deps?: unknown[]) => {
+        const idx = cbIdx++;
+        if (!callbacks[idx] || depsChanged(callbacks[idx]!.deps, deps)) {
+          callbacks[idx] = { deps, fn };
+        }
+        return callbacks[idx]!.fn as T;
+      },
+      useEffect: (effect: () => (() => void) | void, deps?: unknown[]) => {
+        const idx = effectIdx++;
+        const prev = effects[idx];
+        if (!prev || depsChanged(prev.deps, deps)) {
+          pendingEffects.push(() => {
+            if (typeof prev?.cleanup === 'function') prev.cleanup();
+            effects[idx] = { deps, cleanup: effect() };
+          });
+        }
+      },
+    };
+  });
+  vi.doMock('../src/i18n/messages', () => ({
+    useI18n: () => ({ t: MESSAGES.zh }),
+  }));
+  vi.doMock('../src/components/ScrollableCodeRegion', () => ({
+    ScrollableCodeRegion: ({ children, ...rest }: Record<string, unknown>) => ({
+      type: 'pre',
+      props: { ...rest, children },
+    }),
+  }));
+
+  const mod = await import('../src/components/ContextWorkspaceFilesPanel');
+  return {
+    render: (props: Parameters<typeof mod.ContextWorkspaceFilesPanel>[0]) => {
+      refIdx = 0;
+      stateIdx = 0;
+      cbIdx = 0;
+      effectIdx = 0;
+      pendingEffects = [];
+      const tree = mod.ContextWorkspaceFilesPanel(props);
+      const toRun = pendingEffects;
+      pendingEffects = [];
+      for (const run of toRun) run();
+      return tree;
+    },
+    unmount: () => {
+      for (const eff of effects) {
+        if (typeof eff?.cleanup === 'function') eff.cleanup();
+      }
+    },
+  };
+}

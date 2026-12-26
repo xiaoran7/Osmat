@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 修复工作区文件面板（`ContextWorkspaceFilesPanel.tsx`）在离线 `browser-local` 模式下未向 `listWorkspaceTree` 传入 `throwOnError: true` 导致误显 `当前目录为空` 而非带 `重试` 按钮的 `role="alert"` 报错卡片的问题，并将预览清理从目录 `refresh`/`retryCount` 重载中拆离：刷新或重试目录期间保持已打开的文件预览可见（点击刷新时原地重载预览文件且失败保留原预览），切换 `subPath`、工作区/远端上下文或卸载时仍中止在途预览请求并清空预览；在 `apps/web/test/workspace-browsing-regressions.test.ts` 补充行为回归测试。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
