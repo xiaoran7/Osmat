@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 为独立 ACP 服务（`OsmatAcpServer`）新增嵌入式 WAL 模式 SQLite 会话持久化与有界 LRU 热缓存（`apps/server/src/acp-session-store.ts`、`apps/server/src/acp-server.ts`）：复用 `openSqliteWithCorruptRecovery` 打开 `osmat-acp-sessions.db`（`synchronous=NORMAL`、POSIX `0o600` 权限，省略 `dataDir` 时保持纯内存无落盘行为，绝不持久化 API Key/凭据并保留全部读 RPC 的 `redactAcpHistoryItems`），将元数据表 `acp_sessions` 与追加式 `acp_session_entries`/`acp_session_history` 拆分以支持 `agenthub/discover` 免反序列化列表与单事务增量写盘；将内存 `sessions` 升级为 `MAX_ACP_SESSIONS = 256` 有界 LRU 缓存（在 `session/load`、`agenthub/history`、`session/prompt`、`session/cancel` 刷新热度，仅驱逐空闲 LRU 内存项且不删库、不驱逐在途/加锁会话，缓存未命中按持久化 `cwd` 重建 `ScopedAgentContext` 透明水合）；推迟 `session.title`/`modelId`/`history` 修改至轮次结算并在 `catch` 中按流式进度执行零输出回滚或将 `pendingTurnText`/`pendingTurnThinking` 一致刷入 `entries` 与 `history` 后原子落盘，`dispose()` 待在途会话锁结算后干净关闭 SQLite 句柄，新增回归测试 `apps/server/test/acp-session-persistence.test.ts`。
+
 ## [2.11.2] - 2026-12-26
 
 - 发版前复审修复双端有限用量时间窗口误计未来记录，以及对话查找结果减少后前后步进偏离显示位置的问题。
