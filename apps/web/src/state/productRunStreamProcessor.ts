@@ -213,6 +213,17 @@ export function createRunStreamEventProcessor(
     (sessionsRef.current.find((s) => s.sessionId === ctx.sid)?.entries ?? []).map((e) => e.id),
   );
   for (const e of liveEntries) knownEntryIds.add(e.id);
+  const syncAssistantSegmentSeq = (ids: Iterable<string>) => {
+    const segmentPrefix = `${effectiveRunId}_assistant_t`;
+    for (const id of ids) {
+      if (!id.startsWith(segmentPrefix)) continue;
+      const suffix = id.slice(segmentPrefix.length);
+      if (!/^\d+$/.test(suffix)) continue;
+      const seq = Number(suffix);
+      if (Number.isSafeInteger(seq) && seq > assistantSegmentSeq) assistantSegmentSeq = seq;
+    }
+  };
+  syncAssistantSegmentSeq(knownEntryIds);
   const nextParentId = () => liveEntries.at(-1)?.id ?? anchorParentId;
 
   const updateRun = (fn: (prev: ActiveStreamingRun) => ActiveStreamingRun) => {
@@ -262,33 +273,46 @@ export function createRunStreamEventProcessor(
     accThinking = '';
     accToolSummaries = {};
 
+    accTodos = canonical.todos;
     const cur = streamingRunRef.current;
     if (cur && cur.sessionId === ctx.sid) {
-      const toolResults = new Map<string, SessionTreeEntry>();
+      const settledTools = new Map<string, { status: ActiveStreamingRun['activeTools'][number]['status']; summary?: string }>();
       for (const entry of canonical.entries) {
-        if (entry.kind === 'tool_result' && entry.toolCallId) toolResults.set(entry.toolCallId, entry);
+        if (entry.kind === 'tool_result' && entry.toolCallId) {
+          const status: ActiveStreamingRun['activeTools'][number]['status'] =
+            entry.toolStatus && entry.toolStatus !== 'running'
+              ? entry.toolStatus
+              : entry.isError ? 'failed' : 'completed';
+          settledTools.set(entry.toolCallId, {
+            status,
+            ...(typeof entry.content === 'string' ? { summary: entry.content.slice(0, 120) } : {}),
+          });
+        } else if (entry.kind === 'tool_call' && entry.toolStatus && entry.toolStatus !== 'running') {
+          const callId = entry.toolCallId || entry.id;
+          if (callId && !settledTools.has(callId)) {
+            settledTools.set(callId, { status: entry.toolStatus });
+          }
+        }
       }
       let toolsChanged = false;
       const nextActiveTools = cur.activeTools.map((tool) => {
-        const result = toolResults.get(tool.id);
-        if (!result) return tool;
-        const nextStatus: ActiveStreamingRun['activeTools'][number]['status'] =
-          result.toolStatus && result.toolStatus !== 'running'
-            ? result.toolStatus
-            : result.isError ? 'failed' : 'completed';
-        const nextSummary = typeof result.content === 'string' ? result.content.slice(0, 120) : tool.summary;
-        if (tool.status === nextStatus && tool.summary === nextSummary) return tool;
+        const settled = settledTools.get(tool.id);
+        if (!settled) return tool;
+        const nextSummary = settled.summary !== undefined ? settled.summary : tool.summary;
+        if (tool.status === settled.status && tool.summary === nextSummary) return tool;
         toolsChanged = true;
-        return { ...tool, status: nextStatus, ...(nextSummary !== undefined ? { summary: nextSummary } : {}) };
+        return { ...tool, status: settled.status, ...(nextSummary !== undefined ? { summary: nextSummary } : {}) };
       });
+      const todosChanged = canonical.todos !== cur.todos && (canonical.todos.length > 0 || cur.todos.length > 0);
       const nextRun: ActiveStreamingRun = {
         ...cur,
         thinkingText: '',
         assistantText: '',
         ...(toolsChanged ? { activeTools: nextActiveTools } : {}),
+        ...(todosChanged ? { todos: canonical.todos } : {}),
       };
       streamingRunRef.current = nextRun;
-      if (toolsChanged) setStreamingRun(nextRun);
+      if (toolsChanged || todosChanged) setStreamingRun(nextRun);
       setStreamingDeltaSnapshot(buildDeltaSnapshot());
     }
 
@@ -296,6 +320,7 @@ export function createRunStreamEventProcessor(
     liveEntriesRef.current = liveEntries;
     knownEntryIds.clear();
     for (const entry of canonical.entries) knownEntryIds.add(entry.id);
+    syncAssistantSegmentSeq(knownEntryIds);
     anchorParentId =
       (canonical.activeLeafId && knownEntryIds.has(canonical.activeLeafId) ? canonical.activeLeafId : null) ??
       canonical.entries.at(-1)?.id ??
@@ -341,6 +366,7 @@ export function createRunStreamEventProcessor(
     if (ctx.myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(ctx.sid)) return;
     if (ev.runId && ev.runId !== effectiveRunId) {
       effectiveRunId = ev.runId;
+      syncAssistantSegmentSeq(knownEntryIds);
       dirtyDelta = true;
       updateRun((p) => ({ ...p, runId: effectiveRunId }));
     }

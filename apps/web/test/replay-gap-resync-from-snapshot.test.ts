@@ -495,4 +495,176 @@ describe('replay_gap mid-run resyncFromSnapshot recovery', () => {
     expect(h.liveEntriesRef.current).toEqual([]);
     expect(h.liveEntriesRef.current).not.toBe(h.processor.getState().liveEntries);
   });
+
+  it('resumes assistantSegmentSeq from canonical snapshot across consecutive replay_gap resyncs without dropping flushed segments', () => {
+    installRafHarness();
+    const h = createHarness(makeSession({ entries: [] }));
+
+    const canonical1 = makeSession({
+      activeLeafId: 'run-gap_assistant_t2',
+      entries: [
+        makeEntry('run-gap_assistant_t1', null, 'assistant', 'Step 1'),
+        makeEntry('run-gap_assistant_t2', 'run-gap_assistant_t1', 'assistant', 'Step 2'),
+      ],
+    });
+    h.processor.resyncFromSnapshot(canonical1);
+
+    h.processor.handleEvent({ type: 'text_delta', runId: 'run-gap', sessionId: 'sess-gap', turn: 3, delta: 'Step 3' });
+    h.processor.handleEvent({
+      type: 'tool_start', runId: 'run-gap', sessionId: 'sess-gap', turn: 3,
+      toolCallId: 'tc_2', toolName: 'exec_shell', input: { command: 'echo hi' },
+    });
+
+    expect(h.liveEntriesRef.current.map((e) => ({ id: e.id, parentId: e.parentId, content: e.content }))).toEqual([
+      { id: 'run-gap_assistant_t3', parentId: 'run-gap_assistant_t2', content: 'Step 3' },
+      { id: 'tc_2', parentId: 'run-gap_assistant_t3', content: undefined },
+    ]);
+
+    const canonical2 = makeSession({
+      activeLeafId: 'run-gap_assistant_t4',
+      entries: [
+        ...canonical1.entries,
+        makeEntry('run-gap_assistant_t3', 'run-gap_assistant_t2', 'assistant', 'Step 3'),
+        makeEntry('tc_2', 'run-gap_assistant_t3', 'tool_call', '', { toolCallId: 'tc_2', toolName: 'exec_shell', toolStatus: 'completed' }),
+        makeEntry('tc_2_res', 'tc_2', 'tool_result', 'hi', { toolCallId: 'tc_2', toolName: 'exec_shell', toolStatus: 'completed', isError: false }),
+        makeEntry('run-gap_assistant_t4', 'tc_2_res', 'assistant', 'Step 4'),
+      ],
+    });
+    h.processor.resyncFromSnapshot(canonical2);
+    expect(h.streamingRunRef.current?.activeTools).toEqual([
+      expect.objectContaining({ id: 'tc_2', status: 'completed', summary: 'hi' }),
+    ]);
+
+    h.processor.handleEvent({ type: 'text_delta', runId: 'run-gap', sessionId: 'sess-gap', turn: 5, delta: 'Step 5' });
+    h.processor.handleEvent({
+      type: 'tool_start', runId: 'run-gap', sessionId: 'sess-gap', turn: 5,
+      toolCallId: 'tc_3', toolName: 'read_file', input: { path: 'README.md' },
+    });
+
+    expect(h.liveEntriesRef.current.map((e) => ({ id: e.id, parentId: e.parentId }))).toEqual([
+      { id: 'run-gap_assistant_t5', parentId: 'run-gap_assistant_t4' },
+      { id: 'tc_3', parentId: 'run-gap_assistant_t5' },
+    ]);
+  });
+
+  it('preserves activeLeafId anchor on branched sessions where activeLeafId differs from canonical.entries.at(-1)', () => {
+    installRafHarness();
+    const h = createHarness(makeSession({ entries: [] }));
+
+    const branchedCanonical = makeSession({
+      activeLeafId: 'run-gap_assistant_t1',
+      entries: [
+        makeEntry('u1', null, 'user', 'branch A prompt'),
+        makeEntry('run-gap_assistant_t1', 'u1', 'assistant', 'branch A step 1'),
+        makeEntry('u2_other', 'u1', 'user', 'branch B prompt'),
+        makeEntry('a2_other', 'u2_other', 'assistant', 'branch B reply (tail of array)'),
+      ],
+    });
+    h.processor.resyncFromSnapshot(branchedCanonical);
+
+    h.processor.handleEvent({ type: 'text_delta', runId: 'run-gap', sessionId: 'sess-gap', turn: 2, delta: 'branch A step 2' });
+    h.processor.handleEvent({
+      type: 'tool_start', runId: 'run-gap', sessionId: 'sess-gap', turn: 2,
+      toolCallId: 'tc_branch_a', toolName: 'read_file', input: { path: 'src/index.ts' },
+    });
+
+    expect(h.liveEntriesRef.current.map((e) => ({ id: e.id, parentId: e.parentId }))).toEqual([
+      { id: 'run-gap_assistant_t2', parentId: 'run-gap_assistant_t1' },
+      { id: 'tc_branch_a', parentId: 'run-gap_assistant_t2' },
+    ]);
+  });
+
+  it('keeps still-running tools active across replay_gap, reconciles failed tool_call and todos, and settles on later tool_end', () => {
+    installRafHarness();
+    const h = createHarness(makeSession({ entries: [] }));
+    const longOutput = `${'ok-'.repeat(50)}TAIL`;
+
+    h.processor.handleEvent({
+      type: 'tool_start', runId: 'run-gap', sessionId: 'sess-gap', turn: 1,
+      toolCallId: 'tc_done', toolName: 'read_file', input: { path: 'a.ts' },
+    });
+    h.processor.handleEvent({
+      type: 'tool_start', runId: 'run-gap', sessionId: 'sess-gap', turn: 1,
+      toolCallId: 'tc_failed', toolName: 'edit_file', input: { path: 'b.ts' },
+    });
+    h.processor.handleEvent({
+      type: 'tool_start', runId: 'run-gap', sessionId: 'sess-gap', turn: 1,
+      toolCallId: 'tc_running', toolName: 'exec_shell', input: { command: 'npm run build' },
+    });
+    h.processor.handleEvent({
+      type: 'tool_output_delta', runId: 'run-gap', sessionId: 'sess-gap', turn: 1,
+      toolCallId: 'tc_running', delta: 'compiling...\n',
+    });
+
+    const canonical = makeSession({
+      activeLeafId: 'tc_running',
+      todos: [{ id: 'todo-1', title: 'Run lint', status: 'in_progress' }],
+      entries: [
+        makeEntry('tc_done', null, 'tool_call', '', { toolCallId: 'tc_done', toolName: 'read_file', toolStatus: 'completed' }),
+        makeEntry('tc_done_res', 'tc_done', 'tool_result', longOutput, { toolCallId: 'tc_done', toolName: 'read_file', isError: false }),
+        makeEntry('tc_failed', 'tc_done_res', 'tool_call', '', { toolCallId: 'tc_failed', toolName: 'edit_file', toolStatus: 'failed' }),
+        makeEntry('tc_running', 'tc_failed', 'tool_call', '', { toolCallId: 'tc_running', toolName: 'exec_shell', toolStatus: 'running' }),
+      ],
+    });
+
+    h.processor.pausePendingDelta();
+    h.processor.resyncFromSnapshot(canonical);
+
+    expect(getStreamingDeltaSnapshot()).toEqual({
+      runId: 'run-gap',
+      sessionId: 'sess-gap',
+      thinkingText: '',
+      assistantText: '',
+    });
+    expect(h.streamingRunRef.current?.activeTools).toEqual([
+      expect.objectContaining({ id: 'tc_done', status: 'completed', summary: longOutput.slice(0, 120) }),
+      expect.objectContaining({ id: 'tc_failed', status: 'failed' }),
+      expect.objectContaining({ id: 'tc_running', status: 'running' }),
+    ]);
+    expect(h.streamingRunRef.current?.todos).toEqual([{ id: 'todo-1', title: 'Run lint', status: 'in_progress' }]);
+    expect(h.processor.getState().accTodos).toEqual([{ id: 'todo-1', title: 'Run lint', status: 'in_progress' }]);
+
+    h.processor.handleEvent({
+      type: 'tool_end', runId: 'run-gap', sessionId: 'sess-gap', turn: 1,
+      toolCallId: 'tc_running', toolName: 'exec_shell', status: 'completed',
+      isError: false, outputPreview: 'build succeeded', durationMs: 420,
+    });
+
+    expect(h.streamingRunRef.current?.activeTools).toEqual([
+      expect.objectContaining({ id: 'tc_done', status: 'completed', summary: longOutput.slice(0, 120) }),
+      expect.objectContaining({ id: 'tc_failed', status: 'failed' }),
+      expect.objectContaining({ id: 'tc_running', status: 'completed', summary: 'build succeeded' }),
+    ]);
+    expect(h.liveEntriesRef.current.at(-1)).toMatchObject({
+      id: 'tc_running_res',
+      parentId: 'tc_running',
+      toolStatus: 'completed',
+    });
+  });
+
+  it('ignores direct resyncFromSnapshot calls when epoch is stale or session is deleted', () => {
+    installRafHarness();
+    const h = createHarness(makeSession({ entries: [] }));
+    h.processor.handleEvent({
+      type: 'tool_start', runId: 'run-gap', sessionId: 'sess-gap', turn: 1,
+      toolCallId: 'tc_guard', toolName: 'exec_shell', input: { command: 'sleep 1' },
+    });
+    const canonical = makeSession({
+      activeLeafId: 'tc_guard_res',
+      entries: [
+        makeEntry('tc_guard_res', null, 'tool_result', 'done', {
+          toolCallId: 'tc_guard', toolName: 'exec_shell', toolStatus: 'completed', isError: false,
+        }),
+      ],
+    });
+
+    h.runEpochRef.current = 2;
+    h.processor.resyncFromSnapshot(canonical);
+    expect(h.streamingRunRef.current?.activeTools[0]?.status).toBe('running');
+
+    h.runEpochRef.current = 1;
+    h.deletedSessionIdsRef.current.add('sess-gap');
+    h.processor.resyncFromSnapshot(canonical);
+    expect(h.streamingRunRef.current?.activeTools[0]?.status).toBe('running');
+  });
 });

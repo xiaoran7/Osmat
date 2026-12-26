@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-- 修复 SSE 遇到 HTTP 410 `replay_gap` 触发快照重同步时误调用终态 `cancelPendingDelta` 导致 `liveEntriesRef` 脱离缓冲及增量拼接串台的问题（`apps/web/src/state/productRunStreamProcessor.ts`、`apps/web/src/state/productRunDisconnectReconciler.ts`、`apps/web/src/state/productRunActions.ts`）：在流处理器新增运行中 `pausePendingDelta` 与 `resyncFromSnapshot(canonical)`（保留 `cancelPendingDelta` 专用于 `reconcileDetachedRunDisconnect` 终态清理），重同步时清空预留增量缓冲、刷新流式快照并按权威 `tool_result` 对账 `activeTools`，原地清空 `liveEntries` 同时保持 `liveEntriesRef.current` 绑定、重建 `knownEntryIds` 并将后续条目 `parentId` 锚定到权威叶节点，新增回归测试 `apps/web/test/replay-gap-resync-from-snapshot.test.ts`。
+- 修复 SSE 遇到 HTTP 410 `replay_gap` 触发快照重同步时误调用终态 `cancelPendingDelta` 导致 `liveEntriesRef` 脱离缓冲及增量拼接串台的问题（`apps/web/src/state/productRunStreamProcessor.ts`、`apps/web/src/state/productRunDisconnectReconciler.ts`、`apps/web/src/state/productRunActions.ts`）：在流处理器新增运行中 `pausePendingDelta` 与 `resyncFromSnapshot(canonical)`（保留 `cancelPendingDelta` 专用于 `reconcileDetachedRunDisconnect` 终态清理），重同步时清空预留增量缓冲、刷新流式快照并按权威 `tool_result`/非运行态 `tool_call` 与 `todos` 对账 `activeTools` 及待办，原地清空 `liveEntries` 同时保持 `liveEntriesRef.current` 绑定、重建 `knownEntryIds` 并从快照中当前 run 最大分段序号续写 `assistantSegmentSeq`、将后续条目 `parentId` 锚定到 `canonical.activeLeafId`（缺失时回退末条），新增回归测试 `apps/web/test/replay-gap-resync-from-snapshot.test.ts`。
 
 ## [2.11.2] - 2026-12-26
 
