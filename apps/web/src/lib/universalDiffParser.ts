@@ -114,7 +114,10 @@ function pickNonEmptyString(obj: Record<string, unknown>, keys: readonly string[
   return undefined;
 }
 
-export function annotateUnifiedLines(rawLines: readonly string[]): {
+export function annotateUnifiedLines(
+  rawLines: readonly string[],
+  hunkBudgets?: ReadonlyMap<number, HunkBudget>,
+): {
   lines: ParsedDiffLine[];
   added: number;
   removed: number;
@@ -144,8 +147,11 @@ export function annotateUnifiedLines(rawLines: readonly string[]): {
         budget.oldRemaining = h.oldCount;
         budget.newRemaining = h.newCount;
       } else {
-        budget.oldRemaining = 0;
-        budget.newRemaining = 0;
+        oldNum = undefined;
+        newNum = undefined;
+        const unnumberedBudget = hunkBudgets?.get(i);
+        budget.oldRemaining = unnumberedBudget?.oldRemaining ?? 0;
+        budget.newRemaining = unnumberedBudget?.newRemaining ?? 0;
       }
       lines.push({ kind: 'hunk', text: line });
       continue;
@@ -314,12 +320,22 @@ export function parseCodexApplyPatch(raw: string | undefined, fallbackTitle = ''
     const filePath = cleanFilePath(curPath, fallbackTitle);
     const headerOld = curStatus === 'added' ? '--- /dev/null' : `--- a/${filePath}`;
     const headerNew = curStatus === 'deleted' ? '+++ /dev/null' : `+++ b/${filePath}`;
-    const body = normalizeCodexPatchHunks(curLines);
-    const patch = [headerOld, headerNew, ...body].join('\n');
-    const parsed = buildParsedFromUnified(patch, filePath);
-    if (parsed) {
-      parsed.status = curStatus;
-      out.push(parsed);
+    const { lines: bodyLines, hunkBudgets } = normalizeCodexPatchHunks(curLines, curStatus);
+    const rawPatchLines = [headerOld, headerNew, ...bodyLines];
+    const shiftedBudgets =
+      hunkBudgets.size > 0
+        ? new Map(Array.from(hunkBudgets, ([idx, b]) => [idx + 2, b] as const))
+        : undefined;
+    const { lines, added, removed } = annotateUnifiedLines(rawPatchLines, shiftedBudgets);
+    if (lines.length > 0) {
+      out.push({
+        added,
+        removed,
+        filePath,
+        status: curStatus,
+        patch: rawPatchLines.join('\n'),
+        lines,
+      });
     }
     curPath = '';
     curLines = [];

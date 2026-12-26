@@ -4,8 +4,12 @@
  * and Codex apply_patch hunk header normalization.
  * Author: Tanner
  */
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { UnifiedDiffViewer } from '../src/components/UnifiedDiffViewer';
 import {
+  annotateUnifiedLines,
   extractAllToolDiffs,
   extractSessionDiffsFromItems,
   parseAllUnifiedDiffs,
@@ -197,7 +201,7 @@ describe('parseCodexApplyPatch hunk header normalization', () => {
     });
   });
 
-  it('normalizes bare @@ and context-anchored @@ hunks while preserving valid range headers unchanged', () => {
+  it('preserves context-anchored and bare @@ hunks with real body budgets and no fabricated line numbers', () => {
     const patch = [
       '*** Begin Patch',
       '*** Update File: migrations/mixed.sql',
@@ -229,8 +233,8 @@ describe('parseCodexApplyPatch hunk header normalization', () => {
     const hunkTexts = diff.lines.filter((l) => l.kind === 'hunk').map((l) => l.text);
     expect(hunkTexts).toEqual([
       '@@ -10,3 +10,3 @@',
-      '@@ -13,3 +13,3 @@ fn apply_migration()',
-      '@@ -16,1 +16,2 @@',
+      '@@ fn apply_migration()',
+      '@@',
     ]);
 
     expect(diff.lines.find((l) => l.text === '--- existing range del')).toEqual({
@@ -243,25 +247,149 @@ describe('parseCodexApplyPatch hunk header normalization', () => {
       text: '+++ existing range add',
       newLine: 11,
     });
+    expect(diff.lines.find((l) => l.text === ' BEGIN;')).toEqual({
+      kind: 'ctx',
+      text: ' BEGIN;',
+    });
     expect(diff.lines.find((l) => l.text === '--- context del comment')).toEqual({
       kind: 'del',
       text: '--- context del comment',
-      oldLine: 14,
     });
     expect(diff.lines.find((l) => l.text === '+++ context add comment')).toEqual({
       kind: 'add',
       text: '+++ context add comment',
-      newLine: 14,
     });
     expect(diff.lines.find((l) => l.text === '--- bare del comment')).toEqual({
       kind: 'del',
       text: '--- bare del comment',
-      oldLine: 16,
     });
     expect(diff.lines.find((l) => l.text === '+++ bare add comment')).toEqual({
       kind: 'add',
       text: '+++ bare add comment',
-      newLine: 16,
     });
+    expect(diff.lines.find((l) => l.text === '+SELECT 3;')).toEqual({
+      kind: 'add',
+      text: '+SELECT 3;',
+    });
+  });
+
+  it('clears line numbers when annotateUnifiedLines enters a non-numeric @@ anchor after a numeric hunk', () => {
+    const annotated = annotateUnifiedLines([
+      '@@ -50,2 +50,2 @@',
+      '-old50',
+      '+new50',
+      ' ctx51',
+      '@@ function farAway()',
+      '-oldFar',
+      '+newFar',
+    ]);
+    expect(annotated.lines.find((l) => l.text === '-old50')).toEqual({
+      kind: 'del',
+      text: '-old50',
+      oldLine: 50,
+    });
+    expect(annotated.lines.find((l) => l.text === '-oldFar')).toEqual({
+      kind: 'del',
+      text: '-oldFar',
+    });
+    expect(annotated.lines.find((l) => l.text === '+newFar')).toEqual({
+      kind: 'add',
+      text: '+newFar',
+    });
+  });
+});
+
+function parseRenderedDiffRows(html: string): Array<{
+  kind: string;
+  hasGutter: boolean;
+  lineNums: string[];
+  code: string;
+}> {
+  const rowRe =
+    /<div class="ah-diff-line is-(\w+)( has-gutter)?">(?:<span class="ah-diff-gutter[^"]*"[^>]*><span class="ah-diff-ln">([^<]*)<\/span><span class="ah-diff-ln">([^<]*)<\/span><\/span>)?<span class="ah-diff-code">([^<]*)<\/span><\/div>/g;
+  const rows: Array<{ kind: string; hasGutter: boolean; lineNums: string[]; code: string }> = [];
+  let m: RegExpExecArray | null = rowRe.exec(html);
+  while (m !== null) {
+    rows.push({
+      kind: m[1]!,
+      hasGutter: Boolean(m[2]),
+      lineNums: m[2] ? [m[3] ?? '', m[4] ?? ''] : [],
+      code: m[5] ?? '',
+    });
+    m = rowRe.exec(html);
+  }
+  return rows;
+}
+
+describe('UnifiedDiffViewer line numbers for Codex context-anchored hunks', () => {
+  it('omits gutter line numbers for a standalone unnumbered context-anchor patch', () => {
+    const patch = [
+      '*** Begin Patch',
+      '*** Update File: src/sample.ts',
+      '@@ function farFromStart()',
+      '-old',
+      '+new',
+      '*** End Patch',
+    ].join('\n');
+
+    const diffs = parseCodexApplyPatch(patch);
+    expect(diffs).toHaveLength(1);
+    const diff = diffs[0]!;
+    expect(diff.added).toBe(1);
+    expect(diff.removed).toBe(1);
+    expect(diff.lines.find((l) => l.text === '-old')).toEqual({ kind: 'del', text: '-old' });
+    expect(diff.lines.find((l) => l.text === '+new')).toEqual({ kind: 'add', text: '+new' });
+
+    const html = renderToStaticMarkup(
+      createElement(UnifiedDiffViewer, { lines: diff.lines, patch: diff.patch, isEn: true }),
+    );
+    expect(html).not.toContain('ah-diff-gutter');
+    expect(html).not.toContain('@@ -1,1 +1,1 @@');
+
+    const rows = parseRenderedDiffRows(html);
+    expect(rows).toEqual([
+      { kind: 'meta', hasGutter: false, lineNums: [], code: '--- a/src/sample.ts' },
+      { kind: 'meta', hasGutter: false, lineNums: [], code: '+++ b/src/sample.ts' },
+      { kind: 'hunk', hasGutter: false, lineNums: [], code: '@@ function farFromStart()' },
+      { kind: 'del', hasGutter: false, lineNums: [], code: '-old' },
+      { kind: 'add', hasGutter: false, lineNums: [], code: '+new' },
+    ]);
+  });
+
+  it('shows absolute line numbers only for numeric hunks and blank gutter cells for a far-away anchor hunk', () => {
+    const patch = [
+      '*** Begin Patch',
+      '*** Update File: src/sample.ts',
+      '@@ -10,3 +10,3 @@',
+      ' const keep = 1;',
+      '-const oldVal = 2;',
+      '+const newVal = 2;',
+      ' const tail = 3;',
+      '@@ function farFromStart()',
+      '--- old comment',
+      '+++ new comment',
+      '*** End Patch',
+    ].join('\n');
+
+    const diffs = parseCodexApplyPatch(patch);
+    expect(diffs).toHaveLength(1);
+    const diff = diffs[0]!;
+
+    const html = renderToStaticMarkup(
+      createElement(UnifiedDiffViewer, { lines: diff.lines, patch: diff.patch, isEn: true }),
+    );
+    const rows = parseRenderedDiffRows(html);
+    expect(rows).toEqual([
+      { kind: 'meta', hasGutter: true, lineNums: ['', ''], code: '--- a/src/sample.ts' },
+      { kind: 'meta', hasGutter: true, lineNums: ['', ''], code: '+++ b/src/sample.ts' },
+      { kind: 'hunk', hasGutter: true, lineNums: ['', ''], code: '@@ -10,3 +10,3 @@' },
+      { kind: 'ctx', hasGutter: true, lineNums: ['10', '10'], code: ' const keep = 1;' },
+      { kind: 'del', hasGutter: true, lineNums: ['11', ''], code: '-const oldVal = 2;' },
+      { kind: 'add', hasGutter: true, lineNums: ['', '11'], code: '+const newVal = 2;' },
+      { kind: 'ctx', hasGutter: true, lineNums: ['12', '12'], code: ' const tail = 3;' },
+      { kind: 'hunk', hasGutter: true, lineNums: ['', ''], code: '@@ function farFromStart()' },
+      { kind: 'del', hasGutter: true, lineNums: ['', ''], code: '--- old comment' },
+      { kind: 'add', hasGutter: true, lineNums: ['', ''], code: '+++ new comment' },
+    ]);
   });
 });
