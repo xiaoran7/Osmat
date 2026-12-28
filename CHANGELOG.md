@@ -6,6 +6,7 @@
 
 ## [2.11.8] - 2026-12-28
 
+- Windows 驱动可用 `osmat-win-driver.exe --version` 查看版本，发布归档可直接校验优化构建的驱动版本。
 - Android 的 Dovet 发件检查会解析符号链接的实际目标，防止将校验文件或临时文件当作安装包、报告发送。
 - 基于 GitHub `8bd82e5940` 构建，包含会话恢复、插件配置、差异评审、键盘导航与 Android 工作台修订。Windows 和网页端下载入口指向官网，Android 正式打包缺少签名配置时停止。
 - Windows 控制工具文档补充 `browser_upload` 的授权范围和上传前核对步骤。
