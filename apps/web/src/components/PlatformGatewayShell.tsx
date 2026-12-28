@@ -434,7 +434,7 @@ export function AccountGateView({
 
           <footer className="osmat-auth-footer">
             <span>{isEn ? 'Osmat Cloud Workbench' : 'Osmat 云端工作台'}</span>
-            <a href="https://github.com/xiaoran7/Osmat/releases" target="_blank" rel="noopener noreferrer">
+            <a href="https://osmat.tannerlab.xyz" target="_blank" rel="noopener noreferrer">
               <span>{isEn ? 'Download Desktop & Android' : '下载桌面端与手机端'}</span>
               <IconExternalLink size={13} />
             </a>

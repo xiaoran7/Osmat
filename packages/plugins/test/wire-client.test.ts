@@ -88,7 +88,7 @@ describe('Multi-Protocol SSE Wire Client (@osmat/plugins)', () => {
     expect(blankAnthHeaders).toMatchObject({
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
-      'User-Agent': 'osmat/2.11.7',
+      'User-Agent': 'osmat/2.11.8',
       'anthropic-version': '2023-06-01',
     });
     expect(blankAnthHeaders.Authorization).toBeUndefined();
