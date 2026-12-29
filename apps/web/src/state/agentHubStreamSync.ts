@@ -15,6 +15,7 @@ import {
   type StreamChangeMeta,
 } from '../lib/agenthubRemoteClient';
 import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
+import { terminalFailure, type FailedRemoteTurn } from '../lib/remoteTurnRetry';
 import { bindRateLimitCooldown, type RateLimitCooldownTracker } from '../lib/rateLimitCooldown';
 import type { AuthPauseGuard } from '../lib/remoteStreamGuard';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
@@ -57,6 +58,7 @@ export interface AgentHubStreamSyncDeps {
   timersRef: MutableRefObject<ReturnType<typeof createTimerBag>>;
   preloader: ReturnType<typeof createRemotePreloader>;
   applyBindings: (updates: SnapshotBindingUpdate[], observedAtMs?: number) => void;
+  onTurnFailed?: (failure: FailedRemoteTurn) => void;
   commitActiveEvents: (events: RemoteEventEnvelope[], ownerKey: string | null) => void;
   hydrateRunnerHello: (runnerIds: readonly string[], force?: boolean, localOnly?: boolean) => void;
   refreshSnapshot: (opts?: { silent?: boolean; forceHello?: boolean }) => Promise<void>;
@@ -144,6 +146,8 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
         if (frame.cursor > globalCursorRef.current) globalCursorRef.current = frame.cursor;
         const receipt = frame.payload.receipt ? toCoreRemoteEvent(frame).payload.receipt : undefined;
         if (receipt) setOptimisticPrompts((prev) => applyPromptReceipt(prev, frame.runner_id, receipt));
+        const failure = terminalFailure(frame);
+        if (failure) deps.onTurnFailed?.(failure);
         if (frame.cursor > 0 && frame.cursor <= snapshotCursorRef.current) return;
         if (receipt?.result?.binding) {
           applyBindings(

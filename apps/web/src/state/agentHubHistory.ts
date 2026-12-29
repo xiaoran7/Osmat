@@ -6,6 +6,7 @@ import { isRemoteSessionRunning, sameProviderSessionId } from '../lib/agenthubSe
 import { extractEventTurnId, latestContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
 import { resolveIncrementalContextUsage, toCoreRemoteEvent } from '../lib/remoteFoldLineage';
 import { interruptedTurnIds } from '../lib/remoteFollowUps';
+import { latestFailedTurn, type FailedRemoteTurn } from '../lib/remoteTurnRetry';
 import { applyRemoteReadGuard, type RemoteReadGuardCallbacks } from '../lib/remoteReadGuard';
 import {
   extractSnapshotItemsArray, finalAnswerTurn, hasTranscriptContent, historyFetchWindow, resolveAutoPreviewPlan,
@@ -18,6 +19,7 @@ import type { ActiveRemoteTarget } from './useAgentHubActions';
 
 export type HistorySource = () => {
   runners: readonly RemoteRunnerInfo[];
+  onTurnFailed?: (failure: FailedRemoteTurn) => void;
   streamConnected?: boolean;
   sessions: readonly RemoteSessionInfo[];
   alreadyPreviewed: Set<string>;
@@ -54,6 +56,14 @@ export function isAcceptedReceiptForTarget(
 
 export function hasLoadedHistory(events: readonly RemoteEventEnvelope[]) {
   return hasTranscriptContent(events) || events.some(frame => interruptedTurnIds(toCoreRemoteEvent(frame).payload.event).length > 0);
+}
+
+export function settleHistoryFailure(source: HistorySource, target: ActiveRemoteTarget, events: readonly RemoteEventEnvelope[]) {
+  const context = source();
+  const session = context.sessions.find(item => item.runnerId === target.runnerId && item.hubSessionId === target.hubSessionId);
+  if (!context.onTurnFailed || !session || (!session.currentTurnId && (events.at(-1)?.cursor ?? 0) <= (session.bindingCursor ?? 0))) return;
+  const failure = latestFailedTurn(events, target);
+  if (failure) context.onTurnFailed(failure);
 }
 
 export function shouldPreferLocalBackgroundPoll(params: {

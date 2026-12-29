@@ -129,6 +129,7 @@ internal object OsmatNotificationHelper {
     const val OSMA_ACCENT_COLOR = 0xFFD99A3B.toInt()
     @Volatile var isForegroundVisible: Boolean = false
     @Volatile var activeSessionKey: String = ""
+    @Volatile var visibleSessionKey: String? = null
     @Volatile private var lastPermRequestAtMs: Long = 0L
     @Volatile private var lastPermRequestUserInitiated: Boolean = false
     @Volatile private var lastPermPromptedBefore: Boolean = false
@@ -215,7 +216,12 @@ internal object OsmatNotificationHelper {
         )
 
     fun isSessionInForeground(sessionKey: String?): Boolean =
-        taskInForeground && matchesAgentHubSessionKey(activeSessionKey, sessionKey)
+        taskInForeground && matchesAgentHubSessionKey(visibleSessionKey ?: activeSessionKey, sessionKey)
+
+    fun clearVisibleSessionNotifications(context: Context) {
+        val key = (visibleSessionKey ?: activeSessionKey).trim()
+        if (key.isNotEmpty() && taskInForeground) cancelSessionNotifications(context, key)
+    }
 
     fun shouldNotifyTask(context: Context, approval: Boolean = false): Boolean =
         isAlertsEnabled(context) &&

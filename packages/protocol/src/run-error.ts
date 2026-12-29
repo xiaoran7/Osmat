@@ -45,6 +45,12 @@ export interface RunErrorSseEvent {
 const NO_MODEL_RE =
   /no model selected|no model configured|configure an api endpoint or select a model|尚未配置可用模型/i;
 
+const EXHAUSTED_QUOTA = /\b(?:usage[_ -]?limit[_ -]?(?:reached|exceeded)|insufficient_quota|quota_exceeded|quota_exhausted|billing_hard_limit_reached)\b|(?:hit|reached|exceeded) (?:your |the )?(?:current )?(?:usage limit|quota)\b|额度(?:已)?(?:用尽|耗尽|不足)/i;
+
+export function isQuotaExhausted(value: unknown): boolean {
+  return typeof value === 'string' && EXHAUSTED_QUOTA.test(value);
+}
+
 const AUTH_RE =
   /(?:\b(?:http|status(?:\s*code)?|error)\s*[:=#]?\s*(?:401|403)\b|\b(?:401|403)\s+(?:unauthorized|forbidden|authentication|permission|invalid)\b|(?:invalid|missing|expired|incorrect|revoked|unauthorized|bad)\s+(?:api[\s_-]?key|auth(?:entication|orization)?|token|credentials?)|authentication_error|permission_error|invalid_api_key|\bunauthorized\b|\bforbidden\b|access\s+denied|api[\s_-]?key\s+(?:is\s+)?(?:invalid|missing|required|expired|incorrect))/i;
 
@@ -78,7 +84,7 @@ export function classifyRunError(input: RunErrorClassificationInput): RunErrorCo
 
   if (NO_MODEL_RE.test(message)) return 'no_model';
   if (status === 401 || status === 403 || AUTH_RE.test(message)) return 'auth';
-  if (status === 429 || status === 529 || RATE_LIMIT_RE.test(message)) return 'rate_limit';
+  if (status === 429 || status === 529 || RATE_LIMIT_RE.test(message) || isQuotaExhausted(message)) return 'rate_limit';
   if (status === 413 || CONTEXT_LIMIT_RE.test(message)) return 'context_limit';
   if (
     status === 408 ||

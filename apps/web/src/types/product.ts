@@ -18,7 +18,7 @@ import type { ModelProviderProfile, ModelProviderProfilePatch } from '../state/m
 export type { QueuedFollowUpItem, ModelProviderProfile, ModelProviderProfilePatch };
 
 export type MainPageId = 'chat' | 'terminal' | 'prompts' | 'devices';
-export type RightSidebarTabId = 'host' | 'collab' | 'team' | 'board' | 'review' | 'files' | 'prompts' | 'devices' | 'steps';
+export type RightSidebarTabId = 'host' | 'collab' | 'team' | 'board' | 'review' | 'files' | 'prompts' | 'devices' | 'steps' | 'sidechat' | 'subagents';
 export type SessionFilterKind = 'all' | 'pinned' | 'archived';
 export type ConnectionRuntimeMode = 'server-hub' | 'android-standalone' | 'browser-local' | 'platform-gateway';
 export type ProductEffortLevel = ReasoningEffort | '';
@@ -232,7 +232,8 @@ export interface OsmatProductStore {
   rightSidebarWidth?: number;
   setRightSidebarWidth?: (width: number) => void;
   rightSidebarTab: RightSidebarTabId;
-  openContextSidebar: (tab: RightSidebarTabId) => void;
+  subagentParentKey?: string;
+  openContextSidebar: (tab: RightSidebarTabId, parentKey?: string) => void;
   commandPaletteOpen: boolean;
   setCommandPaletteOpen: (open: boolean) => void;
   checkpointsModalOpen: boolean;
@@ -376,6 +377,7 @@ export interface OsmatProductStore {
   ) => Promise<boolean>;
   enqueuePrompt: (text: string, targetSessionId?: string, images?: WireImageAttachment[], documents?: WireDocumentAttachment[]) => void;
   removeQueuedPrompt?: (itemId: string) => void;
+  editQueuedPrompt?: (itemId: string) => void;
   promoteQueuedPromptToSteer?: (itemId: string) => Promise<void>;
   abortRun: () => Promise<void>;
   pendingApproval: PendingRuntimeApproval | null;

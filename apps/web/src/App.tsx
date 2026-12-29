@@ -6,6 +6,7 @@ import { DynamicBackdrop } from './components/DynamicBackdrop';
 import { bindExternalLinks, localPageUrl } from './utils/externalLinks';
 import { resolveHubApiUrl } from './state/productApiClient';
 import { LazyStageSlot } from './components/LazyStageSlot';
+import { Sidechat } from './components/Sidechat';
 import { OsmatRemoteComposer } from './components/OsmatRemoteComposer';
 import { OsmatRemoteHeader } from './components/OsmatRemoteHeader';
 import { OsmatRemoteSidebar } from './components/OsmatRemoteSidebar';
@@ -436,6 +437,7 @@ export function App() {
   const showRemoteSession = effectivePrimaryStage === 'local' && agentHub.activeSession !== null;
   const hasActiveChat = Boolean(localChatId) || showRemoteSession;
   const activeKey = agentHub.activeSession ? `ah:${agentHub.activeSession.runnerId}::${agentHub.activeSession.hubSessionId}` : localChatId ?? '';
+  const [sidechatHost, setSidechatHost] = useState<HTMLDivElement | null>(null);
   const { setFindInChatOpen, setFindInChatQuery } = store;
   const pendingFind = useRef<{ key: string; query: string } | null>(null);
   useEffect(() => {
@@ -486,7 +488,7 @@ export function App() {
 
   const chatVisible = effectivePrimaryStage === 'local' && !store.settingsOpen && !store.commandPaletteOpen &&
     !store.checkpointsModalOpen && !shortcutsModalOpen && !remoteDesktop.activeDesktopTarget && !remoteDesktop.detailTarget &&
-    !(isMobile && (store.drawerOpen || store.rightSidebarOpen));
+    !(isMobile && store.drawerOpen) && !(store.rightSidebarOpen && !rightDocked);
   const closeSettingsAndOverlays = useCallback(() => {
     storeRef.current.setSettingsOpen(false);
     remoteDesktop.dismissAllOverlays();
@@ -529,7 +531,7 @@ export function App() {
 
   return (
     <I18nProvider locale={prefs.locale} setLocale={setLocale}>
-      <SessionReadProvider store={store} hub={agentHub} activeKey={hasActiveChat && !remoteDesktop.activeDesktopTarget ? activeKey : ''}>
+      <SessionReadProvider store={store} hub={agentHub} activeKey={hasActiveChat && chatVisible ? activeKey : ''}>
       <a href="#osmat-main-content" className="skip-link visually-hidden">
         {prefs.locale === 'en' ? 'Skip to main workspace' : '跳转到主工作区'}
       </a>
@@ -679,18 +681,17 @@ export function App() {
               </div>
             </div>
 
+            {hasActiveChat && <Sidechat host={sidechatHost} store={store} remote={agentHub} isEn={prefs.locale === 'en'}
+              key={JSON.stringify([activeKey, store.connectionMode, store.gatewayBaseUrl, store.settings?.agentHubAuthFingerprint, agentHub.endpointKey, agentHub.draftScope?.account])} />}
             {store.rightSidebarOpen ? (
               <LazyStageSlot scope="context-sidebar" locale={prefs.locale} loadingLabel={msg.lazyLoadingSidebar} fallbackVariant="sidebar" onDismiss={() => store.setRightSidebarOpen(false)}>
                 <OsmatContextSidebar
-                  store={store}
-                  agentHub={agentHub}
-                  dovetPlugin={dovetPlugin}
-                  remoteDesktop={remoteDesktop}
+                  store={store} agentHub={agentHub} dovetPlugin={dovetPlugin} remoteDesktop={remoteDesktop}
+                  setSidechatHost={setSidechatHost} onOpenRemoteSession={openRemoteSessionWithTransition}
                   onOpenAgentHubRunner={() => openSettingsAt('remote', 'runner')}
                   onOpenSettingsHost={() => openSettingsAt('remote', 'host-status')}
                   onBindWorkstation={openGatewaySettings}
-                  isMobile={isMobile}
-                  isOverlay={isMobile || isCompactOverlay}
+                  isMobile={isMobile} isOverlay={isMobile || isCompactOverlay}
                 />
               </LazyStageSlot>
             ) : null}

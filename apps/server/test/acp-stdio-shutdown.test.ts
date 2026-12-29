@@ -576,7 +576,7 @@ describe('ACP async disposal and bounded stdio shutdown', () => {
         workload.output!.write = ((...args: Parameters<typeof origWrite>) => {
           if (errorEmitted) writesAfterError += 1;
           return origWrite(...args);
-        }) as typeof workload.output!.write;
+        }) as typeof origWrite;
 
         const streamErr = Object.assign(new Error(`write ${code}`), { code });
         errorEmitted = true;

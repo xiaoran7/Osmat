@@ -211,6 +211,35 @@ class AndroidWireCancelRedactionGeminiParityTest {
     }
 
     @Test
+    fun explicitQuotaExhaustionDoesNotRetry() {
+        val hits = AtomicInteger()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            server.createContext("/") { exchange ->
+                hits.incrementAndGet()
+                val body = """{"error":{"code":"insufficient_quota"}}""".toByteArray()
+                exchange.responseHeaders.add("retry-after-ms", "1")
+                exchange.sendResponseHeaders(429, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            }
+            server.start()
+            val result = PhoneDirectWireClient().streamAgentTurn(
+                AgentWireRequest(
+                    baseUrl = "http://127.0.0.1:${server.address.port}/v1",
+                    apiKey = "test",
+                    modelId = "gpt-4.1",
+                    messages = listOf(AgentMessage.User("continue")),
+                    protocol = WireProtocol.CHAT_COMPLETIONS,
+                ),
+            )
+            assertFalse(result.ok)
+            assertEquals(1, hits.get())
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
     fun readBoundedErrorText_capsLargeErrorBodyAndGuardsIoExceptions() {
         val url = URI.create("http://127.0.0.1/test").toURL()
         val largeConn = object : HttpURLConnection(url) {

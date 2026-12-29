@@ -361,6 +361,11 @@ describe('SSE canonical entry ID propagation, error reconciliation & branch usag
     });
     expect(reconciledModern.entries.filter((e) => e.kind === 'user')).toHaveLength(1);
     expect(reconciledModern.activeLeafId).toBe('sess-c2-r1-e06');
+    const tail = { ...canonical, entries: canonical.entries.slice(-2) };
+    expect(reconcileServerHubPostRunSession({
+      canonical: tail, liveEntries, sawRunError: true, userEntry,
+      adoptedUserEntryId: 'sess-c2-r1-e01', preRunEntryIds: new Set(),
+    })).toBe(tail);
     const modernRing = computeContextUsageBreakdown(makeStore(reconciledModern), '');
     const canonicalRing = computeContextUsageBreakdown(makeStore(canonical), '');
     expect(modernRing.usedTokens).toBe(canonicalRing.usedTokens);

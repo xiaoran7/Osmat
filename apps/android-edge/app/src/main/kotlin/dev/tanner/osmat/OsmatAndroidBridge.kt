@@ -435,18 +435,15 @@ class OsmatAndroidBridge(
     fun setActiveSessionKey(key: String) {
         if (!requireTrustedBridgeOrigin()) return
         hasExplicitActiveSessionSync = true
-        val clean = key.trim()
-        OsmatNotificationHelper.activeSessionKey = clean
-        if (clean.isNotEmpty()) {
-            OsmatNotificationHelper.cancelSessionNotifications(appContext, clean)
-        }
+        OsmatNotificationHelper.activeSessionKey = key.trim()
         OsmatWorkOverlayManager.onSessionChanged(activity)
     }
 
     @JavascriptInterface
     fun setFloatingSessionKey(key: String) {
         if (!requireTrustedBridgeOrigin()) return
-        activity.floatingSessionKey = key
+        activity.floatingSessionKey = key.trim()
+        OsmatNotificationHelper.visibleSessionKey = activity.floatingSessionKey
         val mirrored = resolveMirroredActiveSessionKey(
             currentActiveSessionKey = OsmatNotificationHelper.activeSessionKey,
             floatingSessionKey = key,
@@ -454,10 +451,8 @@ class OsmatAndroidBridge(
         )
         if (!hasExplicitActiveSessionSync) {
             OsmatNotificationHelper.activeSessionKey = mirrored
-            if (mirrored.isNotEmpty()) {
-                OsmatNotificationHelper.cancelSessionNotifications(appContext, mirrored)
-            }
         }
+        OsmatNotificationHelper.clearVisibleSessionNotifications(activity)
         OsmatWorkOverlayManager.onSessionChanged(activity)
     }
 

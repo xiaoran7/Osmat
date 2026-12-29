@@ -41,7 +41,7 @@ const harnessBox = vi.hoisted(() => ({ current: null as HookHarness | null }));
 
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
-  return {
+  const hooks = {
     ...actual,
     useState(init: unknown) {
       const h = harnessBox.current;
@@ -96,6 +96,7 @@ vi.mock('react', async (importOriginal) => {
       h.effects.push(fn);
     },
   };
+  return { ...hooks, useLayoutEffect: hooks.useEffect };
 });
 
 import { ContextCollabPanel } from '../src/components/ContextCollabPanel';

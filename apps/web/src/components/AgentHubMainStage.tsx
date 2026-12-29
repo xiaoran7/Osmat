@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type UIEvent } from 'react';
+import { isQuotaExhausted } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';
 import type { RemoteSessionInfo } from '../lib/agenthubRemoteClient';
@@ -418,9 +419,10 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     if (!canContinueStep || activeItems.length === 0) return false;
     const last = activeItems.at(-1);
     if (!last) return false;
-    if (last.kind === 'system' && /中断|interrupt|abort|cancel|失败|error/i.test(last.text)) return true;
+    if (last.kind === 'system' && (/中断|interrupt|abort|cancel|失败|error/i.test(last.text) ||
+        (last.id.startsWith('err:') && isQuotaExhausted(last.text)))) return true;
     if (last.kind === 'tool' && last.status === 'failed') return true;
-    return /error|interrupt|abort|stopped/i.test(session.executionState);
+    return /error|failed|interrupt|abort|stopped/i.test(session.executionState);
   }, [activeItems, canContinueStep, session.executionState]);
 
   const isSessionLaunching = Boolean(

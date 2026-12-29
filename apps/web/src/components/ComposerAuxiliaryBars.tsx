@@ -15,6 +15,7 @@ import {
 import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES, MAX_REMOTE_ATTACHMENT_BYTES, MAX_REMOTE_COMMAND_BYTES, type ModelDescriptor } from '@osmat/protocol';
 import type { ComposerDocumentAttachment, ComposerImageAttachment, ConnectionRuntimeMode, OsmatProductStore, PendingRuntimeApproval, QueuedFollowUpItem, QuotedSnippet } from '../types/product';
 import { useI18n } from '../i18n/messages';
+import { ComposerQueueStrip } from './ComposerQueueStrip';
 import { classifyDocumentFile, formatDocumentBytesCompact, processDocumentAttachments } from '../lib/documentAttachmentIntake';
 import {
   buildOsmatRemoteEnvelopeConfig,
@@ -653,80 +654,51 @@ export function ComposerQuotesTray({
 export function ComposerQueuedBar({
   queuedPrompt,
   queuedPrompts,
+  running,
   onPromoteToSteer,
   onRemoveItem,
+  onEditItem,
   onCancel,
 }: {
   queuedPrompt: string | null;
   queuedPrompts?: ReadonlyArray<QueuedFollowUpItem>;
+  running: boolean;
   onPromoteToSteer?: (id: string) => Promise<void>;
   onRemoveItem?: (id: string) => void;
+  onEditItem?: (id: string) => void;
   onCancel: () => void;
 }) {
-  const { locale, t } = useI18n();
+  const { locale } = useI18n();
   const isEn = locale === 'en';
   const [sendingId, setSendingId] = useState('');
+  const [selectedId, setSelectedId] = useState('');
   const items: ReadonlyArray<QueuedFollowUpItem> =
     queuedPrompts && queuedPrompts.length > 0
       ? queuedPrompts
       : queuedPrompt
         ? [{ id: 'single', sessionId: '', text: queuedPrompt, createdAt: 0 }]
         : [];
-  if (items.length === 0) return null;
-  const sending = items.some(item => item.id === sendingId);
+  const index = Math.max(0, items.findIndex(item => item.id === selectedId));
+  const item = items[index];
+  if (!item) return null;
+  const awaiting = Boolean(item.steerRunId && !item.paused);
+  const busy = awaiting || items.some(entry => entry.id === sendingId);
+  const paused = item.paused || items[0]?.paused;
+  const status = awaiting ? (isEn ? 'Awaiting confirmation' : '等待确认')
+    : item.steerRunId && item.paused ? (isEn ? 'Unconfirmed' : '待确认')
+    : paused ? (isEn ? 'Queue paused' : '队列暂停') : undefined;
+  const promote = onPromoteToSteer && item.id !== 'single' && !awaiting && (!index || !paused)
+    ? () => {
+        setSendingId(item.id);
+        void onPromoteToSteer(item.id).finally(() => setSendingId(current => current === item.id ? '' : current));
+      } : undefined;
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: '22dvh', overflowY: 'auto' }}>
-      {items.map((item, idx) => (
-        <div key={item.id} className="composer-queue-bar">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, overflow: 'hidden' }}>
-            <strong style={{ color: 'var(--cds-clay-ink)', flexShrink: 0 }}>
-              {item.steerRunId && item.paused ? (isEn ? 'Unconfirmed' : '待确认') :
-                items.length > 1 ? `${t.queuedPrefix}#${idx + 1} ` : t.queuedPrefix}
-            </strong>
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {item.text}
-            </span>
-            {item.images && item.images.length > 0 ? (
-              <span className="pill tabular" style={{ flexShrink: 0, fontSize: 11 }}>
-                {isEn ? `${item.images.length} img` : `${item.images.length} 图`}
-              </span>
-            ) : null}
-            {item.documents && item.documents.length > 0 ? (
-              <span className="pill tabular" style={{ flexShrink: 0, fontSize: 11 }}>
-                {isEn ? `${item.documents.length} PDF` : `${item.documents.length} 文档`}
-              </span>
-            ) : null}
-          </span>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-            {item.steerRunId && !item.paused ? (
-              <span>{isEn ? 'Awaiting confirmation' : '等待确认'}</span>
-            ) : onPromoteToSteer && item.id !== 'single' ? (
-              <button
-                type="button"
-                className="btn btn-compact btn-subtle"
-                style={{ minHeight: 40, padding: '0 10px', fontSize: 13 }}
-                disabled={sending}
-                onClick={() => {
-                  setSendingId(item.id);
-                  void onPromoteToSteer(item.id).finally(() => setSendingId(current => current === item.id ? '' : current));
-                }}
-              >
-                {isEn ? 'Send now' : '立即发送'}
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className="btn btn-compact"
-              disabled={sending || Boolean(item.steerRunId && !item.paused)}
-              style={{ minHeight: 28, padding: '0 10px', fontSize: 12 }}
-              onClick={() => (onRemoveItem && item.id !== 'single' ? onRemoveItem(item.id) : onCancel())}
-            >
-              {t.cancelBtn}
-            </button>
-          </span>
-        </div>
-      ))}
-    </div>
+    <ComposerQueueStrip key={item.id} text={item.text} isEn={isEn} index={index} count={items.length}
+      attachments={(item.images?.length ?? 0) + (item.documents?.length ?? 0)} busy={busy} status={status} paused={paused}
+      onNext={() => setSelectedId(items[(index + 1) % items.length]!.id)} onSend={promote}
+      onEdit={onEditItem && item.id !== 'single' ? () => onEditItem(item.id) : undefined}
+      actionLabel={running ? undefined : isEn ? 'Send now' : '立即发送'}
+      onRemove={() => (onRemoveItem && item.id !== 'single' ? onRemoveItem(item.id) : onCancel())} />
   );
 }
 

@@ -44,7 +44,6 @@ import { useRealElapsedLabel, useStabilizedStatusLabel } from './LiveTurnProgres
 import { resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
 import { SessionExportMenu } from './SessionExportMenu';
 import { SessionActionsMenu } from './SessionActionsMenu';
-import { Sidechat } from './Sidechat';
 
 export interface OsmatRemoteHeaderProps {
   store: OsmatProductStore;
@@ -110,8 +109,11 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
   const hasActiveChat = Boolean(activeSession || remoteSession);
   const chatKey = JSON.stringify([store.connectionMode, store.gatewayBaseUrl, agentHub?.endpointKey, store.settings?.agentHubAuthFingerprint,
     remoteSession?.runnerId, remoteSession?.hubSessionId, activeSession?.sessionId]);
-  const [sidechatKey, setSidechatKey] = useState<string | null>(null);
-  useEffect(() => setSidechatKey(null), [chatKey]);
+  const sidechatOpen = store.rightSidebarOpen && store.rightSidebarTab === 'sidechat';
+  const openSidechat = () => sidechatOpen ? store.setRightSidebarOpen(false) : store.openContextSidebar('sidechat');
+  useEffect(() => {
+    if (!hasActiveChat && sidechatOpen) store.setRightSidebarOpen(false);
+  }, [hasActiveChat, sidechatOpen, store.setRightSidebarOpen]);
   const sessionCheckpointCount = activeSession
     ? store.checkpoints.filter((c) => c.sessionId === activeSession.sessionId).length
     : 0;
@@ -434,7 +436,8 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
                 <span>{t.findInChat}</span>
               </button>
 
-              <button type="button" className="header-action-pill" onClick={() => setSidechatKey(chatKey)}>
+              <button type="button" className={`header-action-pill${sidechatOpen ? ' active' : ''}`}
+                aria-expanded={sidechatOpen} aria-controls="osmat-context-sidebar" onClick={openSidechat}>
                 <IconChat size={15} /><span>{isEn ? 'Sidechat' : '侧聊'}</span>
               </button>
               <SessionExportMenu variant="pill" onSelectAction={handleHeaderExport} />
@@ -475,7 +478,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
             onTheme={onToggleQuickTheme}
             onFind={() => store.setFindInChatOpen(!store.findInChatOpen)}
             onExport={handleHeaderExport}
-            onSidechat={() => setSidechatKey(chatKey)}
+            onSidechat={openSidechat}
             onOpenDesktop={onOpenDesktop}
             onManageRemote={onManageRemote}
           />
@@ -483,8 +486,6 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
           <DesktopWindowControls inTauriHost={inTauriHost} />
         </div>
       </header>
-      {hasActiveChat && <Sidechat key={chatKey} store={store} remote={agentHub} isEn={isEn}
-        open={sidechatKey === chatKey} onClose={() => setSidechatKey(null)} />}
 
       {showInAppBanner && isMobile && !store.drawerOpen && primaryNativeApproval ? (
         <div className="remote-mobile-attention-banner" role="region" aria-label={t.awaitingConfirm} inert={inert || undefined}>

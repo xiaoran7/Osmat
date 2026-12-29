@@ -2,7 +2,7 @@ import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionTreeEntry, WireStreamFn } from '@osmat/protocol';
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { OsmatAcpServer } from '../src/acp-server.js';
@@ -268,6 +268,83 @@ describe('OsmatAcpServer SQLite persistence, LRU cache, and transactional error 
     expect((reloadedExisting.result as { items: unknown[] }).items).toHaveLength(prevHistoryLen);
   });
 
+  it('does not commit a failed write twice or expose a phantom reply on retry', async () => {
+    const { dataDir, wsDir } = await makeTempDirs();
+    const acp = new OsmatAcpServer(DEFAULT_DIY_PROFILE, {
+      dataDir,
+      streamTurn: async req => {
+        req.onEvent?.({ type: 'text_delta', delta: 'answer' });
+        return {
+          ok: true, protocolUsed: 'openai-responses', text: 'answer', thinking: '', resolvedModel: req.model.id,
+          resolvedProvider: 'openai', ttftMs: 1, stopReason: 'end_turn', toolCalls: [],
+          usage: { inputTokens: 5, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+    cleanups.push(() => acp.dispose());
+    const { sessionId } = parseLast(await acp.handleRpcLine(rpc(1, 'session/new', { cwd: wsDir }))).result as { sessionId: string };
+    const write = vi.spyOn(AcpSessionStore.prototype, 'commitTurn').mockImplementationOnce(() => { throw new Error('disk full'); });
+    try {
+      const failed = parseLast(await acp.handleRpcLine(rpc(2, 'session/prompt', { sessionId, prompt: 'try' })));
+      expect(failed.error).toMatchObject({ code: -32603 });
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(acp.getSession(sessionId)).toMatchObject({ history: [], entries: [] });
+      await acp.handleRpcLine(rpc(3, 'session/prompt', { sessionId, prompt: 'retry' }));
+      expect(write).toHaveBeenCalledTimes(2);
+      expect(acp.getSession(sessionId)?.history.map(item => item.content)).toEqual(['retry', 'answer']);
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it('preserves running answer IDs across a tool round, completion and SQLite reload', async () => {
+    const { dataDir, wsDir } = await makeTempDirs();
+    const ready = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    let index = 0;
+    const acp = new OsmatAcpServer(DEFAULT_DIY_PROFILE, {
+      dataDir,
+      streamTurn: async req => {
+        const turn = index++;
+        const text = turn === 0 ? '检查目录' : '已完成';
+        req.onEvent?.({ type: 'text_delta', delta: text });
+        ready[turn]!.resolve();
+        await gates[turn]!.promise;
+        return {
+          ok: true, protocolUsed: 'openai-responses', text, thinking: '', resolvedModel: req.model.id,
+          resolvedProvider: 'openai', ttftMs: 1, stopReason: turn === 0 ? 'tool_use' : 'end_turn',
+          toolCalls: turn === 0 ? [{ id: 'list-1', name: 'list_dir', input: { path: '.' } }] : [],
+          usage: { inputTokens: 5, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+    cleanups.push(() => acp.dispose());
+    const { sessionId } = parseLast(await acp.handleRpcLine(rpc(1, 'session/new', { cwd: wsDir }))).result as { sessionId: string };
+    const read = async (server: OsmatAcpServer, method = 'session/load') => {
+      const result = parseLast(await server.handleRpcLine(rpc(3, method, { sessionId }))).result;
+      return (result as { items: Array<{ id: string; content: string; status: string; kind: string }> }).items;
+    };
+    const job = acp.handleRpcLine(rpc(2, 'session/prompt', { sessionId, prompt: '列出目录' }));
+    await ready[0]!.promise;
+    const first = await read(acp);
+    expect(first.at(-1)).toMatchObject({ content: '检查目录', status: 'running' });
+    gates[0]!.resolve();
+    await ready[1]!.promise;
+    const live = await read(acp, 'agenthub/history');
+    expect(live.some(item => item.kind === 'tool')).toBe(true);
+    expect(live.at(-1)).toMatchObject({ content: '已完成', status: 'running' });
+    expect(live[1]?.id).toBe(first[1]?.id);
+    gates[1]!.resolve();
+    await job;
+    const final = await read(acp);
+    expect(final.map(item => item.id)).toEqual(live.map(item => item.id));
+    expect(final.at(-1)?.status).toBe('completed');
+    await acp.dispose();
+    const restarted = new OsmatAcpServer(DEFAULT_DIY_PROFILE, { dataDir });
+    cleanups.push(() => restarted.dispose());
+    expect(await read(restarted)).toEqual(final);
+  });
+
   it('flushes partial streamed thinking and text into both entries and history on mid-stream throw and mid-stream cancel', async () => {
     const { dataDir, wsDir } = await makeTempDirs();
     let mode: 'throw' | 'cancel' = 'throw';
@@ -311,10 +388,13 @@ describe('OsmatAcpServer SQLite persistence, LRU cache, and transactional error 
     const sidCancel = (parseLast(await acp1.handleRpcLine(rpc(3, 'session/new', { cwd: wsDir }))).result as { sessionId: string }).sessionId;
     const promptPromise = acp1.handleRpcLine(rpc(4, 'session/prompt', { sessionId: sidCancel, prompt: '触发中途取消' }));
     await cancelReady;
+    const preview = parseLast(await acp1.handleRpcLine(rpc(10, 'session/load', { sessionId: sidCancel })));
+    const ids = (preview.result as { items: Array<{ id: string }> }).items.map(item => item.id);
     await acp1.handleRpcLine(rpc(5, 'session/cancel', { sessionId: sidCancel }));
     const cancelRes = parseLast(await promptPromise);
     expect((cancelRes.result as { stopReason: string }).stopReason).toBe('cancelled');
     const cancelSession = acp1.getSession(sidCancel)!;
+    expect(cancelSession.history.map(item => item.id)).toEqual(ids);
     expect(cancelSession.cancelled).toBe(true);
     expect(cancelSession.entries.map((e) => e.kind)).toEqual(['user', 'assistant']);
     expect(cancelSession.entries[1]).toMatchObject({ content: '取消前部分回复', thinking: '取消前思考' });

@@ -297,6 +297,37 @@ describe('profile switch model reconciliation', () => {
     })).toEqual({ modelId: 'openai/gpt-5.4', effort: '' });
   });
 
+  it('restores an explicitly chosen level after a fixed model and sends the displayed pair', async () => {
+    const models = [makeModel('adjustable', 'openai', ['low', 'high']), makeModel('fixed', 'openai', [])];
+    const session = makeSession('sess-active', 'adjustable', 'high');
+    const streamSpy = vi.fn(async () => {});
+    const patches: unknown[] = [];
+    const renderStore = await createProductStoreHarness({
+      initialLocalSessionId: session.sessionId,
+      streamProductRunSpy: streamSpy,
+      fetchImpl: async (input, init) => {
+        if (String(input).includes('/v1/product/bootstrap')) {
+          return makeBootstrapResponse({ sessions: [session], models, upstreamBaseUrl: 'https://example.org/v1', defaultModelId: 'adjustable' });
+        }
+        if (init?.method === 'PATCH') {
+          const patch = JSON.parse(String(init.body));
+          patches.push(patch);
+          return Response.json({ ok: true, session: { ...session, ...patch } });
+        }
+        return Response.json({ ok: true, runs: [] });
+      },
+    });
+    await renderStore().refreshBootstrap();
+    renderStore().setSelectedModelId('fixed');
+    expect(renderStore().activeSession).toMatchObject({ modelId: 'fixed', effort: '' });
+    renderStore().setSelectedModelId('adjustable');
+    expect(renderStore().effortLevel).toBe('high');
+    renderStore().setEffortLevel('low');
+    expect(patches.at(-1)).toEqual({ modelId: 'adjustable', effort: 'low' });
+    await renderStore().sendPrompt('confirm choice');
+    expect(streamSpy.mock.calls[0]?.[0]).toMatchObject({ sessionId: session.sessionId, modelId: 'adjustable', effort: 'low' });
+  });
+
   it('reconciles activeSession.modelId on profile switch and dispatches the new provider model in sendPrompt', async () => {
     const modelA = makeModel('openai/gpt-5.4', 'openai', ['low', 'medium', 'high']);
     const modelB = makeModel('anthropic/claude-sonnet-4', 'anthropic', ['low', 'medium']);

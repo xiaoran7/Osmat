@@ -1,6 +1,7 @@
 import { extractEventTurnId } from '@xiaoran7/agenthub-remote-core/fold';
 import { toCoreRemoteEvent, type RemoteEventEnvelope } from '../lib/agenthubRemoteFold';
 import { isCodexInterruptContext } from '../lib/codexTranscript';
+import { terminalFailure } from '../lib/remoteTurnRetry';
 import { sameEventValue, toolIdentityMatches } from './agentHubEventCompare';
 
 export type HistoryItem = {
@@ -43,7 +44,7 @@ export function hasTranscriptContent(events: readonly RemoteEventEnvelope[]): bo
   return events.some(event => {
     const native = event.payload.event as { kind?: string; raw?: { params?: Record<string, unknown> } } | undefined;
     if (native?.kind === 'history/snapshot') return Boolean(extractSnapshotItemsArray(event)?.some(hasMessageBody));
-    if (native?.kind === 'turn/failed') return true;
+    if (native?.kind === 'turn/failed' || terminalFailure(event)) return true;
     const params = native?.raw?.params;
     return Boolean(native?.kind?.startsWith('item/') &&
       (hasMessageBody(params?.item) || (typeof params?.delta === 'string' && params.delta.trim())));

@@ -680,6 +680,7 @@ export function useProductLayoutState() {
   const [rightSidebarOpen, setRightSidebarOpenState] = useState<boolean>(readInitialRightSidebarOpen);
   const [rightSidebarWidth, setRightSidebarWidthState] = useState<number>(readInitialRightSidebarWidth);
   const [rightSidebarTab, setRightSidebarTab] = useState<RightSidebarTabId>('review');
+  const [subagentParentKey, setSubagentParentKey] = useState<string>();
   const sidebarCollapsedRef = useRef<boolean>(sidebarCollapsed);
   sidebarCollapsedRef.current = sidebarCollapsed;
 
@@ -687,9 +688,10 @@ export function useProductLayoutState() {
     setRightSidebarOpenState(open);
     try { localStorage.setItem(RIGHT_SIDEBAR_OPEN_KEY, String(open)); } catch { /* ignore */ }
   }, []);
-  const openContextSidebar = useCallback((tab: RightSidebarTabId) => {
+  const openContextSidebar = useCallback((tab: RightSidebarTabId, parentKey?: string) => {
     setRightSidebarTab(tab);
-    if (tab === 'host') setRightSidebarOpenState(true);
+    setSubagentParentKey(tab === 'subagents' ? parentKey : undefined);
+    if (tab === 'host' || tab === 'sidechat' || tab === 'subagents') setRightSidebarOpenState(true);
     else setRightSidebarOpen(true);
   }, [setRightSidebarOpen]);
   const setSidebarWidth = useCallback((width: number) => {
@@ -712,7 +714,7 @@ export function useProductLayoutState() {
   return {
     sidebarCollapsed, toggleSidebarCollapsed, sidebarWidth, setSidebarWidth,
     rightSidebarOpen, setRightSidebarOpen, rightSidebarWidth, setRightSidebarWidth,
-    rightSidebarTab, openContextSidebar,
+    rightSidebarTab, subagentParentKey, openContextSidebar,
     modals, setDrawerOpen, setCommandPaletteOpen, setCheckpointsModalOpen, setSettingsOpen, setLaunchModalOpen,
     findInChatQuery, setFindInChatQuery, setFindInChatOpen,
   };

@@ -5,6 +5,7 @@
  * Author: Tanner
  */
 import { memo, type ReactNode } from 'react';
+import { isQuotaExhausted } from '@osmat/protocol';
 import { splitThinkingContent } from '../lib/agenthubRemoteFold';
 import { isStreamingTailAssistantBlock } from '../lib/agenthubTurnBlocks';
 import type { CachedAgentHubTurn } from '../lib/agenthubTurnCache';
@@ -137,10 +138,16 @@ export const AgentHubTurnItem = memo(function AgentHubTurnItem({
       {turnBlocks.map((block, blockIdx) => {
         if (block.kind === 'system') {
           const systemHasFindMatch = Boolean(findQuery && matchingBlockIds.has(block.id));
+          const text = systemHasFindMatch ? highlightFind(block.text, findQuery, `ahs-${block.id}`) : block.text;
           return (
             <div key={block.id} data-message-id={block.id} className={`ah-system-notice${block.informational ? ' is-info' : ''}`}>
               <IconAlertFence size={15} />
-              <span>{systemHasFindMatch ? highlightFind(block.text, findQuery, `ahs-${block.id}`) : block.text}</span>
+              {block.id.startsWith('err:') && isQuotaExhausted(block.text) ? (
+                <details open={systemHasFindMatch}>
+                  <summary>{isEn ? 'Quota exhausted. This turn stopped. Continue when your quota resets.' : '额度已用尽，本轮已停止。额度恢复后可继续。'}</summary>
+                  {text}
+                </details>
+              ) : <span>{text}</span>}
             </div>
           );
         }

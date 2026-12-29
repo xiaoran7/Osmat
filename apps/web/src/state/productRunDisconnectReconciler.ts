@@ -6,7 +6,8 @@ import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type { PersistentChatSession } from '@osmat/protocol';
 import type { ActiveStreamingRun, ConnectionRuntimeMode, LastRunOutcome, PendingRuntimeApproval } from '../types/product';
 import { setStreamingDeltaSnapshot } from './ephemeralStores';
-import { fetchProductSession, sortSessionsList } from './productApiClient';
+import { sortSessionsList } from './productApiClient';
+import { fetchRunSnapshot, type CaptureRunPage } from './productSessionPagination';
 import {
   fetchActiveProductRuns, syncAndroidSessionOverlay,
   type ActiveRunDescriptor,
@@ -53,6 +54,7 @@ export interface ReconcileDetachedRunResult {
 }
 
 export interface ResyncSessionSnapshotOnReplayGapParams {
+  captureRunPage?: CaptureRunPage;
   connectionMode: ConnectionRuntimeMode;
   baseUrl?: string;
   resolveBaseUrl?: () => string;
@@ -193,7 +195,7 @@ export async function resyncSessionSnapshotOnReplayGap(
     myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(sessionId) || signal.aborted;
   if (isStale()) return;
   pausePendingDelta();
-  const canonical = await fetchProductSession(sessionId, signal);
+  const canonical = await fetchRunSnapshot(params);
   if (isStale()) return;
   if (!canonical || canonical.entries.length === 0) {
     throw new Error('Replay-gap snapshot resync failed: canonical session snapshot unavailable');

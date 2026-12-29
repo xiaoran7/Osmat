@@ -79,6 +79,30 @@ describe('agenthubRemoteFetch timeout composition and REQUEST_TIMEOUT classifica
     vi.unstubAllGlobals();
   });
 
+  it('cancels only the matching Android loopback history request, never a long poll or a completed read', async () => {
+    vi.stubGlobal('window', { location: new URL('http://127.0.0.1:4391/') });
+    const { mock } = createBlackholeFetch();
+    const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+      if (init?.method === 'POST' || String(url).includes('/sessions/')) return Response.json({ ok: true });
+      return mock(url, init);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const request = new AbortController();
+    const pending = fetchRemoteJson('/v3/remote/events?runner=pc&hub=test', { signal: request.signal });
+    const historyId = new Headers(fetcher.mock.calls[0]![1]?.headers).get('X-Osmat-History-Id');
+    expect(historyId).toBeTruthy();
+    request.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetcher.mock.calls[1]![0]).toBe('http://127.0.0.1:4391/v1/agenthub/history/cancel');
+    expect(new Headers(fetcher.mock.calls[1]![1]?.headers).get('X-Osmat-History-Id')).toBe(historyId);
+    const other = new AbortController();
+    await fetchRemoteJson('/v3/remote/sessions/pc/test', { signal: other.signal });
+    const waiting = fetchRemoteJson('/v3/remote/events?wait_ms=60', { signal: other.signal });
+    other.abort();
+    await expect(waiting).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetcher.mock.calls).toHaveLength(4);
+  });
+
   it('enforces the 30,000ms default timeout across n=20 caller-signal requests and maps GET/HEAD to 408 and writes to 0', async () => {
     vi.useFakeTimers();
     installFakeAbortSignalTimeout();

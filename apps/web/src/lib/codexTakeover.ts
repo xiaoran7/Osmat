@@ -171,49 +171,60 @@ function enrichTakeoverSessions(
   });
 }
 
+export async function readIdleCodex(target: RemoteSessionInfo, signal: AbortSignal, localDirect: boolean, unbound = false) {
+  signal.throwIfAborted();
+  const snapshotStartedAt = Date.now();
+  let snapshot;
+  try {
+    snapshot = await fetchRemoteSessionsSnapshot(undefined, localDirect ? 'live' : false, signal);
+  } catch (err) {
+    if (isAbortError(err, signal)) throw err;
+    throw Error('无法获取工作站状态，请检查网络或刷新后重试');
+  }
+  if (snapshot.gateway?.error === 'NETWORK_ERROR' || snapshot.gateway?.error === 'REQUEST_TIMEOUT') {
+    throw Error('无法获取工作站状态，请检查网络或刷新后重试');
+  }
+  let runner = snapshot.runners.find(r => r.id === target.runnerId);
+  if (!runner?.online || runner.hostGeneration !== target.hostGeneration) throw Error('工作站状态已变化，请刷新后重试');
+  if (localDirect !== !!runner.localDirect) throw Error('工作站连接已变化，请刷新后重试');
+  if (!localDirect && !runner.hasFullDiscovery) {
+    let hello;
+    try {
+      hello = await fetchRemoteRunnerHello(runner.id, signal);
+    } catch (err) {
+      if (isAbortError(err, signal)) throw err;
+      throw Error('无法获取工作站状态，请检查网络或刷新后重试');
+    }
+    if (!hello.ok && (hello.errorCode === 'NETWORK_ERROR' || hello.errorCode === 'REQUEST_TIMEOUT')) {
+      throw Error('无法获取工作站状态，请检查网络或刷新后重试');
+    }
+    runner = hello.runner ?? undefined;
+  }
+  const matches = snapshot.sessions.filter(item => item.runnerId === target.runnerId &&
+    item.providerSessionId?.trim().toLowerCase() === target.providerSessionId?.trim().toLowerCase());
+  if (!runner || runner.hostGeneration !== target.hostGeneration) throw Error('无法确认当前会话，已停止接管');
+  const enriched = enrichTakeoverSessions(matches, runner);
+  let active = enriched.find(item => item.hubSessionId === target.hubSessionId);
+  if (unbound && !matches.length && !snapshot.gateway && !snapshot.sessions.some(item =>
+      item.runnerId === target.runnerId && item.hubSessionId === target.hubSessionId)) {
+    const candidate = runner.candidates.find(item => item.providerSessionId.toLowerCase() === target.providerSessionId?.toLowerCase());
+    if (candidate?.resumable && candidate.workspacePath && !candidate.parentProviderSessionId) {
+      active = { ...target, workspacePath: candidate.workspacePath, executionState: 'idle', currentTurnId: null, controlConnected: false };
+    }
+  }
+  if (!active) throw Error('无法确认当前会话，已停止接管');
+  const binding = idleCodexBinding(active, runner, enriched.filter(item => item !== active));
+  if (!binding) throw Error('无法确认会话空闲，已停止接管');
+  signal.throwIfAborted();
+  return { binding, runner, snapshotStartedAt };
+}
+
 export async function takeOverIdleCodex(
   target: RemoteSessionInfo, signal: AbortSignal, progress: (phase: ControlProgress) => void, localDirect = false,
 ) {
   let waiting = false;
   for (;;) {
-    signal.throwIfAborted();
-    const snapshotStartedAt = Date.now();
-    let snapshot;
-    try {
-      snapshot = await fetchRemoteSessionsSnapshot(undefined, localDirect ? 'live' : false, signal);
-    } catch (err) {
-      if (isAbortError(err, signal)) throw err;
-      throw Error('无法获取工作站状态，请检查网络或刷新后重试');
-    }
-    if (snapshot.gateway?.error === 'NETWORK_ERROR' || snapshot.gateway?.error === 'REQUEST_TIMEOUT') {
-      throw Error('无法获取工作站状态，请检查网络或刷新后重试');
-    }
-    let runner = snapshot.runners.find(r => r.id === target.runnerId);
-    if (!runner?.online || runner.hostGeneration !== target.hostGeneration) throw Error('工作站状态已变化，请刷新后重试');
-    if (localDirect !== !!runner.localDirect) throw Error('工作站连接已变化，请刷新后重试');
-    if (!localDirect && !runner.hasFullDiscovery) {
-      let hello;
-      try {
-        hello = await fetchRemoteRunnerHello(runner.id, signal);
-      } catch (err) {
-        if (isAbortError(err, signal)) throw err;
-        throw Error('无法获取工作站状态，请检查网络或刷新后重试');
-      }
-      if (!hello.ok && (hello.errorCode === 'NETWORK_ERROR' || hello.errorCode === 'REQUEST_TIMEOUT')) {
-        throw Error('无法获取工作站状态，请检查网络或刷新后重试');
-      }
-      runner = hello.runner ?? undefined;
-    }
-    const matches = snapshot.sessions.filter(item => item.runnerId === target.runnerId &&
-      item.providerSessionId?.trim().toLowerCase() === target.providerSessionId?.trim().toLowerCase());
-    if (!runner || runner.hostGeneration !== target.hostGeneration) throw Error('无法确认当前会话，已停止接管');
-    // Runner preview bindings are stored as unknown. Only fresh, explicit desktop inactivity can settle a preview.
-    const enriched = enrichTakeoverSessions(matches, runner);
-    const active = enriched.find(item => item.hubSessionId === target.hubSessionId);
-    if (!active) throw Error('无法确认当前会话，已停止接管');
-    const binding = idleCodexBinding(active, runner, enriched.filter(item => item !== active));
-    if (!binding) throw Error('无法确认会话空闲，已停止接管');
-    signal.throwIfAborted();
+    const { binding, runner, snapshotStartedAt } = await readIdleCodex(target, signal, localDirect);
     if (binding.controlConnected) return { ...binding, confirmedAt: snapshotStartedAt };
     if (!waiting) progress('acquiring');
     const result = await controlCommand(

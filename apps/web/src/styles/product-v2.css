@@ -355,8 +355,53 @@ mark.chat-find-mark.is-active { background: #a84b00; color: #ffffff; box-shadow:
 .composer-doc-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 190px; }
 .composer-doc-size { flex-shrink: 0; font-size: 0.7rem; font-weight: 400; color: var(--remote-secondary); font-variant-numeric: tabular-nums; }
 .composer-queue-bar {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; padding: 7px 12px;
-  border-radius: 11px; border: 1px solid var(--remote-line); background: var(--step-surface-1); font-size: 0.8rem; color: var(--remote-secondary);
+  container: queue / inline-size; flex: none; margin: 0 16px -12px; padding: 1px 5px 6px 12px;
+  border-radius: 17px 17px 0 0; border: 1px solid var(--remote-line); border-bottom: 0;
+  background: var(--step-surface-1); font-size: .875rem; color: var(--remote-secondary);
+}
+.composer-queue-bar[data-paused="true"] { border-color: var(--cds-clay-ink); }
+.queue-strip, .queue-strip button, .queue-message small { display: flex; align-items: center; gap: 5px; }
+.queue-strip { gap: 2px; min-width: 0; }
+.queue-strip > svg { flex: none; margin-right: 3px; }
+.queue-strip button {
+  justify-content: center; flex: none; min-width: 36px; min-height: 38px; padding: 0 6px;
+  color: inherit; border: 0; background: transparent; border-radius: 11px; font: inherit; cursor: pointer;
+}
+.queue-strip button:disabled { opacity: .55; cursor: default; }
+.queue-strip button:active, .queue-strip button[aria-expanded="true"] { background: var(--remote-selected); }
+@media (hover: hover) {
+  .queue-strip button:hover:not(:disabled) { background: var(--remote-hover); color: var(--remote-ink); }
+}
+.queue-strip .queue-message { flex: 1; min-width: 0; justify-content: start; color: var(--remote-ink); }
+.queue-message span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.queue-message small { flex: none; color: var(--remote-secondary); gap: 2px; }
+.queue-strip .queue-position { font-size: .8125rem; gap: 2px; }
+.queue-strip .queue-send { white-space: nowrap; font-size: .8125rem; font-weight: 500; }
+.queue-strip .is-retry { color: var(--cds-clay-ink); }
+.queue-more { position: relative; }
+.queue-options {
+  position: absolute; right: 0; bottom: calc(100% + 4px); z-index: 12;
+  width: max-content; max-width: min(240px, 80vw); max-height: min(42dvh, 200px); overflow: auto;
+  padding: 5px; border-radius: 16px; border: 1px solid var(--remote-line); box-shadow: var(--cds-shadow-lg);
+  background: var(--cds-surface-popover); color: var(--remote-ink); overscroll-behavior: contain;
+}
+.queue-options button { justify-content: start; width: 100%; padding-inline: 12px; gap: 10px; }
+.queue-full-text, .queue-status {
+  padding: 2px 6px 8px; overflow-wrap: anywhere; max-height: min(15dvh, 140px); overflow: auto;
+  white-space: pre-wrap; overscroll-behavior: contain; color: var(--remote-ink);
+}
+.queue-status { color: var(--cds-clay-ink); font-size: .8125rem; }
+@media (pointer: coarse) {
+  .queue-strip button:not(.queue-message) { min-width: 44px; }
+  .queue-strip button { min-height: 44px; }
+}
+@media (max-width: 480px) {
+  .composer-queue-bar { margin-inline: 8px; padding-inline: 7px 2px; }
+}
+@container queue (max-width: 310px) {
+  .queue-strip .queue-send:not(.is-retry) span, .queue-strip .queue-position svg { display: none; }
+  .queue-strip { gap: 0; }
+  .queue-strip .queue-message { padding-inline: 2px; }
 }
 
 /* Command Palette & Non-Blocking Toast Stack */

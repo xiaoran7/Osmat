@@ -124,7 +124,7 @@ export const CORE_MESSAGES_ZH = {
   providerProfilesLabel: '服务商配置',
   switchingProviderProfile: '正在切换…',
   connectModelFirst: '前往设置连接模型服务',
-  morePrefs: '更多偏好（智能体 · 分层 · 思考强度）',
+  morePrefs: '更多偏好',
   agentLabel: '执行智能体',
   osmatDefault: 'Osmat 默认',
   tierLabel: '提示词与工具分层',

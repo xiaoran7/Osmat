@@ -1,4 +1,4 @@
-import { Suspense, lazy, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import '../styles/context-sidebar.css';
 import { useI18n } from '../i18n/messages';
 import { workspaceLeafLabel } from '../lib/agenthubSessionTree';
@@ -12,6 +12,7 @@ import type { OsmatProductStore } from '../types/product';
 import { useBottomSheetPhysics } from '../utils/useBottomSheetPhysics';
 import { preloadContextPanel } from '../utils/viewPreloader';
 import { DetailTitleSlot } from './DetailTitle';
+import { ContextSubagentsPanel } from './ContextSubagentsPanel';
 import { HostTelemetryModal } from './HostTelemetryModal';
 import { IconArrowLeft, IconCheck, IconRefresh } from './Icons';
 import { consumeTopOverlayBack } from './Primitives';
@@ -40,7 +41,7 @@ const PromptSkillsMemoryPage = lazy(() =>
 );
 
 export function OsmatContextSidebar({
-  store, agentHub, dovetPlugin, remoteDesktop, onOpenAgentHubRunner, onOpenSettingsHost, onBindWorkstation, isMobile, isOverlay = false,
+  store, agentHub, dovetPlugin, remoteDesktop, onOpenAgentHubRunner, onOpenSettingsHost, onBindWorkstation, isMobile, isOverlay = false, setSidechatHost, onOpenRemoteSession,
 }: {
   store: OsmatProductStore;
   agentHub?: AgentHubGlobalStore;
@@ -51,6 +52,8 @@ export function OsmatContextSidebar({
   onBindWorkstation?: () => void;
   isMobile: boolean;
   isOverlay?: boolean;
+  setSidechatHost?: (host: HTMLDivElement | null) => void;
+  onOpenRemoteSession?: (runnerId: string, hubSessionId: string) => void;
 }) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
@@ -64,9 +67,31 @@ export function OsmatContextSidebar({
     (store.connectionMode === 'platform-gateway' && (requested === 'prompts' || requested === 'devices')) ||
     (requested === 'steps' && remote);
   const tab = blocked ? 'review' : requested;
+  const drawer = tab === 'sidechat' || tab === 'subagents';
+  const sheet = isMobile && !drawer;
+  const drawerOpen = drawer && store.rightSidebarOpen;
+  useLayoutEffect(() => {
+    const panel = asideRef.current;
+    if (!drawerOpen || !panel) return;
+    const active = document.activeElement;
+    const trigger = active instanceof HTMLButtonElement && !panel.contains(active)
+      ? active : document.querySelector<HTMLButtonElement>('.session-actions > button');
+    return () => {
+      if (!trigger || !panel.contains(document.activeElement)) return;
+      requestAnimationFrame(() => {
+        if (document.activeElement !== document.body || panel.isConnected) return;
+        const target = trigger.closest('[inert]') && trigger.closest('#osmat-remote-sidebar')
+          ? document.querySelector<HTMLButtonElement>('.mobile-menu-btn') : trigger;
+        if (target?.isConnected && !target.disabled && !target.closest('[inert]')) target.focus({ preventScroll: true });
+      });
+    };
+  }, [drawerOpen]);
+  useEffect(() => {
+    if (drawerOpen) asideRef.current?.focus({ preventScroll: true });
+  }, [drawerOpen, tab]);
   const close = () => store.setRightSidebarOpen(false);
   const { dragBind } = useBottomSheetPhysics({
-    open: store.rightSidebarOpen && tab !== 'host' && isMobile, enabled: isMobile, panelRef: asideRef, onDismiss: close,
+    open: store.rightSidebarOpen && tab !== 'host' && sheet, enabled: sheet, panelRef: asideRef, onDismiss: close,
   });
   const needsReview = store.rightSidebarOpen && tab === 'review';
   const remoteDiffCache = useRef<DiffAggregationMemoState | null>(null);
@@ -95,6 +120,7 @@ export function OsmatContextSidebar({
   const title = {
     collab: t.tabCollab, team: t.tabTeam, board: t.tabBoard, review: t.tabReview, files: t.tabFiles,
     prompts: t.tabPrompts, devices: t.tabDevices, steps: t.currentSteps,
+    sidechat: isEn ? 'Sidechat' : '侧聊', subagents: isEn ? 'Subagents' : '子代理',
   }[tab];
   const reviewCount = remote ? remoteDiffs.length : checkpoints.length + nativeDiffs.length;
   const run = store.streamingRun?.sessionId === store.activeSession?.sessionId ? store.streamingRun : null;
@@ -109,14 +135,14 @@ export function OsmatContextSidebar({
     <>
       {!docked && <div className="remote-drawer-backdrop open" aria-hidden="true" onClick={close} />}
       <aside ref={asideRef} id="osmat-context-sidebar" tabIndex={-1} aria-labelledby="context-tool-title"
-        className={`osmat-context-sidebar${isMobile ? ' is-mobile-sheet' : ''}`} style={docked ? { width } : undefined}>
+        className={`osmat-context-sidebar${sheet ? ' is-mobile-sheet' : isMobile ? ' is-chat-drawer' : ''}`} style={docked ? { width } : undefined}>
         {docked && store.setRightSidebarWidth && <SidebarResizer side="right" width={width} onResize={store.setRightSidebarWidth} />}
-        {isMobile && <div className="ctx-sheet-handle-bar" {...dragBind}><span className="ht-sheet-handle" aria-hidden="true" /></div>}
-        <div className="ctx-sidebar-header" {...(isMobile ? dragBind : {})}>
+        {sheet && <div className="ctx-sheet-handle-bar" {...dragBind}><span className="ht-sheet-handle" aria-hidden="true" /></div>}
+        <div className="ctx-sidebar-header" {...(sheet ? dragBind : {})}>
           <button type="button" className="remote-icon-btn" aria-label={isEn ? 'Back' : '返回'}
             onClick={() => { if (!consumeTopOverlayBack()) close(); }}><IconArrowLeft size={18} /></button>
           <strong id="context-tool-title" ref={setTitleSlot} className="ctx-header-title detail-title-slot"><span>{title}</span></strong>
-          {reviewCount > 0 && <span className="sidebar-count-badge tabular">{reviewCount}</span>}
+          {tab === 'review' && reviewCount > 0 && <span className="sidebar-count-badge tabular">{reviewCount}</span>}
           {tab === 'steps' && <span className="ctx-muted-meta tabular">{todos.filter(item => item.status === 'completed').length}/{todos.length}</span>}
           {(tab === 'files' || tab === 'collab' || tab === 'prompts') && <button type="button" className="remote-icon-btn" aria-label={isEn ? 'Refresh' : '刷新'}
             onClick={() => {
@@ -126,6 +152,10 @@ export function OsmatContextSidebar({
         </div>
         <div className="ctx-sidebar-body" key={tab}>
           <Suspense fallback={<div className="osmat-skeleton-card" role="status" aria-label={title} style={{ height: 120 }} />}>
+            {tab === 'sidechat' && <div ref={setSidechatHost} className="sidechat" />}
+            {tab === 'subagents' && agentHub && <ContextSubagentsPanel hub={agentHub} parentKey={store.subagentParentKey} isEn={isEn}
+              onOpenSession={onOpenRemoteSession && ((runner, session) => { close(); onOpenRemoteSession(runner, session); })}
+              key={JSON.stringify([agentHub.endpointKey, agentHub.draftScope?.account, store.subagentParentKey ?? [remote?.runnerId, remote?.hubSessionId]])} />}
             {tab === 'collab' && <ContextCollabPanel store={store} active refresh={refresh} />}
             {tab === 'team' && <ContextTeamPanel store={store} active />}
             {tab === 'board' && <ContextBoardPanel store={store} active />}

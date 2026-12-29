@@ -160,6 +160,35 @@ afterEach(() => {
 });
 
 describe('Gateway switch state reset and run epoch fencing', () => {
+  it('moves only the selected follow-up into its own draft, keeping existing text, images and the extracted PDF', async () => {
+    stubBrowserWindow('http://127.0.0.1:4390');
+    vi.stubGlobal('fetch', async () => Response.json({ session: makeSession('main', 'Main') }));
+    const { renderStore } = await mountTestStore();
+    renderStore().selectSession('main');
+    let store = renderStore();
+    store.setComposerText('Draft');
+    store.enqueuePrompt('First');
+    store.enqueuePrompt('Second', 'main',
+      [{ name: 'image.png', mediaType: 'image/png', dataBase64: 'YWJj' }],
+      [{ name: 'paper.pdf', mediaType: 'application/pdf', dataBase64: 'YQ==', extractedText: 'abstract' }]);
+    store = renderStore();
+    const [first, second] = store.queuedPrompts!;
+    store.editQueuedPrompt!(second!.id);
+    store.editQueuedPrompt!(second!.id);
+    store = renderStore();
+    expect(store.composerText).toBe('Draft\n\nSecond');
+    expect(store.queuedPrompts).toEqual([first]);
+    expect(store.attachedImages).toMatchObject([{ name: 'image.png', sizeBytes: 3 }]);
+    expect(store.attachedDocuments).toMatchObject([{ name: 'paper.pdf', sizeBytes: 1, extractedText: 'abstract' }]);
+    store.selectSession('other');
+    store.editQueuedPrompt!(first!.id);
+    const other = renderStore();
+    expect(other.attachedImages).toEqual([]);
+    expect(other.attachedDocuments).toEqual([]);
+    other.selectSession('main');
+    expect(renderStore().queuedPrompts).toEqual([first]);
+  });
+
   it('aborts active sendPrompt run, drops late SSE events, skips post-run fetch and queue drain on Gateway B', async () => {
     stubBrowserWindow('http://127.0.0.1:4390');
     const sseA = createControlledSseStream();

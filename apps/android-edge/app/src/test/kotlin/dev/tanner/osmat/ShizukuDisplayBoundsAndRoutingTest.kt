@@ -448,7 +448,19 @@ class ShizukuDisplayBoundsAndRoutingTest {
         assertEquals(true, mainObs["ok"]?.jsonPrimitive?.booleanOrNull)
         assertEquals(0, mainObs["screen"]!!.jsonObject["displayId"]?.jsonPrimitive?.intOrNull)
 
-        val tapRes = executor.executeActions(listOf("tap #1"))
+        fun expectedTap(centerX: Int) = buildJsonObject {
+            put("displayId", 0)
+            put("packageName", "com.example.home")
+            put("id", 1)
+            put("label", "打开设置")
+            put("x", centerX)
+            put("y", 240)
+        }
+        val drift = executor.executeActions(listOf("tap #1"), expectedTap = expectedTap(240))
+        assertEquals("STALE_ELEMENT", drift["code"]?.jsonPrimitive?.contentOrNull)
+        assertTrue(inputCalls.isEmpty())
+        executor.observeScreen(displayMode = ShizukuStepExecutor.MODE_MAIN_SCREEN)
+        val tapRes = executor.executeActions(listOf("tap #1"), expectedTap = expectedTap(200))
         assertEquals(true, tapRes["ok"]?.jsonPrimitive?.booleanOrNull)
         assertEquals(0, tapRes["screen"]!!.jsonObject["displayId"]?.jsonPrimitive?.intOrNull)
 

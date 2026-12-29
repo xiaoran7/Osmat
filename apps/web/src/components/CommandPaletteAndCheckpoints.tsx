@@ -16,7 +16,7 @@ import {
   type SessionSearchHit,
 } from '../state/sessionSearchClient';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
-import { discoverySearchEntries, searchSyncedMessages } from '../lib/searchSyncedMessages';
+import { discoverySearchEntries, searchSyncedMessages, searchWorkstationBatch, unreadHistoryTargets } from '../lib/searchSyncedMessages';
 import type { OsmatProductStore } from '../types/product';
 import type { PrimaryStageId } from '../utils/experienceContinuity';
 import type { ShortcutKeybindingsMap } from '../utils/shortcutKeybindings';
@@ -105,6 +105,9 @@ export function CommandPaletteModal({
   const [query, setQuery] = useState(store.sessionSearchQuery ?? '');
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [remoteHits, setRemoteHits] = useState<Awaited<ReturnType<typeof searchSyncedMessages>>>([]);
+  const [workTargets, setWorkTargets] = useState<ReturnType<typeof unreadHistoryTargets>>([]);
+  const [workSearch, setWorkSearch] = useState<'idle' | 'loading' | 'error'>('idle');
+  const workRequest = useRef<AbortController | null>(null);
   const hubRef = useRef(agentHub);
   hubRef.current = agentHub;
   const [actionsOnly, setActionsOnly] = useState(false);
@@ -130,6 +133,8 @@ export function CommandPaletteModal({
 
   useEffect(() => {
     setRemoteHits([]);
+    setWorkTargets([]);
+    setWorkSearch('idle');
     setMessageHits([]);
     const local = supportsCrossSessionSearch(store.connectionMode);
     if (actionsOnly || !store.commandPaletteOpen || cleanQuery.length < 2 || (!local && !hubRef.current)) {
@@ -148,7 +153,10 @@ export function CommandPaletteModal({
           return result.ok;
         }) : true,
         hub && searchSyncedMessages(hub, cleanQuery, signal).then(hits => {
-          if (!signal.aborted) setRemoteHits(hits);
+          if (signal.aborted) return;
+          setRemoteHits(hits);
+          const found = new Set(hits.map(hit => hit.session));
+          setWorkTargets(unreadHistoryTargets(hub).filter(session => !found.has(session)));
         }),
       ]);
       if (signal.aborted) return;
@@ -158,8 +166,36 @@ export function CommandPaletteModal({
     return () => {
       window.clearTimeout(timer);
       ctrl.abort();
+      workRequest.current?.abort();
+      workRequest.current = null;
     };
-  }, [cleanQuery, store.commandPaletteOpen, store.connectionMode, agentHub?.endpointKey, searchRetryNonce, actionsOnly]);
+  }, [cleanQuery, store.commandPaletteOpen, store.connectionMode, agentHub?.endpointKey, agentHub?.draftScope?.account, searchRetryNonce, actionsOnly]);
+
+  const searchWorkstation = async () => {
+    if (workRequest.current) {
+      workRequest.current.abort();
+      workRequest.current = null;
+      setWorkSearch('idle');
+      return;
+    }
+    const hub = hubRef.current;
+    if (!hub) return;
+    const request = new AbortController();
+    workRequest.current = request;
+    setWorkSearch('loading');
+    try {
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(30_000)]);
+      const result = await searchWorkstationBatch(hub, workTargets, cleanQuery, signal, () => hubRef.current);
+      if (request.signal.aborted) return;
+      setRemoteHits(previous => [...previous, ...result.hits]);
+      setWorkTargets(workTargets.slice(result.checked));
+      setWorkSearch(result.checked < Math.min(workTargets.length, 5) ? 'error' : 'idle');
+    } catch {
+      if (!request.signal.aborted) setWorkSearch('error');
+    } finally {
+      if (workRequest.current === request) workRequest.current = null;
+    }
+  };
 
   const handleQueryChange = (nextQuery: string) => {
     const nextClean = nextQuery.trim();
@@ -462,6 +498,13 @@ export function CommandPaletteModal({
             </div>
           )}
         </div>
+      )}
+      {workTargets.length > 0 && !actionsOnly && cleanQuery.length >= 2 && onFindRemote && (
+        <button type="button" className="cmdk-filter" onClick={() => void searchWorkstation()}>
+          {workSearch === 'loading' ? (isEn ? 'Stop searching' : '停止搜索')
+            : workSearch === 'error' ? (isEn ? 'Workstation unavailable · Retry' : '工作站读取失败，点击重试')
+            : isEn ? `Search ${Math.min(5, workTargets.length)} more workstation chats` : `继续搜索 ${Math.min(5, workTargets.length)} 条工作站会话`}
+        </button>
       )}
       {cleanQuery && !actionsOnly && <button type="button" className="cmdk-filter" onClick={() => {
         store.setSessionSearchQuery(cleanQuery);

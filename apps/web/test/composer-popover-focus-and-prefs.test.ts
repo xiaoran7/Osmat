@@ -703,7 +703,7 @@ describe('ComposerModelControl non-effort model close', () => {
     let open = true;
     let supported: readonly string[] | undefined = ['low', 'medium', 'high'];
     const onToggle = vi.fn(() => { open = !open; });
-    let capturedBack: (() => void) | null = null;
+    let capturedBack: ((adjustable: boolean) => void) | null = null;
 
     const renderControl = () => {
       const tree = renderWithHarness(h, () =>
@@ -720,15 +720,14 @@ describe('ComposerModelControl non-effort model close', () => {
 
     renderControl();
     let tree = renderControl();
-    const effortEl = findElements(tree, (el) => el.type === ComposerEffortOptions)[0]!;
-    (effortEl.props.onOpenModel as () => void)();
-    renderControl();
+    expect(findElements(tree, (el) => el.type === ComposerEffortOptions)[0]!.props.modelListOpen).toBe(true);
     expect(capturedBack).not.toBeNull();
 
     // Switching to another effort-capable model returns to effort view without closing
     supported = ['low', 'high'];
-    capturedBack!();
-    renderControl();
+    capturedBack!(true);
+    tree = renderControl();
+    expect(findElements(tree, (el) => el.type === ComposerEffortOptions)[0]!.props.modelListOpen).toBe(false);
     expect(onToggle).not.toHaveBeenCalled();
     expect(open).toBe(true);
 
@@ -738,7 +737,7 @@ describe('ComposerModelControl non-effort model close', () => {
     (effortEl2.props.onOpenModel as () => void)();
     renderControl();
     supported = undefined;
-    capturedBack!();
+    capturedBack!(false);
     renderControl();
     expect(onToggle).toHaveBeenCalledTimes(1);
     expect(open).toBe(false);

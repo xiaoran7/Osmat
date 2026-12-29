@@ -415,12 +415,13 @@ export class ProductStore {
     return cloneSession(session);
   }
 
-  updateSession(id: string, patch: UpdateSessionPatch): PersistentChatSession | undefined {
+  updateSession(id: string, patch: UpdateSessionPatch, options?: { summary?: boolean }): PersistentChatSession | undefined {
     const cleanId = id.trim();
     const meta = this.sessionMeta.get(cleanId);
     if (!meta) return undefined;
     const prevLeafId = meta.activeLeafId;
-    const full = this.getOrLoadSessionRef(cleanId);
+    const summary = options?.summary && patch.activeLeafId === undefined;
+    const full = summary && this.sqlite ? this.hotSessions.get(cleanId) : this.getOrLoadSessionRef(cleanId);
     if (full) assertValidPatchActiveLeafId(full.entries, patch.activeLeafId);
     const { changed, invalidateCache } = applySessionMetaPatch(meta, patch, full);
     if (full && meta.activeLeafId !== prevLeafId) {
@@ -433,6 +434,7 @@ export class ProductStore {
       if (this.sqlite) this.sqlite.scheduleUpdateSessionMeta(meta);
       else this.writer?.markSessionDirty(cleanId);
     }
+    if (summary) return summaryRowToSession(meta, [], true);
     return full ? this.cloneSessionWithBranchTodos(full) : undefined;
   }
 

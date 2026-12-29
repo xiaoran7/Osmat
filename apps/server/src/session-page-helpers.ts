@@ -42,6 +42,46 @@ export interface SessionPageResult {
 export interface ColdSessionPageReader {
   getSessionEntries(sessionId: string, opts?: { offset?: number; limit?: number; tail?: boolean }): SessionTreeEntry[];
   getLatestSessionEntryId(sessionId: string): string | undefined;
+  getBranchPage(meta: SessionSummaryRow, opts: SessionPageOptions): SessionPageResult | undefined;
+}
+
+export const BRANCH_NODE_SQL = `CASE WHEN json_valid(payload_json) THEN json_object(
+  'id', entry_id, 'kind', kind, 'parentId', json_extract(payload_json, '$.parentId'),
+  'timestamp', json_extract(payload_json, '$.timestamp'), 'harnessMode', json_extract(payload_json, '$.harnessMode'),
+  'toolName', json_extract(payload_json, '$.toolName')
+) END`;
+
+export function readColdBranchPage(
+  db: SqliteDatabaseLike,
+  meta: SessionSummaryRow,
+  opts: SessionPageOptions,
+): SessionPageResult | undefined {
+  const row = db.prepare(`SELECT group_concat(node) AS nodes FROM (
+    SELECT ${BRANCH_NODE_SQL} AS node FROM session_entries INDEXED BY idx_entries_branch_nodes
+    WHERE session_id = ? ORDER BY seq
+  )`).get(meta.sessionId);
+  const nodes = JSON.parse(`[${row?.nodes ?? ''}]`) as SessionTreeEntry[];
+  if (nodes.length !== meta.entryCount) return undefined;
+  const branch = projectActiveBranchEntries(nodes, meta.activeLeafId);
+  const { slice, ...page } = computeSessionPageSlice(branch, opts);
+  const ids = new Set(slice.map((node) => node.id));
+  const todoNodes = nodes.filter((node) => node.kind === 'tool_result' && node.toolName === 'todo_write');
+  for (const node of todoNodes) ids.add(node.id);
+  const payloads = db.prepare(`SELECT payload_json FROM session_entries
+    WHERE session_id = ? AND entry_id IN (SELECT value FROM json_each(?))`).all(meta.sessionId, JSON.stringify([...ids]));
+  const byId = new Map(parseSessionEntryRows(meta.sessionId, payloads).map((entry) => [entry.id, entry]));
+  for (const id of ids) if (!byId.has(id)) return undefined;
+  const entries = slice.map((node) => byId.get(node.id)!);
+  const session = summaryRowToSession(meta, entries);
+  if (todoNodes.length) {
+    for (const node of todoNodes) Object.assign(node, byId.get(node.id));
+    session.todos = resolveBranchTodos(nodes, meta.activeLeafId, meta.todos);
+  }
+  return {
+    ...page,
+    session: { ...session, entryCount: meta.entryCount },
+    siblingBranches: computeSiblingBranchDescriptors(nodes, entries),
+  };
 }
 
 export function clampSessionPageLimit(raw: number | undefined): number {
@@ -175,10 +215,6 @@ export function computeSessionPageSlice(
   };
 }
 
-/**
- * Attempts to serve a cold SQLite session page in O(limit) without populating `hotSessions`.
- * Returns `undefined` whenever full-tree projection fallback is required.
- */
 export function tryBuildColdSessionPage(
   sqlite: ColdSessionPageReader,
   meta: SessionSummaryRow,
@@ -186,12 +222,9 @@ export function tryBuildColdSessionPage(
 ): SessionPageResult | undefined {
   if (!opts || (opts.limit === undefined && !opts.tail)) return undefined;
 
-  if (opts.activeBranchOnly) {
-    if (meta.hasBranches !== false || meta.activeLeafId === null) return undefined;
-    if (meta.activeLeafId !== undefined) {
-      const latestEntryId = sqlite.getLatestSessionEntryId(meta.sessionId);
-      if (latestEntryId === undefined || latestEntryId !== meta.activeLeafId) return undefined;
-    }
+  if (opts.activeBranchOnly && (meta.hasBranches !== false || meta.activeLeafId === null ||
+      (meta.activeLeafId !== undefined && sqlite.getLatestSessionEntryId(meta.sessionId) !== meta.activeLeafId))) {
+    return sqlite.getBranchPage(meta, opts);
   }
 
   const totalEntries = meta.entryCount;

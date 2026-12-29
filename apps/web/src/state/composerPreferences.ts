@@ -13,6 +13,19 @@ export function rememberLocalModel(agent: string, model: string, effort: Product
   safeSetStorage('local', composerKey('effort', agent), effort);
 }
 
+export function createModelEffortMemory<Level extends string>() {
+  const levels = new Map<string, Level | ''>();
+  let lastScope: string;
+  return (scope: string, current: string, effort: Level | '', next: string, supported?: readonly Level[]) => {
+    if (lastScope !== scope) {
+      levels.clear();
+      lastScope = scope;
+    }
+    levels.set(current, effort);
+    return supportedReasoningEffort(levels.get(next) ?? effort, supported);
+  };
+}
+
 export function rememberLocalMode(agent: string, workspace: string, mode: HarnessMode, profile: ModelStrengthProfile) {
   safeSetStorage('local', composerKey('mode', agent, workspace), mode);
   safeSetStorage('local', composerKey('profile', agent, workspace), profile);

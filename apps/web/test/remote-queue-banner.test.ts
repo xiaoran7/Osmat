@@ -110,7 +110,7 @@ describe('formatRemoteQueueError bilingual mapping & backward compatibility', ()
 });
 
 describe('AgentHubQueuedBanner SSR accessibility, error display, head-paused state, and Edit state', () => {
-  it('renders formatted error, terracotta Retry button, enabled Edit with append tooltip, and role=status + aria-live=polite', () => {
+  it('keeps failures, attachments, retry and editing discoverable in the queue strip', () => {
     const queued: RemoteQueueEntry[] = [
       {
         id: 'q-1',
@@ -157,15 +157,16 @@ describe('AgentHubQueuedBanner SSR accessibility, error display, head-paused sta
       ),
     );
 
-    expect(html).toContain('class="ah-queued-banner is-failed"');
+    expect(html).toContain('class="composer-queue-bar" data-paused="true"');
     expect(html).toContain('role="status"');
     expect(html).toContain('aria-live="polite"');
     expect(html).toContain('Paused · delivery failed');
     expect(html).toContain('Attachments exceed size limit. Remove some files and retry.');
-    expect(html).toContain('class="remote-card-mini-copy is-retry"');
+    expect(html).toContain('class="queue-send is-retry"');
     expect(html).toContain('><span>Retry</span></button>');
-    expect(html).toMatch(/<button[^>]*title="Append to current draft"[^>]*><span>Edit<\/span><\/button>/);
-    expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*><span>Edit<\/span><\/button>/);
+    expect(html).toContain('aria-label="Queued message options"');
+    expect(html).toContain('aria-label="Remove queued message"');
+    expect(html).toContain('aria-label="1 attachment"');
   });
 
   it('shows head-paused indicator when viewing queueIndex > 0 while queued[0] is failed', () => {
@@ -199,8 +200,8 @@ describe('AgentHubQueuedBanner SSR accessibility, error display, head-paused sta
         }),
       ),
     );
-    expect(htmlEn).toContain('class="ah-queued-banner is-head-paused"');
-    expect(htmlEn).toContain('Queued (3) · Head paused');
+    expect(htmlEn).toContain('Head paused');
+    expect(htmlEn).not.toContain('Steer now');
     expect(htmlEn).toContain('2/3');
 
     const htmlZh = renderToStaticMarkup(
@@ -233,8 +234,8 @@ describe('AgentHubQueuedBanner SSR accessibility, error display, head-paused sta
         }),
       ),
     );
-    expect(htmlZh).toContain('队列（3）· 队首暂停');
-    expect(htmlZh).toContain('title="追加到当前草稿"');
+    expect(htmlZh).toContain('队首暂停');
+    expect(htmlZh).toContain('aria-label="排队消息选项"');
   });
 
   it('omits one-click Retry for indeterminate/command_outcome_unknown errors and disables Retry when retryDisabledReason is set', () => {
@@ -270,7 +271,8 @@ describe('AgentHubQueuedBanner SSR accessibility, error display, head-paused sta
     );
     expect(htmlIndeterminate).toContain('Delivery outcome unknown. Check transcript before retrying.');
     expect(htmlIndeterminate).not.toContain('is-retry');
-    expect(htmlIndeterminate).toContain('><span>Edit</span></button>');
+    expect(htmlIndeterminate).toContain('aria-label="Queued message options"');
+    expect(htmlIndeterminate).not.toContain('Steer now');
 
     const htmlFifoBlocked = renderToStaticMarkup(
       createElement(I18nProvider, { locale: 'en', setLocale: () => {} },
@@ -303,7 +305,7 @@ describe('AgentHubQueuedBanner SSR accessibility, error display, head-paused sta
         }),
       ),
     );
-    expect(htmlFifoBlocked).toMatch(/<button[^>]*disabled=""[^>]*title="Wait for the current turn to finish before retrying so queued order is preserved\."[^>]*class="remote-card-mini-copy is-retry"/);
+    expect(htmlFifoBlocked).toMatch(/<button[^>]*class="queue-send is-retry"[^>]*disabled=""[^>]*title="Wait for the current turn to finish before retrying so queued order is preserved\."/);
   });
 });
 

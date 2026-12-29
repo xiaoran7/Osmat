@@ -15,6 +15,7 @@ import type { RemoteDraft } from '../state/useRemotePromptQueue';
 import type { RemoteAttachmentPayload } from '../lib/agentHubAttachmentIntake';
 import type { QuotedSnippet } from '../types/product';
 import {
+  findRemoteModel,
   formatRemoteModelTriggerLabel,
   type RemoteAgentModelChoice,
 } from '../lib/agenthubWorkspaceFormat';
@@ -35,14 +36,12 @@ function RemoteModelList({
   agentLabel,
   isEn,
   onSelectModel,
-  onClose,
 }: {
   options: ReadonlyArray<RemoteAgentModelChoice>;
   selectedModelId: string;
   agentLabel: string;
   isEn: boolean;
   onSelectModel: (modelId: string) => void;
-  onClose: () => void;
 }) {
   const [query, setQuery] = useState('');
   const menu = useRef<HTMLDivElement>(null);
@@ -90,7 +89,6 @@ function RemoteModelList({
               e.preventDefault();
               const pick = filtered[0]?.id ?? trimmed;
               onSelectModel(pick);
-              onClose();
             }
           }}
           placeholder={isEn ? 'Filter or type model ID…' : '筛选或输入自定义模型 ID…'}
@@ -119,7 +117,6 @@ function RemoteModelList({
               className="composer-ws-item"
               onClick={() => {
                 onSelectModel(opt.id);
-                onClose();
               }}
             >
               {opt.id ? (
@@ -144,7 +141,6 @@ function RemoteModelList({
             className="composer-ws-item"
             onClick={() => {
               onSelectModel(trimmed);
-              onClose();
             }}
           >
             <IconSpark size={13} className="composer-ws-item-icon" />
@@ -202,8 +198,11 @@ export function RemoteModelControl({
   return (
     <ComposerModelControl value={effort} supported={supportedEfforts} onSelect={onSelectEffort} modelLabel={modelLabel}
       isEn={isEn} isMobile={isMobile} composerCardRef={composerCardRef} open={open} onToggle={onToggle}>
-      {back => <RemoteModelList options={modelOptions} selectedModelId={selectedModelId || sessionModel || ''}
-        agentLabel={agentLabel} isEn={isEn} onSelectModel={onSelectModel} onClose={back} />}
+      {onPicked => <RemoteModelList options={modelOptions} selectedModelId={selectedModelId || sessionModel || ''}
+        agentLabel={agentLabel} isEn={isEn} onSelectModel={modelId => {
+          onSelectModel(modelId);
+          onPicked(Boolean(findRemoteModel(modelOptions, modelId || sessionModel)?.reasoningEfforts?.length));
+        }} />}
     </ComposerModelControl>
   );
 }
@@ -461,6 +460,7 @@ export interface AgentHubComposerProps {
   canSteer?: boolean;
   runningSend?: RunningSendMode;
   queueLength?: number;
+  queueItemId?: string;
   sendingQueued?: boolean;
   queueMutating?: boolean;
   queuedState?: 'waiting' | 'sending' | 'failed';

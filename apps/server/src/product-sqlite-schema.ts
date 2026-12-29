@@ -20,7 +20,7 @@ import {
   type PersistedCheckpointRecord,
 } from './product-store-io.js';
 import { extractEntryContent, tokenizeForFts } from './product-sqlite-search.js';
-import { backfillSessionHasBranches } from './session-page-helpers.js';
+import { backfillSessionHasBranches, BRANCH_NODE_SQL } from './session-page-helpers.js';
 import { clearCleanSqliteClose, runStartupQuickCheckIfNeeded } from './sqlite-quick-check.js';
 
 export {
@@ -256,6 +256,8 @@ const PRODUCT_SQLITE_CORE_DDL_SQL = `
   );
   CREATE INDEX IF NOT EXISTS idx_entries_session_seq
     ON session_entries (session_id, seq ASC);
+  CREATE INDEX IF NOT EXISTS idx_entries_branch_nodes
+    ON session_entries (session_id, seq, ${BRANCH_NODE_SQL});
 
   CREATE TABLE IF NOT EXISTS checkpoints (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
