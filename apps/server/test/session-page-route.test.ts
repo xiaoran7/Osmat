@@ -73,6 +73,26 @@ describe('GET /v1/sessions/:id paginated bounds, ETag/304, gzip & DELETE evictio
     return { srv, url };
   }
 
+  it('saves model and effort with a small response without bypassing leaf validation', async () => {
+    const { srv, url } = await bootServer();
+    const session = srv.productStore.createSession({ sessionId: 's_model', title: 'Picker' });
+    srv.productStore.appendSessionEntriesFast(session.sessionId, makeEntries('model', 120));
+    const endpoint = `${url}/v1/sessions/${session.sessionId}`;
+    const patch = (body: object, summary = true) => fetch(`${endpoint}${summary ? '?summary=1' : ''}`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const saved = await patch({ modelId: 'adjustable', effort: 'high' });
+    expect(await saved.json()).toMatchObject({
+      session: { modelId: 'adjustable', effort: 'high', summaryOnly: true, entries: [], entryCount: 120 },
+    });
+    const invalid = await patch({ activeLeafId: 'does-not-exist' });
+    expect(invalid.status).toBe(400);
+    const full = await patch({ effort: '' }, false);
+    const data = await full.json();
+    expect(data.session.entries).toHaveLength(120);
+    expect(data.session).toMatchObject({ modelId: 'adjustable', effort: '' });
+  });
+
   it('clamps negative, zero, huge, and non-finite bounds and echoes clamped values', async () => {
     const { srv, url } = await bootServer();
     const s = srv.productStore.createSession({ sessionId: 's_bounds', title: 'Bounds Test' });

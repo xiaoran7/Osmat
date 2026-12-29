@@ -4,7 +4,6 @@ import { buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';
 import {
   buildAgentHubSidebarModel,
   type AgentHubSidebarItem,
-  type AgentHubSidebarSubItem,
 } from '../lib/agenthubSessionTree';
 import { runRemoteSessionExport, type SessionExportAction } from '../lib/sessionExport';
 import {
@@ -16,8 +15,6 @@ import {
   partitionConversationsByTab,
   resolveCrossSessionSearchScope,
   resolveDeviceFilter,
-  sidebarEntryKey,
-  type ClusterGroup,
   type Conversation,
 } from '../lib/conversationList';
 import {
@@ -44,7 +41,6 @@ import {
 import { useSidebarBatchState } from '../state/useSidebarBatchState';
 import {
   openSidebarConversation,
-  openSidebarSubagent,
   type SidebarOpenSessionDeps,
 } from '../state/sidebarSessionOpen';
 import { countNativeApprovalsBySession, getNativeApprovalsList } from '../state/nativeApprovalStore';
@@ -82,20 +78,13 @@ export function shouldOfferExpandAllOnly(expandClicks: number, remaining: number
   return remaining > 0 && (expandClicks >= EXPAND_ALL_AFTER_CLICKS || remaining <= pageSize);
 }
 
-export function resolveParentExpanded(
-  item: Conversation | ClusterGroup,
-  expandedOverrides: ReadonlyMap<string, boolean>,
-  autoExpand: boolean,
-): boolean {
-  return expandedOverrides.get(sidebarEntryKey(item)) ?? autoExpand;
-}
-
 export interface SidebarAgentHubPanelProps {
   store?: OsmatProductStore;
   agentHub?: AgentHubGlobalStore;
   productSlice?: SidebarProductSlice;
   agentHubSlice?: SidebarAgentHubSlice;
   onSearch?: (open: boolean) => void;
+  openContextSidebar?: OsmatProductStore['openContextSidebar'];
   isMobile?: boolean;
   onOpenLocalSession?: (sessionId: string) => void;
   onOpenLocalSessionEntry?: (sessionId: string, entryId?: string, query?: string) => void;
@@ -109,6 +98,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   productSlice,
   agentHubSlice,
   onSearch,
+  openContextSidebar = store?.openContextSidebar,
   isMobile = false,
   onOpenLocalSession,
   onOpenLocalSessionEntry,
@@ -412,9 +402,11 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     });
   }, []);
 
-  const handleOpenSubagent = useCallback((sub: AgentHubSidebarSubItem) => {
-    openSidebarSubagent(sub, openDepsRef.current);
-  }, []);
+  const handleOpenSubagents = useCallback((parentKey: string) => {
+    triggerTactileFeedback('tick');
+    if (isMobile) product.setDrawerOpen(false);
+    openContextSidebar?.('subagents', parentKey);
+  }, [isMobile, openContextSidebar, product.setDrawerOpen]);
 
   const handleOpenItem = useCallback((item: Conversation) => {
     openSidebarConversation(item, openDepsRef.current, toggleBatchKey);
@@ -652,11 +644,9 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                 activeSessionId: product.activeSessionId,
                 activeSessionProviderId: hub.activeSessionProviderId,
                 activeSessionAgent: hub.activeSessionAgent,
-                searchQuery: deferredSearchQuery,
                 hasActiveRetry: hub.hasActiveRetry,
                 batchMode,
                 batchSelectedKeys,
-                expandedOverrides,
                 renamingId,
               });
               const renderRow = (item: Conversation, taskLabel?: string) => {
@@ -681,10 +671,8 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                     isEn={isEn}
                     filterPinnedLabel={t.filterPinned}
                     localActions={localActions}
-                    isExpanded={rowState.isExpanded}
                     selectedChildKey={rowState.selectedChildKey}
-                    onToggleExpand={handleToggleExpandParent}
-                    onOpenSubagent={handleOpenSubagent}
+                    onOpenSubagents={handleOpenSubagents}
                     onOpen={handleOpenItem}
                     onWarm={scheduleWarm}
                     onCancelWarm={cancelWarm}
@@ -713,7 +701,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                 if (entry.kind !== 'cluster') return renderRow(entry);
                 const selected = entry.members.find(member =>
                   resolveSidebarRowRenderState(member, conversationSelectionKey(member), rowCtx).isSelected);
-                const expanded = resolveParentExpanded(entry, expandedOverrides, Boolean(selected || rowCtx.searchLower));
+                const expanded = expandedOverrides.get(entry.key) ?? Boolean(selected || deferredSearchQuery.trim());
                 return (
                   <SidebarClusterRow key={entry.key} group={entry} selected={selected} expanded={expanded}
                     isEn={isEn} showDevice={showDeviceTagOnRow} showArchived={showArchived}

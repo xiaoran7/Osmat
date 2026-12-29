@@ -56,7 +56,7 @@ export function useAppGlobalShortcuts({
         } else if (s.findInChatOpen) {
           event.preventDefault();
           s.setFindInChatOpen(false);
-        } else if ((isMobile || isCompactOverlay) && s.rightSidebarOpen) {
+        } else if (s.rightSidebarOpen && (isMobile || isCompactOverlay || s.rightSidebarTab === 'sidechat' || s.rightSidebarTab === 'subagents')) {
           event.preventDefault();
           s.setRightSidebarOpen(false);
         } else if (isMobile && s.drawerOpen) {

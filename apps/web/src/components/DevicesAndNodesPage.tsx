@@ -6,6 +6,13 @@
  * Author: Tanner
  */
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import type { MobileScenarioId } from '@osmat/protocol';
+import {
+  beginTapTrace, compileTapTrace, confirmedTap, importNavigationSkill, readTapSurface, resolveReplayTap,
+  type NavigationSkill, type TapTrace,
+} from '../lib/mobileTapTrace';
+import { copyTextUniversal } from '../utils/clipboardCopy';
+import { resolveShizukuViewState } from '../state/androidShizukuControl';
 import '../i18n/registerDevicesTerminalMessages';
 import { useI18n } from '../i18n/messages';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
@@ -155,14 +162,29 @@ export interface DevicesAndNodesPageProps {
 }
 
 export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProps) {
-  const { m } = useI18n();
+  const { m, locale } = useI18n();
+  const isEn = locale === 'en';
   const captionId = useId().replace(/:/g, '');
   const isWindowsDesktop = store.hostCapabilities.platform === 'windows' && store.connectionMode !== 'android-standalone';
   const isAndroidMobileFrontend =
     store.hostCapabilities.platform === 'android' || store.connectionMode === 'android-standalone';
-  const showAndroidScreenSection =
-    !isAndroidMobileFrontend && (store.hostCapabilities.adbDevicesCount ?? 0) > 0;
+  const shizuku = resolveShizukuViewState(store.hostCapabilities.shizuku, store.androidStatus?.shizuku);
+  const showAndroidScreenSection = isAndroidMobileFrontend
+    ? shizuku.ready && shizuku.armed : (store.hostCapabilities.adbDevicesCount ?? 0) > 0;
   const [rawObserve, setRawObserve] = useState<Record<string, unknown> | null>(null);
+  const [scenario, setScenario] = useState<MobileScenarioId>('music_switch');
+  const [trace, setTrace] = useState<TapTrace | null>(null);
+  const [replay, setReplay] = useState<{ skill: NavigationSkill; index: number } | null>(null);
+  const [importText, setImportText] = useState<string | null>(null);
+  const surface = useMemo(() => readTapSurface(rawObserve), [rawObserve]);
+  const replayNode = replay && resolveReplayTap(replay.skill, replay.index, surface);
+  useEffect(() => {
+    if (showAndroidScreenSection) return;
+    setTrace(null);
+    setReplay(null);
+    setImportText(null);
+    setRawObserve(null);
+  }, [showAndroidScreenSection]);
   const [winDisclosureOpen, setWinDisclosureOpen] = useState<boolean>(isWindowsDesktop);
   const [winDisclosureOpened, setWinDisclosureOpened] = useState<boolean>(isWindowsDesktop);
   const winDisclosureUserToggledRef = useRef<boolean>(false);
@@ -228,12 +250,16 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
         return prev ? { ...prev, statusBanner: res.message ?? res.detail ?? res.hint ?? prev.statusBanner } : null;
       });
       if (res.ok === false) {
+        setTrace(null);
+        setReplay(null);
         const msg = String(res.detail ?? res.message ?? res.hint ?? res.error ?? m.devScreenOpFailed);
         setScreenError(msg);
         store.pushToast(msg);
       }
     } catch (err) {
       if (!mountedRef.current || seq !== screenSeqRef.current) return;
+      setTrace(null);
+      setReplay(null);
       const msg = err instanceof Error && err.message.trim()
         ? err.message.trim()
         : m.devScreenIpcFailed;
@@ -247,7 +273,9 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
   };
 
   const handleObserve = () =>
-    runScreenOp('observe', () => store.invokeShizukuAction('observe', { includeScreenshot: true }));
+    runScreenOp('observe', () => store.invokeShizukuAction('observe', {
+      includeScreenshot: true, ...(isAndroidMobileFrontend ? { displayMode: 'main_screen' } : {}),
+    }));
 
   const handleKeyNav = (keyCmd: 'key back' | 'key home', label: string) =>
     runScreenOp(keyCmd, async () => {
@@ -256,12 +284,28 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
       return res;
     });
 
-  const handleTapElement = (nodeId: number) =>
+  const handleTapElement = (nodeId: number, replaying = false) =>
     runScreenOp(`tap-${nodeId}`, async () => {
+      const node = surface?.nodes.find(item => item.id === nodeId);
+      const drift = isEn ? 'Screen or receipt changed. Refresh before continuing.' : '界面或回执不匹配，已停止，请重新读屏。';
+      if (trace && (!node || !surface || trace.events.length >= 24 || trace.displayId !== surface.displayId ||
+          trace.packageName !== surface.packageName || trace.width !== surface.width || trace.height !== surface.height)) {
+        throw new Error(drift);
+      }
+      if (replaying && (!replayNode || replayNode.id !== nodeId)) throw new Error(drift);
       const res = await store.invokeShizukuAction('act', {
         actions: [`tap #${nodeId}`],
         includeScreenshot: true,
+        ...((trace || replaying) && node && surface ? {
+          expectedTap: { displayId: surface.displayId, packageName: surface.packageName, ...node },
+        } : {}),
       });
+      if (mountedRef.current && res.ok && (trace || replaying)) {
+        const event = node && surface && confirmedTap(surface, node, res);
+        if (!event) throw new Error(drift);
+        if (trace) setTrace({ ...trace, events: [...trace.events, event] });
+        if (replay && replaying) setReplay({ ...replay, index: replay.index + 1 });
+      }
       if (mountedRef.current && res.ok) store.pushToast(m.devTappedNode(nodeId));
       return res;
     });
@@ -340,7 +384,7 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
             <button
               type="button"
               className="btn btn-compact"
-              disabled={screenBusyAction !== null}
+              disabled={screenBusyAction !== null || Boolean(trace)}
               onClick={() => void handleKeyNav('key back', m.devKeyBack)}
             >
               {m.devKeyBack}
@@ -348,13 +392,70 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
             <button
               type="button"
               className="btn btn-compact"
-              disabled={screenBusyAction !== null}
+              disabled={screenBusyAction !== null || Boolean(trace)}
               onClick={() => void handleKeyNav('key home', m.devKeyHome)}
             >
               {m.devKeyHome}
             </button>
           </div>
         </div>
+
+        {(surface || trace || replay) && <div className="stat-tile" style={{ gap: 10 }}>
+          <strong>{isEn ? 'Phone · navigation skill' : '手机导航技能'}</strong>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
+            {!trace && !replay && surface && importText === null && <>
+              <select aria-label={isEn ? 'Scenario' : '场景'} value={scenario}
+                onChange={event => setScenario(event.target.value as MobileScenarioId)}>
+                <option value="music_switch">{isEn ? 'Music' : '音乐'}</option>
+                <option value="course_watch">{isEn ? 'Courses' : '课程'}</option>
+                <option value="smart_shopping">{isEn ? 'Shopping' : '购物'}</option>
+              </select>
+              <button className="btn" type="button" disabled={!!screenBusyAction || !surface.nodes.length}
+                onClick={() => setTrace(beginTapTrace(surface, scenario))}>{isEn ? 'Record taps' : '录制导航点击'}</button>
+              <button type="button" className="btn btn-subtle" disabled={!!screenBusyAction || !surface.nodes.length}
+                onClick={() => setImportText('')}>{isEn ? 'Import skill' : '导入技能'}</button>
+            </>}
+            {importText !== null && <>
+              <textarea rows={2} maxLength={4096} value={importText} spellCheck={false}
+                aria-label={isEn ? 'Navigation skill' : '导航技能内容'}
+                placeholder={isEn ? 'Paste a navigation skill' : '粘贴导航技能'}
+                onChange={event => setImportText(event.target.value)} />
+              <button type="button" className="btn" disabled={!surface || !importText.trim() || !!screenBusyAction}
+                onClick={() => {
+                  const skill = surface && importNavigationSkill(importText, surface);
+                  if (!skill) return store.pushToast(isEn ? 'Invalid skill or screen mismatch' : '技能格式无效或当前界面不匹配');
+                  setReplay({ skill, index: 0 });
+                  setImportText(null);
+                }}>{isEn ? 'Check starting screen' : '核对起始界面'}</button>
+            </>}
+            {trace && <button className="btn" type="button" disabled={!!screenBusyAction || !trace.events.length}
+              onClick={() => {
+                try {
+                  setReplay({ skill: compileTapTrace(trace), index: 0 });
+                } catch {
+                  store.pushToast(isEn ? 'Unsupported navigation steps' : '包含不支持的导航步骤');
+                }
+                setTrace(null);
+              }}>
+              {isEn ? 'Create skill' : '生成技能'} · {trace.events.length}/24
+            </button>}
+            {replay && (replay.index < replay.skill.anchors.length
+              ? <button className="btn" type="button" disabled={!!screenBusyAction || !replayNode}
+                  onClick={() => replayNode && void handleTapElement(replayNode.id, true)}>
+                  {replay.index + 1}/{replay.skill.anchors.length} · {replayNode
+                    ? `${isEn ? 'Tap' : '点击'} ${replayNode.label}` : isEn ? 'Return to matching screen' : '请回到录制界面并读屏'}
+                </button>
+              : <span role="status">{isEn ? 'Replay complete' : '回放完成'}</span>)}
+            {replay && <button type="button" className="btn btn-subtle" disabled={!!screenBusyAction}
+              onClick={async () => {
+                const copied = await copyTextUniversal(JSON.stringify(replay.skill));
+                store.pushToast(copied ? (isEn ? 'Skill copied' : '技能已复制') : (isEn ? 'Copy failed' : '复制失败'));
+              }}>{isEn ? 'Copy skill' : '复制技能'}</button>}
+            {(trace || replay || importText !== null) && <button type="button" className="btn btn-subtle" disabled={!!screenBusyAction}
+              onClick={() => { setTrace(null); setReplay(null); setImportText(null); }}>{isEn ? 'Discard' : '清除'}</button>}
+          </div>
+          <span className="muted-text">{isEn ? 'Only the app ID, orientation and navigation targets are copied. Confirm each tap.' : '仅复制包名、屏幕方向与导航位置。每步点击均需确认。'}</span>
+        </div>}
 
         {/* MediaSession Transport Bar */}
         <div
@@ -488,7 +589,8 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
                               <button
                                 type="button"
                                 className="btn btn-compact btn-subtle"
-                                disabled={screenBusyAction !== null || observed.fenceBlocked}
+                                disabled={screenBusyAction !== null || observed.fenceBlocked ||
+                                  Boolean(trace && (trace.events.length >= 24 || !surface?.nodes.some(node => node.id === el.id)))}
                                 onClick={() => void handleTapElement(el.id)}
                               >
                                 {observed.fenceBlocked ? (

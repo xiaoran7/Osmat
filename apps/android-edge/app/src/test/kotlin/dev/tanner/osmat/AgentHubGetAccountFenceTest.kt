@@ -281,8 +281,22 @@ class AgentHubGetAccountFenceTest {
         try {
             val getAEntered = CountDownLatch(1)
             val releaseGetA = CountDownLatch(1)
+            val eventsStarted = CountDownLatch(1)
+            val releaseEvents = CountDownLatch(1)
+            val detailAttempts = AtomicInteger()
             serverA.executor = pool
             serverB.executor = pool
+            serverA.createContext("/v3/remote/events") { exchange ->
+                eventsStarted.countDown()
+                releaseEvents.await(5, TimeUnit.SECONDS)
+                exchange.sendResponseHeaders(200, -1)
+                exchange.close()
+            }
+            serverA.createContext("/v3/remote/sessions/runner/session") { exchange ->
+                detailAttempts.incrementAndGet()
+                exchange.sendResponseHeaders(503, -1)
+                exchange.close()
+            }
             serverA.createContext("/v3/remote/sessions") { ex ->
                 getAEntered.countDown()
                 releaseGetA.await(5, TimeUnit.SECONDS)
@@ -325,9 +339,10 @@ class AgentHubGetAccountFenceTest {
             ).use { loopback ->
                 loopback.start()
 
-                fun httpCall(method: String, path: String, body: String? = null): Pair<Int, String> {
+                fun httpCall(method: String, path: String, body: String? = null, historyId: String? = null): Pair<Int, String> {
                     val conn = (URI("${loopback.baseUrl}$path").toURL().openConnection() as HttpURLConnection).apply {
                         requestMethod = method
+                        historyId?.let { setRequestProperty("X-Osmat-History-Id", it) }
                         loopback.authToken?.let { setRequestProperty("X-Osmat-Token", it) }
                         if (body != null) {
                             doOutput = true
@@ -342,6 +357,18 @@ class AgentHubGetAccountFenceTest {
                     val text = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
                     return status to text
                 }
+
+                val events = pool.submit<Pair<Int, String>> {
+                    httpCall("GET", "/v3/remote/events?runner=pc&hub=test", historyId = "read-1")
+                }
+                assertTrue(eventsStarted.await(3, TimeUnit.SECONDS))
+                assertEquals(200, httpCall("POST", "/v1/agenthub/history/cancel", historyId = "read-2").first)
+                assertFalse(events.isDone)
+                assertEquals(200, httpCall("POST", "/v1/agenthub/history/cancel", historyId = "read-1").first)
+                assertEquals(499, events.get(3, TimeUnit.SECONDS).first)
+                releaseEvents.countDown()
+                assertEquals(503, httpCall("GET", "/v3/remote/sessions/runner/session", historyId = "read-1").first)
+                assertEquals(1, detailAttempts.get())
 
                 val inFlightGet = pool.submit<Pair<Int, String>> {
                     httpCall("GET", "/v3/remote/sessions")

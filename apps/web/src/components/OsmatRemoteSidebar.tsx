@@ -224,6 +224,7 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
           key={agentHub.endpointKey ?? 'none'}
           productSlice={productSlice}
           agentHubSlice={agentHubSlice}
+          openContextSidebar={store.openContextSidebar}
           onSearch={store.setCommandPaletteOpen}
           isMobile={isMobile}
           onOpenLocalSession={openLocal}

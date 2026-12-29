@@ -29,6 +29,7 @@ import java.lang.reflect.Method
 class OsmatAndroidBridgeOriginGuardTest {
 
     private var savedForegroundVisible: Boolean = false
+    private var savedVisibleSessionKey: String? = null
     private var savedScreenInteractiveProvider: () -> Boolean = { true }
     private var savedActiveSessionKey: String = ""
 
@@ -37,6 +38,7 @@ class OsmatAndroidBridgeOriginGuardTest {
         savedForegroundVisible = OsmatNotificationHelper.isForegroundVisible
         savedScreenInteractiveProvider = OsmatNotificationHelper.screenInteractiveProvider
         savedActiveSessionKey = OsmatNotificationHelper.activeSessionKey
+        savedVisibleSessionKey = OsmatNotificationHelper.visibleSessionKey
     }
 
     @After
@@ -44,6 +46,7 @@ class OsmatAndroidBridgeOriginGuardTest {
         OsmatNotificationHelper.isForegroundVisible = savedForegroundVisible
         OsmatNotificationHelper.screenInteractiveProvider = savedScreenInteractiveProvider
         OsmatNotificationHelper.activeSessionKey = savedActiveSessionKey
+        OsmatNotificationHelper.visibleSessionKey = savedVisibleSessionKey
     }
 
     private fun newStubActivity(): MainActivity = runCatching {
@@ -149,6 +152,7 @@ class OsmatAndroidBridgeOriginGuardTest {
         bridge.setTaskAlerts(false, false, false)
 
         assertEquals("initial-active", OsmatNotificationHelper.activeSessionKey)
+        assertEquals(savedVisibleSessionKey, OsmatNotificationHelper.visibleSessionKey)
         assertEquals("initial-float", activity.floatingSessionKey)
         assertTrue(originChecks >= 53)
     }
@@ -190,6 +194,12 @@ class OsmatAndroidBridgeOriginGuardTest {
         assertEquals("", OsmatNotificationHelper.activeSessionKey)
         loopbackBridge.setFloatingSessionKey("float-trusted-1")
         assertEquals("float-trusted-1", loopbackActivity.floatingSessionKey)
+        assertEquals("float-trusted-1", OsmatNotificationHelper.visibleSessionKey)
+        loopbackBridge.setActiveSessionKey("ah:pc::session")
+        loopbackBridge.setFloatingSessionKey("")
+        assertFalse(OsmatNotificationHelper.isSessionInForeground("ah:pc::session"))
+        loopbackBridge.setFloatingSessionKey("ah:pc::session")
+        assertTrue(OsmatNotificationHelper.isSessionInForeground("ah:pc::session"))
 
         // Packaged asset origin is also trusted
         val assetBridge = bridgeForOrigin(

@@ -31,6 +31,7 @@ export interface ReattachActiveSessionRunOptions {
 }
 
 export interface ProductRunActionsDeps {
+  captureRunPage?: import('./productSessionPagination').CaptureRunPage;
   connectionMode: ConnectionRuntimeMode;
   settings: ProductSettingsState;
   hostCapabilities: ProductHostCapabilities;

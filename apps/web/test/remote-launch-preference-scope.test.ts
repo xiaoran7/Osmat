@@ -201,6 +201,36 @@ describe('Remote launch preference scope isolation & reactive reload', () => {
     vi.unstubAllGlobals();
   });
 
+  it('restores only valid levels for a model in the current remote session', () => {
+    const scope = { runnerId: 'runner', agent: 'codex', workspacePath: '/repo', hubSessionId: 'first' };
+    const options = [
+      { id: 'reasoning', displayName: 'Reasoning', reasoningEfforts: ['low', 'high'] },
+      { id: 'limited', displayName: 'Limited', reasoningEfforts: ['low'] },
+      { id: 'fixed', displayName: 'Fixed', reasoningEfforts: [] },
+    ];
+    const hook = mountHook(() => useRemoteComposerPreferences(scope, options));
+    const select = (id: string, effort: string) => {
+      hook.get().setSelectedModel(id);
+      hook.render();
+      expect(hook.get()).toMatchObject({ selectedModel: id, effectiveEffort: effort });
+    };
+    select('reasoning', '');
+    hook.get().setEffort('high');
+    select('limited', '');
+    hook.get().setEffort('low');
+    select('reasoning', 'high');
+    select('fixed', '');
+    select('limited', 'low');
+    select('reasoning', 'high');
+    select('fixed', '');
+    options[0]!.reasoningEfforts = ['low'];
+    select('reasoning', '');
+    scope.hubSessionId = 'second';
+    hook.render();
+    select('limited', '');
+    hook.unmount();
+  });
+
   it('partitions launch target, remote model/effort, permission, and agent keys across accounts with anonymous-only legacy fallback', () => {
     const scopeA = { endpoint: 'https://gw.example', account: 'acct-a', explicitAccount: true };
     const scopeB = { endpoint: 'https://gw.example', account: 'acct-b', explicitAccount: true };

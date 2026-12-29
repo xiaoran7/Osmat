@@ -33,6 +33,23 @@ function byteStream(text: string): ReadableStream<Uint8Array> {
 }
 
 describe('Wire Client Retry Guards, Responses Dedup & Usage Accounting (@osmat/plugins)', () => {
+  it.each(['insufficient_quota', 'usageLimitReached', '额度已用尽'])('stops on explicit quota exhaustion: %s', async code => {
+    let requests = 0;
+    const events: WireStreamEvent[] = [];
+    const result = await streamWireModelTurn({
+      endpointBase: 'https://api.example.com/v1', apiKey: 'test', sessionId: 'exhausted',
+      model: getDefaultModelCatalog()[0]!, systemBlocks: [], messages: [{ role: 'user', content: 'Hi' }], tools: [],
+      onEvent: event => events.push(event),
+      fetchImpl: async () => {
+        requests++;
+        return Response.json({ error: { code, message: 'Quota unavailable' } }, { status: 429, headers: { 'retry-after-ms': '1' } });
+      },
+    });
+    expect(requests).toBe(1);
+    expect(result.errorMessage).toContain('HTTP 429');
+    expect(events).toMatchObject([{ type: 'error', statusCode: 429 }]);
+  });
+
   it.each(['none', 'prefix', 'complete'])('preserves all Responses messages with %s streamed before completion', async mode => {
     const output = ['前言', '完整答案'].map((text, index) => ({
       type: 'message', id: `item-${index}`, content: [{ type: 'output_text', text }],

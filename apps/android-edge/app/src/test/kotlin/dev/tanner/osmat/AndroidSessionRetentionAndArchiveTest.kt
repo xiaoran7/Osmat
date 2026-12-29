@@ -334,11 +334,21 @@ class AndroidSessionRetentionAndArchiveTest {
                 assertEquals(200, okCode)
                 val patchedObj = json.parseToJsonElement(okBody).jsonObject["session"]!!.jsonObject
                 assertEquals("Still Alive", patchedObj["title"]?.jsonPrimitive?.content)
+                val (summaryCode, summaryBody) = rawPatch(
+                    port, "/v1/sessions/sess-keep?summary=1", "tok-patch", """{"modelId":"adjustable","effort":"high"}""",
+                )
+                assertEquals(200, summaryCode)
+                val summary = json.parseToJsonElement(summaryBody).jsonObject["session"]!!.jsonObject
+                assertEquals("true", summary["summaryOnly"]?.jsonPrimitive?.content)
+                assertEquals("[]", summary["entries"].toString())
+                assertEquals("adjustable", summary["modelId"]?.jsonPrimitive?.content)
+                assertEquals("high", summary["effort"]?.jsonPrimitive?.content)
             }
 
             // Reopen from disk to confirm no phantom session was persisted
             val reopened = SecureConfigStore(key, storageDir = storeDir)
             assertEquals(listOf("sess-keep"), reopened.listSessions().map { it.id })
+            assertEquals("high", reopened.getSession("sess-keep")?.effort)
         } finally {
             tempRoot.deleteRecursively()
         }

@@ -49,6 +49,7 @@ vi.mock('react', async () => {
       return refSlots[idx] as { current: T };
     },
     useCallback: <T extends (...args: never[]) => unknown>(fn: T) => fn,
+    useEffect: (effect: () => void) => effect(),
     __resetCursor: () => {
       sIdx = 0;
       rIdx = 0;

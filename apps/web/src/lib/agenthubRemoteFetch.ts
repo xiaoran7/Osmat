@@ -5,6 +5,7 @@
  */
 import { parseRetryAfterMs } from '@osmat/plugins';
 import { resolveHubApiUrl } from '../state/productApiClient';
+import { isAndroidLoopbackRequestUrl } from '../state/productAndroidBridge';
 import { fetchWithLoopbackTokenRetry } from '../state/productSseReplayRecovery';
 import { formatRemoteErrorCode } from './agenthubRemoteFold';
 import { dispatchPlatformAuthExpired, isPlatformGatewayBuild } from './platformGateway';
@@ -67,6 +68,28 @@ function classifyAbortOrTimeout<T>(
   return null;
 }
 
+async function fetchRemoteResponse(url: string, path: string, init: RequestInit, signal: AbortSignal) {
+  if ((init.method ?? 'GET') !== 'GET' || !isAndroidLoopbackRequestUrl(url) ||
+      !/^\/v3\/remote\/(?:events|sessions\/[^/?]+\/[^/?]+)(?:\?|$)/.test(path) || /[?&]wait_ms=/i.test(path)) {
+    return fetchWithLoopbackTokenRetry(url, init);
+  }
+  const headers = new Headers(init.headers);
+  const requestId = crypto.randomUUID();
+  headers.set('X-Osmat-History-Id', requestId);
+  const cancelUrl = new URL('/v1/agenthub/history/cancel', new URL(url, window.location.href));
+  const cancel = () => {
+    void fetchWithLoopbackTokenRetry(cancelUrl.href, {
+      method: 'POST', headers: { 'X-Osmat-History-Id': requestId }, signal: AbortSignal.timeout(2_000),
+    }).catch(() => {});
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    return await fetchWithLoopbackTokenRetry(url, { ...init, headers });
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+}
+
 export async function fetchRemoteJson<T>(
   path: string,
   init: RequestInit = {},
@@ -85,7 +108,7 @@ export async function fetchRemoteJson<T>(
 
   let res: Response;
   try {
-    res = await fetchWithLoopbackTokenRetry(url, reqInit);
+    res = await fetchRemoteResponse(url, path, reqInit, requestSignal);
   } catch (err) {
     const classified = classifyAbortOrTimeout<T>(err, init, callerSignal, internalTimeout);
     if (classified) return classified;

@@ -1,6 +1,6 @@
 import { memo, type ReactNode } from 'react';
 import type { SessionGroup } from '@osmat/protocol';
-import type { AgentHubSidebarItem, AgentHubSidebarSubItem } from '../lib/agenthubSessionTree';
+import type { AgentHubSidebarItem } from '../lib/agenthubSessionTree';
 import { conversationSelectionKey, type ClusterGroup, type Conversation } from '../lib/conversationList';
 import { subagentLabels } from '../lib/agenthubSubagentHelpers';
 import type { SessionExportAction } from '../lib/sessionExport';
@@ -26,10 +26,8 @@ export interface SidebarSessionRowProps {
   isEn: boolean;
   filterPinnedLabel: string;
   localActions: LocalSessionStoreActions;
-  isExpanded?: boolean;
   selectedChildKey?: string | null;
-  onToggleExpand?: (parentKey: string, nextExpanded: boolean) => void;
-  onOpenSubagent?: (sub: AgentHubSidebarSubItem) => void;
+  onOpenSubagents: (parentKey: string) => void;
   onOpen: (item: Conversation) => void;
   onWarm: (item: Conversation, immediate?: boolean) => void;
   onCancelWarm: () => void;
@@ -103,10 +101,8 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
   isEn,
   filterPinnedLabel,
   localActions,
-  isExpanded = false,
   selectedChildKey = null,
-  onToggleExpand,
-  onOpenSubagent,
+  onOpenSubagents,
   onOpen,
   onWarm,
   onCancelWarm,
@@ -124,10 +120,10 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
   const isRunning = !showArchived && !reconnecting && status.dotClass === 'running';
   const isLiveItem = !showArchived && (status.dotClass === 'running' || status.dotClass === 'waiting');
   const pinned = item.kind === 'local' && item.session.pinned;
-  const childItems = item.kind !== 'local' ? (item.childItems ?? []) : [];
-  const hasChildren = childItems.length > 0;
-  const activity = hasChildren && !showArchived ? taskCounts(childItems, isEn) : '';
-  const childLabels = isExpanded && hasChildren ? subagentLabels(childItems) : [];
+  const parent = item.kind === 'local' ? item.mirror : item;
+  const childItems = parent?.childItems ?? [];
+  const activity = showArchived ? '' : taskCounts(childItems, isEn);
+  const childLabel = [isEn ? `${childItems.length} subagents` : `${childItems.length} 子代理`, activity].filter(Boolean).join(' · ');
   const hasSelectedChild = Boolean(selectedChildKey);
   const showMetaRow = pinned || reconnecting ||
     status.badgeKind === 'waiting' ||
@@ -199,6 +195,14 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
 
         {!batchMode ? (
           <div className="ah-tree-trailing">
+            {parent && childItems.length > 0 && (
+              <button type="button" className="ah-tree-sub-toggle" aria-label={childLabel} title={childLabel}
+                aria-controls="osmat-context-sidebar" aria-current={hasSelectedChild ? 'page' : undefined}
+                data-state={showArchived ? undefined : childItems[0]?.status.dotClass}
+                onClick={() => onOpenSubagents(conversationSelectionKey(parent))}>
+                <IconSwarm size={15} /><span className="tabular">{childItems.length}</span>
+              </button>
+            )}
             {pendingCount > 0 ? (
               <span className="ah-tree-pending-dot tabular" title={isEn ? 'Needs attention' : '待处理'}>
                 {pendingCount}
@@ -230,57 +234,6 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
         ) : null}
       </div>
 
-      {hasChildren && onToggleExpand && !batchMode && (
-        <button type="button" className={`ah-tree-sub-toggle${isExpanded ? ' is-open' : ''}`}
-          aria-expanded={isExpanded}
-          onClick={() => onToggleExpand(conversationSelectionKey(item), !isExpanded)}>
-          <IconSwarm size={15} />
-          <span>{[isEn ? `${childItems.length} subagents` : `${childItems.length} 子代理`, activity].filter(Boolean).join(' · ')}</span>
-          <IconChevronRight size={14} className="ah-tree-sub-caret" />
-        </button>
-      )}
-      {hasChildren && isExpanded && !batchMode ? (
-        <div className="ah-tree-sublist" role="group" aria-label={isEn ? 'Subagent tasks' : '子代理任务'}>
-          {childItems.map((sub, index) => {
-            const subSelected = selectedChildKey === sub.key;
-            const subRunning = !showArchived && sub.status.dotClass === 'running';
-            const subWaiting = !showArchived && sub.status.dotClass === 'waiting';
-            return (
-              <button
-                key={sub.key}
-                type="button"
-                className={`ah-tree-subrow${subSelected ? ' selected' : ''}${subRunning ? ' is-running' : ''}${subWaiting ? ' is-waiting' : ''}`}
-                aria-current={subSelected ? 'page' : undefined}
-                disabled={!sub.canOpen}
-                title={sub.kindLabel ? `${sub.kindLabel} · ${sub.title}` : sub.title}
-                onClick={() => onOpenSubagent?.(sub)}
-              >
-                {!subRunning && sub.hubSessionId && <SessionUnreadDot isEn={isEn} sessionKey={`ah:${sub.runnerId}::${sub.hubSessionId}`} />}
-                {subRunning ? <TurnProgressIndicator isEn={isEn} activity={subSelected ? runningTool : undefined} fallback={sub.status.badgeLabel} />
-                  : <span className={`ah-tree-subdot is-${sub.status.dotClass}`} aria-hidden="true" />}
-                <span className="ah-tree-subcopy">
-                  <span className={`ah-tree-subtitle${subRunning ? ' is-running-shimmer' : ''}`}>
-                    {childLabels[index]}
-                  </span>
-                  {sub.kindLabel || sub.status.badgeKind === 'waiting' || subRunning ? (
-                    <span className="ah-tree-submeta">
-                      {sub.kindLabel ? <span className="ah-tree-tag">{sub.kindLabel}</span> : null}
-                      {subWaiting ? (
-                        <span className="ah-tree-badge is-waiting">{sub.status.badgeLabel}</span>
-                      ) : subRunning ? (
-                        <span className="ah-tree-tag is-sub-live">{sub.status.badgeLabel}</span>
-                      ) : null}
-                    </span>
-                  ) : null}
-                </span>
-                {sub.pendingCount > 0 ? (
-                  <span className="ah-tree-pending-dot tabular">{sub.pendingCount}</span>
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
     </div>
   );
 });

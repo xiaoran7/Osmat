@@ -1,3 +1,4 @@
+import { isQuotaExhausted } from '@osmat/protocol';
 import type {
   WireConversationMessage,
   WireProtocol,
@@ -634,7 +635,8 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
 
       if (!res.ok) {
         const rawErr = await res.text().catch(() => '');
-        if (RETRYABLE_WIRE_STATUS.has(res.status) && attempt < WIRE_MAX_RETRIES && firstDeltaMs === undefined) {
+        if (RETRYABLE_WIRE_STATUS.has(res.status) && !isQuotaExhausted(rawErr) &&
+            attempt < WIRE_MAX_RETRIES && firstDeltaMs === undefined) {
           const delayMs = resolveWireRetryDelayMs(res.headers, WIRE_RETRY_DELAYS_MS[attempt] ?? 1500);
           const waited = await waitAbortable(delayMs, request.signal);
           if (waited) continue;

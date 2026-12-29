@@ -424,9 +424,13 @@ export function indexSiblingBranches(
   const normalizedEntries = normalizeLegacyFlatEntryParents(entries);
   const lastChild = new Map<string, string>();
   const groups = new Map<string, string[]>();
+  const includedParents = includedEntryIds
+    ? new Set(normalizedEntries.filter((entry) => includedEntryIds.has(entry.id)).map((entry) => entry.parentId ?? ''))
+    : null;
   for (const entry of normalizedEntries) {
     if (entry.parentId) lastChild.set(entry.parentId, entry.id);
     if (entry.kind !== 'user' && entry.kind !== 'assistant') continue;
+    if (includedParents && !includedParents.has(entry.parentId ?? '')) continue;
     const key = `${entry.kind}:${entry.parentId ?? ''}`;
     const group = groups.get(key);
     if (group) group.push(entry.id);

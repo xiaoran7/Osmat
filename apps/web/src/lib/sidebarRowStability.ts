@@ -8,7 +8,7 @@
 import type { AgentHubSidebarSubItem, SessionLiveStatus } from './agenthubSessionTree';
 import type { RemoteRunnerInfo } from './agenthubRemoteClient';
 import { uniqueRunnerDevices } from './agenthubRunnerLabels';
-import { canonicalSubagentLookupKeys, subItemMatchesQuery } from './agenthubSubagentTree';
+import { canonicalSubagentLookupKeys } from './agenthubSubagentTree';
 import { conversationSelectionKey, type Conversation } from './conversationList';
 import type { ActiveRemoteTarget } from '../state/useAgentHubActions';
 
@@ -147,11 +147,9 @@ export interface SidebarRowRenderContext {
   activeSessionId: string;
   activeProviderKey?: string;
   activeCanonicalKeys: ReadonlySet<string> | null;
-  searchLower: string;
   hasActiveRetry: boolean;
   batchMode: boolean;
   batchSelectedKeys: ReadonlySet<string>;
-  expandedOverrides: ReadonlyMap<string, boolean>;
   renamingId: string | null;
 }
 
@@ -160,11 +158,9 @@ export function buildSidebarRowRenderContext(params: {
   activeSessionId: string;
   activeSessionProviderId?: string;
   activeSessionAgent?: string;
-  searchQuery: string;
   hasActiveRetry: boolean;
   batchMode: boolean;
   batchSelectedKeys: ReadonlySet<string>;
-  expandedOverrides: ReadonlyMap<string, boolean>;
   renamingId: string | null;
 }): SidebarRowRenderContext {
   return {
@@ -178,11 +174,9 @@ export function buildSidebarRowRenderContext(params: {
           params.activeSessionAgent,
         ))
       : null,
-    searchLower: params.searchQuery.trim().toLowerCase(),
     hasActiveRetry: params.hasActiveRetry,
     batchMode: params.batchMode,
     batchSelectedKeys: params.batchSelectedKeys,
-    expandedOverrides: params.expandedOverrides,
     renamingId: params.renamingId,
   };
 }
@@ -198,26 +192,20 @@ export function resolveSidebarRowRenderState(
       (source.hubSessionId === ctx.activeTarget.hubSessionId ||
         (!!source.providerSessionId && ctx.activeProviderKey === source.providerSessionId.toLowerCase()))
     : item.kind === 'local' && item.session.sessionId === ctx.activeSessionId);
-  const selectedChild = !ctx.batchMode && item.kind !== 'local' && ctx.activeTarget && item.childItems?.length
-    ? item.childItems.find((sub) =>
+  const selectedChild = !ctx.batchMode && ctx.activeTarget && source?.childItems?.length
+    ? source.childItems.find((sub) =>
         sub.runnerId === ctx.activeTarget!.runnerId &&
         (sub.hubSessionId === ctx.activeTarget!.hubSessionId ||
           (ctx.activeCanonicalKeys !== null &&
             canonicalSubagentLookupKeys(sub.runnerId, sub.providerSessionId, item.agent, sub.rawId)
               .some((ck) => ctx.activeCanonicalKeys!.has(ck)))))
     : undefined;
-  const hasSearchMatchChild = Boolean(
-    ctx.searchLower && item.kind !== 'local' && item.childItems?.some((sub) => subItemMatchesQuery(sub, ctx.searchLower)),
-  );
-  const manualExpand = ctx.expandedOverrides.get(selectionKey);
-  const isExpanded = manualExpand !== undefined ? manualExpand : Boolean(selectedChild || hasSearchMatchChild);
   const isChecked = ctx.batchMode && ctx.batchSelectedKeys.has(selectionKey);
   const reconnecting = isSelected && item.status.dotClass === 'running' && ctx.hasActiveRetry;
   const isRenaming = item.kind === 'local' && ctx.renamingId === item.session.sessionId;
   return {
     isSelected,
     selectedChildKey: selectedChild?.key ?? null,
-    isExpanded,
     isChecked,
     reconnecting,
     isRenaming,

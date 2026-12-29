@@ -9,7 +9,7 @@ import {
 } from '../lib/agenthubWorkspaceFormat';
 import { composerPermission, type ComposerPermission, type RemoteComposerChoice as RemoteChoice, type SharedComposer } from '../lib/composerPermissions';
 import { safeGetStorage, safeSetStorage } from '../utils/experienceContinuity';
-import { composerKey } from './composerPreferences';
+import { composerKey, createModelEffortMemory } from './composerPreferences';
 import { readLocalJson, writeLocalJson } from './productAndroidBridge';
 import {
   getRemotePreferenceScope, hasExplicitRemotePreferenceAccount, rememberRemoteSession,
@@ -255,6 +255,7 @@ export function useRemoteComposerPreferences(
   const scopeVersion = `${preferenceScope}\0${hasExplicitRemotePreferenceAccount() ? '1' : '0'}`;
   const composerSyncStatus = useRemoteComposerSyncStatus();
   const [choice, setChoice] = useState(() => readRemoteChoice(scope));
+  const [effortForModel] = useState(() => createModelEffortMemory<string>());
   const pendingPermissionRef = useRef<PendingRemotePermission | null>(null);
   const prevWorkspaceRef = useRef<string>(workspacePath);
   const prevScopeVersionRef = useRef<string>(scopeVersion);
@@ -325,7 +326,11 @@ export function useRemoteComposerPreferences(
       update((current) => {
         const selected = findRemoteModel(options, model || scope.model);
         const currentResolved = resolveRemoteChoice(current, options, scope.model);
-        const effort = supportedReasoningEffort(currentResolved.effectiveEffort, selected?.reasoningEfforts);
+        const effort = effortForModel(
+          composerKey(scopeVersion, runnerId, agent, hubSessionId ?? '', workspacePath),
+          currentResolved.selectedModel || scope.model || '', currentResolved.effectiveEffort,
+          model || scope.model || '', selected?.reasoningEfforts,
+        );
         return { model, custom: Boolean(model && !selected), ...(effort !== current.effort ? { effort } : {}) };
       });
     },

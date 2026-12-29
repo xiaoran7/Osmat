@@ -332,7 +332,13 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
       const permission = renderToStaticMarkup(createElement(ComposerPermissionButton, {
         isEn, mode: 'bypassPermissions', open: false, onClick: () => {},
       }));
-      expect(model).toContain(isEn ? 'aria-label="Select model · Thinking effort · o3 · High"' : 'aria-label="选择模型 · 思考强度 · o3 · 高"');
+      expect(model).toContain(isEn ? 'aria-label="Select model · o3"' : 'aria-label="选择模型 · o3"');
+      expect(model).toContain(isEn ? 'aria-label="Thinking effort · High"' : 'aria-label="思考强度 · 高"');
+      expect(model.match(/<button /g)).toHaveLength(2);
+      const fixed = renderToStaticMarkup(createElement(ComposerModelControl, {
+        ...props, modelLabel: 'fixed', value: '', supported: [], composerCardRef: { current: null }, children: () => null,
+      }));
+      expect(fixed.match(/<button /g)).toHaveLength(1);
       expect(permission).toContain(isEn ? 'aria-label="Permissions · Bypass"' : 'aria-label="权限 · 跳过审批"');
       expect(model + permission).not.toContain('aria-description=');
     }
@@ -556,7 +562,7 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
 
     expect(html).toContain('aria-label="选择 Agent · Codex"');
     expect(html).toContain('aria-label="选择项目目录 · demo-pc · DemoSpace"');
-    expect(html).toContain('aria-label="选择模型 · 思考强度 · 默认模型');
+    expect(html).toContain('aria-label="选择模型 · 默认模型');
     expect(html).toContain('默认模型');
     expect(html).not.toContain('is-effort');
     expect(html).toContain('权限');
@@ -604,7 +610,7 @@ describe('Osmat v2.7.1 — Remote Agent Models & Composer Parity', () => {
       }),
     );
 
-    expect(html).toContain('aria-label="选择模型 · 思考强度 · o3');
+    expect(html).toContain('aria-label="选择模型 · o3');
     expect(html).toContain('o3');
   });
 

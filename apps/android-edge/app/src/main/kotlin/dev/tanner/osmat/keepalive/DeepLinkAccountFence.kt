@@ -50,6 +50,7 @@ internal object DeepLinkAccountFence {
 
     fun resetForAccountSwitch() {
         OsmatNotificationHelper.activeSessionKey = ""
+        OsmatNotificationHelper.visibleSessionKey = null
         resetHookRef.get()?.onReset?.invoke()
     }
 

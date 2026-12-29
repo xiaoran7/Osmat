@@ -190,6 +190,141 @@ describe('useAgentHubStore stale SSE receipt cursor fencing', () => {
     streamSpy.onEvent = null;
   });
 
+  async function queueContinue() {
+    setupBrowserGlobals();
+    const provider = '01234567-1234-4321-9123-123456789abc';
+    const hub = 'queued-thread';
+    const binding = {
+      hub_session_id: hub, workspace_path: '/repo', host_generation: 'gen-1', provider_session_id: provider,
+      execution_state: 'failed', control_connected: false, current_turn_id: null,
+    };
+    const requests: { client_cmd_id: string; command: Record<string, unknown> }[] = [];
+    const commands: unknown[] = [];
+    const attachment = { media_type: 'text/plain', name: 'note.txt', encoding: 'utf8' as const, data: 'notes' };
+    vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === 'POST' && url.includes('/commands')) {
+        const body = JSON.parse(String(init.body));
+        requests.push(body);
+        return Response.json({ client_cmd_id: body.client_cmd_id, hub_session_id: hub, status: 'queued' }, { status: 202 });
+      }
+      if (url.includes('/events')) return Response.json({ cursor: 50, events: [{
+        cursor: 50, runner_id: 'pc', payload: { type: 'event', event: { kind: 'history/snapshot', binding, raw: { params: {
+          items: [{ id: 'previous', kind: 'message', role: 'user', text: 'previous task' }],
+        } } } },
+      }] });
+      if (url.includes(`/sessions/pc/${hub}`)) return Response.json({ binding, cursor: 50, commands });
+      if (url.includes('/sessions')) return Response.json({
+        cursor: 50, runners: [{ runner_id: 'pc', online: true, hello: {
+          host_generation: 'gen-1', capabilities: { connect_initial_prompt: true },
+          discovery: { candidates: [{ provider_session_id: provider, provider: 'codex', desktop_active: false,
+            execution_state: 'idle', resumable: true, workspace_path: '/repo' }] },
+        } }],
+        sessions: requests.length ? [] : [{ runner_id: 'pc', provider: 'codex', online: true, binding }],
+      });
+      return Response.json({ ok: true });
+    });
+    const mounted = reactHarness.mount(() => useAgentHubStore({
+      agentHubBaseUrl: 'https://hub.example.test', hasAgentHubAuth: true,
+      initialTarget: { runnerId: 'pc', hubSessionId: hub }, onToast: vi.fn(),
+    }));
+    await vi.waitFor(() => expect(mounted.get().activeSession?.providerSessionId).toBe(provider));
+    expect(await mounted.get().sendOptimisticPrompt('continue', { model: 'test', permissionMode: 'plan', attachments: [attachment] })).toBe(true);
+    expect(mounted.get().controlPhase).toBe('readonly');
+    const receipt = { client_cmd_id: requests[0]!.client_cmd_id, hub_session_id: hub, status: 'rejected', code: 'session_not_bound' };
+    const emit = (fields: Partial<typeof receipt> = {}) => streamSpy.onEvent?.({
+      cursor: 51, runner_id: 'pc', payload: { type: 'command_receipt', receipt: { ...receipt, ...fields } },
+    });
+    return { mounted, requests, commands, attachment, receipt, emit };
+  }
+
+  it.each(['stream', 'history'])('recovers a queued prompt once on a matching explicit rejection via %s', async source => {
+    const { mounted, requests, commands, receipt, attachment, emit } = await queueContinue();
+    if (source === 'stream') emit();
+    else {
+      commands.push({ command: requests[0], receipt });
+      await mounted.get().refreshActiveHistory(true);
+    }
+    await vi.waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[1]!.command).toMatchObject({
+      action: 'connect', mode: 'take_control',
+      initial_prompt: { text: 'continue', model: 'test', permission_mode: 'plan', attachments: [attachment] },
+    });
+    expect(requests[1]!.client_cmd_id).not.toBe(receipt.client_cmd_id);
+    emit();
+    emit({ client_cmd_id: requests[1]!.client_cmd_id });
+    await vi.waitFor(() => expect(mounted.get().activeItems.filter(item => item.optimisticStatus === 'failed')).toHaveLength(1));
+    expect(mounted.get().hasPendingOptimisticPrompt).toBe(false);
+    expect(mounted.get().controlPhase).toBe('readonly');
+    expect(requests).toHaveLength(2);
+  });
+
+  it.each(['accepted', 'indeterminate', 'failed'])('does not resubmit a queued command on %s', async status => {
+    const { requests, emit, mounted } = await queueContinue();
+    emit({ hub_session_id: 'other' });
+    emit({ client_cmd_id: 'not-this-command' });
+    emit({ status });
+    await vi.waitFor(() => expect(mounted.get().activeItems.some(item =>
+      item.optimisticStatus === (status === 'accepted' ? 'sent' : 'failed'))).toBe(true));
+    expect(requests).toHaveLength(1);
+  });
+
+  it('ignores a queued rejection from the wrong generation or after leaving the conversation', async () => {
+    const { requests, commands, receipt, emit, mounted } = await queueContinue();
+    commands.push({ command: { ...requests[0], host_generation: 'other' }, receipt });
+    await mounted.get().refreshActiveHistory(true);
+    expect(mounted.get().activeItems.some(item => item.optimisticStatus === 'sent')).toBe(true);
+    mounted.get().clearRemoteTarget();
+    emit();
+    await vi.waitFor(() => expect(mounted.get().activeSession).toBeNull());
+    expect(requests).toHaveLength(1);
+  });
+
+  it('does not restart a failed turn when its accepted HTTP receipt arrives after the quota error', async () => {
+    setupBrowserGlobals();
+    const binding = {
+      hub_session_id: 'hub-1', workspace_path: 'ws-1', host_generation: 'gen-1', provider_session_id: 'thread-1',
+      execution_state: 'idle', control_connected: true, current_turn_id: null,
+    };
+    const failure = { cursor: 51, runner_id: 'pc', payload: { type: 'event', event: {
+      kind: 'error', hub_session_id: 'hub-1', raw: { params: {
+        turnId: 'early', willRetry: false, error: { message: 'Usage limit reached' },
+      } },
+    } } };
+    let acknowledge: (() => void) | undefined;
+    vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === 'POST' && url.includes('/commands')) {
+        const body = JSON.parse(String(init.body));
+        await new Promise<void>(resolve => { acknowledge = resolve; });
+        return Response.json({ receipt: { client_cmd_id: body.client_cmd_id, status: 'accepted', result: { turn: { id: 'early' } } } });
+      }
+      if (url.includes('/events')) return Response.json({ cursor: acknowledge ? 51 : 50, events: acknowledge ? [failure] : [] });
+      if (url.includes('/sessions/pc/hub-1')) return Response.json({ binding, cursor: acknowledge ? 51 : 50, commands: [] });
+      if (url.includes('/sessions')) return Response.json({
+        cursor: 50, runners: [{ id: 'pc', online: true, host_generation: 'gen-1', workspaces: ['ws-1'] }],
+        sessions: [{ runner_id: 'pc', agent: 'codex', binding }],
+      });
+      return Response.json({ ok: true });
+    });
+    const mounted = reactHarness.mount(() => useAgentHubStore({
+      agentHubBaseUrl: 'https://hub.example.test', hasAgentHubAuth: true,
+      initialTarget: { runnerId: 'pc', hubSessionId: 'hub-1' }, onToast: vi.fn(),
+    }));
+    await vi.waitFor(() => expect(mounted.get().activeSession?.controlConnected).toBe(true));
+    const sent = mounted.get().sendOptimisticPrompt('first', { acquireControl: true });
+    await vi.waitFor(() => expect(acknowledge).toBeTypeOf('function'));
+    streamSpy.onEvent?.(failure);
+    await mounted.get().refreshActiveHistory(true);
+    await vi.waitFor(() => expect(mounted.get().activeItems.map(item => item.id)).toContain('err:early'));
+    acknowledge!();
+    expect(await sent).toBe(true);
+    await vi.waitFor(() => expect(mounted.get().hasPendingOptimisticPrompt).toBe(false));
+    expect(mounted.get().activeSession?.currentTurnId).toBeNull();
+    expect(mounted.get().activeSession?.executionState).not.toBe('running');
+    expect(mounted.get().activeItems.map(item => item.text)).toEqual(['first', 'Usage limit reached']);
+  });
+
   it('gates replayed receipt bindings and history refresh behind snapshotCursorRef while still clearing matching optimistic prompts', async () => {
     setupBrowserGlobals();
     let historyFetchCount = 0;

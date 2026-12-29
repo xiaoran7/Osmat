@@ -740,6 +740,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
         canSteer={canSteer}
         runningSend={runningSend}
         queueLength={queued.length}
+        queueItemId={bufferedPayload?.id}
         sendingQueued={queue.busy || bufferedPayload?.state === 'sending'}
         queueMutating={queue.busy}
         queuedState={bufferedPayload?.state}

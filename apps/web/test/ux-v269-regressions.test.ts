@@ -227,11 +227,12 @@ describe('Osmat v2.6.9 UX, Markdown, Thinking Merge & IME Workspace Sheet regres
     const withDraft = renderToStaticMarkup(createElement(AgentHubComposer, {
       session, isEn: false, isMobile: true, isRemoteRunning: true, canSteer: true, cmdBusy: false,
       promptDraft: '再检查一项', queuedPrompt: '下一轮', browserOnline: true, attachments: [],
+      onFlushQueuedNow: () => {}, onCancelQueued: () => {}, onEditQueued: () => {},
     }));
     expect(DEFAULT_UI_PREFS.chat.runningSend).toBe('queue');
     expect(withDraft).toContain('composer-mic');
     expect(withDraft).toContain('aria-label="加入队列"');
-    expect(withDraft).toContain('立即发送');
+    expect(withDraft).toContain('aria-label="立即引导"');
     expect(withDraft).not.toContain('remote-interrupt-btn');
     expect(withDraft).not.toContain('composer-queue-action');
     expect(active).not.toContain('ah-context-strip');
@@ -273,7 +274,7 @@ describe('Osmat v2.6.9 UX, Markdown, Thinking Merge & IME Workspace Sheet regres
     const partial = renderHistory({ activeContext: { used: 42, window: 0, source: 'usage_only' } });
     expect(partial).toContain('aria-label="上下文占用 · 42"');
     expect(partial).not.toContain('ctx-ring-fill');
-    const model = buttons.filter(button => button.includes('aria-label="选择模型 · 思考强度 · '));
+    const model = buttons.filter(button => button.includes('aria-label="选择模型 · '));
     expect(model).toHaveLength(1);
     expect(model[0]).toContain('composer-model-label');
     expect(model[0]).not.toContain('aria-description=');

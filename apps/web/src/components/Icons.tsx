@@ -1,8 +1,8 @@
 import {
   Archive, ArchiveRestore, ArrowDown, ArrowLeft, ArrowUp, Bell, Blocks, ChartNoAxesColumnIncreasing,
-  Check, ChevronDown, ChevronRight, CircleQuestionMark, Copy, Cpu, Download, Ellipsis, ExternalLink,
+  Check, ChevronDown, ChevronRight, CircleQuestionMark, Copy, CornerDownRight, Cpu, Download, Ellipsis, ExternalLink,
   Eye, EyeOff, FileText, Folder, FolderPlus, FolderX, GitBranch, Globe, HardDrive, Hash, History,
-  Image, Keyboard, Layers, LogOut, MemoryStick, Menu, MessageSquareText, Minimize2, Monitor, Moon, Music2,
+  Image, Keyboard, Layers, ListEnd, LogOut, MemoryStick, Menu, MessageSquareText, Minimize2, Monitor, Moon, Music2,
   Network, OctagonAlert, PanelLeftClose, PanelLeftOpen,
   Paperclip, PencilLine, Play, Plug, Plus, Printer, Quote, RefreshCw, Search, Send, SendHorizontal,
   ShieldCheck, ShoppingCart, Slash, SlidersHorizontal, Smartphone, Sparkles, Square,
@@ -70,6 +70,8 @@ export const IconPlugins = icon(Blocks);
 export const IconPlus = icon(Plus);
 export const IconPrinter = icon(Printer);
 export const IconQuote = icon(Quote);
+export const IconQueue = icon(ListEnd);
+export const IconSteer = icon(CornerDownRight);
 export const IconRefresh = icon(RefreshCw);
 export const IconRestore = icon(ArchiveRestore);
 export const IconSearch = icon(Search);

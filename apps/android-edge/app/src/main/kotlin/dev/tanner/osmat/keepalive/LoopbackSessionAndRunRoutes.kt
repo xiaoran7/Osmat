@@ -154,7 +154,7 @@ internal class LoopbackSessionAndRunRoutes(
             }
 
             path.startsWith("/v1/sessions/") -> {
-                return handleSessionSubRoute(method, path, parseBody, respond)
+                return handleSessionSubRoute(req, path, parseBody, respond)
             }
 
             method == "POST" && path == "/v1/runs/stream" -> {
@@ -240,11 +240,12 @@ internal class LoopbackSessionAndRunRoutes(
     }
 
     private fun handleSessionSubRoute(
-        method: String,
+        req: LoopbackHttpCodec.ParsedHttpRequest,
         path: String,
         parseBody: () -> JsonObject?,
         respond: (Int, String) -> Unit,
     ): Boolean {
+        val method = req.method
         val rest = path.removePrefix("/v1/sessions/")
         val slashIdx = rest.indexOf('/')
         if (slashIdx < 0) {
@@ -284,7 +285,10 @@ internal class LoopbackSessionAndRunRoutes(
                         return true
                     }
                     if (updated == null) respond(404, """{"ok":false,"error":"session_not_found"}""")
-                    else respond(200, buildJsonObject { put("ok", true); put("session", updated.toJson(activeAccount = activeAccountScope())) }.toString())
+                    else respond(200, buildJsonObject {
+                        put("ok", true)
+                        put("session", updated.toJson(includeEntries = req.query["summary"] != "1", activeAccount = activeAccountScope()))
+                    }.toString())
                     return true
                 }
                 "DELETE" -> {

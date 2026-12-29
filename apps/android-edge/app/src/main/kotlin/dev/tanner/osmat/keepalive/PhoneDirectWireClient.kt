@@ -16,6 +16,9 @@ import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 
+private val exhaustedQuota = Regex(
+    """\b(?:usage[_ -]?limit[_ -]?(?:reached|exceeded)|insufficient_quota|quota_exceeded|quota_exhausted|billing_hard_limit_reached)\b|(?:hit|reached|exceeded) (?:your |the )?(?:current )?(?:usage limit|quota)\b|额度(?:已)?(?:用尽|耗尽|不足)""", RegexOption.IGNORE_CASE)
+
 /**
  * Native background HTTP/SSE multi-protocol wire client talking directly to Magpie / OpenAI /
  * Anthropic / Native Gemini v1beta endpoints (`/v1/messages`, `/v1/responses`,
@@ -272,9 +275,8 @@ open class PhoneDirectWireClient(
                     val retryAfterHeader = conn.getHeaderField("Retry-After")
                     closeConn()
                     if (isAttemptCancelled()) return cancelledOutcome(request.protocol)
-                    if (code in PhoneWireGeminiAndPayloads.RETRYABLE_STATUS_CODES &&
-                        attempt < PhoneWireGeminiAndPayloads.MAX_RETRIES &&
-                        !firstDeltaEmitted
+                    if (code in PhoneWireGeminiAndPayloads.RETRYABLE_STATUS_CODES && !exhaustedQuota.containsMatchIn(errBody) &&
+                        attempt < PhoneWireGeminiAndPayloads.MAX_RETRIES && !firstDeltaEmitted
                     ) {
                         val delayMs = PhoneWireGeminiAndPayloads.parseRetryAfterMs(
                             headerVal = retryAfterHeader,

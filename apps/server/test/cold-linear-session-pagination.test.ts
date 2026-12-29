@@ -177,10 +177,73 @@ describe('cold linear SQLite session pagination & v12 -> v13 migration', () => {
     expect(olderPage?.session.entries).toHaveLength(100);
     expect(olderPage?.session.entries[0]?.id).toBe('e-100');
     expect(olderPage?.session.entries[99]?.id).toBe('e-199');
+    const choice = store.updateSession('s_big', { modelId: 'adjustable', effort: 'high' }, { summary: true });
+    expect(choice).toMatchObject({ entryCount: 300, entries: [], effort: 'high', modelId: 'adjustable' });
+    await store.flush();
     expect(getHotSessionIds(store)).toEqual([]);
+    store.close();
+    const reopened = new ProductStore({ dataDir });
+    cleanups.push(async () => { reopened.close(); });
+    const restored = reopened.getSessionPage('s_big', { activeBranchOnly: true, tail: true, limit: 1 });
+    expect(restored?.session).toMatchObject({ modelId: 'adjustable', effort: 'high', entries: [{ id: 'e-299' }] });
+    expect(getHotSessionIds(reopened)).toEqual([]);
   });
 
-  it('safely falls back to buildSessionPageFromFull for branched, all-user flat, non-tail leaf, root leaf, and malformed JSON', async () => {
+  it('opens a pre-index v13 database and cold-pages the existing fork without rewriting it', async () => {
+    const sqlite = tryLoadNodeSqlite();
+    if (!sqlite) return;
+    const dataDir = await makeTempDir('osmat-v13-branch-index-');
+    const seed = new ProductStore({ dataDir });
+    try {
+      const entries = [...makeLinearEntries(4), mkEntry('alt', 'e-2', 'assistant', 'alternative')];
+      seed.createSession({ sessionId: 'fork', title: 'Fork', entries, activeLeafId: 'alt' });
+      await seed.flush();
+    } finally {
+      seed.close();
+    }
+    const database = new sqlite.DatabaseSync(join(dataDir, 'osmat-product.db'));
+    try {
+      expect(database.prepare('PRAGMA user_version').get()?.user_version).toBe(13);
+      database.exec('DROP INDEX idx_entries_branch_nodes');
+    } finally {
+      database.close();
+    }
+
+    const store = new ProductStore({ dataDir });
+    cleanups.push(async () => { store.close(); });
+    const page = store.getSessionPage('fork', { activeBranchOnly: true, tail: true, limit: 2 });
+    expect(page?.session.entries.map(entry => entry.id)).toEqual(['e-2', 'alt']);
+    expect(page?.siblingBranches?.alt?.total).toBe(2);
+    expect(getHotSessionIds(store)).toEqual([]);
+    expect(store.getSession('fork')?.entries.map(entry => entry.id)).toEqual(['e-0', 'e-1', 'e-2', 'e-3', 'alt']);
+  });
+
+  it('pages a non-contiguous fork with off-page todos without caching other branches', async () => {
+    if (!tryLoadNodeSqlite()) return;
+    const dataDir = await makeTempDir('osmat-branch-pages-');
+    const store = new ProductStore({ dataDir });
+    cleanups.push(async () => { store.close(); });
+    const entries = makeLinearEntries(650, true);
+    entries.push(mkEntry('alt', 'e-500', 'assistant', 'new answer'));
+    entries.push(mkEntry('other', 'e-649', 'tool_result', '{"todos":[]}', { toolName: 'todo_write' }));
+    for (const sessionId of ['old', 'new']) {
+      store.createSession({ sessionId, title: sessionId, entries, activeLeafId: sessionId === 'old' ? 'other' : 'alt' });
+    }
+    await store.flush();
+    for (const sessionId of ['old', 'new']) {
+      const full = store.getSession(sessionId)!;
+      clearHotCache(store);
+      for (const options of [{ tail: true }, { tail: true, offset: 100 }, { offset: 480 }, { offset: 800 }]) {
+        const opts = { ...options, limit: 100, activeBranchOnly: true };
+        const page = store.getSessionPage(sessionId, opts);
+        expect(page).toEqual(buildSessionPageFromFull(full, opts));
+        expect(getHotSessionIds(store)).toEqual([]);
+        if (sessionId === 'new') expect(page?.session.todos[0]?.title).toBe('Linear task');
+      }
+    }
+  });
+
+  it('keeps forks, root siblings and non-tail pages cold, falling back only on malformed data', async () => {
     if (!tryLoadNodeSqlite()) return;
     const sqliteMod = tryLoadNodeSqlite()!;
     const dataDir = await makeTempDir('osmat-cold-fallback-');
@@ -241,8 +304,7 @@ describe('cold linear SQLite session pagination & v12 -> v13 migration', () => {
     for (const sessionId of ['s_branched', 's_all_user', 's_non_tail', 's_root_null', 's_malformed']) {
       clearHotCache(store);
       const page = store.getSessionPage(sessionId, { activeBranchOnly: true, tail: true, limit: 10 });
-      // Fallback must load into hotSessions and match buildSessionPageFromFull exactly
-      expect(getHotSessionIds(store)).toContain(sessionId);
+      expect(getHotSessionIds(store)).toEqual(sessionId === 's_malformed' ? [sessionId] : []);
       const full = store.getSession(sessionId)!;
       expect(page).toEqual(buildSessionPageFromFull(full, { activeBranchOnly: true, tail: true, limit: 10 }));
     }
@@ -283,7 +345,7 @@ describe('cold linear SQLite session pagination & v12 -> v13 migration', () => {
     clearHotCache(store);
     const branchedPage = store.getSessionPage('s_life', { activeBranchOnly: true, tail: true, limit: 10 });
     expect(branchedPage?.siblingBranches?.a2?.total).toBe(2);
-    expect(getHotSessionIds(store)).toContain('s_life');
+    expect(getHotSessionIds(store)).toEqual([]);
 
     // Truncate before a2 -> back to strictly linear [u1, a1]
     store.truncateSessionEntries('s_life', { beforeEntryId: 'a2' });

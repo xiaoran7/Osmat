@@ -564,16 +564,15 @@ export async function createProductSession(opts?: {
 export async function updateProductSession(
   sessionId: string,
   patch: LocalSessionPatch,
+  options?: { summary?: boolean },
 ): Promise<PersistentChatSession | null> {
   const canPersist = captureApiScopeCheck();
   const mode = getActiveConnectionInfo().mode;
-  if (mode === 'server-hub') {
-    const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), jsonPost('PATCH', patch));
-    return res.ok && res.data?.session ? (res.data.session as PersistentChatSession) : null;
-  }
-  if (mode === 'android-standalone') {
-    const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}`), jsonPost('PATCH', patch));
+  if (mode === 'server-hub' || mode === 'android-standalone') {
+    const query = options?.summary && patch.activeLeafId === undefined ? '?summary=1' : '';
+    const res = await fetchJson(resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}${query}`), jsonPost('PATCH', patch));
     if (!res.ok || !res.data?.session || !canPersist()) return null;
+    if (mode === 'server-hub') return res.data.session as PersistentChatSession;
     const { activeLeafId, ...overlayPatch } = patch;
     const overlay = Object.keys(overlayPatch).length > 0 ? patchAndroidSessionOverlay(sessionId, overlayPatch)
       : readLocalJson<Record<string, AndroidSessionOverlay>>(LS_PRODUCT_KEYS.androidOverlay, {});
