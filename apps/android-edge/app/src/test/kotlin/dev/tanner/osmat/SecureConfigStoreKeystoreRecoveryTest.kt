@@ -250,7 +250,11 @@ class SecureConfigStoreKeystoreRecoveryTest {
                 freshKey
             },
             reader = { map[it] },
-            writer = { k, v -> if (v == null) map.remove(k) else map[k] = v },
+            batchWriter = { entries ->
+                for ((k, v) in entries) {
+                    if (v == null) map.remove(k) else map[k] = v
+                }
+            },
             clearStore = { map.clear() },
             encrypt = { k, plain, key ->
                 if (attempts.incrementAndGet() == 1) {
@@ -275,7 +279,7 @@ class SecureConfigStoreKeystoreRecoveryTest {
             keyProvider = { throw KeyPermanentlyInvalidatedException() },
             keyResetter = { throw ProviderException("hardware keystore unavailable") },
             reader = { null },
-            writer = { _, _ -> },
+            batchWriter = { _ -> },
             clearStore = { cleared.incrementAndGet() },
             encrypt = { _, _, _ ->
                 failedRegenAttempts.incrementAndGet()
@@ -302,7 +306,7 @@ class SecureConfigStoreKeystoreRecoveryTest {
                 freshKey
             },
             reader = { null },
-            writer = { _, _ -> },
+            batchWriter = { _ -> },
             clearStore = {},
             encrypt = { _, _, _ ->
                 retryAttempts.incrementAndGet()
@@ -647,6 +651,82 @@ class SecureConfigStoreKeystoreRecoveryTest {
             assertFalse("Stale undecryptable primary entry must be cleared on reset", backingMap.containsKey("gateway_api_base_url"))
             assertNotNull("Local session files in storageDir must remain intact", store.getSession("sess-magpie-keep"))
             assertEquals(2, store.getSession("sess-magpie-keep")?.messages?.size)
+        } finally {
+            storageDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun batchSave_recoversOnceFromMidBatchPermanentKeyInvalidationAndReadsLegacyV1Envelopes() {
+        val initialKey = SecureConfigStore.generateJvmTestKey()
+        val freshKey = SecureConfigStore.generateJvmTestKey()
+        val backingMap = LinkedHashMap<String, String>()
+        val storageDir = Files.createTempDirectory("osmat-batch-recovery").toFile()
+        try {
+            // Seed raw v1: envelopes with the existing OSMAT_PACKAGE:key AAD contract.
+            backingMap["agenthub_base_url"] = SecureConfigStore.encryptValue(
+                "https://hub-old.example.com", initialKey, aad = "${SecureConfigStore.OSMAT_PACKAGE}:agenthub_base_url",
+            )
+            backingMap["agenthub_token"] = SecureConfigStore.encryptValue(
+                "tok-legacy-v1", initialKey, aad = "${SecureConfigStore.OSMAT_PACKAGE}:agenthub_token",
+            )
+
+            var failOnSecondEncrypt = false
+            val encryptCalls = AtomicInteger(0)
+            val resetCount = AtomicInteger(0)
+            val batchWrites = AtomicInteger(0)
+            var activeKey: SecretKey = initialKey
+            val store = SecureConfigStore(
+                keyProvider = {
+                    if (failOnSecondEncrypt && encryptCalls.incrementAndGet() == 2) {
+                        throw KeyPermanentlyInvalidatedException()
+                    }
+                    activeKey
+                },
+                keyResetter = {
+                    resetCount.incrementAndGet()
+                    failOnSecondEncrypt = false
+                    activeKey = freshKey
+                    freshKey
+                },
+                backingMap = backingMap,
+                storageDir = storageDir,
+                batchWriter = { entries ->
+                    batchWrites.incrementAndGet()
+                    for ((k, v) in entries) {
+                        if (v == null) backingMap.remove(k) else backingMap[k] = v
+                    }
+                },
+            )
+
+            // Backward-compatible read of existing v1: envelopes warms cache.
+            val legacy = store.getAgentHubConfig()
+            assertEquals("https://hub-old.example.com", legacy.baseUrl)
+            assertEquals("tok-legacy-v1", legacy.token)
+
+            // Permanent key invalidation mid-batch recovers once and commits all staged entries atomically.
+            failOnSecondEncrypt = true
+            val saved = store.saveAgentHubConfig(
+                baseUrl = "https://hub-new.example.com",
+                token = "tok-after-batch-recovery",
+                cfClientId = "cf-id-new",
+                cfClientSecret = "cf-sec-new",
+            )
+            assertEquals(1, resetCount.get())
+            assertEquals("Recovered batch must flush in a single batchWriter call", 1, batchWrites.get())
+            assertEquals("https://hub-new.example.com", saved.baseUrl)
+            assertEquals("tok-after-batch-recovery", saved.token)
+            assertEquals("cf-id-new", saved.cfClientId)
+            assertEquals("cf-sec-new", saved.cfClientSecret)
+            assertTrue(backingMap["agenthub_base_url"]!!.startsWith("v1:"))
+            assertEquals(
+                "tok-after-batch-recovery",
+                SecureConfigStore.decryptValue(
+                    backingMap["agenthub_token"]!!,
+                    freshKey,
+                    aad = "${SecureConfigStore.OSMAT_PACKAGE}:agenthub_token",
+                ),
+            )
         } finally {
             storageDir.deleteRecursively()
         }
