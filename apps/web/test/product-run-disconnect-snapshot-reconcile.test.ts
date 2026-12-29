@@ -196,6 +196,15 @@ afterEach(() => {
 });
 
 describe('inspectCanonicalSnapshotCompletion pure structural helper', () => {
+  it('does not settle a disconnected turn using the next user’s reply', () => {
+    const sent = makeEntry({ id: 'sent', kind: 'user', parentId: null, content: 'first' });
+    const next = makeEntry({ id: 'next', kind: 'user', parentId: sent.id, content: 'second' });
+    const answer = makeEntry({ id: 'answer', kind: 'assistant', parentId: next.id, content: 'second reply' });
+    const canonical = makeSession([sent, next, answer], answer.id);
+    expect(inspectCanonicalSnapshotCompletion({ canonical, adoptedUserEntryId: sent.id }).status).toBe('none');
+    expect(inspectCanonicalSnapshotCompletion({ canonical, adoptedUserEntryId: next.id }).status).toBe('completed');
+  });
+
   it('returns completed for a new non-error assistant entry on the active branch', () => {
     const u1 = makeEntry({ id: 'u1', kind: 'user', parentId: null, content: 'turn 1' });
     const a1 = makeEntry({ id: 'a1', kind: 'assistant', parentId: 'u1', content: 'reply 1' });

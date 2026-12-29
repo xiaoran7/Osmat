@@ -97,10 +97,14 @@ export function inspectCanonicalSnapshotCompletion(
 
   const startIdx = resolveTailStartIndex(activeBranch, params);
   if (startIdx < 0 || startIdx >= activeBranch.length) return { status: 'none' };
+  const tail = activeBranch.slice(startIdx);
+  if ((params.adoptedUserEntryId || params.userEntry) && tail.some(entry => entry.kind === 'user')) {
+    return { status: 'none' };
+  }
 
   const newEntries = params.preRunEntryIds
-    ? activeBranch.slice(startIdx).filter((e) => !params.preRunEntryIds!.has(e.id))
-    : activeBranch.slice(startIdx);
+    ? tail.filter((entry) => !params.preRunEntryIds!.has(entry.id))
+    : tail;
   const lastNew = newEntries.at(-1);
   if (!lastNew || lastNew.kind !== 'assistant') return { status: 'none' };
   if (lastNew.isError) return { status: 'error', assistantEntry: lastNew };
