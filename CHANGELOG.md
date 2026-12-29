@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- Android 保存凭据时，`SharedPreferences` 可能在落盘失败前就更新内存。同步提交返回 `false` 后，仅将本批涉及的键恢复为原密文或移除新键；恢复写入也未确认时明确报错，不宣称已恢复磁盘。
 - 修复 Android 端 `SecureConfigStore` 多键凭据保存非原子写入隐患：在 `AndroidMasterKeySupport.SecretStorage` 引入内存暂存与 `commitBatch` 批量提交（先在内存中完成全部非空值加密并支持既有永久失效单次恢复，再经单次同步 `SharedPreferences.Editor.commit()` 落盘，`commit()` 返回 `false` 时抛 `IOException` 且不污染内存缓存），并将 `saveAgentHubConfig`、`saveMagpiePluginConfig`、`saveGatewayConfig` 及旧默认项清理接入同一批次，避免中途 Keystore 报错或进程中断导致旧凭据被误清或端点与密钥失配。
 - Responses 流按消息合并增量、输出项和终态正文，避免首段内容遮掉正式答案；仅收到文本增量就断开的连接不再视为正常完成。
 - 会话首屏合并同一次选择的并发请求，Hub 默认只读当前分支最近 100 条，提示词预览按需编译。切换分支后另取新叶，旧响应不能覆盖新分支。远端等待工作站连接回执，打开正在预加载的会话时可先读已返回的分页。

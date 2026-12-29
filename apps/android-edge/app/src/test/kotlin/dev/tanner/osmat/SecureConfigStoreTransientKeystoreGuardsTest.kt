@@ -477,6 +477,8 @@ class SecureConfigStoreTransientKeystoreGuardsTest {
         try {
             // 1. Direct SharedPreferences batch helper: commit() == false throws IOException and never calls apply().
             val editorCalls = ArrayList<String>()
+            val visible = mutableMapOf("k2" to "previous", "untouched" to "kept")
+            val pending = mutableMapOf<String, String?>()
             lateinit var editorProxy: SharedPreferences.Editor
             editorProxy = Proxy.newProxyInstance(
                 SharedPreferences.Editor::class.java.classLoader,
@@ -485,15 +487,22 @@ class SecureConfigStoreTransientKeystoreGuardsTest {
                 when (method.name) {
                     "putString" -> {
                         editorCalls.add("put:${args[0]}")
+                        pending[args[0] as String] = args[1] as String
                         editorProxy
                     }
                     "remove" -> {
                         editorCalls.add("remove:${args[0]}")
+                        pending[args[0] as String] = null
                         editorProxy
                     }
                     "commit" -> {
+                        for ((keyName, value) in pending) {
+                            if (value == null) visible.remove(keyName) else visible[keyName] = value
+                        }
+                        pending.clear()
+                        val success = "commit" in editorCalls
                         editorCalls.add("commit")
-                        false
+                        success
                     }
                     "apply" -> throw AssertionError("Must use synchronous commit(), not async apply()")
                     else -> editorProxy
@@ -502,8 +511,12 @@ class SecureConfigStoreTransientKeystoreGuardsTest {
             val prefsProxy = Proxy.newProxyInstance(
                 SharedPreferences::class.java.classLoader,
                 arrayOf(SharedPreferences::class.java),
-            ) { _, method, _ ->
-                if (method.name == "edit") editorProxy else null
+            ) { _, method, args ->
+                when (method.name) {
+                    "edit" -> editorProxy
+                    "getString" -> visible[args[0] as String]
+                    else -> null
+                }
             } as SharedPreferences
 
             try {
@@ -514,7 +527,8 @@ class SecureConfigStoreTransientKeystoreGuardsTest {
                 fail("Expected IOException when SharedPreferences.Editor.commit() returns false")
             } catch (_: IOException) {
             }
-            assertEquals(listOf("put:k1", "remove:k2", "commit"), editorCalls)
+            assertEquals(mapOf("k2" to "previous", "untouched" to "kept"), visible)
+            assertEquals(listOf("put:k1", "remove:k2", "commit", "remove:k1", "put:k2", "commit"), editorCalls)
 
             // 2. SecureConfigStore leaves backingMap and in-memory cache unchanged when batchWriter throws IOException.
             var failCommit = false
