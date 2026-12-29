@@ -625,8 +625,7 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
     Boolean(effectiveRunId) &&
     /\/v1\/runs\/stream(?:\?.*)?$/.test(params.streamUrl);
   if (!canResume) {
-    if (streamErr) throw streamErr;
-    return;
+    throw streamErr ?? new Error('SSE stream ended before completion');
   }
   const eventsUrl = params.streamUrl.replace(
     /\/v1\/runs\/stream(?:\?.*)?$/,

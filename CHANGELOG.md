@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 Web 端 SSE 断连对账与早期干净 EOF 处理：`streamProductRun` 在未收到 `run_done`/`run_error` 且无恢复游标（如 `run_start` 前干净 EOF 且缺少 `x-osmat-run-id`）时显式抛出未完成流错误而非静默返回；`reconcileDetachedRunDisconnect` 在 `/v1/runs/active` 返回空列表时先拉取规范会话快照并经 `productRunSnapshotCompletion.ts` 按会话树结构（`preRunEntryIds`、`userEntry`、`adoptedUserEntryId`、`activeLeafId`）判定活跃分支是否已持久化新回复，确认非错误完成时按 `completed` 结算、跳过误报错误提示并自动继续后续排队消息，同时在 `sendPrompt` 与 `reattachActiveSessionRun` 中复用已拉取快照避免重复请求，若快照包含 `isError: true` 回复、无新回复或拉取失败则继续按错误结算并暂停队列。
 - Responses 流按消息合并增量、输出项和终态正文，避免首段内容遮掉正式答案；仅收到文本增量就断开的连接不再视为正常完成。
 - 会话首屏合并同一次选择的并发请求，Hub 默认只读当前分支最近 100 条，提示词预览按需编译。切换分支后另取新叶，旧响应不能覆盖新分支。远端等待工作站连接回执，打开正在预加载的会话时可先读已返回的分页。
 - 移动端全局搜索按最近活动列出本机、已绑定及可打开的发现会话，滚动续显并标注来源。搜索已同步正文时分片执行，切词可取消。本机与远端未读蓝点按连接和账号保存在本设备；同条数的新回答可重新提示，远端仅显示旧缓存时不清除未读。

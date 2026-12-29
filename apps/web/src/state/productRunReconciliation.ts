@@ -120,15 +120,16 @@ export async function settlePostRunSession(params: {
   setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
   refreshAgentHub: (force?: boolean) => Promise<void>;
   refreshBootstrap: () => Promise<unknown>;
+  prefetchedCanonical?: PersistentChatSession | null;
 }): Promise<void> {
   const {
     connectionMode, sessionId, myEpoch, runEpochRef, deletedSessionIdsRef,
     liveEntries, accTodos, autoTitle, mutatedStateTools, sawRunError,
     userEntry, adoptedUserEntryId, preRunEntryIds, runAgentId,
-    setSessions, refreshAgentHub, refreshBootstrap,
+    setSessions, refreshAgentHub, refreshBootstrap, prefetchedCanonical,
   } = params;
   if (connectionMode === 'server-hub') {
-    const canonical = await fetchProductSession(sessionId);
+    const canonical = prefetchedCanonical ?? await fetchProductSession(sessionId);
     if (myEpoch === runEpochRef.current) {
       if (!deletedSessionIdsRef.current.has(sessionId) && canonical) {
         const nextSess = reconcileServerHubPostRunSession({
@@ -142,8 +143,8 @@ export async function settlePostRunSession(params: {
       if (mutatedStateTools) void refreshBootstrap();
     }
   } else if (connectionMode === 'android-standalone') {
-    persistLocalSessionTurn(sessionId, [...liveEntries], accTodos, autoTitle);
-    const canonical = await fetchProductSession(sessionId);
+    if (!prefetchedCanonical) persistLocalSessionTurn(sessionId, [...liveEntries], accTodos, autoTitle);
+    const canonical = prefetchedCanonical ?? await fetchProductSession(sessionId);
     if (myEpoch === runEpochRef.current) {
       if (!deletedSessionIdsRef.current.has(sessionId) && canonical && canonical.entries.length > 0) {
         syncAndroidSessionOverlay(canonical);
