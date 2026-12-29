@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- Hub 打开旧版 v13 数据库时会补建分支分页索引，避免升级后第一次读取已有分支报 `no such index`。不改库版本，不重写会话。
 - Android 保存凭据时，`SharedPreferences` 可能在落盘失败前就更新内存。同步提交返回 `false` 后，仅将本批涉及的键恢复为原密文或移除新键；恢复写入也未确认时明确报错，不宣称已恢复磁盘。
 - 修复 Android 端 `SecureConfigStore` 多键凭据保存非原子写入隐患：在 `AndroidMasterKeySupport.SecretStorage` 引入内存暂存与 `commitBatch` 批量提交（先在内存中完成全部非空值加密并支持既有永久失效单次恢复，再经单次同步 `SharedPreferences.Editor.commit()` 落盘，`commit()` 返回 `false` 时抛 `IOException` 且不污染内存缓存），并将 `saveAgentHubConfig`、`saveMagpiePluginConfig`、`saveGatewayConfig` 及旧默认项清理接入同一批次，避免中途 Keystore 报错或进程中断导致旧凭据被误清或端点与密钥失配。
 - 侧聊和子代理右栏用返回或 Escape 关闭后，键盘焦点回到入口；已选中其他控件时不抢焦点。工作站先排队、稍后通过事件流或历史明确拒收的消息，也能按原命令恢复一次，无需手动重开会话。
