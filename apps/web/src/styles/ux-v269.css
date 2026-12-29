@@ -129,30 +129,10 @@
   .remote-main > header .mobile-menu-btn,
   .remote-main > header .expand-btn,
   .remote-main > header .mp-header-icon-btn {
-    width: 34px;
-    height: 34px;
-    min-width: 34px;
-    min-height: 34px;
-  }
-  .header-glass-group {
-    height: 34px;
-    min-height: 34px;
-    padding: 3px;
-  }
-  .header-glass-group .remote-icon-btn {
-    width: 28px;
-    height: 28px;
-    min-width: 28px;
-    min-height: 28px;
-  }
-}
-
-@media (max-width: 440px) {
-  .remote-main-header-actions .remote-icon-btn {
-    width: 28px;
-    height: 28px;
-    min-width: 28px;
-    min-height: 28px;
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
   }
 }
 
@@ -522,15 +502,27 @@
 /* 6. Symmetrical Archive & Batch Controls (AgentHub + Local Sidebar) */
 .ah-sb-archive-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; }
 .ah-sb-archive-tabs {
-  display: inline-flex; align-items: center; gap: 2px; height: 32px; padding: 2px; border-radius: 10px;
+  position: relative; isolation: isolate; --tab-count: 2;
+  display: inline-flex; align-items: center; height: 34px; padding: 2px; border-radius: 10px;
   background: var(--well-bg); border: 1px solid var(--remote-line); min-width: 0; box-sizing: border-box; flex: 1 1 auto;
 }
+.ah-sb-archive-tabs:has(> :nth-child(3)) { --tab-count: 3; }
+.ah-sb-archive-tabs::before {
+  content: ""; position: absolute; inset: 2px auto 2px 2px; width: calc((100% - 4px) / var(--tab-count));
+  z-index: -1; border-radius: 7px; background: var(--remote-surface); box-shadow: 0 1px 3px rgb(0 0 0 / 9%);
+}
+.ah-sb-archive-tabs:has(> :nth-child(2).active)::before { transform: translateX(100%); }
+.ah-sb-archive-tabs:has(> :nth-child(3).active)::before { transform: translateX(200%); }
+@media (prefers-reduced-motion: no-preference) {
+  .ah-sb-archive-tabs::before { transition: transform .23s cubic-bezier(.2,.8,.2,1), width .18s; }
+  .ah-sb-archive-tab { transition: color .18s; }
+}
 .ah-sb-archive-tab {
-  flex: 1 1 auto; display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 26px; padding: 0 4px;
+  flex: 1 1 0; min-width: 0; display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 28px; padding: 0 2px;
   border: 0; border-radius: 7px; background: transparent; color: var(--remote-secondary); font-size: 11.5px; font-weight: 500;
   cursor: pointer; white-space: nowrap;
 }
-.ah-sb-archive-tab.active { background: var(--remote-surface); color: var(--remote-ink); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06); }
+.ah-sb-archive-tab.active { color: var(--remote-ink); font-weight: 600; }
 .ah-sb-batch-toggle {
   display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 32px; padding: 0 10px; border-radius: 10px;
   border: 1px solid var(--remote-line); background: var(--remote-surface); color: var(--remote-secondary);

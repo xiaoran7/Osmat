@@ -537,15 +537,15 @@ describe('SidebarAgentHubPanel search clear, roving tablist, and loading status'
     return { store, agentHub, setSessionFilter, setSessionSearchQuery };
   }
 
-  it('returns focus to the search input when .remote-search-clear is clicked', () => {
+  it('returns focus to the shared search trigger when .remote-search-clear is clicked', () => {
     const doc = installFakeDocument();
-    const searchNode = new FakeNode('input');
+    const searchNode = new FakeNode('button');
     doc.body.append(searchNode);
     const { store, agentHub, setSessionSearchQuery } = makePanelStores({ searchQuery: 'deploy' });
     const h = createHarness('en');
 
     const tree = renderWithHarness(h, () => SidebarAgentHubPanel({ store, agentHub }));
-    const searchInputEl = findElement(tree, (el) => el.type === 'input' && el.props.type === 'search');
+    const searchInputEl = findElement(tree, (el) => el.type === 'button' && el.props.className === 'ah-sb-open-search');
     const clearBtnEl = findElement(tree, (el) => el.props.className === 'remote-search-clear');
     expect(searchInputEl).not.toBeNull();
     expect(clearBtnEl).not.toBeNull();

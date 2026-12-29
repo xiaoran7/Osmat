@@ -406,12 +406,13 @@ describe('Subagent session tree nesting & swarm navigation', () => {
     expect(html).toContain('has-selected-child');
     expect(html).toContain('ah-tree-sublist');
     expect(html).toContain('2 子代理 · 1 运行中');
-    expect(html).not.toContain('turn-progress-indicator');
+    expect(html.split('ah-tree-sublist')[0]).not.toContain('turn-progress-indicator');
+    expect(html.match(/turn-progress-indicator/g)).toHaveLength(1);
     expect(html).toContain('Check SQLite WAL');
     expect(html.match(/aria-current="page"/g)).toHaveLength(1);
   });
 
-  it('keeps parent navigation visible with the sibling list collapsed on mobile', () => {
+  it('enriches child titles without duplicating sidebar navigation in the timeline', () => {
     const parentCand: RemoteDiscoveryCandidate = {
       providerSessionId: 'antigravity_parent-m',
       workspacePath: 'ws-repo-0123456789abcdef',
@@ -442,7 +443,6 @@ describe('Subagent session tree nesting & swarm navigation', () => {
 
     const html = renderToStaticMarkup(
       createElement(AgentHubSwarmPanel, {
-        runners: [runner],
         sessions: [workerSession],
         selectRemoteSession: () => {},
         resumeCandidate: async () => undefined,
@@ -453,11 +453,10 @@ describe('Subagent session tree nesting & swarm navigation', () => {
       }),
     );
 
-    expect(html).toContain('返回主会话');
-    expect(html).toContain('Mobile Swarm Root');
-    expect(html).toContain('aria-expanded="false"');
-    expect(html).toContain('1/2 运行中');
-    expect(html).not.toContain('ah-swarm-body');
+    expect(html).toBe('');
+    const [child] = enrichSessionsWithRunners([{ ...workerSession, title: '', hasExplicitTitle: false }], [runner]);
+    expect(child?.title).toBe('Worker Alpha');
+    expect(child?.parentProviderSessionId).toBe(family!.parentProviderSessionId);
   });
 
   it('parses wire DiscoverySubagent fields, propagates status diffs, and preserves subagents on merge', () => {

@@ -540,8 +540,13 @@ pub fn collect_claude_sessions_for_remote() -> Result<Vec<ClaudeRemoteSessionEnt
                             last_activity_at_ms = sub.last_activity_at_ms;
                         }
                     }
+                    let session_id = if subagents.is_empty() {
+                        entry.session_id
+                    } else {
+                        claude_subagent_owner(&path, &entry.session_id).to_owned()
+                    };
                     entries.push(ClaudeRemoteSessionEntry {
-                        session_id: entry.session_id,
+                        session_id,
                         cwd: entry.cwd,
                         title: entry.title.or(entry.prompt_title),
                         last_activity_at_ms,
@@ -599,6 +604,13 @@ pub fn find_claude_session_model(session_id: &str) -> Option<String> {
         0,
     )?;
     find_claude_session_model_in_file(&path)
+}
+
+pub(crate) fn claude_subagent_owner<'a>(path: &'a Path, metadata_id: &'a str) -> &'a str {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|id| uuid::Uuid::try_parse(id).is_ok())
+        .unwrap_or(metadata_id)
 }
 
 pub(crate) fn find_claude_session_model_in_file(path: &Path) -> Option<String> {

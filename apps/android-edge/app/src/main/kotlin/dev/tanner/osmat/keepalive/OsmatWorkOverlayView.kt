@@ -72,8 +72,8 @@ internal class OsmatWorkOverlayView(
     private var collapseProgress = 1f
     private var motion: ValueAnimator? = null
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
-    private val handleWidth get() = dp(32)
-    private val handleHeight get() = dp(60)
+    private val handleWidth get() = dp(28)
+    private val handleHeight get() = dp(48)
     private lateinit var controls: WorkOverlayControls
     val content = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
@@ -132,8 +132,8 @@ internal class OsmatWorkOverlayView(
                 window.bounds.bottom - bars.bottom,
             )
         }
-        val width = WorkOverlayControls.fitDimension(dp(312), safeBounds.width() - dp(32))
-        val height = WorkOverlayControls.fitDimension(dp(468), safeBounds.height() - dp(32))
+        val width = WorkOverlayControls.fitDimension(dp(340), safeBounds.width() - dp(32))
+        val height = WorkOverlayControls.fitDimension(dp(532), safeBounds.height() - dp(32))
         val x = if (panel.isEmpty) safeBounds.centerX() - width / 2 else panel.left
         handleTop = safeBounds.top + ((safeBounds.height() - handleHeight).coerceAtLeast(0) * heightFraction).roundToInt()
         val y = if (dock != Dock.NONE || panel.isEmpty) handleTop + handleHeight / 2 - height / 2 else panel.top

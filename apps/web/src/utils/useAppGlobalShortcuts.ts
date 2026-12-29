@@ -84,9 +84,8 @@ export function useAppGlobalShortcuts({
       } else if (action === 'toggle-shortcuts-modal') {
         setShortcutsModalOpen((prev) => !prev);
       } else if (action === 'focus-sidebar-search') {
-        if (isMobile) s.setDrawerOpen(true);
-        else if (s.sidebarCollapsed) s.toggleSidebarCollapsed();
-        window.requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.ah-sb-search-box input')?.focus());
+        if (isMobile) s.setDrawerOpen(false);
+        s.setCommandPaletteOpen(true);
       } else if (action === 'open-dovet') {
         switchStageRef.current('dovet');
         window.requestAnimationFrame(() => document.getElementById('osmat-main-content')?.focus({ preventScroll: true }));

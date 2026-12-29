@@ -38,6 +38,7 @@ import { MAX_PROFILES, parseModelProfilesPatchFromBody } from './model-provider-
 import { parseGenerationParamsFromBody, validateProfilePatchesGenerationParams } from './generation-params-helpers.js';
 import { handleModelProbeRoute } from './routes-product-models.js';
 import { handleWorkspaceDreams } from './routes-workspace-dreams.js';
+import { handleSidechat } from './isolated-model-turn.js';
 import { handleProductSkillsRoute } from './routes-skills.js';
 import { handleProductCommandsRoute } from './routes-commands.js';
 import { handleProductRulesRoute } from './routes-rules.js';
@@ -704,6 +705,11 @@ export async function handleOsmatProductRoute(
     }
     store.publishEvent('checkpoint.rolled_back', { checkpointId: cpId, filePath: outcome.checkpoint.filePath });
     sendJson(res, 200, { ok: true, checkpoint: outcome.checkpoint });
+    return true;
+  }
+
+  if (method === 'POST' && pathname === '/v1/sidechat') {
+    await handleSidechat(req, res, store, options);
     return true;
   }
 

@@ -216,17 +216,22 @@
   padding-block: 4px;
 }
 .turn-progress-indicator {
-  width: 13px;
-  height: 13px;
-  flex: none;
+  display: inline-grid; place-items: center; position: relative; flex: none;
+  width: 23px; height: 23px; color: var(--cds-clay-ink);
+}
+.turn-progress-indicator > span { display: grid; --icon-active: 0; }
+.turn-progress-indicator::before {
+  content: ""; position: absolute; inset: 0;
   border-radius: 50%;
   border: 2px solid color-mix(in oklab, var(--cds-clay) 24%, transparent);
   border-top-color: var(--cds-clay-ink);
   border-right-color: var(--cds-clay-ink);
 }
 @media (prefers-reduced-motion: no-preference) {
-  .turn-progress-indicator { animation: turn-progress-spin 1s linear infinite; }
+  .turn-progress-indicator::before { animation: turn-progress-spin 1s linear infinite; }
+  .turn-progress-indicator > span { animation: turn-progress-change 160ms ease-out; }
 }
+@keyframes turn-progress-change { from { opacity: 0; transform: scale(.72); } }
 @keyframes turn-progress-spin { to { transform: rotate(1turn); } }
 
 .remote-live-action-inline {

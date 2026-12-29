@@ -434,8 +434,16 @@ export function App() {
   const showRemoteSession = effectivePrimaryStage === 'local' && agentHub.activeSession !== null;
   const hasActiveChat = Boolean(localChatId) || showRemoteSession;
   const activeKey = agentHub.activeSession ? `ah:${agentHub.activeSession.runnerId}::${agentHub.activeSession.hubSessionId}` : localChatId ?? '';
-  const { setFindInChatOpen } = store;
-  useEffect(() => { setFindInChatOpen(false); }, [activeKey, setFindInChatOpen]);
+  const { setFindInChatOpen, setFindInChatQuery } = store;
+  const pendingFind = useRef<{ key: string; query: string } | null>(null);
+  useEffect(() => {
+    const target = pendingFind.current;
+    pendingFind.current = null;
+    if (target && target.key === activeKey) {
+      setFindInChatQuery(target.query);
+      setFindInChatOpen(true);
+    } else setFindInChatOpen(false);
+  }, [activeKey, setFindInChatOpen, setFindInChatQuery]);
 
   useAppGlobalShortcuts({
     storeRef,
@@ -698,6 +706,12 @@ export function App() {
               onOpenSettingsUsage={() => openSettingsAt('usage')}
               onOpenSettingsRunner={() => openSettingsAt('plugins', 'runner')}
               onOpenRemoteSession={openRemoteSessionWithTransition}
+              onFindRemote={(runnerId, hubSessionId, query) => {
+                const key = `ah:${runnerId}::${hubSessionId}`;
+                if (key !== activeKey) pendingFind.current = { key, query };
+                else { setFindInChatQuery(query); setFindInChatOpen(true); }
+                openRemoteSessionWithTransition(runnerId, hubSessionId);
+              }}
               onToggleQuickTheme={toggleQuickTheme}
               onOpenShortcuts={() => setShortcutsModalOpen(true)}
               onOpenForkDialog={openForkSession}

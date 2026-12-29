@@ -8,10 +8,13 @@ import { AgentHubBrandIcon } from './AgentHubBrandIcon';
 import { IconCheck, IconChevronRight, IconSwarm } from './Icons';
 import { LocalSessionActions, SessionRenameInput, type LocalSessionStoreActions } from './LocalSessionActions';
 import { RemoteSessionRowMenu } from './SessionExportMenu';
+import type { TurnActivity } from '../lib/turnActivity';
+import { TurnProgressIndicator } from './TurnProgressIndicator';
 
 export interface SidebarSessionRowProps {
   item: Conversation;
   taskLabel?: string;
+  activity?: TurnActivity;
   isSelected: boolean;
   isChecked: boolean;
   reconnecting: boolean;
@@ -88,6 +91,7 @@ export function SidebarClusterRow({ group, selected, expanded, isEn, showDevice,
 export const SidebarSessionRow = memo(function SidebarSessionRow({
   item,
   taskLabel,
+  activity: runningTool,
   isSelected,
   isChecked,
   reconnecting,
@@ -184,7 +188,7 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
               ) : null}
             </span>
             {isRunning && (
-              <span className="turn-progress-indicator" role="img" aria-label={status.badgeLabel} title={status.badgeLabel} />
+              <TurnProgressIndicator activity={hasSelectedChild ? undefined : runningTool} isEn={isEn} fallback={status.badgeLabel} />
             )}
           </button>
         )}
@@ -247,7 +251,8 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
                 title={sub.kindLabel ? `${sub.kindLabel} · ${sub.title}` : sub.title}
                 onClick={() => onOpenSubagent?.(sub)}
               >
-                <span className={`ah-tree-subdot is-${sub.status.dotClass}`} aria-hidden="true" />
+                {subRunning ? <TurnProgressIndicator isEn={isEn} activity={subSelected ? runningTool : undefined} fallback={sub.status.badgeLabel} />
+                  : <span className={`ah-tree-subdot is-${sub.status.dotClass}`} aria-hidden="true" />}
                 <span className="ah-tree-subcopy">
                   <span className={`ah-tree-subtitle${subRunning ? ' is-running-shimmer' : ''}`}>
                     {childLabels[index]}

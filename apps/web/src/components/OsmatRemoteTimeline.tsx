@@ -489,8 +489,8 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
             sessionId={sessionId}
             locale={locale}
             findLabel={t.findInChat}
-            clearLabel={t.cancelBtn}
-            closeLabel={t.closeMenu}
+            clearLabel={locale === 'en' ? 'Clear search' : '清空搜索'}
+            closeLabel={locale === 'en' ? 'Done' : '完成'}
             timelineRef={timelineRef}
             hiddenEarlierCount={hiddenEarlierCount}
             getScrollContainer={getScrollContainer}

@@ -34,6 +34,7 @@ export interface PaletteEntry {
   id: string;
   group: PaletteGroupKey;
   capBucket?: PaletteCapBucket;
+  updated?: number;
   label: string;
   snippet?: string;
   badge?: string;
@@ -159,7 +160,8 @@ export function buildCommandPaletteItems({
             id: `ah-sess-${sess.runnerId}-${sess.hubSessionId}`,
             group: 'remote',
             capBucket: 'remoteSessions',
-            label: t.cmdkRemoteSessionLabel(sess.title),
+            label: sess.title,
+            updated: sess.lastActivityAtMs,
             badge: getAgentBrandMeta(sess.agent).label,
             keywords: `agenthub osmat remote session 远端 会话 ${sess.title} ${runnerName} ${sess.runnerId} ${sess.agent} ${sess.workspacePath}`,
             run: () => { onClose(); onOpenRemoteSession(sess.runnerId, sess.hubSessionId); },
@@ -384,6 +386,7 @@ export function buildCommandPaletteItems({
       id: `sess-${sess.sessionId}`,
       group: 'sessions',
       capBucket: 'localSessions',
+      updated: Date.parse(sess.updatedAt) || 0,
       label: sess.title,
       badge: sess.archived ? t.cmdkBadgeArchived : sess.pinned ? t.cmdkBadgePinned : (sess.modelId.split('/').pop() ?? ''),
       keywords: `${sess.title} ${sess.modelId} session 会话`,

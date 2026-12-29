@@ -143,6 +143,7 @@ class LoopbackControlServer(
         onRunFinished = context?.let { OsmatWorkOverlayManager::onLocalRunFinished },
     )
     private val magpieRoutes = LoopbackMagpieRoutes(json = json, configStore = configStore, magpieClient = magpieClient)
+    private val sidechat = LoopbackSidechat(json, configStore, wireClient)
     private val dovetRoutes = LoopbackDovetRoutes(json = json, dovetClient = dovetClient, workspaceRootProvider = { posixShell.workspaceRoot })
     private val agentRunner = OnDeviceAgentRunner(
         context = context, wireClient = wireClient, configStore = configStore, posixShell = posixShell,
@@ -426,6 +427,12 @@ class LoopbackControlServer(
                 return false
             }
 
+            req.path == "/v1/sidechat" && req.method == "POST" -> {
+                val (status, body) = sidechat.handle(req.body)
+                respondJson(output, status, body, canKeepAlive, false)
+                return canKeepAlive
+            }
+
             req.path == "/v1/memory/dream" && (req.method == "GET" || req.method == "POST") -> {
                 val (status, body) = agentRunner.dreams.handle(req)
                 respondJson(output, status, body, canKeepAlive, false)
@@ -648,7 +655,7 @@ class LoopbackControlServer(
         private const val LOG_TAG = "OsmatLoopback"
         const val LOOPBACK_HOST = "127.0.0.1"
         const val DEFAULT_PORT = 4391
-        const val SERVER_VERSION = "2.11.7"
+        const val SERVER_VERSION = "2.12.0"
         private const val MAX_STORED_RUNS = 200
         private const val MAX_KEEPALIVE_REQUESTS = 100
         private const val KEEPALIVE_IDLE_TIMEOUT_MS = 12_000

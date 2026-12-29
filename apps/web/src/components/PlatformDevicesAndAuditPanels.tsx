@@ -773,8 +773,8 @@ export function PlatformSystemAuditPanel({
         <SettingsNavRow
           icon={<IconExternalLink size={15} />}
           title={isEn ? 'Download Desktop & Android' : '下载桌面端与 Android 客户端'}
-          detail="GitHub Releases"
-          onClick={() => window.open('https://github.com/xiaoran7/Osmat/releases', '_blank', 'noopener,noreferrer')}
+          detail="osmat.tannerlab.xyz"
+          onClick={() => window.open('https://osmat.tannerlab.xyz', '_blank', 'noopener,noreferrer')}
         />
         <SettingsDivider />
         <SettingsNavRow

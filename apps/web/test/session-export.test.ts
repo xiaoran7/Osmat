@@ -467,7 +467,7 @@ describe('sessionExport delivery, local hydration & remote offline fail-fast', (
 });
 
 describe('Dual-track export UI parity (Header, Sidebar, CommandPalette)', () => {
-  it('renders SessionExportMenu trigger in desktop and mobile header for both local and remote sessions', () => {
+  it('keeps export on desktop and groups it under mobile actions for both session types', () => {
     const remoteSession = makeRemoteSession();
     const localSession = makeLocalSession();
     const baseHeaderProps = {
@@ -506,9 +506,8 @@ describe('Dual-track export UI parity (Header, Sidebar, CommandPalette)', () => 
         }),
       ),
     );
-    const glassIdx = mobileRemoteHtml.indexOf('class="header-glass-group"');
-    expect(glassIdx).toBeGreaterThan(-1);
-    expect(mobileRemoteHtml.slice(glassIdx)).toContain('aria-label="Export session"');
+    expect(mobileRemoteHtml).toContain('aria-label="Chat actions"');
+    expect(mobileRemoteHtml).not.toContain('aria-label="Export session"');
 
     const mobileLocalHtml = renderToStaticMarkup(
       createElement(
@@ -521,7 +520,8 @@ describe('Dual-track export UI parity (Header, Sidebar, CommandPalette)', () => 
         }),
       ),
     );
-    expect(mobileLocalHtml).toContain('aria-label="导出会话"');
+    expect(mobileLocalHtml).toContain('aria-label="会话操作"');
+    expect(mobileLocalHtml).not.toContain('aria-label="导出会话"');
   });
 
   it('registers Export Markdown, Export JSON, and Copy as Markdown commands for both local and remote sessions', () => {

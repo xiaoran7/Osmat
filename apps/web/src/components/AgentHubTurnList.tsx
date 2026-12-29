@@ -18,6 +18,7 @@ import { buildContextualFollowups, formatEntryTime, type ToolGroupRevealTarget }
 
 export interface AgentHubTurnItemProps {
   turn: CachedAgentHubTurn;
+  expandActivity?: boolean;
   isLastTurn: boolean;
   continued: boolean;
   isActive: boolean;
@@ -48,7 +49,7 @@ export interface AgentHubTurnItemProps {
   onRetryOptimistic: (optId: string) => void;
   onDismissOptimistic: (optId: string) => void;
   onRetryPrompt: (payload?: AgentHubComposerSubmitPayload) => void;
-  onQuote: (label: string, text: string) => void;
+  onQuote?: (label: string, text: string) => void;
   onDispatchFollowup: (prompt: string) => void;
   onContinueStep: () => void;
   renderProgress?: (streamingAnswer: boolean) => ReactNode;
@@ -56,6 +57,7 @@ export interface AgentHubTurnItemProps {
 
 export const AgentHubTurnItem = memo(function AgentHubTurnItem({
   turn,
+  expandActivity,
   isLastTurn,
   continued,
   isActive,
@@ -150,6 +152,8 @@ export const AgentHubTurnItem = memo(function AgentHubTurnItem({
               anchorId={block.key}
               blockId={block.key}
               entries={block.entries}
+              defaultExpanded={expandActivity && block === turnBlocks[0]}
+              showFirstTool={expandActivity && block === turnBlocks[0]}
               isEn={isEn}
               showReasoning={showReasoning}
               showToolActivity={showToolActivity}
@@ -250,6 +254,7 @@ export const AgentHubTurnItem = memo(function AgentHubTurnItem({
 
 export interface AgentHubTurnListProps {
   turns: readonly CachedAgentHubTurn[];
+  isSubagent?: boolean;
   isRemoteRunning: boolean;
   waiting: boolean;
   waitingForReply: boolean;
@@ -279,7 +284,7 @@ export interface AgentHubTurnListProps {
   onRetryOptimistic: (optId: string) => void;
   onDismissOptimistic: (optId: string) => void;
   onRetryPrompt: (payload?: AgentHubComposerSubmitPayload) => void;
-  onQuote: (label: string, text: string) => void;
+  onQuote?: (label: string, text: string) => void;
   onDispatchFollowup: (prompt: string) => void;
   onContinueStep: () => void;
   renderProgress: (streamingAnswer: boolean) => ReactNode;
@@ -287,6 +292,7 @@ export interface AgentHubTurnListProps {
 
 export const AgentHubTurnList = memo(function AgentHubTurnList({
   turns,
+  isSubagent,
   isRemoteRunning,
   waiting,
   waitingForReply,
@@ -332,6 +338,7 @@ export const AgentHubTurnList = memo(function AgentHubTurnList({
           <AgentHubTurnItem
             key={turnPrompt?.id ?? turn.key}
             turn={turn}
+            expandActivity={isSubagent && turns.length === 1 && turn.blocks.every(block => block.kind === 'activity')}
             isLastTurn={isLastTurn}
             continued={continued}
             isActive={isLastTurn && (isRemoteRunning || waiting || waitingForReply)}

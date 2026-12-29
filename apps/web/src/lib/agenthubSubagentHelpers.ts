@@ -9,7 +9,7 @@ import {
   subagentPreviewSessionId,
   type DiscoverySubagent,
 } from '@xiaoran7/agenthub-remote-core/subagents';
-import type { RemoteSessionInfo, RemoteSubagentInfo } from './agenthubRemoteFold';
+import type { RemoteDiscoveryCandidate, RemoteRunnerInfo, RemoteSessionInfo, RemoteSubagentInfo } from './agenthubRemoteFold';
 
 const CLAUDE_SUB_ID_RE = /^claude_sub_(.+?)__(.+)$/i;
 
@@ -37,6 +37,41 @@ export function inferClaudeSubagentParentId(providerSessionId: string | undefine
   const m = CLAUDE_SUB_ID_RE.exec(clean);
   if (!m?.[1]) return undefined;
   return `claude_${m[1]}`;
+}
+
+export function indexSessionCandidates(runners: readonly RemoteRunnerInfo[], sessions: readonly RemoteSessionInfo[]) {
+  const index = new Map<string, RemoteDiscoveryCandidate>();
+  const addChildren = (runnerId: string, parent: RemoteSessionInfo | RemoteDiscoveryCandidate) => {
+    if (!parent.providerSessionId || !parent.subagents?.length) return;
+    const provider = 'provider' in parent ? parent.provider : parent.agent;
+    for (const child of parent.subagents) {
+      const candidate = {
+        ...child,
+        title: child.description || child.title || '',
+        provider,
+        workspacePath: parent.workspacePath,
+        parentProviderSessionId: parent.providerSessionId,
+        resumable: false,
+      };
+      for (const key of canonicalSubagentLookupKeys(runnerId, child.providerSessionId, provider)) {
+        index.set(key, candidate);
+      }
+    }
+  };
+  for (const session of sessions) addChildren(session.runnerId, session);
+  for (const runner of runners) {
+    for (const candidate of runner.candidates ?? []) addChildren(runner.id, candidate);
+    for (const candidate of runner.candidates ?? []) {
+      const key = `${runner.id}/${candidate.providerSessionId.toLowerCase()}`;
+      const nested = index.get(key);
+      index.set(key, nested ? {
+        ...candidate,
+        title: nested.title || candidate.title,
+        parentProviderSessionId: nested.parentProviderSessionId,
+      } : candidate);
+    }
+  }
+  return index;
 }
 
 export function subagentLabels(items: readonly { title: string; providerSessionId?: string; key?: string }[]): string[] {

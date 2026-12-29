@@ -84,17 +84,16 @@
   box-shadow: 0 0 0 2px var(--cds-clay-soft);
 }
 .ah-sb-search-icon { color: var(--remote-muted); flex-shrink: 0; }
-.ah-sb-search-box input {
+.ah-sb-open-search {
   flex: 1 1 auto;
   min-width: 0;
   border: 0;
-  outline: none;
+  text-align: start; cursor: pointer; align-self: stretch;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   background: transparent;
-  color: var(--remote-ink);
-  font-size: 0.78125rem;
+  color: var(--remote-secondary);
+  font-size: 0.8125rem;
 }
-.ah-sb-search-box input::placeholder { color: var(--remote-muted); }
-.ah-sb-search-box input::-webkit-search-cancel-button { appearance: none; }
 
 .ah-sb-attention-strip {
   flex-shrink: 0;
@@ -184,7 +183,9 @@
   border: 1px solid transparent;
   transition: background-color 0.14s ease, border-color 0.14s ease;
 }
-.ah-tree-row:hover { background: var(--remote-hover); }
+@media (hover: hover) and (pointer: fine) {
+  .ah-tree-row:hover, .ah-tree-subrow:hover:not(:disabled) { background: var(--remote-hover); }
+}
 .ah-tree-row.selected {
   background: var(--remote-selected);
   border-color: color-mix(in oklab, var(--cds-clay) 26%, var(--remote-line));
@@ -275,7 +276,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.ah-tree-row:hover .ah-tree-title,
 .ah-tree-row.selected .ah-tree-title {
   color: var(--remote-ink);
 }
@@ -681,7 +681,9 @@
   font-size: 0.75rem;
   color: var(--cds-clay-ink);
 }
-.ah-tree-cluster:hover, .ah-tree-sub-toggle:hover { background: var(--remote-hover); color: var(--remote-ink); }
+@media (hover: hover) and (pointer: fine) {
+  .ah-tree-cluster:hover, .ah-tree-sub-toggle:hover { background: var(--remote-hover); }
+}
 .ah-tree-sub-caret { margin-left: auto; flex: none; transition: transform 0.14s ease; }
 .is-open > .ah-tree-sub-caret { transform: rotate(90deg); }
 .ah-tree-sublist {
@@ -708,7 +710,10 @@
   text-align: left;
   cursor: pointer;
 }
-.ah-tree-subrow:hover:not(:disabled) { background: var(--remote-hover); }
+.ah-preview-footer {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  font-size: .8125rem; color: var(--remote-secondary); padding: 4px 8px;
+}
 .ah-tree-subrow.selected { background: var(--cds-clay-soft); font-weight: 600; }
 .ah-tree-subrow:disabled { opacity: 0.55; cursor: default; }
 .ah-tree-subdot {
@@ -718,7 +723,6 @@
   flex-shrink: 0;
   background: var(--remote-muted);
 }
-.ah-tree-subdot.is-running { background: var(--cds-clay); box-shadow: 0 0 0 2px var(--cds-clay-soft); }
 .ah-tree-subdot.is-waiting { background: var(--remote-green); }
 .ah-tree-subcopy { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
 .ah-tree-subtitle {

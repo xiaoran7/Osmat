@@ -6,6 +6,7 @@
  * Author: Tanner
  */
 import { useMemo, useRef } from 'react';
+import { runningActivity, type TurnActivity } from '../lib/turnActivity';
 import type { PersistentChatSession, SessionGroup } from '@osmat/protocol';
 import type { RemoteRunnerInfo, RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import type { SessionExportAction } from '../lib/sessionExport';
@@ -36,6 +37,7 @@ export interface SidebarProductSlice {
   gatewayBaseUrl?: string;
   connectionMode: ConnectionRuntimeMode;
   streamingSessionId?: string;
+  streamingActivity?: TurnActivity;
   pendingApproval: PendingRuntimeApproval | null;
   pendingApprovals: PendingRuntimeApproval[];
   searchJumpEntryId?: string;
@@ -68,6 +70,7 @@ export interface SidebarAgentHubSlice {
   sessions: readonly RemoteSessionInfo[];
   activeTarget: ActiveRemoteTarget | null;
   activeSessionProviderId?: string;
+  activeActivity?: TurnActivity;
   activeSessionAgent?: string;
   streamConnected?: boolean;
   getActiveRemoteExportContext?: () => {
@@ -96,6 +99,7 @@ export function extractSidebarProductSlice(store: OsmatProductStore): SidebarPro
     gatewayBaseUrl: store.gatewayBaseUrl,
     connectionMode: store.connectionMode ?? 'browser-local',
     streamingSessionId: store.streamingRun?.sessionId,
+    streamingActivity: runningActivity(store.streamingRun?.activeTools),
     pendingApproval: store.pendingApproval ?? null,
     pendingApprovals: store.pendingApprovals ?? EMPTY_APPROVALS,
     searchJumpEntryId: store.searchJumpTarget?.entryId,
@@ -129,6 +133,7 @@ export function extractSidebarAgentHubSlice(agentHub: AgentHubGlobalStore): Side
     verifiedLocalRunnerId: agentHub.verifiedLocalRunnerId ?? null,
     sessions: agentHub.sessions ?? EMPTY_REMOTE_SESSIONS,
     activeTarget: agentHub.activeTarget ?? null,
+    activeActivity: runningActivity(agentHub.activeItems),
     activeSessionProviderId: agentHub.activeSession?.providerSessionId,
     activeSessionAgent: agentHub.activeSession?.agent,
     streamConnected: agentHub.streamState === 'connected',
@@ -224,6 +229,7 @@ export function useSidebarStoreSlice(
   const gatewayBaseUrl = store.gatewayBaseUrl;
   const connectionMode = store.connectionMode ?? 'browser-local';
   const streamingSessionId = store.streamingRun?.sessionId;
+  const streamingActivity = runningActivity(store.streamingRun?.activeTools);
   const pendingApproval = store.pendingApproval ?? null;
   const pendingApprovals = store.pendingApprovals ?? EMPTY_APPROVALS;
   const searchJumpEntryId = store.searchJumpTarget?.entryId;
@@ -240,6 +246,7 @@ export function useSidebarStoreSlice(
       gatewayBaseUrl,
       connectionMode,
       streamingSessionId,
+      streamingActivity,
       pendingApproval,
       pendingApprovals,
       searchJumpEntryId,
@@ -256,6 +263,7 @@ export function useSidebarStoreSlice(
       gatewayBaseUrl,
       connectionMode,
       streamingSessionId,
+      streamingActivity,
       pendingApproval,
       pendingApprovals,
       searchJumpEntryId,
@@ -273,6 +281,7 @@ export function useSidebarStoreSlice(
   const verifiedLocalRunnerId = agentHub.verifiedLocalRunnerId ?? null;
   const remoteSessions = agentHub.sessions ?? EMPTY_REMOTE_SESSIONS;
   const activeTarget = agentHub.activeTarget ?? null;
+  const activeActivity = runningActivity(agentHub.activeItems);
   const activeSessionProviderId = agentHub.activeSession?.providerSessionId;
   const activeSessionAgent = agentHub.activeSession?.agent;
   const streamConnected = agentHub.streamState === 'connected';
@@ -292,6 +301,7 @@ export function useSidebarStoreSlice(
       verifiedLocalRunnerId,
       sessions: remoteSessions,
       activeTarget,
+      activeActivity,
       activeSessionProviderId,
       activeSessionAgent,
       streamConnected,
@@ -311,6 +321,7 @@ export function useSidebarStoreSlice(
       verifiedLocalRunnerId,
       remoteSessions,
       activeTarget,
+      activeActivity,
       activeSessionProviderId,
       activeSessionAgent,
       streamConnected,

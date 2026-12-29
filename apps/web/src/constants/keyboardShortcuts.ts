@@ -73,7 +73,7 @@ export const KEYBOARD_SHORTCUTS: readonly ShortcutEntry[] = [
   {
     id: 'nav-sidebar-search',
     group: 'navigation',
-    label: { en: 'Focus sidebar search & all conversations', zh: '聚焦侧栏搜索与全部对话' },
+    label: { en: 'Search chats and messages', zh: '搜索会话和消息' },
     bindings: [['Alt', '1'], ['Alt', '2']],
     keywords: 'sidebar search conversations chats list 侧栏 搜索 全部对话 列表',
     customizable: true,

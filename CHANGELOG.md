@@ -4,27 +4,33 @@
 
 ## [Unreleased]
 
-- 中英文 README 改用同一会话的桌面修复和手机追问演示，展示包邮规则的代码差异、边界测试和实付对比，附 vivo 真机浏览器截图。
-- 补充 Android 回环监听重绑后的 SSE 回放回归测试（#1121）：过期游标返回 410 `replay_gap`，有效边界游标可按序读到重绑前后的事件。未改变运行时行为。
-- 修复 `@osmat/harness` Shell 守卫对 `sed` 粘连/组合短参数与脚本写文件的漏判：抽离纯同构模块 `packages/harness/src/collab-shell-sed.ts`（`inspectSedMutation`），按左到右解析 `-i` 备份后缀（保持 `-i.bak`/`-ie`/`-i ''` 语义）、`-e`/`-f` 粘连与组合短参（如 `-es/a/b/`、`-nes/a/b/`、`-fscript.sed`、`-nfscript.sed`）及 `--expression`/`--file`，扫描静态内联脚本中的 `w`/`W`/`s///w` 写文件命令（跳过正则、`s///` 替换体、`y///` 转换及 `/dev/null`）并对 `-f`/`--file`、动态脚本和空写入目标执行 fail-closed 拦截，同步补充回归与目标提取单测。
-- 修复声明式插件设置表单（`DeclarativePluginSettingsForm`）在已保存必填凭据后编辑其他配置项被误拦的问题：为 `validateDeclarativePluginSettings`、`DeclarativePluginSettingsFormProps` 与 `HostPluginSettingsSlot` 新增可选 `savedSecrets` 支持，留空或纯空白凭据输入不再覆盖已存凭据，并在保存成功、失败、清除可选凭据与切换 `pluginId` 时正确同步或重置本地已存凭据状态。
-- 修复 `MagpiePluginStore.updateConfig` 在未显式确认端点时（如修改 `enabledMcpServers`、停用插件或经生命周期停用）静默重绑 `boundOrigin` 并清空已存凭据的问题：切主模型来源后保留原 `boundOrigin`、`credentialOrigin` 与已存凭据，切回原来源可直接恢复；在未重绑状态下直接写入凭据字段将快速失败返回 `409 MAGPIE_ORIGIN_CHANGED`，显式保存端点确认仍正常重绑并清理旧凭据。
-- 加固多模型并行对比生命周期与网关切换隔离：用 `AbortController` 集合追踪全部活跃对比流并暴露 `resetCompareRun` 接入网关切换重置，切换网关时立即中止在途请求与 SSE 流、清空活跃对比态与所选模型并按 `runEpochRef` 围栏跳过跨租户会话刷新和草稿清理；拦截活跃对比期间的新建或跨分组重试，同组单卡重试支持独立流生命周期与全组中止，实时卡片重试按钮要求具备 `compareGroupId`，并将 `/v1/runs/compare` 请求的 `agentId` 对齐 `targetSession?.agentId || selectedAgentId || 'osmat'`。
-- 加固 `@osmat/harness` 协作模式 Git 解析器与 Shell 写范围守卫（`collab-git-parser.ts`、`collab-shell-guard.ts`）：在 `parseGitInvocation` 中将 `--git-dir` / `--git-dir=` 纳入 `cwdOverrideInvalid` 校验，在 `readonly` / `scoped_shared` / `isolated_worktree` 全模式拦截写入型 `git config`（含 Git 2.46+ `set`/`unset`/`edit`/`rename-section`/`remove-section` 与 `-e` 组合短参）及非 `list` 的 `git worktree` 子命令，在 `readonly` / `scoped_shared` 拦截带 refspec 目标或 `--refmap` 的 `git fetch`，并在 `scoped_shared` 与 `inspectCommandMutation` 中对 `git am` 与 `git apply`（除 `--help`/`-h`）采取 fail-closed 拦截，同时保留只读查询与 `isolated_worktree` 槽位内 `git fetch`。
-- 修复桌面与 Web 端提醒提示音与系统横幅静音协同：启动时即绑定首次交互解锁 `AudioContext` 以避免首条提醒丢音（同时保持挂起期间丢弃过期提示音不补播），在静音、免打扰或 Web Audio 已播音时向浏览器 `Notification` 传入 `silent: true` 并向 Windows 原生 Toast 写入 `<audio silent="true"/>`，消除静音漏响与未静音双响。
-- 修复 `parseAnthropicMessagesSse` 在 `message_delta` 携带 `0`（或非正）提示词/缓存 token 计数时覆盖 `message_start` 正数用量的问题：为 `message_delta` 的 `applyUsage` 启用正数保护，保留既有正数 `inputTokens`、`cacheReadTokens`、`cacheWriteTokens` 与 `totalInputTokens` / `cacheInputTokens`（避免纯零 `message_delta` 覆写或发出降级 `usage` 事件），同时继续应用正数更新、`output_tokens` 及省略 `message_start` 用量时的 `reported: true` 标记，并补充回归单元测试。
-- Android 端保存、读取及公开序列化 AgentHub 网关地址（`/v1/config`、`/v1/agenthub/status` 与超时错误文案）时统一剥离 URL 内嵌凭据，防止回环接口暴露明文凭据并确保已存地址通过 `AgentHubGatewayClient` 校验。
-- 修复 Android 外链移交校验（`OverlayExternalLinkHandoff.isAllowedExternalUrl`）可被变体 IPv4/IPv6 回环与未指定地址字面量绕过的问题：复用 `DovetGuards.canonicalizeHost` 与 `DovetGuards.parseIpv6Words` 并补充纯 Kotlin 数值型 IPv4（1~4 段十进制/八进制/十六进制）解析，无 DNS 阻塞拦截 `127.0.0.0/8`、`0.0.0.0/8`、`::`/`::1` 及内嵌回环或未指定 IPv4 的 `::ffff:0:0/96`、`::/96`、SIIT `::ffff:0:0:0/96` 与畸形冒号/方括号主机，同时保持公网域名、公网 IP 与 `mailto:` 外链放行。
-- 右侧上下文侧栏（`OsmatContextSidebar`）与变更审查面板（`ContextReviewPanel`）复用 `diffAggregationCache.ts`（新增 `aggregateParsedDiffsCached` 与跳过非工具项的 `aggregateSessionDiffsCached`，并为 `extractNativeFallbackToolDiffs` 增加可选缓存参数），在流式文本/思考增量期间保持远端与原生差异数组及未变更文件 `lines` 引用稳定，避免重复克隆与审查面板及 `UnifiedDiffViewer` 无效重渲染。
-- 优化 `ProductStore` 冷会话分页与活跃叶流式追加性能：SQLite schema 升级至 v13 为 `sessions` 增加 `has_branches` 标记并在 v12->v13 迁移中回填，冷线性会话通过 `idx_entries_session_seq` 的有界尾页/范围查询在 O(limit) 返回且不写入 `hotSessions`（分支、非尾叶、显式根与异常 JSON 自动回退完整投影）；在 `@osmat/protocol` 抽离 `formatSessionEntryPreview` 与 `isValidTodoWriteEntry` 并在 `appendSessionEntriesFast` 中为严格活跃叶追加启用 O(k) 增量预览更新与待办保留，避免每条流式消息重复 O(N) 全树扫描。
-- 为后台进程（`BackgroundProcessManager`）补充会话归属（`ownerId`）与租约范围（`scopeKey`）隔离，在 HTTP 与 ACP 运行时按会话过滤 `list`/`logs`/`write_stdin`/`stop` 与 `@terminal:` 提及解析，并在 `write_stdin`/`stop` 上校验 `shellError`（保留 `READONLY_MODE` 快速失败及工作区/全局清理行为）。
+## [2.12.0] - 2026-12-29
+
+- 在 2.11.9 体验版上同步 GitHub `8bd82e594..6fac8c006`（#1427–#1444），保留侧聊、子会话预览和内嵌 Runner。Android ARM64 / x86_64 版本码为 `21200` / `21201`。
+- 修复插件设置保留凭据、多模型对比中止、桌面提醒重复发声，以及 Android 网关地址和外链处理。补充回环服务重新绑定后的事件回放测试。
+- 会话分页和流式追加复用分支信息，差异面板复用聚合结果。首次启动将会话库升级到 SQLite schema 13，回退旧版前须恢复升级前的数据库。
+- 限制后台进程的跨会话访问，收紧协作写入范围和子代理工具权限。修复审批拒绝后的任务收尾、模型传递、用量统计和 PDF 文本提取。
+
+## [2.11.9] - 2026-12-28
+
+- 托管工作台与客户端体验版。Android ARM64 / x86_64 版本码为 `21190` / `21191`。读取工作站上的子代理记录需要同时更新该工作站的内嵌 Runner。
+- 开发仓合入 Gitea `4b9c90f0c` 并对齐 GitHub `8bd82e594` 和 `v2.11.8`（`d345b5b6e`）。保留正式签名检查、官网入口与 Windows 控制工具清单。
+- 修复 Codex 继承日志与 Claude Code 分支、侧链记录被误过滤的问题。按工作站恢复子会话标题和父级；只读预览不接管任务，只有工具活动时展开详情。普通子代理统一从侧栏进入，保留 Antigravity 共享任务板。
+- 新增侧聊（Sidechat）：Hub 和 Android 本机使用默认模型独立问答，不调用工具、不改主会话。可单次引用最近四条可见消息，单独停止后保留问题草稿。切换会话时清空临时侧聊。
+- 全局搜索合并会话标题、本地正文和已同步的远端消息；会话内查找收进操作菜单。移动端分开显示最近会话和操作，修复提示遮住搜索选项、按钮松开后仍高亮、子代理图标颜色不一的问题。
+- 工作圈随工具执行、Python、回复和等待等事件切换中心图标。移动端顶栏改为分组菜单，侧栏筛选增加滑动过渡，支持减少动态效果。Android 小窗压缩顶栏和收起控件，增大正文。
+
+## [2.11.8] - 2026-12-28
+
+- Windows 驱动可用 `osmat-win-driver.exe --version` 查看版本，发布归档可直接校验优化构建的驱动版本。
+- Android 的 Dovet 发件检查会解析符号链接的实际目标，防止将校验文件或临时文件当作安装包、报告发送。
+- 基于 GitHub `8bd82e5940` 构建，包含会话恢复、插件配置、差异评审、键盘导航与 Android 工作台修订。Windows 和网页端下载入口指向官网，Android 正式打包缺少签名配置时停止。
+- Windows 控制工具文档补充 `browser_upload` 的授权范围和上传前核对步骤。
+
 - 提示词库的方向键和回车使用同一个活动项，焦点保留在搜索框；选项不再逐个进入 Tab 顺序，长列表滚动到当前选择。
 - 修复双栏差异表（`SplitDiffTable`）无障碍语义与闲置行内评论按钮对比度：移除 `<table>` 上的 `role="presentation"` 与空占位单元格的 `aria-hidden="true"`，补齐 `.visually-hidden` 的本地化 `<caption>` 与四列 `<th scope="col">` 表头，在 `SplitDiffTable` 与 `UnifiedDiffViewer` 共享区分旧版/新版侧的 `formatDiffCommentButtonLabel`，并移除 `.ah-diff-comment-trigger` 的闲置 `opacity: 0.45`（单栏可评论行同步解除 `.ah-diff-gutter` 降透明度）；同时在 `cds-tokens.css` 新增 `--osmat-target-min: 24px` / `--osmat-target-coarse: 44px` 令牌，为 Insights 趋势柱与热力图格子、差异视图模式切换/评论触发/关闭按钮、模型对比移除与清除按钮以及 `HelpTip` 触发器统一落实 WCAG 2.2 SC 2.5.8 最小 24x24 CSS px 点击热区（粗指针保留 44x44 `::after` 扩展）。
 - 修复共享提示词库浮层（`ComposerPromptPicker`，同时服务 Osmat 原生与 AgentHub 远端输入框）的 WCAG 2.2 SC 4.1.2 辅助功能缺失：复用 `useComboboxAria` 为搜索框暴露完整 combobox ARIA 属性并在空结果时清空 `aria-controls` / `aria-activedescendant`，为 `listbox` 与每个 `option` 绑定确定性 `id` 并同步裁剪后的 `safeActiveIndex`，同时为 Agent 范围切换按钮补充 `aria-pressed` 并新增行为单元测试。
 - 多模型对比弹窗内，方向键在可选模型间循环，跳过禁用项，不再跳到清空或关闭按钮。Esc 关闭后焦点回到触发按钮。移动端回复和差异来源标签支持方向键、Home 和 End，并为读屏软件关联当前面板。
-- 修复多模型并行对比路由（`POST /v1/runs/compare`）调用 `readWorkspaceAgentsMd` 时遗漏 `productStore.osmatHome?.rootDir` 导致规则回退读取 `~/.Osmat` 的问题，使自定义配置目录下的全局规则生效且已停用的工作区 `AGENTS.md` 保持过滤，并补充 HTTP 回归测试。
-- 修复 `@osmat/harness` 中 OMO-DAG 模型透传与升级解析守卫：将升级后的 `activeModel` 透传至串行与并发预取的 `delegate_subagent` 子代理，Wave 1 全部失败时保留用户主模型并同步 `dag-deep-low.assignedModel`，并将 `ESCALATE:` 升级信号解析收紧为代码块外的独立行指令以拒绝否定或引用文本误触发。
-- 修复 `codemode` 缺少隔离沙箱执行器时静默回退至宿主 V8 域的问题：`dispatchWorkspaceOrCodemodeTool` 在 `codemodeRunner` 未配置时改为直接 fail closed，委派子代理改为透传隔离 `hostHandlers`、`memoryStore: null` 与子 `sessionId` 的作用域执行器，服务端 QuickJS WASM 闭包同步尊重子代理覆盖项，并移除预览执行器锁释放后的 `journal.reduce` 原型调用。
 - Magpie 卸载、重装或切换连接后，旧的设置保存与生命周期刷新回执不再重新启用已失效的配置。保留未提供生命周期接口的宿主读取配置的能力。
 - 切换插件后立即解锁新表单，旧保存请求返回时不覆盖新草稿、不清空新提交状态或弹出旧提示。窄屏换行仅作用于密钥行。
 - 将设置页插件子视图回退判定、用量摘要与搜索关键词聚合抽离至纯函数模块 `apps/web/src/plugins/settingsPluginNavigation.ts`，移除 `SettingsPluginsPanel` 对 `magpie-telemetry` 的硬编码与 `OsmatSettingsPage` / `pluginAvailability.ts` 的 Magpie 专属摘要和关键词分支：任意宿主注册插件在停用、卸载或注销时均自动退出过期子视图并清理浮层返回监听，且按 `HostPluginEntry.keywords` 与注册槽位自动参与设置搜索与用量摘要。
@@ -75,8 +81,6 @@
 - Magpie 未安装时不再从环境预填上游地址；隐藏、停用或切换插件时退出过期的遥测页，输入法组字期间保留弹层。
 
 - 修复输入框统一 `@` 引用三项边界问题：支持 `@file:"..."` / `@dir:"..."` 带引号含空格路径补全并在模糊匹配前剥离引号；在 `ComposerSlashAndFileMenu` 门控 `@url:` / `@terminal:` / `@git` 等非文件前缀不再触发工作区树拉取，同时在 `createWorkspaceFilesCacheController` 按工作区代次负缓存失败子目录查询以消除逐键报错风暴；裸 `@` 选择无扩展名根目录文件（如 `Makefile`）时插入 `@file:Makefile`，保持服务端 `@username` 零误报。
-- 修复 `@osmat/harness` 审批等待异常逃逸导致工具与运行态未结算的问题：在 `enforcePreToolApprovalGate`（工具前审批）与 `handlePostToolApprovalPause`（工具后审批）中为 `awaitToolApproval` 补充 `try/catch`，中止态统一经 `settleAbortedToolCall` 结算并返回 `'aborted'`，非中止传输/非 `Error` 拒绝则安全格式化错误信息、补发 `status: 'failed'` 的 `tool_result`/`tool_end`、跳过同批次剩余工具、排空预取任务并输出终态 `run_error`，同时保持用户显式拒绝（`'blocked'` + `approval_gate`）与 `CashierHardFence` 硬阻断旁路行为不变。
-- 将 `@osmat/harness` 工作区路径规范化抽离为共享纯函数模块 `packages/harness/src/workspace-path.ts`（统一折叠冗余斜杠、`.` 与内部 `..` 段并保留越界 `..` 段），复用于 `agent-tools.ts`、`agent-loop-helpers.ts`（含压缩摘要文件列表）与 `omo-guards.ts`，修复等价路径别名导致检查点缓存陈旧与误触 `read-before-write-lock` 的问题并补充回归测试。
 
 ### 新增
 
@@ -145,7 +149,6 @@
 - 修复右侧辅助栏空会话检查点串台、差异卡片无障碍/空补丁回退与隐藏文件面板后台请求问题（`ContextFilesAndReview.tsx`、`OsmatContextSidebar.tsx`、`ContextWorkspaceFilesPanel.tsx`）：无活跃会话时返回空检查点列表并禁止 `useCheckpointDiffs` 发起无会话过滤的 `/v1/checkpoints` 请求；为全部差异展开按钮补齐 `aria-expanded` 并在空补丁或无 hunk 补丁展开时展示本地化回退提示；向缓存的 `ContextWorkspaceFilesPanel` 透传 `active` 属性以在隐藏时清理过期上下文并延迟目录与预览请求；缓冲 `onTruncated` 直至 `listWorkspaceTree` 正常解析，避免本地刷新失败时误清仍可见列表的截断提示。
 - 修复 Windows 桌面端运行时 `msedgewebview2.exe` 崩溃导致无边框主窗口白屏且失控的问题（`apps/desktop-win/src-tauri/src/webview_recovery.rs`、`lib.rs`、`tray_and_selftest.rs`）：新增 `ICoreWebView2::add_ProcessFailed` COM 监听、纯 Rust 故障类型分级器与单次重试 `RecoveryBudget` 熔断状态机（按窗口代次过滤陈旧回调并忽略退出中事件）；首次致命/主帧崩溃在后台线程自动重载或重建窗口，待 `osmat_first_frame_ready` 重置预算，连续二次崩溃触发熔断写入 `crash.log`、释放失效 HWND 回托盘并更新错误提示与限频通知，补充纯 Rust 单元测试。
 - 修复远端输入框偏好同步（`apps/web/src/state/remoteSessionPreferences.ts`）中 `session.composer === undefined` 切换为 `unsupported` 时未清理 `clearPendingStore(scopeKey)` 导致待同步计数残留的问题，并引入单调作用域代次 `scopeGen` 在 `setRemotePreferenceScope` 切换作用域时围栏在途 `syncSessionChoice` 完成、错误回调、递归重试与 `inFlight` 锁释放，消除跨账号/跨网关切页后的过时写入与锁卡死，补充 `apps/web/test/remote-preference-scope-fence.test.ts` 回归测试。
-- 修复 PDF `ToUnicode` CMap `beginbfrange` 将多字节 UTF-16BE 目标按单整数解析并调用 `String.fromCodePoint` 触发未捕获 `RangeError` 的问题（`apps/server/src/document-extractor.ts`）：复用 UTF-16BE 字节解码安全递增代理对与 BMP 码元、跳过越界（`> 0x10FFFF`）/孤立代理项与畸形十六进制目标，同时支持数组形式 `beginbfrange` 并保留 512 条范围上限，补充提取、HTTP 路由与工作区读取回归测试。
 - 修复 Android 端运行中止、被新运行覆盖、会话删除或服务关闭时向待审批 `CompletableDeferred` 误回填 `approved = false` 导致发出虚假 `approval_resolved` 拒绝事件的问题（`apps/android-edge/app/src/main/kotlin/dev/tanner/osmat/keepalive/AndroidRunRegistry.kt`）：在 `cancelEntryExecution` 与 `finishRun` 中改为以 `CancellationException` 取消待审批 `deferred`，并在 `awaitApproval` 恢复后校验 `entry.cancelled` 再发布 `approval_resolved`，保留用户显式拒绝事件与行内通知清理，补充 `AndroidRunRegistryApprovalCancelTest.kt` 回归测试。
 - 修复 Dovet 互传工作台在途上传静默丢文件、跨频道滚动跳动、失败文件误清及选择器竞态与触屏删除入口隐藏问题（`DovetStage.tsx`、`dovetStageUploadQueue.ts`、`DovetComposerPicker.tsx`、`dovet-stage.css`、`remote-timeline-composer.css`）：为粘贴、拖拽与选文件接入有界按频道顺序上传队列与入队提示（复用既有幂等投递语义），以 `activeRoomRef` 守卫 `setSubmission` 隔离跨频道滚动，按文件标识增量更新 `failedFilesByRoom` 保留无关失败项；`DovetComposerPicker` 动态渲染 `dovetPlugin.channels` 自定义频道并支持横向滚动与完整 ARIA 键盘导航，同时在 `handlePick` 阻塞并发拉取并按挂载/频道/`serviceRevision` 守卫迟到回写；在触屏（`hover: none` / `pointer: coarse`）及窄屏（`<= 760px`）常显 `.dovet-channel-del`（`>= 32px` 点击热区与 `>= 4.5:1` 对比度），补充回归测试。
 - 统一按 Magpie 插件生命周期门控回退网关地址解析（`resolveFallbackMagpieUrl` / `isFallbackMagpieAllowed`），覆盖 `/v1/models/probe`、`/v1/runs/stream`、`/v1/runs/compare`、`/v1/runs/live`、工作区记忆归档与 AgentHub 模型发现等路由，并为 `resolveModelDescriptor` 透传 `skipEnvFallback`，确保未安装或已停用 Magpie 且未配置自定义端点时对回退网关发起零出站请求。

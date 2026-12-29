@@ -21,7 +21,7 @@ import {
   isOpaqueWorkspaceId,
   normalizeReadableWorkspacePath,
 } from './agenthubWorkspaceFormat';
-import { mergeSubagentLists } from './agenthubSubagentHelpers';
+import { indexSessionCandidates, mergeSubagentLists } from './agenthubSubagentHelpers';
 import {
   nestSubagentSidebarItems,
   sidebarItemMatchesQuery,
@@ -256,6 +256,7 @@ export function resolveCandidateConnectPlan(params: {
   const preferPreview = Boolean(
     runner.universalPreview === true ||
       (runner.codexSessionControl === true && codexId) ||
+      candidate.parentProviderSessionId ||
       candidate.resumable === false ||
       candidate.desktopActive ||
       isAnyLiveExecutionState(candidate.executionState),
@@ -439,15 +440,8 @@ export function enrichSessionsWithRunners(
   promptTitle?: (session: RemoteSessionInfo) => string | undefined,
 ): RemoteSessionInfo[] {
   if (sessions.length === 0) return [];
-  const runnerById = new Map<string, RemoteRunnerInfo>();
-  const candByKey = new Map<string, RemoteDiscoveryCandidate>();
-  for (const r of runners) {
-    runnerById.set(r.id, r);
-    for (const c of r.candidates ?? []) {
-      if (!c.providerSessionId) continue;
-      candByKey.set(`${r.id}/${c.providerSessionId.toLowerCase()}`, c);
-    }
-  }
+  const runnerById = new Map(runners.map(runner => [runner.id, runner]));
+  const candByKey = indexSessionCandidates(runners, sessions);
 
   const controlledKeys = new Set<string>();
   for (const s of sessions) {

@@ -27,6 +27,7 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
   showReasoning = true,
   showToolActivity = true,
   defaultExpanded = false,
+  showFirstTool = false,
   unwrapSingle = false,
   isTurnActive = false,
   anchorId,
@@ -40,6 +41,7 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
   showReasoning?: boolean;
   showToolActivity?: boolean;
   defaultExpanded?: boolean;
+  showFirstTool?: boolean;
   unwrapSingle?: boolean;
   isTurnActive?: boolean;
   anchorId?: string;
@@ -75,13 +77,14 @@ export const AgentHubActivityGroup = memo(function AgentHubActivityGroup({
         item={item}
         isEn={isEn}
         compact={!isStandalone}
+        defaultOpen={showFirstTool && item === tools[0]}
         findQuery={findQuery}
         revealToken={revealTarget?.toolItemId === item.id ? revealTarget.token : undefined}
         revealMatchIndex={revealTarget?.toolItemId === item.id ? revealTarget.localOccurrenceIndex : undefined}
         onQuote={onQuote}
       />
     ),
-    [findQuery, isEn, isStandalone, onQuote, revealTarget],
+    [showFirstTool, findQuery, isEn, isStandalone, onQuote, revealTarget, tools],
   );
 
   return (

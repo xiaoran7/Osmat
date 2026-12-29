@@ -9,12 +9,15 @@
 
 Windows 桌面与 Web/Server 共用仓内 `vendor/agenthub`（npm workspace + Rust Runner，由 `agenthub-compat.json` 锁定同提交版本与 SHA-256，当前 `2.8.81`）：
 
+- **子会话读取**。基于 AgentHub `6d30dae` 和 Osmat 原有嵌入适配，锁定本地适配提交 `2f4fe9ec1c40c24e65ae65d2e6e4ead2174d4b65`（`refs/osmat/embedded/2.8.81-subagents`，未发布到上游）。Codex 的子日志可能紧接父级元数据，只有派生来源和父线程 ID 都匹配时才接受继承链，从带父轮次归属的子任务开始读取。Claude Code 分支按实际子任务目录关联，只在子会话读取侧链，首次读取和增量刷新保持一致。客户端按工作站和会话 ID 关联标题与父级，预览不触发恢复；远端工作站需更新其实际运行的 Runner。
+- **侧聊隔离**。交互参考 `openai/codex` 的 Side Chat 会话隔离策略。Web 向当前 Hub 或 Android 本机的 `POST /v1/sidechat` 提交最近六轮侧聊和本次问题；勾选引用时另附最近四条可见消息的文本，不附工具输出或隐藏思考。每次使用独立请求标识和取消信号，直接调用已配置的默认模型，工具列表为空，不写入主线程或主任务队列。侧聊只保存在当前会话视图的内存中。
 - **单包捆绑与随启托管**。Tauri 和 Windows ZIP 携带 Hub、控制服务、Node.js、QuickJS、Windows 驱动、Runner 和各自的许可文件。宿主通过独立的 Win32 `FloorJobCage` 托管 Hub 与 Runner，支持 `--headless-tray` 启动并在退出时整树清理。
 - **精确输入**。收到 Unicode 码点时，在 `browser` 的 `fill` 操作中传 `codePoints` 数组，例如 `["U+4E2D","U+6587"]`，省略 `text`。工具在本地构造字符串，填入后读取实际值并返回 `exactMatch`。提交前核对码点和读回结果。无效码点、空字符和矛盾的输入会在填写前被拒绝。
 - **Codex 会话工具**。Windows 宿主向内置 Runner 传入 Node 和 `osmat-control.mjs` 的绝对路径。建会话或恢复前通过 `config/read` 读取目标 `cwd` 的实际配置。用户、受信任项目或请求中已有同名服务时沿用其设置，包括 HTTP 服务和 `enabled = false`。配置读取失败、缺少文件时跳过注入，Codex 自身的会话错误仍按原协议返回。
 - **共享 App Server**。只为报告 Windows 且 `codexHome` 与当前主目录一致的本机共享连接合并会话级参数。新建会话可加载工具，恢复时仅在原线程未加载时补充。已加载线程沿用原工具集。多个客户端共享同一服务进程时，各自新建会话的设置互相独立。
 - **普通 CLI**。在 Windows 本机执行器卡片选择"为 CLI 启用"。Osmat 将运行文件复制到 `OSMAT_HOME/control` 下的独立目录，再以原子替换方式写入 `CODEX_HOME/config.toml`，两者默认分别位于 `~/.Osmat` 和 `~/.codex`。Windows 端启动时更新已启用的旧版和缺件组件。卡片支持修复和移除，保留其他同名服务及用户禁用状态。开发构建也可用 `osmat-runner-native.exe codex-control status|enable|repair|remove` 管理。配置编辑使用 [toml_edit](https://github.com/toml-rs/toml)，组件暂存使用 [tempfile](https://github.com/Stebalien/tempfile)，版本比较使用 [semver](https://github.com/dtolnay/semver)。
-- **使用范围**。新开 CLI 后用 `/mcp` 检查。Codex CLI 0.174.0 下，默认写入 `omit_tools_from = ["code_mode", "deferred"]` 让模型直接看到四项工具。终端的审批规则仍适用。只读且审批策略为 `never` 的批处理任务可能拒绝需要批准的浏览器操作。移除普通 CLI 注册后，内置 Runner 仍能按会话添加工具。如需同时禁用，在同名用户配置下设置 `enabled = false`。
+- **使用范围**。新开 CLI 后用 `/mcp` 检查。Codex CLI 0.174.0 下，默认写入 `omit_tools_from = ["code_mode", "deferred"]`。控制服务提供五项工具：`control_status`、`desktop_inspect`、`desktop_act`、`browser` 和 `browser_upload`。终端审批规则仍适用。只读且审批策略为 `never` 的批处理任务可能拒绝需要批准的浏览器操作。移除普通 CLI 注册后，内置 Runner 仍能按会话添加工具。如需同时禁用，在同名用户配置下设置 `enabled = false`。
+- **文件上传**。先通过 `browser` 快照核对目标网站、标签页和文件字段，再用 `browser_upload` 选择用户明确指定上传到该网站的文件。页面选中文件后即可读取内容，无需等到点击提交。回执不明时先核对页面，不重复提交。
 - **检测连接**。`POST /v1/desktop/control-status` 并行执行组件自检和已连接线程检查。桌面和浏览器各有 15 秒检测时限。Hub 通过本机鉴权的 `GET /api/codex-control` 请求 Runner 在实际线程上调用 `mcpServerStatus/list`。选中其他工作站、没有已连接会话、多条会话待选择、禁用和部分工具加载均独立显示。组件或会话未就绪时返回 503 和分项结果。解锁后可在原会话重试 `control_status`。
 - **浏览器与输入**。隔离浏览器使用 [Microsoft Playwright](https://github.com/microsoft/playwright) 的 `playwright-core` 驱动本机 Chrome 或 Edge。可通过 `OSMAT_CONTROL_BROWSER` 指定浏览器 exe 绝对路径，未设置时依次查找 Windows App Paths 和常见安装路径。每个控制进程独享临时配置。长页将 `nextOffset` 和 `snapshotId` 传给同一标签的 `snapshot`，省略偏移量可刷新。用 `scroll` 按 `ref` 定位或按 `deltaY` 滚动。页面变化后刷新引用，断线后用 `open` 重连。提交结果不明时先查回执。访问已有标签页或登录态需原连接。桌面 `set_value_uia` 必须提供字符串，明确传空字符串才清空。
 - **防双 Runner 撞车**：`runner_runtime.rs` 与服务端 `AgentHubRunnerSidecarManager` 启动前探测 `127.0.0.1:4200`；若已有外部 Runner 运行，进入只读复用态（`external_running`），拒绝停止外部实例（`409 EXTERNAL_RUNNER_PROTECTED`），并提供迁移入口。

@@ -14,9 +14,9 @@ import type { PrimaryStageId } from '../utils/experienceContinuity';
 import { formatGatewayPhaseLabel, formatLocalizedConnectionLabel } from '../utils/copyLabels';
 import { jumpToUrgentIntervention } from '../utils/interventionFocus';
 import { handleDesktopDragMouseDown, isTauriDesktopHost } from '../utils/tauriHostBridge';
-import { intentPreloadHandlers, preloadCommandPalette, preloadSettingsPage } from '../utils/viewPreloader';
+import { intentPreloadHandlers, preloadSettingsPage } from '../utils/viewPreloader';
 import { BrandLogo } from './BrandLogo';
-import { IconClose, IconPlus, IconSearch, IconShieldKey, IconSidebarLeft, IconSliders } from './Icons';
+import { IconClose, IconPlus, IconShieldKey, IconSidebarLeft, IconSliders } from './Icons';
 import { SidebarResizer } from './SidebarResizer';
 import { SidebarAgentHubPanel } from './SidebarAgentHubPanel';
 
@@ -136,11 +136,6 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
             <BrandLogo size={26} variant="mark" /><strong>Osmat</strong>
           </button>
           <div className="remote-header-actions">
-            <button type="button" className="remote-header-icon-btn" aria-label={t.searchShortcut} title={t.searchShortcut}
-              {...intentPreloadHandlers(preloadCommandPalette)}
-              onClick={() => { if (isMobile) store.setDrawerOpen(false); store.setCommandPaletteOpen(true); }}>
-              <IconSearch size={16} strokeWidth="1.8" />
-            </button>
             <button type="button" className="remote-header-icon-btn" aria-label={isMobile ? t.closeMenu : t.collapseSidebar}
               title={isMobile ? t.closeMenu : `${t.collapseSidebar} (Ctrl+B)`}
               onClick={() => isMobile ? store.setDrawerOpen(false) : store.toggleSidebarCollapsed()}>
@@ -229,6 +224,7 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
           key={agentHub.endpointKey ?? 'none'}
           productSlice={productSlice}
           agentHubSlice={agentHubSlice}
+          onSearch={store.setCommandPaletteOpen}
           isMobile={isMobile}
           onOpenLocalSession={openLocal}
           onOpenLocalSessionEntry={openLocalEntry}

@@ -59,6 +59,7 @@ export function createOptimisticCandidateSession(
     hostGeneration: runner.hostGeneration || '',
     online: runner.online,
     providerSessionId: cand.providerSessionId,
+    parentProviderSessionId: cand.parentProviderSessionId,
     model: cand.model,
     totalTokens: cand.totalTokens,
     lastActivityAtMs: cand.lastActivityAtMs ?? Date.now(),

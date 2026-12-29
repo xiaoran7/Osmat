@@ -290,20 +290,16 @@ fn load_session_conversation_inner(
     let mut records = Vec::new();
     let mut seen = HashMap::<String, usize>::new();
     let mut seen_uuids = std::collections::HashSet::<String>::new();
+    let child = matches!(agent_type, AgentType::ClaudeCode | AgentType::ClaudeDesktop)
+        && crate::collectors::parse_claude_subagent_session_id(session_id).is_some();
     for (source, &(path, _, _)) in sources.iter().enumerate() {
         let (values, partial) = read_transcript_windows(path, file_budget);
         omitted |= partial;
-        // A similarly named rollout must not contribute a different session.
-        if values.iter().any(|v| {
-            v.get("type").and_then(Value::as_str) == Some("session_meta")
-                && v.pointer("/payload/id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| id != raw_session_id && id != session_id)
-        }) {
+        let Some(start) = transcript_start(&values, raw_session_id, session_id) else {
             continue;
-        }
-        for value in values {
-            if value.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+        };
+        for value in values.into_iter().skip(start) {
+            if !child && value.get("isSidechain").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
             // Claude Code resume replay re-appends prior transcript entries verbatim with the same uuid.
@@ -378,6 +374,7 @@ fn load_session_conversation_inner(
     }
     let output = super::incremental::budget_conversation_with_sizes(&items, &item_sizes, omitted);
     let incremental = if fingerprints.len() == 1
+        && !records.is_empty()
         && !omitted
         && fingerprints[0].1 <= MAX_CONVERSATION_BYTES
         && !fingerprints[0]
@@ -417,6 +414,43 @@ fn load_session_conversation_inner(
         );
     }
     (fingerprints, output)
+}
+
+fn transcript_start(values: &[Value], raw_id: &str, session_id: &str) -> Option<usize> {
+    let mut expected_parent = None;
+    let mut inherited = false;
+    let mut first_turn = None;
+    for (index, record) in values.iter().enumerate() {
+        if record["type"] != "session_meta" {
+            expected_parent = None;
+            if inherited
+                && first_turn.is_none()
+                && record["payload"]["type"] == "task_started"
+                && record
+                    .pointer("/payload/turn_attribution/parent_turn_id")
+                    .and_then(Value::as_str)
+                    .is_some()
+            {
+                first_turn = Some(index);
+            }
+            continue;
+        }
+        let meta = &record["payload"];
+        let Some(id) = meta["id"].as_str() else {
+            continue;
+        };
+        if id != raw_id && id != session_id {
+            if Some(id) != expected_parent {
+                return None;
+            }
+            inherited = true;
+        }
+        expected_parent = meta
+            .pointer("/source/subagent/thread_spawn/parent_thread_id")
+            .and_then(Value::as_str)
+            .filter(|parent| meta["forked_from_id"].as_str() == Some(*parent));
+    }
+    if inherited { first_turn } else { Some(0) }
 }
 
 // Charge small files first so unused space benefits earlier and later segments

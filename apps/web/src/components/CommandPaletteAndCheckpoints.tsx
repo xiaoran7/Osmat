@@ -16,6 +16,7 @@ import {
   type SessionSearchHit,
 } from '../state/sessionSearchClient';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
+import { discoverySearchEntries, searchSyncedMessages } from '../lib/searchSyncedMessages';
 import type { OsmatProductStore } from '../types/product';
 import type { PrimaryStageId } from '../utils/experienceContinuity';
 import type { ShortcutKeybindingsMap } from '../utils/shortcutKeybindings';
@@ -69,6 +70,7 @@ export function CommandPaletteModal({
   onOpenSettingsUsage,
   onOpenSettingsRunner,
   onOpenRemoteSession,
+  onFindRemote,
   onToggleQuickTheme,
   onOpenShortcuts,
   onOpenForkDialog,
@@ -85,6 +87,7 @@ export function CommandPaletteModal({
   onOpenSettingsUsage?: () => void;
   onOpenSettingsRunner?: () => void;
   onOpenRemoteSession?: (runnerId: string, hubSessionId: string) => void;
+  onFindRemote?: (runnerId: string, hubSessionId: string, query: string) => void;
   onToggleQuickTheme: () => void;
   onOpenShortcuts?: () => void;
   onOpenForkDialog?: (sessionId: string) => void;
@@ -97,6 +100,7 @@ export function CommandPaletteModal({
   const lastCompEndRef = useRef<number | null>(null);
 
   const [query, setQuery] = useState<string>('');
+  const [actionsOnly, setActionsOnly] = useState(false);
   const [activeIdx, setActiveIdx] = useState<number>(0);
   const [messageHits, setMessageHits] = useState<SessionSearchHit[]>([]);
   const [messageSearchState, setMessageSearchState] = useState<PaletteMessageSearchState>('idle');
@@ -113,7 +117,7 @@ export function CommandPaletteModal({
       setMessageSearchState('idle');
       return;
     }
-    setQuery('');
+    setQuery(store.sessionSearchQuery ?? '');
     setActiveIdx(0);
     setMessageHits([]);
     setMessageSearchState('idle');
@@ -121,7 +125,7 @@ export function CommandPaletteModal({
   }, [store.commandPaletteOpen]);
 
   useEffect(() => {
-    if (!store.commandPaletteOpen || cleanQuery.length < 2 || !supportsCrossSessionSearch(store.connectionMode)) {
+    if (actionsOnly || !store.commandPaletteOpen || cleanQuery.length < 2 || !supportsCrossSessionSearch(store.connectionMode)) {
       setMessageHits([]);
       setMessageSearchState('idle');
       return;
@@ -151,14 +155,14 @@ export function CommandPaletteModal({
       window.clearTimeout(timer);
       ctrl.abort();
     };
-  }, [cleanQuery, store.commandPaletteOpen, store.connectionMode, searchRetryNonce]);
+  }, [cleanQuery, store.commandPaletteOpen, store.connectionMode, searchRetryNonce, actionsOnly]);
 
   const handleQueryChange = (nextQuery: string) => {
     const nextClean = nextQuery.trim();
     setQuery(nextQuery);
     if (nextClean === cleanQuery) return;
     setMessageHits([]);
-    if (store.commandPaletteOpen && nextClean.length >= 2 && supportsCrossSessionSearch(store.connectionMode)) {
+    if (!actionsOnly && store.commandPaletteOpen && nextClean.length >= 2 && supportsCrossSessionSearch(store.connectionMode)) {
       setMessageSearchState('loading');
     } else {
       setMessageSearchState('idle');
@@ -252,10 +256,30 @@ export function CommandPaletteModal({
     }));
   }, [messageHits, onSwitchStage, query, store, t.newChatTitle]);
 
-  const filtered = useMemo(
-    () => [...filterPaletteEntries(allItems, query), ...messageEntries],
-    [allItems, query, messageEntries],
-  );
+  const discovered = useMemo(() => agentHub && onOpenRemoteSession
+    ? discoverySearchEntries(agentHub, (runner, candidate) => {
+      dialogRef.current?.close();
+      void agentHub.resumeCandidate(runner, candidate, { onOptimisticOpen: onOpenRemoteSession });
+    }) : [], [agentHub?.runners, agentHub?.sessions, agentHub?.resumeCandidate, onOpenRemoteSession]);
+  const remoteHits = useMemo(() => !agentHub || actionsOnly || cleanQuery.length < 2 ? [] :
+    searchSyncedMessages(agentHub, cleanQuery), [agentHub?.activeItems, agentHub?.sessions, agentHub?.activeSession, actionsOnly, cleanQuery]);
+  const filtered = useMemo(() => {
+    const matches = filterPaletteEntries([...allItems, ...discovered], query);
+    if (!isMobile && !cleanQuery) return matches;
+    const commands = matches.filter(item => !item.capBucket);
+    if (actionsOnly) return commands;
+    const titles = matches.filter(item => item.capBucket).map(item => ({ ...item, group: 'sessions' as const }));
+    const snippets: PaletteEntry[] = remoteHits.map(({ session, snippet }) => ({
+      id: `hit-${session.runnerId}-${session.hubSessionId}`, group: 'messages', label: session.title, snippet,
+      keywords: '', run: () => {
+        dialogRef.current?.close();
+        onFindRemote?.(session.runnerId, session.hubSessionId, cleanQuery);
+      },
+    }));
+    const results = [...titles, ...messageEntries, ...snippets];
+    if (isMobile) return cleanQuery ? results : titles.sort((left, right) => (right.updated ?? 0) - (left.updated ?? 0)).slice(0, 8);
+    return [...results, ...commands];
+  }, [allItems, discovered, query, cleanQuery, messageEntries, remoteHits, actionsOnly, isMobile, onFindRemote]);
 
   const safeActiveIdx = clampPaletteActiveIndex(activeIdx, filtered.length);
 
@@ -279,7 +303,7 @@ export function CommandPaletteModal({
     return groups;
   }, [filtered, combobox.listboxId]);
 
-  useEffect(() => { setActiveIdx(0); }, [query]);
+  useEffect(() => { setActiveIdx(0); }, [query, actionsOnly]);
 
   useEffect(() => {
     if (activeIdx !== 0 && (filtered.length === 0 || activeIdx >= filtered.length || activeIdx < 0)) {
@@ -318,7 +342,7 @@ export function CommandPaletteModal({
           ref={inputRef}
           type="search"
           autoFocus
-          placeholder={t.cmdkPlaceholder}
+          placeholder={actionsOnly ? (isEn ? 'Actions, pages and models' : '操作、页面和模型') : t.cmdkPlaceholder}
           aria-label={t.cmdkSearchAria}
           {...combobox.comboboxProps}
           value={query}
@@ -331,12 +355,18 @@ export function CommandPaletteModal({
         </button>
       </div>
 
+      {isMobile && <div className="cmdk-modes">
+        <button type="button" aria-pressed={!actionsOnly} onClick={() => setActionsOnly(false)}>{isEn ? 'Chats' : '会话'}</button>
+        <button type="button" aria-pressed={actionsOnly} onClick={() => setActionsOnly(true)}>{isEn ? 'Actions' : '操作'}</button>
+      </div>}
       {filtered.length > 0 ? (
         <>
           <div ref={listRef} id={combobox.listboxId} className="cmdk-list" role="listbox" aria-label={t.cmdkResultsAria}>
             {groupedFiltered.map((group) => (
               <div key={group.labelId} role="group" aria-labelledby={group.labelId} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                <div id={group.labelId} className="cmdk-group-label" role="presentation">{groupLabels[group.key]}</div>
+                <div id={group.labelId} className="cmdk-group-label" role="presentation">
+                  {isMobile && !cleanQuery && group.key === 'sessions' ? (isEn ? 'Recent chats' : '最近会话') : groupLabels[group.key]}
+                </div>
                 {group.items.map(({ item, idx }) => (
                   <button
                     key={item.id}
@@ -351,9 +381,9 @@ export function CommandPaletteModal({
                     onClick={item.run}
                   >
                     <span style={{ display: 'inline-flex', alignItems: item.snippet ? 'flex-start' : 'center', gap: 8, minWidth: 0, flex: 1 }}>
-                      {item.group === 'remote' ? <IconMonitor size={14} />
+                      {item.group === 'remote' || item.capBucket === 'remoteSessions' ? <IconMonitor size={16} />
                       : item.group === 'models' ? <IconCpu size={14} />
-                      : item.group === 'messages' ? <IconChat size={14} />
+                      : item.group === 'messages' || item.group === 'sessions' ? <IconChat size={16} />
                       : item.group === 'pages' ? (
                         item.id === 'nav-prompts' ? <IconSpark size={14} /> : item.id === 'nav-devices' ? <IconPhone size={14} /> : <IconChat size={14} />
                       ) : item.group === 'skills' ? <IconSpark size={14} />
@@ -375,7 +405,7 @@ export function CommandPaletteModal({
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.label}</span>
                       )}
                     </span>
-                    {item.badge ? <span className="pill tabular">{item.badge}</span> : null}
+                    {item.badge && (!isMobile || item.capBucket) ? <span className="pill tabular">{item.badge}</span> : null}
                   </button>
                 ))}
               </div>
@@ -408,10 +438,17 @@ export function CommandPaletteModal({
               </button>
             </div>
           ) : (
-            <div className="muted-text cmdk-search-status" role="status">{t.cmdkEmptyResult(query)}</div>
+            <div className="muted-text cmdk-search-status" role="status">
+              {cleanQuery ? t.cmdkEmptyResult(query) : isEn ? 'No recent chats' : '暂无最近会话'}
+            </div>
           )}
         </div>
       )}
+      {cleanQuery && !actionsOnly && <button type="button" className="cmdk-filter" onClick={() => {
+        store.setSessionSearchQuery(cleanQuery);
+        dialogRef.current?.close();
+        onOpenAgentHubSidebar?.();
+      }}>{isEn ? 'Filter sidebar by this search' : '用此关键词筛选侧栏'}</button>}
     </dialog>
   );
 }

@@ -1,6 +1,6 @@
 [package]
 name = "osmat-desktop"
-version = "2.11.7"
+version = "2.12.0"
 edition = "2021"
 authors = ["Tanner"]
 license = "MIT"

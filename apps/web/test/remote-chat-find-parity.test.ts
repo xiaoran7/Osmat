@@ -251,7 +251,7 @@ describe('Remote and mobile in-chat find parity', () => {
     expect(welcomeHtml).not.toContain('Export');
   });
 
-  it('renders desktop Find pill for remote sessions and compact mobile Find button for native and remote chats', () => {
+  it('renders desktop Find and groups mobile Find under chat actions for both session types', () => {
     const remoteSession = makeRemoteSession();
     const remoteAgentHub = makeAgentHubStore(remoteSession);
     const baseHeaderProps = {
@@ -292,12 +292,8 @@ describe('Remote and mobile in-chat find parity', () => {
         }),
       ),
     );
-    const mobileGlassIdx = mobileRemoteHtml.indexOf('class="header-glass-group"');
-    expect(mobileGlassIdx).toBeGreaterThan(-1);
-    const mobileGlassSegment = mobileRemoteHtml.slice(mobileGlassIdx);
-    expect(mobileGlassSegment).toContain('class="remote-icon-btn active"');
-    expect(mobileGlassSegment).toContain('aria-label="Find"');
-    expect(mobileGlassSegment).toContain('aria-pressed="true"');
+    expect(mobileRemoteHtml).toContain('aria-label="Chat actions"');
+    expect(mobileRemoteHtml).not.toContain('aria-label="Find"');
 
     const mobileNativeHtml = renderToStaticMarkup(
       createElement(
@@ -319,8 +315,8 @@ describe('Remote and mobile in-chat find parity', () => {
         }),
       ),
     );
-    expect(mobileNativeHtml).toContain('aria-label="Find"');
-    expect(mobileNativeHtml).toContain('aria-pressed="false"');
+    expect(mobileNativeHtml).toContain('aria-label="Chat actions"');
+    expect(mobileNativeHtml).not.toContain('aria-label="Find"');
 
     const mobileWelcomeHtml = renderToStaticMarkup(
       createElement(

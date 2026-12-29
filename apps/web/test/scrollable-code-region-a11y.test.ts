@@ -484,7 +484,7 @@ describe('ScrollableCodeRegion viewer migrations', () => {
     expect(zhHtml).toContain('<div class="scrollable-code-region md-math-block-wrap" role="region" tabindex="0" aria-label="数学公式">');
   });
 
-  it('renders AgentHubSwarmPanel swarm body, shared board, and subagent list through ScrollableCodeRegion in en and zh', () => {
+  it('renders accessible swarm details and board without a duplicate subagent list in en and zh', () => {
     const swarm: SwarmSnapshot = {
       swarmId: 'swarm-1',
       coordinatorConversationId: 'antigravity_coord-1',
@@ -551,7 +551,6 @@ describe('ScrollableCodeRegion viewer migrations', () => {
       online: true,
     } as RemoteSessionInfo;
     const swarmBaseProps = {
-      runners: [subagentRunner],
       sessions: [subagentSession],
       selectRemoteSession: vi.fn() as unknown as AgentHubGlobalStore['selectRemoteSession'],
       resumeCandidate: vi.fn() as unknown as AgentHubGlobalStore['resumeCandidate'],
@@ -590,7 +589,7 @@ describe('ScrollableCodeRegion viewer migrations', () => {
         isEn: true,
       })),
     );
-    expect(subagentsEn).toContain('<div class="scrollable-code-region ah-swarm-body" role="region" tabindex="0" aria-label="Subagent list">');
+    expect(subagentsEn).toBe('');
 
     const subagentsZh = renderWithStateOverrides(
       { 1: true },
@@ -600,7 +599,7 @@ describe('ScrollableCodeRegion viewer migrations', () => {
         isEn: false,
       })),
     );
-    expect(subagentsZh).toContain('<div class="scrollable-code-region ah-swarm-body" role="region" tabindex="0" aria-label="子代理列表">');
+    expect(subagentsZh).toBe('');
   });
 
   it('renders MarkdownFileLink and RemotePageDialog path/URL boxes through ScrollableCodeRegion with dir="ltr" in en and zh', () => {

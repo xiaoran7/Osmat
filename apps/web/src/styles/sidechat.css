@@ -1,0 +1,60 @@
+.session-actions { position: relative; }
+.session-actions > button[aria-expanded="true"] { background: var(--remote-selected); }
+.session-actions-menu, dialog.sidechat {
+  color: var(--remote-ink); background: var(--remote-surface); border: 1px solid var(--remote-line);
+  box-shadow: 0 14px 42px rgb(0 0 0 / 16%), 0 2px 6px rgb(0 0 0 / 5%);
+  border-radius: 22px; font-size: .9375rem; text-align: start;
+}
+.session-actions-menu {
+  position: absolute; right: 0; top: calc(100% + 6px); z-index: 10; padding: 7px;
+  width: min(248px, calc(100vw - 24px)); max-height: calc(var(--vvh, 100dvh) - var(--safe-top) - 84px);
+  overflow: auto; overscroll-behavior: contain; transform-origin: top right;
+}
+.session-actions-title {
+  padding: 6px 13px 4px; font-size: .8125rem; color: var(--remote-secondary);
+  text-overflow: ellipsis; white-space: nowrap; overflow: hidden;
+}
+.session-actions-menu hr { border: 0; border-top: 1px solid var(--remote-line); margin: 5px 12px; }
+.session-actions-menu button, .sidechat button {
+  display: flex; align-items: center; justify-content: center; gap: 13px; padding: 0;
+  border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer;
+  width: 38px; height: 38px; border-radius: 50%;
+}
+.session-actions-menu button { width: 100%; padding: 0 13px; height: 44px; border-radius: 14px; text-align: start; }
+.session-actions-menu button span { flex: 1; }
+.session-actions-menu button:active, .sidechat button:active { background: var(--remote-selected); }
+@media (hover: hover) and (pointer: fine) {
+  .session-actions-menu button:hover, .sidechat-title button:hover { background: var(--remote-hover); }
+}
+dialog.sidechat { width: min(500px, calc(100vw - 24px)); padding: 0; margin: auto; overflow: hidden; }
+dialog.sidechat::backdrop { background: rgb(10 16 28 / 25%); }
+.sidechat-panel { height: min(556px, var(--vvh, 100dvh) - 44px); display: flex; flex-direction: column; }
+.sidechat-title { display: flex; padding: 6px 9px 6px 18px; align-items: center; border-bottom: 1px solid var(--remote-line); }
+.sidechat-title strong { flex: 1; font-weight: 600; }
+.sidechat-log { flex: 1; overflow: auto; overscroll-behavior: contain; padding: 14px 18px; overflow-wrap: anywhere; }
+.sidechat-empty { display: grid; place-content: center; text-align: center; gap: 8px; min-height: 100%; }
+.sidechat-empty strong { font-size: 1.125rem; font-weight: 600; }
+.sidechat-empty span, .sidechat-context { color: var(--remote-secondary); font-size: .8125rem; }
+.sidechat-context { display: flex; gap: 7px; align-items: center; min-height: 36px; padding-inline: 16px; }
+.sidechat-question {
+  background: var(--remote-selected); width: fit-content; max-width: 90%; padding: 9px 13px;
+  margin: 12px 0 14px auto; border-radius: 16px 16px 4px 16px; white-space: pre-wrap;
+}
+.sidechat form {
+  display: flex; align-items: end; gap: 8px; border: 1px solid var(--remote-line);
+  border-radius: 17px; margin: 0 12px 12px; padding: 8px; background: var(--well-bg);
+}
+.sidechat form:focus-within { border-color: var(--cds-clay-ink); }
+.sidechat form textarea {
+  flex: 1; min-width: 0; font: inherit; font-size: 16px; color: inherit; border: 0; resize: none;
+  padding: 5px; outline: none; background: transparent; line-height: 1.4;
+}
+.sidechat form button { background: var(--remote-ink); color: var(--remote-surface); }
+.sidechat form button:disabled { color: var(--remote-secondary); background: var(--remote-hover); cursor: default; }
+@media (prefers-reduced-motion: no-preference) {
+  .session-actions-menu, dialog.sidechat[open] { transition: opacity 140ms, transform 170ms ease-out; }
+  @starting-style {
+    .session-actions-menu { opacity: 0; transform: scale(.9) translateY(-6px); }
+    dialog.sidechat[open] { opacity: 0; transform: translateY(8px); }
+  }
+}

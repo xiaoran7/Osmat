@@ -563,7 +563,7 @@ describe('KeyboardShortcutsModal & CommandPaletteModal behavior', () => {
       const filteredText = collectText(filteredTree);
       expect(filteredText).not.toContain('Open Dovet transfer stage');
       expect(filteredText).not.toContain('Find in current conversation');
-      expect(filteredText).toContain('Focus sidebar search & all conversations');
+      expect(filteredText).toContain('Search chats and messages');
     } finally {
       harness.cleanup();
     }

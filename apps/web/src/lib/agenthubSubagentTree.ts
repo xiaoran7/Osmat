@@ -343,7 +343,7 @@ export function nestSubagentSidebarItems(
         totalTokens: sub.totalTokens,
         executionState: sub.executionState ?? 'idle',
         lastActivityAtMs: sub.lastActivityAtMs,
-        resumable: true,
+        resumable: false,
         parentProviderSessionId: ownerItem.providerSessionId,
       };
       list.push({

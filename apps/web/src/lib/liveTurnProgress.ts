@@ -181,6 +181,7 @@ const FRIENDLY_TOOL_LABELS: Readonly<Record<string, { zh: string; en: string }>>
   termux_exec: { zh: '正在运行终端命令', en: 'Running terminal command' },
   bash: { zh: '正在运行命令', en: 'Running command' },
   run_command: { zh: '正在执行命令', en: 'Running command' },
+  exec_command: { zh: '正在执行命令', en: 'Running command' },
   command: { zh: '正在执行命令', en: 'Running command' },
   node_repl: { zh: '正在运行 JavaScript', en: 'Running JavaScript' },
   web_search: { zh: '正在检索网页信息', en: 'Searching the web' },

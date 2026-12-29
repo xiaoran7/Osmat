@@ -4,13 +4,14 @@
  * eliminating mode errors between Local Osmat Chat and Remote AgentHub Workstations.
  * Author: Tanner
  */
-import { memo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { memo, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { formatShortcutLabel } from '../constants/keyboardShortcuts';
 import { useI18n } from '../i18n/messages';
 import { useResolvedHostPluginRegistry, type HostPluginRegistry } from '../plugins';
 import { buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';
 import { getAgentBrandMeta, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { humanizeToolStatusLabel } from '../lib/liveTurnProgress';
+import { toolActivity } from '../lib/turnActivity';
 import { reconnectLabel } from '../lib/remoteTurnRetry';
 import { runRemoteSessionExport, type SessionExportAction } from '../lib/sessionExport';
 import { bindHeaderScrolledHost } from '../state/ephemeralStores';
@@ -29,6 +30,7 @@ import {
 import { DesktopWindowControls } from './DesktopWindowControls';
 import {
   IconArrowLeft,
+  IconChat,
   IconLayers,
   IconMenu,
   IconMoon,
@@ -42,6 +44,8 @@ import {
 import { useRealElapsedLabel, useStabilizedStatusLabel } from './LiveTurnProgress';
 import { resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
 import { SessionExportMenu } from './SessionExportMenu';
+import { SessionActionsMenu } from './SessionActionsMenu';
+import { Sidechat } from './Sidechat';
 
 export interface OsmatRemoteHeaderProps {
   store: OsmatProductStore;
@@ -101,6 +105,10 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
   const remoteSession = !inPluginStage ? agentHub?.activeSession ?? null : null;
   const activeSession = remoteSession || inPluginStage ? null : store.activeSession;
   const hasActiveChat = Boolean(activeSession || remoteSession);
+  const chatKey = JSON.stringify([store.connectionMode, store.gatewayBaseUrl, agentHub?.endpointKey, store.settings?.agentHubAuthFingerprint,
+    remoteSession?.runnerId, remoteSession?.hubSessionId, activeSession?.sessionId]);
+  const [sidechatKey, setSidechatKey] = useState<string | null>(null);
+  useEffect(() => setSidechatKey(null), [chatKey]);
   const sessionCheckpointCount = activeSession
     ? store.checkpoints.filter((c) => c.sessionId === activeSession.sessionId).length
     : 0;
@@ -140,7 +148,8 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
         ? `Step ${Math.min(todos.length, done + 1)} / ${todos.length}`
         : `正在执行第 ${Math.min(todos.length, done + 1)} / ${todos.length} 步`;
     }
-    const runningTool = liveRunForSession.activeTools.find((item) => item.status === 'running');
+    const runningTool = liveRunForSession.activeTools.findLast((item) => item.status === 'running');
+    if (runningTool && toolActivity(runningTool) === 'python') return isEn ? 'Running Python' : '正在运行 Python';
     if (runningTool) return humanizeToolStatusLabel(runningTool.name, isEn);
     return isEn ? 'Thinking…' : '正在思考…';
   })();
@@ -197,7 +206,23 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
   const remoteHostName = remoteSession
     ? (buildRunnerDeviceLabelMap(agentHub?.runners ?? [], isEn, agentHub?.verifiedLocalRunnerId).get(remoteSession.runnerId) || remoteSession.runnerId)
     : '';
-  const showHeaderNewChat = isMobile || store.sidebarCollapsed;
+  const newChat = () => {
+    onSwitchStage('local', { clearRemote: true });
+    store.openWelcome();
+  };
+  const parentId = remoteSession?.parentProviderSessionId;
+  const openParent = parentId && agentHub && remoteSession ? async () => {
+    const parent = agentHub.sessions.find(item => item.runnerId === remoteSession.runnerId && item.providerSessionId === parentId);
+    if (parent) return onOpenRemoteSession(parent.runnerId, parent.hubSessionId);
+    const runner = agentHub.runners.find(item => item.id === remoteSession.runnerId);
+    if (!runner) return;
+    const candidate = runner.candidates.find(item => item.providerSessionId === parentId);
+    const hubId = await agentHub.resumeCandidate(runner, {
+      providerSessionId: parentId, provider: remoteSession.agent, workspacePath: remoteSession.workspacePath,
+      title: '', ...candidate, resumable: false,
+    });
+    if (hubId) onOpenRemoteSession(runner.id, hubId);
+  } : undefined;
 
   const handleHeaderExport = (action: SessionExportAction) => {
     if (activeSession) {
@@ -409,11 +434,28 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
                 <span>{t.findInChat}</span>
               </button>
 
+              <button type="button" className="header-action-pill" onClick={() => setSidechatKey(chatKey)}>
+                <IconChat size={15} /><span>{isEn ? 'Sidechat' : '侧聊'}</span>
+              </button>
+              {openParent && <button type="button" className="header-action-pill" onClick={openParent}>
+                <IconArrowLeft size={15} />{isEn ? 'Back to parent' : '返回主会话'}
+              </button>}
               <SessionExportMenu variant="pill" onSelectAction={handleHeaderExport} />
             </>
           ) : null}
 
-          <div className="header-glass-group">
+          {isMobile ? <SessionActionsMenu
+            key={chatKey}
+            title={hasActiveChat ? remoteSession?.title || activeSession?.title || t.newChatTitle : undefined}
+            dark={resolvedTheme === 'dark'}
+            onNew={newChat}
+            onTheme={onToggleQuickTheme}
+            onFind={() => store.setFindInChatOpen(!store.findInChatOpen)}
+            onExport={handleHeaderExport}
+            onSidechat={() => setSidechatKey(chatKey)}
+            onParent={openParent}
+            onPanel={() => store.setRightSidebarOpen(!store.rightSidebarOpen)}
+          /> : <div className="header-glass-group">
             <button
               type="button"
               className="remote-icon-btn"
@@ -424,32 +466,13 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
               {resolvedTheme === 'dark' ? <IconSun size={16} /> : <IconMoon size={16} />}
             </button>
 
-            {isMobile && hasActiveChat ? (
-              <>
-                <button
-                  type="button"
-                  className={`remote-icon-btn ${store.findInChatOpen ? 'active' : ''}`}
-                  aria-label={t.findInChat}
-                  aria-pressed={store.findInChatOpen}
-                  title={t.findInChat}
-                  onClick={() => store.setFindInChatOpen(!store.findInChatOpen)}
-                >
-                  <IconSearch size={16} />
-                </button>
-                <SessionExportMenu variant="icon" onSelectAction={handleHeaderExport} />
-              </>
-            ) : null}
-
-            {showHeaderNewChat ? (
+            {store.sidebarCollapsed ? (
               <button
                 type="button"
                 className="remote-icon-btn"
                 aria-label={t.newChat}
                 title={t.newChat}
-                onClick={() => {
-                  onSwitchStage('local', { clearRemote: true });
-                  store.openWelcome();
-                }}
+                onClick={newChat}
               >
                 <IconPlus size={16} />
               </button>
@@ -467,11 +490,13 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
             >
               <IconSidebarRight size={16} />
             </button>
-          </div>
+          </div>}
 
           <DesktopWindowControls inTauriHost={inTauriHost} />
         </div>
       </header>
+      {hasActiveChat && <Sidechat key={chatKey} store={store} remote={agentHub} isEn={isEn}
+        open={sidechatKey === chatKey} onClose={() => setSidechatKey(null)} />}
 
       {showInAppBanner && isMobile && !store.drawerOpen && primaryNativeApproval ? (
         <div className="remote-mobile-attention-banner" role="region" aria-label={t.awaitingConfirm} inert={inert || undefined}>

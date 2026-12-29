@@ -108,6 +108,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   } = agentHub;
 
   const isControlled = session.controlConnected;
+  const childPreview = Boolean(session.parentProviderSessionId && !isControlled);
   const isRemoteRunning = isRemoteSessionRunning(session);
 
   const liveProgressItemsRef = useRef<readonly MergedRemoteTranscriptItem[] | null>(null);
@@ -169,7 +170,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
 
   const find = useRemoteTimelineFind({
     turns: allTurns, findInChatOpen, findInChatQuery, showReasoning, showToolActivity, locale,
-    findLabel: t.findInChat, clearLabel: t.cancelBtn, closeLabel: t.closeMenu,
+    findLabel: t.findInChat, clearLabel: isEn ? 'Clear search' : '清空搜索', closeLabel: isEn ? 'Done' : '完成',
     sessionScopeKey, hiddenEarlierCount, stageInnerRef, getScrollHost, viewportStage,
     setWindowLimit, onFindInChatOpenChange, onFindInChatQueryChange,
   });
@@ -464,11 +465,10 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
         deviceName={runnerLabel} online={session.online && agentHub.browserOnline}
         onView={viewDesktop} onClose={() => setPageUrl('')} />}
       <div className="remote-session-view">
-        {showContext && <AgentHubControlStrip control={control} canRelease={canRelease} canAcquire={canTakeoverIdleCodex}
+        {showContext && !childPreview && <AgentHubControlStrip control={control} canRelease={canRelease} canAcquire={canTakeoverIdleCodex}
           busy={cmdBusy} statusNote={slimStatusNote} workspace={readableWsPath} isEn={isEn}
           connected={agentHub.streamState === 'connected' || !!localOnline} offline={!agentHub.browserOnline || !session.online} />}
         <AgentHubSwarmPanel
-          runners={agentHub.runners}
           sessions={agentHub.sessions}
           selectRemoteSession={agentHub.selectRemoteSession}
           resumeCandidate={agentHub.resumeCandidate}
@@ -502,7 +502,11 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                     {isEn ? 'Retry' : '重新加载'}
                   </button>
                 </div>
-              ) : isRemoteRunning || waiting ? renderProgress(false) : (
+              ) : isRemoteRunning || waiting ? renderProgress(false) : session.parentProviderSessionId ? (
+                <div className="ah-rendering-stage" role="status">
+                  <span>{isEn ? 'No visible subagent activity yet.' : '子代理暂时没有可显示的记录'}</span>
+                </div>
+              ) : (
                 <div className="ah-idle-empty-hint" role="status">
                   <span>{isEn ? 'Send a message below to start.' : '输入指令开始对话'}</span>
                 </div>
@@ -528,15 +532,16 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                   </div>
                 ) : null}
                 <AgentHubTurnList
+                  isSubagent={Boolean(session.parentProviderSessionId)}
                   turns={turns}
                   isRemoteRunning={isRemoteRunning}
                   waiting={waiting}
                   waitingForReply={waitingForReply}
                   lastItemIsAssistant={lastItemIsAssistant}
                   retryingText={retryingText}
-                  canOfferContinue={canOfferContinue}
-                  canContinueStep={canContinueStep}
-                  showSuggestedReplies={showSuggestedReplies && !agentHub.hasActivePromptSuggestion}
+                  canOfferContinue={!childPreview && canOfferContinue}
+                  canContinueStep={!childPreview && canContinueStep}
+                  showSuggestedReplies={!childPreview && showSuggestedReplies && !agentHub.hasActivePromptSuggestion}
                   agent={session.agent}
                   runnerLabel={runnerLabel}
                   isMobile={isMobile}
@@ -553,12 +558,12 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                   getThinkingRevealToken={find.getThinkingRevealToken}
                   writerStatusText={writerStatusText}
                   writerRecoveryAction={writerRecoveryAction}
-                  retryBlocked={retryBlocked}
-                  canDeliverNow={canDeliverNow}
+                  retryBlocked={childPreview || retryBlocked}
+                  canDeliverNow={!childPreview && canDeliverNow}
                   onRetryOptimistic={handleRetryOptimistic}
                   onDismissOptimistic={handleDismissOptimistic}
                   onRetryPrompt={handleRetryPrompt}
-                  onQuote={handleQuote}
+                  onQuote={childPreview ? undefined : handleQuote}
                   onDispatchFollowup={handleDispatchFollowup}
                   onContinueStep={handleContinueStep}
                   renderProgress={renderProgress}
@@ -602,7 +607,11 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
             );
           })}
         </div>
-        <AgentHubComposerDock
+        {childPreview ? <div className="ah-preview-footer">
+          <span>{isEn ? 'Subagent · Read only' : '子代理 · 只读'}</span>
+          <button type="button" className="btn btn-subtle" disabled={loadingHistory}
+            onClick={() => void agentHub.refreshActiveHistory(true)}>{isEn ? 'Refresh' : '刷新记录'}</button>
+        </div> : <AgentHubComposerDock
           key={`${agentHub.endpointKey ?? '0'}:${draftScopeKey}`}
           queue={agentHub.queue}
           startingTurn={agentHub.startingTurn}
@@ -643,7 +652,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
           folded={composerFold.folded}
           onExpandFolded={composerFold.expand}
           onDispatchPayload={dispatchPayload}
-        />
+        />}
       </div>
     </div>
   );

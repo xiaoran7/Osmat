@@ -34,7 +34,6 @@ pub(crate) fn json_serialized_len(value: &Value) -> usize {
 pub(crate) fn should_skip_raw_transcript_line(line: &str) -> bool {
     use memchr::memmem::Finder;
     static TYPE_FINDER: OnceLock<Finder<'static>> = OnceLock::new();
-    static SIDECHAIN_FINDER: OnceLock<Finder<'static>> = OnceLock::new();
     static COMPACT_FINDER: OnceLock<Finder<'static>> = OnceLock::new();
     static TRANSCRIPT_ONLY_FINDER: OnceLock<Finder<'static>> = OnceLock::new();
 
@@ -88,12 +87,7 @@ pub(crate) fn should_skip_raw_transcript_line(line: &str) -> bool {
     {
         return true;
     }
-    // Only invoke lightweight zero-DOM serde precheck if sidechain/compact/mixed flags appear.
     let has_hint = saw_skippable_type
-        || SIDECHAIN_FINDER
-            .get_or_init(|| Finder::new(b"\"isSidechain\""))
-            .find(bytes)
-            .is_some()
         || COMPACT_FINDER
             .get_or_init(|| Finder::new(b"\"isCompactSummary\""))
             .find(bytes)
@@ -117,8 +111,6 @@ pub(crate) fn should_skip_raw_transcript_line(line: &str) -> bool {
         kind: Option<std::borrow::Cow<'a, str>>,
         #[serde(borrow)]
         payload: Option<PayloadPrecheck<'a>>,
-        #[serde(rename = "isSidechain")]
-        is_sidechain: Option<bool>,
         #[serde(rename = "isCompactSummary")]
         is_compact_summary: Option<bool>,
         #[serde(rename = "isVisibleInTranscriptOnly")]
@@ -128,10 +120,7 @@ pub(crate) fn should_skip_raw_transcript_line(line: &str) -> bool {
     let Ok(pre) = serde_json::from_str::<LinePrecheck<'_>>(line) else {
         return false;
     };
-    if pre.is_sidechain == Some(true)
-        || pre.is_compact_summary == Some(true)
-        || pre.is_visible_in_transcript_only == Some(true)
-    {
+    if pre.is_compact_summary == Some(true) || pre.is_visible_in_transcript_only == Some(true) {
         return true;
     }
     if matches!(
@@ -360,8 +349,9 @@ pub(crate) fn try_advance_incremental(
         }
     }
 
+    let child = crate::collectors::parse_claude_subagent_session_id(session_id).is_some();
     for value in &values {
-        if value.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+        if !child && value.get("isSidechain").and_then(Value::as_bool) == Some(true) {
             continue;
         }
         if let Some(uuid) = value

@@ -70,6 +70,7 @@ import { SidebarBatchBar } from './SidebarBatchBar';
 import { SidebarGroupDialog } from './SidebarGroupDialog';
 import { SidebarGroupHeaderRow, SidebarTabActionBar } from './SidebarGroupSection';
 import { SidebarSearchHits } from './SidebarSearchHits';
+import { intentPreloadHandlers, preloadCommandPalette } from '../utils/viewPreloader';
 import { SidebarClusterRow, SidebarSessionRow } from './SidebarSessionRow';
 import { SidebarStatusBanner } from './SidebarStatusBanner';
 import { SidebarVirtualList } from './SidebarVirtualList';
@@ -94,6 +95,7 @@ export interface SidebarAgentHubPanelProps {
   agentHub?: AgentHubGlobalStore;
   productSlice?: SidebarProductSlice;
   agentHubSlice?: SidebarAgentHubSlice;
+  onSearch?: (open: boolean) => void;
   isMobile?: boolean;
   onOpenLocalSession?: (sessionId: string) => void;
   onOpenLocalSessionEntry?: (sessionId: string, entryId?: string, query?: string) => void;
@@ -106,6 +108,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   agentHub,
   productSlice,
   agentHubSlice,
+  onSearch,
   isMobile = false,
   onOpenLocalSession,
   onOpenLocalSessionEntry,
@@ -134,7 +137,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     setExpandClicks(0);
     setBatchSelectedKeys(new Set());
   };
-  const searchInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLButtonElement>(null);
   const showArchived = product.sessionFilter === 'archived';
   const showPinned = product.sessionFilter === 'pinned';
   const activeArchiveTab: 'all' | 'pinned' | 'archived' = showArchived ? 'archived' : showPinned ? 'pinned' : 'all';
@@ -560,18 +563,17 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
           <span className="ah-sb-lead-slot" aria-hidden="true">
             <IconSearch size={13} className="ah-sb-search-icon" />
           </span>
-          <input
+          <button
             ref={searchInputRef}
-            type="search"
-            value={searchQuery}
-            onChange={(e) => {
-              setSearchQuery(e.target.value);
-              setExpandedOverrides(new Map());
-              resetListSelection();
+            type="button"
+            className="ah-sb-open-search"
+            {...intentPreloadHandlers(preloadCommandPalette)}
+            onClick={() => {
+              if (isMobile) product.setDrawerOpen(false);
+              (onSearch ?? store?.setCommandPaletteOpen)?.(true);
             }}
-            placeholder={isEn ? 'Filter sessions, agent, folder…' : '筛选会话、Agent 或目录…'}
-            aria-label={isEn ? 'Search conversations' : '搜索对话'}
-          />
+            title={t.searchShortcut}
+          >{searchQuery || (isEn ? 'Search chats and messages' : '搜索会话和消息')}</button>
           {searchQuery ? (
             <button
               type="button"
@@ -665,6 +667,10 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                     key={selectionKey}
                     item={item}
                     taskLabel={taskLabel}
+                    activity={item.kind === 'local'
+                      ? item.session.sessionId === product.streamingSessionId ? product.streamingActivity : undefined
+                      : rowState.selectedChildKey || (item.runnerId === hub.activeTarget?.runnerId && item.hubSessionId === hub.activeTarget.hubSessionId)
+                        ? hub.activeActivity : undefined}
                     isSelected={rowState.isSelected}
                     isChecked={rowState.isChecked}
                     reconnecting={rowState.reconnecting}

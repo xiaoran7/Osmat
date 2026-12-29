@@ -1,7 +1,6 @@
 /**
- * Osmat v2.7.4 — Native Antigravity Swarm & Multi-Agent Subagent Panel (`AgentHubSwarmPanel.tsx`).
- * Displays live Antigravity Swarm goal, coordinator/worker roster, shared message board (`board.jsonl`),
- * and Claude Code / Codex / Antigravity subagent threads with 1-click navigation between conversations.
+ * Osmat — Native Antigravity Swarm Panel (`AgentHubSwarmPanel.tsx`).
+ * Displays the live swarm goal, coordinator/worker roster and shared message board (`board.jsonl`).
  * Author: Tanner
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -11,8 +10,7 @@ import {
   type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
 import { formatShortModelLabel, normalizeAgentProviderId } from '../lib/agenthubSessionTree';
-import { canonicalSubagentLookupKeys, resolveRemoteSubagentFamily } from '../lib/agenthubSubagentTree';
-import { subagentLabels } from '../lib/agenthubSubagentHelpers';
+import { canonicalSubagentLookupKeys } from '../lib/agenthubSubagentTree';
 import { fetchWithAndroidLoopbackAuth, resolveHubApiUrl } from '../state/productApiClient';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
@@ -75,7 +73,6 @@ function phaseLabel(member: SwarmMemberInfo, isEn: boolean): string {
 }
 
 export interface AgentHubSwarmPanelProps {
-  runners: AgentHubGlobalStore['runners'];
   sessions: AgentHubGlobalStore['sessions'];
   selectRemoteSession: AgentHubGlobalStore['selectRemoteSession'];
   resumeCandidate: AgentHubGlobalStore['resumeCandidate'];
@@ -86,7 +83,6 @@ export interface AgentHubSwarmPanelProps {
 }
 
 export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
-  runners,
   sessions,
   selectRemoteSession,
   resumeCandidate,
@@ -151,14 +147,10 @@ export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
   const currentNormId = useMemo(() => stripAgentPrefix(session.providerSessionId), [session.providerSessionId]);
 
   const openLinkedConversation = useCallback(
-    async (targetConversationId: string, titleHint: string, explicitHubSessionId?: string) => {
+    async (targetConversationId: string, titleHint: string) => {
       const normTarget = stripAgentPrefix(targetConversationId);
       if (!normTarget || normTarget === currentNormId) return;
       triggerTactileFeedback('tick');
-      if (explicitHubSessionId) {
-        selectRemoteSession(session.runnerId, explicitHubSessionId);
-        return;
-      }
       const targetKeys = new Set(canonicalSubagentLookupKeys(session.runnerId, targetConversationId, session.agent));
       const existing = sessions.find(
         (s) =>
@@ -184,7 +176,7 @@ export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
             workspacePath: session.workspacePath,
             title: titleHint,
             provider: session.agent || 'antigravity',
-            resumable: true,
+            resumable: false,
           } satisfies RemoteDiscoveryCandidate);
         const hubId = await resumeCandidate(runner, cand);
         if (hubId) {
@@ -197,15 +189,9 @@ export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
     [currentNormId, resumeCandidate, runner, selectRemoteSession, session.agent, session.runnerId, session.workspacePath, sessions],
   );
 
-  const family = useMemo(
-    () => resolveRemoteSubagentFamily(runners, sessions, session),
-    [runners, sessions, session],
-  );
-  if (!swarm && !family) return null;
-
-  if (swarm) {
-    const recentBoard = swarm.board.slice(-10).reverse();
-    return (
+  if (!swarm) return null;
+  const recentBoard = swarm.board.slice(-10).reverse();
+  return (
       <section className="ah-swarm-panel" aria-label={isEn ? 'Antigravity Swarm' : 'Antigravity Swarm 协同'}>
         <div className="ah-swarm-head-row">
           <button
@@ -320,97 +306,5 @@ export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
           </ScrollableCodeRegion>
         ) : null}
       </section>
-    );
-  }
-
-  const activeFamily = family!;
-  const labels = subagentLabels(activeFamily.subagents);
-  const activeSubKeys = new Set(canonicalSubagentLookupKeys(session.runnerId, session.providerSessionId, session.agent));
-  return (
-    <section className="ah-swarm-panel" aria-label={isEn ? 'Subagents' : '子代理会话'}>
-      <div className="ah-swarm-head-row">
-        <button
-          type="button"
-          className="ah-swarm-head"
-          aria-expanded={expanded}
-          onClick={() => setExpanded(prev => !prev)}
-        >
-          <span className="ah-swarm-head-left">
-            <IconSwarm size={14} className="ah-swarm-icon" />
-            <strong className="ah-swarm-title">
-              {activeFamily.isViewingSubagent
-                ? (isEn ? `Subagent of ${activeFamily.parentTitle}` : `子代理 · ${activeFamily.parentTitle}`)
-                : (isEn ? 'Subagents' : '并行子代理')}
-            </strong>
-            <span className={`ah-swarm-pill tabular${activeFamily.runningCount > 0 ? ' is-live' : ''}`}>
-              {activeFamily.runningCount > 0
-                ? (isEn ? `${activeFamily.runningCount}/${activeFamily.subagents.length} live` : `${activeFamily.runningCount}/${activeFamily.subagents.length} 运行中`)
-                : activeFamily.subagents.length}
-            </span>
-          </span>
-          <IconChevronRight size={13} className={`ah-swarm-caret${expanded ? ' is-open' : ''}`} />
-        </button>
-        {activeFamily.isViewingSubagent ? (
-          <button
-            type="button"
-            className="ah-swarm-back-btn"
-            disabled={openingId === stripAgentPrefix(activeFamily.parentProviderSessionId)}
-            onClick={() =>
-              void openLinkedConversation(
-                activeFamily.parentProviderSessionId,
-                activeFamily.parentTitle,
-                activeFamily.parentHubSessionId,
-              )
-            }
-          >
-            {isEn ? 'Back to parent' : '返回主会话'}
-          </button>
-        ) : null}
-      </div>
-      {expanded ? (
-        <ScrollableCodeRegion
-          as="div"
-          className="ah-swarm-body"
-          aria-label={isEn ? 'Subagent list' : '子代理列表'}
-        >
-          <div className="ah-swarm-members">
-            {activeFamily.subagents.map((sub, index) => {
-              const normCid = stripAgentPrefix(sub.providerSessionId);
-              const isSelf = canonicalSubagentLookupKeys(session.runnerId, sub.providerSessionId, activeFamily.parentProvider, sub.rawId)
-                .some((k) => activeSubKeys.has(k));
-              const isOpening = openingId === normCid;
-              const dotClass = sub.isRunning ? 'is-running' : sub.isWaiting ? 'is-waiting' : 'is-stopped';
-              const roleText = isSelf
-                ? (isEn ? 'Current' : '当前')
-                : sub.isWaiting
-                  ? (isEn ? 'Waiting' : '待处理')
-                  : sub.isRunning
-                    ? (isEn ? 'Working' : '运行中')
-                    : (sub.kind || (isEn ? 'Idle' : '已结束'));
-              return (
-                <button
-                  key={sub.providerSessionId}
-                  type="button"
-                  className={`ah-swarm-member${isSelf ? ' is-current' : ''}`}
-                  disabled={isSelf || isOpening}
-                  onClick={() => void openLinkedConversation(sub.providerSessionId, sub.title, sub.hubSessionId)}
-                >
-                  <span className="ah-swarm-member-top">
-                    <span className={`ah-swarm-dot ${dotClass}`} aria-hidden="true" />
-                    <span className="ah-swarm-member-name" title={sub.title}>{labels[index]}</span>
-                    <span className="ah-swarm-member-role">{roleText}</span>
-                  </span>
-                  <span className="ah-swarm-member-sub">
-                    {isOpening
-                      ? (isEn ? 'Opening…' : '正在打开…')
-                      : (formatShortModelLabel(sub.model) || sub.kind || (isEn ? 'Open subagent' : '查看子代理'))}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </ScrollableCodeRegion>
-      ) : null}
-    </section>
   );
 });

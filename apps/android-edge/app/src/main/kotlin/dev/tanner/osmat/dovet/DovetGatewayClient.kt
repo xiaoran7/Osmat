@@ -413,8 +413,14 @@ class DovetGatewayClient(
             if (!allowSidecar) {
                 DovetGuards.checkDeliverableQuality(cleanPath)?.let { return errorResult(400, "DOVET_SIDECAR_BLOCKED", it) }
             }
-            val rootCanon = workspaceRoot.canonicalFile
-            val candidate = File(rootCanon, cleanPath).canonicalFile
+            val rootCanon: File
+            val candidate: File
+            try {
+                rootCanon = workspaceRoot.toPath().toRealPath().toFile()
+                candidate = File(rootCanon, cleanPath).toPath().toRealPath().toFile()
+            } catch (_: java.io.IOException) {
+                return errorResult(404, "DOVET_FILE_NOT_FOUND", "工作区内未找到文件 \"$cleanPath\"。")
+            }
             if (!DovetGuards.isWithinDir(rootCanon, candidate)) {
                 return errorResult(403, "DOVET_PATH_OUTSIDE_WORKSPACE", "目标文件路径超出工作区边界。")
             }

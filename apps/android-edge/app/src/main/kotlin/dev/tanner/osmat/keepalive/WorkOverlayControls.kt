@@ -42,7 +42,9 @@ internal class WorkOverlayControls(
         val themeValue = android.util.TypedValue()
         context.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, themeValue, true)
         setBackgroundResource(themeValue.resourceId)
-        layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+        layoutParams = LinearLayout.LayoutParams(dp(44), dp(36))
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        setPadding(dp(13), dp(9), dp(13), dp(9))
         setOnClickListener { click() }
     }
 
@@ -59,8 +61,8 @@ internal class WorkOverlayControls(
             contentDescription = ctx.getString(R.string.work_move)
             setPadding(dp(44), 0, 0, 0)
             setOnTouchListener(onDrag)
-            addView(View(ctx).apply { background = grip }, FrameLayout.LayoutParams(dp(38), dp(4), Gravity.CENTER))
-        }, LinearLayout.LayoutParams(0, dp(44), 1f))
+            addView(View(ctx).apply { background = grip }, FrameLayout.LayoutParams(dp(32), dp(3), Gravity.CENTER))
+        }, LinearLayout.LayoutParams(0, dp(36), 1f))
         addView(collapse)
         addView(close)
     }
@@ -69,7 +71,7 @@ internal class WorkOverlayControls(
         background = handleSurface
         isFocusable = true
         setOnTouchListener(onDrag)
-        addView(handleMark, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+        addView(handleMark, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
         visibility = View.GONE
         if (android.os.Build.VERSION.SDK_INT >= 29) {
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->

@@ -6,6 +6,76 @@ fn message(role: &str, text: &str) -> Value {
 }
 
 #[test]
+fn codex_child_accepts_only_its_declared_inherited_parent() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".codex/sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rollout-child.jsonl");
+    let child = json!({"type":"session_meta","payload":{"id":"child","forked_from_id":"root","source":{"subagent":{"thread_spawn":{"parent_thread_id":"root"}}}}});
+    let ancestor = json!({"type":"session_meta","payload":{"id":"root"}});
+    let start = json!({"type":"event_msg","payload":{"type":"task_started","turn_attribution":{"parent_turn_id":"root-turn"}}});
+    let log = format!(
+        "{child}\n{ancestor}\n{}\n{start}\n{}\n",
+        message("user", "inherited"),
+        message("assistant", "child result")
+    );
+    fs::write(&path, &log).unwrap();
+    let read = || load_session_conversation(home.path(), AgentType::Codex, "child");
+    let items = read();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["text"], "child result");
+    fs::write(&path, log.split(&start.to_string()).next().unwrap()).unwrap();
+    assert!(read().is_empty());
+    fs::write(
+        &path,
+        log.replace("\"id\":\"root\"", "\"id\":\"different\""),
+    )
+    .unwrap();
+    assert!(read().is_empty());
+}
+
+#[test]
+fn claude_fork_uses_the_folder_that_owns_the_subagent() {
+    let fork = "395026cc-0793-49d1-b8fc-078c33ee0810";
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join(".claude/projects/demo");
+    let dir = project.join(fork).join("subagents");
+    fs::create_dir_all(&dir).unwrap();
+    let prompt =
+        json!({"type":"user","isSidechain":true,"message":{"role":"user","content":"review"}});
+    fs::write(dir.join("agent-worker.jsonl"), format!("{prompt}\n")).unwrap();
+    let path = project.join(format!("{fork}.jsonl"));
+    let parent = crate::collectors::claude_subagent_owner(&path, "inherited");
+    let child = crate::collectors::claude_subagent_session_id(parent, "worker");
+    let read = |id| load_session_conversation(home.path(), AgentType::ClaudeCode, id);
+    assert_eq!(read(&child)[0]["text"], "review");
+    assert!(read("claude_sub_inherited__worker").is_empty());
+}
+
+#[test]
+fn claude_child_reads_sidechain_on_cold_load_and_append_but_parent_ignores_it() {
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join(".claude/projects/demo");
+    let dir = project.join("root/subagents");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("agent-worker.jsonl");
+    let prompt =
+        json!({"type":"user","isSidechain":true,"message":{"role":"user","content":"inspect"}});
+    let reply = json!({"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"verified"}]}});
+    fs::write(&path, format!("{prompt}\n")).unwrap();
+    fs::write(project.join("root.jsonl"), format!("{prompt}\n")).unwrap();
+    let read = |id| load_session_conversation(home.path(), AgentType::ClaudeCode, id);
+    assert!(read("claude_root").is_empty());
+    assert_eq!(read("claude_sub_root__worker")[0]["text"], "inspect");
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&path).unwrap(),
+        "{reply}"
+    )
+    .unwrap();
+    assert_eq!(read("claude_sub_root__worker")[1]["text"], "verified");
+}
+
+#[test]
 fn codex_reads_uuid_segments_alongside_the_original_rollout() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join(".codex/sessions");

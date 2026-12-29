@@ -166,8 +166,8 @@ android {
         // allow native execve() of embedded Termux distribution binaries in filesDir/usr/bin.
         @Suppress("ExpiredTargetSdkVersion")
         targetSdk = 28
-        versionCode = 21170
-        versionName = "2.11.7"
+        versionCode = 21200
+        versionName = "2.12.0"
         buildConfigField("boolean", "FCM_CONFIGURED", hasGoogleServicesConfig.toString())
         buildConfigField("String", "WEB_ASSET_STAMP", "\"$webAssetStamp\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -177,14 +177,14 @@ android {
     productFlavors {
         create("arm64") {
             dimension = "abi"
-            versionCode = 21170
+            versionCode = 21200
             ndk {
                 abiFilters += "arm64-v8a"
             }
         }
         create("x86_64") {
             dimension = "abi"
-            versionCode = 21171
+            versionCode = 21201
             ndk {
                 abiFilters += "x86_64"
             }
@@ -205,14 +205,40 @@ android {
     val keystore = rootProject.file("keystore.properties").takeIf { it.exists() }?.let { file ->
         Properties().apply { file.inputStream().use(::load) }
     }
+    val isReleasePackagingBuild = gradle.startParameter.taskNames.any { taskName ->
+        val isPackageTask = taskName.contains("assemble", ignoreCase = true) ||
+            taskName.contains("bundle", ignoreCase = true) ||
+            taskName.contains("install", ignoreCase = true) ||
+            taskName.contains("package", ignoreCase = true)
+        isPackageTask && !taskName.contains("debug", ignoreCase = true)
+    }
     signingConfigs {
         if (keystore != null) {
-            create("release") {
-                storeFile = file(keystore.getProperty("storeFile"))
-                storePassword = keystore.getProperty("storePassword")
-                keyAlias = keystore.getProperty("keyAlias")
-                keyPassword = keystore.getProperty("keyPassword")
+            val storeFilePath = keystore.getProperty("storeFile")?.trim().orEmpty()
+            val storePasswordValue = keystore.getProperty("storePassword")?.trim().orEmpty()
+            val keyAliasValue = keystore.getProperty("keyAlias")?.trim().orEmpty()
+            val keyPasswordValue = keystore.getProperty("keyPassword")?.trim().orEmpty()
+            if (storeFilePath.isEmpty() || storePasswordValue.isEmpty() || keyAliasValue.isEmpty() || keyPasswordValue.isEmpty()) {
+                throw GradleException(
+                    "Incomplete apps/android-edge/keystore.properties: storeFile, storePassword, keyAlias, and keyPassword are all required.",
+                )
             }
+            val resolvedStoreFile = rootProject.file(storeFilePath)
+            if (!resolvedStoreFile.isFile) {
+                throw GradleException(
+                    "Missing Android release keystore referenced by apps/android-edge/keystore.properties: ${resolvedStoreFile.absolutePath}",
+                )
+            }
+            create("release") {
+                storeFile = resolvedStoreFile
+                storePassword = storePasswordValue
+                keyAlias = keyAliasValue
+                keyPassword = keyPasswordValue
+            }
+        } else if (isReleasePackagingBuild) {
+            throw GradleException(
+                "Missing apps/android-edge/keystore.properties for release build. Refusing to silently fall back to debug signing.",
+            )
         }
     }
 
@@ -225,7 +251,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

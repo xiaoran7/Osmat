@@ -57,6 +57,7 @@ export function ProductToastViewport({ store }: { store: OsmatProductStore }) {
   const [activeModal, setActiveModal] = useState<Element | null>(null);
   const resolvedModal = hasToasts ? (activeModal?.isConnected ? activeModal : getActiveModalDialog()) : null;
   const portalTarget = resolvedModal ?? (typeof document !== 'undefined' ? document.body : null);
+  const inline = resolvedModal?.classList?.contains('cmdk-dialog');
 
   useEffect(() => {
     if (!hasToasts) {
@@ -88,6 +89,7 @@ export function ProductToastViewport({ store }: { store: OsmatProductStore }) {
     }
 
     const promote = (forceRepromote: boolean) => {
+      if (inline) return;
       const currentlyOpen = isToastPopoverOpen(el, popoverOpenRef.current);
       if (currentlyOpen) {
         if (!forceRepromote) return;
@@ -141,7 +143,7 @@ export function ProductToastViewport({ store }: { store: OsmatProductStore }) {
     });
 
     return () => observer.disconnect();
-  }, [hasToasts, toastIdsKey, portalTarget]);
+  }, [hasToasts, toastIdsKey, portalTarget, inline]);
 
   useEffect(
     () => () => {
@@ -164,7 +166,7 @@ export function ProductToastViewport({ store }: { store: OsmatProductStore }) {
   return createPortal(
     <div
       ref={viewportRef}
-      popover="manual"
+      popover={inline ? undefined : 'manual'}
       className="product-toast-viewport"
       style={{ zIndex: 2200 }}
       role="region"
