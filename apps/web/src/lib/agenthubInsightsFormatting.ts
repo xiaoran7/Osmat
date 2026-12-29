@@ -203,7 +203,7 @@ export function formatInsightsCacheHitRate(
 }
 
 export function pluginBusyKey(plugin: Pick<RemotePluginItem, 'id' | 'runner_id'>): string {
-  return `${plugin.runner_id ?? 'hub'}-${plugin.id}`;
+  return JSON.stringify([plugin.runner_id ?? null, plugin.id]);
 }
 
 export function flattenRemotePlugins(payload: RemotePluginsResponse | null | undefined): RemotePluginItem[] {

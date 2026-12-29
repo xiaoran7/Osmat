@@ -169,10 +169,28 @@ afterEach(() => {
 });
 
 describe('AgentHubInsightsPanel plugin workstation attribution, composite busy key & local runner labels', () => {
-  it('computes composite pluginBusyKey for runner-scoped and hub-level plugins', () => {
-    expect(pluginBusyKey({ id: 'plug-a', runner_id: 'runner-1' })).toBe('runner-1-plug-a');
-    expect(pluginBusyKey({ id: 'plug-hub' })).toBe('hub-plug-hub');
-    expect(pluginBusyKey({ id: 'plug-hub', runner_id: undefined })).toBe('hub-plug-hub');
+  it('computes collision-free tuple pluginBusyKey for runner-scoped, hub-level, and hyphenated IDs', () => {
+    expect(pluginBusyKey({ id: 'plug-a', runner_id: 'runner-1' })).toBe('["runner-1","plug-a"]');
+    expect(pluginBusyKey({ id: 'plug-hub' })).toBe('[null,"plug-hub"]');
+    expect(pluginBusyKey({ id: 'plug-hub', runner_id: undefined })).toBe('[null,"plug-hub"]');
+
+    // Hyphenated boundary splits must not collide
+    const splitA = pluginBusyKey({ runner_id: 'worker-east', id: 'plugin-a' });
+    const splitB = pluginBusyKey({ runner_id: 'worker', id: 'east-plugin-a' });
+    expect(splitA).not.toBe(splitB);
+
+    // Missing runner_id must not collide with literal 'hub', 'null', or empty string runner IDs
+    const hubUnscoped = pluginBusyKey({ id: 'plugin-a' });
+    const literalHub = pluginBusyKey({ runner_id: 'hub', id: 'plugin-a' });
+    const literalNull = pluginBusyKey({ runner_id: 'null', id: 'plugin-a' });
+    const emptyRunner = pluginBusyKey({ runner_id: '', id: 'plugin-a' });
+    expect(new Set([hubUnscoped, literalHub, literalNull, emptyRunner]).size).toBe(4);
+
+    // Delimiter-like characters inside IDs must not collide or match '__sync__'
+    expect(pluginBusyKey({ runner_id: 'a","b', id: 'c' })).not.toBe(
+      pluginBusyKey({ runner_id: 'a', id: 'b","c' }),
+    );
+    expect(pluginBusyKey({ id: '__sync__' })).not.toBe('__sync__');
   });
 
   it('renders workstation badges in all scope with flexWrap, handles unknown runner & hub fallback, and omits badges in single-runner scope', async () => {
@@ -274,7 +292,7 @@ describe('AgentHubInsightsPanel plugin workstation attribution, composite busy k
 
     // Toggle runner-alpha's plug-a: only 1/2 shared tiles becomes busy, all buttons disabled
     disableButtons[0]!.onClick!();
-    expect(h.states[11]).toBe('runner-alpha-111111-plug-a');
+    expect(h.states[11]).toBe('["runner-alpha-111111","plug-a"]');
 
     const busyTree = render();
     const busyHtml = renderToStaticMarkup(busyTree);
@@ -296,11 +314,11 @@ describe('AgentHubInsightsPanel plugin workstation attribution, composite busy k
     await new Promise((r) => setTimeout(r, 0));
     expect(h.states[11]).toBeNull();
 
-    // Toggle hub-level plugin -> uses `hub-<id>` composite key
+    // Toggle hub-level plugin -> uses `[null,"<id>"]` tuple key
     const afterTree = render();
     const enableHubBtn = findButtons(afterTree).find((b) => b.text.includes('启用'));
     enableHubBtn!.onClick!();
-    expect(h.states[11]).toBe('hub-plug-hub');
+    expect(h.states[11]).toBe('[null,"plug-hub"]');
     resolveToggle(jsonResponse({ ok: true }));
     await new Promise((r) => setTimeout(r, 0));
     expect(h.states[11]).toBeNull();
@@ -311,6 +329,66 @@ describe('AgentHubInsightsPanel plugin workstation attribution, composite busy k
     syncBtnReady!.onClick!();
     expect(h.states[11]).toBe('__sync__');
     resolveSync(jsonResponse({ ok: true }));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(h.states[11]).toBeNull();
+  });
+
+  it('prevents busy-state collisions between hyphen-ambiguous IDs and hub-unscoped vs literal hub runner', async () => {
+    const runners = [
+      makeRunner('worker-east', 'Worker East'),
+      makeRunner('worker', 'Worker'),
+      makeRunner('hub', 'Hub Runner'),
+    ];
+    const pluginFixture = [
+      { id: 'plugin-a', name: 'East Plugin', enabled: true, runner_id: 'worker-east' },
+      { id: 'east-plugin-a', name: 'Worker East-Named Plugin', enabled: true, runner_id: 'worker' },
+      { id: 'plugin-a', name: 'Unscoped Hub Plugin', enabled: true },
+      { id: 'plugin-a', name: 'Literal Hub Runner Plugin', enabled: true, runner_id: 'hub' },
+    ];
+    let resolveToggle!: (r: Response) => void;
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/plugins/plugin-a') || url.includes('/plugins/east-plugin-a')) {
+        return new Promise<Response>((res) => { resolveToggle = res; });
+      }
+      return Promise.resolve(jsonResponse({ plugins: pluginFixture }));
+    }));
+
+    const h = createHarness('zh');
+    harnessBox.current = h;
+    const render = () => {
+      h.stateIdx = 0;
+      h.refIdx = 0;
+      h.effects = [];
+      return AgentHubInsightsPanel({ runners, onToast: () => {} });
+    };
+
+    render();
+    h.states[0] = 'plugins';
+    h.states[10] = pluginFixture;
+
+    // 1. Toggling worker-east + plugin-a must NOT mark worker + east-plugin-a busy
+    const initialButtons = findButtons(render()).filter((b) => b.text.includes('停用'));
+    expect(initialButtons).toHaveLength(4);
+    initialButtons[0]!.onClick!();
+    expect(h.states[11]).toBe('["worker-east","plugin-a"]');
+    const hyphenBusyHtml = renderToStaticMarkup(render());
+    expect(hyphenBusyHtml.match(/处理中…/g) ?? []).toHaveLength(1);
+    expect(hyphenBusyHtml.match(/停用/g) ?? []).toHaveLength(3);
+
+    resolveToggle(jsonResponse({ ok: true }));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(h.states[11]).toBeNull();
+
+    // 2. Toggling unscoped hub plugin must NOT mark literal runner_id='hub' plugin busy
+    const hubButtons = findButtons(render()).filter((b) => b.text.includes('停用'));
+    hubButtons[2]!.onClick!();
+    expect(h.states[11]).toBe('[null,"plugin-a"]');
+    const hubBusyHtml = renderToStaticMarkup(render());
+    expect(hubBusyHtml.match(/处理中…/g) ?? []).toHaveLength(1);
+    expect(hubBusyHtml.match(/停用/g) ?? []).toHaveLength(3);
+
+    resolveToggle(jsonResponse({ ok: true }));
     await new Promise((r) => setTimeout(r, 0));
     expect(h.states[11]).toBeNull();
   });
