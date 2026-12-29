@@ -276,9 +276,7 @@ class MainActivity : FragmentActivity() {
         super.onResume()
         OsmatNotificationHelper.isForegroundVisible = true
         fileChooser.onActivityResumed()
-        OsmatNotificationHelper.activeSessionKey.trim().ifEmpty { floatingSessionKey.trim() }.takeIf { it.isNotEmpty() }?.let {
-            OsmatNotificationHelper.cancelSessionNotifications(applicationContext, it)
-        }
+        OsmatNotificationHelper.clearVisibleSessionNotifications(applicationContext)
         OsmatWorkOverlayManager.onAppForegroundChanged(applicationContext, true)
         dictation.onResume()
         backPressedCallback?.isEnabled = true
@@ -351,6 +349,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
+        OsmatNotificationHelper.visibleSessionKey = ""
         DeepLinkAccountFence.detachActivity(this)
         OsmatWorkOverlayManager.detachActivity(this)
         dictation.onDestroy()
@@ -497,6 +496,7 @@ class MainActivity : FragmentActivity() {
                 dictation.cancel()
                 floatingSessionKey = ""
                 OsmatNotificationHelper.activeSessionKey = ""
+                OsmatNotificationHelper.visibleSessionKey = null
                 currentMainFrameUrl = url
             }
 

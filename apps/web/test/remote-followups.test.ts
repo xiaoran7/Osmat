@@ -174,6 +174,13 @@ describe('AgentHubMainStage suggested follow-up chips', () => {
     expect(continueHtml).toContain('ah-continue-chip');
     expect(continueHtml).not.toContain('timeline-followup-row');
 
+    const quota = makeHub([...items, { id: 'err:t1', kind: 'system', text: 'Usage limit reached' }]);
+    const stoppedHtml = renderToStaticMarkup(createElement(I18nProvider, { locale: 'zh', setLocale: () => {} },
+      createElement(AgentHubMainStage, { agentHub: quota.hub, session: makeSession({ executionState: 'idle' }), isMobile: true })));
+    expect(stoppedHtml).toContain('额度已用尽，本轮已停止');
+    expect(stoppedHtml).toContain('Usage limit reached');
+    expect(stoppedHtml).toContain('ah-continue-chip');
+
     const { hub: thinkingOnlyHub } = makeHub([
       { id: 'u1', kind: 'user', text: 'Think only' },
       { id: 'a1', kind: 'assistant', text: '<thinking>internal reasoning</thinking>' },

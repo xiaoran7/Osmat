@@ -358,6 +358,7 @@ function sessionEqual(a: RemoteSessionInfo, b: RemoteSessionInfo): boolean {
     a.online === b.online &&
     a.providerSessionId === b.providerSessionId &&
     a.currentTurnId === b.currentTurnId &&
+    a.failedTurnId === b.failedTurnId &&
     a.model === b.model &&
     a.totalTokens === b.totalTokens &&
     a.lastActivityAtMs === b.lastActivityAtMs &&

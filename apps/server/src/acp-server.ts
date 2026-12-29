@@ -75,6 +75,7 @@ export interface AcpSessionState {
   createdAt: string;
   updatedAt: string;
   history: AcpHistoryItem[];
+  liveHistory?: () => AcpHistoryItem[];
   entries: SessionTreeEntry[];
   memoryStore: DeclarativeMemoryStore;
   skillsRegistry: SkillsRegistryPort;
@@ -331,7 +332,7 @@ export class OsmatAcpServer {
           emit(formatRpcError(reqId, -32004, `ACP session not found: ${sid}`));
           return out;
         }
-        const items = redactAcpHistoryItems(session.history);
+        const items = redactAcpHistoryItems(session.history.concat(session.liveHistory?.() ?? []));
         emit(formatRpcResult(reqId, { sessionId: session.sessionId, items, history: items }));
         return out;
       }
@@ -388,7 +389,7 @@ export class OsmatAcpServer {
             title: session.title,
             modelId: session.modelId,
             cancelled: session.cancelled,
-            items: redactAcpHistoryItems(session.history),
+            items: redactAcpHistoryItems(session.history.concat(session.liveHistory?.() ?? [])),
           }),
         );
         return out;
@@ -551,8 +552,9 @@ export class OsmatAcpServer {
       emit(formatRpcResult(reqId, { stopReason: 'cancelled', sessionId: session.sessionId }));
       return out;
     }
-    const streamGuard = createAcpLoopStreamGuard(pushUpdate);
+    const streamGuard = createAcpLoopStreamGuard(pushUpdate, decision.resolvedMode, model.id);
     let release: (() => void) | undefined;
+    let loopFinished = false;
     try {
       const requestedSlotId = typeof params.slotId === 'string' && params.slotId.trim() ? params.slotId.trim() : undefined;
       const requestedCollabMode = parseDispatchMode(params.collabMode);
@@ -598,6 +600,7 @@ export class OsmatAcpServer {
         modelId: model.id,
       });
       session.memoryStore = session.context.reloadMemoryFromDisk();
+      session.liveHistory = streamGuard.snapshot;
       session.context.refreshDiskSkills(prep.workspace.rootDir);
       const refreshed = session.context.refreshWorkspaceContext(prep.workspace.rootDir);
       const hostHandlers = createServerHostToolHandlers({
@@ -666,10 +669,12 @@ export class OsmatAcpServer {
         maxTurns,
         priorEntries: session.entries,
         signal: abort.signal,
+        onEntry: streamGuard.onEntry,
         onLoopEvent: streamGuard.onLoopEvent,
       });
 
-      const { currentTurn, pendingTurnText, pendingTurnThinking } = streamGuard.getTurnProgress();
+      loopFinished = true;
+      delete session.liveHistory;
       const wasCancelled =
         session.cancelled ||
         abort.signal.aborted ||
@@ -682,9 +687,7 @@ export class OsmatAcpServer {
         resolvedMode: decision.resolvedMode,
         fallbackModelId: loopRes.resolvedModel || model.id,
         wasCancelled,
-        currentTurn,
-        pendingTurnText,
-        pendingTurnThinking,
+        partial: wasCancelled ? streamGuard.partial() : undefined,
         settledAt: nowIso(),
       });
       if (!wasCancelled && !loopRes.ok) {
@@ -722,18 +725,16 @@ export class OsmatAcpServer {
         session.cancelled ||
         abort.signal.aborted ||
         (this.cancelGenerations.get(session.sessionId) ?? 0) !== expectedCancelGen;
-      const { pendingTurnText, pendingTurnThinking } = streamGuard.getTurnProgress();
-      recoverCaughtAcpTurn({
+      delete session.liveHistory;
+      if (!loopFinished) recoverCaughtAcpTurn({
         session,
         store: this.sessionStore,
         snap: preTurnSnap,
-        promptText,
-        promptImages,
+        entries: streamGuard.entries,
         resolvedMode: decision.resolvedMode,
         modelId: model.id,
         wasCancelled,
-        pendingTurnText,
-        pendingTurnThinking,
+        partial: streamGuard.partial(),
         caughtAt: nowIso(),
       });
       if (wasCancelled) {

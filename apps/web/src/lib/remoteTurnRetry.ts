@@ -1,5 +1,7 @@
 import { extractEventTurnId, type RemoteEvent } from '@xiaoran7/agenthub-remote-core/fold';
-import type { RemoteEventEnvelope } from './agenthubRemoteFold';
+import { isQuotaExhausted } from '@osmat/protocol';
+import type { RemoteEventEnvelope, RemoteSessionInfo } from './agenthubRemoteFold';
+import { isLiveRunningExecutionState, isLiveWaitingExecutionState, sameProviderSessionId } from './agenthubSessionTree';
 
 export interface TurnRetry {
   cursor: number;
@@ -11,6 +13,70 @@ export interface TurnRetry {
 export type TurnRetries = ReadonlyMap<string, TurnRetry>;
 
 const RECONNECT = /^reconnecting(?:\.{3}|…)?\s*(\d+\s*\/\s*\d+)$/i;
+
+export function terminalFailure(frame: RemoteEventEnvelope) {
+  const event = frame.payload.event as RemoteEvent['payload']['event'] & {
+    hub_session_id?: string; host_generation?: string; provider_session_id?: string;
+  };
+  if (!event || !['error', 'turn/failed', 'turn/completed'].includes(event.kind)) return;
+  const params = event.raw?.params ?? {};
+  if (params.willRetry === true) return;
+  const turn = params.turn as { status?: string } | undefined;
+  if (event.kind === 'turn/completed' && turn?.status !== 'failed' && turn?.status !== 'error') return;
+  if (event.kind === 'error') {
+    const error = params.error as { codexErrorInfo?: unknown; code?: string; message?: string } | undefined;
+    const info = error?.codexErrorInfo;
+    const codes = info && typeof info === 'object' ? Object.keys(info) : [info];
+    if (![...codes, error?.code, error?.message].some(isQuotaExhausted)) return;
+  }
+  const binding = event.binding;
+  const turnId = extractEventTurnId(params);
+  const hubSessionId = binding?.hub_session_id || event.hub_session_id || frame.payload.hub_session_id;
+  if (!turnId || !frame.runner_id || typeof hubSessionId !== 'string' || !hubSessionId) return;
+  return {
+    turnId, hubSessionId, runnerId: frame.runner_id, cursor: frame.cursor,
+    hostGeneration: binding?.host_generation || event.host_generation,
+    providerSessionId: binding?.provider_session_id || event.provider_session_id,
+  };
+}
+
+export type FailedRemoteTurn = NonNullable<ReturnType<typeof terminalFailure>>;
+
+export function latestFailedTurn(events: readonly RemoteEventEnvelope[], target: Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'>) {
+  for (let index = events.length - 1; index >= 0; index--) {
+    const frame = events[index]!;
+    const event = frame.payload.event as RemoteEvent['payload']['event'];
+    if (frame.runner_id !== target.runnerId || !event) continue;
+    const hub = event.binding?.hub_session_id || ('hub_session_id' in event && event.hub_session_id) || frame.payload.hub_session_id;
+    if (hub !== target.hubSessionId) continue;
+    const kind = event.kind;
+    if (kind === 'turn/started') return;
+    const failure = terminalFailure(frame);
+    if (failure) return failure;
+    if (kind === 'turn/completed') return;
+  }
+}
+
+export function settleFailedTurn(sessions: RemoteSessionInfo[], failure: FailedRemoteTurn, now = Date.now()) {
+  const index = sessions.findIndex(item => item.runnerId === failure.runnerId && item.hubSessionId === failure.hubSessionId);
+  const current = sessions[index];
+  if (!current || (failure.hostGeneration && current.hostGeneration !== failure.hostGeneration) ||
+      (failure.providerSessionId && current.providerSessionId && !sameProviderSessionId(current.providerSessionId, failure.providerSessionId)) ||
+      (current.currentTurnId && current.currentTurnId !== failure.turnId) || current.executionState === 'releasing_control' ||
+      isLiveWaitingExecutionState(current.executionState)) return sessions;
+  if (!current.currentTurnId && (current.desktopActive || current.failedTurnId === failure.turnId ||
+      !failure.cursor || failure.cursor <= (current.bindingCursor ?? 0))) return sessions;
+  const next = sessions.slice();
+  next[index] = {
+    ...current, failedTurnId: failure.turnId,
+    ...((current.currentTurnId || isLiveRunningExecutionState(current.executionState)) && {
+      executionState: 'failed', desktopActive: false, currentTurnId: null,
+      bindingStateAtMs: Math.max(now, current.bindingStateAtMs ?? 0),
+    }),
+    bindingCursor: Math.max(current.bindingCursor ?? 0, failure.cursor) || undefined,
+  };
+  return next;
+}
 
 function retryAttempt(params: Record<string, unknown> | undefined) {
   const error = params?.error as { message?: unknown } | undefined;

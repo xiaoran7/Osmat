@@ -199,7 +199,7 @@ export function handleOsmatAndroidBack(
   if (store.checkpointsModalOpen) { store.setCheckpointsModalOpen(false); return true; }
   if (store.settingsOpen) { store.setSettingsOpen(false); return true; }
   if (store.findInChatOpen) { store.setFindInChatOpen(false); return true; }
-  if (store.rightSidebarOpen && (isMobile || isCompactOverlay)) {
+  if (store.rightSidebarOpen && (isMobile || isCompactOverlay || store.rightSidebarTab === 'sidechat' || store.rightSidebarTab === 'subagents')) {
     store.setRightSidebarOpen(false);
     return true;
   }

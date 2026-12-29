@@ -8,6 +8,7 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -205,6 +206,7 @@ class ShizukuStepExecutor(
     suspend fun executeActions(
         actions: List<String>,
         includeScreenshot: Boolean = false,
+        expectedTap: JsonElement? = null,
     ): JsonObject = mutex.withLock {
         val job = currentCoroutineContext().job
         backend.attachStepJob(job)
@@ -222,6 +224,22 @@ class ShizukuStepExecutor(
                 is LiveScreenVerification.Verified -> verified.screen
             }
             val batchBaselineScreen = cachedScreen ?: currentScreen
+            if (expectedTap != null) {
+                val node = currentScreen.elements.singleOrNull { actions.singleOrNull() == "tap #${it.id}" }
+                if (displayId != 0 || node == null || node.editable || !node.clickable ||
+                    node.packageName != currentScreen.packageName || expectedTap != buildJsonObject {
+                        put("displayId", displayId)
+                        put("packageName", node.packageName)
+                        put("id", node.id)
+                        put("label", node.text.ifEmpty { node.desc })
+                        put("x", node.centerX)
+                        put("y", node.centerY)
+                    }
+                ) {
+                    cachedScreen = null
+                    return@withLock errorJson("STALE_ELEMENT", "Recorded tap no longer matches the screen.", recoverable = true)
+                }
+            }
 
             var needsLiveVerification = false
             var pendingSettle = false

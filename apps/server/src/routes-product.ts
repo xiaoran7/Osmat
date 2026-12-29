@@ -631,7 +631,7 @@ export async function handleOsmatProductRoute(
           ...(body.activeLeafId === null ? { activeLeafId: null } : typeof body.activeLeafId === 'string' ? { activeLeafId: body.activeLeafId } : {}),
           ...(Array.isArray(body.allowedTools) ? { allowedTools: body.allowedTools.filter((t): t is string => typeof t === 'string') } : {}),
           ...(Array.isArray(body.todos) ? { todos: body.todos as Parameters<ProductStore['updateSession']>[1]['todos'] } : {}),
-        });
+        }, { summary: parseBoolParam(reqUrl.searchParams.get('summary')) });
       } catch (err) {
         if (err instanceof InvalidActiveLeafIdError) {
           sendJson(res, 400, { ok: false, error: err.code, message: err.message });

@@ -124,7 +124,7 @@ export const CORE_MESSAGES_EN = {
   providerProfilesLabel: 'Provider Profiles',
   switchingProviderProfile: 'Switching…',
   connectModelFirst: 'Connect a model service in Settings',
-  morePrefs: 'Preferences (Agent · Tier · Effort)',
+  morePrefs: 'More preferences',
   agentLabel: 'Execution Agent',
   osmatDefault: 'Osmat Default',
   tierLabel: 'Prompt & Tool Tier',

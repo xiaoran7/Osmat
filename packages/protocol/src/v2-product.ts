@@ -512,6 +512,7 @@ export type RunStreamSseEvent =
       type: 'turn_start';
       sessionId: string;
       turn: number;
+      assistantEntryId?: string;
     }
   | {
       type: 'thinking_delta';

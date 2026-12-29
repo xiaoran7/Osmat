@@ -512,7 +512,7 @@ describe('Quoted slash steer guard and slash-first quote formatting', () => {
     expect(ctx.onDispatchPayload.mock.calls[0]?.[1]).toBe(false);
   });
 
-  it('hides Send Now in AgentHubQueuedBanner for quoted slash prompts and handles queued retry cleanly', async () => {
+  it('only offers immediate steering for regular queued prompts', async () => {
     installFakeDom();
 
     const slashBannerHtml = renderToStaticMarkup(
@@ -524,14 +524,13 @@ describe('Quoted slash steer guard and slash-first quote formatting', () => {
         queueLength: 1,
         queueIndex: 0,
         sendingQueued: false,
-        canSend: false,
         canSteer: true,
         onFlushQueuedNow: vi.fn(),
         onEditQueued: vi.fn(),
         onCancelQueued: vi.fn(),
       }),
     );
-    expect(slashBannerHtml).not.toContain('Send Now');
+    expect(slashBannerHtml).not.toContain('Steer now');
 
     const normalBannerHtml = renderToStaticMarkup(
       createElement(AgentHubQueuedBanner, {
@@ -542,14 +541,13 @@ describe('Quoted slash steer guard and slash-first quote formatting', () => {
         queueLength: 1,
         queueIndex: 0,
         sendingQueued: false,
-        canSend: false,
         canSteer: true,
         onFlushQueuedNow: vi.fn(),
         onEditQueued: vi.fn(),
         onCancelQueued: vi.fn(),
       }),
     );
-    expect(normalBannerHtml).toContain('Send Now');
+    expect(normalBannerHtml).toContain('aria-label="Steer now"');
 
     // Failed quoted /compact at queue head while active turn is running: retry re-enqueues without steering
     const retrySlash = createDockHarness({

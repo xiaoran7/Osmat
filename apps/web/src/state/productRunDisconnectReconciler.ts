@@ -6,7 +6,8 @@ import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type { PersistentChatSession, SessionTreeEntry } from '@osmat/protocol';
 import type { ActiveStreamingRun, ConnectionRuntimeMode, LastRunOutcome, PendingRuntimeApproval } from '../types/product';
 import { setStreamingDeltaSnapshot } from './ephemeralStores';
-import { fetchProductSession, sortSessionsList } from './productApiClient';
+import { sortSessionsList } from './productApiClient';
+import { fetchRunSnapshot, type CaptureRunPage } from './productSessionPagination';
 import {
   fetchActiveProductRuns, syncAndroidSessionOverlay,
   type ActiveRunDescriptor,
@@ -22,6 +23,7 @@ import {
 export type ApprovalSnapshotFence = ApprovalSnapshotTracker;
 
 export interface ReconcileDetachedRunParams {
+  captureRunPage?: CaptureRunPage;
   connectionMode: ConnectionRuntimeMode;
   baseUrl?: string;
   resolveBaseUrl?: () => string;
@@ -65,6 +67,7 @@ export interface ReconcileDetachedRunResult {
 }
 
 export interface ResyncSessionSnapshotOnReplayGapParams {
+  captureRunPage?: CaptureRunPage;
   connectionMode: ConnectionRuntimeMode;
   baseUrl?: string;
   resolveBaseUrl?: () => string;
@@ -122,7 +125,7 @@ export async function reconcileDetachedRunDisconnect(
   params: ReconcileDetachedRunParams,
 ): Promise<ReconcileDetachedRunResult> {
   const {
-    connectionMode, baseUrl, resolveBaseUrl, sessionId, runIds, myEpoch, runEpochRef,
+    captureRunPage, connectionMode, baseUrl, resolveBaseUrl, sessionId, runIds, myEpoch, runEpochRef,
     manualAbortedRef, deletedSessionIdsRef, signal, sawTerminal, sawRunError, streamError,
     processor, streamingRunRef, runAbortRef, setStreamingRun, setLastRunAborted, setLastRunOutcome,
     approvalSnapshotRef, upsertApproval, clearRunApproval, pushToast,
@@ -157,11 +160,9 @@ export async function reconcileDetachedRunDisconnect(
       && myEpoch === runEpochRef.current
       && hasSnapshotCompletionBaseline(baseline)
     ) {
-      try {
-        canonicalSnapshot = await fetchProductSession(sessionId, signal);
-      } catch {
-        canonicalSnapshot = null;
-      }
+      canonicalSnapshot = await fetchRunSnapshot({
+        sessionId, myEpoch, runEpochRef, deletedSessionIdsRef, captureRunPage, signal,
+      });
       if (canonicalSnapshot) {
         snapshotOutcome = inspectCanonicalSnapshotCompletion({
           canonical: canonicalSnapshot,
@@ -237,7 +238,7 @@ export async function resyncSessionSnapshotOnReplayGap(
     myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(sessionId) || signal.aborted;
   if (isStale()) return;
   pausePendingDelta();
-  const canonical = await fetchProductSession(sessionId, signal);
+  const canonical = await fetchRunSnapshot(params);
   if (isStale()) return;
   if (!canonical || canonical.entries.length === 0) {
     throw new Error('Replay-gap snapshot resync failed: canonical session snapshot unavailable');

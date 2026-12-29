@@ -42,9 +42,10 @@ import { useTurnRestoreActions } from './turnRestoreApi';
 import {
   applyBootstrapModelReconciliation, applySelectedAgentChange, localComposerDefaults, readLocalMode,
   readLocalPermissionPolicy, rememberLocalMode, rememberLocalModel, rememberLocalPermissionPolicy, resolveBootstrapModelCatalog, resolveInitialCatalogSourceBaseUrl,
-  resolveRestoredSessionModelAndEffort, resolveSelectedModelEffort,
+  createModelEffortMemory, resolveRestoredSessionModelAndEffort,
 } from './composerPreferences';
 import { clearSessionRunUsage, lastUsageBySession, getComposerText, setComposerTextValue } from './ephemeralStores';
+import { estimateBase64DecodedBytes } from '../lib/composerSubmitPreflight';
 import {
   mergeBootstrapSessionsPreservingEntries,
   registerWakeFreshnessListeners, resolveActiveQueuedPrompt, resolveBootstrapLocalSession, resolveInitialProductBootDefaults,
@@ -60,7 +61,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
   const {
     sidebarCollapsed, toggleSidebarCollapsed, sidebarWidth, setSidebarWidth,
     rightSidebarOpen, setRightSidebarOpen, rightSidebarWidth, setRightSidebarWidth,
-    rightSidebarTab, openContextSidebar,
+    rightSidebarTab, subagentParentKey, openContextSidebar,
     modals, setDrawerOpen, setCommandPaletteOpen, setCheckpointsModalOpen, setSettingsOpen, setLaunchModalOpen,
     findInChatQuery, setFindInChatQuery, setFindInChatOpen,
   } = useProductLayoutState();
@@ -194,7 +195,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
 
   const {
     selectSessionAbortRef, hydratedSessionLruRef, paginationBySession,
-    loadHistory, loadFullHistory, loadOlderHistory, resetPagination,
+    loadHistory, loadFullHistory, loadOlderHistory, resetPagination, captureRunPage,
   } = useProductSessionPagination({
     sessionsRef, setSessions, activeSessionIdRef, selectSessionSeqRef, gatewayScopeSeqRef,
     deletedSessionIdsRef, streamingRunRef, getLiveEntries: () => liveEntriesRef.current, setHistory,
@@ -230,7 +231,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const token = sessionPatchSeqRef.current.next(sid);
     setSessions((prev) => prev.map((s) => (s.sessionId === sid ? { ...s, ...patch, generationParams: 'generationParams' in patch ? (patch.generationParams ?? undefined) : s.generationParams } : s)));
-    void updateProductSession(sid, patch)
+    void updateProductSession(sid, patch, { summary: true })
       .then((updated) => {
         if (!updated || !scopeGuard.isCurrent() || !sessionPatchSeqRef.current.isCurrent(sid, token)) return;
         setSessions((prev) => applyConfirmedSessionPatch(prev, sid, updated));
@@ -494,15 +495,18 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     if (!activeSessionIdRef.current) setDraftGenerationParams(next);
     else syncActiveSessionConfig({ generationParams: next ?? null });
   }, [syncActiveSessionConfig]);
+  const [effortForModel] = useState(() => createModelEffortMemory<ProductEffortLevel>());
   const setEffortLevel = useCallback((effort: ProductEffortLevel) => {
     composerRef.current.effort = effort;
     setEffortLevelState(effort);
     rememberLocalModel(composerRef.current.agentId, composerRef.current.modelId, effort);
-    syncActiveSessionConfig({ effort });
+    syncActiveSessionConfig({ modelId: composerRef.current.modelId, effort });
   }, [syncActiveSessionConfig]);
   const setSelectedModelId = useCallback((modelId: string) => {
     const { modelId: prevModelId, effort: prevEffort, models: curModels, agentId } = composerRef.current;
-    const effort = resolveSelectedModelEffort(curModels, modelId, prevEffort);
+    const scope = JSON.stringify([gatewayScopeSeqRef.current, activeSessionIdRef.current, agentId,
+      settingsRef.current.activeModelProfileId, catalogSourceBaseUrlRef.current]);
+    const effort = effortForModel(scope, prevModelId, prevEffort, modelId, curModels.find(model => model.id === modelId)?.supportedEfforts);
     if (modelId !== prevModelId && activeSessionIdRef.current) {
       clearSessionRunUsage(activeSessionIdRef.current);
     }
@@ -511,7 +515,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     setEffortLevelState(effort);
     setSelectedModelIdState(modelId);
     syncActiveSessionConfig({ modelId, effort });
-  }, [syncActiveSessionConfig]);
+  }, [effortForModel, syncActiveSessionConfig]);
   const setSelectedAgentId = useCallback((agentId: string) => {
     const next = applySelectedAgentChange({
       catalog: { agents, models, workspaces, hostCapabilities, settings },
@@ -571,12 +575,27 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     queuedBySessionRef.current = next;
     setQueuedBySession(next);
   }, []);
+  const editQueuedPrompt = useCallback((itemId: string) => {
+    const { next, removed } = removeQueuedItemFromRecord(queuedBySessionRef.current, itemId);
+    if (!removed || removed.sessionId !== activeSessionIdRef.current || removed.sessionId !== activeSessionId ||
+        (removed.steerRunId && !removed.paused)) return;
+    setComposerTextValue([getComposerText(), removed.text].filter(Boolean).join('\n\n'));
+    addImageAttachments((removed.images ?? []).map((file, index) => ({
+      ...file, id: `${itemId}-img-${index}`, name: file.name || `image-${index + 1}`, sizeBytes: estimateBase64DecodedBytes(file.dataBase64),
+    })));
+    addDocumentAttachments((removed.documents ?? []).map((file, index) => ({
+      ...file, id: `${itemId}-doc-${index}`, name: file.name || `document-${index + 1}.pdf`, sizeBytes: estimateBase64DecodedBytes(file.dataBase64),
+    })));
+    queuedBySessionRef.current = next;
+    setQueuedBySession(next);
+  }, [activeSessionId, addImageAttachments, addDocumentAttachments]);
 
   const {
     liveEntriesRef, promptSuggestion, clearPromptSuggestion, sendPrompt,
     reattachActiveSessionRun, steerActiveRun, abortRun, resolvePendingApproval,
     regenerateFromEntry, editUserEntryAndRerun, retryLastTurn,
   } = useProductRunActions({
+    captureRunPage: connectionMode === 'server-hub' ? captureRunPage : undefined,
     connectionMode, settings, hostCapabilities, models, selectedWorkspacePath, selectedAgentId,
     strengthProfile, selectedModelId, harnessMode, permissionPolicy, executionPlane, effortLevel, generationParams,
     quotesByScopeRef, imagesByScopeRef, documentsByScopeRef, clearQuotes, clearImageAttachments, clearDocumentAttachments,
@@ -630,11 +649,11 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     if (!target || (target.steerRunId && !target.paused) || activeSessionIdRef.current !== target.sessionId) return;
     const running = streamingRunRef.current;
     if (!running) {
-      await sendPromptRef.current(target.text, target.sessionId, { queuedId: itemId, images: target.images });
+      await sendPromptRef.current(target.text, target.sessionId, { queuedId: itemId, images: target.images, documents: target.documents });
       return;
     }
     if (running.sessionId !== target.sessionId) return;
-    await steerActiveRun(target.text, target.images, itemId);
+    await steerActiveRun(target.text, target.images, { queuedId: itemId, documents: target.documents });
   }, [steerActiveRun]);
 
   sendPromptRef.current = sendPrompt;
@@ -721,7 +740,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
   return useMemo<OsmatProductStore>(() => ({
     activePage: activePageState, setActivePage, sidebarCollapsed, toggleSidebarCollapsed, sidebarWidth, setSidebarWidth,
     drawerOpen: modals.drawer, setDrawerOpen, rightSidebarOpen, setRightSidebarOpen, rightSidebarWidth, setRightSidebarWidth, rightSidebarTab,
-    openContextSidebar, commandPaletteOpen: modals.palette, setCommandPaletteOpen,
+    openContextSidebar, subagentParentKey, commandPaletteOpen: modals.palette, setCommandPaletteOpen,
     checkpointsModalOpen: modals.checkpoints, setCheckpointsModalOpen, settingsOpen: modals.settings, setSettingsOpen,
     launchModalOpen: modals.launch, setLaunchModalOpen, findInChatOpen: modals.find, setFindInChatOpen,
     findInChatQuery, setFindInChatQuery, serverVersion, connectionMode, connectionLabel, gatewayBaseUrl, saveGatewayBaseUrl,
@@ -741,7 +760,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     attachedImages, addImageAttachments, removeImageAttachment, clearImageAttachments,
     attachedDocuments, addDocumentAttachments, removeDocumentAttachment, clearDocumentAttachments,
     streamingRun, ...compareActions, lastRunAborted, lastRunOutcome, queuedPrompt, queuedPromptEntry, queuedPrompts, sendPrompt, steerActiveRun, promptSuggestion, clearPromptSuggestion,
-    enqueuePrompt, removeQueuedPrompt, promoteQueuedPromptToSteer, abortRun, pendingApproval, pendingApprovals,
+    enqueuePrompt, removeQueuedPrompt, editQueuedPrompt, promoteQueuedPromptToSteer, abortRun, pendingApproval, pendingApprovals,
     resolvePendingApproval, retryLastTurn, regenerateFromEntry, editUserEntryAndRerun, checkpoints, rollbackCheckpoint, previewTurnRestore, restoreTurn, settings, updateSettings, compiledPrompt,
     refreshCompiledPrompt, memory, mutateMemory, skills, toggleSkill, createSkill, patchSkill, deleteSkill,
     commands, refreshCommands, createCommand, patchCommand, deleteCommand, rulesSummary, refreshRules, createRule, patchRule, deleteRule,
@@ -750,7 +769,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     invokeShizukuAction, invokeTermuxAction, invokeMediaAction, toasts, pushToast, dismissToast, pauseToast, resumeToast,
   }), [
     activePageState, setActivePage, sidebarCollapsed, toggleSidebarCollapsed, sidebarWidth, setSidebarWidth,
-    modals.drawer, setDrawerOpen, rightSidebarOpen, setRightSidebarOpen, rightSidebarWidth, setRightSidebarWidth, rightSidebarTab, openContextSidebar,
+    modals.drawer, setDrawerOpen, rightSidebarOpen, setRightSidebarOpen, rightSidebarWidth, setRightSidebarWidth, rightSidebarTab, subagentParentKey, openContextSidebar,
     modals.palette, setCommandPaletteOpen, modals.checkpoints, setCheckpointsModalOpen, modals.settings, setSettingsOpen,
     modals.launch, setLaunchModalOpen, modals.find, setFindInChatOpen, findInChatQuery, serverVersion, connectionMode,
     connectionLabel, gatewayBaseUrl, saveGatewayBaseUrl, hostCapabilities, osmatHome, models, magpieConnected, bootstrapped, refreshBootstrap,
@@ -764,7 +783,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     quotes, addQuote, removeQuote, clearQuotes, attachedImages, addImageAttachments, removeImageAttachment, clearImageAttachments,
     attachedDocuments, addDocumentAttachments, removeDocumentAttachment, clearDocumentAttachments,
     streamingRun, compareActions, lastRunAborted, lastRunOutcome, queuedPrompt, queuedPromptEntry, queuedPrompts, promptSuggestion, clearPromptSuggestion,
-    sendPrompt, steerActiveRun, enqueuePrompt, removeQueuedPrompt, promoteQueuedPromptToSteer, abortRun, pendingApproval, pendingApprovals, resolvePendingApproval,
+    sendPrompt, steerActiveRun, enqueuePrompt, removeQueuedPrompt, editQueuedPrompt, promoteQueuedPromptToSteer, abortRun, pendingApproval, pendingApprovals, resolvePendingApproval,
     retryLastTurn, regenerateFromEntry, editUserEntryAndRerun, checkpoints, rollbackCheckpoint, previewTurnRestore, restoreTurn,
     settings, updateSettings, compiledPrompt, refreshCompiledPrompt, memory, mutateMemory, skills, toggleSkill, createSkill, patchSkill, deleteSkill,
     commands, refreshCommands, createCommand, patchCommand, deleteCommand, rulesSummary, refreshRules, createRule, patchRule, deleteRule,

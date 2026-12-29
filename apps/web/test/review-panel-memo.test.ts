@@ -43,7 +43,7 @@ function sameDeps(a?: unknown[], b?: unknown[]): boolean {
 
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
-  return {
+  const hooks = {
     ...actual,
     useState(init: unknown) {
       const h = harnessBox.current;
@@ -104,6 +104,7 @@ vi.mock('react', async (importOriginal) => {
       return ':r-review-memo:';
     },
   };
+  return { ...hooks, useLayoutEffect: hooks.useEffect };
 });
 
 import { ContextReviewPanel, type ContextReviewPanelProps } from '../src/components/ContextFilesAndReview';

@@ -676,11 +676,12 @@
 .ah-tree-cluster .ah-tree-meta { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .ah-tree-cluster.has-selected-child { background: var(--remote-selected); }
 .ah-tree-sub-toggle {
-  width: calc(100% - 26px);
-  margin-left: 26px;
+  width: auto; min-width: 40px; justify-content: center;
+  gap: 4px; padding-inline: 6px;
   font-size: 0.75rem;
-  color: var(--cds-clay-ink);
 }
+.ah-tree-sub-toggle[data-state="running"] { color: var(--cds-clay-ink); }
+.ah-tree-sub-toggle[data-state="waiting"] { background: var(--cds-clay-soft); color: var(--cds-clay-ink); }
 @media (hover: hover) and (pointer: fine) {
   .ah-tree-cluster:hover, .ah-tree-sub-toggle:hover { background: var(--remote-hover); }
 }

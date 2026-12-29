@@ -27,7 +27,7 @@ interface ComposerModelListProps {
   onAdvOpenChange: (next: boolean) => void;
   strengthItems: ReadonlyArray<{ value: ModelStrengthProfile; label: string; desc: string }>;
   onSelectAgent: (agentId: string) => void;
-  onBack: () => void;
+  onBack: (adjustable: boolean) => void;
   onClose: () => void;
 }
 
@@ -556,7 +556,7 @@ export function ComposerModelList({
                   if (firstMatch) {
                     e.preventDefault();
                     store.setSelectedModelId(firstMatch.id);
-                    onBack();
+                    onBack(Boolean(firstMatch.supportedEfforts?.length));
                   }
                 }
               }}
@@ -587,7 +587,7 @@ export function ComposerModelList({
                     disabled={isSwitchingProfile}
                     onClick={() => {
                       store.setSelectedModelId(m.id);
-                      onBack();
+                      onBack(Boolean(m.supportedEfforts?.length));
                     }}
                   >
                     <span className="composer-tier-option-main is-model-row">

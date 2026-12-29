@@ -437,7 +437,9 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   for (let turn = 1; turn <= maxTurns; turn += 1) {
     if (signal?.aborted) return finishAborted(turn);
 
-    onLoopEvent?.({ type: 'turn_start', sessionId, turn });
+    const assistantEntryId = allocateEntryId();
+    const appendAssistant: typeof appendEntry = partial => appendEntry(partial, assistantEntryId);
+    onLoopEvent?.({ type: 'turn_start', sessionId, turn, assistantEntryId });
     const toolsChanged = wireTools.length !== activeTools.length;
     const cacheInvalidated = !branchSlot.hasCurrent();
     if (toolsChanged || skillsDirty || cacheInvalidated) {
@@ -523,7 +525,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     if (signal?.aborted) return finishAborted(turn);
     if (!turnRes.ok) {
       if (turnRes.streamInterrupted) {
-        recordInterruptedAssistantTurn({ turn, resolvedModel, streamedText, turnRes, appendEntry, messages });
+        recordInterruptedAssistantTurn({ turn, resolvedModel, streamedText, turnRes, appendEntry: appendAssistant, messages });
       }
       if (canResumeInterruptedTurn(turnRes, streamResumesUsed, turn, maxTurns)) {
         streamResumesUsed += 1;
@@ -542,7 +544,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
 
     streamResumesUsed = 0;
     const assistantEntry = recordAssistantTurn({
-      turn, resolvedModel, turnRes, appendEntry, messages,
+      turn, resolvedModel, turnRes, appendEntry: appendAssistant, messages,
     });
 
     if (turnRes.toolCalls.length === 0) {

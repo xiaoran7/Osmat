@@ -494,9 +494,10 @@ class WorkOverlayGesturesAndDockTest {
     }
 
     @Test
-    fun `decoupled activeSessionKey preserves handle, remote visibility, alert suppression, and recovery without bypassing floating gate`() {
+    fun `navigation keeps the selected session but only a visible chat suppresses its alerts`() {
         val prevVisible = OsmatNotificationHelper.isForegroundVisible
         val prevActive = OsmatNotificationHelper.activeSessionKey
+        val prevChat = OsmatNotificationHelper.visibleSessionKey
         val prevScreenProvider = OsmatNotificationHelper.screenInteractiveProvider
         try {
             OsmatNotificationHelper.isForegroundVisible = true
@@ -548,7 +549,6 @@ class WorkOverlayGesturesAndDockTest {
                 ),
             )
 
-            // (3) Foreground notification suppression stays active when floatingSessionKey clears.
             val activeAfterClear = OsmatAndroidBridge.resolveMirroredActiveSessionKey(
                 currentActiveSessionKey = OsmatNotificationHelper.activeSessionKey,
                 floatingSessionKey = "",
@@ -556,7 +556,13 @@ class WorkOverlayGesturesAndDockTest {
             )
             assertEquals("ah:pc-1::hub-9", activeAfterClear)
             OsmatNotificationHelper.activeSessionKey = activeAfterClear
+            OsmatNotificationHelper.visibleSessionKey = ""
+            assertFalse(OsmatNotificationHelper.isSessionInForeground("ah:pc-1::hub-9"))
+            OsmatNotificationHelper.visibleSessionKey = activeAfterClear
             assertTrue(OsmatNotificationHelper.isSessionInForeground("ah:pc-1::hub-9"))
+            assertFalse(OsmatNotificationHelper.isSessionInForeground("ah:pc-1::hub-10"))
+            OsmatNotificationHelper.screenInteractiveProvider = { false }
+            assertFalse(OsmatNotificationHelper.isSessionInForeground("ah:pc-1::hub-9"))
 
             // (4) WebView recovery restores activeSessionKey when floatingSessionKey is blank.
             assertEquals(
@@ -588,6 +594,7 @@ class WorkOverlayGesturesAndDockTest {
         } finally {
             OsmatNotificationHelper.isForegroundVisible = prevVisible
             OsmatNotificationHelper.activeSessionKey = prevActive
+            OsmatNotificationHelper.visibleSessionKey = prevChat
             OsmatNotificationHelper.screenInteractiveProvider = prevScreenProvider
         }
     }

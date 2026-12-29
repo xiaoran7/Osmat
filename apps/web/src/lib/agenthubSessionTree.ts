@@ -108,8 +108,14 @@ export function sameProviderSessionId(a: string | null | undefined, b: string | 
 }
 
 export function preserveFinishedCodexTurn(previous: RemoteSessionInfo | undefined, incoming: RemoteSessionInfo) {
-  if (!previous || !previous.controlConnected || !incoming.controlConnected ||
-      previous.hostGeneration !== incoming.hostGeneration || !sameProviderSessionId(previous.providerSessionId, incoming.providerSessionId) ||
+  if (!previous || previous.hostGeneration !== incoming.hostGeneration ||
+      !sameProviderSessionId(previous.providerSessionId, incoming.providerSessionId)) return incoming;
+  const failedTurnId = previous.failedTurnId;
+  if (failedTurnId && (!incoming.currentTurnId || incoming.currentTurnId === failedTurnId)) {
+    if (incoming.currentTurnId === failedTurnId) return { ...incoming, executionState: 'failed', currentTurnId: null, desktopActive: false, failedTurnId };
+    if (!incoming.desktopActive) incoming = { ...incoming, failedTurnId };
+  }
+  if (!previous.controlConnected || !incoming.controlConnected ||
       (previous.currentTurnId ?? null) !== null || (incoming.currentTurnId ?? null) !== null ||
       !isTerminalExecutionState(previous.executionState) || !isLiveRunningExecutionState(incoming.executionState)) return incoming;
   return { ...incoming, executionState: previous.executionState, bindingStateAtMs: previous.bindingStateAtMs };

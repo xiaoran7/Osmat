@@ -240,7 +240,8 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     },
     draftScopeKey,
   );
-  const collapsed = folded && isMobile && !canSendIdle && !isCurrentSessionRunning && !voice.active;
+  const collapsed = folded && isMobile && !canSendIdle && !isCurrentSessionRunning && !voice.active &&
+    !store.queuedPrompts?.length && !store.queuedPrompt;
   useEffect(() => {
     if (!stageVisible || collapsed) {
       imeGuard.reset();
@@ -482,14 +483,6 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     <>
       <ComposerApprovalBanner key={visibleApprovalKey || 'none'} approval={visibleApproval} queueCount={visibleApprovalQueueCount} onResolve={(ok, allow) => void store.resolvePendingApproval(ok, allow, visibleApprovalKey || undefined)} />
       <ComposerQuotesTray quotes={store.quotes} onRemove={store.removeQuote} />
-      <ComposerQueuedBar
-        queuedPrompt={store.queuedPrompt}
-        queuedPrompts={store.queuedPrompts}
-        onPromoteToSteer={store.streamingRun && (!isCurrentSessionRunning || store.connectionMode === 'browser-local')
-          ? undefined : store.promoteQueuedPromptToSteer}
-        onRemoveItem={(id) => store.removeQueuedPrompt?.(id)}
-        onCancel={() => store.enqueuePrompt('', store.activeSession?.sessionId)}
-      />
 
       <div className={`remote-composer-shell${dragHover ? ' is-drag-hover' : ''}`}
         onMouseDownCapture={keepComposerButtonTarget} onClickCapture={keepComposerButtonTarget}>
@@ -631,6 +624,14 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
           ) : null}
         </div>
 
+        <ComposerQueuedBar
+          queuedPrompt={store.queuedPrompt} queuedPrompts={store.queuedPrompts} running={isCurrentSessionRunning}
+          onPromoteToSteer={store.streamingRun && (!isCurrentSessionRunning || store.connectionMode === 'browser-local')
+            ? undefined : store.promoteQueuedPromptToSteer}
+          onRemoveItem={store.removeQueuedPrompt}
+          onEditItem={store.editQueuedPrompt}
+          onCancel={() => store.enqueuePrompt('', store.activeSession?.sessionId)}
+        />
         <form
           ref={formRef}
           className={`remote-composer-card${dragHover ? ' is-drag-hover' : ''}`}

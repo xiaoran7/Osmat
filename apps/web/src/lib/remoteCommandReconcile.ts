@@ -6,6 +6,7 @@
  */
 import type { RemoteCommandRecord, RemoteSessionDetail } from './agenthubRemoteClient';
 import { formatRemoteErrorCode, type RemoteSessionInfo } from './agenthubRemoteFold';
+import { sameProviderSessionId } from './agenthubSessionTree';
 import { remotePermissionSettings } from './composerPermissions';
 import type { OptimisticRemotePrompt } from '../state/agentHubFsm';
 import { resolveEffectiveBindingStateAtMs } from '../state/sessionStateFence';
@@ -45,6 +46,7 @@ export function buildOptimisticSendPromptEntry(params: {
   id: string;
   runnerId: string;
   hubSessionId: string;
+  providerSessionId?: string;
   text: string;
   clientCmdId: string;
   createdAt: number;
@@ -62,6 +64,7 @@ export function buildOptimisticSendPromptEntry(params: {
     id: params.id,
     runnerId: params.runnerId,
     hubSessionId: params.hubSessionId,
+    providerSessionId: params.providerSessionId,
     text: params.text,
     rawText: params.text,
     clientCmdId: params.clientCmdId,
@@ -78,8 +81,9 @@ export function buildOptimisticSendPromptEntry(params: {
   };
 }
 
-type ExtractedRemoteCommandReceipt = NonNullable<RemoteCommandRecord['receipt']> & {
+export type ExtractedRemoteCommandReceipt = NonNullable<RemoteCommandRecord['receipt']> & {
   client_cmd_id?: string;
+  hub_session_id?: string;
 };
 
 export function extractRemoteCommandReceipt(result: {
@@ -128,6 +132,7 @@ export function canApplyTurnStart(
   turnId?: string,
 ): boolean {
   if (session.hostGeneration && session.hostGeneration !== generation) return false;
+  if (turnId && turnId === session.failedTurnId) return false;
   if (session.currentTurnId) return session.currentTurnId === turnId;
   return (session.bindingStateAtMs ?? 0) <= startedAt;
 }
@@ -390,7 +395,7 @@ export function applyAcceptedTurnStartToSessions(
     return {
       ...s,
       controlConnected: true,
-      ...(nextTurn ? { executionState: 'running', currentTurnId: turnId } : {}),
+      ...(nextTurn ? { executionState: 'running', currentTurnId: turnId, failedTurnId: undefined } : {}),
       ...(nextBindingStateAtMs !== undefined ? { bindingStateAtMs: nextBindingStateAtMs } : {}),
       ...(shouldStamp ? { bindingCursor: undefined } : {}),
     };
@@ -483,16 +488,26 @@ export function refreshSteerRetryCommand(
   });
 }
 
+export function matchesPromptReceipt(item: OptimisticRemotePrompt, receipt: ExtractedRemoteCommandReceipt) {
+  const bound = receipt.result?.binding;
+  return (!receipt.hub_session_id || receipt.hub_session_id === item.hubSessionId) &&
+    (!receipt.client_cmd_id || !item.clientCmdId || receipt.client_cmd_id === item.clientCmdId) &&
+    (!bound || (bound.hub_session_id === item.hubSessionId &&
+      (!bound.host_generation || !item.retryCommand || bound.host_generation === item.retryCommand.hostGeneration) &&
+      (!bound.provider_session_id || !item.providerSessionId || sameProviderSessionId(bound.provider_session_id, item.providerSessionId))));
+}
+
 export function promptWithReceipt(
   item: OptimisticRemotePrompt,
-  receipt: NonNullable<RemoteCommandRecord['receipt']>,
+  receipt: ExtractedRemoteCommandReceipt,
 ): OptimisticRemotePrompt {
+  if (!matchesPromptReceipt(item, receipt)) return item;
   const status = receipt.status.trim().toLowerCase();
   if (status === 'accepted' || status === 'running' || status === 'succeeded') {
     const turnId = item.turnId || receipt.result?.turn?.id;
     const nextRetry = status === 'running' ? item.retryCommand : undefined;
     return item.status === 'sent' && item.turnId === turnId && !item.errorCode && item.retryCommand === nextRetry ? item : {
-      ...item, status: 'sent', turnId, errorCode: undefined, errorMessage: undefined, retryCommand: nextRetry,
+      ...item, status: 'sent', turnId, errorCode: undefined, errorMessage: undefined, retryCommand: nextRetry, rejectedByRunner: undefined,
     };
   }
   if (!['failed', 'rejected', 'indeterminate'].includes(status)) return item;
@@ -506,6 +521,8 @@ export function promptWithReceipt(
     ...item,
     status: 'failed',
     errorCode,
+    rejectedByRunner: status === 'rejected' && item.status !== 'failed' && !!item.retryCommand &&
+      (errorCode === 'session_not_bound' || (errorCode === 'session_control_lost' && !!item.expectedTurnId)),
     retryCommand: nextRetry,
     errorMessage: formatRemoteErrorCode(errorCode, '远端工作站拒绝了消息'),
   };

@@ -63,9 +63,9 @@ export function nativeSessionId(
   return nativeIds.has(unprefixed) ? unprefixed : undefined;
 }
 
-function priority(item: Conversation) {
-  if (item.status.dotClass === 'waiting') return 3;
-  if (item.status.dotClass === 'running') return 2;
+function priority(item: Conversation, status = item.status) {
+  if (status.dotClass === 'waiting') return 3;
+  if (status.dotClass === 'running') return 2;
   return item.kind === 'local' && item.session.pinned ? 1 : 0;
 }
 
@@ -112,8 +112,9 @@ export function combineConversations(
       continue;
     }
     match.mirror = item;
-    if (priority(item) > priority(match)) match.status = item.status;
-    match.pendingCount = Math.max(match.pendingCount, item.pendingCount);
+    const { status, pendingCount } = item.ownActivity ?? item;
+    if (priority(item, status) > priority(match)) match.status = status;
+    match.pendingCount = Math.max(match.pendingCount, pendingCount);
     match.lastActivityAtMs = Math.max(match.lastActivityAtMs ?? 0, item.lastActivityAtMs ?? 0);
   }
   return items.sort(

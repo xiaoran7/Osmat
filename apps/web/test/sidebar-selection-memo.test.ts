@@ -283,7 +283,7 @@ describe('Sidebar selection decoupling & row memoization', () => {
     expect(archivedHtml).toContain('Archived Local Claude');
   });
 
-  it('preserves main-session counts, selectedChild auto-expand, and archive tab isolation when a subagent is selected', () => {
+  it('preserves parent counts, the selected child indicator and archive isolation without exposing child titles', () => {
     const parentCand: RemoteDiscoveryCandidate = {
       providerSessionId: 'antigravity_p1',
       workspacePath: '/repo',
@@ -348,12 +348,12 @@ describe('Sidebar selection decoupling & row memoization', () => {
         createElement(SidebarAgentHubPanel, { store: archivedStore, agentHub: stubHub, isMobile: false })),
     );
 
-    // Active tab shows 2 main sessions (parent + codex), auto-expands selected subagent, and excludes archived-only Claude
     expect(activeHtml.match(/class="ah-tree-slot"/g)).toHaveLength(2);
     expect(activeHtml).toContain('<span class="tabular">2</span>');
     expect(activeHtml).toContain('has-selected-child');
-    expect(activeHtml).toContain('ah-tree-sublist');
-    expect(activeHtml).toContain('Check SQLite WAL');
+    expect(activeHtml).toContain('ah-tree-sub-toggle');
+    expect(activeHtml).not.toContain('ah-tree-sublist');
+    expect(activeHtml).not.toContain('Check SQLite WAL');
     expect(activeHtml.match(/aria-current="page"/g)).toHaveLength(1);
     expect(activeHtml).not.toContain('Archived Local Claude');
 

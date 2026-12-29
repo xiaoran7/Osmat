@@ -4,7 +4,8 @@ import { describe, expect, it } from 'vitest';
 import type { PersistentChatSession } from '@osmat/protocol';
 import { I18nProvider } from '../src/i18n/messages';
 import { AgentHubSwarmPanel } from '../src/components/AgentHubSwarmPanel';
-import { resolveParentExpanded, SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
+import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
+import { ContextSubagentsPanel } from '../src/components/ContextSubagentsPanel';
 import { SidebarSessionRow, type SidebarSessionRowProps } from '../src/components/SidebarSessionRow';
 import {
   parseRunnerHelloData,
@@ -12,7 +13,7 @@ import {
   type RemoteRunnerInfo,
   type RemoteSessionInfo,
 } from '../src/lib/agenthubRemoteFold';
-import { buildAgentHubSidebarModel, enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
+import { buildAgentHubSidebarModel, deriveAgentHubSessionStatus, enrichSessionsWithRunners } from '../src/lib/agenthubSessionTree';
 import { resolveRemoteSubagentFamily } from '../src/lib/agenthubSubagentTree';
 import { combineConversations, filterConversations } from '../src/lib/conversationList';
 import { stabilizeRunners, stabilizeSessions } from '../src/state/agentHubDiff';
@@ -228,6 +229,15 @@ describe('Subagent session tree nesting & swarm navigation', () => {
     const combined = combineConversations(localSessions, remoteModel.items, runner, undefined, undefined, false);
     expect(combined).toHaveLength(4);
     expect(combined.filter((c) => c.kind === 'local')).toHaveLength(2);
+    const mirror = {
+      ...remoteModel.items[0]!, agent: 'osmat', providerSessionId: 'osmat_local-root', runnerId: runner.id,
+      status: deriveAgentHubSessionStatus({ executionState: 'idle', pendingCount: 2 }), pendingCount: 2,
+      ownActivity: { status: deriveAgentHubSessionStatus({ executionState: 'idle' }), pendingCount: 0 },
+    };
+    const native = combineConversations(localSessions, [mirror], runner, undefined, undefined, false);
+    expect(native.find(item => item.key === 'local:local-root')).toMatchObject({
+      status: { dotClass: 'idle' }, pendingCount: 0, mirror: { pendingCount: 2 },
+    });
   });
 
   it('never merges same-title independent sessions and never cross-links across devices', () => {
@@ -401,15 +411,17 @@ describe('Subagent session tree nesting & swarm navigation', () => {
       ),
     );
 
-    // 1 top-level slot, auto-expanded to show 2 subrows with active child marked aria-current="page"
     expect(html.match(/class="ah-tree-slot"/g)).toHaveLength(1);
     expect(html).toContain('has-selected-child');
-    expect(html).toContain('ah-tree-sublist');
+    expect(html).not.toContain('ah-tree-sublist');
     expect(html).toContain('2 子代理 · 1 运行中');
-    expect(html.split('ah-tree-sublist')[0]).not.toContain('turn-progress-indicator');
-    expect(html.match(/turn-progress-indicator/g)).toHaveLength(1);
-    expect(html).toContain('Check SQLite WAL');
+    expect(html).not.toContain('turn-progress-indicator');
+    expect(html).not.toContain('Check SQLite WAL');
     expect(html.match(/aria-current="page"/g)).toHaveLength(1);
+    const details = renderToStaticMarkup(createElement(ContextSubagentsPanel, { hub: stubHub, isEn: false }));
+    expect(details.match(/class="ah-tree-subrow"/g)).toHaveLength(2);
+    expect(details).toContain('Check SQLite WAL');
+    expect(details).toContain('正在工作');
   });
 
   it('enriches child titles without duplicating sidebar navigation in the timeline', () => {
@@ -676,7 +688,7 @@ describe('Subagent session tree nesting & swarm navigation', () => {
     expect(withPending.items[0]!.status).toEqual({ dotClass: 'waiting', badgeLabel: 'Approval', badgeKind: 'waiting' });
   });
 
-  it('keeps manual expand state stable when a candidate parent transitions to a bound session', () => {
+  it('targets the same right sidebar when a candidate parent becomes bound', () => {
     const parentCand: RemoteDiscoveryCandidate = {
       providerSessionId: 'antigravity_parent-bind',
       workspacePath: 'ws-repo-0123456789abcdef',
@@ -716,9 +728,9 @@ describe('Subagent session tree nesting & swarm navigation', () => {
       return findToggleButton(props.children);
     };
 
-    const expandedOverrides = new Map<string, boolean>();
+    const opened: string[] = [];
     const rowFn = (SidebarSessionRow as unknown as { type: (props: SidebarSessionRowProps) => ReactElement }).type;
-    const baseRowProps: Omit<SidebarSessionRowProps, 'item' | 'isExpanded'> = {
+    const baseRowProps: Omit<SidebarSessionRowProps, 'item'> = {
       isSelected: false,
       isChecked: false,
       reconnecting: false,
@@ -735,9 +747,7 @@ describe('Subagent session tree nesting & swarm navigation', () => {
         archiveSession: async () => true,
         deleteSession: async () => {},
       },
-      onToggleExpand: (parentKey, nextExpanded) => {
-        expandedOverrides.set(parentKey, nextExpanded);
-      },
+      onOpenSubagents: parentKey => opened.push(parentKey),
       onOpen: () => {},
       onWarm: () => {},
       onCancelWarm: () => {},
@@ -746,11 +756,10 @@ describe('Subagent session tree nesting & swarm navigation', () => {
       onCloseRename: () => {},
     };
 
-    const candToggle = findToggleButton(rowFn({ ...baseRowProps, item: candItem, isExpanded: false }));
+    const candToggle = findToggleButton(rowFn({ ...baseRowProps, item: candItem }));
     expect(candToggle).not.toBeNull();
     candToggle!.props.onClick!({ stopPropagation: () => {} });
-    expect(expandedOverrides.get('pc-1/antigravity_parent-bind')).toBe(true);
-    expect(resolveParentExpanded(candItem, expandedOverrides, false)).toBe(true);
+    expect(opened).toEqual(['pc-1/antigravity_parent-bind']);
 
     // Transition candidate -> bound session (item.key changes from cand:... to bound:...)
     const boundSessions = enrichSessionsWithRunners(
@@ -768,12 +777,9 @@ describe('Subagent session tree nesting & swarm navigation', () => {
     });
     const boundItem = boundModel.items[0]!;
     expect(boundItem.key.startsWith('bound:')).toBe(true);
-    expect(resolveParentExpanded(boundItem, expandedOverrides, false)).toBe(true);
-
-    // Collapsing on the bound row updates the same stable key
-    const boundToggle = findToggleButton(rowFn({ ...baseRowProps, item: boundItem, isExpanded: true }));
+    const boundToggle = findToggleButton(rowFn({ ...baseRowProps, item: boundItem }));
     expect(boundToggle).not.toBeNull();
     boundToggle!.props.onClick!({ stopPropagation: () => {} });
-    expect(resolveParentExpanded(boundItem, expandedOverrides, false)).toBe(false);
+    expect(opened).toEqual(['pc-1/antigravity_parent-bind', 'pc-1/antigravity_parent-bind']);
   });
 });

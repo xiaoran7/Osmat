@@ -326,7 +326,6 @@ describe('Remote queue retry FIFO gating, queueIndex reset, and blocker copy', (
         queueLength: batch2.length,
         queueIndex: refilled.composerProps.queueIndex,
         sendingQueued: false,
-        canSend: true,
         canSteer: false,
         retryDisabledReason: refilled.composerProps.retryDisabledReason,
         onRetryQueued: refilled.composerProps.onRetryQueued,
