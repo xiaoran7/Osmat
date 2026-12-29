@@ -8,6 +8,8 @@ import { getMessages, type OsmatLocale } from '../i18n/messages';
 import {
   formatCompactTokens,
   formatUsd,
+  type RemotePluginItem,
+  type RemotePluginsResponse,
   type RemoteUsageDigest,
   type RemoteUsageRankRow,
 } from './agenthubRemoteClient';
@@ -198,4 +200,21 @@ export function formatInsightsCacheHitRate(
     return safeRead === 0 && safeIn > 0 ? '0%' : '--';
   }
   return formatRatioPercent(safeRead, computeRowPromptTokens(safeIn, safeRead, safeWrite, 'exclusive'));
+}
+
+export function pluginBusyKey(plugin: Pick<RemotePluginItem, 'id' | 'runner_id'>): string {
+  return `${plugin.runner_id ?? 'hub'}-${plugin.id}`;
+}
+
+export function flattenRemotePlugins(payload: RemotePluginsResponse | null | undefined): RemotePluginItem[] {
+  if (!payload) return [];
+  const flat: RemotePluginItem[] = Array.isArray(payload.plugins) ? [...payload.plugins] : [];
+  if (flat.length === 0 && Array.isArray(payload.runners)) {
+    for (const r of payload.runners) {
+      for (const p of r.plugins ?? []) {
+        flat.push({ ...p, runner_id: p.runner_id ?? r.runner_id ?? r.id });
+      }
+    }
+  }
+  return flat;
 }

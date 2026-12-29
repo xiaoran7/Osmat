@@ -527,7 +527,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
           return (
             <div className="settings-pane-stack">
               <Suspense fallback={<div className="osmat-skeleton-card" style={{ height: 220 }} />}>
-                <PlatformInsightsPanel key={agentHub?.endpointKey ?? 'none'} endpointKey={agentHub?.endpointKey} runners={agentHub?.runners ?? []} onToast={store.pushToast} />
+                <PlatformInsightsPanel key={agentHub?.endpointKey ?? 'none'} endpointKey={agentHub?.endpointKey} runners={agentHub?.runners ?? []} verifiedLocalRunnerId={agentHub?.verifiedLocalRunnerId} onToast={store.pushToast} />
               </Suspense>
             </div>
           );
