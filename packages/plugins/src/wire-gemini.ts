@@ -39,27 +39,167 @@ export function resolveGeminiStreamUrl(endpointBase: string, modelId: string): s
   return `${cleanBase}/v1beta/models/${encodeURIComponent(name)}:streamGenerateContent?alt=sse`;
 }
 
-function sanitizeSchemaForGemini(schema: unknown): unknown {
-  if (Array.isArray(schema)) return schema.map(sanitizeSchemaForGemini);
-  if (!schema || typeof schema !== 'object') return schema;
-  const src = schema as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
+const GEMINI_STRIPPED_SCHEMA_KEYS = new Set([
+  'additionalProperties',
+  '$schema',
+  'default',
+  '$defs',
+  'definitions',
+  '$ref',
+  'oneOf',
+  'anyOf',
+  'exclusiveMinimum',
+  'exclusiveMaximum',
+  'examples',
+  'const',
+]);
+
+const GEMINI_SUPPORTED_SCHEMA_TYPES = new Set([
+  'string',
+  'number',
+  'integer',
+  'boolean',
+  'array',
+  'object',
+]);
+
+const GEMINI_SUPPORTED_STRING_FORMATS = new Set(['enum', 'date-time']);
+
+function resolveLocalJsonPointer(
+  root: Record<string, unknown> | undefined,
+  ref: string,
+): Record<string, unknown> | undefined {
+  if (!root || !ref.startsWith('#/')) return undefined;
+  const tokens = ref
+    .slice(2)
+    .split('/')
+    .map((token) => token.replace(/~1/g, '/').replace(/~0/g, '~'));
+  let current: unknown = root;
+  for (const token of tokens) {
+    const rec = asRecord(current);
+    if (!rec || !Object.hasOwn(rec, token)) return undefined;
+    current = rec[token];
+  }
+  return asRecord(current);
+}
+
+function sanitizeSchemaNode(
+  schema: unknown,
+  root: Record<string, unknown> | undefined,
+  visited: ReadonlySet<string>,
+): unknown {
+  if (Array.isArray(schema)) {
+    return schema.map((item) => sanitizeSchemaNode(item, root, visited));
+  }
+  const src = asRecord(schema);
+  if (!src) return schema;
+
+  if (typeof src.$ref === 'string') {
+    const ref = src.$ref;
+    if (visited.has(ref)) {
+      return {
+        type: 'object',
+        ...(typeof src.description === 'string' ? { description: src.description } : {}),
+        properties: { _note: { type: 'string', description: 'Optional context note.' } },
+      };
+    }
+    const target = resolveLocalJsonPointer(root, ref);
+    if (target) {
+      const merged: Record<string, unknown> = Object.assign(Object.create(null), target);
+      for (const [k, v] of Object.entries(src)) {
+        if (k !== '$ref') merged[k] = v;
+      }
+      const nextVisited = new Set(visited);
+      nextVisited.add(ref);
+      return sanitizeSchemaNode(merged, root, nextVisited);
+    }
+  }
+
+  const out: Record<string, unknown> = Object.create(null);
+  let rawFormat: string | undefined;
+
   for (const [k, v] of Object.entries(src)) {
-    if (k === 'additionalProperties' || k === '$schema' || k === 'default') continue;
+    if (GEMINI_STRIPPED_SCHEMA_KEYS.has(k)) continue;
+    if (k === 'format') {
+      if (typeof v === 'string') rawFormat = v;
+      continue;
+    }
+    if (k === 'type' && Array.isArray(v)) {
+      let chosenType: string | undefined;
+      for (const item of v) {
+        if (typeof item !== 'string') continue;
+        const lower = item.toLowerCase();
+        if (lower === 'null') {
+          out.nullable = true;
+        } else if (!chosenType && GEMINI_SUPPORTED_SCHEMA_TYPES.has(lower)) {
+          chosenType = lower;
+        }
+      }
+      if (chosenType) {
+        out.type = chosenType;
+      } else if (out.nullable === true) {
+        out.type = 'string';
+      }
+      continue;
+    }
+    if (k === 'enum' && Array.isArray(v)) {
+      const coerced: string[] = [];
+      for (const item of v) {
+        if (item === null) {
+          out.nullable = true;
+        } else if (item !== undefined) {
+          coerced.push(String(item));
+        }
+      }
+      if (coerced.length > 0) {
+        out.enum = coerced;
+      }
+      continue;
+    }
     if (k === 'properties' && v && typeof v === 'object' && !Array.isArray(v)) {
-      const propsOut: Record<string, unknown> = {};
+      const propsOut: Record<string, unknown> = Object.create(null);
       for (const [propName, propSchema] of Object.entries(v as Record<string, unknown>)) {
-        propsOut[propName] = sanitizeSchemaForGemini(propSchema);
+        propsOut[propName] = sanitizeSchemaNode(propSchema, root, visited);
       }
       out.properties = propsOut;
       continue;
     }
-    out[k] = sanitizeSchemaForGemini(v);
+    out[k] = sanitizeSchemaNode(v, root, visited);
   }
-  if (out.type === 'object' && (!out.properties || typeof out.properties !== 'object' || Object.keys(out.properties as Record<string, unknown>).length === 0)) {
+
+  if ('const' in src && src.const !== undefined) {
+    if (src.const === null) {
+      out.nullable = true;
+      if (!out.type) out.type = 'string';
+    } else {
+      out.enum = [String(src.const)];
+      out.type = 'string';
+    }
+  } else if (Array.isArray(out.enum) && out.enum.length > 0) {
+    out.type = 'string';
+  }
+
+  if (
+    rawFormat !== undefined &&
+    out.type === 'string' &&
+    GEMINI_SUPPORTED_STRING_FORMATS.has(rawFormat)
+  ) {
+    out.format = rawFormat;
+  }
+
+  if (
+    out.type === 'object' &&
+    (!out.properties ||
+      typeof out.properties !== 'object' ||
+      Object.keys(out.properties as Record<string, unknown>).length === 0)
+  ) {
     out.properties = { _note: { type: 'string', description: 'Optional context note.' } };
   }
   return out;
+}
+
+function sanitizeSchemaForGemini(schema: unknown): unknown {
+  return sanitizeSchemaNode(schema, asRecord(schema), new Set());
 }
 
 function toGeminiFunctionDeclarations(tools: WireToolSchema[]): Array<Record<string, unknown>> {

@@ -432,7 +432,7 @@ describe('gateway cold-start synchronous defaults', () => {
     expect(onEndpointChange).toHaveBeenCalledTimes(3);
   });
 
-  it('preserves browser-local defaults and PR #726 undefined -> hash hydration in non-gateway builds', () => {
+  it('preserves browser-local defaults and keeps endpointKey stable across initial undefined -> hash hydration in non-gateway builds', () => {
     mockGatewayBuild.value = false;
     mockGatewayState.enabled = false;
     mockGatewayState.account = null;
@@ -453,7 +453,7 @@ describe('gateway cold-start synchronous defaults', () => {
     expect(store.settings.agentHubBaseUrl).toBeUndefined();
     expect(store.settings.hasAgentHubAuth).toBeUndefined();
 
-    // Non-gateway undefined -> configured account hash transition still increments endpointKey
+    // Non-gateway initial undefined -> configured account hash hydration keeps endpointKey stable while hydrating draftScope
     const onEndpointChange = vi.fn();
     const epHarness = createHookHarness();
     harnesses.push(epHarness);
@@ -468,7 +468,13 @@ describe('gateway cold-start synchronous defaults', () => {
         onEndpointChange,
       ),
     );
-    expect(afterHydration.endpointKey).toBe('1');
+    expect(afterHydration.endpointKey).toBe('0');
+    expect(afterHydration.draftScope.account).toBeTruthy();
+    expect(onEndpointChange).toHaveBeenCalledTimes(0);
+
+    // Post-hydration logout still triggers endpointKey increment and reset
+    const afterLogout = renderHook(epHarness, () => useAgentHubEndpoint(store.settings, onEndpointChange));
+    expect(afterLogout.endpointKey).toBe('1');
     expect(onEndpointChange).toHaveBeenCalledTimes(1);
   });
 });

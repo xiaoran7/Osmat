@@ -12,6 +12,7 @@ import { readJsonFileSafe, writeAtomicUtf8Sync } from './product-store-io.js';
 import {
   extractBoundGatewayFromBinding,
   isValidRunnerIdentityFile,
+  normalizeRunnerBindGatewayUrl,
   readPlainJsonFile,
   type DesktopRunnerPublicMeta,
 } from './runner-status-probe.js';
@@ -299,7 +300,7 @@ export function hasConfirmedRunnerBindingFor(
   gatewayUrl: string,
   expectedAuthFingerprint?: string,
 ) {
-  const target = gatewayUrl.trim().replace(/\/+$/, '').toLowerCase();
+  const target = normalizeRunnerBindGatewayUrl(gatewayUrl);
   if (!target) return { bound: false, deviceId: null, boundGateway: null, routes: [] };
   const identity = readFreshestRunnerJson(osmatRunnerDir, legacyAgentHubDir, 'identity.json');
   const binding = readFreshestRunnerJson(osmatRunnerDir, legacyAgentHubDir, 'binding.json');
@@ -312,7 +313,7 @@ export function hasConfirmedRunnerBindingFor(
       binding?.registered === true &&
       deviceId &&
       boundGateway &&
-      boundGateway.replace(/\/+$/, '').toLowerCase() === target &&
+      normalizeRunnerBindGatewayUrl(boundGateway) === target &&
       (!binding?.device_id || binding.device_id === deviceId),
   );
   const routes = matched && binding?.device_id === deviceId ? [

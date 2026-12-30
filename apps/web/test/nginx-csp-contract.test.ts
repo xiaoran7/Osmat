@@ -178,4 +178,30 @@ describe('Nginx SPA Content-Security-Policy contract', () => {
     expect(mediaIndex).toBeGreaterThan(wsIndex);
     expect(mediaIndex).toBeLessThan(remotePrefixIndex);
   });
+
+  it('gates X-Forwarded-For through $osmat_forwarded_for mapped from $osmat_trusted_peer', () => {
+    const mapMatch = /map\s+\$osmat_trusted_peer\s+\$osmat_forwarded_for\s*\{/.exec(confText);
+    expect(mapMatch).not.toBeNull();
+    const openBraceIndex = mapMatch!.index + mapMatch![0].length - 1;
+    const closeBraceIndex = findClosingBrace(confText, openBraceIndex);
+    expect(closeBraceIndex).toBeGreaterThan(openBraceIndex);
+
+    const mapBody = confText.slice(openBraceIndex + 1, closeBraceIndex);
+    expect(mapBody).toMatch(/\bdefault\s+\$remote_addr;/);
+    expect(mapBody).toMatch(/\b1\s+\$proxy_add_x_forwarded_for;/);
+
+    expect(confText).toContain('proxy_set_header X-Forwarded-For $osmat_forwarded_for;');
+    expect(confText).not.toContain('proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;');
+  });
+
+  it('serves /manifest.webmanifest with application/manifest+json MIME type alongside nosniff', () => {
+    const manifestBlock = extractLocationBlock(confText, '= /manifest.webmanifest');
+    expect(manifestBlock).toMatch(/types\s*\{\s*application\/manifest\+json\s+webmanifest;\s*\}/);
+    expect(manifestBlock).toContain('default_type application/manifest+json;');
+    expect(manifestBlock).toContain('add_header Cache-Control "no-cache" always;');
+    expect(manifestBlock).toContain('add_header X-Content-Type-Options "nosniff" always;');
+    expect(manifestBlock).toContain('add_header X-Frame-Options "DENY" always;');
+    expect(manifestBlock).toContain('add_header Referrer-Policy "no-referrer" always;');
+    expect(manifestBlock).toContain('try_files $uri =404;');
+  });
 });

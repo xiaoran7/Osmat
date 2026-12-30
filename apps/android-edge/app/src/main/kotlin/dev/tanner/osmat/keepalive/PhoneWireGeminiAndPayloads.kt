@@ -696,15 +696,15 @@ internal object PhoneWireGeminiAndPayloads {
                     val parts = ArrayList<JsonObject>(msg.thinkingBlocks.size + msg.toolCalls.size + 1)
                     val trailingTextSigs = ArrayDeque<String>()
                     msg.thinkingBlocks.forEach { tb ->
-                        if (tb.reasoningDetail == null && tb.redactedData.isEmpty() && tb.signature.isNotBlank()) {
+                        if (tb.reasoningDetail == null && tb.reasoningDetailOrigin.isBlank() && tb.redactedData.isEmpty() && tb.thoughtSignature.isNotBlank()) {
                             if (tb.thinking.isNotEmpty()) {
                                 parts.add(buildJsonObject {
                                     put("thought", true)
                                     put("text", tb.thinking)
-                                    put("thoughtSignature", tb.signature)
+                                    put("thoughtSignature", tb.thoughtSignature)
                                 })
                             } else {
-                                trailingTextSigs.addLast(tb.signature)
+                                trailingTextSigs.addLast(tb.thoughtSignature)
                             }
                         }
                     }

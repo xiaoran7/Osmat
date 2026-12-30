@@ -113,6 +113,39 @@ export function mergeHubAccountBindingStatus(
   return next;
 }
 
+export async function enrichTauriRunnerStatusWithHubBinding(
+  nativeStatus: DesktopOsmatRunnerStatus,
+  options: {
+    hasAgentHubAuth: boolean;
+    agentHubBaseUrl: string;
+    signal: AbortSignal;
+  },
+): Promise<DesktopOsmatRunnerStatus> {
+  if (
+    !options.hasAgentHubAuth ||
+    !nativeStatus.boundGateway ||
+    isGatewayMismatch(nativeStatus.boundGateway, options.agentHubBaseUrl) ||
+    typeof nativeStatus.accountBindingMismatch === 'boolean'
+  ) {
+    return nativeStatus;
+  }
+  try {
+    const hubRes = await fetchWithAndroidLoopbackAuth(
+      resolveHubApiUrl('/v1/desktop/osmat-runner/status'),
+      { signal: options.signal },
+    );
+    const hubData = (await raceWithAbortSignal(hubRes.json(), options.signal).catch(() => null)) as {
+      runner?: DesktopOsmatRunnerStatus;
+    } | null;
+    if (hubRes.ok && hubData?.runner) {
+      return mergeHubAccountBindingStatus(nativeStatus, hubData.runner);
+    }
+  } catch {
+    // Best-effort account mismatch merge; preserve Tauri IPC status.
+  }
+  return nativeStatus;
+}
+
 export function resolveRunnerBindAction(
   status: DesktopOsmatRunnerStatus | null,
   hasAgentHubAuth: boolean | undefined,

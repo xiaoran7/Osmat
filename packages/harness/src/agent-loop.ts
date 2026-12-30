@@ -64,6 +64,7 @@ import {
   recordAssistantTurn,
   recordInterruptedAssistantTurn,
   recordOutcomeCheckpoints,
+  rejectTruncatedToolCalls,
   skipRemainingBatchToolCalls,
   type PostTurnGuardState,
   type PrefetchedToolMap,
@@ -562,10 +563,12 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       return buildResult(true, true);
     }
 
+    const emitToolStart = (c: WireToolCall) => emitToolStartForLoop({ sessionId, turn, call: c, allocateEntryId, pendingCallEntryIds, onLoopEvent });
+    const emitTurnToolEnd = (c: WireToolCall, st: 'completed' | 'blocked' | 'failed', err: boolean, msg: string, startedMs: number) => emitToolEnd(turn, c, st, err, msg, startedMs);
     if (turnRes.stopReason === 'length') {
       recordGuard('truncated-tool-reject');
       const rejectMsg = '[GUARD:truncated-tool-reject] Model hit max_tokens while emitting tool arguments; tool execution rejected to prevent corrupted edits. Split the change into smaller steps.';
-      for (const call of turnRes.toolCalls) emitToolExchange(call, 'blocked', rejectMsg, true);
+      rejectTruncatedToolCalls({ toolCalls: turnRes.toolCalls, rejectMsg, emitToolStart, emitToolExchange, emitToolEnd: emitTurnToolEnd });
       if (turn < maxTurns) applyPendingSteerMessages(turn);
       continue;
     }
@@ -578,11 +581,10 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     const prefetchedSubagents: PrefetchedSubagentMap = new Map();
     const consumedToolIndices = new Set<number>();
     const consumedSubagentIndices = new Set<number>();
-    const emitToolStart = (c: WireToolCall) => emitToolStartForLoop({ sessionId, turn, call: c, allocateEntryId, pendingCallEntryIds, onLoopEvent });
     const skipRemaining = (fromIndex: number, reason: string, isError: boolean) =>
       skipRemainingBatchToolCalls({
         toolCalls: turnRes.toolCalls, fromIndex, reason, isError, prefetchedByIndex, prefetchedSubagents,
-        emitToolStart, emitToolExchange, emitToolEnd: (c, st, err, msg, startedMs) => emitToolEnd(turn, c, st, err, msg, startedMs),
+        emitToolStart, emitToolExchange, emitToolEnd: emitTurnToolEnd,
       });
     const batchAbort = new AbortController();
     if (signal?.aborted) batchAbort.abort();

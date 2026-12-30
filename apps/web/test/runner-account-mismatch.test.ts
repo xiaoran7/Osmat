@@ -84,12 +84,13 @@ vi.mock('react', async () => {
 });
 
 import { AgentHubRunnerSidecarCard } from '../src/components/AgentHubRunnerSidecarCard';
+import { SettingsSwitchRow } from '../src/components/Primitives';
 import {
   mergeHubAccountBindingStatus,
   resolveRunnerBindAction,
 } from '../src/components/runnerSidecarHelpers';
 import type { OsmatProductStore } from '../src/types/product';
-import { findElements, getText, makeStatus } from './helpers/runnerSidecarTestHelpers';
+import { findButtons, findElements, getText, makeStatus } from './helpers/runnerSidecarTestHelpers';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -296,5 +297,189 @@ describe('AgentHubRunnerSidecarCard account mismatch rendering', () => {
       (el) => el.type === 'button' && getText(el.props?.children).includes('重新绑定当前网关'),
     )[0];
     expect(rebindBtn).toBeDefined();
+  });
+
+  it('merges hub account mismatch when Tauri runner is stopped (running === false)', async () => {
+    const stoppedNative = makeStatus({
+      state: 'stopped',
+      running: false,
+      managedByOsmat: false,
+      boundGateway: 'https://hub.example.test',
+      remoteConnected: null,
+      pid: null,
+    });
+    vi.stubGlobal('window', {
+      __TAURI_INTERNALS__: {
+        invoke: vi.fn(async (cmd: string) => {
+          if (cmd === 'osmat_runner_status') return stoppedNative;
+          throw new Error(`Unexpected IPC cmd: ${cmd}`);
+        }),
+      },
+      location: { origin: 'http://127.0.0.1:4390', protocol: 'http:', hostname: '127.0.0.1', port: '4390', pathname: '/' },
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/v1/desktop/osmat-runner/status')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            runner: { ...stoppedNative, accountBindingConfirmed: false, accountBindingMismatch: true },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = {
+      connectionMode: 'server-hub',
+      hostCapabilities: { platform: 'windows' },
+      selectedWorkspacePath: 'C:\\repo',
+      pushToast: vi.fn(),
+      settings: {
+        hasAgentHubAuth: true,
+        agentHubAuthFingerprint: 'fp-account-2',
+        agentHubBaseUrl: 'https://hub.example.test',
+      },
+    } as unknown as OsmatProductStore;
+
+    hookHarness.beginRender();
+    AgentHubRunnerSidecarCard({ store });
+    hookHarness.flushEffect();
+    await new Promise((r) => setTimeout(r, 15));
+
+    hookHarness.beginRender();
+    const tree = AgentHubRunnerSidecarCard({ store });
+    const warning = findElements(tree, (el) => el.props?.role === 'status')[0];
+    expect(warning).toBeDefined();
+    expect(getText(warning.props.children)).toContain('当前登录账号与本机执行器已绑定账号不一致');
+    const rebindBtn = findButtons(tree).find((b) => getText(b.props.children).includes('重新绑定当前网关'));
+    expect(rebindBtn).toBeDefined();
+  });
+
+  it('preserves account mismatch banner and Rebind CTA after Tauri start, stop, migrate, autoStart, and takeover actions', async () => {
+    const baseStopped = makeStatus({
+      state: 'stopped',
+      running: false,
+      managedByOsmat: true,
+      boundGateway: 'https://hub.example.test',
+      legacyMigrationAvailable: true,
+      autoStartWithOsmat: true,
+      remoteConnected: true,
+    });
+    const baseRunning = makeStatus({
+      state: 'managed_running',
+      running: true,
+      managedByOsmat: true,
+      boundGateway: 'https://hub.example.test',
+      legacyMigrationAvailable: true,
+      autoStartWithOsmat: true,
+      remoteConnected: true,
+    });
+    const baseExternalLegacy = makeStatus({
+      state: 'external_running',
+      running: true,
+      managedByOsmat: false,
+      runningBinaryKind: 'legacy-agenthub-runner',
+      boundGateway: 'https://hub.example.test',
+      remoteConnected: true,
+    });
+
+    let initialStatus = baseStopped;
+    const invokeMock = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'osmat_runner_status') return initialStatus;
+      if (cmd === 'osmat_runner_start') return { ok: true, status: baseRunning, message: 'started' };
+      if (cmd === 'osmat_runner_stop') return { ok: true, status: baseStopped, message: 'stopped' };
+      if (cmd === 'osmat_runner_migrate_legacy_config') {
+        return { ok: true, status: { ...baseStopped, legacyMigrationAvailable: false }, message: 'migrated' };
+      }
+      if (cmd === 'osmat_runner_set_auto_start') {
+        return { ...baseStopped, autoStartWithOsmat: Boolean(args?.enabled) };
+      }
+      if (cmd === 'osmat_runner_takeover_legacy') {
+        return { ok: true, status: baseRunning, message: 'taken over' };
+      }
+      throw new Error(`Unexpected IPC cmd: ${cmd}`);
+    });
+    vi.stubGlobal('window', {
+      __TAURI_INTERNALS__: { invoke: invokeMock },
+      location: { origin: 'http://127.0.0.1:4390', protocol: 'http:', hostname: '127.0.0.1', port: '4390', pathname: '/' },
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/v1/desktop/osmat-runner/status')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            runner: { ...baseStopped, accountBindingConfirmed: false, accountBindingMismatch: true },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = {
+      connectionMode: 'server-hub',
+      hostCapabilities: { platform: 'windows' },
+      selectedWorkspacePath: 'C:\\repo',
+      pushToast: vi.fn(),
+      settings: {
+        hasAgentHubAuth: true,
+        agentHubAuthFingerprint: 'fp-account-2',
+        agentHubBaseUrl: 'https://hub.example.test',
+      },
+    } as unknown as OsmatProductStore;
+
+    const assertMismatchVisible = () => {
+      hookHarness.beginRender();
+      const tree = AgentHubRunnerSidecarCard({ store });
+      const warning = findElements(tree, (el) => el.props?.role === 'status')[0];
+      expect(warning).toBeDefined();
+      expect(getText(warning.props.children)).toContain('当前登录账号与本机执行器已绑定账号不一致');
+      expect(findButtons(tree).find((b) => getText(b.props.children).includes('重新绑定当前网关'))).toBeDefined();
+      return tree;
+    };
+
+    // Initial stopped mount
+    hookHarness.beginRender();
+    AgentHubRunnerSidecarCard({ store });
+    hookHarness.flushEffect();
+    await new Promise((r) => setTimeout(r, 15));
+    let tree = assertMismatchVisible();
+
+    // 1) Start
+    const startBtn = findButtons(tree).find((b) => getText(b.props.children).includes('启动 osmat-runner'))!;
+    await (startBtn.props.onClick as () => Promise<void>)();
+    tree = assertMismatchVisible();
+
+    // 2) Stop
+    const stopBtn = findButtons(tree).find((b) => getText(b.props.children).includes('停止托管 Runner'))!;
+    await (stopBtn.props.onClick as () => Promise<void>)();
+    tree = assertMismatchVisible();
+
+    // 3) Toggle autoStart
+    const autoStartSwitch = findElements(tree, (el) => el.type === SettingsSwitchRow)[0]!;
+    await (autoStartSwitch.props.onChange as (next: boolean) => Promise<void>)(false);
+    tree = assertMismatchVisible();
+
+    // 4) Migrate legacy
+    const migrateBtn = findButtons(tree).find((b) => getText(b.props.children).includes('无损迁移'))!;
+    await (migrateBtn.props.onClick as () => Promise<void>)();
+    assertMismatchVisible();
+
+    // 5) Takeover legacy
+    hookHarness.reset();
+    initialStatus = baseExternalLegacy;
+    hookHarness.beginRender();
+    AgentHubRunnerSidecarCard({ store });
+    hookHarness.flushEffect();
+    await new Promise((r) => setTimeout(r, 15));
+    tree = assertMismatchVisible();
+    const takeoverBtn = findButtons(tree).find((b) => getText(b.props.children).includes('切换为 Osmat 内置执行器'))!;
+    await (takeoverBtn.props.onClick as () => Promise<void>)();
+    assertMismatchVisible();
   });
 });

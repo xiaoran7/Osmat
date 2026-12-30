@@ -61,6 +61,7 @@ import {
   removeMessageFromPage,
   type RoomPage,
 } from './dovetRoomPageModel';
+import { createDovetLiveResyncController } from './dovetReconcile';
 
 export {
   createDovetClientMessageId,
@@ -376,9 +377,8 @@ export function useDovetPluginStore(params: {
       return;
     }
     if (streamNonce > 0) setStreamState('reconnecting');
-    void refreshChannels();
-    void refreshRoom('osmat', { silent: true });
-    if (activeRoomRef.current !== 'osmat') void refreshRoom(activeRoomRef.current, { silent: true });
+    const liveResync = createDovetLiveResyncController(() => activeRoomRef.current, refreshChannels, refreshRoom);
+    liveResync.resyncNow();
 
     let pollTimer: number | null = null;
     let streamStopped = false;
@@ -397,16 +397,17 @@ export function useDovetPluginStore(params: {
       onEvent: (ev) => {
         if (streamStopped || revision !== serviceRevision.current) return;
         if (ev.type === 'connected') {
-          if (ev.mode === 'ws') {
-            setStreamState('live');
-          } else {
-            setStreamState('poll');
+          const { streamState: nextState, shouldResync } = liveResync.onConnected(ev.mode);
+          setStreamState(nextState);
+          if (shouldResync) liveResync.resyncNow();
+          else if (nextState === 'poll') {
             unsubscribe();
             startLightPolling();
           }
           return;
         }
         if (ev.type === 'status') {
+          liveResync.markDisconnected();
           setStreamState(ev.state === 'reconnecting' ? 'reconnecting' : 'error');
           return;
         }
@@ -454,11 +455,14 @@ export function useDovetPluginStore(params: {
             setLoadingRoom(false);
             setActiveRoom('osmat');
             activeRoomRef.current = 'osmat';
+            markRoomRead('osmat');
+            void refreshRoom('osmat', { silent: true });
           }
         }
       },
       onError: ({ closed }) => {
         if (streamStopped || revision !== serviceRevision.current) return;
+        liveResync.markDisconnected();
         setStreamState(closed ? 'error' : 'reconnecting');
       },
     });
@@ -472,7 +476,7 @@ export function useDovetPluginStore(params: {
       unsubscribe();
       setStreamState('idle');
     };
-  }, [config.enabled, revision, streamNonce, connectionMode, clearRoomTracking, recordSeenIds, refreshChannels, refreshRoom, removeMessage]);
+  }, [config.enabled, revision, streamNonce, connectionMode, clearRoomTracking, markRoomRead, recordSeenIds, refreshChannels, refreshRoom, removeMessage]);
 
   useEffect(() => {
     if (isDovetModeBlocked(connectionMode)) return;

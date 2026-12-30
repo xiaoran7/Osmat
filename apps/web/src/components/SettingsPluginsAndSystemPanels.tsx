@@ -21,9 +21,11 @@ import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import type { OsmatProductStore } from '../types/product';
 import {
   evaluateShizukuDisarmOutcome,
+  parseBridgeBiometricApprovalResult,
   parseBridgeEmergencyStopResult,
   resolveShizukuViewState,
   subscribeShizukuApprovalEvents,
+  type BridgeBiometricApprovalResult,
 } from '../state/androidShizukuControl';
 import {
   getDesktopOsmatRunnerStatus,
@@ -677,62 +679,69 @@ export function SettingsSystemPanel({
                 });
                 return;
               }
-              if (bridge?.requestBiometricApproval) {
-                try {
-                  const reqNonce = `arm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-                  const raw = bridge.requestBiometricApproval('shizuku_arm', 'shizuku_controller', reqNonce);
-                  const parsed = JSON.parse(raw) as { ok?: boolean; nonce?: string };
-                  if (parsed.ok) {
-                    const activeNonce = typeof parsed.nonce === 'string' && parsed.nonce.trim() ? parsed.nonce.trim() : reqNonce;
-                    store.pushToast(isEn ? 'Biometric confirmation requested to unlock Shizuku' : '已唤起生物识别验证解锁 Shizuku 控屏');
-                    const cleanup = subscribeShizukuApprovalEvents({
-                      nonce: activeNonce,
-                      action: 'shizuku_arm',
-                      onSigned: (ev) => {
-                        if (shizukuApprovalCleanupRef.current === cleanup) shizukuApprovalCleanupRef.current = null;
-                        if (!mountedRef.current) return;
-                        if (ev.shizuku) store.applyShizukuSnapshot?.(ev.shizuku);
-                        void store.refreshAndroidStatus();
-                        const isArmed = Boolean(ev.ok && ev.armed !== false && ev.shizuku?.armed !== false);
-                        store.pushToast(
-                          isArmed
-                            ? (isEn ? 'Shizuku screen control enabled' : '已开启 Shizuku 供 Agent 控屏')
-                            : (ev.error || (isEn ? 'Failed to unlock Shizuku screen control' : '解锁 Shizuku 控屏失败')),
-                        );
-                      },
-                      onFailed: (ev) => {
-                        if (shizukuApprovalCleanupRef.current === cleanup) shizukuApprovalCleanupRef.current = null;
-                        if (!mountedRef.current) return;
-                        void store.refreshAndroidStatus();
-                        store.pushToast(
-                          ev.error
-                            ? (isEn ? `Biometric approval failed: ${ev.error}` : `生物识别验证失败：${ev.error}`)
-                            : (isEn ? 'Biometric approval failed or cancelled' : '生物识别验证失败或已取消'),
-                        );
-                      },
-                      onTimeoutOrEnded: () => {
-                        if (shizukuApprovalCleanupRef.current === cleanup) shizukuApprovalCleanupRef.current = null;
-                        if (!mountedRef.current) return;
-                        void store.refreshAndroidStatus();
-                      },
-                    });
-                    shizukuApprovalCleanupRef.current = cleanup;
-                    return;
-                  }
-                } catch { /* fallback to loopback arm */ }
-              }
-              void store.invokeShizukuAction('arm').then((res) => {
-                if (!mountedRef.current) return;
-                const isArmed = Boolean(
-                  res.ok && res.armed !== false && (res.shizuku as { armed?: boolean } | undefined)?.armed !== false,
-                );
+              if (!bridge?.requestBiometricApproval) {
                 store.pushToast(
-                  isArmed
-                    ? (isEn ? 'Shizuku screen control enabled' : '已开启 Shizuku 供 Agent 控屏')
-                    : String(res.message ?? res.error ?? (isEn ? 'Start & authorize Shizuku first' : '请先启动并授权 Shizuku 服务')),
+                  isEn
+                    ? 'Biometric approval is required in the Android app to unlock Shizuku'
+                    : '请在 Android 客户端内通过生物识别验证解锁 Shizuku 控屏',
                 );
                 void store.refreshAndroidStatus();
+                return;
+              }
+              const reqNonce = `arm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+              let parsed: BridgeBiometricApprovalResult;
+              try {
+                parsed = parseBridgeBiometricApprovalResult(
+                  bridge.requestBiometricApproval('shizuku_arm', 'shizuku_controller', reqNonce),
+                );
+              } catch (err) {
+                const msg = err instanceof Error ? err.message.trim() : typeof err === 'string' ? err.trim() : '';
+                parsed = { ok: false, ...(msg ? { message: msg } : { error: 'bridge_error' }) };
+              }
+              if (!parsed.ok) {
+                const detail = parsed.message ?? parsed.error;
+                store.pushToast(
+                  detail
+                    ? (isEn ? `Biometric approval failed: ${detail}` : `生物识别验证失败：${detail}`)
+                    : (isEn ? 'Biometric approval failed or cancelled' : '生物识别验证失败或已取消'),
+                );
+                void store.refreshAndroidStatus();
+                return;
+              }
+              const activeNonce = parsed.nonce || reqNonce;
+              store.pushToast(isEn ? 'Biometric confirmation requested to unlock Shizuku' : '已唤起生物识别验证解锁 Shizuku 控屏');
+              const cleanup = subscribeShizukuApprovalEvents({
+                nonce: activeNonce,
+                action: 'shizuku_arm',
+                onSigned: (ev) => {
+                  if (shizukuApprovalCleanupRef.current === cleanup) shizukuApprovalCleanupRef.current = null;
+                  if (!mountedRef.current) return;
+                  if (ev.shizuku) store.applyShizukuSnapshot?.(ev.shizuku);
+                  void store.refreshAndroidStatus();
+                  const isArmed = Boolean(ev.ok && ev.armed !== false && ev.shizuku?.armed !== false);
+                  store.pushToast(
+                    isArmed
+                      ? (isEn ? 'Shizuku screen control enabled' : '已开启 Shizuku 供 Agent 控屏')
+                      : (ev.error || (isEn ? 'Failed to unlock Shizuku screen control' : '解锁 Shizuku 控屏失败')),
+                  );
+                },
+                onFailed: (ev) => {
+                  if (shizukuApprovalCleanupRef.current === cleanup) shizukuApprovalCleanupRef.current = null;
+                  if (!mountedRef.current) return;
+                  void store.refreshAndroidStatus();
+                  store.pushToast(
+                    ev.error
+                      ? (isEn ? `Biometric approval failed: ${ev.error}` : `生物识别验证失败：${ev.error}`)
+                      : (isEn ? 'Biometric approval failed or cancelled' : '生物识别验证失败或已取消'),
+                  );
+                },
+                onTimeoutOrEnded: () => {
+                  if (shizukuApprovalCleanupRef.current === cleanup) shizukuApprovalCleanupRef.current = null;
+                  if (!mountedRef.current) return;
+                  void store.refreshAndroidStatus();
+                },
               });
+              shizukuApprovalCleanupRef.current = cleanup;
             }}
           />
         </SettingsSection>

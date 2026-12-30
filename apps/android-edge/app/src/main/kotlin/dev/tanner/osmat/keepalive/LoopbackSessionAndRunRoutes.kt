@@ -770,6 +770,7 @@ internal class LoopbackSessionAndRunRoutes(
         put("afterSeq", afterSeq)
         sub.oldestRetainedSeq?.let { put("oldestRetainedSeq", it) }
         put("latestSeq", sub.latestSeq)
+        put("finished", sub.finished)
         put(
             "message",
             "Requested cursor $afterSeq was evicted from run replay buffer; resync session state.",

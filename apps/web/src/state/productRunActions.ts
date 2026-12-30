@@ -390,14 +390,17 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         ...(truncateBefore ? { truncateBeforeEntryId: truncateBefore } : {}),
         ...(opts?.branchParentId !== undefined ? { branchParentId: opts.branchParentId } : {}),
         settings, hostCapabilities, models, signal: abortCtrl.signal,
-        onReplayGap: () => resyncSessionSnapshotOnReplayGap({
-          connectionMode, captureRunPage,
-          resolveBaseUrl: () => getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, ''),
-          sessionId: sid, runIds: [processor.getState().effectiveRunId, runId],
-          myEpoch, runEpochRef, deletedSessionIdsRef, signal: abortCtrl.signal, setSessions,
-          pausePendingDelta: processor.pausePendingDelta, resyncFromSnapshot: processor.resyncFromSnapshot,
-          approvalSnapshotRef, upsertApproval, clearRunApproval,
-        }),
+        onReplayGap: async (info) => {
+          await resyncSessionSnapshotOnReplayGap({
+            connectionMode, captureRunPage,
+            resolveBaseUrl: () => getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, ''),
+            sessionId: sid, runIds: [processor.getState().effectiveRunId, runId],
+            myEpoch, runEpochRef, deletedSessionIdsRef, signal: abortCtrl.signal, setSessions,
+            pausePendingDelta: processor.pausePendingDelta, resyncFromSnapshot: processor.resyncFromSnapshot,
+            approvalSnapshotRef, upsertApproval, clearRunApproval,
+          });
+          if (info.finished && myEpoch === runEpochRef.current && !abortCtrl.signal.aborted) sawTerminal = true;
+        },
         onEvent: event => {
           if (myEpoch !== runEpochRef.current) return;
           if (!sawTerminal && event.type === 'run_done' && event.turnsExecuted > 0) {

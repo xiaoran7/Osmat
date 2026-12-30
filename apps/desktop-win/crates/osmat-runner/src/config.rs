@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 
 pub const DEFAULT_RUNNER_PORT: u16 = 4200;
 const RUNNER_PREFS_FILE: &str = "runner-prefs.json";
+pub const LEGACY_MIGRATION_MARKER_FILE: &str = "legacy-migration.json";
 pub(crate) const TRACKED_RUNNER_FILES: [&str; 3] = ["identity.json", "device.json", "binding.json"];
 pub(crate) const LOCAL_WEB_TOKEN_FILE: &str = "local-web.token";
 pub(crate) const RUNNER_DB_FILE: &str = "agenthub.db";
@@ -28,6 +29,14 @@ impl Default for OsmatRunnerPrefs {
             auto_start_with_osmat: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyMigrationMarker {
+    pub version: u32,
+    pub binding_migrated: bool,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -141,6 +150,17 @@ pub(crate) fn read_valid_runner_json(
 
 pub fn has_valid_runner_identity(osmat_dir: &Path) -> bool {
     read_valid_runner_json(&osmat_dir.join("identity.json"), true).is_some()
+}
+
+pub fn read_legacy_migration_marker(osmat_dir: &Path) -> Option<LegacyMigrationMarker> {
+    let raw = fs::read_to_string(osmat_dir.join(LEGACY_MIGRATION_MARKER_FILE)).ok()?;
+    serde_json::from_str::<LegacyMigrationMarker>(strip_utf8_bom(&raw)).ok()
+}
+
+pub fn is_legacy_binding_migrated(osmat_dir: &Path) -> bool {
+    read_json_object(&osmat_dir.join(LEGACY_MIGRATION_MARKER_FILE))
+        .and_then(|obj| obj.get("bindingMigrated").and_then(|v| v.as_bool()))
+        == Some(true)
 }
 
 /// Redacts embedded `user:pass@` credentials, `?query`, and `#fragment` from diagnostic
@@ -268,6 +288,9 @@ fn read_freshest_json(
             .or_else(|| read_valid_runner_json(&legacy_path, true));
     }
     let osmat_obj = read_json_object(&osmat_path);
+    if file == "binding.json" && osmat_obj.is_none() && is_legacy_binding_migrated(osmat_dir) {
+        return None;
+    }
     let legacy_obj = read_json_object(&legacy_path)
         .filter(|obj| is_legacy_runner_file_compatible(osmat_dir, legacy_dir, obj));
     if osmat_obj.is_some()
@@ -323,6 +346,7 @@ pub fn inspect_runner_meta(osmat_dir: &Path, legacy_dir: &Path) -> RunnerPublicM
     let legacy_has_any = TRACKED_RUNNER_FILES
         .iter()
         .any(|f| legacy_dir.join(f).is_file());
+    let binding_migrated = is_legacy_binding_migrated(osmat_dir);
     let legacy_migration_available = TRACKED_RUNNER_FILES.iter().any(|f| {
         let legacy_path = legacy_dir.join(f);
         let osmat_path = osmat_dir.join(f);
@@ -333,6 +357,9 @@ pub fn inspect_runner_meta(osmat_dir: &Path, legacy_dir: &Path) -> RunnerPublicM
         let osmat_valid = read_valid_runner_json(&osmat_path, is_identity).is_some();
         if is_identity {
             return !osmat_valid;
+        }
+        if *f == "binding.json" && !osmat_valid && binding_migrated {
+            return false;
         }
         if !is_legacy_runner_file_compatible(osmat_dir, legacy_dir, &legacy_obj) {
             return false;

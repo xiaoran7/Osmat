@@ -575,12 +575,12 @@ export function mergeHelloRunners(
  * Reconciles pending approvals or questions for refreshed runners while keeping reference stability.
  */
 export function reconcileRunnerInterventions<
-  T extends { runnerId: string; hostGeneration?: string; turnId?: string; firstSeenAtMs?: number },
+  T extends { runnerId: string; hostGeneration?: string; turnId?: string; firstSeenAtMs?: number; sseCursor?: number },
 >(
   prev: Record<string, T>,
   updatedById: ReadonlyMap<string, RemoteRunnerInfo>,
   extractItems: (runner: RemoteRunnerInfo) => Array<[string, T]>,
-  opts?: { stale?: boolean; prevGenById?: ReadonlyMap<string, string> },
+  opts?: Parameters<typeof reconcileRunnerInterventionEntries>[3],
 ): Record<string, T> {
   return stabilizeRecordMap(prev, reconcileRunnerInterventionEntries(prev, updatedById, extractItems, opts));
 }

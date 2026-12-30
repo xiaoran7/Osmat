@@ -259,7 +259,7 @@ export function classifyDraftError(error: unknown): ClassifiedDraftError {
 
 export function draftAction(local: string, remote: SharedDraftSnapshot, sync: DraftSyncMeta | null) {
   if (local === remote.text) return 'match';
-  if (!sync) return !local ? 'pull' : !remote.revision ? 'push' : 'conflict';
+  if (!sync) return !local ? 'pull' : (!remote.revision || !remote.text) ? 'push' : 'conflict';
   if (sync.revision === remote.revision) return sync.dirty ? 'push' : 'pull';
   return sync.dirty ? 'conflict' : 'pull';
 }

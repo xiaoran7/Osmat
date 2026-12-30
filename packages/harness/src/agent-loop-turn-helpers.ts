@@ -302,6 +302,22 @@ export function skipRemainingBatchToolCalls(params: {
   }
 }
 
+export function rejectTruncatedToolCalls(params: {
+  toolCalls: readonly WireToolCall[];
+  rejectMsg: string;
+  emitToolStart: (call: WireToolCall) => void;
+  emitToolExchange: (call: WireToolCall, status: 'blocked', content: string, isError: boolean) => void;
+  emitToolEnd: (call: WireToolCall, status: 'blocked', isError: boolean, content: string, startedMs: number) => void;
+}): void {
+  const { toolCalls, rejectMsg, emitToolStart, emitToolExchange, emitToolEnd } = params;
+  for (const call of toolCalls) {
+    const startedMs = Date.now();
+    emitToolStart(call);
+    emitToolExchange(call, 'blocked', rejectMsg, true);
+    emitToolEnd(call, 'blocked', true, rejectMsg, startedMs);
+  }
+}
+
 export interface PostTurnGuardState {
   lastReceiptNudgeKey: string | null;
   activeRunTodosUpdated: boolean;

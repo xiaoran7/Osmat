@@ -20,6 +20,14 @@ export {
 } from './pi-sovereign.js';
 
 export {
+  ESTIMATED_TOKENS_PER_NATIVE_DOCUMENT,
+  estimateDocumentChars,
+  estimateDocumentTokens,
+  estimateDocumentsTokens,
+} from './document-tokens.js';
+export type { DocumentTokenLike } from './document-tokens.js';
+
+export {
   checkNoSleepPollingCommand,
   computeLineHash2,
   formatHashlines,

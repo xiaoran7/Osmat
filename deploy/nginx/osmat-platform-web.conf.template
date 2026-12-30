@@ -55,6 +55,11 @@ map "$osmat_trusted_peer:$http_x_forwarded_host" $osmat_forwarded_host {
     "~^1:(.+)$" $1;
 }
 
+map $osmat_trusted_peer $osmat_forwarded_for {
+    default $remote_addr;
+    1       $proxy_add_x_forwarded_for;
+}
+
 server {
     listen ${WEB_HOST}:${WEB_PORT};
     server_name _;
@@ -91,7 +96,7 @@ server {
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection $osmat_connection;
     proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-For $osmat_forwarded_for;
     proxy_set_header X-Forwarded-Proto $osmat_forwarded_proto;
     proxy_set_header X-Forwarded-Host $osmat_forwarded_host;
 
@@ -171,6 +176,8 @@ server {
     }
 
     location = /manifest.webmanifest {
+        types { application/manifest+json webmanifest; }
+        default_type application/manifest+json;
         add_header Cache-Control "no-cache" always;
         add_header X-Content-Type-Options "nosniff" always;
         add_header X-Frame-Options "DENY" always;

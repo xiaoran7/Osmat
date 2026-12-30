@@ -24,31 +24,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
 };
 
-pub const PROTECTED_VAULT_BLACKLIST: &[&str] = &[
-    "keepassxc.exe",
-    "keepass.exe",
-    "consent.exe",
-    "logonui.exe",
-    "1password.exe",
-    "bitwarden.exe",
-    "credentialuibroker.exe",
-    "smartscreen.exe",
-    "enpass.exe",
-    "dashlane.exe",
-    "nordpass.exe",
-    "protonpass.exe",
-    "roboform.exe",
-    "keeper.exe",
-    "bioiso.exe",
-    "ngciso.exe",
-    "pinentry.exe",
-    "pinentry-w32.exe",
-    "git-credential-manager.exe",
-    "ssh-askpass.exe",
-    "msmpeng.exe",
-    "securityhealthui.exe",
-    "securityhealthsystray.exe",
-];
+pub use crate::safety_gate_policy::{PROTECTED_VAULT_BLACKLIST, SELF_OSMAT_BINARIES};
 
 const SHELL_AND_SYSTEM_ROOTS: &[&str] = &[
     "explorer.exe",
@@ -249,8 +225,10 @@ pub fn is_osmat_self_exe(exe_path_or_name: &str) -> bool {
         return false;
     }
     let stripped = strip_exe_suffix_ascii(base);
-    stripped.eq_ignore_ascii_case("osmat-desktop")
-        || stripped.eq_ignore_ascii_case("osmat-win-driver")
+    SELF_OSMAT_BINARIES.iter().any(|&item| {
+        let item_stem = item.strip_suffix(".exe").unwrap_or(item);
+        stripped.eq_ignore_ascii_case(item_stem)
+    })
 }
 
 pub(crate) fn parse_osmat_host_pid(raw: Option<&str>) -> Option<u32> {
@@ -660,27 +638,26 @@ mod tests {
         assert!(!unreadable_rid.gate_allowed);
         assert_eq!(unreadable_rid.selected_route, "BLOCKED_FAIL_CLOSED");
 
-        let desktop_self = evaluate_window_gate(
+        for self_exe in [
+            "osmat.exe",
             "C:\\App\\osmat-desktop.exe",
-            "Win32ClassicDialog",
-            777,
-            0x2000,
-            0x2000,
-            &self_set,
-        );
-        assert!(!desktop_self.gate_allowed);
-        assert!(desktop_self.in_self_set);
-
-        let driver_self = evaluate_window_gate(
             "osmat-win-driver.exe",
-            "Win32ClassicDialog",
-            778,
-            0x2000,
-            0x2000,
-            &self_set,
-        );
-        assert!(!driver_self.gate_allowed);
-        assert!(driver_self.in_self_set);
+            "osmat-runner.exe",
+            "C:\\Program Files\\Osmat\\agenthub-runner.exe",
+            "agenthub-runner",
+        ] {
+            let blocked_self = evaluate_window_gate(
+                self_exe,
+                "Win32ClassicDialog",
+                777,
+                0x2000,
+                0x2000,
+                &self_set,
+            );
+            assert!(!blocked_self.gate_allowed, "must block SelfSet {self_exe}");
+            assert!(blocked_self.in_self_set, "must mark SelfSet {self_exe}");
+            assert_eq!(blocked_self.selected_route, "BLOCKED_FAIL_CLOSED");
+        }
     }
 
     #[test]
@@ -729,6 +706,8 @@ mod tests {
             "pinentry-w32.exe",
             "git-credential-manager.exe",
             "ssh-askpass.exe",
+            "lsass.exe",
+            "C:\\Windows\\System32\\lsass.exe",
         ] {
             assert!(
                 is_protected_blacklisted_exe(protected),

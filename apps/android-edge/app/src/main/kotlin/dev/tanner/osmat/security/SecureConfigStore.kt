@@ -164,7 +164,14 @@ class SecureConfigStore private constructor(
     )
 
     @Serializable
-    data class StoredThinkingBlock(val thinking: String = "", val signature: String = "", val redactedData: String = "")
+    data class StoredThinkingBlock(
+        val thinking: String = "",
+        val signature: String = "",
+        val redactedData: String = "",
+        val thoughtSignature: String = "",
+        val reasoningDetail: JsonObject? = null,
+        val reasoningDetailOrigin: String = "",
+    )
 
     @Serializable
     data class StoredTodoItem(val id: String, val title: String, val status: String = "pending")

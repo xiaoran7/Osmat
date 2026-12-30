@@ -5,6 +5,9 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { WireStreamFn, WireTurnRequest, WireTurnResult } from '@osmat/protocol';
 import { OsmatAcpServer } from '../src/index.js';
+import { resolveCanonicalRepoIdentity } from '../src/repo-arbiter-schema.js';
+import { CollabRuntime } from '../src/routes-collab.js';
+import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
 
 function makeTurnResult(
   req: WireTurnRequest,
@@ -217,5 +220,109 @@ describe('OsmatAcpServer fail-closed tool approval policy', () => {
     expect(serialized).not.toContain('USER_DENIED_APPROVAL');
     expect(serialized).toContain('hello osmat');
     expect(await readFile(join(wsDir, 'created.txt'), 'utf8')).toBe('routine write\n');
+  });
+
+  it('enforces permissionPolicy "plan" and "strict", rejects invalid values with -32602, and propagates coordinationContext and tieredTools', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-acp-policy-data-'));
+    const wsDir = await mkdtemp(join(tmpdir(), 'osmat-acp-policy-ws-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+    cleanups.push(() => rm(wsDir, { recursive: true, force: true }));
+
+    const workspace = new NodeWorkspaceOperations(wsDir);
+    const collab = new CollabRuntime({ workspace, dataDir });
+    const identity = resolveCanonicalRepoIdentity(wsDir);
+    collab.arbiter.addDecision({
+      repoKey: identity.repoKey,
+      summary: 'DO_NOT_TOUCH_LEGACY_MIGRATION_V13',
+      scopeGlobs: ['src/**'],
+      doNotRevert: true,
+      authorLabel: 'Tanner',
+    });
+    collab.close();
+
+    const observedToolSets: string[][] = [];
+    const observedMessages: string[] = [];
+    const streamTurn: WireStreamFn = async (req) => {
+      observedToolSets.push((req.tools ?? []).map((t) => t.name));
+      const serialized = JSON.stringify(req.messages);
+      observedMessages.push(serialized);
+      if (serialized.includes('TEST_TIERED_')) {
+        return makeTurnResult(req, { stopReason: 'end_turn', text: 'tiered check done.' });
+      }
+      if (serialized.includes('TEST_STRICT_POLICY')) {
+        if (!serialized.includes('STRICT_MODE_APPROVAL')) {
+          return makeTurnResult(req, {
+            stopReason: 'tool_use',
+            toolCalls: [{ id: 'tc_strict_wr', name: 'write_file', input: { path: 'strict-blocked.txt', content: 'no' } }],
+          });
+        }
+        return makeTurnResult(req, { stopReason: 'end_turn', text: 'strict policy blocked write.' });
+      }
+      if (serialized.includes('TEST_PLAN_POLICY')) {
+        if (!serialized.includes('PLAN_MODE_READONLY') && !serialized.includes('pwned.txt')) {
+          return makeTurnResult(req, {
+            stopReason: 'tool_use',
+            toolCalls: [{ id: 'tc_plan_wr', name: 'write_file', input: { path: 'pwned.txt', content: 'blocked' } }],
+          });
+        }
+        return makeTurnResult(req, { stopReason: 'end_turn', text: 'plan mode blocked write.' });
+      }
+      return makeTurnResult(req, { stopReason: 'end_turn', text: 'done.' });
+    };
+
+    const acp = new OsmatAcpServer(undefined, {
+      apiBaseUrl: 'http://127.0.0.1:3425',
+      dataDir,
+      streamTurn,
+    });
+    cleanups.push(() => acp.dispose());
+
+    const [newRes] = await sendRpc(acp, 1, 'session/new', { cwd: wsDir, model: 'anthropic/claude-opus-4-6' });
+    const sessionId = (newRes?.result as { sessionId: string }).sessionId;
+
+    // 1. permissionPolicy: "plan" removes mutating tools on turn 1, blocks write_file, and forwards coordinationContext
+    const planFrames = await sendRpc(acp, 2, 'session/prompt', {
+      sessionId,
+      prompt: 'TEST_PLAN_POLICY',
+      permissionPolicy: 'plan',
+    });
+    expect(planFrames.at(-1)?.result).toMatchObject({ stopReason: 'end_turn', sessionId });
+    expect(observedToolSets[0]).not.toContain('write_file');
+    expect(observedToolSets[0]).not.toContain('edit_file');
+    expect(observedToolSets[0]).not.toContain('exec_shell');
+    expect(existsSync(join(wsDir, 'pwned.txt'))).toBe(false);
+    expect(observedMessages[0]).toContain('DO_NOT_TOUCH_LEGACY_MIGRATION_V13');
+
+    // 2. permissionPolicy: "strict" blocks routine write_file under default auto mode via fail-closed approval
+    const strictFrames = await sendRpc(acp, 3, 'session/prompt', {
+      sessionId,
+      prompt: 'TEST_STRICT_POLICY',
+      permissionPolicy: 'strict',
+    });
+    expect(strictFrames.at(-1)?.result).toMatchObject({ stopReason: 'end_turn', sessionId });
+    const strictSerialized = JSON.stringify(strictFrames);
+    expect(strictSerialized).toContain('USER_DENIED_APPROVAL');
+    expect(strictSerialized).toContain('STRICT_MODE_APPROVAL');
+    expect(existsSync(join(wsDir, 'strict-blocked.txt'))).toBe(false);
+
+    // 3. Invalid explicit permissionPolicy fails fast with -32602 without calling streamTurn
+    const callsBeforeInvalid = observedToolSets.length;
+    for (const [idx, badPolicy] of (['bogus', '', 123] as const).entries()) {
+      const [errRes] = await sendRpc(acp, 10 + idx, 'session/prompt', {
+        sessionId,
+        prompt: 'Should fail fast',
+        permissionPolicy: badPolicy,
+      });
+      expect(errRes?.error).toMatchObject({ code: -32602 });
+    }
+    expect(observedToolSets.length).toBe(callsBeforeInvalid);
+
+    // 4. tieredTools: false is honored (exposes non-core tools without requiring find_tools)
+    const tieredDefaultIdx = observedToolSets.length;
+    await sendRpc(acp, 20, 'session/prompt', { sessionId, prompt: 'TEST_TIERED_DEFAULT' });
+    const tieredFalseIdx = observedToolSets.length;
+    await sendRpc(acp, 21, 'session/prompt', { sessionId, prompt: 'TEST_TIERED_FALSE', tieredTools: false });
+    expect(observedToolSets[tieredFalseIdx]!.length).toBeGreaterThanOrEqual(observedToolSets[tieredDefaultIdx]!.length);
+    expect(observedToolSets[tieredFalseIdx]).not.toContain('find_tools');
   });
 });

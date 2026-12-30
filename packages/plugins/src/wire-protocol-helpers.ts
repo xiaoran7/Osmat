@@ -329,7 +329,7 @@ export function requiresOpenAiReasoningContentOnToolTurn(
 export function isOpenAiReasoningModel(modelId: string): boolean {
   const slash = modelId.lastIndexOf('/');
   const bare = slash >= 0 ? modelId.slice(slash + 1) : modelId;
-  return /^(o1|o3|o4|gpt-5)/i.test(bare.trim());
+  return /^(o1|o3|o4|gpt-5|codex-mini)/i.test(bare.trim());
 }
 
 export function supportsAnthropicExtendedThinking(modelId: string): boolean {

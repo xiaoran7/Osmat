@@ -2,14 +2,16 @@
 // Osmat Native Runner Core — Lossless Legacy `~/.agenthub/` Migration with Honest I/O Error Reporting
 
 use crate::config::{
-    file_mtime, is_file_strictly_newer, is_legacy_runner_file_compatible, read_non_empty_str,
-    read_valid_runner_json, strip_utf8_bom, LOCAL_WEB_TOKEN_FILE, RUNNER_DB_FILE,
+    file_mtime, is_file_strictly_newer, is_legacy_binding_migrated,
+    is_legacy_runner_file_compatible, read_non_empty_str, read_valid_runner_json, strip_utf8_bom,
+    LegacyMigrationMarker, LEGACY_MIGRATION_MARKER_FILE, LOCAL_WEB_TOKEN_FILE, RUNNER_DB_FILE,
     TRACKED_RUNNER_FILES,
 };
 use serde::Serialize;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +60,57 @@ fn parse_valid_runner_json_bytes(
     Some(obj)
 }
 
+pub(crate) fn format_utc_iso8601(time: SystemTime) -> String {
+    let dur = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Atomically persists `~/.Osmat/runner/legacy-migration.json` matching the Node sidecar schema
+/// (`{ "version": 1, "bindingMigrated": true, "updatedAt": "<ISO-8601>" }`).
+pub fn write_legacy_migration_marker(osmat_dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(osmat_dir)?;
+    let marker = LegacyMigrationMarker {
+        version: 1,
+        binding_migrated: true,
+        updated_at: format_utc_iso8601(SystemTime::now()),
+    };
+    let json = serde_json::to_string_pretty(&marker)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    write_atomic_bytes(
+        &osmat_dir.join(LEGACY_MIGRATION_MARKER_FILE),
+        format!("{json}\n").as_bytes(),
+    )
+}
+
+/// Explicitly clears `<osmat_dir>/binding.json` while persisting `legacy-migration.json` first
+/// so subsequent managed starts never resurrect `~/.agenthub/binding.json` (which stays read-only).
+pub fn clear_runner_binding(osmat_dir: &Path) -> std::io::Result<()> {
+    write_legacy_migration_marker(osmat_dir)?;
+    match fs::remove_file(osmat_dir.join("binding.json")) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Losslessly copies missing or newer runner files from `~/.agenthub/` into `~/.Osmat/runner/`
 /// preserving `device_id`, never overwriting strictly newer Osmat config or deleting legacy files.
 /// Records directory creation, read, and atomic write I/O failures in `errors` instead of `skipped`.
@@ -69,6 +122,8 @@ pub fn migrate_legacy_config_between(osmat_dir: &Path, legacy_dir: &Path) -> Leg
             .push(format!("create_dir_all({}): {err}", osmat_dir.display()));
         return report;
     }
+    let binding_already_migrated = is_legacy_binding_migrated(osmat_dir);
+    let mut binding_confirmed_or_copied = false;
     for file in TRACKED_RUNNER_FILES {
         let src = legacy_dir.join(file);
         let dst = osmat_dir.join(file);
@@ -87,11 +142,19 @@ pub fn migrate_legacy_config_between(osmat_dir: &Path, legacy_dir: &Path) -> Leg
             }
         };
         let is_identity = file == "identity.json";
+        let is_binding = file == "binding.json";
         let Some(src_obj) = parse_valid_runner_json_bytes(&bytes, is_identity) else {
             report.skipped.push(file.to_string());
             continue;
         };
         let dst_valid = read_valid_runner_json(&dst, is_identity).is_some();
+        if is_binding && dst_valid {
+            binding_confirmed_or_copied = true;
+        }
+        if is_binding && !dst_valid && binding_already_migrated {
+            report.skipped.push(file.to_string());
+            continue;
+        }
         if is_identity && dst_valid {
             report.skipped.push(file.to_string());
             continue;
@@ -108,10 +171,16 @@ pub fn migrate_legacy_config_between(osmat_dir: &Path, legacy_dir: &Path) -> Leg
         match write_atomic_bytes(&dst, clean) {
             Ok(()) => {
                 align_mtime_if_newer(&src, &dst);
+                if is_binding {
+                    binding_confirmed_or_copied = true;
+                }
                 report.migrated.push(file.to_string());
             }
             Err(err) => report.errors.push(format!("{file}: {err}")),
         }
+    }
+    if osmat_dir != legacy_dir && binding_confirmed_or_copied && !binding_already_migrated {
+        let _ = write_legacy_migration_marker(osmat_dir);
     }
     report
 }

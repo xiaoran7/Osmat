@@ -393,6 +393,241 @@ describe('[REPRO-4] /hello globalCursorRef freshness fence', () => {
       expect(mounted.get().allPendingApprovals).toHaveLength(0);
     });
   });
+
+  it('reconcileRunnerInterventions with helloStartCursor clears pre-existing entries while keeping newer SSE entries on the same runner', () => {
+    const snapKey = interventionKey('pc', 'hub-1', 'ap-snap');
+    const oldSseKey = interventionKey('pc', 'hub-1', 'ap-old-sse');
+    const newSseKey = interventionKey('pc', 'hub-1', 'ap-new-sse');
+    const prev: Record<string, GlobalRemoteApproval> = {
+      [snapKey]: {
+        runnerId: 'pc', hubSessionId: 'hub-1', approvalId: 'ap-snap',
+        hostGeneration: 'gen-1', turnId: 't1', toolName: 'Read',
+      },
+      [oldSseKey]: {
+        runnerId: 'pc', hubSessionId: 'hub-1', approvalId: 'ap-old-sse',
+        hostGeneration: 'gen-1', turnId: 't1', toolName: 'Edit', sseCursor: 100,
+      },
+      [newSseKey]: {
+        runnerId: 'pc', hubSessionId: 'hub-1', approvalId: 'ap-new-sse',
+        hostGeneration: 'gen-1', turnId: 't2', toolName: 'Bash', sseCursor: 101,
+      },
+    };
+
+    // 1. Stale /hello started at cursor 100 with empty list clears ap-snap and ap-old-sse, keeps ap-new-sse.
+    const emptyFresh = makeRunner({ pendingApprovals: [] });
+    const afterEmpty = reconcileRunnerInterventions(
+      prev,
+      new Map([['pc', emptyFresh]]),
+      extractApprovals,
+      { stale: true, helloStartCursor: 100, prevGenById: new Map([['pc', 'gen-1']]) },
+    );
+    expect(Object.keys(afterEmpty)).toEqual([newSseKey]);
+
+    // 2. Entry still returned by /hello is refreshed without stale sseCursor.
+    const stillPendingFresh = makeRunner({
+      pendingApprovals: [
+        { hubSessionId: 'hub-1', approvalId: 'ap-old-sse', hostGeneration: 'gen-1', turnId: 't1', toolName: 'Edit' },
+      ],
+    });
+    const afterStillPending = reconcileRunnerInterventions(
+      prev,
+      new Map([['pc', stillPendingFresh]]),
+      extractApprovals,
+      { stale: true, helloStartCursor: 100, prevGenById: new Map([['pc', 'gen-1']]) },
+    );
+    expect(Object.keys(afterStillPending).sort()).toEqual([oldSseKey, newSseKey].sort());
+    expect(afterStillPending[oldSseKey]?.sseCursor).toBeUndefined();
+    expect(afterStillPending[newSseKey]?.sseCursor).toBe(101);
+
+    // 3. Host generation change still clears even newer SSE entries from the old generation.
+    const restarted = makeRunner({ hostGeneration: 'gen-2', pendingApprovals: [] });
+    const afterRestart = reconcileRunnerInterventions(
+      prev,
+      new Map([['pc', restarted]]),
+      extractApprovals,
+      { stale: true, helloStartCursor: 100, prevGenById: new Map([['pc', 'gen-1']]) },
+    );
+    expect(Object.keys(afterRestart)).toEqual([]);
+  });
+
+  it('clears pre-existing approvals and questions on /hello during active SSE streaming while preserving newly arrived SSE interventions on the same runner', async () => {
+    setupBrowserGlobals();
+    let resolveHello!: (res: Response) => void;
+    let helloCallCount = 0;
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/v3/remote/runners/pc/hello')) {
+        helloCallCount += 1;
+        return new Promise<Response>((resolve) => {
+          resolveHello = resolve;
+        });
+      }
+      if (url.includes('/v3/remote/sessions/pc/hub-1')) {
+        return Response.json({ binding: null, cursor: 100, events: [], commands: [] });
+      }
+      if (url.includes('/v3/remote/sessions')) {
+        return Response.json({
+          configured: true,
+          cursor: 100,
+          runners: [{
+            id: 'pc', device_name: 'PC', online: true, host_generation: 'gen-1',
+            workspaces: ['ws-1'], workspace_labels: { 'ws-1': 'Repo' },
+            has_full_discovery: false,
+          }],
+          sessions: [{
+            runner_id: 'pc',
+            title: 'Streaming Session',
+            agent: 'codex',
+            binding: {
+              hub_session_id: 'hub-1', workspace_path: 'ws-1', host_generation: 'gen-1',
+              execution_state: 'running', control_connected: true, current_turn_id: 't1',
+            },
+          }],
+        });
+      }
+      return Response.json({ ok: true });
+    }));
+
+    const mounted = reactHarness.mount(() => useAgentHubStore({
+      agentHubBaseUrl: 'https://hub.example.test',
+      hasAgentHubAuth: true,
+      initialTarget: { runnerId: 'pc', hubSessionId: 'hub-1' },
+      onToast: vi.fn(),
+    }));
+
+    await vi.waitFor(() => {
+      expect(helloCallCount).toBe(1);
+      expect(streamSpy.onEvent).toBeTypeOf('function');
+    });
+
+    const helloResponse = (
+      pendingApprovals: Array<Record<string, unknown>>,
+      pendingQuestions: Array<Record<string, unknown>>,
+    ) => Response.json({
+      id: 'pc',
+      online: true,
+      hello: {
+        device_name: 'PC',
+        host_generation: 'gen-1',
+        workspaces: ['ws-1'],
+        workspace_labels: { 'ws-1': 'Repo' },
+        discovery: { candidates: [] },
+        pending_approvals: pendingApprovals,
+        pending_questions: pendingQuestions,
+      },
+    });
+
+    // /hello #1 hydrates pre-existing approval & question (no sseCursor).
+    resolveHello(helloResponse(
+      [{ approval_id: 'ap-hello', hub_session_id: 'hub-1', host_generation: 'gen-1', turn_id: 't1', tool_name: 'Read' }],
+      [{ question_id: 'q-hello', hub_session_id: 'hub-1', host_generation: 'gen-1', turn_id: 't1', prompt: 'Pick one', options: [{ label: 'A', value: 'a' }] }],
+    ));
+    await vi.waitFor(() => {
+      expect(mounted.get().allPendingApprovals.map((a) => a.approvalId)).toEqual(['ap-hello']);
+      expect(mounted.get().allPendingQuestions.map((q) => q.questionId)).toEqual(['q-hello']);
+    });
+
+    // Pre-existing SSE approval & question arrive at cursor 101 before /hello #2 starts.
+    streamSpy.onEvent?.({
+      cursor: 101,
+      runner_id: 'pc',
+      payload: {
+        type: 'event',
+        event: {
+          kind: 'approval_requested',
+          binding: { hub_session_id: 'hub-1', runner_id: 'pc', host_generation: 'gen-1', current_turn_id: 't1' },
+          approval: {
+            approval_id: 'ap-old-sse', hub_session_id: 'hub-1', host_generation: 'gen-1', turn_id: 't1', tool_name: 'Edit',
+          },
+        },
+      },
+    });
+    streamSpy.onEvent?.({
+      cursor: 101,
+      runner_id: 'pc',
+      payload: {
+        type: 'event',
+        event: {
+          kind: 'question_requested',
+          binding: { hub_session_id: 'hub-1', runner_id: 'pc', host_generation: 'gen-1', current_turn_id: 't1' },
+          question: {
+            question_id: 'q-old-sse', hub_session_id: 'hub-1', host_generation: 'gen-1', turn_id: 't1',
+            prompt: 'Earlier question', options: [{ label: 'B', value: 'b' }],
+          },
+        },
+      },
+    });
+    await vi.waitFor(() => {
+      expect(mounted.get().allPendingApprovals.map((a) => a.approvalId)).toEqual(['ap-hello', 'ap-old-sse']);
+      expect(mounted.get().allPendingQuestions.map((q) => q.questionId)).toEqual(['q-hello', 'q-old-sse']);
+    });
+
+    // Start recovery /hello #2 (helloStartCursor = 101).
+    void mounted.get().refreshSnapshot({ silent: true, forceHello: true });
+    await vi.waitFor(() => {
+      expect(helloCallCount).toBe(2);
+    });
+
+    // While /hello #2 is in flight, unrelated streaming advances cursor to 102, and new interventions arrive at 103/104.
+    streamSpy.onEvent?.({
+      cursor: 102,
+      runner_id: 'pc',
+      payload: { type: 'event', event: { kind: 'agent_message_delta', hub_session_id: 'hub-1', delta: 'streaming...' } },
+    });
+    streamSpy.onEvent?.({
+      cursor: 103,
+      runner_id: 'pc',
+      payload: {
+        type: 'event',
+        event: {
+          kind: 'approval_requested',
+          binding: { hub_session_id: 'hub-1', runner_id: 'pc', host_generation: 'gen-1', current_turn_id: 't1' },
+          approval: {
+            approval_id: 'ap-new-sse', hub_session_id: 'hub-1', host_generation: 'gen-1', turn_id: 't1', tool_name: 'Bash',
+          },
+        },
+      },
+    });
+    streamSpy.onEvent?.({
+      cursor: 104,
+      runner_id: 'pc',
+      payload: {
+        type: 'event',
+        event: {
+          kind: 'question_requested',
+          binding: { hub_session_id: 'hub-1', runner_id: 'pc', host_generation: 'gen-1', current_turn_id: 't1' },
+          question: {
+            question_id: 'q-new-sse', hub_session_id: 'hub-1', host_generation: 'gen-1', turn_id: 't1',
+            prompt: 'New question', options: [{ label: 'C', value: 'c' }],
+          },
+        },
+      },
+    });
+
+    // /hello #2 returns empty lists: pre-existing entries clear, newly arrived SSE entries stay visible.
+    resolveHello(helloResponse([], []));
+    await vi.waitFor(() => {
+      expect(mounted.get().allPendingApprovals.map((a) => a.approvalId)).toEqual(['ap-new-sse']);
+      expect(mounted.get().allPendingQuestions.map((q) => q.questionId)).toEqual(['q-new-sse']);
+    });
+
+    // Recovery /hello #3 (helloStartCursor = 104) returns empty while unrelated streaming advances cursor to 105 -> clears ap-new-sse and q-new-sse.
+    void mounted.get().refreshSnapshot({ silent: true, forceHello: true });
+    await vi.waitFor(() => {
+      expect(helloCallCount).toBe(3);
+    });
+    streamSpy.onEvent?.({
+      cursor: 105,
+      runner_id: 'pc',
+      payload: { type: 'event', event: { kind: 'agent_message_delta', hub_session_id: 'hub-1', delta: 'more...' } },
+    });
+    resolveHello(helloResponse([], []));
+    await vi.waitFor(() => {
+      expect(mounted.get().allPendingApprovals).toHaveLength(0);
+      expect(mounted.get().allPendingQuestions).toHaveLength(0);
+    });
+  });
 });
 
 describe('[REPRO-2] turn-less approval command fencing in mergeGlobalPendingApprovals & useAppNotifications', () => {

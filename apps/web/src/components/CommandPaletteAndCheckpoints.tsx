@@ -421,10 +421,7 @@ export function CommandPaletteModal({
                 {group.items.map(({ item, idx }) => (
                   <button
                     key={item.id}
-                    id={combobox.getOptionId(idx)}
-                    type="button"
-                    role="option"
-                    aria-selected={idx === safeActiveIdx}
+                    {...combobox.getOptionProps(idx, { selected: idx === safeActiveIdx })}
                     aria-posinset={idx + 1}
                     aria-setsize={filtered.length}
                     data-cmdk-idx={idx}

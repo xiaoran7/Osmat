@@ -12,11 +12,15 @@ use std::thread;
 use crate::config::{
     discover_osmat_runner_binary_full, discover_osmat_runner_binary_in,
     discover_osmat_runner_binary_in_for_triple, has_valid_runner_identity, inspect_runner_meta,
-    load_runner_prefs_from, read_candidate_local_web_tokens,
+    is_legacy_binding_migrated, load_runner_prefs_from, read_candidate_local_web_tokens,
+    read_legacy_migration_marker, LEGACY_MIGRATION_MARKER_FILE,
 };
 use crate::discovery::resolve_local_hub_endpoint_with;
 use crate::lifecycle::{parse_cli_args, CliCommand};
-use crate::migration::{migrate_legacy_config_between, migrate_legacy_runtime_state_between};
+use crate::migration::{
+    clear_runner_binding, format_utc_iso8601, migrate_legacy_config_between,
+    migrate_legacy_runtime_state_between,
+};
 use crate::process_probe::probe_runner_http_api_status;
 
 #[test]
@@ -510,4 +514,225 @@ fn cli_args_parser_accepts_non_utf8_os_string_workspace_paths() {
 
     let bad_cmd = parse_cli_args([OsString::from("osmat-runner-native"), non_utf8_ws]);
     assert_eq!(bad_cmd, CliCommand::Usage);
+}
+
+#[test]
+fn first_time_migration_persists_marker_and_post_unbind_restart_prevents_resurrection() {
+    let temp = tempfile::tempdir().unwrap();
+    let osmat_dir = temp.path().join(".Osmat").join("runner");
+    let legacy_dir = temp.path().join(".agenthub");
+    fs::create_dir_all(&legacy_dir).unwrap();
+
+    let legacy_binding_raw =
+        r#"{"device_id":"dev-unbind-1","server":"https://hub.example.test","registered":true}"#;
+    fs::write(
+        legacy_dir.join("identity.json"),
+        r#"{"device_id":"dev-unbind-1"}"#,
+    )
+    .unwrap();
+    fs::write(
+        legacy_dir.join("device.json"),
+        r#"{"device_name":"Workstation-Win"}"#,
+    )
+    .unwrap();
+    fs::write(legacy_dir.join("binding.json"), legacy_binding_raw).unwrap();
+
+    // 1. Before first migration, no marker exists and legacy fallback is active
+    assert!(!is_legacy_binding_migrated(&osmat_dir));
+    let before = inspect_runner_meta(&osmat_dir, &legacy_dir);
+    assert_eq!(
+        before.bound_gateway.as_deref(),
+        Some("https://hub.example.test")
+    );
+    assert!(before.legacy_migration_available);
+
+    // 2. First-time migration copies all 3 files and atomically writes legacy-migration.json
+    let first = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
+    assert_eq!(
+        first.migrated,
+        vec![
+            "identity.json".to_string(),
+            "device.json".to_string(),
+            "binding.json".to_string(),
+        ]
+    );
+    assert!(first.errors.is_empty());
+    assert!(is_legacy_binding_migrated(&osmat_dir));
+    let marker = read_legacy_migration_marker(&osmat_dir).expect("marker written");
+    assert_eq!(marker.version, 1);
+    assert!(marker.binding_migrated);
+    assert!(marker.updated_at.ends_with('Z') && marker.updated_at.contains('T'));
+    let raw_marker = fs::read_to_string(osmat_dir.join(LEGACY_MIGRATION_MARKER_FILE)).unwrap();
+    assert!(raw_marker.contains("\"bindingMigrated\": true"));
+    assert!(!fs::read_dir(&osmat_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().contains(".tmp.")));
+    assert_eq!(
+        fs::read_to_string(legacy_dir.join("binding.json")).unwrap(),
+        legacy_binding_raw
+    );
+
+    // 3. Transitional mtime refresh still works while osmat_dir/binding.json exists
+    let newer_binding =
+        r#"{"device_id":"dev-unbind-1","server":"https://hub-v2.example.test","registered":true}"#;
+    let legacy_binding_path = legacy_dir.join("binding.json");
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    fs::write(&legacy_binding_path, newer_binding).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&legacy_binding_path)
+        .unwrap()
+        .set_modified(future)
+        .unwrap();
+    let drifted = inspect_runner_meta(&osmat_dir, &legacy_dir);
+    assert_eq!(
+        drifted.bound_gateway.as_deref(),
+        Some("https://hub-v2.example.test")
+    );
+    assert!(drifted.legacy_migration_available);
+    assert_eq!(
+        migrate_legacy_config_between(&osmat_dir, &legacy_dir).migrated,
+        vec!["binding.json".to_string()]
+    );
+
+    // 4. Explicit unbind clears osmat_dir/binding.json and keeps ~/.agenthub/binding.json intact
+    clear_runner_binding(&osmat_dir).unwrap();
+    assert!(!osmat_dir.join("binding.json").exists());
+    assert!(is_legacy_binding_migrated(&osmat_dir));
+    assert_eq!(
+        fs::read_to_string(&legacy_binding_path).unwrap(),
+        newer_binding
+    );
+
+    // 5. Post-unbind status & managed restart must NOT resurrect ~/.agenthub/binding.json
+    let after_unbind = inspect_runner_meta(&osmat_dir, &legacy_dir);
+    assert_eq!(after_unbind.device_id.as_deref(), Some("dev-unbind-1"));
+    assert_eq!(after_unbind.device_name.as_deref(), Some("Workstation-Win"));
+    assert_eq!(after_unbind.bound_gateway, None);
+    assert!(!after_unbind.legacy_migration_available);
+
+    let restart = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, true);
+    assert!(restart.migrated.is_empty());
+    assert!(restart.skipped.contains(&"binding.json".to_string()));
+    assert!(!osmat_dir.join("binding.json").exists());
+
+    // Even if legacy binding.json gets a newer mtime later, unbound state persists
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(15);
+    fs::File::options()
+        .write(true)
+        .open(&legacy_binding_path)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    let after_later = inspect_runner_meta(&osmat_dir, &legacy_dir);
+    assert_eq!(after_later.bound_gateway, None);
+    assert!(!after_later.legacy_migration_available);
+    assert!(migrate_legacy_config_between(&osmat_dir, &legacy_dir)
+        .migrated
+        .is_empty());
+    assert!(!osmat_dir.join("binding.json").exists());
+    assert_eq!(
+        fs::read_to_string(&legacy_binding_path).unwrap(),
+        newer_binding
+    );
+}
+
+#[test]
+fn confirming_existing_binding_writes_marker_so_future_unbind_stays_unbound() {
+    let temp = tempfile::tempdir().unwrap();
+    let osmat_dir = temp.path().join(".Osmat").join("runner");
+    let legacy_dir = temp.path().join(".agenthub");
+    for d in [&osmat_dir, &legacy_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let id = r#"{"device_id":"dev-confirm-1"}"#;
+    let binding = r#"{"device_id":"dev-confirm-1","gateway":"https://hub.example.test"}"#;
+    fs::write(osmat_dir.join("identity.json"), id).unwrap();
+    fs::write(osmat_dir.join("binding.json"), binding).unwrap();
+    fs::write(legacy_dir.join("identity.json"), id).unwrap();
+    fs::write(legacy_dir.join("binding.json"), binding).unwrap();
+
+    let report = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
+    assert!(report.migrated.is_empty());
+    assert!(is_legacy_binding_migrated(&osmat_dir));
+
+    fs::remove_file(osmat_dir.join("binding.json")).unwrap();
+    let after = migrate_legacy_config_between(&osmat_dir, &legacy_dir);
+    assert!(after.migrated.is_empty());
+    assert!(!osmat_dir.join("binding.json").exists());
+    assert_eq!(
+        inspect_runner_meta(&osmat_dir, &legacy_dir).bound_gateway,
+        None
+    );
+}
+
+#[test]
+fn interoperates_with_node_sidecar_marker_and_formats_utc_iso8601() {
+    assert_eq!(
+        format_utc_iso8601(std::time::UNIX_EPOCH),
+        "1970-01-01T00:00:00.000Z"
+    );
+    // 2024-02-29T12:34:56.789Z (leap day)
+    let leap_day = std::time::UNIX_EPOCH
+        + std::time::Duration::from_secs(1_709_210_096)
+        + std::time::Duration::from_millis(789);
+    assert_eq!(format_utc_iso8601(leap_day), "2024-02-29T12:34:56.789Z");
+
+    let temp = tempfile::tempdir().unwrap();
+    let osmat_dir = temp.path().join(".Osmat").join("runner");
+    let legacy_dir = temp.path().join(".agenthub");
+    for d in [&osmat_dir, &legacy_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let legacy_binding = r#"{"device_id":"dev-node-1","server":"https://node.example.test"}"#;
+    fs::write(
+        osmat_dir.join("identity.json"),
+        r#"{"device_id":"dev-node-1"}"#,
+    )
+    .unwrap();
+    fs::write(
+        legacy_dir.join("identity.json"),
+        r#"{"device_id":"dev-node-1"}"#,
+    )
+    .unwrap();
+    fs::write(legacy_dir.join("binding.json"), legacy_binding).unwrap();
+
+    // Node sidecar writes legacy-migration.json (including BOM-prefixed tolerance)
+    let node_marker = "{\n  \"version\": 1,\n  \"bindingMigrated\": true,\n  \"updatedAt\": \"2026-12-28T02:02:37.123Z\"\n}\n";
+    fs::write(
+        osmat_dir.join(LEGACY_MIGRATION_MARKER_FILE),
+        format!("\u{feff}{node_marker}"),
+    )
+    .unwrap();
+
+    assert!(is_legacy_binding_migrated(&osmat_dir));
+    let parsed = read_legacy_migration_marker(&osmat_dir).unwrap();
+    assert_eq!(parsed.version, 1);
+    assert!(parsed.binding_migrated);
+    assert_eq!(parsed.updated_at, "2026-12-28T02:02:37.123Z");
+
+    let meta = inspect_runner_meta(&osmat_dir, &legacy_dir);
+    assert_eq!(meta.bound_gateway, None);
+    assert!(!meta.legacy_migration_available);
+    let mig = migrate_legacy_runtime_state_between(&osmat_dir, &legacy_dir, false);
+    assert!(mig.migrated.is_empty());
+    assert!(mig.skipped.contains(&"binding.json".to_string()));
+    assert!(!osmat_dir.join("binding.json").exists());
+    assert_eq!(
+        fs::read_to_string(legacy_dir.join("binding.json")).unwrap(),
+        legacy_binding
+    );
+
+    // Negative marker cases fall back to unmigrated
+    fs::write(
+        osmat_dir.join(LEGACY_MIGRATION_MARKER_FILE),
+        r#"{"version":1,"bindingMigrated":false,"updatedAt":"2026-12-28T02:02:37.123Z"}"#,
+    )
+    .unwrap();
+    assert!(!is_legacy_binding_migrated(&osmat_dir));
+    fs::write(osmat_dir.join(LEGACY_MIGRATION_MARKER_FILE), "{broken").unwrap();
+    assert!(!is_legacy_binding_migrated(&osmat_dir));
 }

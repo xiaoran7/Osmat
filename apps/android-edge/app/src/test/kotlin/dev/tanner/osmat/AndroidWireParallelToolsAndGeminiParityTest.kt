@@ -108,7 +108,8 @@ class AndroidWireParallelToolsAndGeminiParityTest {
         assertEquals("Final answer", out.text)
         assertEquals(1, out.thinkingBlocks.size)
         assertEquals("", out.thinkingBlocks[0].thinking)
-        assertEquals("sig_answer_1", out.thinkingBlocks[0].signature)
+        assertEquals("", out.thinkingBlocks[0].signature)
+        assertEquals("sig_answer_1", out.thinkingBlocks[0].thoughtSignature)
         assertEquals(1, out.toolCalls.size)
         assertEquals("sig_fn_1", out.toolCalls[0].thoughtSignature)
 

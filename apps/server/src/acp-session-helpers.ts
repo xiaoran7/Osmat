@@ -766,3 +766,22 @@ export function buildAcpBridgeExternalCancelSnippet(): string {
   return firstError ? { ok: false, message: firstError } : { ok: true, aborted };
 }`;
 }
+
+export function formatRpcResult(id: string | number | null, result: unknown): string {
+  return JSON.stringify({ jsonrpc: '2.0', id, result });
+}
+
+export function formatRpcError(id: string | number | null, code: number, message: string): string {
+  return JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } });
+}
+
+export function hasSameUrlOrigin(candidateUrl: string | undefined, storedUrl: string | undefined): boolean {
+  const a = candidateUrl?.trim();
+  const b = storedUrl?.trim();
+  if (!a || !b) return false;
+  try {
+    return new URL(a).origin.toLowerCase() === new URL(b).origin.toLowerCase();
+  } catch {
+    return false;
+  }
+}

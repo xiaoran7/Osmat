@@ -7,7 +7,16 @@
  * - `useMenuPopoverKeyboard`: `role="menu"` focus entry, arrow/Home/End navigation, and `Escape`/`Tab` focus restoration.
  * Author: Tanner
  */
-import { useCallback, useEffect, useId, useMemo, useRef, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type RefObject,
+} from 'react';
 
 export interface ComboboxAriaProps {
   readonly role: 'combobox';
@@ -16,6 +25,26 @@ export interface ComboboxAriaProps {
   readonly 'aria-autocomplete': 'list' | 'none' | 'inline' | 'both';
   readonly 'aria-haspopup': 'listbox' | 'menu' | 'tree' | 'grid' | 'dialog';
   readonly 'aria-activedescendant'?: string;
+}
+
+export interface ComboboxOptionProps {
+  readonly id: string;
+  readonly type: 'button';
+  readonly role: 'option';
+  readonly tabIndex: -1;
+  readonly 'aria-selected': boolean;
+  readonly onMouseDown: (event: ReactMouseEvent<HTMLButtonElement>) => void;
+}
+
+export interface BuildComboboxOptionPropsOptions {
+  id: string;
+  selected: boolean;
+  onMouseDown?: (event: ReactMouseEvent<HTMLButtonElement>) => void;
+}
+
+export interface GetComboboxOptionPropsOptions {
+  selected: boolean;
+  onMouseDown?: (event: ReactMouseEvent<HTMLButtonElement>) => void;
 }
 
 export interface UseComboboxAriaOptions {
@@ -66,6 +95,21 @@ export function buildComboboxAriaProps(options: {
   };
 }
 
+export function buildComboboxOptionProps(options: BuildComboboxOptionPropsOptions): ComboboxOptionProps {
+  const { id, selected, onMouseDown } = options;
+  return {
+    id,
+    type: 'button',
+    role: 'option',
+    tabIndex: -1,
+    'aria-selected': selected,
+    onMouseDown: (event) => {
+      event.preventDefault();
+      onMouseDown?.(event);
+    },
+  };
+}
+
 export function useComboboxAria(options: UseComboboxAriaOptions) {
   const autoId = useId();
   const listboxId = options.listboxId ?? `osmat-lb-${autoId}`;
@@ -74,9 +118,19 @@ export function useComboboxAria(options: UseComboboxAriaOptions) {
     (index: number) => (customGetOptionId ? customGetOptionId(index) : `${listboxId}-opt-${index}`),
     [customGetOptionId, listboxId],
   );
+  const getOptionProps = useCallback(
+    (index: number, optionOptions: GetComboboxOptionPropsOptions): ComboboxOptionProps =>
+      buildComboboxOptionProps({
+        id: getOptionId(index),
+        selected: optionOptions.selected,
+        onMouseDown: optionOptions.onMouseDown,
+      }),
+    [getOptionId],
+  );
   return useMemo(() => ({
     listboxId,
     getOptionId,
+    getOptionProps,
     ...buildComboboxAriaProps({
       open: options.open,
       activeIndex: options.activeIndex,
@@ -86,7 +140,7 @@ export function useComboboxAria(options: UseComboboxAriaOptions) {
       autocomplete: options.autocomplete,
       hasPopup: options.hasPopup,
     }),
-  }), [options.open, options.activeIndex, options.itemCount, listboxId, getOptionId, options.autocomplete, options.hasPopup]);
+  }), [options.open, options.activeIndex, options.itemCount, listboxId, getOptionId, getOptionProps, options.autocomplete, options.hasPopup]);
 }
 
 export interface RovingTabKeyEventLike extends ImeKeyEventLike {

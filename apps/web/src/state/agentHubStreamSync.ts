@@ -153,9 +153,9 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
         if (frame.cursor > globalCursorRef.current) globalCursorRef.current = frame.cursor;
         const receipt = frame.payload.receipt ? toCoreRemoteEvent(frame).payload.receipt : undefined;
         if (receipt) setOptimisticPrompts((prev) => applyPromptReceipt(prev, frame.runner_id, receipt));
+        if (frame.cursor > 0 && frame.cursor <= snapshotCursorRef.current) return;
         const failure = terminalFailure(frame);
         if (failure) deps.onTurnFailed?.(failure);
-        if (frame.cursor > 0 && frame.cursor <= snapshotCursorRef.current) return;
         if (receipt?.result?.binding) {
           applyBindings(
             [{ runnerId: frame.runner_id, binding: receipt.result.binding, cursor: frame.cursor > 0 ? frame.cursor : undefined }],

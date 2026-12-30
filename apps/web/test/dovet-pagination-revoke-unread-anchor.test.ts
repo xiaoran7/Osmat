@@ -107,6 +107,7 @@ vi.mock('../src/utils/useChatViewportStage', () => ({
 }));
 
 let sseOnEvent: ((ev: unknown) => void) | null = null;
+let sseOnError: ((err: { closed: boolean }) => void) | null = null;
 let fetchMessagesImpl:
   | ((params: { room: string; beforeId?: number; limit?: number }) => Promise<{
       ok: boolean;
@@ -139,16 +140,20 @@ vi.mock('../src/lib/dovetPluginClient', async (importOriginal) => {
       if (fetchMessagesImpl) return fetchMessagesImpl(params);
       return { ok: true, data: { items: [], hasMore: false } };
     }),
-    subscribeDovetLiveStream: vi.fn((opts: { onEvent: (ev: unknown) => void }) => {
+    subscribeDovetLiveStream: vi.fn((opts: { onEvent: (ev: unknown) => void; onError?: (err: { closed: boolean }) => void }) => {
       sseOnEvent = opts.onEvent;
-      return () => { sseOnEvent = null; };
+      sseOnError = opts.onError ?? null;
+      return () => {
+        sseOnEvent = null;
+        sseOnError = null;
+      };
     }),
     revokeDovetMessageRemote: vi.fn(async () => ({ ok: true })),
   };
 });
 
 import { DovetStage, type DovetStageProps } from '../src/components/DovetStage';
-import { DEFAULT_DOVET_PUBLIC_CONFIG } from '../src/lib/dovetPluginClient';
+import { DEFAULT_DOVET_PUBLIC_CONFIG, fetchDovetChannels } from '../src/lib/dovetPluginClient';
 import { mergeOlderRoomPage, refreshRoomPage } from '../src/state/dovetRoomPageModel';
 import { useDovetPluginStore, type DovetPluginStore } from '../src/state/useDovetPluginStore';
 import type { OsmatProductStore } from '../src/types/product';
@@ -210,7 +215,9 @@ describe('Dovet pagination, revoke sync, unread counts, and scroll anchor', () =
   afterEach(() => {
     activeHarness = null;
     sseOnEvent = null;
+    sseOnError = null;
     fetchMessagesImpl = null;
+    vi.mocked(fetchDovetChannels).mockClear();
     keepHistoryPositionMock.mockReset();
     resetScrollPositionMemory();
   });
@@ -516,5 +523,98 @@ describe('Dovet pagination, revoke sync, unread counts, and scroll anchor', () =
 
     // Pinned reading mode (saved=0) prevents jumping to maxTop on short-list prepend
     expect(resolveReadingTop(0, 0, 0, 720)).toBe(0);
+  });
+
+  it('silently resyncs channels, osmat, and active room when SSE reconnects after reconnecting or error', async () => {
+    const h = createHookHarness();
+    const fetchedRooms: string[] = [];
+    let latestRoomB: DovetMessageItem[] = [mkItem(1, 'room-b')];
+    let latestOsmat: DovetMessageItem[] = [mkItem(10, 'osmat')];
+    fetchMessagesImpl = async ({ room }) => {
+      fetchedRooms.push(room);
+      return {
+        ok: true,
+        data: { items: room === 'room-b' ? latestRoomB : latestOsmat, hasMore: false },
+      };
+    };
+
+    const flush = async () => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    };
+
+    renderStore(h, true);
+    await flush();
+    let st = renderStore(h, true);
+    st.selectRoom('room-b');
+    await flush();
+    st = renderStore(h, true);
+    expect(st.activeRoom).toBe('room-b');
+
+    // Initial mount connected(ws) must NOT trigger an extra resync
+    fetchedRooms.length = 0;
+    vi.mocked(fetchDovetChannels).mockClear();
+    sseOnEvent?.({ type: 'connected', mode: 'ws' });
+    await flush();
+    expect(vi.mocked(fetchDovetChannels)).toHaveBeenCalledTimes(0);
+    expect(fetchedRooms).toEqual([]);
+
+    // Drop into reconnecting, server mutates messages while offline, then connected(ws) recovers
+    latestOsmat = [mkItem(10, 'osmat'), mkItem(11, 'osmat')];
+    latestRoomB = [mkItem(2, 'room-b')]; // #1 revoked, #2 arrived during drop
+    sseOnEvent?.({ type: 'status', state: 'reconnecting', message: 'retry' });
+    sseOnEvent?.({ type: 'connected', mode: 'ws' });
+    await flush();
+    st = renderStore(h, true);
+
+    expect(vi.mocked(fetchDovetChannels)).toHaveBeenCalledTimes(1);
+    expect(fetchedRooms).toEqual(['osmat', 'room-b']);
+    expect(st.roomPages.get('osmat')?.items.map((m) => m.id)).toEqual([10, 11]);
+    expect(st.roomPages.get('room-b')?.items.map((m) => m.id)).toEqual([2]);
+
+    // Transport error followed by connected(ws) also triggers resync
+    fetchedRooms.length = 0;
+    vi.mocked(fetchDovetChannels).mockClear();
+    sseOnError?.({ closed: false });
+    sseOnEvent?.({ type: 'connected', mode: 'ws' });
+    await flush();
+    expect(vi.mocked(fetchDovetChannels)).toHaveBeenCalledTimes(1);
+    expect(fetchedRooms).toEqual(['osmat', 'room-b']);
+  });
+
+  it('clears osmat unread and silently refreshes osmat when remote channelRemoved deletes activeRoom', async () => {
+    const h = createHookHarness();
+    const fetchedRooms: string[] = [];
+    let osmatItems: DovetMessageItem[] = [mkItem(1, 'osmat')];
+    fetchMessagesImpl = async ({ room }) => {
+      fetchedRooms.push(room);
+      return { ok: true, data: { items: room === 'osmat' ? osmatItems : [mkItem(5, room)], hasMore: false } };
+    };
+    const flush = async () => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    };
+
+    renderStore(h, true);
+    await flush();
+    let st = renderStore(h, true);
+    st.selectRoom('room-b');
+    await flush();
+    st = renderStore(h, true);
+
+    // Accumulate unread in osmat while viewing room-b
+    sseOnEvent?.({ type: 'receive', message: mkItem(2, 'osmat', 'phone') });
+    st = renderStore(h, true);
+    expect(st.osmatUnread).toBe(1);
+
+    fetchedRooms.length = 0;
+    osmatItems = [mkItem(1, 'osmat'), mkItem(2, 'osmat'), mkItem(3, 'osmat')];
+    sseOnEvent?.({ type: 'channelRemoved', room: 'room-b' });
+    await flush();
+    st = renderStore(h, true);
+
+    expect(st.activeRoom).toBe('osmat');
+    expect(st.osmatUnread).toBe(0);
+    expect(st.unreadByRoom.get('osmat')).toBeUndefined();
+    expect(fetchedRooms).toEqual(['osmat']);
+    expect(st.roomPages.get('osmat')?.items.map((m) => m.id)).toEqual([1, 2, 3]);
   });
 });

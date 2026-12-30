@@ -123,7 +123,7 @@ export async function handleProductRuntimeRoute(
         fetchImpl: options.fetchImpl,
       }),
       probeHostCapabilities(options, previewRoot),
-      resolveWorkspaceSkillsAsync(productStore, previewRoot),
+      resolveWorkspaceSkillsAsync(productStore, previewRoot, { invalidatePromptCache: false }),
     ]);
     const diy = { ...store.getDiyProfile(), defaultExecutionPlane: executionPlane };
     const samplePrompt = typeof body.prompt === 'string' && body.prompt.trim() ? body.prompt.trim() : 'Inspect workspace and verify changes.';
@@ -523,7 +523,7 @@ export async function handleProductRuntimeRoute(
               onDiscovery: (outcome) => { liveDiscovery = outcome; },
             }),
         probeHostCapabilities(options, effectiveWsRoot),
-        resolveWorkspaceSkillsAsync(productStore, effectiveWsRoot),
+        resolveWorkspaceSkillsAsync(productStore, effectiveWsRoot, { invalidatePromptCache: false }),
       ]));
 
       const effectiveDiy = { ...store.getDiyProfile(), defaultExecutionPlane: requestedPlane };

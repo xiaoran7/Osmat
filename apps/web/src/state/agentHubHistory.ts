@@ -4,7 +4,7 @@ import {
 } from '../lib/agenthubRemoteClient';
 import { isRemoteSessionRunning, sameProviderSessionId } from '../lib/agenthubSessionTree';
 import { extractEventTurnId, latestContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
-import { resolveIncrementalContextUsage, toCoreRemoteEvent } from '../lib/remoteFoldLineage';
+import { resolveIncrementalContextUsage, toCoreCandidate, toCoreRemoteEvent } from '../lib/remoteFoldLineage';
 import { interruptedTurnIds } from '../lib/remoteFollowUps';
 import { latestFailedTurn, type FailedRemoteTurn } from '../lib/remoteTurnRetry';
 import { applyRemoteReadGuard, type RemoteReadGuardCallbacks } from '../lib/remoteReadGuard';
@@ -119,10 +119,7 @@ export function resolveActiveContextUsage(
       candidate,
     );
   }
-  return latestContextUsage([], candidate ? {
-    provider_session_id: candidate.providerSessionId, workspace_path: candidate.workspacePath,
-    title: candidate.title, context_used_tokens: candidate.contextUsed, context_window_tokens: candidate.contextWindow,
-  } : null);
+  return latestContextUsage([], toCoreCandidate(candidate));
 }
 
 export function resolveActiveFoldedTranscript(

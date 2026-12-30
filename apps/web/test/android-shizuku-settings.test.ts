@@ -73,6 +73,7 @@ vi.mock('../src/state/productApiClient', async () => {
 
 import {
   evaluateShizukuDisarmOutcome,
+  parseBridgeBiometricApprovalResult,
   parseBridgeEmergencyStopResult,
   resolveShizukuViewState,
   subscribeShizukuApprovalEvents,
@@ -236,6 +237,31 @@ describe('resolveShizukuViewState & disarm helpers', () => {
       ok: false,
       error: 'binder_dead',
     });
+  });
+
+  it('parses requestBiometricApproval JSON and returns structured error on malformed or empty input', () => {
+    expect(parseBridgeBiometricApprovalResult(JSON.stringify({ ok: true, nonce: ' n_123 ' }))).toEqual({
+      ok: true,
+      nonce: 'n_123',
+    });
+    expect(parseBridgeBiometricApprovalResult(JSON.stringify({ ok: false, error: 'untrusted_origin' }))).toEqual({
+      ok: false,
+      error: 'untrusted_origin',
+    });
+    expect(parseBridgeBiometricApprovalResult(JSON.stringify({
+      ok: false,
+      error: 'challenge_failed',
+      message: 'StrongBox unavailable',
+    }))).toEqual({
+      ok: false,
+      error: 'challenge_failed',
+      message: 'StrongBox unavailable',
+    });
+    expect(parseBridgeBiometricApprovalResult('')).toEqual({ ok: false, error: 'invalid_bridge_response' });
+    expect(parseBridgeBiometricApprovalResult('   ')).toEqual({ ok: false, error: 'invalid_bridge_response' });
+    expect(parseBridgeBiometricApprovalResult('{bad-json')).toEqual({ ok: false, error: 'invalid_bridge_response' });
+    expect(parseBridgeBiometricApprovalResult('[]')).toEqual({ ok: false, error: 'invalid_bridge_response' });
+    expect(parseBridgeBiometricApprovalResult(undefined)).toEqual({ ok: false, error: 'invalid_bridge_response' });
   });
 });
 
@@ -578,5 +604,72 @@ describe('SettingsSystemPanel Android Shizuku UI flows', () => {
     expect(signals[3]?.aborted).toBe(false);
     while (effectCleanups.length > 0) effectCleanups.pop()?.();
     expect(signals[3]?.aborted).toBe(true);
+  });
+
+  it('fails fast without unsigned arm fallback on bridge ok:false, malformed JSON, throw, or missing bridge', () => {
+    const scenarios = [
+      {
+        name: 'untrusted_origin',
+        windowVal: {
+          OsmatAndroidBridge: {
+            requestBiometricApproval: vi.fn(() => JSON.stringify({ ok: false, error: 'untrusted_origin' })),
+          },
+        },
+        expectedToast: 'Biometric approval failed: untrusted_origin',
+      },
+      {
+        name: 'challenge_error',
+        windowVal: {
+          OsmatAndroidBridge: {
+            requestBiometricApproval: vi.fn(() => JSON.stringify({ ok: false, error: 'invalid_challenge' })),
+          },
+        },
+        expectedToast: 'Biometric approval failed: invalid_challenge',
+      },
+      {
+        name: 'malformed_json',
+        windowVal: {
+          OsmatAndroidBridge: {
+            requestBiometricApproval: vi.fn(() => '{not-json'),
+          },
+        },
+        expectedToast: 'Biometric approval failed: invalid_bridge_response',
+      },
+      {
+        name: 'bridge_throw',
+        windowVal: {
+          OsmatAndroidBridge: {
+            requestBiometricApproval: vi.fn(() => {
+              throw new Error('keystore_locked');
+            }),
+          },
+        },
+        expectedToast: 'Biometric approval failed: keystore_locked',
+      },
+      {
+        name: 'missing_bridge',
+        windowVal: {},
+        expectedToast: 'Biometric approval is required in the Android app to unlock Shizuku',
+      },
+    ];
+
+    for (const sc of scenarios) {
+      hookStates.length = 0;
+      hookRefs.length = 0;
+      hookCursor = 0;
+      (globalThis as { window?: unknown }).window = sc.windowVal;
+      const store = makeAndroidStore({
+        hostCapabilities: { platform: 'android', workspaceRoot: '', shizuku: makeShizuku({ armed: false }) },
+      });
+
+      const tree = renderPanel(store);
+      const armSwitch = findElements(tree, (el) => el.type === SettingsSwitchRow && el.props.title === 'Enable Shizuku for Agent')[0]!;
+      (armSwitch.props.onChange as (next: boolean) => void)(true);
+
+      expect(store.invokeShizukuAction, sc.name).not.toHaveBeenCalledWith('arm');
+      expect(store.invokeShizukuAction, sc.name).not.toHaveBeenCalled();
+      expect(store.pushToast, sc.name).toHaveBeenCalledWith(sc.expectedToast);
+      expect(store.refreshAndroidStatus, sc.name).toHaveBeenCalledTimes(1);
+    }
   });
 });

@@ -632,7 +632,7 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
     /\/v1\/runs\/stream(?:\?.*)?$/,
     `/v1/runs/${encodeURIComponent(effectiveRunId)}/events?after=${lastSeq}`,
   );
-  await attachActiveProductRunStream({
+  const attachedCompleted = await attachActiveProductRunStream({
     eventsUrl,
     sessionId: headerSid,
     modelId: params.modelId,
@@ -643,7 +643,7 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
     idleTimeoutMs: params.idleTimeoutMs,
     initialLastSeq: lastSeq,
   });
-  if (sawTerminal || params.signal.aborted) return;
+  if (attachedCompleted || sawTerminal || params.signal.aborted) return;
   throw streamErr ?? new Error('SSE stream ended before completion');
 }
 

@@ -34,7 +34,8 @@ internal object SessionThinkingPolicy {
         msg.thinking.isNotBlank() ||
             msg.reasoningContent.isNotBlank() ||
             msg.thinkingBlocks.any {
-                it.thinking.isNotBlank() || it.signature.isNotBlank() || it.redactedData.isNotBlank()
+                it.thinking.isNotBlank() || it.signature.isNotBlank() || it.redactedData.isNotBlank() ||
+                    it.thoughtSignature.isNotBlank() || it.reasoningDetail != null
             }
 
     /**
