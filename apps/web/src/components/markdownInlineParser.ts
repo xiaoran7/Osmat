@@ -8,12 +8,14 @@
 import {
   buildListTree,
   isGfmTableHeader,
+  isValidFenceInfoString,
   splitMarkdownBlocks,
   splitTableCells,
   type NestedListItemNode,
 } from './MarkdownExtras';
 import {
   buildInlineMathSpanSource,
+  closesMarkdownFence,
   extractDisplayMathBody,
   extractInlineMathBody,
   INLINE_MATH_SPAN_SOURCE,
@@ -368,20 +370,11 @@ export function parseFencedCodeBlock(
   const fenceStart = /^(`{3,}|~{3,})([^\n]*)\n?([\s\S]*)$/.exec(trimmedBlock);
   if (!fenceStart) return null;
   const marker = fenceStart[1]!;
+  if (!isValidFenceInfoString(marker[0]!, fenceStart[2] ?? '')) return null;
   const lang = fenceStart[2]?.trim() ?? '';
   let body = fenceStart[3] ?? '';
   const lastNl = body.lastIndexOf('\n');
-  const lastLine = (lastNl === -1 ? body : body.slice(lastNl + 1)).trim();
-  const fenceChar = marker[0] ?? '`';
-  let isValidClosingFence = lastLine.length >= marker.length;
-  if (isValidClosingFence) {
-    for (let i = 0; i < lastLine.length; i += 1) {
-      if (lastLine[i] !== fenceChar) {
-        isValidClosingFence = false;
-        break;
-      }
-    }
-  }
+  const isValidClosingFence = closesMarkdownFence(body.slice(lastNl + 1), marker);
   if (isValidClosingFence) {
     body = lastNl === -1 ? '' : body.slice(0, lastNl);
   }

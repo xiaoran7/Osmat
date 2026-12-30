@@ -19,7 +19,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import { MESSAGES } from '../i18n/messages';
-import { expandSlashCommandPrompt } from '@osmat/harness';
+import { expandSlashCommandPrompt } from '@osmat/harness/slash-commands';
 import { MAX_REMOTE_ATTACHMENT_BYTES } from '@osmat/protocol';
 import { runningSendIntent } from '../lib/sendIntent';
 import { RemoteContextButton } from './RemoteContextButton';

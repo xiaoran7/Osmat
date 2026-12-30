@@ -3,7 +3,7 @@
  * Keeps history, runner `/hello`, and preloader reads fail-closed on auth errors and bounded on headered/headerless 429s.
  * Author: Tanner
  */
-import { DEFAULT_RETRY_AFTER_CAP_MS } from '@osmat/plugins';
+import { DEFAULT_RETRY_AFTER_CAP_MS } from '@osmat/plugins/http-resilience';
 import { fetchRemoteJson } from './agenthubRemoteFetch';
 
 export const DEFAULT_HEADERLESS_429_BACKOFF_MS = 5_000;

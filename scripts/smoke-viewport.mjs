@@ -34,6 +34,7 @@ import {
   prepareSafeProfileDir,
   stopChildProcess,
 } from './smoke-cdp-harness.mjs';
+import { checkContextOverlayFocus, checkSidechatFocus } from './smoke-sidebar-focus.mjs';
 import { runLandscapeDrawerSmoke } from './smoke-landscape-drawer.mjs';
 
 const ROOT = process.cwd();
@@ -43,45 +44,6 @@ const screenshotsDir = ssIdx >= 0 && args[ssIdx + 1] ? resolve(args[ssIdx + 1]) 
 if (screenshotsDir) mkdirSync(screenshotsDir, { recursive: true });
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function checkSidechatFocus(cdp, sessionId, mobile) {
-  const trigger = mobile ? '.session-actions > button' : '.header-action-pill[aria-controls="osmat-context-sidebar"]';
-  const key = async (key, windowsVirtualKeyCode) => {
-    for (const type of ['keyDown', 'keyUp']) {
-      const text = type === 'keyDown' && key === 'Enter' ? '\r' : '';
-      await cdp.send('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode, text }, sessionId);
-    }
-  };
-  const waitFor = expression => cdp.eval(sessionId, `(async () => {
-    const until = performance.now() + 3000;
-    while (performance.now() < until) {
-      if (${expression}) return true;
-      await new Promise(requestAnimationFrame);
-    }
-    return false;
-  })()`);
-  for (const action of mobile ? ['escape', 'back'] : ['escape', 'back', 'outside']) {
-    await cdp.eval(sessionId, `document.querySelector('${trigger}').focus()`);
-    await key('Enter', 13);
-    if (mobile) {
-      const menuItem = `Array.from(document.querySelectorAll('.session-actions-menu button')).find(button => /侧聊|Sidechat/.test(button.textContent))`;
-      if (!await waitFor(menuItem)) return 'missing sidechat menu item';
-      await cdp.eval(sessionId, `${menuItem}.focus()`);
-      await key('Enter', 13);
-    }
-    if (!await waitFor(`document.activeElement?.id === 'osmat-context-sidebar'`)) {
-      return `${action}: focus did not enter drawer from ${await cdp.eval(sessionId, 'document.activeElement.outerHTML.slice(0, 120)')}`;
-    }
-    const target = action === 'outside' ? '.remote-composer-card .is-model' : trigger;
-    if (action === 'outside') await cdp.eval(sessionId, `document.querySelector('${target}').focus()`);
-    if (action === 'back') await cdp.eval(sessionId, `document.querySelector('.ctx-sidebar-header button').focus()`);
-    if (action === 'back') await key('Enter', 13);
-    else await key('Escape', 27);
-    if (!await waitFor(`!document.getElementById('osmat-context-sidebar') && document.activeElement === document.querySelector('${target}')`)) {
-      return `${action}: focus lost to ${await cdp.eval(sessionId, 'document.activeElement.outerHTML.slice(0, 85)')}`;
-    }
-  }
-}
 
 async function runScenario(cdp, baseUrl, spec, failures) {
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
@@ -483,6 +445,8 @@ async function runScenario(cdp, baseUrl, spec, failures) {
 
     const focusIssue = await checkSidechatFocus(cdp, sessionId, spec.mobile);
     if (focusIssue) failures.push(`[${spec.name}] Sidechat ${focusIssue}`);
+    const overlayIssue = await checkContextOverlayFocus(cdp, sessionId, spec.mobile);
+    if (overlayIssue) failures.push(`[${spec.name}] Context overlay ${overlayIssue}`);
     const effort = await cdp.eval(sessionId, `(async () => {
       const button = document.querySelector('.remote-composer-card .is-model');
       button.click();
@@ -496,7 +460,7 @@ async function runScenario(cdp, baseUrl, spec, failures) {
       const ideal = innerWidth <= 700 ? card.left + (card.width - bounds.width) / 2 : trigger.left;
       const left = Math.max(12, Math.min(ideal, innerWidth - 12 - bounds.width));
       const frame = () => new Promise(requestAnimationFrame);
-      const row = index => document.querySelector('.ah-model-list .composer-model-scroll button:nth-child(' + index + ')');
+      const row = index => document.querySelectorAll('.ah-model-list .composer-model-scroll button.composer-tier-option')[index - 1] ?? null;
       const slider = () => document.querySelector('.ah-effort-strip input');
       const field = menu.querySelector('.composer-ws-search');
       if (!row(2) || !field || slider() || menu.querySelector('.ah-effort-picker')) return 'model picker mixed with effort';

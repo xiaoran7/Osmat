@@ -5,7 +5,7 @@
  * Author: Tanner
  */
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
-import { NON_SESSION_BYPASSABLE_APPROVAL_CODES } from '@osmat/harness';
+import { NON_SESSION_BYPASSABLE_APPROVAL_CODES } from '@osmat/harness/agent-loop-approval';
 import { registerPlatformTenantCacheResetHook } from '../lib/platformCacheReset';
 import type { ActiveStreamingRun, ConnectionRuntimeMode, OsmatProductStore, PendingRuntimeApproval } from '../types/product';
 import { getActiveConnectionInfo, resolveHubApiUrl } from './productApiClient';

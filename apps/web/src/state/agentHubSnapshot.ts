@@ -82,9 +82,10 @@ export async function readSessionSnapshots(
   current: () => SessionList,
   apply: (snapshot: Snapshot) => void,
   platformTenantScope?: string,
+  forceLocalRefresh = false,
 ) {
   // Adopt a single-flight gateway boot preload once when the verified tenant scope matches.
-  if (!localFirst && platformTenantScope) {
+  if (!localFirst && !forceLocalRefresh && platformTenantScope) {
     if (hasMatchingGatewaySessionsPreload(platformTenantScope)) {
       const preloaded = await consumeGatewaySessionsPreload(platformTenantScope, signal);
       if (signal.aborted) return;
@@ -107,12 +108,12 @@ export async function readSessionSnapshots(
   // The Hub may be an older version that ignores the local query. Only a marked
   // local response can be applied early, and it must never replace a completed read.
   let finished = false;
-  const local = localFirst ? fetchRemoteSessionsSnapshot(undefined, true, signal).then(snap => {
+  const local = localFirst ? fetchRemoteSessionsSnapshot(undefined, true, signal, forceLocalRefresh).then(snap => {
     if (signal.aborted || finished || snap.gateway?.state !== 'pending') return;
     apply(applyRetainedSnapshot(snap, retainMissingSessions(snap, current(), 'pending')));
     return snap;
   }, () => undefined) : undefined;
-  const response = await fetchRemoteSessionsSnapshot(undefined, false, signal).catch((err): Snapshot => ({
+  const response = await fetchRemoteSessionsSnapshot(undefined, false, signal, forceLocalRefresh).catch((err): Snapshot => ({
     configured: true, cursor: 0, runners: [], sessions: [],
     error: err instanceof Error ? err.message : '连接 AgentHub 网关失败',
     gateway: { state: 'unavailable' },
@@ -143,6 +144,7 @@ export function createSnapshotRequestRunner(getEpoch: () => number) {
       apply: (snapshot: Snapshot) => void,
       onDone?: () => void,
       platformTenantScope?: string,
+      forceLocalRefresh = false,
     ) {
       active?.abort();
       const request = new AbortController();
@@ -152,7 +154,7 @@ export function createSnapshotRequestRunner(getEpoch: () => number) {
       try {
         await readSessionSnapshots(request.signal, localFirst, current, (snap) => {
           if (isCurrent()) apply(snap);
-        }, platformTenantScope);
+        }, platformTenantScope, forceLocalRefresh);
       } finally {
         if (active === request) active = null;
         if (isCurrent()) onDone?.();

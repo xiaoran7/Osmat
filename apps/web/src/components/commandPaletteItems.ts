@@ -39,6 +39,11 @@ export interface PaletteEntry {
   updated?: number;
   label: string;
   snippet?: string;
+  roleTag?: string;
+  matchCount?: number;
+  expandKey?: string;
+  expanded?: boolean;
+  isSubHit?: boolean;
   badge?: string;
   keywords: string;
   run: () => void;
@@ -100,6 +105,7 @@ export interface BuildCommandPaletteItemsParams {
   isEn: boolean;
   t: MessageCatalog;
   keybindings?: ShortcutKeybindingsMap;
+  pinnedModelIds?: readonly string[];
   onClose: () => void;
   onSwitchStage?: (next: PrimaryStageId, opts?: { clearRemote?: boolean }) => void;
   onOpenAgentHubSidebar?: () => void;
@@ -122,6 +128,7 @@ export function buildCommandPaletteItems({
   isEn,
   t,
   keybindings,
+  pinnedModelIds,
   onClose,
   onSwitchStage,
   onOpenAgentHubSidebar,
@@ -373,6 +380,7 @@ export function buildCommandPaletteItems({
       hasActiveRemoteSession: Boolean(activeRemote),
       models: store.models ?? [],
       selectedModelId: store.selectedModelId ?? '',
+      pinnedModelIds,
       profiles: store.settings?.modelProfiles,
       activeProfileId: store.settings?.activeModelProfileId,
       labels: {
@@ -380,6 +388,7 @@ export function buildCommandPaletteItems({
         profileEntryLabel: t.cmdkSwitchProfileLabel,
         currentBadge: t.cmdkBadgeCurrent,
         profileBadge: t.cmdkBadgeProvider,
+        pinnedBadge: t.cmdkBadgePinned,
       },
       onSelectModel: (modelId) => {
         onClose();

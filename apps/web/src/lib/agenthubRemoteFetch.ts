@@ -3,7 +3,7 @@
  * Normalizes network failures and timeouts into structured results while preserving caller-initiated AbortSignal cancellations.
  * Author: Tanner
  */
-import { parseRetryAfterMs } from '@osmat/plugins';
+import { parseRetryAfterMs } from '@osmat/plugins/http-resilience';
 import { resolveHubApiUrl } from '../state/productApiClient';
 import { isAndroidLoopbackRequestUrl } from '../state/productAndroidBridge';
 import { fetchWithLoopbackTokenRetry } from '../state/productSseReplayRecovery';

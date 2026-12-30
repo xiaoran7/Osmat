@@ -1,0 +1,77 @@
+/**
+ * Filtered multi-hit session search & command palette filter styles.
+ * Extracted from product-v2.css to keep stylesheet modules focused and under 800 lines.
+ * Author: Tanner
+ */
+.ah-sb-hit-group { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.ah-sb-hit-count {
+  flex-shrink: 0; min-width: 18px; padding: 0 5px; border-radius: 999px;
+  background: var(--remote-hover); color: var(--remote-secondary);
+  font-size: 10.5px; font-weight: 600; line-height: 1.55; text-align: center; font-variant-numeric: tabular-nums;
+}
+.ah-sb-hit-role {
+  display: inline-block; margin-right: 5px; padding: 0 5px; border-radius: 5px;
+  background: var(--remote-hover); color: var(--remote-secondary);
+  font-size: 10.5px; font-weight: 500; line-height: 1.45; vertical-align: baseline;
+}
+.ah-sb-hit-expand {
+  align-self: flex-start; margin: 0 0 2px 8px; padding: 2px 7px; border: none; border-radius: 6px;
+  background: transparent; color: var(--remote-secondary); font-size: 11px; font-weight: 500;
+  font-variant-numeric: tabular-nums; cursor: pointer;
+}
+.ah-sb-hit-expand:hover { background: var(--remote-hover); color: var(--remote-ink); }
+.ah-sb-hit-expand:focus-visible { outline: 2px solid var(--cds-clay); outline-offset: 1px; }
+.ah-sb-hit-sublist {
+  display: flex; flex-direction: column; gap: 3px; margin-left: 10px; padding-left: 8px;
+  border-left: 1px solid var(--remote-line); min-width: 0;
+}
+.ah-sb-hit-subcard {
+  display: flex; flex-direction: column; gap: 2px; width: 100%; min-width: 0;
+  padding: 6px 8px; border-radius: 9px; border: 1px solid transparent;
+  background: transparent; color: var(--remote-ink); text-align: left; cursor: pointer;
+}
+.ah-sb-hit-subcard:hover { background: var(--remote-surface); border-color: var(--remote-line); }
+.ah-sb-hit-subcard.selected { background: var(--remote-surface); border-color: var(--remote-line-strong); }
+.ah-sb-hit-subcard:focus-visible { outline: 2px solid var(--cds-clay); outline-offset: 1px; }
+.search-filter-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0;
+}
+.search-filter-bar.is-compact { gap: 4px; padding: 0 2px; }
+.search-filter-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 3px; min-width: 0; }
+.search-filter-chip {
+  height: 24px; padding: 0 8px; border-radius: 999px; border: 1px solid var(--remote-line);
+  background: transparent; color: var(--remote-secondary); font-size: 11.5px; font-weight: 500;
+  line-height: 1; cursor: pointer; white-space: nowrap;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.search-filter-bar.is-compact .search-filter-chip { height: 22px; padding: 0 7px; font-size: 11px; }
+.search-filter-chip:hover { background: var(--remote-hover); color: var(--remote-ink); }
+.search-filter-chip.is-active {
+  background: var(--remote-selected); border-color: var(--cds-clay); color: var(--cds-clay-ink);
+}
+.search-filter-chip:focus-visible { outline: 2px solid var(--cds-clay); outline-offset: 1px; }
+.search-filter-select {
+  height: 24px; max-width: 100%; padding: 0 7px; border-radius: 7px; border: 1px solid var(--remote-line);
+  background: var(--remote-surface); color: var(--remote-ink); font-size: 11px; font-weight: 500;
+}
+.search-filter-select:focus-visible { outline: 2px solid var(--cds-clay); outline-offset: 1px; }
+.cmdk-filter-bar-wrap {
+  flex-shrink: 0; padding: 8px 14px; border-bottom: 1px solid var(--remote-line);
+}
+.cmdk-hit-row { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
+.cmdk-hit-row > .cmdk-item { flex: 1 1 auto; min-width: 0; }
+.cmdk-hit-expand {
+  flex-shrink: 0; align-self: center; height: 24px; padding: 0 8px; border-radius: 999px;
+  border: 1px solid var(--remote-line); background: var(--remote-surface); color: var(--remote-secondary);
+  font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; cursor: pointer;
+}
+.cmdk-hit-expand:hover { background: var(--remote-hover); color: var(--remote-ink); }
+.cmdk-hit-expand:focus-visible { outline: 2px solid var(--cds-clay); outline-offset: 1px; }
+.cmdk-item-subhit { margin-left: 26px; padding-top: 6px; padding-bottom: 6px; }
+.timeline-find-notice {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  margin-top: 6px; padding: 7px 12px; border-radius: 10px;
+  border: 1px solid var(--cds-clay); background: var(--remote-surface); box-shadow: var(--cds-shadow-sm);
+  color: var(--remote-ink); font-size: 12.5px; font-weight: 400;
+}
+.timeline-find-notice-btn { min-height: 26px; padding: 0 9px; font-weight: 500; }

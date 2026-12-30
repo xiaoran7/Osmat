@@ -6,7 +6,8 @@
  * Author: Tanner
  */
 import { useEffect, useId, useMemo, useState, type FormEvent } from 'react';
-import { extractPromptVariables } from '@osmat/harness';
+import { extractPromptVariables } from '@osmat/harness/prompt-variables';
+import '../styles/prompt-library.css';
 import { MAX_PROMPT_SNIPPETS, normalizePromptSnippets, type PromptSnippet } from '@osmat/protocol';
 import {
   createPromptSnippetItem,

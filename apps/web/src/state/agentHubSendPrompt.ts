@@ -9,6 +9,7 @@ import {
   retainUnreconciled,
 } from '../lib/remoteCommandRetry';
 import { acquireDirectPromptCmdId, clearDirectPromptCmdId } from '../lib/remoteInFlightJournal';
+import { rebindPendingRemoteSubmitDraft } from '../lib/remoteComposerDraftHandoff';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import type { SendRemotePromptOptions, UseAgentHubActionsParams } from './agentHubActionTypes';
 import { remoteUserKey, transitionControlFsm, type OptimisticRemotePrompt } from './agentHubFsm';
@@ -57,7 +58,7 @@ export async function dispatchRemotePrompt(params: PromptDispatch) {
     const rejected = res.outcome === 'failed' && receipt?.status === 'rejected' && receipt.client_cmd_id === clientCmdId &&
       (!envelope?.client_cmd_id || envelope.client_cmd_id === clientCmdId) &&
       (!envelope?.hub_session_id || envelope.hub_session_id === hubSessionId) && matchesPromptReceipt(entry, receipt);
-    if (params.sameConnection() && (res.ok || res.outcome === 'not_delivered' || rejected)) {
+    if (params.sameConnection() && (res.ok || res.outcome !== 'indeterminate')) {
       clearDirectPromptCmdId(runnerId, hubSessionId, clientCmdId);
     }
     return { res, command, acquireControl, startedAt, rejection: rejected ? receipt.code : undefined, cancelled: false };
@@ -167,6 +168,7 @@ export function settleRemotePromptDispatch(params: {
     setControlPhase(p => transitionControlFsm(p, { type: 'CMD_FAIL', action: 'prompt', fallbackControlled: Boolean(current?.controlConnected) }));
   }
   onToastRef.current(errMsg);
-  options.onOptimisticFailed?.();
+  if (options.replaceOptimisticId) rebindPendingRemoteSubmitDraft(options.replaceOptimisticId, optId);
+  options.onOptimisticFailed?.(optId);
   return false;
 }

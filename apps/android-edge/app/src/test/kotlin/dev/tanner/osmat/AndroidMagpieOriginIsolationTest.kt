@@ -26,6 +26,7 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -390,5 +391,86 @@ class AndroidMagpieOriginIsolationTest {
         assertEquals("", crossOriginProbe.apiKey)
         assertEquals("", crossOriginProbe.cfClientId)
         assertEquals("", crossOriginProbe.cfClientSecret)
+    }
+
+    @Test
+    fun `disabled loopback probe rejects reusePrimaryEndpoint true with dummy baseUrl and zero upstream hits while preserving explicit draft probe`() {
+        val dir = Files.createTempDirectory("osmat-magpie-disabled-reuse").toFile()
+        val primaryHits = AtomicInteger(0)
+        val draftHits = AtomicInteger(0)
+        val primaryServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val draftServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            fun installProbeResponder(srv: HttpServer, counter: AtomicInteger) {
+                srv.createContext("/") { ex ->
+                    counter.incrementAndGet()
+                    val body = when (ex.requestURI.path) {
+                        "/api/hello" -> """{"service":"magpie","version":"1.0"}"""
+                        "/v1/models" -> """{"data":[{"id":"gpt-5"}]}"""
+                        else -> """{"ok":true}"""
+                    }.toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+            }
+            installProbeResponder(primaryServer, primaryHits)
+            installProbeResponder(draftServer, draftHits)
+            primaryServer.start()
+            draftServer.start()
+
+            val primaryUrl = "http://127.0.0.1:${primaryServer.address.port}"
+            val draftUrl = "http://127.0.0.1:${draftServer.address.port}"
+
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = dir)
+            store.saveGatewayConfig(
+                apiBaseUrl = primaryUrl,
+                apiKey = "sk-primary-stored-secret",
+                defaultModel = "gpt-5.4",
+            )
+            store.saveMagpiePluginConfig(
+                enabled = false,
+                reusePrimaryEndpoint = true,
+            )
+
+            LoopbackControlServer(requestedPort = 0, configStore = store).use { loopback ->
+                val port = loopback.start()
+                val http = HttpClient.newHttpClient()
+
+                fun postProbe(jsonBody: String): HttpResponse<String> {
+                    val req = HttpRequest.newBuilder(URI("http://127.0.0.1:$port/v1/plugins/magpie/probe"))
+                        .header("Content-Type", "application/json; charset=utf-8")
+                        .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8))
+                        .build()
+                    return http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                }
+
+                // 1. Disabled + reusePrimaryEndpoint: true + dummy baseUrl -> 403 MAGPIE_PLUGIN_DISABLED with zero upstream hits
+                val reuseRes = postProbe("""{"reusePrimaryEndpoint":true,"baseUrl":"https://dummy-draft.example.test"}""")
+                assertEquals(403, reuseRes.statusCode())
+                assertTrue(reuseRes.body().contains("MAGPIE_PLUGIN_DISABLED"))
+                assertEquals(0, primaryHits.get())
+                assertEquals(0, draftHits.get())
+
+                // 2. Disabled + explicit draft baseUrl with reusePrimaryEndpoint omitted -> probes draft URL
+                val omittedRes = postProbe("""{"baseUrl":"$draftUrl"}""")
+                assertEquals(200, omittedRes.statusCode())
+                assertTrue(omittedRes.body().contains("\"ok\":true"))
+                assertEquals(0, primaryHits.get())
+                val hitsAfterOmitted = draftHits.get()
+                assertTrue(hitsAfterOmitted > 0)
+
+                // 3. Disabled + explicit draft baseUrl with reusePrimaryEndpoint: false -> probes draft URL
+                val falseRes = postProbe("""{"reusePrimaryEndpoint":false,"baseUrl":"$draftUrl"}""")
+                assertEquals(200, falseRes.statusCode())
+                assertTrue(falseRes.body().contains("\"ok\":true"))
+                assertEquals(0, primaryHits.get())
+                assertTrue(draftHits.get() > hitsAfterOmitted)
+            }
+        } finally {
+            primaryServer.stop(0)
+            draftServer.stop(0)
+            dir.deleteRecursively()
+        }
     }
 }

@@ -32,7 +32,7 @@ import { createMultiProtocolWireStreamer, createServerHostToolHandlers, executeI
 import { botRunContext } from './routes-bots.js';
 import { leadRunLimits } from './routes-teams.js';
 import { parseDispatchMode, parseWriteScopeInput } from './routes-collab.js';
-import { resolveEnabledProjectRules } from './rules-sync.js';
+import { resolveEnabledProjectRulesAsync } from './rules-sync-async.js';
 import { composeExtraToolRuntimes } from './dovet-agent-tools.js';
 import { sessionToolRuntimes } from './session-tool-runtimes.js';
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
@@ -118,7 +118,7 @@ export async function handleProductRuntimeRoute(
     const allowFallbackMagpie = isFallbackMagpieAllowed(options.magpieLifecycle, options.magpieUrl);
     const upstreamBaseUrl = settings.upstreamBaseUrl?.trim() || resolveFallbackMagpieUrl(options.magpieLifecycle, options.magpieUrl);
     const gatewayAdapter = resolveGatewayAdapter(options.magpiePlugin, upstreamBaseUrl, options.magpieLifecycle);
-    const [model, capabilities, scopedSkills] = await Promise.all([
+    const [model, capabilities, scopedSkills, resolvedRules] = await Promise.all([
       resolveModelDescriptor({
         requestedModelId, store, upstreamBaseUrl,
         upstreamApiKey: settings.upstreamApiKey,
@@ -129,6 +129,7 @@ export async function handleProductRuntimeRoute(
       }),
       probeHostCapabilities(options, previewRoot),
       resolveWorkspaceSkillsAsync(productStore, previewRoot, { invalidatePromptCache: false }),
+      resolveEnabledProjectRulesAsync(productStore.osmatHome?.rootDir, previewRoot),
     ]);
     const diy = { ...store.getDiyProfile(), defaultExecutionPlane: executionPlane };
     const samplePrompt = typeof body.prompt === 'string' && body.prompt.trim() ? body.prompt.trim() : 'Inspect workspace and verify changes.';
@@ -150,7 +151,6 @@ export async function handleProductRuntimeRoute(
     const deferredToolNames = deferredTools.map((tool) => tool.name);
     const registeredTools = [...activeTools, ...deferredTools].map(({ name, description }) => ({ name, description }));
     const own = botRunContext(options, sessionId ?? '', typeof body.startInstruction === 'string' ? body.startInstruction : settings.startInstruction);
-    const resolvedRules = resolveEnabledProjectRules(productStore.osmatHome?.rootDir, previewRoot);
 
     const compileParams = {
       model, decision, diy, strengthProfile, permissionPolicy, capabilities, agentsMdContent: resolvedRules.content,
@@ -532,7 +532,7 @@ export async function handleProductRuntimeRoute(
         return true;
       }
 
-      const [model, hostCapabilities, scopedSkills] = await waitSetup(Promise.all([
+      const [model, hostCapabilities, scopedSkills, resolvedRules] = await waitSetup(Promise.all([
         preDiscoveredModel
           ? Promise.resolve(preDiscoveredModel)
           : resolveModelDescriptor({
@@ -543,6 +543,7 @@ export async function handleProductRuntimeRoute(
             }),
         probeHostCapabilities(options, effectiveWsRoot),
         resolveWorkspaceSkillsAsync(productStore, effectiveWsRoot, { invalidatePromptCache: false }),
+        resolveEnabledProjectRulesAsync(productStore.osmatHome?.rootDir, effectiveWsRoot),
       ]));
 
       const effectiveDiy = { ...store.getDiyProfile(), defaultExecutionPlane: requestedPlane };
@@ -554,7 +555,7 @@ export async function handleProductRuntimeRoute(
       if (isReasoningEffort(requestedEffort) && model.supportedEfforts.includes(requestedEffort)) {
         decision.recommendedEffort = requestedEffort;
       }
-      const agentsMdContent = resolveEnabledProjectRules(productStore.osmatHome?.rootDir, effectiveWsRoot).content;
+      const agentsMdContent = resolvedRules.content;
 
       const isRunStillAuthoritative = (): boolean =>
         isRunAuthoritativeForSession(productStore, session!.sessionId, runEpoch, runCtrl);

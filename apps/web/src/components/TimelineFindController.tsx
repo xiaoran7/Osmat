@@ -13,6 +13,7 @@ import type { IncrementalFindIndexCache } from '../utils/timelineFindIncremental
 import {
   TimelineFindBar,
   useTimelineFindController,
+  type TimelineFindHiddenTargetNotice,
 } from './TimelineFindBar';
 import type { TimelineBlock } from './TimelineToolGroupCard';
 
@@ -56,6 +57,7 @@ export interface TimelineFindControllerProps {
   olderHistoryError?: string | null;
   onLoadFullHistory?: () => Promise<boolean> | boolean | void;
   onClose: () => void;
+  hiddenTargetNotice?: TimelineFindHiddenTargetNotice | null;
 }
 
 export const TimelineFindController = memo(function TimelineFindController({
@@ -82,6 +84,7 @@ export const TimelineFindController = memo(function TimelineFindController({
   olderHistoryError,
   onLoadFullHistory,
   onClose,
+  hiddenTargetNotice = null,
 }: TimelineFindControllerProps) {
   const buildIndex = useCallback(
     (blocks: readonly TimelineBlock[], query: string, cache: IncrementalFindIndexCache<object>) =>
@@ -140,5 +143,5 @@ export const TimelineFindController = memo(function TimelineFindController({
     onFindStateChange(EMPTY_TIMELINE_FIND_STATE);
   }, [onFindStateChange]);
 
-  return <TimelineFindBar {...findBarProps} />;
+  return <TimelineFindBar {...findBarProps} hiddenTargetNotice={hiddenTargetNotice ?? findBarProps.hiddenTargetNotice} />;
 });

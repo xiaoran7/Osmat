@@ -407,6 +407,26 @@ export function sanitizeNotificationPrefs(
   return result;
 }
 
+const MAX_PINNED_MODEL_IDS = 200;
+
+export function sanitizePinnedModelIds(
+  raw: unknown,
+  fallback: readonly string[] = [],
+): string[] {
+  const source = Array.isArray(raw) ? raw : fallback;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of source) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= MAX_PINNED_MODEL_IDS) break;
+  }
+  return out;
+}
+
 export function sanitizeChatUiPrefs(
   raw: unknown,
   defaults: OsmatChatUiPrefs,
@@ -463,6 +483,10 @@ export function sanitizeChatUiPrefs(
     report('chat.zoomPct');
   }
 
+  if (src.pinnedModelIds !== undefined && !Array.isArray(src.pinnedModelIds)) {
+    report('chat.pinnedModelIds');
+  }
+
   const result: OsmatChatUiPrefs = {
     ...(contextPolicy !== undefined ? { contextPolicy } : {}),
     syncDrafts: pickBoolean(src.syncDrafts, defaults.syncDrafts ?? false, 'chat.syncDrafts', report),
@@ -484,6 +508,7 @@ export function sanitizeChatUiPrefs(
     suggestedReplies: pickBoolean(src.suggestedReplies, defaults.suggestedReplies, 'chat.suggestedReplies', report),
     closeToTray: pickBoolean(src.closeToTray, defaults.closeToTray, 'chat.closeToTray', report),
     zoomPct,
+    pinnedModelIds: sanitizePinnedModelIds(src.pinnedModelIds, defaults.pinnedModelIds ?? []),
   };
   flush();
   return result;

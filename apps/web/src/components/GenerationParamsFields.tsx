@@ -13,7 +13,7 @@ import {
   normalizeGenerationParams,
   type ModelGenerationParams,
 } from '@osmat/protocol';
-import type { SamplingLockReason } from '@osmat/plugins';
+import type { SamplingLockReason } from '@osmat/plugins/wire-generation-params';
 import { useI18n } from '../i18n/messages';
 import { DetailHelpToggletip } from './DetailHelpTip';
 

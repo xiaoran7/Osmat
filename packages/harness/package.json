@@ -17,6 +17,22 @@
     "./unified-diff": {
       "types": "./dist/unified-diff.d.ts",
       "import": "./dist/unified-diff.js"
+    },
+    "./entry-tokens": {
+      "types": "./dist/entry-tokens.d.ts",
+      "import": "./dist/entry-tokens.js"
+    },
+    "./slash-commands": {
+      "types": "./dist/slash-commands.d.ts",
+      "import": "./dist/slash-commands.js"
+    },
+    "./prompt-variables": {
+      "types": "./dist/prompt-variables.d.ts",
+      "import": "./dist/prompt-variables.js"
+    },
+    "./agent-loop-approval": {
+      "types": "./dist/agent-loop-approval.d.ts",
+      "import": "./dist/agent-loop-approval.js"
     }
   },
   "dependencies": {

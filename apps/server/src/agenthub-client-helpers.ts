@@ -187,7 +187,8 @@ export function stripOsmatTokenFromSearch(rawSearch: string): string {
   if (!raw) return '';
   const params = new URLSearchParams(raw);
   for (const key of [...params.keys()]) {
-    if (key.toLowerCase() === 'osmat_token') params.delete(key);
+    const lower = key.toLowerCase();
+    if (lower === 'osmat_token' || lower === 'osmat_refresh') params.delete(key);
   }
   const serialized = params.toString();
   return serialized ? `?${serialized}` : '';

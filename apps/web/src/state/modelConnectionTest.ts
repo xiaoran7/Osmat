@@ -4,7 +4,7 @@
  * reports latency in milliseconds, redacts secrets, and returns clear localized (EN/ZH) feedback.
  * Author: Tanner
  */
-import { redactUrlSecretsInMessage } from '@osmat/plugins';
+import { redactUrlSecretsInMessage } from '@osmat/plugins/http-resilience';
 import type { ModelDescriptor } from '@osmat/protocol';
 import { probeEndpointModels } from './productConfigActions';
 

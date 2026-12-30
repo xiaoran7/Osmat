@@ -5,13 +5,25 @@
  */
 
 import type { SqliteDatabaseLike } from './product-sqlite-schema.js';
+import type { SessionSearchOptions, SessionSearchRole } from './product-search-params.js';
+
+export type { SessionSearchOptions, SessionSearchRole };
+
+export interface SessionSearchMatch {
+  entryId?: string;
+  role?: string;
+  snippet: string;
+}
 
 export interface SessionSearchHit {
   sessionId: string;
   title: string;
   updatedAt: string;
   entryId?: string;
+  role?: string;
   snippet: string;
+  matchCount?: number;
+  matches?: SessionSearchMatch[];
 }
 
 export interface SessionSearchPlan {
@@ -20,7 +32,7 @@ export interface SessionSearchPlan {
   likePattern: string;
 }
 
-const SAFE_ENTRY_CONTENT_SQL = `CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.content') END`;
+export const SAFE_ENTRY_CONTENT_SQL = `CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.content') END`;
 
 function searchFtsSql(phraseFilter: string): string {
   return `

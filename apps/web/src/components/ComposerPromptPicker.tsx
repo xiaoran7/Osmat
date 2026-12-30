@@ -6,7 +6,7 @@
  * Author: Tanner
  */
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { extractPromptVariables } from '@osmat/harness';
+import { extractPromptVariables } from '@osmat/harness/prompt-variables';
 import type { PromptSnippet } from '@osmat/protocol';
 import { filterPromptSnippets } from '../state/promptSnippetsStore';
 import { useComboboxAria } from '../utils/useAccessibleOverlay';

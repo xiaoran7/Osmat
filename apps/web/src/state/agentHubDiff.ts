@@ -47,7 +47,14 @@ import {
   reconcileRunnerInterventionEntries,
 } from './agentHubInterventionOrder';
 
-export { resolveEffectiveBindingStateAtMs };
+import {
+  clearCachedDiscoveryStatus,
+  COLD_CACHE_LIVE_BADGE_TTL_MS,
+  sanitizeColdCachedRunners,
+  selectOnlineRunners,
+} from './agentHubRunnerSanitize';
+
+export { resolveEffectiveBindingStateAtMs, sanitizeColdCachedRunners, selectOnlineRunners };
 
 export interface AgentHubGlobalStore {
   configured: boolean;
@@ -93,7 +100,7 @@ export interface AgentHubGlobalStore {
   allPendingApprovals: GlobalRemoteApproval[];
   allPendingQuestions: GlobalRemoteQuestion[];
   pendingCountForSession: (runnerId: string, hubSessionId: string) => number;
-  refreshSnapshot: (opts?: { silent?: boolean; forceHello?: boolean }) => Promise<void>;
+  refreshSnapshot: (opts?: { silent?: boolean; forceHello?: boolean; forceLocalRefresh?: boolean }) => Promise<void>;
   refreshActiveHistory: (forceFull?: boolean, opts?: { background?: boolean }) => Promise<void>;
   selectRemoteSession: (runnerId: string, hubSessionId: string) => void;
   warmRemoteSession?: (runnerId: string, hubSessionId: string) => void;
@@ -243,6 +250,7 @@ function runnerEqual(a: RemoteRunnerInfo, b: RemoteRunnerInfo): boolean {
   return (
     a.id === b.id &&
     a.online === b.online &&
+    Boolean(a.controlConnected) === Boolean(b.controlConnected) &&
     Boolean(a.localDirect) === Boolean(b.localDirect) &&
     a.hostGeneration === b.hostGeneration &&
     a.deviceName === b.deviceName &&
@@ -712,26 +720,6 @@ export function resolveInitialStreamAfterCursor(
   if (!cachedAt || !cachedCursor || cachedCursor <= 0) return 0;
   if (nowMs - cachedAt > STREAM_COLD_CACHE_MAX_AGE_MS) return 0;
   return cachedCursor;
-}
-
-const COLD_CACHE_LIVE_BADGE_TTL_MS = 60_000;
-
-function clearCachedDiscoveryStatus(candidates: RemoteDiscoveryCandidate[] = []): RemoteDiscoveryCandidate[] {
-  return candidates.map((candidate) => ({ ...candidate, executionState: undefined, desktopActive: undefined }));
-}
-
-export function sanitizeColdCachedRunners(
-  cachedAt: number | undefined,
-  runners: RemoteRunnerInfo[] | undefined,
-  nowMs = Date.now(),
-): RemoteRunnerInfo[] {
-  if (!runners) return [];
-  if (cachedAt && nowMs - cachedAt <= COLD_CACHE_LIVE_BADGE_TTL_MS) return runners;
-  return runners.map((runner) => ({
-    ...runner,
-    hasFullDiscovery: false,
-    candidates: clearCachedDiscoveryStatus(runner.candidates),
-  }));
 }
 
 /**

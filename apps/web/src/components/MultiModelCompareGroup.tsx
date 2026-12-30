@@ -20,6 +20,7 @@ import { IconAlertFence, IconCheck, IconCopy, IconLayers, IconRefresh, IconStop 
 import { MarkdownView } from './MarkdownView';
 import { ModelVendorIcon } from './ModelVendorIcon';
 import { ThinkingBlock } from './TimelineToolGroupCard';
+import '../styles/compare-cards.css';
 
 export type CompareDesktopLayout = 'horizontal' | 'grid';
 

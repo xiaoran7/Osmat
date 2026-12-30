@@ -42,7 +42,7 @@ function clean(text: string) {
 }
 
 const STRUCTURED_SECRET_RE =
-  /(?:["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|authorization)["']?\s*[:=]\s*["']?)(?!\[REDACTED\])(?!\*\*\*\*)[^\s"',;]{8,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:sk|ghp|gho|ghs|xoxb|xoxp)[-_][A-Za-z0-9_-]{12,}|\bAKIA[0-9A-Z]{16}\b/i;
+  /(?:["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|password|passwd|authorization)["']?\s*[:=]\s*["']?)(?!\[REDACTED\])(?!\*\*\*\*)[^\s"',;]{8,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:sk|ghp|gho|ghs|xoxb|xoxp)[-_][A-Za-z0-9_-]{12,}|\bAKIA[0-9A-Z]{16}\b/i;
 
 export function isRealUserTurnEntry(entry: Pick<SessionTreeEntry, 'kind' | 'toolStatus' | 'content' | 'title'>): boolean {
   if (entry.kind !== 'user' || entry.toolStatus === 'blocked') return false;

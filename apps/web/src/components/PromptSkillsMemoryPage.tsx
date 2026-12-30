@@ -8,7 +8,8 @@
  */
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { analyzeTaskPrompt, buildHarnessToolSchemas, routeTaskAndModel } from '@osmat/harness';
-import { DEFAULT_DIY_PROFILE, classifyModel } from '@osmat/plugins';
+import { classifyModel } from '@osmat/plugins/model-catalog';
+import { DEFAULT_DIY_PROFILE } from '@osmat/plugins/registry';
 import type { CompiledPromptToolDescriptor, SkillCategory, SkillDocument } from '@osmat/protocol';
 import { WorkspaceMemoryPanel } from './WorkspaceMemoryPanel';
 import { CommandsHubTab } from './CommandsHubTab';

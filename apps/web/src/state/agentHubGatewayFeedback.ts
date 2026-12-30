@@ -4,7 +4,7 @@
  * and actionable auth-expired / rate-limit feedback across `401`, `403`, `429`, and `5xx`.
  * Author: Tanner
  */
-import { DEFAULT_RETRY_AFTER_CAP_MS } from '@osmat/plugins';
+import { DEFAULT_RETRY_AFTER_CAP_MS } from '@osmat/plugins/http-resilience';
 import type { RemoteSessionInfo, RemoteSessionsSnapshot } from '../lib/agenthubRemoteFold';
 import { isAnyLiveExecutionState } from '../lib/agenthubSessionTree';
 

@@ -178,6 +178,7 @@ describe('UI preference leaf sanitization on hydration', () => {
       suggestedReplies: DEFAULT_UI_PREFS.chat.suggestedReplies,
       closeToTray: false,
       zoomPct: DEFAULT_UI_PREFS.chat.zoomPct,
+      pinnedModelIds: DEFAULT_UI_PREFS.chat.pinnedModelIds,
     });
     expect(prefs.chat.contextPolicy).toBeUndefined();
     expect('extraChatKey' in prefs.chat).toBe(false);

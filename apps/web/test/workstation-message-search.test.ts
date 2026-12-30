@@ -130,7 +130,13 @@ describe('workstation message search failure classification', () => {
     const result = await searchWorkstationBatch(hub, [missing, healthy], 'needle', new AbortController().signal);
     expect(result).toEqual({
       checked: 2,
-      hits: [{ session: healthy, snippet: 'Found Needle in healthy session' }],
+      hits: [{
+        session: healthy,
+        snippet: 'Found Needle in healthy session',
+        role: 'assistant',
+        matchCount: 1,
+        matches: [{ itemId: 'msg-100', role: 'assistant', snippet: 'Found Needle in healthy session' }],
+      }],
     });
   });
 
@@ -171,7 +177,13 @@ describe('workstation message search failure classification', () => {
     const result = await searchWorkstationBatch(hub, [mismatched, healthy], 'needle', signal);
     expect(result).toEqual({
       checked: 2,
-      hits: [{ session: healthy, snippet: 'Valid Needle after mismatch' }],
+      hits: [{
+        session: healthy,
+        snippet: 'Valid Needle after mismatch',
+        role: 'assistant',
+        matchCount: 1,
+        matches: [{ itemId: 'msg-100', role: 'assistant', snippet: 'Valid Needle after mismatch' }],
+      }],
     });
   });
 
@@ -204,7 +216,13 @@ describe('workstation message search failure classification', () => {
     const result = await searchWorkstationBatch(hub, [snapshotMissing, healthy], 'needle', new AbortController().signal);
     expect(result).toEqual({
       checked: 2,
-      hits: [{ session: healthy, snippet: 'Needle after missing snapshot' }],
+      hits: [{
+        session: healthy,
+        snippet: 'Needle after missing snapshot',
+        role: 'assistant',
+        matchCount: 1,
+        matches: [{ itemId: 'msg-100', role: 'assistant', snippet: 'Needle after missing snapshot' }],
+      }],
     });
   });
 

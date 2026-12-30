@@ -22,8 +22,9 @@ import type {
 } from '@osmat/protocol';
 import { getBuiltinSkills } from '@osmat/harness';
 import { sameGenerationParams } from './generation-params-helpers.js';
-import type { ProductSqliteEngine, SessionSearchHit, SessionSummaryRow } from './product-sqlite.js';
-import { beginCorruptSqliteQuarantine, extractRawSnippet, isCorruptSqliteError } from './product-sqlite-schema.js';
+import type { ProductSqliteEngine, SessionSearchHit, SessionSearchOptions, SessionSummaryRow } from './product-sqlite.js';
+import { beginCorruptSqliteQuarantine, isCorruptSqliteError } from './product-sqlite-schema.js';
+import { searchSessionsInMemory } from './product-search-params.js';
 import { hasSessionBranches } from './session-page-helpers.js';
 import type { SteerRunConfig } from './steer-config.js';
 import {
@@ -668,46 +669,9 @@ export function searchHotSessionsInMemory(
   query: string,
   limit = 20,
   offset = 0,
+  options?: SessionSearchOptions,
 ): SessionSearchHit[] {
-  const clean = query.trim();
-  if (!clean) return [];
-  const capped = Math.max(1, Math.min(100, Math.trunc(Number.isFinite(limit) ? limit : 20)));
-  const safeOffset = Math.max(0, Math.trunc(Number.isFinite(offset) ? offset : 0));
-  const lower = clean.toLowerCase();
-  const ordered = Array.from(sessions).sort((a, b) => {
-    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-    const byTime = b.updatedAt.localeCompare(a.updatedAt);
-    return byTime !== 0 ? byTime : a.sessionId.localeCompare(b.sessionId);
-  });
-  const hits: SessionSearchHit[] = [];
-  for (const s of ordered) {
-    let matchedEntry: SessionTreeEntry | undefined;
-    for (let i = s.entries.length - 1; i >= 0; i -= 1) {
-      const e = s.entries[i]!;
-      if ((e.content ?? '').toLowerCase().includes(lower)) {
-        matchedEntry = e;
-        break;
-      }
-    }
-    if (matchedEntry) {
-      hits.push({
-        sessionId: s.sessionId,
-        title: s.title,
-        updatedAt: s.updatedAt,
-        entryId: matchedEntry.id,
-        snippet: extractRawSnippet(matchedEntry.content ?? '', clean, 180),
-      });
-    } else if (s.title.toLowerCase().includes(lower)) {
-      hits.push({
-        sessionId: s.sessionId,
-        title: s.title,
-        updatedAt: s.updatedAt,
-        snippet: extractRawSnippet(s.title, clean, 180),
-      });
-    }
-    if (hits.length >= safeOffset + capped) break;
-  }
-  return hits.slice(safeOffset, safeOffset + capped);
+  return searchSessionsInMemory(sessions, query, limit, offset, options);
 }
 
 export function formatSessionExportMarkdown(session: PersistentChatSession): { markdown: string; filename: string } {

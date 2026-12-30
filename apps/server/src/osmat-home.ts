@@ -7,6 +7,7 @@
  */
 import { execFile } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { lstat, readFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import {
@@ -200,6 +201,44 @@ export function readOsmatMemoryFileSafe(
       targetToRead = realTarget;
     }
     return readFileSync(targetToRead, 'utf8');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return null;
+    const reason = code || (err instanceof Error ? err.message : String(err));
+    return recordMemoryWarning('MEMORY_READ_ERROR', `failed to read memory file (${reason})`);
+  }
+}
+
+export async function readOsmatMemoryFileSafeAsync(
+  filePath: string,
+  diagnostics?: OsmatConfigDiagnostic[],
+  field?: string,
+  rootDir?: string,
+): Promise<string | null> {
+  const diagField = field ?? basename(filePath);
+  const recordMemoryWarning = (code: string, message: string): null => {
+    const diagnostic: OsmatConfigDiagnostic = { code, field: diagField, message };
+    diagnostics?.push(diagnostic);
+    console.warn(`[osmat-home] Memory read warning (${filePath}): ${formatConfigDiagnostic(diagnostic)}`);
+    return null;
+  };
+  try {
+    const st = await lstat(filePath);
+    if (st.isSymbolicLink()) {
+      return recordMemoryWarning('MEMORY_PATH_SYMLINK', 'memory path must not be a symbolic link');
+    }
+    if (!st.isFile()) {
+      return recordMemoryWarning('MEMORY_PATH_NOT_FILE', 'memory path is not a regular file');
+    }
+    let targetToRead = filePath;
+    if (rootDir) {
+      const [realRoot, realTarget] = await Promise.all([realpath(rootDir), realpath(filePath)]);
+      if (!isPathInsideRoot(realRoot, realTarget)) {
+        return recordMemoryWarning('MEMORY_PATH_OUTSIDE_ROOT', 'memory path resolves outside Osmat home directory');
+      }
+      targetToRead = realTarget;
+    }
+    return await readFile(targetToRead, 'utf8');
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === 'ENOENT') return null;

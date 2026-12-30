@@ -5,8 +5,7 @@ import { AppDeferredOverlays } from './components/AppDeferredOverlays';
 import { DynamicBackdrop } from './components/DynamicBackdrop';
 import { bindExternalLinks, localPageUrl } from './utils/externalLinks';
 import { resolveHubApiUrl } from './state/productApiClient';
-import { LazyStageSlot } from './components/LazyStageSlot';
-import { Sidechat, supportsSidechat } from './components/Sidechat';
+import { LazySidechatSlot, LazyStageSlot, supportsSidechat } from './components/LazyStageSlot';
 import { OsmatRemoteComposer } from './components/OsmatRemoteComposer';
 import { OsmatRemoteHeader } from './components/OsmatRemoteHeader';
 import { OsmatRemoteSidebar } from './components/OsmatRemoteSidebar';
@@ -22,7 +21,7 @@ import {
 } from './utils/osmatTheme';
 import { I18nProvider, getMessages, type OsmatLocale } from './i18n/messages';
 import { setHeaderScrolledFast } from './state/ephemeralStores';
-import { applyUiPrefsToDom, useUiPreferences } from './state/uiPreferences';
+import { applyUiPrefsToDom, togglePinnedModelId, useUiPreferences } from './state/uiPreferences';
 import { useAndroidPushAndDeepLink } from './state/androidPushSync';
 import { hasInitialRemoteDeepLink, useWebPushDeepLink } from './state/useWebPushDeepLink';
 import { useAppNotifications } from './state/useAppNotifications';
@@ -30,6 +29,7 @@ import { SessionReadProvider } from './state/sessionReadState';
 import { useAgentHubStore } from './state/useAgentHubStore';
 import { useDeferredOptionalPlugins } from './state/useDeferredOptionalPlugins';
 import { useProductStore } from './state/useProductStore';
+import { usePendingRemoteFind } from './state/usePendingRemoteFind';
 import { useRemoteDesktopStore } from './state/useRemoteDesktopStore';
 import {
   readPersistedStageState,
@@ -433,15 +433,7 @@ export function App() {
   const activeKey = agentHub.activeSession ? `ah:${agentHub.activeSession.runnerId}::${agentHub.activeSession.hubSessionId}` : localChatId ?? '';
   const [sidechatHost, setSidechatHost] = useState<HTMLDivElement | null>(null);
   const { setFindInChatOpen, setFindInChatQuery } = store;
-  const pendingFind = useRef<{ key: string; query: string } | null>(null);
-  useEffect(() => {
-    const target = pendingFind.current;
-    pendingFind.current = null;
-    if (target && target.key === activeKey) {
-      setFindInChatQuery(target.query);
-      setFindInChatOpen(true);
-    } else setFindInChatOpen(false);
-  }, [activeKey, setFindInChatOpen, setFindInChatQuery]);
+  const { findInChatTarget, requestRemoteFind } = usePendingRemoteFind(activeKey, setFindInChatOpen, setFindInChatQuery);
 
   useAppGlobalShortcuts({
     storeRef,
@@ -587,6 +579,7 @@ export function App() {
                       onOpenDesktop={remoteDesktop.openRemoteDesktop} onOpenLibrary={openPromptLibrary}
                       isMobile={isMobile} chatPrefs={prefs.chat} textSize={prefs.textSize} onScroll={handleChatScroll}
                       findInChatOpen={store.findInChatOpen} findInChatQuery={store.findInChatQuery}
+                      findInChatTarget={findInChatTarget}
                       onFindInChatOpenChange={store.setFindInChatOpen} onFindInChatQueryChange={store.setFindInChatQuery}
                     />
                   </LazyStageSlot>
@@ -623,18 +616,12 @@ export function App() {
                         onOpenModelSettings={() => openSettingsAt('connection', 'model')}
                         composerSlot={
                           <OsmatRemoteComposer
-                            store={store}
-                            agentHub={agentHub}
-                            magpiePlugin={magpiePlugin}
-                            dovetPlugin={dovetPlugin}
-                            onOpenDovetStage={() => switchPrimaryStage('dovet')}
-                            onOpenGatewaySettings={openGatewaySettings}
-                            onOpenRemoteSession={openRemoteSessionWithTransition}
-                            isMobile={isMobile}
-                            stageVisible={isLocalStageVisible}
-                            folded={false}
-                            runningSend={prefs.chat.runningSend}
-                            suggestedReplies={prefs.chat.suggestedReplies}
+                            store={store} agentHub={agentHub} magpiePlugin={magpiePlugin} dovetPlugin={dovetPlugin}
+                            onOpenDovetStage={() => switchPrimaryStage('dovet')} onOpenGatewaySettings={openGatewaySettings}
+                            onOpenRemoteSession={openRemoteSessionWithTransition} isMobile={isMobile} stageVisible={isLocalStageVisible}
+                            folded={false} runningSend={prefs.chat.runningSend} suggestedReplies={prefs.chat.suggestedReplies}
+                            pinnedModelIds={prefs.chat.pinnedModelIds}
+                            onTogglePinModel={(modelId) => updateUiPrefs((p) => ({ ...p, chat: { ...p.chat, pinnedModelIds: togglePinnedModelId(p.chat.pinnedModelIds, modelId) } }))}
                           />
                         }
                       />
@@ -649,17 +636,12 @@ export function App() {
                 {store.activeSession !== null ? (
                   <div className="remote-composer-dock">
                     <OsmatRemoteComposer
-                      store={store}
-                      agentHub={agentHub}
-                      magpiePlugin={magpiePlugin}
-                      dovetPlugin={dovetPlugin}
-                      onOpenDovetStage={() => switchPrimaryStage('dovet')}
-                      onOpenGatewaySettings={openGatewaySettings}
-                      onOpenRemoteSession={openRemoteSessionWithTransition}
-                      isMobile={isMobile}
-                      stageVisible={isLocalStageVisible}
-                      runningSend={prefs.chat.runningSend}
-                      suggestedReplies={prefs.chat.suggestedReplies}
+                      store={store} agentHub={agentHub} magpiePlugin={magpiePlugin} dovetPlugin={dovetPlugin}
+                      onOpenDovetStage={() => switchPrimaryStage('dovet')} onOpenGatewaySettings={openGatewaySettings}
+                      onOpenRemoteSession={openRemoteSessionWithTransition} isMobile={isMobile} stageVisible={isLocalStageVisible}
+                      runningSend={prefs.chat.runningSend} suggestedReplies={prefs.chat.suggestedReplies}
+                      pinnedModelIds={prefs.chat.pinnedModelIds}
+                      onTogglePinModel={(modelId) => updateUiPrefs((p) => ({ ...p, chat: { ...p.chat, pinnedModelIds: togglePinnedModelId(p.chat.pinnedModelIds, modelId) } }))}
                       onOpenForkDialog={() => { if (store.activeSession) setForkSessionId(store.activeSession.sessionId); }}
                     />
                   </div>
@@ -667,7 +649,7 @@ export function App() {
               </div>
             </div>
 
-            {hasActiveChat && supportsSidechat(store.connectionMode) && <Sidechat host={sidechatHost} store={store} remote={agentHub} isEn={prefs.locale === 'en'}
+            {hasActiveChat && supportsSidechat(store.connectionMode) && <LazySidechatSlot host={sidechatHost} store={store} remote={agentHub} isEn={prefs.locale === 'en'}
               key={JSON.stringify([activeKey, store.connectionMode, store.gatewayBaseUrl, store.settings?.agentHubAuthFingerprint, agentHub.endpointKey, agentHub.draftScope?.account])} />}
             {store.rightSidebarOpen ? (
               <LazyStageSlot scope="context-sidebar" locale={prefs.locale} loadingLabel={msg.lazyLoadingSidebar} fallbackVariant="sidebar" onDismiss={() => store.setRightSidebarOpen(false)}>
@@ -694,15 +676,14 @@ export function App() {
               isMobile={isMobile}
               themeMode={themeMode}
               keybindings={prefs.keybindings}
+              pinnedModelIds={prefs.chat.pinnedModelIds}
               onSwitchStage={switchPrimaryStage}
               onOpenAgentHubSidebar={openAgentHubSidebar}
               onOpenSettingsUsage={() => openSettingsAt('usage')}
               onOpenSettingsRunner={() => openSettingsAt('remote', 'runner')}
               onOpenRemoteSession={openRemoteSessionWithTransition}
-              onFindRemote={(runnerId, hubSessionId, query) => {
-                const key = `ah:${runnerId}::${hubSessionId}`;
-                if (key !== activeKey) pendingFind.current = { key, query };
-                else { setFindInChatQuery(query); setFindInChatOpen(true); }
+              onFindRemote={(runnerId, hubSessionId, query, itemId) => {
+                requestRemoteFind(runnerId, hubSessionId, query, itemId);
                 openRemoteSessionWithTransition(runnerId, hubSessionId);
               }}
               onToggleQuickTheme={toggleQuickTheme}

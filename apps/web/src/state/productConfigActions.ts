@@ -5,11 +5,9 @@
  * - `.Osmat` standard local agent directory reveal action
  * Author: Tanner
  */
-import {
-  parseDiscoveredModelsPayload,
-  redactUrlSecretsInMessage,
-  resolveModelListUrl,
-} from '@osmat/plugins';
+import { redactUrlSecretsInMessage } from '@osmat/plugins/http-resilience';
+import { parseDiscoveredModelsPayload } from '@osmat/plugins/model-discovery-pipeline';
+import { resolveModelListUrl } from '@osmat/plugins/wire-protocol-helpers';
 import type {
   FcmPushSendResult,
   FcmPushStatusResponse,

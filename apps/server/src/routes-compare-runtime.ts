@@ -42,7 +42,7 @@ import { sanitizeIncomingImages } from './product-run-stream.js';
 import { MAX_RUN_BODY_BYTES, type ActiveRunController } from './product-run-registry.js';
 import { createMultiProtocolWireStreamer, createServerHostToolHandlers } from './production-executors.js';
 import { botRunContext } from './routes-bots.js';
-import { readWorkspaceAgentsMd } from './context-bootstrap.js';
+import { resolveEnabledProjectRulesAsync } from './rules-sync-async.js';
 import {
   attachGatewayAdapterToStreamTurn,
   isFallbackMagpieAllowed,
@@ -470,12 +470,12 @@ export async function handleCompareRuntimeRoute(
     ? Math.max(1, Math.min(MAX_COMPARE_TURNS, Math.floor(body.maxTurns)))
     : MAX_COMPARE_TURNS;
   const own = botRunContext(options, session.sessionId, settings.startInstruction);
-  const agentsMdContent = readWorkspaceAgentsMd(effectiveWsRoot, productStore.osmatHome?.rootDir);
   const effectiveDiy = { ...store.getDiyProfile(), defaultExecutionPlane: requestedPlane };
 
-  const [hostCapabilities, scopedSkills, mentionRes] = await Promise.all([
+  const [hostCapabilities, scopedSkills, resolvedRules, mentionRes] = await Promise.all([
     probeHostCapabilities(options, effectiveWsRoot),
     resolveWorkspaceSkillsAsync(productStore, effectiveWsRoot, { invalidatePromptCache: false }),
+    resolveEnabledProjectRulesAsync(productStore.osmatHome?.rootDir, effectiveWsRoot),
     resolvePromptMentions({
       prompt: effectivePrompt,
       workspaceRoot: effectiveWsRoot,
@@ -484,6 +484,7 @@ export async function handleCompareRuntimeRoute(
       fetchImpl: options.fetchImpl,
     }).catch(() => null),
   ]);
+  const agentsMdContent = resolvedRules.content;
 
   let claimedInitialLeaf = Boolean(existingSharedUser);
   const sessionId = session.sessionId;

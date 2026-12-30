@@ -207,6 +207,7 @@ export async function handleEmbeddedAgentHubRoute(
     (pathname === '/v1/desktop/osmat-runner/migrate-legacy' || pathname === '/v1/desktop/agenthub-runner/migrate-legacy')
   ) {
     const migrated = runnerSidecar.migrateLegacyConfig();
+    ctx.localRunnerDirect?.invalidateRunnerStatusCache();
     const status = enrichRunnerAccountBindingStatus(await runnerSidecar.getStatus(true), ctx);
     sendJson(res, 200, {
       ...migrated,
@@ -443,6 +444,9 @@ export async function handleEmbeddedAgentHubRoute(
         sendJson(res, 404, unavailable);
         return true;
       }
+      if (safePath === '/v3/remote/sessions' && reqUrl.searchParams.get('osmat_refresh') === '1') {
+        localDirect.invalidateRunnerStatusCache();
+      }
       const local = helloMatch
         ? await localDirect.enrichRemoteRunnerHelloResponse(
           decodeURIComponent(helloMatch[1]!), 404, unavailable, await resolveLiveOsmatModels(ctx), true,
@@ -509,6 +513,9 @@ export async function handleEmbeddedAgentHubRoute(
         if (signal.aborted) return true;
         const gen = agentHubClient.loginGeneration;
         const isCurrent = (): boolean => gen === agentHubClient.loginGeneration;
+        if (reqUrl.searchParams.get('osmat_refresh') === '1') {
+          localDirect.invalidateRunnerStatusCache();
+        }
         localDirect.prefetchLightSnapshot();
         const hasLocalFallback = Boolean(await localDirect.resolveLocalRunnerId());
         if (signal.aborted) return true;

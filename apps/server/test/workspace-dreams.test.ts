@@ -307,6 +307,66 @@ describe('Workspace memory', () => {
     }
   });
 
+  it('rejects hyphen-ended JWT secrets in user turns, dream summaries, topics, and manual edits', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'osmat-dream-jwt-'));
+    const root = join(dataDir, 'work');
+    const store = new ProductStore({ dataDir, workspaceRoot: root });
+    try {
+      const dreams = store.dreams;
+      const minStructuredJwt = ['eyJ1234567890', '1234567890', '123456789-'].join('.');
+      const minHarnessJwt = ['eyJ123456', '123456', '12345-'].join('.');
+      const longHyphenJwt = ['eyJ123456789012', '123456789012', '12345678901--'].join('.');
+      const ts = new Date().toISOString();
+
+      store.createSession({ sessionId: 'secret-only', workspacePath: root, agentId: 'osmat' });
+      store.appendSessionEntries('secret-only', [
+        { id: 'u1', parentId: null, timestamp: ts, kind: 'user', harnessMode: 'pi-sovereign', content: `token ${minStructuredJwt}`, memoryWorkspace: root },
+        { id: 'u2', parentId: 'u1', timestamp: ts, kind: 'user', harnessMode: 'pi-sovereign', content: `short ${minHarnessJwt}.`, memoryWorkspace: root },
+        { id: 'u3', parentId: 'u2', timestamp: ts, kind: 'user', harnessMode: 'pi-sovereign', content: `multi ${longHyphenJwt}`, memoryWorkspace: root },
+      ]);
+
+      // All secret-bearing turns must be excluded from evidence
+      const summarizeEmpty = vi.fn(async () => '{"summary":"Should not run"}');
+      expect(await dreams.run(root, summarizeEmpty)).toBe('no_new_turns');
+      expect(summarizeEmpty).not.toHaveBeenCalled();
+
+      // Manual edit containing a hyphen-ended JWT must be rejected
+      expect(dreams.change(root, 0, { text: `Remember ${minStructuredJwt}` })).toBe('invalid_summary');
+      expect(dreams.view(root).text).toBe('');
+
+      // Safe turn runs summarization, but model output containing hyphen-ended JWTs in summary or topics must not persist
+      store.createSession({ sessionId: 'safe-turn', workspacePath: root, agentId: 'osmat' });
+      store.appendSessionEntries('safe-turn', [
+        { id: 's1', parentId: null, timestamp: ts, kind: 'user', harnessMode: 'pi-sovereign', content: 'Prefer concise checklists', memoryWorkspace: root },
+      ]);
+
+      const capturedInputs: string[] = [];
+      const badSummaryRes = await dreams.run(root, async (input) => {
+        capturedInputs.push(input);
+        return JSON.stringify({ summary: `Leaked ${minStructuredJwt}` });
+      });
+      expect(badSummaryRes).toBe('dream_failed');
+      expect(capturedInputs[0]).toContain('Prefer concise checklists');
+      expect(capturedInputs[0]).not.toContain('eyJ');
+      expect(dreams.view(root).text).toBe('');
+
+      // Clean summary with a hyphen-ended JWT in a topic drops the secret topic while keeping safe topics
+      const okRes = await dreams.run(root, async () => JSON.stringify({
+        summary: 'Prefer concise checklists',
+        topics: [
+          { fact: 'Use bullet checklists', keys: ['checklist'] },
+          { fact: `Token ${minHarnessJwt}`, keys: ['checklist'] },
+        ],
+      }));
+      expect(okRes).toBeUndefined();
+      expect(dreams.view(root).text).toBe('Prefer concise checklists');
+      expect(dreams.view(root).topics.map(t => t.fact)).toEqual(['Use bullet checklists']);
+    } finally {
+      store.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it('excludes sessions matching the exclusion predicate on manual and automatic runs even for legacy turns', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'osmat-dream-exclude-'));
     const root = join(dataDir, 'work');

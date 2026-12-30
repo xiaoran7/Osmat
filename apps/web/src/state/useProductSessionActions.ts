@@ -6,13 +6,7 @@
 import { useCallback, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import { firstPromptTitle } from '../lib/codexTranscript';
-import {
-  deliverSessionExport,
-  formatLocalSessionExport,
-  getSessionExportFailureToast,
-  resolveFullLocalSession,
-  type SessionExportAction,
-} from '../lib/sessionExport';
+import type { SessionExportAction } from '../lib/sessionExport';
 import type {
   ExecutionPlane, HarnessMode, ModelStrengthProfile, PersistentChatSession,
 } from '@osmat/protocol';
@@ -363,6 +357,13 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
   const exportSession = useCallback(async (sessionId: string, action: SessionExportAction) => {
     const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
     const hasLocalRecord = sessionsRef.current.some((s) => s.sessionId === sessionId);
+    const {
+      deliverSessionExport,
+      formatLocalSessionExport,
+      getSessionExportFailureToast,
+      resolveFullLocalSession,
+    } = await import('../lib/sessionExport');
+    if (!scopeGuard.isCurrent()) return;
     const full = await resolveFullLocalSession(sessionId, sessionsRef.current);
     if (!scopeGuard.isCurrent()) return;
     const m = getActiveStoreMessages();
