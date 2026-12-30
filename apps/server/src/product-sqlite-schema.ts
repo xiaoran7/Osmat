@@ -7,6 +7,7 @@ import { chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, openSync, re
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import { isPermissionPolicy } from '@osmat/protocol';
 import type {
   FileCheckpointRecord,
   PersistentChatSession,
@@ -60,11 +61,14 @@ export interface SessionSummaryRow {
   workspaceLabel: string;
   workspacePath?: string;
   agentId: string;
+  assistantId?: string;
+  assistantInstruction?: string;
   strengthProfile: PersistentChatSession['strengthProfile'];
   effort?: PersistentChatSession['effort'];
   generationParams?: PersistentChatSession['generationParams'];
   modelId: string;
   harnessMode: PersistentChatSession['harnessMode'];
+  permissionPolicy?: PersistentChatSession['permissionPolicy'];
   executionPlane: PersistentChatSession['executionPlane'];
   createdAt: string;
   updatedAt: string;
@@ -155,6 +159,7 @@ export function rowToSessionMeta(row: Record<string, unknown>): SessionSummaryRo
     }
   }
   const generationParams = decodeGenerationParamsJson(row.generation_params_json);
+  const permissionPolicy = isPermissionPolicy(row.permission_policy) ? row.permission_policy : undefined;
   return {
     sessionId: String(row.session_id),
     title: String(row.title ?? '新建对话'),
@@ -164,11 +169,14 @@ export function rowToSessionMeta(row: Record<string, unknown>): SessionSummaryRo
     workspaceLabel: String(row.workspace_label ?? '.osmat-workspace'),
     ...(typeof row.workspace_path === 'string' && row.workspace_path ? { workspacePath: row.workspace_path } : {}),
     agentId: String(row.agent_id ?? 'osmat'),
+    ...(typeof row.assistant_id === 'string' && row.assistant_id.trim() ? { assistantId: row.assistant_id.trim() } : {}),
+    ...(typeof row.assistant_instruction === 'string' && row.assistant_instruction.trim() ? { assistantInstruction: row.assistant_instruction } : {}),
     strengthProfile: (row.strength_profile as PersistentChatSession['strengthProfile']) || 'auto',
     effort: (row.effort as PersistentChatSession['effort']) || '',
     ...(generationParams ? { generationParams } : {}),
     modelId: String(row.model_id ?? ''),
     harnessMode: (row.harness_mode as PersistentChatSession['harnessMode']) || 'auto',
+    ...(permissionPolicy ? { permissionPolicy } : {}),
     executionPlane: (row.execution_plane as PersistentChatSession['executionPlane']) || 'hybrid-auto',
     createdAt: String(row.created_at ?? ''),
     updatedAt: String(row.updated_at ?? ''),
@@ -228,11 +236,14 @@ const PRODUCT_SQLITE_CORE_DDL_SQL = `
     workspace_label TEXT NOT NULL DEFAULT '.osmat-workspace',
     workspace_path TEXT,
     agent_id TEXT NOT NULL DEFAULT 'osmat',
+    assistant_id TEXT,
+    assistant_instruction TEXT,
     strength_profile TEXT NOT NULL DEFAULT 'auto',
     effort TEXT NOT NULL DEFAULT '',
     generation_params_json TEXT,
     model_id TEXT NOT NULL DEFAULT '',
     harness_mode TEXT NOT NULL DEFAULT 'auto',
+    permission_policy TEXT,
     execution_plane TEXT NOT NULL DEFAULT 'hybrid-auto',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -320,6 +331,14 @@ export function probeFtsTableAvailable(db: SqliteDatabaseLike): boolean {
 
 const PRODUCT_SQLITE_SCHEMA_VERSION = 14;
 
+function readSessionColumns(db: SqliteDatabaseLike): Set<string> {
+  return new Set(db.prepare('PRAGMA table_info(sessions)').all().map((column) => String(column.name)));
+}
+
+function hasSessionFtsMapTable(db: SqliteDatabaseLike): boolean {
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_fts_map'").get());
+}
+
 export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | 'none' {
   db.exec(PRODUCT_SQLITE_PRAGMAS_SQL);
   const verRow = db.prepare('PRAGMA user_version').get();
@@ -329,15 +348,18 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
       `Incompatible Osmat SQLite schema version ${userVer} (supported <= ${PRODUCT_SQLITE_SCHEMA_VERSION}); upgrade Osmat before opening this database.`,
     );
   }
-  if (userVer === PRODUCT_SQLITE_SCHEMA_VERSION &&
-      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_fts_map'").get()) {
-    db.exec(BRANCH_INDEX_SQL);
-    return probeFtsTableAvailable(db) ? 'unicode61' : 'none';
+  const hasSessionFtsMap = hasSessionFtsMapTable(db);
+  if (userVer === PRODUCT_SQLITE_SCHEMA_VERSION && hasSessionFtsMap) {
+    const columns = readSessionColumns(db);
+    if (columns.has('permission_policy') && columns.has('assistant_id') && columns.has('assistant_instruction')) {
+      db.exec(BRANCH_INDEX_SQL);
+      return probeFtsTableAvailable(db) ? 'unicode61' : 'none';
+    }
   }
 
   db.exec('BEGIN IMMEDIATE');
   try {
-    const needsFtsRebuild = userVer > 0;
+    const needsFtsRebuild = userVer > 0 && (userVer < PRODUCT_SQLITE_SCHEMA_VERSION || !hasSessionFtsMap);
     if (needsFtsRebuild) {
       db.exec('DROP TABLE IF EXISTS session_fts;');
     }
@@ -350,14 +372,15 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
     if (!checkpointColumns.has('turn_id')) db.exec('ALTER TABLE checkpoints ADD COLUMN turn_id TEXT');
     if (!checkpointColumns.has('entry_id')) db.exec('ALTER TABLE checkpoints ADD COLUMN entry_id TEXT');
     db.exec('CREATE INDEX IF NOT EXISTS idx_checkpoints_session_turn ON checkpoints (session_id, turn_id, seq DESC);');
-    const sessionColumns = new Set(
-      db.prepare('PRAGMA table_info(sessions)').all().map((column) => String(column.name)),
-    );
+    const sessionColumns = readSessionColumns(db);
     if (!sessionColumns.has('effort')) db.exec("ALTER TABLE sessions ADD COLUMN effort TEXT NOT NULL DEFAULT ''");
     if (!sessionColumns.has('generation_params_json')) db.exec('ALTER TABLE sessions ADD COLUMN generation_params_json TEXT');
+    if (!sessionColumns.has('permission_policy')) db.exec('ALTER TABLE sessions ADD COLUMN permission_policy TEXT');
     if (!sessionColumns.has('active_leaf_id')) db.exec('ALTER TABLE sessions ADD COLUMN active_leaf_id TEXT');
     if (!sessionColumns.has('allowed_tools_json')) db.exec("ALTER TABLE sessions ADD COLUMN allowed_tools_json TEXT NOT NULL DEFAULT '[]'");
     if (!sessionColumns.has('group_id')) db.exec('ALTER TABLE sessions ADD COLUMN group_id TEXT');
+    if (!sessionColumns.has('assistant_id')) db.exec('ALTER TABLE sessions ADD COLUMN assistant_id TEXT');
+    if (!sessionColumns.has('assistant_instruction')) db.exec('ALTER TABLE sessions ADD COLUMN assistant_instruction TEXT');
     if (!sessionColumns.has('has_branches')) db.exec('ALTER TABLE sessions ADD COLUMN has_branches INTEGER NOT NULL DEFAULT 1');
     if (userVer > 0 && userVer < 13) backfillSessionHasBranches(db);
 

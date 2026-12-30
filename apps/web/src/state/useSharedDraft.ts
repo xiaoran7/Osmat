@@ -708,6 +708,9 @@ export function useSharedDraft(
     }
     engine.flushClear();
   }, [enabled, storage]);
+  const restoreLocal = useCallback((value: string) => {
+    change(value);
+  }, [change]);
   const keepLocal = useCallback(() => {
     const cur = conflictRef.current;
     if (cur) engineRef.current?.resolveKeepLocal(cur.revision);
@@ -724,8 +727,8 @@ export function useSharedDraft(
       : status;
 
   return useMemo(
-    () => ({ conflict, status: effectiveStatus, capability, errorKind, clear, flushClear, keepLocal, useRemote }),
-    [conflict, effectiveStatus, capability, errorKind, clear, flushClear, keepLocal, useRemote],
+    () => ({ conflict, status: effectiveStatus, capability, errorKind, clear, flushClear, restoreLocal, keepLocal, useRemote }),
+    [conflict, effectiveStatus, capability, errorKind, clear, flushClear, restoreLocal, keepLocal, useRemote],
   );
 }
 

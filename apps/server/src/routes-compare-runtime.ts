@@ -25,15 +25,16 @@ import {
   READONLY_SUBAGENT_TOOLS,
   SessionPromptCache,
   analyzeTaskPrompt,
-  formatShanghaiDate,
   routeTaskAndModel,
   runAdaptiveAgentLoop,
 } from '@osmat/harness';
 import { validateMagpieEndpoint } from '@osmat/plugins';
+import { parseGenerationParamsFromBody, resolveRunGenerationParams } from './generation-params-helpers.js';
 import { getOrCreateWorkspaceOps, probeHostCapabilities } from './host-capabilities.js';
 import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
 import {
   assertValidPatchActiveLeafId,
+  conversationDate,
   InvalidActiveLeafIdError,
   isRunAuthoritativeForSession,
   materializeLegacyFlatSessionParents,
@@ -43,6 +44,7 @@ import { MAX_RUN_BODY_BYTES, type ActiveRunController } from './product-run-regi
 import { createMultiProtocolWireStreamer, createServerHostToolHandlers } from './production-executors.js';
 import { botRunContext } from './routes-bots.js';
 import { resolveEnabledProjectRulesAsync } from './rules-sync-async.js';
+import { resolveEffectiveSessionStartInstruction } from './assistant-persona-runtime.js';
 import {
   attachGatewayAdapterToStreamTurn,
   isFallbackMagpieAllowed,
@@ -60,11 +62,6 @@ import type { OsmatHubStore } from './store.js';
 const MIN_COMPARE_MODELS = 2;
 const MAX_COMPARE_MODELS = 4;
 const MAX_COMPARE_TURNS = 8;
-
-function conversationDate(createdAt?: string): string {
-  const start = createdAt ? Date.parse(createdAt) : NaN;
-  return formatShanghaiDate(Number.isFinite(start) ? new Date(start) : undefined);
-}
 
 function resolveEffectiveHarnessMode(baseMode: HarnessMode, strengthProfile?: ModelStrengthProfile): HarnessMode {
   if (strengthProfile === 'strong-pi') return 'pi-sovereign';
@@ -316,6 +313,11 @@ export async function handleCompareRuntimeRoute(
   const requestedEffort = explicitBodyEffort !== undefined
     ? explicitBodyEffort
     : (isReasoningEffort(session?.effort) ? session.effort : '');
+  const parsedGenParams = parseGenerationParamsFromBody(body);
+  if (!parsedGenParams.ok) {
+    sendJson(res, 400, { ok: false, error: 'invalid_generation_params', field: parsedGenParams.field, message: parsedGenParams.message });
+    return true;
+  }
   const requestedPlane: ExecutionPlane = typeof body.executionPlane === 'string'
     ? (body.executionPlane as ExecutionPlane)
     : (session?.executionPlane ?? settings.defaultExecutionPlane);
@@ -375,6 +377,7 @@ export async function handleCompareRuntimeRoute(
       workspacePath: requestedWsPath,
       agentId: 'osmat',
       strengthProfile,
+      ...(parsedGenParams.hasField && parsedGenParams.value ? { generationParams: parsedGenParams.value } : {}),
       modelId: settings.defaultModelId || modelIds[0]!,
       harnessMode: requestedMode,
       executionPlane: requestedPlane,
@@ -469,7 +472,10 @@ export async function handleCompareRuntimeRoute(
   const maxTurns = typeof body.maxTurns === 'number' && Number.isFinite(body.maxTurns)
     ? Math.max(1, Math.min(MAX_COMPARE_TURNS, Math.floor(body.maxTurns)))
     : MAX_COMPARE_TURNS;
-  const own = botRunContext(options, session.sessionId, settings.startInstruction);
+  const effectiveStartInstruction = resolveEffectiveSessionStartInstruction({
+    options, sessionId: session.sessionId, session, settings,
+  });
+  const own = botRunContext(options, session.sessionId, effectiveStartInstruction);
   const effectiveDiy = { ...store.getDiyProfile(), defaultExecutionPlane: requestedPlane };
 
   const [hostCapabilities, scopedSkills, resolvedRules, mentionRes] = await Promise.all([
@@ -490,6 +496,13 @@ export async function handleCompareRuntimeRoute(
   const sessionId = session.sessionId;
   const sessionCreatedAt = session.createdAt;
   const sessionInitialTodos = resolveBranchTodos(priorEntriesSnapshot, priorActiveLeafId, session.todos);
+  const resolvedGenerationParams = resolveRunGenerationParams({
+    requestParams: parsedGenParams.value,
+    hasExplicitRequestParams: parsedGenParams.hasField,
+    sessionParams: session.generationParams,
+    modelProfiles: settings.modelProfiles,
+    activeModelProfileId: settings.activeModelProfileId,
+  });
 
   await Promise.allSettled(
     targetCtrls.map(async ({ runCtrl, modelId: requestedModelId, targetIndex }) => {
@@ -580,6 +593,7 @@ export async function handleCompareRuntimeRoute(
           decision,
           diy: effectiveDiy,
           strengthProfile,
+          ...(resolvedGenerationParams ? { generationParams: resolvedGenerationParams } : {}),
           tieredTools: false,
           contextPolicy: parseContextPolicy(body.contextPolicy),
           permissionPolicy: 'strict',

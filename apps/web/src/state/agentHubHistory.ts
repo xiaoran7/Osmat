@@ -184,6 +184,7 @@ export function resolveLoadedHistoryRetry(
   commands: readonly RemoteCommandRecord[],
   current: RemoteSessionInfo | undefined,
   merged: readonly RemoteEventEnvelope[],
+  snapshotRejected = false,
 ): HistoryRetryDecision {
   const hasPendingCmd = commands.some(command => !command.receipt);
   const bound = Boolean(detail?.binding?.provider_session_id || current?.providerSessionId);
@@ -195,7 +196,7 @@ export function resolveLoadedHistoryRetry(
     bindingExecutionState: detail?.binding?.execution_state,
     isRunning: isRemoteSessionRunning(current),
   });
-  if (hasPendingCmd || awaitingInitialSnapshot) {
+  if (hasPendingCmd || awaitingInitialSnapshot || snapshotRejected) {
     const retry = planHistoryRetry(prev, targetKey);
     if (retry) return { retry, outcome: awaitingInitialSnapshot ? 'loading' : undefined };
     if (awaitingInitialSnapshot && (bound || !detail?.binding)) {

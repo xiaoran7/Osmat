@@ -33,7 +33,7 @@ import { useNativeModalDialog } from '../utils/useNativeModalDialog';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
 import { SessionUnreadDot } from '../state/sessionReadState';
 import {
-  IconBranch, IconCpu, IconKeyboard,
+  IconBranch, IconCpu, IconFolder, IconKeyboard,
   IconChat, IconClose, IconCompress, IconDownload, IconLayers, IconMonitor, IconMoon, IconPhone,
   IconPlus, IconRefresh, IconSliders, IconSpark, IconSun,
 } from './Icons';
@@ -273,6 +273,7 @@ export function CommandPaletteModal({
       pages: t.cmdkGroupPages,
       actions: t.cmdkGroupActions,
       models: t.cmdkGroupModels,
+      workspaces: t.cmdkGroupWorkspaces,
       sessions: t.cmdkGroupSessions,
       messages: t.cmdkGroupMessages,
       skills: t.cmdkGroupSkills,
@@ -571,6 +572,7 @@ export function CommandPaletteModal({
                         : item.agent ? <AgentHubBrandIcon agent={item.agent} size={18} />
                         : item.group === 'remote' || item.capBucket === 'remoteSessions' ? <IconMonitor size={16} />
                         : item.group === 'models' ? <IconCpu size={14} />
+                        : item.group === 'workspaces' ? <IconFolder size={14} />
                         : item.group === 'messages' || item.group === 'sessions' ? <IconChat size={16} />
                         : item.group === 'pages' ? (
                           item.id === 'nav-prompts' ? <IconSpark size={14} /> : item.id === 'nav-devices' ? <IconPhone size={14} /> : <IconChat size={14} />

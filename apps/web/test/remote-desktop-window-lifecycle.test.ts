@@ -169,9 +169,15 @@ describe('RemoteDesktopStage window lifecycle & fallback', () => {
   const origFetch = globalThis.fetch;
   const origWindow = globalThis.window;
   const origDocument = globalThis.document;
+  const origCreateImageBitmap = globalThis.createImageBitmap;
 
   beforeEach(() => {
     resetHooks();
+    globalThis.createImageBitmap = (async () => ({
+      width: 1280,
+      height: 720,
+      close: () => {},
+    }) as unknown as ImageBitmap) as typeof createImageBitmap;
     const fakeWin = {
       location: {
         origin: 'http://127.0.0.1:4390',
@@ -204,6 +210,7 @@ describe('RemoteDesktopStage window lifecycle & fallback', () => {
     globalThis.fetch = origFetch;
     (globalThis as Record<string, unknown>).window = origWindow;
     (globalThis as Record<string, unknown>).document = origDocument;
+    globalThis.createImageBitmap = origCreateImageBitmap;
     vi.restoreAllMocks();
   });
 
@@ -323,9 +330,11 @@ describe('RemoteDesktopStage window lifecycle & fallback', () => {
         if (hwnd === null && closeWinA && !releaseCapture) {
           return await firstFullFallbackGate.promise;
         }
+        const isFirst = captureHwnds.length === 1;
         return Response.json({
           ok: true,
-          unchanged: true,
+          unchanged: !isFirst,
+          data_b64: isFirst ? btoa('init') : '',
           hash: hwnd ? `h-${hwnd}` : 'h-full',
           width: 1280,
           height: 720,
@@ -448,7 +457,7 @@ describe('RemoteDesktopStage window lifecycle & fallback', () => {
         eventOrder.push(`input:${String(req.kind)}:${String(req.hwnd ?? 'full')}`);
         return Response.json({ ok: true, dispatched: true });
       }
-      return Response.json({ ok: true, unchanged: true, hash: 'h-1', width: 1280, height: 720 });
+      return Response.json({ ok: true, unchanged: false, data_b64: btoa('init'), hash: 'h-1', width: 1280, height: 720 });
     }) as typeof fetch;
 
     let tree = renderStage((m) => toasts.push(m));
@@ -569,7 +578,8 @@ describe('RemoteDesktopStage window lifecycle & fallback', () => {
           }
           return Response.json({ ok: false, error: 'window_protected' }, { status: 403 });
         }
-        return Response.json({ ok: true, unchanged: true, hash: 'h-1', width: 1280, height: 720 });
+        const isFirst = captureHwnds.length === 1;
+        return Response.json({ ok: true, unchanged: !isFirst, data_b64: isFirst ? btoa('init') : '', hash: 'h-1', width: 1280, height: 720 });
       }
       return Response.json({ ok: false, error: 'unknown' }, { status: 400 });
     }) as typeof fetch;
@@ -639,7 +649,7 @@ describe('RemoteDesktopStage window lifecycle & fallback', () => {
         sentInputs.push(req as unknown as RunnerDesktopInputPayload & { hwnd?: number });
         return Response.json({ ok: true, dispatched: true });
       }
-      return Response.json({ ok: true, unchanged: true, hash: 'h-1', width: 1280, height: 720 });
+      return Response.json({ ok: true, unchanged: false, data_b64: btoa('init'), hash: 'h-1', width: 1280, height: 720 });
     }) as typeof fetch;
 
     let tree = renderStage((m) => toasts.push(m));

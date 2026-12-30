@@ -94,6 +94,7 @@ vi.mock('../src/state/useSharedDraft', async () => {
       conflict: null,
       clear: sharedDraftClearSpy,
       flushClear: vi.fn(),
+      restoreLocal: vi.fn(),
       keepLocal: vi.fn(),
       useRemote: vi.fn(),
       retry: vi.fn(),

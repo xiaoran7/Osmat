@@ -10,7 +10,9 @@ import type {
   ExecutionPlane,
   HarnessMode,
   ModelDescriptor,
+  ModelGenerationParams,
   ModelStrengthProfile,
+  PermissionPolicy,
   PersistentChatSession,
   RunErrorCode,
   WireImageAttachment,
@@ -48,11 +50,16 @@ export interface CompareRunActionsDeps {
   models: ModelDescriptor[];
   selectedWorkspacePath: string;
   selectedAgentId: string;
+  selectedAssistantId?: string;
+  assistantPersonas?: ReadonlyArray<import('@osmat/protocol').AssistantPersona>;
   strengthProfile: ModelStrengthProfile;
   selectedModelId: string;
   harnessMode: HarnessMode;
+  permissionPolicy?: PermissionPolicy | null;
   executionPlane: ExecutionPlane;
   effortLevel: ProductEffortLevel;
+  generationParams?: ModelGenerationParams;
+  setDraftGenerationParams?: Dispatch<SetStateAction<ModelGenerationParams | undefined>>;
   quotesByScopeRef: MutableRefObject<Record<string, QuotedSnippet[]>>;
   imagesByScopeRef: MutableRefObject<Record<string, ComposerImageAttachment[]>>;
   clearQuotes: (scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => void;
@@ -328,8 +335,11 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
     strengthProfile,
     selectedModelId,
     harnessMode,
+    permissionPolicy,
     executionPlane,
     effortLevel,
+    generationParams,
+    setDraftGenerationParams,
     quotesByScopeRef,
     imagesByScopeRef,
     clearQuotes,
@@ -345,6 +355,8 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
     runEpochRef,
     deletedSessionIdsRef,
     commandsRef,
+    selectedAssistantId,
+    assistantPersonas,
   } = deps;
 
   const [compareModelIds, setCompareModelIdsState] = useState<string[]>([]);
@@ -442,14 +454,18 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
 
     try {
       if (!sid) {
+        const pickedPersona = selectedAssistantId ? assistantPersonas?.find((p) => p.id === selectedAssistantId) : undefined;
         const created = await createProductSession({
           title: autoTitle,
           workspacePath: selectedWorkspacePath || undefined,
           agentId: selectedAgentId || 'osmat',
+          ...(pickedPersona ? { assistantId: pickedPersona.id, assistantInstruction: pickedPersona.systemInstruction } : {}),
           strengthProfile,
           modelId: selectedModelId || modelIds[0],
           effort: effortLevel,
+          ...(generationParams ? { generationParams } : {}),
           harnessMode,
+          ...(permissionPolicy ? { permissionPolicy } : {}),
           executionPlane,
         });
         if (runEpochRef.current !== entryEpoch) return false;
@@ -459,12 +475,14 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
         }
         sid = created.sessionId;
         deletedSessionIdsRef.current.delete(sid);
+        setDraftGenerationParams?.(undefined);
         setSessions((prev) => sortSessionsList([created, ...prev.filter((s) => s.sessionId !== sid)]));
         if (activeSessionIdRef.current === initialSid) setActiveSessionId(sid);
       }
       if (deletedSessionIdsRef.current.has(sid)) return false;
 
       const targetSession = sessionsRef.current.find((s) => s.sessionId === sid);
+      const effectiveGenerationParams = targetSession?.generationParams ?? generationParams;
       const url = resolveHubApiUrl('/v1/runs/compare');
       const reqInit = withAndroidLoopbackAuth(url, {
         method: 'POST',
@@ -482,6 +500,7 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
           harnessMode: targetSession?.harnessMode ?? harnessMode,
           executionPlane: targetSession?.executionPlane ?? executionPlane,
           effort: effortLevel,
+          ...(effectiveGenerationParams ? { generationParams: effectiveGenerationParams } : {}),
         }),
         signal: streamAbortCtrl.signal,
       });
@@ -630,12 +649,17 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
     deletedSessionIdsRef,
     effortLevel,
     executionPlane,
+    generationParams,
     harnessMode,
+    permissionPolicy,
+    setDraftGenerationParams,
     imagesByScopeRef,
     pushToast,
     quotesByScopeRef,
     runEpochRef,
     selectedAgentId,
+    selectedAssistantId,
+    assistantPersonas,
     selectedModelId,
     selectedWorkspacePath,
     sessionsRef,

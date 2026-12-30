@@ -5,12 +5,14 @@
  *   preserve branch switcher indicators without downloading inactive branches.
  * Author: Tanner
  */
+import { computeActiveBranchContextSummary } from '@osmat/harness';
 import {
   indexSiblingBranches,
   projectActiveBranchEntries,
   type BranchSiblingInfo,
   type BranchSiblingTarget,
   type PersistentChatSession,
+  type SessionContextSummary,
   type SessionTreeEntry,
 } from '@osmat/protocol';
 import type { SessionSummaryRow, SqliteDatabaseLike } from './product-sqlite-schema.js';
@@ -36,6 +38,7 @@ export interface SessionPageResult {
   limit: number;
   hasMore: boolean;
   siblingBranches?: Record<string, SessionBranchSiblingInfo>;
+  contextSummary?: SessionContextSummary;
 }
 
 export interface ColdSessionPageReader {
@@ -63,17 +66,19 @@ export function readColdBranchPage(
   if (nodes.length !== meta.entryCount) return undefined;
   const branch = projectActiveBranchEntries(nodes, meta.activeLeafId);
   const { slice, ...page } = computeSessionPageSlice(branch, opts);
-  const ids = new Set(slice.map((node) => node.id));
+  const ids = new Set(branch.map((node) => node.id));
   const payloads = db.prepare(`SELECT payload_json FROM session_entries
     WHERE session_id = ? AND entry_id IN (SELECT value FROM json_each(?))`).all(meta.sessionId, JSON.stringify([...ids]));
   const byId = new Map(parseSessionEntryRows(meta.sessionId, payloads).map((entry) => [entry.id, entry]));
   for (const id of ids) if (!byId.has(id)) return undefined;
+  const branchEntries = branch.map((node) => byId.get(node.id)!);
   const entries = slice.map((node) => byId.get(node.id)!);
   const session = summaryRowToSession(meta, entries);
   return {
     ...page,
     session: { ...session, entryCount: meta.entryCount },
     siblingBranches: computeSiblingBranchDescriptors(nodes, entries),
+    contextSummary: computeActiveBranchContextSummary(branchEntries),
   };
 }
 
@@ -253,6 +258,21 @@ export function tryBuildColdSessionPage(
     if (pageEntries.length !== expectedCount) return undefined;
   }
 
+  let contextSummary: SessionContextSummary;
+  if (totalEntries === 0 || meta.activeLeafId === null) {
+    contextSummary = computeActiveBranchContextSummary([]);
+  } else {
+    const allEntries = offset === 0 && !hasMore && pageEntries.length === totalEntries
+      ? pageEntries
+      : sqlite.getSessionEntries(meta.sessionId);
+    if (allEntries.length !== totalEntries) return undefined;
+    const atTip = meta.activeLeafId === undefined || meta.activeLeafId === allEntries.at(-1)?.id;
+    const activeEntries = meta.hasBranches === false && atTip
+      ? allEntries
+      : projectActiveBranchEntries(allEntries, meta.activeLeafId);
+    contextSummary = computeActiveBranchContextSummary(activeEntries);
+  }
+
   return {
     session: { ...summaryRowToSession(meta, pageEntries, false), entryCount: totalEntries },
     totalEntries,
@@ -260,6 +280,7 @@ export function tryBuildColdSessionPage(
     limit,
     hasMore,
     ...(opts.activeBranchOnly ? { siblingBranches: {} } : {}),
+    contextSummary,
   };
 }
 
@@ -287,6 +308,10 @@ export function buildSessionPageFromFull(
   const siblingBranches = opts?.activeBranchOnly
     ? computeSiblingBranchDescriptors(full.entries, page.slice)
     : undefined;
+  const activeBranchEntries = opts?.activeBranchOnly
+    ? sourceEntries
+    : projectActiveBranchEntries(full.entries, full.activeLeafId);
+  const contextSummary = computeActiveBranchContextSummary(activeBranchEntries);
   return {
     session: {
       ...full,
@@ -299,5 +324,6 @@ export function buildSessionPageFromFull(
     limit: page.limit,
     hasMore: page.hasMore,
     ...(siblingBranches ? { siblingBranches } : {}),
+    contextSummary,
   };
 }

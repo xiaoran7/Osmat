@@ -8,6 +8,7 @@ export default defineConfig({
       '@osmat/harness/prefix-hash': resolve(__dirname, 'packages/harness/src/prefix-hash.ts'),
       '@osmat/harness/unified-diff': resolve(__dirname, 'packages/harness/src/unified-diff.ts'),
       '@osmat/harness/entry-tokens': resolve(__dirname, 'packages/harness/src/entry-tokens.ts'),
+      '@osmat/harness/session-context-summary': resolve(__dirname, 'packages/harness/src/session-context-summary.ts'),
       '@osmat/harness/slash-commands': resolve(__dirname, 'packages/harness/src/slash-commands.ts'),
       '@osmat/harness/prompt-variables': resolve(__dirname, 'packages/harness/src/prompt-variables.ts'),
       '@osmat/harness/agent-loop-approval': resolve(__dirname, 'packages/harness/src/agent-loop-approval.ts'),

@@ -578,19 +578,88 @@ export function isLatestRequest(
   return mounted && requestSeq === currentSeq && !signal?.aborted;
 }
 
-export async function drawJpegBase64ToCanvas(
-  canvas: HTMLCanvasElement,
-  jpegBase64: string,
-  shouldCommit?: () => boolean,
-): Promise<boolean> {
-  const draw = (source: ImageBitmap | HTMLImageElement, width: number, height: number) => {
-    if (canvas.width !== width || canvas.height !== height) {
-      canvas.width = width;
-      canvas.height = height;
-    }
-    canvas.parentElement?.style.setProperty('--rd-ratio', String(width / height));
-    canvas.getContext('2d')?.drawImage(source, 0, 0, width, height);
+export function computeCaptureProfile(
+  preset: RemoteQualityPreset,
+  autoDownscaled: boolean,
+  mobileControls: boolean,
+): { maxWidth: number; jpegQuality: number } {
+  return {
+    maxWidth: autoDownscaled
+      ? (preset === 'hd' ? 960 : 640)
+      : (preset === 'hd' ? 1440 : (mobileControls ? 840 : 1024)),
+    jpegQuality: autoDownscaled ? (preset === 'hd' ? 60 : 46) : (preset === 'hd' ? 74 : 58),
   };
+}
+
+export function updateAdaptiveRtt(
+  emaRttMs: number,
+  elapsedMs: number,
+  autoDownscaled: boolean,
+): { emaRttMs: number; autoDownscaled: boolean } {
+  const sample = Math.min(elapsedMs, 5_000);
+  const nextEma = emaRttMs === 0 ? sample : emaRttMs * 0.7 + sample * 0.3;
+  const nextDownscaled = nextEma > 900 ? true : nextEma < 400 ? false : autoDownscaled;
+  return { emaRttMs: nextEma, autoDownscaled: nextDownscaled };
+}
+
+export function computeCaptureErrorBackoffMs(consecutiveErrors: number, random = Math.random()): number {
+  const backoff = Math.min(4_000, 500 * 2 ** Math.max(0, consecutiveErrors - 1));
+  return Math.round(backoff * (0.5 + random * 0.5));
+}
+
+export function evaluateCaptureFailure(
+  consecutiveErrors: number,
+  didOpen: boolean,
+  random = Math.random(),
+): { nextErrors: number; exhausted: boolean; waitMs: number } {
+  const nextErrors = consecutiveErrors + 1;
+  const maxErrs = didOpen ? 6 : 2;
+  const exhausted = nextErrors >= maxErrs;
+  return {
+    nextErrors,
+    exhausted,
+    waitMs: exhausted ? 0 : computeCaptureErrorBackoffMs(nextErrors, random),
+  };
+}
+
+export function classifyInitialJpegFrame(
+  frame: { unchanged?: boolean; jpegBase64?: string },
+): { valid: boolean; jpegBase64: string } {
+  const jpegBase64 = frame.jpegBase64?.trim() ?? '';
+  if (frame.unchanged || !jpegBase64) {
+    return { valid: false, jpegBase64: '' };
+  }
+  return { valid: true, jpegBase64 };
+}
+
+export function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal.aborted || ms <= 0) {
+      resolve();
+      return;
+    }
+    const setTimer = typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+      ? window.setTimeout.bind(window)
+      : setTimeout;
+    const clearTimer = typeof window !== 'undefined' && typeof window.clearTimeout === 'function'
+      ? window.clearTimeout.bind(window)
+      : clearTimeout;
+    const onAbort = () => {
+      clearTimer(timer);
+      resolve();
+    };
+    const timer = setTimer(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function decodeJpegBase64<T>(
+  jpegBase64: string,
+  onDecoded: (source: ImageBitmap | HTMLImageElement, width: number, height: number) => T,
+): Promise<T> {
   const binary = atob(jpegBase64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) {
@@ -600,29 +669,75 @@ export async function drawJpegBase64ToCanvas(
   if (typeof createImageBitmap === 'function') {
     const bmp = await createImageBitmap(blob);
     try {
-      if (shouldCommit && !shouldCommit()) return false;
-      draw(bmp, bmp.width, bmp.height);
-      return true;
+      return onDecoded(bmp, bmp.width, bmp.height);
     } finally {
       bmp.close();
     }
   }
   const url = URL.createObjectURL(blob);
   try {
-    return await new Promise<boolean>((resolve, reject) => {
+    return await new Promise<T>((resolve, reject) => {
       const img = new Image();
-      img.onload = () => {
-        if (shouldCommit && !shouldCommit()) {
-          resolve(false);
-          return;
-        }
-        draw(img, img.naturalWidth, img.naturalHeight);
-        resolve(true);
-      };
+      img.onload = () => resolve(onDecoded(img, img.naturalWidth, img.naturalHeight));
       img.onerror = () => reject(new Error('image_decode_failed'));
       img.src = url;
     });
   } finally {
     URL.revokeObjectURL(url);
   }
+}
+
+export async function verifyJpegBase64(jpegBase64: string): Promise<boolean> {
+  return decodeJpegBase64(jpegBase64, (_source, width, height) => width > 0 && height > 0);
+}
+
+export interface InitialJpegFrameOutcome {
+  ready: boolean;
+  didDraw: boolean;
+  decodeFailed: boolean;
+  buffered: boolean;
+  jpegBase64: string;
+}
+
+export async function prepareInitialJpegFrame(
+  frame: { unchanged?: boolean; jpegBase64?: string; hash: string },
+  canvas: HTMLCanvasElement | null,
+  isCurrent: () => boolean,
+  onCommittedHash: (hash: string) => void,
+): Promise<InitialJpegFrameOutcome> {
+  const initial = classifyInitialJpegFrame(frame);
+  if (!initial.valid) {
+    return { ready: false, didDraw: false, decodeFailed: true, buffered: false, jpegBase64: '' };
+  }
+  try {
+    if (canvas) {
+      const drawn = await drawJpegBase64ToCanvas(canvas, initial.jpegBase64, isCurrent);
+      if (drawn && frame.hash) onCommittedHash(frame.hash);
+      return { ready: drawn, didDraw: drawn, decodeFailed: false, buffered: false, jpegBase64: initial.jpegBase64 };
+    }
+    const decodable = await verifyJpegBase64(initial.jpegBase64);
+    if (!isCurrent()) {
+      return { ready: false, didDraw: false, decodeFailed: false, buffered: false, jpegBase64: '' };
+    }
+    return { ready: decodable, didDraw: false, decodeFailed: !decodable, buffered: decodable, jpegBase64: initial.jpegBase64 };
+  } catch {
+    return { ready: false, didDraw: false, decodeFailed: true, buffered: false, jpegBase64: '' };
+  }
+}
+
+export async function drawJpegBase64ToCanvas(
+  canvas: HTMLCanvasElement,
+  jpegBase64: string,
+  shouldCommit?: () => boolean,
+): Promise<boolean> {
+  return decodeJpegBase64(jpegBase64, (source, width, height) => {
+    if (shouldCommit && !shouldCommit()) return false;
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    canvas.parentElement?.style.setProperty('--rd-ratio', String(width / height));
+    canvas.getContext('2d')?.drawImage(source, 0, 0, width, height);
+    return true;
+  });
 }

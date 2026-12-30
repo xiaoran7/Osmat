@@ -3,7 +3,7 @@
  * Author: Tanner
  */
 import { useCallback, useRef, useState } from 'react';
-import { hasTodoWriteEntries, resolveBranchTodos, truncateSessionTreeEntries } from '@osmat/protocol';
+import { hasTodoWriteEntries, resolveBranchTodos, resolveSessionAssistantInstruction, truncateSessionTreeEntries } from '@osmat/protocol';
 import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import { firstPromptTitle } from '../lib/codexTranscript';
 import { formatQuotedPrompt, shouldClearSubmittedDraft } from '../lib/composerSubmitPreflight';
@@ -69,8 +69,9 @@ export type {
 export function useProductRunActions(deps: ProductRunActionsDeps) {
   const liveEntriesRef = useRef<SessionTreeEntry[]>([]);
   const {
-    connectionMode, settings, hostCapabilities, models, selectedWorkspacePath, selectedAgentId,
-    strengthProfile, selectedModelId, harnessMode, permissionPolicy, executionPlane, effortLevel, generationParams,
+    connectionMode, settings, hostCapabilities, models, selectedWorkspacePath, selectedAgentId, selectedAssistantId,
+    strengthProfile, selectedModelId, harnessMode, permissionPolicy, webSearchMode, executionPlane, effortLevel,
+    generationParams, setDraftGenerationParams,
     quotesByScopeRef, imagesByScopeRef, documentsByScopeRef, clearQuotes, clearImageAttachments, clearDocumentAttachments,
     pendingApproval, pendingApprovals, setPendingApprovals, setActivePageState,
     setSessions, markSessionHistoryComplete, setStreamingRun, setLastRunAborted, setLastRunOutcome, setQueuedBySession, setCheckpoints,
@@ -222,10 +223,13 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         sid = branch.sessionId;
         setActiveSessionId(sid);
       } else if (!sid) {
+        const pickedPersona = settings.assistantPersonas?.find((persona) => persona.id === selectedAssistantId);
         const created = await createProductSession({
           title: autoTitle, workspacePath: selectedWorkspacePath || undefined,
           agentId: selectedAgentId || 'osmat', strengthProfile,
-          modelId: selectedModelId, effort: effortLevel, ...(generationParams ? { generationParams } : {}), harnessMode, executionPlane,
+          ...(pickedPersona ? { assistantId: pickedPersona.id, assistantInstruction: pickedPersona.systemInstruction } : {}),
+          modelId: selectedModelId, effort: effortLevel, ...(generationParams ? { generationParams } : {}),
+          harnessMode, ...(permissionPolicy ? { permissionPolicy } : {}), executionPlane,
         });
         if (runEpochRef.current !== entryEpoch) return false;
         if (!created) {
@@ -234,6 +238,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         }
         sid = created.sessionId;
         deletedSessionIdsRef.current.delete(sid);
+        setDraftGenerationParams?.(undefined);
         setSessions((prev) => sortSessionsList([created, ...prev.filter((s) => s.sessionId !== sid)]));
         if (activeSessionIdRef.current === initialSid) setActiveSessionId(sid);
       }
@@ -365,7 +370,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     const runProfile = targetSession?.strengthProfile ?? strengthProfile;
     const runHarness = targetSession?.harnessMode ?? harnessMode;
     const runPlane = targetSession?.executionPlane ?? executionPlane;
-    const runPermissionPolicy = permissionPolicy === 'plan' ? 'plan' : mapHarnessToPermissionPolicy(runHarness);
+    const effectivePolicy = targetSession ? (targetSession.permissionPolicy ?? null) : permissionPolicy;
+    const runPermissionPolicy = effectivePolicy === 'plan' ? 'plan' : mapHarnessToPermissionPolicy(runHarness);
 
     const promptScopeKey = buildCompiledPromptScopeKey({
       sessionId: sid,
@@ -388,8 +394,9 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         connectionMode, streamUrl: resolveHubApiUrl('/v1/runs/stream'), runId, sessionId: sid,
         prompt: fullPrompt, ...(useImages.length > 0 ? { images: useImages } : {}), ...(useDocs.length > 0 ? { documents: useDocs } : {}),
         modelId: runModelId, ...(opts?.persistModel !== undefined ? { persistModel: opts.persistModel } : {}),
-        agentId: runAgentId, workspacePath: runWsPath, strengthProfile: runProfile,
-        harnessMode: runHarness, permissionPolicy: runPermissionPolicy, executionPlane: runPlane, effort: runEffort,
+        agentId: runAgentId, workspacePath: runWsPath, strengthProfile: runProfile, assistantId: targetSession?.assistantId,
+        assistantInstruction: resolveSessionAssistantInstruction(targetSession, settings.assistantPersonas) || undefined,
+        harnessMode: runHarness, permissionPolicy: runPermissionPolicy, webSearchMode, executionPlane: runPlane, effort: runEffort,
         generationParams: targetSession?.generationParams ?? generationParams,
         ...(truncateBefore ? { truncateBeforeEntryId: truncateBefore } : {}),
         ...(opts?.branchParentId !== undefined ? { branchParentId: opts.branchParentId } : {}),
@@ -454,8 +461,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     return true;
   }, [
     quotesByScopeRef, imagesByScopeRef, documentsByScopeRef, clearQuotes, clearImageAttachments, clearDocumentAttachments,
-    dequeueAndSendNext, enqueuePrompt, pushToast, selectedWorkspacePath, selectedAgentId, strengthProfile,
-    selectedModelId, harnessMode, permissionPolicy, executionPlane, effortLevel, generationParams, connectionMode, settings, hostCapabilities, models,
+    dequeueAndSendNext, enqueuePrompt, pushToast, selectedWorkspacePath, selectedAgentId, selectedAssistantId, strengthProfile, webSearchMode,
+    selectedModelId, harnessMode, permissionPolicy, executionPlane, effortLevel, generationParams, setDraftGenerationParams, connectionMode, settings, hostCapabilities, models,
     setActiveSessionId, setActivePageState, setSessions, markSessionHistoryComplete, setStreamingRun, setLastRunAborted, setLastRunOutcome,
     clearRunApproval, upsertApproval, refreshAgentHub, refreshBootstrap, createStreamEventProcessor,
     activeSessionIdRef, sessionsRef, streamingRunRef, runAbortRef, manualAbortedRef, startingRunRef, runEpochRef,

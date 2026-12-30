@@ -47,7 +47,7 @@ function shouldSkipSystemDeltaHydration(entry: SessionTreeEntry): boolean {
 }
 
 export function initializeLoopToolSurface(params: {
-  options: Pick<LiveAgentLoopOptions, 'tieredTools' | 'allowedToolNames' | 'extraTools' | 'extraToolExecutor' | 'priorEntries' | 'activeLeafId'>;
+  options: Pick<LiveAgentLoopOptions, 'tieredTools' | 'allowedToolNames' | 'extraTools' | 'extraToolExecutor' | 'priorEntries' | 'activeLeafId' | 'webSearchMode'>;
   decision: HarnessDecision;
   surface: 'desktop' | 'android';
   adbConnected: boolean;
@@ -67,7 +67,10 @@ export function initializeLoopToolSurface(params: {
   const planMode = !readonlySubagent && permissionPolicy === 'plan';
   const readonlyOnly = readonlySubagent || planMode;
   const tiered = options.tieredTools ?? decision.resolvedMode === 'pi-sovereign';
-  const allowedName = (name: string) => !options.allowedToolNames || options.allowedToolNames.has(name);
+  const webSearchMode = options.webSearchMode ?? 'auto';
+  const allowedName = (name: string) =>
+    (webSearchMode !== 'off' || name !== 'web_search')
+    && (!options.allowedToolNames || options.allowedToolNames.has(name));
   const allowed = (tool: WireToolSchema) => allowedName(tool.name);
   const rawBaseTools = buildHarnessToolSchemas(decision, {
     tiered, surface, adbConnected, subagentDepth, readonlyOnly,
@@ -114,6 +117,16 @@ export function initializeLoopToolSurface(params: {
   const activeTools: WireToolSchema[] = [...baseTools];
   if (tiered) deferredToolPool.push(...extraResolved);
   else activeTools.push(...extraResolved);
+  if (webSearchMode === 'on' && allowedName('web_search') && !activeTools.some((t) => t.name === 'web_search')) {
+    const deferredIdx = deferredToolPool.findIndex((t) => t.name === 'web_search');
+    if (deferredIdx >= 0) {
+      activeTools.push(deferredToolPool.splice(deferredIdx, 1)[0]!);
+    } else {
+      const schema = buildHarnessToolSchemas(decision, { surface, adbConnected, subagentDepth, readonlyOnly })
+        .find((t) => t.name === 'web_search');
+      if (schema) activeTools.push(schema);
+    }
+  }
   if (deferredToolPool.length > 0 && !activeTools.some((t) => t.name === 'tool_search')) {
     activeTools.push(buildToolSearchSchema());
   }

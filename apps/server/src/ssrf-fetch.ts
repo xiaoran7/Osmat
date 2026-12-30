@@ -15,7 +15,7 @@ import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import type { Readable } from 'node:stream';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
-import type { WebFetchResult, WebSearchHit, WebSearchResult } from '@osmat/protocol';
+import type { WebFetchResult, WebSearchHit, WebSearchResult, WebSearchSettings } from '@osmat/protocol';
 import { describeFetchError } from '@osmat/plugins';
 import { requestViaFreshNodeHttp, resolveEnvProxyUrl } from './outbound-http.js';
 import { SERVER_VERSION } from './routes-v2.js';
@@ -625,9 +625,10 @@ export async function executeSafeWebSearch(params: {
   maxResults?: number;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
+  webSearchConfig?: Partial<WebSearchSettings>;
 }): Promise<WebSearchResult> {
   const query = params.query.trim();
-  const maxResults = Math.max(1, Math.min(12, Math.floor(params.maxResults ?? 6)));
+  const maxResults = Math.max(1, Math.min(12, Math.floor(params.maxResults ?? params.webSearchConfig?.maxResults ?? 6)));
   if (!query) return { ok: false, query, results: [], error: 'Non-empty search query is required.' };
   const searchUrl = new URL(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`);
   const timeoutSignal = AbortSignal.timeout(12_000);
@@ -637,6 +638,7 @@ export async function executeSafeWebSearch(params: {
     maxResults,
     signal: combinedSignal,
     fetchImpl: params.fetchImpl,
+    webSearchConfig: params.webSearchConfig,
   });
   if (providerHit) return providerHit;
   const headers = {
