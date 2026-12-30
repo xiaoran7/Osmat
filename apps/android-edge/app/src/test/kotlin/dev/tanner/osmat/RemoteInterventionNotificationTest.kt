@@ -474,10 +474,10 @@ class RemoteInterventionNotificationTest {
             assertEquals("waiting_input", afterAmbiguous[workB.key]?.state)
             assertEquals("q-shared", afterAmbiguous[workB.key]?.questionId)
 
-            // When turnId disambiguates to a single session, clears and retracts only that session
+            // When turnId disambiguates to a single session, clears and retracts only that session, then refreshes authoritative state
             monitor.cancelQuestionFromPush("q-shared", null, "turn-1")
             advanceUntilIdle()
-            assertEquals(1, pollCount)
+            assertEquals(2, pollCount)
             assertEquals(listOf(AgentHubFcmPayloadHandler.questionNotificationId("q-shared", workA.key, "turn-1")), retracted)
             val afterTurnMatch = monitor.visibleWork().associateBy { it.key }
             assertEquals("running", afterTurnMatch[workA.key]?.state)
@@ -491,14 +491,14 @@ class RemoteInterventionNotificationTest {
             monitor.update(blankQuestionWork)
             monitor.cancelQuestionFromPush("q-unknown", null, "")
             advanceUntilIdle()
-            assertEquals(2, pollCount)
+            assertEquals(3, pollCount)
             assertEquals("waiting_input", monitor.visibleWork().first { it.key == blankQuestionWork.key }.state)
 
             // Non-matching non-blank questionId without any blank-questionId session must NOT trigger refresh
             monitor.update(blankQuestionWork.copy(start = false, questionId = "q-other"))
             monitor.cancelQuestionFromPush("q-unrelated", null, "")
             advanceUntilIdle()
-            assertEquals(2, pollCount)
+            assertEquals(3, pollCount)
         } finally {
             tempDir.deleteRecursively()
         }

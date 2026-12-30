@@ -710,8 +710,9 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
     };
 
     const codePreBlock = extractBlock(markdownCss, '.md-code-card pre');
-    expect(codePreBlock).toContain('overscroll-behavior: contain;');
-    expect(codePreBlock).not.toContain('overscroll-behavior-x: contain;');
+    expect(codePreBlock).toContain('overscroll-behavior-x: contain;');
+    expect(codePreBlock).toContain('overscroll-behavior-y: auto;');
+    expect(codePreBlock).toContain('max-height: none;');
     expect(codePreBlock).toContain('touch-action: pan-x pan-y;');
 
     const tableBlock = extractBlock(markdownCss, '.remote-md-table-wrapper');

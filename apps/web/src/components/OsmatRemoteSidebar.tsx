@@ -227,6 +227,7 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
           openContextSidebar={store.openContextSidebar}
           onSearch={store.setCommandPaletteOpen}
           isMobile={isMobile}
+          hidden={hidden}
           onOpenLocalSession={openLocal}
           onOpenLocalSessionEntry={openLocalEntry}
           onOpenRemoteSession={onOpenRemoteSession}

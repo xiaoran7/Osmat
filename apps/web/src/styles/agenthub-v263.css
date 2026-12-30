@@ -56,7 +56,6 @@
 @container conversation-sidebar (max-width: 232px) {
   .ah-sb-controls .cds-select-trigger.cds-select-compact { gap: 3px; padding-inline: 7px; }
   .ah-sb-controls .cds-select-icon-slot { display: none; }
-  .ah-sb-archive-bar .ah-sb-batch-toggle { padding-inline: 6px; }
 }
 
 .ah-sb-search-box {
@@ -193,9 +192,10 @@
 .ah-tree-row.has-pending {
   border-color: var(--danger-border);
 }
-.ah-tree-row:has(.session-menu-popover) { overflow: visible; z-index: 2; }
-.ah-tree-row:has(.session-menu-popover) .ah-tree-copy-btn { opacity: 1; }
+.ah-tree-row .ah-tree-copy-btn[aria-expanded="true"] { opacity: 1; }
 .ah-tree-row-main {
+  touch-action: pan-y;
+  -webkit-touch-callout: none;
   display: flex;
   align-items: center;
   min-height: 28px;
@@ -535,9 +535,8 @@
 }
 .ah-minimal-title-row h2 {
   margin: 0;
-  font-size: 1.25rem;
+  font-size: var(--ui-display-size);
   font-weight: 600;
-  letter-spacing: -0.02em;
   color: var(--remote-ink);
 }
 .ah-minimal-sub {
@@ -599,7 +598,7 @@
 .ah-diff-add { color: var(--remote-green); }
 .ah-diff-del { color: var(--danger-ink); }
 .ah-diff-viewer {
-  max-height: 260px;
+  max-height: calc(14lh + 8px);
   overflow: auto;
   overscroll-behavior: contain;
   border-radius: 9px;
@@ -741,7 +740,7 @@
 }
 .ah-tree-submeta { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
 @media (pointer: coarse) {
-  .ah-tree-copy-btn { width: 34px; height: 34px; opacity: 1; }
-  .ah-tree-row-main { min-height: 34px; }
+  .ah-tree-copy-btn { width: 38px; height: 38px; opacity: 1; }
+  .ah-tree-row-main { min-height: 38px; }
   .ah-tree-sub-toggle, .ah-tree-subrow { min-height: 44px; }
 }

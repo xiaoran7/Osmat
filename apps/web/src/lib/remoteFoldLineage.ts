@@ -128,6 +128,7 @@ function belongsToSession(native: NonNullable<RemoteEvent['payload']['event']>, 
 }
 
 function affectsFailure(core: RemoteEvent): boolean {
+  if (core.payload.type === 'host_lost') return true;
   const kind = core.payload.event?.kind;
   return kind === 'turn/started' || kind === 'turn/completed' || kind === 'error';
 }
@@ -516,12 +517,15 @@ function sameContextUsage(a: ContextUsage, b: ContextUsage): boolean {
   return a.used === b.used && a.window === b.window && a.source === b.source;
 }
 
-function toCoreCandidate(candidate: RemoteDiscoveryCandidate | undefined): DiscoveryCandidate | null {
+export function toCoreCandidate(candidate: RemoteDiscoveryCandidate | undefined): DiscoveryCandidate | null {
   if (!candidate) return null;
   return {
     provider_session_id: candidate.providerSessionId,
     workspace_path: candidate.workspacePath,
     title: candidate.title,
+    provider: candidate.provider,
+    model: candidate.model,
+    total_tokens: candidate.totalTokens,
     context_used_tokens: candidate.contextUsed,
     context_window_tokens: candidate.contextWindow,
   };
@@ -533,7 +537,7 @@ export function resolveIncrementalContextUsage(
   candidate: RemoteDiscoveryCandidate | undefined,
 ): ContextUsage {
   const candidateKey = candidate
-    ? `${candidate.providerSessionId}\0${candidate.contextUsed ?? ''}\0${candidate.contextWindow ?? ''}`
+    ? `${candidate.providerSessionId}\0${candidate.provider ?? ''}\0${candidate.model ?? ''}\0${candidate.totalTokens ?? ''}\0${candidate.contextUsed ?? ''}\0${candidate.contextWindow ?? ''}`
     : '';
   const prev = contextUsageCaches.get(cacheKey);
   if (

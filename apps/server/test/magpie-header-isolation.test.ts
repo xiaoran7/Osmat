@@ -10,14 +10,87 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { streamWireModelTurn } from '@osmat/plugins';
 import type { WireStreamFn, WireTurnRequest } from '@osmat/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
+import {
+  attachGatewayAdapterToStreamTurn,
+  resolveGatewayAdapter,
+} from '../src/gateway-adapter-resolver.js';
 import { MagpiePluginStore, createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 import { wrapStreamTurnWithLiveMagpieHeaders } from '../src/magpie-plugin-adapter.js';
+import { MagpiePluginLifecycleHost } from '../src/magpie-plugin-lifecycle.js';
 import { ProductStore } from '../src/product-store.js';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 const SAVED_MAGPIE_ORIGIN = 'https://magpie-live.example.com';
+
+const TEST_ANTHROPIC_MODEL = {
+  id: 'anthropic/claude-opus-4-6',
+  provider: 'anthropic',
+  preferredWireApi: 'anthropic-messages' as const,
+  label: 'Claude',
+  contextWindow: 200000,
+  maxOutputTokens: 8192,
+  modalities: { input: ['text' as const], output: ['text' as const] },
+  supportsTools: true,
+  supportsVision: false,
+  supportsReasoning: true,
+  supportedEfforts: ['low' as const, 'medium' as const, 'high' as const],
+  costTier: 'high' as const,
+};
+
+function resolveStubWireHeaders(req: WireTurnRequest): Record<string, string> | undefined {
+  const adapterHeaders = req.gatewayAdapter?.buildRequestHeaders?.({
+    endpointBase: req.endpointBase,
+    purpose: 'wire',
+    protocol: req.protocolOverride ?? req.model.preferredWireApi,
+    sessionId: req.sessionId,
+  });
+  if (!adapterHeaders && !req.extraHeaders) return undefined;
+  return { ...adapterHeaders, ...req.extraHeaders };
+}
+
+function makeAnthropicOkSseResponse(text: string): Response {
+  const sse = [
+    'event: message_start',
+    'data: {"type":"message_start","message":{"id":"msg_retry","type":"message","role":"assistant","model":"anthropic/claude-opus-4-6","usage":{"input_tokens":5,"output_tokens":0}}}',
+    '',
+    'event: content_block_start',
+    'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+    '',
+    'event: content_block_delta',
+    `data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":${JSON.stringify(text)}}}`,
+    '',
+    'event: content_block_stop',
+    'data: {"type":"content_block_stop","index":0}',
+    '',
+    'event: message_delta',
+    'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}',
+    '',
+    'event: message_stop',
+    'data: {"type":"message_stop"}',
+    '',
+  ].join('\n');
+  return new Response(sse, {
+    status: 200,
+    headers: { 'Content-Type': 'text/event-stream' },
+  });
+}
+
+function normalizeInitHeaders(rawHeaders: HeadersInit | undefined): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (rawHeaders instanceof Headers) {
+    rawHeaders.forEach((v, k) => {
+      headers[k] = v;
+    });
+  } else if (rawHeaders && typeof rawHeaders === 'object' && !Array.isArray(rawHeaders)) {
+    for (const [k, v] of Object.entries(rawHeaders as Record<string, string>)) {
+      headers[k] = v;
+    }
+  }
+  return headers;
+}
 
 function okTurnResult(req: WireTurnRequest, text: string) {
   return {
@@ -110,13 +183,14 @@ describe('Magpie live per-turn header isolation and probe empty-field clearing',
       skipAdbProbe: true,
       fetchImpl: createProbeMockFetch([]),
       streamTurnOverride: async (req) => {
+        const headers = resolveStubWireHeaders(req);
         if (req.sessionId.endsWith(':prompt-suggestion')) {
-          recorded.push({ kind: 'suggest', headers: req.extraHeaders ? { ...req.extraHeaders } : undefined });
+          recorded.push({ kind: 'suggest', headers });
           resolveSuggestionSeen?.();
           return okTurnResult(req, 'Follow up');
         }
         turnCount += 1;
-        recorded.push({ kind: 'turn', headers: req.extraHeaders ? { ...req.extraHeaders } : undefined });
+        recorded.push({ kind: 'turn', headers });
         if (turnCount === 1) {
           const patchRes = await fetch(`${baseUrl}/v1/plugins/magpie/config`, {
             method: 'PATCH',
@@ -349,5 +423,212 @@ describe('Magpie live per-turn header isolation and probe empty-field clearing',
       'CF-Access-Client-Secret': 'wrap-secret',
     });
     expect(seenHeaders[1]).toBeUndefined();
+  });
+
+  it.each([
+    {
+      name: 'plugin disable',
+      mutate: (ctx: { lifecycle: MagpiePluginLifecycleHost; productStore: ProductStore }) => {
+        ctx.lifecycle.getAdapterIfInstalled()!.updateConfig({ enabled: false });
+      },
+      assertRetryHeaders: (retryHeaders: Record<string, string>) => {
+        expect(retryHeaders['X-Magpie-Account']).toBeUndefined();
+        expect(retryHeaders['CF-Access-Client-Id']).toBeUndefined();
+        expect(retryHeaders['CF-Access-Client-Secret']).toBeUndefined();
+        expect(retryHeaders['X-Magpie-Session']).toBeUndefined();
+      },
+    },
+    {
+      name: 'plugin uninstall',
+      mutate: (ctx: { lifecycle: MagpiePluginLifecycleHost; productStore: ProductStore }) => {
+        ctx.lifecycle.uninstall();
+      },
+      assertRetryHeaders: (retryHeaders: Record<string, string>) => {
+        expect(retryHeaders['X-Magpie-Account']).toBeUndefined();
+        expect(retryHeaders['CF-Access-Client-Id']).toBeUndefined();
+        expect(retryHeaders['CF-Access-Client-Secret']).toBeUndefined();
+        expect(retryHeaders['X-Magpie-Session']).toBeUndefined();
+      },
+    },
+    {
+      name: 'credential rotation',
+      mutate: (ctx: { lifecycle: MagpiePluginLifecycleHost; productStore: ProductStore }) => {
+        ctx.lifecycle.getAdapterIfInstalled()!.updateConfig({
+          pinnedAccount: 'acct-beta',
+          cfClientId: 'cf-id-rotated',
+          cfClientSecret: 'cf-secret-rotated',
+        });
+      },
+      assertRetryHeaders: (retryHeaders: Record<string, string>) => {
+        expect(retryHeaders['X-Magpie-Account']).toBe('acct-beta');
+        expect(retryHeaders['CF-Access-Client-Id']).toBe('cf-id-rotated');
+        expect(retryHeaders['CF-Access-Client-Secret']).toBe('cf-secret-rotated');
+        expect(retryHeaders['X-Magpie-Session']).toBe('sess-retry-1');
+      },
+    },
+    {
+      name: 'credential clear',
+      mutate: (ctx: { lifecycle: MagpiePluginLifecycleHost; productStore: ProductStore }) => {
+        ctx.lifecycle.getAdapterIfInstalled()!.updateConfig({
+          clearCfSecret: true,
+          pinnedAccount: '',
+        });
+      },
+      assertRetryHeaders: (retryHeaders: Record<string, string>) => {
+        expect(retryHeaders['X-Magpie-Account']).toBeUndefined();
+        expect(retryHeaders['CF-Access-Client-Id']).toBeUndefined();
+        expect(retryHeaders['CF-Access-Client-Secret']).toBeUndefined();
+        expect(retryHeaders['X-Magpie-Session']).toBe('sess-retry-1');
+      },
+    },
+    {
+      name: 'primary origin switch with reusePrimaryEndpoint=true',
+      mutate: (ctx: { lifecycle: MagpiePluginLifecycleHost; productStore: ProductStore }) => {
+        ctx.productStore.updateSettings({ upstreamBaseUrl: 'https://other-provider.example.com' });
+      },
+      assertRetryHeaders: (retryHeaders: Record<string, string>) => {
+        expect(retryHeaders['X-Magpie-Account']).toBeUndefined();
+        expect(retryHeaders['CF-Access-Client-Id']).toBeUndefined();
+        expect(retryHeaders['CF-Access-Client-Secret']).toBeUndefined();
+        expect(retryHeaders['X-Magpie-Session']).toBeUndefined();
+      },
+    },
+  ])(
+    'evaluates live Magpie headers across HTTP 503 wire retries on $name',
+    async ({ mutate, assertRetryHeaders }) => {
+      const dataDir = makeDir('osmat-mp-retry-data-');
+      const wsDir = makeDir('osmat-mp-retry-ws-');
+      const productStore = new ProductStore({ dataDir, workspaceRoot: wsDir });
+      standaloneStore = productStore;
+      productStore.updateSettings({
+        upstreamBaseUrl: SAVED_MAGPIE_ORIGIN,
+        upstreamApiKey: 'mp-primary-key-retry',
+      });
+
+      const lifecycle = new MagpiePluginLifecycleHost({ dataDir, productStore });
+      lifecycle.install({ enabled: true });
+      lifecycle.getAdapterIfInstalled()!.updateConfig({
+        enabled: true,
+        reusePrimaryEndpoint: true,
+        cfClientId: 'cf-id-initial',
+        cfClientSecret: 'cf-secret-initial',
+        pinnedAccount: 'acct-initial',
+      });
+
+      const gatewayAdapter = resolveGatewayAdapter(
+        lifecycle.getAdapterIfInstalled(),
+        SAVED_MAGPIE_ORIGIN,
+        lifecycle,
+      );
+      expect(gatewayAdapter).toBeDefined();
+
+      const attemptHeaders: Array<Record<string, string>> = [];
+      const mockFetch: typeof fetch = (async (_input, init) => {
+        attemptHeaders.push(normalizeInitHeaders(init?.headers));
+        if (attemptHeaders.length === 1) {
+          mutate({ lifecycle, productStore });
+          return new Response(JSON.stringify({ error: 'temporary overload' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json', 'Retry-After-Ms': '0' },
+          });
+        }
+        return makeAnthropicOkSseResponse('recovered-after-503');
+      }) as typeof fetch;
+
+      const wrappedStream = attachGatewayAdapterToStreamTurn(
+        streamWireModelTurn,
+        gatewayAdapter,
+        SAVED_MAGPIE_ORIGIN,
+      );
+      const result = await wrappedStream({
+        endpointBase: SAVED_MAGPIE_ORIGIN,
+        apiKey: 'mp-primary-key-retry',
+        sessionId: 'sess-retry-1',
+        protocolOverride: 'anthropic-messages',
+        extraHeaders: { 'X-Caller-Trace': 'caller-trace-1' },
+        fetchImpl: mockFetch,
+        model: TEST_ANTHROPIC_MODEL,
+        systemBlocks: [],
+        messages: [{ role: 'user', content: 'retry test' }],
+        tools: [],
+        maxOutputTokens: 128,
+      } as unknown as WireTurnRequest);
+
+      expect(result.ok).toBe(true);
+      expect(result.text).toBe('recovered-after-503');
+      expect(attemptHeaders).toHaveLength(2);
+
+      // Attempt 0 sends initial Magpie headers + explicit caller extraHeaders
+      expect(attemptHeaders[0]!['X-Magpie-Account']).toBe('acct-initial');
+      expect(attemptHeaders[0]!['CF-Access-Client-Id']).toBe('cf-id-initial');
+      expect(attemptHeaders[0]!['CF-Access-Client-Secret']).toBe('cf-secret-initial');
+      expect(attemptHeaders[0]!['X-Magpie-Session']).toBe('sess-retry-1');
+      expect(attemptHeaders[0]!['X-Caller-Trace']).toBe('caller-trace-1');
+
+      // Attempt 1 reflects mutated Magpie state while preserving caller extraHeaders
+      assertRetryHeaders(attemptHeaders[1]!);
+      expect(attemptHeaders[1]!['X-Caller-Trace']).toBe('caller-trace-1');
+    },
+  );
+
+  it('bypasses gatewayAdapter attachment for cross-origin requests while preserving caller extraHeaders', async () => {
+    const dataDir = makeDir('osmat-mp-xorigin-data-');
+    const wsDir = makeDir('osmat-mp-xorigin-ws-');
+    const productStore = new ProductStore({ dataDir, workspaceRoot: wsDir });
+    standaloneStore = productStore;
+    productStore.updateSettings({
+      upstreamBaseUrl: SAVED_MAGPIE_ORIGIN,
+      upstreamApiKey: 'mp-primary-key-xorigin',
+    });
+
+    const lifecycle = new MagpiePluginLifecycleHost({ dataDir, productStore });
+    lifecycle.install({ enabled: true });
+    lifecycle.getAdapterIfInstalled()!.updateConfig({
+      enabled: true,
+      reusePrimaryEndpoint: true,
+      cfClientId: 'cf-id-origin-a',
+      cfClientSecret: 'cf-secret-origin-a',
+      pinnedAccount: 'acct-origin-a',
+    });
+
+    const gatewayAdapter = resolveGatewayAdapter(
+      lifecycle.getAdapterIfInstalled(),
+      SAVED_MAGPIE_ORIGIN,
+      lifecycle,
+    );
+    expect(gatewayAdapter).toBeDefined();
+
+    const seenHeaders: Array<Record<string, string>> = [];
+    const mockFetch: typeof fetch = (async (_input, init) => {
+      seenHeaders.push(normalizeInitHeaders(init?.headers));
+      return makeAnthropicOkSseResponse('cross-origin-ok');
+    }) as typeof fetch;
+
+    const wrappedStream = attachGatewayAdapterToStreamTurn(
+      streamWireModelTurn,
+      gatewayAdapter,
+      SAVED_MAGPIE_ORIGIN,
+    );
+    const result = await wrappedStream({
+      endpointBase: 'https://third-party.example.com',
+      apiKey: 'third-party-key',
+      sessionId: 'sess-xorigin-1',
+      protocolOverride: 'anthropic-messages',
+      extraHeaders: { 'X-Caller-Trace': 'caller-xorigin' },
+      fetchImpl: mockFetch,
+      model: TEST_ANTHROPIC_MODEL,
+      systemBlocks: [],
+      messages: [{ role: 'user', content: 'cross origin' }],
+      tools: [],
+      maxOutputTokens: 128,
+    } as unknown as WireTurnRequest);
+
+    expect(result.ok).toBe(true);
+    expect(seenHeaders).toHaveLength(1);
+    expect(seenHeaders[0]!['X-Caller-Trace']).toBe('caller-xorigin');
+    expect(seenHeaders[0]!['X-Magpie-Account']).toBeUndefined();
+    expect(seenHeaders[0]!['CF-Access-Client-Id']).toBeUndefined();
+    expect(seenHeaders[0]!['CF-Access-Client-Secret']).toBeUndefined();
+    expect(seenHeaders[0]!['X-Magpie-Session']).toBeUndefined();
   });
 });

@@ -152,6 +152,13 @@ export function resolveCanonicalToolName(
   return toolName;
 }
 
+function isAliasedExtraTool(
+  toolName: string,
+  extraToolAliases?: ReadonlyMap<string, string>,
+): boolean {
+  return Boolean(extraToolAliases?.has(toolName) || toolName.startsWith('extra__'));
+}
+
 function readTrimmedString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
@@ -196,9 +203,9 @@ export function isReadonlyToolCall(
   call: Pick<WireToolCall, 'name' | 'input'>,
   extraToolAliases?: ReadonlyMap<string, string>,
 ): boolean {
-  const canonicalName = resolveCanonicalToolName(call.name, extraToolAliases);
+  if (isAliasedExtraTool(call.name, extraToolAliases)) return false;
   const action = readTrimmedString(call.input.action);
-  return isStrictReadonlyCall(canonicalName, action, call.input);
+  return isStrictReadonlyCall(call.name, action, call.input);
 }
 
 function describeStrictApprovalTarget(
@@ -327,12 +334,12 @@ export function evaluateToolApprovalRequirement(params: {
     }
   }
 
-  if (sessionAllowedTools.has(call.name) || sessionAllowedTools.has(canonicalName)) {
+  if (sessionAllowedTools.has(call.name)) {
     return null;
   }
 
   if (policy === 'strict') {
-    if (!isStrictReadonlyCall(canonicalName, action, call.input)) {
+    if (isAliasedExtraTool(call.name, extraToolAliases) || !isStrictReadonlyCall(call.name, action, call.input)) {
       const target = describeStrictApprovalTarget(canonicalName, call.name, action, cmd, call.input);
       return {
         code: 'STRICT_MODE_APPROVAL',

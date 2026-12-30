@@ -532,7 +532,14 @@ export function MagpieStage({
               <div className="mp-card">
                 <div className="mp-card-head">
                   <strong>{m.mpAvailableModelsTitle(canRefresh && !modelsError && !loadingModels ? displayModels.length : '--')}</strong>
-                  <div className="mp-model-search">
+                  <div
+                    className="mp-model-search"
+                    onClick={(e) => {
+                      const target = e.target as { closest?: (selector: string) => unknown } | null;
+                      if (target?.closest?.('button, input')) return;
+                      e.currentTarget.querySelector('input')?.focus();
+                    }}
+                  >
                     <IconSearch size={13} />
                     <input
                       type="search"

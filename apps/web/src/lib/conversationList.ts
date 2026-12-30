@@ -2,7 +2,7 @@ import type { PersistentChatSession } from '@osmat/protocol';
 import type { RemoteRunnerInfo, RemoteSessionInfo } from './agenthubRemoteClient';
 import {
   deriveAgentHubSessionStatus, getAgentBrandMeta, normalizeAgentProviderId,
-  type AgentHubSidebarItem,
+  type AgentHubSidebarItem, type AgentHubSidebarSubItem,
 } from './agenthubSessionTree';
 import { subItemMatchesQuery } from './agenthubSubagentTree';
 import { normalizeReadableWorkspacePath } from './agenthubWorkspaceFormat';
@@ -171,7 +171,7 @@ export function isSidebarScopeHydrating(params: {
   return selected.online && (params.loading || isRunnerHydrating(selected));
 }
 
-export function conversationSelectionKey(item: Conversation): string {
+export function conversationSelectionKey(item: Conversation | AgentHubSidebarSubItem): string {
   return item.kind !== 'local' && item.providerSessionId
     ? [item.runnerId, item.providerSessionId.toLowerCase()].join('/')
     : item.key;
@@ -180,6 +180,7 @@ export function conversationSelectionKey(item: Conversation): string {
 export function partitionConversationsByTab(
   items: readonly Conversation[],
   isRemoteArchived: (item: AgentHubSidebarItem) => boolean,
+  isRemotePinned?: (item: AgentHubSidebarItem) => boolean,
 ): { active: Conversation[]; pinned: Conversation[]; archived: Conversation[] } {
   const active: Conversation[] = [];
   const pinned: Conversation[] = [];
@@ -189,7 +190,7 @@ export function partitionConversationsByTab(
       archived.push(item);
     } else {
       active.push(item);
-      if (item.kind === 'local' && item.session.pinned) pinned.push(item);
+      if (item.kind === 'local' ? item.session.pinned : isRemotePinned?.(item)) pinned.push(item);
     }
   }
   return { active, pinned, archived };

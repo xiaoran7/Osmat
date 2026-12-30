@@ -452,4 +452,94 @@ describe('local-runner readback pagination & runner-scoped receipt buffer', () =
     expect(receiptBuffer.hasPendingIndeterminate('runner-a', sharedHub)).toBe(true);
     expect(receiptBuffer.hasPendingIndeterminate('runner-b', sharedHub)).toBe(false);
   });
+
+  it('does not return premature 404 SESSION_NOT_FOUND when a foreign-only page still has has_more=true', async () => {
+    const totalEvents = 205;
+    const receiptBuffer = new LocalCommandReceiptBuffer();
+    const requestLocalApi = async (_port: number, _method: 'GET' | 'POST', path: string) => {
+      if (path.startsWith('/api/snapshot')) {
+        return {
+          ok: true,
+          status: 200,
+          json: {
+            type: 'snapshot',
+            result: {
+              cursor: totalEvents,
+              sessions: [{ hub_session_id: 'hub-busy', execution_state: 'running' }],
+            },
+          },
+        };
+      }
+      const url = new URL(`http://127.0.0.1${path}`);
+      const after = Number(url.searchParams.get('after') ?? '0');
+      const limit = Number(url.searchParams.get('limit') ?? '200');
+      const events: Array<{ cursor: number; payload: Record<string, unknown> }> = [];
+      for (let cur = after + 1; cur <= Math.min(after + limit, totalEvents); cur += 1) {
+        const hub = cur <= 200 ? 'hub-busy' : 'hub-quiet';
+        events.push({
+          cursor: cur,
+          payload: {
+            type: 'event',
+            event: { kind: 'reply', hub_session_id: hub, text: `reply-${hub}-${cur}` },
+          },
+        });
+      }
+      const lastCursor = events.at(-1)?.cursor ?? after;
+      return {
+        ok: true,
+        status: 200,
+        json: {
+          type: 'events',
+          result: {
+            events,
+            cursor: lastCursor,
+            has_more: lastCursor < totalEvents,
+          },
+        },
+      };
+    };
+
+    const page1 = await readSessionDirect({
+      requestLocalApi,
+      receiptBuffer,
+      port: 4200,
+      runnerId: 'local-osmat-runner',
+      hubSessionId: 'hub-quiet',
+      after: 0,
+    });
+    expect(page1.status).toBe(200);
+    expect(page1.body).toMatchObject({
+      cursor: 200,
+      has_more: true,
+      replies: [],
+      hubSessionId: 'hub-quiet',
+    });
+
+    const page2 = await readSessionDirect({
+      requestLocalApi,
+      receiptBuffer,
+      port: 4200,
+      runnerId: 'local-osmat-runner',
+      hubSessionId: 'hub-quiet',
+      after: page1.body.cursor as number,
+    });
+    expect(page2.status).toBe(200);
+    expect(page2.body).toMatchObject({
+      cursor: 205,
+      has_more: false,
+      hubSessionId: 'hub-quiet',
+    });
+    expect((page2.body.replies as Array<{ cursor: number }>).map((r) => r.cursor)).toEqual([201, 202, 203, 204, 205]);
+
+    const missingPage2 = await readSessionDirect({
+      requestLocalApi,
+      receiptBuffer,
+      port: 4200,
+      runnerId: 'local-osmat-runner',
+      hubSessionId: 'hub-absent',
+      after: 200,
+    });
+    expect(missingPage2.status).toBe(404);
+    expect(missingPage2.body).toMatchObject({ ok: false, code: 'SESSION_NOT_FOUND' });
+  });
 });

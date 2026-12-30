@@ -272,6 +272,76 @@ class EmbeddedTermuxBootstrapEdgeCasesTest {
     }
 
     @Test
+    fun repairPackageScriptsRewritesBareStockRootsAndPreservesLookalikes() {
+        val base = Files.createTempDirectory("osmat-bare-prefix-").toFile()
+        try {
+            val spacedRoot = File(base, "中文 目录/osmat space").apply { mkdirs() }
+            val files = File(spacedRoot, "files")
+            val stockPkg = buildString {
+                append("#!/bin/sh\n")
+                append("TERMUX_PREFIX=\"/data/data/com.termux/files/usr\"\n")
+                append("PREFIX_DQ=\"\${UNSET_P1:-/data/data/com.termux/files/usr}\"\n")
+                append("PREFIX_UQ=\${UNSET_P2:-/data/data/com.termux/files/usr}\n")
+                append("CACHE_SQ='/data/data/com.termux/cache'\n")
+                append("CACHE_UQ=/data/data/com.termux/cache\n")
+                append("PREFIX_UQ_RAW=/data/data/com.termux/files/usr\n")
+                append("KEEP_USR2=/data/data/com.termux/files/usr2/bin\n")
+                append("KEEP_CACHE_OLD=/data/data/com.termux/cache_old\n")
+                append("printf '%s|%s|%s|%s|%s|%s|%s|%s' \"\$TERMUX_PREFIX\" \"\$PREFIX_DQ\" \"\$PREFIX_UQ\" \"\$CACHE_SQ\" \"\$CACHE_UQ\" \"\$PREFIX_UQ_RAW\" \"\$KEEP_USR2\" \"\$KEEP_CACHE_OLD\"\n")
+            }
+            val stockChangeRepo = "#!/bin/sh\nTERMUX_PREFIX=\"/data/data/com.termux/files/usr\"\nprintf '%s' \"\$TERMUX_PREFIX\"\n"
+            val zip = buildZip(mapOf("bin/bash" to "#!/bin/sh\n", "bin/pkg" to stockPkg, "bin/termux-change-repo" to stockChangeRepo))
+            val bootstrap = EmbeddedTermuxBootstrap(files, "aarch64") { name ->
+                if (name == "bootstrap-aarch64.zip") ByteArrayInputStream(zip) else null
+            }
+            assertEquals(EmbeddedTermuxBootstrap.STATE_READY, bootstrap.ensureInstalled().state)
+
+            val pkg = File(bootstrap.prefixDir, "bin/pkg")
+            val changeRepo = File(bootstrap.prefixDir, "bin/termux-change-repo")
+            val expectedPrefix = bootstrap.prefixDir.absolutePath
+            val expectedCache = File(files.canonicalFile.parentFile, "cache").absolutePath
+            val pkgRepaired = pkg.readText(StandardCharsets.UTF_8)
+            val repoRepaired = changeRepo.readText(StandardCharsets.UTF_8)
+
+            assertTrue(pkgRepaired.contains("TERMUX_PREFIX=\"$expectedPrefix\""))
+            assertTrue(pkgRepaired.contains("PREFIX_DQ=\"\${UNSET_P1:-$expectedPrefix}\""))
+            assertTrue(pkgRepaired.contains("PREFIX_UQ=\${UNSET_P2:-\"$expectedPrefix\"}"))
+            assertTrue(pkgRepaired.contains("CACHE_SQ='$expectedCache'"))
+            assertTrue(pkgRepaired.contains("CACHE_UQ=\"$expectedCache\""))
+            assertTrue(pkgRepaired.contains("PREFIX_UQ_RAW=\"$expectedPrefix\""))
+            assertTrue("Lookalike usr2 must stay untouched", pkgRepaired.contains("KEEP_USR2=/data/data/com.termux/files/usr2/bin"))
+            assertTrue("Lookalike cache_old must stay untouched", pkgRepaired.contains("KEEP_CACHE_OLD=/data/data/com.termux/cache_old"))
+            assertTrue(repoRepaired.contains("TERMUX_PREFIX=\"$expectedPrefix\""))
+            assertFalse("No stock bare prefix should remain in termux-change-repo", repoRepaired.contains("/data/data/com.termux/"))
+
+            // Shebang lookalike stays untouched while bare root in Windows path avoids spurious slash
+            val shebangLookalike = "#!/data/data/com.termux/files/usr2/bin/sh\nP=/data/data/com.termux/files/usr\n"
+            val shebangOut = EmbeddedTermuxBootstrap.rewriteStockTermuxPaths(shebangLookalike, "C:\\Users\\dev\\files\\usr", "C:\\Users\\dev\\cache")
+            assertEquals("#!/data/data/com.termux/files/usr2/bin/sh\nP=C:\\Users\\dev\\files\\usr\n", shebangOut)
+
+            if (File.separatorChar == '/') {
+                val proc = ProcessBuilder("/bin/sh", pkg.absolutePath).redirectErrorStream(true).start()
+                val out = proc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+                assertEquals("Repaired bare-prefix pkg must execute cleanly: $out", 0, proc.waitFor())
+                assertEquals(
+                    "$expectedPrefix|$expectedPrefix|$expectedPrefix|$expectedCache|$expectedCache|$expectedPrefix|/data/data/com.termux/files/usr2/bin|/data/data/com.termux/cache_old",
+                    out,
+                )
+            }
+
+            // Second-launch idempotency preserves repaired content and user-modified scripts without stock paths
+            assertEquals(EmbeddedTermuxBootstrap.STATE_READY, bootstrap.ensureInstalled().state)
+            assertEquals(pkgRepaired, pkg.readText(StandardCharsets.UTF_8))
+            val customRepo = "#!/bin/sh\necho custom-repo\n"
+            changeRepo.writeText(customRepo, StandardCharsets.UTF_8)
+            assertEquals(EmbeddedTermuxBootstrap.STATE_READY, bootstrap.ensureInstalled().state)
+            assertEquals(customRepo, changeRepo.readText(StandardCharsets.UTF_8))
+        } finally {
+            base.deleteRecursively()
+        }
+    }
+
+    @Test
     fun missingShellAfterExtractionReportsStateFailedWithDiagnosticDetails() {
         val root = Files.createTempDirectory("osmat-bootstrap-noshell-").toFile()
         try {

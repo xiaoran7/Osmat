@@ -30,12 +30,14 @@ export interface GlobalRemoteApproval extends RemotePendingApproval {
   runnerId: string;
   sessionTitle?: string;
   firstSeenAtMs?: number;
+  sseCursor?: number;
 }
 
 export interface GlobalRemoteQuestion extends RemotePendingQuestion {
   runnerId: string;
   sessionTitle?: string;
   firstSeenAtMs?: number;
+  sseCursor?: number;
 }
 
 export function interventionKey(runnerId: string, hubSessionId: string, id: string): string {
@@ -318,7 +320,7 @@ export function isRemoteFrameForSession(
 }
 
 export function applyGlobalStreamFrameToInterventions(
-  frame: { runner_id: string; payload?: Record<string, unknown> },
+  frame: { cursor?: number; runner_id: string; payload?: Record<string, unknown> },
   setApprovals: (
     updater: (prev: Record<string, GlobalRemoteApproval>) => Record<string, GlobalRemoteApproval>,
   ) => void,
@@ -329,6 +331,9 @@ export function applyGlobalStreamFrameToInterventions(
 ): void {
   const payload = frame.payload ?? {};
   const frameRunner = frame.runner_id || (typeof payload.runner_id === 'string' ? payload.runner_id : '');
+  const frameCursor = typeof frame.cursor === 'number' && Number.isFinite(frame.cursor) && frame.cursor > 0
+    ? frame.cursor
+    : undefined;
 
   if (payload.type === 'host_lost' && frameRunner) {
     setApprovals((prev) => {
@@ -367,7 +372,8 @@ export function applyGlobalStreamFrameToInterventions(
           const parsed = parseRawApproval(raw, String(raw.runner_id ?? frameRunner));
           if (parsed) {
             const key = interventionKey(parsed.runnerId, parsed.hubSessionId, parsed.approvalId);
-            next[key] = preserveFirstSeenAtMs(stampedPrev[key], parsed);
+            const withCursor = frameCursor !== undefined ? { ...parsed, sseCursor: frameCursor } : parsed;
+            next[key] = preserveFirstSeenAtMs(stampedPrev[key], withCursor);
           }
         }
         return next;
@@ -387,7 +393,8 @@ export function applyGlobalStreamFrameToInterventions(
           const parsed = parseRawQuestion(raw, String(raw.runner_id ?? frameRunner));
           if (parsed) {
             const key = questionKey(parsed.runnerId, parsed);
-            next[key] = preserveFirstSeenAtMs(stampedPrev[key], parsed);
+            const withCursor = frameCursor !== undefined ? { ...parsed, sseCursor: frameCursor } : parsed;
+            next[key] = preserveFirstSeenAtMs(stampedPrev[key], withCursor);
           }
         }
         return next;
@@ -445,9 +452,10 @@ export function applyGlobalStreamFrameToInterventions(
   if (kind === 'approval_requested' && native.approval && typeof native.approval === 'object') {
     const parsed = parseRawApproval(native.approval as Record<string, unknown>, evRunnerId, hubSid);
     if (parsed) {
+      const withCursor = frameCursor !== undefined ? { ...parsed, sseCursor: frameCursor } : parsed;
       setApprovals((prev) => {
         const key = interventionKey(parsed.runnerId, parsed.hubSessionId, parsed.approvalId);
-        return { ...prev, [key]: preserveFirstSeenAtMs(prev[key], parsed) };
+        return { ...prev, [key]: preserveFirstSeenAtMs(prev[key], withCursor) };
       });
     }
   } else if (kind === 'approval_resolved' && typeof native.approval_id === 'string') {
@@ -461,10 +469,11 @@ export function applyGlobalStreamFrameToInterventions(
   } else if (kind === 'question_requested' && native.question && typeof native.question === 'object') {
     const parsed = parseRawQuestion(native.question as Record<string, unknown>, evRunnerId, hubSid);
     if (parsed) {
+      const withCursor = frameCursor !== undefined ? { ...parsed, sseCursor: frameCursor } : parsed;
       onWarnHaptic();
       setQuestions((prev) => {
         const key = questionKey(evRunnerId, parsed);
-        return { ...prev, [key]: preserveFirstSeenAtMs(prev[key], parsed) };
+        return { ...prev, [key]: preserveFirstSeenAtMs(prev[key], withCursor) };
       });
     }
   } else if (kind === 'question_resolved' && typeof native.question_id === 'string') {

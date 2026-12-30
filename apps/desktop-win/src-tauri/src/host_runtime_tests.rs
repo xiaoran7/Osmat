@@ -442,3 +442,23 @@ fn apply_hub_runner_supervision_env_sets_host_supervision_unconditionally() {
         Some(&Some(sidecar.as_os_str().to_os_string()))
     );
 }
+
+#[test]
+fn graceful_hub_exit_wait_matches_bounded_teardown_window() {
+    assert_eq!(GRACEFUL_HUB_EXIT_WAIT_MS, 2_500);
+    assert_eq!(GRACEFUL_HUB_EXIT_POLL_MS, 25);
+
+    let mut checks = 0u32;
+    let exited_early =
+        wait_until_exited(Duration::from_millis(200), Duration::from_millis(5), || {
+            checks += 1;
+            checks >= 2
+        });
+    assert!(exited_early);
+    assert_eq!(checks, 2);
+
+    let timed_out = wait_until_exited(Duration::from_millis(15), Duration::from_millis(5), || {
+        false
+    });
+    assert!(!timed_out);
+}

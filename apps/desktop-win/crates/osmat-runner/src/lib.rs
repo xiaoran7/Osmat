@@ -29,10 +29,11 @@ pub use discovery::{
 };
 pub use lifecycle::{
     apply_runner_auto_start_pref, check_startup_generation, collect_requested_workspaces,
-    commit_spawned_runner_if_current, parse_cli_args, read_runner_boot_log_tail,
-    request_managed_runner_stop, run_atomic_runner_restart, wait_for_legacy_runner_release,
-    wait_for_managed_runner_ready, CliCommand, LegacyMigrationOutcome, LegacyTakeoverWaitOutcome,
-    OsmatRunnerStatus, RunnerActionOutcome, RunnerStartWaitOutcome, StartupCommitOutcome,
+    commit_spawned_runner_if_current, is_within_starting_grace, parse_cli_args,
+    read_runner_boot_log_tail, request_managed_runner_stop, resolve_runner_starting,
+    run_atomic_runner_restart, wait_for_legacy_runner_release, wait_for_managed_runner_ready,
+    CliCommand, LegacyMigrationOutcome, LegacyTakeoverWaitOutcome, OsmatRunnerStatus,
+    RunnerActionOutcome, RunnerStartWaitOutcome, StartupCommitOutcome,
     RUNNER_PREFS_SAVE_FAILED_MSG,
 };
 pub use migration::{

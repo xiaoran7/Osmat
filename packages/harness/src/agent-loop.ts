@@ -27,7 +27,6 @@ import {
   type WireToolCall,
   type WireUserMessage,
 } from '@osmat/protocol';
-import { resolveEscalatedEffort } from './adaptive-router.js';
 import { resolvePermissionPolicy } from './agent-loop-approval.js';
 import {
   ABORTED_LOOP_MESSAGE,
@@ -41,6 +40,7 @@ import {
   seedPriorMessages,
 } from './agent-loop-helpers.js';
 import {
+  applyWave2ModelTransition,
   executeDelegatedSubagentForLoop,
   parseManualCompactSlashCommand,
   planConcurrentReadonlySubagents,
@@ -64,6 +64,7 @@ import {
   recordAssistantTurn,
   recordInterruptedAssistantTurn,
   recordOutcomeCheckpoints,
+  rejectTruncatedToolCalls,
   skipRemainingBatchToolCalls,
   type PostTurnGuardState,
   type PrefetchedToolMap,
@@ -94,6 +95,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   }
 
   let activeModel: ModelDescriptor = options.model;
+  let activeDecision = decision;
   let activeEffort = decision.recommendedEffort;
   const subagentDepth = options.subagentDepth ?? 0;
   const maxTurns = Math.max(1, options.maxTurns ?? (subagentDepth > 0 ? 10 : 8));
@@ -155,14 +157,14 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   };
   const branchSlot = createBranchPromptSlotTracker({ promptCache, sessionId, entries, startLeafId: lastEntryId });
   const resolveSystemPrompt = (detachOnMiss = false) => branchSlot.resolvePrompt({
-    model: activeModel, decision, diy, strengthProfile: options.strengthProfile, permissionPolicy,
+    model: activeModel, decision: activeDecision, diy, strengthProfile: options.strengthProfile, permissionPolicy,
     capabilities: options.hostCapabilities ?? { platform: 'browser', workspaceRoot: workspace.rootDir },
     agentsMdContent: options.agentsMdContent, skills: frozenSkills, memory: frozenMemory,
     startInstruction: options.startInstruction, activeToolNames: currentToolNames(), toolSchemas: activeTools,
     registeredTools: [...activeTools, ...deferredToolPool.filter((t) => !toolSchemaMap.has(t.name))], conversationDate: options.conversationDate,
   }, detachOnMiss ? { entries, currentLeafId: lastEntryId } : undefined);
 
-  const allowImages = !decision.enabledGuards.includes('multimodal-context-firewall');
+  let allowImages = !activeDecision.enabledGuards.includes('multimodal-context-firewall');
   const hasUserImages = Boolean(images?.length);
   const validUserImages = hasUserImages && allowImages ? images : undefined;
   const userDocs = documents?.length ? documents : undefined;
@@ -310,7 +312,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     prepareCheckpoint({
       request, entries, leaf: lastEntryId, messages: baselineMessages, system: activePrompt.systemBlocks, tools: activeTools, protocol: protocolUsed,
       currentPromptId: currentPrompt.id, currentPrompt: wirePromptContent,
-      keepRecentTokens: options.keepRecentTokens, readFiles: readFilesSet, todos, constraints: decision.enabledGuards,
+      keepRecentTokens: options.keepRecentTokens, readFiles: readFilesSet, todos, constraints: activeDecision.enabledGuards,
       modifiedFiles: [...new Set([...priorModifiedPaths, ...workspaceFilesModified])],
     });
   const commitCompaction = (staged: StagedCheckpoint) =>
@@ -420,12 +422,12 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       liveDagNodes = dagOut.nodes;
       if (dagOut.wirePromptContent) wirePromptContent = dagOut.wirePromptContent;
       if (dagOut.modelChanged) {
-        activeModel = dagOut.activeModel;
-        activeEffort = resolveEscalatedEffort(activeModel, activeEffort, decision.resolvedMode);
-        resolvedModel = activeModel.id;
-        resolvedProvider = activeModel.provider;
-        protocolUsed = activeModel.preferredWireApi;
-        branchSlot.detachForPromptChange(entries, lastEntryId);
+        const next = applyWave2ModelTransition({
+          options, nextModel: dagOut.activeModel, activeDecision, activeEffort, allowImages,
+          contextBrief: dagOut.contextBrief, messages, branchSlot, entries, lastEntryId,
+        });
+        ({ activeModel, activeDecision, activeEffort, allowImages, resolvedModel, resolvedProvider, protocolUsed } = next);
+        if (next.wirePromptContent !== undefined) wirePromptContent = next.wirePromptContent;
         const refreshed = resolveSystemPrompt();
         activePrompt = refreshed.prompt;
         if (!refreshed.fromCache) onLoopEvent?.({ type: 'prompt_compiled', sessionId, prompt: activePrompt, fromCache: false });
@@ -550,7 +552,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     if (turnRes.toolCalls.length === 0) {
       if (turn < maxTurns && applyPendingSteerMessages(turn)) continue;
       if (evaluatePostTurnCompletionGuards({
-        decision, turn, maxTurns, turnText: turnRes.text, entries, activeLeafId: lastEntryId,
+        decision: activeDecision, turn, maxTurns, turnText: turnRes.text, entries, activeLeafId: lastEntryId,
         assistantEntry, workspaceFilesModified, todos, state: postTurnGuardState,
         recordGuard, appendEntry, messages,
       })) {
@@ -561,10 +563,12 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       return buildResult(true, true);
     }
 
+    const emitToolStart = (c: WireToolCall) => emitToolStartForLoop({ sessionId, turn, call: c, allocateEntryId, pendingCallEntryIds, onLoopEvent });
+    const emitTurnToolEnd = (c: WireToolCall, st: 'completed' | 'blocked' | 'failed', err: boolean, msg: string, startedMs: number) => emitToolEnd(turn, c, st, err, msg, startedMs);
     if (turnRes.stopReason === 'length') {
       recordGuard('truncated-tool-reject');
       const rejectMsg = '[GUARD:truncated-tool-reject] Model hit max_tokens while emitting tool arguments; tool execution rejected to prevent corrupted edits. Split the change into smaller steps.';
-      for (const call of turnRes.toolCalls) emitToolExchange(call, 'blocked', rejectMsg, true);
+      rejectTruncatedToolCalls({ toolCalls: turnRes.toolCalls, rejectMsg, emitToolStart, emitToolExchange, emitToolEnd: emitTurnToolEnd });
       if (turn < maxTurns) applyPendingSteerMessages(turn);
       continue;
     }
@@ -577,11 +581,10 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     const prefetchedSubagents: PrefetchedSubagentMap = new Map();
     const consumedToolIndices = new Set<number>();
     const consumedSubagentIndices = new Set<number>();
-    const emitToolStart = (c: WireToolCall) => emitToolStartForLoop({ sessionId, turn, call: c, allocateEntryId, pendingCallEntryIds, onLoopEvent });
     const skipRemaining = (fromIndex: number, reason: string, isError: boolean) =>
       skipRemainingBatchToolCalls({
         toolCalls: turnRes.toolCalls, fromIndex, reason, isError, prefetchedByIndex, prefetchedSubagents,
-        emitToolStart, emitToolExchange, emitToolEnd: (c, st, err, msg, startedMs) => emitToolEnd(turn, c, st, err, msg, startedMs),
+        emitToolStart, emitToolExchange, emitToolEnd: emitTurnToolEnd,
       });
     const batchAbort = new AbortController();
     if (signal?.aborted) batchAbort.abort();
@@ -594,7 +597,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       const call = turnRes.toolCalls[callIdx]!;
 
       const prefetch = {
-        callIdx, toolCalls: turnRes.toolCalls, toolSchemaMap, deferredToolPool, decision, permissionPolicy,
+        callIdx, toolCalls: turnRes.toolCalls, toolSchemaMap, deferredToolPool, decision: activeDecision, permissionPolicy,
         autoApprove: options.autoApprove, sessionAllowedTools,
         lastCallName, lastCallSig, lastCallInput, consecutiveRepeats, signal: batchAbort.signal,
       };
@@ -605,8 +608,9 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
         hostHandlers, memoryStore, skillsRegistry,
       });
 
+      const subParentOptions = activeModel === options.model && activeDecision === decision ? options : { ...options, model: activeModel, decision: activeDecision };
       planConcurrentReadonlySubagents({
-        ...prefetch, prefetchedSubagents, parentOptions: activeModel === options.model ? options : { ...options, model: activeModel }, parentHostHandlers: hostHandlers,
+        ...prefetch, prefetchedSubagents, parentOptions: subParentOptions, parentHostHandlers: hostHandlers,
         subagentDepth, maxTurns, runLoop: runAdaptiveAgentLoop,
       });
 
@@ -616,7 +620,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       const toolCallEntryId = emitToolStart(call);
 
       const repeatCheck = evaluateRepeatCallStep({
-        call, lastCallName, lastCallInput, lastCallSig, consecutiveRepeats, enabledGuards: decision.enabledGuards,
+        call, lastCallName, lastCallInput, lastCallSig, consecutiveRepeats, enabledGuards: activeDecision.enabledGuards,
       });
       consecutiveRepeats = repeatCheck.candidateRepeats;
       lastCallName = call.name;
@@ -662,7 +666,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       } else if (call.name === 'delegate_subagent') {
         const sub = await executeDelegatedSubagentForLoop({
           call, callIdx, prefetchedSub, consumedSubagentIndices,
-          parentOptions: activeModel === options.model ? options : { ...options, model: activeModel }, parentHostHandlers: hostHandlers, parentTurnId: activeTurnId,
+          parentOptions: subParentOptions, parentHostHandlers: hostHandlers, parentTurnId: activeTurnId,
           sessionAllowedTools, subagentDepth, maxTurns, runLoop: runAdaptiveAgentLoop,
           lastKnownContentByPath, readTokensByPath, totalUsage,
           recordModified, recordGuard, checkpoints, appendEntry,
@@ -700,7 +704,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
             });
           } else {
             outcome = await dispatchWorkspaceOrCodemodeTool({
-              call, decision, workspace, codemodeRunner, readTokensByPath, lastKnownContentByPath,
+              call, decision: activeDecision, workspace, codemodeRunner, readTokensByPath, lastKnownContentByPath,
               sessionId, turnId: activeTurnId, entryId: toolCallEntryId, nextCheckpointId,
               hostHandlers, memoryStore, skillsRegistry, signal,
               onShellOutputDelta: (stream, delta) => {

@@ -364,4 +364,48 @@ describe('Osmat Product Invariants & Anti-Regression Guardrails', () => {
     expect(darkInkRule).toContain('color: var(--remote-ink, #121821);');
     expect(darkInkRule).not.toContain('!important');
   });
+
+  it('defines all SettingsLoadingShell layout classes in eager workbench stylesheets', () => {
+    const shellSource = readRepoFile('apps/web/src/components/SettingsLoadingShell.tsx');
+    const renderedLayoutClasses = Array.from(
+      new Set(
+        Array.from(shellSource.matchAll(/className="([^"]+)"/g))
+          .flatMap((m) => m[1]!.split(/\s+/))
+          .filter((cls) => cls && cls !== 'osmat-skeleton-card'),
+      ),
+    );
+    expect(renderedLayoutClasses).toEqual(
+      expect.arrayContaining([
+        'settings-page',
+        'ht-settings-header',
+        'ht-settings-header-inner',
+        'settings-md-body',
+        'settings-md-nav',
+        'settings-nav-group',
+        'settings-md-detail',
+        'settings-md-detail-inner',
+      ]),
+    );
+
+    const workbenchStylesTs = readRepoFile('apps/web/src/styles/workbenchStyles.ts');
+    const importedCssFiles = Array.from(workbenchStylesTs.matchAll(/import\s+['"]\.\/([^'"]+\.css)['"]/g)).map(
+      (m) => m[1]!,
+    );
+    expect(importedCssFiles.length).toBeGreaterThan(0);
+
+    const eagerWorkbenchCss = importedCssFiles
+      .map((file) => readRepoFile(`apps/web/src/styles/${file}`))
+      .join('\n')
+      .replace(/\/\*[\s\S]*?\*\//g, '');
+
+    for (const cls of renderedLayoutClasses) {
+      const ruleRe = new RegExp(`\\.${cls}(?![a-zA-Z0-9_-])[^{]*\\{`);
+      expect(eagerWorkbenchCss, `Class .${cls} must be defined in workbenchStyles.ts CSS`).toMatch(ruleRe);
+    }
+
+    const remoteModalsCss = readRepoFile('apps/web/src/styles/remote-modals.css').replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(remoteModalsCss).toMatch(/\.settings-md-body\s*\{[^}]*display:\s*flex;/s);
+    expect(remoteModalsCss).toMatch(/\.settings-md-nav\s*\{[^}]*width:\s*248px;/s);
+    expect(remoteModalsCss).toMatch(/\.settings-md-detail-inner\s*\{[^}]*max-width:\s*688px;[^}]*margin:\s*0 auto;/s);
+  });
 });

@@ -216,7 +216,7 @@ describe('WorkspaceMemoryPanel.savePreference', () => {
       expect(String(fetchProductJson.mock.calls[0]?.[0] ?? '')).toContain('/v1/memory/dream');
 
       const statusEl = collectElements(tree).find((el) => el.props.role === 'status');
-      expect(textContent(statusEl?.props.children as ReactNode)).toBe('Saved in USER.md.');
+      expect(textContent(statusEl?.props.children as ReactNode)).toBe('Saved to shared preferences.');
       // Preference confirmation box is cleared after success.
       const saveBtnAfter = collectElements(tree).find(
         (el) => el.type === 'button' && textContent(el.props.children as ReactNode).includes('Save preference'),
@@ -265,7 +265,7 @@ describe('WorkspaceMemoryPanel.savePreference', () => {
 
     tree = render();
     const statusEl = collectElements(tree).find((el) => el.props.role === 'status');
-    expect(textContent(statusEl?.props.children as ReactNode)).toBe('保存失败，请检查 USER.md 的剩余容量');
+    expect(textContent(statusEl?.props.children as ReactNode)).toBe('保存失败，请检查通用偏好的剩余容量');
     const saveBtnAfter = collectElements(tree).find(
       (el) => el.type === 'button' && textContent(el.props.children as ReactNode).includes('保存偏好'),
     );

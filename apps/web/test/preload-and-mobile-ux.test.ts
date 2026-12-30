@@ -81,8 +81,8 @@ describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', (
     expect(mobile360!.left).toBe(12);
     expect(mobile360!.right).toBe(12);
     expect(mobile360!.width).toBe('auto');
-    expect(mobile360!.bottom).toBe(800 - 790 + 8);
-    expect(mobile360!.maxHeight).toBeLessThanOrEqual(790 - 64);
+    expect(mobile360!.bottom).toBe(69);
+    expect(mobile360!.maxHeight).toBeLessThanOrEqual(739 - 64);
 
     // Desktop right-edge clamp (trigger near right edge of 1440px screen)
     const desktopRight = computeComposerPopoverBounds({
@@ -126,7 +126,7 @@ describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', (
     expect(permBounds!.bottom).toBe(800 - 718 + 10);
   });
 
-  it('clears the desktop card but overlays the phone card, clamped to either edge', () => {
+  it('centers on the card but keeps the original mobile controls available', () => {
     const desktop = {
       vpW: 1440, vpH: 900, windowInnerH: 900, isMobile: false, cssZoom: 1.25,
       cardRect: { left: 300, top: 750, width: 950 },
@@ -135,9 +135,9 @@ describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', (
     };
     expect(computeComposerPopoverBounds(desktop)).toMatchObject({ left: 484, width: 264, bottom: 130 });
     const mobile = { ...desktop, vpW: 390, isMobile: true, cssZoom: 1, cardRect: { left: 12, top: 750, bottom: 880, width: 366 } };
-    for (const [buttonLeft, left] of [[16, 12], [185, 73], [310, 114]] as const) {
+    for (const buttonLeft of [16, 185, 310]) {
       const triggerRect = { left: buttonLeft, top: 820, width: 40 };
-      expect(computeComposerPopoverBounds({ ...mobile, triggerRect })).toMatchObject({ left, width: 264, bottom: 28 });
+      expect(computeComposerPopoverBounds({ ...mobile, triggerRect })).toMatchObject({ left: 63, width: 264, bottom: 88 });
     }
   });
 
@@ -147,8 +147,8 @@ describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', (
       triggerRect: null, cardRect: { left: 12, top: 280, bottom: 380, width: 366 },
     };
     const aboveCard = computeComposerPopoverBounds(viewport)!;
-    expect(aboveCard.bottom).toBe(844 - 380 + 8);
-    expect(aboveCard.maxHeight).toBe(380 - 90 - 64 - 8);
+    expect(aboveCard.bottom).toBe(844 - 280 + 8);
+    expect(aboveCard.maxHeight).toBe(280 - 90 - 12 - 8);
     const behindKeyboard = computeComposerPopoverBounds({
       ...viewport, cardRect: { ...viewport.cardRect, top: 720, bottom: 820 },
     })!;
@@ -157,8 +157,8 @@ describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', (
     const short = computeComposerPopoverBounds({
       ...viewport, vpH: 240, cardRect: { ...viewport.cardRect, top: 128, bottom: 218 },
     })!;
-    expect(short.bottom).toBe(844 - (90 + 240) + 8);
-    expect(short.maxHeight).toBe(220);
+    expect(short.bottom).toBe(844 - (90 + 240) + 12);
+    expect(short.maxHeight).toBe(330 - 12 - 218 - 8);
   });
 
   it('exempts buttons and interactive controls inside sheet headers from BottomSheet pointer drag capture', () => {

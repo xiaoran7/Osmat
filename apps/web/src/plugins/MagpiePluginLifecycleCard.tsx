@@ -31,20 +31,37 @@ export function MagpiePluginLifecycleCard({
   const [errorFeedback, setErrorFeedback] = useState<{ code?: string; message: string } | null>(null);
   const uninstallTriggerRef = useRef<HTMLButtonElement | null>(null);
   const confirmCancelRef = useRef<HTMLButtonElement | null>(null);
+  const restoreTriggerFocusRef = useRef(false);
 
   useEffect(() => {
     if (lifecycle?.state === 'not_installed') {
+      restoreTriggerFocusRef.current = false;
       setConfirmingUninstall(false);
     }
   }, [lifecycle?.state]);
 
   useEffect(() => {
     if (!confirmingUninstall || typeof window === 'undefined') return;
+    restoreTriggerFocusRef.current = false;
     const raf = window.requestAnimationFrame(() => {
       confirmCancelRef.current?.focus();
     });
     return () => window.cancelAnimationFrame(raf);
   }, [confirmingUninstall]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || confirmingUninstall) return;
+    if (!restoreTriggerFocusRef.current || !lifecycle?.state || lifecycle.state === 'not_installed') {
+      restoreTriggerFocusRef.current = false;
+      return;
+    }
+    const raf = window.requestAnimationFrame(() => {
+      if (!restoreTriggerFocusRef.current) return;
+      restoreTriggerFocusRef.current = false;
+      uninstallTriggerRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [confirmingUninstall, lifecycle?.state]);
 
   if (!lifecycle) return null;
 
@@ -67,6 +84,8 @@ export function MagpiePluginLifecycleCard({
       const outcome = await magpiePlugin.installPlugin();
       if (outcome.ok) {
         onToast?.(isEn ? 'Magpie plugin installed.' : '已安装 Magpie 插件');
+      } else if (outcome.error === 'SUPERSEDED') {
+        return;
       } else {
         setErrorFeedback({
           code: outcome.error,
@@ -86,6 +105,8 @@ export function MagpiePluginLifecycleCard({
       const outcome = await magpiePlugin.migrateLegacyPlugin();
       if (outcome.ok) {
         onToast?.(isEn ? 'Migrated legacy Magpie configuration.' : '已迁移旧版 Magpie 配置');
+      } else if (outcome.error === 'SUPERSEDED') {
+        return;
       } else {
         setErrorFeedback({
           code: outcome.error,
@@ -106,6 +127,8 @@ export function MagpiePluginLifecycleCard({
       if (outcome.ok) {
         setConfirmingUninstall(false);
         onToast?.(isEn ? 'Magpie plugin uninstalled.' : '已卸载 Magpie 插件');
+      } else if (outcome.error === 'SUPERSEDED') {
+        return;
       } else {
         setErrorFeedback({
           code: outcome.error,
@@ -119,8 +142,8 @@ export function MagpiePluginLifecycleCard({
 
   const cancelUninstallConfirmation = () => {
     if (busy) return;
+    restoreTriggerFocusRef.current = true;
     setConfirmingUninstall(false);
-    uninstallTriggerRef.current?.focus();
   };
 
   const handleConfirmKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {

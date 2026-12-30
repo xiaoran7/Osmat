@@ -40,6 +40,7 @@ import { probeDirectModels } from './productModelProbe';
 import { applyLocalSessionPatch, knownSessionEntryCount, type LocalSessionPatch } from './productSessionTree';
 import { getDesktopLocalHubToken, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import { isPlatformGatewayBuild } from '../lib/platformGateway';
+import { createLinkedTimeoutAbort } from '../lib/abortSignal';
 import { clientVersion } from '../lib/clientRelease';
 import { notifyPromptSnippetsChanged } from './promptSnippetsStore';
 
@@ -113,10 +114,8 @@ export function resolveAndroidNativeUrl(path: string): string | null {
 }
 
 export async function fetchProductJson(url: string, init: RequestInit = {}, timeoutMs = 3_500) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const { signal, cleanup } = createLinkedTimeoutAbort(init.signal, timeoutMs);
   try {
-    const signal = init.signal ? AbortSignal.any([init.signal, ctrl.signal]) : ctrl.signal;
     const res = await fetchWithAndroidLoopbackAuth(url, { ...init, signal });
     if (!(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
       return { ok: false, status: res.status, data: null as Record<string, unknown> | null };
@@ -125,7 +124,7 @@ export async function fetchProductJson(url: string, init: RequestInit = {}, time
   } catch {
     return { ok: false, status: 0, data: null as Record<string, unknown> | null };
   } finally {
-    clearTimeout(timer);
+    cleanup();
   }
 }
 

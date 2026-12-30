@@ -4,7 +4,7 @@
  * re-render historical native turns or inline `RemoteMessageImages`.
  * Author: Tanner
  */
-import { memo, useMemo, useState } from 'react';
+import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { classifyRunError, isModelSettingsRecoverableError } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { toCachedWireImages } from '../lib/remoteImageWireCache';
@@ -13,10 +13,15 @@ import type { BranchSiblingInfo } from '../state/productSessionTree';
 import type { OsmatProductStore, SearchJumpTarget } from '../types/product';
 import { labelDagCategory, labelDagStatus } from '../utils/copyLabels';
 import type { TimelineFindMatch } from '../utils/timelineFindIndex';
+import type { AnchorCaptureSpec } from '../utils/useChatViewportStage';
 import { IconAlertFence, IconChevronRight, IconLayers, IconRefresh, IconSliders } from './Icons';
 import { TurnDuration } from './LiveTurnProgress';
 import { MarkdownView } from './MarkdownView';
-import { MultiModelCompareGroup, type HistoricalCompareGroup } from './MultiModelCompareGroup';
+import {
+  getCompareShellAnchorId,
+  MultiModelCompareGroup,
+  type HistoricalCompareGroup,
+} from './MultiModelCompareGroup';
 import { RemoteMessageImages } from './RemoteMessageImages';
 import { SearchHitBadge } from './SearchHitBadge';
 import {
@@ -47,6 +52,8 @@ export interface OsmatHistoricalTurnsProps {
   compareSiblingMap?: ReadonlyMap<string, HistoricalCompareGroup>;
   onPromoteCompareEntry?: (entryId: string) => void;
   onRetryCompareTarget?: (modelId: string, userEntryId: string, compareGroupId?: string) => void;
+  onKeepAnchorPosition?: (spec?: AnchorCaptureSpec) => void;
+  onStreamingFrame?: () => void;
   isStreamingSession: boolean;
   isAnySessionStreaming: boolean;
   isMobile: boolean;
@@ -121,7 +128,10 @@ function turnHasMatchingBlock(turn: NativeTurnSlice, matchingBlockIds: ReadonlyS
   return false;
 }
 
-export interface OsmatHistoricalTurnItemProps extends Pick<OsmatHistoricalTurnsProps, 'compareSiblingMap' | 'onPromoteCompareEntry' | 'onRetryCompareTarget'> {
+export interface OsmatHistoricalTurnItemProps extends Pick<
+  OsmatHistoricalTurnsProps,
+  'compareSiblingMap' | 'onPromoteCompareEntry' | 'onRetryCompareTarget' | 'onKeepAnchorPosition' | 'onStreamingFrame'
+> {
   turn: NativeTurnSlice;
   sessionModelId?: string;
   models: OsmatProductStore['models'];
@@ -170,6 +180,8 @@ export const OsmatHistoricalTurnItem = memo(function OsmatHistoricalTurnItem({
   compareSiblingMap,
   onPromoteCompareEntry,
   onRetryCompareTarget,
+  onKeepAnchorPosition,
+  onStreamingFrame,
   isStreamingTail,
   isAnySessionStreaming,
   isMobile,
@@ -205,6 +217,12 @@ export const OsmatHistoricalTurnItem = memo(function OsmatHistoricalTurnItem({
 }: OsmatHistoricalTurnItemProps) {
   const { locale, t } = useI18n();
   const [compareModeByUser, setCompareModeByUser] = useState<Record<string, 'expanded' | 'folded'>>({});
+  const prevCompareModeRef = useRef(compareModeByUser);
+  useLayoutEffect(() => {
+    if (prevCompareModeRef.current === compareModeByUser) return;
+    prevCompareModeRef.current = compareModeByUser;
+    onStreamingFrame?.();
+  }, [compareModeByUser, onStreamingFrame]);
   const activeRevealBlockId = activeFindMatch && revealToken > 0 ? activeFindMatch.blockId : '';
   const activeRevealToolItemId = activeFindMatch?.toolItemId;
   const localOccurrenceIndex = activeFindMatch?.localOccurrenceIndex;
@@ -393,6 +411,7 @@ export const OsmatHistoricalTurnItem = memo(function OsmatHistoricalTurnItem({
       ? (compareModeByUser[compareGroup.userEntryId] ?? (compareGroup.hasExplicitCompareGroup ? 'expanded' : 'folded'))
       : 'folded';
     if (compareGroup && compareViewMode === 'expanded') {
+      const compareShellAnchorId = getCompareShellAnchorId(compareGroup.compareGroupId, compareGroup.userEntryId);
       return (
         <MultiModelCompareGroup
           key={`cmp_${compareGroup.userEntryId}`}
@@ -406,7 +425,16 @@ export const OsmatHistoricalTurnItem = memo(function OsmatHistoricalTurnItem({
           findQuery={entryHighlightQuery}
           onPromoteEntry={onPromoteCompareEntry}
           onRetryTarget={isAnySessionStreaming ? undefined : onRetryCompareTarget}
-          onFoldToPager={() => setCompareModeByUser((prev) => ({ ...prev, [compareGroup.userEntryId]: 'folded' }))}
+          onKeepAnchorPosition={onKeepAnchorPosition}
+          onStreamingFrame={onStreamingFrame}
+          onFoldToPager={() => {
+            onKeepAnchorPosition?.({
+              preferredId: entry.id,
+              sourceId: compareShellAnchorId ?? entry.id,
+              targetId: entry.id,
+            });
+            setCompareModeByUser((prev) => ({ ...prev, [compareGroup.userEntryId]: 'folded' }));
+          }}
         />
       );
     }
@@ -517,7 +545,10 @@ export const OsmatHistoricalTurnItem = memo(function OsmatHistoricalTurnItem({
               <button
                 type="button"
                 className="btn btn-compact btn-subtle compare-expand-btn"
-                onClick={() => setCompareModeByUser((prev) => ({ ...prev, [compareGroup.userEntryId]: 'expanded' }))}
+                onClick={() => {
+                  onKeepAnchorPosition?.({ preferredId: entry.id, sourceId: entry.id, targetId: entry.id });
+                  setCompareModeByUser((prev) => ({ ...prev, [compareGroup.userEntryId]: 'expanded' }));
+                }}
               >
                 <IconLayers size={12} />
                 <span>{locale === 'en' ? `Compare (${compareGroup.siblings.length})` : `并排对比 (${compareGroup.siblings.length})`}</span>
@@ -562,6 +593,8 @@ export const OsmatHistoricalTurns = memo(function OsmatHistoricalTurns({
   compareSiblingMap,
   onPromoteCompareEntry,
   onRetryCompareTarget,
+  onKeepAnchorPosition,
+  onStreamingFrame,
   isStreamingSession,
   isAnySessionStreaming,
   isMobile,
@@ -625,6 +658,8 @@ export const OsmatHistoricalTurns = memo(function OsmatHistoricalTurns({
             compareSiblingMap={hasComparison ? compareSiblingMap : undefined}
             onPromoteCompareEntry={hasComparison ? onPromoteCompareEntry : undefined}
             onRetryCompareTarget={hasComparison ? onRetryCompareTarget : undefined}
+            onKeepAnchorPosition={hasComparison ? onKeepAnchorPosition : undefined}
+            onStreamingFrame={hasComparison ? onStreamingFrame : undefined}
             isStreamingTail={isLastTurn && isStreamingSession}
             isAnySessionStreaming={isAnySessionStreaming}
             isMobile={isMobile}

@@ -89,7 +89,7 @@ export async function handleOsmatM2Route(
 
   if (req.method === 'GET' && pathname === '/v1/desktop/host-status') {
     const report = await desktopBridge.doctor();
-    sendJson(res, report.driverAvailable ? 200 : 503, { ...report, report });
+    sendJson(res, report.ok && report.driverAvailable ? 200 : 503, { ...report, report });
     return true;
   }
 

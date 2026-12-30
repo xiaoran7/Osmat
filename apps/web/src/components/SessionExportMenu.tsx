@@ -7,6 +7,7 @@
  * Author: Tanner
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Pin, PinOff } from 'lucide-react';
 import type { SessionGroup } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import type { SessionExportAction } from '../lib/sessionExport';
@@ -24,7 +25,7 @@ import {
   IconRestore,
 } from './Icons';
 import { registerOverlayBackHandler } from './Primitives';
-import { SessionMoveToGroupMenu } from './SidebarGroupSection';
+import { SessionMoveToGroupMenu, useSidebarMenu } from './SidebarGroupSection';
 
 export interface SessionExportMenuProps {
   variant: 'pill' | 'icon';
@@ -174,6 +175,8 @@ export function SessionExportMenu({
 export interface RemoteSessionRowMenuProps {
   title: string;
   showArchived: boolean;
+  pinned?: boolean;
+  onTogglePin?: () => void;
   groups?: readonly SessionGroup[];
   currentGroupId?: string | null;
   onMoveToGroup?: (groupId: string | null) => void;
@@ -185,6 +188,8 @@ export interface RemoteSessionRowMenuProps {
 export function RemoteSessionRowMenu({
   title,
   showArchived,
+  pinned,
+  onTogglePin,
   groups,
   currentGroupId,
   onMoveToGroup,
@@ -194,9 +199,6 @@ export function RemoteSessionRowMenu({
 }: RemoteSessionRowMenuProps) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
-  const menuRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const popoverRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
 
   const closeMenu = useCallback(() => setOpen(false), []);
@@ -204,35 +206,10 @@ export function RemoteSessionRowMenu({
   const triggerLabel = isEn
     ? (cleanTitle ? `More actions for ${cleanTitle}` : 'More session actions')
     : (cleanTitle ? `${cleanTitle} 的更多操作` : '更多会话操作');
-  const { closeAndRestoreFocus, menuProps } = useMenuPopoverKeyboard({
-    open,
-    menuRef: popoverRef,
-    triggerRef,
-    onClose: closeMenu,
-    ariaLabel: triggerLabel,
-  });
-
-  useEffect(() => {
-    if (!open) return;
-    const outside = (event: PointerEvent) => {
-      if (!menuRef.current?.contains(event.target as Node)) closeMenu();
-    };
-    const unregister = registerOverlayBackHandler(closeAndRestoreFocus);
-    document.addEventListener('pointerdown', outside);
-    const popup = popoverRef.current ?? menuRef.current?.querySelector<HTMLElement>('.session-menu-popover');
-    const tree = menuRef.current?.closest('nav');
-    if (popup && tree && popup.getBoundingClientRect().bottom > tree.getBoundingClientRect().bottom) {
-      popup.style.top = 'auto';
-      popup.style.bottom = '100%';
-    }
-    return () => {
-      unregister();
-      document.removeEventListener('pointerdown', outside);
-    };
-  }, [open, closeMenu, closeAndRestoreFocus]);
+  const { triggerRef, renderMenu, closeAndRestoreFocus } = useSidebarMenu(open, closeMenu, triggerLabel);
 
   return (
-    <div ref={menuRef} className="session-export-menu-wrap">
+    <div className="session-export-menu-wrap">
       <button
         ref={triggerRef}
         type="button"
@@ -247,13 +224,25 @@ export function RemoteSessionRowMenu({
       >
         <IconMoreHorizontal size={15} />
       </button>
-      {open ? (
-        <div
-          ref={popoverRef}
-          className="session-menu-popover"
-          {...menuProps}
-          onClick={closeMenu}
-        >
+      {open ? renderMenu(
+        <>
+          {!showArchived && onTogglePin && (
+            <button type="button" role="menuitem" className="session-menu-item"
+              onClick={() => { closeAndRestoreFocus(); onTogglePin(); }}>
+              {pinned ? <PinOff size={14} /> : <Pin size={14} />}
+              <span>{pinned ? t.unpinChat : t.pinChat}</span>
+            </button>
+          )}
+          {onMoveToGroup ? (
+            <SessionMoveToGroupMenu
+              groups={groups ?? []}
+              currentGroupId={currentGroupId}
+              isEn={isEn}
+              onMoveToGroup={onMoveToGroup}
+              onCreateGroup={onCreateGroup}
+              onAfterSelect={closeAndRestoreFocus}
+            />
+          ) : null}
           <button
             type="button"
             role="menuitem"
@@ -293,16 +282,6 @@ export function RemoteSessionRowMenu({
             <IconCopy size={14} />
             <span>{t.copyAsMarkdown}</span>
           </button>
-          {onMoveToGroup ? (
-            <SessionMoveToGroupMenu
-              groups={groups ?? []}
-              currentGroupId={currentGroupId}
-              isEn={isEn}
-              onMoveToGroup={onMoveToGroup}
-              onCreateGroup={onCreateGroup}
-              onAfterSelect={closeAndRestoreFocus}
-            />
-          ) : null}
           <button
             type="button"
             role="menuitem"
@@ -355,7 +334,7 @@ export function RemoteSessionRowMenu({
             {showArchived ? <IconRestore size={14} /> : <IconArchive size={14} />}
             <span>{showArchived ? (isEn ? 'Restore session' : '恢复会话') : (isEn ? 'Archive session' : '归档会话')}</span>
           </button>
-        </div>
+        </>
       ) : null}
     </div>
   );

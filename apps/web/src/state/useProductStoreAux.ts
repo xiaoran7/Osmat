@@ -6,6 +6,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { canAutoFocusInput } from '../utils/useImeCompositionGuard';
+import { capturePendingSheetTrigger } from '../utils/useBottomSheetPhysics';
 import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import { isPlatformGatewayBuild } from '../lib/platformGateway';
 import { composerKey } from './composerPreferences';
@@ -685,6 +686,7 @@ export function useProductLayoutState() {
   sidebarCollapsedRef.current = sidebarCollapsed;
 
   const setRightSidebarOpen = useCallback((open: boolean) => {
+    if (open) capturePendingSheetTrigger();
     setRightSidebarOpenState(open);
     try { localStorage.setItem(RIGHT_SIDEBAR_OPEN_KEY, String(open)); } catch { /* ignore */ }
   }, []);

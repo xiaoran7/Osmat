@@ -359,6 +359,7 @@ interface ScopeSignatureRecord {
   homeDir: string;
   baseFile: string;
   projectFile: string;
+  projectFileHash?: string;
   baseSigs: Set<string>;
   projectSigs: Set<string>;
 }
@@ -368,6 +369,7 @@ export interface McpPoolScopeProvenance {
   homeDir?: string;
   baseFile?: string;
   projectFile?: string;
+  projectFileHash?: string;
   baseFileSignatures?: Iterable<string>;
   baseSignatures?: Iterable<string>;
   projectSignatures?: Iterable<string>;
@@ -595,6 +597,26 @@ export function registerMcpPoolOwnerSignatures(ownerId: string, signatures: Iter
   }
 }
 
+export function releaseMcpPoolOwnerSignature(ownerId: string, signature: string): void {
+  const normalizedOwner = ownerId.trim();
+  if (!normalizedOwner || !signature) return;
+  let removed = false;
+  for (const [scopeKey, record] of [...scopeSignatures.entries()]) {
+    if (record.ownerId !== normalizedOwner) continue;
+    const removedBase = record.baseSigs.delete(signature);
+    const removedProject = record.projectSigs.delete(signature);
+    if (removedBase || removedProject) {
+      removed = true;
+      if (record.baseSigs.size === 0 && record.projectSigs.size === 0) {
+        scopeSignatures.delete(scopeKey);
+      }
+    }
+  }
+  if (removed && !isSignatureReferenced(signature)) {
+    evictSignatureFromPools(signature);
+  }
+}
+
 export function releaseMcpPoolOwner(ownerId: string): Promise<void> {
   const normalizedOwner = ownerId.trim();
   if (!normalizedOwner) return Promise.resolve();
@@ -628,6 +650,7 @@ export function reconcileMcpPoolScope(
   const resolvedHomeDir = provenance?.homeDir ?? '';
   const resolvedBaseFile = provenance?.baseFile ?? '';
   const resolvedProjectFile = provenance?.projectFile ?? '';
+  const resolvedProjectFileHash = provenance?.projectFileHash;
   const nextBaseSigs = hasSplitProvenance ? new Set(provenance?.baseSignatures ?? []) : new Set<string>();
   const nextProjectSigs = hasSplitProvenance
     ? new Set(provenance?.projectSignatures ?? [])
@@ -649,6 +672,7 @@ export function reconcileMcpPoolScope(
       homeDir: resolvedHomeDir,
       baseFile: resolvedBaseFile,
       projectFile: resolvedProjectFile,
+      ...(resolvedProjectFileHash !== undefined ? { projectFileHash: resolvedProjectFileHash } : {}),
       baseSigs: nextBaseSigs,
       projectSigs: nextProjectSigs,
     });
@@ -673,19 +697,25 @@ export function reconcileMcpPoolScope(
   }
 
   if (resolvedHomeDir && resolvedProjectFile && provenance?.projectSignatures !== undefined) {
+    const hasProjectFileHash = resolvedProjectFileHash !== undefined;
     for (const [otherKey, record] of [...scopeSignatures.entries()]) {
-      if (
-        otherKey === scopeKey ||
-        record.homeDir !== resolvedHomeDir ||
-        record.projectFile !== resolvedProjectFile
-      ) {
+      if (otherKey === scopeKey || record.projectFile !== resolvedProjectFile) {
+        continue;
+      }
+      const sameHome = record.homeDir === resolvedHomeDir;
+      const staleCrossHomeHash =
+        !sameHome && hasProjectFileHash && record.projectFileHash !== resolvedProjectFileHash;
+      if (!sameHome && !staleCrossHomeHash) {
         continue;
       }
       for (const sig of [...record.projectSigs]) {
-        if (!nextProjectSigs.has(sig)) {
+        if (staleCrossHomeHash || !nextProjectSigs.has(sig)) {
           record.projectSigs.delete(sig);
           candidates.add(sig);
         }
+      }
+      if (sameHome && hasProjectFileHash) {
+        record.projectFileHash = resolvedProjectFileHash;
       }
       if (record.baseSigs.size === 0 && record.projectSigs.size === 0) {
         scopeSignatures.delete(otherKey);

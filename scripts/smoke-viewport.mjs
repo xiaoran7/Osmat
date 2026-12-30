@@ -91,12 +91,13 @@ async function runScenario(cdp, baseUrl, spec, failures) {
   try {
     await cdp.send('Page.enable', {}, sessionId);
     await cdp.send('Runtime.enable', {}, sessionId);
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width: spec.width,
-      height: spec.height,
+    const setViewport = (width, height) => cdp.send('Emulation.setDeviceMetricsOverride', {
+      width,
+      height,
       deviceScaleFactor: spec.mobile ? 2 : 1,
       mobile: spec.mobile,
     }, sessionId);
+    await setViewport(spec.width, spec.height);
     if (spec.mobile) {
       await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 }, sessionId);
     }
@@ -315,18 +316,47 @@ async function runScenario(cdp, baseUrl, spec, failures) {
     }
 
     // Check 2: Open seeded conversation & verify minimalist assistant message + merged activity card
-    const openedChat = await cdp.eval(sessionId, `(() => {
+    await cdp.eval(sessionId, `(async () => {
       const mobileBtn = document.querySelector('.mobile-menu-btn');
       if (mobileBtn && getComputedStyle(mobileBtn).display !== 'none') mobileBtn.click();
-      return true;
+      await new Promise(requestAnimationFrame);
+      const drawer = document.querySelector('#osmat-remote-sidebar');
+      await Promise.all(drawer.getAnimations().map(animation => animation.finished));
     })()`);
-    if (openedChat) await delay(260);
 
-    const sidebarIssues = await cdp.eval(sessionId, `(() => {
+    if (spec.mobile) {
+      const touch = await cdp.eval(sessionId, `(() => {
+        const row = document.querySelector('.ah-tree-row-main');
+        const rect = row?.getBoundingClientRect();
+        if (!rect) return null;
+        const point = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+        return row.contains(document.elementFromPoint(point.x, point.y)) ? point : null;
+      })()`);
+      if (touch) {
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [touch] }, sessionId);
+        await cdp.eval(sessionId, `(async () => {
+          const until = performance.now() + 1500;
+          while (!document.querySelector('.ah-sb-batch-done') && performance.now() < until) {
+            await new Promise(requestAnimationFrame);
+          }
+        })()`);
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }, sessionId);
+        const selected = await cdp.eval(sessionId, `(async () => {
+          await new Promise(requestAnimationFrame);
+          const checked = document.querySelectorAll('.ah-tree-row-main[aria-pressed="true"]');
+          const done = document.querySelector('.ah-sb-batch-done');
+          done?.click();
+          return !!done && checked.length === 1;
+        })()`);
+        if (!selected) failures.push(`[${spec.name}] Long press did not select exactly one session`);
+      } else failures.push(`[${spec.name}] First session unreachable before long press`);
+    }
+    const sidebarIssues = await cdp.eval(sessionId, `(async () => {
       const sidebar = document.querySelector('#osmat-remote-sidebar');
       const sr = sidebar.getBoundingClientRect();
       const issues = [];
       if (!sr.width || sidebar.querySelector('.is-sidebar-switcher')) issues.push('multiple or missing lists');
+      if (sidebar.querySelector('.ah-sb-batch-toggle, .ah-sb-new-group-btn, .ah-sb-batch-done')) issues.push('unexpected batch or folder button');
       if (!document.querySelector('.is-remote-agent-trigger')) issues.push('agent picker missing');
       for (const b of sidebar.querySelectorAll('.sidebar-new-chat-btn,.ah-sb-search-box,.ah-tree-row-main')) {
         const br = b.getBoundingClientRect();
@@ -334,6 +364,26 @@ async function runScenario(cdp, baseUrl, spec, failures) {
         if (br.height < 28) issues.push('short:' + Math.round(br.height));
       }
       const item = sidebar.querySelector('.ah-tree-row-main');
+      const more = sidebar.querySelector('.ah-tree-copy-btn');
+      more?.click();
+      await new Promise(requestAnimationFrame);
+      const menu = sidebar.querySelector('.session-menu-popover');
+      if (menu) {
+        await Promise.all(menu.getAnimations().map(animation => animation.finished));
+        const rect = menu.getBoundingClientRect();
+        const reachable = element => {
+          const box = element.getBoundingClientRect();
+          return element.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+        };
+        if (rect.top < sr.top || rect.bottom > sr.bottom || !reachable(more) || !reachable(menu.querySelector('[role=menuitem]'))) {
+          issues.push('session actions clipped or obstructed');
+        }
+        menu.scrollTop = menu.scrollHeight;
+        if (!reachable(menu.lastElementChild)) issues.push('last action unreachable');
+        more.click();
+        await new Promise(requestAnimationFrame);
+        if (menu.isConnected) issues.push('session actions did not close');
+      } else issues.push('session actions missing');
       if (item) item.click();
       else issues.push('seeded chat missing');
       return issues;
@@ -379,12 +429,41 @@ async function runScenario(cdp, baseUrl, spec, failures) {
       if (!row || !row.textContent.includes('读取文件') || row.getAttribute('aria-expanded') !== 'false') return false;
       row.click();
       await new Promise(requestAnimationFrame);
-      const expanded = row.getAttribute('aria-expanded') === 'true' && Boolean(row.parentElement.querySelector('.ah-activity-unified-body'));
+      const details = row.parentElement.querySelector('.ah-activity-unified-body');
+      if (row.getAttribute('aria-expanded') !== 'true' || !details) return false;
+      details.querySelector('.ah-tool-head')?.click();
+      await new Promise(requestAnimationFrame);
+      const output = details.querySelector('.ah-output-pre');
+      if (!output || output.clientHeight === 0 || output.scrollHeight <= output.clientHeight) return false;
+      const lines = output.clientHeight / parseFloat(getComputedStyle(output).lineHeight);
+      if (Math.abs(lines - Math.round(lines)) > 0.05) return false;
+      const body = document.querySelector('.remote-message.assistant .remote-md-content');
+      const size = getComputedStyle(body).fontSize;
+      document.documentElement.toggleAttribute('data-osmat-floating', true);
+      const floating = getComputedStyle(body).fontSize;
+      document.documentElement.removeAttribute('data-osmat-floating');
       row.click();
       await new Promise(requestAnimationFrame);
-      return expanded && row.getAttribute('aria-expanded') === 'false';
+      return size === floating && row.getAttribute('aria-expanded') === 'false';
     })()`);
-    if (!toolDisclosure) failures.push(`[${spec.name}] Tool action summary did not open and close from the conversation`);
+    if (!toolDisclosure) failures.push(`[${spec.name}] Tool disclosure, whole-line output or floating body size regressed`);
+
+    if (spec.mobile) {
+      await setViewport(304, 536);
+      const blockedTools = await cdp.eval(sessionId, `(async () => {
+        document.documentElement.setAttribute('data-osmat-floating', '');
+        await new Promise(requestAnimationFrame);
+        const blocked = [...document.querySelectorAll('.remote-composer-toolbar button')].filter(button => {
+          const rect = button.getBoundingClientRect();
+          return !button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+        });
+        document.documentElement.removeAttribute('data-osmat-floating');
+        return blocked.map(button => button.className);
+      })()`);
+      if (blockedTools.length) failures.push(`[${spec.name}] Floating toolbar blocked: ${blockedTools.join(', ')}`);
+      await setViewport(spec.width, spec.height);
+      await delay(150);
+    }
 
     if (screenshotsDir) {
       const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
@@ -440,7 +519,6 @@ async function runScenario(cdp, baseUrl, spec, failures) {
     })()`);
     if (effort) failures.push('[' + spec.name + '] Effort picker placement: ' + JSON.stringify(effort));
 
-    // Check 3: Mobile workspace picker opens as IME-safe bottom sheet below header
     if (spec.mobile) {
       const misplaced = await cdp.eval(sessionId, `(async () => {
         const root = document.documentElement.style;
@@ -451,7 +529,7 @@ async function runScenario(cdp, baseUrl, spec, failures) {
         const settle = async () => { await frame(); await frame(); await frame(); };
         const issues = [];
         try {
-          for (const [button, name] of [['is-model','model'], ['is-permission','permission'], ['is-add-plus','add'], ['ctx-ring-btn','context']]) {
+          for (const [button, name] of [['is-model','model'], ['is-permission','permission'], ['is-add-plus','add'], ['ctx-ring-btn','context'], ['composer-prompt-wrap button','prompt-picker']]) {
             root.setProperty('--vvh', Math.round(innerHeight * 0.65) + 'px');
             const trigger = card.querySelector('.' + button);
             trigger.click();
@@ -459,7 +537,7 @@ async function runScenario(cdp, baseUrl, spec, failures) {
             const menu = document.querySelector(name === 'model' ? '.ah-effort-bar' : '[data-composer-popover="' + name + '"]');
             if (!menu) { issues.push(name + ' missing'); break; }
             await Promise.all(menu.getAnimations().map(animation => animation.finished));
-            const gap = () => card.getBoundingClientRect().bottom - menu.getBoundingClientRect().bottom;
+            const gap = () => trigger.getBoundingClientRect().top - menu.getBoundingClientRect().bottom;
             if (document.activeElement.matches('input[type="search"], textarea')) issues.push(name + ' invoked input');
             const initial = gap();
             const top = card.getBoundingClientRect().top;
@@ -471,10 +549,14 @@ async function runScenario(cdp, baseUrl, spec, failures) {
             root.setProperty('--osmat-safe-bottom', '24px');
             await settle();
             const inset = gap();
-            if (!moved || [initial, restored, inset].some(value => Math.abs(value - 8) > 1.5)) {
-              issues.push({ name, moved, initial, restored, inset });
+            const rect = trigger.getBoundingClientRect();
+            const reachable = trigger.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+            if (!moved || !reachable || [initial, restored, inset].some(value => Math.abs(value - 8) > 1.5)) {
+              issues.push({ name, moved, reachable, initial, restored, inset });
             }
             trigger.click();
+            await frame();
+            if (menu.isConnected) issues.push(name + ' did not toggle closed');
             root.setProperty('--osmat-safe-bottom', originalInset);
             await settle();
           }
@@ -500,8 +582,11 @@ async function runScenario(cdp, baseUrl, spec, failures) {
           if (!pop) return { opened: false };
           const pr = pop.getBoundingClientRect();
           const hr = header ? header.getBoundingClientRect() : { bottom: 0 };
+          const pill = document.querySelector('.composer-workspace-pill');
+          const trigger = pill.getBoundingClientRect();
           return {
             opened: true,
+            reachable: pill.contains(document.elementFromPoint(trigger.left + trigger.width / 2, trigger.top + trigger.height / 2)),
             isMobileSheet: pop.classList.contains('is-mobile-sheet'),
             top: Math.round(pr.top),
             bottom: Math.round(pr.bottom),
@@ -511,6 +596,7 @@ async function runScenario(cdp, baseUrl, spec, failures) {
         })()`);
         if (!sheetCheck.opened) failures.push(`[${spec.name}] Mobile workspace popover did not open`);
         else {
+          if (!sheetCheck.reachable) failures.push(`[${spec.name}] Mobile workspace popover covers its trigger`);
           if (!sheetCheck.isMobileSheet) failures.push(`[${spec.name}] Mobile workspace popover missing .is-mobile-sheet`);
           if (sheetCheck.top < sheetCheck.headerBottom - 2) failures.push(`[${spec.name}] Mobile workspace sheet covers header (top=${sheetCheck.top} < headerBottom=${sheetCheck.headerBottom})`);
           if (sheetCheck.bottom > sheetCheck.vh + 2) failures.push(`[${spec.name}] Mobile workspace sheet overflows viewport bottom (${sheetCheck.bottom} > ${sheetCheck.vh})`);
@@ -519,6 +605,12 @@ async function runScenario(cdp, baseUrl, spec, failures) {
           const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
           writeFileSync(join(screenshotsDir, `${spec.name}-ws-sheet.png`), Buffer.from(shot.data, 'base64'));
         }
+        const closed = await cdp.eval(sessionId, `(async () => {
+          document.querySelector('.composer-workspace-pill').click();
+          await new Promise(requestAnimationFrame);
+          return !document.querySelector('.composer-ws-popover');
+        })()`);
+        if (!closed) failures.push(`[${spec.name}] Workspace picker did not toggle closed`);
       }
     }
 
@@ -642,7 +734,7 @@ async function main() {
   const now = new Date().toISOString();
   server.productStore.appendSessionEntriesFast(seeded.sessionId, [
     { id: 'e_user_1', kind: 'user', timestamp: now, content: '帮我核对下界面排版和工具折叠效果' },
-    { id: 'e_tool_1', kind: 'tool_result', timestamp: now, toolName: 'read_file', toolStatus: 'completed', content: 'ok' },
+    { id: 'e_tool_1', kind: 'tool_result', timestamp: now, toolName: 'read_file', toolStatus: 'completed', content: '工具结果行\n'.repeat(32) },
     {
       id: 'e_asst_1',
       kind: 'assistant',

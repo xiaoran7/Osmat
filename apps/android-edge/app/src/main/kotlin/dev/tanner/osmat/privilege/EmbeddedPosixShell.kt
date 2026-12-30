@@ -118,6 +118,7 @@ class EmbeddedPosixShell(
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
         onOutputDelta: ((stream: String, delta: String) -> Unit)? = null,
         onActiveProcess: ((Process?) -> Unit)? = null,
+        workdir: String? = null,
     ): ShellExecOutcome = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
         val startedAt = System.currentTimeMillis()
@@ -136,7 +137,28 @@ class EmbeddedPosixShell(
             return@withContext executeShizukuShell(trimmedCmd, sessionKey, boundedTimeout, startedAt)
         }
 
-        val startDir = currentCwd(sessionKey)
+        val sessionCwd = currentCwd(sessionKey)
+        if (workdir != null && (workdir.contains('\r') || workdir.contains('\n') || workdir.contains('\u0000'))) {
+            return@withContext failedOutcome(-2, "Invalid workdir: control characters are not allowed.", sessionCwd.absolutePath, normalizedEngine, "INVALID_WORKDIR")
+        }
+        val trimmedWorkdir = workdir?.trim().orEmpty()
+        val hasExplicitWorkdir = trimmedWorkdir.isNotEmpty()
+        val startDir = if (hasExplicitWorkdir) {
+            val rawFile = File(trimmedWorkdir)
+            val candidate = if (rawFile.isAbsolute) rawFile else File(sessionCwd, trimmedWorkdir)
+            val resolved = runCatching { candidate.canonicalFile }.getOrElse {
+                return@withContext failedOutcome(-2, "Invalid workdir '$trimmedWorkdir': ${it.message ?: it::class.java.simpleName}", sessionCwd.absolutePath, normalizedEngine, "INVALID_WORKDIR")
+            }
+            if (!resolved.exists()) {
+                return@withContext failedOutcome(-2, "Invalid workdir '$trimmedWorkdir': directory does not exist.", sessionCwd.absolutePath, normalizedEngine, "INVALID_WORKDIR")
+            }
+            if (!resolved.isDirectory) {
+                return@withContext failedOutcome(-2, "Invalid workdir '$trimmedWorkdir': path is not a directory.", sessionCwd.absolutePath, normalizedEngine, "INVALID_WORKDIR")
+            }
+            resolved
+        } else {
+            sessionCwd
+        }
         val pwdAssign = if (File.separatorChar == '\\') "__osmat_pwd=\$(pwd -W 2>/dev/null || pwd)" else "__osmat_pwd=\$PWD"
         val wrappedCommand = "$trimmedCmd\n__osmat_ec=\$?\n$pwdAssign\nif [ -n \"\$$ENV_PWD_FILE\" ] && printf '%s\\n' \"\$__osmat_pwd\" > \"\$$ENV_PWD_FILE\" 2>/dev/null; then :; else printf '\\n$PWD_SENTINEL_PREFIX%s\\n' \"\$__osmat_pwd\"; fi\nexit \$__osmat_ec"
 
@@ -247,11 +269,16 @@ class EmbeddedPosixShell(
 
             val (cleanStdout, sentinelCwd) = extractAndStripPwdSentinel(rawStdout, startDir)
             val updatedCwd = pwdFile?.let { readCwdFromFile(it, startDir) } ?: sentinelCwd
-            if (updatedCwd.isDirectory) {
+            if (!hasExplicitWorkdir && updatedCwd.isDirectory) {
                 sessionCwds[sessionKey] = updatedCwd
             }
             val exitCode = if (!finished) -1 else runCatching { proc.exitValue() }.getOrDefault(-1)
             val duration = System.currentTimeMillis() - startedAt
+            val reportedCwd = if (hasExplicitWorkdir) {
+                (if (updatedCwd.isDirectory) updatedCwd else startDir).absolutePath
+            } else {
+                sessionCwds[sessionKey]?.absolutePath ?: startDir.absolutePath
+            }
             ShellExecOutcome(
                 ok = finished && exitCode == 0,
                 exitCode = exitCode,
@@ -261,7 +288,7 @@ class EmbeddedPosixShell(
                 } else {
                     rawStderr
                 },
-                cwd = sessionCwds[sessionKey]?.absolutePath ?: startDir.absolutePath,
+                cwd = reportedCwd,
                 engine = effectiveEngine,
                 timedOut = !finished,
                 errorCode = if (!finished) "COMMAND_TIMEOUT" else null,

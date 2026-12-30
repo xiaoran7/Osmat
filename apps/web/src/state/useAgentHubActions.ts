@@ -18,13 +18,10 @@ import {
 import { releaseSessionControl, takeOverIdleCodex, type ConfirmedControlSession, type ControlProgress } from '../lib/codexTakeover';
 import { commitConfirmedControl, isSameActiveRemoteTarget, migrateNativeWriterBusyPrompts, resolveControlPhaseAfterCancel } from '../lib/codexControlView';
 import {
-  applyAcceptedTurnStartToSessions,
-  applyDispatchOutcomeToOptimisticPrompt,
   applyLaunchDispatchOutcomeToOptimisticPrompt,
   buildLaunchWorkspaceCommands,
   canApplyTurnStart,
   canInterruptAfterStart,
-  clearMatchingSessionDraft,
   createUnknownOutcomeRetryCallbacks,
   createUnknownOutcomeRetryFences,
   executeUnknownOutcomeRetry,
@@ -49,7 +46,8 @@ import {
   upsertCandidateSession,
   type PendingCandidateConnect,
 } from '../lib/remoteCandidateConnect';
-import { dispatchRemotePrompt } from './agentHubSendPrompt';
+import { dispatchRemotePrompt, settleRemotePromptDispatch } from './agentHubSendPrompt';
+import { createPromptCancelRegistry } from './remotePromptCancel';
 import { resolveWireWorkspaceId } from '../lib/agenthubSessionTree';
 import { findRemoteModel, resolveRemoteAgentModelOptions, resolveRemoteEffort } from '../lib/agenthubWorkspaceFormat';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
@@ -101,7 +99,8 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
   const retryingPromptIdsRef = useRef<Set<string>>(new Set());
   const sendingPromptSessionsRef = useRef<Set<string>>(new Set());
-  const queuedPrompt = useRef<{ id: string; epoch: number; connEpoch: number; hostGen: string } | null>(null);
+  const queuedPrompt = useRef<{ id: string; runnerId: string; hubSessionId: string; epoch: number; connEpoch: number; hostGen: string } | null>(null);
+  const promptCancelRef = useRef(createPromptCancelRegistry());
   const approvalCmdIdsRef = useRef<Map<string, string>>(new Map());
   const candidateCmdIdsRef = useRef<Map<string, PendingCandidateConnect>>(new Map());
   const latestStartCmdBySessionRef = useRef<Map<string, string>>(new Map());
@@ -122,6 +121,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     retryingPromptIdsRef.current.clear();
     sendingPromptSessionsRef.current.clear();
     queuedPrompt.current = null;
+    promptCancelRef.current.clear();
     approvalCmdIdsRef.current.clear();
     latestStartCmdBySessionRef.current.clear();
     clearApprovalCommandAttempts();
@@ -428,8 +428,17 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const interrupt = action === 'interrupt';
       const liveSession = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId) ?? activeSession;
       const startingSent = hasPendingAsyncStart(liveSession, optimisticPrompts);
-      if (interrupt && (liveSession.executionState === 'releasing_control' || (!liveSession.controlConnected && !start && !startingSent))) {
-        return false;
+      if (interrupt) {
+        if (liveSession.executionState === 'releasing_control') return false;
+        const cancelledPrompt = promptCancelRef.current.abort(`${runnerId}::${hubSessionId}`);
+        if (queuedPrompt.current?.runnerId === runnerId && queuedPrompt.current.hubSessionId === hubSessionId) {
+          queuedPrompt.current = null;
+        }
+        if (cancelledPrompt && !start && !startingSent && !currentTurnId && !liveSession.currentTurnId) {
+          setControlPhase(liveSession.controlConnected ? 'controlled' : 'readonly');
+          return true;
+        }
+        if (!liveSession.controlConnected && !start && !startingSent) return false;
       }
       // Always prefer live runner host_generation over potentially stale bound session host_generation
       const hostGen = hostGenOverride || activeRunner?.hostGeneration || activeSession.hostGeneration || '';
@@ -514,6 +523,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       }
       const connEpoch = activeConnectionEpochRef.current;
       sendingPromptSessionsRef.current.add(sessionLockKey);
+      const cancelController = promptCancelRef.current.begin(sessionLockKey);
       try {
         const optId = recovery?.id ?? `opt_${makeClientCmdId().replace(/-/g, '').slice(0, 10)}`;
         const selected = activeSession?.runnerId === runnerId && activeSession.hubSessionId === hubSessionId;
@@ -526,41 +536,20 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         triggerTactileFeedback('tick');
         const sent = await dispatchRemotePrompt({
           target, hostGen, text, options: { ...opts, effort }, localDirect: !!runner?.localDirect,
-          optId, selected, setOptimisticPrompts, sessionsRef, setSessions, canonicalItems, dispatch, recovery,
-          onQueued: id => { queuedPrompt.current = { id, epoch, connEpoch, hostGen }; },
+          optId, selected, signal: cancelController.signal, setOptimisticPrompts, sessionsRef, setSessions, canonicalItems, dispatch, recovery,
+          onQueued: id => { queuedPrompt.current = { id, runnerId, hubSessionId, epoch, connEpoch, hostGen }; },
           sameConnection: () => connEpoch === activeConnectionEpochRef.current,
           isCurrent: () => selected && epoch === navigationEpochRef.current && connEpoch === activeConnectionEpochRef.current &&
             (!recovery || optimisticPromptsRef.current.includes(recovery)),
         });
         if (!sent || connEpoch !== activeConnectionEpochRef.current) return false;
-        const { res, command, acquireControl, startedAt } = sent;
-        const stillSelected = selected && epoch === navigationEpochRef.current;
-        const errMsg = res.errorMessage ?? '发送远端指令失败';
-        setOptimisticPrompts((prev) => applyDispatchOutcomeToOptimisticPrompt(prev, (it) => it.id === optId, res, { hostGeneration: hostGen, command }, errMsg));
-        if (res.ok) {
-          triggerTactileFeedback('confirm');
-          const turnId = res.data?.receipt?.result?.turn?.id;
-          if (stillSelected && acquireControl && res.status === 202) setControlPhase(phase => phase === 'acquiring' ? 'readonly' : phase);
-          if (acquireControl && res.status !== 202) {
-            if (stillSelected) setControlPhase(p => p === 'interrupting' ? p : transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
-            setSessions((prev) => applyAcceptedTurnStartToSessions(prev, runnerId, hubSessionId, hostGen, startedAt, turnId, canApplyTurnStart));
-          }
-          timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 600);
-          return true;
-        }
-        triggerTactileFeedback('reject');
-        if (res.errorCode === 'session_control_lost' || res.errorCode === 'session_not_bound') {
-          void refreshSnapshot({ silent: true, forceHello: true });
-        }
-        if (stillSelected && isUnknownOutcomeError(res.errorCode)) void refreshActiveHistory(true, { background: true });
-        if (stillSelected) {
-          const current = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId);
-          setControlPhase(p => transitionControlFsm(p, { type: 'CMD_FAIL', action: 'prompt', fallbackControlled: Boolean(current?.controlConnected) }));
-        }
-        onToastRef.current(errMsg);
-        opts.onOptimisticFailed?.();
-        return false;
+        return settleRemotePromptDispatch({
+          sent, optId, runnerId, hubSessionId, hostGen, stillSelected: selected && epoch === navigationEpochRef.current,
+          options: opts, setOptimisticPrompts, sessionsRef, setSessions, setControlPhase,
+          refreshSnapshot, refreshActiveHistory, timersRef, onToastRef,
+        });
       } finally {
+        promptCancelRef.current.finish(sessionLockKey, cancelController);
         if (connEpoch === activeConnectionEpochRef.current) sendingPromptSessionsRef.current.delete(sessionLockKey);
       }
     },

@@ -233,6 +233,7 @@ interface RemoteTurnAnchorEntry {
   idleSinceMs: number | null;
   lastIdleActivityMs: number | null;
   lastObservedActivityMs: number | null;
+  observationInterrupted: boolean;
 }
 
 const REMOTE_TURN_ANCHORS = new Map<string, RemoteTurnAnchorEntry>();
@@ -243,7 +244,7 @@ function normalizeActivityMs(value: number | null | undefined): number | null {
 
 function setRemoteTurnAnchor(
   scopeKey: string,
-  entry: Omit<RemoteTurnAnchorEntry, 'lastObservedActivityMs'>,
+  entry: Omit<RemoteTurnAnchorEntry, 'lastObservedActivityMs' | 'observationInterrupted'>,
   activityMs: number | null,
 ): void {
   const prevObserved = REMOTE_TURN_ANCHORS.get(scopeKey)?.lastObservedActivityMs ?? null;
@@ -259,7 +260,14 @@ function setRemoteTurnAnchor(
     const oldestKey = REMOTE_TURN_ANCHORS.keys().next().value;
     if (oldestKey !== undefined) REMOTE_TURN_ANCHORS.delete(oldestKey);
   }
-  REMOTE_TURN_ANCHORS.set(scopeKey, { ...entry, lastObservedActivityMs });
+  REMOTE_TURN_ANCHORS.set(scopeKey, { ...entry, lastObservedActivityMs, observationInterrupted: false });
+}
+
+export function setRemoteTurnAnchorObserved(scopeKey: string, observed: boolean): void {
+  if (!scopeKey) return;
+  const prev = REMOTE_TURN_ANCHORS.get(scopeKey);
+  if (!prev) return;
+  prev.observationInterrupted = !observed;
 }
 
 export function resetRemoteTurnStartAnchorsForTest(): void {
@@ -272,14 +280,16 @@ export function getRemoteTurnAnchorCountForTest(): number {
 
 /**
  * Shared monotonic start-time anchor for remote AgentHub turns across Header, Stage, and Android overlay.
- * - Never resets back to `0s` when `lastActivityAtMs` updates mid-turn.
+ * - Never resets back to `0s` when `lastActivityAtMs` updates mid-turn (including continuous runs with empty `turnKey`
+ *   or delayed `turnKey` hydration).
  * - Immediately returns `null` when `isRunning` is `false` so genuine completions converge with zero delay.
  * - Preserves `startedAtMs` across approval/input waiting pauses (`options.isWaiting`) regardless of pause duration,
  *   and across brief idle flickers (5s for matching `turnKey`, 1.5s when `prev.turnKey` is empty).
  * - On an `idle -> running` revisit, honors recent `fallbackLastActivityMs` (`< 1h`) when it is strictly newer than
  *   the last recorded same-host `lastIdleActivityMs`, or when no running baseline exists yet (`startedAtMs === 0` and
  *   `lastIdleActivityMs === null`); otherwise anchors cleanly to `nowMs`.
- * - On a direct `running -> running` turn switch with a different non-empty `turnKey`, honors recent
+ * - On a direct `running`/`waiting -> running` turn switch (including empty-key reuse rejected after an observation
+ *   interruption with an `activityMs` jump past `REMOTE_TURN_EMPTY_KEY_FLICKER_GRACE_MS`), honors recent
  *   `fallbackLastActivityMs` (`< 1h`) when it is strictly newer than the monotonic `lastObservedActivityMs` watermark;
  *   otherwise anchors cleanly to `nowMs`.
  * - On first observation of an ALREADY-running session, honors recent `fallbackLastActivityMs` (`< 1h`) so resumed progress stays truthful.
@@ -357,7 +367,21 @@ export function resolveAnchoredRemoteTurnStart(
     return null;
   }
 
-  if (prev && prev.wasRunning && prev.startedAtMs > 0 && (prev.turnKey === turnKey || !turnKey || !prev.turnKey)) {
+  const sameConcreteTurnKey = Boolean(prev?.turnKey && turnKey && prev.turnKey === turnKey);
+  const hasInterruptedEmptyKeyActivityJump =
+    Boolean(prev?.observationInterrupted) &&
+    !sameConcreteTurnKey &&
+    prev?.lastObservedActivityMs !== null &&
+    prev?.lastObservedActivityMs !== undefined &&
+    activityMs !== null &&
+    activityMs - prev.lastObservedActivityMs > REMOTE_TURN_EMPTY_KEY_FLICKER_GRACE_MS;
+
+  if (
+    prev &&
+    prev.wasRunning &&
+    prev.startedAtMs > 0 &&
+    (sameConcreteTurnKey || ((!turnKey || !prev.turnKey) && !hasInterruptedEmptyKeyActivityJump))
+  ) {
     const resolvedTurnKey = turnKey || prev.turnKey;
     setRemoteTurnAnchor(scopeKey, {
       turnKey: resolvedTurnKey,
@@ -421,7 +445,7 @@ export function resolveAnchoredRemoteTurnStart(
     activityMs !== null &&
     activityMs > prev.lastIdleActivityMs;
   const hasNewerActivityOnTurnSwitch =
-    Boolean(prev?.wasRunning && prev.turnKey && turnKey && prev.turnKey !== turnKey) &&
+    Boolean(prev && (prev.wasRunning || prev.wasWaiting) && !sameConcreteTurnKey) &&
     prev?.lastObservedActivityMs !== null &&
     prev?.lastObservedActivityMs !== undefined &&
     activityMs !== null &&

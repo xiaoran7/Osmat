@@ -49,7 +49,9 @@ export interface MagpieLifecycleActionOutcome {
   message?: string;
 }
 
-function isMagpieModeBlocked(connectionMode: string): boolean {
+const MAGPIE_UNAVAILABLE_ERROR = 'Magpie plugin is disabled or unavailable';
+
+export function isMagpieModeBlocked(connectionMode: string): boolean {
   return connectionMode === 'browser-local' || connectionMode === 'platform-gateway';
 }
 
@@ -360,8 +362,13 @@ export function useMagpiePluginStore(params: {
     };
   }, [config.enabled, config.effectiveBaseUrl, connectionMode, telemetryVersion]);
 
+  const isMagpieActionAllowed = useCallback(
+    () => Boolean(enabledRef.current && effectiveBaseUrlRef.current.trim() && !isMagpieModeBlocked(connectionModeRef.current)),
+    [],
+  );
+
   const refreshDashboard = useCallback(async (winOverride?: MagpieUsageWindow, options?: { forceRefresh?: boolean }) => {
-    if (!enabledRef.current || !effectiveBaseUrlRef.current || isMagpieModeBlocked(connectionModeRef.current)) {
+    if (!isMagpieActionAllowed()) {
       return;
     }
     const win = winOverride ?? windowRef.current;
@@ -407,7 +414,7 @@ export function useMagpiePluginStore(params: {
         setLoadingDashboard(false);
       }
     }
-  }, []);
+  }, [isMagpieActionAllowed]);
 
   useEffect(() => {
     if (sheetOpen && config.enabled && config.effectiveBaseUrl && !isMagpieModeBlocked(connectionMode)) {
@@ -602,7 +609,7 @@ export function useMagpiePluginStore(params: {
   );
 
   const refreshQuotas = useCallback(async () => {
-    if (!enabledRef.current || !effectiveBaseUrlRef.current || isMagpieModeBlocked(connectionModeRef.current)) {
+    if (!isMagpieActionAllowed()) {
       return;
     }
     quotasGenRef.current += 1;
@@ -664,7 +671,7 @@ export function useMagpiePluginStore(params: {
         setRefreshingQuotas(false);
       }
     }
-  }, []);
+  }, [isMagpieActionAllowed]);
 
   const toggleMcpServer = useCallback(async (serverName: string) => {
     const current = configRef.current.enabledMcpServers;
@@ -678,18 +685,33 @@ export function useMagpiePluginStore(params: {
   }, [saveConfig]);
 
   const listMcpTools = useCallback(
-    (server: string, options?: MagpieRequestOptions) => listMagpieMcpToolsRemote(server, options),
-    [],
+    async (server: string, options?: MagpieRequestOptions) => {
+      if (!isMagpieActionAllowed()) {
+        return { ok: false, server, tools: [], error: MAGPIE_UNAVAILABLE_ERROR };
+      }
+      return listMagpieMcpToolsRemote(server, options);
+    },
+    [isMagpieActionAllowed],
   );
 
   const invokeMcpTool = useCallback(
-    (server: string, tool: string, args: Record<string, unknown> = {}) => callMagpieMcpRemote(server, tool, args),
-    [],
+    async (server: string, tool: string, args: Record<string, unknown> = {}) => {
+      if (!isMagpieActionAllowed()) {
+        return { ok: false, server, tool, contentText: '', error: MAGPIE_UNAVAILABLE_ERROR };
+      }
+      return callMagpieMcpRemote(server, tool, args);
+    },
+    [isMagpieActionAllowed],
   );
 
   const fetchSessionRoute = useCallback(
-    (sessionId: string) => fetchMagpieSessionRouteRemote(sessionId),
-    [],
+    async (sessionId: string) => {
+      if (!isMagpieActionAllowed()) {
+        return null;
+      }
+      return fetchMagpieSessionRouteRemote(sessionId);
+    },
+    [isMagpieActionAllowed],
   );
 
   return useMemo<MagpiePluginStore>(() => ({

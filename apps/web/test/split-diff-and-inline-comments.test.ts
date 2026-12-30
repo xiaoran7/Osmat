@@ -139,6 +139,7 @@ import { DiffLineCommentPopover } from '../src/components/DiffLineCommentPopover
 import { addRemoteSessionQuote } from '../src/components/AgentHubComposerDock';
 import { AgentHubToolCard } from '../src/components/AgentHubToolCard';
 import { MarkdownView } from '../src/components/MarkdownView';
+import { consumeTopOverlayBack, registerOverlayBackHandler } from '../src/utils/overlayBackStack';
 
 function findElements(
   node: ReactNode,
@@ -470,9 +471,9 @@ describe('UnifiedDiffViewer responsive toggle & inline comment popover', () => {
     unmountHarness(h);
   });
 
-  it('handles Enter / Ctrl+Enter submit and Escape close inside DiffLineCommentPopover', () => {
+  it('handles dialog-level Escape, IME guards, overlay back stack, and textarea Enter / Ctrl+Enter submit', () => {
     const onSubmit = vi.fn();
-    const onClose = vi.fn();
+    let onClose = vi.fn();
     const h = createHarness();
     const render = () =>
       renderWithHarness(h, () =>
@@ -486,28 +487,68 @@ describe('UnifiedDiffViewer responsive toggle & inline comment popover', () => {
       );
 
     let tree = render();
+    flushEffects(h);
     const textarea = findElements(tree, (el) => el.type === 'textarea')[0]!;
     (textarea.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: 'Check edge case' } });
     tree = render();
+    const dialog = findElements(tree, (el) => el.props.role === 'dialog')[0]!;
     const updatedTextarea = findElements(tree, (el) => el.type === 'textarea')[0]!;
+    const cancelBtn = findElements(tree, (el) => el.type === 'button' && el.props.className === 'ah-diff-comment-cancel')[0]!;
+    const dialogKeyDown = dialog.props.onKeyDown as (e: Record<string, unknown>) => void;
+    const inputKeyDown = updatedTextarea.props.onKeyDown as (e: Record<string, unknown>) => void;
 
-    (updatedTextarea.props.onKeyDown as (e: Record<string, unknown>) => void)({
-      key: 'Escape', preventDefault: vi.fn(), stopPropagation: vi.fn(), nativeEvent: { isComposing: true },
-    });
+    // CJK IME composition events do not dismiss the popover
+    for (const imeEvt of [
+      { key: 'Escape', isComposing: true },
+      { key: 'Escape', nativeEvent: { isComposing: true } },
+      { key: 'Process', nativeEvent: { isComposing: false } },
+      { key: 'Escape', keyCode: 229, nativeEvent: { isComposing: false } },
+      { key: 'Escape', nativeEvent: { isComposing: false, keyCode: 229 } },
+    ]) {
+      dialogKeyDown({ preventDefault: vi.fn(), stopPropagation: vi.fn(), ...imeEvt });
+    }
     expect(onClose).not.toHaveBeenCalled();
 
-    // Escape closes without submitting
-    (updatedTextarea.props.onKeyDown as (e: Record<string, unknown>) => void)({
-      key: 'Escape',
+    // Escape on dialog closes from both textarea and button targets without submitting
+    for (const target of [updatedTextarea, cancelBtn]) {
+      const preventDefault = vi.fn();
+      const stopPropagation = vi.fn();
+      dialogKeyDown({
+        key: 'Escape',
+        target,
+        preventDefault,
+        stopPropagation,
+        nativeEvent: { isComposing: false },
+      });
+      expect(preventDefault).toHaveBeenCalledTimes(1);
+      expect(stopPropagation).toHaveBeenCalledTimes(1);
+    }
+    expect(onClose).toHaveBeenCalledTimes(2);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // Enter on dialog (e.g. focused Close/Cancel/Add quote button) preserves native button behavior
+    const btnEnterPrevent = vi.fn();
+    dialogKeyDown({
+      key: 'Enter',
+      target: cancelBtn,
+      preventDefault: btnEnterPrevent,
+      stopPropagation: vi.fn(),
+      nativeEvent: { isComposing: false },
+    });
+    expect(btnEnterPrevent).not.toHaveBeenCalled();
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // Enter and Ctrl+Enter on textarea submit current note
+    inputKeyDown({
+      key: 'Enter',
+      ctrlKey: false,
+      shiftKey: false,
+      metaKey: false,
       preventDefault: vi.fn(),
       stopPropagation: vi.fn(),
       nativeEvent: { isComposing: false },
     });
-    expect(onClose).toHaveBeenCalledTimes(1);
-    expect(onSubmit).not.toHaveBeenCalled();
-
-    // Ctrl+Enter submits current note
-    (updatedTextarea.props.onKeyDown as (e: Record<string, unknown>) => void)({
+    inputKeyDown({
       key: 'Enter',
       ctrlKey: true,
       shiftKey: false,
@@ -516,8 +557,26 @@ describe('UnifiedDiffViewer responsive toggle & inline comment popover', () => {
       stopPropagation: vi.fn(),
       nativeEvent: { isComposing: false },
     });
-    expect(onSubmit).toHaveBeenCalledWith('Check edge case');
+    expect(onSubmit).toHaveBeenCalledTimes(2);
+    expect(onSubmit).toHaveBeenLastCalledWith('Check edge case');
+
+    // Overlay back handler uses stable ref across parent re-renders and unregisters on unmount
+    const outerBack = vi.fn();
+    const unregisterOuter = registerOverlayBackHandler(outerBack);
+    const nextOnClose = vi.fn();
+    onClose = nextOnClose;
+    render();
+    flushEffects(h);
+    // Re-rendering with a new onClose must not re-push above outerBack
+    expect(consumeTopOverlayBack()).toBe(true);
+    expect(outerBack).toHaveBeenCalledTimes(1);
+    expect(nextOnClose).not.toHaveBeenCalled();
+    unregisterOuter();
+    expect(consumeTopOverlayBack()).toBe(true);
+    expect(nextOnClose).toHaveBeenCalledTimes(1);
+
     unmountHarness(h);
+    expect(consumeTopOverlayBack()).toBe(false);
   });
 
   it('renders SplitDiffTable SSR markup with localized Chinese & English labels inside ScrollableCodeRegion', () => {
@@ -647,7 +706,7 @@ describe('UnifiedDiffViewer responsive toggle & inline comment popover', () => {
     expect(querySelector).toHaveBeenCalledWith('.ah-diff-comment-trigger[aria-expanded="true"]');
     expect(currentTrigger.focus).toHaveBeenCalledWith({ preventScroll: true });
 
-    // Re-open in Split mode and close via Escape inside DiffLineCommentPopover -> restores focus
+    // Re-open in Split mode and close via dialog Escape & overlay back -> restores focus
     const remountedTrigger = { focus: vi.fn() };
     querySelector.mockReturnValue(remountedTrigger);
     (line13Trigger.props.onClick as () => void)();
@@ -658,16 +717,35 @@ describe('UnifiedDiffViewer responsive toggle & inline comment popover', () => {
     const popTree = renderWithHarness(popHarness, () =>
       DiffLineCommentPopover(popoverBeforeEsc.props as never),
     );
-    const textarea = findElements(popTree, (el) => el.type === 'textarea')[0]!;
-    (textarea.props.onKeyDown as (e: Record<string, unknown>) => void)({
+    flushEffects(popHarness);
+    const dialog = findElements(popTree, (el) => el.props.role === 'dialog')[0]!;
+    (dialog.props.onKeyDown as (e: Record<string, unknown>) => void)({
       key: 'Escape',
       preventDefault: vi.fn(),
       stopPropagation: vi.fn(),
       nativeEvent: { isComposing: false },
     });
     expect(remountedTrigger.focus).toHaveBeenCalledWith({ preventScroll: true });
-
     unmountHarness(popHarness);
+
+    // Re-open and close via consumeTopOverlayBack() -> closes popover and restores trigger focus
+    const backTrigger = { focus: vi.fn() };
+    querySelector.mockReturnValue(backTrigger);
+    (line13Trigger.props.onClick as () => void)();
+    tree = render();
+    const splitBeforeBack = SplitFn(findElements(tree, (el) => el.type === SplitDiffTable)[0]!.props);
+    const popoverBeforeBack = findElements(splitBeforeBack, (el) => el.type === DiffLineCommentPopover)[0]!;
+    const backHarness = createHarness();
+    renderWithHarness(backHarness, () => DiffLineCommentPopover(popoverBeforeBack.props as never));
+    flushEffects(backHarness);
+    expect(consumeTopOverlayBack()).toBe(true);
+    expect(backTrigger.focus).toHaveBeenCalledWith({ preventScroll: true });
+    tree = render();
+    const splitAfterBack = SplitFn(findElements(tree, (el) => el.type === SplitDiffTable)[0]!.props);
+    expect(findElements(splitAfterBack, (el) => el.type === DiffLineCommentPopover)).toHaveLength(0);
+
+    unmountHarness(backHarness);
+    expect(consumeTopOverlayBack()).toBe(false);
     unmountHarness(h);
   });
 });

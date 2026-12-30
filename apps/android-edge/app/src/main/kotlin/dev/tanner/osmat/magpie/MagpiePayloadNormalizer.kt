@@ -35,6 +35,8 @@ import kotlin.math.abs
 internal object MagpiePayloadNormalizer {
 
     private const val DAY_MS = 86_400_000L
+    private const val MAX_UTC_PLUS_OFFSET_MS = 14L * 60 * 60 * 1000
+    private const val CLOCK_SKEW_TOLERANCE_MS = 5L * 60 * 1000
     private val DATE_ONLY_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}$")
     private const val UTF8_BOM = '\uFEFF'
     private val HTML_PREFIX_REGEX = Regex("^<(?:!doctype\\s+html|html\\b)", RegexOption.IGNORE_CASE)
@@ -533,7 +535,7 @@ internal object MagpiePayloadNormalizer {
         val usageObj = if (usage.ok) normalizeUsageSummary(json.parseObjectOrNull(stripLeadingBom(usage.bodyJson)), window) else null
         fun parseEl(raw: String): JsonElement? = runCatching { json.parseToJsonElement(stripLeadingBom(raw).trim()) }.getOrNull()
 
-        val anyOk = hello.ok || limit.ok || statusline.ok || quotas.ok || accounts.ok ||
+        val anyOk = limit.ok || statusline.ok || quotas.ok || accounts.ok ||
             usage.ok || requests.ok || concurrency.ok || trace.ok || mcp.ok
         val invalidResponse = !anyOk && resMap.values.any { it.errorCode == "MAGPIE_INVALID_RESPONSE" }
         val snapshot = buildJsonObject {
@@ -602,8 +604,10 @@ internal object MagpiePayloadNormalizer {
             if (ts == null) return@filter false
             parseableCount += 1
             if (isAll) return@filter true
-            if (ts > nowMs) return@filter false
-            if (DATE_ONLY_REGEX.matches(rawTime)) ts + DAY_MS > cutoffMs else ts >= cutoffMs
+            val isDateOnly = DATE_ONLY_REGEX.matches(rawTime)
+            val maxAllowedTs = nowMs + if (isDateOnly) MAX_UTC_PLUS_OFFSET_MS else CLOCK_SKEW_TOLERANCE_MS
+            if (ts > maxAllowedTs) return@filter false
+            if (isDateOnly) ts + DAY_MS > cutoffMs else ts >= cutoffMs
         }
         if (parseableCount == 0) return null
         if (selected.isEmpty()) {

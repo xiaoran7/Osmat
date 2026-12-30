@@ -57,7 +57,7 @@ export function ComposerModelControl<Level extends string>({
   const adjustable = Boolean(supported?.length);
   const showModels = models || !adjustable;
   const style = useComposerPopoverStyle({
-    open, anchorRef: isMobile ? composerCardRef : anchorRef, composerCardRef,
+    open, anchorRef, composerCardRef,
     isMobile, desiredDesktopWidth: 292, align: isMobile ? 'center' : 'start',
   });
   const toggle = (showList: boolean) => {

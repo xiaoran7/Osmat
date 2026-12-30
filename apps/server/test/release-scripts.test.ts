@@ -137,6 +137,8 @@ function createReleaseWorkspace(opts: {
   driverVersion?: string;
   driverPeVersion?: string;
   runnerNativeVersion?: string;
+  runnerVersion?: string;
+  pinnedRunnerVersion?: string;
   arm64ApkVersion?: string;
   x86ApkVersion?: string;
   arm64Utf16?: boolean;
@@ -145,8 +147,13 @@ function createReleaseWorkspace(opts: {
   const deliverablesDir = join(rootDir, 'deliverables');
   mkdirSync(deliverablesDir, { recursive: true });
   const releaseDir = join(rootDir, 'apps/desktop-win/target/release');
+  const pinnedRunnerVersion = opts.pinnedRunnerVersion ?? '2.8.81';
 
   writeFixtureFile(join(rootDir, 'package.json'), `${JSON.stringify({ version: opts.version }, null, 2)}\n`);
+  writeFixtureFile(
+    join(rootDir, 'agenthub-compat.json'),
+    `${JSON.stringify({ schema_version: 2, runner: { version: pinnedRunnerVersion } }, null, 2)}\n`,
+  );
   const hubStamp = formatHubBundleVersionStamp(opts.hubVersion ?? opts.version);
   writeFixtureFile(
     join(releaseDir, 'hub/osmat-hub.mjs'),
@@ -176,7 +183,7 @@ function createReleaseWorkspace(opts: {
     ['hub/quickjs.wasm', 'fake-wasm'],
     ['hub/node.exe', 'fake-node'],
     ['hub/NODE-LICENSE.txt', 'MIT'],
-    ['runner/osmat-runner.exe', 'fake-runner'],
+    ['runner/osmat-runner.exe', `agenthub-runner\0${opts.runnerVersion ?? pinnedRunnerVersion}\0`],
     ['runner/AGENTHUB-LICENSE.txt', 'MIT'],
     ['hub/node_modules/playwright-core/package.json', '{"name":"playwright-core","version":"1.0.0"}\n'],
   ] as const) {

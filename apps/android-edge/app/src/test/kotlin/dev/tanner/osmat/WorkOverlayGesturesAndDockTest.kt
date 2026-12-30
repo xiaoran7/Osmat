@@ -598,4 +598,65 @@ class WorkOverlayGesturesAndDockTest {
             OsmatNotificationHelper.screenInteractiveProvider = prevScreenProvider
         }
     }
+
+    @Test
+    fun `landscape overlay panel and tucked handle adapt dimensions and respect side cutout safe bounds`() {
+        val density = 3f
+        // Landscape 2400x1080 with left camera cutout (120px) and right nav bar (96px) -> safeW=2184, safeH=960
+        val (landW, landH) = OsmatWorkOverlayView.resolvePanelDimensions(2184, 960, density)
+        assertEquals(1223, landW) // 56% of 2184px = 1223px (~408dp, within 340dp..460dp)
+        assertEquals(912, landH) // 960 - 16dp (48px)
+        val (portW, portH) = OsmatWorkOverlayView.resolvePanelDimensions(1080, 2170, density)
+        assertEquals(912, portW) // 304dp * 3
+        assertEquals(1704, portH) // 568dp * 3
+
+        val (landHandleW, landHandleH) = OsmatWorkOverlayView.resolveHandleDimensions(2184, 960, density)
+        assertEquals(84, landHandleW) // 28dp * 3
+        assertEquals(144, landHandleH) // min(48dp*3=144, 24%*960=230)
+        val (_, tinyHandleH) = OsmatWorkOverlayView.resolveHandleDimensions(1200, 400, density)
+        assertEquals(108, tinyHandleH) // clamped at 36dp * 3
+
+        val leftTuckedLandscape = OsmatWorkOverlayView.computeWindowFrame(
+            displayLeft = 0,
+            displayRight = 2400,
+            safeTop = 72,
+            safeBottom = 1032,
+            panelLeft = 300,
+            panelTop = 96,
+            panelWidth = landW,
+            panelHeight = landH,
+            handleWidth = landHandleW,
+            handleHeight = landHandleH,
+            handleTop = 400,
+            dock = Dock.LEFT,
+            visualEdge = Dock.LEFT,
+            animating = false,
+            safeLeft = 120,
+            safeRight = 2304,
+        )
+        assertEquals(120, leftTuckedLandscape.x)
+        assertEquals(landHandleW, leftTuckedLandscape.width)
+        assertEquals(landHandleH, leftTuckedLandscape.height)
+
+        val rightTuckedLandscape = OsmatWorkOverlayView.computeWindowFrame(
+            displayLeft = 0,
+            displayRight = 2400,
+            safeTop = 72,
+            safeBottom = 1032,
+            panelLeft = 300,
+            panelTop = 96,
+            panelWidth = landW,
+            panelHeight = landH,
+            handleWidth = landHandleW,
+            handleHeight = landHandleH,
+            handleTop = 400,
+            dock = Dock.RIGHT,
+            visualEdge = Dock.RIGHT,
+            animating = false,
+            safeLeft = 120,
+            safeRight = 2304,
+        )
+        assertEquals(2304 - landHandleW, rightTuckedLandscape.x)
+        assertTrue(rightTuckedLandscape.handleOnRight)
+    }
 }

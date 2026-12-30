@@ -39,6 +39,10 @@ class AgentHubGatewayClient(
     private val onFcmSyncStateChanged: ((Boolean) -> Unit)? = null,
     internal val openConnection: (String) -> HttpURLConnection = { URI(it).toURL().openConnection() as HttpURLConnection },
 ) {
+    @Volatile internal var ssePreHeaderTimeoutMs: Long = SSE_PRE_HEADER_READ_TIMEOUT_MS.toLong()
+    @Volatile internal var loginReadTimeoutMs: Int = READ_TIMEOUT_MS
+    @Volatile internal var maxResponseBytes: Int = AgentHubHttpCancelSupport.DEFAULT_MAX_RESPONSE_BYTES
+
     data class GatewayCallResult(
         val ok: Boolean,
         val status: Int,
@@ -77,7 +81,7 @@ class AgentHubGatewayClient(
     fun statusJson(): JsonObject = statusProbeResult().body
 
     internal fun statusProbeResult(): AgentHubStatusProbe.StatusProbeResult =
-        AgentHubStatusProbe.probe(configStore, json) { path, timeoutMs, isCancelled, onAbortableConnection ->
+        AgentHubStatusProbe.probe(configStore, json, accountGenerationProvider = { accountGeneration.get() }) { path, timeoutMs, isCancelled, onAbortableConnection ->
             proxyJson(
                 "GET",
                 path,
@@ -142,7 +146,7 @@ class AgentHubGatewayClient(
                 requestMethod = "POST"
                 instanceFollowRedirects = false
                 connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
+                readTimeout = loginReadTimeoutMs
                 doOutput = true
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
@@ -162,7 +166,8 @@ class AgentHubGatewayClient(
                 )
             }
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val bodyText = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+            val loginMaxBytes = minOf(maxResponseBytes, AgentHubHttpCancelSupport.DEFAULT_MAX_LOGIN_RESPONSE_BYTES)
+            val bodyText = AgentHubHttpCancelSupport.readTextWithCancel(stream, null, conn, loginReadTimeoutMs.toLong(), loginMaxBytes)
 
             if (code !in 200..299) {
                 shouldDisconnect = true
@@ -407,7 +412,9 @@ class AgentHubGatewayClient(
                     )
                 }
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val bodyText = AgentHubHttpCancelSupport.readTextWithCancel(stream, effectiveCancelled)
+                val bodyText = AgentHubHttpCancelSupport.readTextWithCancel(
+                    stream, effectiveCancelled, conn, effectiveReadTimeout.toLong(), maxResponseBytes,
+                )
                 val contentType = conn.contentType
                 val rawRetryAfter = RetryAfterHeaderCodec.readRawHeader(conn, code)
                 val safeRetryAfter = RetryAfterHeaderCodec.sanitize(rawRetryAfter)
@@ -440,6 +447,7 @@ class AgentHubGatewayClient(
                 }
                 lastError = e
                 if (!allowRetry || attempt + 1 >= maxAttempts) break
+                if (e is AgentHubHttpCancelSupport.ResponseBodyTooLargeException) break
                 if (isNonRecoverableSslException(e)) break
                 if (isSocketTimeoutException(e) && attempt > 0) break
                 nextRetryDelayMs = computeRetryDelayMs(attempt)
@@ -499,7 +507,7 @@ class AgentHubGatewayClient(
                 requestMethod = "GET"
                 instanceFollowRedirects = false
                 connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = SSE_PRE_HEADER_READ_TIMEOUT_MS
+                readTimeout = SSE_READ_TIMEOUT_MS
                 setRequestProperty("Accept", contentType)
                 setRequestProperty("Accept-Encoding", "identity")
                 setRequestProperty("Cache-Control", "no-cache")
@@ -517,7 +525,9 @@ class AgentHubGatewayClient(
                 )
                 return
             }
-            val code = readValidResponseCode(conn)
+            val code = AgentHubHttpCancelSupport.readResponseCodeWithWatchdog(
+                conn, ssePreHeaderTimeoutMs,
+            ) { !activeSseConnections.isGenerationCurrent(streamGeneration) }
             if (code in 300..399) {
                 headersWritten = true
                 writeRawJson(
@@ -546,7 +556,6 @@ class AgentHubGatewayClient(
                 writeRawJson(clientOutput, if (desktopPath == null) 502 else 501, invalidSseErr, loopbackHost, boundPort)
                 return
             }
-            conn.readTimeout = SSE_READ_TIMEOUT_MS
             val replayEpoch = conn.getHeaderField("x-agenthub-replay-epoch")?.trim()?.takeIf { it.isNotEmpty() }
             val header = buildString {
                 append("HTTP/1.1 200 OK\r\n")

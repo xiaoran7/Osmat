@@ -2,6 +2,8 @@ package dev.tanner.osmat.keepalive
 
 import dev.tanner.osmat.security.PcSessionContextSupport
 import dev.tanner.osmat.security.PcSessionContextSupport.AgentHubAccountScope
+import dev.tanner.osmat.security.SecureConfigStore
+import dev.tanner.osmat.security.SessionStoreSupport
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -17,6 +19,7 @@ internal object OnDeviceToolPersistenceSupport {
     private const val DEFAULT_MEMORY_VIEW_ENTRYPOINT = "GET /v1/memory"
     private val SAFE_MEMORY_ACTION_RE = Regex("^[a-zA-Z0-9_-]{1,24}$")
     private const val DEFAULT_MAX_PERSIST_CHARS = 16_000
+    private const val DEFAULT_ABORT_MESSAGE = "Run aborted."
 
     data class PersistedToolOutcome(
         val content: String,
@@ -96,5 +99,60 @@ internal object OnDeviceToolPersistenceSupport {
             isError = !toolOk,
             imageCount = if (hasScreenshot) 1 else 0,
         )
+    }
+
+    /**
+     * Synthesizes error tool results for any assistant [SecureConfigStore.StoredToolCall]
+     * staged in [pendingPersist] that does not yet have a matching tool-role message.
+     *
+     * Idempotent across repeated invocations and safe when [pendingPersist] is empty
+     * (e.g. cleared by a fenced append).
+     */
+    fun appendAbortedToolResults(
+        pendingPersist: MutableList<SecureConfigStore.StoredSessionMessage>,
+        abortMessage: String,
+        timestampMs: Long = System.currentTimeMillis(),
+    ): Int {
+        if (pendingPersist.isEmpty()) return 0
+        val resolvedCallIds = HashSet<String>()
+        for (msg in pendingPersist) {
+            if (SessionStoreSupport.isToolRole(msg.role)) {
+                val cid = msg.toolCallId.trim()
+                if (cid.isNotEmpty()) resolvedCallIds.add(cid)
+            }
+        }
+        val missingCalls = ArrayList<SecureConfigStore.StoredToolCall>()
+        for (msg in pendingPersist) {
+            if (msg.role == "assistant" && msg.toolCalls.isNotEmpty()) {
+                for (call in msg.toolCalls) {
+                    val cid = call.id.trim()
+                    if (cid.isNotEmpty() && resolvedCallIds.add(cid)) {
+                        missingCalls.add(call)
+                    }
+                }
+            }
+        }
+        if (missingCalls.isEmpty()) return 0
+        val resolvedMsg = abortMessage.trim().ifEmpty { DEFAULT_ABORT_MESSAGE }
+        val payload = buildJsonObject {
+            put("ok", false)
+            put("code", "RUN_ABORTED")
+            put("aborted", true)
+            put("error", resolvedMsg)
+        }.toString()
+        for (call in missingCalls) {
+            pendingPersist.add(
+                SecureConfigStore.StoredSessionMessage(
+                    role = "tool",
+                    content = payload,
+                    timestampMs = timestampMs,
+                    entryId = "${call.id}_res",
+                    toolCallId = call.id,
+                    toolName = call.name,
+                    isError = true,
+                ),
+            )
+        }
+        return missingCalls.size
     }
 }

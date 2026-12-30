@@ -125,6 +125,22 @@ pub(crate) fn compute_activity_from_ticks(
     (state, idle_secs)
 }
 
+pub(crate) fn resolve_activity_for_session(
+    input_ticks: Option<(u64, u32)>,
+    session_away: bool,
+) -> (&'static str, Option<u64>) {
+    let computed = input_ticks.map(|(now_ms, last_input_dw_time)| {
+        compute_activity_from_ticks(now_ms, last_input_dw_time)
+    });
+    if session_away {
+        return ("idle", computed.map(|(_, idle_secs)| idle_secs));
+    }
+    match computed {
+        Some((state, idle_secs)) => (state, Some(idle_secs)),
+        None => ("unknown", None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +266,80 @@ mod tests {
             compute_activity_from_ticks(0x1_0000_0000, 16),
             ("active", 0)
         );
+    }
+
+    #[test]
+    fn resolve_activity_for_session_gates_locked_and_disconnected_without_faking_idle_secs() {
+        #[derive(Clone, Copy)]
+        enum SessionKind {
+            Ready,
+            Locked,
+            Disconnected,
+            Unknown,
+        }
+        let is_away = |s: SessionKind| matches!(s, SessionKind::Locked | SessionKind::Disconnected);
+
+        // Ready & Unknown preserve GetLastInputInfo classification (< 300s active, >= 300s idle, None -> unknown)
+        for session in [SessionKind::Ready, SessionKind::Unknown] {
+            let away = is_away(session);
+            assert_eq!(
+                resolve_activity_for_session(Some((15_000, 0)), away),
+                ("active", Some(15))
+            );
+            assert_eq!(
+                resolve_activity_for_session(Some((300_000, 1_000)), away),
+                ("active", Some(299))
+            );
+            assert_eq!(
+                resolve_activity_for_session(Some((300_000, 0)), away),
+                ("idle", Some(300))
+            );
+            assert_eq!(resolve_activity_for_session(None, away), ("unknown", None));
+            // Rollover and forward skew preserved
+            assert_eq!(
+                resolve_activity_for_session(Some((0x1_0000_0100, 0xFFFF_FF00)), away),
+                ("active", Some(0))
+            );
+            assert_eq!(
+                resolve_activity_for_session(Some((0x1_0004_93E0, 0xFFFF_F000)), away),
+                ("idle", Some(304))
+            );
+            assert_eq!(
+                resolve_activity_for_session(Some((10_000, 10_016)), away),
+                ("active", Some(0))
+            );
+        }
+
+        // Locked & Disconnected immediately report "idle" even when idle_secs < 300,
+        // preserving real idle_secs or None if GetLastInputInfo fails.
+        for session in [SessionKind::Locked, SessionKind::Disconnected] {
+            let away = is_away(session);
+            assert_eq!(
+                resolve_activity_for_session(Some((15_000, 0)), away),
+                ("idle", Some(15))
+            );
+            assert_eq!(
+                resolve_activity_for_session(Some((300_000, 1_000)), away),
+                ("idle", Some(299))
+            );
+            assert_eq!(
+                resolve_activity_for_session(Some((300_000, 0)), away),
+                ("idle", Some(300))
+            );
+            assert_eq!(resolve_activity_for_session(None, away), ("idle", None));
+            // Rollover and forward skew still clamp/preserve real elapsed seconds under away state
+            assert_eq!(
+                resolve_activity_for_session(Some((0x1_0000_0100, 0xFFFF_FF00)), away),
+                ("idle", Some(0))
+            );
+            assert_eq!(
+                resolve_activity_for_session(Some((0x1_0004_93E0, 0xFFFF_F000)), away),
+                ("idle", Some(304))
+            );
+            assert_eq!(
+                resolve_activity_for_session(Some((10_000, 10_016)), away),
+                ("idle", Some(0))
+            );
+        }
     }
 }

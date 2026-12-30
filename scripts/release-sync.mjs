@@ -22,6 +22,7 @@ import {
   RELEASE_ASSET_SUFFIXES,
   SEMVER_CORE_RE,
   SHA256_HEX_RE,
+  assertStagedRunnerFreshness,
   checksumManifestName,
   computeFileIntegrity,
   verifyReleaseChecksums,
@@ -316,6 +317,7 @@ export function assertWindowsExecutableVersion(exePath, expectedVersion, options
   if (!existsSync(exePath) || statSync(exePath).size <= 0) {
     throw new Error(`Missing Windows executable: ${exePath}`);
   }
+  const versionSource = options.versionSource ?? 'package.json';
   const buf = readFileSync(exePath);
   const peVersions = extractPeVersionInfoStrings(buf);
   if (peVersions.length > 0) {
@@ -323,7 +325,7 @@ export function assertWindowsExecutableVersion(exePath, expectedVersion, options
     for (const { key, value } of peVersions) {
       if (value !== expectedVersion && value !== expectedQuad) {
         throw new Error(
-          `Stale Windows executable (${exePath}): PE ${key} "${value}" does not match package.json v${expectedVersion}. Rebuild Windows desktop release first.`,
+          `Stale Windows executable (${exePath}): PE ${key} "${value}" does not match ${versionSource} v${expectedVersion}. Rebuild Windows desktop release first.`,
         );
       }
     }
@@ -336,7 +338,7 @@ export function assertWindowsExecutableVersion(exePath, expectedVersion, options
   }
   if (!bufferContainsVersionUtf8(buf, expectedVersion) && !bufferContainsVersionUtf16Le(buf, expectedVersion)) {
     throw new Error(
-      `Stale Windows executable (${exePath}): embedded version does not match package.json v${expectedVersion}. Rebuild Windows desktop release first.`,
+      `Stale Windows executable (${exePath}): embedded version does not match ${versionSource} v${expectedVersion}. Rebuild Windows desktop release first.`,
     );
   }
 }
@@ -550,6 +552,7 @@ export function archiveDeliverables(options = {}) {
       throw new Error(`Missing Windows ZIP input: ${zipInputPath}`);
     }
   }
+  assertStagedRunnerFreshness(rootDir, join(releaseDir, 'runner/osmat-runner.exe'), assertWindowsExecutableVersion);
   const playwrightDir = join(releaseDir, WINDOWS_ZIP_PLAYWRIGHT_DIR);
   if (!hasNonEmptyFile(playwrightDir)) {
     throw new Error(`Missing Windows ZIP input directory or files: ${playwrightDir}`);
@@ -629,8 +632,9 @@ export function archiveDeliverables(options = {}) {
     ? ['windowsDesktop', ...Object.keys(preservedAndroidAssets)]
     : ['windowsDesktop', ...ANDROID_ASSET_KEYS];
   const manifest = { version: `v${version}`, assets };
-  const latestPath = writeLatestManifestAtomic(deliverablesDir, manifest, version, requiredTargets);
+  validateReleaseManifest(manifest, version, requiredTargets);
   const checksumPath = writeChecksumManifestAtomic(deliverablesDir, manifest, version);
+  const latestPath = writeLatestManifestAtomic(deliverablesDir, manifest, version, requiredTargets);
   keepSet.add(checksumManifestName(version));
 
   // Clean older Osmat-v* files ONLY after latest.json and SHA256 manifest are atomically written and verified on disk.

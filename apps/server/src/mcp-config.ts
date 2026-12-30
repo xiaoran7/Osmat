@@ -16,6 +16,7 @@ import {
 import {
   canonicalizePath,
   canonicalizeWorkspaceMcpConfigPath,
+  computeProjectMcpConfigHash,
   isProjectMcpApproved,
   resolveSafeWorkspaceMcpConfigPath,
 } from './mcp-trust.js';
@@ -214,11 +215,13 @@ export function loadLocalMcpServers(input?: string | LocalMcpLoadOptions): Local
     canonicalProjectFile && (!canonicalBaseFile || canonicalProjectFile !== canonicalBaseFile)
       ? canonicalProjectFile
       : '';
+  const projectFileHash = distinctCanonicalProjectFile ? (computeProjectMcpConfigHash(wsRoot) ?? '') : '';
   reconcileMcpPoolScope(scopeKey, [...baseSignatures, ...projectSignatures], {
     ...(ownerId ? { ownerId } : {}),
     homeDir: canonicalHomeDir,
     baseFile: canonicalBaseFile,
     projectFile: distinctCanonicalProjectFile,
+    projectFileHash,
     baseFileSignatures,
     baseSignatures,
     projectSignatures,

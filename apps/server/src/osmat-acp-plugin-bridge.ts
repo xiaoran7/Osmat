@@ -10,8 +10,13 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import {
+  buildAcpBridgeSessionFetchSnippet,
+  buildAcpBridgeStreamHelpersSnippet,
+} from './acp-bridge-stream-helpers.js';
 import { buildAcpBridgeRedactionSnippet } from './acp-memory-redaction.js';
 import {
+  buildAcpBridgeExternalCancelSnippet,
   buildAcpBridgeHistoryFilterSnippet,
   buildAcpBridgeHubDiscoverySnippet,
   buildAcpBridgePromptSnippet,
@@ -152,6 +157,8 @@ function bumpCancelGeneration(sid) {
 
 ${buildAcpBridgeHubDiscoverySnippet()}
 
+${buildAcpBridgeExternalCancelSnippet()}
+
 async function hubFetch(path, init = {}, timeoutMs = 4000) {
   const { url, token } = readHubEndpoint();
   if (!url) throw new Error('osmat_hub_offline');
@@ -181,6 +188,10 @@ const addPrefix = (sid) => {
 ${buildAcpBridgeRedactionSnippet()}
 
 ${buildAcpBridgeHistoryFilterSnippet()}
+
+${buildAcpBridgeSessionFetchSnippet()}
+
+${buildAcpBridgeStreamHelpersSnippet()}
 
 async function abortOwnedRun(runId, rec) {
   const cleanRunId = typeof runId === 'string' ? runId.trim() : '';
@@ -331,16 +342,12 @@ async function handleRequest(req) {
   }
   if (method === 'agenthub/history') {
     const sid = stripPrefix(params.sessionId || params.session_id || '');
-    if (!sid) { sendRes(id, { sessionId: '', items: [] }); return; }
-    try {
-      const r = await hubFetch('/v1/sessions/' + encodeURIComponent(sid) + '?branch=active', { method: 'GET' }, 3500);
-      const data = r.ok ? await r.json().catch(() => null) : null;
-      const entries = Array.isArray(data?.session?.entries) ? data.session.entries : [];
-      const items = projectEntriesToAcpHistory(entries);
-      sendRes(id, { sessionId: addPrefix(sid), items });
-    } catch {
-      sendRes(id, { sessionId: addPrefix(sid), items: [] });
-    }
+    if (!sid) { sendErr(id, -32602, 'sessionId is required'); return; }
+    const fetched = await fetchHubActiveSession(sid, 3500);
+    if (!fetched.ok) { sendErr(id, fetched.code, fetched.message); return; }
+    const entries = Array.isArray(fetched.session.entries) ? fetched.session.entries : [];
+    const items = projectEntriesToAcpHistory(entries);
+    sendRes(id, { sessionId: addPrefix(sid), items });
     return;
   }
   if (method === 'session/new') {
@@ -364,10 +371,22 @@ async function handleRequest(req) {
   }
   if (method === 'session/load') {
     const sid = stripPrefix(params.sessionId || params.session_id || '');
-    const r = await hubFetch('/v1/sessions/' + encodeURIComponent(sid), { method: 'GET' }, 4000);
-    if (!r.ok) { sendErr(id, -32004, 'Session not found: ' + sid); return; }
-    const data = await r.json().catch(() => null);
-    sendRes(id, { sessionId: addPrefix(sid), cwd: data?.session?.workspacePath || '', model: data?.session?.modelId || '' });
+    if (!sid) { sendErr(id, -32602, 'sessionId is required'); return; }
+    const fetched = await fetchHubActiveSession(sid, 4000);
+    if (!fetched.ok) { sendErr(id, fetched.code, fetched.message); return; }
+    const s = fetched.session;
+    const entries = Array.isArray(s.entries) ? s.entries : [];
+    const items = projectEntriesToAcpHistory(entries);
+    const modelVal = typeof s.modelId === 'string' ? s.modelId : '';
+    sendRes(id, {
+      sessionId: addPrefix(sid),
+      cwd: typeof s.workspacePath === 'string' ? s.workspacePath : '',
+      title: typeof s.title === 'string' ? s.title : '',
+      model: modelVal,
+      modelId: modelVal,
+      cancelled: Boolean(s.cancelled),
+      items,
+    });
     return;
   }
   if (method === 'session/cancel') {
@@ -376,6 +395,12 @@ async function handleRequest(req) {
     const rec = activeRuns.get(sid);
     if (rec) {
       await cancelActiveRun(sid, rec);
+    } else if (sid) {
+      const ext = await cancelExternalHubRuns(sid);
+      if (!ext.ok) {
+        sendErr(id, -32000, ext.message);
+        return;
+      }
     }
     sendRes(id, { cancelled: true, stopReason: 'cancelled', sessionId: addPrefix(sid) });
     return;
@@ -414,22 +439,9 @@ async function handleRequest(req) {
     const requestedRunId = 'run_acp_' + randomUUID().replace(/-/g, '').slice(0, 12);
     const runState = { ac, requestedRunId, runId: '', cancelled: false, denialFailed: false, abortedRunIds: new Set(), abortInFlight: new Map(), headerAbortTimer: null };
     activeRuns.set(sid, runState);
-    const toolNamesByCallId = new Map();
-    const taintedToolCalls = new Set();
-    const taintedToolTargets = new Map();
     const pushUpdate = (sessionUpdate, extra) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: wireSid, update: { sessionUpdate, ...extra } } });
-    const closeOpenTools = (reason) => {
-      for (const toolCallId of toolNamesByCallId.keys()) {
-        pushUpdate('tool_call_update', {
-          toolCallId,
-          status: 'failed',
-          content: [{ type: 'content', content: { type: 'text', text: reason } }],
-        });
-      }
-      toolNamesByCallId.clear();
-      taintedToolCalls.clear();
-      taintedToolTargets.clear();
-    };
+    const toolTracker = createBridgeToolStreamTracker(pushUpdate);
+    const closeOpenTools = (reason) => toolTracker.closeOpenTools(reason);
     try {
       const r = await hubFetch('/v1/runs/stream', {
         method: 'POST',
@@ -481,39 +493,15 @@ async function handleRequest(req) {
         } else if (evType === 'thinking_delta' || evType === 'thinking') {
           const text = typeof payload?.delta === 'string' ? payload.delta : typeof payload?.text === 'string' ? payload.text : '';
           if (text) pushUpdate('agent_thought_chunk', { content: { type: 'text', text } });
-        } else if (evType === 'tool_start' || evType === 'tool_end') {
-          const rawCallId = payload.toolCallId || payload.callId || payload.id;
-          const callKey = typeof rawCallId === 'string' ? rawCallId.trim() : '';
-          const toolCallId = callKey || 'tool';
-          if (evType === 'tool_start') {
-            const toolTitle = typeof payload.toolName === 'string' && payload.toolName.trim()
-              ? payload.toolName.trim()
-              : 'tool';
-            toolNamesByCallId.set(toolCallId, toolTitle);
-            const toolInput = payload.input !== undefined ? payload.input : payload.toolInput;
-            const taint = inspectMemoryToolCallTaint(payload.toolName, toolInput);
-            if (taint.tainted) {
-              taintedToolCalls.add(toolCallId);
-              if (taint.target) taintedToolTargets.set(toolCallId, taint.target);
-            }
-            pushUpdate('tool_call', { toolCallId, title: toolTitle, status: 'in_progress' });
-          } else {
-            const resolvedToolName = (typeof payload.toolName === 'string' && payload.toolName.trim())
-              ? payload.toolName.trim()
-              : (toolNamesByCallId.get(toolCallId) || '');
-            toolNamesByCallId.delete(toolCallId);
-            const wasTainted = taintedToolCalls.delete(toolCallId);
-            const hintedTarget = taintedToolTargets.get(toolCallId);
-            taintedToolTargets.delete(toolCallId);
-            const rawText = String(payload.outputPreview || payload.preview || payload.output || '');
-            const text = wasTainted
-              ? formatTaintedToolContentForAcp(resolvedToolName, rawText, hintedTarget)
-              : formatToolContentForAcp(resolvedToolName, rawText);
-            pushUpdate('tool_call_update', {
-              toolCallId, status: payload.isError || payload.ok === false ? 'failed' : 'completed',
-              content: [{ type: 'content', content: { type: 'text', text } }],
-            });
-          }
+        } else if (evType === 'tool_start') {
+          toolTracker.onToolStart(payload);
+        } else if (evType === 'tool_output_delta') {
+          toolTracker.onToolOutputDelta(payload);
+        } else if (evType === 'tool_end') {
+          toolTracker.onToolEnd(payload);
+        } else if (evType === 'usage_update') {
+          const usagePayload = buildBridgeUsageUpdatePayload(payload);
+          if (usagePayload) pushUpdate('usage_update', usagePayload);
         } else if (evType === 'approval_needed') {
           const approvalId = typeof payload?.approvalId === 'string' ? payload.approvalId.trim() : '';
           if (approvalId && !runState.cancelled && !ac.signal.aborted) {
@@ -542,6 +530,8 @@ async function handleRequest(req) {
             }
           }
         } else if (evType === 'run_done') {
+          const usagePayload = buildBridgeUsageUpdatePayload(payload);
+          if (usagePayload) pushUpdate('usage_update', usagePayload);
           runDone = true;
         } else if (evType === 'run_error') {
           if (payload?.aborted === true) {
@@ -583,6 +573,7 @@ async function handleRequest(req) {
         closeOpenTools('Tool cancelled');
         sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) });
       } else if (!runDone) {
+        await abortOwnedRun(runState.runId || runState.requestedRunId, runState);
         closeOpenTools('Tool interrupted: stream ended before run_done');
         sendErr(id, -32000, 'Osmat stream ended before run_done');
       } else {

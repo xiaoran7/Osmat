@@ -4,11 +4,12 @@ import dev.tanner.osmat.keepalive.parseObjectOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.util.Locale
 
 /**
  * Pure command receipt normalization for [AndroidCrossDevicePcClient.submitRunnerCommand].
  * Unwraps nested Cloud Gateway `ack["receipt"]` payloads and classifies accepted, rejected,
- * failed, and indeterminate outcomes with parity to `apps/server/src/local-runner-protocol.ts`
+ * failed, cancelled, and indeterminate outcomes with parity to `apps/server/src/local-runner-protocol.ts`
  * (`normalizeCommandReceiptResponse`) and `apps/server/src/cross-device-pc-actions.ts`.
  *
  * Author: Tanner
@@ -25,14 +26,17 @@ internal object AndroidCrossDeviceReceiptParser {
         hubId: String,
         cmdId: String,
         cursor: Long,
+        workspaceId: String? = null,
     ): AndroidCrossDevicePcClient.PcToolExecutionResult {
+        val cleanWorkspaceId = workspaceId?.trim()?.takeIf { it.isNotEmpty() }
         val ack = if (res.ok) json.parseObjectOrNull(res.bodyJson) else null
         if (ack == null) {
-            return indeterminateResult(res, runnerId, hubId, cmdId, cursor)
+            return indeterminateResult(res, runnerId, hubId, cmdId, cursor, cleanWorkspaceId)
         }
 
         val receipt = ack["receipt"].asJsonObjectOrNull() ?: ack
-        val reportedStatus = receipt["status"].asStringOrNull()?.trim().orEmpty()
+        val rawStatus = receipt["status"].asStringOrNull()?.trim()?.lowercase(Locale.US).orEmpty()
+        val reportedStatus = if (rawStatus == "canceled") "cancelled" else rawStatus
         val envelopeOkFalse = ack["ok"].asBooleanOrNull() == false
         val envelopeError = ack["error"].asStringOrNull()?.trim().orEmpty()
         val envelopeIndeterminate =
@@ -45,19 +49,24 @@ internal object AndroidCrossDeviceReceiptParser {
             (envelopeId.isNotEmpty() && envelopeId != cmdId) ||
             (receiptId.isNotEmpty() && receiptId != cmdId)
         ) {
-            return indeterminateResult(res, runnerId, hubId, cmdId, cursor)
+            return indeterminateResult(res, runnerId, hubId, cmdId, cursor, cleanWorkspaceId)
         }
 
-        if (reportedStatus == "rejected" || reportedStatus == "failed" || envelopeOkFalse) {
+        if (reportedStatus == "rejected" || reportedStatus == "failed" || reportedStatus == "cancelled" || envelopeOkFalse) {
             val resolvedStatus = when (reportedStatus) {
-                "rejected", "failed" -> reportedStatus
+                "rejected", "failed", "cancelled" -> reportedStatus
                 else -> "rejected"
+            }
+            val defaultCode = when (resolvedStatus) {
+                "failed" -> "command_failed"
+                "cancelled" -> "command_cancelled"
+                else -> "command_rejected"
             }
             val code = receipt["code"].asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
                 ?: receipt["error"].asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
                 ?: ack["code"].asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
                 ?: envelopeError.takeIf { it.isNotEmpty() }
-                ?: if (resolvedStatus == "failed") "command_failed" else "command_rejected"
+                ?: defaultCode
             val message = receipt["message"].asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
                 ?: ack["message"].asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
                 ?: code
@@ -71,6 +80,7 @@ internal object AndroidCrossDeviceReceiptParser {
                 put("hubSessionId", hubId)
                 put("commandId", cmdId)
                 put("cursor", cursor)
+                cleanWorkspaceId?.let { put("workspaceId", it) }
             }.toString()
             return AndroidCrossDevicePcClient.PcToolExecutionResult(
                 ok = false,
@@ -84,7 +94,7 @@ internal object AndroidCrossDeviceReceiptParser {
         val validAccepted = reportedStatus == "accepted" || reportedStatus == "running" || reportedStatus == "succeeded"
 
         if (!validQueued && !validAccepted) {
-            return indeterminateResult(res, runnerId, hubId, cmdId, cursor)
+            return indeterminateResult(res, runnerId, hubId, cmdId, cursor, cleanWorkspaceId)
         }
 
         val payload = buildJsonObject {
@@ -94,6 +104,7 @@ internal object AndroidCrossDeviceReceiptParser {
             put("hubSessionId", hubId)
             put("commandId", cmdId)
             put("cursor", cursor)
+            cleanWorkspaceId?.let { put("workspaceId", it) }
         }.toString()
         return AndroidCrossDevicePcClient.PcToolExecutionResult(
             ok = true,
@@ -103,7 +114,7 @@ internal object AndroidCrossDeviceReceiptParser {
         )
     }
 
-    internal fun isConflictCode(code: String): Boolean = when (code.trim().lowercase()) {
+    internal fun isConflictCode(code: String): Boolean = when (code.trim().lowercase(Locale.US)) {
         "host_generation_mismatch",
         "stale_host_generation",
         "turn_changed",
@@ -118,6 +129,7 @@ internal object AndroidCrossDeviceReceiptParser {
         hubId: String,
         cmdId: String,
         cursor: Long,
+        workspaceId: String?,
     ): AndroidCrossDevicePcClient.PcToolExecutionResult {
         val payload = buildJsonObject {
             put("ok", false)
@@ -128,6 +140,7 @@ internal object AndroidCrossDeviceReceiptParser {
             put("hubSessionId", hubId)
             put("commandId", cmdId)
             put("cursor", cursor)
+            workspaceId?.let { put("workspaceId", it) }
         }.toString()
         return AndroidCrossDevicePcClient.PcToolExecutionResult(
             ok = false,

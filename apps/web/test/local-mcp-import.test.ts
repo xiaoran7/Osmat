@@ -466,4 +466,113 @@ describe('LocalMcpImportDialog & SettingsLocalMcpPanel Import Flow', () => {
     expect(store.refreshCompiledPrompt).toHaveBeenCalledWith(true);
     hooks.cleanupEffects();
   });
+
+  it('pre-selects only one candidate per server name, enforces mutual exclusion on toggle, and renders localized Same name pill', async () => {
+    for (const locale of ['en', 'zh-CN'] as const) {
+      vi.resetModules();
+      const hooks = createHookHarness();
+      vi.doMock('react', hooks.mockReact);
+      vi.doMock('../src/i18n/messages', () => ({ useI18n: () => ({ locale }) }));
+
+      const discoverLocalMcpConfigs = vi.fn(async (): Promise<LocalMcpDiscoverResponse> => ({
+        ok: true,
+        sources: [
+          { sourceId: 'cursor', sourceLabel: 'Cursor', found: true, serverCount: 2 },
+          { sourceId: 'windsurf', sourceLabel: 'Windsurf', found: true, serverCount: 1 },
+        ],
+        candidates: [
+          {
+            sourceId: 'cursor',
+            sourceLabel: 'Cursor',
+            name: 'filesystem',
+            transport: 'stdio',
+            command: 'npx',
+            args: ['-y', '@modelcontextprotocol/server-filesystem', '/tmp/a'],
+            envKeys: [],
+            headerKeys: [],
+            disabled: false,
+            conflict: { global: false, workspace: false },
+          },
+          {
+            sourceId: 'windsurf',
+            sourceLabel: 'Windsurf',
+            name: 'filesystem',
+            transport: 'stdio',
+            command: 'npx',
+            args: ['-y', '@modelcontextprotocol/server-filesystem', '/tmp/b'],
+            envKeys: [],
+            headerKeys: [],
+            disabled: false,
+            conflict: { global: false, workspace: false },
+          },
+          {
+            sourceId: 'cursor',
+            sourceLabel: 'Cursor',
+            name: 'unique-docs',
+            transport: 'http',
+            url: 'https://mcp.example.com/docs',
+            envKeys: [],
+            headerKeys: [],
+            disabled: false,
+            conflict: { global: false, workspace: false },
+          },
+        ],
+        checkedAt: '2026-12-28T00:00:00.000Z',
+      }));
+
+      vi.doMock('../src/state/localMcpApi', async () => {
+        const actual = await vi.importActual<typeof import('../src/state/localMcpApi')>('../src/state/localMcpApi');
+        return { ...actual, discoverLocalMcpConfigs };
+      });
+
+      const { LocalMcpImportDialog } = await import('../src/components/LocalMcpDialogs');
+      const onClose = vi.fn();
+      const onImport = vi.fn(async (_scope: LocalMcpScope, _selections: LocalMcpImportSelection[]) => '');
+
+      const renderDialog = () => {
+        const tree = hooks.runRender(() =>
+          LocalMcpImportDialog({
+            canUseWorkspace: true,
+            workspacePath: '/repo/app',
+            initialScope: 'global',
+            onClose,
+            onImport,
+          }),
+        );
+        return { tree, elements: collectElements(tree) };
+      };
+
+      renderDialog();
+      await flushMicrotasks();
+      let { elements } = renderDialog();
+
+      const rows = elements.filter((el) => typeof el.props['data-import-candidate'] === 'string');
+      expect(rows).toHaveLength(3);
+
+      const expectedPill = locale === 'en' ? 'Same name' : '同名来源';
+      expect(textContent(rows[0])).toContain(expectedPill);
+      expect(textContent(rows[1])).toContain(expectedPill);
+      expect(textContent(rows[2])).not.toContain(expectedPill);
+
+      // Default selection: first filesystem (cursor) checked, second filesystem (windsurf) unchecked, unique-docs checked
+      let checkboxes = elements.filter((el) => el.type === 'input' && el.props.type === 'checkbox');
+      expect(checkboxes.map((el) => el.props.checked)).toEqual([true, false, true]);
+
+      // Checking windsurf filesystem automatically unchecks cursor filesystem (mutual exclusion)
+      (checkboxes[1]!.props.onChange as (e: { target: { checked: boolean } }) => void)({ target: { checked: true } });
+      ({ elements } = renderDialog());
+      checkboxes = elements.filter((el) => el.type === 'input' && el.props.type === 'checkbox');
+      expect(checkboxes.map((el) => el.props.checked)).toEqual([false, true, true]);
+
+      // Submitting sends only windsurf:filesystem and cursor:unique-docs (zero duplicate serverName)
+      const form = elements.find((el) => el.type === 'form')!;
+      await (form.props.onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({ preventDefault: () => undefined });
+      expect(onImport).toHaveBeenCalledWith('global', [
+        { sourceId: 'windsurf', serverName: 'filesystem' },
+        { sourceId: 'cursor', serverName: 'unique-docs' },
+      ]);
+      expect(onClose).toHaveBeenCalledTimes(1);
+      hooks.cleanupEffects();
+    }
+  });
 });

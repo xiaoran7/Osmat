@@ -491,4 +491,91 @@ describe('readRemoteHistory serverCursor advancement and lastPolledGlobalCursor 
     expect(res.events).toHaveLength(1);
     expect(res.events[0]?.cursor).toBe(0);
   });
+
+  it('recovers via readLocalSnapshot when incremental after > 0 local-direct catch-up hits truncated + snapshot_required', async () => {
+    const target = { runnerId: 'local-runner', hubSessionId: 'hub-direct-gap' };
+    const source = makeHistorySource({ ...target, localDirect: false });
+    const baseEvent = makeMessageEvent(target.runnerId, target.hubSessionId, 100, 'Before 8-page gap');
+    const recoveredSnapshot = {
+      cursor: 0,
+      runner_id: target.runnerId,
+      payload: {
+        type: 'event',
+        event: {
+          kind: 'history/snapshot',
+          hub_session_id: target.hubSessionId,
+          raw: {
+            params: {
+              items: [
+                { id: 'u1', role: 'user', text: 'Before 8-page gap' },
+                { id: 'a1', role: 'assistant', text: 'Recovered tail reply' },
+              ],
+            },
+          },
+        },
+      },
+    };
+    const seenEventUrls: string[] = [];
+
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname.includes('/sessions/')) {
+        return jsonResponse({
+          hub_session_id: target.hubSessionId,
+          provider: 'codex',
+          binding: { provider_session_id: 'prov-1' },
+          cursor: 2310,
+          replay_epoch: 'epoch-1',
+          commands: [],
+        });
+      }
+      seenEventUrls.push(url.search);
+      if (url.searchParams.get('osmat_snapshot') === '1') {
+        return jsonResponse({
+          ok: true,
+          local_direct: true,
+          events: [recoveredSnapshot],
+          cursor: 0,
+          server_cursor: 0,
+          has_more: false,
+        });
+      }
+      return jsonResponse({
+        ok: true,
+        local_direct: true,
+        truncated: true,
+        snapshot_required: true,
+        events: [],
+        cursor: 2148,
+        server_cursor: 2148,
+        has_more: false,
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1) Direct fetchRemoteEvents check with after > 0
+    const directRes = await fetchRemoteEvents(target.runnerId, target.hubSessionId, 100);
+    expect(directRes.ok).toBe(true);
+    expect(directRes.data?.localSnapshotRequired).toBe(true);
+    expect(directRes.data?.events).toEqual([]);
+
+    // 2) Full readRemoteHistory incremental catch-up triggers readLocalSnapshot (osmat_snapshot=1)
+    seenEventUrls.length = 0;
+    const warmCache: CachedRemoteSessionEntry = {
+      events: [baseEvent],
+      cursor: 100,
+      commands: [],
+      fetchedAt: Date.now(),
+      direct: false,
+      cursorMeta: { cursor: 100, lastPolledGlobalCursor: 100, replayEpoch: 'epoch-1' },
+    };
+    const res = (await readRemoteHistory(target, warmCache, new AbortController().signal, source))!;
+    expect(res).not.toBeNull();
+    expect(res.direct).toBe(true);
+    expect(res.events).toHaveLength(1);
+    expect(res.events[0]?.cursor).toBe(0);
+    expect(seenEventUrls).toHaveLength(2);
+    expect(seenEventUrls[0]).toContain('after=100');
+    expect(seenEventUrls[1]).toContain('osmat_snapshot=1');
+  });
 });

@@ -285,7 +285,7 @@ describe('Remote desktop clipboard sync fail-closed & lifecycle guards', () => {
     abortCtrl.abort();
     const aborted = await pending;
     expect(abortedSignal?.aborted).toBe(true);
-    expect(aborted).toEqual({ ok: false, error: 'aborted', data: undefined });
+    expect(aborted).toEqual({ ok: false, aborted: true, error: 'aborted', data: undefined });
   });
 
   it('shows failure toast on written: false and success toast on written: true in RemoteDesktopStage', async () => {

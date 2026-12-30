@@ -118,12 +118,16 @@ export function resolveAnthropicGenerationFields(
       budgetTokens = Math.max(1024, safeMaxTokens - 1024);
     }
   }
+  const clampedTemp =
+    !enableThinking && params.temperature !== undefined
+      ? Math.min(1, Math.max(0, params.temperature))
+      : undefined;
   return {
     max_tokens: safeMaxTokens,
     enableThinking,
     budgetTokens,
-    ...(!enableThinking && params.temperature !== undefined ? { temperature: params.temperature } : {}),
-    ...(!enableThinking && params.topP !== undefined ? { top_p: params.topP } : {}),
+    ...(clampedTemp !== undefined ? { temperature: clampedTemp } : {}),
+    ...(!enableThinking && clampedTemp === undefined && params.topP !== undefined ? { top_p: params.topP } : {}),
   };
 }
 
@@ -174,6 +178,12 @@ export function resolveOpenAiCompletionsGenerationFields(
   };
 }
 
+const GEMINI_2_5_FLASH_MAX_THINKING_BUDGET = 24_576;
+
+function isGemini25FlashModel(modelId: string): boolean {
+  return /(?:^|\/)gemini-2\.5-flash(?:$|[-._])/i.test(modelId.trim());
+}
+
 export function resolveGeminiGenerationConfig(
   request: WireTurnRequest,
   opts: { thinkingBudget: number },
@@ -184,16 +194,20 @@ export function resolveGeminiGenerationConfig(
     request.model.maxOutputTokens && request.model.maxOutputTokens > 0
       ? request.model.maxOutputTokens
       : undefined;
-  if (opts.thinkingBudget > 0) {
+  const effectiveThinkingBudget =
+    opts.thinkingBudget > 0 && isGemini25FlashModel(request.model.id)
+      ? Math.min(opts.thinkingBudget, GEMINI_2_5_FLASH_MAX_THINKING_BUDGET)
+      : opts.thinkingBudget;
+  if (effectiveThinkingBudget > 0) {
     const requestedMax = params.maxOutputTokens ?? 4096;
-    let maxOutputTokens = Math.max(requestedMax, opts.thinkingBudget + 4096);
+    let maxOutputTokens = Math.max(requestedMax, effectiveThinkingBudget + 4096);
     if (modelMaxOut !== undefined) maxOutputTokens = Math.min(maxOutputTokens, modelMaxOut);
     generationConfig.maxOutputTokens = maxOutputTokens;
     if (maxOutputTokens > 1024) {
       const cappedBudget =
-        opts.thinkingBudget >= maxOutputTokens
+        effectiveThinkingBudget >= maxOutputTokens
           ? Math.max(512, maxOutputTokens - 1024)
-          : opts.thinkingBudget;
+          : effectiveThinkingBudget;
       generationConfig.thinkingConfig = { includeThoughts: true, thinkingBudget: cappedBudget };
     }
   } else {

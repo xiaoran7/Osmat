@@ -135,13 +135,16 @@ export class MagpiePluginLifecycleHost {
     writeAtomicUtf8Sync(this.manifestFile, `${JSON.stringify(manifest, null, 2)}\n`);
   }
 
-  private ensureStore(): MagpiePluginStore {
-    if (!this.store) {
-      this.store = new MagpiePluginStore({
+  private ensureStore(freshInstall?: { enabled: boolean }): MagpiePluginStore {
+    if (!this.store || freshInstall) {
+      const store = new MagpiePluginStore({
         dataDir: this.dataDir,
         productStore: this.productStore,
         fallbackMagpieUrl: this.fallbackMagpieUrl,
+        freshInstall: Boolean(freshInstall),
       });
+      if (freshInstall) store.updateConfig(freshInstall);
+      this.store = store;
       this.adapter =
         this.adapterMode === 'official-acp'
           ? createOfficialMagpiePluginAdapter({
@@ -218,9 +221,11 @@ export class MagpiePluginLifecycleHost {
     lifecycle: MagpiePluginLifecycleStatus;
     config: PublicMagpiePluginConfig;
   } {
-    const store = this.ensureStore();
+    const isFreshInstall = !this.isInstalled();
     const targetEnabled = options?.enabled === true;
-    if (options?.enabled !== undefined && store.getRawConfig().enabled !== targetEnabled) {
+    const store = this.ensureStore(isFreshInstall ? { enabled: targetEnabled } : undefined);
+    if (isFreshInstall) this.migratedFromLegacy = false;
+    if (!isFreshInstall && options?.enabled !== undefined && store.getRawConfig().enabled !== targetEnabled) {
       store.updateConfig({ enabled: targetEnabled });
     }
     const effectiveEnabled = store.getRawConfig().enabled;

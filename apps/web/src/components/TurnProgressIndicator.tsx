@@ -49,6 +49,9 @@ const phases = {
 
 export function programLabel(activity: TurnActivity, isEn: boolean) {
   if (Object.hasOwn(programs, activity)) return programs[activity as keyof typeof programs][isEn ? 1 : 0];
+  if (activity === 'read' || activity === 'edit' || activity === 'search' || activity === 'web') {
+    return actions[activity][isEn ? 1 : 0];
+  }
 }
 
 export function TurnProgressIndicator({ activity = 'thinking', isEn, inline, fallback }: {

@@ -22,6 +22,9 @@ export interface ReplayStepExecution {
   target: string;
   scaledX?: number;
   scaledY?: number;
+  scaledEndX?: number;
+  scaledEndY?: number;
+  durationMs?: number;
   status:
     | 'executed_fast_path'
     | 'repaired_single_shot'

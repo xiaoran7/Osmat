@@ -601,25 +601,25 @@ class RemoteWorkMonitorApprovalAndScopeTest {
             monitor.update(controlled)
             runCurrent()
 
-            // Poll 1: intermediate releasing_control keeps entry watched until settled
+            // Poll 1: releasing_control maps directly to stopped -> clears watching, retracts approval, suppresses onFinish, stops polling
             assertEquals(1, pollCalls)
-            assertEquals(1, monitor.visibleWork().size)
-            assertTrue(finished.isEmpty())
-
-            // Poll 2: settled release maps to stopped -> clears watching, retracts approval, suppresses onFinish, stops polling
-            advanceTimeBy(RemoteWorkMonitor.STATUS_CHECK_MS * 2 + 100L)
-            runCurrent()
-            assertEquals(2, pollCalls)
             assertTrue(monitor.visibleWork().isEmpty())
             assertFalse(monitor.isWatching(controlled.overlayId))
             assertEquals(null, published.last())
+            assertTrue(published.none { it?.state == "releasing_control" })
             assertTrue(finished.isEmpty())
             assertTrue(AgentHubFcmPayloadHandler.approvalNotificationId("ap-release-1", controlled.key, controlled.turnId) in retracted)
 
             // No further polls occur after watching becomes empty
             advanceTimeBy(RemoteWorkMonitor.MAX_RETRY_MS * 2)
             runCurrent()
-            assertEquals(2, pollCalls)
+            assertEquals(1, pollCalls)
+
+            // Settled unknown release snapshot also maps to stopped
+            assertEquals(
+                "stopped",
+                RemoteWorkMonitor.reconcile(mapOf(controlled.key to controlled), settledSnapshot).single().state,
+            )
 
             // Explicit desktop_active=false on settled release also maps to stopped (never idle/onFinish)
             val explicitFalseSnapshot = """{"ok":true,"sessions":[{"runner_id":"pc-1","online":true,"desktop_active":false,"binding":{

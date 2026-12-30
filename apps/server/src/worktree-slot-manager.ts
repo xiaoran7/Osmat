@@ -26,6 +26,7 @@ import {
   rollbackCreatedWorktree,
   type CreateWorktreeSlotInput,
 } from './worktree-create-helpers.js';
+import { collectWorktreeSlotDiff } from './worktree-diff-helpers.js';
 import {
   applySlotProbeUpdates,
   collectConflictIntents,
@@ -49,7 +50,6 @@ import {
   verifyMainRepoGitState,
 } from './worktree-merge-helpers.js';
 
-const MAX_DIFF_PATCH_CHARS = 160 * 1024;
 const SLOT_SCAN_CONCURRENCY = 4;
 
 export type { CreateWorktreeSlotInput };
@@ -229,13 +229,15 @@ export class WorktreeSlotManager {
       if (this.listSlots(identity.repoKey, false).some((s) => !existsSync(s.worktreePath))) {
         await execGit(identity.repoRoot, ['worktree', 'prune']);
       }
-      const target = await prepareWorktreeSlotTarget(
+      const prepared = await prepareWorktreeSlotTarget(
         identity.repoRoot,
         identity.repoKey,
         this.worktreesRoot,
         headCheck.stdout.trim(),
         input,
       );
+      if (!prepared.ok) return prepared;
+      const { target } = prepared;
       const addRes = await addWorktreeBranchWithPruneRetry(
         identity.repoRoot,
         target.branchName,
@@ -313,26 +315,28 @@ export class WorktreeSlotManager {
     return updated;
   }
 
-  async getSlotDiff(slotId: string): Promise<{ ok: boolean; diff?: WorktreeSlotDiffPayload; error?: string }> {
+  async getSlotDiff(slotId: string): Promise<{
+    ok: boolean;
+    diff?: WorktreeSlotDiffPayload;
+    errorCode?: 'slot_not_found' | 'git_diff_failed';
+    error?: string;
+  }> {
     const slot = this.getSlot(slotId);
     if (!slot || !existsSync(slot.worktreePath)) {
-      return { ok: false, error: `Worktree slot "${slotId}" not found.` };
+      return { ok: false, errorCode: 'slot_not_found', error: `Worktree slot "${slotId}" not found.` };
     }
     const fresh = await this.inspectSlotChanges(slot);
     if (fresh.status === 'error' || fresh.status === 'removed') {
       return {
         ok: false,
+        errorCode: 'slot_not_found',
         error: fresh.lastError || `Worktree slot "${slotId}" is ${fresh.status}.`,
       };
     }
-    const [committedDiff, workingDiff] = await Promise.all([
-      execGit(slot.worktreePath, ['diff', `${slot.baseBranch}...HEAD`]),
-      execGit(slot.worktreePath, ['diff', 'HEAD']),
-    ]);
-    const combined = [committedDiff.ok ? committedDiff.stdout : '', workingDiff.ok ? workingDiff.stdout : '']
-      .filter((s) => s.trim().length > 0)
-      .join('\n');
-    const truncated = combined.length > MAX_DIFF_PATCH_CHARS;
+    const collected = await collectWorktreeSlotDiff(slot.worktreePath, slot.baseBranch);
+    if (!collected.ok) {
+      return { ok: false, errorCode: collected.errorCode, error: collected.error };
+    }
     return {
       ok: true,
       diff: {
@@ -342,8 +346,8 @@ export class WorktreeSlotManager {
         changedFiles: fresh.changedFiles,
         additions: fresh.additions,
         deletions: fresh.deletions,
-        patch: truncated ? combined.slice(0, MAX_DIFF_PATCH_CHARS) : combined,
-        truncated,
+        patch: collected.patch,
+        truncated: collected.truncated,
       },
     };
   }

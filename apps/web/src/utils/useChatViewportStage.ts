@@ -1,8 +1,11 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import {
   captureVisibleAnchors,
+  chatComposerDock,
+  chatReadingHeight,
   findMessageCard,
   measureCardOffset,
+  measureComposerOverlap,
   resolveAnchorChain,
   type ViewportAnchorCandidate,
 } from './chatViewportAnchors';
@@ -136,13 +139,27 @@ export function useOsmatChatViewportStage({
     host.style.overflowAnchor = 'none';
     lastTop.current = host.scrollTop;
     previousSubmission.current = submission;
-    const measure = () => host.style.setProperty('--chat-gutter', `${(host.offsetWidth - host.clientWidth) / 2}px`);
+    const dock = chatComposerDock(host);
+    const measure = () => {
+      host.style.setProperty('--chat-gutter', `${(host.offsetWidth - host.clientWidth) / 2}px`);
+      if (dock) {
+        const overlap = measureComposerOverlap(dock, getActiveCssZoom());
+        host.style.setProperty('--composer-overlap', `${overlap}px`);
+      }
+    };
     measure();
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
       measure();
       notifyStreamingFrame();
     });
     observer?.observe(host);
+    if (dock) {
+      observer?.observe(dock, { box: 'border-box' });
+      const card = typeof dock.querySelector === 'function'
+        ? dock.querySelector<HTMLElement>('.remote-composer-card')
+        : null;
+      if (card) observer?.observe(card, { box: 'border-box' });
+    }
     const timeline = host.querySelector('.ah-stage-inner, .remote-timeline, .dovet-stream-body');
     if (timeline) observer?.observe(timeline);
     const interrupt = (event?: Event) => {
@@ -181,6 +198,7 @@ export function useOsmatChatViewportStage({
     host.addEventListener('pointerdown', interrupt, { passive: true });
     return () => {
       host.style.overflowAnchor = '';
+      if (dock) host.style.removeProperty('--composer-overlap');
       observer?.disconnect();
       host.removeEventListener('click', readDetailsClick, true);
       host.removeEventListener('scroll', readDetailsScroll, true);
@@ -236,7 +254,7 @@ export function useOsmatChatViewportStage({
     const zoom = getActiveCssZoom();
     const maxTop = Math.max(0, host.scrollHeight - host.clientHeight);
     const targetTopInHost = host.scrollTop + (targetRect.top - hostRect.top) / zoom;
-    const centeredTop = targetTopInHost - Math.max(0, (host.clientHeight - targetRect.height / zoom) / 2);
+    const centeredTop = targetTopInHost - Math.max(0, (chatReadingHeight(host, zoom) - targetRect.height / zoom) / 2);
     const targetTop = Math.max(0, Math.min(Math.round(centeredTop), maxTop));
     const scroll = scrollToAsync(host, { top: targetTop, behavior: prefersReducedMotion() ? 'instant' : 'smooth' });
     animation.current = scroll;

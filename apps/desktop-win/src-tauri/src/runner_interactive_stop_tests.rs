@@ -160,3 +160,65 @@ fn prelock_generation_bump_preserves_external_runner_protected_on_stop() {
         "EXTERNAL_RUNNER_PROTECTED must leave WATCHDOG_ARMED unchanged"
     );
 }
+
+#[test]
+fn manual_start_protects_starting_managed_child_within_grace_and_reaps_after_expiry() {
+    let mut cmd = Command::new("cmd.exe");
+    cmd.args(["/d", "/c", "ping", "-n", "6", "127.0.0.1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let child = cmd.spawn().expect("spawn starting child");
+    let pid = child.id();
+    let terminated = Arc::new(Mutex::new(Vec::new()));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let child_slot = Mutex::new(Some(child));
+    let cage_slot = Mutex::new(Some(SpyJobCage {
+        terminated_codes: terminated.clone(),
+        dropped: dropped.clone(),
+    }));
+    let mut starting_status = stub_runner_status("stopped", false);
+    starting_status.managed_by_osmat = true;
+    starting_status.runner_starting = true;
+    starting_status.pid = Some(pid);
+
+    let mut armed = false;
+    let protected = resolve_start_reap_or_reuse(
+        true,
+        true,
+        &child_slot,
+        &cage_slot,
+        starting_status.clone(),
+        false,
+        || panic!("starting child within grace must not be reaped"),
+        |_| armed = true,
+        |_| panic!("managed starting child must not take external reuse branch"),
+    );
+    assert!(matches!(
+        protected,
+        StartReapResolution::ShortCircuit(o) if o.ok && o.status.runner_starting
+    ));
+    assert!(armed && child_slot.lock().unwrap().is_some() && terminated.lock().unwrap().is_empty());
+
+    let mut reprobed = false;
+    let expired = resolve_start_reap_or_reuse(
+        true,
+        false,
+        &child_slot,
+        &cage_slot,
+        starting_status,
+        false,
+        || {
+            reprobed = true;
+            (stub_runner_status("stopped", false), false)
+        },
+        |_| panic!("expired starting grace must reap instead of reusing"),
+        |_| panic!("re-probed status is stopped"),
+    );
+    assert!(matches!(
+        expired,
+        StartReapResolution::ReadyToSpawn(s, false) if s.state == "stopped"
+    ));
+    assert!(reprobed && child_slot.lock().unwrap().is_none() && dropped.load(Ordering::SeqCst));
+}

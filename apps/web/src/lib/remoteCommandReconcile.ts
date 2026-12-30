@@ -21,6 +21,16 @@ export function isUnknownOutcomeError(errorCode?: string): boolean {
   return errorCode === 'command_outcome_unknown' || errorCode === 'indeterminate';
 }
 
+export function isTerminalFailureReceiptStatus(status?: string): boolean {
+  const normalized = typeof status === 'string' ? status.trim().toLowerCase() : '';
+  return (
+    normalized === 'failed' ||
+    normalized === 'rejected' ||
+    normalized === 'cancelled' ||
+    normalized === 'canceled'
+  );
+}
+
 export function isTerminalTurnMismatchResult(result: {
   ok: boolean;
   status: number;
@@ -155,8 +165,8 @@ function isIndeterminateStartResult(started: {
   if (started.ok) return false;
   if (started.outcome === 'indeterminate' || isUnknownOutcomeError(started.errorCode)) return true;
   if (started.outcome === 'failed' || started.outcome === 'not_delivered') return false;
-  const receiptStatus = extractRemoteCommandReceipt(started)?.status?.trim().toLowerCase();
-  if (receiptStatus === 'failed' || receiptStatus === 'rejected') return false;
+  const receiptStatus = extractRemoteCommandReceipt(started)?.status;
+  if (isTerminalFailureReceiptStatus(receiptStatus)) return false;
   return (
     started.status === 0 ||
     started.status === 408 ||
@@ -397,7 +407,6 @@ export function applyAcceptedTurnStartToSessions(
       controlConnected: true,
       ...(nextTurn ? { executionState: 'running', currentTurnId: turnId, failedTurnId: undefined } : {}),
       ...(nextBindingStateAtMs !== undefined ? { bindingStateAtMs: nextBindingStateAtMs } : {}),
-      ...(shouldStamp ? { bindingCursor: undefined } : {}),
     };
   });
 }
@@ -510,11 +519,17 @@ export function promptWithReceipt(
       ...item, status: 'sent', turnId, errorCode: undefined, errorMessage: undefined, retryCommand: nextRetry, rejectedByRunner: undefined,
     };
   }
-  if (!['failed', 'rejected', 'indeterminate'].includes(status)) return item;
+  const isTerminalFailure = isTerminalFailureReceiptStatus(status);
+  const isIndeterminate = status === 'indeterminate';
+  if (!isTerminalFailure && !isIndeterminate) return item;
   // Stale receipts from an earlier interrupted attempt must never overwrite a prompt already bound to a turn.
   if (item.status === 'sent' && Boolean(item.turnId)) return item;
-  const isIndeterminate = status === 'indeterminate';
-  const errorCode = isIndeterminate ? 'indeterminate' : receipt.code ?? undefined;
+  const isCancelled = status === 'cancelled' || status === 'canceled';
+  const errorCode = isIndeterminate
+    ? 'indeterminate'
+    : isCancelled
+      ? (receipt.code || 'command_cancelled')
+      : (receipt.code ?? undefined);
   const nextRetry = isIndeterminate ? item.retryCommand : undefined;
   if (item.status === 'failed' && item.errorCode === errorCode && item.retryCommand === nextRetry) return item;
   return {
@@ -552,12 +567,15 @@ export function resolveRemoteCommandRetryStatus(
   if (status === 'accepted' || status === 'running' || status === 'succeeded' || Boolean(turnId)) {
     return { action: 'reconcile', reason: 'committed', status, ...(turnId ? { turnId } : {}) };
   }
-  if (status === 'failed' || status === 'rejected') {
+  if (isTerminalFailureReceiptStatus(status)) {
+    const isCancelled = status === 'cancelled' || status === 'canceled';
+    const normalizedStatus = isCancelled ? 'cancelled' : status;
+    const errorCode = match.receipt.code || (isCancelled ? 'command_cancelled' : undefined);
     return {
       action: 'resend',
       reason: 'terminal_failure',
-      status,
-      ...(match.receipt.code ? { errorCode: match.receipt.code } : {}),
+      status: normalizedStatus,
+      ...(errorCode ? { errorCode } : {}),
     };
   }
   return {

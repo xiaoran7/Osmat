@@ -4,14 +4,19 @@ import type {
   DagNodeState,
   ModelDescriptor,
   OsmatDiyProfile,
+  SessionTreeEntry,
+  WireConversationMessage,
+  WireImageAttachment,
   WireStreamTurnResult,
 } from '@osmat/protocol';
 import {
   analyzeTaskPrompt,
   parseEscalationSignal,
+  reconcileDecisionForModel,
   routeTaskAndModel,
   runAdaptiveAgentLoop,
 } from '../src/index.js';
+import { IMAGE_OMITTED_PLACEHOLDER } from '../src/agent-loop-helpers.js';
 
 const FAST_MODEL: ModelDescriptor = {
   id: 'openai/gpt-4.1-mini',
@@ -56,6 +61,42 @@ const FRONTIER_MODEL: ModelDescriptor = {
   supportedEfforts: ['medium', 'high'],
   modalities: { input: ['text', 'image'], output: ['text'] },
   preferredWireApi: 'openai-responses',
+};
+
+const TEXT_ONLY_FRONTIER_MODEL: ModelDescriptor = {
+  id: 'deepseek/deepseek-r1-text',
+  displayName: 'DeepSeek R1 Text',
+  provider: 'deepseek',
+  tier: 'frontier',
+  tierScore: 97,
+  tierReasons: ['frontier-text'],
+  contextWindow: 128_000,
+  maxOutputTokens: 16_384,
+  reasoning: true,
+  supportedEfforts: ['medium', 'high'],
+  modalities: { input: ['text'], output: ['text'] },
+  preferredWireApi: 'openai-completions',
+};
+
+const VISION_FAST_MODEL: ModelDescriptor = {
+  id: 'google/gemini-vision-worker',
+  displayName: 'Gemini Vision Worker',
+  provider: 'google',
+  tier: 'fast_weak',
+  tierScore: 48,
+  tierReasons: ['fast-vision'],
+  contextWindow: 128_000,
+  maxOutputTokens: 8_192,
+  reasoning: false,
+  supportedEfforts: ['none', 'low'],
+  modalities: { input: ['text', 'image'], output: ['text'] },
+  preferredWireApi: 'openai-completions',
+};
+
+const SAMPLE_IMAGE: WireImageAttachment = {
+  mediaType: 'image/png',
+  dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  name: 'ui.png',
 };
 
 const DIY: OsmatDiyProfile = {
@@ -335,5 +376,272 @@ describe('@osmat/harness — OMO DAG model propagation and escalation guards', (
     expect(res.ok).toBe(true);
     expect(mainTurnModels).toEqual([WORKHORSE_MODEL.id]);
     expect(res.resolvedModel).toBe(WORKHORSE_MODEL.id);
+  });
+
+  it('reconcileDecisionForModel toggles only multimodal-context-firewall while honoring forcedGuards and modalitiesUnknown', () => {
+    const textDecision = routeTaskAndModel(TEXT_ONLY_FRONTIER_MODEL, analyzeTaskPrompt('Inspect UI', 'desktop'), DIY, 'omo-dag');
+    expect(textDecision.enabledGuards).toContain('multimodal-context-firewall');
+
+    // Switching to vision removes only multimodal-context-firewall and preserves all other fields
+    const forVision = reconcileDecisionForModel(textDecision, VISION_FAST_MODEL, DIY);
+    expect(forVision.enabledGuards).not.toContain('multimodal-context-firewall');
+    expect(forVision).toMatchObject({
+      requestedMode: textDecision.requestedMode,
+      resolvedMode: textDecision.resolvedMode,
+      executionPlane: textDecision.executionPlane,
+      recommendedEffort: textDecision.recommendedEffort,
+      activeTools: textDecision.activeTools,
+      deferredTools: textDecision.deferredTools,
+      selfCompactionEnabled: textDecision.selfCompactionEnabled,
+      hashlineEnabled: textDecision.hashlineEnabled,
+      cacheStrategy: textDecision.cacheStrategy,
+    });
+    expect(forVision.enabledGuards).toEqual(textDecision.enabledGuards.filter((g) => g !== 'multimodal-context-firewall'));
+
+    // Switching back to text-only re-adds multimodal-context-firewall
+    const backToText = reconcileDecisionForModel(forVision, TEXT_ONLY_FRONTIER_MODEL, DIY);
+    expect(backToText.enabledGuards).toContain('multimodal-context-firewall');
+
+    // modalitiesUnknown never forces firewall unless diy.forcedGuards requests it
+    const unknownModalityModel: ModelDescriptor = { ...FAST_MODEL, modalitiesUnknown: true };
+    const forUnknown = reconcileDecisionForModel(textDecision, unknownModalityModel, DIY);
+    expect(forUnknown.enabledGuards).not.toContain('multimodal-context-firewall');
+
+    // diy.forcedGuards always preserves/enables firewall even for vision or unknown-modality models
+    const forcedDiy: OsmatDiyProfile = { ...DIY, forcedGuards: ['multimodal-context-firewall'] };
+    expect(reconcileDecisionForModel(forVision, VISION_FAST_MODEL, forcedDiy).enabledGuards).toContain('multimodal-context-firewall');
+    expect(reconcileDecisionForModel(forUnknown, unknownModalityModel, forcedDiy).enabledGuards).toContain('multimodal-context-firewall');
+  });
+
+  it('delivers user images to vision multimodal-looker worker spawned under a text-only primary model', async () => {
+    const prompt = 'Analyze the attached UI screenshot and report layout defects';
+    const decision = routeTaskAndModel(TEXT_ONLY_FRONTIER_MODEL, analyzeTaskPrompt(prompt, 'desktop'), DIY, 'omo-dag');
+    expect(decision.enabledGuards).toContain('multimodal-context-firewall');
+
+    let visionWorkerImageCount = -1;
+    let visionWorkerSystem = '';
+    const res = await runAdaptiveAgentLoop({
+      prompt,
+      images: [SAMPLE_IMAGE],
+      sessionId: 's_dag_text_primary_vision_worker',
+      model: TEXT_ONLY_FRONTIER_MODEL,
+      availableModels: [FAST_MODEL, VISION_FAST_MODEL, TEXT_ONLY_FRONTIER_MODEL],
+      decision,
+      diy: DIY,
+      workspace: createMemWorkspace(),
+      streamTurn: async (req) => {
+        if (req.sessionId.includes('-sub-') && req.model.id === VISION_FAST_MODEL.id) {
+          const userMsg = req.messages.find((m) => m.role === 'user');
+          visionWorkerImageCount = userMsg?.images?.length ?? 0;
+          visionWorkerSystem = req.systemBlocks.join('\n');
+          return makeOkTurn(req.model, 'Detected clipped header button in screenshot.');
+        }
+        return makeOkTurn(req.model, 'Completed analysis.');
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(visionWorkerImageCount).toBe(1);
+    expect(visionWorkerSystem).not.toContain('multimodal-context-firewall');
+  });
+
+  it('keeps images stripped on vision multimodal-looker worker when diy.forcedGuards forces multimodal-context-firewall', async () => {
+    const prompt = 'Analyze the attached UI screenshot under strict firewall policy';
+    const forcedDiy: OsmatDiyProfile = { ...DIY, forcedGuards: ['multimodal-context-firewall'] };
+    const decision = routeTaskAndModel(TEXT_ONLY_FRONTIER_MODEL, analyzeTaskPrompt(prompt, 'desktop'), forcedDiy, 'omo-dag');
+
+    let visionWorkerImageCount = -1;
+    const res = await runAdaptiveAgentLoop({
+      prompt,
+      images: [SAMPLE_IMAGE],
+      sessionId: 's_dag_forced_firewall_vision_worker',
+      model: TEXT_ONLY_FRONTIER_MODEL,
+      availableModels: [FAST_MODEL, VISION_FAST_MODEL, TEXT_ONLY_FRONTIER_MODEL],
+      decision,
+      diy: forcedDiy,
+      workspace: createMemWorkspace(),
+      streamTurn: async (req) => {
+        if (req.sessionId.includes('-sub-') && req.model.id === VISION_FAST_MODEL.id) {
+          const userMsg = req.messages.find((m) => m.role === 'user');
+          visionWorkerImageCount = userMsg?.images?.length ?? 0;
+          return makeOkTurn(req.model, 'Processed text-only constraints.');
+        }
+        return makeOkTurn(req.model, 'Completed under forced firewall.');
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(visionWorkerImageCount).toBe(0);
+  });
+
+  it('strips wire images, emits IMAGE_OMITTED_PLACEHOLDER, and blocks phone/desktop screenshots on Wave 2 vision-to-text escalation', async () => {
+    const decision = routeTaskAndModel(WORKHORSE_MODEL, analyzeTaskPrompt('screenshot', 'desktop'), DIY, 'omo-dag');
+    expect(decision.enabledGuards).not.toContain('multimodal-context-firewall');
+
+    const priorEntries: SessionTreeEntry[] = [
+      {
+        id: 'prior-u1',
+        parentId: null,
+        timestamp: '2026-01-01T00:00:00.000Z',
+        harnessMode: 'omo-dag',
+        kind: 'user',
+        title: 'Prior Image Turn',
+        content: '',
+        images: [SAMPLE_IMAGE],
+      },
+      {
+        id: 'prior-a1',
+        parentId: 'prior-u1',
+        timestamp: '2026-01-01T00:00:01.000Z',
+        harnessMode: 'omo-dag',
+        kind: 'assistant',
+        title: 'Prior Reply',
+        content: 'Previous screenshot reviewed.',
+      },
+    ];
+
+    const wave2Snapshots: Array<{ modelId: string; messages: WireConversationMessage[]; system: string }> = [];
+    let mainTurn = 0;
+
+    const res = await runAdaptiveAgentLoop({
+      prompt: '',
+      images: [SAMPLE_IMAGE],
+      priorEntries,
+      activeLeafId: 'prior-a1',
+      sessionId: 's_dag_wave2_vision_to_text',
+      model: WORKHORSE_MODEL,
+      availableModels: [FAST_MODEL, VISION_FAST_MODEL, WORKHORSE_MODEL, TEXT_ONLY_FRONTIER_MODEL],
+      decision,
+      diy: DIY,
+      workspace: createMemWorkspace(),
+      hostCapabilities: { platform: 'desktop', workspaceRoot: '/tmp/osmat-dag-guards-test', adbDevicesCount: 1 },
+      hostHandlers: {
+        phoneScreenObserve: async () => ({
+          ok: true,
+          screen: 'home',
+          screenshotBase64: SAMPLE_IMAGE.dataBase64,
+        }),
+        desktopInspect: async () => ({
+          ok: true,
+          windowTitle: 'Settings',
+          screenshotPngBase64: SAMPLE_IMAGE.dataBase64,
+        }),
+      },
+      streamTurn: async (req) => {
+        if (req.sessionId.includes('-sub-')) {
+          const sys = req.systemBlocks.join('\n');
+          if (sys.includes('explore:')) {
+            return makeOkTurn(req.model, 'Needs deep text reasoning.\nESCALATE: deep-high — complex invariant audit');
+          }
+          return makeOkTurn(req.model, 'Baseline constraints gathered.');
+        }
+
+        mainTurn += 1;
+        wave2Snapshots.push({
+          modelId: req.model.id,
+          messages: req.messages.map((m) => ({ ...m })),
+          system: req.systemBlocks.join('\n'),
+        });
+        if (mainTurn === 1) {
+          return makeOkTurn(req.model, '', [
+            { id: 'tc_phone_obs', name: 'phone_screen_observe', input: { includeScreenshot: true }, inputJson: '{"includeScreenshot":true}' },
+            { id: 'tc_desk_obs', name: 'desktop_inspect', input: { action: 'capture_window', hwnd: '1234' }, inputJson: '{"action":"capture_window","hwnd":"1234"}' },
+          ]);
+        }
+        return makeOkTurn(req.model, 'Escalated text-only audit complete.');
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.resolvedModel).toBe(TEXT_ONLY_FRONTIER_MODEL.id);
+    expect(wave2Snapshots.length).toBe(2);
+
+    const turn1 = wave2Snapshots[0]!;
+    expect(turn1.modelId).toBe(TEXT_ONLY_FRONTIER_MODEL.id);
+    expect(turn1.system).toContain('multimodal-context-firewall');
+
+    // Both prior and current user messages must have images stripped and emit IMAGE_OMITTED_PLACEHOLDER
+    const userMsgs = turn1.messages.filter((m) => m.role === 'user');
+    expect(userMsgs.length).toBe(2);
+    for (const msg of userMsgs) {
+      expect(msg.images).toBeUndefined();
+      expect(msg.content).toContain(IMAGE_OMITTED_PLACEHOLDER);
+    }
+
+    // Turn 2 tool results from phone_screen_observe and desktop_inspect must have screenshots stripped
+    const turn2 = wave2Snapshots[1]!;
+    const toolResults = turn2.messages.filter((m) => m.role === 'tool_result');
+    expect(toolResults.length).toBe(2);
+    for (const tr of toolResults) {
+      expect(tr.images).toBeUndefined();
+    }
+    const phoneRes = toolResults.find((m) => m.role === 'tool_result' && m.toolName === 'phone_screen_observe');
+    const deskRes = toolResults.find((m) => m.role === 'tool_result' && m.toolName === 'desktop_inspect');
+    expect(phoneRes?.content).toContain('"multimodalFirewallStripped":true');
+    expect(deskRes?.content).not.toContain('screenshotAttached');
+    expect(deskRes?.content).not.toContain('screenshotPngBase64');
+    expect(res.guardsTriggered).toContain('multimodal-context-firewall');
+  });
+
+  it('restores allowImages and delivers user and prior images on Wave 2 text-to-vision switch', async () => {
+    const decision = routeTaskAndModel(TEXT_ONLY_FRONTIER_MODEL, analyzeTaskPrompt('screenshot', 'desktop'), DIY, 'omo-dag');
+    expect(decision.enabledGuards).toContain('multimodal-context-firewall');
+
+    const priorEntries: SessionTreeEntry[] = [
+      {
+        id: 'prior-u1',
+        parentId: null,
+        timestamp: '2026-01-01T00:00:00.000Z',
+        harnessMode: 'omo-dag',
+        kind: 'user',
+        title: 'Prior Image Turn',
+        content: '',
+        images: [SAMPLE_IMAGE],
+      },
+      {
+        id: 'prior-a1',
+        parentId: 'prior-u1',
+        timestamp: '2026-01-01T00:00:01.000Z',
+        harnessMode: 'omo-dag',
+        kind: 'assistant',
+        title: 'Prior Reply',
+        content: 'Noted.',
+      },
+    ];
+
+    let wave2ModelId = '';
+    let wave2System = '';
+    let wave2UserMessages: WireConversationMessage[] = [];
+
+    const res = await runAdaptiveAgentLoop({
+      prompt: '',
+      images: [SAMPLE_IMAGE],
+      priorEntries,
+      activeLeafId: 'prior-a1',
+      sessionId: 's_dag_wave2_text_to_vision',
+      model: TEXT_ONLY_FRONTIER_MODEL,
+      availableModels: [FAST_MODEL, VISION_FAST_MODEL, WORKHORSE_MODEL, TEXT_ONLY_FRONTIER_MODEL],
+      decision,
+      diy: DIY,
+      workspace: createMemWorkspace(),
+      streamTurn: async (req) => {
+        if (req.sessionId.includes('-sub-')) {
+          return makeOkTurn(req.model, 'Wave 1 visual discovery complete.');
+        }
+        wave2ModelId = req.model.id;
+        wave2System = req.systemBlocks.join('\n');
+        wave2UserMessages = req.messages.filter((m) => m.role === 'user');
+        return makeOkTurn(req.model, 'Completed on vision workhorse.');
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(wave2ModelId).toBe(WORKHORSE_MODEL.id);
+    expect(wave2System).not.toContain('multimodal-context-firewall');
+    expect(wave2UserMessages.length).toBe(2);
+    for (const msg of wave2UserMessages) {
+      expect(msg.images?.length).toBe(1);
+      expect(msg.content).not.toContain(IMAGE_OMITTED_PLACEHOLDER);
+    }
   });
 });

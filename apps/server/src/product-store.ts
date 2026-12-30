@@ -28,6 +28,7 @@ import {
 } from './osmat-home.js';
 import { WorkspaceDreams } from './workspace-dreams.js';
 import { ProductRunRegistry } from './product-run-registry.js';
+import type { SteerRunConfig } from './steer-config.js';
 import {
   ProductSqliteEngine, tryLoadNodeSqlite,
   type SessionSearchHit, type SessionSummaryRow,
@@ -126,10 +127,13 @@ export class ProductStore {
       loadedSettings = readJsonFileSafe<Partial<ProductSettings>>(join(this.dataDir, 'product-settings.json'));
       loadedSkills = readJsonFileSafe<SkillDocument[]>(join(this.dataDir, 'product-skills.json'));
       for (const s of loadPersistedSessions(this.dataDir)) {
+        const entries = Array.isArray(s.entries) ? s.entries : [];
         const normalized: PersistentChatSession = {
           ...s,
-          entries: Array.isArray(s.entries) ? s.entries : [],
-          todos: Array.isArray(s.todos) ? s.todos : [],
+          entries,
+          todos: Array.isArray(s.todos)
+            ? s.todos.map((t) => ({ ...t }))
+            : resolveBranchTodos(entries, s.activeLeafId, []),
         };
         this.sessionMeta.set(s.sessionId, sessionToSummaryRow(normalized));
         this.hotSessions.set(s.sessionId, normalized);
@@ -272,7 +276,6 @@ export class ProductStore {
     if (!meta || !this.sqlite) return undefined;
     const entries = this.sqlite.getSessionEntries(cleanId);
     const full = summaryRowToSession(meta, entries, false);
-    syncBranchTodosToSessionAndMeta(full, meta, full.todos);
     meta.lastPreview = deriveBranchPreview(full.entries, full.activeLeafId);
     this.touchHotSession(full);
     this.buildEntryIndex(cleanId, full.entries);
@@ -327,12 +330,6 @@ export class ProductStore {
     return out.map((m) => summaryRowToSession(m, [], true));
   }
 
-  private cloneSessionWithBranchTodos(session: PersistentChatSession): PersistentChatSession {
-    const cloned = cloneSession(session);
-    cloned.todos = resolveBranchTodos(session.entries, session.activeLeafId, session.todos);
-    return cloned;
-  }
-
   listSessions(includeArchived = false): PersistentChatSession[] {
     const out: SessionSummaryRow[] = [];
     for (const meta of this.sessionMeta.values()) {
@@ -341,13 +338,13 @@ export class ProductStore {
     out.sort((a, b) => (a.pinned !== b.pinned ? (a.pinned ? -1 : 1) : b.updatedAt > a.updatedAt ? 1 : b.updatedAt < a.updatedAt ? -1 : 0));
     return out.map((m) => {
       const full = this.getOrLoadSessionRef(m.sessionId);
-      return full ? this.cloneSessionWithBranchTodos(full) : summaryRowToSession(m, [], false);
+      return full ? cloneSession(full) : summaryRowToSession(m, [], false);
     });
   }
 
   getSession(id: string): PersistentChatSession | undefined {
     const found = this.getOrLoadSessionRef(id.trim());
-    return found ? this.cloneSessionWithBranchTodos(found) : undefined;
+    return found ? cloneSession(found) : undefined;
   }
 
   /** Paginated window access for very long sessions (head-first and tail-first). */
@@ -435,7 +432,7 @@ export class ProductStore {
       else this.writer?.markSessionDirty(cleanId);
     }
     if (summary) return summaryRowToSession(meta, [], true);
-    return full ? this.cloneSessionWithBranchTodos(full) : undefined;
+    return full ? cloneSession(full) : undefined;
   }
 
   /** Zero-copy hot-path todos update for streaming tool callbacks. */
@@ -499,7 +496,12 @@ export class ProductStore {
     return found ? cloneSession(found) : undefined;
   }
 
-  branchSession(sessionId: string, entryId?: string, newTitle?: string, opts?: { beforeEntryId?: string }): PersistentChatSession | undefined {
+  branchSession(
+    sessionId: string,
+    entryId?: string,
+    newTitle?: string,
+    opts?: { beforeEntryId?: string; groupId?: string | null },
+  ): PersistentChatSession | undefined {
     const source = this.getOrLoadSessionRef(sessionId.trim());
     if (!source) return undefined;
     const input = buildBranchedSessionInput(source, entryId, newTitle, opts);
@@ -742,8 +744,8 @@ export class ProductStore {
     return this.runRegistry.resolvePendingApproval(approvalIdOrToolCallId, decision, scope);
   }
 
-  enqueueSteer(runId: string, message: WireUserMessage) {
-    return this.runRegistry.enqueueSteer(runId, message);
+  enqueueSteer(runId: string, message: WireUserMessage, expectedConfig?: SteerRunConfig) {
+    return this.runRegistry.enqueueSteer(runId, message, expectedConfig);
   }
 
   drainSteer(runId: string, expectedCtrl?: ActiveRunController) {
@@ -757,6 +759,10 @@ export class ProductStore {
 
   abortAllActiveRuns(): void {
     this.runRegistry.abortAllActiveRuns();
+  }
+
+  abortAndDrainActiveRuns(timeoutMs?: number) {
+    return this.runRegistry.abortAndDrainActiveRuns(timeoutMs);
   }
 
   async flush(): Promise<void> {

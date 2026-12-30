@@ -567,4 +567,188 @@ describe('@osmat/mobile-bridge — Cross-Resolution Bounded Replay & Signed Migr
     expect(persistenceFailed.scheduledAlarmCount).toBe(0);
     expect(persistenceFailed.handoffCompleted).toBe(false);
   });
+
+  it('compiles four-point swipe vectors, preserves legacy single-point swipes, and scales/repairs swipes across resolutions', () => {
+    const compiled = induceSkillFromTrace({
+      scenarioId: 'smart_shopping',
+      name: '四点滑动向量编译',
+      targetPackage: 'com.taobao.taobao',
+      recordedWidth: 1080,
+      recordedHeight: 2400,
+      rawEvents: [
+        { kind: 'swipe', x: 540, y: 1800, endX: 540, endY: 600, durationMs: 320.4, timestampMs: 1_000, uiLabel: '上滑浏览' },
+        { kind: 'swipe', x: 270, y: 1200, timestampMs: 2_000, uiLabel: '旧版单点滑动' },
+        {
+          kind: 'swipe',
+          x: 540,
+          y: 1200,
+          endX: Number.NaN,
+          endY: Number.POSITIVE_INFINITY,
+          durationMs: -50,
+          timestampMs: 3_000,
+          uiLabel: '异常参数滑动',
+        },
+      ],
+    });
+
+    const directed = compiled.steps.find((s) => s.target === '上滑浏览');
+    expect(directed?.op).toBe('swipe_norm_vector');
+    expect(directed?.params).toEqual({
+      xNorm: 0.5,
+      yNorm: 0.75,
+      endXNorm: 0.5,
+      endYNorm: 0.25,
+      durationMs: 320,
+    });
+
+    const legacy = compiled.steps.find((s) => s.target === '旧版单点滑动');
+    expect(legacy?.op).toBe('swipe_norm_vector');
+    expect(legacy?.params).toEqual({
+      xNorm: 0.25,
+      yNorm: 0.5,
+      endXNorm: 0.25,
+      endYNorm: 0.5,
+    });
+    expect(legacy?.params?.durationMs).toBeUndefined();
+
+    const sanitized = compiled.steps.find((s) => s.target === '异常参数滑动');
+    expect(sanitized?.op).toBe('swipe_norm_vector');
+    expect(sanitized?.params).toEqual({
+      xNorm: 0.5,
+      yNorm: 0.5,
+      endXNorm: 0.5,
+      endYNorm: 0.5,
+    });
+    expect(sanitized?.params?.durationMs).toBeUndefined();
+
+    const scaledReplay = replaySkillWithBoundedRepair({
+      skill: compiled,
+      targetWidth: 720,
+      targetHeight: 1280,
+    });
+    expect(scaledReplay.ok).toBe(true);
+    const replayedDirected = scaledReplay.steps.find((s) => s.target === '上滑浏览');
+    expect(replayedDirected).toMatchObject({
+      op: 'swipe_norm_vector',
+      status: 'executed_fast_path',
+      scaledX: 360,
+      scaledY: 960,
+      scaledEndX: 360,
+      scaledEndY: 320,
+      durationMs: 320,
+    });
+    const replayedLegacy = scaledReplay.steps.find((s) => s.target === '旧版单点滑动');
+    expect(replayedLegacy).toMatchObject({
+      op: 'swipe_norm_vector',
+      status: 'executed_fast_path',
+      scaledX: 180,
+      scaledY: 640,
+      scaledEndX: 180,
+      scaledEndY: 640,
+    });
+    expect(replayedLegacy?.durationMs).toBeUndefined();
+
+    // Single-shot drift repair preserves clamped vector delta (dy = -0.5; drifted yNorm 0.30 -> clamped endYNorm 0)
+    const repairedReplay = replaySkillWithBoundedRepair({
+      skill: compiled,
+      targetWidth: 720,
+      targetHeight: 1280,
+      drifts: [
+        { stepIndex: directed!.index, driftedXNorm: 0.6, driftedYNorm: 0.3, dumpIdLabel: 'dump_id:feed_list_v2' },
+      ],
+    });
+    expect(repairedReplay.ok).toBe(true);
+    expect(repairedReplay.repairsUsed).toBe(1);
+    const repairedSwipe = repairedReplay.steps.find((s) => s.target === '上滑浏览');
+    expect(repairedSwipe).toMatchObject({
+      op: 'swipe_norm_vector',
+      status: 'repaired_single_shot',
+      repairAttempted: true,
+      scaledX: 432,
+      scaledY: 384,
+      scaledEndX: 432,
+      scaledEndY: 0,
+      durationMs: 320,
+    });
+
+    // Closed-loop sample trace also compiles and replays a four-point swipe vector
+    const closedLoop = runEndToEndSkillClosedLoop({
+      recordedWidth: 1080,
+      recordedHeight: 2400,
+      targetWidth: 720,
+      targetHeight: 1280,
+      simulateDriftCount: 0,
+    });
+    const sampleSwipe = closedLoop.replay.steps.find((s) => s.target === '比价列表滑动');
+    expect(sampleSwipe?.op).toBe('swipe_norm_vector');
+    expect(sampleSwipe?.scaledX).toBe(360);
+    expect(sampleSwipe?.scaledY).toBe(589);
+    expect(sampleSwipe?.scaledEndX).toBe(360);
+    expect(sampleSwipe?.scaledEndY).toBe(230);
+    expect(sampleSwipe?.durationMs).toBe(320);
+  });
+
+  it('sanitizes NaN, Infinity, and non-positive dimensions in replay and closed-loop pipelines', () => {
+    const skill = induceSkillFromTrace({
+      scenarioId: 'music_switch',
+      name: '非有限尺寸回放校验',
+      targetPackage: 'com.netease.cloudmusic',
+      recordedWidth: 1080,
+      recordedHeight: 2400,
+      rawEvents: [
+        { kind: 'tap', x: 540, y: 1200, timestampMs: 100, uiLabel: '播放' },
+        { kind: 'swipe', x: 540, y: 1800, endX: 540, endY: 600, durationMs: 250, timestampMs: 500, uiLabel: '歌单滑动' },
+      ],
+    });
+
+    const replayNan = replaySkillWithBoundedRepair({
+      skill,
+      sourceWidth: Number.NaN,
+      sourceHeight: Number.POSITIVE_INFINITY,
+      targetWidth: Number.NaN,
+      targetHeight: Number.POSITIVE_INFINITY,
+    });
+    expect(replayNan.ok).toBe(true);
+    expect(replayNan.sourceResolution).toBe('1080x2400');
+    expect(replayNan.targetResolution).toBe('720x1280');
+    const tapStep = replayNan.steps.find((s) => s.target === '播放');
+    expect(tapStep?.scaledX).toBe(360);
+    expect(tapStep?.scaledY).toBe(640);
+    const swipeStep = replayNan.steps.find((s) => s.target === '歌单滑动');
+    expect(swipeStep).toMatchObject({
+      scaledX: 360,
+      scaledY: 960,
+      scaledEndX: 360,
+      scaledEndY: 320,
+      durationMs: 250,
+    });
+
+    const replayNonPositive = replaySkillWithBoundedRepair({
+      skill,
+      sourceWidth: 0,
+      sourceHeight: -100,
+      targetWidth: Number.NEGATIVE_INFINITY,
+      targetHeight: 0,
+    });
+    expect(replayNonPositive.sourceResolution).toBe('1080x2400');
+    expect(replayNonPositive.targetResolution).toBe('720x1280');
+
+    const closedLoopNonFinite = runEndToEndSkillClosedLoop({
+      recordedWidth: Number.NaN,
+      recordedHeight: Number.POSITIVE_INFINITY,
+      targetWidth: Number.POSITIVE_INFINITY,
+      targetHeight: Number.NaN,
+      simulateDriftCount: 0,
+    });
+    expect(closedLoopNonFinite.ok).toBe(true);
+    expect(closedLoopNonFinite.replay.sourceResolution).toBe('1080x2400');
+    expect(closedLoopNonFinite.replay.targetResolution).toBe('720x1280');
+    expect(closedLoopNonFinite.inducedSkill.steps[0]?.params?.sourceResolution).toBe('1080x2400');
+    for (const s of closedLoopNonFinite.replay.steps) {
+      if (typeof s.scaledX === 'number') expect(s.scaledX).toBeLessThan(720);
+      if (typeof s.scaledY === 'number') expect(s.scaledY).toBeLessThan(1280);
+      if (typeof s.scaledEndX === 'number') expect(s.scaledEndX).toBeLessThan(720);
+      if (typeof s.scaledEndY === 'number') expect(s.scaledEndY).toBeLessThan(1280);
+    }
+  });
 });

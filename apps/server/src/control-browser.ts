@@ -3,6 +3,7 @@ import { writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
+import { stripLeadingSlashWindowsDrivePath } from '@osmat/harness';
 import type { BrowserContext, Dialog, Page } from 'playwright-core';
 import { readControlElementValue } from './control-browser-readback.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
@@ -136,6 +137,7 @@ export type ControlBrowserErrorCode =
   | 'ACTION_TIMEOUT'
   | 'BROWSER_DISCONNECTED'
   | 'BROWSER_MISSING'
+  | 'NAVIGATION_FAILED'
   | 'TAB_UNAVAILABLE'
   | 'STALE_SNAPSHOT'
   | 'INVALID_INPUT';
@@ -248,9 +250,11 @@ function isPrivateFile(path: string): boolean {
 
 async function uploadFiles(value: unknown): Promise<string[]> {
   if (!Array.isArray(value) || !value.length || value.length > 10) throw invalidInput('请提供 1 到 10 个文件路径。');
-  return Promise.all(value.map(async (path: unknown) => {
+  return Promise.all(value.map(async (rawPath: unknown) => {
+    if (typeof rawPath !== 'string') throw invalidInput('文件路径须为本机的绝对路径。');
+    const path = stripLeadingSlashWindowsDrivePath(rawPath, process.platform);
     // Merely looking up a network path makes Windows sign in to that server.
-    if (typeof path !== 'string' || !isAbsoluteWorkspacePath(path) || NETWORK_PATH.test(path) || hasInvalidPathChars(path)) throw invalidInput('文件路径须为本机的绝对路径。');
+    if (!isAbsoluteWorkspacePath(path) || NETWORK_PATH.test(path) || hasInvalidPathChars(path)) throw invalidInput('文件路径须为本机的绝对路径。');
     // Refused before the lookup, so the answer does not tell whether the file exists.
     if (isPrivateFile(path)) throw invalidInput(`不能上传受保护的文件：${path}`);
     const real = await realpath(path).catch(() => undefined);
@@ -602,17 +606,48 @@ export class ControlBrowser {
       try {
         await page.goto(url, { waitUntil: 'domcontentloaded' });
       } catch (error) {
+        const disconnected = !this.context?.browser()?.isConnected();
+        if (action === 'open') {
+          if (typeof tabId === 'number') this.tabs.delete(tabId);
+          this.snapshots.delete(page);
+          if (!page.isClosed()) await page.close().catch(() => undefined);
+          if (!this.tabs.size) await this.close().catch(() => undefined);
+        }
         if (error instanceof ControlBrowserError) throw error;
-        if (isTimeoutError(error)) {
-          throw new ControlBrowserError('ACTION_TIMEOUT: 页面导航超时，请重新获取快照或检查地址后重试。', {
-            code: 'ACTION_TIMEOUT',
-            actionDispatched: false,
-            doNotReplay: false,
-            retryAction: 'snapshot',
+        if (disconnected) {
+          throw new ControlBrowserError('BROWSER_DISCONNECTED: 请用 open 重新连接。', {
+            code: 'BROWSER_DISCONNECTED',
+            retryAction: 'control_status',
             cause: error,
           });
         }
-        this.rethrowSessionError(page, error);
+        if (action === 'navigate' && isPageClosedOrUnavailable(page, error)) {
+          this.rethrowSessionError(page, error);
+        }
+        const retryAction: ControlBrowserRetryAction = action === 'open' ? 'none' : 'snapshot';
+        if (isTimeoutError(error)) {
+          const message = action === 'open'
+            ? 'ACTION_TIMEOUT: 页面导航超时，请检查地址后重试。'
+            : 'ACTION_TIMEOUT: 页面导航超时，请重新获取快照或检查地址后重试。';
+          throw new ControlBrowserError(message, {
+            code: 'ACTION_TIMEOUT',
+            actionDispatched: false,
+            doNotReplay: false,
+            retryAction,
+            cause: error,
+          });
+        }
+        const detail = (error instanceof Error ? error.message : String(error)).split(/\r?\n/)[0]?.trim();
+        throw new ControlBrowserError(
+          detail ? `NAVIGATION_FAILED: 页面导航失败（${detail}）。` : 'NAVIGATION_FAILED: 页面导航失败，请检查地址或网络状态后重试。',
+          {
+            code: 'NAVIGATION_FAILED',
+            actionDispatched: false,
+            doNotReplay: false,
+            retryAction,
+            cause: error,
+          },
+        );
       }
     } else if (action === 'scroll' && ref === undefined) {
       if (typeof input.deltaY !== 'number' || !Number.isSafeInteger(input.deltaY) || !input.deltaY) {

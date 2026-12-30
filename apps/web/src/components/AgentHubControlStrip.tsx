@@ -160,18 +160,24 @@ export function AgentHubControlStrip({
 }: ControlStripProps) {
   return (
     <div className="ah-context-strip is-unified">
+      <span role="status" aria-live="polite" aria-atomic="true" className="visually-hidden">
+        {control.label ?? ''}
+      </span>
+      <span role="alert" aria-atomic="true" className="visually-hidden">
+        {control.notice}
+      </span>
       <div className="ah-context-strip-meta">
         {control.label ? (
           <>
             <LoaderCircle size={15} aria-hidden="true" className="ah-control-spinner" />
-            <span role="status">{control.label}</span>
+            <span>{control.label}</span>
             <ControlElapsed />
           </>
         ) : control.notice ? (
-          <span role="alert" className="ah-control-error">{control.notice}</span>
+          <span className="ah-control-error">{control.notice}</span>
         ) : (
           <>
-            <span className={`remote-status-dot ${connected ? 'online' : ''}`} />
+            <span className={`remote-status-dot ${connected ? 'online' : ''}`} aria-hidden="true" />
             {canRelease && <strong>{isEn ? 'In control' : '已接管'}</strong>}
             {control.released && !canRelease && <strong>{isEn ? 'Released' : '已释放'}</strong>}
             <span className="ah-workspace-path" title={workspace}>{workspace}</span>

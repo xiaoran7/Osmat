@@ -137,7 +137,7 @@ describe('ModelGenerationParams validation & wire builders (@osmat/plugins)', ()
 
     const anthropic = buildAnthropicMessagesBody(baseReq(CLAUDE_MODEL, { effort: 'none', generationParams: params }));
     expect(anthropic.temperature).toBe(0.6);
-    expect(anthropic.top_p).toBe(0.85);
+    expect(anthropic).not.toHaveProperty('top_p');
     expect(anthropic.max_tokens).toBe(2048);
 
     const responses = buildOpenAiResponsesBody(baseReq(GPT4O_MODEL, { generationParams: params }));
@@ -195,5 +195,31 @@ describe('ModelGenerationParams validation & wire builders (@osmat/plugins)', ()
       baseReq(GPT4O_MODEL, { generationParams: { maxOutputTokens: 99_999 } }),
     );
     expect(completions.max_tokens).toBe(GPT4O_MODEL.maxOutputTokens);
+  });
+
+  it('clamps Anthropic temperature to [0, 1], gives temperature precedence over top_p, and emits top_p alone when temperature is omitted', () => {
+    const clamped = buildAnthropicMessagesBody(
+      baseReq(CLAUDE_MODEL, { effort: 'none', generationParams: { temperature: 1.8, topP: 0.9 } }),
+    );
+    expect(clamped.temperature).toBe(1);
+    expect(clamped).not.toHaveProperty('top_p');
+
+    const zeroTemp = buildAnthropicMessagesBody(
+      baseReq(CLAUDE_MODEL, { effort: 'none', generationParams: { temperature: 0, topP: 0.9 } }),
+    );
+    expect(zeroTemp.temperature).toBe(0);
+    expect(zeroTemp).not.toHaveProperty('top_p');
+
+    const topPOnly = buildAnthropicMessagesBody(
+      baseReq(CLAUDE_MODEL, { effort: 'none', generationParams: { topP: 0.85 } }),
+    );
+    expect(topPOnly).not.toHaveProperty('temperature');
+    expect(topPOnly.top_p).toBe(0.85);
+
+    const completionsHighTemp = buildOpenAiCompletionsBody(
+      baseReq(GPT4O_MODEL, { generationParams: { temperature: 1.8, topP: 0.9 } }),
+    );
+    expect(completionsHighTemp.temperature).toBe(1.8);
+    expect(completionsHighTemp.top_p).toBe(0.9);
   });
 });

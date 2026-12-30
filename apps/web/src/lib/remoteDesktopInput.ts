@@ -123,6 +123,11 @@ export interface WheelDeltaEventLike {
   deltaX: number;
   deltaY: number;
   deltaMode?: number;
+  ctrlKey?: boolean;
+}
+
+export function shouldForwardDesktopWheelEvent(event: Pick<WheelDeltaEventLike, 'ctrlKey'>): boolean {
+  return !event.ctrlKey;
 }
 
 export function normalizeWheelAxisDelta(delta: number, deltaMode = 0): number {

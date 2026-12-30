@@ -100,3 +100,41 @@ it('matches Runner workspace IDs across Windows path formats', () => {
   expect(runnerWorkspaceId('C:\\dev\\My-app\\')).toBe(runnerWorkspaceId('c:/dev/My-app'));
   expect(runnerWorkspaceId('C:/dev/My-app')).toBe('ws-My-app-6727ec16f3c6315b');
 });
+
+it('resolves symlinked workspaces live after retargeting or removing targets', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'osmat-symlink-live-'));
+  try {
+    const defaultWs = join(root, 'default-ws');
+    const realA = join(root, 'real-a');
+    const subA = join(realA, 'sub');
+    const realB = join(root, 'real-b');
+    const subB = join(realB, 'sub');
+    const wsLink = join(root, 'ws-link');
+    mkdirSync(defaultWs);
+    mkdirSync(subA, { recursive: true });
+    mkdirSync(subB, { recursive: true });
+    symlinkSync(realA, wsLink, 'junction');
+
+    const browser = new RegisteredWorkspaceBrowser({ defaultWorkspaceRoot: defaultWs });
+    expect(await browser.selectWorkspace(wsLink)).not.toBeNull();
+    expect(browser.findRegisteredWorkspaceForPath(subA)).toBe(wsLink);
+    expect(browser.findRegisteredWorkspaceForPath(subB)).toBeNull();
+
+    // Repoint the registered symlinked workspace to real-b and delete real-a.
+    rmSync(wsLink, { recursive: true, force: true });
+    symlinkSync(realB, wsLink, 'junction');
+    expect(browser.findRegisteredWorkspaceForPath(subA)).toBeNull();
+    expect(browser.findRegisteredWorkspaceForPath(subB)).toBe(wsLink);
+
+    rmSync(realA, { recursive: true, force: true });
+    expect(browser.findRegisteredWorkspaceForPath(subA)).toBeNull();
+    expect(browser.findRegisteredWorkspaceForPath(subB)).toBe(wsLink);
+
+    // Dangling symlink target resolves to null without throwing.
+    rmSync(realB, { recursive: true, force: true });
+    expect(browser.findRegisteredWorkspaceForPath(wsLink)).toBeNull();
+    expect(browser.findRegisteredWorkspaceForPath(subB)).toBeNull();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

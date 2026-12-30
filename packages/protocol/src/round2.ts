@@ -180,6 +180,7 @@ export interface WindowsDesktopEvaluation {
   blockedStage?:
     | 'Gate4_ProtectedVaultOrUac'
     | 'Gate4_SelfSetPromptInjection'
+    | 'Gate4_UnverifiedProcessIdentity'
     | 'Gate5_UipiIntegrityMismatch'
     | 'Gate7_PostedChordCorruption'
     | 'Gate7_SilentDropFramework';

@@ -10,15 +10,30 @@ import { createHash } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { MagpiePluginConfigPatch } from '@osmat/protocol';
 import { MagpieCloudClient, MagpieCloudError, describeFetchError } from '@osmat/plugins';
+import type { MagpieEffectiveConnection } from './magpie-plugin-adapter.js';
 import type { MagpiePluginStore } from './magpie-plugin-store.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
 import { HttpPayloadError, hasSameUrlOrigin, isMaskedApiKeyPlaceholder, readJsonBody, sendJson } from './routes-v2.js';
+
+export interface MagpiePluginProbeTarget {
+  baseUrl: string;
+  apiKey: string;
+  cfClientId: string;
+  cfClientSecret: string;
+}
+
+export interface MagpiePluginTransportResponse {
+  status: number;
+  body: Record<string, unknown>;
+}
 
 export interface MagpiePluginRouteContext {
   magpiePluginStore: MagpiePluginStore;
   getCurrentStore?: () => MagpiePluginStore | undefined;
   fetchImpl?: typeof fetch;
   onConfigChanged?: () => void;
+  probeTransport?: (target: MagpiePluginProbeTarget) => Promise<MagpiePluginTransportResponse>;
+  modelsTransport?: (connection: MagpieEffectiveConnection) => Promise<MagpiePluginTransportResponse>;
 }
 
 function ensureCurrentStore(res: ServerResponse, ctx: MagpiePluginRouteContext): boolean {
@@ -178,52 +193,63 @@ export async function handleMagpiePluginRoute(
 
   // 2. Live Connectivity Probe (supports draft URL/key override with strict same-origin secret isolation)
   if (method === 'POST' && pathname === '/v1/plugins/magpie/probe') {
-    const body = await readJsonBody(req);
-    if (!ensureCurrentStore(res, ctx)) return true;
-    const rawCfg = ctx.magpiePluginStore.getRawConfig();
-    const rawDraftBase = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : undefined;
-    if (!rawCfg.enabled && !rawDraftBase) {
-      sendJson(res, 403, {
-        ok: false,
-        code: 'MAGPIE_PLUGIN_DISABLED',
-        error: 'MAGPIE_PLUGIN_DISABLED',
-        enabled: false,
-        message: 'Magpie 云网关插件尚未启用，请先启用插件或显式提供探测地址。',
-      });
-      return true;
-    }
-    const hasReuseOverride = typeof body.reusePrimaryEndpoint === 'boolean';
-    const reuseOverride = hasReuseOverride ? { reusePrimaryEndpoint: body.reusePrimaryEndpoint as boolean } : undefined;
-    const eff = ctx.magpiePluginStore.resolveEffectiveConnection(reuseOverride);
-    const targetBase =
-      body.reusePrimaryEndpoint === true
-        ? eff.baseUrl
-        : body.reusePrimaryEndpoint === false
-          ? (rawDraftBase !== undefined ? rawDraftBase : eff.baseUrl)
-          : (rawDraftBase || eff.baseUrl);
-    const sameOrigin = Boolean(targetBase && eff.baseUrl && hasSameUrlOrigin(targetBase, eff.baseUrl));
-    const rawProbeKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
-    const targetKey = body.clearApiKey === true
-      ? ''
-      : rawProbeKey && !isMaskedApiKeyPlaceholder(rawProbeKey)
-        ? rawProbeKey
-        : (sameOrigin ? eff.apiKey : '');
-    const targetCfId = typeof body.cfClientId === 'string'
-      ? body.cfClientId.trim()
-      : (sameOrigin ? eff.cfClientId : '');
-    const rawProbeCfSecret = typeof body.cfClientSecret === 'string' ? body.cfClientSecret.trim() : undefined;
-    const resolvedCfSecret = body.clearCfSecret === true
-      ? ''
-      : rawProbeCfSecret === undefined
-        ? (body.cfClientSecret === undefined && sameOrigin ? eff.cfClientSecret : '')
-        : !rawProbeCfSecret
-          ? ''
-          : isMaskedApiKeyPlaceholder(rawProbeCfSecret)
-            ? (sameOrigin ? eff.cfClientSecret : '')
-            : rawProbeCfSecret;
-    const targetCfSecret = targetCfId ? resolvedCfSecret : '';
-
     try {
+      const body = await readJsonBody(req);
+      if (!ensureCurrentStore(res, ctx)) return true;
+      const rawCfg = ctx.magpiePluginStore.getRawConfig();
+      const rawDraftBase = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : undefined;
+      if (!rawCfg.enabled && (body.reusePrimaryEndpoint === true || !rawDraftBase)) {
+        sendJson(res, 403, {
+          ok: false,
+          code: 'MAGPIE_PLUGIN_DISABLED',
+          error: 'MAGPIE_PLUGIN_DISABLED',
+          enabled: false,
+          message: 'Magpie 云网关插件尚未启用，请先启用插件或显式提供探测地址。',
+        });
+        return true;
+      }
+      const hasReuseOverride = typeof body.reusePrimaryEndpoint === 'boolean';
+      const reuseOverride = hasReuseOverride ? { reusePrimaryEndpoint: body.reusePrimaryEndpoint as boolean } : undefined;
+      const eff = ctx.magpiePluginStore.resolveEffectiveConnection(reuseOverride);
+      const targetBase =
+        body.reusePrimaryEndpoint === true
+          ? eff.baseUrl
+          : body.reusePrimaryEndpoint === false
+            ? (rawDraftBase !== undefined ? rawDraftBase : eff.baseUrl)
+            : (rawDraftBase || eff.baseUrl);
+      const sameOrigin = Boolean(targetBase && eff.baseUrl && hasSameUrlOrigin(targetBase, eff.baseUrl));
+      const rawProbeKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+      const targetKey = body.clearApiKey === true
+        ? ''
+        : rawProbeKey && !isMaskedApiKeyPlaceholder(rawProbeKey)
+          ? rawProbeKey
+          : (sameOrigin ? eff.apiKey : '');
+      const targetCfId = typeof body.cfClientId === 'string'
+        ? body.cfClientId.trim()
+        : (sameOrigin ? eff.cfClientId : '');
+      const rawProbeCfSecret = typeof body.cfClientSecret === 'string' ? body.cfClientSecret.trim() : undefined;
+      const resolvedCfSecret = body.clearCfSecret === true
+        ? ''
+        : rawProbeCfSecret === undefined
+          ? (body.cfClientSecret === undefined && sameOrigin ? eff.cfClientSecret : '')
+          : !rawProbeCfSecret
+            ? ''
+            : isMaskedApiKeyPlaceholder(rawProbeCfSecret)
+              ? (sameOrigin ? eff.cfClientSecret : '')
+              : rawProbeCfSecret;
+      const targetCfSecret = targetCfId ? resolvedCfSecret : '';
+
+      if (ctx.probeTransport) {
+        const result = await ctx.probeTransport({
+          baseUrl: targetBase,
+          apiKey: targetKey,
+          cfClientId: targetCfId,
+          cfClientSecret: targetCfSecret,
+        });
+        sendJson(res, result.status, result.body);
+        return true;
+      }
+
       const client = new MagpieCloudClient({
         baseUrl: targetBase,
         apiKey: targetKey,
@@ -272,7 +298,8 @@ export async function handleMagpiePluginRoute(
     return true;
   }
 
-  // Enforce `rawCfg.enabled` on all proxy routes (except `/config` and `/probe` above)
+  // Enforce current store, `rawCfg.enabled`, and origin binding on all proxy routes (except `/config` and `/probe` above)
+  if (!ensureCurrentStore(res, ctx)) return true;
   const rawCfg = ctx.magpiePluginStore.getRawConfig();
   if (!rawCfg.enabled) {
     sendJson(res, 403, {
@@ -285,28 +312,27 @@ export async function handleMagpiePluginRoute(
     return true;
   }
 
-  const activeConnection = ctx.magpiePluginStore.resolveEffectiveConnection();
-  if (activeConnection.baseUrl && !activeConnection.originBound) {
-    sendJson(res, 409, { ok: false, code: 'MAGPIE_ORIGIN_CHANGED', error: 'MAGPIE_ORIGIN_CHANGED' });
-    return true;
-  }
-
-  // 3. Aggregated Read-Only Dashboard Snapshot (TTL + single-flight coalesced)
-  if (method === 'GET' && pathname === '/v1/plugins/magpie/dashboard') {
-    const eff = activeConnection;
-    if (!eff.baseUrl) {
-      sendJson(res, 200, {
-        ok: false,
-        configured: false,
-        enabled: rawCfg.enabled,
-        probedAt: new Date().toISOString(),
-        effectiveBaseUrl: '',
-        heldKeyMode: false,
-        degradedEndpoints: [],
-      });
-      return true;
+  try {
+    const activeConnection = ctx.magpiePluginStore.resolveEffectiveConnection();
+    if (activeConnection.baseUrl && !activeConnection.originBound) {
+      throw new MagpieCloudError(409, 'MAGPIE_ORIGIN_CHANGED', 'Confirm the new gateway in Magpie settings.');
     }
-    try {
+
+    // 3. Aggregated Read-Only Dashboard Snapshot (TTL + single-flight coalesced)
+    if (method === 'GET' && pathname === '/v1/plugins/magpie/dashboard') {
+      const eff = activeConnection;
+      if (!eff.baseUrl) {
+        sendJson(res, 200, {
+          ok: false,
+          configured: false,
+          enabled: rawCfg.enabled,
+          probedAt: new Date().toISOString(),
+          effectiveBaseUrl: '',
+          heldKeyMode: false,
+          degradedEndpoints: [],
+        });
+        return true;
+      }
       const state = getDashboardCacheState(ctx.magpiePluginStore);
       const window = searchParams.get('window')?.trim() || '24h';
       const forceRefresh = searchParams.get('refresh') === '1';
@@ -351,21 +377,23 @@ export async function handleMagpiePluginRoute(
         });
       state.inFlight.set(cacheKey, tracked);
       sendJson(res, 200, await tracked);
-    } catch (err) {
-      sendMagpieError(res, err);
+      return true;
     }
-    return true;
-  }
 
-  // 4. Granular Read-Only Gateway Proxy Endpoints
-  try {
-    const client = createConfiguredClient(ctx);
-
+    // 4. Granular Read-Only Gateway Proxy Endpoints
     if (method === 'GET' && pathname === '/v1/plugins/magpie/models') {
+      if (ctx.modelsTransport) {
+        const result = await ctx.modelsTransport(activeConnection);
+        sendJson(res, result.status, result.body);
+        return true;
+      }
+      const client = createConfiguredClient(ctx);
       const models = await client.listModels();
       sendJson(res, 200, { ok: true, count: models.length, models });
       return true;
     }
+
+    const client = createConfiguredClient(ctx);
 
     if (method === 'GET' && pathname === '/v1/plugins/magpie/statusline') {
       const statusline = await client.getStatusline();

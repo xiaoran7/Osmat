@@ -213,19 +213,14 @@ describe('ACP bridge open-tool settlement, session ID trimming, and JSON-RPC 2.0
     const { br } = await setupMockHub(async (req, res) => {
       const url = req.url ?? '';
       requestedPaths.push(`${req.method} ${url}`);
-      if (req.method === 'GET' && url === '/v1/sessions/sess_pad') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ session: { sessionId: 'sess_pad', workspacePath: '/tmp/ws', modelId: 'm1' } }));
-        return;
-      }
       if (req.method === 'GET' && url === '/v1/sessions/sess_pad?branch=active') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ session: { entries: [] } }));
+        res.end(JSON.stringify({ session: { sessionId: 'sess_pad', title: 'Padded', workspacePath: '/tmp/ws', modelId: 'm1', cancelled: false, entries: [] } }));
         return;
       }
-      if (req.method === 'GET' && url === '/v1/sessions/sess_raw') {
+      if (req.method === 'GET' && url === '/v1/sessions/sess_raw?branch=active') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ session: { sessionId: 'sess_raw', workspacePath: '/tmp/ws', modelId: 'm1' } }));
+        res.end(JSON.stringify({ session: { sessionId: 'sess_raw', title: 'Raw', workspacePath: '/tmp/ws', modelId: 'm1', cancelled: false, entries: [] } }));
         return;
       }
       if (req.method === 'POST' && url === '/v1/runs/stream') {
@@ -252,12 +247,11 @@ describe('ACP bridge open-tool settlement, session ID trimming, and JSON-RPC 2.0
     br.send({ jsonrpc: '2.0', id: 22, method: 'session/load', params: { sessionId: '  sess_raw  ' } });
     await br.waitFor(() => br.received.some((m) => m.id === 22));
 
-    expect(br.received.find((m) => m.id === 20)).toMatchObject({ result: { sessionId: 'osmat_sess_pad' } });
+    expect(br.received.find((m) => m.id === 20)).toMatchObject({ result: { sessionId: 'osmat_sess_pad', title: 'Padded', modelId: 'm1', cancelled: false, items: [] } });
     expect(br.received.find((m) => m.id === 21)).toMatchObject({ result: { sessionId: 'osmat_sess_pad', items: [] } });
-    expect(br.received.find((m) => m.id === 22)).toMatchObject({ result: { sessionId: 'osmat_sess_raw' } });
-    expect(requestedPaths).toContain('GET /v1/sessions/sess_pad');
-    expect(requestedPaths).toContain('GET /v1/sessions/sess_pad?branch=active');
-    expect(requestedPaths).toContain('GET /v1/sessions/sess_raw');
+    expect(br.received.find((m) => m.id === 22)).toMatchObject({ result: { sessionId: 'osmat_sess_raw', title: 'Raw', modelId: 'm1', cancelled: false, items: [] } });
+    expect(requestedPaths.filter((p) => p === 'GET /v1/sessions/sess_pad?branch=active')).toHaveLength(2);
+    expect(requestedPaths).toContain('GET /v1/sessions/sess_raw?branch=active');
 
     br.send({ jsonrpc: '2.0', id: 23, method: 'session/prompt', params: { sessionId: '  osmat_sess_pad  ', prompt: 'hello' } });
     await br.waitFor(() => br.received.some((m) => m.method === 'session/update'));

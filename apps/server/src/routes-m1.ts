@@ -175,7 +175,16 @@ export async function handleLiveRunBody(
   let liveRouteProvider = loopRes.resolvedProvider || model.provider;
   let liveRouteModel = loopRes.resolvedModel || model.id;
   let liveRouteHops: Array<{ candidate: string; status: 'selected'; latencyMs: number }> = [];
-  if (loopRes.usedLiveWire && endpointBase) {
+  const activeMagpieConnection =
+    loopRes.usedLiveWire && endpointBase && options.magpieLifecycle?.isEnabled()
+      ? options.magpieLifecycle.getAdapterIfInstalled()?.resolveEffectiveConnection()
+      : undefined;
+  const shouldProbeMagpieRoute = Boolean(
+    activeMagpieConnection?.originBound &&
+      activeMagpieConnection.baseUrl &&
+      hasSameUrlOrigin(endpointBase, activeMagpieConnection.baseUrl),
+  );
+  if (shouldProbeMagpieRoute) {
     try {
       const probeClient = new MagpieCloudClient({
         baseUrl: endpointBase,

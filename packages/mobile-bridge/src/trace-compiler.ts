@@ -11,6 +11,9 @@ export interface RawTraceEvent {
   kind: 'tap' | 'swipe';
   x: number;
   y: number;
+  endX?: number;
+  endY?: number;
+  durationMs?: number;
   timestampMs: number;
   uiLabel?: string;
   isSoftKeyboard?: boolean;
@@ -43,7 +46,7 @@ function clampUnit(value: number): number {
   return Math.round(bounded * 10_000) / 10_000;
 }
 
-function sanitizeDimension(dim: number, fallback: number): number {
+export function sanitizeDimension(dim: number, fallback: number): number {
   if (!Number.isFinite(dim) || dim <= 0) return fallback;
   return Math.max(1, Math.round(dim));
 }
@@ -134,13 +137,16 @@ export function induceSkillFromTrace(params: InduceSkillFromTraceParams): Induce
   const parameters: string[] = [];
   const matchedPaymentLabels: string[] = [];
 
+  const safeRecordedWidth = sanitizeDimension(recordedWidth, 1080);
+  const safeRecordedHeight = sanitizeDimension(recordedHeight, 2400);
+
   steps.push({
     index: 0,
     op: 'assert_app_state',
     target: targetPackage,
     params: {
       expectedPackage: targetPackage,
-      sourceResolution: `${sanitizeDimension(recordedWidth, 1080)}x${sanitizeDimension(recordedHeight, 2400)}`,
+      sourceResolution: `${safeRecordedWidth}x${safeRecordedHeight}`,
     },
     postcondition: `foreground_package_is_${targetPackage}`,
     risk: 'low',
@@ -210,16 +216,28 @@ export function induceSkillFromTrace(params: InduceSkillFromTraceParams): Induce
 
     if (current.kind === 'swipe') {
       inputFocused = false;
+      const endXNorm =
+        typeof current.endX === 'number' && Number.isFinite(current.endX)
+          ? clampUnit(current.endX / safeRecordedWidth)
+          : currentNorm.xNorm;
+      const endYNorm =
+        typeof current.endY === 'number' && Number.isFinite(current.endY)
+          ? clampUnit(current.endY / safeRecordedHeight)
+          : currentNorm.yNorm;
+      const swipeParams: Record<string, string | number | boolean> = {
+        xNorm: currentNorm.xNorm,
+        yNorm: currentNorm.yNorm,
+        endXNorm,
+        endYNorm,
+      };
+      if (typeof current.durationMs === 'number' && Number.isFinite(current.durationMs) && current.durationMs > 0) {
+        swipeParams.durationMs = Math.max(1, Math.round(current.durationMs));
+      }
       steps.push({
         index: steps.length,
-        op: 'ui_compact_query',
+        op: 'swipe_norm_vector',
         target: label,
-        params: {
-          gesture: 'swipe',
-          xNorm: currentNorm.xNorm,
-          yNorm: currentNorm.yNorm,
-          rawXmlDumped: false,
-        },
+        params: swipeParams,
         postcondition: `viewport_updated_after_${label}`,
         risk: 'low',
       });

@@ -352,10 +352,11 @@ export function ComposerPromptSuggestion({ text, isEn, onAccept, onDismiss }: {
   );
 }
 
-export function ComposerInput({ attachments, context, suggestion, children }: {
+export function ComposerInput({ attachments, context, suggestion, trailing, children }: {
   attachments?: ReactNode;
   context?: ReactNode;
   suggestion?: ReactNode;
+  trailing?: ReactNode;
   children: ReactNode;
 }) {
   return (
@@ -368,8 +369,46 @@ export function ComposerInput({ attachments, context, suggestion, children }: {
       <div className="remote-composer-input-wrapper">
         {children}
         {!attachments && context}
+        {trailing}
       </div>
     </>
+  );
+}
+
+export function ComposerFloatingActions({
+  voice,
+  plusControl,
+  canSend,
+  sendDisabled = false,
+  sendLabel,
+  onStop,
+  stopDisabled,
+  stopLabel,
+}: {
+  voice: ReturnType<typeof useComposerVoice>;
+  plusControl: ReactNode;
+  canSend: boolean;
+  sendDisabled?: boolean;
+  sendLabel: string;
+  onStop?: () => void;
+  stopDisabled?: boolean;
+  stopLabel: string;
+}) {
+  if (voice.active) return <div className="composer-floating-actions">{voice.controls}</div>;
+  return (
+    <div className="composer-floating-actions">
+      {plusControl}
+      {canSend ? (
+        <button key="send" type="submit" className="remote-send-btn" disabled={sendDisabled} aria-label={sendLabel} title={sendLabel}>
+          <IconArrowUp size={18} strokeWidth={2.2} />
+        </button>
+      ) : onStop ? (
+        <button key="stop" type="button" className="remote-interrupt-btn" disabled={stopDisabled} onClick={onStop}
+          aria-label={stopLabel} title={stopLabel}>
+          <IconStop size={13} fill="currentColor" />
+        </button>
+      ) : voice.controls}
+    </div>
   );
 }
 

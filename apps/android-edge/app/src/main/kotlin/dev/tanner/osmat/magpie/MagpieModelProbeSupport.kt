@@ -8,6 +8,7 @@ import dev.tanner.osmat.keepalive.parseObjectOrNull
 import dev.tanner.osmat.keepalive.strOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -15,19 +16,38 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import java.net.URI
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 
 /**
  * Pure model-probe normalization & safe error formatting helpers for [MagpieCloudGatewayClient].
  * Author: Tanner
  */
 internal object MagpieModelProbeSupport {
+    internal const val DEFAULT_MODEL_PROBE_TIMEOUT_MS = 8_000L
+    internal const val GEMINI_PAGE_SIZE = 100
+    internal const val GEMINI_MAX_PAGES = 10
+
     private val MODELS_PREFIX_REGEX = Regex("^models/", RegexOption.IGNORE_CASE)
+    private val GEMINI_GENERATE_PATH_REGEX =
+        Regex("(?:/v1beta)?/models/[^/]+:(?:streamGenerateContent|generateContent)$", RegexOption.IGNORE_CASE)
+    private val TRAILING_ENDPOINT_SUFFIX_REGEX =
+        Regex("/(?:models|chat/completions|responses|messages)$", RegexOption.IGNORE_CASE)
+    private val VERSIONED_NON_V1_PATH_REGEX =
+        Regex("/v(?:[2-9]|[1-9]\\d+)$", RegexOption.IGNORE_CASE)
 
     data class ModelProbeSpec(
         val path: String,
         val extraHeaders: Map<String, String>,
         val omitBearerAuth: Boolean,
+        val geminiPaginated: Boolean = false,
     )
+
+    sealed interface ModelProbePagesOutcome {
+        data class Success(val models: JsonArray) : ModelProbePagesOutcome
+        data class UpstreamError(val result: MagpieCloudGatewayClient.GatewayCallResult) : ModelProbePagesOutcome
+        data object InvalidPayload : ModelProbePagesOutcome
+    }
 
     fun isNativeGeminiProbeEndpoint(rawBaseUrl: String): Boolean {
         val trimmed = rawBaseUrl.trim()
@@ -38,15 +58,63 @@ internal object MagpieModelProbeSupport {
         if (path.endsWith("/openai") || path.contains("/openai/")) return false
         return host == "generativelanguage.googleapis.com" ||
             path.endsWith("/v1beta") ||
-            path.endsWith("/v1beta/models")
+            path.endsWith("/v1beta/models") ||
+            GEMINI_GENERATE_PATH_REGEX.containsMatchIn(path)
     }
 
     fun isBareOpenAiProbeEndpoint(rawBaseUrl: String): Boolean {
         val trimmed = rawBaseUrl.trim()
         if (trimmed.isEmpty()) return false
         val uri = runCatching { URI(trimmed) }.getOrNull()
-        val path = (uri?.path ?: trimmed.substringBefore('?').substringBefore('#')).trimEnd('/').lowercase()
-        return path.endsWith("/openai")
+        val path = (uri?.path ?: trimmed.substringBefore('?').substringBefore('#'))
+            .trimEnd('/')
+            .replace(TRAILING_ENDPOINT_SUFFIX_REGEX, "")
+            .trimEnd('/')
+            .lowercase()
+        return path.endsWith("/openai") || VERSIONED_NON_V1_PATH_REGEX.containsMatchIn(path)
+    }
+
+    fun buildGeminiModelProbePagePath(pageToken: String? = null): String {
+        val token = pageToken?.trim().orEmpty()
+        if (token.isEmpty()) return "/v1beta/models?pageSize=$GEMINI_PAGE_SIZE"
+        val encoded = URLEncoder.encode(token, StandardCharsets.UTF_8.name())
+        return "/v1beta/models?pageSize=$GEMINI_PAGE_SIZE&pageToken=$encoded"
+    }
+
+    fun extractNextPageToken(json: Json, rawJson: String): String? =
+        json.parseObjectOrNull(rawJson)?.get("nextPageToken").strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+
+    fun collectProbeModels(
+        json: Json,
+        probeSpec: ModelProbeSpec,
+        timeoutBudgetMs: Long = DEFAULT_MODEL_PROBE_TIMEOUT_MS,
+        nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+        fetchPage: (path: String, timeoutMs: Int) -> MagpieCloudGatewayClient.GatewayCallResult,
+    ): ModelProbePagesOutcome {
+        val maxPages = if (probeSpec.geminiPaginated) GEMINI_MAX_PAGES else 1
+        val deadlineMs = nowMs() + timeoutBudgetMs
+        val seenTokens = HashSet<String>()
+        val seenModelIds = HashSet<String>()
+        val collected = ArrayList<JsonElement>()
+        var nextPath = probeSpec.path
+        for (page in 1..maxPages) {
+            val remainingMs = if (page == 1) timeoutBudgetMs else deadlineMs - nowMs()
+            if (page > 1 && remainingMs <= 0L) break
+            val pageTimeoutMs = remainingMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+            val res = fetchPage(nextPath, pageTimeoutMs)
+            if (!res.ok) return ModelProbePagesOutcome.UpstreamError(res)
+            val pageModels = extractChatModelsArray(json, res.bodyJson) ?: return ModelProbePagesOutcome.InvalidPayload
+            for (item in pageModels) {
+                val id = item.objOrNull()?.get("id").strOrNull()?.trim().orEmpty()
+                if (id.isNotEmpty() && !seenModelIds.add(id)) continue
+                collected.add(item)
+            }
+            if (!probeSpec.geminiPaginated) break
+            val nextToken = extractNextPageToken(json, res.bodyJson) ?: break
+            if (!seenTokens.add(nextToken)) break
+            nextPath = buildGeminiModelProbePagePath(nextToken)
+        }
+        return ModelProbePagesOutcome.Success(JsonArray(collected))
     }
 
     fun resolveModelProbeSpec(
@@ -60,9 +128,10 @@ internal object MagpieModelProbeSupport {
                 if (trimmedKey.isNotEmpty()) put("x-goog-api-key", trimmedKey)
             }
             return ModelProbeSpec(
-                path = "/v1beta/models",
+                path = buildGeminiModelProbePagePath(),
                 extraHeaders = headers,
                 omitBearerAuth = true,
+                geminiPaginated = true,
             )
         }
         val path = if (isBareOpenAiProbeEndpoint(rawBaseUrl)) "/models" else "/v1/models"
@@ -158,6 +227,10 @@ internal object MagpieModelProbeSupport {
                             ?: item["name"].strOrNull()?.trim()?.replaceFirst(MODELS_PREFIX_REGEX, "")?.takeIf { it.isNotEmpty() }
                             ?: continue
                         if (!isChatCapableModelId(id)) continue
+                        val genMethods = item["supportedGenerationMethods"].arrOrNull()
+                        if (genMethods != null && genMethods.isNotEmpty() &&
+                            genMethods.none { it.strOrNull()?.contains("generateContent", ignoreCase = true) == true }
+                        ) continue
                         val outMods = item["modalities"].objOrNull()?.get("output").arrOrNull()
                             ?: item["architecture"].objOrNull()?.get("output_modalities").arrOrNull()
                         if (outMods != null && outMods.isNotEmpty() && outMods.none { it.strOrNull() == "text" }) continue
@@ -260,7 +333,12 @@ internal object MagpieModelProbeSupport {
         if (hasCfAccess && !isHttps) return null
         if (!isHttps && !isLocalLanOrTailnetHost(host)) return null
         val portPart = if (uri.port > 0) ":${uri.port}" else ""
-        val cleanPath = (uri.rawPath ?: "").trimEnd('/').replace(TRAILING_MODEL_PATH_REGEX, "").trimEnd('/')
+        val cleanPath = (uri.rawPath ?: "")
+            .trimEnd('/')
+            .replace(GEMINI_GENERATE_PATH_REGEX, "")
+            .replace(TRAILING_MODEL_PATH_REGEX, "")
+            .replace(TRAILING_ENDPOINT_SUFFIX_REGEX, "")
+            .trimEnd('/')
         return MagpieCloudGatewayClient.ValidatedEndpoint("$scheme://$host$portPart$cleanPath", isHttps)
     }
 

@@ -705,48 +705,79 @@ describe('not_installed Settings visibility and MagpiePluginLifecycleCard intera
     const renderCard = () =>
       renderWithHarness(h, () => MagpiePluginLifecycleCard({ magpiePlugin: installedStore }));
 
-    let tree = renderCard();
-    let buttons = collectElements(tree).filter((el) => el.type === 'button');
-    const uninstallBtn = buttons.find((b) => textOf(b).includes('卸载插件'));
-    expect(uninstallBtn).toBeDefined();
-
-    // Attach mock focusable trigger ref
-    const focusSpy = vi.fn();
-    (h.refs[0] as { current: unknown }).current = { focus: focusSpy };
-
-    // Click Uninstall -> opens inline confirmation
-    (uninstallBtn!.props.onClick as () => void)();
-    tree = renderCard();
-    const confirmRegion = collectElements(tree).find((el) => el.props.role === 'region');
-    expect(confirmRegion).toBeDefined();
-
-    // Press Escape -> closes confirmation and returns focus to trigger button
-    const stopPropagation = vi.fn();
-    const preventDefault = vi.fn();
-    (confirmRegion!.props.onKeyDown as (e: unknown) => void)({
-      key: 'Escape',
-      preventDefault,
-      stopPropagation,
+    const prevWindow = globalThis.window;
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    let nextRafId = 1;
+    vi.stubGlobal('window', {
+      requestAnimationFrame: (cb: FrameRequestCallback) => {
+        const id = nextRafId++;
+        rafQueue.set(id, cb);
+        return id;
+      },
+      cancelAnimationFrame: (id: number) => {
+        rafQueue.delete(id);
+      },
     });
-    expect(preventDefault).toHaveBeenCalled();
-    expect(stopPropagation).toHaveBeenCalled();
-    expect(focusSpy).toHaveBeenCalledTimes(1);
 
-    // Re-open confirmation and trigger failed uninstall -> renders role="alert" with error code
-    tree = renderCard();
-    buttons = collectElements(tree).filter((el) => el.type === 'button');
-    (buttons.find((b) => textOf(b).includes('卸载插件'))!.props.onClick as () => void)();
-    tree = renderCard();
-    buttons = collectElements(tree).filter((el) => el.type === 'button');
-    const confirmBtn = buttons.find((b) => textOf(b).includes('确认卸载'));
-    await (confirmBtn!.props.onClick as () => Promise<void>)();
+    try {
+      let tree = renderCard();
+      flushEffects(h);
+      let buttons = collectElements(tree).filter((el) => el.type === 'button');
+      const uninstallBtn = buttons.find((b) => textOf(b).includes('卸载插件'));
+      expect(uninstallBtn).toBeDefined();
 
-    tree = renderCard();
-    const alertEl = collectElements(tree).find((el) => el.props.role === 'alert');
-    expect(alertEl).toBeDefined();
-    expect(textOf(alertEl!)).toContain('MAGPIE_LEGACY_CONFIG_NOT_FOUND');
-    expect(textOf(alertEl!)).toContain('Legacy file missing');
+      // Attach mock focusable trigger ref
+      const focusSpy = vi.fn();
+      (h.refs[0] as { current: unknown }).current = { focus: focusSpy };
 
-    unmountHarness(h);
+      // Click Uninstall -> opens inline confirmation
+      (uninstallBtn!.props.onClick as () => void)();
+      tree = renderCard();
+      flushEffects(h);
+      const confirmRegion = collectElements(tree).find((el) => el.props.role === 'region');
+      expect(confirmRegion).toBeDefined();
+
+      // Press Escape -> closes confirmation and restores focus after remount + rAF
+      const stopPropagation = vi.fn();
+      const preventDefault = vi.fn();
+      (confirmRegion!.props.onKeyDown as (e: unknown) => void)({
+        key: 'Escape',
+        preventDefault,
+        stopPropagation,
+      });
+      expect(preventDefault).toHaveBeenCalled();
+      expect(stopPropagation).toHaveBeenCalled();
+      expect(focusSpy).not.toHaveBeenCalled();
+
+      // Re-render remounted trigger, flush effects, and run scheduled rAF
+      tree = renderCard();
+      flushEffects(h);
+      for (const cb of [...rafQueue.values()]) cb(0);
+      rafQueue.clear();
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+
+      // Re-open confirmation and trigger failed uninstall -> renders role="alert" with error code
+      buttons = collectElements(tree).filter((el) => el.type === 'button');
+      (buttons.find((b) => textOf(b).includes('卸载插件'))!.props.onClick as () => void)();
+      tree = renderCard();
+      flushEffects(h);
+      buttons = collectElements(tree).filter((el) => el.type === 'button');
+      const confirmBtn = buttons.find((b) => textOf(b).includes('确认卸载'));
+      await (confirmBtn!.props.onClick as () => Promise<void>)();
+
+      tree = renderCard();
+      const alertEl = collectElements(tree).find((el) => el.props.role === 'alert');
+      expect(alertEl).toBeDefined();
+      expect(textOf(alertEl!)).toContain('MAGPIE_LEGACY_CONFIG_NOT_FOUND');
+      expect(textOf(alertEl!)).toContain('Legacy file missing');
+
+      unmountHarness(h);
+    } finally {
+      if (prevWindow === undefined) {
+        vi.unstubAllGlobals();
+      } else {
+        vi.stubGlobal('window', prevWindow);
+      }
+    }
   });
 });

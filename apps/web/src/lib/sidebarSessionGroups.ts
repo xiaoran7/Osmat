@@ -71,14 +71,22 @@ export function resolveConversationGroupId(
   getRemoteGroupId: (ref: RemoteArchivableRef) => string | null,
 ): string | null {
   if (validGroupIds.size === 0) return null;
-  const raw = item.kind === 'local'
-    ? (typeof item.session.groupId === 'string' ? item.session.groupId.trim() : '')
-    : (getRemoteGroupId(item) ?? '');
+  if (item.kind === 'local') {
+    const localRaw = typeof item.session.groupId === 'string' ? item.session.groupId.trim() : '';
+    if (localRaw && validGroupIds.has(localRaw)) return localRaw;
+    if (item.mirror) {
+      const mirrorRaw = getRemoteGroupId(item.mirror) ?? '';
+      if (mirrorRaw && validGroupIds.has(mirrorRaw)) return mirrorRaw;
+    }
+    return null;
+  }
+  const raw = getRemoteGroupId(item) ?? '';
   return raw && validGroupIds.has(raw) ? raw : null;
 }
 
 export interface BuildGroupedSidebarEntriesParams {
   items: readonly Conversation[];
+  pinned?: ReadonlySet<Conversation>;
   groups: readonly SessionGroup[];
   collapsedGroupIds: ReadonlySet<string>;
   getRemoteGroupId: (ref: RemoteArchivableRef) => string | null;
@@ -107,10 +115,13 @@ export function buildGroupedSidebarEntries(
     isEn,
   } = params;
 
-  const hasGroups = groups.length > 0 && !showArchived;
+  const pinned = params.pinned;
+  const hasGroups = groups.length > 0 && !showArchived && items.length > 0;
   if (!hasGroups) {
+    const leading = pinned?.size ? items.filter(item => pinned.has(item)) : [];
+    const remaining = pinned?.size ? items.filter(item => !pinned.has(item)) : items;
     return {
-      entries: batchMode ? [...items] : groupClusterTasks(items),
+      entries: [...leading, ...(batchMode ? remaining : groupClusterTasks(remaining))],
       hasGroups: false,
     };
   }
@@ -121,16 +132,30 @@ export function buildGroupedSidebarEntries(
   const validGroupIds = new Set(orderedGroups.map((g) => g.id));
   const buckets = new Map<string, Conversation[]>();
   for (const g of orderedGroups) buckets.set(g.id, []);
+  const leading: Conversation[] = [];
   const ungrouped: Conversation[] = [];
 
   for (const item of items) {
     const gid = resolveConversationGroupId(item, validGroupIds, getRemoteGroupId);
-    if (gid && buckets.has(gid)) buckets.get(gid)!.push(item);
-    else ungrouped.push(item);
+    if (gid && buckets.has(gid)) {
+      buckets.get(gid)!.push(item);
+    } else if (pinned?.has(item)) {
+      leading.push(item);
+    } else {
+      ungrouped.push(item);
+    }
+  }
+
+  if (pinned?.size) {
+    for (const members of buckets.values()) {
+      if (members.length > 1) {
+        members.sort((a, b) => Number(pinned.has(b)) - Number(pinned.has(a)));
+      }
+    }
   }
 
   const isSearching = searchQuery.trim().length > 0;
-  const entries: SidebarGroupedEntry[] = [];
+  const entries: SidebarGroupedEntry[] = [...leading];
 
   for (let i = 0; i < orderedGroups.length; i += 1) {
     const group = orderedGroups[i]!;

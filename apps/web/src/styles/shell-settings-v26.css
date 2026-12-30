@@ -99,10 +99,9 @@
 }
 .welcome-minimal-hero .welcome-minimal-title {
   margin: 0;
-  font-size: clamp(1.5rem, 3vw, 2rem);
-  font-weight: 600;
-  letter-spacing: -0.022em;
-  line-height: 1.28;
+  font-size: var(--ui-display-size);
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .welcome-composer-wrap {
   width: 100%;
@@ -155,16 +154,15 @@
 }
 @media (max-width: 700px), (pointer: coarse) {
   :is(.composer-add-menu, .ah-composer-popover[data-ah-composer-popover="attach"]).is-portaled {
-    min-width: 0; padding: 10px; gap: 4px; border-radius: 24px; transform-origin: bottom left;
-    box-shadow: 0 12px 44px rgb(0 0 0 / 17%), 0 2px 8px rgb(0 0 0 / 6%);
+    min-width: 0; padding: 6px; gap: 2px; border-radius: 16px; transform-origin: bottom left;
+    box-shadow: var(--cds-shadow-popover);
   }
   .composer-add-menu .remote-attach-menu-item, [data-ah-composer-popover="attach"] .ah-composer-popover-item {
-    flex: none; min-height: 54px; gap: 12px; padding: 7px 9px; font-size: 1rem; font-weight: 500;
-    border-radius: 16px; touch-action: manipulation;
+    flex: none; min-height: 42px; gap: 10px; padding: 7px 10px; font-size: var(--ui-menu-size); line-height: 1.45;
+    font-weight: 400; border-radius: 10px; touch-action: manipulation;
   }
   :is(.composer-add-menu .remote-attach-menu-item, [data-ah-composer-popover="attach"] .ah-composer-popover-item) > svg:first-child {
-    box-sizing: border-box; flex: none; width: 36px; height: 36px; padding: 8px; border-radius: 50%;
-    background: color-mix(in srgb, currentColor 8%, transparent);
+    flex: none; width: 17px; height: 17px;
   }
   .composer-add-menu .composer-add-hint { max-width: 32%; overflow: hidden; text-overflow: ellipsis; }
 }
@@ -551,6 +549,14 @@
 .composer-auto-approve-switch.is-on {
   background: var(--cds-clay);
   border-color: var(--cds-clay);
+}
+.composer-auto-approve-switch[aria-busy="true"] {
+  cursor: progress;
+  border-style: dashed;
+}
+.composer-auto-approve-switch:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 .composer-auto-approve-thumb {
   width: 14px;

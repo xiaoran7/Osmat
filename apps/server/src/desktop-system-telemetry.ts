@@ -21,9 +21,7 @@ import type { DesktopNativeBridge } from './desktop-bridge.js';
 const CACHE_TTL_MS = 2_500;
 export const DEFAULT_TELEMETRY_STALE_AFTER_MS = 30_000;
 
-export type RemoteControlHostMetadata = Omit<DeviceRemoteDesktopHostInfo['openuu'], 'running'> & {
-  running: boolean | null;
-};
+export type RemoteControlHostMetadata = DeviceRemoteDesktopHostInfo['openuu'];
 
 export interface SystemTelemetryProbes {
   cpus?: typeof cpus;
@@ -247,7 +245,7 @@ export function probeOpenUuConfigMetadata(candidatePaths?: string[]): DeviceRemo
   const binaryPath = findOpenUuBinaryPath();
   return {
     installed: Boolean(binaryPath || configFound),
-    running: false,
+    running: null,
     serviceInstalled: false,
     deviceCode,
     coordUrl,
@@ -327,10 +325,7 @@ export class DesktopSystemTelemetryService {
     if (this.cached && Date.now() - this.cached.at < CACHE_TTL_MS && this.cached.snapshot.remoteDesktop?.openuu) {
       return this.cached.snapshot.remoteDesktop.openuu;
     }
-    return {
-      ...probeOpenUuConfigMetadata(this.openUuConfigPaths),
-      running: null,
-    };
+    return probeOpenUuConfigMetadata(this.openUuConfigPaths);
   }
 
   async getSnapshot(force = false): Promise<DeviceSystemSnapshot> {

@@ -27,7 +27,7 @@ import {
   createDetachedRunEventSink, dispatchRunOutcomeFcmPush, handleDetachedRunControlRoute,
   sanitizeIncomingDocuments, sanitizeIncomingImages,
 } from './product-run-stream.js';
-import { MAX_RUN_BODY_BYTES, type ActiveRunController } from './product-run-registry.js';
+import { MAX_RUN_BODY_BYTES, RunIdConflictError, type ActiveRunController } from './product-run-registry.js';
 import { createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal } from './production-executors.js';
 import { botRunContext } from './routes-bots.js';
 import { leadRunLimits } from './routes-teams.js';
@@ -53,6 +53,7 @@ import { suggestNextPrompt } from './prompt-suggestion.js';
 import { resolveWorkspaceSkillsAsync } from './skill-sync.js';
 import { resolveModelDescriptor, type MagpieDiscoveryOutcome } from './magpie-model-discovery.js';
 import { parseRequestedPermissionPolicy, resolveRuntimePermissionConfig } from './runtime-permission-policy.js';
+import { parseExpectedSteerConfig, resolveEffectiveHarnessMode } from './steer-config.js';
 import { parseGenerationParamsFromBody, resolveRunGenerationParams } from './generation-params-helpers.js';
 import { handleCompareRuntimeRoute } from './routes-compare-runtime.js';
 import { discoverMagpieModelsReadOnly, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
@@ -63,12 +64,6 @@ export { getOrCreateWorkspaceOps, probeHostCapabilities };
 function conversationDate(createdAt?: string): string {
   const start = createdAt ? Date.parse(createdAt) : NaN;
   return formatShanghaiDate(Number.isFinite(start) ? new Date(start) : undefined);
-}
-
-function resolveEffectiveHarnessMode(baseMode: HarnessMode, strengthProfile?: ModelStrengthProfile): HarnessMode {
-  if (strengthProfile === 'strong-pi') return 'pi-sovereign';
-  if (strengthProfile === 'weak-omo') return baseMode === 'omo-dag' ? 'omo-dag' : 'omo-guarded';
-  return baseMode;
 }
 
 export async function handleProductRuntimeRoute(
@@ -228,11 +223,24 @@ export async function handleProductRuntimeRoute(
       sendJson(res, 400, { ok: false, error: 'invalid_message', message: 'Non-empty steer message is required.' });
       return true;
     }
+    const parsedExpectedConfig = parseExpectedSteerConfig(body.expectedConfig);
+    if (!parsedExpectedConfig.ok) {
+      sendJson(res, 400, { ok: false, error: parsedExpectedConfig.error });
+      return true;
+    }
     const steerId = typeof body.steerId === 'string' && body.steerId.length <= 128 ? body.steerId : undefined;
     const defaultSteerText = documents && !images ? '请分析附带的文档。' : '请分析附带的图片。';
-    const enq = productStore.enqueueSteer(runId, { role: 'user', content: msg.trim() || defaultSteerText, images, documents, steerId });
+    const enq = productStore.enqueueSteer(
+      runId,
+      { role: 'user', content: msg.trim() || defaultSteerText, images, documents, steerId },
+      parsedExpectedConfig.config,
+    );
     if (enq.error) {
-      sendJson(res, enq.status, { ok: false, error: enq.error });
+      sendJson(res, enq.status, {
+        ok: false,
+        error: enq.error,
+        ...('mismatchField' in enq && enq.mismatchField ? { mismatchField: enq.mismatchField } : {}),
+      });
       return true;
     }
     sendJson(res, 200, { ok: true, runId, sessionId: enq.sessionId, queuedCount: enq.queuedCount });
@@ -565,6 +573,15 @@ export async function handleProductRuntimeRoute(
         disableApprovals: body.disableApprovals === true,
         enableApprovals: body.enableApprovals === true,
       });
+      runCtrl.lockedConfig = {
+        modelId: model.id,
+        ...(effectiveModelId ? { requestedModelId: effectiveModelId } : {}),
+        effort: decision.recommendedEffort,
+        requestedEffort,
+        harnessMode: decision.resolvedMode,
+        requestedHarnessMode: requestedMode,
+        permissionPolicy: effectivePermissionPolicy,
+      };
       let availableModels: ModelDescriptor[] | undefined;
       if (!manual && decision.resolvedMode === 'omo-dag') {
         const discovered = liveDiscovery
@@ -585,7 +602,7 @@ export async function handleProductRuntimeRoute(
         activeSink?.publishEvent({ type: 'mention_warning', sessionId: session.sessionId, notices: mentionRes.unresolvedNotices } as never);
       }
 
-      const useDreams = !manual && endpointBase === resolveEffectiveUpstreamBase(configuredStoredBase) && !hasExplicitRunKey
+      const useDreams = !manual && !own.isBot && endpointBase === resolveEffectiveUpstreamBase(configuredStoredBase) && !hasExplicitRunKey
         && !requestedSlotId && (!session.workspacePath || !!requestedWsPath);
       const coordinationContext = [
         collabPrep?.coordinationContext, lead?.context, mentionRes?.contextBlock,
@@ -675,11 +692,20 @@ export async function handleProductRuntimeRoute(
       const runCtrl = activeRunCtrl;
       if (!runCtrl || !activeSink) {
         if (!res.headersSent) {
-          sendJson(res, 500, {
-            ok: false,
-            error: 'run_start_failed',
-            message: err instanceof Error ? err.message : String(err),
-          });
+          if (err instanceof RunIdConflictError) {
+            sendJson(res, 409, {
+              ok: false,
+              error: err.code,
+              runId: err.runId,
+              message: err.message,
+            });
+          } else {
+            sendJson(res, 500, {
+              ok: false,
+              error: 'run_start_failed',
+              message: err instanceof Error ? err.message : String(err),
+            });
+          }
         }
         return true;
       }

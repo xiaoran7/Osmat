@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ControlBrowser, findControlBrowser } from '../src/control-browser.js';
+import { formatControlError } from '../src/control-mcp.js';
 
 const hasBrowser = Boolean(await findControlBrowser());
 const dir = mkdtempSync(join(tmpdir(), 'osmat-browser-actions-'));
@@ -163,6 +164,239 @@ it('keeps pre-dispatch click timeouts replayable when performing click action wa
       retryAction: 'snapshot',
     });
   }
+});
+
+type MockOpenPage = {
+  isClosed: () => boolean;
+  url: () => string;
+  goto: (targetUrl: string) => Promise<void>;
+  close: () => Promise<void>;
+  title: () => Promise<string>;
+  ariaSnapshot: () => Promise<string>;
+  once: () => void;
+  on: () => void;
+  mainFrame: () => object;
+};
+
+function makeMockPage(overrides: Partial<MockOpenPage> = {}): MockOpenPage & { closed: boolean; closeCalls: number } {
+  const frame = {};
+  const page = {
+    closed: false,
+    closeCalls: 0,
+    isClosed() { return page.closed; },
+    url: () => 'about:blank',
+    goto: async () => undefined,
+    close: async () => {
+      page.closeCalls += 1;
+      page.closed = true;
+    },
+    title: async () => 'OK',
+    ariaSnapshot: async () => '- text "ok"',
+    once: () => undefined,
+    on: () => undefined,
+    mainFrame: () => frame,
+    ...overrides,
+  };
+  return page;
+}
+
+it('rolls back a cold-start failed open and resets the empty context before a subsequent valid open', async () => {
+  const mocked = new ControlBrowser();
+  const state = mocked as unknown as {
+    context?: { browser: () => { isConnected: () => boolean }; close: () => Promise<void>; newPage: () => Promise<MockOpenPage> };
+    tabs: Map<number, MockOpenPage>;
+    connect: () => Promise<unknown>;
+    register: (page: MockOpenPage) => number | undefined;
+  };
+  let connectCount = 0;
+  let contextCloseCount = 0;
+  const firstBlank = makeMockPage({
+    goto: async () => {
+      throw new Error('page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:1/\nCall log:\n  - navigating');
+    },
+    close: async () => {
+      firstBlank.closeCalls += 1;
+      firstBlank.closed = true;
+      throw new Error('secondary page close error');
+    },
+  });
+  const secondBlank = makeMockPage({
+    url: () => 'about:blank',
+    goto: async () => {
+      secondBlank.url = () => 'http://127.0.0.1/ok';
+    },
+  });
+  state.connect = async () => {
+    if (state.context?.browser().isConnected()) return state.context;
+    connectCount += 1;
+    const initial = connectCount === 1 ? firstBlank : secondBlank;
+    let connected = true;
+    state.context = {
+      browser: () => ({ isConnected: () => connected }),
+      close: async () => {
+        contextCloseCount += 1;
+        connected = false;
+      },
+      newPage: async () => initial,
+    };
+    state.register(initial);
+    return state.context;
+  };
+
+  let caught: unknown;
+  try {
+    await mocked.run({ action: 'open', url: 'http://127.0.0.1:1/' });
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toMatchObject({
+    name: 'ControlBrowserError',
+    code: 'NAVIGATION_FAILED',
+    actionDispatched: false,
+    doNotReplay: false,
+    retryAction: 'none',
+    message: expect.stringContaining('page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:1/'),
+  });
+  expect(firstBlank.closeCalls).toBe(1);
+  expect(contextCloseCount).toBe(1);
+  expect(state.tabs.size).toBe(0);
+  expect(state.context).toBeUndefined();
+
+  const formatted = formatControlError(caught);
+  expect(formatted).toMatchObject({
+    ok: false,
+    code: 'NAVIGATION_FAILED',
+    actionDispatched: false,
+    doNotReplay: false,
+    nextStep: 'none',
+  });
+  expect('retry' in formatted).toBe(false);
+
+  const opened = await mocked.run({ action: 'open', url: 'http://127.0.0.1/ok' });
+  expect(opened).toMatchObject({ ok: true, url: 'http://127.0.0.1/ok' });
+  expect(connectCount).toBe(2);
+  expect(state.tabs.size).toBe(1);
+});
+
+it('rolls back a failed open alongside an existing healthy tab without disturbing the healthy tab', async () => {
+  const mocked = new ControlBrowser();
+  const state = mocked as unknown as {
+    context?: { browser: () => { isConnected: () => boolean }; close: () => Promise<void>; newPage: () => Promise<MockOpenPage> };
+    tabs: Map<number, MockOpenPage>;
+    connect: () => Promise<unknown>;
+    register: (page: MockOpenPage) => number | undefined;
+  };
+  let contextCloseCount = 0;
+  const healthy = makeMockPage({ url: () => 'http://127.0.0.1/healthy', title: async () => 'Healthy' });
+  const failing = makeMockPage({
+    goto: async () => { throw new Error('page.goto: net::ERR_NAME_NOT_RESOLVED at http://bad.invalid/'); },
+  });
+  state.context = {
+    browser: () => ({ isConnected: () => true }),
+    close: async () => { contextCloseCount += 1; },
+    newPage: async () => failing,
+  };
+  state.register(healthy);
+  state.connect = async () => state.context;
+
+  await expect(mocked.run({ action: 'open', url: 'http://bad.invalid/' })).rejects.toMatchObject({
+    name: 'ControlBrowserError',
+    code: 'NAVIGATION_FAILED',
+    actionDispatched: false,
+    doNotReplay: false,
+    retryAction: 'none',
+  });
+  expect(failing.closeCalls).toBe(1);
+  expect(healthy.closeCalls).toBe(0);
+  expect(contextCloseCount).toBe(0);
+  expect(await mocked.run({ action: 'tabs' })).toEqual({
+    ok: true,
+    tabs: [{ tabId: 1, title: 'Healthy', url: 'http://127.0.0.1/healthy' }],
+  });
+});
+
+it('rolls back a timed-out open tab and throws ACTION_TIMEOUT with retryAction none', async () => {
+  const mocked = new ControlBrowser();
+  const state = mocked as unknown as {
+    context?: { browser: () => { isConnected: () => boolean }; close: () => Promise<void>; newPage: () => Promise<MockOpenPage> };
+    tabs: Map<number, MockOpenPage>;
+    connect: () => Promise<unknown>;
+    register: (page: MockOpenPage) => number | undefined;
+  };
+  const timeout = Object.assign(new Error('page.goto: Timeout 15000ms exceeded.'), { name: 'TimeoutError' });
+  const blank = makeMockPage({ goto: async () => { throw timeout; } });
+  let contextCloseCount = 0;
+  state.connect = async () => {
+    state.context = {
+      browser: () => ({ isConnected: () => true }),
+      close: async () => { contextCloseCount += 1; },
+      newPage: async () => blank,
+    };
+    state.register(blank);
+    return state.context;
+  };
+
+  await expect(mocked.run({ action: 'open', url: 'http://127.0.0.1/slow' })).rejects.toMatchObject({
+    name: 'ControlBrowserError',
+    code: 'ACTION_TIMEOUT',
+    actionDispatched: false,
+    doNotReplay: false,
+    retryAction: 'none',
+  });
+  expect(blank.closeCalls).toBe(1);
+  expect(contextCloseCount).toBe(1);
+  expect(state.tabs.size).toBe(0);
+});
+
+it('preserves the tab on failed navigate, returns NAVIGATION_FAILED with retryAction snapshot, and omits retry control_status', async () => {
+  let closeCalls = 0;
+  let closed = false;
+  let gotoBehavior: () => Promise<void> = async () => {
+    throw new Error('page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:1/\nCall log:\n  - navigating');
+  };
+  const mocked = withPage({
+    isClosed: () => closed,
+    close: async () => { closeCalls += 1; closed = true; },
+    goto: async () => gotoBehavior(),
+  });
+  const state = mocked as unknown as { tabs: Map<number, unknown> };
+
+  let navError: unknown;
+  try {
+    await mocked.run({ action: 'navigate', tabId: 1, url: 'http://127.0.0.1:1/' });
+  } catch (error) {
+    navError = error;
+  }
+  expect(navError).toMatchObject({
+    name: 'ControlBrowserError',
+    code: 'NAVIGATION_FAILED',
+    actionDispatched: false,
+    doNotReplay: false,
+    retryAction: 'snapshot',
+    message: expect.stringContaining('page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:1/'),
+  });
+  expect(closeCalls).toBe(0);
+  expect(state.tabs.has(1)).toBe(true);
+
+  const formatted = formatControlError(navError);
+  expect(formatted).toMatchObject({
+    ok: false,
+    code: 'NAVIGATION_FAILED',
+    actionDispatched: false,
+    doNotReplay: false,
+    nextStep: 'snapshot',
+  });
+  expect('retry' in formatted).toBe(false);
+
+  gotoBehavior = async () => {
+    closed = true;
+    throw new Error('Target page, context or browser has been closed');
+  };
+  await expect(mocked.run({ action: 'navigate', tabId: 1, url: 'http://127.0.0.1/closed' })).rejects.toMatchObject({
+    name: 'ControlBrowserError',
+    code: 'TAB_UNAVAILABLE',
+    retryAction: 'tabs',
+  });
 });
 
 describe.runIf(hasBrowser)('in a real browser', () => {

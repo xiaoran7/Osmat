@@ -445,4 +445,86 @@ describe('mergeDedupedRemoteSessions dual-index collisions', () => {
     expect(mergedGenFenced[0]?.host_generation).toBe('gen-2');
     expect(mergedGenFenced[0]?.execution_state).toBe('idle');
   });
+
+  it('registers provKey alias from a losing base row so a subsequent alias-only row collapses into the active slot', () => {
+    const baseSessions = [
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-1',
+        provider: 'codex',
+        online: true,
+        control_connected: true,
+        execution_state: 'running',
+        last_activity_at_ms: 1_700_000_050_000,
+      },
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-1',
+        provider_session_id: 'codex-1',
+        provider: 'codex',
+        online: true,
+        control_connected: false,
+        execution_state: 'idle',
+        last_activity_at_ms: 1_700_000_020_000,
+      },
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-2',
+        provider_session_id: 'codex-1',
+        provider: 'codex',
+        online: true,
+        control_connected: false,
+        execution_state: 'idle',
+        last_activity_at_ms: 1_700_000_010_000,
+      },
+    ];
+
+    const merged = mergeDedupedRemoteSessions(baseSessions, 'other_runner', 'gen-1', [], new Map());
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.hub_session_id).toBe('hub-1');
+    expect(merged[0]?.execution_state).toBe('running');
+    expect(merged[0]?.control_connected).toBe(true);
+    expect(merged[0]?.last_activity_at_ms).toBe(1_700_000_050_000);
+  });
+
+  it('registers alternate hubKey alias from a losing base row matched on provKey so a later hubKey-only row collapses', () => {
+    const baseSessions = [
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-1',
+        provider_session_id: 'codex-1',
+        provider: 'codex',
+        online: true,
+        control_connected: true,
+        execution_state: 'running',
+        last_activity_at_ms: 1_700_000_050_000,
+      },
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-2',
+        provider_session_id: 'codex-1',
+        provider: 'codex',
+        online: true,
+        control_connected: false,
+        execution_state: 'idle',
+        last_activity_at_ms: 1_700_000_020_000,
+      },
+      {
+        runner_id: 'dev_1',
+        hub_session_id: 'hub-2',
+        provider: 'codex',
+        online: true,
+        control_connected: false,
+        execution_state: 'idle',
+        last_activity_at_ms: 1_700_000_010_000,
+      },
+    ];
+
+    const merged = mergeDedupedRemoteSessions(baseSessions, 'other_runner', 'gen-1', [], new Map());
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.hub_session_id).toBe('hub-1');
+    expect(merged[0]?.execution_state).toBe('running');
+    expect(merged[0]?.control_connected).toBe(true);
+    expect(merged[0]?.last_activity_at_ms).toBe(1_700_000_050_000);
+  });
 });

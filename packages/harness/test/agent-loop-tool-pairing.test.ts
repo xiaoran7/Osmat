@@ -419,4 +419,87 @@ describe('@osmat/harness tool_start / tool_end pairing on batch skip and abort',
     expect(ends[0]!.outputPreview).toBe('User cancelled run');
     assertStrictToolLifecyclePairing(events, result.entries);
   });
+
+  it('emits paired tool_start and tool_end on truncated-tool-reject (single and multi-tool) with zero workspace mutations', async () => {
+    const events: RunStreamSseEvent[] = [];
+    const mutated: string[] = [];
+    const baseWorkspace = createMemoryWorkspace();
+    const workspace: WorkspaceOperations = {
+      ...baseWorkspace,
+      async writeFile(args) {
+        mutated.push(`write:${args.path}`);
+        return baseWorkspace.writeFile(args);
+      },
+      async execShell(args) {
+        mutated.push(`shell:${args.command}`);
+        return baseWorkspace.execShell(args);
+      },
+    };
+
+    let turn = 0;
+    const streamTurn: WireStreamFn = async () => {
+      turn += 1;
+      if (turn === 1) {
+        return {
+          ok: true,
+          protocolUsed: 'anthropic-messages',
+          stopReason: 'length',
+          thinking: '',
+          text: '',
+          toolCalls: [
+            { id: 'trunc-1', name: 'write_file', input: { path: 'a.ts', content: 'export const a =' }, inputJson: '{"path":"a.ts","content":"export const a ="}' },
+            { id: 'trunc-2', name: 'exec_shell', input: { command: 'echo partial' }, inputJson: '{"command":"echo partial"}' },
+          ],
+          resolvedModel: FRONTIER_MODEL.id,
+          resolvedProvider: FRONTIER_MODEL.provider,
+          ttftMs: 1,
+          usage: { inputTokens: 80, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      }
+      return {
+        ok: true,
+        protocolUsed: 'anthropic-messages',
+        stopReason: 'end_turn',
+        thinking: '',
+        text: 'Split into smaller steps.',
+        toolCalls: [],
+        resolvedModel: FRONTIER_MODEL.id,
+        resolvedProvider: FRONTIER_MODEL.provider,
+        ttftMs: 1,
+        usage: { inputTokens: 110, outputTokens: 12, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      };
+    };
+
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('Update files', 'desktop'), diy, 'omo-guarded');
+    const result = await runAdaptiveAgentLoop({
+      sessionId: 'sess-trunc-pair',
+      prompt: 'Update files',
+      model: FRONTIER_MODEL,
+      decision,
+      diy,
+      workspace,
+      streamTurn,
+      maxTurns: 3,
+      onLoopEvent: (ev) => events.push(ev),
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.guardsTriggered).toContain('truncated-tool-reject');
+    expect(mutated).toEqual([]);
+
+    const toolEvents = events.filter((e) => e.type === 'tool_start' || e.type === 'tool_end');
+    expect(toolEvents.map((e) => `${e.type}:${e.toolCallId}`)).toEqual([
+      'tool_start:trunc-1',
+      'tool_end:trunc-1',
+      'tool_start:trunc-2',
+      'tool_end:trunc-2',
+    ]);
+    for (const endEv of toolEvents.filter((e): e is Extract<RunStreamSseEvent, { type: 'tool_end' }> => e.type === 'tool_end')) {
+      expect(endEv.status).toBe('blocked');
+      expect(endEv.isError).toBe(true);
+      expect(endEv.outputPreview).toContain('[GUARD:truncated-tool-reject]');
+    }
+    assertStrictToolLifecyclePairing(events, result.entries);
+  });
 });

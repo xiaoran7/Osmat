@@ -615,7 +615,7 @@ export function extractReceiptsFromRawEvents(
     const error = trimNonEmptyString(receipt.error);
     out.push({
       client_cmd_id: clientCmdId,
-      hub_session_id: recHub || cleanHub,
+      hub_session_id: recHub,
       status,
       ...(code ? { code } : {}),
       ...(message ? { message } : {}),

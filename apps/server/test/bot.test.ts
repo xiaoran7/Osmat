@@ -2,11 +2,11 @@
  * Standing assistants: persona, private memory, schedules and restarts (`bot.test.ts`).
  * Author: Tanner
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WireStreamFn } from '@osmat/protocol';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 
 type Request = Parameters<WireStreamFn>[0];
@@ -162,5 +162,85 @@ describe('standing assistants', () => {
     expect(hub.productStore.getSession(bot.sessionId)).toBeTruthy();
     expect(existsSync(join(dir, 'bots', bot.id))).toBe(false);
     expect((await send('/v1/bots')).data.bots).toEqual([]);
+  }, 30_000);
+
+  it('excludes standing assistant turns from shared workspace dreams and isolates sibling bots and ordinary chats', async () => {
+    const botA = await create();
+    const botB = (await send('/v1/bots', 'POST', { name: '二号助手', persona: '只看日志。', modelId: 'claude-opus-4.6' })).data.bot;
+    const ordinary = hub.productStore.createSession({ title: '普通会话', modelId: 'claude-opus-4.6', workspacePath: botA.workspacePath });
+    const scheduleSpy = vi.spyOn(hub.productStore.dreams, 'schedule');
+
+    // Pre-populate a shared workspace dream summary so we can verify bot runs omit it.
+    hub.productStore.dreams.change(botA.workspacePath, 0, { text: 'Shared workspace style guide' });
+
+    const botAReq = await chat(botA.sessionId, 'PRIVATE_BOT_SECRET_TOKEN_7788');
+    expect(botAReq).not.toContain('Shared workspace style guide');
+    expect(scheduleSpy).not.toHaveBeenCalled();
+    const botUserEntries = hub.productStore.getSession(botA.sessionId)!.entries.filter(e => e.kind === 'user');
+    expect(botUserEntries.at(-1)?.memoryWorkspace).toBeNull();
+
+    // Ordinary chat still receives shared dreams and schedules dream runs.
+    const plainReq = await chat(ordinary.sessionId, 'ORDINARY_WORKSPACE_PREF_SHORT_TITLES');
+    expect(plainReq).toContain('Shared workspace style guide');
+    expect(scheduleSpy).toHaveBeenCalledTimes(1);
+
+    // Sibling bot also omits shared dreams.
+    const botBReq = await chat(botB.sessionId, '检查一下');
+    expect(botBReq).not.toContain('Shared workspace style guide');
+    expect(botBReq).not.toContain('PRIVATE_BOT_SECRET_TOKEN_7788');
+
+    // Manual dream run skips bot turns (even if legacy turns had workspace stamped) and only sees ordinary turns.
+    hub.productStore.appendSessionEntries(botA.sessionId, [{
+      id: 'legacy-bot-turn',
+      parentId: botUserEntries.at(-1)?.id ?? null,
+      timestamp: new Date(Date.now() + 1000).toISOString(),
+      kind: 'user',
+      harnessMode: 'pi-sovereign',
+      content: 'LEGACY_BOT_PRIVATE_FACT_4455',
+      memoryWorkspace: botA.workspacePath,
+    }]);
+    let seenDreamInput = '';
+    const dreamRunErr = await hub.productStore.dreams.run(botA.workspacePath, async (input) => {
+      seenDreamInput = input;
+      return JSON.stringify({ summary: 'Short titles preferred' });
+    });
+    expect(dreamRunErr).toBeUndefined();
+    expect(seenDreamInput).toContain('ORDINARY_WORKSPACE_PREF_SHORT_TITLES');
+    expect(seenDreamInput).not.toContain('PRIVATE_BOT_SECRET_TOKEN_7788');
+    expect(seenDreamInput).not.toContain('LEGACY_BOT_PRIVATE_FACT_4455');
+    expect(hub.productStore.dreams.view(botA.workspacePath).sources.map(s => s.sessionId)).toEqual([ordinary.sessionId]);
+  }, 30_000);
+
+  it.each(['delete', 'restart'])('isolates legacy bot summaries before and after %s', async (action) => {
+    const bot = await create();
+    const wsKey = process.platform === 'win32' ? bot.workspacePath.toLowerCase() : bot.workspacePath;
+    await hub.shutdown();
+
+    // Simulate pre-existing contaminated workspace-summaries.json from before this fix.
+    const summariesFile = join(dir, 'workspace-summaries.json');
+    const contaminated = {
+      [wsKey]: {
+        automatic: true,
+        recall: true,
+        text: 'Leaked bot triage fact',
+        topics: [{ fact: 'Leaked bot triage fact', keys: ['triage'], since: Date.now() }],
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        sources: [bot.sessionId],
+        revision: 2,
+      },
+    };
+    writeFileSync(summariesFile, JSON.stringify(contaminated));
+
+    await start();
+    expect(hub.productStore.dreams.context(bot.workspacePath, 'triage')).toBe('');
+    expect(hub.productStore.dreams.view(bot.workspacePath)).toMatchObject({ automatic: true, text: '', topics: [], sources: [] });
+    const result = action === 'delete'
+      ? await send(`/v1/bots/${bot.id}`, 'DELETE')
+      : await send(`/v1/bots/${bot.id}/session`, 'POST', {});
+    expect(result.status).toBe(200);
+    expect(hub.productStore.dreams.view(bot.workspacePath)).toMatchObject({ text: '', topics: [], sources: [] });
+    const persisted = JSON.parse(readFileSync(summariesFile, 'utf8')) as Record<string, { text: string; sources: string[] }>;
+    expect(persisted[wsKey]?.text).toBe('');
+    expect(persisted[wsKey]?.sources).toEqual([]);
   }, 30_000);
 });

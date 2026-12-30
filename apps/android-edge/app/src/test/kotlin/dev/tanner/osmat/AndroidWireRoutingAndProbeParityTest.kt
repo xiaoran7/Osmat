@@ -276,7 +276,8 @@ class AndroidWireRoutingAndProbeParityTest {
             "https://generativelanguage.googleapis.com/v1beta",
             "test-gem-key-1234",
         )
-        assertEquals("/v1beta/models", geminiSpec.path)
+        assertEquals("/v1beta/models?pageSize=100", geminiSpec.path)
+        assertTrue(geminiSpec.geminiPaginated)
         assertTrue(geminiSpec.omitBearerAuth)
         assertEquals("test-gem-key-1234", geminiSpec.extraHeaders["x-goog-api-key"])
 
@@ -536,5 +537,210 @@ class AndroidWireRoutingAndProbeParityTest {
             "https://proxy.example.test/anthropic",
             PhoneWireGeminiAndPayloads.resolveCleanBase("https://proxy.example.test/anthropic/messages/#sec"),
         )
+    }
+
+    @Test
+    fun modelProbeUrlNormalization_supportsPastedGeminiOpenAiAndVersionedPaths() {
+        // Full Gemini generate URLs (official + reverse proxy)
+        val gemStream = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        assertEquals("https://generativelanguage.googleapis.com", MagpieCloudGatewayClient.validateEndpoint(gemStream)?.baseUrl)
+        assertTrue(MagpieModelProbeSupport.isNativeGeminiProbeEndpoint(gemStream))
+        assertEquals("/v1beta/models?pageSize=100", MagpieModelProbeSupport.resolveModelProbeSpec(gemStream, "AIza-key").path)
+
+        val gemProxy = "https://proxy.example.test/gw/v1beta/models/gemini-2.5-flash:generateContent?key=secret123"
+        assertEquals("https://proxy.example.test/gw", MagpieCloudGatewayClient.validateEndpoint(gemProxy)?.baseUrl)
+        assertTrue(MagpieModelProbeSupport.isNativeGeminiProbeEndpoint(gemProxy))
+        assertEquals("/v1beta/models?pageSize=100", MagpieModelProbeSupport.resolveModelProbeSpec(gemProxy, "AIza-key").path)
+
+        // Bare /openai and /v1beta/openai with pasted inference or /models suffixes
+        val gemOpenAiFull = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions/?alt=sse"
+        assertEquals("https://generativelanguage.googleapis.com/v1beta/openai", MagpieCloudGatewayClient.validateEndpoint(gemOpenAiFull)?.baseUrl)
+        assertFalse(MagpieModelProbeSupport.isNativeGeminiProbeEndpoint(gemOpenAiFull))
+        assertTrue(MagpieModelProbeSupport.isBareOpenAiProbeEndpoint(gemOpenAiFull))
+        assertEquals("/models", MagpieModelProbeSupport.resolveModelProbeSpec(gemOpenAiFull, "sk-test").path)
+
+        val proxyOpenAiModels = "https://proxy.example.test/openai/models"
+        assertEquals("https://proxy.example.test/openai", MagpieCloudGatewayClient.validateEndpoint(proxyOpenAiModels)?.baseUrl)
+        assertTrue(MagpieModelProbeSupport.isBareOpenAiProbeEndpoint(proxyOpenAiModels))
+        assertEquals("/models", MagpieModelProbeSupport.resolveModelProbeSpec(proxyOpenAiModels, "sk-test").path)
+
+        // Versioned non-/v1 paths (e.g. /v4, /v2) probe /models without injecting /v1
+        val v4Chat = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        assertEquals("https://open.bigmodel.cn/api/paas/v4", MagpieCloudGatewayClient.validateEndpoint(v4Chat)?.baseUrl)
+        assertTrue(MagpieModelProbeSupport.isBareOpenAiProbeEndpoint(v4Chat))
+        assertEquals("/models", MagpieModelProbeSupport.resolveModelProbeSpec(v4Chat, "sk-v4").path)
+
+        val v2Models = "https://api.example.test/v2/models"
+        assertEquals("https://api.example.test/v2", MagpieCloudGatewayClient.validateEndpoint(v2Models)?.baseUrl)
+        assertTrue(MagpieModelProbeSupport.isBareOpenAiProbeEndpoint(v2Models))
+        assertEquals("/models", MagpieModelProbeSupport.resolveModelProbeSpec(v2Models, "sk-v2").path)
+
+        // Existing /openai/v1 and bare /responses, /messages stay on /v1/models
+        val openAiV1Full = "https://proxy.example.test/openai/v1/chat/completions"
+        assertEquals("https://proxy.example.test/openai", MagpieCloudGatewayClient.validateEndpoint(openAiV1Full)?.baseUrl)
+        assertFalse(MagpieModelProbeSupport.isBareOpenAiProbeEndpoint(openAiV1Full))
+        assertEquals("/v1/models", MagpieModelProbeSupport.resolveModelProbeSpec(openAiV1Full, "sk-v1").path)
+        assertEquals("https://api.openai.com", MagpieCloudGatewayClient.validateEndpoint("https://api.openai.com/responses")?.baseUrl)
+        assertEquals("https://proxy.example.test/anthropic", MagpieCloudGatewayClient.validateEndpoint("https://proxy.example.test/anthropic/messages")?.baseUrl)
+
+        val seenUrls = mutableListOf<String>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            server.createContext("/") { ex ->
+                val raw = ex.requestURI.rawPath + (ex.requestURI.rawQuery?.let { "?$it" } ?: "")
+                seenUrls.add(raw)
+                val body = if (ex.requestURI.rawPath.endsWith("/v1beta/models")) {
+                    """{"models":[{"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]}]}"""
+                } else {
+                    """{"data":[{"id":"glm-4.5"}]}"""
+                }
+                val bytes = body.toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+            }
+            server.start()
+            val port = server.address.port
+            val client = MagpieCloudGatewayClient(SecureConfigStore(SecureConfigStore.generateJvmTestKey()))
+
+            val gemRes = client.probeModelsWithMetadata(
+                baseUrlOverride = "http://127.0.0.1:$port/gw/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+                apiKeyOverride = "AIza-probe-key",
+                explicitProbe = true,
+            )
+            assertTrue(gemRes.ok)
+            val v4Res = client.probeModelsWithMetadata(
+                baseUrlOverride = "http://127.0.0.1:$port/api/paas/v4/chat/completions",
+                apiKeyOverride = "sk-v4-key",
+                explicitProbe = true,
+            )
+            assertTrue(v4Res.ok)
+            val openAiRes = client.probeModelsWithMetadata(
+                baseUrlOverride = "http://127.0.0.1:$port/v1beta/openai/chat/completions",
+                apiKeyOverride = "sk-oai-key",
+                explicitProbe = true,
+            )
+            assertTrue(openAiRes.ok)
+            assertEquals(
+                listOf(
+                    "/gw/v1beta/models?pageSize=100",
+                    "/api/paas/v4/models",
+                    "/v1beta/openai/models",
+                ),
+                seenUrls,
+            )
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun geminiPaginationAndSupportedGenerationMethodsFilteringParity() {
+        val filterPayload = """
+            {
+              "models": [
+                {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent", "countTokens"]},
+                {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["GenerateContent"]},
+                {"name": "models/aqa", "supportedGenerationMethods": ["generateAnswer"]},
+                {"name": "models/imagen-3.0-generate-002", "supportedGenerationMethods": ["predict"]},
+                {"name": "models/veo-2.0-generate-001", "supportedGenerationMethods": ["predictLongRunning"]},
+                {"name": "models/lyria-realtime-exp", "supportedGenerationMethods": ["bidiGenerateMusic"]},
+                {"name": "models/custom-empty-methods", "supportedGenerationMethods": []},
+                {"name": "models/custom-no-methods"}
+              ]
+            }
+        """.trimIndent()
+        val filtered = MagpieModelProbeSupport.extractChatModelsArray(json, filterPayload)
+        assertNotNull(filtered)
+        assertEquals(
+            listOf("gemini-2.5-pro", "gemini-2.5-flash", "custom-empty-methods", "custom-no-methods"),
+            filtered!!.map { it.jsonObject["id"]!!.jsonPrimitive.content },
+        )
+
+        // End-to-end multi-page Gemini catalog pagination (>50 models, URL-encoded token, deduplication)
+        val requestedQueries = mutableListOf<String>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            server.createContext("/") { ex ->
+                val query = ex.requestURI.rawQuery.orEmpty()
+                requestedQueries.add(query)
+                val body = when {
+                    !query.contains("pageToken=") -> {
+                        val page1 = (1..50).joinToString(",") { i ->
+                            """{"name":"models/gemini-page1-$i","supportedGenerationMethods":["generateContent"]}"""
+                        }
+                        """{"models":[$page1,{"name":"models/imagen-3.0","supportedGenerationMethods":["predict"]}],"nextPageToken":"tok+2/a=b"}"""
+                    }
+                    query.contains("pageToken=tok%2B2%2Fa%3Db") -> {
+                        """{"models":[{"name":"models/gemini-page1-50","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-page2-51","supportedGenerationMethods":["generateContent"]},{"name":"models/veo-2.0","supportedGenerationMethods":["predict"]}]}"""
+                    }
+                    else -> """{"models":[]}"""
+                }
+                val bytes = body.toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+            }
+            server.start()
+            val port = server.address.port
+            val client = MagpieCloudGatewayClient(SecureConfigStore(SecureConfigStore.generateJvmTestKey()))
+            val res = client.probeModelsWithMetadata(
+                baseUrlOverride = "http://127.0.0.1:$port/v1beta",
+                apiKeyOverride = "AIza-multi-page",
+                explicitProbe = true,
+            )
+            assertTrue(res.ok)
+            assertEquals(listOf("pageSize=100", "pageSize=100&pageToken=tok%2B2%2Fa%3Db"), requestedQueries)
+            val parsed = json.parseToJsonElement(res.bodyJson).jsonObject
+            assertEquals(51, parsed["count"]!!.jsonPrimitive.int)
+            val ids = parsed["models"]!!.jsonArray.map { it.jsonObject["id"]!!.jsonPrimitive.content }
+            assertEquals(51, ids.size)
+            assertTrue(ids.contains("gemini-page1-1"))
+            assertTrue(ids.contains("gemini-page2-51"))
+            assertFalse(ids.contains("imagen-3.0"))
+            assertFalse(ids.contains("veo-2.0"))
+        } finally {
+            server.stop(0)
+        }
+
+        // Cycle guard, 10-page cap, and 8,000 ms budget stop
+        val spec = MagpieModelProbeSupport.resolveModelProbeSpec("https://generativelanguage.googleapis.com/v1beta", "AIza-key")
+        var cycleCalls = 0
+        val cycleOutcome = MagpieModelProbeSupport.collectProbeModels(json, spec) { _, _ ->
+            cycleCalls += 1
+            MagpieCloudGatewayClient.GatewayCallResult(
+                ok = true,
+                status = 200,
+                bodyJson = """{"models":[{"name":"models/gemini-cycle-$cycleCalls"}],"nextPageToken":"repeat-tok"}""",
+            )
+        }
+        assertTrue(cycleOutcome is MagpieModelProbeSupport.ModelProbePagesOutcome.Success)
+        assertEquals(2, cycleCalls)
+
+        var capCalls = 0
+        val capOutcome = MagpieModelProbeSupport.collectProbeModels(json, spec) { _, _ ->
+            capCalls += 1
+            MagpieCloudGatewayClient.GatewayCallResult(
+                ok = true,
+                status = 200,
+                bodyJson = """{"models":[{"name":"models/gemini-cap-$capCalls"}],"nextPageToken":"tok-$capCalls"}""",
+            )
+        }
+        assertTrue(capOutcome is MagpieModelProbeSupport.ModelProbePagesOutcome.Success)
+        assertEquals(10, capCalls)
+
+        var fakeNow = 1_000L
+        var budgetCalls = 0
+        val budgetOutcome = MagpieModelProbeSupport.collectProbeModels(json, spec, timeoutBudgetMs = 8_000L, nowMs = { fakeNow }) { _, _ ->
+            budgetCalls += 1
+            fakeNow += 8_500L
+            MagpieCloudGatewayClient.GatewayCallResult(
+                ok = true,
+                status = 200,
+                bodyJson = """{"models":[{"name":"models/gemini-budget-$budgetCalls"}],"nextPageToken":"tok-next-$budgetCalls"}""",
+            )
+        }
+        assertTrue(budgetOutcome is MagpieModelProbeSupport.ModelProbePagesOutcome.Success)
+        assertEquals(1, budgetCalls)
     }
 }

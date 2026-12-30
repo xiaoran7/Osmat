@@ -630,4 +630,145 @@ describe('Wire Client Retry Guards, Responses Dedup & Usage Accounting (@osmat/p
     expect(httpErr.errorMessage).toContain('context_length_exceeded: Rejected for key ***');
     expect(httpErr.errorMessage).not.toContain(secretKey);
   });
+
+  it('flags metadata-only, no-start, and empty EOF with stopReason="error" across Anthropic, Completions, and Responses', async () => {
+    const anthNoStart = await parseAnthropicMessagesSse(byteStream(
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'partial' } })}\n\n`,
+    ), { markFirstDelta: () => {} });
+    expect(anthNoStart.streamError).toContain('Unexpected EOF');
+    expect(anthNoStart.stopReason).toBe('error');
+
+    const anthEmpty = await parseAnthropicMessagesSse(byteStream(''), { markFirstDelta: () => {} });
+    expect(anthEmpty.streamError).toContain('Unexpected EOF');
+    expect(anthEmpty.stopReason).toBe('error');
+
+    const chatMetaOnly = await parseOpenAiCompletionsSse(byteStream(
+      sseFrame({ id: 'chatcmpl-1', model: 'gpt-4o', choices: [] }),
+    ), { markFirstDelta: () => {} });
+    expect(chatMetaOnly.streamError).toContain('Unexpected EOF');
+    expect(chatMetaOnly.stopReason).toBe('error');
+
+    const chatEmpty = await parseOpenAiCompletionsSse(byteStream(''), { markFirstDelta: () => {} });
+    expect(chatEmpty.streamError).toContain('Unexpected EOF');
+    expect(chatEmpty.stopReason).toBe('error');
+
+    const respEmpty = await parseOpenAiResponsesSse(byteStream(''), { markFirstDelta: () => {} });
+    expect(respEmpty.streamError).toContain('Unexpected EOF');
+    expect(respEmpty.stopReason).toBe('error');
+
+    // Proxy [DONE] without response.created still terminates cleanly
+    const respDoneProxy = await parseOpenAiResponsesSse(byteStream([
+      sseFrame({ type: 'response.output_text.delta', delta: 'ok' }),
+      sseFrame('[DONE]'),
+    ].join('')), { markFirstDelta: () => {} });
+    expect(respDoneProxy.streamError).toBeUndefined();
+    expect(respDoneProxy.text).toBe('ok');
+    expect(respDoneProxy.stopReason).toBe('end_turn');
+  });
+
+  it('reconciles anonymous Responses text deltas at output_index > 0 after reasoning without duplicating text', async () => {
+    const deltas: string[] = [];
+    const exact = await parseOpenAiResponsesSse(byteStream([
+      sseFrame({ type: 'response.created', response: { model: 'gpt-5' } }),
+      sseFrame({ type: 'response.output_text.delta', delta: 'Hello' }),
+      sseFrame({
+        type: 'response.completed',
+        response: {
+          status: 'completed',
+          output: [
+            { type: 'reasoning', id: 'rs_0' },
+            { type: 'message', id: 'msg_1', content: [{ type: 'output_text', text: 'Hello' }] },
+          ],
+        },
+      }),
+    ].join('')), {
+      markFirstDelta: () => {},
+      onEvent: (ev) => { if (ev.type === 'text_delta') deltas.push(ev.delta); },
+    });
+    expect(exact.streamError).toBeUndefined();
+    expect(exact.text).toBe('Hello');
+    expect(deltas).toEqual(['Hello']);
+
+    // Partial anonymous prefix emits only the remaining suffix and preserves subsequent messages
+    const suffixDeltas: string[] = [];
+    const multi = await parseOpenAiResponsesSse(byteStream([
+      sseFrame({ type: 'response.created', response: { model: 'gpt-5' } }),
+      sseFrame({ type: 'response.output_text.delta', delta: '你好' }),
+      sseFrame({
+        type: 'response.completed',
+        response: {
+          status: 'completed',
+          output: [
+            { type: 'reasoning', id: 'rs_0' },
+            { type: 'message', id: 'msg_1', content: [{ type: 'output_text', text: '你好世界' }] },
+            { type: 'message', id: 'msg_2', content: [{ type: 'output_text', text: '！' }] },
+          ],
+        },
+      }),
+    ].join('')), {
+      markFirstDelta: () => {},
+      onEvent: (ev) => { if (ev.type === 'text_delta') suffixDeltas.push(ev.delta); },
+    });
+    expect(multi.text).toBe('你好世界！');
+    expect(suffixDeltas).toEqual(['你好', '世界', '！']);
+  });
+
+  it('preserves positive Chat Completions prompt/cache usage when trailing frames report zeros', async () => {
+    const events: WireStreamEvent[] = [];
+    const preserved = await parseOpenAiCompletionsSse(byteStream([
+      sseFrame({
+        choices: [{ index: 0, delta: { content: 'hi' } }],
+        usage: {
+          prompt_tokens: 1200,
+          completion_tokens: 10,
+          prompt_tokens_details: { cached_tokens: 400, cache_write_tokens: 100 },
+        },
+      }),
+      sseFrame({
+        choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+        usage: {
+          prompt_tokens: 0,
+          completion_tokens: 35,
+          prompt_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+        },
+      }),
+      sseFrame({
+        choices: [],
+        usage: {
+          prompt_tokens: 0,
+          completion_tokens: 0,
+          prompt_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+        },
+      }),
+      sseFrame('[DONE]'),
+    ].join('')), { markFirstDelta: () => {}, onEvent: (ev) => events.push(ev) });
+    expect(preserved.usage).toEqual({
+      inputTokens: 1200,
+      outputTokens: 35,
+      totalInputTokens: 1200,
+      cacheInputTokens: 1200,
+      cacheReadTokens: 400,
+      cacheWriteTokens: 100,
+      reported: true,
+    });
+    expect(events.filter((e) => e.type === 'usage')).toHaveLength(2);
+
+    // Legitimate initial zero cacheReadTokens is preserved when no prior positive count exists
+    const initialZero = await parseOpenAiCompletionsSse(byteStream([
+      sseFrame({
+        choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 500, completion_tokens: 12, prompt_tokens_details: { cached_tokens: 0 } },
+      }),
+      sseFrame('[DONE]'),
+    ].join('')), { markFirstDelta: () => {} });
+    expect(initialZero.usage).toEqual({
+      inputTokens: 500,
+      outputTokens: 12,
+      totalInputTokens: 500,
+      cacheInputTokens: 500,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reported: true,
+    });
+  });
 });

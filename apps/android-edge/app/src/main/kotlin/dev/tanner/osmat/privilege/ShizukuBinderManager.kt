@@ -27,18 +27,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import rikka.shizuku.Shizuku
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.zip.GZIPInputStream
 
 /**
  * Real Rikka Shizuku SDK Binder manager for Osmat Android Edge v2.0.0.
@@ -136,6 +128,7 @@ class ShizukuBinderManager(
     private val bindMutex = Mutex()
     private val stateLock = Any()
     private val killCallbacks = CopyOnWriteArrayList<() -> Unit>()
+    private val emergencyStopCallbacks = CopyOnWriteArrayList<() -> Unit>()
 
     @Volatile private var boundService: IShizukuShellService? = null
     @Volatile private var activeBinder: IBinder? = null
@@ -426,7 +419,10 @@ class ShizukuBinderManager(
                     }
                     lastErrorText = null
                     refreshState()
-                    deferred.complete(iface)
+                    val stillBound = synchronized(stateLock) {
+                        boundService === iface && activeConnection === this
+                    }
+                    deferred.complete(if (stillBound) iface else null)
                 }
 
                 override fun onServiceDisconnected(name: ComponentName?) {
@@ -464,14 +460,15 @@ class ShizukuBinderManager(
                 return@withLock null
             }
 
+            var timedOut = true
             val resolved = try {
-                withTimeoutOrNull(timeoutMs) { deferred.await() }
+                withTimeoutOrNull(timeoutMs) { deferred.await().also { timedOut = false } }
             } catch (e: CancellationException) {
                 clearIfPending(deferred)
                 runCatching { probe.unbindUserService(serviceArgs, connection, true) }
                 throw e
             }
-            if (resolved == null) {
+            if (timedOut) {
                 clearIfPending(deferred)
                 runCatching { probe.unbindUserService(serviceArgs, connection, true) }
                 lastErrorText = "Timed out binding Shizuku UserService (${timeoutMs}ms)."
@@ -626,6 +623,15 @@ class ShizukuBinderManager(
         killCallbacks.add(callback)
     }
 
+    fun registerEmergencyStopCallback(callback: () -> Unit): () -> Unit {
+        emergencyStopCallbacks.add(callback)
+        return { emergencyStopCallbacks.remove(callback) }
+    }
+
+    fun unregisterEmergencyStopCallback(callback: () -> Unit) {
+        emergencyStopCallbacks.remove(callback)
+    }
+
     /**
      * Unified fail-closed privilege-loss teardown: disarms [ShizukuController], cancels any
      * active step job, invokes registered cache/display kill callbacks, clears bound service
@@ -664,6 +670,9 @@ class ShizukuBinderManager(
      */
     fun disarmAndKillSwitch() {
         disarmOnPrivilegeLoss("Emergency Shizuku kill switch activated", unbind = true)
+        for (cb in emergencyStopCallbacks) {
+            runCatching { cb() }
+        }
         safeLogInfo("Shizuku disarmAndKillSwitch executed.")
     }
 
@@ -711,48 +720,11 @@ class ShizukuBinderManager(
     fun isReadOnlyShizukuTokens(tokens: List<String>): Boolean =
         EmbeddedPosixShell.isReadOnlyShizukuTokens(tokens)
 
-    internal fun parseExecJson(raw: String?): ShizukuExecResult {
-        if (raw.isNullOrBlank()) {
-            return ShizukuExecResult(-1, stderr = "Empty UserService response", binderError = "EMPTY_RESPONSE")
-        }
-        return runCatching {
-            val obj: JsonObject = json.parseToJsonElement(raw).jsonObject
-            ShizukuExecResult(
-                exitCode = obj["exitCode"]?.jsonPrimitive?.intOrNull ?: -1,
-                stdout = obj["stdout"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                stderr = obj["stderr"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                timedOut = obj["timedOut"]?.jsonPrimitive?.booleanOrNull == true,
-                stdoutTruncated = obj["stdoutTruncated"]?.jsonPrimitive?.booleanOrNull == true,
-            )
-        }.getOrElse {
-            ShizukuExecResult(0, stdout = raw)
-        }
-    }
+    internal fun parseExecJson(raw: String?): ShizukuExecResult =
+        ShizukuBinderPayloadCodec.parseExecJson(json, raw)
 
-    private fun gunzipUiXml(payload: ByteArray): ShizukuXmlDumpResult {
-        if (payload.isEmpty()) return ShizukuXmlDumpResult(error = "EMPTY_UI_DUMP")
-        if (payload.size >= 2 && payload[0] == GZIP_MAGIC_0 && payload[1] == GZIP_MAGIC_1) {
-            return runCatching {
-                val out = ByteArrayOutputStream(32 * 1024)
-                val buf = ByteArray(8192)
-                var total = 0
-                GZIPInputStream(ByteArrayInputStream(payload)).use { gz ->
-                    while (true) {
-                        val read = gz.read(buf)
-                        if (read < 0) break
-                        total += read
-                        if (total > MAX_DECOMPRESSED_XML_BYTES) {
-                            return@runCatching ShizukuXmlDumpResult(error = "XML_DECOMPRESS_LIMIT")
-                        }
-                        out.write(buf, 0, read)
-                    }
-                }
-                ShizukuXmlDumpResult(xml = out.toByteArray().toString(Charsets.UTF_8))
-            }.getOrElse { ShizukuXmlDumpResult(error = "GZIP_DECODE_FAILED") }
-        }
-        val text = payload.toString(Charsets.UTF_8)
-        return ShizukuXmlDumpResult(error = text.removePrefix("ERR:").ifBlank { "INVALID_UI_DUMP" })
-    }
+    private fun gunzipUiXml(payload: ByteArray): ShizukuXmlDumpResult =
+        ShizukuBinderPayloadCodec.gunzipUiXml(payload)
 
     private fun safeLogInfo(msg: String) {
         runCatching { Log.i(TAG, msg) }
@@ -766,9 +738,6 @@ class ShizukuBinderManager(
         private const val PROCESS_SUFFIX = "shizuku_shell"
         private const val DEFAULT_BIND_TIMEOUT_MS = 8_000L
         private const val DEFAULT_EXEC_TIMEOUT_MS = 15_000L
-        private const val MAX_DECOMPRESSED_XML_BYTES = 4 * 1024 * 1024
-        private const val GZIP_MAGIC_0 = 0x1F.toByte()
-        private const val GZIP_MAGIC_1 = 0x8B.toByte()
 
         @Volatile
         private var sharedInstance: ShizukuBinderManager? = null

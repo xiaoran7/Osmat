@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { deriveAgentHubSessionStatus, isRemoteSessionRunning } from '../src/lib/agenthubSessionTree';
-import { latestFailedTurn, settleFailedTurn, terminalFailure } from '../src/lib/remoteTurnRetry';
+import { createRateLimitCooldownTracker } from '../src/lib/rateLimitCooldown';
+import { createAuthPauseGuard } from '../src/lib/remoteStreamGuard';
+import { latestFailedTurn, settleFailedTurn, terminalFailure, type FailedRemoteTurn } from '../src/lib/remoteTurnRetry';
 import { stabilizeSessions } from '../src/state/agentHubDiff';
 import { applyBindingUpdatesToSessions, applyPromptReceipt, mergeOptimisticTranscript, pruneReconciledOptimisticPrompts } from '../src/state/agentHubFsm';
 import { hasLoadedHistory, settleHistoryFailure } from '../src/state/agentHubHistory';
+import { startAgentHubStreamSync } from '../src/state/agentHubStreamSync';
+import { createTimerBag } from '../src/state/ephemeralStores';
 import { canApplyTurnStart } from '../src/lib/remoteCommandReconcile';
 import { makeRemoteTestSession, mountAgentHubActions } from './helpers/agentHubActionsHarness';
 
@@ -204,5 +208,157 @@ describe('Remote terminal quota and control recovery', () => {
     }
     const rejected = applyPromptReceipt(pending, 'pc', { ...receipt, hub_session_id: 'hub' });
     expect(rejected[0]?.errorMessage).toContain('工作站已断开这个会话');
+  });
+});
+
+function encodeSseEvent(data: Record<string, unknown>, id?: number): Uint8Array {
+  const idLine = id && id > 0 ? `id: ${id}\n` : '';
+  return new TextEncoder().encode(`${idLine}event: message\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+function mountFailureStreamHarness(snapshotCursor: number, onTurnFailed: (failure: FailedRemoteTurn) => void) {
+  let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let streamOpened!: () => void;
+  const opened = new Promise<void>((resolve) => {
+    streamOpened = resolve;
+  });
+  vi.stubGlobal('window', {
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    location: { href: 'https://gw.test/', hostname: 'gw.test', protocol: 'https:', origin: 'https://gw.test', port: '', pathname: '/' },
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+    requestAnimationFrame: (cb: FrameRequestCallback) => globalThis.setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: (id: number) => globalThis.clearTimeout(id),
+  });
+  vi.stubGlobal('document', { addEventListener: () => {}, removeEventListener: () => {}, hidden: false });
+  vi.stubGlobal('navigator', { onLine: true });
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+    if (String(input).includes('/v3/remote/stream')) {
+      const body = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          controller = ctrl;
+          streamOpened();
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+    return Response.json({ ok: true });
+  }));
+
+  const timersRef = { current: createTimerBag() };
+  const snapshotCursorRef = { current: snapshotCursor };
+  const stop = startAgentHubStreamSync({
+    endpointKey: 'ep-fence',
+    globalCursorRef: { current: snapshotCursor },
+    snapshotCursorRef,
+    cursorRegressionRef: { current: { armed: false, regressedWatermark: null } },
+    activeTargetRef: { current: null },
+    activeEventsRef: { current: [] },
+    activeEventsOwnerKeyRef: { current: null },
+    streamStateRef: { current: 'disconnected' },
+    backoffAttemptRef: { current: 0 },
+    authGuardRef: { current: createAuthPauseGuard() },
+    rateLimitRef: { current: createRateLimitCooldownTracker() },
+    timersRef,
+    preloader: {
+      resync: () => {}, accept: () => {}, clear: () => {}, update: () => {}, warm: () => {}, waitInFlight: async () => false,
+    },
+    applyBindings: () => {},
+    onTurnFailed,
+    commitActiveEvents: () => {},
+    hydrateRunnerHello: () => {},
+    refreshSnapshot: async () => {},
+    refreshActiveHistory: async () => {},
+    setStreamState: () => {},
+    setOptimisticPrompts: () => {},
+    setGlobalApprovals: () => {},
+    setGlobalQuestions: () => {},
+  });
+
+  return {
+    async push(frames: Array<{ runner_id: string; cursor: number; payload: Record<string, unknown> }>) {
+      await opened;
+      for (const item of frames) {
+        controller!.enqueue(encodeSseEvent(item, item.cursor));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    },
+    cleanup() {
+      stop();
+      timersRef.current.clearAll();
+      try { controller?.close(); } catch { /* already closed */ }
+    },
+  };
+}
+
+describe('SSE terminal failure snapshotCursorRef fence', () => {
+  it('ignores replayed turn/failed, quota error, and failed turn/completed frames at or below snapshotCursorRef', async () => {
+    let sessions = [
+      { ...makeRemoteTestSession('hub-a', 'runner-a'), executionState: 'running', currentTurnId: null, bindingCursor: undefined },
+      { ...makeRemoteTestSession('hub-b', 'runner-b'), executionState: 'idle', currentTurnId: null, bindingCursor: undefined },
+    ];
+    const onTurnFailed = vi.fn((failure: FailedRemoteTurn) => {
+      sessions = settleFailedTurn(sessions, failure, 500);
+    });
+    const harness = mountFailureStreamHarness(100, onTurnFailed);
+    try {
+      await harness.push([
+        { runner_id: 'runner-a', cursor: 50, payload: { type: 'event', event: { kind: 'turn/failed', hub_session_id: 'hub-a', raw: { params: { turnId: 'stale-a1' } } } } },
+        { runner_id: 'runner-a', cursor: 80, payload: { type: 'event', event: { kind: 'error', hub_session_id: 'hub-a', raw: { params: { turnId: 'stale-a2', willRetry: false, error } } } } },
+        { runner_id: 'runner-b', cursor: 100, payload: { type: 'event', event: { kind: 'turn/completed', hub_session_id: 'hub-b', raw: { params: { turn: { id: 'stale-b1', status: 'failed' } } } } } },
+      ]);
+      expect(onTurnFailed).not.toHaveBeenCalled();
+      expect(sessions[0]).toMatchObject({ runnerId: 'runner-a', executionState: 'running' });
+      expect(sessions[0]?.failedTurnId).toBeUndefined();
+      expect(sessions[1]).toMatchObject({ runnerId: 'runner-b', executionState: 'idle' });
+      expect(sessions[1]?.failedTurnId).toBeUndefined();
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it('settles immediately when a fresh failure frame arrives above snapshotCursorRef', async () => {
+    let sessions = [
+      { ...makeRemoteTestSession('hub-a', 'runner-a'), executionState: 'running', currentTurnId: 'live-turn', bindingCursor: 100 },
+    ];
+    const onTurnFailed = vi.fn((failure: FailedRemoteTurn) => {
+      sessions = settleFailedTurn(sessions, failure, 600);
+    });
+    const harness = mountFailureStreamHarness(100, onTurnFailed);
+    try {
+      await harness.push([
+        { runner_id: 'runner-a', cursor: 101, payload: { type: 'event', event: { kind: 'turn/failed', hub_session_id: 'hub-a', raw: { params: { turnId: 'live-turn' } } } } },
+      ]);
+      expect(onTurnFailed).toHaveBeenCalledTimes(1);
+      expect(sessions[0]).toMatchObject({ executionState: 'failed', currentTurnId: null, failedTurnId: 'live-turn', bindingCursor: 101 });
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it('allows cursor === 0 frames past the fence so settleFailedTurn settles matching currentTurnId and ignores unstamped sessions', async () => {
+    let sessions = [
+      { ...makeRemoteTestSession('hub-a', 'runner-a'), executionState: 'running', currentTurnId: 'turn-zero', bindingCursor: undefined },
+      { ...makeRemoteTestSession('hub-b', 'runner-b'), executionState: 'running', currentTurnId: null, bindingCursor: undefined },
+    ];
+    const onTurnFailed = vi.fn((failure: FailedRemoteTurn) => {
+      sessions = settleFailedTurn(sessions, failure, 700);
+    });
+    const harness = mountFailureStreamHarness(100, onTurnFailed);
+    try {
+      await harness.push([
+        { runner_id: 'runner-a', cursor: 0, payload: { type: 'event', event: { kind: 'turn/failed', hub_session_id: 'hub-a', raw: { params: { turnId: 'turn-zero' } } } } },
+        { runner_id: 'runner-b', cursor: 0, payload: { type: 'event', event: { kind: 'turn/failed', hub_session_id: 'hub-b', raw: { params: { turnId: 'turn-other' } } } } },
+      ]);
+      expect(onTurnFailed).toHaveBeenCalledTimes(2);
+      expect(sessions[0]).toMatchObject({ executionState: 'failed', currentTurnId: null, failedTurnId: 'turn-zero' });
+      expect(sessions[1]).toMatchObject({ executionState: 'running', currentTurnId: null });
+      expect(sessions[1]?.failedTurnId).toBeUndefined();
+    } finally {
+      harness.cleanup();
+    }
   });
 });

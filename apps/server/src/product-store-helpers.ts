@@ -25,6 +25,7 @@ import { sameGenerationParams } from './generation-params-helpers.js';
 import type { ProductSqliteEngine, SessionSearchHit, SessionSummaryRow } from './product-sqlite.js';
 import { beginCorruptSqliteQuarantine, extractRawSnippet, isCorruptSqliteError } from './product-sqlite-schema.js';
 import { hasSessionBranches } from './session-page-helpers.js';
+import type { SteerRunConfig } from './steer-config.js';
 import {
   VALID_MODES,
   VALID_PLANES,
@@ -81,6 +82,7 @@ export interface ActiveRunController {
   steerQueue: WireUserMessage[];
   steerClosed?: boolean;
   acceptsSteerImages?: boolean;
+  lockedConfig?: SteerRunConfig;
   events: Array<{ seq: number; event: RunStreamSseEvent }>;
   lastSeq: number;
   maxEvictedSeq: number;
@@ -260,7 +262,7 @@ export function buildBranchedSessionInput(
   source: PersistentChatSession,
   entryId?: string,
   newTitle?: string,
-  opts?: { beforeEntryId?: string },
+  opts?: { beforeEntryId?: string; groupId?: string | null },
 ): CreateSessionInput | undefined {
   const beforeEntryId = opts?.beforeEntryId?.trim() || undefined;
   const explicitEntryId = beforeEntryId ? undefined : (entryId?.trim() || undefined);
@@ -292,8 +294,11 @@ export function buildBranchedSessionInput(
   const copyFallbackTodos = !beforeEntryId && source.activeLeafId !== null
     && (effectiveLeafId !== null ? resolvedEntryId === effectiveLeafId : source.entries.length === 0);
   const branchTodos = resolveBranchTodos(source.entries, resolvedEntryId ?? null, copyFallbackTodos ? source.todos : []);
+  const rawGroupId = opts?.groupId !== undefined ? opts.groupId : source.groupId;
+  const branchedGroupId = typeof rawGroupId === 'string' && rawGroupId.trim() ? rawGroupId.trim() : undefined;
   return {
     title: newTitle?.trim() || `${source.title} (分支)`,
+    ...(branchedGroupId ? { groupId: branchedGroupId } : {}),
     workspaceLabel: source.workspaceLabel,
     workspacePath: source.workspacePath,
     agentId: source.agentId,

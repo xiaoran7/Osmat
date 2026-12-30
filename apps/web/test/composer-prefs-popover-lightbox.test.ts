@@ -326,7 +326,7 @@ describe('3. ComposerWorkspaceMenu dialog semantics, search focus, and Escape st
       }
 
       // First Escape steps back to 'workspaces' without closing
-      container!.dispatch('keydown', { key: 'Escape', target: getActive(), preventDefault: vi.fn() });
+      findListeningContainer(root)!.dispatch('keydown', { key: 'Escape', target: getActive(), preventDefault: vi.fn() });
       expect(onClose).not.toHaveBeenCalled();
 
       ({ tree, root } = render());
@@ -335,7 +335,7 @@ describe('3. ComposerWorkspaceMenu dialog semantics, search focus, and Escape st
       expect(getActive()).toBe(restoredSearch);
 
       // Second Escape closes and restores focus to anchorBtn on unmount
-      container!.dispatch('keydown', { key: 'Escape', target: getActive(), preventDefault: vi.fn() });
+      findListeningContainer(root)!.dispatch('keydown', { key: 'Escape', target: getActive(), preventDefault: vi.fn() });
       expect(onClose).toHaveBeenCalledTimes(1);
       unmountHarness(h);
       expect(getActive()).toBe(anchorBtn);

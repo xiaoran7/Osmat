@@ -27,6 +27,20 @@ export function combineAbortSignals(timeoutMs: number, signal?: AbortSignal): Ab
   return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 }
 
+export class AbortScope {
+  private controller = new AbortController();
+
+  public combine(signal?: AbortSignal): AbortSignal {
+    return signal ? AbortSignal.any([signal, this.controller.signal]) : this.controller.signal;
+  }
+
+  public abortAndReset(): void {
+    const prev = this.controller;
+    this.controller = new AbortController();
+    prev.abort();
+  }
+}
+
 export function clientAbortedHttpResult(preSendAbort = false): LocalDirectHttpResult {
   return {
     handled: true,

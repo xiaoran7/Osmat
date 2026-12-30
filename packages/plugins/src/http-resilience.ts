@@ -253,13 +253,15 @@ export function describeFetchError(
     }
   }
 
+  const lower = `${specificMsg} ${rootMsg}`.toLowerCase();
   const timedOut =
     sawTimeoutName ||
     (sawAbortInAggregate && typeof timeoutMs === 'number' && timeoutMs > 0) ||
     code === 'ETIMEDOUT' ||
     code === 'UND_ERR_CONNECT_TIMEOUT' ||
     code === 'UND_ERR_HEADERS_TIMEOUT' ||
-    code === 'UND_ERR_BODY_TIMEOUT';
+    code === 'UND_ERR_BODY_TIMEOUT' ||
+    lower.includes('idle timeout');
 
   if (timedOut) {
     const sec = timeoutMs ? `${Math.max(1, Math.round(timeoutMs / 1000))}s` : 'timeout';
@@ -292,7 +294,6 @@ export function describeFetchError(
     };
   }
 
-  const lower = `${specificMsg} ${rootMsg}`.toLowerCase();
   const retryable =
     RETRYABLE_NET_CODES.has(code) ||
     code.startsWith('ERR_SSL_') ||

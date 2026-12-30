@@ -51,7 +51,7 @@ export interface DeviceVersionTelemetry {
 export interface DeviceRemoteDesktopHostInfo {
   openuu: {
     installed: boolean;
-    running: boolean;
+    running: boolean | null;
     serviceInstalled: boolean;
     deviceCode?: string | null;
     coordUrl?: string | null;

@@ -3,15 +3,20 @@ import type {
   DagNodeState,
   ExtendedHostToolHandlers,
   FileCheckpointRecord,
+  HarnessDecision,
   LiveAgentLoopOptions,
   LiveAgentLoopResult,
   ModelDescriptor,
+  ReasoningEffort,
   SessionTreeEntry,
   TaskCategory,
+  WireConversationMessage,
+  WireProtocol,
   WireToolCall,
 } from '@osmat/protocol';
+import { formatWirePromptContent, seedPriorMessages } from './agent-loop-helpers.js';
 import { readonlySegmentEnd, type PrefetchGuardParams } from './agent-loop-turn-helpers.js';
-import { analyzeTaskPrompt } from './adaptive-router.js';
+import { analyzeTaskPrompt, reconcileDecisionForModel, resolveEscalatedEffort } from './adaptive-router.js';
 import {
   advanceDagFrontier,
   cloneDagNodes,
@@ -131,11 +136,15 @@ export async function runIsolatedDelegatedSubagent(
         })
     : undefined;
 
+  const effectiveModel = modelOverride ?? parentOptions.model;
+  const childDecision = reconcileDecisionForModel(parentOptions.decision, effectiveModel, parentOptions.diy);
+
   let subRes: LiveAgentLoopResult;
   try {
     subRes = await runLoop({
       ...parentOptions,
-      model: modelOverride ?? parentOptions.model,
+      model: effectiveModel,
+      decision: childDecision,
       prompt: subPrompt,
       images: params.images,
       documents: undefined,
@@ -487,7 +496,7 @@ export async function runOmoDagPreludeForLoop(params: {
   messages: Array<{ role: string; content: string }>;
   appendEntry: (partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>) => SessionTreeEntry;
   runLoop: (opts: LiveAgentLoopOptions) => Promise<LiveAgentLoopResult>;
-}): Promise<{ nodes: DagNodeState[]; activeModel: ModelDescriptor; modelChanged: boolean; wirePromptContent?: string } | null> {
+}): Promise<{ nodes: DagNodeState[]; activeModel: ModelDescriptor; modelChanged: boolean; wirePromptContent?: string; contextBrief: string } | null> {
   const dagPrelude = await executeLiveOmoDagPrelude({
     options: params.options,
     parentHostHandlers: params.parentHostHandlers,
@@ -511,6 +520,71 @@ export async function runOmoDagPreludeForLoop(params: {
     nodes: dagPrelude.nodes,
     activeModel: dagPrelude.activeModel,
     modelChanged: dagPrelude.activeModel.id !== params.activeModel.id,
+    wirePromptContent,
+    contextBrief: dagPrelude.contextBrief,
+  };
+}
+
+export function applyWave2ModelTransition(params: {
+  options: LiveAgentLoopOptions;
+  nextModel: ModelDescriptor;
+  activeDecision: HarnessDecision;
+  activeEffort: ReasoningEffort;
+  allowImages: boolean;
+  contextBrief: string;
+  messages: WireConversationMessage[];
+  branchSlot: {
+    detachForCompaction: (entries: readonly SessionTreeEntry[], currentLeafId: string | null) => void;
+    detachForPromptChange: (entries: readonly SessionTreeEntry[], currentLeafId: string | null) => void;
+  };
+  entries: readonly SessionTreeEntry[];
+  lastEntryId: string | null;
+}): {
+  activeModel: ModelDescriptor;
+  activeDecision: HarnessDecision;
+  activeEffort: ReasoningEffort;
+  allowImages: boolean;
+  resolvedModel: string;
+  resolvedProvider: string;
+  protocolUsed: WireProtocol;
+  wirePromptContent?: string;
+} {
+  const { options, nextModel, contextBrief, messages, branchSlot, entries, lastEntryId } = params;
+  const activeDecision = reconcileDecisionForModel(params.activeDecision, nextModel, options.diy);
+  const allowImages = !activeDecision.enabledGuards.includes('multimodal-context-firewall');
+  const activeEffort = resolveEscalatedEffort(nextModel, params.activeEffort, activeDecision.resolvedMode);
+  let wirePromptContent: string | undefined;
+
+  if (allowImages !== params.allowImages) {
+    const hasUserImages = Boolean(options.images?.length);
+    const validUserImages = hasUserImages && allowImages ? options.images : undefined;
+    const userDocs = options.documents?.length ? options.documents : undefined;
+    const basePrompt = formatWirePromptContent(options.prompt, hasUserImages, allowImages, options.coordinationContext);
+    wirePromptContent = contextBrief ? (basePrompt ? `${basePrompt}\n\n${contextBrief}` : contextBrief) : basePrompt;
+    messages.splice(
+      0,
+      messages.length,
+      ...seedPriorMessages(options.priorEntries, options.activeLeafId, allowImages),
+      {
+        role: 'user',
+        content: wirePromptContent,
+        ...(validUserImages ? { images: validUserImages } : {}),
+        ...(userDocs ? { documents: userDocs } : {}),
+      },
+    );
+    branchSlot.detachForCompaction(entries, lastEntryId);
+  } else {
+    branchSlot.detachForPromptChange(entries, lastEntryId);
+  }
+
+  return {
+    activeModel: nextModel,
+    activeDecision,
+    activeEffort,
+    allowImages,
+    resolvedModel: nextModel.id,
+    resolvedProvider: nextModel.provider,
+    protocolUsed: nextModel.preferredWireApi,
     wirePromptContent,
   };
 }

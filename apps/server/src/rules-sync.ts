@@ -40,8 +40,14 @@ function normalizeHomeDir(osmatHomeDir?: string | null): string {
 }
 
 function normalizeWorkspaceKey(workspaceRoot: string): string {
-  const abs = resolve(workspaceRoot);
-  return process.platform === 'win32' ? abs.toLowerCase() : abs;
+  const abs = resolve(workspaceRoot.trim());
+  let canonical = abs;
+  try {
+    canonical = realpathSync.native(abs);
+  } catch {
+    /* fall back to lexical resolve when workspace path does not exist */
+  }
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 
 function normalizeText(raw: string): string {
@@ -89,10 +95,13 @@ function loadRulesState(osmatHomeDir?: string | null): RulesStateFile {
   const disabledWorkspaces: Record<string, string[]> = {};
   if (raw?.disabledWorkspaces && typeof raw.disabledWorkspaces === 'object' && !Array.isArray(raw.disabledWorkspaces)) {
     for (const [key, list] of Object.entries(raw.disabledWorkspaces)) {
-      if (Array.isArray(list)) {
-        const clean = list.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
-        if (clean.length > 0) disabledWorkspaces[key] = clean;
-      }
+      if (!key.trim() || !Array.isArray(list)) continue;
+      const clean = list.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+      if (clean.length === 0) continue;
+      const canonicalKey = normalizeWorkspaceKey(key);
+      const merged = new Set(disabledWorkspaces[canonicalKey] ?? []);
+      for (const id of clean) merged.add(id);
+      disabledWorkspaces[canonicalKey] = [...merged].sort();
     }
   }
   return { version: 1, disabledGlobal, disabledWorkspaces };

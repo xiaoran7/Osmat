@@ -18,7 +18,7 @@ import type { ModelProviderProfile, ModelProviderProfilePatch } from '../state/m
 export type { QueuedFollowUpItem, ModelProviderProfile, ModelProviderProfilePatch };
 
 export type MainPageId = 'chat' | 'terminal' | 'prompts' | 'devices';
-export type RightSidebarTabId = 'host' | 'collab' | 'team' | 'board' | 'review' | 'files' | 'prompts' | 'devices' | 'steps' | 'sidechat' | 'subagents';
+export type RightSidebarTabId = 'host' | 'collab' | 'team' | 'board' | 'review' | 'files' | 'prompts' | 'snippets' | 'devices' | 'steps' | 'sidechat' | 'subagents';
 export type SessionFilterKind = 'all' | 'pinned' | 'archived';
 export type ConnectionRuntimeMode = 'server-hub' | 'android-standalone' | 'browser-local' | 'platform-gateway';
 export type ProductEffortLevel = ReasoningEffort | '';
@@ -278,6 +278,7 @@ export interface OsmatProductStore {
   activeSessionPagination?: import('../state/productSessionPagination').SessionPaginationState | null;
   loadOlderHistory?: (sessionId?: string) => Promise<boolean>;
   activeSessionId: string;
+  localNavigationSeq?: number;
   persistedLocalSessionId?: string | null;
   activeSession: PersistentChatSession | null;
   sessionFilter: SessionFilterKind;

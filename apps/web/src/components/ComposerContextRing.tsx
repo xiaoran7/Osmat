@@ -349,7 +349,7 @@ export function ContextUsageButton({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const style = useComposerPopoverStyle({
-    open, anchorRef: card, composerCardRef: card, isMobile, desiredDesktopWidth: 352, align: 'end',
+    open, anchorRef: isMobile ? triggerRef : card, composerCardRef: card, isMobile, desiredDesktopWidth: 352, align: 'end',
   });
   useComposerPopoverFocus({
     open,

@@ -1,10 +1,14 @@
 package dev.tanner.osmat.keepalive
 
 import android.animation.ValueAnimator
+import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Rect
+import android.hardware.display.DisplayManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -27,6 +31,7 @@ internal class OsmatWorkOverlayView(
     private val params: WindowManager.LayoutParams,
     private val onExpanded: (Boolean) -> Unit,
     private val onDockChanged: (Dock) -> Unit = {},
+    private val onLayoutChanged: () -> Unit = {},
 ) : FrameLayout(context) {
     enum class Dock { NONE, LEFT, RIGHT }
 
@@ -62,18 +67,45 @@ internal class OsmatWorkOverlayView(
         val windowY: Int,
     )
 
-    private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
+    private fun currentDisplayMetrics() = context.applicationContext.resources.displayMetrics
+    private fun dp(value: Int) = (value * currentDisplayMetrics().density).roundToInt()
     private val displayBounds = Rect()
     private val safeBounds = Rect()
     private val panel = Rect()
     private var dock = Dock.RIGHT
     private var visualEdge = Dock.RIGHT
     private var handleTop = Int.MIN_VALUE
+    private var savedHeightFraction = 0.5f
+    private var lastLandscape: Boolean? = null
     private var collapseProgress = 1f
     private var motion: ValueAnimator? = null
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
-    private val handleWidth get() = dp(28)
-    private val handleHeight get() = dp(48)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val displayManager = context.applicationContext.getSystemService(DisplayManager::class.java)
+    private var displayCallbacksRegistered = false
+    private val metricsSyncRunnable = Runnable {
+        if (!isAttachedToWindow) return@Runnable
+        val (nextDisplay, nextSafe) = readCurrentBounds()
+        if (nextDisplay != displayBounds || nextSafe != safeBounds) {
+            resize(savedHeightFraction)
+        }
+    }
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            val currentDisplayId = display?.displayId
+            if (currentDisplayId != null && displayId != currentDisplayId) return
+            scheduleMetricsSync()
+        }
+    }
+    private val appComponentCallbacks = object : ComponentCallbacks {
+        override fun onConfigurationChanged(newConfig: Configuration) = scheduleMetricsSync()
+        @Deprecated("Deprecated in Java")
+        override fun onLowMemory() = Unit
+    }
+    private val handleWidth get() = resolveHandleDimensions(safeBounds.width(), safeBounds.height(), currentDisplayMetrics().density).first
+    private val handleHeight get() = resolveHandleDimensions(safeBounds.width(), safeBounds.height(), currentDisplayMetrics().density).second
     private lateinit var controls: WorkOverlayControls
     val content = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
@@ -106,45 +138,92 @@ internal class OsmatWorkOverlayView(
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        post { if (isAttachedToWindow) resize() }
+        scheduleMetricsSync()
     }
 
-    fun handleHeightFraction(): Float {
-        val travel = safeBounds.height() - handleHeight
-        if (travel <= 0 || handleTop == Int.MIN_VALUE) return 0.5f
-        return ((handleTop - safeBounds.top).toFloat() / travel).coerceIn(0f, 1f)
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (!displayCallbacksRegistered) {
+            displayCallbacksRegistered = true
+            displayManager?.registerDisplayListener(displayListener, mainHandler)
+            context.applicationContext.registerComponentCallbacks(appComponentCallbacks)
+        }
     }
 
-    private fun resize(heightFraction: Float = handleHeightFraction()) {
-        val metrics = resources.displayMetrics
-        displayBounds.set(0, 0, metrics.widthPixels, metrics.heightPixels)
-        safeBounds.set(displayBounds)
+    private fun scheduleMetricsSync() {
+        removeCallbacks(metricsSyncRunnable)
+        post(metricsSyncRunnable)
+    }
+
+    private fun readCurrentBounds(): Pair<Rect, Rect> {
+        val metrics = currentDisplayMetrics()
+        val nextDisplay = Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
+        val nextSafe = Rect(nextDisplay)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val window = manager.currentWindowMetrics
             val bars = window.windowInsets.getInsetsIgnoringVisibility(
                 WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
             )
-            displayBounds.set(window.bounds)
-            safeBounds.set(
+            nextDisplay.set(window.bounds)
+            nextSafe.set(
                 window.bounds.left + bars.left,
                 window.bounds.top + bars.top,
                 window.bounds.right - bars.right,
                 window.bounds.bottom - bars.bottom,
             )
         }
-        val width = WorkOverlayControls.fitDimension(dp(304), safeBounds.width() - dp(24))
-        val height = WorkOverlayControls.fitDimension(dp(568), safeBounds.height() - dp(32))
-        val x = if (panel.isEmpty) safeBounds.centerX() - width / 2 else panel.left
-        handleTop = safeBounds.top + ((safeBounds.height() - handleHeight).coerceAtLeast(0) * heightFraction).roundToInt()
-        val y = if (dock != Dock.NONE || panel.isEmpty) handleTop + handleHeight / 2 - height / 2 else panel.top
+        return nextDisplay to nextSafe
+    }
+
+    fun handleHeightFraction(): Float {
+        val travel = safeBounds.height() - handleHeight
+        if (travel <= 0 || handleTop == Int.MIN_VALUE) return savedHeightFraction
+        return ((handleTop - safeBounds.top).toFloat() / travel).coerceIn(0f, 1f)
+    }
+
+    private fun resize(heightFraction: Float = handleHeightFraction()) {
+        val prevWidth = safeBounds.width()
+        val prevLeft = panel.left - safeBounds.left
+        val prevSpan = (prevWidth - panel.width()).coerceAtLeast(0)
+        val horizontalFraction = if (!panel.isEmpty && prevSpan > 0) {
+            (prevLeft.toFloat() / prevSpan).coerceIn(0f, 1f)
+        } else 0.5f
+        val (nextDisplay, nextSafe) = readCurrentBounds()
+        displayBounds.set(nextDisplay)
+        safeBounds.set(nextSafe)
+        savedHeightFraction = heightFraction.coerceIn(0f, 1f)
+        val isLandscape = safeBounds.width() > safeBounds.height()
+        val orientationChanged = lastLandscape != null && lastLandscape != isLandscape
+        lastLandscape = isLandscape
+        controls.setLandscapeCompact(isLandscape)
+        val (width, height) = resolvePanelDimensions(
+            safeBounds.width(),
+            safeBounds.height(),
+            currentDisplayMetrics().density,
+        )
+        val nextSpan = (safeBounds.width() - width).coerceAtLeast(0)
+        val x = when {
+            panel.isEmpty -> safeBounds.centerX() - width / 2
+            orientationChanged -> safeBounds.left + (nextSpan * horizontalFraction).roundToInt()
+            else -> panel.left
+        }
+        val currentHandleHeight = handleHeight
+        handleTop = safeBounds.top + ((safeBounds.height() - currentHandleHeight).coerceAtLeast(0) * savedHeightFraction).roundToInt()
+        val y = if (dock != Dock.NONE || panel.isEmpty || orientationChanged) {
+            handleTop + currentHandleHeight / 2 - height / 2
+        } else panel.top
         panel.set(0, 0, width, height)
         movePanel(x, y)
-        if (dock == Dock.NONE) handleTop = panel.centerY() - handleHeight / 2
+        if (dock == Dock.NONE) {
+            handleTop = clampHandleTop(panel.centerY() - currentHandleHeight / 2, currentHandleHeight, safeBounds.top, safeBounds.bottom)
+            savedHeightFraction = handleHeightFraction()
+        }
         cancelMotion()
         collapseProgress = if (dock == Dock.NONE) 0f else 1f
         resetVisualTransform()
         content.setPadding(0, 0, 0, 0)
         layoutWindow()
+        onLayoutChanged()
         if (shouldRequestInsetsForDock(dock, isAttachedToWindow)) {
             requestApplyInsets()
         }
@@ -193,6 +272,8 @@ internal class OsmatWorkOverlayView(
         val frame = computeWindowFrame(
             displayLeft = displayBounds.left,
             displayRight = displayBounds.right,
+            safeLeft = safeBounds.left,
+            safeRight = safeBounds.right,
             safeTop = safeBounds.top,
             safeBottom = safeBounds.bottom,
             panelLeft = panel.left,
@@ -282,7 +363,7 @@ internal class OsmatWorkOverlayView(
         }
         layoutWindow(plan.visualEdge, animating = true)
         val right = plan.visualEdge == Dock.RIGHT
-        val travel = if (right) displayBounds.right - panel.right else displayBounds.left - panel.left
+        val travel = if (right) safeBounds.right - panel.right else safeBounds.left - panel.left
         content.pivotX = if (right) panel.width().toFloat() else 0f
         content.pivotY = (handleTop + handleHeight / 2f - panel.top).coerceIn(0f, panel.height().toFloat())
         fun frame(progress: Float) {
@@ -332,6 +413,12 @@ internal class OsmatWorkOverlayView(
     }
 
     override fun onDetachedFromWindow() {
+        removeCallbacks(metricsSyncRunnable)
+        if (displayCallbacksRegistered) {
+            displayCallbacksRegistered = false
+            displayManager?.unregisterDisplayListener(displayListener)
+            context.applicationContext.unregisterComponentCallbacks(appComponentCallbacks)
+        }
         cancelMotion()
         super.onDetachedFromWindow()
     }
@@ -380,20 +467,22 @@ internal class OsmatWorkOverlayView(
                                 safeBounds.top,
                                 safeBounds.bottom,
                             )
+                            savedHeightFraction = handleHeightFraction()
                             params.x = drag.panelLeft
                             params.y = drag.windowY
                         } else if (abs(dy) > abs(dx)) {
                             handleTop = clampHandleTop(startWindowY + dy, handleHeight, safeBounds.top, safeBounds.bottom)
+                            savedHeightFraction = handleHeightFraction()
                             movePanel(panel.left, handleTop + handleHeight / 2 - panel.height() / 2)
-                            params.x = if (dock == Dock.RIGHT) displayBounds.right - handleWidth else displayBounds.left
+                            params.x = if (dock == Dock.RIGHT) safeBounds.right - handleWidth else safeBounds.left
                             params.y = handleTop
                         }
                         if (isAttachedToWindow) manager.updateViewLayout(this, params)
                         if (event.actionMasked == MotionEvent.ACTION_UP) {
                             val wasExpanded = dock == Dock.NONE
-                            val relLeft = if (wasExpanded) panel.left - safeBounds.left else params.x - displayBounds.left
+                            val relLeft = if (wasExpanded) panel.left - safeBounds.left else params.x - safeBounds.left
                             val activeWidth = if (wasExpanded) panel.width() else handleWidth
-                            val activeSpan = if (wasExpanded) safeBounds.width() else displayBounds.width()
+                            val activeSpan = safeBounds.width()
                             val nextDock = resolveDock(relLeft, activeWidth, activeSpan, slop, dx, dock, dy)
                             transition(nextDock)
                             if (wasExpanded && shouldRequestInsetsForDock(nextDock, isAttachedToWindow)) {
@@ -402,8 +491,8 @@ internal class OsmatWorkOverlayView(
                         }
                     } else if (event.actionMasked == MotionEvent.ACTION_UP) {
                         if (dragging && dock != Dock.NONE) {
-                            val relLeft = params.x - displayBounds.left
-                            transition(resolveDock(relLeft, handleWidth, displayBounds.width(), slop, dx, dock, dy))
+                            val relLeft = params.x - safeBounds.left
+                            transition(resolveDock(relLeft, handleWidth, safeBounds.width(), slop, dx, dock, dy))
                         } else {
                             view.performClick()
                         }
@@ -457,6 +546,43 @@ internal class OsmatWorkOverlayView(
             else -> Dock.RIGHT
         }
 
+        internal fun resolvePanelDimensions(
+            safeWidthPx: Int,
+            safeHeightPx: Int,
+            density: Float,
+        ): Pair<Int, Int> {
+            fun dpPx(v: Int) = (v * density).roundToInt()
+            val landscape = safeWidthPx > safeHeightPx
+            val width = if (landscape) {
+                val target = (safeWidthPx * 0.56f).roundToInt().coerceIn(dpPx(340), dpPx(460))
+                WorkOverlayControls.fitDimension(target, safeWidthPx - dpPx(24))
+            } else {
+                WorkOverlayControls.fitDimension(dpPx(304), safeWidthPx - dpPx(24))
+            }
+            val height = if (landscape) {
+                WorkOverlayControls.fitDimension(dpPx(420), safeHeightPx - dpPx(16))
+            } else {
+                WorkOverlayControls.fitDimension(dpPx(568), safeHeightPx - dpPx(32))
+            }
+            return width to height
+        }
+
+        internal fun resolveHandleDimensions(
+            safeWidthPx: Int,
+            safeHeightPx: Int,
+            density: Float,
+        ): Pair<Int, Int> {
+            fun dpPx(v: Int) = (v * density).roundToInt()
+            val width = dpPx(28)
+            val landscape = safeWidthPx > safeHeightPx && safeHeightPx > 0
+            val height = if (landscape) {
+                minOf(dpPx(48), (safeHeightPx * 0.24f).roundToInt().coerceAtLeast(dpPx(36)))
+            } else {
+                dpPx(48)
+            }
+            return width to height
+        }
+
         internal fun computeWindowFrame(
             displayLeft: Int,
             displayRight: Int,
@@ -472,11 +598,15 @@ internal class OsmatWorkOverlayView(
             dock: Dock,
             visualEdge: Dock,
             animating: Boolean,
+            safeLeft: Int = displayLeft,
+            safeRight: Int = displayRight,
         ): WindowFrame {
             val activeEdge = if (dock == Dock.NONE) visualEdge else dock
             val right = activeEdge == Dock.RIGHT
             val tucked = dock != Dock.NONE && !animating
-            val edgeX = if (right) displayRight - handleWidth else displayLeft
+            val edgeLeft = maxOf(displayLeft, safeLeft)
+            val edgeRight = minOf(displayRight, safeRight).coerceAtLeast(edgeLeft + handleWidth)
+            val edgeX = if (right) edgeRight - handleWidth else edgeLeft
             val clampedHandleTop = clampHandleTop(handleTop, handleHeight, safeTop, safeBottom)
             val panelRight = panelLeft + panelWidth
             val x = when {

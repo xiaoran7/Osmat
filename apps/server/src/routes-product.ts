@@ -499,6 +499,8 @@ export async function handleOsmatProductRoute(
       executionPlane: typeof body.executionPlane === 'string' ? (body.executionPlane as ExecutionPlane) : undefined,
       pinned: typeof body.pinned === 'boolean' ? body.pinned : undefined,
       archived: typeof body.archived === 'boolean' ? body.archived : undefined,
+      ...(body.groupId === null ? { groupId: null } : typeof body.groupId === 'string' ? { groupId: body.groupId } : {}),
+      ...(Array.isArray(body.allowedTools) ? { allowedTools: body.allowedTools.filter((t): t is string => typeof t === 'string') } : {}),
     });
     sendJson(res, 200, { ok: true, session });
     return true;
@@ -521,7 +523,11 @@ export async function handleOsmatProductRoute(
         : typeof body.title === 'string' && body.title.trim()
           ? body.title.trim()
           : undefined;
-    const branched = productStore.branchSession(sid, entryId, newTitle, beforeEntryId ? { beforeEntryId } : undefined);
+    const branchGroupId = body.groupId === null ? null : typeof body.groupId === 'string' ? body.groupId : undefined;
+    const branchOpts = beforeEntryId || branchGroupId !== undefined
+      ? { ...(beforeEntryId ? { beforeEntryId } : {}), ...(branchGroupId !== undefined ? { groupId: branchGroupId } : {}) }
+      : undefined;
+    const branched = productStore.branchSession(sid, entryId, newTitle, branchOpts);
     if (!branched) {
       sendJson(res, 404, { ok: false, error: 'not_found', message: `Session "${sid}" or entry "${beforeEntryId ?? entryId ?? ''}" not found.` });
       return true;

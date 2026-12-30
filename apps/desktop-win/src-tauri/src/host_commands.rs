@@ -2,6 +2,9 @@
 // Osmat — Tauri IPC Command Handlers for Desktop Driver, Local Hub, Notifications & Runner
 
 use crate::desktop_actions;
+use crate::global_hotkey::{
+    get_global_hotkey_status, set_global_hotkey, GlobalHotkeyStatus, GlobalHotkeyUpdateResult,
+};
 use crate::host_runtime::{
     cached_verify_floor_job, ensure_local_hub_online, osmat_local_data_dir, LocalHubBootStatus,
 };
@@ -197,6 +200,23 @@ pub(crate) async fn osmat_get_launch_at_login() -> bool {
 #[tauri::command]
 pub(crate) async fn osmat_set_launch_at_login(enabled: bool) -> Result<bool, String> {
     run_blocking_result(move || set_launch_at_login(enabled)).await
+}
+
+#[tauri::command]
+pub(crate) async fn osmat_get_global_hotkey() -> Result<GlobalHotkeyStatus, String> {
+    tauri::async_runtime::spawn_blocking(get_global_hotkey_status)
+        .await
+        .map_err(|e| format!("spawn_blocking failed: {e}"))
+}
+
+#[tauri::command]
+pub(crate) async fn osmat_set_global_hotkey(
+    enabled: bool,
+    accelerator: String,
+) -> Result<GlobalHotkeyUpdateResult, String> {
+    tauri::async_runtime::spawn_blocking(move || set_global_hotkey(enabled, accelerator))
+        .await
+        .map_err(|e| format!("spawn_blocking failed: {e}"))
 }
 
 #[cfg(test)]

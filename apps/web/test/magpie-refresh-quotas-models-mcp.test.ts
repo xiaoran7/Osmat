@@ -561,6 +561,7 @@ describe('Magpie forceRefresh, quota hydration, honest models, and MCP guards', 
     // 1. Store listMcpTools forwards options.signal to listMagpieMcpToolsRemote
     const storeHarness = createHarness();
     harnessBox.current = storeHarness;
+    vi.spyOn(magpiePluginClient, 'fetchMagpiePluginConfig').mockResolvedValue(makeConfig());
     const remoteSpy = vi
       .spyOn(magpiePluginClient, 'listMagpieMcpToolsRemote')
       .mockResolvedValue({ ok: true, server: 'web-search', tools: [] });
@@ -570,6 +571,7 @@ describe('Magpie forceRefresh, quota hydration, honest models, and MCP guards', 
       primaryBaseUrl: 'http://127.0.0.1:3425',
       onToast: () => {},
     });
+    await store.reloadConfig();
     const ac = new AbortController();
     await store.listMcpTools('web-search', { signal: ac.signal });
     expect(remoteSpy).toHaveBeenCalledWith('web-search', { signal: ac.signal });

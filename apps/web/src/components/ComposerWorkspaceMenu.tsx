@@ -19,7 +19,7 @@ import { intentPreloadHandlers, preloadContextPanel } from '../utils/viewPreload
 import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { useI18n } from '../i18n/messages';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
-import { buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';
+import { buildRunnerDeviceLabelMap, uniqueRunnerDevices } from '../lib/agenthubRunnerLabels';
 import { buildCleanRunnerWorkspaces } from '../lib/agenthubWorkspaceFormat';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
@@ -241,9 +241,13 @@ export function ComposerWorkspaceMenu({
     null;
 
   const dirtyCount = resolvedActiveWs?.gitDirtyCount ?? store.hostCapabilities.gitDirtyCount ?? 0;
+  const onlineRunners = useMemo(
+    () => uniqueRunnerDevices(agentHub?.onlineRunners ?? [], agentHub?.verifiedLocalRunnerId),
+    [agentHub?.onlineRunners, agentHub?.verifiedLocalRunnerId],
+  );
   const onlineRunnerLabels = useMemo(
-    () => buildRunnerDeviceLabelMap(agentHub?.onlineRunners ?? [], isEn, agentHub?.verifiedLocalRunnerId),
-    [agentHub?.onlineRunners, agentHub?.verifiedLocalRunnerId, isEn],
+    () => buildRunnerDeviceLabelMap(onlineRunners, isEn, agentHub?.verifiedLocalRunnerId),
+    [onlineRunners, agentHub?.verifiedLocalRunnerId, isEn],
   );
   const canPortal = typeof document !== 'undefined';
   const fallbackStyle: CSSProperties | undefined = canPortal
@@ -262,7 +266,6 @@ export function ComposerWorkspaceMenu({
       style={boxStyle ?? fallbackStyle}
       aria-label={dirMode === 'git' ? (isEn ? 'Git repository status' : 'Git 仓库信息') : t.pickWorkspace}
     >
-      {isMobileSheet ? <div className="ws-sheet-handle" aria-hidden="true" /> : null}
       {dirMode === 'menu' ? (
         <>
           <button
@@ -318,13 +321,13 @@ export function ComposerWorkspaceMenu({
             </button>
           ) : null}
 
-          {agentHub && agentHub.onlineRunners.length > 0 && onDelegateToRunner ? (
+          {agentHub && onlineRunners.length > 0 && onDelegateToRunner ? (
             <button
               type="button"
               className="remote-attach-menu-item"
               onClick={() => {
-                if (agentHub.onlineRunners.length === 1) {
-                  onDelegateToRunner(agentHub.onlineRunners[0]!);
+                if (onlineRunners.length === 1) {
+                  onDelegateToRunner(onlineRunners[0]!);
                 } else {
                   setRunnerParent('menu');
                   setDirMode('runners');
@@ -333,7 +336,7 @@ export function ComposerWorkspaceMenu({
             >
               <IconMonitor size={16} />
               <span style={{ flex: 1 }}>{isEn ? 'Hand off to PC Workstation' : '交给电脑继续 (AgentHub)'}</span>
-              <span className="pill pill-ok">{agentHub.onlineRunners.length}</span>
+              <span className="pill pill-ok">{onlineRunners.length}</span>
             </button>
           ) : null}
         </>
@@ -355,7 +358,7 @@ export function ComposerWorkspaceMenu({
             </button>
           </div>
           <div className="composer-ws-list">
-            {agentHub.onlineRunners.map((runner) => {
+            {onlineRunners.map((runner) => {
               const firstCleanWs = buildCleanRunnerWorkspaces(runner)[0];
               return (
                 <button
@@ -434,8 +437,8 @@ export function ComposerWorkspaceMenu({
               >
                 <IconMonitor size={14} />
                 <span>{isEn ? 'Workstations' : '电脑工作站'}</span>
-                {(agentHub?.onlineRunners.length ?? 0) > 0 ? (
-                  <span className="composer-scope-count tabular">{agentHub!.onlineRunners.length}</span>
+                {onlineRunners.length > 0 ? (
+                  <span className="composer-scope-count tabular">{onlineRunners.length}</span>
                 ) : null}
               </button>
             </div>
@@ -476,13 +479,13 @@ export function ComposerWorkspaceMenu({
                 </span>
                 {!remoteLaunchTarget ? <IconCheck size={14} className="composer-ws-item-check" /> : null}
               </button>
-              {!allowRemoteCreate && agentHub && agentHub.onlineRunners.length > 0 && onDelegateToRunner ? (
+              {!allowRemoteCreate && agentHub && onlineRunners.length > 0 && onDelegateToRunner ? (
                 <button
                   type="button"
                   className="composer-ws-item"
                   onClick={() => {
-                    if (agentHub.onlineRunners.length === 1) {
-                      onDelegateToRunner(agentHub.onlineRunners[0]!);
+                    if (onlineRunners.length === 1) {
+                      onDelegateToRunner(onlineRunners[0]!);
                     } else {
                       setRunnerParent('workspaces');
                       setDirMode('runners');
@@ -494,7 +497,7 @@ export function ComposerWorkspaceMenu({
                     <span className="composer-ws-item-title-row">
                       <strong>{isEn ? 'Hand off to PC Workstation' : '切到电脑工作站继续'}</strong>
                     </span>
-                    <small>{isEn ? `${agentHub.onlineRunners.length} workstation(s) online` : `${agentHub.onlineRunners.length} 台电脑在线`}</small>
+                    <small>{isEn ? `${onlineRunners.length} workstation(s) online` : `${onlineRunners.length} 台电脑在线`}</small>
                   </span>
                   <IconChevronRight size={14} />
                 </button>
@@ -643,18 +646,5 @@ export function ComposerWorkspaceMenu({
     </div>
   );
 
-  if (canPortal) {
-    return createPortal(
-      isMobileSheet ? (
-        <>
-          <div className="ws-sheet-backdrop" aria-hidden="true" onPointerDown={onClose} />
-          {panel}
-        </>
-      ) : (
-        panel
-      ),
-      document.body,
-    );
-  }
-  return panel;
+  return canPortal ? createPortal(panel, document.body) : panel;
 }

@@ -617,6 +617,9 @@ class OsmatKeepAliveService : Service() {
             )
         }
 
+        fun abortAllActiveRuns(reason: String = "Emergency stop activated."): List<String> =
+            activeInstance?.loopbackServer?.runRegistry?.abortAllActiveRuns(reason).orEmpty()
+
         fun cancelInlineApproval(context: Context?, approvalId: String) {
             val appCtx = context?.applicationContext ?: activeInstance?.applicationContext ?: return
             val cleanId = approvalId.trim()

@@ -469,21 +469,7 @@ export async function fetchMagpieDashboard(
           };
         })()
       : null,
-    trace: (() => {
-      const t = normalizeTrace(d.trace ?? d.traceRaw);
-      if (t.length > 0) return t;
-      return normalizeRequestRows(d.recentRequests ?? d.recentRequestsRaw).slice(0, 25).map((r) => ({
-        id: r.id,
-        timestamp: r.timestamp,
-        model: r.model,
-        provider: r.provider,
-        account: r.account,
-        status: r.status,
-        latencyMs: r.latencyMs,
-        ttftMs: r.ttftMs,
-        error: r.error,
-      }));
-    })(),
+    trace: normalizeTrace(d.trace ?? d.traceRaw),
     mcpServers: normalizeMcpServers(d.mcpServers ?? d.mcpRaw),
   };
 }
@@ -495,7 +481,12 @@ export async function refreshMagpieQuotasRemote(options?: MagpieRequestOptions):
     body: '{}',
     signal: options?.signal,
   });
-  return res.ok ? normalizeQuotaCards(res.data) : null;
+  if (!res.ok || !res.data || typeof res.data !== 'object') return null;
+  if (Array.isArray(res.data)) return normalizeQuotaCards(res.data);
+  const obj = asObj(res.data);
+  if (obj.ok === false) return null;
+  if (!Array.isArray(obj.cards) && !Array.isArray(obj.data)) return null;
+  return normalizeQuotaCards(res.data);
 }
 
 export async function fetchMagpieSessionRouteRemote(

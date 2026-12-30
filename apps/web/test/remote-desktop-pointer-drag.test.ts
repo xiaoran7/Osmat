@@ -118,6 +118,8 @@ async function mountDesktopPointerHarness(options: {
     height: 1080,
     focus: vi.fn(),
     getBoundingClientRect: () => canvasRect,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
   };
   if (options.canvas?.withPointerCapture !== false) {
     fakeCanvasBase.setPointerCapture = setPointerCapture;

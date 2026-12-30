@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -343,5 +343,131 @@ describe('@osmat/server tool_start / tool_end pairing across Native HTTP SSE and
     expect(Array.from(started)).toEqual(['c1', 'c2', 'c3']);
     expect(Array.from(ended)).toEqual(['c1', 'c2', 'c3']);
     expect(readFileSync(join(wsDir, 'math.mjs'), 'utf8')).toBe('export const add = (a, b) => a + b;\n');
+  });
+
+  it('emits paired SSE and ACP tool notifications when stopReason === length triggers truncated-tool-reject', async () => {
+    const dir = await makeTmp();
+    const wsDir = join(dir, 'ws');
+    const httpDataDir = join(dir, 'http-data');
+    const acpDataDir = join(dir, 'acp-data');
+    mkdirSync(wsDir, { recursive: true });
+
+    const makeTruncatedStream = (calls: WireToolCall[]): WireStreamFn => {
+      let turn = 0;
+      return async (req) => {
+        turn += 1;
+        if (turn === 1) {
+          return {
+            ok: true,
+            protocolUsed: 'anthropic-messages',
+            stopReason: 'length',
+            thinking: '',
+            text: '',
+            toolCalls: calls,
+            resolvedModel: req.model.id,
+            resolvedProvider: req.model.provider,
+            ttftMs: 1,
+            usage: { inputTokens: 120, outputTokens: 32, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          };
+        }
+        return {
+          ok: true,
+          protocolUsed: 'anthropic-messages',
+          stopReason: 'end_turn',
+          thinking: '',
+          text: 'Split into smaller steps.',
+          toolCalls: [],
+          resolvedModel: req.model.id,
+          resolvedProvider: req.model.provider,
+          ttftMs: 1,
+          usage: { inputTokens: 150, outputTokens: 12, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      };
+    };
+
+    const srv = createOsmatServer({
+      port: 0,
+      dataDir: httpDataDir,
+      workspaceDir: wsDir,
+      skipAdbProbe: true,
+      streamTurnOverride: makeTruncatedStream([
+        { id: 'sse-trunc-1', name: 'write_file', input: { path: 'corrupt-a.ts', content: 'export const a =' }, inputJson: '{"path":"corrupt-a.ts","content":"export const a ="}' },
+        { id: 'sse-trunc-2', name: 'write_file', input: { path: 'corrupt-b.ts', content: 'export const b =' }, inputJson: '{"path":"corrupt-b.ts","content":"export const b ="}' },
+      ]),
+    });
+    activeServers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+    const httpSessionId = 'sse-trunc-pair';
+    srv.productStore.createSession({
+      sessionId: httpSessionId,
+      title: 'Truncated SSE pairing',
+      modelId: 'anthropic/claude-opus-4-6',
+      harnessMode: 'omo-guarded',
+    });
+
+    const sseRes = await fetch(`${url}/v1/runs/stream`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        sessionId: httpSessionId,
+        modelId: 'anthropic/claude-opus-4-6',
+        harnessMode: 'omo-guarded',
+        prompt: 'write both files',
+      }),
+    });
+    expect(sseRes.status).toBe(200);
+    const sseFrames = parseSseFrames(await sseRes.text());
+    const sseToolFrames = sseFrames.filter((f) => f.event === 'tool_start' || f.event === 'tool_end');
+    expect(sseToolFrames.map((f) => `${f.event}:${String(f.data.toolCallId)}`)).toEqual([
+      'tool_start:sse-trunc-1',
+      'tool_end:sse-trunc-1',
+      'tool_start:sse-trunc-2',
+      'tool_end:sse-trunc-2',
+    ]);
+    for (const endFrame of sseToolFrames.filter((f) => f.event === 'tool_end')) {
+      expect(endFrame.data.status).toBe('blocked');
+      expect(endFrame.data.isError).toBe(true);
+      expect(String(endFrame.data.outputPreview)).toContain('[GUARD:truncated-tool-reject]');
+      expect(typeof endFrame.data.entryId).toBe('string');
+    }
+    expect(existsSync(join(wsDir, 'corrupt-a.ts'))).toBe(false);
+    expect(existsSync(join(wsDir, 'corrupt-b.ts'))).toBe(false);
+
+    const acp = new OsmatAcpServer(undefined, {
+      workspaceDir: wsDir,
+      dataDir: acpDataDir,
+      streamTurn: makeTruncatedStream([
+        { id: 'acp-trunc-1', name: 'write_file', input: { path: 'corrupt-acp.ts', content: 'export const x =' }, inputJson: '{"path":"corrupt-acp.ts","content":"export const x ="}' },
+      ]),
+    });
+    activeAcpServers.push(acp);
+    const [newLine] = await acp.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: wsDir, model: 'anthropic/claude-opus-4-6' } }),
+    );
+    const sid = (JSON.parse(newLine!) as { result: { sessionId: string } }).result.sessionId;
+    const acpLines = await acp.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: sid, prompt: 'write corrupt-acp.ts' } }),
+    );
+    const acpUpdates = acpLines
+      .map((l) => JSON.parse(l) as { method?: string; params?: { update?: Record<string, unknown> } })
+      .filter((m) => m.method === 'session/update' && m.params?.update)
+      .map((m) => m.params!.update!)
+      .filter((u) => u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update');
+
+    expect(acpUpdates).toHaveLength(2);
+    expect(acpUpdates[0]).toMatchObject({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'acp-trunc-1',
+      toolName: 'write_file',
+      status: 'in_progress',
+    });
+    expect(acpUpdates[1]).toMatchObject({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'acp-trunc-1',
+      toolName: 'write_file',
+      status: 'failed',
+    });
+    expect(String(acpUpdates[1]?.rawOutput ?? '')).toContain('[GUARD:truncated-tool-reject]');
+    expect(existsSync(join(wsDir, 'corrupt-acp.ts'))).toBe(false);
   });
 });

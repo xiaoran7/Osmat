@@ -23,6 +23,7 @@ import type { DovetMessageItem } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { useOsmatChatViewportStage } from '../utils/useChatViewportStage';
 import { buildDovetFileProxyUrl } from '../lib/dovetPluginClient';
+import { reconcileDovetDeleteRoomModal, reconcileDovetMessageModal } from '../state/dovetReconcile';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { copyTextUniversal } from './MarkdownView';
@@ -181,6 +182,15 @@ export const DovetStage = memo(function DovetStage({
   const hasMore = page?.hasMore;
   const roomError = dovetPlugin.roomErrors?.get(activeRoom) ?? null;
   const loadingOlder = Boolean(dovetPlugin.loadingOlderRooms?.has(activeRoom));
+  const prevModalRevisionRef = useRef(dovetPlugin.serviceRevision);
+
+  useEffect(() => {
+    const revisionChanged = prevModalRevisionRef.current !== dovetPlugin.serviceRevision;
+    prevModalRevisionRef.current = dovetPlugin.serviceRevision;
+    setConfirmRevokeItem((cur) => reconcileDovetMessageModal(cur, rawMessages, activeRoom, revisionChanged));
+    setLightboxItem((cur) => reconcileDovetMessageModal(cur, rawMessages, activeRoom, revisionChanged));
+    setConfirmDeleteRoom((cur) => reconcileDovetDeleteRoomModal(cur, dovetPlugin.channels, revisionChanged));
+  }, [rawMessages, dovetPlugin.channels, activeRoom, dovetPlugin.serviceRevision]);
 
   const messages = useMemo(() => {
     const q = search.trim().toLowerCase();

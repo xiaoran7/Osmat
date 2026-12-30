@@ -4,10 +4,14 @@
  * Author: Tanner
  */
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { RunStreamSseEvent } from '@osmat/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ProductRunRegistry } from '../src/product-run-registry.js';
+import { createOsmatServer } from '../src/index.js';
+import { ProductRunRegistry, RunIdConflictError } from '../src/product-run-registry.js';
 import { createDetachedRunEventSink, handleDetachedRunControlRoute } from '../src/product-run-stream.js';
 import { ProductStore } from '../src/product-store.js';
 import type { OsmatHubStore } from '../src/store.js';
@@ -497,6 +501,136 @@ describe('ProductRunRegistry controller-identity guards and immutable replay', (
       expect(sub.replay).toHaveLength(225);
     } finally {
       sub.unsubscribe();
+    }
+  });
+
+  it('rejects cross-session runId collision without aborting either session or evicting recentFinished', () => {
+    const registry = new ProductRunRegistry();
+    const ctrlA = registry.registerRun('shared_cross_run', 'sess_alpha');
+    registry.pushRunEvent(
+      ctrlA.runId,
+      { type: 'run_start', sessionId: 'sess_alpha', runId: ctrlA.runId, mode: 'pi-sovereign', modelId: 'm1' },
+      ctrlA,
+    );
+    const ctrlB = registry.registerRun('beta_active_run', 'sess_beta');
+    const finished = registry.registerRun('finished_other', 'sess_gamma');
+    registry.finishRun(finished.runId, finished);
+
+    let thrown: unknown;
+    try {
+      registry.registerRun('shared_cross_run', 'sess_beta');
+    } catch (err) {
+      thrown = err;
+    }
+
+    expect(thrown).toBeInstanceOf(RunIdConflictError);
+    const conflict = thrown as RunIdConflictError;
+    expect(conflict.code).toBe('run_id_conflict');
+    expect(conflict.runId).toBe('shared_cross_run');
+    expect(conflict.message).not.toContain('sess_alpha');
+
+    // Neither Session A nor Session B's own active run is aborted; replay & finished entries stay intact
+    expect(ctrlA.abortController.signal.aborted).toBe(false);
+    expect(ctrlB.abortController.signal.aborted).toBe(false);
+    expect(registry.getActiveRun('shared_cross_run')).toBe(ctrlA);
+    expect(registry.getActiveRun('beta_active_run')).toBe(ctrlB);
+    expect(ctrlA.events).toHaveLength(1);
+    expect(registry.subscribeRun('finished_other', 0, () => {}).found).toBe(true);
+  });
+
+  it('preserves same-session superseding and compareGroupId sibling runs alongside cross-session guard', () => {
+    const registry = new ProductRunRegistry();
+    const cmp1 = registry.registerRun('cmp_run_1', 'sess_cmp', { compareGroupId: 'grp_1' });
+    const cmp2 = registry.registerRun('cmp_run_2', 'sess_cmp', { compareGroupId: 'grp_1' });
+
+    expect(cmp1.abortController.signal.aborted).toBe(false);
+    expect(cmp2.abortController.signal.aborted).toBe(false);
+    expect(() => registry.registerRun('cmp_run_1', 'sess_other', { compareGroupId: 'grp_1' })).toThrow(RunIdConflictError);
+    expect(cmp1.abortController.signal.aborted).toBe(false);
+
+    // Same-session reuse of an active runId still supersedes cleanly
+    const replacement = registry.registerRun('cmp_run_1', 'sess_cmp');
+    expect(cmp1.abortController.signal.aborted).toBe(true);
+    expect(cmp2.abortController.signal.aborted).toBe(true);
+    expect(replacement.abortController.signal.aborted).toBe(false);
+    expect(registry.getActiveRun('cmp_run_1')).toBe(replacement);
+  });
+
+  it('returns HTTP 409 run_id_conflict on cross-session POST /v1/runs/stream and preserves replay events', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'osmat-run-conflict-data-'));
+    const workspaceDir = mkdtempSync(join(tmpdir(), 'osmat-run-conflict-ws-'));
+    const srv = createOsmatServer({
+      port: 0,
+      dataDir,
+      workspaceDir,
+      autoStartRunner: false,
+      skipAdbProbe: true,
+    });
+    try {
+      const { url } = await srv.start(0, '127.0.0.1');
+      const sessA = srv.productStore.createSession({ sessionId: 'sess_alpha_http', title: 'Alpha', workspacePath: workspaceDir });
+      const sessB = srv.productStore.createSession({ sessionId: 'sess_beta_http', title: 'Beta', workspacePath: workspaceDir });
+
+      const ctrlA = srv.productStore.registerRun('shared_client_run_1', sessA.sessionId);
+      srv.productStore.pushRunEvent(
+        ctrlA.runId,
+        { type: 'run_start', sessionId: sessA.sessionId, runId: ctrlA.runId, mode: 'pi-sovereign', modelId: 'gpt-5.4' },
+        ctrlA,
+      );
+      srv.productStore.pushRunEvent(
+        ctrlA.runId,
+        { type: 'text_delta', sessionId: sessA.sessionId, turn: 1, delta: 'alpha-live-chunk' },
+        ctrlA,
+      );
+      const ctrlB = srv.productStore.registerRun('beta_existing_run', sessB.sessionId);
+
+      const res = await fetch(`${url}/v1/runs/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: sessB.sessionId,
+          runId: 'shared_client_run_1',
+          prompt: 'attempt collision from beta',
+          modelId: 'gpt-5.4',
+        }),
+      });
+      expect(res.status).toBe(409);
+      const payload = (await res.json()) as { ok: boolean; error: string; runId: string; message: string };
+      expect(payload).toMatchObject({
+        ok: false,
+        error: 'run_id_conflict',
+        runId: 'shared_client_run_1',
+      });
+      expect(JSON.stringify(payload)).not.toContain('sess_alpha_http');
+
+      // Session A and Session B's own active run both remain alive
+      expect(ctrlA.abortController.signal.aborted).toBe(false);
+      expect(ctrlB.abortController.signal.aborted).toBe(false);
+
+      // GET /v1/runs/:runId/events still replays Session A's intact events
+      const replayAbort = new AbortController();
+      const replayRes = await fetch(`${url}/v1/runs/shared_client_run_1/events?after=0`, {
+        signal: replayAbort.signal,
+      });
+      expect(replayRes.status).toBe(200);
+      const reader = replayRes.body!.getReader();
+      const decoder = new TextDecoder();
+      let sseText = '';
+      while (!sseText.includes('alpha-live-chunk')) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        sseText += decoder.decode(value, { stream: true });
+      }
+      replayAbort.abort();
+      await reader.cancel().catch(() => {});
+
+      expect(sseText).toContain('sess_alpha_http');
+      expect(sseText).toContain('alpha-live-chunk');
+      expect(sseText).not.toContain('sess_beta_http');
+    } finally {
+      await srv.close();
+      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(workspaceDir, { recursive: true, force: true });
     }
   });
 });

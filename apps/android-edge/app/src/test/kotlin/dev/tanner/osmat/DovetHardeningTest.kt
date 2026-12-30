@@ -8,6 +8,7 @@ import dev.tanner.osmat.keepalive.LoopbackDovetRoutes
 import dev.tanner.osmat.keepalive.LoopbackHttpCodec
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -128,12 +129,25 @@ class DovetHardeningTest {
             }
             assertEquals("Disabled state must trigger zero outbound requests", 0, outboundHits.get())
 
-            // 3. /config and /probe remain accessible when disabled
+            // 3. /config remains accessible; /probe without draft serverUrl returns 403 DOVET_PLUGIN_DISABLED with zero outbound requests
             val (cfgStatus, _) = dispatch(routes, "GET", "/v1/plugins/dovet/config")
             assertEquals(200, cfgStatus)
-            val (probeStatus, _) = dispatch(routes, "POST", "/v1/plugins/dovet/probe", body = "{}")
-            assertEquals(200, probeStatus)
-            assertTrue("Manual probe should reach relay", outboundHits.get() > 0)
+            for (disabledBody in listOf("{}", """{"serverUrl":"   "}""")) {
+                val (probeStatus, probeBody) = dispatch(routes, "POST", "/v1/plugins/dovet/probe", body = disabledBody)
+                assertEquals("Expected 403 for disabled probe body=$disabledBody", 403, probeStatus)
+                val probeObj = json.parseToJsonElement(probeBody).jsonObject
+                assertEquals(false, probeObj["ok"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals("DOVET_PLUGIN_DISABLED", probeObj["code"]?.jsonPrimitive?.contentOrNull)
+                assertEquals("DOVET_PLUGIN_DISABLED", probeObj["error"]?.jsonPrimitive?.contentOrNull)
+                assertEquals(false, probeObj["enabled"]?.jsonPrimitive?.booleanOrNull)
+                assertTrue(probeObj["message"]?.jsonPrimitive?.contentOrNull?.isNotBlank() == true)
+            }
+            assertEquals("Disabled probe without draft serverUrl must trigger zero outbound requests", 0, outboundHits.get())
+
+            // 4. Explicit draft serverUrl probe still works while disabled
+            val (draftStatus, _) = dispatch(routes, "POST", "/v1/plugins/dovet/probe", body = """{"serverUrl":"$baseUrl"}""")
+            assertEquals(200, draftStatus)
+            assertTrue("Explicit draft probe should reach relay", outboundHits.get() > 0)
         } finally {
             relay.stop(0)
             wsDir.deleteRecursively()

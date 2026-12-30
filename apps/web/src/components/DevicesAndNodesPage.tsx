@@ -178,13 +178,6 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
   const [importText, setImportText] = useState<string | null>(null);
   const surface = useMemo(() => readTapSurface(rawObserve), [rawObserve]);
   const replayNode = replay && resolveReplayTap(replay.skill, replay.index, surface);
-  useEffect(() => {
-    if (showAndroidScreenSection) return;
-    setTrace(null);
-    setReplay(null);
-    setImportText(null);
-    setRawObserve(null);
-  }, [showAndroidScreenSection]);
   const [winDisclosureOpen, setWinDisclosureOpen] = useState<boolean>(isWindowsDesktop);
   const [winDisclosureOpened, setWinDisclosureOpened] = useState<boolean>(isWindowsDesktop);
   const winDisclosureUserToggledRef = useRef<boolean>(false);
@@ -206,6 +199,21 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
   const mediaSeqRef = useRef<number>(0);
 
   useEffect(() => {
+    if (showAndroidScreenSection) return;
+    screenSeqRef.current += 1;
+    mediaSeqRef.current += 1;
+    setTrace(null);
+    setReplay(null);
+    setImportText(null);
+    setRawObserve(null);
+    setScreenBusyAction(null);
+    setMediaBusyAction(null);
+    setScreenError('');
+    setMediaError('');
+    setMediaReceipt('');
+  }, [showAndroidScreenSection]);
+
+  useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -217,7 +225,11 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
     [rawObserve, m.devNoTextNode, m.devUnknownFgPkg],
   );
 
-  const runScreenOp = async (key: string, fn: () => Promise<Record<string, unknown>>) => {
+  const runScreenOp = async (
+    key: string,
+    fn: () => Promise<Record<string, unknown>>,
+    onSuccess?: (res: Record<string, unknown>) => void,
+  ) => {
     const seq = ++screenSeqRef.current;
     setScreenBusyAction(key);
     setScreenError('');
@@ -255,7 +267,9 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
         const msg = String(res.detail ?? res.message ?? res.hint ?? res.error ?? m.devScreenOpFailed);
         setScreenError(msg);
         store.pushToast(msg);
+        return;
       }
+      onSuccess?.(res);
     } catch (err) {
       if (!mountedRef.current || seq !== screenSeqRef.current) return;
       setTrace(null);
@@ -278,37 +292,45 @@ export function DevicesAndNodesPage({ store, agentHub }: DevicesAndNodesPageProp
     }));
 
   const handleKeyNav = (keyCmd: 'key back' | 'key home', label: string) =>
-    runScreenOp(keyCmd, async () => {
-      const res = await store.invokeShizukuAction('act', { actions: [keyCmd], includeScreenshot: true });
-      if (mountedRef.current && res.ok) store.pushToast(m.devKeySent(label));
-      return res;
-    });
+    runScreenOp(
+      keyCmd,
+      () => store.invokeShizukuAction('act', { actions: [keyCmd], includeScreenshot: true }),
+      (res) => {
+        if (res.ok) store.pushToast(m.devKeySent(label));
+      },
+    );
 
-  const handleTapElement = (nodeId: number, replaying = false) =>
-    runScreenOp(`tap-${nodeId}`, async () => {
-      const node = surface?.nodes.find(item => item.id === nodeId);
-      const drift = isEn ? 'Screen or receipt changed. Refresh before continuing.' : '界面或回执不匹配，已停止，请重新读屏。';
-      if (trace && (!node || !surface || trace.events.length >= 24 || trace.displayId !== surface.displayId ||
-          trace.packageName !== surface.packageName || trace.width !== surface.width || trace.height !== surface.height)) {
-        throw new Error(drift);
-      }
-      if (replaying && (!replayNode || replayNode.id !== nodeId)) throw new Error(drift);
-      const res = await store.invokeShizukuAction('act', {
-        actions: [`tap #${nodeId}`],
-        includeScreenshot: true,
-        ...((trace || replaying) && node && surface ? {
-          expectedTap: { displayId: surface.displayId, packageName: surface.packageName, ...node },
-        } : {}),
-      });
-      if (mountedRef.current && res.ok && (trace || replaying)) {
-        const event = node && surface && confirmedTap(surface, node, res);
-        if (!event) throw new Error(drift);
-        if (trace) setTrace({ ...trace, events: [...trace.events, event] });
-        if (replay && replaying) setReplay({ ...replay, index: replay.index + 1 });
-      }
-      if (mountedRef.current && res.ok) store.pushToast(m.devTappedNode(nodeId));
-      return res;
-    });
+  const handleTapElement = (nodeId: number, replaying = false) => {
+    const node = surface?.nodes.find(item => item.id === nodeId);
+    const drift = isEn ? 'Screen or receipt changed. Refresh before continuing.' : '界面或回执不匹配，已停止，请重新读屏。';
+    return runScreenOp(
+      `tap-${nodeId}`,
+      async () => {
+        if (trace && (!node || !surface || trace.events.length >= 24 || trace.displayId !== surface.displayId ||
+            trace.packageName !== surface.packageName || trace.width !== surface.width || trace.height !== surface.height)) {
+          throw new Error(drift);
+        }
+        if (replaying && (!replayNode || replayNode.id !== nodeId)) throw new Error(drift);
+        return store.invokeShizukuAction('act', {
+          actions: [`tap #${nodeId}`],
+          includeScreenshot: true,
+          ...((trace || replaying) && node && surface ? {
+            expectedTap: { displayId: surface.displayId, packageName: surface.packageName, ...node },
+          } : {}),
+        });
+      },
+      (res) => {
+        if (!res.ok) return;
+        if (trace || replaying) {
+          const event = node && surface && confirmedTap(surface, node, res);
+          if (!event) throw new Error(drift);
+          if (trace) setTrace({ ...trace, events: [...trace.events, event] });
+          if (replay && replaying) setReplay({ ...replay, index: replay.index + 1 });
+        }
+        store.pushToast(m.devTappedNode(nodeId));
+      },
+    );
+  };
 
   const handleMedia = async (action: 'previous' | 'play_pause' | 'next', label: string) => {
     const seq = ++mediaSeqRef.current;

@@ -4,6 +4,7 @@
  * Author: Tanner
  */
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type MutableRefObject } from 'react';
+import { buildComboboxOptionProps } from '../utils/useAccessibleOverlay';
 import { canAutoFocusInput } from '../utils/useImeCompositionGuard';
 import { formatRemoteAgentDisplayName } from '../lib/agenthubWorkspaceFormat';
 import type { NativeSlashCommand } from '../lib/agentSlashCommands';
@@ -346,17 +347,16 @@ export const ComposerSlashAndFileMenu = memo(function ComposerSlashAndFileMenu({
           return (
             <button
               key={item.id}
-              id={resolveOptionId(idx)}
               ref={selected ? activeOptionRef : undefined}
-              type="button"
-              role="option"
-              aria-selected={selected}
+              {...buildComboboxOptionProps({
+                id: resolveOptionId(idx),
+                selected,
+                onMouseDown: () => {
+                  mouseDownSelectedIdRef.current = item.id;
+                  onSelect(item);
+                },
+              })}
               onMouseEnter={() => onHoverIndex(idx)}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                mouseDownSelectedIdRef.current = item.id;
-                onSelect(item);
-              }}
               onClick={() => {
                 if (mouseDownSelectedIdRef.current === item.id) {
                   mouseDownSelectedIdRef.current = null;

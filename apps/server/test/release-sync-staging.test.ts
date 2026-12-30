@@ -79,6 +79,12 @@ function createStagingWorkspace(opts: {
   controlVersion?: string;
   runnerNativeVersion?: string;
   runnerNativePeVersion?: string;
+  pinnedRunnerVersion?: string;
+  omitAgenthubCompat?: boolean;
+  embeddedRunnerVersion?: string;
+  embeddedRunnerPeVersion?: string;
+  embeddedRunnerContent?: Buffer | string;
+  stagedRunnerContent?: Buffer | string;
   desktopMarker?: string;
   driverMarker?: string;
   createDeliverablesDir?: boolean;
@@ -89,8 +95,15 @@ function createStagingWorkspace(opts: {
     mkdirSync(deliverablesDir, { recursive: true });
   }
   const releaseDir = join(rootDir, 'apps/desktop-win/target/release');
+  const pinnedRunnerVersion = opts.pinnedRunnerVersion ?? '2.8.81';
 
   writeFixtureFile(join(rootDir, 'package.json'), `${JSON.stringify({ version: opts.version }, null, 2)}\n`);
+  if (!opts.omitAgenthubCompat) {
+    writeFixtureFile(
+      join(rootDir, 'agenthub-compat.json'),
+      `${JSON.stringify({ schema_version: 2, runner: { version: pinnedRunnerVersion } }, null, 2)}\n`,
+    );
+  }
   writeFixtureFile(
     join(releaseDir, 'hub/osmat-hub.mjs'),
     `${formatHubBundleVersionStamp(opts.version)}\nexport const SERVER_VERSION = "${opts.version}";\n`,
@@ -113,12 +126,22 @@ function createStagingWorkspace(opts: {
       ? createFakePeExe(opts.runnerNativePeVersion)
       : Buffer.from(`osmat-runner-native ${opts.runnerNativeVersion ?? opts.version}\0`, 'utf8'),
   );
+  const embeddedRunnerContent = opts.embeddedRunnerContent
+    ?? (opts.embeddedRunnerPeVersion
+      ? createFakePeExe(opts.embeddedRunnerPeVersion)
+      : Buffer.from(`agenthub-runner\0${opts.embeddedRunnerVersion ?? pinnedRunnerVersion}\0`, 'utf8'));
+  writeFixtureFile(join(releaseDir, 'runner/osmat-runner.exe'), embeddedRunnerContent);
+  if (opts.stagedRunnerContent !== undefined) {
+    writeFixtureFile(
+      join(rootDir, 'vendor/agenthub/target/release/agenthub-runner.exe'),
+      opts.stagedRunnerContent,
+    );
+  }
   for (const [rel, content] of [
     ['icon.ico', 'fake-ico'],
     ['hub/quickjs.wasm', 'fake-wasm'],
     ['hub/node.exe', 'fake-node'],
     ['hub/NODE-LICENSE.txt', 'MIT'],
-    ['runner/osmat-runner.exe', 'fake-runner'],
     ['runner/AGENTHUB-LICENSE.txt', 'MIT'],
     ['hub/node_modules/playwright-core/package.json', '{"name":"playwright-core","version":"1.0.0"}\n'],
   ] as const) {
@@ -295,5 +318,144 @@ describe('release-sync.mjs ZIP input validation and atomic staging', () => {
     expect(readFileSync(desktopExePath, 'utf8')).toBe('prior-good-desktop');
     expect(readFileSync(driverExePath, 'utf8')).toBe('prior-good-driver');
     expect(readdirSync(ws.deliverablesDir).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('preserves prior latest.json and older deliverables when writing Osmat-v<version>-SHA256.txt fails', () => {
+    const ws = createStagingWorkspace({ version: '2.11.7' });
+    const latestPath = join(ws.deliverablesDir, 'latest.json');
+    const priorLatest = `${JSON.stringify({
+      version: 'v2.11.6',
+      assets: {
+        windowsDesktop: {
+          file: 'Osmat-v2.11.6-windows-x64.zip',
+          size: 12,
+          sha256: 'a'.repeat(64),
+        },
+      },
+    }, null, 2)}\n`;
+    const priorZip = join(ws.deliverablesDir, 'Osmat-v2.11.6-windows-x64.zip');
+    writeFileSync(latestPath, priorLatest, 'utf8');
+    writeFileSync(priorZip, 'prior-v2.11.6-zip');
+
+    // Occupy the checksum manifest path with a non-empty directory so atomic rename fails deterministically.
+    const blockingChecksumDir = join(ws.deliverablesDir, 'Osmat-v2.11.7-SHA256.txt');
+    writeFixtureFile(join(blockingChecksumDir, 'lock'), 'block');
+
+    expect(() =>
+      archiveDeliverables({
+        rootDir: ws.rootDir,
+        deliverablesDir: ws.deliverablesDir,
+        windowsOnly: true,
+        createWindowsZip: ws.createWindowsZip,
+      }),
+    ).toThrow();
+
+    expect(readFileSync(latestPath, 'utf8')).toBe(priorLatest);
+    expect(existsSync(priorZip)).toBe(true);
+    expect(readdirSync(ws.deliverablesDir).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('rejects stale runner/osmat-runner.exe, missing/invalid agenthub-compat.json, and staged SHA-256 mismatch before mutating deliverablesDir', () => {
+    // Stale runner version when staged vendor/agenthub/target/release/agenthub-runner.exe is absent (--archive-only).
+    const staleRunnerUtf8 = createStagingWorkspace({
+      version: '2.11.7',
+      pinnedRunnerVersion: '2.8.81',
+      embeddedRunnerVersion: '2.8.80',
+      createDeliverablesDir: false,
+    });
+    expect(() =>
+      archiveDeliverables({
+        rootDir: staleRunnerUtf8.rootDir,
+        deliverablesDir: staleRunnerUtf8.deliverablesDir,
+        windowsOnly: true,
+        createWindowsZip: staleRunnerUtf8.createWindowsZip,
+      }),
+    ).toThrow(/Stale Windows executable.*osmat-runner\.exe.*agenthub-compat\.json runner\.version v2\.8\.81/);
+    expect(existsSync(staleRunnerUtf8.deliverablesDir)).toBe(false);
+
+    // Stale PE VS_VERSIONINFO on runner/osmat-runner.exe is rejected.
+    const staleRunnerPe = createStagingWorkspace({
+      version: '2.11.7',
+      pinnedRunnerVersion: '2.8.81',
+      embeddedRunnerPeVersion: '2.8.80',
+      createDeliverablesDir: false,
+    });
+    expect(() =>
+      archiveDeliverables({
+        rootDir: staleRunnerPe.rootDir,
+        deliverablesDir: staleRunnerPe.deliverablesDir,
+        windowsOnly: true,
+        createWindowsZip: staleRunnerPe.createWindowsZip,
+      }),
+    ).toThrow(/Stale Windows executable.*PE FileVersion "2\.8\.80\.0".*agenthub-compat\.json runner\.version v2\.8\.81/);
+    expect(existsSync(staleRunnerPe.deliverablesDir)).toBe(false);
+
+    // Missing agenthub-compat.json fails fast before creating deliverablesDir.
+    const missingCompat = createStagingWorkspace({
+      version: '2.11.7',
+      omitAgenthubCompat: true,
+      createDeliverablesDir: false,
+    });
+    expect(() =>
+      archiveDeliverables({
+        rootDir: missingCompat.rootDir,
+        deliverablesDir: missingCompat.deliverablesDir,
+        windowsOnly: true,
+        createWindowsZip: missingCompat.createWindowsZip,
+      }),
+    ).toThrow(/Missing agenthub-compat\.json/);
+    expect(existsSync(missingCompat.deliverablesDir)).toBe(false);
+
+    // Invalid runner.version in agenthub-compat.json fails fast before creating deliverablesDir.
+    const invalidCompat = createStagingWorkspace({
+      version: '2.11.7',
+      pinnedRunnerVersion: 'invalid-version',
+      embeddedRunnerVersion: '2.8.81',
+      createDeliverablesDir: false,
+    });
+    expect(() =>
+      archiveDeliverables({
+        rootDir: invalidCompat.rootDir,
+        deliverablesDir: invalidCompat.deliverablesDir,
+        windowsOnly: true,
+        createWindowsZip: invalidCompat.createWindowsZip,
+      }),
+    ).toThrow(/Invalid agenthub-compat\.json runner\.version/);
+    expect(existsSync(invalidCompat.deliverablesDir)).toBe(false);
+
+    // Staged vendor/agenthub/target/release/agenthub-runner.exe SHA-256 mismatch is rejected even when versions match.
+    const shaMismatch = createStagingWorkspace({
+      version: '2.11.7',
+      pinnedRunnerVersion: '2.8.81',
+      embeddedRunnerContent: Buffer.from('agenthub-runner\x002.8.81\x00stale-bytes', 'utf8'),
+      stagedRunnerContent: Buffer.from('agenthub-runner\x002.8.81\x00fresh-bytes', 'utf8'),
+      createDeliverablesDir: false,
+    });
+    expect(() =>
+      archiveDeliverables({
+        rootDir: shaMismatch.rootDir,
+        deliverablesDir: shaMismatch.deliverablesDir,
+        windowsOnly: true,
+        createWindowsZip: shaMismatch.createWindowsZip,
+      }),
+    ).toThrow(/Stale embedded runner.*does not match staged/);
+    expect(existsSync(shaMismatch.deliverablesDir)).toBe(false);
+
+    // Matching staged binary passes and writes both checksum manifest and latest.json.
+    const matchingRunnerBytes = Buffer.from('agenthub-runner\x002.8.81\x00fresh-bytes', 'utf8');
+    const shaMatch = createStagingWorkspace({
+      version: '2.11.7',
+      pinnedRunnerVersion: '2.8.81',
+      embeddedRunnerContent: matchingRunnerBytes,
+      stagedRunnerContent: matchingRunnerBytes,
+    });
+    const archived = archiveDeliverables({
+      rootDir: shaMatch.rootDir,
+      deliverablesDir: shaMatch.deliverablesDir,
+      windowsOnly: true,
+      createWindowsZip: shaMatch.createWindowsZip,
+    });
+    expect(existsSync(archived.checksumPath)).toBe(true);
+    expect(existsSync(archived.latestPath)).toBe(true);
   });
 });

@@ -312,6 +312,12 @@ export function useStreamingDeltaForSession(sessionId: string | undefined): Stre
   return snap;
 }
 
+export function useStreamingReply(sessionId: string | undefined) {
+  return useSyncExternalStore(subscribeStreamingDelta, () => Boolean(
+    sessionId && currentStreamingDelta?.sessionId === sessionId && currentStreamingDelta.assistantText.trim(),
+  ), () => false);
+}
+
 export function resetEphemeralTenantStores(): void {
   setComposerTextValue('');
   lastUsageBySession.clear();

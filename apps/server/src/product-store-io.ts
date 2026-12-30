@@ -6,10 +6,24 @@
  * Author: Tanner
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmod, mkdir, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { FileCheckpointRecord, PersistentChatSession, SkillDocument } from '@osmat/protocol';
+import {
+  AsyncDrainScheduler,
+  readJsonFileStrict,
+  renameWithRetry,
+  type StrictJsonValidator,
+} from './disk-persistence-helpers.js';
+
+export {
+  CorruptJsonFileError,
+  preserveCorruptJsonBackup,
+  readJsonFileStrict,
+  validatePlainJsonObject,
+  type StrictJsonValidator,
+} from './disk-persistence-helpers.js';
 
 const toPureLf = (text: string): string => (text.indexOf('\r') === -1 ? text : text.replace(/\r\n/g, '\n').replace(/\r/g, '\n'));
 const legacyFileSlug = (id: string): string => id.replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -60,20 +74,8 @@ async function writeAtomicAsync(filePath: string, content: string): Promise<void
   const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`;
   try {
     await writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      try {
-        await rename(tmpPath, filePath);
-        await chmod(filePath, 0o600).catch(() => undefined);
-        return;
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException | undefined)?.code;
-        if ((code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') && attempt < 3) {
-          await new Promise((r) => setTimeout(r, 10 * (attempt + 1)));
-          continue;
-        }
-        throw err;
-      }
-    }
+    await renameWithRetry(tmpPath, filePath, 10);
+    await chmod(filePath, 0o600).catch(() => undefined);
   } catch {
     try {
       await writeFile(filePath, content, { encoding: 'utf8', mode: 0o600 });
@@ -81,83 +83,6 @@ async function writeAtomicAsync(filePath: string, content: string): Promise<void
     } finally {
       await rm(tmpPath, { force: true }).catch(() => undefined);
     }
-  }
-}
-
-export class CorruptJsonFileError extends Error {
-  readonly filePath: string;
-  readonly backupPath: string | null;
-  readonly reason: string;
-
-  constructor(filePath: string, reason: string, backupPath: string | null) {
-    const location = backupPath
-      ? `backup preserved at ${backupPath}; repair or remove ${filePath} before restarting`
-      : `backup failed; original file left intact; repair or remove ${filePath} before restarting`;
-    super(`Corrupt JSON file ${filePath} (${reason}); ${location}`);
-    this.name = 'CorruptJsonFileError';
-    this.filePath = filePath;
-    this.backupPath = backupPath;
-    this.reason = reason;
-  }
-}
-
-function findMatchingCorruptBackup(filePath: string, srcBuf: Buffer): string | null {
-  const dir = dirname(filePath);
-  const prefix = `${basename(filePath)}.corrupt.`;
-  let entries: string[];
-  try {
-    entries = readdirSync(dir);
-  } catch {
-    return null;
-  }
-  const candidates = entries
-    .filter((name) => name.startsWith(prefix) && name.endsWith('.bak'))
-    .sort()
-    .reverse();
-  for (const name of candidates) {
-    const candidatePath = join(dir, name);
-    try {
-      const st = statSync(candidatePath);
-      if (!st.isFile() || st.size !== srcBuf.length) continue;
-      if (Buffer.compare(readFileSync(candidatePath), srcBuf) === 0) {
-        return candidatePath;
-      }
-    } catch {
-      continue;
-    }
-  }
-  return null;
-}
-
-export function preserveCorruptJsonBackup(filePath: string, reason: string, label?: string): string | null {
-  const tag = label || filePath;
-  let srcBuf: Buffer;
-  try {
-    srcBuf = readFileSync(filePath);
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    console.warn(`[product-store-io] Failed to back up corrupt ${tag} (${reason}); leaving original intact: ${detail}`);
-    return null;
-  }
-  const existingBackup = findMatchingCorruptBackup(filePath, srcBuf);
-  if (existingBackup) {
-    try { chmodSync(existingBackup, 0o600); } catch { /* ignore */ }
-    console.warn(`[product-store-io] Corrupt ${tag} (${reason}) still pending recovery; existing backup at ${existingBackup}`);
-    return existingBackup;
-  }
-  const baseBackupPath = `${filePath}.corrupt.${Date.now()}.bak`;
-  const backupPath = existsSync(baseBackupPath)
-    ? `${filePath}.corrupt.${Date.now()}.${randomUUID().slice(0, 8)}.bak`
-    : baseBackupPath;
-  try {
-    writeFileSync(backupPath, srcBuf, { mode: 0o600, flag: 'wx' });
-    try { chmodSync(backupPath, 0o600); } catch { /* ignore */ }
-    console.warn(`[product-store-io] Preserved backup of corrupt ${tag} (${reason}) at ${backupPath}; original kept until repaired or removed`);
-    return backupPath;
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    console.warn(`[product-store-io] Failed to back up corrupt ${tag} (${reason}); leaving original intact: ${detail}`);
-    return null;
   }
 }
 
@@ -188,13 +113,6 @@ export function quarantineCorruptJsonFile(filePath: string, reason: string, labe
   }
 }
 
-export type StrictJsonValidator<T> = (parsed: unknown) => { ok: true; value: T } | { ok: false; reason: string };
-
-export const validatePlainJsonObject: StrictJsonValidator<Record<string, unknown>> = (parsed) =>
-  parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
-    ? { ok: true, value: parsed as Record<string, unknown> }
-    : { ok: false, reason: 'expected JSON object' };
-
 export const validateJsonArray = <T>(parsed: unknown): { ok: true; value: T[] } | { ok: false; reason: string } =>
   Array.isArray(parsed)
     ? { ok: true, value: parsed as T[] }
@@ -210,43 +128,6 @@ export const validateSessionJsonObject: StrictJsonValidator<PersistentChatSessio
   }
   return { ok: true, value: parsed as PersistentChatSession };
 };
-
-export function readJsonFileStrict<T>(
-  filePath: string,
-  validate: StrictJsonValidator<T>,
-  label?: string,
-): T | null {
-  let raw: string;
-  try {
-    raw = readFileSync(filePath, 'utf8');
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return null;
-    const detail = err instanceof Error ? err.message : String(err);
-    const reason = `unreadable file: ${detail}`;
-    const backupPath = preserveCorruptJsonBackup(filePath, reason, label);
-    throw new CorruptJsonFileError(filePath, reason, backupPath);
-  }
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    const backupPath = preserveCorruptJsonBackup(filePath, 'empty file', label);
-    throw new CorruptJsonFileError(filePath, 'empty file', backupPath);
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    const reason = `malformed JSON: ${detail}`;
-    const backupPath = preserveCorruptJsonBackup(filePath, reason, label);
-    throw new CorruptJsonFileError(filePath, reason, backupPath);
-  }
-  const checked = validate(parsed);
-  if (!checked.ok) {
-    const backupPath = preserveCorruptJsonBackup(filePath, checked.reason, label);
-    throw new CorruptJsonFileError(filePath, checked.reason, backupPath);
-  }
-  return checked.value;
-}
 
 export function loadPersistedSessions(
   dataDir: string,
@@ -390,47 +271,43 @@ export async function waitForWrites(tasks: readonly Promise<void>[]): Promise<vo
   if (failed?.status === 'rejected') throw failed.reason;
 }
 
-const WARN_THROTTLE_MS = 5_000;
-
 export class ProductStoreAsyncWriter {
   private readonly dirtySessionIds = new Set<string>();
   private readonly deletedSessionIds = new Set<string>();
   private readonly dirtyCheckpointBlobs = new Set<string>();
   private readonly deletedCheckpointBlobs = new Set<string>();
   private readonly writtenCheckpointBlobs = new Set<string>();
-  private readonly retryBaseMs: number;
-  private readonly retryMaxMs: number;
+  private readonly scheduler: AsyncDrainScheduler;
   private dirtyCheckpointsMeta = false;
   private dirtySettings = false;
   private dirtySkills = false;
-  private timer: ReturnType<typeof setTimeout> | null = null;
-  private retryTimer: ReturnType<typeof setTimeout> | null = null;
-  private drainPromise: Promise<void> | null = null;
   private dirsEnsured = false;
-  private consecutiveFailures = 0;
-  private lastWarnAt = 0;
 
   constructor(
     private readonly dataDir: string | null,
     private readonly providers: ProductStorePersistProviders,
-    private readonly debounceMs = 30,
+    debounceMs = 30,
   ) {
-    this.retryBaseMs = Math.max(1, Math.max(this.debounceMs, 200));
-    this.retryMaxMs = Math.max(this.retryBaseMs, 10_000);
+    this.scheduler = new AsyncDrainScheduler({
+      debounceMs,
+      logPrefix: '[osmat] Product store async write failed',
+      hasPending: () => this.hasPending(),
+      drain: () => this.drainLoop(),
+    });
   }
 
   markSessionDirty(sessionId: string): void {
     if (!this.dataDir) return;
     this.deletedSessionIds.delete(sessionId);
     this.dirtySessionIds.add(sessionId);
-    this.schedule();
+    this.scheduler.schedule();
   }
 
   markSessionDeleted(sessionId: string): void {
     if (!this.dataDir) return;
     this.dirtySessionIds.delete(sessionId);
     this.deletedSessionIds.add(sessionId);
-    this.schedule();
+    this.scheduler.schedule();
   }
 
   markCheckpointDirty(changedBlobId?: string): void {
@@ -440,7 +317,7 @@ export class ProductStoreAsyncWriter {
       this.dirtyCheckpointBlobs.add(changedBlobId);
     }
     this.dirtyCheckpointsMeta = true;
-    this.schedule();
+    this.scheduler.schedule();
   }
 
   markCheckpointDeleted(checkpointId: string): void {
@@ -449,27 +326,23 @@ export class ProductStoreAsyncWriter {
     this.writtenCheckpointBlobs.delete(checkpointId);
     this.deletedCheckpointBlobs.add(checkpointId);
     this.dirtyCheckpointsMeta = true;
-    this.schedule();
+    this.scheduler.schedule();
   }
 
   markSettingsDirty(): void {
     if (!this.dataDir) return;
     this.dirtySettings = true;
-    this.schedule();
+    this.scheduler.schedule();
   }
 
   markSkillsDirty(): void {
     if (!this.dataDir) return;
     this.dirtySkills = true;
-    this.schedule();
+    this.scheduler.schedule();
   }
 
   async flush(): Promise<void> {
-    this.clearDebounceTimer();
-    this.clearRetryTimer();
-    while (this.drainPromise !== null || this.hasPending()) {
-      await this.startDrain();
-    }
+    await this.scheduler.flush();
   }
 
   private hasPending(): boolean {
@@ -482,74 +355,6 @@ export class ProductStoreAsyncWriter {
       this.dirtySettings ||
       this.dirtySkills
     );
-  }
-
-  private schedule(): void {
-    if (!this.dataDir || this.timer !== null || this.retryTimer !== null) return;
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      this.triggerBackgroundDrain();
-    }, this.debounceMs);
-    this.timer.unref?.();
-  }
-
-  private triggerBackgroundDrain(): void {
-    if (this.drainPromise !== null || this.retryTimer !== null) return;
-    this.startDrain().catch((err) => {
-      this.handleDrainFailure(err);
-    });
-  }
-
-  private handleDrainFailure(err: unknown): void {
-    this.consecutiveFailures += 1;
-    const delayMs = Math.min(
-      this.retryMaxMs,
-      this.retryBaseMs * 2 ** Math.min(this.consecutiveFailures - 1, 10),
-    );
-    const now = Date.now();
-    if (now - this.lastWarnAt >= WARN_THROTTLE_MS) {
-      this.lastWarnAt = now;
-      const detail = err instanceof Error ? err.message : String(err);
-      console.warn(
-        `[osmat] Product store async write failed (attempt ${this.consecutiveFailures}, retrying in ${delayMs}ms): ${detail}`,
-      );
-    }
-    if (this.hasPending()) {
-      this.armRetry(delayMs);
-    }
-  }
-
-  private armRetry(delayMs: number): void {
-    if (this.retryTimer !== null) return;
-    this.clearDebounceTimer();
-    this.retryTimer = setTimeout(() => {
-      this.retryTimer = null;
-      this.triggerBackgroundDrain();
-    }, delayMs);
-    this.retryTimer.unref?.();
-  }
-
-  private clearDebounceTimer(): void {
-    if (this.timer !== null) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-  }
-
-  private clearRetryTimer(): void {
-    if (this.retryTimer !== null) {
-      clearTimeout(this.retryTimer);
-      this.retryTimer = null;
-    }
-  }
-
-  private startDrain(): Promise<void> {
-    if (this.drainPromise === null) {
-      this.drainPromise = this.drainLoop().finally(() => {
-        this.drainPromise = null;
-      });
-    }
-    return this.drainPromise;
   }
 
   private async drainLoop(): Promise<void> {
@@ -699,7 +504,5 @@ export class ProductStoreAsyncWriter {
         throw err;
       }
     }
-    this.consecutiveFailures = 0;
-    this.clearRetryTimer();
   }
 }
