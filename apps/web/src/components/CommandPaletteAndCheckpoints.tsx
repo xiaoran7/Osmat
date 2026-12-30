@@ -98,6 +98,7 @@ export function CommandPaletteModal({
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const closeRef = useRef<HTMLButtonElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const lastCompEndRef = useRef<number | null>(null);
@@ -111,6 +112,7 @@ export function CommandPaletteModal({
   const hubRef = useRef(agentHub);
   hubRef.current = agentHub;
   const [actionsOnly, setActionsOnly] = useState(false);
+  const effectiveActionsOnly = isMobile && actionsOnly;
   const [activeIdx, setActiveIdx] = useState<number>(0);
   const [messageHits, setMessageHits] = useState<SessionSearchHit[]>([]);
   const [messageSearchState, setMessageSearchState] = useState<PaletteMessageSearchState>('idle');
@@ -128,8 +130,13 @@ export function CommandPaletteModal({
   useEffect(() => {
     if (!store.commandPaletteOpen) return;
     setQuery(store.sessionSearchQuery ?? '');
+    setActionsOnly(false);
     setActiveIdx(0);
   }, [store.commandPaletteOpen]);
+
+  useEffect(() => {
+    if (!isMobile) setActionsOnly(false);
+  }, [isMobile]);
 
   useEffect(() => {
     setRemoteHits([]);
@@ -137,7 +144,7 @@ export function CommandPaletteModal({
     setWorkSearch('idle');
     setMessageHits([]);
     const local = supportsCrossSessionSearch(store.connectionMode);
-    if (actionsOnly || !store.commandPaletteOpen || cleanQuery.length < 2 || (!local && !hubRef.current)) {
+    if (effectiveActionsOnly || !store.commandPaletteOpen || cleanQuery.length < 2 || (!local && !hubRef.current)) {
       setMessageSearchState('idle');
       return;
     }
@@ -169,7 +176,7 @@ export function CommandPaletteModal({
       workRequest.current?.abort();
       workRequest.current = null;
     };
-  }, [cleanQuery, store.commandPaletteOpen, store.connectionMode, agentHub?.endpointKey, agentHub?.draftScope?.account, searchRetryNonce, actionsOnly]);
+  }, [cleanQuery, store.commandPaletteOpen, store.connectionMode, agentHub?.endpointKey, agentHub?.draftScope?.account, searchRetryNonce, effectiveActionsOnly]);
 
   const searchWorkstation = async () => {
     if (workRequest.current) {
@@ -203,7 +210,7 @@ export function CommandPaletteModal({
     if (nextClean === cleanQuery) return;
     setRemoteHits([]);
     setMessageHits([]);
-    if (!actionsOnly && store.commandPaletteOpen && nextClean.length >= 2 && supportsCrossSessionSearch(store.connectionMode)) {
+    if (!effectiveActionsOnly && store.commandPaletteOpen && nextClean.length >= 2 && supportsCrossSessionSearch(store.connectionMode)) {
       setMessageSearchState('loading');
     } else {
       setMessageSearchState('idle');
@@ -308,7 +315,7 @@ export function CommandPaletteModal({
     const matches = filterPaletteEntries([...allItems, ...discovered], query, !isMobile && !cleanQuery);
     if (!isMobile && !cleanQuery) return matches;
     const commands = matches.filter(item => !item.capBucket);
-    if (actionsOnly) return commands;
+    if (effectiveActionsOnly) return commands;
     const titles = matches.filter(item => item.capBucket).map(item => ({ ...item, group: 'sessions' as const }));
     const snippets: PaletteEntry[] = remoteHits.map(({ session, snippet }) => ({
       id: `hit-${session.runnerId}-${session.hubSessionId}`, group: 'messages', label: session.title, snippet,
@@ -321,7 +328,7 @@ export function CommandPaletteModal({
     const results = [...titles, ...messageEntries, ...snippets];
     if (isMobile) return cleanQuery ? results : titles.sort((left, right) => (right.updated ?? 0) - (left.updated ?? 0));
     return [...results, ...commands];
-  }, [allItems, discovered, query, cleanQuery, messageEntries, remoteHits, actionsOnly, isMobile, onFindRemote]);
+  }, [allItems, discovered, query, cleanQuery, messageEntries, remoteHits, effectiveActionsOnly, isMobile, onFindRemote]);
 
   const safeActiveIdx = clampPaletteActiveIndex(activeIdx, filtered.length);
 
@@ -350,7 +357,7 @@ export function CommandPaletteModal({
     setActiveIdx(0);
     setVisibleCount(PAGE_SIZE);
     if (listRef.current) listRef.current.scrollTop = 0;
-  }, [query, actionsOnly]);
+  }, [query, effectiveActionsOnly]);
 
   useEffect(() => {
     if (activeIdx !== 0 && (filtered.length === 0 || activeIdx >= filtered.length || activeIdx < 0)) {
@@ -386,9 +393,10 @@ export function CommandPaletteModal({
           <circle cx="11" cy="11" r="7.5" /><line x1="20" y1="20" x2="16.35" y2="16.35" />
         </svg>
         <input
+          ref={inputRef}
           type="search"
           autoFocus={!isMobile}
-          placeholder={actionsOnly ? (isEn ? 'Actions, pages and models' : '操作、页面和模型') : t.cmdkPlaceholder}
+          placeholder={effectiveActionsOnly ? (isEn ? 'Actions, pages and models' : '操作、页面和模型') : t.cmdkPlaceholder}
           aria-label={t.cmdkSearchAria}
           {...combobox.comboboxProps}
           value={query}
@@ -396,14 +404,27 @@ export function CommandPaletteModal({
           onCompositionEnd={(e) => { lastCompEndRef.current = e.timeStamp; }}
           onKeyDown={handleInputKeyDown}
         />
+        {query.length > 0 ? (
+          <button
+            type="button"
+            className="remote-search-clear cmdk-search-clear"
+            aria-label={t.cmdkClearSearchAria}
+            onClick={() => {
+              handleQueryChange('');
+              inputRef.current?.focus({ preventScroll: true });
+            }}
+          >
+            <IconClose size={12} />
+          </button>
+        ) : null}
         <button ref={closeRef} type="button" className="remote-modal-close" aria-label={t.cmdkCloseAria} onClick={() => dialogRef.current?.close()}>
           <IconClose size={15} />
         </button>
       </div>
 
       {isMobile && <div className="cmdk-modes">
-        <button type="button" aria-pressed={!actionsOnly} onClick={() => setActionsOnly(false)}>{isEn ? 'Chats' : '会话'}</button>
-        <button type="button" aria-pressed={actionsOnly} onClick={() => setActionsOnly(true)}>{isEn ? 'Actions' : '操作'}</button>
+        <button type="button" aria-pressed={!effectiveActionsOnly} onClick={() => setActionsOnly(false)}>{isEn ? 'Chats' : '会话'}</button>
+        <button type="button" aria-pressed={effectiveActionsOnly} onClick={() => setActionsOnly(true)}>{isEn ? 'Actions' : '操作'}</button>
       </div>}
       {filtered.length > 0 ? (
         <>
@@ -421,10 +442,7 @@ export function CommandPaletteModal({
                 {group.items.map(({ item, idx }) => (
                   <button
                     key={item.id}
-                    id={combobox.getOptionId(idx)}
-                    type="button"
-                    role="option"
-                    aria-selected={idx === safeActiveIdx}
+                    {...combobox.getOptionProps(idx, { selected: idx === safeActiveIdx })}
                     aria-posinset={idx + 1}
                     aria-setsize={filtered.length}
                     data-cmdk-idx={idx}
@@ -499,14 +517,14 @@ export function CommandPaletteModal({
           )}
         </div>
       )}
-      {workTargets.length > 0 && !actionsOnly && cleanQuery.length >= 2 && onFindRemote && (
+      {workTargets.length > 0 && !effectiveActionsOnly && cleanQuery.length >= 2 && onFindRemote && (
         <button type="button" className="cmdk-filter" onClick={() => void searchWorkstation()}>
           {workSearch === 'loading' ? (isEn ? 'Stop searching' : '停止搜索')
             : workSearch === 'error' ? (isEn ? 'Workstation unavailable · Retry' : '工作站读取失败，点击重试')
             : isEn ? `Search ${Math.min(5, workTargets.length)} more workstation chats` : `继续搜索 ${Math.min(5, workTargets.length)} 条工作站会话`}
         </button>
       )}
-      {cleanQuery && !actionsOnly && <button type="button" className="cmdk-filter" onClick={() => {
+      {cleanQuery && !effectiveActionsOnly && <button type="button" className="cmdk-filter" onClick={() => {
         store.setSessionSearchQuery(cleanQuery);
         dialogRef.current?.close();
         onOpenAgentHubSidebar?.();

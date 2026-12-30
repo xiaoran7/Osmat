@@ -374,4 +374,116 @@ class OnDeviceSkillsCacheAndRouteTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun postAndGetSkillsPreserveSummaryAutoLoadAndCanonicalAliases() {
+        val (store, dir) = newStore("osmat-skills-contract-")
+        try {
+            val (postStatus, postBody) = callRoute(
+                store,
+                "POST",
+                "/v1/skills",
+                """{"id":"deploy-check","name":"Deploy Check","summary":"Verify release artifacts","category":"devops","content":"Check SHA256","autoLoad":true}""",
+            )
+            assertEquals(200, postStatus)
+            val postSkill = Json.parseToJsonElement(postBody).jsonObject["skill"]!!.jsonObject
+            assertEquals("Verify release artifacts", postSkill["summary"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("Verify release artifacts", postSkill["description"]?.jsonPrimitive?.contentOrNull)
+            assertEquals(false, postSkill["builtin"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(false, postSkill["builtIn"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(true, postSkill["autoLoad"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("devops", postSkill["category"]?.jsonPrimitive?.contentOrNull)
+
+            // Subsequent GET /v1/skills returns the same persisted contract fields
+            val (getStatus, getBody) = callRoute(store, "GET", "/v1/skills")
+            assertEquals(200, getStatus)
+            val getSkill = Json.parseToJsonElement(getBody).jsonObject["skills"]!!.jsonArray.single().jsonObject
+            assertEquals("Verify release artifacts", getSkill["summary"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("Verify release artifacts", getSkill["description"]?.jsonPrimitive?.contentOrNull)
+            assertEquals(false, getSkill["builtin"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(false, getSkill["builtIn"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(true, getSkill["autoLoad"]?.jsonPrimitive?.booleanOrNull)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun legacySkillsJsonWithoutAutoLoadDecodesCleanlyWithDefaults() {
+        val (store, dir) = newStore("osmat-skills-legacy-")
+        try {
+            val legacyJson = """[{"id":"legacy-one","name":"Legacy One","description":"Old desc","category":"custom","content":"Old body","enabled":true,"builtIn":false,"source":"user","updatedAt":"2026-12-20T00:00:00Z"}]"""
+            File(dir, "skills.json").writeText(legacyJson, StandardCharsets.UTF_8)
+
+            val loaded = OnDeviceFileAndSkillTools.listSkills(store).single()
+            assertEquals("legacy-one", loaded.id)
+            assertFalse(loaded.autoLoad)
+
+            val (getStatus, getBody) = callRoute(store, "GET", "/v1/skills")
+            assertEquals(200, getStatus)
+            val serialized = Json.parseToJsonElement(getBody).jsonObject["skills"]!!.jsonArray.single().jsonObject
+            assertEquals("Old desc", serialized["summary"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("Old desc", serialized["description"]?.jsonPrimitive?.contentOrNull)
+            assertEquals(false, serialized["builtin"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(false, serialized["builtIn"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(false, serialized["autoLoad"]?.jsonPrimitive?.booleanOrNull)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun metadataOnlyPatchPreservesEnabledWhileToggleOnlyPatchToggles() {
+        val (store, dir) = newStore("osmat-skills-patch-meta-")
+        try {
+            callRoute(
+                store,
+                "POST",
+                "/v1/skills",
+                """{"id":"meta-skill","name":"Meta Skill","summary":"Initial summary","category":"custom","content":"Body","enabled":false,"autoLoad":false}""",
+            )
+
+            // 1. Metadata-only PATCH (summary + category + autoLoad) on disabled skill must keep enabled=false
+            val (metaStatus, metaBody) = callRoute(
+                store,
+                "PATCH",
+                "/v1/skills/meta-skill",
+                """{"summary":"Updated summary","category":"code","autoLoad":true}""",
+            )
+            assertEquals(200, metaStatus)
+            val metaSkill = Json.parseToJsonElement(metaBody).jsonObject["skill"]!!.jsonObject
+            assertEquals("Updated summary", metaSkill["summary"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("Updated summary", metaSkill["description"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("code", metaSkill["category"]?.jsonPrimitive?.contentOrNull)
+            assertEquals(true, metaSkill["autoLoad"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(false, metaSkill["enabled"]?.jsonPrimitive?.booleanOrNull)
+
+            // 2. Toggle-only PATCH enables the skill and preserves autoLoad=true and updated summary
+            val (toggleStatus, toggleBody) = callRoute(
+                store,
+                "PATCH",
+                "/v1/skills/meta-skill",
+                """{"enabled":true}""",
+            )
+            assertEquals(200, toggleStatus)
+            val toggledSkill = Json.parseToJsonElement(toggleBody).jsonObject["skill"]!!.jsonObject
+            assertEquals(true, toggledSkill["enabled"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(true, toggledSkill["autoLoad"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("Updated summary", toggledSkill["summary"]?.jsonPrimitive?.contentOrNull)
+
+            // 3. Metadata-only PATCH on enabled skill (autoLoad only) must keep enabled=true
+            val (autoLoadStatus, autoLoadBody) = callRoute(
+                store,
+                "PATCH",
+                "/v1/skills/meta-skill",
+                """{"autoLoad":false}""",
+            )
+            assertEquals(200, autoLoadStatus)
+            val autoLoadSkill = Json.parseToJsonElement(autoLoadBody).jsonObject["skill"]!!.jsonObject
+            assertEquals(true, autoLoadSkill["enabled"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(false, autoLoadSkill["autoLoad"]?.jsonPrimitive?.booleanOrNull)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

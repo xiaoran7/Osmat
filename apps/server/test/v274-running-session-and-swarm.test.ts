@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  classifySwarmMemberPhase,
   findAntigravitySwarmForConversation,
   listAntigravitySwarms,
   normalizeAntigravityUuid,
@@ -527,7 +528,7 @@ describe('Osmat v2.7.4 — Running Session Conversation Fallback & Antigravity S
         title: 'Explicit Newer Swarm',
         goalTitle: 'Newer Goal',
         memberCount: 3,
-        activeCount: 2,
+        activeCount: 3,
         createdAt: '2026-12-10T12:00:00Z',
       },
       {
@@ -536,7 +537,7 @@ describe('Osmat v2.7.4 — Running Session Conversation Fallback & Antigravity S
         title: 'Fallback Goal Title',
         goalTitle: 'Fallback Goal Title',
         memberCount: 2,
-        activeCount: 0,
+        activeCount: 1,
         createdAt: '2026-12-10T08:00:00Z',
       },
     ]);
@@ -552,5 +553,40 @@ describe('Osmat v2.7.4 — Running Session Conversation Fallback & Antigravity S
     const missingRoot = join(brainRoot, 'does-not-exist');
     expect(await listAntigravitySwarms(missingRoot)).toEqual([]);
     expect(await findAntigravitySwarmForConversation(coordNewer, missingRoot)).toBeNull();
+  });
+
+  it('classifies all 7 swarm member phases consistently and aligns activeCount with working + waiting members', async () => {
+    const brainRoot = makeTempDir('osmat-agy-phases-');
+    const coordId = 'abababab-abab-4bab-8bab-abababababab';
+    writeSwarmFixture(brainRoot, {
+      coordId,
+      swarmId: 'swarm-phases',
+      title: 'All Phases Swarm',
+      createdAt: '2026-12-10T14:00:00Z',
+      members: {
+        coordinator: { conversation_id: coordId, role: 'coordinator', phase: 'RUNNING', killed: false },
+        worker_active: { conversation_id: '10000000-0000-4000-8000-000000000001', role: 'worker', phase: 'ACTIVE', killed: false },
+        worker_idle: { conversation_id: '10000000-0000-4000-8000-000000000002', role: 'worker', phase: 'IDLE', killed: false },
+        worker_ready: { conversation_id: '10000000-0000-4000-8000-000000000003', role: 'worker', phase: 'READY', killed: false },
+        worker_waiting: { conversation_id: '10000000-0000-4000-8000-000000000004', role: 'worker', phase: 'WAITING', killed: false },
+        worker_stopped: { conversation_id: '10000000-0000-4000-8000-000000000005', role: 'worker', phase: 'STOPPED', killed: false },
+        worker_killed: { conversation_id: '10000000-0000-4000-8000-000000000006', role: 'worker', phase: 'KILLED', killed: true },
+        worker_ended: { conversation_id: '10000000-0000-4000-8000-000000000007', role: 'worker', phase: 'ENDED', killed: false },
+      },
+    });
+
+    expect(classifySwarmMemberPhase(false, 'RUNNING')).toBe('working');
+    expect(classifySwarmMemberPhase(false, 'ACTIVE')).toBe('working');
+    expect(classifySwarmMemberPhase(false, 'IDLE')).toBe('waiting');
+    expect(classifySwarmMemberPhase(false, 'READY')).toBe('waiting');
+    expect(classifySwarmMemberPhase(false, 'WAITING')).toBe('waiting');
+    expect(classifySwarmMemberPhase(false, 'STOPPED')).toBe('stopped');
+    expect(classifySwarmMemberPhase(true, 'KILLED')).toBe('ended');
+    expect(classifySwarmMemberPhase(false, 'ENDED')).toBe('ended');
+
+    const snapshot = await findAntigravitySwarmForConversation(coordId, brainRoot);
+    expect(snapshot).not.toBeNull();
+    expect(snapshot?.members).toHaveLength(8);
+    expect(snapshot?.activeCount).toBe(5);
   });
 });

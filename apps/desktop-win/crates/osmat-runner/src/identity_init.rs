@@ -122,6 +122,7 @@ pub fn ensure_runner_identity_initialized(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity_validation::make_test_runner_identity_json;
     use std::env;
     use std::sync::Mutex;
     use tempfile::TempDir;
@@ -131,6 +132,12 @@ mod tests {
     fn write_cmd_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
         fs::write(&path, body.replace('\n', "\r\n")).expect("write test cmd script");
+        path
+    }
+
+    fn write_fixture(dir: &Path, name: &str, content: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, content).expect("write fixture");
         path
     }
 
@@ -145,8 +152,8 @@ mod tests {
         let osmat_dir = tmp.path().join("runner");
         fs::create_dir_all(&osmat_dir).unwrap();
         let identity_path = osmat_dir.join("identity.json");
-        let original = r#"{"device_id":"dev-keep-original-123","public_key":"abc"}"#;
-        fs::write(&identity_path, original).unwrap();
+        let (_, original) = make_test_runner_identity_json([0x01; 32]);
+        fs::write(&identity_path, &original).unwrap();
 
         let missing_bin = tmp.path().join("nonexistent-osmat-runner.exe");
         let out = ensure_runner_identity_initialized(&missing_bin, &osmat_dir, None)
@@ -173,10 +180,12 @@ mod tests {
         let identity_path = osmat_dir.join("identity.json");
         fs::write(&identity_path, "{broken json").unwrap();
 
+        let (reinit_id, reinit_json) = make_test_runner_identity_json([0x02; 32]);
+        let fixture = write_fixture(tmp.path(), "reinit-fixture.json", &reinit_json);
         let fake_runner = write_cmd_script(
             tmp.path(),
             "fake-init-ok.cmd",
-            "@echo off\necho {\"device_id\":\"dev-reinit-456\"}>\"%~4\"\n",
+            &format!("@echo off\ntype \"{}\">\"%~4\"\n", fixture.display()),
         );
 
         let out = ensure_runner_identity_initialized(&fake_runner, &osmat_dir, None)
@@ -187,7 +196,7 @@ mod tests {
             .expect("fresh identity.json must be valid");
         assert_eq!(
             parsed.get("device_id").and_then(|v| v.as_str()),
-            Some("dev-reinit-456")
+            Some(reinit_id.as_str())
         );
 
         let backups: Vec<_> = fs::read_dir(&osmat_dir)
@@ -206,6 +215,48 @@ mod tests {
     }
 
     #[test]
+    fn quarantines_semantically_corrupt_identity_with_bad_keypair() {
+        let tmp = TempDir::new().expect("tempdir");
+        let osmat_dir = tmp.path().join("runner");
+        fs::create_dir_all(&osmat_dir).unwrap();
+        let identity_path = osmat_dir.join("identity.json");
+        let semantic_corrupt = r#"{"version":1,"device_id":"dev_00000000000000000000000000000000","public_key":"abc","private_key":"def","created_at":"2026-01-15T12:00:00Z"}"#;
+        fs::write(&identity_path, semantic_corrupt).unwrap();
+        assert!(read_valid_runner_json(&identity_path, true).is_none());
+
+        let (reinit_id, reinit_json) = make_test_runner_identity_json([0x04; 32]);
+        let fixture = write_fixture(tmp.path(), "reinit-semantic.json", &reinit_json);
+        let fake_runner = write_cmd_script(
+            tmp.path(),
+            "fake-init-semantic.cmd",
+            &format!("@echo off\ntype \"{}\">\"%~4\"\n", fixture.display()),
+        );
+
+        let out = ensure_runner_identity_initialized(&fake_runner, &osmat_dir, None)
+            .expect("semantically corrupt identity must be quarantined and reinitialized");
+        assert_eq!(out, identity_path);
+        let parsed = read_valid_runner_json(&identity_path, true).expect("valid reinit identity");
+        assert_eq!(
+            parsed.get("device_id").and_then(|v| v.as_str()),
+            Some(reinit_id.as_str())
+        );
+
+        let backups: Vec<_> = fs::read_dir(&osmat_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                name.starts_with("identity.json.corrupt-") && name.ends_with(".bak")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "expected exactly one corrupt backup");
+        assert_eq!(
+            fs::read_to_string(backups[0].path()).unwrap(),
+            semantic_corrupt
+        );
+    }
+
+    #[test]
     fn strips_inherited_agent_platform_identity_during_device_init() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = env::var_os("AGENT_PLATFORM_IDENTITY");
@@ -216,10 +267,15 @@ mod tests {
 
         let tmp = TempDir::new().expect("tempdir");
         let osmat_dir = tmp.path().join("runner");
+        let (clean_id, clean_json) = make_test_runner_identity_json([0x03; 32]);
+        let fixture = write_fixture(tmp.path(), "clean-env-fixture.json", &clean_json);
         let fake_runner = write_cmd_script(
             tmp.path(),
             "fake-init-env.cmd",
-            "@echo off\nif defined AGENT_PLATFORM_IDENTITY (\n  echo leaked=%AGENT_PLATFORM_IDENTITY%>&2\n  exit /b 9\n)\necho {\"device_id\":\"dev-clean-env-789\"}>\"%~4\"\n",
+            &format!(
+                "@echo off\nif defined AGENT_PLATFORM_IDENTITY (\n  echo leaked=%AGENT_PLATFORM_IDENTITY%>&2\n  exit /b 9\n)\ntype \"{}\">\"%~4\"\n",
+                fixture.display()
+            ),
         );
 
         let result = ensure_runner_identity_initialized(&fake_runner, &osmat_dir, None);
@@ -234,7 +290,7 @@ mod tests {
         let parsed = read_valid_runner_json(&identity_path, true).expect("valid identity");
         assert_eq!(
             parsed.get("device_id").and_then(|v| v.as_str()),
-            Some("dev-clean-env-789")
+            Some(clean_id.as_str())
         );
     }
 

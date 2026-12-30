@@ -59,6 +59,7 @@ import {
   REMOTE_PAYLOAD_TOO_LARGE_EN,
   REMOTE_PAYLOAD_TOO_LARGE_ZH,
 } from '../lib/composerSubmitPreflight';
+import { focusAfterQueueEdit } from '../lib/composerQueueEdit';
 import type { QuotedSnippet } from '../types/product';
 import { ComposerFloatingActions, ComposerInput, ComposerPermissionButton, ComposerPromptSuggestion, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
 import { useComposerPromptControl } from './ComposerPromptToolbarControl';
@@ -584,7 +585,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
         onQueueIndexChange={onQueueIndexChange}
         onRetryQueued={onRetryQueued}
         onFlushQueuedNow={onFlushQueuedNow}
-        onEditQueued={onEditQueued}
+        onEditQueued={async () => focusAfterQueueEdit(await onEditQueued(), textareaRef)}
         onCancelQueued={onCancelQueued}
       />
 

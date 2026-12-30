@@ -376,4 +376,66 @@ describe('OsmatSettingsPage sequence-gated shortcut handling & resize continuity
       h.unmount();
     }
   });
+
+  it.each([false, true])('navigates from previously active usage category to auth settings when Sign in banner fires after closing Settings (gateway: %s)', async (gateway) => {
+    const h = await mountSettingsHarness({ isMobile: false, open: true, gateway });
+    const { resolveAuthSettingsTarget, SidebarStatusBanner } = await import('../src/components/SidebarStatusBanner');
+    const { PlatformAccountPanel } = await import('../src/components/PlatformAccountPanel');
+    try {
+      // 1. User opens Settings and navigates to an unrelated category ("usage")
+      let view = h.render({ open: true });
+      const navButtons = view.elements.filter((e) => String(e.props.className ?? '').includes('settings-md-nav-item'));
+      const usageBtn = navButtons.find((btn) =>
+        collectElements(btn.props.children as ReactNode).some((c) => String(c.props.children ?? '').includes('用量')),
+      );
+      expect(usageBtn).toBeDefined();
+      (usageBtn!.props.onClick as () => void)();
+      view = h.render({ open: true });
+      expect(view.detailInner?.key).toBe('usage:root');
+
+      // 2. Close Settings — generic reopen without externalNavTarget would stay on "usage"
+      h.render({ open: false });
+      view = h.render({ open: true });
+      expect(view.detailInner?.key).toBe('usage:root');
+      h.render({ open: false });
+
+      // 3. Click Sign in button on SidebarStatusBanner, triggering targeted auth settings navigation
+      let seq = 0;
+      let externalNavTarget: { category: 'connection'; subView?: 'agenthub'; seq: number } | undefined;
+      const onSignIn = () => {
+        const target = resolveAuthSettingsTarget(gateway ? 'platform-gateway' : 'server-hub');
+        seq += 1;
+        externalNavTarget = { ...target, seq };
+      };
+      const bannerTree = SidebarStatusBanner({
+        error: 'Failed to fetch',
+        gatewayPhase: 'auth_required',
+        isEn: false,
+        onSignIn,
+      });
+      const signInBtn = collectElements(bannerTree).find(
+        (e) => e.type === 'button' && String(e.props.className ?? '').includes('ah-sb-banner-action'),
+      );
+      expect(signInBtn).toBeDefined();
+      (signInBtn!.props.onClick as () => void)();
+      expect(externalNavTarget).toEqual(
+        gateway
+          ? { category: 'connection', seq: 1 }
+          : { category: 'connection', subView: 'agenthub', seq: 1 },
+      );
+
+      // 4. Reopen Settings with externalNavTarget -> switches away from usage to login-related settings
+      h.render({ open: true, externalNavTarget });
+      view = h.render({ open: true, externalNavTarget });
+      expect(view.detailInner?.key).toBe('connection:root');
+      if (gateway) {
+        expect(view.elements.some((e) => e.type === PlatformAccountPanel)).toBe(true);
+      } else {
+        expect(view.connPanel?.props.initialSubView).toBe('agenthub');
+        expect(view.connPanel?.props.initialSubViewSeq).toBe(1);
+      }
+    } finally {
+      h.unmount();
+    }
+  });
 });

@@ -14,7 +14,12 @@ vi.mock('react', async (importOriginal) => {
   };
 });
 
-import type { PersistentChatSession, SessionTreeEntry } from '@osmat/protocol';
+import type {
+  PersistentChatSession,
+  SessionTreeEntry,
+  WireDocumentAttachment,
+  WireImageAttachment,
+} from '@osmat/protocol';
 import {
   useProductRunBranchActions,
   type SendPromptFn,
@@ -117,4 +122,67 @@ describe('useProductRunBranchActions on legacy flat sessions', () => {
     expect(direct.calls[0]?.opts?.truncateBeforeEntryId).toBe('u2');
     expect(direct.calls[0]?.opts?.branchParentId).toBeUndefined();
   });
+});
+
+describe('useProductRunBranchActions document forwarding', () => {
+  const sampleImage: WireImageAttachment = {
+    mediaType: 'image/png',
+    dataBase64: 'aW1hZ2U=',
+    name: 'diagram.png',
+  };
+  const sampleDocs: WireDocumentAttachment[] = [
+    {
+      mediaType: 'application/pdf',
+      dataBase64: 'JVBERi0xLjQK',
+      name: 'spec.pdf',
+      extractedText: 'Spec summary',
+    },
+  ];
+
+  function makeDocumentSession(documents?: WireDocumentAttachment[]): PersistentChatSession {
+    const base = makeLegacyFlatSession();
+    return {
+      ...base,
+      entries: [
+        { ...mkEntry('u1', null, 'user', 'Turn 1 prompt'), images: [sampleImage], ...(documents !== undefined ? { documents } : {}) },
+        mkEntry('a1', 'u1', 'assistant', 'Turn 1 reply'),
+        { ...mkEntry('u2', 'a1', 'user', 'Turn 2 prompt'), images: [sampleImage], ...(documents !== undefined ? { documents } : {}) },
+        mkEntry('a2', 'u2', 'assistant', 'Turn 2 reply'),
+      ],
+      activeLeafId: 'a2',
+    };
+  }
+
+  for (const mode of ['server-hub', 'phone-direct-api'] as const) {
+    it(`forwards exact documents alongside images in ${mode} mode`, async () => {
+      const { actions, calls } = createActions(makeDocumentSession(sampleDocs), mode);
+
+      expect(await actions.regenerateFromEntry('a2')).toBe(true);
+      expect(calls[0]?.opts?.documents).toBe(sampleDocs);
+      expect(calls[0]?.opts?.images).toEqual([sampleImage]);
+
+      expect(await actions.editUserEntryAndRerun('u2', 'Edited Turn 2')).toBe(true);
+      expect(calls[1]?.opts?.documents).toBe(sampleDocs);
+      expect(calls[1]?.opts?.images).toEqual([sampleImage]);
+
+      expect(await actions.retryLastTurn()).toBe(true);
+      expect(calls[2]?.opts?.documents).toBe(sampleDocs);
+      expect(calls[2]?.opts?.images).toEqual([sampleImage]);
+    });
+
+    it(`omits documents key when absent or empty in ${mode} mode`, async () => {
+      for (const docs of [undefined, []] as Array<WireDocumentAttachment[] | undefined>) {
+        const { actions, calls } = createActions(makeDocumentSession(docs), mode);
+
+        expect(await actions.regenerateFromEntry('a2')).toBe(true);
+        expect(Object.prototype.hasOwnProperty.call(calls[0]?.opts ?? {}, 'documents')).toBe(false);
+
+        expect(await actions.editUserEntryAndRerun('u2', 'Edited Turn 2')).toBe(true);
+        expect(Object.prototype.hasOwnProperty.call(calls[1]?.opts ?? {}, 'documents')).toBe(false);
+
+        expect(await actions.retryLastTurn()).toBe(true);
+        expect(Object.prototype.hasOwnProperty.call(calls[2]?.opts ?? {}, 'documents')).toBe(false);
+      }
+    });
+  }
 });

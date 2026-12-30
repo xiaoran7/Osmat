@@ -3,15 +3,97 @@ import type { RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import {
   applyDispatchOutcomeToOptimisticPrompt,
   canInterruptAfterStart,
+  createUnknownOutcomeRetryCallbacks,
   executeUnknownOutcomeRetry,
+  hasPendingAsyncStart,
   isUnknownOutcomeError,
   promptWithReceipt,
 } from '../src/lib/remoteCommandRetry';
-import { applyPromptReceipt, type OptimisticRemotePrompt } from '../src/state/agentHubFsm';
+import {
+  applyBindingUpdatesToSessions,
+  applyPromptReceipt,
+  transitionControlFsm,
+  type AgentHubControlPhase,
+  type OptimisticRemotePrompt,
+} from '../src/state/agentHubFsm';
 import { makeRemoteTestSession } from './helpers/agentHubActionsHarness';
+
+const { reactHarness } = await vi.hoisted(async () => {
+  const { createReactHookHarness } = await import('./helpers/reactHookHarness');
+  return { reactHarness: createReactHookHarness() };
+});
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>();
+  return {
+    ...actual,
+    useState: reactHarness.useState.bind(reactHarness),
+    useRef: reactHarness.useRef.bind(reactHarness),
+    useMemo: reactHarness.useMemo.bind(reactHarness),
+    useCallback: reactHarness.useCallback.bind(reactHarness),
+    useEffect: reactHarness.useEffect.bind(reactHarness),
+    useLayoutEffect: reactHarness.useEffect.bind(reactHarness),
+    useSyncExternalStore: reactHarness.useSyncExternalStore.bind(reactHarness),
+    useContext: (ctx: { _currentValue?: unknown }) => ctx._currentValue,
+  };
+});
+
+vi.mock('../src/state/agentHubPreload', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/state/agentHubPreload')>();
+  return {
+    ...actual,
+    createRemotePreloader: () => ({
+      resync: vi.fn(),
+      clear: vi.fn(),
+      update: vi.fn(),
+      warm: vi.fn(),
+      accept: vi.fn(),
+      waitInFlight: vi.fn(async () => false),
+    }),
+  };
+});
+
+vi.mock('../src/state/agentHubWake', () => ({
+  createAgentHubWakeController: () => ({ attach: () => () => {} }),
+}));
+
+vi.mock('../src/lib/agenthubRemoteClient', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/lib/agenthubRemoteClient')>();
+  return {
+    ...actual,
+    subscribeRemoteStream: () => () => {},
+    reviveRemoteStreams: vi.fn(() => true),
+  };
+});
+
+import { useAgentHubStore } from '../src/state/useAgentHubStore';
+
+function stubMinimalBrowserGlobals() {
+  vi.stubGlobal('window', {
+    location: {
+      href: 'https://osmat.example.test/',
+      hostname: 'osmat.example.test',
+      protocol: 'https:',
+      origin: 'https://osmat.example.test',
+      port: '',
+      pathname: '/',
+    },
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => true,
+  });
+  vi.stubGlobal('document', { hidden: false, addEventListener: () => {}, removeEventListener: () => {} });
+  vi.stubGlobal('navigator', { onLine: true });
+}
 
 describe('Remote v3 reconciliation behavioral probes (N=20)', () => {
   afterEach(() => {
+    reactHarness.reset();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -378,5 +460,303 @@ describe('Remote v3 reconciliation behavioral probes (N=20)', () => {
 
     expect(res).toBe('resent_ok');
     expect(dispatchedCmd).toEqual(steerCmd);
+  });
+
+  it('Probe 1D (N=20, useAgentHubStore): promoted steer retry restores immediate Stop with controlConnected and turn-2', async () => {
+    vi.useFakeTimers();
+    stubMinimalBrowserGlobals();
+    let blockedStops = 0;
+    let totalInterruptWrites = 0;
+
+    for (let i = 0; i < 20; i += 1) {
+      const hubSessionId = `hub-steer-promoted-${i}`;
+      let turnEnded = false;
+      let sendAttempts = 0;
+      const postedCommands: Array<Record<string, unknown>> = [];
+
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/v3/remote/sessions') && !url.includes(`/v3/remote/sessions/pc/${hubSessionId}`)) {
+          if (sendAttempts >= 2) {
+            return new Promise<Response>(() => {});
+          }
+          return Response.json({
+            ok: true,
+            cursor: turnEnded ? 20 : 10,
+            runners: [{ runner_id: 'pc', online: true, host_generation: 'gen-1' }],
+            sessions: [{
+              runner_id: 'pc',
+              hub_session_id: hubSessionId,
+              title: hubSessionId,
+              agent: 'codex',
+              workspace_path: '/repo',
+              execution_state: turnEnded ? 'idle' : 'running',
+              control_connected: !turnEnded,
+              current_turn_id: turnEnded ? null : 'turn-1',
+              host_generation: 'gen-1',
+              online: true,
+            }],
+          });
+        }
+        if (url.includes('/v3/remote/runners/pc/commands') && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body ?? '{}')) as { client_cmd_id: string; command: Record<string, unknown> };
+          postedCommands.push(body.command);
+          if (body.command.action === 'send_prompt') {
+            sendAttempts += 1;
+            if (sendAttempts === 1) {
+              return Response.json({ error: 'gateway_timeout' }, { status: 504 });
+            }
+            return Response.json({
+              receipt: { client_cmd_id: body.client_cmd_id, status: 'accepted', result: { turn: { id: 'turn-2' } } },
+            });
+          }
+          if (body.command.action === 'interrupt') {
+            totalInterruptWrites += 1;
+            return Response.json({ receipt: { client_cmd_id: body.client_cmd_id, status: 'accepted' } });
+          }
+        }
+        if (url.includes(`/v3/remote/sessions/pc/${hubSessionId}`)) {
+          return Response.json({
+            binding: sendAttempts >= 2 ? null : {
+              hub_session_id: hubSessionId,
+              workspace_path: '/repo',
+              execution_state: turnEnded ? 'idle' : 'running',
+              control_connected: !turnEnded,
+              current_turn_id: turnEnded ? null : 'turn-1',
+              host_generation: 'gen-1',
+            },
+            cursor: turnEnded ? 20 : 10,
+            commands: [],
+            events: [],
+          });
+        }
+        return Response.json({ ok: true });
+      }));
+
+      const mounted = reactHarness.mount(() => useAgentHubStore({
+        agentHubBaseUrl: 'https://hub.example.test',
+        hasAgentHubAuth: true,
+        agentHubAuthFingerprint: `auth-${i}`,
+        initialTarget: { runnerId: 'pc', hubSessionId },
+        onToast: () => {},
+      }));
+      const flush = async () => {
+        await vi.advanceTimersByTimeAsync(0);
+        mounted.rerender();
+      };
+
+      await flush();
+      expect(mounted.get().activeSession?.currentTurnId).toBe('turn-1');
+
+      const firstOk = await mounted.get().sendOptimisticPrompt(`steer prompt ${i}`, {
+        acquireControl: false,
+        expectedTurnId: 'turn-1',
+      });
+      await flush();
+      expect(firstOk).toBe(false);
+      const failedItem = mounted.get().activeItems.find((it) => it.optimisticStatus === 'failed');
+      expect(failedItem?.optimisticId).toBeTruthy();
+
+      // Target turn ends and session becomes readonly before retry
+      turnEnded = true;
+      await mounted.get().refreshSnapshot({ silent: true });
+      await flush();
+      expect(mounted.get().activeSession?.controlConnected).toBe(false);
+      expect(mounted.get().activeSession?.currentTurnId).toBeNull();
+      expect(mounted.get().controlPhase).toBe('readonly');
+
+      const retryOk = await mounted.get().retryOptimisticPrompt(failedItem!.optimisticId!);
+      await flush();
+      expect(retryOk).toBe(true);
+      expect(mounted.get().activeSession?.controlConnected).toBe(true);
+      expect(mounted.get().activeSession?.currentTurnId).toBe('turn-2');
+      expect(mounted.get().controlPhase).toBe('controlled');
+
+      const stopOk = await mounted.get().sendSessionCommand({ action: 'interrupt' }, '中断当前回合');
+      await flush();
+      if (!stopOk) blockedStops += 1;
+      expect(postedCommands.some((c) => c.action === 'send_prompt' && c.acquire_control === true && c.expected_turn_id === undefined)).toBe(true);
+      expect(postedCommands.some((c) => c.action === 'interrupt')).toBe(true);
+
+      mounted.unmount();
+    }
+
+    expect(blockedStops).toBe(0);
+    expect(totalInterruptWrites).toBe(20);
+  });
+
+  it('promoted steer retry edge cases: non-promoted steer, HTTP 202 async, navigation away, active interrupting, and thrown dispatch recovery', async () => {
+    const makeCallbacksHarness = (opts: {
+      prompt: Pick<OptimisticRemotePrompt, 'runnerId' | 'hubSessionId' | 'acquireControl' | 'rawText' | 'text'>;
+      initialPhase?: AgentHubControlPhase;
+      canRefresh?: boolean;
+    }) => {
+      let controlPhase: AgentHubControlPhase = opts.initialPhase ?? 'readonly';
+      let sessions: RemoteSessionInfo[] = [{
+        ...makeRemoteTestSession(opts.prompt.hubSessionId, opts.prompt.runnerId),
+        controlConnected: false,
+        currentTurnId: null,
+        executionState: 'idle',
+      }];
+      const setControlPhase = vi.fn((updater: (prev: AgentHubControlPhase) => AgentHubControlPhase) => {
+        controlPhase = updater(controlPhase);
+      });
+      const callbacks = createUnknownOutcomeRetryCallbacks({
+        prompt: opts.prompt,
+        draftScopeKey: `scope:${opts.prompt.hubSessionId}`,
+        hostGen: 'gen-1',
+        startedAt: Date.now(),
+        runners: [],
+        isConnectionCurrent: () => true,
+        canRefreshActiveHistory: () => opts.canRefresh ?? true,
+        setSessions: (updater) => { sessions = updater(sessions); },
+        setControlPhase,
+        applyBindingUpdates: applyBindingUpdatesToSessions,
+        transitionControl: transitionControlFsm,
+        scheduleSnapshot: vi.fn(),
+      });
+      return {
+        callbacks,
+        setControlPhase,
+        getPhase: () => controlPhase,
+        getSession: () => sessions[0]!,
+      };
+    };
+
+    // 1. Non-promoted steer retry (same turn): single-arg onResentAccepted, applyTurnStartFallback exits early
+    const sameTurnSteer: OptimisticRemotePrompt = {
+      id: 'opt-edge-same',
+      runnerId: 'pc',
+      hubSessionId: 'hub-edge-same',
+      text: 'same turn',
+      clientCmdId: 'cmd-edge-same',
+      createdAt: 1000,
+      status: 'failed',
+      errorCode: 'command_outcome_unknown',
+      acquireControl: false,
+      expectedTurnId: 'turn-1',
+      retryCommand: { hostGeneration: 'gen-1', command: { action: 'send_prompt', text: 'same turn', acquire_control: false, expected_turn_id: 'turn-1' } },
+    };
+    const sameHarness = makeCallbacksHarness({ prompt: sameTurnSteer });
+    const sameSpy = vi.fn((turnId?: string, acquiredControl?: boolean) => sameHarness.callbacks.onResentAccepted(turnId, acquiredControl));
+    let samePrompts = [sameTurnSteer];
+    await executeUnknownOutcomeRetry({
+      prompt: sameTurnSteer,
+      currentHostGeneration: 'gen-1',
+      inFlightIds: new Set(),
+      setOptimisticPrompts: (u) => { samePrompts = u(samePrompts); },
+      refreshActiveHistory: async () => {},
+      onResentAccepted: sameSpy,
+      fetchDetail: async () => ({
+        ok: true,
+        status: 200,
+        data: {
+          binding: { hub_session_id: 'hub-edge-same', workspace_path: '/repo', execution_state: 'running', control_connected: true, current_turn_id: 'turn-1' },
+          cursor: 5,
+          commands: [],
+        },
+      }),
+      dispatchCommand: async (_r, _h, _g, _c, cid) => ({
+        ok: true,
+        status: 200,
+        data: { receipt: { client_cmd_id: cid, status: 'accepted', result: { turn: { id: 'turn-1' } } } },
+        outcome: 'executed' as const,
+        clientCmdId: cid!,
+      }),
+    });
+    expect(sameSpy).toHaveBeenCalledTimes(1);
+    expect(sameSpy).toHaveBeenCalledWith('turn-1');
+    expect(sameHarness.getPhase()).toBe('readonly');
+    expect(sameHarness.getSession().controlConnected).toBe(false);
+
+    // 2. HTTP 202 async response on promoted steer: skips onResentAccepted, hasPendingAsyncStart stays true
+    const asyncSteer: OptimisticRemotePrompt = {
+      ...sameTurnSteer,
+      id: 'opt-edge-202',
+      hubSessionId: 'hub-edge-202',
+      clientCmdId: 'cmd-edge-202',
+    };
+    const asyncSpy = vi.fn();
+    let asyncPrompts = [asyncSteer];
+    const asyncOutcome = await executeUnknownOutcomeRetry({
+      prompt: asyncSteer,
+      currentHostGeneration: 'gen-1',
+      inFlightIds: new Set(),
+      setOptimisticPrompts: (u) => { asyncPrompts = u(asyncPrompts); },
+      refreshActiveHistory: async () => {},
+      onResentAccepted: asyncSpy,
+      fetchDetail: async () => ({ ok: true, status: 200, data: { binding: null, cursor: 6, commands: [] } }),
+      dispatchCommand: async (_r, _h, _g, _c, cid) => ({
+        ok: true,
+        status: 202,
+        data: { queued: true },
+        outcome: 'executed' as const,
+        clientCmdId: cid!,
+      }),
+    });
+    expect(asyncOutcome).toBe('resent_ok');
+    expect(asyncSpy).not.toHaveBeenCalled();
+    expect(asyncPrompts[0]).toMatchObject({ status: 'sent', acquireControl: true, expectedTurnId: undefined, turnId: undefined });
+    expect(hasPendingAsyncStart({ runnerId: 'pc', hubSessionId: 'hub-edge-202', executionState: 'idle' }, asyncPrompts)).toBe(true);
+
+    // 3. Navigation away (canRefreshActiveHistory === false): updates session without touching controlPhase
+    const navHarness = makeCallbacksHarness({ prompt: sameTurnSteer, canRefresh: false });
+    navHarness.callbacks.onResentAccepted('turn-nav', true);
+    expect(navHarness.setControlPhase).not.toHaveBeenCalled();
+    expect(navHarness.getSession()).toMatchObject({ controlConnected: true, currentTurnId: 'turn-nav' });
+
+    // 4. Active 'interrupting' phase preservation: keeps 'interrupting' intact
+    const intHarness = makeCallbacksHarness({ prompt: sameTurnSteer, initialPhase: 'interrupting' });
+    intHarness.callbacks.onResentAccepted('turn-int', true);
+    expect(intHarness.getPhase()).toBe('interrupting');
+    expect(intHarness.getSession()).toMatchObject({ controlConnected: true, currentTurnId: 'turn-int' });
+
+    // 5. Thrown dispatch recovery: preserves steerFields in catch and triggers applyTurnStartFallback on second retry
+    const throwSteer: OptimisticRemotePrompt = {
+      ...sameTurnSteer,
+      id: 'opt-edge-throw',
+      hubSessionId: 'hub-edge-throw',
+      clientCmdId: 'cmd-edge-throw',
+    };
+    let throwPrompts = [throwSteer];
+    const firstThrow = await executeUnknownOutcomeRetry({
+      prompt: throwSteer,
+      currentHostGeneration: 'gen-1',
+      inFlightIds: new Set(),
+      setOptimisticPrompts: (u) => { throwPrompts = u(throwPrompts); },
+      refreshActiveHistory: async () => {},
+      fetchDetail: async () => ({ ok: true, status: 200, data: { binding: null, cursor: 7, commands: [] } }),
+      dispatchCommand: async () => { throw new Error('network reset'); },
+    });
+    expect(firstThrow).toBe('resent_failed');
+    expect(throwPrompts[0]).toMatchObject({
+      status: 'failed',
+      acquireControl: true,
+      expectedTurnId: undefined,
+      retryCommand: { hostGeneration: 'gen-1', command: expect.objectContaining({ acquire_control: true }) },
+    });
+    expect(throwPrompts[0]?.retryCommand?.command.expected_turn_id).toBeUndefined();
+
+    // Second retry after thrown dispatch succeeds and updates controlConnected + controlPhase
+    const recoverHarness = makeCallbacksHarness({ prompt: throwPrompts[0]! });
+    const secondRetry = await executeUnknownOutcomeRetry({
+      prompt: throwPrompts[0]!,
+      currentHostGeneration: 'gen-1',
+      inFlightIds: new Set(),
+      setOptimisticPrompts: (u) => { throwPrompts = u(throwPrompts); },
+      refreshActiveHistory: async () => {},
+      onResentAccepted: recoverHarness.callbacks.onResentAccepted,
+      fetchDetail: async () => ({ ok: true, status: 200, data: { binding: null, cursor: 8, commands: [] } }),
+      dispatchCommand: async (_r, _h, _g, _c, cid) => ({
+        ok: true,
+        status: 200,
+        data: { receipt: { client_cmd_id: cid, status: 'accepted', result: { turn: { id: 'turn-recovered' } } } },
+        outcome: 'executed' as const,
+        clientCmdId: cid!,
+      }),
+    });
+    expect(secondRetry).toBe('resent_ok');
+    expect(recoverHarness.getPhase()).toBe('controlled');
+    expect(recoverHarness.getSession()).toMatchObject({ controlConnected: true, currentTurnId: 'turn-recovered' });
   });
 });

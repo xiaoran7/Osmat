@@ -207,7 +207,7 @@ export async function handleEmbeddedAgentHubRoute(
     (pathname === '/v1/desktop/osmat-runner/migrate-legacy' || pathname === '/v1/desktop/agenthub-runner/migrate-legacy')
   ) {
     const migrated = runnerSidecar.migrateLegacyConfig();
-    const status = await runnerSidecar.getStatus(true);
+    const status = enrichRunnerAccountBindingStatus(await runnerSidecar.getStatus(true), ctx);
     sendJson(res, 200, {
       ...migrated,
       runner: status,
@@ -242,7 +242,7 @@ export async function handleEmbeddedAgentHubRoute(
     ctx.localRunnerDirect?.invalidateRunnerStatusCache();
     sendJson(res, outcome.statusCode, {
       ok: outcome.ok,
-      runner: outcome.status,
+      runner: enrichRunnerAccountBindingStatus(outcome.status, ctx),
       ...(outcome.error ? { error: outcome.error } : {}),
       ...(outcome.message ? { message: outcome.message } : {}),
     });
@@ -266,7 +266,7 @@ export async function handleEmbeddedAgentHubRoute(
     ctx.localRunnerDirect?.invalidateRunnerStatusCache();
     sendJson(res, outcome.statusCode, {
       ok: outcome.ok,
-      runner: outcome.status,
+      runner: enrichRunnerAccountBindingStatus(outcome.status, ctx),
       ...(outcome.error ? { error: outcome.error } : {}),
       ...(outcome.message ? { message: outcome.message } : {}),
     });
@@ -382,7 +382,12 @@ export async function handleEmbeddedAgentHubRoute(
         sendJson(
           res,
           200,
-          buildAgentHubOverviewPayload({ status, remoteSnap, runner, workspaces }),
+          buildAgentHubOverviewPayload({
+            status,
+            remoteSnap,
+            runner: enrichRunnerAccountBindingStatus(runner, ctx),
+            workspaces,
+          }),
           remoteSnap ? mergeProxyHeaders(remoteSnap) : undefined,
         );
       }

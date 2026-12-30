@@ -64,14 +64,18 @@ async function sendHubSkillMutation(path: string, init: RequestInit): Promise<{ 
     : typeof res.data?.error === 'string' && res.data.error.trim()
       ? res.data.error.trim()
       : undefined;
+  const fallbackError = '技能更新失败，请检查服务连接';
   if (!res.data || !Array.isArray(res.data.skills)) {
-    if (mode !== 'server-hub') return null;
-    return { ok: false, error: serverError ?? '技能更新失败，请检查服务连接', skills: [] };
+    return { ok: false, error: serverError ?? fallbackError, skills: [] };
+  }
+  const ok = res.ok && res.data.ok === true;
+  if (!ok && mode === 'android-standalone') {
+    return { ok: false, error: serverError ?? fallbackError, skills: [] };
   }
   return {
-    ok: res.ok && res.data.ok === true,
+    ok,
     skills: res.data.skills as SkillDocument[],
-    ...(serverError ? { error: serverError } : {}),
+    ...(!ok ? { error: serverError ?? fallbackError } : serverError ? { error: serverError } : {}),
   };
 }
 

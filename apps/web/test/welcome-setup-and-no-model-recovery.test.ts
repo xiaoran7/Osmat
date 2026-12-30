@@ -56,19 +56,21 @@ describe('Welcome setup banner and no_model error recovery', () => {
         ),
       );
 
-    // Pre-bootstrap defaults (browser-local + magpieConnected: false) must not flash the setup banner
-    expect(renderWelcome({ connectionMode: 'browser-local', magpieConnected: false, bootstrapped: false })).not.toContain('welcome-gateway-banner');
-    expect(renderWelcome({ connectionMode: 'browser-local', magpieConnected: false, bootstrapped: true })).toContain('welcome-gateway-banner');
-    expect(renderWelcome({ connectionMode: 'android-standalone', bootstrapped: false })).not.toContain('welcome-gateway-banner');
-    expect(renderWelcome({ connectionMode: 'android-standalone', bootstrapped: true })).toContain('welcome-gateway-banner');
+    // Pre-bootstrap defaults (browser-local + magpieConnected: false) must not flash the setup card
+    expect(renderWelcome({ connectionMode: 'browser-local', magpieConnected: false, bootstrapped: false })).not.toContain('quick-provider-setup-card');
+    expect(renderWelcome({ connectionMode: 'browser-local', magpieConnected: false, bootstrapped: true })).toContain('quick-provider-setup-card');
+    expect(renderWelcome({ connectionMode: 'android-standalone', bootstrapped: false })).not.toContain('quick-provider-setup-card');
+    expect(renderWelcome({ connectionMode: 'android-standalone', bootstrapped: true })).toContain('quick-provider-setup-card');
 
-    // server-hub states
-    expect(renderWelcome({ bootstrapped: false })).not.toContain('welcome-gateway-banner');
-    expect(renderWelcome({ bootstrapped: true })).toContain('welcome-gateway-banner');
-    expect(renderWelcome({ bootstrapped: true, models: [{ id: 'gpt-5' }] })).not.toContain('welcome-gateway-banner');
-    expect(renderWelcome({ bootstrapped: true, upstreamBaseUrl: 'https://api.example.com/v1' })).not.toContain('welcome-gateway-banner');
-    expect(renderWelcome({ bootstrapped: true, upstreamApiKey: 'sk-test' })).not.toContain('welcome-gateway-banner');
-    expect(renderWelcome({ bootstrapped: true, hasUpstreamApiKey: true })).not.toContain('welcome-gateway-banner');
+    // server-hub states render inline QuickProviderSetupCard instead of one-line welcome-gateway-banner
+    expect(renderWelcome({ bootstrapped: false })).not.toContain('quick-provider-setup-card');
+    const unconfiguredHub = renderWelcome({ bootstrapped: true });
+    expect(unconfiguredHub).toContain('quick-provider-setup-card');
+    expect(unconfiguredHub).not.toContain('welcome-gateway-banner');
+    expect(renderWelcome({ bootstrapped: true, models: [{ id: 'gpt-5' }] })).not.toContain('quick-provider-setup-card');
+    expect(renderWelcome({ bootstrapped: true, upstreamBaseUrl: 'https://api.example.com/v1' })).not.toContain('quick-provider-setup-card');
+    expect(renderWelcome({ bootstrapped: true, upstreamApiKey: 'sk-test' })).not.toContain('quick-provider-setup-card');
+    expect(renderWelcome({ bootstrapped: true, hasUpstreamApiKey: true })).not.toContain('quick-provider-setup-card');
   });
 
   it('localizes missing-model run_error and attaches Model Settings toast CTA in zh and en', () => {

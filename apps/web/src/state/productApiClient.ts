@@ -5,9 +5,9 @@
 import {
   resolveBranchTodos,
   type CompiledSystemPrompt, type DeclarativeMemoryState, type EmbeddedAgentDescriptor, type ExecutionPlane,
-  type FileCheckpointRecord, type HarnessMode, type MemoryMutationResult, type MemoryTargetFile,
+  type FileCheckpointRecord, type HarnessMode,
   type ModelDescriptor, type ModelStrengthProfile, type NativeShizukuLiveStatus, type NativeTermuxLiveStatus,
-  type PersistentChatSession, type ProductHostCapabilities, type SessionTreeEntry, type SkillDocument,
+  type PermissionPolicy, type PersistentChatSession, type ProductHostCapabilities, type SessionTreeEntry, type SkillDocument,
   type TerminalExecResult, type TodoChecklistItem, type WorkspaceDirectoryEntry,
 } from '@osmat/protocol';
 import type {
@@ -25,7 +25,7 @@ import {
 } from './productAndroidBridge';
 import {
   DEFAULT_PRODUCT_SETTINGS, EMPTY_DECLARATIVE_MEMORY, clearStandaloneMemoryStorage, compileStandalonePrompt,
-  formatSessionMarkdown, getStandaloneMemoryStore, getStandaloneSkillsRegistry, mutateStandaloneMemory,
+  formatSessionMarkdown, getStandaloneMemoryStore, getStandaloneSkillsRegistry,
   normalizeProductSettings, sanitizeSettingsForStorage,
   saveStandaloneSessionTurn,
 } from './productSseClient';
@@ -40,6 +40,7 @@ import { probeDirectModels } from './productModelProbe';
 import { applyLocalSessionPatch, knownSessionEntryCount, type LocalSessionPatch } from './productSessionTree';
 import { getDesktopLocalHubToken, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import { isPlatformGatewayBuild } from '../lib/platformGateway';
+import { createLinkedTimeoutAbort } from '../lib/abortSignal';
 import { clientVersion } from '../lib/clientRelease';
 import { notifyPromptSnippetsChanged } from './promptSnippetsStore';
 
@@ -113,10 +114,8 @@ export function resolveAndroidNativeUrl(path: string): string | null {
 }
 
 export async function fetchProductJson(url: string, init: RequestInit = {}, timeoutMs = 3_500) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const { signal, cleanup } = createLinkedTimeoutAbort(init.signal, timeoutMs);
   try {
-    const signal = init.signal ? AbortSignal.any([init.signal, ctrl.signal]) : ctrl.signal;
     const res = await fetchWithAndroidLoopbackAuth(url, { ...init, signal });
     if (!(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
       return { ok: false, status: res.status, data: null as Record<string, unknown> | null };
@@ -125,7 +124,7 @@ export async function fetchProductJson(url: string, init: RequestInit = {}, time
   } catch {
     return { ok: false, status: 0, data: null as Record<string, unknown> | null };
   } finally {
-    clearTimeout(timer);
+    cleanup();
   }
 }
 
@@ -684,20 +683,7 @@ export async function rollbackProductCheckpoint(checkpointId: string): Promise<{
   return { ok: false, error: '连接本机服务后方可执行文件检查点回滚。' };
 }
 
-export async function mutateProductMemory(params: {
-  action: 'add' | 'patch' | 'remove'; target: MemoryTargetFile; content?: string; oldText?: string;
-}): Promise<MemoryMutationResult> {
-  const mode = getActiveConnectionInfo().mode;
-  if (mode === 'server-hub') {
-    const res = await fetchJson(resolveHubApiUrl('/v1/memory'), jsonPost('POST', params));
-    if (res.data && typeof res.data.ok === 'boolean' && res.data.state) return res.data as unknown as MemoryMutationResult;
-  }
-  const { result, memoryMd, userMd } = await mutateStandaloneMemory(params, mode);
-  if (result.ok && mode === 'android-standalone') {
-    await fetchJson(resolveHubApiUrl('/v1/memory'), jsonPost('POST', params.target === 'USER.md' ? { userMd } : { memoryMd }));
-  }
-  return result;
-}
+export { mutateProductMemory } from './productMemoryApi';
 
 export {
   createProductSkill,
@@ -709,7 +695,7 @@ export {
 
 export async function compileProductPrompt(params: {
   sessionId?: string; activeLeafId?: string | null; modelId: string; strengthProfile?: ModelStrengthProfile; workspacePath?: string;
-  harnessMode: HarnessMode; executionPlane: ExecutionPlane; startInstruction: string;
+  harnessMode: HarnessMode; permissionPolicy?: PermissionPolicy | null; executionPlane: ExecutionPlane; startInstruction: string;
   memory: DeclarativeMemoryState; skills: SkillDocument[]; hostCapabilities: ProductHostCapabilities;
   models: ModelDescriptor[]; invalidate?: boolean;
 }): Promise<CompiledSystemPrompt | null> {
@@ -719,8 +705,8 @@ export async function compileProductPrompt(params: {
       sessionId: params.sessionId, ...(params.activeLeafId !== undefined ? { activeLeafId: params.activeLeafId } : {}),
       modelId: params.modelId, strengthProfile: params.strengthProfile,
       workspacePath: params.workspacePath, tiered: true,
-      harnessMode: params.harnessMode, executionPlane: params.executionPlane,
-      startInstruction: params.startInstruction, invalidate: params.invalidate,
+      harnessMode: params.harnessMode, ...(params.permissionPolicy ? { permissionPolicy: params.permissionPolicy } : {}),
+      executionPlane: params.executionPlane, startInstruction: params.startInstruction, invalidate: params.invalidate,
     }));
     if (res.ok && res.data?.prompt) return res.data.prompt as CompiledSystemPrompt;
     // A summary cannot be compiled locally without the memory and skill bodies.

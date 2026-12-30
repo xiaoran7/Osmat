@@ -380,7 +380,7 @@ internal object PhoneWireSseProcessors {
                     st.thinkingBlocks.add(
                         PhoneDirectWireClient.AgentThinkingBlock(
                             thinking = st.pendingGeminiThought.toString(),
-                            signature = partThoughtSig,
+                            thoughtSignature = partThoughtSig,
                         ),
                     )
                     st.pendingGeminiThought.setLength(0)
@@ -395,7 +395,7 @@ internal object PhoneWireSseProcessors {
                     st.thinkingBlocks.add(
                         PhoneDirectWireClient.AgentThinkingBlock(
                             thinking = "",
-                            signature = partThoughtSig,
+                            thoughtSignature = partThoughtSig,
                         ),
                     )
                 }

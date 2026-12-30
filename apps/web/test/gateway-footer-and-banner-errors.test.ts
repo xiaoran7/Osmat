@@ -7,11 +7,18 @@ import { createElement, isValidElement, type ReactElement, type ReactNode } from
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { OsmatRemoteSidebar, type OsmatRemoteSidebarProps } from '../src/components/OsmatRemoteSidebar';
-import { resolveSidebarStatusBanner, SidebarStatusBanner } from '../src/components/SidebarStatusBanner';
+import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
+import {
+  resolveAuthSettingsTarget,
+  resolveSidebarStatusBanner,
+  SidebarStatusBanner,
+  type SidebarStatusBannerProps,
+} from '../src/components/SidebarStatusBanner';
 import { I18nProvider, MESSAGES, type OsmatLocale } from '../src/i18n/messages';
 import type { RemoteRunnerInfo } from '../src/lib/agenthubRemoteFold';
 import { formatAgentHubBannerError } from '../src/lib/agenthubWorkspaceFormat';
 import { deriveGatewayPhase, type AgentHubGatewayPhase } from '../src/state/agentHubFsm';
+import { extractSidebarAgentHubSlice } from '../src/state/sidebarStoreSlice';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import type { ConnectionRuntimeMode, OsmatProductStore } from '../src/types/product';
 import { formatGatewayPhaseLabel } from '../src/utils/copyLabels';
@@ -113,6 +120,7 @@ function renderSidebarFooter(
 
 describe('OsmatRemoteSidebar platform-gateway footer status', () => {
   const nonLivePhases: ReadonlyArray<Exclude<AgentHubGatewayPhase, 'live'>> = [
+    'offline',
     'offline_cached',
     'auth_required',
     'error',
@@ -144,7 +152,7 @@ describe('OsmatRemoteSidebar platform-gateway footer status', () => {
 
   it('does not render green dot or stale "1 online" count when browser is offline with a cached runner', () => {
     const staleRunner = makeRunner('cached-pc');
-    for (const phase of ['offline_cached', 'error'] as const) {
+    for (const phase of ['offline', 'offline_cached', 'error'] as const) {
       for (const locale of ['zh', 'en'] as const) {
         const { dotClass, labelText } = renderSidebarFooter(
           locale,
@@ -417,5 +425,189 @@ describe('SidebarStatusBanner empty-error fallbacks and server-hub footer refres
     );
     expect(localRefreshBootstrap).toHaveBeenCalledTimes(1);
     expect(localRefreshSnapshot).not.toHaveBeenCalled();
+  });
+
+  it('prioritizes auth_required over stale error text and wires the Sign in action button', () => {
+    const staleError = 'Failed to fetch';
+    for (const isEn of [false, true]) {
+      const resolved = resolveSidebarStatusBanner(staleError, 'auth_required', isEn);
+      expect(resolved).toEqual({
+        kind: 'error',
+        summary: isEn ? 'Sign-in required · please sign in again' : '需要重新登录 · 请重新登录后继续',
+        detail: '',
+        action: 'sign_in',
+      });
+      if (isEn) expect(CJK_RE.test(resolved!.summary)).toBe(false);
+
+      const onSignIn = vi.fn();
+      const onRetry = vi.fn();
+      const html = renderToStaticMarkup(
+        createElement(SidebarStatusBanner, { error: staleError, gatewayPhase: 'auth_required', isEn, onSignIn, onRetry }),
+      );
+      expect(html).toContain('role="alert"');
+      expect(html).toContain(resolved!.summary);
+      expect(html).toContain(isEn ? 'Sign in' : '重新登录');
+      expect(html).not.toContain('Failed to fetch');
+
+      let tree: ReactNode = null;
+      function Capture(props: SidebarStatusBannerProps) {
+        tree = SidebarStatusBanner(props);
+        return null;
+      }
+      renderToStaticMarkup(
+        createElement(Capture, { error: staleError, gatewayPhase: 'auth_required', isEn, onSignIn, onRetry }),
+      );
+      const btn = findElementByClass(tree, 'ah-sb-banner-action');
+      expect(btn).not.toBeNull();
+      btn!.props.onClick?.();
+      expect(onSignIn).toHaveBeenCalledTimes(1);
+      expect(onRetry).not.toHaveBeenCalled();
+    }
+
+    const noHandlerHtml = renderToStaticMarkup(
+      createElement(SidebarStatusBanner, { error: staleError, gatewayPhase: 'auth_required', isEn: true }),
+    );
+    expect(noHandlerHtml).not.toContain('<button');
+  });
+
+  it('prioritizes offline_cached over stale error text with role="status"', () => {
+    const staleError = 'TypeError: Failed to fetch';
+    for (const isEn of [false, true]) {
+      const resolved = resolveSidebarStatusBanner(staleError, 'offline_cached', isEn);
+      expect(resolved).toEqual({
+        kind: 'offline',
+        summary: isEn ? 'Offline · showing cached sessions' : '当前离线 · 正在显示已缓存会话',
+        detail: '',
+      });
+      const html = renderToStaticMarkup(
+        createElement(SidebarStatusBanner, {
+          error: staleError,
+          gatewayPhase: 'offline_cached',
+          isEn,
+          onSignIn: () => {},
+          onRetry: () => {},
+        }),
+      );
+      expect(html).toContain('role="status"');
+      expect(html).toContain('ah-sb-offline-card');
+      expect(html).not.toContain('role="alert"');
+      expect(html).toContain(resolved!.summary);
+      expect(html).not.toContain('Failed to fetch');
+    }
+  });
+
+  it('derives cold offline phase when !browserOnline && !hasCachedData and renders offline banner with Retry instead of retrying-connection error', () => {
+    expect(formatGatewayPhaseLabel('offline', 'zh')).toBe('当前离线');
+    expect(formatGatewayPhaseLabel('offline', 'en')).toBe('Offline');
+    expect(CJK_RE.test(formatGatewayPhaseLabel('offline', 'en'))).toBe(false);
+
+    expect(deriveGatewayPhase({
+      configured: true,
+      browserOnline: false,
+      loading: false,
+      error: 'Failed to fetch',
+      streamState: 'disconnected',
+      hasCachedData: false,
+      authPaused: true,
+    })).toBe('offline');
+
+    for (const isEn of [false, true]) {
+      const resolved = resolveSidebarStatusBanner('Failed to fetch', 'offline', isEn);
+      expect(resolved).toEqual({
+        kind: 'offline',
+        summary: isEn ? 'Offline · waiting for network' : '当前离线 · 等待网络恢复',
+        detail: '',
+        action: 'retry',
+      });
+      if (isEn) expect(CJK_RE.test(resolved!.summary)).toBe(false);
+
+      const onRetry = vi.fn();
+      const html = renderToStaticMarkup(
+        createElement(SidebarStatusBanner, { error: 'Failed to fetch', gatewayPhase: 'offline', isEn, onRetry }),
+      );
+      expect(html).toContain('role="status"');
+      expect(html).toContain('ah-sb-offline-card');
+      expect(html).not.toContain('Gateway error');
+      expect(html).not.toContain('网关连接异常');
+      expect(html).toContain(isEn ? 'Retry' : '重试');
+
+      let tree: ReactNode = null;
+      function Capture(props: SidebarStatusBannerProps) {
+        tree = SidebarStatusBanner(props);
+        return null;
+      }
+      renderToStaticMarkup(createElement(Capture, { error: 'Failed to fetch', gatewayPhase: 'offline', isEn, onRetry }));
+      const btn = findElementByClass(tree, 'ah-sb-banner-action');
+      expect(btn).not.toBeNull();
+      btn!.props.onClick?.();
+      expect(onRetry).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('keeps online error banner with Retry action and wires onOpenAuthSettings / refreshSnapshot through sidebar', async () => {
+    for (const rawError of ['', 'HTTP 503 Service Unavailable']) {
+      const onRetry = vi.fn();
+      const html = renderToStaticMarkup(
+        createElement(SidebarStatusBanner, { error: rawError, gatewayPhase: 'error', isEn: true, onRetry }),
+      );
+      expect(html).toContain('role="alert"');
+      expect(html).toContain('Retry');
+
+      let tree: ReactNode = null;
+      function Capture(props: SidebarStatusBannerProps) {
+        tree = SidebarStatusBanner(props);
+        return null;
+      }
+      renderToStaticMarkup(createElement(Capture, { error: rawError, gatewayPhase: 'error', isEn: true, onRetry }));
+      const btn = findElementByClass(tree, 'ah-sb-banner-action');
+      expect(btn).not.toBeNull();
+      btn!.props.onClick?.();
+      expect(onRetry).toHaveBeenCalledTimes(1);
+    }
+
+    expect(resolveAuthSettingsTarget('platform-gateway')).toEqual({ category: 'connection' });
+    expect(resolveAuthSettingsTarget('server-hub')).toEqual({ category: 'connection', subView: 'agenthub' });
+    expect(resolveAuthSettingsTarget('browser-local')).toEqual({ category: 'connection', subView: 'agenthub' });
+
+    const onOpenAuthSettings = vi.fn();
+    let sidebarTree: ReactNode = null;
+    function CaptureSidebar(props: OsmatRemoteSidebarProps) {
+      sidebarTree = (OsmatRemoteSidebar as unknown as { type: (p: OsmatRemoteSidebarProps) => ReactNode }).type(props);
+      return null;
+    }
+    renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en', setLocale: () => {}, children: null },
+        createElement(CaptureSidebar, {
+          store: makeStore({ connectionMode: 'server-hub' }),
+          agentHub: makeAgentHub({ gatewayPhase: 'auth_required', error: 'Failed to fetch' }),
+          onOpenAuthSettings,
+          isMobile: false,
+        }),
+      ),
+    );
+    const panelEl = (function findPanel(node: ReactNode): ReactElement<{ onOpenAuthSettings?: () => void }> | null {
+      if (!node || typeof node !== 'object') return null;
+      if (Array.isArray(node)) {
+        for (const child of node) {
+          const hit = findPanel(child);
+          if (hit) return hit;
+        }
+        return null;
+      }
+      if (!isValidElement<{ children?: ReactNode; onOpenAuthSettings?: () => void }>(node)) return null;
+      if (node.type === SidebarAgentHubPanel) return node;
+      return findPanel(node.props.children);
+    })(sidebarTree);
+    expect(panelEl).not.toBeNull();
+    expect(typeof panelEl!.props.onOpenAuthSettings).toBe('function');
+    panelEl!.props.onOpenAuthSettings?.();
+    expect(onOpenAuthSettings).toHaveBeenCalledTimes(1);
+
+    const refreshSnapshot = vi.fn(async () => {});
+    const hubSlice = extractSidebarAgentHubSlice(makeAgentHub({ refreshSnapshot }));
+    await hubSlice.refreshSnapshot?.({ forceHello: true });
+    expect(refreshSnapshot).toHaveBeenCalledWith({ forceHello: true });
   });
 });

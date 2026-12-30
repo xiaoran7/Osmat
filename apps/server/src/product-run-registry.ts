@@ -379,7 +379,11 @@ export class ProductRunRegistry {
       return { error: 'steer_images_unavailable', status: 409 } as const;
     }
     const bytes = [...ctrl.steerQueue, message].reduce((total, item) =>
-      total + Buffer.byteLength(item.content) + (item.images?.reduce((sum, image) => sum + image.dataBase64.length, 0) ?? 0), 0);
+      total
+      + Buffer.byteLength(item.content)
+      + (item.images?.reduce((sum, image) => sum + image.dataBase64.length, 0) ?? 0)
+      + (item.documents?.reduce((sum, doc) => sum + doc.dataBase64.length + (doc.extractedText ? Buffer.byteLength(doc.extractedText) : 0), 0) ?? 0),
+      0);
     if (bytes > MAX_RUN_BODY_BYTES) {
       return { error: 'payload_too_large', status: 413 } as const;
     }

@@ -376,6 +376,7 @@ export function stabilizeSessions(
   snapshotCursor?: number,
   cursorReset?: boolean,
   retainedSessionKeys?: ReadonlySet<string>,
+  localDirectSessionKeys?: ReadonlySet<string>,
 ): RemoteSessionInfo[] {
   if (prev === next) return prev;
   const prevByKey = new Map(prev.map((s) => [`${s.runnerId}::${s.hubSessionId}`, s]));
@@ -383,7 +384,7 @@ export function stabilizeSessions(
   const stabilized = next.map((incoming, idx) => {
     const key = `${incoming.runnerId}::${incoming.hubSessionId}`;
     const old = prevByKey.get(key);
-    const session = preserveFinishedCodexTurn(old, reconcileSessionSnapshot(old, incoming, snapshotStartedAt, snapshotCursor, cursorReset, retainedSessionKeys?.has(key)));
+    const session = preserveFinishedCodexTurn(old, reconcileSessionSnapshot(old, incoming, snapshotStartedAt, snapshotCursor, cursorReset, retainedSessionKeys?.has(key), localDirectSessionKeys?.has(key)));
     if (old && sessionEqual(old, session)) {
       if (prev[idx] !== old) allSame = false;
       return old;
@@ -575,12 +576,12 @@ export function mergeHelloRunners(
  * Reconciles pending approvals or questions for refreshed runners while keeping reference stability.
  */
 export function reconcileRunnerInterventions<
-  T extends { runnerId: string; hostGeneration?: string; turnId?: string; firstSeenAtMs?: number },
+  T extends { runnerId: string; hostGeneration?: string; turnId?: string; firstSeenAtMs?: number; sseCursor?: number },
 >(
   prev: Record<string, T>,
   updatedById: ReadonlyMap<string, RemoteRunnerInfo>,
   extractItems: (runner: RemoteRunnerInfo) => Array<[string, T]>,
-  opts?: { stale?: boolean; prevGenById?: ReadonlyMap<string, string> },
+  opts?: Parameters<typeof reconcileRunnerInterventionEntries>[3],
 ): Record<string, T> {
   return stabilizeRecordMap(prev, reconcileRunnerInterventionEntries(prev, updatedById, extractItems, opts));
 }

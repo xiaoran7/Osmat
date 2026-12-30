@@ -104,7 +104,7 @@ export function AgentHubRemoteCard({
           {m.ahUnconfiguredHint}
         </div>
       ) : activeTab === 'insights' ? (
-        <AgentHubInsightsPanel key={agentHub?.endpointKey ?? 'none'} endpointKey={agentHub?.endpointKey} runners={runners} onToast={store.pushToast} />
+        <AgentHubInsightsPanel key={agentHub?.endpointKey ?? 'none'} endpointKey={agentHub?.endpointKey} runners={runners} verifiedLocalRunnerId={agentHub?.verifiedLocalRunnerId} onToast={store.pushToast} />
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           {errorMsg ? (

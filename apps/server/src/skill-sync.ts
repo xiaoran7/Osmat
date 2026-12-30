@@ -6,6 +6,7 @@
  * - Never persists project-scoped skills into global SQLite or `~/.Osmat/skills/`
  * Author: Tanner
  */
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { lstat, realpath, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -382,6 +383,26 @@ async function loadCachedProjectSkillsAsync(
   }
 }
 
+export interface SkillPromptCacheOptions {
+  invalidatePromptCache?: boolean;
+}
+
+export function computeEnabledSkillsDigest(skills: readonly SkillDocument[]): string {
+  const entries = skills
+    .filter((skill) => skill.enabled && skill.scanStatus !== 'blocked')
+    .map((skill) => [
+      skill.id,
+      skill.name,
+      skill.summary,
+      skill.category,
+      skill.enabled ? 1 : 0,
+      skill.autoLoad ? 1 : 0,
+      skill.autoLoad ? skill.content.trim() : '',
+    ] as const)
+    .sort((a, b) => a[0].localeCompare(b[0]));
+  return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+}
+
 export interface WorkspaceSkillResolution {
   skills: SkillDocument[];
   registry: SkillsRegistryPort;
@@ -392,12 +413,14 @@ function buildWorkspaceSkillResolution(
   productStore: ProductStore,
   projectSkills: SkillDocument[],
   skipGlobalSync: boolean,
+  invalidatePromptCache = true,
 ): WorkspaceSkillResolution {
   const projectById = new Map<string, SkillDocument>(
     projectSkills.map((s) => [s.id, cloneSkill({ ...s, builtin: false, source: 'project' })]),
   );
 
   const readOpts = skipGlobalSync ? { skipSync: true } : undefined;
+  const mutOpts: SkillPromptCacheOptions | undefined = invalidatePromptCache ? undefined : { invalidatePromptCache: false };
   const buildLayeredList = (): SkillDocument[] => {
     const base = productStore.listSkills(readOpts);
     const byId = new Map<string, SkillDocument>();
@@ -424,25 +447,25 @@ function buildWorkspaceSkillResolution(
       if (candidateId && projectById.has(candidateId)) {
         return { ok: false, error: `Skill "${candidateId}" is defined in project .Osmat/skills/ and is read-only from global skill_manage.` };
       }
-      return productStore.createSkill(input);
+      return productStore.createSkill(input, mutOpts);
     },
     patch: (id, patch) => {
       if (projectById.has(id.trim())) {
         return { ok: false, error: `Cannot patch project-scoped skill "${id.trim()}" via global skill_manage; edit <workspace>/.Osmat/skills/ directly.` };
       }
-      return productStore.patchSkill(id, patch);
+      return productStore.patchSkill(id, patch, mutOpts);
     },
     toggle: (id, enabled) => {
       if (projectById.has(id.trim())) {
         return { ok: false, error: `Cannot toggle project-scoped skill "${id.trim()}" via global skill_manage; edit <workspace>/.Osmat/skills/ directly.` };
       }
-      return productStore.toggleSkill(id, enabled);
+      return productStore.toggleSkill(id, enabled, mutOpts);
     },
     delete: (id) => {
       if (projectById.has(id.trim())) {
         return { ok: false, error: `Cannot delete project-scoped skill "${id.trim()}" via global skill_manage; remove it from <workspace>/.Osmat/skills/ directly.` };
       }
-      return productStore.deleteSkill(id);
+      return productStore.deleteSkill(id, mutOpts);
     },
   };
 
@@ -461,6 +484,7 @@ function buildWorkspaceSkillResolution(
 export function resolveWorkspaceSkills(
   productStore: ProductStore,
   workspaceRoot?: string | null,
+  options?: SkillPromptCacheOptions,
 ): WorkspaceSkillResolution {
   const projectSkillsDir = resolveSafeProjectSkillsDir(workspaceRoot);
   const projectSkills: SkillDocument[] =
@@ -468,7 +492,7 @@ export function resolveWorkspaceSkills(
       ? loadDiskSkillsFromOsmatHome(projectSkillsDir, 'project')
       : [];
 
-  return buildWorkspaceSkillResolution(productStore, projectSkills, false);
+  return buildWorkspaceSkillResolution(productStore, projectSkills, false, options?.invalidatePromptCache ?? true);
 }
 
 /**
@@ -479,16 +503,17 @@ export function resolveWorkspaceSkills(
 export async function resolveWorkspaceSkillsAsync(
   productStore: ProductStore,
   workspaceRoot?: string | null,
-  options?: { forceRefresh?: boolean },
+  options?: { forceRefresh?: boolean; invalidatePromptCache?: boolean },
 ): Promise<WorkspaceSkillResolution> {
   const forceRefresh = options?.forceRefresh === true;
+  const invalidatePromptCache = options?.invalidatePromptCache ?? true;
   const projectSkillsDir = await resolveSafeProjectSkillsDirAsync(workspaceRoot);
   const [, projectSkills] = await Promise.all([
-    productStore.syncDiskSkillsIfStaleAsync(forceRefresh),
+    productStore.syncDiskSkillsIfStaleAsync(forceRefresh, invalidatePromptCache ? undefined : { invalidatePromptCache: false }),
     projectSkillsDir
       ? loadCachedProjectSkillsAsync(productStore.osmatHome?.skillsDir, projectSkillsDir, forceRefresh)
       : Promise.resolve([]),
   ]);
 
-  return buildWorkspaceSkillResolution(productStore, projectSkills, true);
+  return buildWorkspaceSkillResolution(productStore, projectSkills, true, invalidatePromptCache);
 }

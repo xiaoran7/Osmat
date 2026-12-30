@@ -549,6 +549,7 @@ export async function handleDetachedRunControlRoute(
         afterSeq,
         ...(sub.oldestRetainedSeq !== undefined ? { oldestRetainedSeq: sub.oldestRetainedSeq } : {}),
         latestSeq: sub.latestSeq,
+        finished: sub.finished,
         message: `Requested cursor ${afterSeq} was evicted from run replay buffer; resync session state.`,
       });
       return true;

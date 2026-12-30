@@ -379,8 +379,12 @@ describe('OsmatAcpServer SQLite persistence, LRU cache, and transactional error 
     expect((errRes.error as { code: number }).code).toBe(-32603);
     const errSession = acp1.getSession(sidErr)!;
     expect(errSession.title).toBe('触发中途报错');
-    expect(errSession.entries.map((e) => e.kind)).toEqual(['user', 'assistant']);
-    expect(errSession.entries[1]).toMatchObject({ content: '中途输出文本', thinking: '中途思考' });
+    expect(errSession.entries.map((e) => e.kind)).toEqual(['user', 'system_delta', 'assistant']);
+    expect(errSession.entries[2]).toMatchObject({
+      content: '中途输出文本',
+      thinking: '中途思考',
+      parentId: errSession.entries[1]!.id,
+    });
     expect(errSession.history.map((h) => h.content)).toEqual(['触发中途报错', '中途思考', '中途输出文本']);
 
     // Case B: mid-stream cancel + throw
@@ -396,8 +400,12 @@ describe('OsmatAcpServer SQLite persistence, LRU cache, and transactional error 
     const cancelSession = acp1.getSession(sidCancel)!;
     expect(cancelSession.history.map(item => item.id)).toEqual(ids);
     expect(cancelSession.cancelled).toBe(true);
-    expect(cancelSession.entries.map((e) => e.kind)).toEqual(['user', 'assistant']);
-    expect(cancelSession.entries[1]).toMatchObject({ content: '取消前部分回复', thinking: '取消前思考' });
+    expect(cancelSession.entries.map((e) => e.kind)).toEqual(['user', 'system_delta', 'assistant']);
+    expect(cancelSession.entries[2]).toMatchObject({
+      content: '取消前部分回复',
+      thinking: '取消前思考',
+      parentId: cancelSession.entries[1]!.id,
+    });
     expect(cancelSession.history.map((h) => h.content)).toEqual(['触发中途取消', '取消前思考', '取消前部分回复']);
 
     await acp1.dispose();

@@ -396,4 +396,35 @@ describe('useCompiledPromptSync', () => {
     expect(compileProductPromptMock.mock.calls[2]?.[0]).toMatchObject({ invalidate: true });
     expect(renderHook(idleAfterModel).compiledPrompt?.stablePrefixHash).toBe('forced-refresh');
   });
+
+  it('forwards permissionPolicy and re-fetches compiled prompt when toggling Plan Mode', async () => {
+    const defaultPrompt = makePrompt('default-hash', 5055, 1623, ['read_file', 'write_file', 'exec_shell']);
+    const planPrompt = makePrompt('plan-hash', 1623, 450, ['read_file', 'todo_write']);
+    compileProductPromptMock
+      .mockResolvedValueOnce(defaultPrompt)
+      .mockResolvedValueOnce(planPrompt)
+      .mockResolvedValueOnce(defaultPrompt);
+
+    const base = makeBaseParams({ bootstrapped: true, activeSessionId: 'sess-plan', permissionPolicy: null });
+    renderHook(base);
+    await vi.advanceTimersByTimeAsync(60);
+    expect(compileProductPromptMock).toHaveBeenCalledTimes(1);
+    expect(compileProductPromptMock.mock.calls[0]?.[0]).not.toHaveProperty('permissionPolicy');
+    expect(renderHook(base).compiledPrompt?.stablePrefixHash).toBe('default-hash');
+
+    // Toggle into Plan Mode -> triggers debounced re-fetch with permissionPolicy: 'plan'
+    const planParams = { ...base, permissionPolicy: 'plan' as const };
+    renderHook(planParams);
+    await vi.advanceTimersByTimeAsync(60);
+    expect(compileProductPromptMock).toHaveBeenCalledTimes(2);
+    expect(compileProductPromptMock.mock.calls[1]?.[0]).toMatchObject({ permissionPolicy: 'plan' });
+    expect(renderHook(planParams).compiledPrompt?.stablePrefixHash).toBe('plan-hash');
+
+    // Toggle back to default mode -> triggers debounced re-fetch omitting permissionPolicy
+    renderHook(base);
+    await vi.advanceTimersByTimeAsync(60);
+    expect(compileProductPromptMock).toHaveBeenCalledTimes(3);
+    expect(compileProductPromptMock.mock.calls[2]?.[0]).not.toHaveProperty('permissionPolicy');
+    expect(renderHook(base).compiledPrompt?.stablePrefixHash).toBe('default-hash');
+  });
 });

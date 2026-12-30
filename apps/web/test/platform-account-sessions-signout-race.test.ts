@@ -151,6 +151,7 @@ vi.mock('../src/lib/platformCacheReset', async (importOriginal) => ({
 vi.mock('../src/lib/platformPush', () => ({
   attachPlatformWebPushSubscriptionSync: vi.fn(() => () => {}),
   disablePlatformWebPush: vi.fn(async () => undefined),
+  teardownForeignPlatformWebPush: vi.fn(async () => false),
 }));
 
 vi.mock('../src/lib/platformGateway', async (importOriginal) => {

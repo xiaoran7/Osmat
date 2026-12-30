@@ -8,6 +8,7 @@ import type {
   WorkspaceDirectoryEntry,
   WorkspaceTreeFileItem,
 } from '@osmat/protocol';
+import type { WorkspaceGitRefreshResult } from '../types/product';
 import {
   fetchProductJson,
   fetchWithAndroidLoopbackAuth,
@@ -43,13 +44,29 @@ function formatLocalWorkspaceFilesError(status: number, data: Record<string, unk
 export async function fetchProductWorkspaceGit(
   path?: string,
   refresh = true,
-): Promise<WorkspaceDirectoryEntry | null> {
-  if (getActiveConnectionInfo().mode !== 'server-hub') return null;
+  signal?: AbortSignal,
+): Promise<WorkspaceGitRefreshResult> {
+  if (signal?.aborted) return { ok: false, error: '', aborted: true };
+  if (getActiveConnectionInfo().mode !== 'server-hub') {
+    return { ok: false, error: '本机服务未连接，无法刷新 Git 状态', aborted: false };
+  }
   const params = new URLSearchParams();
-  if (path?.trim()) params.set('path', path.trim());
+  if (path && path.trim()) params.set('path', path);
   if (refresh) params.set('refresh', '1');
-  const res = await fetchProductJson(resolveHubApiUrl(`/v1/workspaces/git?${params.toString()}`), {}, 3_500);
-  return res.ok && res.data?.workspace ? (res.data.workspace as WorkspaceDirectoryEntry) : null;
+  const res = await fetchProductJson(
+    resolveHubApiUrl(`/v1/workspaces/git?${params.toString()}`),
+    signal ? { signal } : {},
+    3_500,
+  );
+  if (signal?.aborted) return { ok: false, error: '', aborted: true };
+  if (res.ok && res.data?.workspace) {
+    return { ok: true, workspace: res.data.workspace as WorkspaceDirectoryEntry };
+  }
+  const error =
+    (typeof res.data?.message === 'string' && res.data.message.trim()) ||
+    (typeof res.data?.error === 'string' && res.data.error.trim()) ||
+    (res.status > 0 ? `刷新 Git 状态失败 (HTTP ${res.status})` : '刷新 Git 状态失败，请检查本机服务连接');
+  return { ok: false, error, aborted: false };
 }
 
 export async function selectProductWorkspace(

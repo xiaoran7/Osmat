@@ -116,6 +116,7 @@ open class PhoneDirectWireClient(
         val thinking: String = "",
         val signature: String = "",
         val redactedData: String = "",
+        val thoughtSignature: String = "",
         val reasoningDetail: JsonObject? = null,
         val reasoningDetailOrigin: String = "",
     )

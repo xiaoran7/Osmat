@@ -224,14 +224,15 @@ export function selectUrgentRemoteIntervention(
  * incoming entries are applied.
  */
 export function reconcileRunnerInterventionEntries<
-  T extends { runnerId: string; hostGeneration?: string; turnId?: string; firstSeenAtMs?: number },
+  T extends { runnerId: string; hostGeneration?: string; turnId?: string; firstSeenAtMs?: number; sseCursor?: number },
 >(
   prev: Record<string, T>,
   updatedById: ReadonlyMap<string, RemoteRunnerInfo>,
   extractItems: (runner: RemoteRunnerInfo) => Array<[string, T]>,
-  opts?: { stale?: boolean; prevGenById?: ReadonlyMap<string, string> },
+  opts?: { stale?: boolean; helloStartCursor?: number; prevGenById?: ReadonlyMap<string, string> },
 ): Record<string, T> {
   const stale = Boolean(opts?.stale);
+  const helloStartCursor = opts?.helloStartCursor;
   const next: Record<string, T> = {};
   for (const [id, item] of Object.entries(prev)) {
     const fresh = updatedById.get(item.runnerId);
@@ -240,6 +241,9 @@ export function reconcileRunnerInterventionEntries<
       continue;
     }
     if (!stale) continue;
+    if (helloStartCursor !== undefined && !(item.sseCursor !== undefined && item.sseCursor > helloStartCursor)) {
+      continue;
+    }
     const prevGen = opts?.prevGenById?.get(fresh.id);
     const genChanged = Boolean(prevGen && fresh.hostGeneration && prevGen !== fresh.hostGeneration);
     const keepPrev = genChanged

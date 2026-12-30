@@ -7,6 +7,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import type { DovetMessageItem } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
+import { reconcileDovetPickerRoom } from '../state/dovetReconcile';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { IconChevronRight, IconDovet, IconRefresh } from './Icons';
@@ -69,16 +70,20 @@ export function DovetComposerPicker({
   const isEn = locale === 'en';
   const pickerId = useId().replace(/:/g, '');
   const pickerRooms = useMemo(() => buildPickerRooms(dovetPlugin.channels, isEn), [dovetPlugin.channels, isEn]);
-  const [room, setRoom] = useState<string>(() =>
-    pickerRooms.some((item) => item.id === 'osmat') ? 'osmat' : (pickerRooms[0]?.id ?? 'osmat'),
-  );
+  const pickerRoomIds = useMemo(() => pickerRooms.map((item) => item.id), [pickerRooms]);
+  const [room, setRoom] = useState<string>(() => reconcileDovetPickerRoom('osmat', pickerRoomIds));
+  const effectiveRoom = reconcileDovetPickerRoom(room, pickerRoomIds);
   const [pullingId, setPullingId] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const serviceRevisionRef = useRef(dovetPlugin.serviceRevision);
   serviceRevisionRef.current = dovetPlugin.serviceRevision;
-  const roomRef = useRef(room);
-  roomRef.current = room;
+  const roomRef = useRef(effectiveRoom);
+  roomRef.current = effectiveRoom;
   const pullingRef = useRef(false);
+
+  useEffect(() => {
+    if (effectiveRoom !== room) setRoom(effectiveRoom);
+  }, [effectiveRoom, room]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -90,7 +95,7 @@ export function DovetComposerPicker({
   const messageKey = (item: DovetMessageItem) => `${dovetPlugin.serviceRevision}:${item.room}:${item.id}`;
   const tabId = (key: string) => `${pickerId}-tab-${key}`;
   const panelId = `${pickerId}-panel`;
-  const activeRoomIdx = pickerRooms.findIndex((item) => item.id === room);
+  const activeRoomIdx = pickerRooms.findIndex((item) => item.id === effectiveRoom);
   const rovingRoomIdx = activeRoomIdx >= 0 ? activeRoomIdx : 0;
   const activeTabId = tabId(pickerRooms[rovingRoomIdx]!.key);
 
@@ -110,10 +115,10 @@ export function DovetComposerPicker({
   };
 
   useEffect(() => {
-    void dovetPlugin.refreshRoom(room, { silent: true });
-  }, [room, dovetPlugin.refreshRoom]);
+    void dovetPlugin.refreshRoom(effectiveRoom, { silent: true });
+  }, [effectiveRoom, dovetPlugin.refreshRoom]);
 
-  const items = (dovetPlugin.roomPages.get(room)?.items ?? []).slice(-8).reverse();
+  const items = (dovetPlugin.roomPages.get(effectiveRoom)?.items ?? []).slice(-8).reverse();
 
   const handlePick = async (item: DovetMessageItem) => {
     if (pullingRef.current) return;
@@ -169,7 +174,7 @@ export function DovetComposerPicker({
             type="button"
             className="remote-card-mini-copy"
             title={isEn ? 'Refresh' : '刷新'}
-            onClick={() => void dovetPlugin.refreshRoom(room)}
+            onClick={() => void dovetPlugin.refreshRoom(effectiveRoom)}
           >
             <IconRefresh size={12} />
           </button>
@@ -181,7 +186,7 @@ export function DovetComposerPicker({
 
       <div className="dovet-picker-rooms" role="tablist" aria-label={isEn ? 'Dovet channels' : 'Dovet 频道'}>
         {pickerRooms.map((item, idx) => {
-          const selected = room === item.id;
+          const selected = effectiveRoom === item.id;
           return (
             <button
               key={item.key}

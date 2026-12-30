@@ -63,6 +63,7 @@ import {
   OSMAT_FRESH_SOCKET_SYMBOL,
   parseRetryAfterMs,
   redactSecretsInErrorText,
+  RETRYABLE_TRANSIENT_HTTP_STATUSES,
   sanitizeUrlForError,
 } from './http-resilience.js';
 
@@ -77,7 +78,6 @@ import {
 
 const DEFAULT_ENDPOINT_BASE = 'http://127.0.0.1:3425';
 const OSMAT_WIRE_USER_AGENT = 'osmat/2.11.7';
-const RETRYABLE_WIRE_STATUS = new Set([429, 502, 503, 504, 520, 522, 524, 529]);
 const WIRE_MAX_RETRIES = 2;
 const WIRE_RETRY_DELAYS_MS = [600, 1500];
 const WIRE_MAX_RETRY_AFTER_MS = 60_000;
@@ -635,7 +635,7 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
 
       if (!res.ok) {
         const rawErr = await res.text().catch(() => '');
-        if (RETRYABLE_WIRE_STATUS.has(res.status) && !isQuotaExhausted(rawErr) &&
+        if (RETRYABLE_TRANSIENT_HTTP_STATUSES.has(res.status) && !isQuotaExhausted(rawErr) &&
             attempt < WIRE_MAX_RETRIES && firstDeltaMs === undefined) {
           const delayMs = resolveWireRetryDelayMs(res.headers, WIRE_RETRY_DELAYS_MS[attempt] ?? 1500);
           const waited = await waitAbortable(delayMs, request.signal);
@@ -711,7 +711,16 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
       const ttftMs = firstDeltaMs ?? Math.max(0, Math.round(nowMs() - startedAt));
 
       if (outcome.streamError) {
-        const safeStreamError = redactSecretsInErrorText(outcome.streamError, secretsToRedact);
+        const isUnexpectedEof = outcome.streamError.startsWith('Unexpected EOF:');
+        if (isUnexpectedEof && firstDeltaMs === undefined && attempt < WIRE_MAX_RETRIES && !request.signal?.aborted) {
+          const base = WIRE_RETRY_DELAYS_MS[attempt] ?? 1500;
+          const jittered = Math.round(base * (0.5 + Math.random() * 0.5));
+          const waited = await waitAbortable(jittered, request.signal);
+          if (waited) continue;
+        }
+        const safeStreamError = request.signal?.aborted
+          ? 'Wire request aborted during retry backoff'
+          : redactSecretsInErrorText(outcome.streamError, secretsToRedact);
         request.onEvent?.({ type: 'error', message: safeStreamError });
         return buildWireErrorTurnResult({
           protocol,
@@ -720,7 +729,7 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
           errorMessage: safeStreamError,
           ttftMs,
           partialOutcome: outcome,
-          streamInterrupted: firstDeltaMs !== undefined && outcome.streamError.startsWith('Unexpected EOF:'),
+          streamInterrupted: firstDeltaMs !== undefined && isUnexpectedEof,
         });
       }
 

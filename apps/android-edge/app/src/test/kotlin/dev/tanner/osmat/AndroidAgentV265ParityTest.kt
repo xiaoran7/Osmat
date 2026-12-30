@@ -99,6 +99,7 @@ class AndroidAgentV265ParityTest {
                 toolCalls = listOf(PhoneDirectWireClient.AgentToolCall("tc_1", "ping_box", """{"opt":"a"}""", buildJsonObject { put("opt", "a") })),
                 thinkingBlocks = listOf(
                     PhoneDirectWireClient.AgentThinkingBlock(thinking = "deep step", signature = "sig_abc"),
+                    PhoneDirectWireClient.AgentThinkingBlock(thinking = "gemini step", thoughtSignature = "sig_gemini"),
                     PhoneDirectWireClient.AgentThinkingBlock(redactedData = "redacted_blob"),
                 ),
                 reasoningContent = "openai reasoning chain",
@@ -112,7 +113,8 @@ class AndroidAgentV265ParityTest {
             msgs, listOf(toolSpec, emptyObjSpec), PhoneDirectWireClient.WireProtocol.GEMINI, reasoningEffort = "high",
         ))
         assertTrue(geminiRaw.contains("\"inlineData\"") && geminiRaw.contains("\"functionCall\"") && geminiRaw.contains("\"functionResponse\"") && geminiRaw.contains("\"_note\""))
-        assertTrue(geminiRaw.contains("\"thoughtSignature\":\"sig_abc\""))
+        assertTrue(geminiRaw.contains("\"thoughtSignature\":\"sig_gemini\""))
+        assertFalse(geminiRaw.contains("\"thoughtSignature\":\"sig_abc\""))
         assertFalse(geminiRaw.contains("\"additionalProperties\"") || geminiRaw.contains("\"\$schema\"") || geminiRaw.contains("\"default\""))
 
         // 2. Anthropic payload: image block + thinking/signature + redacted_thinking replay
@@ -121,6 +123,7 @@ class AndroidAgentV265ParityTest {
             msgs, listOf(toolSpec), PhoneDirectWireClient.WireProtocol.MESSAGES, reasoningEffort = "medium",
         ))
         assertTrue(anthropicRaw.contains("\"signature\":\"sig_abc\"") && anthropicRaw.contains("\"redacted_thinking\"") && anthropicRaw.contains("\"media_type\":\"image/png\""))
+        assertFalse(anthropicRaw.contains("sig_gemini"))
 
         // 3. OpenAI Chat Completions & Responses payloads: reasoning_content + image_url / input_image
         val chatRaw = wire.buildAgentPayload(

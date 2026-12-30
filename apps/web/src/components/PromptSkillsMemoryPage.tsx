@@ -85,7 +85,7 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   }, [activeTab, store.compiledPrompt, store.refreshCompiledPrompt]);
 
   useEffect(() => {
-    if (activeTab === 'tools') void store.refreshCompiledPrompt(true);
+    if (activeTab === 'tools') void store.refreshCompiledPrompt(false);
   }, [activeTab, store.refreshCompiledPrompt]);
 
   const handleRevokeAllowedTools = async (targetTool?: string) => {
@@ -294,7 +294,7 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
             if (tab === 'rules') return activeTab === tab ? <RulesHubTab store={store} isEn={isEn} /> : null;
             if (tab === 'commands') return activeTab === tab ? <CommandsHubTab store={store} isEn={isEn} /> : null;
             if (tab === 'memory') {
-              const root = isAndroidStandalone ? '' : store.activeSession?.workspacePath || store.selectedWorkspacePath || '';
+              const root = isAndroidStandalone ? '' : store.selectedWorkspacePath || store.activeSession?.workspacePath || '';
               return activeTab === tab ? <WorkspaceMemoryPanel key={JSON.stringify([store.gatewayBaseUrl, root])} store={store} root={root} en={isEn} /> : null;
             }
             if (tab === 'skills') {

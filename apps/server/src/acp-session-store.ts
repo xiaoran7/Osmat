@@ -288,6 +288,21 @@ export function settleCompletedAcpTurn(params: {
   }
 }
 
+function selectPreservedRecoveryEntries(entries: SessionTreeEntry[]): SessionTreeEntry[] {
+  const kept: SessionTreeEntry[] = [];
+  const skippedIds = new Set<string>();
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    if (i === 0 || entry.kind === 'compaction' || entry.kind === 'system_delta' || entry.kind === 'context_edit') {
+      const parentId = entry.parentId && skippedIds.has(entry.parentId) ? (kept.at(-1)?.id ?? null) : entry.parentId;
+      kept.push(parentId === entry.parentId ? entry : { ...entry, parentId });
+    } else {
+      skippedIds.add(entry.id);
+    }
+  }
+  return kept;
+}
+
 export function recoverCaughtAcpTurn(params: {
   session: AcpSessionState;
   store: AcpSessionStore | null;
@@ -301,8 +316,9 @@ export function recoverCaughtAcpTurn(params: {
 }): void {
   const { session, store, snap, entries, resolvedMode, modelId, wasCancelled, partial, caughtAt } = params;
   const completedTurn = entries.some(entry => entry.kind === 'assistant' || entry.kind === 'tool_result');
-  if (partial || completedTurn) {
-    const completed = completedTurn ? entries : entries.slice(0, 1);
+  const hasCompaction = entries.some(entry => entry.kind === 'compaction' || entry.kind === 'context_edit');
+  if (partial || completedTurn || hasCompaction) {
+    const completed = completedTurn ? entries : selectPreservedRecoveryEntries(entries);
     session.cancelled = wasCancelled;
     session.history.length = snap.priorHistoryCount + 1;
     settleCompletedAcpTurn({

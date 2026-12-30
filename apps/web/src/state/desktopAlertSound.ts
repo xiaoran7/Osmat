@@ -9,7 +9,7 @@
 export const DEFAULT_QUIET_HOURS_START = '22:00';
 export const DEFAULT_QUIET_HOURS_END = '08:00';
 
-export type DesktopAlertSoundKind = 'reply' | 'approval' | 'error' | 'test' | 'alert';
+export type DesktopAlertSoundKind = 'reply' | 'approval' | 'question' | 'error' | 'test' | 'alert';
 
 export interface QuietHoursPrefs {
   quietHoursEnabled?: boolean;
@@ -126,7 +126,7 @@ export function ensureDesktopAudioGestureUnlock(): void {
 
 function synthesizeChime(ctx: AudioContext, kind: DesktopAlertSoundKind): boolean {
   const profileKey: 'reply' | 'approval' | 'error' =
-    kind === 'approval' || kind === 'error' ? kind : 'reply';
+    kind === 'approval' || kind === 'question' ? 'approval' : kind === 'error' ? 'error' : 'reply';
   const steps = CHIME_PROFILES[profileKey];
   try {
     const baseTime = typeof ctx.currentTime === 'number' ? ctx.currentTime : 0;

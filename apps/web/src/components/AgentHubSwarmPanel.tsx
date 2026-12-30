@@ -58,18 +58,50 @@ function stripAgentPrefix(raw?: string | null): string {
   return (raw ?? '').trim().toLowerCase().replace(/^antigravity[_:-]/, '');
 }
 
+export type SwarmPhaseKind = 'ended' | 'working' | 'waiting' | 'stopped';
+
+export function classifySwarmPhase(member: Pick<SwarmMemberInfo, 'killed' | 'phase'>): SwarmPhaseKind {
+  if (member.killed || /KILL|END/i.test(member.phase)) return 'ended';
+  if (/RUN|WORK|EXEC|ACTIVE/i.test(member.phase)) return 'working';
+  if (/WAIT|IDLE|READY/i.test(member.phase)) return 'waiting';
+  return 'stopped';
+}
+
 function phaseDotClass(member: SwarmMemberInfo): string {
-  if (member.killed || member.phase === 'KILLED') return 'is-killed';
-  if (/RUN|WORK|EXEC/i.test(member.phase)) return 'is-running';
-  if (/WAIT|IDLE|READY/i.test(member.phase)) return 'is-waiting';
-  return 'is-stopped';
+  switch (classifySwarmPhase(member)) {
+    case 'ended':
+      return 'is-killed';
+    case 'working':
+      return 'is-running';
+    case 'waiting':
+      return 'is-waiting';
+    case 'stopped':
+      return 'is-stopped';
+  }
 }
 
 function phaseLabel(member: SwarmMemberInfo, isEn: boolean): string {
-  if (member.killed || member.phase === 'KILLED') return isEn ? 'Ended' : '已结束';
-  if (/RUN|WORK|EXEC/i.test(member.phase)) return isEn ? 'Working' : '执行中';
-  if (/WAIT/i.test(member.phase)) return isEn ? 'Waiting' : '待命中';
-  return isEn ? 'Stopped' : '已停止';
+  switch (classifySwarmPhase(member)) {
+    case 'ended':
+      return isEn ? 'Ended' : '已结束';
+    case 'working':
+      return isEn ? 'Working' : '执行中';
+    case 'waiting':
+      return isEn ? 'Waiting' : '待命中';
+    case 'stopped':
+      return isEn ? 'Stopped' : '已停止';
+  }
+}
+
+type SwarmPanelError =
+  | { kind: 'fetch' }
+  | { kind: 'switch'; conversationId: string; titleHint: string; label: string };
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof Error && err.name === 'AbortError') ||
+    (typeof err === 'object' && err !== null && (err as { name?: unknown }).name === 'AbortError')
+  );
 }
 
 export interface AgentHubSwarmPanelProps {
@@ -97,13 +129,18 @@ export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
   const [swarm, setSwarm] = useState<SwarmSnapshot | null>(null);
   const [expanded, setExpanded] = useState<boolean>(false);
   const [openingId, setOpeningId] = useState<string | null>(null);
+  const [panelError, setPanelError] = useState<SwarmPanelError | null>(null);
   const reqSeqRef = useRef<number>(0);
   const abortRef = useRef<AbortController | null>(null);
+  const swarmRef = useRef<SwarmSnapshot | null>(null);
+  swarmRef.current = swarm;
 
   const fetchSwarm = useCallback(async () => {
     if (!isAntigravity || !isLocalHostRunner || !lookupId) {
       abortRef.current?.abort();
+      swarmRef.current = null;
       setSwarm(null);
+      setPanelError(null);
       return;
     }
     abortRef.current?.abort();
@@ -113,19 +150,29 @@ export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
     try {
       const url = resolveHubApiUrl(`/v1/antigravity/swarm/${encodeURIComponent(lookupId)}`);
       const res = await fetchWithAndroidLoopbackAuth(url, { method: 'GET', signal: ctrl.signal });
-      if (!res.ok || seq !== reqSeqRef.current) return;
+      if (seq !== reqSeqRef.current) return;
+      if (res.status === 404) return;
+      if (!res.ok) {
+        if (swarmRef.current) setPanelError({ kind: 'fetch' });
+        return;
+      }
       const body = (await res.json()) as { ok?: boolean; swarm?: SwarmSnapshot | null };
       if (seq !== reqSeqRef.current) return;
       const next = body.swarm ?? null;
+      swarmRef.current = next;
       setSwarm(next);
-    } catch {
-      /* read-only optional swarm panel */
+      setPanelError(null);
+    } catch (err) {
+      if (seq !== reqSeqRef.current || ctrl.signal.aborted || isAbortError(err)) return;
+      if (swarmRef.current) setPanelError({ kind: 'fetch' });
     }
   }, [isAntigravity, isLocalHostRunner, lookupId]);
 
   useEffect(() => {
+    swarmRef.current = null;
     setSwarm(null);
     setExpanded(false);
+    setPanelError(null);
     void fetchSwarm();
     return () => {
       reqSeqRef.current += 1;
@@ -147,10 +194,11 @@ export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
   const currentNormId = useMemo(() => stripAgentPrefix(session.providerSessionId), [session.providerSessionId]);
 
   const openLinkedConversation = useCallback(
-    async (targetConversationId: string, titleHint: string) => {
+    async (targetConversationId: string, titleHint: string, targetLabel?: string) => {
       const normTarget = stripAgentPrefix(targetConversationId);
       if (!normTarget || normTarget === currentNormId) return;
       triggerTactileFeedback('tick');
+      const label = targetLabel || titleHint;
       const targetKeys = new Set(canonicalSubagentLookupKeys(session.runnerId, targetConversationId, session.agent));
       const existing = sessions.find(
         (s) =>
@@ -159,10 +207,14 @@ export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
             canonicalSubagentLookupKeys(s.runnerId, s.providerSessionId, s.agent).some((k) => targetKeys.has(k))),
       );
       if (existing) {
+        setPanelError(null);
         selectRemoteSession(existing.runnerId, existing.hubSessionId);
         return;
       }
-      if (!runner) return;
+      if (!runner) {
+        setPanelError({ kind: 'switch', conversationId: targetConversationId, titleHint, label });
+        return;
+      }
       setOpeningId(normTarget);
       try {
         const cand =
@@ -180,8 +232,13 @@ export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
           } satisfies RemoteDiscoveryCandidate);
         const hubId = await resumeCandidate(runner, cand);
         if (hubId) {
+          setPanelError(null);
           selectRemoteSession(runner.id, hubId);
+        } else {
+          setPanelError({ kind: 'switch', conversationId: targetConversationId, titleHint, label });
         }
+      } catch {
+        setPanelError({ kind: 'switch', conversationId: targetConversationId, titleHint, label });
       } finally {
         setOpeningId(null);
       }
@@ -191,6 +248,29 @@ export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
 
   if (!swarm) return null;
   const recentBoard = swarm.board.slice(-10).reverse();
+  const errorNotice = panelError ? (
+    <div className={`ah-swarm-error${expanded ? '' : ' is-collapsed'}`} role="alert">
+      <span className="ah-swarm-error-text">
+        {panelError.kind === 'fetch'
+          ? (isEn ? 'Could not refresh swarm status' : '无法刷新 Swarm 状态')
+          : (isEn ? `Could not switch to ${panelError.label}` : `无法切换到 ${panelError.label}`)}
+      </span>
+      <button
+        type="button"
+        className="ah-swarm-error-retry"
+        disabled={panelError.kind === 'switch' && openingId === stripAgentPrefix(panelError.conversationId)}
+        onClick={() => {
+          if (panelError.kind === 'fetch') {
+            void fetchSwarm();
+          } else {
+            void openLinkedConversation(panelError.conversationId, panelError.titleHint, panelError.label);
+          }
+        }}
+      >
+        {isEn ? 'Retry' : '重试'}
+      </button>
+    </div>
+  ) : null;
   return (
       <section className="ah-swarm-panel" aria-label={isEn ? 'Antigravity Swarm' : 'Antigravity Swarm 协同'}>
         <div className="ah-swarm-head-row">
@@ -225,12 +305,18 @@ export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
               type="button"
               className="ah-swarm-back-btn"
               disabled={openingId === stripAgentPrefix(swarm.coordinatorConversationId)}
-              onClick={() => void openLinkedConversation(swarm.coordinatorConversationId, swarm.title || 'Coordinator')}
+              onClick={() => void openLinkedConversation(
+                swarm.coordinatorConversationId,
+                swarm.title || 'Coordinator',
+                isEn ? 'coordinator' : '主会话',
+              )}
             >
               {isEn ? 'Back to coordinator' : '返回主会话'}
             </button>
           ) : null}
         </div>
+
+        {!expanded ? errorNotice : null}
 
         {expanded ? (
           <ScrollableCodeRegion
@@ -250,15 +336,17 @@ export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
                 const normCid = stripAgentPrefix(m.conversationId);
                 const isSelf = normCid !== '' && normCid === currentNormId;
                 const isOpening = openingId === normCid;
+                const isEnded = classifySwarmPhase(m) === 'ended';
                 const shortModel = formatShortModelLabel(m.model);
                 return (
                   <button
                     key={m.name}
                     type="button"
-                    className={`ah-swarm-member${isSelf ? ' is-current' : ''}${m.killed ? ' is-killed' : ''}`}
+                    className={`ah-swarm-member${isSelf ? ' is-current' : ''}${isEnded ? ' is-killed' : ''}`}
+                    aria-current={isSelf ? 'true' : undefined}
                     disabled={isSelf || !m.conversationId || isOpening}
                     title={m.taskSummary || `${m.name} (${m.phase})`}
-                    onClick={() => void openLinkedConversation(m.conversationId, `${swarm.title} · @${m.name}`)}
+                    onClick={() => void openLinkedConversation(m.conversationId, `${swarm.title} · @${m.name}`, `@${m.name}`)}
                   >
                     <span className="ah-swarm-member-top">
                       <span className={`ah-swarm-dot ${phaseDotClass(m)}`} aria-hidden="true" />
@@ -280,6 +368,8 @@ export const AgentHubSwarmPanel = memo(function AgentHubSwarmPanel({
                 );
               })}
             </div>
+
+            {errorNotice}
 
             {recentBoard.length > 0 ? (
               <details className="ah-swarm-board">

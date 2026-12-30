@@ -16,6 +16,8 @@ import {
   isIndeterminateHttpStatus,
   isSyntheticLocalRunnerId,
   normalizeCommandReceiptResponse,
+  normalizeReceiptStatus,
+  type LocalDirectHttpResult,
 } from './local-runner-protocol.js';
 
 export interface CrossDeviceToolResult {
@@ -60,6 +62,102 @@ function syntheticLocalRunnerOfflineResult(includeData = false): CrossDeviceTool
     status: 503,
     message,
     ...(includeData ? { data: { status: 503, code: 'runner_offline', error: 'runner_offline', message } } : {}),
+  };
+}
+
+function indeterminateCommandResult(
+  session: Record<string, unknown>,
+  status?: number,
+): CrossDeviceToolResult {
+  return {
+    ok: false,
+    code: 'COMMAND_OUTCOME_UNKNOWN',
+    ...(typeof status === 'number' && status >= 400 ? { status } : {}),
+    data: { ...session, status: 'indeterminate' },
+    message: 'Use read_session with this commandId before retrying.',
+  };
+}
+
+function normalizeLocalDirectCommandResult(
+  direct: LocalDirectHttpResult,
+  localSession: Record<string, unknown>,
+  runnerId: string,
+  hubSessionId: string,
+  clientCmdId: string,
+): CrossDeviceToolResult {
+  if (direct.status === 499 && direct.body.pre_send_abort === true) {
+    return {
+      ok: false,
+      code: String(direct.body.code ?? 'CLIENT_ABORTED'),
+      status: 499,
+      message: String(direct.body.message ?? 'Client disconnected.'),
+    };
+  }
+  if (direct.status === 503 && direct.body.pre_delivery === true) {
+    return {
+      ok: false,
+      code: String(direct.body.error ?? 'command_rejected'),
+      status: direct.status,
+      data: { ...localSession, status: 'rejected', local: true },
+      message: String(direct.body.message ?? 'Local command rejected.'),
+    };
+  }
+  if (
+    isIndeterminateCommandStatus(direct.status) ||
+    direct.body.error === 'command_outcome_unknown' ||
+    direct.body.error === 'indeterminate' ||
+    direct.body.indeterminate === true
+  ) {
+    return indeterminateCommandResult(localSession, direct.status);
+  }
+  const hasReceipt = asObject(direct.body.receipt) !== null;
+  const normalized = hasReceipt
+    ? normalizeCommandReceiptResponse(direct.status, direct.body, {
+        runnerId,
+        fallbackHubSessionId: hubSessionId,
+        fallbackCommandId: clientCmdId,
+        localDirect: true,
+      })
+    : { status: direct.status, body: direct.body };
+
+  if (normalized.body.ok !== true) {
+    if (normalized.body.indeterminate === true || normalized.body.error === 'indeterminate') {
+      return indeterminateCommandResult(localSession, normalized.status);
+    }
+    const receipt = asObject(normalized.body.receipt);
+    const normalizedReceiptStatus = normalizeReceiptStatus(receipt?.status);
+    const receiptStatus =
+      normalizedReceiptStatus === 'cancelled' ||
+      normalizedReceiptStatus === 'failed' ||
+      normalizedReceiptStatus === 'rejected'
+        ? normalizedReceiptStatus
+        : 'rejected';
+    const code =
+      typeof normalized.body.error === 'string' && normalized.body.error.trim()
+        ? normalized.body.error.trim()
+        : 'command_rejected';
+    const message =
+      typeof normalized.body.message === 'string' && normalized.body.message.trim()
+        ? normalized.body.message.trim()
+        : 'Local command rejected.';
+    return {
+      ok: false,
+      code,
+      ...(normalized.status >= 400 ? { status: normalized.status } : {}),
+      data: { ...localSession, status: receiptStatus, local: true },
+      message,
+    };
+  }
+
+  const receipt = asObject(normalized.body.receipt);
+  const receiptStatus = normalizeReceiptStatus(receipt?.status);
+  const okStatus =
+    receiptStatus === 'running' || receiptStatus === 'succeeded' || receiptStatus === 'accepted'
+      ? receiptStatus
+      : 'accepted';
+  return {
+    ok: true,
+    data: { ...localSession, status: okStatus, accepted: true, local: true },
   };
 }
 
@@ -253,46 +351,7 @@ async function submitRunnerCommand(params: {
   if (localRunnerDirect) {
     const direct = await localRunnerDirect.executeCommandDirect(runnerId, payload, signal);
     if (direct.handled) {
-      if (direct.status === 499 && direct.body.pre_send_abort === true) {
-        return {
-          ok: false,
-          code: String(direct.body.code ?? 'CLIENT_ABORTED'),
-          status: 499,
-          message: String(direct.body.message ?? 'Client disconnected.'),
-        };
-      }
-      if (direct.body.ok !== true) {
-        if (direct.status === 503 && direct.body.pre_delivery === true) {
-          return {
-            ok: false,
-            code: String(direct.body.error ?? 'command_rejected'),
-            status: direct.status,
-            data: { ...localSession, status: 'rejected', local: true },
-            message: String(direct.body.message ?? 'Local command rejected.'),
-          };
-        }
-        if (
-          isIndeterminateCommandStatus(direct.status) ||
-          direct.body.error === 'command_outcome_unknown' ||
-          direct.body.error === 'indeterminate' ||
-          direct.body.indeterminate === true
-        ) {
-          return {
-            ok: false,
-            code: 'COMMAND_OUTCOME_UNKNOWN',
-            ...(direct.status >= 400 ? { status: direct.status } : {}),
-            data: { ...localSession, status: 'indeterminate' },
-            message: 'Use read_session with this commandId before retrying.',
-          };
-        }
-        return {
-          ok: false,
-          code: String(direct.body.error ?? 'command_rejected'),
-          ...(direct.status >= 400 ? { status: direct.status } : {}),
-          message: String(direct.body.message ?? 'Local command rejected.'),
-        };
-      }
-      return { ok: true, data: { ...localSession, status: 'accepted', accepted: true, local: true } };
+      return normalizeLocalDirectCommandResult(direct, localSession, runnerId, hubSessionId, clientCmdId);
     }
     fellBackFromLocal = true;
   }

@@ -326,7 +326,7 @@ export function readWorktreeIncludeCandidates(
 ): string[] {
   let rawCandidates: string[] = [...DEFAULT_INCLUDE_FILES];
   try {
-    const { absPath: includeFile } = resolveJailedWorkspacePath(realMainRepo, '.worktreeinclude', dataDirCtx);
+    const { absPath: includeFile } = resolveJailedWorkspacePath(realMainRepo, '.worktreeinclude', dataDirCtx, false, { enforceIgnore: false });
     const includeLst = lstatSync(includeFile, { throwIfNoEntry: false });
     if (includeLst?.isFile() && includeLst.size <= MAX_INCLUDE_FILE_BYTES) {
       const raw = readFileSync(includeFile, 'utf8');
@@ -369,10 +369,10 @@ export function copyWorktreeIncludes(
   for (const cleanRel of candidates) {
     if (opts?.allowedRelPaths && !opts.allowedRelPaths.has(cleanRel)) continue;
     try {
-      const { absPath: src } = resolveJailedWorkspacePath(realMainRepo, cleanRel, dataDirCtx);
+      const { absPath: src } = resolveJailedWorkspacePath(realMainRepo, cleanRel, dataDirCtx, false, { enforceIgnore: false });
       const lst = lstatSync(src, { throwIfNoEntry: false });
       if (!lst || lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_INCLUDE_FILE_BYTES) continue;
-      const { absPath: dst } = resolveJailedWorkspacePath(realWorktree, cleanRel, dataDirCtx);
+      const { absPath: dst } = resolveJailedWorkspacePath(realWorktree, cleanRel, dataDirCtx, false, { enforceIgnore: false });
       if (lstatSync(dst, { throwIfNoEntry: false })) continue;
       mkdirSync(dirname(dst), { recursive: true });
       copyFileSync(src, dst);

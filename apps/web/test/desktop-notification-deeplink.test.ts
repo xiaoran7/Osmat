@@ -292,6 +292,7 @@ describe('desktop notification deep-link hydration guard', () => {
             },
           ],
           fromCache,
+          verifiedLocalRunnerId: 'local-runner',
           activeTargetRef,
           onSelectNative,
           setActiveTarget: (updater) => {

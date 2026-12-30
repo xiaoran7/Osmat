@@ -465,6 +465,11 @@ mark.chat-find-mark.is-active { background: #a84b00; color: #ffffff; box-shadow:
 .cmdk-search-row:focus-within { border-color: var(--cds-clay-ink); }
 .cmdk-search-row input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 16px; color: var(--remote-ink); }
 .cmdk-search-row input::-webkit-search-cancel-button { appearance: none; }
+.cmdk-search-row .cmdk-search-clear { color: var(--remote-secondary); border-radius: 8px; }
+.cmdk-search-row .cmdk-search-clear:focus-visible { outline: 2px solid var(--cds-clay); outline-offset: 2px; }
+@media (pointer: coarse) {
+  .cmdk-search-row .cmdk-search-clear { min-width: 44px; min-height: 44px; }
+}
 .cmdk-modes { display: flex; gap: 6px; margin-inline: 14px; }
 .cmdk-modes button, .cmdk-filter {
   color: var(--remote-secondary); font-size: .875rem; font-weight: 500; border: 0; border-radius: 18px;
