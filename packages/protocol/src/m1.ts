@@ -580,12 +580,59 @@ export interface LiveAgentLoopOptions extends ExtendedHostToolHandlers {
   strengthProfile?: ModelStrengthProfile;
   generationParams?: ModelGenerationParams;
   tieredTools?: boolean;
+  webSearchMode?: WebSearchMode;
   extraTools?: WireToolSchema[];
   extraToolExecutor?: (
     call: WireToolCall,
     options?: { signal?: AbortSignal },
   ) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
   prefetchDrainTimeoutMs?: number;
+}
+
+export type WebSearchMode = 'off' | 'auto' | 'on';
+
+export type WebSearchProviderId = 'auto' | 'searxng' | 'brave' | 'tavily' | 'duckduckgo';
+
+export interface WebSearchSettings {
+  defaultProvider: WebSearchProviderId;
+  searxngUrl: string;
+  braveApiKey: string;
+  tavilyApiKey: string;
+  maxResults: number;
+}
+
+export interface PublicWebSearchSettings {
+  defaultProvider: WebSearchProviderId;
+  searxngUrl: string;
+  braveApiKey: '';
+  tavilyApiKey: '';
+  hasBraveApiKey: boolean;
+  braveApiKeyMasked: string;
+  hasTavilyApiKey: boolean;
+  tavilyApiKeyMasked: string;
+  maxResults: number;
+}
+
+export const DEFAULT_WEB_SEARCH_SETTINGS: WebSearchSettings = {
+  defaultProvider: 'auto',
+  searxngUrl: '',
+  braveApiKey: '',
+  tavilyApiKey: '',
+  maxResults: 6,
+};
+
+export function isWebSearchMode(value: unknown): value is WebSearchMode {
+  return value === 'off' || value === 'auto' || value === 'on';
+}
+
+export function isWebSearchProviderId(value: unknown): value is WebSearchProviderId {
+  return value === 'auto' || value === 'searxng' || value === 'brave' || value === 'tavily' || value === 'duckduckgo';
+}
+
+export function clampWebSearchMaxResults(value: unknown, fallback = DEFAULT_WEB_SEARCH_SETTINGS.maxResults): number {
+  const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : Number.NaN;
+  if (!Number.isFinite(n)) return Math.max(1, Math.min(12, Math.floor(fallback)));
+  return Math.max(1, Math.min(12, Math.floor(n)));
 }
 
 export interface LiveAgentLoopResult {

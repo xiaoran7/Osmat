@@ -7,20 +7,20 @@
  * Author: Tanner
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { classifyRunError, deriveBranchPromptKey, isReasoningEffort, parseContextPolicy, resolveBranchTodos } from '@osmat/protocol';
+import { classifyRunError, deriveBranchPromptKey, isReasoningEffort, isWebSearchMode, parseContextPolicy, resolveBranchTodos } from '@osmat/protocol';
 import type {
   ExecutionPlane, HarnessMode, ModelDescriptor, ModelStrengthProfile,
-  ResolvedHarnessMode, TerminalEngineKind,
+  ResolvedHarnessMode, TerminalEngineKind, WebSearchMode,
 } from '@osmat/protocol';
 import {
-  analyzeTaskPrompt, formatShanghaiDate, initializeLoopToolSurface,
+  analyzeTaskPrompt, initializeLoopToolSurface,
   parseManualCompactSlashCommand, routeTaskAndModel, runAdaptiveAgentLoop,
 } from '@osmat/harness';
 import { validateMagpieEndpoint } from '@osmat/plugins';
 import { getOrCreateWorkspaceOps, probeHostCapabilities } from './host-capabilities.js';
 import { resolveStrictRegisteredWorkspace, type OsmatProductRouteOptions } from './routes-product.js';
 import {
-  createRunCheckpointHandler, InvalidActiveLeafIdError, isRunAuthoritativeForSession,
+  conversationDate, createRunCheckpointHandler, InvalidActiveLeafIdError, isRunAuthoritativeForSession,
   materializeLegacyFlatSessionParents, resolveAndValidateStreamRunLeaf,
 } from './product-store-helpers.js';
 import {
@@ -30,6 +30,7 @@ import {
 import { MAX_RUN_BODY_BYTES, RunIdConflictError, type ActiveRunController } from './product-run-registry.js';
 import { createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal } from './production-executors.js';
 import { botRunContext } from './routes-bots.js';
+import { resolveEffectiveSessionStartInstruction, resolveSessionCreationPersonaDefaults } from './assistant-persona-runtime.js';
 import { leadRunLimits } from './routes-teams.js';
 import { parseDispatchMode, parseWriteScopeInput } from './routes-collab.js';
 import { resolveEnabledProjectRulesAsync } from './rules-sync-async.js';
@@ -61,11 +62,6 @@ import { discoverMagpieModelsReadOnly, readJsonBody, resolveEffectiveUpstreamBas
 import type { OsmatHubStore } from './store.js';
 
 export { getOrCreateWorkspaceOps, probeHostCapabilities };
-
-function conversationDate(createdAt?: string): string {
-  const start = createdAt ? Date.parse(createdAt) : NaN;
-  return formatShanghaiDate(Number.isFinite(start) ? new Date(start) : undefined);
-}
 
 export async function handleProductRuntimeRoute(
   req: IncomingMessage,
@@ -150,7 +146,9 @@ export async function handleProductRuntimeRoute(
     const deferredTools = deferredToolPool.filter((tool) => !toolSchemaMap.has(tool.name));
     const deferredToolNames = deferredTools.map((tool) => tool.name);
     const registeredTools = [...activeTools, ...deferredTools].map(({ name, description }) => ({ name, description }));
-    const own = botRunContext(options, sessionId ?? '', typeof body.startInstruction === 'string' ? body.startInstruction : settings.startInstruction);
+    const own = botRunContext(options, sessionId ?? '', resolveEffectiveSessionStartInstruction({
+      options, sessionId: sessionId ?? '', session: existingSession, settings, preview: body,
+    }));
 
     const compileParams = {
       model, decision, diy, strengthProfile, permissionPolicy, capabilities, agentsMdContent: resolvedRules.content,
@@ -299,7 +297,17 @@ export async function handleProductRuntimeRoute(
     let session = requestedSessionId ? productStore.getSession(requestedSessionId) : undefined;
     const autoTitle = effectivePrompt.replace(/\s+/g, ' ').slice(0, 64);
 
-    const requestedModelId = typeof body.modelId === 'string' && body.modelId.trim() ? body.modelId.trim() : (session?.modelId ?? settings.defaultModelId);
+    const parsedGenParams = parseGenerationParamsFromBody(body);
+    if (!parsedGenParams.ok) {
+      sendJson(res, 400, { ok: false, error: 'invalid_generation_params', field: parsedGenParams.field, message: parsedGenParams.message });
+      return true;
+    }
+    const personaDefaultsForNew = !session
+      ? resolveSessionCreationPersonaDefaults({ body, settings, parsedGenParams: parsedGenParams.value, hasExplicitGenParams: parsedGenParams.hasField })
+      : null;
+    const requestedModelId = typeof body.modelId === 'string' && body.modelId.trim()
+      ? body.modelId.trim()
+      : (session?.modelId ?? personaDefaultsForNew?.modelId ?? settings.defaultModelId);
     const requestedAgentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : (session?.agentId ?? 'osmat');
     const strengthProfile: ModelStrengthProfile =
       body.strengthProfile === 'strong-pi' || body.strengthProfile === 'weak-omo' || body.strengthProfile === 'auto'
@@ -307,16 +315,12 @@ export async function handleProductRuntimeRoute(
         : (session?.strengthProfile ?? 'auto');
     const rawMode: HarnessMode = typeof body.harnessMode === 'string' ? (body.harnessMode as HarnessMode) : (session?.harnessMode ?? settings.defaultHarnessMode);
     const requestedMode = resolveEffectiveHarnessMode(rawMode, strengthProfile);
+    const webSearchMode: WebSearchMode = isWebSearchMode(body.webSearchMode) ? body.webSearchMode : 'auto';
     const permissionPolicy = parseRequestedPermissionPolicy(body.permissionPolicy);
     const explicitBodyEffort = body.effort === '' ? '' : isReasoningEffort(body.effort) ? body.effort : undefined;
     const requestedEffort = explicitBodyEffort !== undefined
       ? explicitBodyEffort
-      : (isReasoningEffort(session?.effort) ? session.effort : '');
-    const parsedGenParams = parseGenerationParamsFromBody(body);
-    if (!parsedGenParams.ok) {
-      sendJson(res, 400, { ok: false, error: 'invalid_generation_params', field: parsedGenParams.field, message: parsedGenParams.message });
-      return true;
-    }
+      : (isReasoningEffort(session?.effort) ? session.effort : (personaDefaultsForNew?.effort ?? ''));
     const requestedPlane: ExecutionPlane = typeof body.executionPlane === 'string' ? (body.executionPlane as ExecutionPlane) : (session?.executionPlane ?? settings.defaultExecutionPlane);
     const requestedWsPath = resolveBinding(body.workspacePath, session?.workspacePath);
     if (requestedWsPath === null) return true;
@@ -346,9 +350,10 @@ export async function handleProductRuntimeRoute(
       session = productStore.createSession({
         sessionId: requestedSessionId, title: autoTitle,
         workspacePath: requestedWsPath, agentId: requestedAgentId, strengthProfile,
+        ...(personaDefaultsForNew ?? {}),
         ...(explicitBodyEffort !== undefined ? { effort: explicitBodyEffort } : {}),
-        ...(parsedGenParams.hasField && parsedGenParams.value ? { generationParams: parsedGenParams.value } : {}),
-        modelId: requestedModelId, harnessMode: requestedMode, executionPlane: requestedPlane,
+        ...(requestedModelId ? { modelId: requestedModelId } : {}),
+        harnessMode: requestedMode, executionPlane: requestedPlane,
       });
     } else {
       if (truncateBefore) {
@@ -440,7 +445,10 @@ export async function handleProductRuntimeRoute(
       releaseCollabLease = collabPrep?.release;
       const effectiveWorkspace = baseWorkspace;
       const lead = leadRunLimits(options.teams, session.sessionId);
-      const own = botRunContext(options, session.sessionId, settings.startInstruction);
+      const effectiveStartInstruction = resolveEffectiveSessionStartInstruction({
+        options, sessionId: session.sessionId, session, settings,
+      });
+      const own = botRunContext(options, session.sessionId, effectiveStartInstruction);
       const guardedWorkspace = collabPrep?.workspace ?? baseWorkspace;
 
       // External CLIs (Claude Code / Codex / Gemini CLI / OpenCode) run through the official
@@ -565,7 +573,7 @@ export async function handleProductRuntimeRoute(
       const hostHandlers = createServerHostToolHandlers({
         workspace: effectiveWorkspace, desktopBridge, sessionId: session.sessionId, sessionCwds: options.sessionCwds,
         skipAdbProbe: options.skipAdbProbe, adbBinPath: options.adbBinPath, adbRunner: options.adbRunner,
-        signal: runCtrl.abortController.signal, fetchImpl: options.fetchImpl,
+        signal: runCtrl.abortController.signal, fetchImpl: options.fetchImpl, webSearchConfig: settings.webSearch,
         shellError: collabPrep?.shellError,
         onCheckpointCreated: createRunCheckpointHandler({
           store: productStore, sessionId: session.sessionId, runEpoch, runCtrl, workspacePath: effectiveWsRoot,
@@ -632,8 +640,12 @@ export async function handleProductRuntimeRoute(
 
       const useDreams = !manual && !own.isBot && endpointBase === resolveEffectiveUpstreamBase(configuredStoredBase) && !hasExplicitRunKey
         && !requestedSlotId && (!session.workspacePath || !!requestedWsPath);
+      const webSearchGroundingNote = webSearchMode === 'on'
+        ? 'Web search is enabled for this turn: use the `web_search` tool to verify recent, time-sensitive, or external facts before answering.'
+        : '';
       const coordinationContext = [
         collabPrep?.coordinationContext, lead?.context, mentionRes?.contextBlock,
+        webSearchGroundingNote,
         useDreams && productStore.dreams.context(effectiveWsRoot, effectivePrompt),
       ].filter(Boolean).join('\n\n');
       const resolvedGenerationParams = resolveRunGenerationParams({
@@ -646,7 +658,7 @@ export async function handleProductRuntimeRoute(
       const loopRes = await runAdaptiveAgentLoop({
         prompt: effectivePrompt, images: attachedImages, documents: attachedDocuments, sessionId: session.sessionId, runId: runCtrl.runId, model, decision, diy: effectiveDiy,
         strengthProfile, ...(resolvedGenerationParams ? { generationParams: resolvedGenerationParams } : {}),
-        tieredTools: useTieredTools, contextPolicy: parseContextPolicy(body.contextPolicy),
+        tieredTools: useTieredTools, webSearchMode, contextPolicy: parseContextPolicy(body.contextPolicy),
         permissionPolicy: effectivePermissionPolicy, autoApprove: settings.autoApprove,
         sessionAllowedTools: session.allowedTools,
         onAllowToolInSession: (toolName) => {

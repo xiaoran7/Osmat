@@ -101,6 +101,7 @@ export function mergeBootstrapSessionsPreservingEntries(
       existing.workspacePath === nextItem.workspacePath &&
       existing.workspaceLabel === nextItem.workspaceLabel &&
       existing.harnessMode === nextItem.harnessMode &&
+      existing.permissionPolicy === nextItem.permissionPolicy &&
       existing.executionPlane === nextItem.executionPlane &&
       existing.strengthProfile === nextItem.strengthProfile &&
       existing.generationParams?.temperature === nextItem.generationParams?.temperature &&

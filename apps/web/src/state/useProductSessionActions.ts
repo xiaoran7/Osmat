@@ -8,14 +8,14 @@ import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import { firstPromptTitle } from '../lib/codexTranscript';
 import type { SessionExportAction } from '../lib/sessionExport';
 import type {
-  ExecutionPlane, HarnessMode, ModelStrengthProfile, PersistentChatSession,
+  ExecutionPlane, HarnessMode, ModelGenerationParams, ModelStrengthProfile, PermissionPolicy, PersistentChatSession,
 } from '@osmat/protocol';
 import type {
   ActiveStreamingRun, ComposerDocumentAttachment, ComposerImageAttachment, ConnectionRuntimeMode, MainPageId,
   ProductEffortLevel, QueuedFollowUpItem, QuotedSnippet,
 } from '../types/product';
 import {
-  clearSessionQueueInRecord, migrateScopedItemsInRecord, WELCOME_ATTACHMENT_SCOPE,
+  applyLocalSessionPatch, clearSessionQueueInRecord, migrateScopedItemsInRecord, WELCOME_ATTACHMENT_SCOPE, type LocalSessionPatch,
 } from './productSessionTree';
 import {
   createProductSession, deleteProductSession, exportProductSessionMarkdown,
@@ -24,7 +24,7 @@ import {
 } from './productApiClient';
 import { runGuardedBranchFromEntry, runGuardedSessionFork, type ForkSessionOptions } from './productBranchSwitcher';
 import { captureGatewayScopeGuard } from './productGatewaySwitch';
-import { applyConfirmedSessionPatch } from './sessionPatchMerge';
+import { applyConfirmedSessionPatch, type SessionPatchSequence } from './sessionPatchMerge';
 import { abortActiveProductRun } from './productSseClient';
 import type { SendPromptOptions } from './productRunActions';
 import { clearSessionRunUsage, setStreamingDeltaSnapshot } from './ephemeralStores';
@@ -33,10 +33,14 @@ export interface UseProductSessionActionsParams {
   connectionMode: ConnectionRuntimeMode;
   selectedWorkspacePath: string;
   selectedAgentId: string;
+  selectedAssistantId?: string;
+  assistantPersonas?: ReadonlyArray<import('@osmat/protocol').AssistantPersona>;
   strengthProfile: ModelStrengthProfile;
   selectedModelId: string;
   effortLevel: ProductEffortLevel;
+  generationParams?: ModelGenerationParams;
   harnessMode: HarnessMode;
+  permissionPolicy?: PermissionPolicy | null;
   executionPlane: ExecutionPlane;
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
   activeSessionIdRef: MutableRefObject<string>;
@@ -64,6 +68,7 @@ export interface UseProductSessionActionsParams {
   setQuotesByScope: Dispatch<SetStateAction<Record<string, QuotedSnippet[]>>>;
   setImagesByScope: Dispatch<SetStateAction<Record<string, ComposerImageAttachment[]>>>;
   setDocumentsByScope?: Dispatch<SetStateAction<Record<string, ComposerDocumentAttachment[]>>>;
+  setDraftGenerationParams?: Dispatch<SetStateAction<ModelGenerationParams | undefined>>;
   setQueuedBySession: Dispatch<SetStateAction<Record<string, QueuedFollowUpItem[]>>>;
   clearSessionApproval: (sessionId: string) => void;
   setLastRunAborted: Dispatch<SetStateAction<boolean>>;
@@ -96,32 +101,68 @@ function getGroupAssignTracker(sessionsRef: MutableRefObject<PersistentChatSessi
   return tracker;
 }
 
+type SessionConfigPatch = Pick<LocalSessionPatch,
+  'modelId' | 'effort' | 'agentId' | 'strengthProfile' | 'harnessMode' | 'executionPlane' |
+  'generationParams' | 'permissionPolicy' | 'assistantId' | 'assistantInstruction'
+>;
+
+export function useActiveSessionConfig({
+  activeSessionIdRef, gatewayScopeSeqRef, sessionPatchSeqRef, setSessions,
+}: Pick<UseProductSessionActionsParams, 'activeSessionIdRef' | 'gatewayScopeSeqRef' | 'setSessions'> & {
+  sessionPatchSeqRef: MutableRefObject<SessionPatchSequence>;
+}) {
+  return useCallback((patch: SessionConfigPatch) => {
+    const sessionId = activeSessionIdRef.current;
+    if (!sessionId) return;
+    const scope = captureGatewayScopeGuard(gatewayScopeSeqRef);
+    const token = sessionPatchSeqRef.current.next(sessionId);
+    setSessions((previous) => previous.map((session) =>
+      session.sessionId === sessionId ? applyLocalSessionPatch(session, patch, session.updatedAt)! : session));
+    void updateProductSession(sessionId, patch, { summary: true })
+      .then((updated) => {
+        if (!updated || !scope.isCurrent() || !sessionPatchSeqRef.current.isCurrent(sessionId, token)) return;
+        setSessions((previous) => applyConfirmedSessionPatch(previous, sessionId, updated));
+      })
+      .catch(() => {});
+  }, [activeSessionIdRef, gatewayScopeSeqRef, sessionPatchSeqRef, setSessions]);
+}
+
 export function useProductSessionActions(params: UseProductSessionActionsParams) {
   const {
-    connectionMode, selectedWorkspacePath, selectedAgentId, strengthProfile,
-    selectedModelId, effortLevel, harnessMode, executionPlane,
+    connectionMode, selectedWorkspacePath, selectedAgentId, selectedAssistantId, assistantPersonas, generationParams, strengthProfile,
+    selectedModelId, effortLevel, harnessMode, permissionPolicy, executionPlane,
     sessionsRef, activeSessionIdRef, pendingRestoreSessionIdRef, selectSessionSeqRef,
     gatewayScopeSeqRef, deletedSessionIdsRef, quotesByScopeRef, imagesByScopeRef, documentsByScopeRef,
     queuedBySessionRef, streamingRunRef, runAbortRef, manualAbortedRef, runEpochRef,
     activeRunSettledRef, sendPromptRef, setSessions, setActiveSessionId,
     setPendingRestoreSessionId, setActivePageState, setDrawerOpen, setQuotesByScope,
-    setImagesByScope, setDocumentsByScope, setQueuedBySession, clearSessionApproval, setLastRunAborted,
+    setImagesByScope, setDocumentsByScope, setDraftGenerationParams, setQueuedBySession, clearSessionApproval, setLastRunAborted,
     setStreamingRun, clearQuotes, clearImageAttachments, clearDocumentAttachments, pushToast,
   } = params;
 
   const createNewSession = useCallback(async (opts?: {
-    title?: string; workspacePath?: string; agentId?: string; strengthProfile?: ModelStrengthProfile;
-    modelId?: string; harnessMode?: HarnessMode; executionPlane?: ExecutionPlane; initialPrompt?: string;
+    title?: string; workspacePath?: string; agentId?: string; assistantId?: string; assistantInstruction?: string; strengthProfile?: ModelStrengthProfile;
+    modelId?: string; generationParams?: ModelGenerationParams; harnessMode?: HarnessMode;
+    permissionPolicy?: PermissionPolicy | null; executionPlane?: ExecutionPlane; initialPrompt?: string;
   }) => {
     const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
+    const nextGenParams = opts?.generationParams ?? generationParams;
+    const nextPermPolicy = opts?.permissionPolicy !== undefined ? opts.permissionPolicy : permissionPolicy;
+    const effectiveAssistantId = opts?.assistantId ?? (selectedAssistantId || undefined);
+    const pickedPersona = effectiveAssistantId ? assistantPersonas?.find((persona) => persona.id === effectiveAssistantId) : undefined;
+    const effectiveAssistantInstruction = opts?.assistantInstruction ?? pickedPersona?.systemInstruction;
     const created = await createProductSession({
       title: opts?.title ?? (firstPromptTitle(opts?.initialPrompt ?? '') || '新建对话'),
       workspacePath: opts?.workspacePath ?? (selectedWorkspacePath || undefined),
       agentId: opts?.agentId ?? (selectedAgentId || 'osmat'),
+      ...(effectiveAssistantId ? { assistantId: effectiveAssistantId } : {}),
+      ...(effectiveAssistantInstruction ? { assistantInstruction: effectiveAssistantInstruction } : {}),
       strengthProfile: opts?.strengthProfile ?? strengthProfile,
       effort: effortLevel,
+      ...(nextGenParams ? { generationParams: nextGenParams } : {}),
       modelId: opts?.modelId ?? selectedModelId,
       harnessMode: opts?.harnessMode ?? harnessMode,
+      ...(nextPermPolicy ? { permissionPolicy: nextPermPolicy } : {}),
       executionPlane: opts?.executionPlane ?? executionPlane,
     });
     if (!scopeGuard.isCurrent()) return null;
@@ -140,17 +181,18 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
       if (documentsByScopeRef?.current[WELCOME_ATTACHMENT_SCOPE]?.length) {
         setDocumentsByScope?.((prev) => migrateScopedItemsInRecord(prev, WELCOME_ATTACHMENT_SCOPE, created.sessionId));
       }
+      setDraftGenerationParams?.(undefined);
     }
     setSessions((prev) => sortSessionsList([created, ...prev.filter((s) => s.sessionId !== created.sessionId)]));
     setActiveSessionId(created.sessionId); setActivePageState('chat'); setDrawerOpen(false);
     if (opts?.initialPrompt?.trim()) void sendPromptRef.current(opts.initialPrompt.trim(), created.sessionId);
     return created.sessionId;
   }, [
-    selectedWorkspacePath, selectedAgentId, strengthProfile, selectedModelId, effortLevel,
-    harnessMode, executionPlane, gatewayScopeSeqRef, deletedSessionIdsRef, activeSessionIdRef,
+    selectedWorkspacePath, selectedAgentId, selectedAssistantId, assistantPersonas, generationParams, strengthProfile, selectedModelId, effortLevel,
+    harnessMode, permissionPolicy, executionPlane, gatewayScopeSeqRef, deletedSessionIdsRef, activeSessionIdRef,
     quotesByScopeRef, imagesByScopeRef, documentsByScopeRef, setQuotesByScope, setImagesByScope,
-    setDocumentsByScope, setSessions, setActiveSessionId, setActivePageState, setDrawerOpen,
-    sendPromptRef, pushToast,
+    setDocumentsByScope, setDraftGenerationParams, setSessions,
+    setActiveSessionId, setActivePageState, setDrawerOpen, sendPromptRef, pushToast,
   ]);
 
   const renameSession = useCallback(async (id: string, title: string) => {
@@ -195,7 +237,10 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     }
     setSessions((prev) => applyConfirmedSessionPatch(prev, id, updated, { fields: { archived }, sort: true }));
     if (fromMirror) return true;
-    if (archived && activeSessionIdRef.current === id) setActiveSessionId('');
+    if (archived && activeSessionIdRef.current === id) {
+      setDraftGenerationParams?.(undefined);
+      setActiveSessionId('');
+    }
     else if (archived && pendingRestoreSessionIdRef.current === id) setPendingRestoreSessionId(null);
     const m = getActiveStoreMessages();
     if (archived) {
@@ -207,7 +252,7 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
       pushToast(m.toastSessionRestored);
     }
     return true;
-  }, [gatewayScopeSeqRef, activeSessionIdRef, pendingRestoreSessionIdRef, setSessions, pushToast, setActiveSessionId, setPendingRestoreSessionId]);
+  }, [gatewayScopeSeqRef, activeSessionIdRef, pendingRestoreSessionIdRef, setSessions, pushToast, setActiveSessionId, setDraftGenerationParams, setPendingRestoreSessionId]);
 
   const assignSessionGroup = useCallback(async (id: string, groupId: string | null, opts?: { silent?: boolean }): Promise<boolean> => {
     const target = sessionsRef.current.find((s) => s.sessionId === id);
@@ -293,7 +338,10 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     clearDocumentAttachments?.(id);
     clearSessionApproval(id);
     setSessions((prev) => prev.filter((s) => s.sessionId !== id));
-    if (wasActive) setActiveSessionId('');
+    if (wasActive) {
+      setDraftGenerationParams?.(undefined);
+      setActiveSessionId('');
+    }
     else if (pendingRestoreSessionIdRef.current === id) setPendingRestoreSessionId(null);
     if (streamingRunRef.current?.sessionId === id) {
       const cur = streamingRunRef.current;
@@ -322,7 +370,7 @@ export function useProductSessionActions(params: UseProductSessionActionsParams)
     deletedSessionIdsRef, queuedBySessionRef, streamingRunRef, activeRunSettledRef,
     runEpochRef, manualAbortedRef, runAbortRef, setQueuedBySession, clearQuotes,
     clearImageAttachments, clearDocumentAttachments, clearSessionApproval, setSessions, setActiveSessionId,
-    setPendingRestoreSessionId, setLastRunAborted, setStreamingRun, pushToast,
+    setDraftGenerationParams, setPendingRestoreSessionId, setLastRunAborted, setStreamingRun, pushToast,
   ]);
 
   const branchFromEntry = useCallback(async (sessionId: string, entryId: string) => {

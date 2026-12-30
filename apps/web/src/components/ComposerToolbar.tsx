@@ -7,6 +7,7 @@ import { readSessionDraft, writeSessionDraft } from '../utils/experienceContinui
 import { canAutoFocusInput, type ImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { IconArrowUp, IconCheck, IconChevronDown, IconClose, IconShieldKey, IconStop } from './Icons';
 import { ComposerPromptToolbarControl, type ComposerPromptToolbarConfig } from './ComposerPromptToolbarControl';
+import { ComposerPersonaToolbarControl, type ComposerPersonaToolbarConfig } from './ComposerPersonaPicker';
 import { registerOverlayBackHandler } from './Primitives';
 
 interface DictationOrigin {
@@ -413,11 +414,12 @@ export function ComposerFloatingActions({
 }
 
 export function ComposerToolbar({
-  voice, children, promptPicker, canSend, sendDisabled = false, sendLabel, onStop, stopDisabled, stopLabel,
+  voice, children, promptPicker, personaPicker, canSend, sendDisabled = false, sendLabel, onStop, stopDisabled, stopLabel,
 }: {
   voice: ReturnType<typeof useComposerVoice>;
   children: ReactNode;
   promptPicker?: ComposerPromptToolbarConfig;
+  personaPicker?: ComposerPersonaToolbarConfig;
   canSend: boolean;
   sendDisabled?: boolean;
   sendLabel: string;
@@ -428,6 +430,7 @@ export function ComposerToolbar({
   return (
     <div className="remote-composer-toolbar">
       {!voice.active && children}
+      {!voice.active && personaPicker ? <ComposerPersonaToolbarControl config={personaPicker} /> : null}
       {!voice.active && promptPicker ? <ComposerPromptToolbarControl config={promptPicker} /> : null}
       {voice.controls}
       {!voice.active && (onStop && !canSend ? (

@@ -179,18 +179,19 @@ export class ProductSqliteEngine {
     this.stUpsertSession = this.db.prepare(`
       INSERT INTO sessions (
         session_id, title, pinned, archived, group_id, workspace_label, workspace_path,
-        agent_id, strength_profile, effort, generation_params_json, model_id, harness_mode, execution_plane,
+        agent_id, assistant_id, assistant_instruction, strength_profile, effort, generation_params_json, model_id, harness_mode, permission_policy, execution_plane,
         created_at, updated_at, parent_session_id, branched_from_entry_id,
         active_leaf_id, allowed_tools_json,
         todos_json, entry_count, last_preview, has_branches
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(session_id) DO UPDATE SET
         title=excluded.title, pinned=excluded.pinned, archived=excluded.archived,
         group_id=excluded.group_id,
         workspace_label=excluded.workspace_label, workspace_path=excluded.workspace_path,
-        agent_id=excluded.agent_id, strength_profile=excluded.strength_profile, effort=excluded.effort,
+        agent_id=excluded.agent_id, assistant_id=excluded.assistant_id, assistant_instruction=excluded.assistant_instruction,
+        strength_profile=excluded.strength_profile, effort=excluded.effort,
         generation_params_json=excluded.generation_params_json,
-        model_id=excluded.model_id, harness_mode=excluded.harness_mode,
+        model_id=excluded.model_id, harness_mode=excluded.harness_mode, permission_policy=excluded.permission_policy,
         execution_plane=excluded.execution_plane, updated_at=excluded.updated_at,
         active_leaf_id=excluded.active_leaf_id, allowed_tools_json=excluded.allowed_tools_json,
         todos_json=excluded.todos_json, entry_count=excluded.entry_count, last_preview=excluded.last_preview,
@@ -431,11 +432,14 @@ export class ProductSqliteEngine {
       s.workspaceLabel ?? '.osmat-workspace',
       s.workspacePath ?? null,
       s.agentId ?? 'osmat',
+      typeof s.assistantId === 'string' && s.assistantId.trim() ? s.assistantId.trim() : null,
+      typeof s.assistantInstruction === 'string' && s.assistantInstruction.trim() ? s.assistantInstruction : null,
       s.strengthProfile ?? 'auto',
       s.effort ?? '',
       encodeGenerationParamsJson(s.generationParams),
       s.modelId ?? '',
       s.harnessMode ?? 'auto',
+      s.permissionPolicy ?? null,
       s.executionPlane ?? 'hybrid-auto',
       s.createdAt ?? '',
       s.updatedAt ?? '',
