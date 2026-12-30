@@ -603,4 +603,104 @@ describe('ntfy URL validation, test alert gating, badge gating, and server-hub F
       (globalThis as unknown as { Notification?: unknown }).Notification = origNotification;
     }
   });
+
+  it('rejects empty or whitespace ntfy topic draft on toggle even when a saved topic exists without committing edits or snapping back', () => {
+    const fetchSpy = vi.fn();
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+    stubWindowAndDocument();
+
+    let prefs: OsmatUiPreferences = {
+      ...DEFAULT_UI_PREFS,
+      notifications: {
+        ...DEFAULT_UI_PREFS.notifications,
+        enabled: true,
+        fcmEnabled: false,
+        ntfyEnabled: false,
+        ntfyServer: 'http://127.0.0.1:9100',
+        ntfyTopic: 'saved-topic',
+        ntfyToken: 'tk_saved',
+      },
+    };
+    const { store, toasts } = makeFakeStore();
+    const updateUiPrefs = (fn: (prev: OsmatUiPreferences) => OsmatUiPreferences) => {
+      prefs = fn(prefs);
+    };
+
+    const render = () => {
+      hookCursor = 0;
+      return SettingsNotificationsPanel({ store, prefs, updateUiPrefs, settingsOpen: true, isMobile: false });
+    };
+
+    // Open ntfy sub-panel
+    let tree = render();
+    (findElements(tree, (el) => el.type === SettingsNavRow).at(-1)!.props.onClick as () => void)();
+    tree = render();
+    let subPanel = findElements(tree, (el) => el.type === SettingsNtfySubPanel)[0]!;
+    expect(subPanel.props.ntfyTopicDraft).toBe('saved-topic');
+
+    // 1. Clear topic to empty string and edit server/token drafts, then toggle on -> blocked
+    (subPanel.props.onChangeTopic as (v: string) => void)('');
+    (subPanel.props.onChangeServer as (v: string) => void)('http://127.0.0.1:9200');
+    (subPanel.props.onChangeToken as (v: string) => void)('tk_unsaved');
+    tree = render();
+    subPanel = findElements(tree, (el) => el.type === SettingsNtfySubPanel)[0]!;
+    (subPanel.props.onToggleEnabled as (v: boolean) => void)(true);
+
+    expect(prefs.notifications.ntfyEnabled).toBe(false);
+    expect(prefs.notifications.ntfyTopic).toBe('saved-topic');
+    expect(prefs.notifications.ntfyServer).toBe('http://127.0.0.1:9100');
+    expect(prefs.notifications.ntfyToken).toBe('tk_saved');
+    expect(toasts.at(-1)).toContain('Topic');
+
+    // Re-rendering must preserve the emptied topic draft and unsaved server/token edits instead of snapping back
+    tree = render();
+    subPanel = findElements(tree, (el) => el.type === SettingsNtfySubPanel)[0]!;
+    expect(subPanel.props.ntfyTopicDraft).toBe('');
+    expect(subPanel.props.ntfyServerDraft).toBe('http://127.0.0.1:9200');
+    expect(subPanel.props.ntfyTokenDraft).toBe('tk_unsaved');
+
+    // 2. Whitespace-only topic draft is also blocked without mutating prefs or snapping back
+    const toastCountBeforeWhitespace = toasts.length;
+    (subPanel.props.onChangeTopic as (v: string) => void)('   ');
+    tree = render();
+    subPanel = findElements(tree, (el) => el.type === SettingsNtfySubPanel)[0]!;
+    (subPanel.props.onToggleEnabled as (v: boolean) => void)(true);
+
+    expect(prefs.notifications.ntfyEnabled).toBe(false);
+    expect(prefs.notifications.ntfyTopic).toBe('saved-topic');
+    expect(prefs.notifications.ntfyServer).toBe('http://127.0.0.1:9100');
+    expect(prefs.notifications.ntfyToken).toBe('tk_saved');
+    expect(toasts.length).toBe(toastCountBeforeWhitespace + 1);
+    expect(toasts.at(-1)).toContain('Topic');
+
+    tree = render();
+    subPanel = findElements(tree, (el) => el.type === SettingsNtfySubPanel)[0]!;
+    expect(subPanel.props.ntfyTopicDraft).toBe('   ');
+    expect(subPanel.props.ntfyServerDraft).toBe('http://127.0.0.1:9200');
+    expect(subPanel.props.ntfyTokenDraft).toBe('tk_unsaved');
+
+    // 3. Valid topic draft enables ntfy and commits trimmed drafts; toggling off disables ntfy
+    (subPanel.props.onChangeTopic as (v: string) => void)('  next-topic  ');
+    tree = render();
+    subPanel = findElements(tree, (el) => el.type === SettingsNtfySubPanel)[0]!;
+    (subPanel.props.onToggleEnabled as (v: boolean) => void)(true);
+
+    expect(prefs.notifications.ntfyEnabled).toBe(true);
+    expect(prefs.notifications.ntfyTopic).toBe('next-topic');
+    expect(prefs.notifications.ntfyServer).toBe('http://127.0.0.1:9200');
+    expect(prefs.notifications.ntfyToken).toBe('tk_unsaved');
+
+    tree = render();
+    subPanel = findElements(tree, (el) => el.type === SettingsNtfySubPanel)[0]!;
+    (subPanel.props.onToggleEnabled as (v: boolean) => void)(false);
+    expect(prefs.notifications.ntfyEnabled).toBe(false);
+
+    // 4. Re-enabling without editing a saved topic still succeeds
+    tree = render();
+    subPanel = findElements(tree, (el) => el.type === SettingsNtfySubPanel)[0]!;
+    expect(subPanel.props.ntfyTopicDraft).toBe('next-topic');
+    (subPanel.props.onToggleEnabled as (v: boolean) => void)(true);
+    expect(prefs.notifications.ntfyEnabled).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 });

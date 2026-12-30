@@ -467,7 +467,7 @@ export function SettingsNotificationsPanel({
             updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, ntfyEnabled: false } }));
             return;
           }
-          const candidateTopic = ntfyTopicDraft.trim() || prefs.notifications.ntfyTopic.trim();
+          const candidateTopic = ntfyTopicDraft.trim();
           if (!candidateTopic) {
             store.pushToast(isEn ? 'Enter a topic name before enabling ntfy push' : '请先填写订阅频道 (Topic) 后再开启 ntfy 推送');
             return;
