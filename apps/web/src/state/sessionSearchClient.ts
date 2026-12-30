@@ -8,7 +8,27 @@ import { resolveHubApiUrl } from './productApiClient';
 import { fetchWithLoopbackTokenRetry } from './productSseReplayRecovery';
 
 export const DEFAULT_SESSION_SEARCH_LIMIT = 20;
+export const DEFAULT_HITS_PER_SESSION = 5;
 const SEARCH_TIMEOUT_MS = 6_000;
+
+export type SessionSearchRoleFilter = 'all' | 'user' | 'assistant' | 'tool';
+export type SessionSearchTimeFilter = 'all' | 'today' | '7d' | '30d';
+
+export interface SessionSearchFilters {
+  role?: SessionSearchRoleFilter;
+  updatedAfter?: string;
+  workspacePath?: string;
+  groupId?: string;
+  modelId?: string;
+  includeArchived?: boolean;
+  hitsPerSession?: number;
+}
+
+export interface SessionSearchMatch {
+  entryId?: string;
+  role?: string;
+  snippet: string;
+}
 
 export interface SessionSearchHit {
   sessionId: string;
@@ -16,6 +36,32 @@ export interface SessionSearchHit {
   updatedAt: string;
   snippet: string;
   entryId?: string;
+  role?: string;
+  matchCount?: number;
+  matches?: SessionSearchMatch[];
+}
+
+export function resolveUpdatedAfterIso(timeFilter: SessionSearchTimeFilter, nowMs = Date.now()): string | undefined {
+  if (timeFilter === 'all') return undefined;
+  if (timeFilter === 'today') {
+    const now = new Date(nowMs);
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
+  }
+  const days = timeFilter === '7d' ? 7 : 30;
+  return new Date(nowMs - days * 86_400_000).toISOString();
+}
+
+export function resolveUpdatedAfterMs(timeFilter: SessionSearchTimeFilter, nowMs = Date.now()): number | undefined {
+  const iso = resolveUpdatedAfterIso(timeFilter, nowMs);
+  return iso ? Date.parse(iso) : undefined;
+}
+
+export function formatSearchRoleLabel(role: string | undefined, isEn: boolean): string {
+  if (!role) return '';
+  if (role === 'user') return isEn ? 'User' : '用户';
+  if (role === 'assistant') return isEn ? 'Assistant' : '助手';
+  if (role === 'tool' || role === 'tool_call' || role === 'tool_result') return isEn ? 'Tool' : '工具';
+  return '';
 }
 
 export interface SessionSearchResponse {
@@ -57,6 +103,20 @@ export function dedupeAndAppendSearchHits(
   return out;
 }
 
+function normalizeSearchMatch(raw: unknown): SessionSearchMatch | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const snippet = typeof obj.snippet === 'string' ? obj.snippet : '';
+  const entryId = typeof obj.entryId === 'string' && obj.entryId.trim() ? obj.entryId.trim() : undefined;
+  const role = typeof obj.role === 'string' && obj.role.trim() ? obj.role.trim() : undefined;
+  if (!snippet && !entryId) return null;
+  return {
+    ...(entryId ? { entryId } : {}),
+    ...(role ? { role } : {}),
+    snippet,
+  };
+}
+
 function normalizeSearchHit(raw: unknown): SessionSearchHit | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
@@ -70,10 +130,26 @@ function normalizeSearchHit(raw: unknown): SessionSearchHit | null {
       : '';
   const snippet = typeof obj.snippet === 'string' ? obj.snippet : '';
   const entryId = typeof obj.entryId === 'string' && obj.entryId.trim() ? obj.entryId.trim() : undefined;
-  return { sessionId, title, updatedAt, snippet, ...(entryId ? { entryId } : {}) };
+  const role = typeof obj.role === 'string' && obj.role.trim() ? obj.role.trim() : undefined;
+  const matchCount = typeof obj.matchCount === 'number' && Number.isFinite(obj.matchCount) && obj.matchCount >= 1
+    ? Math.trunc(obj.matchCount)
+    : undefined;
+  const rawMatches = Array.isArray(obj.matches)
+    ? obj.matches.map(normalizeSearchMatch).filter((m): m is SessionSearchMatch => m !== null)
+    : undefined;
+  return {
+    sessionId,
+    title,
+    updatedAt,
+    snippet,
+    ...(entryId ? { entryId } : {}),
+    ...(role ? { role } : {}),
+    ...(matchCount !== undefined ? { matchCount } : {}),
+    ...(rawMatches && rawMatches.length > 0 ? { matches: rawMatches } : {}),
+  };
 }
 
-export async function searchProductSessions(params: {
+export async function searchProductSessions(params: SessionSearchFilters & {
   query: string;
   limit?: number;
   offset?: number;
@@ -93,6 +169,15 @@ export async function searchProductSessions(params: {
     limit: String(limit),
     offset: String(offset),
   });
+  if (params.role && params.role !== 'all') qs.set('role', params.role);
+  if (params.updatedAfter?.trim()) qs.set('updatedAfter', params.updatedAfter.trim());
+  if (params.workspacePath?.trim()) qs.set('workspacePath', params.workspacePath.trim());
+  if (params.groupId?.trim()) qs.set('groupId', params.groupId.trim());
+  if (params.modelId?.trim()) qs.set('modelId', params.modelId.trim());
+  if (typeof params.includeArchived === 'boolean') qs.set('includeArchived', String(params.includeArchived));
+  if (typeof params.hitsPerSession === 'number' && Number.isFinite(params.hitsPerSession) && params.hitsPerSession >= 1) {
+    qs.set('hitsPerSession', String(Math.min(20, Math.trunc(params.hitsPerSession))));
+  }
   const url = resolveHubApiUrl(`/v1/sessions/search?${qs.toString()}`);
 
   const timeoutCtrl = new AbortController();

@@ -41,7 +41,7 @@ import {
   getActiveComposerDockHandoff,
   migrateRemoteSessionQuotes,
   readRemoteSessionQuotes,
-} from '../components/AgentHubComposerDock';
+} from '../state/remoteComposerDockState';
 
 export function createOptimisticCandidateSession(
   runner: RemoteRunnerInfo,

@@ -6,7 +6,7 @@
  * - Still reconciles over HTTP when a receipt or turn end carries no session ID, which upstream drops.
  * Author: Tanner
  */
-import { parseRetryAfterMs } from '@osmat/plugins';
+import { parseRetryAfterMs } from '@osmat/plugins/http-resilience';
 import { parseDirectSseBatch as parseCoreSseBatch, type DirectSseBatchResult, type StreamFrame } from '@xiaoran7/agenthub-remote-core/transport';
 import { dispatchPlatformAuthExpired, isPlatformGatewayBuild } from './platformGateway';
 import { computeHeaderlessRateLimitBackoffMs } from './rateLimitCooldown';
@@ -309,45 +309,60 @@ export function createGuardedStreamFetch(
       }
       waitedAuthWindow = true;
     }
-    if (!waitedAuthWindow && isAuthPaused?.()) {
-      const outcome = await waitForAuthChangeOrAbort(init?.signal, AUTH_RETRY_WAIT_MS);
-      if (outcome === 'abort') {
-        throw createAbortError(init?.signal);
-      }
-      if (outcome === 'token-ready') {
-        blockedAuthSig = null;
-        blockedAuthUntilMs = 0;
-        onAuthStatus?.(false);
-        throw init?.signal?.aborted ? createAbortError(init.signal) : new DOMException('Stream auth refreshed', 'AbortError');
-      }
-    }
     if (rateLimitAuthSig !== null && rateLimitAuthSig !== sig) {
       rateLimitUntilMs = 0;
       rateLimitAuthSig = null;
       rateLimitBackoffAttempt = 0;
     }
-    const localRateLimitRemainingMs = rateLimitUntilMs > 0 ? Math.max(0, rateLimitUntilMs - Date.now()) : 0;
-    const rawExternalRateLimitRemainingMs = getRateLimitRemainingMs?.() ?? 0;
-    const externalRateLimitRemainingMs =
-      Number.isFinite(rawExternalRateLimitRemainingMs) && rawExternalRateLimitRemainingMs > 0
-        ? rawExternalRateLimitRemainingMs
-        : 0;
-    const rateLimitRemainingMs = Math.max(localRateLimitRemainingMs, externalRateLimitRemainingMs);
-    if (rateLimitRemainingMs > 0) {
+    while (true) {
+      if (init?.signal?.aborted) {
+        throw createAbortError(init.signal);
+      }
+      if (!waitedAuthWindow && isAuthPaused?.()) {
+        const outcome = await waitForAuthChangeOrAbort(init?.signal, AUTH_RETRY_WAIT_MS);
+        if (outcome === 'abort' || init?.signal?.aborted) {
+          throw createAbortError(init?.signal);
+        }
+        if (outcome === 'token-ready') {
+          blockedAuthSig = null;
+          blockedAuthUntilMs = 0;
+          rateLimitUntilMs = 0;
+          rateLimitAuthSig = null;
+          rateLimitBackoffAttempt = 0;
+          onAuthStatus?.(false);
+          throw new DOMException('Stream auth refreshed', 'AbortError');
+        }
+        waitedAuthWindow = true;
+        continue;
+      }
+      const nowMs = Date.now();
+      if (rateLimitUntilMs > 0 && nowMs >= rateLimitUntilMs) {
+        rateLimitUntilMs = 0;
+        rateLimitAuthSig = null;
+      }
+      const localRateLimitRemainingMs = rateLimitUntilMs > 0 ? Math.max(0, rateLimitUntilMs - nowMs) : 0;
+      const rawExternalRateLimitRemainingMs = getRateLimitRemainingMs?.() ?? 0;
+      const externalRateLimitRemainingMs =
+        Number.isFinite(rawExternalRateLimitRemainingMs) && rawExternalRateLimitRemainingMs > 0
+          ? rawExternalRateLimitRemainingMs
+          : 0;
+      const rateLimitRemainingMs = Math.max(localRateLimitRemainingMs, externalRateLimitRemainingMs);
+      if (rateLimitRemainingMs <= 0) {
+        break;
+      }
       const outcome = await waitForAuthChangeOrAbort(init?.signal, rateLimitRemainingMs);
-      if (outcome === 'abort') {
+      if (outcome === 'abort' || init?.signal?.aborted) {
         throw createAbortError(init?.signal);
       }
-      rateLimitUntilMs = 0;
-      rateLimitAuthSig = null;
       if (outcome === 'token-ready') {
+        blockedAuthSig = null;
+        blockedAuthUntilMs = 0;
+        rateLimitUntilMs = 0;
+        rateLimitAuthSig = null;
         rateLimitBackoffAttempt = 0;
         onAuthStatus?.(false);
-        throw init?.signal?.aborted ? createAbortError(init.signal) : new DOMException('Stream auth refreshed', 'AbortError');
+        throw new DOMException('Stream auth refreshed', 'AbortError');
       }
-    } else {
-      rateLimitUntilMs = 0;
-      rateLimitAuthSig = null;
     }
     if (init?.signal?.aborted) {
       throw createAbortError(init.signal);

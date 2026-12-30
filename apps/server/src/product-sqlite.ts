@@ -43,18 +43,14 @@ import {
 import {
   buildSearchSessionsFtsLikeSql,
   buildSearchSessionsLikeSql,
-  buildSessionSearchPlan,
   createSessionFtsIndexWriter,
-  getFtsPhrases,
-  hasJsonEscapedChars,
-  requiresUnicodeLower,
-  rowToFtsSearchHit,
-  rowToLikeSearchHit,
   SQL_SEARCH_SESSIONS_FTS,
   SQL_SEARCH_SESSIONS_FTS_PHRASES,
   type SessionFtsIndexWriter,
   type SessionSearchHit,
+  type SessionSearchOptions,
 } from './product-sqlite-search.js';
+import { executeSqliteSessionSearch } from './product-sqlite-search-filtered.js';
 import { hasSessionBranches, parseSessionEntryRows, readColdBranchPage, type SessionPageOptions } from './session-page-helpers.js';
 import { clearCleanSqliteClose, closeSqliteWithWalTruncate, runStartupQuickCheckIfNeeded } from './sqlite-quick-check.js';
 
@@ -66,6 +62,7 @@ export {
   SqlitePermanentFlushError,
   tryLoadNodeSqlite,
   type SessionSearchHit,
+  type SessionSearchOptions,
   type SessionSummaryRow,
 };
 
@@ -654,48 +651,31 @@ export class ProductSqliteEngine {
     });
   }
 
-  searchSessions(query: string, limit = 20, offset = 0): SessionSearchHit[] {
+  searchSessions(query: string, limit = 20, offset = 0, options?: SessionSearchOptions): SessionSearchHit[] {
     this.flushBeforeRead();
     if (this.closed) return [];
     const clean = query.trim();
     if (!clean) return [];
     const capped = Math.max(1, Math.min(100, Math.trunc(Number.isFinite(limit) ? limit : 20)));
     const safeOffset = Math.max(0, Math.trunc(Number.isFinite(offset) ? offset : 0));
-
-    const plan = buildSessionSearchPlan(clean, this.ftsMode !== 'none');
-    const needsUnicodeLower = this.hasUnicodeLower && requiresUnicodeLower(clean);
-
-    if (plan.mode === 'fts') {
-      try {
-        const phrases = getFtsPhrases(clean);
-        const rows = phrases.length
-          ? this.stSearchFtsPhrases.all(plan.ftsQuery, JSON.stringify(phrases), capped, safeOffset)
-          : this.stSearchFts.all(plan.ftsQuery, capped, safeOffset);
-        return rows.map(row => rowToFtsSearchHit(row, clean));
-      } catch { /* fallback to LIKE */ }
-    } else if (plan.mode === 'fts-like') {
-      try {
-        const ftsLikeStmt = needsUnicodeLower
-          ? this.stSearchFtsLikeUnicode
-          : hasJsonEscapedChars(clean)
-            ? this.stSearchFtsLikeExact
-            : this.stSearchFtsLike;
-        const rows = ftsLikeStmt.all(
-          plan.ftsQuery,
-          plan.likePattern,
-          plan.likePattern,
-          plan.likePattern,
-          capped,
-          safeOffset,
-        );
-        return rows.map((r) => rowToLikeSearchHit(r, clean));
-      } catch { /* fallback to LIKE */ }
-    }
-
-    const likeStmt = needsUnicodeLower ? this.stSearchLikeUnicode : this.stSearchLike;
-    return likeStmt
-      .all(plan.likePattern, plan.likePattern, plan.likePattern, capped, safeOffset)
-      .map((r) => rowToLikeSearchHit(r, clean));
+    return executeSqliteSessionSearch(
+      {
+        db: this.db,
+        ftsEnabled: this.ftsMode !== 'none',
+        hasUnicodeLower: this.hasUnicodeLower,
+        stSearchFts: this.stSearchFts,
+        stSearchFtsPhrases: this.stSearchFtsPhrases,
+        stSearchFtsLike: this.stSearchFtsLike,
+        stSearchFtsLikeExact: this.stSearchFtsLikeExact,
+        stSearchFtsLikeUnicode: this.stSearchFtsLikeUnicode,
+        stSearchLike: this.stSearchLike,
+        stSearchLikeUnicode: this.stSearchLikeUnicode,
+      },
+      clean,
+      capped,
+      safeOffset,
+      options,
+    );
   }
 
   scheduleAddCheckpoint(cp: FileCheckpointRecord, maxCheckpoints: number): void {

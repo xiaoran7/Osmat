@@ -150,6 +150,7 @@ export interface RemoteRunnerModelsCatalog {
 export interface RemoteRunnerInfo {
   id: string;
   online: boolean;
+  controlConnected?: boolean;
   localDirect?: boolean;
   hostGeneration: string;
   deviceName?: string;

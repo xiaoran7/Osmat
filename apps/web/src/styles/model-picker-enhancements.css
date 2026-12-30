@@ -1,0 +1,190 @@
+/* Osmat — Model Picker Pinning & Capability Filter Controls (`model-picker-enhancements.css`).
+ * Zero `!important`, font weights 400/500/600 only, tabular-nums context badges, >= 4.5:1 contrast.
+ * Author: Tanner
+ */
+
+.model-cap-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 0 2px 6px;
+}
+
+.model-cap-filter-row.is-compare {
+  padding: 0 8px 6px;
+}
+
+.model-cap-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--remote-line, rgba(15, 23, 42, 0.14));
+  background: transparent;
+  color: var(--remote-secondary, #475569);
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.model-cap-chip:hover:not(:disabled) {
+  background: var(--remote-hover, rgba(15, 23, 42, 0.05));
+  color: var(--remote-ink, #0f172a);
+}
+
+.model-cap-chip.is-active {
+  background: var(--cds-clay-soft, rgba(37, 99, 235, 0.12));
+  border-color: var(--cds-clay, var(--remote-accent, #2563eb));
+  color: var(--remote-ink, #0f172a);
+  font-weight: 600;
+}
+
+.model-cap-chip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.composer-model-group-label {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--remote-secondary, #475569);
+  padding: 4px 8px 2px;
+  letter-spacing: 0.01em;
+}
+
+.composer-model-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.composer-model-row > .composer-tier-option {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.composer-model-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.model-cap-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.model-cap-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  min-height: 17px;
+  border-radius: 5px;
+  border: 1px solid var(--remote-line, rgba(15, 23, 42, 0.14));
+  background: var(--remote-surface-2, rgba(15, 23, 42, 0.04));
+  color: var(--remote-secondary, #475569);
+  font-size: 0.675rem;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.model-cap-badge.is-context {
+  font-variant-numeric: tabular-nums;
+}
+
+.model-pin-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: var(--osmat-target-min, 24px);
+  min-height: var(--osmat-target-min, 24px);
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--remote-secondary, #475569);
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.model-pin-btn:hover:not(:disabled) {
+  background: var(--remote-hover, rgba(15, 23, 42, 0.06));
+  color: var(--remote-ink, #0f172a);
+}
+
+.model-pin-btn.is-pinned {
+  color: var(--cds-clay, var(--remote-accent, #2563eb));
+}
+
+.model-pin-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.model-filter-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 8px;
+  text-align: center;
+}
+
+.model-filter-reset-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--remote-line, rgba(15, 23, 42, 0.16));
+  background: transparent;
+  color: var(--remote-ink, #0f172a);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.model-filter-reset-btn:hover {
+  background: var(--remote-hover, rgba(15, 23, 42, 0.06));
+}
+
+.compare-picker-search-wrap {
+  padding: 6px 8px 4px;
+}
+
+.compare-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.compare-picker-row > .compare-picker-item {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.compare-picker-item-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}

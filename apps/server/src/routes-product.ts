@@ -32,6 +32,7 @@ import type { MagpiePluginAdapter } from './magpie-plugin-adapter.js';
 import type { MagpiePluginLifecycleHost } from './magpie-plugin-lifecycle.js';
 import { maskSecretKey, type ProductSettings, type ProductStore } from './product-store.js';
 import { InvalidActiveLeafIdError } from './product-store-helpers.js';
+import { parseSessionSearchRequest } from './product-search-params.js';
 import { clampSessionPageLimit, clampSessionPageOffset, computeSiblingBranchDescriptors } from './session-page-helpers.js';
 import { invalidatePreviewPromptCache } from './prompt-preview.js';
 import { MAX_PROFILES, parseModelProfilesPatchFromBody } from './model-provider-profiles.js';
@@ -432,13 +433,13 @@ export async function handleOsmatProductRoute(
   }
 
   if (method === 'GET' && pathname === '/v1/sessions/search') {
-    const q = (reqUrl.searchParams.get('q') ?? '').trim();
-    const limitRaw = Number.parseInt(reqUrl.searchParams.get('limit') ?? '20', 10);
-    const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(100, limitRaw)) : 20;
-    const offsetRaw = Number.parseInt(reqUrl.searchParams.get('offset') ?? '0', 10);
-    const offset = Number.isFinite(offsetRaw) ? Math.max(0, offsetRaw) : 0;
-    const hits = productStore.searchSessions(q, limit, offset);
-    sendJson(res, 200, { ok: true, query: q, hits, count: hits.length, offset, limit });
+    const parsed = parseSessionSearchRequest(reqUrl.searchParams);
+    if (!parsed.ok) {
+      sendJson(res, 400, parsed);
+      return true;
+    }
+    const hits = productStore.searchSessions(parsed.query, parsed.limit, parsed.offset, parsed.options);
+    sendJson(res, 200, { ok: true, query: parsed.query, hits, count: hits.length, offset: parsed.offset, limit: parsed.limit });
     return true;
   }
 

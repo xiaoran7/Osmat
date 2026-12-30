@@ -22,6 +22,7 @@ import { DiffLineCommentPopover } from './DiffLineCommentPopover';
 import { IconCheck, IconCopy, IconPlus } from './Icons';
 import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 import { formatDiffCommentButtonLabel, SplitDiffTable } from './SplitDiffTable';
+import '../styles/diff-viewer-split.css';
 
 export type { DiffLineCommentPayload, DiffViewMode };
 

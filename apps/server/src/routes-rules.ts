@@ -16,9 +16,12 @@ import { readJsonBody, sendJson } from './routes-v2.js';
 import {
   createProjectRule,
   deleteProjectRule,
-  resolveEnabledProjectRules,
   updateProjectRule,
 } from './rules-sync.js';
+import {
+  invalidateProjectRulesCache,
+  resolveEnabledProjectRulesAsync,
+} from './rules-sync-async.js';
 
 function readOptionalString(body: Record<string, unknown>, reqUrl: URL, key: string): string {
   if (typeof body[key] === 'string' && body[key].trim()) return body[key].trim();
@@ -48,6 +51,7 @@ function resolveValidatedWorkspace(
 }
 
 function invalidateRulesCaches(options: OsmatProductRouteOptions): void {
+  invalidateProjectRulesCache(options.productStore.osmatHome?.rootDir);
   invalidatePreviewPromptCache(options.productStore.promptCache);
   options.productStore.promptCache.invalidateAll?.();
 }
@@ -73,7 +77,7 @@ export async function handleProductRulesRoute(
       sendJson(res, ws.status, { ok: false, error: ws.error, message: ws.message });
       return true;
     }
-    const { summary } = resolveEnabledProjectRules(osmatHomeDir, ws.workspaceRoot);
+    const { summary } = await resolveEnabledProjectRulesAsync(osmatHomeDir, ws.workspaceRoot);
     sendJson(res, 200, { ok: true, workspacePath: ws.workspaceRoot, ...summary });
     return true;
   }

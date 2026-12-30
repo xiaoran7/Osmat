@@ -8,7 +8,9 @@
  * Author: Tanner
  */
 import { useEffect, useState, type ReactNode } from 'react';
-import { normalizeLatexDelimiters } from '@xiaoran7/agenthub-remote-core/chat-ux';
+import { closesMarkdownFence, findClosingFenceEnd, isValidFenceInfoString, normalizeLatexDelimiters } from './MarkdownMath';
+
+export { isValidFenceInfoString };
 
 export interface MarkdownBlockSplitResult {
   blocks: string[];
@@ -48,29 +50,16 @@ function findUnclosedBracketMathOffset(markdown: string): number {
         while (run < len && markdown[run] === ch) run += 1;
         const fenceLen = run - ws;
         if (fenceLen >= 3) {
-          const fence = ch.repeat(fenceLen);
           const nl = markdown.indexOf('\n', run);
-          if (nl === -1) return -1;
-          let scan = nl + 1;
-          let endPos = len;
-          while (scan <= len) {
-            const nextNl = markdown.indexOf('\n', scan);
-            const lineEnd = nextNl === -1 ? len : nextNl;
-            const trimmed = markdown.slice(scan, lineEnd).trim();
-            if (
-              trimmed.length >= fenceLen &&
-              trimmed.startsWith(fence) &&
-              /^[`~]+$/.test(trimmed)
-            ) {
-              endPos = nextNl === -1 ? len : nextNl + 1;
-              break;
-            }
-            if (nextNl === -1) break;
-            scan = nextNl + 1;
+          const openLineEnd = nl === -1 ? len : nl;
+          if (isValidFenceInfoString(ch, markdown.slice(run, openLineEnd))) {
+            if (nl === -1) return -1;
+            const endPos = findClosingFenceEnd(markdown, nl + 1, ch.repeat(fenceLen));
+            if (endPos === -1) return -1;
+            i = endPos;
+            atLineStart = true;
+            continue;
           }
-          i = endPos;
-          atLineStart = true;
-          continue;
         }
       }
     }
@@ -188,7 +177,7 @@ export function splitMarkdownBlocksWithSettleOffset(
 
   const flush = () => {
     if (buf.length > 0) {
-      const joined = buf.join('\n').trimEnd();
+      const joined = fenceMarker ? buf.join('\n') : buf.join('\n').trimEnd();
       if (joined.trim()) blocks.push(joined);
       buf = [];
     }
@@ -202,15 +191,14 @@ export function splitMarkdownBlocksWithSettleOffset(
     const trimmed = line.trimStart();
     const lineTrimmed = line.trim();
     const fenceHit = /^(`{3,}|~{3,})/.exec(trimmed);
+    const fenceOpenHit =
+      fenceHit && isValidFenceInfoString(fenceHit[1]![0]!, trimmed.slice(fenceHit[1]!.length))
+        ? fenceHit
+        : null;
 
     if (fenceMarker) {
       buf.push(line);
-      if (
-        fenceHit &&
-        fenceHit[1]![0] === fenceMarker[0] &&
-        fenceHit[1]!.length >= fenceMarker.length &&
-        trimmed.slice(fenceHit[1]!.length).trim() === ''
-      ) {
+      if (closesMarkdownFence(line, fenceMarker)) {
         fenceMarker = null;
         flush();
         if (hasNewline) markSettled(nextCursor);
@@ -222,18 +210,11 @@ export function splitMarkdownBlocksWithSettleOffset(
     if (detailsDepth > 0) {
       buf.push(line);
       if (detailsFenceMarker) {
-        if (
-          fenceHit &&
-          fenceHit[1]![0] === detailsFenceMarker[0] &&
-          fenceHit[1]!.length >= detailsFenceMarker.length &&
-          trimmed.slice(fenceHit[1]!.length).trim() === ''
-        ) {
-          detailsFenceMarker = null;
-        }
+        if (closesMarkdownFence(line, detailsFenceMarker)) detailsFenceMarker = null;
       } else if (detailsInHtmlComment) {
         detailsInHtmlComment = advanceHtmlCommentState(lineTrimmed, true);
-      } else if (fenceHit) {
-        detailsFenceMarker = fenceHit[1]!;
+      } else if (fenceOpenHit) {
+        detailsFenceMarker = fenceOpenHit[1]!;
       } else if (BLOCK_DETAILS_OPEN_RE.test(lineTrimmed)) {
         if (!BLOCK_DETAILS_INLINE_CLOSE_RE.test(lineTrimmed)) {
           detailsDepth += 1;
@@ -275,10 +256,10 @@ export function splitMarkdownBlocksWithSettleOffset(
       continue;
     }
 
-    if (fenceHit) {
+    if (fenceOpenHit) {
       flush();
       if (hasNewline && blocks.length > settledCount) markSettled(cursor);
-      fenceMarker = fenceHit[1]!;
+      fenceMarker = fenceOpenHit[1]!;
       buf.push(line);
       cursor = nextCursor;
       continue;

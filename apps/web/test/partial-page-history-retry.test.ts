@@ -252,15 +252,22 @@ describe('Partial-page cache state and multi-page history retry', () => {
     const result = await searchWorkstationBatch(hub, [
       { ...session, hubSessionId: 'not-bound' }, { ...session, hostGeneration: 'stale' }, session,
     ], 'needle', signal);
-    expect(result.hits).toEqual([{ session, snippet: 'Find Needle here' }]);
+    expect(result.hits).toMatchObject([{
+      session, snippet: 'Find Needle here', role: 'assistant', matchCount: 1,
+      matches: [{ itemId: 'msg-1', role: 'assistant', snippet: 'Find Needle here' }],
+    }]);
+    const updatedAfterMs = (session.lastActivityAtMs ?? 0) + 1;
+    expect(unreadHistoryTargets(hub, updatedAfterMs)).toEqual([]);
+    expect(await searchWorkstationBatch(hub, targets, 'needle', signal, () => hub, { updatedAfterMs })).toEqual({ checked: 1, hits: [] });
     expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(await searchWorkstationBatch(hub, targets, 'needle', signal, () => hub, { role: 'user' })).toEqual({ checked: 1, hits: [] });
     expect(peekRemoteSession(session)).toBeUndefined();
     const cancelled = new AbortController();
     cancelled.abort();
     expect(await searchWorkstationBatch(hub, targets, 'needle', cancelled.signal)).toEqual({ checked: 0, hits: [] });
     fetcher.mockResolvedValue(Response.json({ error: 'forbidden' }, { status: 403 }));
     expect(await searchWorkstationBatch(hub, [session, session], 'needle', signal)).toEqual({ checked: 0, hits: [] });
-    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(fetcher).toHaveBeenCalledTimes(5);
   });
 
   it('refreshes stale search misses incrementally without moving the chat cursor or exposing a replaced binding', async () => {
@@ -282,7 +289,9 @@ describe('Partial-page cache state and multi-page history retry', () => {
       return Response.json({ cursor: 11, has_more: false, events: [makeMessageEvent(11, 'new', 'needle', 't2')] });
     });
     const run = () => searchWorkstationBatch(hub, [stale], 'needle', new AbortController().signal, () => connected);
-    expect((await run()).hits).toEqual([{ session: stale, snippet: 'needle' }]);
+    expect((await run()).hits).toMatchObject([{
+      session: stale, snippet: 'needle', matchCount: 1, matches: [{ itemId: 'new', role: 'assistant' }],
+    }]);
     expect((await run()).hits).toEqual([]);
     expect(calls).toBe(2);
     expect(peekRemoteSession(stale)?.cursorMeta.cursor).toBe(10);

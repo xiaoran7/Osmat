@@ -266,7 +266,7 @@ export function resolveSafeProjectSkillsDir(workspaceRoot?: string | null): stri
   }
 }
 
-async function resolveSafeProjectSkillsDirAsync(workspaceRoot?: string | null): Promise<string | null> {
+export async function resolveSafeProjectSkillsDirAsync(workspaceRoot?: string | null): Promise<string | null> {
   const trimmed = workspaceRoot?.trim();
   if (!trimmed) return null;
   try {
@@ -296,7 +296,7 @@ export function sameRealPath(dirA: string | null | undefined, dirB: string): boo
   }
 }
 
-async function sameRealPathAsync(dirA: string | null | undefined, dirB: string): Promise<boolean> {
+export async function sameRealPathAsync(dirA: string | null | undefined, dirB: string): Promise<boolean> {
   if (!dirA) return false;
   try {
     const [realA, realB] = await Promise.all([realpath(dirA), realpath(dirB)]);
@@ -327,7 +327,7 @@ function setProjectSkillCache(key: string, entry: ProjectSkillCacheEntry): void 
   projectSkillCache.set(key, entry);
 }
 
-async function loadCachedProjectSkillsAsync(
+export async function loadCachedProjectSkillsAsync(
   globalSkillsDir: string | null | undefined,
   projectSkillsDir: string,
   forceRefresh = false,

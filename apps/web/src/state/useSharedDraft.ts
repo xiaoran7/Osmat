@@ -405,11 +405,11 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       setDraftEndpointCapability(endpoint, 'supported');
       if (initial !== getText()) {
         const latestSync = refreshFromStorage();
+        const knownRevision = Math.max(baseRevision ?? 0, currentSync?.revision ?? 0, latestSync?.revision ?? 0);
         if (
           remote.text === initial
-          && remote.revision > 0
-          && (currentSync === null || currentSync.revision === 0)
-          && (latestSync === null || latestSync.revision === 0)
+          && !isOtherTabDirty(latestSync)
+          && remote.revision > knownRevision
         ) {
           localDirty = true;
           baseRevision = remote.revision;

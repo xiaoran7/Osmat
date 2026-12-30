@@ -6,9 +6,118 @@
  * Author: Tanner
  */
 import { memo, useEffect, useState } from 'react';
-import { normalizeLatexDelimiters } from '@xiaoran7/agenthub-remote-core/chat-ux';
+import { normalizeLatexDelimiters as vendorNormalizeLatexDelimiters } from '@xiaoran7/agenthub-remote-core/chat-ux';
 
-export { normalizeLatexDelimiters };
+export function isValidFenceInfoString(fenceChar: string, infoString: string): boolean {
+  return fenceChar !== '`' || !infoString.includes('`');
+}
+
+export function closesMarkdownFence(line: string, marker: string): boolean {
+  return /^[ \t]*(`{3,}|~{3,})[ \t]*\r?$/.exec(line)?.[1]?.startsWith(marker) ?? false;
+}
+
+export function findClosingFenceEnd(source: string, start: number, marker: string): number {
+  let cursor = start;
+  while (cursor < source.length) {
+    const next = source.indexOf('\n', cursor);
+    const end = next === -1 ? source.length : next;
+    if (closesMarkdownFence(source.slice(cursor, end), marker)) return next === -1 ? end : end + 1;
+    cursor = end + 1;
+  }
+  return -1;
+}
+
+/**
+ * Normalizes `\[...\]` and `\(...\)` LaTeX delimiters to `$$...$$` and `$...$` outside
+ * valid CommonMark fenced code blocks and inline code spans.
+ */
+export function normalizeLatexDelimiters(markdown: string): string {
+  if (!markdown.includes('\\(') && !markdown.includes('\\[')) {
+    return markdown;
+  }
+  if (!/(?:^|\n)[ \t]*(?:`{3,}|~{3,})/.test(markdown)) {
+    return vendorNormalizeLatexDelimiters(markdown);
+  }
+  const len = markdown.length;
+  let out = '';
+  let i = 0;
+  let atLineStart = true;
+
+  while (i < len) {
+    if (atLineStart) {
+      let ws = i;
+      while (ws < len && (markdown[ws] === ' ' || markdown[ws] === '\t')) ws += 1;
+      const ch = markdown[ws];
+      if (ch === '`' || ch === '~') {
+        let run = ws;
+        while (run < len && markdown[run] === ch) run += 1;
+        const fenceLen = run - ws;
+        if (fenceLen >= 3) {
+          const nl = markdown.indexOf('\n', run);
+          const openLineEnd = nl === -1 ? len : nl;
+          if (isValidFenceInfoString(ch, markdown.slice(run, openLineEnd))) {
+            if (nl === -1) {
+              out += markdown.slice(i);
+              break;
+            }
+            const endPos = findClosingFenceEnd(markdown, nl + 1, ch.repeat(fenceLen));
+            if (endPos === -1) return out + markdown.slice(i);
+            out += markdown.slice(i, endPos);
+            i = endPos;
+            atLineStart = true;
+            continue;
+          }
+        }
+      }
+    }
+
+    const ch = markdown[i]!;
+    if (ch === '`') {
+      let ticks = 1;
+      while (i + ticks < len && markdown[i + ticks] === '`') ticks += 1;
+      const delim = '`'.repeat(ticks);
+      const close = markdown.indexOf(delim, i + ticks);
+      if (close !== -1) {
+        out += markdown.slice(i, close + ticks);
+        i = close + ticks;
+        atLineStart = false;
+        continue;
+      }
+    }
+
+    if (ch === '\\' && i + 1 < len) {
+      const next = markdown[i + 1]!;
+      if (next === '(') {
+        const close = markdown.indexOf('\\)', i + 2);
+        if (close !== -1 && !markdown.slice(i + 2, close).includes('\n\n')) {
+          const inner = markdown.slice(i + 2, close).trim();
+          if (inner.length > 0) {
+            out += `$${inner}$`;
+            i = close + 2;
+            atLineStart = false;
+            continue;
+          }
+        }
+      } else if (next === '[') {
+        const close = markdown.indexOf('\\]', i + 2);
+        if (close !== -1) {
+          const inner = markdown.slice(i + 2, close).trim();
+          if (inner.length > 0) {
+            out += `\n$$\n${inner}\n$$\n`;
+            i = close + 2;
+            atLineStart = false;
+            continue;
+          }
+        }
+      }
+    }
+
+    out += ch;
+    atLineStart = ch === '\n';
+    i += 1;
+  }
+  return out;
+}
 
 interface KatexModule {
   renderToString: (

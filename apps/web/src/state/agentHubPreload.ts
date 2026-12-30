@@ -17,6 +17,7 @@ import {
 } from '../lib/agenthubRemoteClient';
 import { isAnyLiveExecutionState } from '../lib/agenthubSessionTree';
 import { firstPromptTitle } from '../lib/codexTranscript';
+import { isCommittedRemoteReceiptStatus } from '../lib/remoteFollowUps';
 import { promptTitleFromEvents } from './remoteSessionTitles';
 import { collectTurnRetries, type TurnRetries } from '../lib/remoteTurnRetry';
 import { shouldRejectRegressiveBackgroundSnapshot } from './agentHubDiff';
@@ -147,7 +148,7 @@ export function setCachedRemoteSessionEvents(
   let promptTitle = prevPromptTitle;
   if (!promptTitle) {
     const launch = nextCommands.find(record => record.command.command?.action === 'connect' &&
-      record.command.command.initial_prompt && record.receipt?.status === 'accepted')?.command.command;
+      record.command.command.initial_prompt && isCommittedRemoteReceiptStatus(record.receipt?.status))?.command.command;
     promptTitle = promptTitleFromEvents(events) ||
       (launch?.action === 'connect' ? firstPromptTitle(launch.initial_prompt?.text ?? '') : undefined);
   }

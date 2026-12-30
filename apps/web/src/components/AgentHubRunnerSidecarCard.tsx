@@ -60,10 +60,12 @@ export function AgentHubRunnerSidecarCard({
   store,
   target,
   onInspectLocalHost,
+  onRunnerMutated,
 }: {
   store: OsmatProductStore;
   target?: { runnerId: string; hubSessionId: string } | null;
   onInspectLocalHost?: (deviceName: string) => void;
+  onRunnerMutated?: () => void | Promise<void>;
 }) {
   const { locale, m } = useI18n();
   const [loading, setLoading] = useState(false);
@@ -76,6 +78,11 @@ export function AgentHubRunnerSidecarCard({
   const loadSeqRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
   const actionAbortsRef = useRef<Set<AbortController>>(new Set());
+  const onRunnerMutatedRef = useRef(onRunnerMutated);
+  onRunnerMutatedRef.current = onRunnerMutated;
+  const notifyRunnerMutated = () => {
+    void Promise.resolve(onRunnerMutatedRef.current?.()).catch(() => undefined);
+  };
   const inTauri = isTauriDesktopHost();
 
   const applyFreshStatus = useCallback((next: DesktopOsmatRunnerStatus) => {
@@ -224,6 +231,7 @@ export function AgentHubRunnerSidecarCard({
         if (!mountedRef.current || bound.ctrl.signal.aborted) return;
         if (res.ok) {
           store.pushToast(res.data.message);
+          if (res.data.ok !== false) notifyRunnerMutated();
           await applyTauriStatus(res.data.status, bound.ctrl.signal, () => actionSeq === loadSeqRef.current);
         } else {
           store.pushToast(
@@ -253,6 +261,7 @@ export function AgentHubRunnerSidecarCard({
       if (!mountedRef.current || bound.ctrl.signal.aborted) return;
       if (data.runner) applyFreshStatus(data.runner);
       store.pushToast(data.message ?? data.error ?? (res.ok ? m.ahRunnerActionOk : m.ahRunnerActionHttpFailed(res.status)));
+      if (res.ok && data.ok !== false) notifyRunnerMutated();
     } catch (err) {
       if (!mountedRef.current || (bound.ctrl.signal.aborted && !bound.isTimedOut())) return;
       const msg = bound.isTimedOut()
@@ -274,7 +283,7 @@ export function AgentHubRunnerSidecarCard({
     setBusyAction('bind');
     const bound = beginActionAbort();
     try {
-      await executeAutoBindRunner({
+      const boundOk = await executeAutoBindRunner({
         inTauri,
         currentStatus: status,
         workspacePath: store.selectedWorkspacePath || undefined,
@@ -286,6 +295,7 @@ export function AgentHubRunnerSidecarCard({
         loadStatus,
         pushToast: (msg) => { if (mountedRef.current && !bound.ctrl.signal.aborted) store.pushToast(msg); },
       });
+      if (boundOk && mountedRef.current && !bound.ctrl.signal.aborted) notifyRunnerMutated();
     } catch (err) {
       if (!mountedRef.current || (bound.ctrl.signal.aborted && !bound.isTimedOut())) return;
       const msg = bound.isTimedOut()
@@ -308,6 +318,7 @@ export function AgentHubRunnerSidecarCard({
         if (!mountedRef.current || bound.ctrl.signal.aborted) return;
         if (res.ok) {
           store.pushToast(res.data.message);
+          if (res.data.ok !== false) notifyRunnerMutated();
           await applyTauriStatus(res.data.status, bound.ctrl.signal, () => actionSeq === loadSeqRef.current);
         } else {
           store.pushToast(m.ahRunnerMigrateErrToast(res.error || m.ahRunnerDesktopCallErr));
@@ -320,12 +331,14 @@ export function AgentHubRunnerSidecarCard({
         if (bound.ctrl.signal.aborted || bound.isTimedOut()) throw jsonErr;
         return {};
       })) as {
+        ok?: boolean;
         runner?: DesktopOsmatRunnerStatus;
         message?: string;
       };
       if (!mountedRef.current || bound.ctrl.signal.aborted) return;
       if (data.runner) applyFreshStatus(data.runner);
       store.pushToast(data.message ?? (res.ok ? m.ahRunnerMigratedToast : m.ahRunnerMigrateFailed));
+      if (res.ok && data.ok !== false) notifyRunnerMutated();
     } catch (err) {
       if (!mountedRef.current || (bound.ctrl.signal.aborted && !bound.isTimedOut())) return;
       const msg = bound.isTimedOut()
@@ -401,6 +414,7 @@ export function AgentHubRunnerSidecarCard({
       if (!mountedRef.current || bound.ctrl.signal.aborted) return;
       if (res.ok) {
         store.pushToast(res.data.message);
+        if (res.data.ok !== false) notifyRunnerMutated();
         await applyTauriStatus(res.data.status, bound.ctrl.signal, () => actionSeq === loadSeqRef.current);
       } else {
         store.pushToast(m.ahRunnerTakeoverErr(res.error || m.ahRunnerDesktopCallErr));

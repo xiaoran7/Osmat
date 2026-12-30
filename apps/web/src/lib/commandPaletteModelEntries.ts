@@ -7,6 +7,7 @@
 import type { ModelDescriptor } from '@osmat/protocol';
 import type { PaletteEntry } from '../components/CommandPaletteAndCheckpoints';
 import { getModelProviderPreset } from '../constants/modelProviderPresets';
+import { filterAndPartitionModels, getModelCapabilityKeywords } from './modelCatalogFilters';
 import type { ModelProviderProfile } from '../state/modelProviderProfiles';
 
 export interface ModelPaletteLabels {
@@ -14,6 +15,7 @@ export interface ModelPaletteLabels {
   profileEntryLabel: (name: string) => string;
   currentBadge: string;
   profileBadge: string;
+  pinnedBadge?: string;
 }
 
 export interface BuildModelPaletteEntriesParams {
@@ -21,6 +23,7 @@ export interface BuildModelPaletteEntriesParams {
   hasActiveRemoteSession?: boolean;
   models: ReadonlyArray<ModelDescriptor>;
   selectedModelId: string;
+  pinnedModelIds?: ReadonlyArray<string>;
   profiles?: ReadonlyArray<ModelProviderProfile>;
   activeProfileId?: string;
   labels: ModelPaletteLabels;
@@ -33,6 +36,7 @@ export function buildModelPaletteEntries({
   hasActiveRemoteSession = false,
   models,
   selectedModelId,
+  pinnedModelIds,
   profiles,
   activeProfileId,
   labels,
@@ -43,14 +47,18 @@ export function buildModelPaletteEntries({
 
   const entries: PaletteEntry[] = [];
   const currentModelId = selectedModelId || models[0]?.id || '';
+  const { pinned, ordered } = filterAndPartitionModels(models, { pinnedModelIds });
+  const pinnedSet = new Set(pinned.map((model) => model.id));
 
-  for (const model of models) {
+  for (const model of ordered) {
     const displayName = model.displayName || model.id;
     const isCurrent = model.id === currentModelId;
+    const isPinned = pinnedSet.has(model.id);
     const keywords = [
       displayName,
       model.id,
       model.provider,
+      ...getModelCapabilityKeywords(model, isPinned),
       'model',
       'switch model',
       '模型',
@@ -62,7 +70,11 @@ export function buildModelPaletteEntries({
       id: `model-${model.id}`,
       group: 'models',
       label: labels.modelEntryLabel(displayName),
-      badge: isCurrent ? labels.currentBadge : (model.provider || undefined),
+      badge: isCurrent
+        ? labels.currentBadge
+        : isPinned && labels.pinnedBadge
+          ? labels.pinnedBadge
+          : (model.provider || undefined),
       keywords,
       run: () => onSelectModel(model.id),
     });

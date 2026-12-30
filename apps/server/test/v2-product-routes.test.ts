@@ -16,6 +16,7 @@ import {
   type AdbExecInvocation, type OsmatServerHandle,
 } from '../src/index.js';
 import { getOrCreateWorkspaceOps } from '../src/routes-product-runtime.js';
+import { invalidateProjectRulesCache } from '../src/rules-sync-async.js';
 
 function parseSseFrames(rawSse: string): Array<{ event: string; data: RunStreamSseEvent & Record<string, unknown> }> {
   const frames: Array<{ event: string; data: RunStreamSseEvent & Record<string, unknown> }> = [];
@@ -411,13 +412,11 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
     await fetch(`${url}/v1/memory`, {
       method: 'POST', headers: jsonHeaders, body: JSON.stringify({ action: 'add', target: 'MEMORY.md', content: 'Added mid-session note.' }),
     });
-
     const comp2 = (await (await fetch(`${url}/v1/prompt/compile`, {
       method: 'POST', headers: jsonHeaders, body: JSON.stringify({ sessionId: 'sess_prompt_freeze', harnessMode: 'omo-guarded' }),
     })).json()) as CompiledSystemPrompt & { fromCache: boolean };
     expect(comp2.fromCache).toBe(false);
     expect(comp2.combinedText).toContain('Added mid-session note.');
-
     const comp3 = (await (await fetch(`${url}/v1/prompt/compile`, {
       method: 'POST', headers: jsonHeaders, body: JSON.stringify({ sessionId: 'sess_prompt_freeze', harnessMode: 'omo-guarded', invalidate: true }),
     })).json()) as CompiledSystemPrompt & { fromCache: boolean };
@@ -427,6 +426,7 @@ describe('@osmat/server v2.0.0 product bootstrap, SSE runs, checkpoints, memory/
     expect(comp3.combinedText).toContain('Added mid-session note.');
 
     writeFileSync(join(workspaceDir, 'AGENTS.md'), 'Use the integration fixture.', 'utf8');
+    invalidateProjectRulesCache();
     const changed = (await (await fetch(`${url}/v1/prompt/compile`, {
       method: 'POST', headers: jsonHeaders, body: JSON.stringify({ sessionId: 'sess_prompt_freeze', harnessMode: 'omo-guarded' }),
     })).json()) as CompiledSystemPrompt & { fromCache: boolean };

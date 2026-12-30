@@ -14,7 +14,7 @@ import {
   formatCleanToolHeader,
   isRedactedPathOnly,
 } from '../components/AgentHubToolCard';
-import { useTimelineFindController } from '../components/TimelineFindBar';
+import { useTimelineFindController, type TimelineFindTargetItem } from '../components/TimelineFindBar';
 import type { ToolGroupRevealTarget } from '../components/TimelineToolGroupCard';
 import { toolPreview } from '../components/ToolActivitySummary';
 import {
@@ -161,6 +161,9 @@ export function useRemoteTimelineFind({
   turns,
   findInChatOpen,
   findInChatQuery,
+  findInChatTarget = null,
+  targetHidden = false,
+  onRevealHiddenTools,
   showReasoning,
   showToolActivity,
   locale,
@@ -179,6 +182,9 @@ export function useRemoteTimelineFind({
   turns: ReadonlyArray<FindTurn>;
   findInChatOpen: boolean;
   findInChatQuery: string;
+  findInChatTarget?: TimelineFindTargetItem | null;
+  targetHidden?: boolean;
+  onRevealHiddenTools?: () => void;
   showReasoning: boolean;
   showToolActivity: boolean;
   locale: 'zh' | 'en';
@@ -219,6 +225,16 @@ export function useRemoteTimelineFind({
     onFindInChatOpenChange?.(false);
   }, [onFindInChatOpenChange]);
 
+  const hiddenTargetNotice = targetHidden && onRevealHiddenTools
+    ? {
+        message: locale === 'en'
+          ? 'Matched tool activity is hidden by display settings.'
+          : '命中的工具活动已按显示偏好隐藏。',
+        actionLabel: locale === 'en' ? 'Show tool activity' : '显示工具活动',
+        onAction: onRevealHiddenTools,
+      }
+    : null;
+
   const {
     findQuery,
     findIndex,
@@ -229,6 +245,9 @@ export function useRemoteTimelineFind({
   } = useTimelineFindController({
     isOpen: findInChatOpen,
     externalQuery: findInChatQuery,
+    targetItem: findInChatTarget,
+    targetHidden,
+    hiddenTargetNotice,
     scopeKey: sessionScopeKey,
     locale,
     findLabel,

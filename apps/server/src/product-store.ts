@@ -31,7 +31,7 @@ import { ProductRunRegistry } from './product-run-registry.js';
 import type { SteerRunConfig } from './steer-config.js';
 import {
   ProductSqliteEngine, tryLoadNodeSqlite,
-  type SessionSearchHit, type SessionSummaryRow,
+  type SessionSearchHit, type SessionSearchOptions, type SessionSummaryRow,
 } from './product-sqlite.js';
 import {
   applyOriginSafeSettingsPatch, applySessionMetaPatch, assertValidPatchActiveLeafId, buildBranchedSessionInput, buildDefaultProductSettings, buildNewSessionRecord,
@@ -369,11 +369,11 @@ export class ProductStore {
   }
 
   /** Sub-millisecond cross-session full-text search via SQLite FTS5 unicode61 index (with safe LIKE and in-memory fallback). */
-  searchSessions(query: string, limit = 20, offset = 0): SessionSearchHit[] {
+  searchSessions(query: string, limit = 20, offset = 0, options?: SessionSearchOptions): SessionSearchHit[] {
     const clean = query.trim();
     if (!clean) return [];
-    if (this.sqlite) return this.sqlite.searchSessions(clean, limit, offset);
-    return searchHotSessionsInMemory(this.hotSessions.values(), clean, limit, offset);
+    if (this.sqlite) return this.sqlite.searchSessions(clean, limit, offset, options);
+    return searchHotSessionsInMemory(this.hotSessions.values(), clean, limit, offset, options);
   }
 
   /** Zero-copy scalar accessor for hot paths that only inspect session workspace/metadata. */

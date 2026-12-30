@@ -4,7 +4,7 @@
  * `android-standalone` feature parity without affecting desktop `server-hub` or `browser-local` flows.
  * Author: Tanner
  */
-import { parseDiscoveredModelsPayload } from '@osmat/plugins';
+import { parseDiscoveredModelsPayload } from '@osmat/plugins/model-discovery-pipeline';
 import { isHarnessMode, isModelStrengthProfile, isReasoningEffort, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane, FileCheckpointRecord,

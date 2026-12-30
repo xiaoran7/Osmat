@@ -258,7 +258,7 @@ export function SettingsChatPanel({
   ].filter(Boolean).length;
 
   return (
-    <div ref={containerRef} className="settings-pane-stack">
+    <div ref={containerRef} tabIndex={-1} className="settings-pane-stack">
       <SettingsSection title={isEn ? 'Thinking & Tool Activity' : '思考过程与工具调用'}>
         <SettingsSwitchRow
           title={t.rowShowReasoning}

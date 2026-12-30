@@ -311,7 +311,7 @@ class AndroidCrossDeviceErrorDiagnosticsTest {
             put("error", "host_generation_mismatch")
             put("message", "\"\\中".repeat(5_500))
         }.toString()
-        val onlineSessionsJson = """{"cursor":"7","runners":[{"runner_id":"pc-cmd","online":true,"hello":{"host_generation":"hg-1","workspaces":["ws-main"]}}]}"""
+        val onlineSessionsJson = """{"cursor":"7","runners":[{"runner_id":"pc-cmd","online":true,"hello":{"host_generation":"hg-1","workspaces":["ws-main-0123456789abcdef"]}}]}"""
         var sessionsResp: Pair<Int, String> = 429 to oversized429
 
         withBridge({ method, target, _ ->

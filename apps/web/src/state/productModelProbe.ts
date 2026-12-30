@@ -3,13 +3,9 @@
  * Extracted from `productApiClient.ts` to keep modules cohesive and under 800 lines.
  * Author: Tanner
  */
-import {
-  buildModelProbeHeaders,
-  createMagpieGatewayAdapter,
-  isGeminiEndpointBase,
-  parseDiscoveredModelsPayload,
-  resolveModelListUrl,
-} from '@osmat/plugins';
+import { createMagpieGatewayAdapter } from '@osmat/plugins/magpie-plugin';
+import { buildModelProbeHeaders, parseDiscoveredModelsPayload } from '@osmat/plugins/model-discovery-pipeline';
+import { isGeminiEndpointBase, resolveModelListUrl } from '@osmat/plugins/wire-protocol-helpers';
 import type { GatewayModelAdapter, ModelDescriptor } from '@osmat/protocol';
 import type { ProductSettingsState } from '../types/product';
 import { readOptionalPluginActivationHint } from './pluginAvailability';

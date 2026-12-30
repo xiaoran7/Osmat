@@ -81,6 +81,8 @@ export type LastRunOutcome = 'completed' | 'aborted' | 'detached' | 'error';
 export interface ActiveStreamingRun {
   runId: string;
   submittedEntryId?: string;
+  /** Immutable per-manual-submission viewport trigger; preserved across `run_start` ID reconciliation. */
+  submissionToken?: string;
   sessionId: string;
   startedAtMs: number;
   thinkingText: string;

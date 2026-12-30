@@ -59,7 +59,7 @@ function makeSendCommand(
   clientCmdId: string,
   text: string,
   attachments: Array<{ name: string; media_type: string; encoding: 'base64' | 'utf8'; data: string }>,
-  opts?: { receiptTurnId?: string; expectedTurnId?: string; hub?: string },
+  opts?: { receiptTurnId?: string; expectedTurnId?: string; hub?: string; status?: string },
 ): RemoteCommandRecord {
   const cmd: Record<string, unknown> = {
     action: 'send_prompt',
@@ -75,7 +75,7 @@ function makeSendCommand(
       command: cmd,
     },
     receipt: {
-      status: 'accepted',
+      status: opts?.status ?? 'accepted',
       ...(opts?.receiptTurnId ? { result: { turn: { id: opts.receiptTurnId } } } : {}),
     },
   } as unknown as RemoteCommandRecord;
@@ -250,6 +250,44 @@ describe('Remote prompt image restoration & mixed-format transcript alignment', 
       { name: 'screen.png', data: 'cG5nZGF0YQ==' },
     ]);
     expect(pruneReconciledOptimisticPrompts([opt], canonical, 'runner-1', 'hub-1', [])).toEqual([]);
+  });
+
+  it('restores sent raster images after clearPromptImages for accepted, running, and succeeded receipts (normalized) while skipping non-committed receipts', () => {
+    const img1 = makePngAttachment('first.png', 'Zmlyc3Q=');
+    const img2 = makePngAttachment('second.png', 'c2Vjb25k');
+    const canonical = [
+      {
+        id: 'native-reload-1',
+        kind: 'user' as const,
+        turnId: 'turn-reload',
+        text:
+          '[附件 first.png: image/png (已保存至本地临时路径: [local_path_redacted])]\n' +
+          '[附件 second.png: image/png (已保存至本地临时路径: [local_path_redacted])]\n\n请检查两张图',
+      },
+    ];
+
+    for (const status of ['accepted', 'running', 'succeeded', ' Succeeded ', 'RUNNING']) {
+      clearPromptImages();
+      const record = makeSendCommand(`cmd-${status.trim()}`, '请检查两张图', [img1, img2], {
+        receiptTurnId: 'turn-reload',
+        status,
+      });
+      const restored = restorePromptImages(canonical, 'runner-1', 'hub-1', [record]);
+      expect(restored[0]?.images?.map((img) => ({ name: img.name, data: img.data }))).toEqual([
+        { name: 'first.png', data: 'Zmlyc3Q=' },
+        { name: 'second.png', data: 'c2Vjb25k' },
+      ]);
+    }
+
+    for (const status of ['failed', 'rejected', 'indeterminate', '']) {
+      clearPromptImages();
+      const record = makeSendCommand(`cmd-skip-${status || 'empty'}`, '请检查两张图', [img1, img2], {
+        receiptTurnId: 'turn-reload',
+        status,
+      });
+      const restored = restorePromptImages(canonical, 'runner-1', 'hub-1', [record]);
+      expect(restored[0]?.images).toBeUndefined();
+    }
   });
 });
 

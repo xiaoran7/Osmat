@@ -221,7 +221,7 @@ describe('OsmatSettingsPage sequence-gated shortcut handling & resize continuity
       const externalNavTarget = { category: 'remote', seq: 1 };
       harness.render({ externalNavTarget });
       const view = harness.render({ externalNavTarget });
-      expect(view.detailInner?.key).toBe('remote:root');
+      expect(view.detailInner?.key).toBe('remote:0');
       expect(view.elements.find(element => element.type === 'h1')?.props.children).toMatchObject({ props: { children: '远控与设备' } });
       expect(view.searchInput).toBeUndefined();
       if (!gateway) expect(view.pluginsPanel?.props.devicesOnly).toBe(true);
@@ -238,7 +238,7 @@ describe('OsmatSettingsPage sequence-gated shortcut handling & resize continuity
       // Initial shortcut opens connection -> agenthub (seq 1)
       h.render({ externalNavTarget: staleTarget, isMobile: false, magpiePlugin: undefined });
       let view = h.render({ externalNavTarget: staleTarget, isMobile: false, magpiePlugin: undefined });
-      expect(view.detailInner?.key).toBe('connection:root');
+      expect(view.detailInner?.key).toBe('connection:0');
       expect(view.connPanel?.props.initialSubView).toBe('agenthub');
       expect(view.connPanel?.props.initialSubViewSeq).toBe(1);
 
@@ -250,7 +250,7 @@ describe('OsmatSettingsPage sequence-gated shortcut handling & resize continuity
       expect(appearanceBtn).toBeDefined();
       (appearanceBtn!.props.onClick as () => void)();
       view = h.render({ externalNavTarget: staleTarget, isMobile: false, magpiePlugin: undefined });
-      expect(view.detailInner?.key).toBe('appearance:root');
+      expect(view.detailInner?.key).toBe('appearance:0');
 
       (view.searchInput!.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: 'theme' } });
       view = h.render({ externalNavTarget: staleTarget, isMobile: false, magpiePlugin: undefined });
@@ -267,7 +267,7 @@ describe('OsmatSettingsPage sequence-gated shortcut handling & resize continuity
       expect(clearBtn).toBeDefined();
       (clearBtn!.props.onClick as () => void)();
       view = h.render({ externalNavTarget: staleTarget, isMobile: false, magpiePlugin: mockMagpie });
-      expect(view.detailInner?.key).toBe('appearance:root');
+      expect(view.detailInner?.key).toBe('appearance:0');
     } finally {
       h.unmount();
     }
@@ -311,7 +311,7 @@ describe('OsmatSettingsPage sequence-gated shortcut handling & resize continuity
       // Navigating to connection via shortcut to appearance (seq 7) and then clicking connection left rail must not inherit stale connSubTarget
       h.render({ externalNavTarget: { category: 'appearance', seq: 7 } });
       view = h.render({ externalNavTarget: { category: 'appearance', seq: 7 } });
-      expect(view.detailInner?.key).toBe('appearance:root');
+      expect(view.detailInner?.key).toBe('appearance:0');
       const navButtons = view.elements.filter((e) => String(e.props.className ?? '').includes('settings-md-nav-item'));
       (navButtons[0]!.props.onClick as () => void)();
       view = h.render({ externalNavTarget: { category: 'appearance', seq: 7 } });
@@ -327,20 +327,20 @@ describe('OsmatSettingsPage sequence-gated shortcut handling & resize continuity
     try {
       // Open on desktop without any shortcut
       let view = h.render({ isMobile: false, open: true });
-      expect(view.detailInner?.key).toBe('connection:root');
+      expect(view.detailInner?.key).toBe('connection:0');
       expect(view.connPanel).toBeDefined();
       expect(view.mobileIndexRows.length).toBe(0);
 
       // Transition render: desktop -> mobile while open must NOT flash 'index' or unmount connPanel
       view = h.render({ isMobile: true, open: true });
-      expect(view.detailInner?.key).toBe('connection:root');
+      expect(view.detailInner?.key).toBe('connection:0');
       expect(view.detailInner?.props['data-dir']).toBe('none');
       expect(view.connPanel).toBeDefined();
       expect(view.mobileIndexRows.length).toBe(0);
 
       // Post-effect settled render on mobile keeps pane mounted with drillDir 'none'
       view = h.render({ isMobile: true, open: true });
-      expect(view.detailInner?.key).toBe('connection:root');
+      expect(view.detailInner?.key).toBe('connection:0');
       expect(view.detailInner?.props['data-dir']).toBe('none');
       expect(view.connPanel).toBeDefined();
 
@@ -366,7 +366,7 @@ describe('OsmatSettingsPage sequence-gated shortcut handling & resize continuity
       // Drill into a category, close Settings, and reopen on mobile -> back to index
       (view.mobileIndexRows[0]!.props.onClick as () => void)();
       view = h.render({ isMobile: true, open: true });
-      expect(view.detailInner?.key).toBe('connection:root');
+      expect(view.detailInner?.key).toBe('connection:0');
 
       h.render({ isMobile: true, open: false });
       view = h.render({ isMobile: true, open: true });
@@ -391,12 +391,12 @@ describe('OsmatSettingsPage sequence-gated shortcut handling & resize continuity
       expect(usageBtn).toBeDefined();
       (usageBtn!.props.onClick as () => void)();
       view = h.render({ open: true });
-      expect(view.detailInner?.key).toBe('usage:root');
+      expect(view.detailInner?.key).toBe('usage:0');
 
       // 2. Close Settings — generic reopen without externalNavTarget would stay on "usage"
       h.render({ open: false });
       view = h.render({ open: true });
-      expect(view.detailInner?.key).toBe('usage:root');
+      expect(view.detailInner?.key).toBe('usage:0');
       h.render({ open: false });
 
       // 3. Click Sign in button on SidebarStatusBanner, triggering targeted auth settings navigation
@@ -427,7 +427,7 @@ describe('OsmatSettingsPage sequence-gated shortcut handling & resize continuity
       // 4. Reopen Settings with externalNavTarget -> switches away from usage to login-related settings
       h.render({ open: true, externalNavTarget });
       view = h.render({ open: true, externalNavTarget });
-      expect(view.detailInner?.key).toBe('connection:root');
+      expect(view.detailInner?.key).toBe('connection:0');
       if (gateway) {
         expect(view.elements.some((e) => e.type === PlatformAccountPanel)).toBe(true);
       } else {

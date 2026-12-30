@@ -289,7 +289,7 @@ describe('OsmatSettingsPage searchOrigin scoping & mobile focus handoff', () => 
       expect(detailInner?.props.tabIndex).toBe(-1);
 
       h.flushRaf();
-      expect(h.getDetailEl('appearance:root')?.focus).toHaveBeenCalledWith({ preventScroll: true });
+      expect(h.getDetailEl('appearance:0')?.focus).toHaveBeenCalledWith({ preventScroll: true });
 
       // Press Back / Escape -> returns to mobile index and restores focus to [data-settings-cat="appearance"]
       h.consumeTopOverlayBack();
@@ -356,7 +356,7 @@ describe('OsmatSettingsPage searchOrigin scoping & mobile focus handoff', () => 
       (resultRow!.props.onClick as () => void)();
       h.render();
       h.flushRaf();
-      expect(h.getDetailEl('appearance:root')?.focus).toHaveBeenCalledWith({ preventScroll: true });
+      expect(h.getDetailEl('appearance:0')?.focus).toHaveBeenCalledWith({ preventScroll: true });
 
       // Escape #1 restores searchQuery and focuses search input
       h.consumeTopOverlayBack();
@@ -393,19 +393,24 @@ describe('OsmatSettingsPage searchOrigin scoping & mobile focus handoff', () => 
       (resultRow!.props.onClick as () => void)();
       ({ elements } = h.render());
 
-      // Drill into usage sub-view and back -> moves focus into detail container each time
+      // Drill into usage sub-view and back -> keeps usage detail container mounted so useSettingsSubViewFocus owns focus
       const usagePanel = elements.find((e) => typeof e.props.onNavigate === 'function' && e.props.subView === 'root');
       expect(usagePanel).toBeDefined();
+      expect(usagePanel?.props.settingsOpen).toBe(true);
+      h.flushRaf();
+      h.getDetailEl('usage:0')?.focus.mockClear();
       (usagePanel!.props.onNavigate as (v: string) => void)('local');
-      h.render();
+      ({ elements } = h.render());
       h.flushRaf();
-      expect(h.getDetailEl('usage:local')?.focus).toHaveBeenCalledWith({ preventScroll: true });
+      expect(elements.find((e) => typeof e.props.onNavigate === 'function')?.props.subView).toBe('local');
+      expect(h.getDetailEl('usage:0')?.focus).not.toHaveBeenCalled();
 
-      // Back from usage sub-view returns to usage:root and refocuses detail container
+      // Back from usage sub-view returns to usage root without unmounting SettingsUsagePanel
       h.consumeTopOverlayBack();
-      h.render();
+      ({ elements } = h.render());
       h.flushRaf();
-      expect(h.getDetailEl('usage:root')?.focus).toHaveBeenCalledWith({ preventScroll: true });
+      expect(elements.find((e) => typeof e.props.onNavigate === 'function')?.props.subView).toBe('root');
+      expect(h.getDetailEl('usage:0')?.focus).not.toHaveBeenCalled();
 
       // externalNavTarget clears searchOrigin so next Escape closes Settings immediately
       h.render({ externalNavTarget: { category: 'system', seq: 1 } });

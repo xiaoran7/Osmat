@@ -4,7 +4,7 @@
   color: var(--remote-ink); background: var(--remote-surface); border: 1px solid var(--remote-line);
   box-shadow: 0 14px 42px rgb(0 0 0 / 16%), 0 2px 6px rgb(0 0 0 / 5%);
   border-radius: 16px; font-size: var(--ui-menu-size); text-align: start;
-  position: absolute; right: 0; top: calc(100% + 6px); z-index: 10; padding: 7px;
+  position: absolute; right: 0; top: calc(100% + 6px); z-index: 80; padding: 7px;
   width: min(248px, calc(100vw - 24px)); max-height: calc(var(--vvh, 100dvh) - var(--safe-top) - 84px);
   overflow: auto; overscroll-behavior: contain; transform-origin: top right;
 }

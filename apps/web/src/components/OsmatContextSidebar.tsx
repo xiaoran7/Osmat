@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useMemo, useRef, useState } from 'react';
 import '../styles/context-sidebar.css';
 import { useI18n } from '../i18n/messages';
 import { workspaceLeafLabel } from '../lib/agenthubSessionTree';
@@ -9,6 +9,7 @@ import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import type { OsmatProductStore } from '../types/product';
+import { useOverlayPanelFocus } from '../utils/useAccessibleOverlay';
 import { useBottomSheetPhysics } from '../utils/useBottomSheetPhysics';
 import { preloadContextPanel } from '../utils/viewPreloader';
 import { DetailTitleSlot } from './DetailTitle';
@@ -73,26 +74,16 @@ export function OsmatContextSidebar({
   const docked = !isMobile && !isOverlay;
   const drawer = tab === 'sidechat' || tab === 'subagents' || tab === 'host';
   const sheet = isMobile && !drawer;
-  const drawerOpen = drawer && store.rightSidebarOpen;
-  useLayoutEffect(() => {
-    const panel = asideRef.current;
-    if (!drawerOpen || !panel) return;
-    const active = document.activeElement;
-    const trigger = active instanceof HTMLButtonElement && !panel.contains(active)
-      ? active : document.querySelector<HTMLButtonElement>('.session-actions > button');
-    return () => {
-      if (!trigger || !panel.contains(document.activeElement)) return;
-      requestAnimationFrame(() => {
-        if (document.activeElement !== document.body || panel.isConnected) return;
-        const target = trigger.closest('[inert]') && trigger.closest('#osmat-remote-sidebar')
-          ? document.querySelector<HTMLButtonElement>('.mobile-menu-btn') : trigger;
-        if (target?.isConnected && !target.disabled && !target.closest('[inert]')) target.focus({ preventScroll: true });
-      });
-    };
-  }, [drawerOpen]);
-  useEffect(() => {
-    if (drawerOpen) asideRef.current?.focus({ preventScroll: true });
-  }, [drawerOpen, tab]);
+  const { panelProps } = useOverlayPanelFocus({
+    open: store.rightSidebarOpen,
+    isOverlay: !docked,
+    isModal: isMobile,
+    focusOnOpen: !docked || drawer,
+    panelRef: asideRef,
+    tabKey: tab,
+    ariaLabelledBy: 'context-tool-title',
+    fallbackTriggerSelector: '.session-actions > button',
+  });
   const close = () => store.setRightSidebarOpen(false);
   const { dragBind } = useBottomSheetPhysics({
     open: store.rightSidebarOpen && !docked && !drawer, enabled: sheet, panelRef: asideRef, onDismiss: close,
@@ -134,11 +125,11 @@ export function OsmatContextSidebar({
   const workspaceName = remote ? workspaceLeafLabel(remote.workspacePath, runner?.workspaceLabels)
     : workspace && workspace !== '.' ? workspace.split(/[/\\]/).filter(Boolean).pop() : store.activeSession?.workspaceLabel;
   const width = clampRightSidebarWidth(store.rightSidebarWidth ?? RIGHT_SIDEBAR_DEFAULT_WIDTH);
+  const PanelTag = docked ? 'aside' : 'div';
   return (
     <>
       {!docked && <div className="remote-drawer-backdrop open" aria-hidden="true" onClick={close} />}
-      <aside ref={asideRef} id="osmat-context-sidebar" tabIndex={-1} aria-labelledby="context-tool-title"
-        role={docked ? undefined : 'dialog'} aria-modal={isMobile ? true : undefined}
+      <PanelTag ref={(el: HTMLElement | null) => { asideRef.current = el; }} id="osmat-context-sidebar" {...panelProps}
         className={`osmat-context-sidebar${sheet ? ' is-mobile-sheet' : isMobile ? ' is-chat-drawer' : ''}`} style={docked ? { width } : undefined}>
         {docked && store.setRightSidebarWidth && <SidebarResizer side="right" width={width} onResize={store.setRightSidebarWidth} />}
         {sheet && <div className="ctx-sheet-handle-bar" {...dragBind}><span className="ht-sheet-handle" aria-hidden="true" /></div>}
@@ -191,7 +182,7 @@ export function OsmatContextSidebar({
             </div>}
           </Suspense>
         </div>
-      </aside>
+      </PanelTag>
     </>
   );
 }

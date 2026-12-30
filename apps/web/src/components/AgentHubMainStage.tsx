@@ -30,7 +30,7 @@ import { localPageUrl } from '../utils/externalLinks';
 import { resolveHubApiUrl } from '../state/productApiClient';
 import { useOsmatChatViewportStage } from '../utils/useChatViewportStage';
 import type { AgentHubComposerSubmitPayload } from './AgentHubComposer';
-import { AgentHubComposerDock, type ComposerDraftHandoff } from './AgentHubComposerDock';
+import { AgentHubComposerDock, type ComposerDraftHandoff, type RemoteDispatchOutcome } from './AgentHubComposerDock';
 import { AgentHubSwarmPanel } from './AgentHubSwarmPanel';
 import { AgentHubApprovalCard } from './AgentHubApprovalCard';
 import { AgentHubQuestionCard } from './AgentHubQuestionCard';
@@ -38,7 +38,7 @@ import { AgentHubTurnList } from './AgentHubTurnList';
 import { LiveTurnProgress } from './LiveTurnProgress';
 import { RemoteLinkContext } from './MarkdownCodeAndBlocks';
 import { RemotePageDialog } from './RemotePageDialog';
-import { TimelineFindBar } from './TimelineFindBar';
+import { TimelineFindBar, type TimelineFindTargetItem } from './TimelineFindBar';
 import { JumpToLatest } from './TimelineMessageActions';
 
 export interface AgentHubMainStageProps {
@@ -50,6 +50,7 @@ export interface AgentHubMainStageProps {
   textSize?: string;
   findInChatOpen?: boolean;
   findInChatQuery?: string;
+  findInChatTarget?: TimelineFindTargetItem | null;
   onFindInChatOpenChange?: (open: boolean) => void;
   onFindInChatQueryChange?: (query: string) => void;
   onOpenDesktop?: RemoteDesktopStore['openRemoteDesktop'];
@@ -70,6 +71,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   textSize,
   findInChatOpen = false,
   findInChatQuery = '',
+  findInChatTarget = null,
   onFindInChatOpenChange,
   onFindInChatQueryChange,
   onOpenDesktop,
@@ -86,6 +88,14 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
 
   const showReasoning = chatPrefs?.showReasoning === true;
   const showToolActivity = chatPrefs?.showToolActivity !== false;
+  const [revealHiddenTools, setRevealHiddenTools] = useState(false);
+  useEffect(() => {
+    setRevealHiddenTools(false);
+  }, [sessionScopeKey]);
+  useEffect(() => {
+    if (!findInChatOpen || showToolActivity) setRevealHiddenTools(false);
+  }, [findInChatOpen, showToolActivity]);
+  const effectiveShowToolActivity = showToolActivity || revealHiddenTools;
   const mergeAdjacentTools = chatPrefs?.mergeAdjacentTools !== false;
   const showTimestamps = Boolean(chatPrefs?.showTimestamps);
   const showSuggestedReplies = Boolean(chatPrefs?.suggestedReplies);
@@ -116,11 +126,11 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
 
   const liveProgressItemsRef = useRef<readonly MergedRemoteTranscriptItem[] | null>(null);
   const liveProgressItems = useMemo(() => {
-    const filtered = showToolActivity ? activeItems : activeItems.filter((it) => it.kind !== 'tool');
+    const filtered = effectiveShowToolActivity ? activeItems : activeItems.filter((it) => it.kind !== 'tool');
     const stabilized = stabilizeLiveProgressItems(liveProgressItemsRef.current, filtered);
     liveProgressItemsRef.current = stabilized;
     return stabilized;
-  }, [activeItems, showToolActivity]);
+  }, [activeItems, effectiveShowToolActivity]);
 
   const allTurns = useMemo(
     () =>
@@ -129,10 +139,10 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
         agent: session.agent,
         mergeAdjacentTools,
         showReasoning,
-        showToolActivity,
+        showToolActivity: effectiveShowToolActivity,
         isRemoteRunning,
       }),
-    [activeItems, session.agent, mergeAdjacentTools, showReasoning, showToolActivity, isRemoteRunning],
+    [activeItems, session.agent, mergeAdjacentTools, showReasoning, effectiveShowToolActivity, isRemoteRunning],
   );
   const hiddenEarlierCount = Math.min(
     readHistoryStart(sessionScopeKey) ?? allTurns.length,
@@ -158,7 +168,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   }, [sessionScopeKey]);
 
   const lastItemLen = (activeItems.at(-1)?.text.length ?? 0) + (activeItems.at(-1)?.output?.length ?? 0);
-  const contentVersion = `${activeItems.length}:${activePendingApprovals.length}:${activePendingQuestions.length}:${isRemoteRunning ? 1 : 0}:${showToolActivity ? 1 : 0}:${showReasoning ? 1 : 0}:${mergeAdjacentTools ? 1 : 0}:${showTimestamps ? 1 : 0}:${textSize ?? ''}`;
+  const contentVersion = `${activeItems.length}:${activePendingApprovals.length}:${activePendingQuestions.length}:${isRemoteRunning ? 1 : 0}:${effectiveShowToolActivity ? 1 : 0}:${showReasoning ? 1 : 0}:${mergeAdjacentTools ? 1 : 0}:${showTimestamps ? 1 : 0}:${textSize ?? ''}`;
 
   const viewportStage = useOsmatChatViewportStage({
     getScrollHost,
@@ -170,8 +180,21 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     historyStart: hiddenEarlierCount,
   });
 
+  const isTargetHiddenTool = useMemo(
+    () => Boolean(
+      !effectiveShowToolActivity
+        && findInChatOpen
+        && findInChatTarget?.itemId
+        && activeItems.some((it) => it.id === findInChatTarget.itemId && it.kind === 'tool'),
+    ),
+    [activeItems, effectiveShowToolActivity, findInChatOpen, findInChatTarget?.itemId],
+  );
+  const handleRevealHiddenTools = useCallback(() => setRevealHiddenTools(true), []);
+
   const find = useRemoteTimelineFind({
-    turns: allTurns, findInChatOpen, findInChatQuery, showReasoning, showToolActivity, locale,
+    turns: allTurns, findInChatOpen, findInChatQuery, findInChatTarget,
+    targetHidden: isTargetHiddenTool, onRevealHiddenTools: handleRevealHiddenTools,
+    showReasoning, showToolActivity: effectiveShowToolActivity, locale,
     findLabel: t.findInChat, clearLabel: isEn ? 'Clear search' : '清空搜索', closeLabel: isEn ? 'Done' : '完成',
     sessionScopeKey, hiddenEarlierCount, stageInnerRef, getScrollHost, viewportStage,
     setWindowLimit, onFindInChatOpenChange, onFindInChatQueryChange,
@@ -258,6 +281,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     draftScopeKey,
     desktopOccupied,
     releasing,
+    controlPending: control.pending,
     canDeliverNow,
     retryBlocked,
   });
@@ -267,16 +291,24 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     draftScopeKey,
     desktopOccupied,
     releasing,
+    controlPending: control.pending,
     canDeliverNow,
     retryBlocked,
   };
 
   const dispatchPayload = useCallback(
-    async (payload: AgentHubComposerSubmitPayload, steer = false): Promise<boolean | 'failed_optimistic'> => {
-      const { agentHub: hub, currentTurnId, desktopOccupied: occupied, releasing: isReleasing } = latestActionRef.current;
-      if (occupied || isReleasing) return false;
+    async (payload: AgentHubComposerSubmitPayload, steer = false): Promise<RemoteDispatchOutcome> => {
+      const {
+        agentHub: hub,
+        currentTurnId,
+        desktopOccupied: occupied,
+        releasing: isReleasing,
+        controlPending: isControlPending,
+      } = latestActionRef.current;
+      if (occupied || isReleasing || isControlPending) return false;
       setSubmission(count => count + 1);
       let optimisticFailed = false;
+      let failedOptimisticId: string | undefined;
       const accepted = await hub.sendOptimisticPrompt(payload.prompt, {
         acquireControl: !steer,
         expectedTurnId: steer ? currentTurnId ?? undefined : undefined,
@@ -284,9 +316,16 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
         permissionMode: payload.permissionMode,
         effort: payload.effort,
         attachments: payload.attachments,
-        onOptimisticFailed: () => { optimisticFailed = true; },
+        onOptimisticFailed: (optId) => {
+          optimisticFailed = true;
+          failedOptimisticId = optId;
+        },
       });
-      return accepted ? true : optimisticFailed ? 'failed_optimistic' : false;
+      if (accepted) return true;
+      if (!optimisticFailed) return false;
+      return failedOptimisticId
+        ? { status: 'failed_optimistic', optimisticId: failedOptimisticId }
+        : 'failed_optimistic';
     },
     [],
   );
@@ -304,7 +343,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     const attachments = optItem?.optimisticAttachments;
     void hub.retryOptimisticPrompt(optId).then((accepted) => {
       if (accepted && (promptText || attachments?.length)) {
-        composerDraftHandoffRef.current?.clearIfMatches?.(promptText, originScopeKey, attachments);
+        composerDraftHandoffRef.current?.clearIfMatches?.(promptText, originScopeKey, attachments, optId);
       }
     });
   }, []);
@@ -317,9 +356,14 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const handleDispatchFollowup = useCallback((prompt: string) => {
     if (latestActionRef.current.canDeliverNow) void dispatchPayload({ prompt });
   }, [dispatchPayload]);
+  const continuingStepRef = useRef(false);
   const handleContinueStep = useCallback(() => {
+    if (!latestActionRef.current.canDeliverNow || continuingStepRef.current) return;
+    continuingStepRef.current = true;
     void dispatchPayload({
       prompt: isEn ? 'Continue from the last interrupted step.' : '继续上一步未完成的工作。',
+    }).catch(() => undefined).finally(() => {
+      continuingStepRef.current = false;
     });
   }, [dispatchPayload, isEn]);
 
@@ -584,7 +628,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                   locale={locale}
                   suggestedFollowups={t.suggestedFollowups}
                   showReasoning={showReasoning}
-                  showToolActivity={showToolActivity}
+                  showToolActivity={effectiveShowToolActivity}
                   mergeAdjacentTools={mergeAdjacentTools}
                   showTimestamps={showTimestamps}
                   findQuery={find.findQuery}

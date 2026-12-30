@@ -5,12 +5,14 @@
  * - `handleRovingTabKeyDown`: horizontal `role="tablist"` keyboard navigation (`ArrowLeft`/`ArrowRight`/`Home`/`End`).
  * - `resolveRovingTabIndex` & `handleRovingSelectionKeyDown`: roving `tabIndex` and keyboard navigation for `radiogroup` and `listbox` widgets.
  * - `useMenuPopoverKeyboard`: `role="menu"` focus entry, arrow/Home/End navigation, and `Escape`/`Tab` focus restoration.
+ * - `useOverlayPanelFocus`: overlay panel focus capture/entry/restoration and modal dialog vs landmark ARIA attributes.
  * Author: Tanner
  */
 import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -433,4 +435,147 @@ export function useMenuPopoverKeyboard({
   );
 
   return { onKeyDown, closeAndRestoreFocus, menuProps };
+}
+
+const useIsomorphicLayoutEffect = typeof document !== 'undefined' ? useLayoutEffect : useEffect;
+
+export interface UseOverlayPanelFocusOptions {
+  open: boolean;
+  isOverlay: boolean;
+  isModal?: boolean;
+  focusOnOpen: boolean;
+  panelRef: RefObject<HTMLElement | null>;
+  tabKey?: string;
+  ariaLabelledBy?: string;
+  fallbackTriggerSelector?: string;
+}
+
+export interface OverlayPanelAriaProps {
+  readonly role?: 'dialog';
+  readonly 'aria-modal'?: true;
+  readonly 'aria-labelledby'?: string;
+  readonly tabIndex: -1;
+}
+
+function isFocusableRestoreTarget(el: HTMLElement | null): el is HTMLElement {
+  return Boolean(
+    el &&
+    el.isConnected !== false &&
+    !(el as HTMLButtonElement).disabled &&
+    el.getAttribute?.('aria-disabled') !== 'true' &&
+    !el.closest?.('[inert]'),
+  );
+}
+
+function hasValidExternalFocus(panel: HTMLElement, prevPanel: HTMLElement | null): boolean {
+  const active = document.activeElement as HTMLElement | null;
+  if (!active || active === document.body || active === document.documentElement) return false;
+  if (active.isConnected === false) return false;
+  if (panel.contains(active) || prevPanel?.contains(active)) return false;
+  if (active.closest?.('[inert]')) return false;
+  return true;
+}
+
+export function useOverlayPanelFocus({
+  open,
+  isOverlay,
+  isModal,
+  focusOnOpen,
+  panelRef,
+  tabKey,
+  ariaLabelledBy,
+  fallbackTriggerSelector,
+}: UseOverlayPanelFocusOptions): { panelProps: OverlayPanelAriaProps } {
+  const activeFocus = open && focusOnOpen;
+  const modal = isOverlay && (isModal ?? true);
+  const triggerRef = useRef<HTMLElement | null>(null);
+  const activePanelRef = useRef<HTMLElement | null>(null);
+  const wasModalRef = useRef(false);
+
+  useIsomorphicLayoutEffect(() => {
+    if (typeof document === 'undefined') return;
+    const panel = panelRef.current;
+    if (!activeFocus || !panel) {
+      triggerRef.current = null;
+      return;
+    }
+    const active = document.activeElement;
+    const externalActive =
+      active &&
+      active !== document.body &&
+      active !== document.documentElement &&
+      typeof (active as HTMLElement).focus === 'function' &&
+      !panel.contains(active as Node)
+        ? (active as HTMLElement)
+        : null;
+    triggerRef.current =
+      externalActive ?? (fallbackTriggerSelector ? document.querySelector<HTMLElement>(fallbackTriggerSelector) : null);
+
+    return () => {
+      const trigger = triggerRef.current;
+      const currentPanel = panelRef.current ?? activePanelRef.current ?? panel;
+      triggerRef.current = null;
+      if (typeof document === 'undefined' || !trigger || !currentPanel.contains(document.activeElement)) return;
+      const restore = () => {
+        if (typeof document === 'undefined') return;
+        const current = document.activeElement;
+        if ((current !== document.body && current !== null) || currentPanel.isConnected || panelRef.current?.isConnected) return;
+        const mobileSidebarFallback =
+          trigger.closest?.('[inert]') && trigger.closest?.('#osmat-remote-sidebar')
+            ? document.querySelector<HTMLElement>('.mobile-menu-btn')
+            : null;
+        const fallback = fallbackTriggerSelector ? document.querySelector<HTMLElement>(fallbackTriggerSelector) : null;
+        const target = isFocusableRestoreTarget(mobileSidebarFallback)
+          ? mobileSidebarFallback
+          : isFocusableRestoreTarget(trigger)
+            ? trigger
+            : isFocusableRestoreTarget(fallback)
+              ? fallback
+              : null;
+        target?.focus?.({ preventScroll: true });
+      };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(restore);
+      else restore();
+    };
+  }, [activeFocus, panelRef, fallbackTriggerSelector]);
+
+  useIsomorphicLayoutEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (!activeFocus) {
+      activePanelRef.current = null;
+      wasModalRef.current = false;
+      return;
+    }
+    const panel = panelRef.current;
+    if (!panel) return;
+    const prevPanel = activePanelRef.current;
+    const prevModal = wasModalRef.current;
+    activePanelRef.current = panel;
+    wasModalRef.current = modal;
+
+    const panelReplaced = Boolean(prevPanel && prevPanel !== panel);
+    const enteredModal = Boolean(prevPanel && !prevModal && modal);
+    if (!panelReplaced && !enteredModal) return;
+    if (panel.contains(document.activeElement as Node | null)) return;
+
+    if (modal || !hasValidExternalFocus(panel, prevPanel)) {
+      panel.focus?.({ preventScroll: true });
+    }
+  });
+
+  useEffect(() => {
+    if (activeFocus) panelRef.current?.focus?.({ preventScroll: true });
+  }, [activeFocus, tabKey, panelRef]);
+
+  const panelProps = useMemo<OverlayPanelAriaProps>(
+    () => ({
+      tabIndex: -1,
+      ...(isOverlay ? { role: 'dialog' as const } : {}),
+      ...(modal ? { 'aria-modal': true as const } : {}),
+      ...(ariaLabelledBy !== undefined ? { 'aria-labelledby': ariaLabelledBy } : {}),
+    }),
+    [isOverlay, modal, ariaLabelledBy],
+  );
+
+  return { panelProps };
 }
