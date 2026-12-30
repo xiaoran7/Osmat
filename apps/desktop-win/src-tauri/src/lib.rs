@@ -704,8 +704,10 @@ pub fn run_desktop_host() {
             if let Err(code) = power_wake::register_system_power_listener() {
                 eprintln!("Osmat power resume listener registration failed: win32 error {code}");
             }
-            if let Some(server) = instance_server {
+            if toast_activation::should_init_toast_activator(is_self_test) {
                 toast_activation::init_toast_activator(&handle);
+            }
+            if let Some(server) = instance_server {
                 let show_app = handle.clone();
                 let quit_app = handle.clone();
                 server.attach_callbacks(
@@ -731,6 +733,7 @@ pub fn run_desktop_host() {
                 spawn_self_test_runner(handle, opts.self_test_out.clone(), opts.self_test_stdout);
             } else if !QUIT_REQUESTED.load(Ordering::SeqCst) {
                 global_hotkey::init_global_hotkey(handle.clone());
+                thread::spawn(desktop_actions::reconcile_launch_at_login_on_startup);
                 // Start `osmat-runner` immediately without waiting for Codex CLI update latency
                 thread::spawn(|| {
                     let _ = ensure_osmat_runner_online_if_enabled();

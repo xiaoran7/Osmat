@@ -346,6 +346,10 @@ fn activator_server_slot() -> &'static Mutex<Option<ToastActivatorServer>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
+pub(crate) fn should_init_toast_activator(is_self_test: bool) -> bool {
+    !is_self_test
+}
+
 /// Refreshes HKCU `CustomActivator` / `LocalServer32` registration and starts the COM
 /// toast activator thread, logging any non-fatal setup error to stderr.
 pub(crate) fn init_toast_activator(app: &AppHandle) {
@@ -628,5 +632,11 @@ mod tests {
         assert!(!machine.can_eval_live_toast());
         assert!(machine.claim_initial_reveal(Some(gen2)).is_some());
         assert!(machine.can_eval_live_toast());
+    }
+
+    #[test]
+    fn should_init_toast_activator_gates_only_self_test() {
+        assert!(should_init_toast_activator(false));
+        assert!(!should_init_toast_activator(true));
     }
 }

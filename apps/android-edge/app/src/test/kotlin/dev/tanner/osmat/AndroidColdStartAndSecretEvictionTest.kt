@@ -164,7 +164,11 @@ class AndroidColdStartAndSecretEvictionTest {
                 SecureConfigStore.generateJvmTestKey()
             },
             reader = { backingMap[it] },
-            writer = { k, v -> if (v == null) backingMap.remove(k) else backingMap[k] = v },
+            batchWriter = { entries ->
+                for ((name, value) in entries) {
+                    if (value == null) backingMap.remove(name) else backingMap[name] = value
+                }
+            },
             clearStore = { backingMap.clear() },
             encrypt = { k, plain, secretKey ->
                 SecureConfigStore.encryptValue(plain, secretKey, aad = "${SecureConfigStore.OSMAT_PACKAGE}:$k")

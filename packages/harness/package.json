@@ -22,6 +22,10 @@
       "types": "./dist/entry-tokens.d.ts",
       "import": "./dist/entry-tokens.js"
     },
+    "./session-context-summary": {
+      "types": "./dist/session-context-summary.d.ts",
+      "import": "./dist/session-context-summary.js"
+    },
     "./slash-commands": {
       "types": "./dist/slash-commands.d.ts",
       "import": "./dist/slash-commands.js"

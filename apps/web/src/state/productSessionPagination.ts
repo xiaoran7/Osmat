@@ -6,7 +6,12 @@
  * Author: Tanner
  */
 import { useCallback, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
-import { sameBranchSiblingInfo, type PersistentChatSession, type SessionTreeEntry } from '@osmat/protocol';
+import {
+  sameBranchSiblingInfo,
+  type PersistentChatSession,
+  type SessionContextSummary,
+  type SessionTreeEntry,
+} from '@osmat/protocol';
 import type { ActiveStreamingRun } from '../types/product';
 import {
   fetchProductJson,
@@ -34,6 +39,7 @@ export interface SessionPaginationState {
   loadingOlder: boolean;
   olderHistoryError?: string | null;
   siblingBranches?: Record<string, BranchSiblingInfo>;
+  contextSummary?: SessionContextSummary;
 }
 
 export interface FetchSessionPageOptions {
@@ -50,6 +56,46 @@ export interface SessionPagePayload {
   limit: number;
   hasMore: boolean;
   siblingBranches?: Record<string, BranchSiblingInfo>;
+  contextSummary?: SessionContextSummary;
+}
+
+function readNonNegativeInt(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : undefined;
+}
+
+function readPositiveNumber(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : undefined;
+}
+
+function parseSessionContextSummary(raw: unknown): SessionContextSummary | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const entryCount = readNonNegativeInt(rec.entryCount);
+  const messagesTokens = readNonNegativeInt(rec.messagesTokens);
+  const toolsTokens = readNonNegativeInt(rec.toolsTokens);
+  const snapshotLeafId = rec.snapshotLeafId === null
+    ? null
+    : typeof rec.snapshotLeafId === 'string' && rec.snapshotLeafId.trim()
+      ? rec.snapshotLeafId
+      : undefined;
+  if (entryCount === undefined || messagesTokens === undefined || toolsTokens === undefined || snapshotLeafId === undefined) {
+    return undefined;
+  }
+  const meterTokensAfter = readPositiveNumber(rec.meterTokensAfter);
+  const meterToolSchemaTokens = readPositiveNumber(rec.meterToolSchemaTokens);
+  const postMeterSavedTokens = readPositiveNumber(rec.postMeterSavedTokens);
+  const keptToolsTokens = readPositiveNumber(rec.keptToolsTokens);
+  return {
+    entryCount,
+    snapshotLeafId,
+    messagesTokens,
+    toolsTokens,
+    ...(meterTokensAfter !== undefined ? { meterTokensAfter } : {}),
+    ...(meterToolSchemaTokens !== undefined ? { meterToolSchemaTokens } : {}),
+    ...(postMeterSavedTokens !== undefined ? { postMeterSavedTokens } : {}),
+    ...(keptToolsTokens !== undefined ? { keptToolsTokens } : {}),
+    ...(rec.meterFoldOnly === true ? { meterFoldOnly: true } : {}),
+  };
 }
 
 export type CaptureRunPage = (sessionId: string) => (page: SessionPagePayload) => PersistentChatSession | null;
@@ -143,6 +189,7 @@ export async function fetchProductSessionPage(
     : Math.max(1, entriesLen);
   const hasMore = typeof res.data.hasMore === 'boolean' ? res.data.hasMore : offset > 0;
   const siblingBranches = parseSiblingBranchesRecord(res.data.siblingBranches);
+  const contextSummary = parseSessionContextSummary(res.data.contextSummary);
 
   return {
     session,
@@ -151,6 +198,7 @@ export async function fetchProductSessionPage(
     limit,
     hasMore,
     ...(siblingBranches ? { siblingBranches } : {}),
+    ...(contextSummary ? { contextSummary } : {}),
   };
 }
 
@@ -277,7 +325,8 @@ export function useProductSessionPagination(deps: {
         existing.loadedOffset === 0 &&
         !existing.hasMoreOlder &&
         !existing.loadingOlder &&
-        !existing.siblingBranches
+        !existing.siblingBranches &&
+        !existing.contextSummary
       ) {
         return prev;
       }
@@ -306,12 +355,14 @@ export function useProductSessionPagination(deps: {
         if (info) siblings[entry.id] = info;
       }
       const loadedOffset = page.offset - prefix.length;
+      const contextSummary = loadedOffset > 0 ? page.contextSummary : undefined;
       if (activeSessionIdRef.current === id) olderLoadSeqRef.current += 1;
       updatePagination((prev) => ({
         ...prev,
         [id]: {
           totalEntries: page.totalEntries, loadedOffset, hasMoreOlder: loadedOffset > 0,
           loadingOlder: false, siblingBranches: siblings,
+          ...(contextSummary ? { contextSummary } : {}),
         },
       }));
       return prefix.length ? { ...page.session, entries: [...prefix, ...page.session.entries] } : page.session;
@@ -391,6 +442,7 @@ export function useProductSessionPagination(deps: {
       hasMoreOlder: page.hasMore,
       loadingOlder: false,
       ...(page.siblingBranches ? { siblingBranches: page.siblingBranches } : {}),
+      ...(page.contextSummary ? { contextSummary: page.contextSummary } : {}),
     });
   }, [activeSessionIdRef, commitLoadedSession, deletedSessionIdsRef, selectSessionSeqRef, sessionsRef, setHistory]);
 
@@ -557,6 +609,7 @@ export function useProductSessionPagination(deps: {
       const mergedSiblings = existing?.siblingBranches || page.siblingBranches
         ? { ...(existing?.siblingBranches ?? {}), ...(page.siblingBranches ?? {}) }
         : undefined;
+      const contextSummary = page.offset > 0 ? (page.contextSummary ?? existing?.contextSummary) : undefined;
       return {
         ...prev,
         [sid]: {
@@ -566,12 +619,43 @@ export function useProductSessionPagination(deps: {
           loadingOlder: false,
           olderHistoryError: null,
           ...(mergedSiblings ? { siblingBranches: mergedSiblings } : {}),
+          ...(contextSummary ? { contextSummary } : {}),
         },
       };
     });
 
     return true;
   }, [activeSessionIdRef, deletedSessionIdsRef, gatewayScopeSeqRef, sessionsRef, setSessions, updatePagination]);
+
+  const refreshContextSummary = useCallback(async (sessionId?: string): Promise<boolean> => {
+    const sid = (sessionId ?? activeSessionIdRef.current).trim();
+    if (!sid || deletedSessionIdsRef.current.has(sid) || getActiveConnectionInfo().mode !== 'server-hub') {
+      return false;
+    }
+    const currentPage = paginationBySessionRef.current[sid];
+    if (!currentPage?.hasMoreOlder) return false;
+    const currentSession = sessionsRef.current.find((s) => s.sessionId === sid);
+    if (!currentSession) return false;
+
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
+    const expectedLeafId = currentSession.activeLeafId;
+    const page = await fetchProductSessionPage(sid, { branch: 'active', tail: true, limit: 1 }).catch(() => null);
+    if (!scopeGuard.isCurrent() || deletedSessionIdsRef.current.has(sid) || !page?.contextSummary) {
+      return false;
+    }
+    const latestSession = sessionsRef.current.find((s) => s.sessionId === sid);
+    if (!latestSession || latestSession.activeLeafId !== expectedLeafId) {
+      return false;
+    }
+    let updated = false;
+    updatePagination((prev) => {
+      const existing = prev[sid];
+      if (!existing?.hasMoreOlder) return prev;
+      updated = true;
+      return { ...prev, [sid]: { ...existing, contextSummary: page.contextSummary } };
+    });
+    return updated;
+  }, [activeSessionIdRef, deletedSessionIdsRef, gatewayScopeSeqRef, sessionsRef, updatePagination]);
 
   return {
     selectSessionAbortRef,
@@ -581,6 +665,7 @@ export function useProductSessionPagination(deps: {
     loadHistory,
     loadFullHistory,
     loadOlderHistory,
+    refreshContextSummary,
     markSessionHistoryComplete,
     resetPagination,
   };

@@ -6,15 +6,22 @@
 import { createHash } from 'node:crypto';
 import {
   DEFAULT_AUTO_APPROVE_SETTINGS,
+  DEFAULT_WEB_SEARCH_SETTINGS,
+  clampWebSearchMaxResults,
+  isWebSearchProviderId,
   normalizeAutoApproveSettings,
   normalizeSessionGroups,
   normalizePromptSnippets,
+  normalizeAssistantPersonas,
+  type AssistantPersona,
   type AutoApproveSettings,
   type ExecutionPlane,
   type HarnessMode,
   type ModelStrengthProfile,
+  type PublicWebSearchSettings,
   type SessionGroup,
   type PromptSnippet,
+  type WebSearchSettings,
 } from '@osmat/protocol';
 import {
   extractValidProfileOrigin,
@@ -54,9 +61,11 @@ export interface ProductSettings {
   autoApprove?: AutoApproveSettings;
   sessionGroups?: SessionGroup[];
   promptSnippets?: PromptSnippet[];
+  webSearch?: WebSearchSettings;
+  assistantPersonas?: AssistantPersona[];
 }
 
-export interface PublicProductSettings extends Omit<ProductSettings, 'upstreamApiKey' | 'modelProfiles' | 'agentHubToken' | 'agentHubCookie' | 'agentHubCfClientSecret'> {
+export interface PublicProductSettings extends Omit<ProductSettings, 'upstreamApiKey' | 'modelProfiles' | 'agentHubToken' | 'agentHubCookie' | 'agentHubCfClientSecret' | 'webSearch'> {
   upstreamApiKey: '';
   hasUpstreamApiKey: boolean;
   upstreamApiKeyMasked: string;
@@ -69,6 +78,7 @@ export interface PublicProductSettings extends Omit<ProductSettings, 'upstreamAp
   agentHubTokenMasked: string;
   agentHubAuthFingerprint: string;
   hasAgentHubCfSecret: boolean;
+  webSearch: PublicWebSearchSettings;
 }
 
 const toPureLf = (text: string): string => (text.indexOf('\r') === -1 ? text : text.replace(/\r\n/g, '\n').replace(/\r/g, '\n'));
@@ -93,6 +103,81 @@ export function maskSecretKey(rawKey: string): string {
   if (!trimmed) return '';
   if (trimmed.length <= 8) return '••••';
   return `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
+}
+
+export function normalizeWebSearchSettings(
+  patch?: Partial<WebSearchSettings> | null,
+  base?: Partial<WebSearchSettings> | null,
+): WebSearchSettings {
+  const fallbackProvider = isWebSearchProviderId(base?.defaultProvider)
+    ? base.defaultProvider
+    : DEFAULT_WEB_SEARCH_SETTINGS.defaultProvider;
+  const defaultProvider = isWebSearchProviderId(patch?.defaultProvider) ? patch.defaultProvider : fallbackProvider;
+  const fallbackUrl = typeof base?.searxngUrl === 'string' ? stripCredentialCrLf(base.searxngUrl) : '';
+  const searxngUrl = typeof patch?.searxngUrl === 'string' ? stripCredentialCrLf(patch.searxngUrl) : fallbackUrl;
+  const fallbackBrave = typeof base?.braveApiKey === 'string' ? stripCredentialCrLf(base.braveApiKey) : '';
+  const braveApiKey = typeof patch?.braveApiKey === 'string' ? stripCredentialCrLf(patch.braveApiKey) : fallbackBrave;
+  const fallbackTavily = typeof base?.tavilyApiKey === 'string' ? stripCredentialCrLf(base.tavilyApiKey) : '';
+  const tavilyApiKey = typeof patch?.tavilyApiKey === 'string' ? stripCredentialCrLf(patch.tavilyApiKey) : fallbackTavily;
+  const fallbackMax = clampWebSearchMaxResults(base?.maxResults, DEFAULT_WEB_SEARCH_SETTINGS.maxResults);
+  const maxResults = patch?.maxResults !== undefined ? clampWebSearchMaxResults(patch.maxResults, fallbackMax) : fallbackMax;
+  return { defaultProvider, searxngUrl, braveApiKey, tavilyApiKey, maxResults };
+}
+
+export function toPublicWebSearchSettings(raw?: Partial<WebSearchSettings> | null): PublicWebSearchSettings {
+  const ws = normalizeWebSearchSettings(raw);
+  return {
+    defaultProvider: ws.defaultProvider,
+    searxngUrl: cleanBaseUrl(ws.searxngUrl),
+    braveApiKey: '',
+    tavilyApiKey: '',
+    hasBraveApiKey: ws.braveApiKey.length > 0,
+    braveApiKeyMasked: maskSecretKey(ws.braveApiKey),
+    hasTavilyApiKey: ws.tavilyApiKey.length > 0,
+    tavilyApiKeyMasked: maskSecretKey(ws.tavilyApiKey),
+    maxResults: ws.maxResults,
+  };
+}
+
+export function parseWebSearchSettingsPatch(params: {
+  body: Record<string, unknown>;
+  current?: Partial<WebSearchSettings> | null;
+  isMaskedPlaceholder: (raw: string, masked?: string) => boolean;
+}): { patch?: WebSearchSettings; searxngUrlToValidate?: unknown } {
+  const { body, current, isMaskedPlaceholder } = params;
+  const wsBody = body.webSearch && typeof body.webSearch === 'object' && !Array.isArray(body.webSearch)
+    ? (body.webSearch as Record<string, unknown>)
+    : null;
+  const clearBrave = body.clearBraveApiKey === true || wsBody?.clearBraveApiKey === true;
+  const clearTavily = body.clearTavilyApiKey === true || wsBody?.clearTavilyApiKey === true;
+  if (!wsBody && !clearBrave && !clearTavily) return {};
+  const base = normalizeWebSearchSettings(current);
+  const rawBrave = typeof wsBody?.braveApiKey === 'string' ? wsBody.braveApiKey.trim() : '';
+  const nextBrave = clearBrave
+    ? ''
+    : rawBrave && !isMaskedPlaceholder(rawBrave, maskSecretKey(base.braveApiKey))
+      ? rawBrave
+      : base.braveApiKey;
+  const rawTavily = typeof wsBody?.tavilyApiKey === 'string' ? wsBody.tavilyApiKey.trim() : '';
+  const nextTavily = clearTavily
+    ? ''
+    : rawTavily && !isMaskedPlaceholder(rawTavily, maskSecretKey(base.tavilyApiKey))
+      ? rawTavily
+      : base.tavilyApiKey;
+  const patch = normalizeWebSearchSettings(
+    {
+      ...(isWebSearchProviderId(wsBody?.defaultProvider) ? { defaultProvider: wsBody.defaultProvider } : {}),
+      ...(typeof wsBody?.searxngUrl === 'string' ? { searxngUrl: wsBody.searxngUrl } : {}),
+      braveApiKey: nextBrave,
+      tavilyApiKey: nextTavily,
+      ...(wsBody?.maxResults !== undefined ? { maxResults: clampWebSearchMaxResults(wsBody.maxResults, base.maxResults) } : {}),
+    },
+    base,
+  );
+  return {
+    patch,
+    ...(wsBody && wsBody.searxngUrl !== undefined ? { searxngUrlToValidate: wsBody.searxngUrl } : {}),
+  };
 }
 
 export function normalizeProductSettings(base: ProductSettings, patch: Partial<ProductSettings>): ProductSettings {
@@ -130,6 +215,8 @@ export function normalizeProductSettings(base: ProductSettings, patch: Partial<P
     autoApprove: normalizeAutoApproveSettings(patch.autoApprove, normalizeAutoApproveSettings(base.autoApprove)),
     sessionGroups: normalizeSessionGroups(patch.sessionGroups ?? base.sessionGroups),
     promptSnippets: normalizePromptSnippets(patch.promptSnippets ?? base.promptSnippets),
+    webSearch: normalizeWebSearchSettings(patch.webSearch, base.webSearch),
+    assistantPersonas: normalizeAssistantPersonas(patch.assistantPersonas ?? base.assistantPersonas),
   };
 }
 
@@ -168,6 +255,8 @@ export function buildDefaultProductSettings(magpieUrl?: string, seedMagpieUrlDef
       autoApprove: { ...DEFAULT_AUTO_APPROVE_SETTINGS },
       sessionGroups: [],
       promptSnippets: [],
+      webSearch: { ...DEFAULT_WEB_SEARCH_SETTINGS },
+      assistantPersonas: [],
     },
   };
 }
@@ -180,7 +269,7 @@ export function computeAgentHubAuthFingerprint(agentHubToken: string, agentHubCo
 }
 
 export function toPublicProductSettings(settings: ProductSettings): PublicProductSettings {
-  const { upstreamApiKey, modelProfiles, activeModelProfileId, agentHubToken, agentHubCookie, agentHubCfClientSecret, ...rest } = settings;
+  const { upstreamApiKey, modelProfiles, activeModelProfileId, agentHubToken, agentHubCookie, agentHubCfClientSecret, webSearch, ...rest } = settings;
   const unified = resolveUnifiedEndpointAndProfiles(modelProfiles, activeModelProfileId, {
     upstreamBaseUrl: settings.upstreamBaseUrl, upstreamApiKey, defaultModelId: settings.defaultModelId,
   });
@@ -189,6 +278,8 @@ export function toPublicProductSettings(settings: ProductSettings): PublicProduc
     autoApprove: normalizeAutoApproveSettings(settings.autoApprove),
     sessionGroups: normalizeSessionGroups(settings.sessionGroups),
     promptSnippets: normalizePromptSnippets(settings.promptSnippets),
+    webSearch: toPublicWebSearchSettings(webSearch),
+    assistantPersonas: normalizeAssistantPersonas(settings.assistantPersonas),
     upstreamBaseUrl: cleanBaseUrl(unified.upstreamBaseUrl),
     defaultModelId: unified.defaultModelId,
     sidebarPages: [...rest.sidebarPages],

@@ -218,9 +218,9 @@ const TARGET = {
 const INITIAL_FRAME = {
   ok: true,
   data: {
-    jpegBase64: '',
+    jpegBase64: btoa('init-frame'),
     hash: 'h-init',
-    unchanged: true,
+    unchanged: false,
     width: 1280,
     height: 720,
   },
@@ -240,6 +240,7 @@ const UNCHANGED_FRAME = {
 describe('RemoteDesktopStage JPEG fallback idle backoff & input-ack wakeup', () => {
   const origWindow = globalThis.window;
   const origDocument = globalThis.document;
+  const origCreateImageBitmap = globalThis.createImageBitmap;
   let inst: HookInstance;
 
   beforeEach(() => {
@@ -249,6 +250,11 @@ describe('RemoteDesktopStage JPEG fallback idle backoff & input-ack wakeup', () 
     mockFetchWindows.mockReset().mockResolvedValue({ ok: true, data: [] });
     mockCaptureFrame.mockReset();
     mockSendInput.mockReset();
+    globalThis.createImageBitmap = (async () => ({
+      width: 1280,
+      height: 720,
+      close: () => {},
+    }) as unknown as ImageBitmap) as typeof createImageBitmap;
 
     (globalThis as Record<string, unknown>).window = {
       matchMedia: () => ({ matches: false }),
@@ -270,6 +276,7 @@ describe('RemoteDesktopStage JPEG fallback idle backoff & input-ack wakeup', () 
     vi.useRealTimers();
     (globalThis as Record<string, unknown>).window = origWindow;
     (globalThis as Record<string, unknown>).document = origDocument;
+    globalThis.createImageBitmap = origCreateImageBitmap;
     vi.restoreAllMocks();
   });
 
@@ -366,15 +373,21 @@ describe('RemoteDesktopStage JPEG fallback idle backoff & input-ack wakeup', () 
     await flushMicrotasks();
     expect(mockCaptureFrame).toHaveBeenCalledTimes(1);
 
-    // Order 2: capture #1 returns `unchanged: true`, entering 1500ms sleep.
+    // Order 2: capture #1 opens with initial JPEG frame, capture #2 returns `unchanged: true` entering 1500ms sleep.
     capture1.resolve(INITIAL_FRAME);
     await flushMicrotasks();
     const onSendInput = getOnSendInput(render);
 
+    await vi.advanceTimersByTimeAsync(60);
+    await flushMicrotasks();
+    expect(mockCaptureFrame).toHaveBeenCalledTimes(2);
+    capture2.resolve(UNCHANGED_FRAME);
+    await flushMicrotasks();
+
     // Still sleeping at +100ms.
     await vi.advanceTimersByTimeAsync(100);
     await flushMicrotasks();
-    expect(mockCaptureFrame).toHaveBeenCalledTimes(1);
+    expect(mockCaptureFrame).toHaveBeenCalledTimes(2);
 
     // Input arrives and is confirmed applied during the sleep -> cancels sleep immediately.
     const inputPromise = onSendInput({ kind: 'click', x: 0.5, y: 0.5, button: 'left' });
@@ -383,8 +396,8 @@ describe('RemoteDesktopStage JPEG fallback idle backoff & input-ack wakeup', () 
     await expect(inputPromise).resolves.toBe(true);
     await flushMicrotasks();
 
-    // Capture #2 is triggered immediately without waiting the remaining 1400ms.
-    expect(mockCaptureFrame).toHaveBeenCalledTimes(2);
+    // Capture #3 is triggered immediately without waiting the remaining 1400ms.
+    expect(mockCaptureFrame).toHaveBeenCalledTimes(3);
   });
 
   it('maintains <= 0.5 req/s idle polling rate in both 3.5s window and steady state when there is no input', async () => {
@@ -392,28 +405,31 @@ describe('RemoteDesktopStage JPEG fallback idle backoff & input-ack wakeup', () 
     const pollTimesMs: number[] = [];
     mockCaptureFrame.mockImplementation(async () => {
       pollTimesMs.push(Date.now());
-      return UNCHANGED_FRAME;
+      return pollTimesMs.length === 1 ? INITIAL_FRAME : UNCHANGED_FRAME;
     });
 
     mountStage();
     await flushMicrotasks();
-    // Initial capture at t=0.
+    // Initial capture at t=0, followed by first idle unchanged poll at t=60ms.
     expect(pollTimesMs).toEqual([0]);
+    await vi.advanceTimersByTimeAsync(60);
+    await flushMicrotasks();
+    expect(pollTimesMs).toEqual([0, 60]);
 
     // Advance 3500ms of static idle screen: only 1 unchanged poll at +1500ms (0.286 req/s <= 0.5 req/s).
     await vi.advanceTimersByTimeAsync(3500);
     await flushMicrotasks();
-    const pollsIn3500ms = pollTimesMs.filter((t) => t > 0 && t <= 3500);
-    expect(pollsIn3500ms).toEqual([1500]);
+    const pollsIn3500ms = pollTimesMs.filter((t) => t > 60 && t <= 3560);
+    expect(pollsIn3500ms).toEqual([1560]);
     expect(pollsIn3500ms.length / 3.5).toBeLessThanOrEqual(0.5);
 
-    // Advance further to observe 2nd step (+2500ms -> t=4000ms) and steady state (+3000ms -> t=7000ms, t=10000ms).
+    // Advance further to observe 2nd step (+2500ms -> t=4060ms) and steady state (+3000ms -> t=7060ms, t=10060ms).
     await vi.advanceTimersByTimeAsync(6500);
     await flushMicrotasks();
-    expect(pollTimesMs).toEqual([0, 1500, 4000, 7000, 10000]);
+    expect(pollTimesMs).toEqual([0, 60, 1560, 4060, 7060, 10060]);
 
     // Steady-state interval is 3000ms -> 0.333 req/s <= 0.5 req/s.
-    const steadyIntervalMs = pollTimesMs[4]! - pollTimesMs[3]!;
+    const steadyIntervalMs = pollTimesMs[5]! - pollTimesMs[4]!;
     expect(steadyIntervalMs).toBe(3000);
     expect(1000 / steadyIntervalMs).toBeLessThanOrEqual(0.5);
   });

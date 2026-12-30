@@ -356,6 +356,7 @@ export async function handleEmbeddedAgentHubRoute(
   if (method === 'POST' && pathname === '/v1/agenthub/logout') {
     agentHubClient.logout();
     ctx.localRunnerDirect?.invalidateAccountCaches();
+    runnerSidecar.invalidateStatusCache();
     sendJson(res, 200, { ok: true, authenticated: false });
     return true;
   }

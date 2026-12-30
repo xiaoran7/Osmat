@@ -74,6 +74,7 @@ class OnDeviceAgentRunner(
         val generationParams: WireGenerationParams? = null,
         val hasExplicitGenerationParams: Boolean = false,
         val modelMaxOutputTokens: Int? = null,
+        val assistantInstruction: String? = null,
         val truncateBeforeEntryId: String? = null,
         val enableApprovals: Boolean = true,
         val contextWindow: Int? = null,
@@ -114,9 +115,7 @@ class OnDeviceAgentRunner(
         val usage: PhoneDirectWireClient.AgentTokenUsage = PhoneDirectWireClient.AgentTokenUsage(),
     )
 
-    private val toolDeps = OnDeviceAgentHelpers.ToolRuntimeDeps(
-        configStore, posixShell, shizukuExecutor, nowPlayingController, magpieClient, dovetClient, crossDeviceBridge,
-    )
+    private val toolDeps = OnDeviceAgentHelpers.ToolRuntimeDeps(configStore, posixShell, shizukuExecutor, nowPlayingController, magpieClient, dovetClient, crossDeviceBridge)
 
     suspend fun runStreaming(
         params: AgentRunParams,
@@ -255,7 +254,7 @@ class OnDeviceAgentRunner(
             return err
         }
 
-        fun buildPrompt() = OnDeviceAgentHelpers.buildSystemPrompt(configStore, storedCfg.startInstruction, resolvedMode, resolvedPermissionPolicy)
+        fun buildPrompt() = OnDeviceAgentHelpers.buildSystemPrompt(configStore, storedCfg.startInstruction, resolvedMode, resolvedPermissionPolicy, params.assistantInstruction.orEmpty())
         var systemPrompt = buildPrompt()
         val usageAcc = OnDeviceAgentEventSupport.RunUsageAccumulator()
         var checkpointNumber = 0

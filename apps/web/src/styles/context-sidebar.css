@@ -118,7 +118,8 @@
 
 .osmat-context-sidebar.is-chat-drawer {
   position: fixed; inset: auto 0 var(--vv-bottom-inset, 0px) auto; z-index: 160;
-  width: min(92vw, 400px); min-width: 0; height: var(--vvh, 100dvh); padding-top: var(--safe-top);
+  width: min(calc(92vw / var(--osmat-css-zoom, 1)), 400px); min-width: 0;
+  height: var(--vvh, calc(100dvh / var(--osmat-css-zoom, 1))); padding-top: var(--safe-top);
   border-radius: 18px 0 0 18px; box-shadow: var(--cds-shadow-lg);
 }
 @media (prefers-reduced-motion: no-preference) {

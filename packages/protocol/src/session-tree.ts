@@ -1,6 +1,18 @@
 import type { SessionTreeEntry } from './harness.js';
 import type { TodoChecklistItem, TodoChecklistStatus } from './v2-product.js';
 
+export interface SessionContextSummary {
+  entryCount: number;
+  snapshotLeafId: string | null;
+  messagesTokens: number;
+  toolsTokens: number;
+  meterTokensAfter?: number;
+  meterToolSchemaTokens?: number;
+  postMeterSavedTokens?: number;
+  keptToolsTokens?: number;
+  meterFoldOnly?: boolean;
+}
+
 export const ROOT_BRANCH_PROMPT_KEY = '__root__';
 
 export function resolveEffectiveSessionLeafId(

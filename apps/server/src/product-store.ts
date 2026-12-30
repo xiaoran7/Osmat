@@ -385,8 +385,8 @@ export class ProductStore {
   getSessionRunSettings(id: string): SessionRunSettings | null {
     const meta = this.sessionMeta.get(id.trim());
     if (!meta) return null;
-    const { modelId, workspacePath, agentId, strengthProfile, effort, generationParams, harnessMode, executionPlane } = meta;
-    return { modelId, workspacePath, agentId, strengthProfile, effort, ...(generationParams ? { generationParams } : {}), harnessMode, executionPlane };
+    const { modelId, workspacePath, agentId, strengthProfile, effort, generationParams, harnessMode, permissionPolicy, executionPlane } = meta;
+    return { modelId, workspacePath, agentId, strengthProfile, effort, ...(generationParams ? { generationParams } : {}), harnessMode, ...(permissionPolicy ? { permissionPolicy } : {}), executionPlane };
   }
 
   /** Undefined for an unknown conversation; never loads its entries. */
@@ -696,6 +696,10 @@ export class ProductStore {
       ...(this.settings.sessionGroups ? { sessionGroups: this.settings.sessionGroups.map((group) => ({ ...group })) } : {}),
       ...(this.settings.modelProfiles ? { modelProfiles: this.settings.modelProfiles.map((p) => ({ ...p })) } : {}),
       ...(this.settings.promptSnippets ? { promptSnippets: this.settings.promptSnippets.map((s) => ({ ...s, agentIds: [...s.agentIds] })) } : {}),
+      ...(this.settings.webSearch ? { webSearch: { ...this.settings.webSearch } } : {}),
+      ...(this.settings.assistantPersonas ? { assistantPersonas: this.settings.assistantPersonas.map((persona) => ({
+        ...persona, ...(persona.generationParams ? { generationParams: { ...persona.generationParams } } : {}),
+      })) } : {}),
     };
   }
 

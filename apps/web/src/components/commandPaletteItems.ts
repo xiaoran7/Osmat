@@ -8,6 +8,7 @@ import type { MessageCatalog } from '../i18n/messages';
 import { getAgentBrandMeta } from '../lib/agenthubSessionTree';
 import { buildExportPaletteEntries } from '../lib/commandPaletteExportEntries';
 import { buildModelPaletteEntries } from '../lib/commandPaletteModelEntries';
+import { buildWorkspacePaletteEntries } from '../lib/commandPaletteWorkspaceEntries';
 import { runRemoteSessionExport, type SessionExportAction } from '../lib/sessionExport';
 import { selectModelProfile } from '../state/modelProviderProfiles';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
@@ -15,7 +16,7 @@ import type { OsmatProductStore } from '../types/product';
 import type { PrimaryStageId } from '../utils/experienceContinuity';
 import { resolveShortcutEntry, type ShortcutKeybindingsMap } from '../utils/shortcutKeybindings';
 
-export type PaletteGroupKey = 'remote' | 'pages' | 'actions' | 'models' | 'sessions' | 'messages' | 'skills';
+export type PaletteGroupKey = 'remote' | 'pages' | 'actions' | 'models' | 'workspaces' | 'sessions' | 'messages' | 'skills';
 export type PaletteCapBucket = 'remoteSessions' | 'localSessions';
 
 export const PALETTE_GROUP_ORDER: readonly PaletteGroupKey[] = [
@@ -23,6 +24,7 @@ export const PALETTE_GROUP_ORDER: readonly PaletteGroupKey[] = [
   'pages',
   'actions',
   'models',
+  'workspaces',
   'sessions',
   'messages',
   'skills',
@@ -65,6 +67,7 @@ export function filterPaletteEntries(entries: readonly PaletteEntry[], query: st
     pages: [],
     actions: [],
     models: [],
+    workspaces: [],
     sessions: [],
     messages: [],
     skills: [],
@@ -397,6 +400,24 @@ export function buildCommandPaletteItems({
       onSelectProfile: (profile) => {
         onClose();
         void selectModelProfile(store, profile);
+      },
+    }),
+  );
+
+  list.push(
+    ...buildWorkspacePaletteEntries({
+      isPlatformGateway,
+      workspaces: store.workspaces ?? [],
+      selectedWorkspacePath: store.selectedWorkspacePath ?? '',
+      activeSessionWorkspacePath: store.activeSession?.workspacePath,
+      platform: store.hostCapabilities?.platform,
+      labels: {
+        currentBadge: t.cmdkBadgeCurrent,
+      },
+      onSelectWorkspace: (workspacePath) => {
+        onClose();
+        onSwitchStage?.('local', { clearRemote: true });
+        void store.selectWorkspacePath(workspacePath);
       },
     }),
   );

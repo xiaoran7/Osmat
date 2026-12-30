@@ -502,23 +502,20 @@ export function useAgentHubStore(params: {
       if (bindingUpdate) applyBindings([bindingUpdate], detailRequestedAt);
       settleHistoryFailure(historySource, target, result.events);
       outcome = 'ready';
-      if (!merged) {
-        if (!result.reconcile && hasLoadedHistory(activeEventsRef.current)) setHistoryVerified(true);
-        return;
-      }
-
       if (detail?.commands) setActiveCommands(prev => stabilizeCommands(prev, nextCommands));
-      const nextEvents = stabilizeEvents(activeEventsRef.current, merged);
-      if (nextEvents !== activeEventsRef.current) commitActiveEvents(nextEvents, targetKey);
-      if (!result.reconcile && hasLoadedHistory(nextEvents)) setHistoryVerified(true);
-      setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, nextEvents, cursorMeta.cursor, {
-        commands: nextCommands, cursorMeta, direct: result.direct,
-      });
+      if (merged) {
+        const nextEvents = stabilizeEvents(activeEventsRef.current, merged);
+        if (nextEvents !== activeEventsRef.current) commitActiveEvents(nextEvents, targetKey);
+        setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, nextEvents, cursorMeta.cursor, {
+          commands: nextCommands, cursorMeta, direct: result.direct,
+        });
+      }
+      if (!result.reconcile && hasLoadedHistory(activeEventsRef.current)) setHistoryVerified(true);
       if (result.reconcile && streamStateRef.current === 'connected') {
         pendingRefresh.current ??= { background: true };
       }
       applyRetry(resolveLoadedHistoryRetry(
-        pendingHistoryRetryRef.current, targetKey, detail, nextCommands, current, merged,
+        pendingHistoryRetryRef.current, targetKey, detail, nextCommands, current, merged ?? activeEventsRef.current, !merged,
       ));
     } finally {
       if (historyRequest.current === request) {

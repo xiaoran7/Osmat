@@ -432,11 +432,17 @@ class AndroidAccountScopeLeakRegressionTest {
             )
             val baseUrlWriteIdx = writeEvents.indexOfFirst { it.first == "agenthub_base_url" && it.second }
             val tokenRemoveIdx = writeEvents.indexOfFirst { it.first == "agenthub_token" && !it.second }
-            val cfIdRemoveIdx = writeEvents.indexOfFirst { it.first == "agenthub_cf_id" && !it.second }
-            val cfSecretRemoveIdx = writeEvents.indexOfFirst { it.first == "agenthub_cf_secret" && !it.second }
+            val cfIdUpdateIdx = writeEvents.indexOfFirst { it.first == "agenthub_cf_id" }
+            val cfSecretUpdateIdx = writeEvents.indexOfFirst { it.first == "agenthub_cf_secret" }
             assertTrue("Old token must be cleared before baseUrl write", tokenRemoveIdx in 0 until baseUrlWriteIdx)
-            assertTrue("Old CF client ID must be cleared before baseUrl write", cfIdRemoveIdx in 0 until baseUrlWriteIdx)
-            assertTrue("Old CF secret must be cleared before baseUrl write", cfSecretRemoveIdx in 0 until baseUrlWriteIdx)
+            assertTrue("Old CF client ID must be cleared or replaced before baseUrl write", cfIdUpdateIdx in 0 until baseUrlWriteIdx)
+            assertTrue("Old CF secret must be cleared or replaced before baseUrl write", cfSecretUpdateIdx in 0 until baseUrlWriteIdx)
+            val afterSwitch = orderedStore.getAgentHubConfig()
+            assertEquals("https://origin-b.example.com", afterSwitch.baseUrl)
+            assertEquals("", afterSwitch.token)
+            assertEquals("agent_pulse_session=cook-b", afterSwitch.cookie)
+            assertEquals("cf-id-b", afterSwitch.cfClientId)
+            assertEquals("cf-sec-b", afterSwitch.cfClientSecret)
 
             // 2. Multi-threaded stress test: zero torn cross-origin or dual-credential snapshots
             val stressStore = SecureConfigStore(

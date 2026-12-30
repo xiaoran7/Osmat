@@ -567,14 +567,17 @@ internal object OnDeviceAgentHelpers {
         for (t in todos) add(buildJsonObject { put("id", t.id); put("title", t.title); put("content", t.title); put("status", t.status) })
     }
 
-    fun buildSystemPrompt(configStore: SecureConfigStore, startInstruction: String, harnessMode: String, permissionPolicy: String): String =
-        buildString(1536) {
+    fun buildSystemPrompt(
+        configStore: SecureConfigStore, startInstruction: String, harnessMode: String,
+        permissionPolicy: String, assistantInstruction: String = "",
+    ): String = buildString(1536) {
             appendLine("You are Osmat on the user's Android phone. Workspace files and a shell are available.")
             appendLine("phone_screen_observe returns screen evidence. phone_screen_act supports gestures and a fresh screenshot. Payment and credential screens require the owner.")
             appendLine("tool_search exposes installed tools including Termux, skills and PC delegation. context_checkpoint can inspect usage, recall messages or save your summary.")
             appendLine("Mode=$harnessMode, permissions=$permissionPolicy.")
             OnDeviceToolCatalog.buildPlanModeInstructionBlock(permissionPolicy)?.let { appendLine("\n$it") }
-            if (startInstruction.isNotBlank()) appendLine("\n[Owner Instruction]\n${startInstruction.trim()}")
+            val effectiveInstruction = listOf(assistantInstruction.trim(), startInstruction.trim()).filter { it.isNotEmpty() }.joinToString("\n\n")
+            if (effectiveInstruction.isNotEmpty()) appendLine("\n[Owner Instruction]\n$effectiveInstruction")
             configStore.readUserMd().trim().takeIf { it.isNotEmpty() }?.let { appendLine("\n[USER.md]\n$it") }
             configStore.readMemoryMd().trim().takeIf { it.isNotEmpty() }?.let { appendLine("\n[MEMORY.md]\n$it") }
             val skillsSection = OnDeviceFileAndSkillTools.renderEnabledSkillsPrompt(configStore)

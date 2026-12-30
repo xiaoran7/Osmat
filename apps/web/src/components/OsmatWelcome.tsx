@@ -13,6 +13,7 @@ import type { OsmatProductStore } from '../types/product';
 import { jumpToUrgentIntervention, shouldSuppressWelcomeUrgentBanner } from '../utils/interventionFocus';
 import { intentPreloadHandlers, preloadSettingsPage } from '../utils/viewPreloader';
 import { BrandLogo } from './BrandLogo';
+import { WelcomePersonaSelector } from './ComposerPersonaPicker';
 import { IconChevronRight, IconShieldKey } from './Icons';
 import { QuickProviderSetupCard } from './QuickProviderSetupCard';
 
@@ -231,6 +232,8 @@ export const OsmatWelcome = memo(function OsmatWelcome({
           </button>
         </div>
       ) : null}
+
+      <WelcomePersonaSelector store={store} isEn={isEn} />
 
       {composerSlot ? <div className="welcome-composer-wrap">{composerSlot}</div> : null}
     </div>
