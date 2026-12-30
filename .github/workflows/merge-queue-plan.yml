@@ -1,0 +1,46 @@
+name: Merge queue metadata plan (read-only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_candidates:
+        description: 'Maximum queue:ready PRs to inspect (1–50)'
+        required: true
+        default: '20'
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+
+concurrency:
+  group: osmat-read-only-merge-plan
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'xiaoran7/Osmat' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MAX_CANDIDATES: ${{ inputs.max_candidates }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Load trusted planner at this main workflow commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          # Exact trusted workflow SHA; no checkout or PR source execution.
+          curl --fail --silent --show-error --proto '=https' \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H 'Accept: application/vnd.github.raw+json' \
+            -H 'X-GitHub-Api-Version: 2022-11-28' \
+            "https://api.github.com/repos/xiaoran7/Osmat/contents/scripts/plan-merge-queue.mjs?ref=$GITHUB_SHA" \
+            -o "$RUNNER_TEMP/merge-queue-plan.mjs"
+          # No npm, third-party actions, git checkout, merge, tests of PR code or remote write.
+          node "$RUNNER_TEMP/merge-queue-plan.mjs" --self-test
+      - name: Report a metadata-only snapshot
+        shell: bash
+        run: node "$RUNNER_TEMP/merge-queue-plan.mjs"
