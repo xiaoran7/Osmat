@@ -225,6 +225,24 @@ export function applyHistoryRetryDecision(
   return { outcome: decision.outcome, failureReason: decision.failureReason };
 }
 
+export function cancelPendingHistoryOnAuthPause(params: {
+  authGuard: { setPaused: (paused: boolean) => void };
+  pendingHistoryRetryRef: { current: PendingHistoryRetryState };
+  timers: { cancel: (key: string) => void };
+  hasActiveRequest: boolean;
+  activeEvents: readonly RemoteEventEnvelope[];
+  setHistoryState: (updater: (prev: 'loading' | 'ready' | 'failed') => 'loading' | 'ready' | 'failed') => void;
+}): void {
+  params.authGuard.setPaused(true);
+  if (params.pendingHistoryRetryRef.current.key) {
+    params.timers.cancel(`pending-hist:${params.pendingHistoryRetryRef.current.key}`);
+  }
+  params.pendingHistoryRetryRef.current = { key: '', count: 0 };
+  if (!params.hasActiveRequest && !hasLoadedHistory(params.activeEvents)) {
+    params.setHistoryState((prev) => (prev === 'loading' ? 'failed' : prev));
+  }
+}
+
 export type HistoryPageHandler = (events: RemoteEventEnvelope[], cursor: number) => void;
 
 export interface InFlightPreload {
@@ -265,7 +283,7 @@ export async function readRemoteHistory(
   preferLocal = false,
   backgroundPreload = false,
   reconcileGap = false,
-  rateLimitOpts?: { localOnly?: boolean } & RemoteReadGuardCallbacks,
+  rateLimitOpts?: { localOnly?: boolean; onReadFailure?: (status: number) => void } & RemoteReadGuardCallbacks,
 ) {
   const { runnerId, hubSessionId } = target;
   const localOnly = Boolean(rateLimitOpts?.localOnly);
@@ -377,7 +395,10 @@ export async function readRemoteHistory(
     result = await readEvents();
     if (signal.aborted || applyRemoteReadGuard(result, guardCallbacks)) return null;
   }
-  if (!result.data || signal.aborted) return null;
+  if (!result.data || signal.aborted) {
+    if (!signal.aborted) rateLimitOpts?.onReadFailure?.(result.status);
+    return null;
+  }
   if (result.data.localSnapshotRequired) return readLocalSnapshot(detail);
   if (plan && !missingSnapshot && detail?.binding && !hasLoadedHistory(result.data.events)) void preview(plan);
   const { cursor, serverCursor, truncatedReset } = result.data;

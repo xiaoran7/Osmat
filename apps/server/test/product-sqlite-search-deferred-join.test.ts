@@ -247,20 +247,21 @@ describe('FTS5 & FTS-LIKE deferred session_entries payload join', () => {
         typeof v === 'string' ? v.toLowerCase() : '',
       );
 
-      // 1. Pure FTS5 query: session_entries is ONLY joined at top-level (parent === 0) after CO-ROUTINE/MATERIALIZE paged
+      // 1. Pure FTS5 query: session_fts_map resolves session_id inside matched, and session_entries is ONLY joined at top-level (parent === 0) after paged
       const ftsPlan = db
         .prepare(`EXPLAIN QUERY PLAN ${SQL_SEARCH_SESSIONS_FTS}`)
-        .all('"会 话"', 20, 0) as Array<{ id: number; parent: number; detail: string }>;
+        .all('"会话"', 20, 0) as Array<{ id: number; parent: number; detail: string }>;
       const ftsPagedNode = ftsPlan.find((r) => /\bpaged\b/i.test(r.detail));
       expect(ftsPagedNode).toBeDefined();
+      expect(ftsPlan.some((r) => /SEARCH fm USING INTEGER PRIMARY KEY/i.test(r.detail))).toBe(true);
       const ftsEntryLookups = ftsPlan.filter((r) => /SEARCH e USING INTEGER PRIMARY KEY/i.test(r.detail));
       expect(ftsEntryLookups).toHaveLength(1);
       expect(ftsEntryLookups[0]!.parent).toBe(0);
 
       // 2. FTS-LIKE query: outer top-level (parent === 0) scans paged CTE and performs deferred INTEGER PRIMARY KEY lookup on session_entries
       const ftsLikePlan = db
-        .prepare(`EXPLAIN QUERY PLAN ${buildSearchSessionsFtsLikeSql('unicode_lower')}`)
-        .all('"会 话"', '%会话/恢复%', '%会话/恢复%', '%会话/恢复%', 20, 0) as Array<{
+        .prepare(`EXPLAIN QUERY PLAN ${buildSearchSessionsFtsLikeSql('lower')}`)
+        .all('"会话"', '%会话/恢复%', '%会话/恢复%', '%会话/恢复%', 20, 0) as Array<{
           id: number;
           parent: number;
           detail: string;

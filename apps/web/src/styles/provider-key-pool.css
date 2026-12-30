@@ -1,0 +1,191 @@
+/* Provider API Key Pool editor styles (`provider-key-pool.css`).
+   Zero `!important`, font weights 400/500/600, >= 4.5:1 contrast, responsive 1440px & 390px. */
+.key-pool-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.key-pool-field .settings-field-row-head {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.key-pool-field .model-profile-actions {
+  flex-shrink: 0;
+}
+
+.key-pool-field .remote-card-mini-copy {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.key-pool-head-left {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.key-pool-count-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--remote-line);
+  background: var(--cds-alpha-1);
+  color: var(--remote-secondary);
+  font-size: 0.74rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+}
+
+.key-pool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.key-pool-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--remote-line);
+  background: var(--cds-alpha-1);
+  transition: border-color 140ms ease, opacity 140ms ease;
+}
+
+.key-pool-row.is-disabled {
+  opacity: 0.72;
+}
+
+.key-pool-row-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.key-pool-toggle {
+  position: relative;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  width: 34px;
+  height: 20px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--remote-line);
+  background: var(--cds-alpha-2, rgba(128, 128, 128, 0.22));
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.key-pool-toggle::after {
+  content: '';
+  position: absolute;
+  inset: -4px -2px;
+}
+
+.key-pool-toggle.is-on {
+  border-color: var(--cds-clay);
+  background: var(--cds-clay);
+}
+
+.key-pool-toggle:focus-visible {
+  outline: 2px solid var(--cds-clay);
+  outline-offset: 2px;
+}
+
+.key-pool-toggle-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #ffffff;
+  transform: translateX(0);
+  transition: transform 140ms ease;
+}
+
+.key-pool-toggle.is-on .key-pool-toggle-thumb {
+  transform: translateX(14px);
+}
+
+.key-pool-label-input {
+  flex: 1 1 120px;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--remote-line);
+  background: transparent;
+  color: var(--remote-ink);
+  font-size: 0.82rem;
+  font-weight: 500;
+}
+
+.key-pool-label-input::placeholder {
+  color: var(--remote-secondary);
+  font-weight: 400;
+}
+
+.key-pool-label-input:focus-visible {
+  outline: 2px solid var(--cds-clay);
+  outline-offset: 1px;
+}
+
+.key-pool-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.key-pool-icon-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--osmat-target-min, 24px);
+  min-height: var(--osmat-target-min, 24px);
+  padding: 4px 6px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--remote-secondary);
+  cursor: pointer;
+}
+
+.key-pool-icon-btn:hover:not(:disabled) {
+  border-color: var(--remote-line);
+  color: var(--remote-ink);
+}
+
+.key-pool-icon-btn.is-danger:hover:not(:disabled) {
+  color: var(--danger-ink);
+}
+
+.key-pool-icon-btn:focus-visible {
+  outline: 2px solid var(--cds-clay);
+  outline-offset: 1px;
+}
+
+@media (pointer: coarse) {
+  .key-pool-toggle::after {
+    inset: -12px -5px;
+  }
+  .key-pool-icon-btn {
+    min-width: var(--osmat-target-coarse, 44px);
+    min-height: var(--osmat-target-coarse, 44px);
+  }
+}
+
+@media (max-width: 520px) {
+  .key-pool-row-top {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+}

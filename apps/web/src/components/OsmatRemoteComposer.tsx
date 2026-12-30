@@ -38,7 +38,7 @@ import { ComposerContextRing } from './ComposerContextRing';
 import { runningSendIntent } from '../lib/sendIntent';
 import { ComposerModelControl } from './ComposerEffortOptions';
 import { ComposerModelList } from './ComposerModelPopover';
-import { MultiModelSelectedBar, MultiModelTargetPicker, resolveEffectiveCompareTargets, submitLocalOrComparePrompt } from './MultiModelTargetPicker';
+import { MultiModelSelectedBar, MultiModelTargetPicker, resolveEffectiveCompareTargets, resolveLocalSubmissionTargets, submitLocalOrComparePrompt, updateCompareSelectionAndDraft } from './MultiModelTargetPicker';
 import { ComposerRemoteLaunchPermissionControl, RemoteModelControl } from './ComposerRemoteControls';
 import { ComposerRemoteAgentPopover, type RemoteLaunchTarget } from './ComposerRemoteTargetPicker';
 import { ComposerFloatingActions, ComposerInput, ComposerPermissionButton, ComposerPromptSuggestion, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
@@ -408,8 +408,8 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     if (!checkLocalAttachments()) return;
     if (!guardLocalModelSubmitReadiness(store, t.composerSetupRequiredToast)) return;
     submitLocalOrComparePrompt({
-      store, compareModelIds: compareTargets.modelIds, cleanedPrompt: alreadyExpanded ? rawText : compareTargets.cleanedPrompt,
-      expandedPrompt: alreadyExpanded ? rawText : undefined,
+      store,
+      ...resolveLocalSubmissionTargets({ alreadyExpanded, rawText, pickerModelIds: store.compareModelIds ?? [], models: store.models, compareTargets }),
       composerText, submittedDraft: composerTextRef.current, submittedScopeKey: draftScopeKey,
       draftScopeKeyRef, composerTextRef, activeModel: currentModel, isEn, docPreflightRef,
     });
@@ -676,8 +676,8 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
           />
           {!activeRemoteLaunch && store.setCompareModelIds && compareTargets.modelIds.length > 0 && (
             <MultiModelSelectedBar modelIds={compareTargets.modelIds} models={store.models} isEn={isEn}
-              onRemove={(id) => store.setCompareModelIds?.((store.compareModelIds ?? []).filter((m) => m !== id))}
-              onClear={() => store.setCompareModelIds?.([])} />
+              onRemove={(id) => updateCompareSelectionAndDraft({ store, composerTextRef, draftScopeKey, removeModelId: id })}
+              onClear={() => updateCompareSelectionAndDraft({ store, composerTextRef, draftScopeKey })} />
           )}
           <ComposerInput suggestion={<ComposerPromptSuggestion
               text={resolveVisibleComposerPromptSuggestion({ suggestedReplies, stageVisible, blocked: Boolean(activeRemoteLaunch || composerText || canSendIdle || store.queuedPrompts?.length || isCurrentSessionRunning || voice.active), text: nativePromptSuggestion(store.activeSession, store.promptSuggestion) })}

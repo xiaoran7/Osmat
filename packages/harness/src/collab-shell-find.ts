@@ -11,7 +11,7 @@ import { evaluateGitCommandPolicy, parseGitInvocation } from './collab-git-parse
 import type { ScopeEvaluator, ShellGuardResult } from './collab-shell-guard.js';
 import { SHELL_INTERPRETERS } from './collab-shell-stdin.js';
 import { extractFindExecCommands, foldCwdTargets, unwrapCommand, type CwdState } from './collab-shell-tokenizer.js';
-import type { MutationExtraction, ShellToken } from './collab-shell-windows.js';
+import { isOpaqueInterpreterRule, type MutationExtraction, type ShellToken } from './collab-shell-windows.js';
 
 export interface FindGitGuardDeps {
   maxDepth: number;
@@ -51,7 +51,12 @@ export interface FindShellGuardDeps {
 
 function isOpaqueShellSpawn(cmd: string, inspection: MutationExtraction): boolean {
   return (
-    (SHELL_INTERPRETERS.has(cmd) || cmd === 'source' || cmd === '.') &&
+    (SHELL_INTERPRETERS.has(cmd) ||
+      cmd === 'source' ||
+      cmd === '.' ||
+      cmd === 'cmd' ||
+      cmd === 'powershell' ||
+      cmd === 'pwsh') &&
     inspection.nestedScript === undefined &&
     !inspection.mutating
   );
@@ -106,11 +111,7 @@ export function inspectFindExecGitPolicy(
       const nested = deps.detectGitPolicyGuard(subInspection.nestedScript, mode, depth + 1);
       if (nested.blocked) return nested;
     }
-    if (
-      mode === 'isolated_worktree' &&
-      subInspection.mutating &&
-      (subInspection.rule === 'inline_shell' || subInspection.rule === 'inline_eval' || subInspection.rule === 'inline_trap')
-    ) {
+    if (mode === 'isolated_worktree' && subInspection.mutating && isOpaqueInterpreterRule(subInspection.rule)) {
       return {
         blocked: true,
         code: 'DESTRUCTIVE_GIT_BLOCKED',

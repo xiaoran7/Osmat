@@ -325,9 +325,58 @@
     transition: transform 0.25s var(--ease-sheet), visibility 0s linear 0s;
   }
 }
-@media (max-height: 520px) {
-  .remote-sidebar.is-drawer .ah-sb-panel { flex: 1 0 auto; overflow: visible; }
-  .remote-sidebar.is-drawer .remote-session-tree { flex: 1 0 13rem; }
+@media (orientation: landscape) and (max-height: 500px) {
+  .remote-sidebar.is-drawer {
+    gap: 4px;
+    padding-top: calc(6px + var(--safe-top));
+    padding-bottom: calc(6px + var(--safe-bottom));
+  }
+  .remote-sidebar.is-drawer .remote-sidebar-header {
+    min-height: 30px;
+    gap: 6px;
+  }
+  .remote-sidebar.is-drawer .remote-header-icon-btn {
+    width: 30px;
+    height: 30px;
+  }
+  .remote-sidebar.is-drawer .sidebar-quick-actions {
+    padding: 0 2px;
+  }
+  .remote-sidebar.is-drawer .sidebar-new-chat-btn {
+    min-height: 32px;
+  }
+  .remote-sidebar.is-drawer .remote-attention-queue {
+    max-height: 96px;
+    padding: 6px 8px;
+    gap: 4px;
+    overscroll-behavior-y: auto;
+  }
+  .remote-sidebar.is-drawer .ah-sb-panel,
+  .remote-sidebar.is-drawer .ah-sb-controls {
+    gap: 4px;
+  }
+  .remote-sidebar.is-drawer .ah-sb-controls .cds-select-trigger.cds-select-compact {
+    min-block-size: 28px;
+    height: 28px;
+  }
+  .remote-sidebar.is-drawer .ah-sb-search-box {
+    height: 28px;
+  }
+  .remote-sidebar.is-drawer .ah-sb-archive-tabs,
+  .remote-sidebar.is-drawer .ah-sb-batch-toggle {
+    height: 30px;
+  }
+  .remote-sidebar.is-drawer .ah-sb-archive-tab {
+    height: 24px;
+  }
+  .remote-sidebar.is-drawer .remote-sidebar-footer {
+    gap: 4px;
+    padding-top: 6px;
+  }
+  .remote-sidebar.is-drawer .sidebar-quiet-status,
+  .remote-sidebar.is-drawer .sidebar-settings-btn {
+    min-height: 30px;
+  }
 }
 @media (max-width: 700px) {
   .remote-main > header { gap: 8px; padding: calc(8px + var(--safe-top)) calc(12px + var(--safe-right)) 8px calc(12px + var(--safe-left)); min-block-size: calc(56px + var(--safe-top)); }

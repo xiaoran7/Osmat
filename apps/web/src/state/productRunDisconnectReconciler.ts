@@ -14,10 +14,16 @@ import {
 } from './productSseClient';
 import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import { nativeApprovalKey, toPendingRuntimeApproval, type ApprovalSnapshotTracker } from './nativeApprovalStore';
+import {
+  inspectCanonicalSnapshotRunCompletion,
+  type SnapshotRunCompletionContext,
+  type SnapshotRunCompletionStatus,
+} from './productRunSnapshotCompletion';
 
 export type ApprovalSnapshotFence = ApprovalSnapshotTracker;
 
 export interface ReconcileDetachedRunParams {
+  captureRunPage?: CaptureRunPage;
   connectionMode: ConnectionRuntimeMode;
   baseUrl?: string;
   resolveBaseUrl?: () => string;
@@ -45,12 +51,16 @@ export interface ReconcileDetachedRunParams {
   upsertApproval: (approval: PendingRuntimeApproval) => void;
   clearRunApproval: (runIds: string[], sessionId?: string) => void;
   pushToast: (message: string) => void;
+  snapshotCheck?: SnapshotRunCompletionContext;
 }
 
 export interface ReconcileDetachedRunResult {
   keepActiveState: boolean;
   abortedAfterProbe: boolean;
   stillActive?: ActiveRunDescriptor;
+  canonicalSession?: PersistentChatSession | null;
+  snapshotStatus?: SnapshotRunCompletionStatus;
+  sawRunError: boolean;
 }
 
 export interface ResyncSessionSnapshotOnReplayGapParams {
@@ -115,7 +125,7 @@ export async function reconcileDetachedRunDisconnect(
     connectionMode, baseUrl, resolveBaseUrl, sessionId, runIds, myEpoch, runEpochRef,
     manualAbortedRef, deletedSessionIdsRef, signal, sawTerminal, sawRunError, streamError,
     processor, streamingRunRef, runAbortRef, setStreamingRun, setLastRunAborted, setLastRunOutcome,
-    approvalSnapshotRef, upsertApproval, clearRunApproval, pushToast,
+    approvalSnapshotRef, upsertApproval, clearRunApproval, pushToast, snapshotCheck,
   } = params;
   const isRemoteMode = connectionMode === 'server-hub' || connectionMode === 'android-standalone';
   const wasDeleted = deletedSessionIdsRef.current.has(sessionId);
@@ -124,6 +134,8 @@ export async function reconcileDetachedRunDisconnect(
   let stillActive: ActiveRunDescriptor | undefined;
   let probeFailed = false;
   let probeSnapshotId = 0;
+  let canonicalSession: PersistentChatSession | null | undefined;
+  let snapshotStatus: SnapshotRunCompletionStatus | undefined;
   const snapshots = approvalSnapshotRef?.current;
   if (isRemoteMode && myEpoch === runEpochRef.current && !sawTerminal && !wasAborted) {
     if (snapshots) probeSnapshotId = ++snapshots.issued;
@@ -134,13 +146,35 @@ export async function reconcileDetachedRunDisconnect(
     } catch {
       probeFailed = true;
     }
+    if (
+      !stillActive &&
+      !probeFailed &&
+      snapshotCheck &&
+      myEpoch === runEpochRef.current &&
+      !manualAbortedRef.current &&
+      !signal.aborted &&
+      !deletedSessionIdsRef.current.has(sessionId)
+    ) {
+      canonicalSession = await fetchRunSnapshot(params);
+      snapshotStatus = inspectCanonicalSnapshotRunCompletion(canonicalSession, snapshotCheck).status;
+    }
   }
 
   const abortedAfterProbe =
     wasAborted || manualAbortedRef.current || signal.aborted || deletedSessionIdsRef.current.has(sessionId);
   const keepActiveState = isRemoteMode && !sawTerminal && !abortedAfterProbe && (probeFailed || Boolean(stillActive));
+  const snapshotCompleted = snapshotStatus === 'completed';
+  const snapshotErrored = snapshotStatus === 'error';
+  const effectiveSawRunError = Boolean(
+    !snapshotCompleted && (
+      sawRunError
+      || snapshotErrored
+      || (snapshotStatus === 'incomplete' && !abortedAfterProbe && !keepActiveState)
+      || (streamError != null && !sawTerminal && !abortedAfterProbe && !keepActiveState)
+    ),
+  );
 
-  if (keepActiveState) {
+  if (keepActiveState || snapshotCompleted) {
     processor.cancelPendingDelta();
   } else {
     if (streamError != null && !sawTerminal && !abortedAfterProbe && myEpoch === runEpochRef.current) {
@@ -157,11 +191,13 @@ export async function reconcileDetachedRunDisconnect(
       ? 'aborted'
       : keepActiveState
         ? 'detached'
-        : sawRunError || streamError != null
-          ? 'error'
-          : sawTerminal
-            ? 'completed'
-            : 'detached';
+        : snapshotCompleted
+          ? 'completed'
+          : effectiveSawRunError
+            ? 'error'
+            : sawTerminal
+              ? 'completed'
+              : 'detached';
     setLastRunAborted?.(abortedAfterProbe);
     setLastRunOutcome?.(outcome);
     streamingRunRef.current = null;
@@ -180,7 +216,7 @@ export async function reconcileDetachedRunDisconnect(
     }
   }
 
-  return { keepActiveState, abortedAfterProbe, stillActive };
+  return { keepActiveState, abortedAfterProbe, stillActive, canonicalSession, snapshotStatus, sawRunError: effectiveSawRunError };
 }
 
 export async function resyncSessionSnapshotOnReplayGap(

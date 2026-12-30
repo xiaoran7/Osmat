@@ -8,6 +8,7 @@ import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { classifyRunError, isModelSettingsRecoverableError } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { toCachedWireImages } from '../lib/remoteImageWireCache';
+import { startMessageTranslation } from '../state/messageTranslationStore';
 import { isMissingModelErrorText } from '../state/productRunStreamProcessor';
 import type { BranchSiblingInfo } from '../state/productSessionTree';
 import type { OsmatProductStore, SearchJumpTarget } from '../types/product';
@@ -17,6 +18,7 @@ import type { AnchorCaptureSpec } from '../utils/useChatViewportStage';
 import { IconAlertFence, IconChevronRight, IconLayers, IconRefresh, IconSliders } from './Icons';
 import { TurnDuration } from './LiveTurnProgress';
 import { MarkdownView } from './MarkdownView';
+import { MessageTranslationBlock } from './MessageTranslationBlock';
 import {
   getCompareShellAnchorId,
   MultiModelCompareGroup,
@@ -522,6 +524,7 @@ export const OsmatHistoricalTurnItem = memo(function OsmatHistoricalTurnItem({
                 onRetry={!onAssistantRegenerateEntry && isLatestAssistant ? onRetryLastTurn : undefined}
                 exportSource="local"
                 thinking={entry.thinking}
+                onTranslate={startMessageTranslation}
               />
             ) : siblingBranches.has(entry.id) ? (
               <MessageActionRow
@@ -538,6 +541,7 @@ export const OsmatHistoricalTurnItem = memo(function OsmatHistoricalTurnItem({
                 onSwitchBranch={onSwitchBranch}
                 exportSource="local"
                 thinking={entry.thinking}
+                onTranslate={startMessageTranslation}
               />
             ) : null}
             {durationMs !== undefined && showActions ? <TurnDuration durationMs={durationMs} isEn={locale === 'en'} /> : null}
@@ -556,6 +560,9 @@ export const OsmatHistoricalTurnItem = memo(function OsmatHistoricalTurnItem({
             ) : null}
             {isJumpHit ? renderSearchHitBadge() : null}
           </footer>}
+          {bodyText.trim() ? (
+            <MessageTranslationBlock messageId={entry.id} sourceText={bodyText} isEn={locale === 'en'} />
+          ) : null}
           {showSuggestedReplies && isLatestAssistant && !isFailedEntry && !isFinding ? (
             <div className="timeline-followup-row">
               {buildContextualFollowups(bodyText, locale, t.suggestedFollowups).map((chip) => (

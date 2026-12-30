@@ -2,6 +2,8 @@ package dev.tanner.osmat.security
 
 import android.content.Context
 import android.content.pm.PackageManager
+import dev.tanner.osmat.keepalive.PhoneWireGenerationParams
+import dev.tanner.osmat.keepalive.WireGenerationParams
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -130,6 +132,8 @@ internal object SessionStoreSupport {
         titleHint: String? = null,
         activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
         allowedTools: List<String>? = null,
+        generationParams: WireGenerationParams? = null,
+        updateGenerationParams: Boolean = false,
         harnessMode: String? = null,
     ): Pair<SecureConfigStore.StoredSessionRecord, List<SecureConfigStore.StoredSessionRecord>> {
         val now = System.currentTimeMillis()
@@ -180,6 +184,7 @@ internal object SessionStoreSupport {
             executionPlane = current?.executionPlane ?: "phone-direct-api",
             strengthProfile = current?.strengthProfile.orEmpty(),
             effort = current?.effort.orEmpty(),
+            generationParams = if (updateGenerationParams) PhoneWireGenerationParams.normalize(generationParams) else current?.generationParams,
             todos = todos ?: current?.todos.orEmpty(),
             allowedTools = normalizeAllowedTools(current?.allowedTools.orEmpty() + allowedTools.orEmpty()),
         )
@@ -203,6 +208,8 @@ internal object SessionStoreSupport {
         todos: List<SecureConfigStore.StoredTodoItem>? = null,
         effort: String? = null,
         allowedTools: List<String>? = null,
+        generationParams: WireGenerationParams? = null,
+        updateGenerationParams: Boolean = false,
     ): Pair<SecureConfigStore.StoredSessionRecord, List<SecureConfigStore.StoredSessionRecord>>? {
         val idx = existing.indexOfFirst { it.id == sessionId }
         if (idx < 0) return null
@@ -222,6 +229,7 @@ internal object SessionStoreSupport {
             executionPlane = executionPlane?.trim()?.ifEmpty { base.executionPlane } ?: base.executionPlane,
             strengthProfile = strengthProfile?.trim() ?: base.strengthProfile,
             effort = effort ?: base.effort,
+            generationParams = if (updateGenerationParams) PhoneWireGenerationParams.normalize(generationParams) else base.generationParams,
             todos = todos ?: base.todos,
             allowedTools = allowedTools?.let(::normalizeAllowedTools) ?: base.allowedTools,
         )
@@ -441,6 +449,7 @@ internal object SessionStoreSupport {
         put("groupId", if (record.groupId.isNotBlank()) JsonPrimitive(record.groupId) else JsonNull)
         put("harnessMode", record.harnessMode); put("executionPlane", record.executionPlane); put("strengthProfile", record.strengthProfile)
         put("effort", record.effort)
+        PhoneWireGenerationParams.normalize(record.generationParams)?.let { put("generationParams", PhoneWireGenerationParams.toJson(it)) }
         put("messageCount", record.messages.size)
         put("todos", buildJsonArray {
             record.todos.forEach { t -> add(buildJsonObject { put("id", t.id); put("title", t.title); put("status", t.status) }) }

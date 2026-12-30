@@ -96,6 +96,9 @@ open class PhoneDirectWireClient(
         val temperature: Double? = null,
         val topP: Double? = null,
         val maxOutputTokens: Int? = null,
+        val modelMaxOutputTokens: Int? = null,
+        val documents: List<WireDocumentAttachment> = emptyList(),
+        val supportsPdfInput: Boolean = true,
     )
 
     data class WireTurnOutcome(
@@ -151,6 +154,7 @@ open class PhoneDirectWireClient(
             val images: List<WireImageAttachment> = emptyList(),
             val checkpointSummary: String? = null,
             val steerId: String? = null,
+            val documents: List<WireDocumentAttachment> = emptyList(),
         ) : AgentMessage()
 
         data class Assistant(
@@ -178,13 +182,15 @@ open class PhoneDirectWireClient(
         val tools: List<AgentToolSpec> = emptyList(),
         val protocol: WireProtocol = WireProtocol.CHAT_COMPLETIONS,
         val sessionId: String? = null,
-        val maxOutputTokens: Int = 4096,
+        val maxOutputTokens: Int? = null,
+        val modelMaxOutputTokens: Int? = null,
         val temperature: Double? = null,
         val topP: Double? = null,
         val extraHeaders: Map<String, String> = emptyMap(),
         val reasoningEffort: String? = null,
         val thinkingBudgetTokens: Int = 0,
         val supportsImageInput: Boolean = true,
+        val supportsPdfInput: Boolean = true,
         val isCancelled: (() -> Boolean)? = null,
         val onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     )
@@ -205,25 +211,20 @@ open class PhoneDirectWireClient(
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    fun buildRequestPayload(request: WireTurnRequest): String = buildAgentPayload(
-        AgentWireRequest(
-            baseUrl = request.baseUrl, apiKey = request.apiKey, modelId = request.modelId,
-            messages = listOf(AgentMessage.User(request.prompt)), protocol = request.protocol, sessionId = request.sessionId,
-            maxOutputTokens = request.maxOutputTokens ?: 4096, temperature = request.temperature, topP = request.topP,
-        ),
+    private fun toAgentWireRequest(request: WireTurnRequest): AgentWireRequest = AgentWireRequest(
+        baseUrl = request.baseUrl, apiKey = request.apiKey, modelId = request.modelId,
+        messages = listOf(AgentMessage.User(request.prompt, documents = request.documents)),
+        protocol = request.protocol, sessionId = request.sessionId,
+        maxOutputTokens = request.maxOutputTokens, modelMaxOutputTokens = request.modelMaxOutputTokens,
+        temperature = request.temperature, topP = request.topP, supportsPdfInput = request.supportsPdfInput,
     )
+
+    fun buildRequestPayload(request: WireTurnRequest): String = buildAgentPayload(toAgentWireRequest(request))
 
     fun buildAgentPayload(request: AgentWireRequest): String = PhoneWireGeminiAndPayloads.buildPayload(request)
 
     open fun streamTurn(request: WireTurnRequest, onDelta: (String) -> Unit = {}): WireTurnOutcome {
-        val out = streamAgentTurn(
-            request = AgentWireRequest(
-                baseUrl = request.baseUrl, apiKey = request.apiKey, modelId = request.modelId,
-                messages = listOf(AgentMessage.User(request.prompt)), protocol = request.protocol, sessionId = request.sessionId,
-                maxOutputTokens = request.maxOutputTokens ?: 4096, temperature = request.temperature, topP = request.topP,
-            ),
-            onTextDelta = onDelta,
-        )
+        val out = streamAgentTurn(request = toAgentWireRequest(request), onTextDelta = onDelta)
         return WireTurnOutcome(out.ok, out.statusCode, out.protocol, out.text, out.errorMessage)
     }
 

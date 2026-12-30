@@ -289,7 +289,7 @@ it('preserves question drafts across unmount, session switch, and host_lost reco
   expect(getQuestionDraft(keyB)).toBeUndefined();
 });
 
-it('reuses stable client_cmd_id across retries after unknown/indeterminate/unconfirmed outcomes and mints a fresh ID only after terminal failure with edited answer', async () => {
+it('reuses stable client_cmd_id across retries after unknown/indeterminate/unconfirmed outcomes and rotates to a fresh ID after confirmed terminal failure even when answer is unchanged', async () => {
   vi.useFakeTimers();
   const sentCmdIds: string[] = [];
   const responses = [
@@ -297,7 +297,7 @@ it('reuses stable client_cmd_id across retries after unknown/indeterminate/uncon
     () => Response.json({ receipt: { status: 'indeterminate' } }), // indeterminate
     () => Response.json({ receipt: { status: 'accepted', result: { question_id: 'same' } } }), // question_unconfirmed
     () => Response.json({ receipt: { status: 'rejected', code: 'command_rejected' } }), // explicit terminal failure
-    () => Response.json({ receipt: { status: 'rejected', code: 'command_rejected' } }), // retry same answer after failure
+    () => Response.json({ receipt: { status: 'rejected', code: 'command_rejected' } }), // retry same answer gets fresh ID
     () => Response.json({ receipt: { status: 'accepted', result: { question_id: 'same', response_sent: true } } }), // edited answer succeeds
   ];
   // Verify dispatchRemoteCommand still returns ok: false for indeterminate receipts.
@@ -330,18 +330,21 @@ it('reuses stable client_cmd_id across retries after unknown/indeterminate/uncon
   expect(new Set(sentCmdIds).size).toBe(1);
   const stableId = sentCmdIds[0]!;
 
-  // Explicit terminal rejection marks terminalFailure, preserves draft, and reuses ID if answer is unchanged.
+  // Explicit terminal rejection marks terminalFailure, preserves draft, and rotates ID on the next retry even if answer is unchanged.
   expect(await actions.answerQuestion(question, 'initial answer', 'b')).toBe('failed');
   expect(sentCmdIds[3]).toBe(stableId);
   expect(getQuestionCommandMeta(attemptKey)?.terminalFailure).toBe(true);
   expect(getQuestionDraft(attemptKey)?.custom).toBe('initial answer');
 
   expect(await actions.answerQuestion(question, 'initial answer', 'b')).toBe('failed');
-  expect(sentCmdIds[4]).toBe(stableId);
+  expect(sentCmdIds[4]).not.toBe(stableId);
+  expect(getQuestionCommandMeta(attemptKey)?.terminalFailure).toBe(true);
+  expect(getQuestionDraft(attemptKey)?.custom).toBe('initial answer');
 
-  // Editing the answer after an explicit terminal failure mints a fresh client_cmd_id.
+  // Editing the answer after an explicit terminal failure also mints a fresh client_cmd_id.
   expect(await actions.answerQuestion(question, 'edited answer', 'b')).toBe('confirmed');
   expect(sentCmdIds[5]).not.toBe(stableId);
+  expect(sentCmdIds[5]).not.toBe(sentCmdIds[4]);
   expect(getQuestionDraft(attemptKey)).toBeUndefined();
   expect(getQuestionCommandMeta(attemptKey)).toBeUndefined();
 });

@@ -720,7 +720,7 @@ describe('useBusyKeys, PlatformDevicesPanel & PlatformAccountPanel concurrency a
     expect(desktopErr.closeRemoteDesktop).not.toHaveBeenCalled();
     expect(pushErrToast).toHaveBeenCalled();
 
-    // Case 4: Unmounted panel skips post-revoke target/overlay cleanup, toast, and loadDevices (both resolve & reject) while still triggering background snapshot refresh on resolve.
+    // Case 4: Unmounted panel still clears matching targets, emits toast, and refreshes snapshot on resolve while skipping loadDevices; reject stays silent.
     for (const outcome of ['resolve', 'reject'] as const) {
       const { store: storeU, pushToast: pushUToast } = makeStore();
       const hU = createHookHarness();
@@ -743,12 +743,14 @@ describe('useBusyKeys, PlatformDevicesPanel & PlatformAccountPanel concurrency a
       else pending.reject(new Error('late unmount error'));
       await flushMicrotasks();
 
-      expect(hubU.clearRemoteTarget).not.toHaveBeenCalled();
-      expect(desktopU.closeDeviceDetail).not.toHaveBeenCalled();
-      expect(desktopU.closeRemoteDesktop).not.toHaveBeenCalled();
-      expect(pushUToast).not.toHaveBeenCalled();
+      const expectedCalls = outcome === 'resolve' ? 1 : 0;
+      expect(hubU.clearRemoteTarget).toHaveBeenCalledTimes(expectedCalls);
+      expect(desktopU.closeDeviceDetail).toHaveBeenCalledTimes(expectedCalls);
+      expect(desktopU.closeRemoteDesktop).toHaveBeenCalledTimes(expectedCalls);
+      expect(pushUToast).toHaveBeenCalledTimes(expectedCalls);
+      if (outcome === 'resolve') expect(pushUToast).toHaveBeenCalledWith('Device revoked');
       expect(mocks.fetchPlatformDevices.mock.calls.length).toBe(fetchBefore);
-      expect(hubU.refreshSnapshot).toHaveBeenCalledTimes(outcome === 'resolve' ? 1 : 0);
+      expect(hubU.refreshSnapshot).toHaveBeenCalledTimes(expectedCalls);
     }
   });
 

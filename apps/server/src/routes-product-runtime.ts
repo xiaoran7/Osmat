@@ -38,6 +38,7 @@ import { sessionToolRuntimes } from './session-tool-runtimes.js';
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
 import {
   attachGatewayAdapterToStreamTurn,
+  attachKeyPoolToStreamTurn,
   isFallbackMagpieAllowed,
   resolveFallbackMagpieUrl,
   resolveGatewayAdapter,
@@ -483,10 +484,22 @@ export async function handleProductRuntimeRoute(
           : typeof body.apiKey === 'string' && body.apiKey.trim()
             ? body.apiKey
             : '';
-      const { apiKey, hasExplicitKey: hasExplicitRunKey } = resolveUpstreamApiKey({
+      const activeProfile =
+        (settings.modelProfiles ?? []).find((p) => p.id === settings.activeModelProfileId) ??
+        settings.modelProfiles?.[0];
+      const {
+        apiKey,
+        apiKeyPool,
+        enabledPoolKeys,
+        poolScopeKey,
+        hasExplicitKey: hasExplicitRunKey,
+        allowStoredKey,
+      } = resolveUpstreamApiKey({
         endpointBase,
         storedBaseUrl: configuredStoredBase,
         storedApiKey: settings.upstreamApiKey,
+        storedApiKeys: activeProfile?.apiKeys,
+        profileId: activeProfile?.id,
         requestedBaseOverride,
         rawExplicitKey: rawRunKey,
       });
@@ -565,7 +578,14 @@ export async function handleProductRuntimeRoute(
       });
 
       const baseStreamTurn = createMultiProtocolWireStreamer(options.streamTurnOverride, options.fetchImpl);
-      const streamTurnWithAdapter = attachGatewayAdapterToStreamTurn(baseStreamTurn, gatewayAdapter, endpointBase);
+      const streamTurnWithPool = !hasExplicitRunKey && allowStoredKey && enabledPoolKeys.length > 0
+        ? attachKeyPoolToStreamTurn(baseStreamTurn, {
+            poolScopeKey,
+            enabledPoolKeys,
+            initialCandidates: apiKeyPool,
+          })
+        : baseStreamTurn;
+      const streamTurnWithAdapter = attachGatewayAdapterToStreamTurn(streamTurnWithPool, gatewayAdapter, endpointBase);
 
       const composedExtras = composeExtraToolRuntimes([
         options.magpiePlugin?.createMcpToolRuntime(options.fetchImpl) ?? null,

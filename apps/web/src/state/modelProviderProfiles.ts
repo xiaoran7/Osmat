@@ -15,11 +15,17 @@ import {
   normalizeGenerationParams,
   type ModelGenerationParams,
   type ModelProviderPresetId,
+  type ProviderApiKeyEntryPatch,
 } from '@osmat/protocol';
 import {
   getModelProviderPreset,
   getPresetDisplayName,
 } from '../constants/modelProviderPresets';
+import {
+  normalizeWebApiKeyEntries,
+  sanitizeApiKeyEntriesForStorage,
+  type ModelProviderApiKeyEntry,
+} from './modelProviderKeyPool';
 
 export {
   MAX_MODEL_PROFILES,
@@ -27,6 +33,7 @@ export {
   extractValidProfileOrigin,
   hasSameProfileOrigin,
 };
+export type { ModelProviderApiKeyEntry };
 
 export interface ModelProviderProfile {
   id: string;
@@ -36,6 +43,7 @@ export interface ModelProviderProfile {
   apiKey: string;
   hasApiKey: boolean;
   apiKeyMasked: string;
+  apiKeys?: ModelProviderApiKeyEntry[];
   defaultModelId: string;
   generationParams?: ModelGenerationParams;
   updatedAt?: string;
@@ -47,6 +55,7 @@ export interface ModelProviderProfilePatch {
   presetId: ModelProviderPresetId;
   baseUrl: string;
   apiKey?: string;
+  apiKeys?: ProviderApiKeyEntryPatch[];
   clearApiKey?: boolean;
   copyKeyFromProfileId?: string;
   defaultModelId: string;
@@ -180,6 +189,12 @@ export function normalizeModelProviderProfiles(params: {
             ? maskLocalApiKey(apiKey)
             : '')
       : '';
+    const apiKeys = normalizeWebApiKeyEntries(
+      rec.apiKeys,
+      { apiKey, hasApiKey, apiKeyMasked },
+      hasValidOrigin,
+      maskLocalApiKey,
+    );
     const defaultModelId = typeof rec.defaultModelId === 'string' ? rec.defaultModelId.trim() : '';
     const generationParams = normalizeGenerationParams(rec.generationParams);
     const updatedAt = typeof rec.updatedAt === 'string' && rec.updatedAt.trim() ? rec.updatedAt.trim() : undefined;
@@ -191,6 +206,7 @@ export function normalizeModelProviderProfiles(params: {
       apiKey,
       hasApiKey,
       apiKeyMasked,
+      ...(apiKeys.length > 0 ? { apiKeys } : {}),
       defaultModelId,
       ...(generationParams ? { generationParams } : {}),
       ...(updatedAt ? { updatedAt } : {}),
@@ -241,11 +257,15 @@ export function sanitizeProfilesForStorage(
   profiles: ReadonlyArray<ModelProviderProfile> | undefined,
 ): ModelProviderProfile[] {
   if (!Array.isArray(profiles)) return [];
-  return profiles.map((p) => ({
-    ...p,
-    baseUrl: cleanBaseUrl(p.baseUrl),
-    apiKey: '',
-  }));
+  return profiles.map((p) => {
+    const cleanKeys = sanitizeApiKeyEntriesForStorage(p.apiKeys);
+    return {
+      ...p,
+      baseUrl: cleanBaseUrl(p.baseUrl),
+      apiKey: '',
+      ...(cleanKeys.length > 0 ? { apiKeys: cleanKeys } : {}),
+    };
+  });
 }
 
 export function makeUniqueProfileName(
@@ -313,6 +333,9 @@ export function duplicateModelProfile(
             ? source.apiKeyMasked
             : '')
       : '',
+    ...(canCopyKey && Array.isArray(source.apiKeys) && source.apiKeys.length > 0
+      ? { apiKeys: source.apiKeys.map((k) => ({ ...k })) }
+      : {}),
     defaultModelId: source.defaultModelId,
     ...(source.generationParams ? { generationParams: { ...source.generationParams } } : {}),
     updatedAt: new Date().toISOString(),
@@ -338,7 +361,7 @@ export function removeModelProfile(
 
 export function toProfilePatches(
   profiles: ReadonlyArray<ModelProviderProfile>,
-  overrides?: Map<string, { apiKey?: string; clearApiKey?: boolean; copyKeyFromProfileId?: string }>,
+  overrides?: Map<string, { apiKey?: string; apiKeys?: ProviderApiKeyEntryPatch[]; clearApiKey?: boolean; copyKeyFromProfileId?: string }>,
 ): ModelProviderProfilePatch[] {
   return profiles.map((p) => {
     const ov = overrides?.get(p.id);
@@ -349,6 +372,7 @@ export function toProfilePatches(
       baseUrl: cleanBaseUrl(p.baseUrl),
       defaultModelId: p.defaultModelId.trim(),
       generationParams: normalizeGenerationParams(p.generationParams) ?? null,
+      ...(ov?.apiKeys ? { apiKeys: ov.apiKeys } : {}),
       ...(ov?.clearApiKey
         ? { clearApiKey: true }
         : ov?.apiKey
@@ -400,14 +424,58 @@ export function mergeLocalProfilesPatch(
         const generationParams = Object.prototype.hasOwnProperty.call(item, 'generationParams')
           ? normalizeGenerationParams(item.generationParams)
           : normalizeGenerationParams(prev?.generationParams);
+        const prevKeysById = new Map<string, ModelProviderApiKeyEntry>(
+          (prev?.apiKeys ?? []).map((e: ModelProviderApiKeyEntry) => [e.id, e]),
+        );
+        const copyKeysById = new Map<string, ModelProviderApiKeyEntry>(
+          (copySrc?.apiKeys ?? []).map((e: ModelProviderApiKeyEntry) => [e.id, e]),
+        );
+        let nextApiKeys: ModelProviderApiKeyEntry[] | undefined;
+        if (clear) {
+          nextApiKeys = [];
+        } else if (Array.isArray(item.apiKeys)) {
+          nextApiKeys = item.apiKeys.map((entry) => {
+            const prevE = prevKeysById.get(entry.id);
+            const copyE = !prevE ? copyKeysById.get(entry.id) : undefined;
+            const rawKey = typeof entry.key === 'string' ? entry.key.trim() : '';
+            const resolvedKey = entry.clearKey
+              ? ''
+              : rawKey || (canReusePrev ? (prevE?.key ?? '') : '') || (canCopySrc ? (copyE?.key ?? '') : '');
+            const resolvedHasKey = entry.clearKey
+              ? false
+              : Boolean(resolvedKey || (canReusePrev && prevE?.hasKey) || (canCopySrc && copyE?.hasKey));
+            const resolvedMasked = entry.clearKey
+              ? ''
+              : resolvedKey
+                ? maskLocalApiKey(resolvedKey)
+                : (canReusePrev ? (prevE?.apiKeyMasked ?? '') : '') || (canCopySrc ? (copyE?.apiKeyMasked ?? '') : '');
+            return {
+              id: entry.id,
+              label: typeof entry.label === 'string' ? entry.label.trim() : (prevE?.label ?? copyE?.label ?? ''),
+              enabled: typeof entry.enabled === 'boolean' ? entry.enabled : (prevE?.enabled ?? copyE?.enabled ?? true),
+              hasKey: resolvedHasKey,
+              apiKeyMasked: resolvedMasked,
+              ...(resolvedKey ? { key: resolvedKey } : {}),
+            };
+          });
+        } else if (canReusePrev && prev?.apiKeys?.length) {
+          nextApiKeys = prev.apiKeys.map((e: ModelProviderApiKeyEntry) => ({ ...e }));
+        } else if (canCopySrc && copySrc?.apiKeys?.length) {
+          nextApiKeys = copySrc.apiKeys.map((e: ModelProviderApiKeyEntry) => ({ ...e }));
+        }
+        const firstEnabledEntry = nextApiKeys?.find((e) => e.enabled && (e.hasKey || e.key));
+        const finalApiKey = firstEnabledEntry ? (firstEnabledEntry.key ?? '') : apiKey;
+        const finalHasApiKey = firstEnabledEntry ? Boolean(firstEnabledEntry.hasKey || firstEnabledEntry.key) : (nextApiKeys ? false : hasApiKey);
+        const finalApiKeyMasked = firstEnabledEntry ? firstEnabledEntry.apiKeyMasked : (nextApiKeys ? '' : apiKeyMasked);
         return {
           id: item.id,
           name: item.name.trim() || prev?.name || 'Provider',
           presetId: item.presetId,
           baseUrl,
-          apiKey,
-          hasApiKey,
-          apiKeyMasked,
+          apiKey: finalApiKey,
+          hasApiKey: finalHasApiKey,
+          apiKeyMasked: finalApiKeyMasked,
+          ...(nextApiKeys && nextApiKeys.length > 0 ? { apiKeys: nextApiKeys } : {}),
           defaultModelId: item.defaultModelId.trim(),
           ...(generationParams ? { generationParams } : {}),
           updatedAt: new Date().toISOString(),

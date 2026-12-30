@@ -34,6 +34,7 @@ import {
   prepareSafeProfileDir,
   stopChildProcess,
 } from './smoke-cdp-harness.mjs';
+import { runLandscapeDrawerSmoke } from './smoke-landscape-drawer.mjs';
 
 const ROOT = process.cwd();
 const args = process.argv.slice(2);
@@ -775,6 +776,7 @@ async function main() {
     for (const spec of scenarios) {
       await runScenario(cdp, url, spec, failures);
     }
+    await runLandscapeDrawerSmoke(cdp, url, failures, server.productStore);
   } finally {
     if (cdp) cdp.close();
     await stopChildProcess(child);

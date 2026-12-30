@@ -34,4 +34,5 @@ export {
   resolveThinkingBudgetTokens,
 } from './wire-protocol-helpers.js';
 export { resolveWireResponseRoute } from './wire-headers.js';
+export * from './wire-key-pool.js';
 export * from './wire-client.js';

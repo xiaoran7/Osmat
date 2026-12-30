@@ -25,7 +25,32 @@ export function isModelProviderPresetId(value: unknown): value is ModelProviderP
 }
 
 export const MIGRATED_PROFILE_ID = 'profile_migrated_default';
+export const MIGRATED_API_KEY_ID = 'key_migrated_default';
 export const MAX_MODEL_PROFILES = 32;
+export const MAX_PROVIDER_API_KEYS = 32;
+
+export interface StoredProviderApiKeyEntry {
+  id: string;
+  label: string;
+  key: string;
+  enabled: boolean;
+}
+
+export interface PublicProviderApiKeyEntry {
+  id: string;
+  label: string;
+  enabled: boolean;
+  hasKey: boolean;
+  apiKeyMasked: string;
+}
+
+export interface ProviderApiKeyEntryPatch {
+  id: string;
+  label?: string;
+  key?: string;
+  enabled?: boolean;
+  clearKey?: boolean;
+}
 
 export const MODEL_PROVIDER_PRESET_LABELS: Readonly<
   Record<Exclude<ModelProviderPresetId, 'custom'>, string>

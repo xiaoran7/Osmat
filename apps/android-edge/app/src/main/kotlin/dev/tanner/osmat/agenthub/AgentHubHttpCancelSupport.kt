@@ -207,6 +207,7 @@ internal object AgentHubHttpCancelSupport {
         isCancelled: (() -> Boolean)?,
         onAbortableConnection: (((() -> Unit)?) -> Unit)?,
         abortedByHook: AtomicBoolean,
+        requestFinished: AtomicBoolean? = null,
     ): Boolean {
         if (onAbortableConnection == null) {
             if (isRequestCancelled(isCancelled, abortedByHook)) {
@@ -216,9 +217,24 @@ internal object AgentHubHttpCancelSupport {
             }
             return true
         }
+        val retryScheduled = AtomicBoolean(false)
         val abortHook: () -> Unit = {
             abortedByHook.set(true)
             runCatching { conn.disconnect() }
+            if (requestFinished != null && !requestFinished.get() && retryScheduled.compareAndSet(false, true)) {
+                Thread({
+                    for (i in 0 until 10) {
+                        if (requestFinished.get()) break
+                        try {
+                            Thread.sleep(25L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        if (requestFinished.get()) break
+                        runCatching { conn.disconnect() }
+                    }
+                }, "osmat-http-abort-retry").apply { isDaemon = true; start() }
+            }
         }
         onAbortableConnection.invoke(abortHook)
         if (isRequestCancelled(isCancelled, abortedByHook)) {

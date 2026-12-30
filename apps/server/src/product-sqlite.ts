@@ -44,10 +44,15 @@ import {
   buildSearchSessionsFtsLikeSql,
   buildSearchSessionsLikeSql,
   buildSessionSearchPlan,
+  createSessionFtsIndexWriter,
+  getFtsPhrases,
+  hasJsonEscapedChars,
+  requiresUnicodeLower,
   rowToFtsSearchHit,
   rowToLikeSearchHit,
   SQL_SEARCH_SESSIONS_FTS,
-  tokenizeForFts,
+  SQL_SEARCH_SESSIONS_FTS_PHRASES,
+  type SessionFtsIndexWriter,
   type SessionSearchHit,
 } from './product-sqlite-search.js';
 import { hasSessionBranches, parseSessionEntryRows, readColdBranchPage, type SessionPageOptions } from './session-page-helpers.js';
@@ -97,16 +102,14 @@ export class ProductSqliteEngine {
   private stUpdateSessionStats!: SqliteStatementLike;
   private stUpdateSessionTodos!: SqliteStatementLike;
   private stUpdateSessionAllowedTools!: SqliteStatementLike;
-  private stDeleteFtsByRowId!: SqliteStatementLike;
-  private stInsertFtsWithRowId!: SqliteStatementLike;
-  private stInsertFtsTitle!: SqliteStatementLike;
-  private stSelectFtsTitle!: SqliteStatementLike;
-  private stSelectFtsTitleByRowId!: SqliteStatementLike;
-  private stDeleteFtsTitleMap!: SqliteStatementLike;
-  private stAllocFtsTitleSeq!: SqliteStatementLike;
+  private ftsWriter: SessionFtsIndexWriter | null = null;
   private stSearchFts!: SqliteStatementLike;
+  private stSearchFtsPhrases!: SqliteStatementLike;
   private stSearchFtsLike!: SqliteStatementLike;
+  private stSearchFtsLikeExact!: SqliteStatementLike;
+  private stSearchFtsLikeUnicode!: SqliteStatementLike;
   private stSearchLike!: SqliteStatementLike;
+  private stSearchLikeUnicode!: SqliteStatementLike;
   private stInsertCheckpoint!: SqliteStatementLike;
   private stUpsertCheckpointBlob!: SqliteStatementLike;
   private stSelectCheckpointsAll!: SqliteStatementLike;
@@ -218,19 +221,23 @@ export class ProductSqliteEngine {
     this.stUpdateSessionTodos = this.db.prepare(`UPDATE sessions SET updated_at = ?, todos_json = ? WHERE session_id = ?`);
     this.stUpdateSessionAllowedTools = this.db.prepare(`UPDATE sessions SET allowed_tools_json = ?, updated_at = COALESCE(?, updated_at) WHERE session_id = ?`);
 
-    const lowerFn = this.hasUnicodeLower ? 'unicode_lower' : 'lower';
+    const unicodeLowerFn = this.hasUnicodeLower ? 'unicode_lower' : 'lower';
     if (this.ftsMode !== 'none') {
-      this.stDeleteFtsByRowId = this.db.prepare(`DELETE FROM session_fts WHERE rowid = ?`);
-      this.stInsertFtsWithRowId = this.db.prepare(`INSERT INTO session_fts (rowid, session_id, entry_id, body) VALUES (?, ?, ?, ?)`);
-      this.stInsertFtsTitle = this.db.prepare(`INSERT OR REPLACE INTO session_title_fts_map (session_id, fts_rowid) VALUES (?, ?)`);
-      this.stSelectFtsTitle = this.db.prepare(`SELECT fts_rowid FROM session_title_fts_map WHERE session_id = ?`);
-      this.stSelectFtsTitleByRowId = this.db.prepare(`SELECT 1 FROM session_title_fts_map WHERE fts_rowid = ?`);
-      this.stDeleteFtsTitleMap = this.db.prepare(`DELETE FROM session_title_fts_map WHERE session_id = ?`);
-      this.stAllocFtsTitleSeq = this.db.prepare(`INSERT INTO session_title_fts_seq DEFAULT VALUES`);
+      this.ftsWriter = createSessionFtsIndexWriter(this.db);
       this.stSearchFts = this.db.prepare(SQL_SEARCH_SESSIONS_FTS);
-      this.stSearchFtsLike = this.db.prepare(buildSearchSessionsFtsLikeSql(lowerFn));
+      this.stSearchFtsPhrases = this.db.prepare(SQL_SEARCH_SESSIONS_FTS_PHRASES);
+      this.stSearchFtsLike = this.db.prepare(buildSearchSessionsFtsLikeSql('lower', { rawJsonPrefilter: true }));
+      this.stSearchFtsLikeExact = this.db.prepare(buildSearchSessionsFtsLikeSql('lower', { rawJsonPrefilter: false }));
+      this.stSearchFtsLikeUnicode = this.hasUnicodeLower
+        ? this.db.prepare(buildSearchSessionsFtsLikeSql(unicodeLowerFn, { rawJsonPrefilter: false }))
+        : this.stSearchFtsLikeExact;
+    } else {
+      this.ftsWriter = null;
     }
-    this.stSearchLike = this.db.prepare(buildSearchSessionsLikeSql(lowerFn));
+    this.stSearchLike = this.db.prepare(buildSearchSessionsLikeSql('lower'));
+    this.stSearchLikeUnicode = this.hasUnicodeLower
+      ? this.db.prepare(buildSearchSessionsLikeSql(unicodeLowerFn))
+      : this.stSearchLike;
 
     this.stInsertCheckpoint = this.db.prepare(`
       INSERT OR REPLACE INTO checkpoints (
@@ -402,40 +409,13 @@ export class ProductSqliteEngine {
   }
 
   private clearSessionFtsByRowIds(sessionId: string): void {
-    if (this.ftsMode === 'none') return;
-    const titleRow = this.stSelectFtsTitle.get(sessionId);
-    if (titleRow && titleRow.fts_rowid !== undefined) {
-      this.stDeleteFtsByRowId.run(titleRow.fts_rowid);
-    }
-    const entryRows = this.stSelectSessionEntryRowIds.all(sessionId);
-    for (let i = 0; i < entryRows.length; i += 1) {
-      this.stDeleteFtsByRowId.run(entryRows[i]!.row_id);
-    }
+    if (this.ftsMode === 'none' || !this.ftsWriter) return;
+    this.ftsWriter.clearSession(sessionId, this.stSelectSessionEntryRowIds.all(sessionId));
   }
 
   private upsertSessionTitleFts(sessionId: string, title: string): void {
-    if (this.ftsMode === 'none') return;
-    const prev = this.stSelectFtsTitle.get(sessionId);
-    if (prev && prev.fts_rowid !== undefined) {
-      const existingRowId = Number(prev.fts_rowid);
-      this.stDeleteFtsByRowId.run(existingRowId);
-      if (title) {
-        this.stInsertFtsWithRowId.run(existingRowId, sessionId, '__title__', tokenizeForFts(title));
-      } else {
-        this.stDeleteFtsTitleMap.run(sessionId);
-      }
-      return;
-    }
-    if (title) {
-      // Negative monotonic rowid space reserved for session titles so it never collides with positive entry row_ids or other titles
-      let titleRowId: number;
-      do {
-        const seqRes = this.stAllocFtsTitleSeq.run();
-        titleRowId = -Number(seqRes.lastInsertRowid);
-      } while (this.stSelectFtsTitleByRowId.get(titleRowId) !== undefined);
-      this.stInsertFtsWithRowId.run(titleRowId, sessionId, '__title__', tokenizeForFts(title));
-      this.stInsertFtsTitle.run(sessionId, titleRowId);
-    }
+    if (this.ftsMode === 'none' || !this.ftsWriter) return;
+    this.ftsWriter.upsertTitle(sessionId, title);
   }
 
   private runUpsertSession(
@@ -490,13 +470,13 @@ export class ProductSqliteEngine {
       const entryKind = e.kind ?? 'system';
       const existingRow = this.ftsMode !== 'none' ? this.stSelectEntryRowId.get(s.sessionId, entryId) : undefined;
       const res = this.stUpsertEntry.run(s.sessionId, entryId, i, entryKind, JSON.stringify(e));
-      if (this.ftsMode !== 'none') {
-        if (existingRow && existingRow.row_id !== undefined) {
-          this.stDeleteFtsByRowId.run(Number(existingRow.row_id));
-          if (e.content) this.stInsertFtsWithRowId.run(Number(existingRow.row_id), s.sessionId, entryId, tokenizeForFts(e.content));
-        } else if (e.content && res.lastInsertRowid !== undefined) {
-          this.stInsertFtsWithRowId.run(Number(res.lastInsertRowid), s.sessionId, entryId, tokenizeForFts(e.content));
-        }
+      if (this.ftsMode !== 'none' && this.ftsWriter) {
+        this.ftsWriter.upsertEntry(
+          s.sessionId,
+          existingRow?.row_id !== undefined ? Number(existingRow.row_id) : undefined,
+          res.lastInsertRowid,
+          e.content ?? '',
+        );
       }
     }
   }
@@ -639,13 +619,13 @@ export class ProductSqliteEngine {
         const r = rows[i]!;
         const existingRow = this.ftsMode !== 'none' ? this.stSelectEntryRowId.get(sessionId, r.id) : undefined;
         const res = this.stUpsertEntry.run(sessionId, r.id, r.seq, r.kind, r.json);
-        if (this.ftsMode !== 'none') {
-          if (existingRow && existingRow.row_id !== undefined) {
-            this.stDeleteFtsByRowId.run(Number(existingRow.row_id));
-            if (r.content) this.stInsertFtsWithRowId.run(Number(existingRow.row_id), sessionId, r.id, tokenizeForFts(r.content));
-          } else if (r.content && res.lastInsertRowid !== undefined) {
-            this.stInsertFtsWithRowId.run(Number(res.lastInsertRowid), sessionId, r.id, tokenizeForFts(r.content));
-          }
+        if (this.ftsMode !== 'none' && this.ftsWriter) {
+          this.ftsWriter.upsertEntry(
+            sessionId,
+            existingRow?.row_id !== undefined ? Number(existingRow.row_id) : undefined,
+            res.lastInsertRowid,
+            r.content,
+          );
         }
       }
       this.stUpdateSessionStats.run(stats.updatedAt, stats.entryCount, stats.lastPreview, todosJson, encodedActiveLeafId, hasBranchesFlag, sessionId);
@@ -683,14 +663,24 @@ export class ProductSqliteEngine {
     const safeOffset = Math.max(0, Math.trunc(Number.isFinite(offset) ? offset : 0));
 
     const plan = buildSessionSearchPlan(clean, this.ftsMode !== 'none');
+    const needsUnicodeLower = this.hasUnicodeLower && requiresUnicodeLower(clean);
 
     if (plan.mode === 'fts') {
       try {
-        return this.stSearchFts.all(plan.ftsQuery, capped, safeOffset).map((r) => rowToFtsSearchHit(r, clean));
+        const phrases = getFtsPhrases(clean);
+        const rows = phrases.length
+          ? this.stSearchFtsPhrases.all(plan.ftsQuery, JSON.stringify(phrases), capped, safeOffset)
+          : this.stSearchFts.all(plan.ftsQuery, capped, safeOffset);
+        return rows.map(row => rowToFtsSearchHit(row, clean));
       } catch { /* fallback to LIKE */ }
     } else if (plan.mode === 'fts-like') {
       try {
-        const rows = this.stSearchFtsLike.all(
+        const ftsLikeStmt = needsUnicodeLower
+          ? this.stSearchFtsLikeUnicode
+          : hasJsonEscapedChars(clean)
+            ? this.stSearchFtsLikeExact
+            : this.stSearchFtsLike;
+        const rows = ftsLikeStmt.all(
           plan.ftsQuery,
           plan.likePattern,
           plan.likePattern,
@@ -702,7 +692,8 @@ export class ProductSqliteEngine {
       } catch { /* fallback to LIKE */ }
     }
 
-    return this.stSearchLike
+    const likeStmt = needsUnicodeLower ? this.stSearchLikeUnicode : this.stSearchLike;
+    return likeStmt
       .all(plan.likePattern, plan.likePattern, plan.likePattern, capped, safeOffset)
       .map((r) => rowToLikeSearchHit(r, clean));
   }

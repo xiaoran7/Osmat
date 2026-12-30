@@ -5,13 +5,19 @@
  * while preserving strict origin gating and eliminating `'magpie-osmat'` key fallbacks.
  * Author: Tanner
  */
-import type { GatewayModelAdapter, WireStreamFn } from '@osmat/protocol';
+import type { GatewayModelAdapter, StoredProviderApiKeyEntry, WireStreamFn } from '@osmat/protocol';
 import { createMagpieGatewayAdapter } from '@osmat/plugins';
 import { hasSameUrlOrigin } from './http-security.js';
 import { isMaskedApiKeyPlaceholder, resolveEffectiveUpstreamBase } from './magpie-model-discovery.js';
 import type { MagpiePluginAdapter } from './magpie-plugin-adapter.js';
 import type { MagpiePluginLifecycleHost } from './magpie-plugin-lifecycle.js';
+import { getEnabledProfileApiKeys } from './model-provider-profiles.js';
 import { maskSecretKey } from './product-store.js';
+import {
+  buildKeyPoolScopeKey,
+  defaultProviderKeyPoolRuntime,
+  type ProviderKeyPoolRuntime,
+} from './provider-key-pool-runtime.js';
 
 export type GatewayAdapterPluginSource = Pick<
   MagpiePluginAdapter,
@@ -86,9 +92,19 @@ export function resolveUpstreamApiKey(params: {
   endpointBase: string;
   storedBaseUrl?: string;
   storedApiKey: string;
+  storedApiKeys?: ReadonlyArray<StoredProviderApiKeyEntry>;
+  profileId?: string;
   requestedBaseOverride?: string;
   rawExplicitKey?: string;
-}): { apiKey: string; hasExplicitKey: boolean; allowStoredKey: boolean } {
+  keyPoolRuntime?: ProviderKeyPoolRuntime;
+}): {
+  apiKey: string;
+  apiKeyPool: string[];
+  enabledPoolKeys: string[];
+  poolScopeKey: string;
+  hasExplicitKey: boolean;
+  allowStoredKey: boolean;
+} {
   const allowStoredKey =
     !params.requestedBaseOverride ||
     hasSameUrlOrigin(
@@ -99,12 +115,65 @@ export function resolveUpstreamApiKey(params: {
   const hasExplicitKey =
     cleanExplicit.length > 0 &&
     !isMaskedApiKeyPlaceholder(cleanExplicit, maskSecretKey(params.storedApiKey));
-  const apiKey = hasExplicitKey
-    ? cleanExplicit
-    : allowStoredKey
-      ? params.storedApiKey.trim()
-      : '';
-  return { apiKey, hasExplicitKey, allowStoredKey };
+  const poolScopeKey = buildKeyPoolScopeKey(params.profileId, params.endpointBase);
+  if (hasExplicitKey) {
+    return {
+      apiKey: cleanExplicit,
+      apiKeyPool: [cleanExplicit],
+      enabledPoolKeys: [cleanExplicit],
+      poolScopeKey,
+      hasExplicitKey: true,
+      allowStoredKey,
+    };
+  }
+  if (!allowStoredKey) {
+    return {
+      apiKey: '',
+      apiKeyPool: [],
+      enabledPoolKeys: [],
+      poolScopeKey,
+      hasExplicitKey: false,
+      allowStoredKey: false,
+    };
+  }
+  const enabledPoolKeys = getEnabledProfileApiKeys({
+    apiKey: params.storedApiKey,
+    apiKeys: params.storedApiKeys ? [...params.storedApiKeys] : undefined,
+  });
+  const runtime = params.keyPoolRuntime ?? defaultProviderKeyPoolRuntime;
+  const apiKeyPool = runtime.selectCandidateKeys(poolScopeKey, enabledPoolKeys);
+  const apiKey = apiKeyPool[0] ?? '';
+  return { apiKey, apiKeyPool, enabledPoolKeys, poolScopeKey, hasExplicitKey: false, allowStoredKey: true };
+}
+
+export function attachKeyPoolToStreamTurn(
+  baseStreamTurn: WireStreamFn,
+  params: {
+    poolScopeKey: string;
+    enabledPoolKeys: readonly string[];
+    initialCandidates?: readonly string[];
+    keyPoolRuntime?: ProviderKeyPoolRuntime;
+  },
+): WireStreamFn {
+  if (params.enabledPoolKeys.length === 0) return baseStreamTurn;
+  const runtime = params.keyPoolRuntime ?? defaultProviderKeyPoolRuntime;
+  let initialPending = params.initialCandidates && params.initialCandidates.length > 0
+    ? [...params.initialCandidates]
+    : null;
+  return (wireReq) => {
+    const candidates = initialPending ?? runtime.selectCandidateKeys(params.poolScopeKey, params.enabledPoolKeys);
+    initialPending = null;
+    const prevCallback = wireReq.onApiKeyFailure;
+    return baseStreamTurn({
+      ...wireReq,
+      apiKey: candidates[0] ?? wireReq.apiKey,
+      apiKeyPool: candidates,
+      onApiKeyFailure: (info) => {
+        runtime.recordKeyFailure(params.poolScopeKey, info.apiKey, info);
+        prevCallback?.(info);
+      },
+    });
+  };
 }
 
 export function attachGatewayAdapterToStreamTurn(

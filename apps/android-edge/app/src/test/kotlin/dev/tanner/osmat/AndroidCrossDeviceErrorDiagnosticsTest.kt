@@ -302,4 +302,145 @@ class AndroidCrossDeviceErrorDiagnosticsTest {
             assertEquals("HTTP_502; MOBILE_RELAY_DOWN", bothFailedDistinct["warning"]?.jsonPrimitive?.contentOrNull)
         }
     }
+
+    @Test
+    fun oversizedErrorPayloadsAreNormalizedWithinLimitAcrossPcListResolveAndCommandPaths() {
+        val oversized429 = """{"code":"RATE_LIMITED","error":"rate_limited","message":"${"e".repeat(16_000)}"}"""
+        val oversized409 = buildJsonObject {
+            put("code", "HOST_GEN_MISMATCH")
+            put("error", "host_generation_mismatch")
+            put("message", "\"\\中".repeat(5_500))
+        }.toString()
+        val onlineSessionsJson = """{"cursor":"7","runners":[{"runner_id":"pc-cmd","online":true,"hello":{"host_generation":"hg-1","workspaces":["ws-main"]}}]}"""
+        var sessionsResp: Pair<Int, String> = 429 to oversized429
+
+        withBridge({ method, target, _ ->
+            when {
+                method == "GET" && target == "/v3/remote/sessions" -> sessionsResp
+                method == "POST" && target == "/v3/remote/runners/pc-cmd/commands" -> 409 to oversized409
+                else -> 404 to """{"ok":false}"""
+            }
+        }) { bridge ->
+            fun invoke(payloadJson: String): Pair<Int, String> {
+                var status = 0
+                var body = ""
+                assertTrue(
+                    bridge.tryHandleLoopbackRoute("POST", "/v1/cross-device/invoke", payloadJson) { st, b ->
+                        status = st
+                        body = b
+                    },
+                )
+                return status to body
+            }
+
+            fun assertBoundedError(
+                label: String,
+                status: Int,
+                body: String,
+                expectedStatus: Int,
+                expectedCode: String,
+                expectedError: String,
+            ) {
+                assertEquals("HTTP status mismatch for $label", expectedStatus, status)
+                assertTrue("$label payload must be <= 12_000 chars (was ${body.length})", body.length <= 12_000)
+                val obj = json.parseToJsonElement(body).jsonObject
+                assertEquals(false, obj["ok"]?.jsonPrimitive?.booleanOrNull)
+                assertFalse("status must be numeric for $label", obj["status"]!!.jsonPrimitive.isString)
+                assertEquals(expectedStatus, obj["status"]?.jsonPrimitive?.intOrNull)
+                assertEquals(expectedCode, obj["code"]?.jsonPrimitive?.contentOrNull)
+                assertEquals(expectedError, obj["error"]?.jsonPrimitive?.contentOrNull)
+                assertTrue(obj["message"]?.jsonPrimitive?.contentOrNull.orEmpty().isNotBlank())
+            }
+
+            // 1. pc_list_devices with oversized JSON error
+            val (listStatus, listBody) = invoke("""{"tool":"pc_list_devices","input":{}}""")
+            assertBoundedError("pc_list_devices", listStatus, listBody, 429, "RATE_LIMITED", "rate_limited")
+
+            // 2. resolveOnlineRunnerTarget via dispatch_session & cancel_session with oversized JSON error
+            val (dispatchResolveStatus, dispatchResolveBody) = invoke(
+                """{"tool":"pc_control","input":{"runnerId":"pc-cmd","action":"dispatch_session","prompt":"hi"}}""",
+            )
+            assertBoundedError("dispatch_session resolve", dispatchResolveStatus, dispatchResolveBody, 429, "RATE_LIMITED", "rate_limited")
+
+            val (cancelResolveStatus, cancelResolveBody) = invoke(
+                """{"tool":"pc_control","input":{"runnerId":"pc-cmd","action":"cancel_session","hubSessionId":"hub-1"}}""",
+            )
+            assertBoundedError("cancel_session resolve", cancelResolveStatus, cancelResolveBody, 429, "RATE_LIMITED", "rate_limited")
+
+            // 3. pc_list_devices with non-JSON HTML error
+            sessionsResp = 503 to "<html><body>${"x".repeat(15_000)}</body></html>"
+            val (htmlStatus, htmlBody) = invoke("""{"tool":"pc_list_devices","input":{}}""")
+            assertBoundedError("pc_list_devices html", htmlStatus, htmlBody, 503, "HTTP_503", "HTTP_503")
+
+            // 4. submitRunnerCommand non-indeterminate 409 error with oversized escaped/multi-byte JSON
+            sessionsResp = 200 to onlineSessionsJson
+            val (cmdStatus, cmdBody) = invoke(
+                """{"tool":"pc_control","input":{"runnerId":"pc-cmd","action":"dispatch_session","prompt":"run"}}""",
+            )
+            assertBoundedError("submitRunnerCommand 409", cmdStatus, cmdBody, 409, "HOST_GEN_MISMATCH", "host_generation_mismatch")
+        }
+    }
+
+    @Test
+    fun systemStatusTelemetryBoundsOversizedPayloadsStructurallyAndPreservesNormalPayloads() {
+        val normalSystem = """{"hostname":"dev-box","cpuCount":16}"""
+        val oversizedAsciiSystem = buildJsonObject {
+            put("hostname", "big-ascii")
+            put("blob", "a".repeat(16_000))
+        }.toString()
+        val oversizedEscapedMultibyteSystem = buildJsonObject {
+            put("hostname", "big-utf8")
+            put("blob", "\"\\中\uD83D\uDE80\n".repeat(4_000))
+        }.toString()
+
+        withBridge({ method, target, _ ->
+            if (method != "GET") return@withBridge 405 to """{"ok":false}"""
+            when (target) {
+                "/v3/remote/runners/pc-normal/system" -> 200 to """{"system":$normalSystem}"""
+                "/v3/remote/runners/pc-big-ascii/system" -> 200 to """{"system":$oversizedAsciiSystem}"""
+                "/v3/remote/runners/pc-big-utf8/system" -> 200 to """{"snapshot":$oversizedEscapedMultibyteSystem}"""
+                else -> 404 to """{"ok":false}"""
+            }
+        }) { bridge ->
+            fun invokeSystemStatus(runnerId: String): Pair<Int, String> {
+                var status = 0
+                var body = ""
+                assertTrue(
+                    bridge.tryHandleLoopbackRoute(
+                        "POST",
+                        "/v1/cross-device/invoke",
+                        """{"tool":"pc_control","input":{"runnerId":"$runnerId","action":"system_status"}}""",
+                    ) { st, b -> status = st; body = b },
+                )
+                return status to body
+            }
+
+            // 1. Normal telemetry <= 12_000 chars returned unwrapped unchanged
+            val (normStatus, normBody) = invokeSystemStatus("pc-normal")
+            assertEquals(200, normStatus)
+            assertEquals(normalSystem, normBody)
+
+            // 2. Oversized ASCII telemetry > 12_000 chars preserves structured fields within limit
+            val (asciiStatus, asciiBody) = invokeSystemStatus("pc-big-ascii")
+            assertEquals(200, asciiStatus)
+            assertTrue("ASCII telemetry must be <= 12_000 chars (was ${asciiBody.length})", asciiBody.length <= 12_000)
+            val asciiObj = json.parseToJsonElement(asciiBody).jsonObject
+            assertEquals(true, asciiObj["truncated"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(oversizedAsciiSystem.length, asciiObj["originalChars"]?.jsonPrimitive?.intOrNull)
+            assertEquals("big-ascii", asciiObj["hostname"]?.jsonPrimitive?.contentOrNull)
+            assertTrue(asciiObj["blob"]?.jsonPrimitive?.contentOrNull.orEmpty().isNotEmpty())
+
+            // 3. Oversized escaped + multi-byte + surrogate-pair telemetry stays <= 12_000 chars without dangling surrogate
+            val (utf8Status, utf8Body) = invokeSystemStatus("pc-big-utf8")
+            assertEquals(200, utf8Status)
+            assertTrue("UTF-8 telemetry must be <= 12_000 chars (was ${utf8Body.length})", utf8Body.length <= 12_000)
+            val utf8Obj = json.parseToJsonElement(utf8Body).jsonObject
+            assertEquals(true, utf8Obj["truncated"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(oversizedEscapedMultibyteSystem.length, utf8Obj["originalChars"]?.jsonPrimitive?.intOrNull)
+            assertEquals("big-utf8", utf8Obj["hostname"]?.jsonPrimitive?.contentOrNull)
+            val truncatedBlob = utf8Obj["blob"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            assertTrue(truncatedBlob.isNotEmpty())
+            assertFalse("Truncated blob must not end with a dangling high surrogate", truncatedBlob.last().isHighSurrogate())
+        }
+    }
 }
