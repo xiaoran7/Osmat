@@ -633,4 +633,36 @@ class AndroidWireCancelRedactionGeminiParityTest {
         assertFalse(partialEcho.contains("syn_cookie_three_333"))
         assertTrue(partialEcho.contains("retry later"))
     }
+
+    @Test
+    fun redactErrorText_masksAccessTokenApikeyGoogleKeyQueryParamsAndTokenAuthScheme() {
+        val wire = PhoneDirectWireClient()
+        val extraHeaders = mapOf(
+            "Authorization" to "Token raw_token_secret_98765",
+            "X-Short-Auth" to "Token abcd",
+        )
+        val raw = listOf(
+            "GET https://api.example.test/v1?access_token=ya29_secret_access_1&apikey=ak_secret_2&x-goog-api-key=AIzaSySecret3&mode=sse",
+            "Authorization: Token echoed_inline_token_444",
+            "standalone Token standalone_tok_555",
+            "leaked raw_token_secret_98765",
+            "short word abcd stays intact",
+        ).joinToString(" | ")
+
+        val redacted = wire.redactErrorText(raw, secretToRedact = null, extraHeaders = extraHeaders)
+        for (secret in listOf(
+            "ya29_secret_access_1",
+            "ak_secret_2",
+            "AIzaSySecret3",
+            "echoed_inline_token_444",
+            "standalone_tok_555",
+            "raw_token_secret_98765",
+        )) {
+            assertFalse("Expected '$secret' to be redacted in: $redacted", redacted.contains(secret))
+        }
+        assertTrue("Query parameter names and non-secret params must stay intact: $redacted", redacted.contains("access_token=***&apikey=***&x-goog-api-key=***&mode=sse"))
+        assertTrue("Authorization Token prefix must stay visible: $redacted", redacted.contains("Authorization: Token ***"))
+        assertTrue("Standalone Token prefix must stay visible: $redacted", redacted.contains("standalone Token ***"))
+        assertTrue("Short (< 6 chars) extracted Token secret must not corrupt unrelated text: $redacted", redacted.contains("short word abcd stays intact"))
+    }
 }

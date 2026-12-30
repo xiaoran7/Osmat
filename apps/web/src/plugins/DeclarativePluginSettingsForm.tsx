@@ -325,11 +325,26 @@ export function DeclarativePluginSettingsForm({
         }
 
         const strValue = values[field.key] === undefined ? '' : String(values[field.key]);
+        const descriptionId = description ? `${fieldId}-desc` : undefined;
+        const errorId = fieldError ? `${fieldId}-error` : undefined;
+        const describedBy = [errorId, descriptionId].filter(Boolean).join(' ') || undefined;
+        const isRevealed = Boolean(revealedSecrets[field.key]);
+        const revealText = isRevealed ? (isEn ? 'Hide' : '隐藏') : (isEn ? 'Show' : '显示');
+        const isCleared = clearedSecrets.includes(field.key);
+        const clearText = isCleared
+          ? (isEn ? 'Undo clear' : '撤销清除')
+          : (isEn ? 'Clear saved secret' : '清除已存凭据');
 
         return (
           <div key={field.key} className="settings-form-field">
             {index > 0 ? <SettingsDivider /> : null}
-            <SettingsFieldRow title={label} detail={description}>
+            <SettingsFieldRow
+              title={label}
+              detail={description}
+              descriptionId={descriptionId}
+              error={fieldError}
+              errorId={errorId}
+            >
               {field.type === 'select' ? (
                 <select
                   id={fieldId}
@@ -339,6 +354,7 @@ export function DeclarativePluginSettingsForm({
                   disabled={isBusy}
                   aria-label={label}
                   aria-invalid={fieldError ? 'true' : undefined}
+                  aria-describedby={describedBy}
                   onChange={(e) => updateField(field.key, e.target.value)}
                 >
                   {(field.options ?? []).map((opt) => (
@@ -352,34 +368,34 @@ export function DeclarativePluginSettingsForm({
                   <input
                     id={fieldId}
                     name={field.key}
-                    type={revealedSecrets[field.key] ? 'text' : 'password'}
+                    type={isRevealed ? 'text' : 'password'}
                     autoComplete="new-password"
                     className="remote-input"
                     value={strValue}
                     placeholder={placeholder}
-                    disabled={isBusy || clearedSecrets.includes(field.key)}
+                    disabled={isBusy || isCleared}
                     aria-label={label}
                     aria-invalid={fieldError ? 'true' : undefined}
+                    aria-describedby={describedBy}
                     onChange={(e) => updateField(field.key, e.target.value)}
                   />
                   <button
                     type="button"
                     className="btn btn-compact btn-subtle"
                     disabled={isBusy}
+                    aria-label={`${revealText} ${label}`}
                     onClick={() =>
                       setRevealedSecrets((prev) => ({ ...prev, [field.key]: !prev[field.key] }))
                     }
                   >
-                    {revealedSecrets[field.key]
-                      ? (isEn ? 'Hide' : '隐藏')
-                      : (isEn ? 'Show' : '显示')}
+                    {revealText}
                   </button>
                   {!field.required && (
                     <button
                       type="button"
                       className="btn btn-compact btn-subtle"
                       disabled={isBusy}
-                      aria-pressed={clearedSecrets.includes(field.key)}
+                      aria-label={`${clearText} ${label}`}
                       onClick={() => {
                         updateField(field.key, '');
                         setClearedSecrets((keys) => keys.includes(field.key)
@@ -387,9 +403,7 @@ export function DeclarativePluginSettingsForm({
                           : [...keys, field.key]);
                       }}
                     >
-                      {clearedSecrets.includes(field.key)
-                        ? (isEn ? 'Undo clear' : '撤销清除')
-                        : (isEn ? 'Clear saved secret' : '清除已存凭据')}
+                      {clearText}
                     </button>
                   )}
                 </div>
@@ -407,6 +421,7 @@ export function DeclarativePluginSettingsForm({
                   disabled={isBusy}
                   aria-label={label}
                   aria-invalid={fieldError ? 'true' : undefined}
+                  aria-describedby={describedBy}
                   onChange={(e) => {
                     if (field.type === 'number') {
                       const raw = e.target.value;
@@ -417,11 +432,6 @@ export function DeclarativePluginSettingsForm({
                   }}
                 />
               )}
-              {fieldError ? (
-                <span role="alert" className="muted-text" style={{ color: 'var(--danger-ink)', fontSize: 12 }}>
-                  {fieldError}
-                </span>
-              ) : null}
             </SettingsFieldRow>
           </div>
         );

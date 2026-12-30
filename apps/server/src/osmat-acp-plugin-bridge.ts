@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
+  buildAcpBridgeHubErrorSnippet,
   buildAcpBridgeSessionFetchSnippet,
   buildAcpBridgeStreamHelpersSnippet,
 } from './acp-bridge-stream-helpers.js';
@@ -21,6 +22,7 @@ import {
   buildAcpBridgeHubDiscoverySnippet,
   buildAcpBridgePromptSnippet,
 } from './acp-session-helpers.js';
+import { buildAcpBridgeLiveBufferSnippet } from './osmat-acp-bridge-live-buffer.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { writeAtomicUtf8Sync } from './product-store-io.js';
 
@@ -157,6 +159,8 @@ function bumpCancelGeneration(sid) {
 
 ${buildAcpBridgeHubDiscoverySnippet()}
 
+${buildAcpBridgeHubErrorSnippet()}
+
 ${buildAcpBridgeExternalCancelSnippet()}
 
 async function hubFetch(path, init = {}, timeoutMs = 4000) {
@@ -188,6 +192,10 @@ const addPrefix = (sid) => {
 ${buildAcpBridgeRedactionSnippet()}
 
 ${buildAcpBridgeHistoryFilterSnippet()}
+
+${buildAcpBridgeLiveBufferSnippet()}
+
+const liveBuffer = createAcpBridgeLiveBuffer();
 
 ${buildAcpBridgeSessionFetchSnippet()}
 
@@ -273,12 +281,7 @@ async function registerSessionWorkspace(cwd) {
   }, 3000);
   const data = await r.json().catch(() => null);
   if (!r.ok || !data?.ok) {
-    const msg = typeof data?.message === 'string' && data.message.trim()
-      ? data.message.trim()
-      : typeof data?.error === 'string' && data.error.trim()
-        ? data.error.trim()
-        : 'Failed to register workspace (HTTP ' + r.status + ')';
-    return { ok: false, message: msg };
+    return { ok: false, message: formatHubError(data, r.status, 'Failed to register workspace') };
   }
   const resolvedPath = typeof data?.workspace?.path === 'string' && data.workspace.path.trim()
     ? data.workspace.path.trim()
@@ -346,7 +349,7 @@ async function handleRequest(req) {
     const fetched = await fetchHubActiveSession(sid, 3500);
     if (!fetched.ok) { sendErr(id, fetched.code, fetched.message); return; }
     const entries = Array.isArray(fetched.session.entries) ? fetched.session.entries : [];
-    const items = projectEntriesToAcpHistory(entries);
+    const items = liveBuffer.mergeHistory(sid, projectEntriesToAcpHistory(entries));
     sendRes(id, { sessionId: addPrefix(sid), items });
     return;
   }
@@ -363,20 +366,21 @@ async function handleRequest(req) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: 'Osmat 对话', ...(workspacePath ? { workspacePath } : {}), ...(modelId ? { modelId } : {}), agentId: 'osmat' }),
     }, 5000);
-    const data = r.ok ? await r.json().catch(() => null) : null;
+    if (!r.ok) { sendErr(id, -32000, await readHubErrorMessage(r, 'Failed to create Osmat session')); return; }
+    const data = await r.json().catch(() => null);
     const sid = data?.session?.sessionId;
-    if (!sid) { sendErr(id, -32000, 'Failed to create Osmat session'); return; }
+    if (!sid) { sendErr(id, -32000, formatHubError(data, r.status, 'Failed to create Osmat session')); return; }
     sendRes(id, { sessionId: addPrefix(sid), cwd: workspacePath || '', model: data?.session?.modelId || modelId || '' });
     return;
   }
   if (method === 'session/load') {
     const sid = stripPrefix(params.sessionId || params.session_id || '');
     if (!sid) { sendErr(id, -32602, 'sessionId is required'); return; }
-    const fetched = await fetchHubActiveSession(sid, 4000);
+    const fetched = await fetchHubActiveSession(sid, 4000, 'Failed to load Osmat session');
     if (!fetched.ok) { sendErr(id, fetched.code, fetched.message); return; }
     const s = fetched.session;
     const entries = Array.isArray(s.entries) ? s.entries : [];
-    const items = projectEntriesToAcpHistory(entries);
+    const items = liveBuffer.mergeHistory(sid, projectEntriesToAcpHistory(entries));
     const modelVal = typeof s.modelId === 'string' ? s.modelId : '';
     sendRes(id, {
       sessionId: addPrefix(sid),
@@ -454,6 +458,11 @@ async function handleRequest(req) {
           contextPolicy: params.contextPolicy,
           collabMode: params.collabMode,
           writeScope: params.writeScope,
+          ...(params.slotId !== undefined ? { slotId: params.slotId } : {}),
+          ...(params.permissionPolicy !== undefined ? { permissionPolicy: params.permissionPolicy } : {}),
+          ...(params.harnessMode !== undefined ? { harnessMode: params.harnessMode } : {}),
+          ...(params.maxTurns !== undefined ? { maxTurns: params.maxTurns } : {}),
+          ...(params.tieredTools !== undefined ? { tieredTools: params.tieredTools } : {}),
           agentId: 'osmat',
           ...(sourceTurnId ? { suggestNextPrompt: true } : {}),
           ...(modelId ? { modelId } : {}),
@@ -473,7 +482,8 @@ async function handleRequest(req) {
         sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) });
         return;
       }
-      if (!r.ok || !r.body) { sendErr(id, -32000, 'Osmat stream failed (HTTP ' + r.status + ')'); return; }
+      if (!r.ok) { sendErr(id, -32000, await readHubErrorMessage(r, 'Osmat stream failed')); return; }
+      if (!r.body) { sendErr(id, -32000, 'Osmat stream failed (HTTP ' + r.status + ')'); return; }
       const decoder = new TextDecoder();
       let buf = '';
       let evName = '';
@@ -487,12 +497,20 @@ async function handleRequest(req) {
         let payload = null;
         try { payload = JSON.parse(line.slice(5).trim()); } catch { return; }
         const evType = evName || String(payload?.type || '');
-        if (evType === 'text_delta' || evType === 'delta') {
+        if (evType === 'turn_start') {
+          liveBuffer.startTurn(sid, runState, payload?.assistantEntryId);
+        } else if (evType === 'text_delta' || evType === 'delta') {
           const text = typeof payload?.delta === 'string' ? payload.delta : typeof payload?.text === 'string' ? payload.text : '';
-          if (text) pushUpdate('agent_message_chunk', { content: { type: 'text', text } });
+          if (text) {
+            liveBuffer.appendText(sid, runState, text);
+            pushUpdate('agent_message_chunk', { content: { type: 'text', text } });
+          }
         } else if (evType === 'thinking_delta' || evType === 'thinking') {
           const text = typeof payload?.delta === 'string' ? payload.delta : typeof payload?.text === 'string' ? payload.text : '';
-          if (text) pushUpdate('agent_thought_chunk', { content: { type: 'text', text } });
+          if (text) {
+            liveBuffer.appendThinking(sid, runState, text);
+            pushUpdate('agent_thought_chunk', { content: { type: 'text', text } });
+          }
         } else if (evType === 'tool_start') {
           toolTracker.onToolStart(payload);
         } else if (evType === 'tool_output_delta') {
@@ -530,10 +548,12 @@ async function handleRequest(req) {
             }
           }
         } else if (evType === 'run_done') {
+          liveBuffer.clear(sid, runState);
           const usagePayload = buildBridgeUsageUpdatePayload(payload);
           if (usagePayload) pushUpdate('usage_update', usagePayload);
           runDone = true;
         } else if (evType === 'run_error') {
+          liveBuffer.clear(sid, runState);
           if (payload?.aborted === true) {
             abortedExternally = true;
             runState.cancelled = true;
@@ -599,6 +619,7 @@ async function handleRequest(req) {
         sendErr(id, -32000, msg);
       }
     } finally {
+      liveBuffer.clear(sid, runState);
       if (runState.headerAbortTimer) { clearTimeout(runState.headerAbortTimer); runState.headerAbortTimer = null; }
       if (activeRuns.get(sid) === runState) activeRuns.delete(sid);
     }

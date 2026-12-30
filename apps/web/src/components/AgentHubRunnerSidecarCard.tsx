@@ -27,6 +27,7 @@ import { IconAlertFence, IconCheck, IconMonitor, IconPlay, IconRefresh, IconStop
 import { SettingsSwitchRow } from './Primitives';
 import {
   createBoundedAbort,
+  enrichTauriRunnerStatusWithHubBinding,
   executeAutoBindRunner,
   formatLocalClockTime,
   isGatewayMismatch,
@@ -39,6 +40,7 @@ import {
   RUNNER_ACTION_TIMEOUT_MS,
   RUNNER_STATUS_TIMEOUT_MS,
   sanitizeRunnerBinaryName,
+  subscribeWakeRefresh,
 } from './runnerSidecarHelpers';
 
 export {
@@ -89,6 +91,21 @@ export function AgentHubRunnerSidecarCard({
   const agentHubAuthFingerprint = store.settings.agentHubAuthFingerprint ?? '';
   const agentHubBaseUrl = store.settings.agentHubBaseUrl ?? '';
 
+  const applyTauriStatus = useCallback(
+    async (next: DesktopOsmatRunnerStatus, signal: AbortSignal, isStillCurrent: () => boolean) => {
+      applyFreshStatus(next);
+      const merged = await enrichTauriRunnerStatusWithHubBinding(next, {
+        hasAgentHubAuth,
+        agentHubBaseUrl,
+        signal,
+      });
+      if (mountedRef.current && !signal.aborted && isStillCurrent() && merged !== next) {
+        setStatus((prev) => (prev ? mergeHubAccountBindingStatus(prev, merged) : prev));
+      }
+    },
+    [agentHubBaseUrl, applyFreshStatus, hasAgentHubAuth],
+  );
+
   const loadStatus = useCallback(async () => {
     if (isAndroidStandalone) return;
     loadAbortRef.current?.abort();
@@ -106,29 +123,7 @@ export function AgentHubRunnerSidecarCard({
         const nativeRes = await raceWithAbortSignal(getDesktopOsmatRunnerStatusResult(), ctrl.signal);
         if (!mountedRef.current || ctrl.signal.aborted || seq !== loadSeqRef.current) return;
         if (nativeRes.ok) {
-          applyFreshStatus(nativeRes.data);
-          if (
-            hasAgentHubAuth &&
-            nativeRes.data.running &&
-            nativeRes.data.boundGateway &&
-            !isGatewayMismatch(nativeRes.data.boundGateway, agentHubBaseUrl) &&
-            typeof nativeRes.data.accountBindingMismatch !== 'boolean'
-          ) {
-            try {
-              const hubRes = await fetchWithAndroidLoopbackAuth(
-                resolveHubApiUrl('/v1/desktop/osmat-runner/status'),
-                { signal: ctrl.signal },
-              );
-              const hubData = (await raceWithAbortSignal(hubRes.json(), ctrl.signal).catch(() => null)) as {
-                runner?: DesktopOsmatRunnerStatus;
-              } | null;
-              if (mountedRef.current && !ctrl.signal.aborted && seq === loadSeqRef.current && hubRes.ok && hubData?.runner) {
-                setStatus((prev) => (prev ? mergeHubAccountBindingStatus(prev, hubData.runner) : prev));
-              }
-            } catch {
-              // Best-effort account mismatch merge; preserve Tauri IPC status.
-            }
-          }
+          await applyTauriStatus(nativeRes.data, ctrl.signal, () => seq === loadSeqRef.current);
         } else {
           setErrorMsg(m.ahRunnerDesktopStatusErr(nativeRes.error || m.ahRunnerDesktopCallErr));
         }
@@ -175,24 +170,31 @@ export function AgentHubRunnerSidecarCard({
         setLoading(false);
       }
     }
-  }, [agentHubBaseUrl, applyFreshStatus, hasAgentHubAuth, inTauri, isAndroidStandalone, m]);
+  }, [applyFreshStatus, applyTauriStatus, inTauri, isAndroidStandalone, m]);
 
   useEffect(() => {
     mountedRef.current = true;
     void loadStatus();
+    const unsubscribeWake = isAndroidStandalone
+      ? undefined
+      : subscribeWakeRefresh(() => {
+          void loadStatus();
+        });
     return () => {
       mountedRef.current = false;
+      unsubscribeWake?.();
       loadAbortRef.current?.abort();
       for (const ctrl of actionAbortsRef.current) ctrl.abort();
       actionAbortsRef.current.clear();
     };
-  }, [loadStatus, agentHubAuthFingerprint, agentHubBaseUrl]);
+  }, [loadStatus, agentHubAuthFingerprint, agentHubBaseUrl, isAndroidStandalone]);
 
   const invalidatePendingLoad = () => {
     loadAbortRef.current?.abort();
     loadAbortRef.current = null;
     loadSeqRef.current += 1;
     setLoading(false);
+    return loadSeqRef.current;
   };
 
   const beginActionAbort = () => {
@@ -208,7 +210,7 @@ export function AgentHubRunnerSidecarCard({
   };
 
   const triggerAction = async (action: 'start' | 'stop') => {
-    invalidatePendingLoad();
+    const actionSeq = invalidatePendingLoad();
     setBusyAction(action);
     const bound = beginActionAbort();
     try {
@@ -221,8 +223,8 @@ export function AgentHubRunnerSidecarCard({
         );
         if (!mountedRef.current || bound.ctrl.signal.aborted) return;
         if (res.ok) {
-          applyFreshStatus(res.data.status);
           store.pushToast(res.data.message);
+          await applyTauriStatus(res.data.status, bound.ctrl.signal, () => actionSeq === loadSeqRef.current);
         } else {
           store.pushToast(
             action === 'start'
@@ -297,7 +299,7 @@ export function AgentHubRunnerSidecarCard({
   };
 
   const handleMigrateLegacy = async () => {
-    invalidatePendingLoad();
+    const actionSeq = invalidatePendingLoad();
     setBusyAction('migrate');
     const bound = beginActionAbort();
     try {
@@ -305,8 +307,8 @@ export function AgentHubRunnerSidecarCard({
         const res = await raceWithAbortSignal(migrateDesktopLegacyRunnerConfig(), bound.ctrl.signal);
         if (!mountedRef.current || bound.ctrl.signal.aborted) return;
         if (res.ok) {
-          applyFreshStatus(res.data.status);
           store.pushToast(res.data.message);
+          await applyTauriStatus(res.data.status, bound.ctrl.signal, () => actionSeq === loadSeqRef.current);
         } else {
           store.pushToast(m.ahRunnerMigrateErrToast(res.error || m.ahRunnerDesktopCallErr));
         }
@@ -338,16 +340,16 @@ export function AgentHubRunnerSidecarCard({
 
   const handleToggleAutoStart = async (next: boolean) => {
     if (!inTauri || actionBusy) return;
-    invalidatePendingLoad();
+    const actionSeq = invalidatePendingLoad();
     setBusyAction('autoStart');
     const bound = beginActionAbort();
     try {
       const res = await raceWithAbortSignal(setDesktopRunnerAutoStart(next), bound.ctrl.signal);
       if (!mountedRef.current || bound.ctrl.signal.aborted) return;
       if (res.ok && res.status) {
-        applyFreshStatus(res.status);
         const applied = res.status.autoStartWithOsmat !== false;
         store.pushToast(applied ? m.ahRunnerAutoStartOn : m.ahRunnerAutoStartOff);
+        await applyTauriStatus(res.status, bound.ctrl.signal, () => actionSeq === loadSeqRef.current);
       } else {
         store.pushToast(m.ahRunnerAutoStartErr(res.error || m.ahRunnerDesktopCallErr));
       }
@@ -391,15 +393,15 @@ export function AgentHubRunnerSidecarCard({
 
   const handleTakeoverLegacy = async () => {
     if (!inTauri) return;
-    invalidatePendingLoad();
+    const actionSeq = invalidatePendingLoad();
     setBusyAction('takeover');
     const bound = beginActionAbort();
     try {
       const res = await raceWithAbortSignal(takeoverDesktopLegacyRunner(true), bound.ctrl.signal);
       if (!mountedRef.current || bound.ctrl.signal.aborted) return;
       if (res.ok) {
-        applyFreshStatus(res.data.status);
         store.pushToast(res.data.message);
+        await applyTauriStatus(res.data.status, bound.ctrl.signal, () => actionSeq === loadSeqRef.current);
       } else {
         store.pushToast(m.ahRunnerTakeoverErr(res.error || m.ahRunnerDesktopCallErr));
       }

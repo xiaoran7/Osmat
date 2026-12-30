@@ -44,6 +44,8 @@ struct RawLaunchTarget {
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
+    approval_id: Option<String>,
+    #[serde(default)]
     runner_id: Option<String>,
     #[serde(default)]
     hub_session_id: Option<String>,
@@ -70,12 +72,14 @@ fn validate_target_field(raw: Option<&str>) -> Result<Option<String>, ()> {
 
 fn validate_notification_target(
     session_id: Option<&str>,
+    approval_id: Option<&str>,
     runner_id: Option<&str>,
     hub_session_id: Option<&str>,
     question_id: Option<&str>,
 ) -> Option<DesktopNotificationTarget> {
     let candidate = DesktopNotificationTarget {
         session_id: validate_target_field(session_id).ok()?,
+        approval_id: validate_target_field(approval_id).ok()?,
         runner_id: validate_target_field(runner_id).ok()?,
         hub_session_id: validate_target_field(hub_session_id).ok()?,
         question_id: validate_target_field(question_id).ok()?,
@@ -86,6 +90,7 @@ fn validate_notification_target(
 pub(crate) fn encode_launch_payload(target: &DesktopNotificationTarget) -> Option<String> {
     let clean = validate_notification_target(
         target.session_id.as_deref(),
+        target.approval_id.as_deref(),
         target.runner_id.as_deref(),
         target.hub_session_id.as_deref(),
         target.question_id.as_deref(),
@@ -105,6 +110,7 @@ pub(crate) fn decode_launch_payload(raw: &str) -> Option<DesktopNotificationTarg
     let parsed: RawLaunchTarget = serde_json::from_str(trimmed).ok()?;
     validate_notification_target(
         parsed.session_id.as_deref(),
+        parsed.approval_id.as_deref(),
         parsed.runner_id.as_deref(),
         parsed.hub_session_id.as_deref(),
         parsed.question_id.as_deref(),
@@ -453,13 +459,16 @@ mod tests {
     fn launch_payload_round_trips_normalized_target() {
         let target = DesktopNotificationTarget {
             session_id: Some("  ah:r1::s1  ".into()),
+            approval_id: Some("  ap-99  ".into()),
             runner_id: Some("runner-1".into()),
             hub_session_id: Some("hub/session?a=1&b=2".into()),
             question_id: Some("q-\"42\"<'ok'>".into()),
         };
         let encoded = encode_launch_payload(&target).expect("encode target");
+        assert!(encoded.contains(r#""approvalId":"ap-99""#));
         let decoded = decode_launch_payload(&encoded).expect("decode target");
         assert_eq!(decoded.session_id.as_deref(), Some("ah:r1::s1"));
+        assert_eq!(decoded.approval_id.as_deref(), Some("ap-99"));
         assert_eq!(decoded.runner_id.as_deref(), Some("runner-1"));
         assert_eq!(
             decoded.hub_session_id.as_deref(),
@@ -472,6 +481,7 @@ mod tests {
     fn launch_payload_handles_partial_and_empty_targets() {
         let partial = DesktopNotificationTarget {
             session_id: None,
+            approval_id: Some("   ".into()),
             runner_id: Some("r1".into()),
             hub_session_id: Some("   ".into()),
             question_id: None,
@@ -483,6 +493,7 @@ mod tests {
             decoded,
             DesktopNotificationTarget {
                 session_id: None,
+                approval_id: None,
                 runner_id: Some("r1".into()),
                 hub_session_id: None,
                 question_id: None,
@@ -520,6 +531,7 @@ mod tests {
             r#"{"sessionId":"   "}"#,
             r#"{"sessionId":"ok","unknownField":"boom"}"#,
             "{\"sessionId\":\"bad\\u0000id\"}",
+            "{\"approvalId\":\"bad\\nid\"}",
             "{\"questionId\":\"line1\\nline2\"}",
         ] {
             assert_eq!(
@@ -532,6 +544,15 @@ mod tests {
         let too_long_field = "x".repeat(MAX_TARGET_FIELD_CHARS + 1);
         let oversized_field_json = format!(r#"{{"sessionId":"{too_long_field}"}}"#);
         assert_eq!(decode_launch_payload(&oversized_field_json), None);
+        let oversized_approval_json = format!(r#"{{"approvalId":"{too_long_field}"}}"#);
+        assert_eq!(decode_launch_payload(&oversized_approval_json), None);
+        assert_eq!(
+            encode_launch_payload(&DesktopNotificationTarget {
+                approval_id: Some(too_long_field.clone()),
+                ..DesktopNotificationTarget::default()
+            }),
+            None
+        );
         assert_eq!(
             encode_launch_payload(&DesktopNotificationTarget {
                 session_id: Some(too_long_field),

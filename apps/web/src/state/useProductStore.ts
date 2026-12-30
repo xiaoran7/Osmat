@@ -5,7 +5,7 @@
  * Author: Tanner
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
-import { getActiveStoreMessages } from '../i18n/storeToastMessages';
+import { getActiveStoreMessages, resolveActiveLocale } from '../i18n/storeToastMessages';
 import type {
   CompiledSystemPrompt, ExecutionPlane, FileCheckpointRecord,
   HarnessMode, ModelDescriptor, ModelGenerationParams, ModelStrengthProfile, PermissionPolicy,
@@ -45,7 +45,7 @@ import {
   createModelEffortMemory, resolveRestoredSessionModelAndEffort,
 } from './composerPreferences';
 import { clearSessionRunUsage, lastUsageBySession, getComposerText, setComposerTextValue } from './ephemeralStores';
-import { estimateBase64DecodedBytes } from '../lib/composerSubmitPreflight';
+import { prepareLocalQueuedEdit } from '../lib/composerQueueEdit';
 import {
   mergeBootstrapSessionsPreservingEntries,
   registerWakeFreshnessListeners, resolveActiveQueuedPrompt, resolveBootstrapLocalSession, resolveInitialProductBootDefaults,
@@ -213,7 +213,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat,
     androidStatus, setAndroidStatus, applyShizukuSnapshot, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
   } = useProductStoreAux({
-    connectionMode, bootstrapSeq, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
+    connectionMode, bootstrapSeq, hostPlatform: hostCapabilities.platform, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
     setSessions, sessionsRef, hydrateBranch: loadHistory, activeSessionIdRef, gatewayScopeSeqRef, sessionPatchSeqRef, setCompiledPrompt: setCompiledPromptProxy, refreshCompiledPromptRef, setHostCapabilities, addQuote, pushToast,
   });
   const agents = rawAgents.length > 0 ? rawAgents : DEFAULT_BUILTIN_AGENTS;
@@ -446,7 +446,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     deferInitialPreview: activeSessionPagination?.hasMoreOlder,
     isActiveSessionRunning: Boolean(activeSessionId && streamingRun?.sessionId === activeSessionId),
     sessionsRef,
-    selectedModelId, strengthProfile, selectedWorkspacePath, harnessMode, executionPlane,
+    selectedModelId, strengthProfile, selectedWorkspacePath, harnessMode, permissionPolicy, executionPlane,
     startInstruction: settings.startInstruction, memory, skills, hostCapabilities, models,
     refreshCompiledPromptRef,
   });
@@ -577,20 +577,21 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     queuedBySessionRef.current = next;
     setQueuedBySession(next);
   }, []);
-  const editQueuedPrompt = useCallback((itemId: string) => {
+  const editQueuedPrompt = useCallback((itemId: string): boolean => {
     const { next, removed } = removeQueuedItemFromRecord(queuedBySessionRef.current, itemId);
     if (!removed || removed.sessionId !== activeSessionIdRef.current || removed.sessionId !== activeSessionId ||
-        (removed.steerRunId && !removed.paused)) return;
+        (removed.steerRunId && !removed.paused)) return false;
+    const prepared = prepareLocalQueuedEdit(
+      removed, imagesByScopeRef.current, documentsByScopeRef.current, resolveActiveLocale() === 'en',
+    );
+    if (!prepared.ok) { pushToast(prepared.errorMessage); return false; }
     setComposerTextValue([getComposerText(), removed.text].filter(Boolean).join('\n\n'));
-    addImageAttachments((removed.images ?? []).map((file, index) => ({
-      ...file, id: `${itemId}-img-${index}`, name: file.name || `image-${index + 1}`, sizeBytes: estimateBase64DecodedBytes(file.dataBase64),
-    })));
-    addDocumentAttachments((removed.documents ?? []).map((file, index) => ({
-      ...file, id: `${itemId}-doc-${index}`, name: file.name || `document-${index + 1}.pdf`, sizeBytes: estimateBase64DecodedBytes(file.dataBase64),
-    })));
+    addImageAttachments(prepared.images);
+    addDocumentAttachments(prepared.documents);
     queuedBySessionRef.current = next;
     setQueuedBySession(next);
-  }, [activeSessionId, addImageAttachments, addDocumentAttachments]);
+    return true;
+  }, [activeSessionId, addImageAttachments, addDocumentAttachments, documentsByScopeRef, imagesByScopeRef, pushToast]);
 
   const {
     liveEntriesRef, promptSuggestion, clearPromptSuggestion, sendPrompt,
@@ -700,11 +701,11 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     connectionMode, selectedWorkspacePath, selectedAgentId, strengthProfile,
     selectedModelId, effortLevel, harnessMode, executionPlane,
     sessionsRef, activeSessionIdRef, pendingRestoreSessionIdRef, selectSessionSeqRef,
-    gatewayScopeSeqRef, deletedSessionIdsRef, quotesByScopeRef, imagesByScopeRef,
+    gatewayScopeSeqRef, deletedSessionIdsRef, quotesByScopeRef, imagesByScopeRef, documentsByScopeRef,
     queuedBySessionRef, streamingRunRef, runAbortRef, manualAbortedRef, runEpochRef,
     activeRunSettledRef, sendPromptRef, setSessions, setActiveSessionId,
     setPendingRestoreSessionId, setActivePageState, setDrawerOpen, setQuotesByScope,
-    setImagesByScope, setQueuedBySession, clearSessionApproval, setLastRunAborted,
+    setImagesByScope, setDocumentsByScope, setQueuedBySession, clearSessionApproval, setLastRunAborted,
     setStreamingRun, clearQuotes, clearImageAttachments, clearDocumentAttachments, pushToast,
   });
 
@@ -750,7 +751,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     workspaces, selectedWorkspacePath, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile, refreshAgentHub,
     sessions, sessionsUnavailable, activeSessionId, localNavigationSeq, persistedLocalSessionId, activeSession, sessionFilter, setSessionFilter, sessionSearchQuery,
     sessionHistory, activeSessionPagination,
-    loadOlderHistory,
+    loadOlderHistory, loadFullHistory,
     setSessionSearchQuery, selectSession, openWelcome, createNewSession, renameSession, applySessionPatch, togglePinSession,
     archiveSession, assignSessionGroup, deleteSession, branchFromEntry, forkSession, switchSessionBranchLeaf,
     searchJumpTarget, clearSearchJumpTarget, jumpToSessionEntry, exportSessionMarkdown, exportSession, selectedModelId, setSelectedModelId,
@@ -777,7 +778,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     connectionLabel, gatewayBaseUrl, saveGatewayBaseUrl, hostCapabilities, osmatHome, models, magpieConnected, bootstrapped, refreshBootstrap,
     agents, selectedAgentId, setSelectedAgentId, workspaces, selectedWorkspacePath, selectWorkspacePath, refreshWorkspaceGit,
     browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile, refreshAgentHub,
-    sessions, sessionsUnavailable, activeSessionId, localNavigationSeq, persistedLocalSessionId, activeSession, sessionFilter, history, paginationBySession, loadOlderHistory,
+    sessions, sessionsUnavailable, activeSessionId, localNavigationSeq, persistedLocalSessionId, activeSession, sessionFilter, history, paginationBySession, loadOlderHistory, loadFullHistory,
     sessionSearchQuery, selectSession, openWelcome, createNewSession, renameSession, applySessionPatch, togglePinSession, archiveSession, assignSessionGroup,
     deleteSession, branchFromEntry, forkSession, switchSessionBranchLeaf,
     searchJumpTarget, clearSearchJumpTarget, jumpToSessionEntry, exportSessionMarkdown, exportSession, selectedModelId, setSelectedModelId, strengthProfile,

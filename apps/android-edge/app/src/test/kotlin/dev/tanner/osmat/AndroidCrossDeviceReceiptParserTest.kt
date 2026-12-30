@@ -282,7 +282,7 @@ class AndroidCrossDeviceReceiptParserTest {
                           "hello": {
                             "device_name": "ReceiptBox",
                             "host_generation": "hg-7",
-                            "workspaces": ["ws-main"]
+                            "workspaces": ["ws-main-0123456789abcdef"]
                           }
                         }
                       ],
@@ -435,14 +435,14 @@ class AndroidCrossDeviceReceiptParserTest {
                 buildJsonObject {
                     put("runnerId", "pc-1")
                     put("action", "dispatch_session")
-                    put("workspacePath", "ws-main")
+                    put("workspacePath", "ws-main-0123456789abcdef")
                     put("prompt", "start fresh task")
                 },
             )
             assertEquals(200, stNewDispatch)
             assertEquals(true, objNewDispatch["ok"]?.jsonPrimitive?.booleanOrNull)
             assertEquals("accepted", objNewDispatch["status"]?.jsonPrimitive?.contentOrNull)
-            assertEquals("ws-main", objNewDispatch["workspaceId"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("ws-main-0123456789abcdef", objNewDispatch["workspaceId"]?.jsonPrimitive?.contentOrNull)
         } finally {
             stopServer()
             tempDir.deleteRecursively()

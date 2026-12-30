@@ -101,6 +101,29 @@ internal object OnDeviceToolPersistenceSupport {
         )
     }
 
+    fun checkRemotePcAccountFence(
+        toolName: String,
+        expectedAccount: AgentHubAccountScope?,
+        activeAccount: AgentHubAccountScope?,
+    ): Triple<String, Boolean, String>? {
+        if (!PcSessionContextSupport.isRemotePcToolName(toolName)) return null
+        if (expectedAccount != null &&
+            expectedAccount.isConfigured &&
+            activeAccount != null &&
+            activeAccount.isConfigured &&
+            activeAccount == expectedAccount
+        ) {
+            return null
+        }
+        val payload = buildJsonObject {
+            put("ok", false)
+            put("code", "CROSS_ACCOUNT_BLOCKED")
+            put("tool", toolName.trim().ifEmpty { "pc_control" })
+            put("error", "Remote PC tool blocked because the active AgentHub account changed or signed out.")
+        }.toString()
+        return Triple("blocked", false, payload)
+    }
+
     /**
      * Synthesizes error tool results for any assistant [SecureConfigStore.StoredToolCall]
      * staged in [pendingPersist] that does not yet have a matching tool-role message.

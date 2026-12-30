@@ -35,6 +35,7 @@ import {
 } from './workspace-jail.js';
 import { decodeUtf8Tail, Utf8TailRing } from './utf8-output.js';
 import { tryReadWorkspaceDocument } from './workspace-document-reader.js';
+import { isPathIgnoredByPolicy, loadWorkspaceIgnorePolicy, validateShellCommandAgainstOsmatIgnore, type WorkspaceIgnoreAccessMode } from './workspace-ignore.js';
 
 const MAX_READ_LINES = 2_000;
 const MAX_SLICE_BYTES = 50 * 1024;
@@ -107,7 +108,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
   private readonly fileLocks = new Map<string, Promise<unknown>>();
   private readonly latestReadTokens = new Map<string, string>();
   private readonly lineCountCache = new Map<string, { mtimeMs: number; size: number; lineCount?: number }>();
-  private filePathsCache: { subPath: string; at: number; paths: string[] } | null = null;
+  private filePathsCache: { subPath: string; at: number; ignoreSig: string; paths: string[] } | null = null;
 
   constructor(rootDir: string, options?: { dataDir?: string | null }) {
     mkdirSync(rootDir, { recursive: true });
@@ -144,8 +145,8 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
     return readmePath;
   }
 
-  private resolveJailedPath(rawPath: string, allowRoot = false): { absPath: string; relPath: string } {
-    return resolveJailedWorkspacePath(this.rootDir, rawPath, this.protectedDataDirCtx, allowRoot);
+  private resolveJailedPath(rawPath: string, allowRoot = false, mode: WorkspaceIgnoreAccessMode = 'read'): { absPath: string; relPath: string } {
+    return resolveJailedWorkspacePath(this.rootDir, rawPath, this.protectedDataDirCtx, allowRoot, { ignoreMode: mode });
   }
 
   private async withFileLock<T>(relPath: string, task: () => Promise<T>): Promise<T> {
@@ -203,8 +204,10 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
   /** Fast async path-only enumeration (zero stat / zero file reads / zero inner-loop syscalls) for glob_files and grep_search. */
   async listFilePaths(subPath = ''): Promise<string[]> {
     const cleanSub = subPath.trim();
+    const ignorePolicy = loadWorkspaceIgnorePolicy(this.rootDir);
+    if (ignorePolicy.status === 'invalid') throw new Error(ignorePolicy.error);
     const now = Date.now();
-    if (this.filePathsCache && this.filePathsCache.subPath === cleanSub && now - this.filePathsCache.at < 2_000) {
+    if (this.filePathsCache && this.filePathsCache.subPath === cleanSub && this.filePathsCache.ignoreSig === ignorePolicy.signature && now - this.filePathsCache.at < 2_000) {
       return [...this.filePathsCache.paths];
     }
     const { absPath } = this.resolveJailedPath(cleanSub, true);
@@ -231,6 +234,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
             const relRaw = full.slice(rootPrefixLen);
             const relNorm = isWin ? relRaw.replace(/\\/g, '/') : relRaw;
             if (hasForbiddenPathSegment(relNorm)) continue;
+            if (ignorePolicy.status === 'loaded' && isPathIgnoredByPolicy(ignorePolicy, relNorm, d.isDirectory())) continue;
             if (d.isDirectory()) subDirs.push(full);
             else if (d.isFile()) {
               out.push(relNorm);
@@ -246,7 +250,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
     }
     if (out.length > MAX_WORKSPACE_FILES) out.length = MAX_WORKSPACE_FILES;
     out.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    this.filePathsCache = { subPath: cleanSub, at: Date.now(), paths: out };
+    this.filePathsCache = { subPath: cleanSub, at: Date.now(), ignoreSig: ignorePolicy.signature, paths: out };
     return [...out];
   }
 
@@ -432,7 +436,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
   /** Check the post-change state and restore the original file under the ordinary write/delete lock. */
   async restoreCheckpoint(cp: FileCheckpointRecord): Promise<{ ok: boolean; error?: string }> {
     try {
-      const { absPath, relPath } = this.resolveJailedPath(cp.filePath);
+      const { absPath, relPath } = this.resolveJailedPath(cp.filePath, false, 'write');
       return await this.withFileLock(relPath, async () => {
         const check = await this.verifyCheckpointPostState(absPath, cp);
         if (!check.ok) return check;
@@ -455,7 +459,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
 
   async writeFile(params: Parameters<WorkspaceOperations['writeFile']>[0]): Promise<WorkspaceWriteResult> {
     let resolved: { absPath: string; relPath: string };
-    try { resolved = this.resolveJailedPath(params.path); } catch (err) { return failWrite(params.path, errMsg(err)); }
+    try { resolved = this.resolveJailedPath(params.path, false, 'write'); } catch (err) { return failWrite(params.path, errMsg(err)); }
     return this.withFileLock(resolved.relPath, async () => {
       try {
         const existed = existsSync(resolved.absPath);
@@ -492,7 +496,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
 
   async editFile(input: WorkspaceEditInput): Promise<WorkspaceEditResult> {
     let resolved: { absPath: string; relPath: string };
-    try { resolved = this.resolveJailedPath(input.path); } catch (err) { return failEdit(input.path, errMsg(err)); }
+    try { resolved = this.resolveJailedPath(input.path, false, 'write'); } catch (err) { return failEdit(input.path, errMsg(err)); }
     return this.withFileLock(resolved.relPath, async () => {
       try {
         if (!existsSync(resolved.absPath)) return failEdit(resolved.relPath, `File not found: ${resolved.relPath}`);
@@ -594,7 +598,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
     const rawPath = typeof rawOrParams === 'string' ? rawOrParams : rawOrParams.path;
     const readToken = typeof rawOrParams === 'string' ? undefined : rawOrParams.readToken;
     let resolved: { absPath: string; relPath: string };
-    try { resolved = this.resolveJailedPath(rawPath); } catch (err) { return { ok: false, path: rawPath, existedBefore: false, beforeContent: '', error: errMsg(err) }; }
+    try { resolved = this.resolveJailedPath(rawPath, false, 'write'); } catch (err) { return { ok: false, path: rawPath, existedBefore: false, beforeContent: '', error: errMsg(err) }; }
     return this.withFileLock(resolved.relPath, async () => {
       try {
         const existedBefore = existsSync(resolved.absPath);
@@ -677,6 +681,10 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
       try { execCwd = this.resolveSubdirInJail(params.cwd); } catch (err) {
         return { ok: false, command, exitCode: 1, stdout: '', stderr: '', truncated: false, durationMs: 0, timedOut: false, treeKilled: false, windowsHideApplied: true, error: errMsg(err) };
       }
+    }
+    const ignoreErr = validateShellCommandAgainstOsmatIgnore(this.rootDir, command, execCwd);
+    if (ignoreErr) {
+      return { ok: false, command, exitCode: 126, stdout: '', stderr: ignoreErr, truncated: false, durationMs: 0, timedOut: false, treeKilled: false, windowsHideApplied: true, error: ignoreErr };
     }
     const timeoutMs = Math.max(50, Math.min(Math.floor(params.timeoutMs ?? 30_000), 600_000));
     if (params.signal?.aborted) {

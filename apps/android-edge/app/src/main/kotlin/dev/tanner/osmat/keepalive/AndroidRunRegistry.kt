@@ -1,6 +1,7 @@
 package dev.tanner.osmat.keepalive
 
 import dev.tanner.osmat.privilege.ProcessTreeReaper
+import dev.tanner.osmat.security.PcSessionContextSupport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -15,7 +16,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -213,19 +213,18 @@ class AndroidRunRegistry(
 
             publishEvent(
                 "approval_needed",
-                buildJsonObject {
-                    put("type", "approval_needed")
-                    put("runId", entry.runId)
-                    put("sessionId", entry.sessionId)
-                    put("turn", turn)
-                    put("approvalId", approvalId)
-                    put("toolCallId", toolCallId)
-                    put("toolName", toolName)
-                    put("input", input)
-                    put("code", code)
-                    put("reason", reason)
-                    put("risk", risk)
-                }.toString(),
+                AndroidRunRegistryPayloads.buildApprovalNeededJson(
+                    runId = entry.runId,
+                    sessionId = entry.sessionId,
+                    turn = turn,
+                    approvalId = approvalId,
+                    toolCallId = toolCallId,
+                    toolName = toolName,
+                    input = input,
+                    code = code,
+                    reason = reason,
+                    risk = risk,
+                ),
             )
             val shouldNotify = synchronized(lock) {
                 !entry.cancelled.get() && !entry.finished && entry.pendingApproval === pending && !deferred.isCompleted
@@ -275,17 +274,18 @@ class AndroidRunRegistry(
                 throw CancellationException("Run aborted while waiting for approval.")
             }
 
-            val resolvedEventJson = buildJsonObject {
-                put("type", "approval_resolved")
-                put("runId", entry.runId)
-                put("sessionId", entry.sessionId)
-                put("turn", turn)
-                put("approvalId", approvalId)
-                put("toolCallId", toolCallId)
-                put("toolName", toolName)
-                put("approved", decision.approved)
-            }.toString()
-            publishEvent("approval_resolved", resolvedEventJson)
+            publishEvent(
+                "approval_resolved",
+                AndroidRunRegistryPayloads.buildApprovalResolvedJson(
+                    runId = entry.runId,
+                    sessionId = entry.sessionId,
+                    turn = turn,
+                    approvalId = approvalId,
+                    toolCallId = toolCallId,
+                    toolName = toolName,
+                    approved = decision.approved,
+                ),
+            )
             return decision
         }
     }
@@ -345,42 +345,11 @@ class AndroidRunRegistry(
                     if (entry.cancelled.get()) throw CancellationException("Run aborted.")
                     block(handle)
                 } catch (e: CancellationException) {
-                    if (!entry.terminalEmitted) {
-                        val msg = e.message?.takeIf { it.isNotBlank() } ?: "Run aborted."
-                        publishEventInternal(
-                            entry,
-                            "run_error",
-                            buildJsonObject {
-                                put("type", "run_error")
-                                put("ok", false)
-                                put("runId", entry.runId)
-                                put("sessionId", entry.sessionId)
-                                put("turn", 0)
-                                put("code", "RUN_ABORTED")
-                                put("aborted", true)
-                                put("message", msg)
-                                put("error", msg)
-                            }.toString(),
-                        )
-                    }
+                    val msg = e.message?.takeIf { it.isNotBlank() } ?: "Run aborted."
+                    publishTerminalRunError(entry, "RUN_ABORTED", msg, aborted = true)
                 } catch (t: Throwable) {
-                    if (!entry.terminalEmitted) {
-                        val msg = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
-                        publishEventInternal(
-                            entry,
-                            "run_error",
-                            buildJsonObject {
-                                put("type", "run_error")
-                                put("ok", false)
-                                put("runId", entry.runId)
-                                put("sessionId", entry.sessionId)
-                                put("turn", 0)
-                                put("code", "RUN_INTERNAL_ERROR")
-                                put("message", msg)
-                                put("error", msg)
-                            }.toString(),
-                        )
-                    }
+                    val msg = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
+                    publishTerminalRunError(entry, "RUN_INTERNAL_ERROR", msg)
                 } finally {
                     releaseRunWakeLock(entry)
                 }
@@ -465,18 +434,7 @@ class AndroidRunRegistry(
             return buildJsonArray {
                 for (entry in activeRuns.values) {
                     if (cleanSid != null && entry.sessionId != cleanSid) continue
-                    val pending = entry.pendingApproval
-                    add(
-                        buildJsonObject {
-                            put("runId", entry.runId)
-                            put("sessionId", entry.sessionId)
-                            put("status", entry.status)
-                            put("startedAt", entry.startedAtIso)
-                            put("finished", entry.finished)
-                            put("lastSeq", entry.lastSeq)
-                            if (pending != null) put("pendingApproval", pending.toPublicJson()) else put("pendingApproval", JsonNull)
-                        },
-                    )
+                    add(AndroidRunRegistryPayloads.buildActiveRunJson(entry))
                 }
             }
         }
@@ -600,6 +558,26 @@ class AndroidRunRegistry(
         )
     }
 
+    fun rejectPendingRemotePcApprovals(
+        reason: String = "AgentHub account changed or signed out.",
+    ): Int {
+        val rejected = synchronized(lock) {
+            activeRuns.values.mapNotNull { entry ->
+                val pending = entry.pendingApproval?.takeIf { PcSessionContextSupport.isRemotePcToolName(it.toolName) }
+                    ?: return@mapNotNull null
+                entry.pendingApproval = null
+                entry.status = STATUS_RUNNING
+                entry to pending
+            }
+        }
+        for ((entry, pending) in rejected) {
+            dismissApprovalNotification(pending.approvalId)
+            acquireRunWakeLock(entry)
+            pending.deferred.complete(ApprovalDecision(approved = false, reason = reason))
+        }
+        return rejected.size
+    }
+
     override fun close() {
         val snapshot: List<ActiveRunEntry>
         val subscribersToClose = ArrayList<RunSubscriber>()
@@ -618,6 +596,20 @@ class AndroidRunRegistry(
         }
         notifySubscribersClosed(subscribersToClose)
         scope.cancel()
+    }
+
+    private fun publishTerminalRunError(
+        entry: ActiveRunEntry,
+        code: String,
+        msg: String,
+        aborted: Boolean = false,
+    ) {
+        if (entry.terminalEmitted) return
+        publishEventInternal(
+            entry,
+            "run_error",
+            AndroidRunRegistryPayloads.buildTerminalRunErrorJson(entry.runId, entry.sessionId, code, msg, aborted),
+        )
     }
 
     private fun publishEventInternal(entry: ActiveRunEntry, event: String, dataJson: String): Long {

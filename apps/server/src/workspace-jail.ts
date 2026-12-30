@@ -12,6 +12,7 @@ import { stripLeadingSlashWindowsDrivePath } from '@osmat/harness';
 
 import { decodeUtf8Prefix } from './workspace-fs-helpers.js';
 import { hasForbiddenPathSegment, isPathInsideRoot, isRelativeEscape } from './workspace-path-guard.js';
+import { assertWorkspaceIgnoreAccess, type WorkspaceIgnoreAccessMode } from './workspace-ignore.js';
 
 export const MAX_READ_FILE_BYTES = 16 * 1024 * 1024;
 export const BINARY_CHECK_BYTES = 8_192;
@@ -132,18 +133,32 @@ export function isProtectedDataPath(
   return false;
 }
 
+export interface ResolveJailedPathOptions {
+  /** Evaluate `.osmatignore` rules on canonicalized `relPath` (default: `true`; pass `false` for internal setup helpers). */
+  enforceIgnore?: boolean;
+  /** Access mode for `.osmatignore` self-protection (`'write'` blocks mutations to `.osmatignore`). */
+  ignoreMode?: WorkspaceIgnoreAccessMode;
+  /** Optional hint that the target path is a directory (used when path does not exist yet). */
+  isDirectory?: boolean;
+}
+
 export function resolveJailedWorkspacePath(
   realRoot: string,
   rawPath: string,
   dataDirCtx: ProtectedDataDirContext,
   allowRoot = false,
+  options?: ResolveJailedPathOptions,
 ): { absPath: string; relPath: string } {
+  const enforceIgnore = options?.enforceIgnore !== false;
   if (typeof rawPath !== 'string' || rawPath.includes('\0')) {
     throw new Error('WorkspaceBoundaryError: invalid or null-byte path rejected.');
   }
   const trimmed = rawPath.trim().replaceAll('\\', '/');
   if (!trimmed) {
-    if (allowRoot) return { absPath: realRoot, relPath: '' };
+    if (allowRoot) {
+      if (enforceIgnore) assertWorkspaceIgnoreAccess(realRoot, '', { mode: options?.ignoreMode, isDirectory: true });
+      return { absPath: realRoot, relPath: '' };
+    }
     throw new Error('WorkspaceBoundaryError: empty path rejected.');
   }
   if (trimmed.startsWith('//')) {
@@ -209,5 +224,17 @@ export function resolveJailedWorkspacePath(
     throw new Error(`WorkspaceBoundaryError: symlink target for "${rawPath}" enters Osmat dataDir.`);
   }
   const canonical = relative(realRoot, join(probeReal, relative(probe, candidate)));
-  return { absPath: candidate, relPath: canonical.replaceAll('\\', '/') };
+  const relPath = canonical.replaceAll('\\', '/');
+  if (enforceIgnore) {
+    let isDir = Boolean(options?.isDirectory);
+    if (!isDir && existsSync(candidate)) {
+      try { isDir = statSync(candidate).isDirectory(); } catch { /* ignore */ }
+    }
+    assertWorkspaceIgnoreAccess(realRoot, relPath, { mode: options?.ignoreMode, isDirectory: isDir });
+    const rawRelNorm = rel.replaceAll('\\', '/');
+    if (rawRelNorm && rawRelNorm !== relPath) {
+      assertWorkspaceIgnoreAccess(realRoot, rawRelNorm, { mode: options?.ignoreMode, isDirectory: isDir });
+    }
+  }
+  return { absPath: candidate, relPath };
 }

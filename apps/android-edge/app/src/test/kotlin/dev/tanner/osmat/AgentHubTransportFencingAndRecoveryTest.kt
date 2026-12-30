@@ -448,7 +448,9 @@ class AgentHubTransportFencingAndRecoveryTest {
             // Release Account A's late HTTP 200 FCM register response
             releaseAcctA.countDown()
             val lateRes = lateFcmFuture.get(3, TimeUnit.SECONDS)
-            assertTrue(lateRes.ok)
+            assertFalse("Stale Account A FCM register response must be fenced on account switch", lateRes.ok)
+            assertEquals(499, lateRes.status)
+            assertTrue(lateRes.bodyJson.contains("CLIENT_ABORTED"))
             assertTrue("Late Account A FCM register must not invoke onFcmSyncStateChanged, got $fcmStates", fcmStates.isEmpty())
 
             // Account B's own FCM register still invokes callback cleanly

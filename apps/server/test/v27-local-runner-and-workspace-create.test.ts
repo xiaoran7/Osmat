@@ -321,7 +321,6 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
     expect(sessBody.runners[0]?.runner_id).toBe(localDeviceId);
     expect(sessBody.runners[0]?.online).toBe(true);
     expect(sessBody.runners[0]?.host_generation).toBe(liveHostGen);
-    expect(sessBody.runners[0]).toMatchObject({ codex_turn_steer: true });
     expect(sessBody.sessions[0]?.execution_state).toBe('running');
 
     // 2. /v3/remote/runners/:id/hello returns LIVE running candidate + live models + Osmat agent

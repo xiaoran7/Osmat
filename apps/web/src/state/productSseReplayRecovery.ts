@@ -40,6 +40,7 @@ export interface ReplayGapInfo {
   oldestRetainedSeq?: number;
   nextSeq: number;
   resyncAttempt: number;
+  finished?: boolean;
 }
 
 export type OnReplayGapCallback = (info: ReplayGapInfo) => Promise<void> | void;
@@ -50,6 +51,7 @@ interface ReplayGapBody {
   runId?: unknown;
   latestSeq?: unknown;
   oldestRetainedSeq?: unknown;
+  finished?: unknown;
 }
 
 function asNonNegativeSafeInt(value: unknown): number | undefined {
@@ -127,6 +129,7 @@ export async function parseReplayGapResponse(
     ...(oldestRetainedSeq !== undefined ? { oldestRetainedSeq } : {}),
     nextSeq,
     resyncAttempt,
+    finished: body.finished === true,
   };
 }
 
@@ -137,7 +140,7 @@ export async function tryRecoverReplayGap(params: {
   signal: AbortSignal;
   onReplayGap?: OnReplayGapCallback;
   onEventId?: (seq: number) => void;
-}): Promise<{ recovered: true; nextSeq: number } | { recovered: false }> {
+}): Promise<{ recovered: true; nextSeq: number; finished: boolean } | { recovered: false }> {
   if (params.res.status !== 410 || params.resyncCount >= MAX_REPLAY_GAP_RESYNCS) {
     return { recovered: false };
   }
@@ -152,7 +155,7 @@ export async function tryRecoverReplayGap(params: {
     if (params.signal.aborted) return { recovered: false };
   }
   params.onEventId?.(info.nextSeq);
-  return { recovered: true, nextSeq: info.nextSeq };
+  return { recovered: true, nextSeq: info.nextSeq, finished: info.finished === true };
 }
 
 export async function handleAttachNonOkResponse(params: {
@@ -164,7 +167,12 @@ export async function handleAttachNonOkResponse(params: {
   signal: AbortSignal;
   onReplayGap?: OnReplayGapCallback;
   onEventId?: (seq: number) => void;
-}): Promise<{ action: 'retry_gap'; nextSeq: number } | { action: 'retry_backoff' } | { action: 'stop' }> {
+}): Promise<
+  | { action: 'completed' }
+  | { action: 'retry_gap'; nextSeq: number }
+  | { action: 'retry_backoff' }
+  | { action: 'stop' }
+> {
   const { res, currentLastSeq, replayGapResyncs, consecutiveFailures, totalAttempts, signal, onReplayGap, onEventId } = params;
   if (res.status === 410 && totalAttempts < 7) {
     const recovered = await tryRecoverReplayGap({
@@ -175,7 +183,11 @@ export async function handleAttachNonOkResponse(params: {
       onReplayGap,
       onEventId,
     });
-    if (recovered.recovered) return { action: 'retry_gap', nextSeq: recovered.nextSeq };
+    if (recovered.recovered) {
+      return recovered.finished
+        ? { action: 'completed' }
+        : { action: 'retry_gap', nextSeq: recovered.nextSeq };
+    }
     return { action: 'stop' };
   }
   if ((res.status === 429 || res.status >= 500) && consecutiveFailures < 2 && totalAttempts < 7) {
@@ -246,6 +258,7 @@ export async function runAttachActiveRunLoop<TEvent extends { type: string }>(pa
           onReplayGap: params.onReplayGap,
           onEventId: params.onEventId,
         });
+        if (decision.action === 'completed') return true;
         if (decision.action === 'retry_gap') {
           replayGapResyncs += 1;
           lastSeq = decision.nextSeq;

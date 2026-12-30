@@ -20,7 +20,7 @@ interface QueueStripProps {
   onNext?: () => void;
   onSend?: () => void;
   onRemove: () => void;
-  onEdit?: () => void;
+  onEdit?: () => boolean | Promise<boolean | void> | void;
 }
 
 export function ComposerQueueStrip({
@@ -77,7 +77,15 @@ export function ComposerQueueStrip({
             onClick={() => setOpen(previous => !previous)}><IconMoreHorizontal size={17} /></button>
           {open && <div className="queue-options" {...menuProps} ref={menuRef}>
             {onEdit && <button type="button" role="menuitem" disabled={busy} title={isEn ? 'Append to current draft' : '追加到当前草稿'}
-              onClick={() => { closeAndRestoreFocus(); onEdit(); }}><IconEdit size={16} />{isEn ? 'Edit in draft' : '追加到草稿编辑'}</button>}
+              onClick={() => {
+                close();
+                const restore = () => { if (triggerRef.current?.isConnected !== false) triggerRef.current?.focus({ preventScroll: true }); };
+                const result = onEdit();
+                if (result === false) { restore(); return; }
+                if (result && typeof (result as PromiseLike<boolean | void>).then === 'function') {
+                  void Promise.resolve(result).then((accepted) => { if (accepted === false) restore(); });
+                }
+              }}><IconEdit size={16} />{isEn ? 'Edit in draft' : '追加到草稿编辑'}</button>}
             <button type="button" role="menuitem" onClick={() => { closeAndRestoreFocus(); toggle(); }}>
               <IconQueue size={16} />{view}
             </button>

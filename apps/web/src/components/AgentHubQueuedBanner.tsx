@@ -25,7 +25,7 @@ export interface AgentHubQueuedBannerProps {
   onQueueIndexChange?: (index: number) => void;
   onRetryQueued?: () => void;
   onFlushQueuedNow: () => void;
-  onEditQueued: () => void;
+  onEditQueued: () => boolean | Promise<boolean | void> | void;
   onCancelQueued: () => void;
 }
 

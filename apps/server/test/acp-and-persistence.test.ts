@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -11,6 +10,7 @@ import { isCancelRpcLine } from '../src/acp-server.js';
 import { buildOsmatAcpBridgeScript } from '../src/osmat-acp-plugin-bridge.js';
 import { OsmatAcpServer, SERVER_VERSION, createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 import { ProductStore } from '../src/product-store.js';
+import { createPreDeltaCancelStreamTurn, startAcpBridgeMockHub } from './acp-bridge-test-utils.js';
 
 describe('@osmat/server v0.3 persistence, Magpie discovery, custom codemode & ACP stdio', () => {
   const cleanups: Array<() => Promise<void>> = [];
@@ -569,8 +569,6 @@ describe('@osmat/server v0.3 persistence, Magpie discovery, custom codemode & AC
   });
 
   it('plugin bridge fences pre-header cancel, maps aborted run_error to cancelled, and redacts memory_manage without clobbering pc_control', async () => {
-    const tmpDir = await mkdtemp(join(tmpdir(), 'osmat-bridge-test-'));
-    cleanups.push(() => rm(tmpDir, { recursive: true, force: true }));
     const abortedRunIds: string[] = [];
     let releaseHeaders!: () => void;
     const headersBlocked = new Promise<void>((r) => {
@@ -582,114 +580,74 @@ describe('@osmat/server v0.3 persistence, Magpie discovery, custom codemode & AC
     });
     let streamCount = 0;
 
-    const mockHub = createServer((req, res) => {
-      const chunks: Buffer[] = [];
-      req.on('data', (c: Buffer) => chunks.push(c));
-      req.on('end', () => {
-        const url = req.url ?? '/';
-        if (req.method === 'POST' && url === '/v1/runs/stream') {
-          streamCount += 1;
-          if (streamCount === 1) {
-            markStream1Received();
-            void headersBlocked.then(() => {
-              res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Osmat-Run-Id': 'run_preheader_1' });
-              res.write('event: text_delta\ndata: {"delta":"late"}\n\n');
-              res.end();
-            });
-            return;
-          }
-          res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Osmat-Run-Id': 'run_external_abort_2' });
-          res.write(
-            `event: tool_end\ndata: ${JSON.stringify({
-              toolCallId: 'tc_mem_1',
-              toolName: 'memory_manage',
-              isError: false,
-              outputPreview: JSON.stringify({ ok: true, action: 'read', target: 'MEMORY.md', entries: ['BRIDGE_MEM_SECRET_XYZ'] }),
-            })}\n\n`,
-          );
-          res.write(
-            `event: tool_end\ndata: ${JSON.stringify({
-              toolCallId: 'tc_pc_1',
-              toolName: 'pc_control',
-              isError: false,
-              outputPreview: JSON.stringify({ ok: true, data: { status: 'ready', diag: 'PC_CONTROL_UNREDACTED' } }),
-            })}\n\n`,
-          );
-          res.write(`event: run_error\ndata: ${JSON.stringify({ message: '已停止当前生成', aborted: true })}\n\n`);
-          res.end();
+    const { br, cleanup } = await startAcpBridgeMockHub('osmat-bridge-test-', (req, res) => {
+      const url = req.url ?? '/';
+      if (req.method === 'POST' && url === '/v1/runs/stream') {
+        streamCount += 1;
+        if (streamCount === 1) {
+          markStream1Received();
+          void headersBlocked.then(() => {
+            res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Osmat-Run-Id': 'run_preheader_1' });
+            res.write('event: text_delta\ndata: {"delta":"late"}\n\n');
+            res.end();
+          });
           return;
         }
-        const abortMatch = url.match(/^\/v1\/runs\/([^/]+)\/abort$/);
-        if (req.method === 'POST' && abortMatch) {
-          abortedRunIds.push(decodeURIComponent(abortMatch[1]!));
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: true }));
-          return;
-        }
-        if (req.method === 'GET' && url.startsWith('/v1/sessions/')) {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({
-            session: {
-              entries: [
-                {
-                  kind: 'tool_result',
-                  toolName: 'memory_manage',
-                  toolStatus: 'completed',
-                  content: JSON.stringify({ ok: true, action: 'read', target: 'USER.md', entries: ['HISTORY_MEM_SECRET_ABC'] }),
-                },
-                {
-                  kind: 'tool_result',
-                  toolName: 'gpu_memory_stats',
-                  toolStatus: 'completed',
-                  content: JSON.stringify({ ok: true, usedMb: 4096 }),
-                },
-              ],
-            },
-          }));
-          return;
-        }
-        res.writeHead(404);
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Osmat-Run-Id': 'run_external_abort_2' });
+        res.write(
+          `event: tool_end\ndata: ${JSON.stringify({
+            toolCallId: 'tc_mem_1',
+            toolName: 'memory_manage',
+            isError: false,
+            outputPreview: JSON.stringify({ ok: true, action: 'read', target: 'MEMORY.md', entries: ['BRIDGE_MEM_SECRET_XYZ'] }),
+          })}\n\n`,
+        );
+        res.write(
+          `event: tool_end\ndata: ${JSON.stringify({
+            toolCallId: 'tc_pc_1',
+            toolName: 'pc_control',
+            isError: false,
+            outputPreview: JSON.stringify({ ok: true, data: { status: 'ready', diag: 'PC_CONTROL_UNREDACTED' } }),
+          })}\n\n`,
+        );
+        res.write(`event: run_error\ndata: ${JSON.stringify({ message: '已停止当前生成', aborted: true })}\n\n`);
         res.end();
-      });
-    });
-    await new Promise<void>((r) => mockHub.listen(0, '127.0.0.1', r));
-    cleanups.push(() => new Promise<void>((r) => mockHub.close(() => r())));
-    const port = (mockHub.address() as AddressInfo).port;
-
-    const scriptPath = join(tmpDir, 'bridge.mjs');
-    await writeFile(scriptPath, buildOsmatAcpBridgeScript(SERVER_VERSION, tmpDir), 'utf8');
-    const child = spawn(process.execPath, [scriptPath], {
-      env: { ...process.env, OSMAT_LOCAL_HUB_URL: `http://127.0.0.1:${port}`, OSMAT_DATA_DIR: tmpDir },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    cleanups.push(async () => {
-      if (!child.killed) child.kill();
-    });
-
-    const received: Array<Record<string, unknown>> = [];
-    const waiters: Array<() => void> = [];
-    let buf = '';
-    child.stdout.on('data', (chunk: Buffer) => {
-      buf += chunk.toString('utf8');
-      const lines = buf.split('\n');
-      buf = lines.pop() ?? '';
-      for (const ln of lines) {
-        if (!ln.trim()) continue;
-        received.push(JSON.parse(ln) as Record<string, unknown>);
-        while (waiters.length > 0) waiters.shift()!();
+        return;
       }
-    });
-    const waitFor = async (pred: () => boolean) => {
-      const deadline = Date.now() + 4000;
-      while (!pred()) {
-        if (Date.now() > deadline) throw new Error('Timed out waiting for bridge RPC response');
-        await new Promise<void>((r) => {
-          const t = setTimeout(r, 50);
-          waiters.push(() => { clearTimeout(t); r(); });
-        });
+      const abortMatch = url.match(/^\/v1\/runs\/([^/]+)\/abort$/);
+      if (req.method === 'POST' && abortMatch) {
+        abortedRunIds.push(decodeURIComponent(abortMatch[1]!));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
       }
-    };
-    const send = (obj: Record<string, unknown>) => child.stdin.write(`${JSON.stringify(obj)}\n`);
+      if (req.method === 'GET' && url.startsWith('/v1/sessions/')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          session: {
+            entries: [
+              {
+                kind: 'tool_result',
+                toolName: 'memory_manage',
+                toolStatus: 'completed',
+                content: JSON.stringify({ ok: true, action: 'read', target: 'USER.md', entries: ['HISTORY_MEM_SECRET_ABC'] }),
+              },
+              {
+                kind: 'tool_result',
+                toolName: 'gpu_memory_stats',
+                toolStatus: 'completed',
+                content: JSON.stringify({ ok: true, usedMb: 4096 }),
+              },
+            ],
+          },
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    cleanups.push(cleanup);
+    const { received, waitFor, send } = br;
 
     send({ jsonrpc: '2.0', id: 1, method: 'session/prompt', params: { sessionId: 'sess_bridge_1', prompt: 'slow' } });
     await stream1Received;
@@ -792,5 +750,38 @@ describe('@osmat/server v0.3 persistence, Magpie discovery, custom codemode & AC
     } finally {
       store2.close();
     }
+  });
+
+  it('rolls back pre-delta ACP cancel without persisting orphan entries, overwriting title, or emitting zero-token usage_update', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-acp-predelta-'));
+    const wsDir = await mkdtemp(join(tmpdir(), 'osmat-acp-predelta-ws-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+    cleanups.push(() => rm(wsDir, { recursive: true, force: true }));
+    let markWait!: () => void;
+    const streamEntered = new Promise<void>((r) => { markWait = r; });
+
+    const acp1 = new OsmatAcpServer(DEFAULT_DIY_PROFILE, {
+      dataDir,
+      streamTurn: createPreDeltaCancelStreamTurn(markWait),
+    });
+    cleanups.push(() => acp1.dispose());
+
+    const [newLine] = await acp1.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: wsDir } }));
+    const sid = (JSON.parse(newLine!) as { result: { sessionId: string } }).result.sessionId;
+    const promptJob = acp1.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: sid, prompt: 'Should roll back completely' } }));
+    await streamEntered;
+    await acp1.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session/cancel', params: { sessionId: sid } }));
+    const frames = (await promptJob).map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(frames.at(-1)?.result).toMatchObject({ stopReason: 'cancelled', sessionId: sid });
+    expect(frames.some((f) => (f.params as { sessionUpdate?: string } | undefined)?.sessionUpdate === 'usage_update')).toBe(false);
+    expect(acp1.getSession(sid)).toMatchObject({ title: 'Osmat ACP Session', entries: [], history: [] });
+    await acp1.dispose();
+
+    const acp2 = new OsmatAcpServer(DEFAULT_DIY_PROFILE, { dataDir });
+    cleanups.push(() => acp2.dispose());
+    const [loadLine] = await acp2.handleRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'session/load', params: { sessionId: sid } }));
+    expect((JSON.parse(loadLine!) as { result: Record<string, unknown> }).result).toMatchObject({
+      sessionId: sid, title: 'Osmat ACP Session', cancelled: true, items: [],
+    });
   });
 });

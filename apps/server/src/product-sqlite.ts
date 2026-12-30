@@ -13,6 +13,11 @@ import { join } from 'node:path';
 import { deriveBranchPreview, type FileCheckpointRecord, type PersistentChatSession, type SessionTreeEntry, type TodoChecklistItem } from '@osmat/protocol';
 import { encodeGenerationParamsJson } from './generation-params-helpers.js';
 import {
+  isPoisonPillSqliteError,
+  isTransientSqliteError,
+  SqlitePermanentFlushError,
+} from './product-sqlite-errors.js';
+import {
   beginCorruptSqliteQuarantine,
   cleanupLegacySessionsFile,
   clearSqliteRecoveryPendingIfConfirmed,
@@ -48,53 +53,23 @@ import {
 import { hasSessionBranches, parseSessionEntryRows, readColdBranchPage, type SessionPageOptions } from './session-page-helpers.js';
 import { clearCleanSqliteClose, closeSqliteWithWalTruncate, runStartupQuickCheckIfNeeded } from './sqlite-quick-check.js';
 
-export { isCorruptSqliteError, quarantineCorruptSqliteFiles, tryLoadNodeSqlite, type SessionSearchHit, type SessionSummaryRow };
+export {
+  isCorruptSqliteError,
+  isPoisonPillSqliteError,
+  isTransientSqliteError,
+  quarantineCorruptSqliteFiles,
+  SqlitePermanentFlushError,
+  tryLoadNodeSqlite,
+  type SessionSearchHit,
+  type SessionSummaryRow,
+};
 
-const SQLITE_BUSY_CODE = 5;
-const SQLITE_LOCKED_CODE = 6;
-const SQLITE_POISON_BASE_CODES = new Set([18, 19, 20, 25]); // TOOBIG, CONSTRAINT, MISMATCH, RANGE
 const MAX_TRANSIENT_RETRIES = 8;
 const MAX_TRANSIENT_BACKOFF_MS = 2000;
-const TRANSIENT_LOCK_RE = /SQLITE_BUSY|SQLITE_LOCKED|database(?: table| schema)? is locked|database is busy/i;
-const POISON_PILL_RE = /SQLITE_CONSTRAINT|SQLITE_MISMATCH|SQLITE_TOOBIG|SQLITE_RANGE|constraint failed|datatype mismatch|string or blob too big/i;
-
-export class SqlitePermanentFlushError extends Error {
-  readonly quarantined: readonly { label: string; error: string }[];
-
-  constructor(message: string, quarantined: readonly { label: string; error: string }[]) {
-    super(message);
-    this.name = 'SqlitePermanentFlushError';
-    this.quarantined = quarantined;
-  }
-}
 
 interface PendingSqliteOp {
   label: string;
   run: () => void;
-}
-
-function matchSqliteError(err: unknown, codes: readonly number[] | Set<number>, pattern: RegExp): boolean {
-  if (!err || typeof err !== 'object') {
-    return typeof err === 'string' && pattern.test(err);
-  }
-  const e = err as { errcode?: unknown; errstr?: unknown; code?: unknown; message?: unknown };
-  if (typeof e.errcode === 'number') {
-    const base = e.errcode & 0xff;
-    if (codes instanceof Set ? codes.has(base) : codes.includes(base)) return true;
-  }
-  return (
-    (typeof e.errstr === 'string' && pattern.test(e.errstr)) ||
-    (typeof e.code === 'string' && pattern.test(e.code)) ||
-    (typeof e.message === 'string' && pattern.test(e.message))
-  );
-}
-
-export function isTransientSqliteError(err: unknown): boolean {
-  return matchSqliteError(err, [SQLITE_BUSY_CODE, SQLITE_LOCKED_CODE], TRANSIENT_LOCK_RE);
-}
-
-export function isPoisonPillSqliteError(err: unknown): boolean {
-  return matchSqliteError(err, SQLITE_POISON_BASE_CODES, POISON_PILL_RE);
 }
 
 export class ProductSqliteEngine {
@@ -328,25 +303,35 @@ export class ProductSqliteEngine {
     }
   }
 
+  private clearFlushTimer(): void {
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+  }
+
+  private scheduleTransientRetry(err: unknown): void {
+    if (this.closed || this.pendingOps.length === 0 || !isTransientSqliteError(err)) return;
+    this.transientRetryCount += 1;
+    if (this.transientRetryCount <= MAX_TRANSIENT_RETRIES) {
+      const base = Math.max(25, this.debounceMs * 2);
+      const backoffMs = Math.min(MAX_TRANSIENT_BACKOFF_MS, base * (2 ** (this.transientRetryCount - 1)));
+      this.armFlushTimer(backoffMs);
+    } else {
+      console.error(
+        `[ProductSqliteEngine] Stopped background flush retries after ${MAX_TRANSIENT_RETRIES} transient lock failures (${this.pendingOps.length} pending ops): ${sanitizeSqliteErrorMessage(err)}`,
+      );
+    }
+  }
+
   private armFlushTimer(delayMs: number): void {
     if (this.closed || this.flushTimer !== null) return;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
       try {
         this.flushSync();
-      } catch (err) {
-        if (!this.closed && this.pendingOps.length > 0 && isTransientSqliteError(err)) {
-          this.transientRetryCount += 1;
-          if (this.transientRetryCount <= MAX_TRANSIENT_RETRIES) {
-            const base = Math.max(25, this.debounceMs * 2);
-            const backoffMs = Math.min(MAX_TRANSIENT_BACKOFF_MS, base * (2 ** (this.transientRetryCount - 1)));
-            this.armFlushTimer(backoffMs);
-          } else {
-            console.error(
-              `[ProductSqliteEngine] Stopped background flush retries after ${MAX_TRANSIENT_RETRIES} transient lock failures (${this.pendingOps.length} pending ops): ${sanitizeSqliteErrorMessage(err)}`,
-            );
-          }
-        }
+      } catch {
+        // flushSync() already re-arms transient retries when applicable.
       }
     }, delayMs);
     this.flushTimer.unref?.();
@@ -362,10 +347,7 @@ export class ProductSqliteEngine {
   }
 
   flushSync(): void {
-    if (this.flushTimer !== null) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = null;
-    }
+    this.clearFlushTimer();
     if (this.closed || this.pendingOps.length === 0) return;
     const batch = this.pendingOps.splice(0, this.pendingOps.length);
     try {
@@ -377,6 +359,7 @@ export class ProductSqliteEngine {
     } catch (err) {
       if (!isPoisonPillSqliteError(err)) {
         this.pendingOps.unshift(...batch);
+        this.scheduleTransientRetry(err);
         throw err;
       }
     }
@@ -392,6 +375,7 @@ export class ProductSqliteEngine {
       } catch (opErr) {
         if (!isPoisonPillSqliteError(opErr)) {
           this.pendingOps.unshift(...batch.slice(i));
+          this.scheduleTransientRetry(opErr);
           throw opErr;
         }
         const error = sanitizeSqliteErrorMessage(opErr);
@@ -776,6 +760,7 @@ export class ProductSqliteEngine {
       flushOk = false;
     }
     this.closed = true;
+    this.clearFlushTimer();
     closeSqliteWithWalTruncate(this.db, flushOk ? this.dbPath : undefined);
     if (!flushOk) clearCleanSqliteClose(this.dbPath);
   }
@@ -783,6 +768,7 @@ export class ProductSqliteEngine {
   /** Releases the handle without flushing or checkpointing, so a quarantined WAL keeps its original bytes. */
   closeWithoutCheckpoint(): void {
     this.closed = true;
+    this.clearFlushTimer();
     try {
       this.db.close();
     } catch { /* ignore */ }

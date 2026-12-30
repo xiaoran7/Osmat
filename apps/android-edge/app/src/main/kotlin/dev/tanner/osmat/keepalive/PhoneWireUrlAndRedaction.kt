@@ -11,20 +11,20 @@ import java.net.URLEncoder
 internal object PhoneWireUrlAndRedaction {
 
     private val URL_QUERY_SECRET_REGEX =
-        Regex("""([?&](?:auth|token|osmat_token|api_key|key|password|secret)=)[^&\s)'"]+""", RegexOption.IGNORE_CASE)
+        Regex("""([?&](?:auth|token|access_token|osmat_token|api_key|apikey|x-goog-api-key|key|password|secret)=)[^&\s)'"]+""", RegexOption.IGNORE_CASE)
     private val URL_USERINFO_SECRET_REGEX =
         Regex("""(https?://|wss?://)[^@\s/]+@""", RegexOption.IGNORE_CASE)
     private val AUTH_SCHEME_TOKEN_REGEX =
-        Regex("""\b((?:Bearer|Basic)[ \t]+)[^\s'",;)}\]]+""", RegexOption.IGNORE_CASE)
+        Regex("""\b((?:Bearer|Basic|Token)[ \t]+)[^\s'",;)}\]]+""", RegexOption.IGNORE_CASE)
     private val COOKIE_HEADER_REGEX = Regex(
         """(\b(?:Set-Cookie|Cookie)["']?\s*[:=][ \t]*)(?:[A-Za-z0-9!#$%&'*+\-.^_`|~]+=(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;'"}\]&|]*)|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;'"}\]&|]+)(?:(?:[ \t]*;[ \t]*)+[A-Za-z0-9!#$%&'*+\-.^_`|~]+=(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;'"}\]&|]*))*""",
         RegexOption.IGNORE_CASE,
     )
     private val SENSITIVE_HEADER_KV_REGEX = Regex(
-        """(\b(?:Proxy-Authorization|Authorization|x-api-key|x-goog-api-key|api-key|CF-Access-Client-Secret|[A-Za-z0-9_-]*(?:secret|token|key|auth|password)[A-Za-z0-9_-]*)["']?\s*[:=]\s*["']?(?:(?:Bearer|Basic)[ \t]+)?)[^\s,;'"}\]&]+""",
+        """(\b(?:Proxy-Authorization|Authorization|x-api-key|x-goog-api-key|api-key|CF-Access-Client-Secret|[A-Za-z0-9_-]*(?:secret|token|key|auth|password)[A-Za-z0-9_-]*)["']?\s*[:=]\s*["']?(?:(?:Bearer|Basic|Token)[ \t]+)?)[^\s,;'"}\]&]+""",
         RegexOption.IGNORE_CASE,
     )
-    private val AUTH_SCHEME_VALUE_REGEX = Regex("""^(?:Bearer|Basic)\s+(.+)$""", RegexOption.IGNORE_CASE)
+    private val AUTH_SCHEME_VALUE_REGEX = Regex("""^(?:Bearer|Basic|Token)\s+(.+)$""", RegexOption.IGNORE_CASE)
 
     private val SENSITIVE_HEADER_EXACT = setOf(
         "authorization",

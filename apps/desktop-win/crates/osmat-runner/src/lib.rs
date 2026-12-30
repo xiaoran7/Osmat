@@ -7,6 +7,7 @@ pub mod config;
 pub mod control_cli;
 pub mod discovery;
 pub mod identity_init;
+pub(crate) mod identity_validation;
 pub mod lifecycle;
 pub mod migration;
 pub mod process_probe;
@@ -17,10 +18,11 @@ pub use config::{
     build_unified_runner_launch_spec, configured_runner_port, default_user_home_dir,
     discover_osmat_runner_binary_full, discover_osmat_runner_binary_in,
     ensure_runner_identity_initialized, has_valid_runner_identity, inspect_runner_meta,
-    is_ephemeral_workspace_path, legacy_agenthub_home_dir, load_runner_prefs_from, osmat_home_root,
-    osmat_runner_home_dir, read_freshest_local_web_token, redact_diagnostic_endpoint_url,
-    save_runner_prefs_to, OsmatRunnerPrefs, RunnerPublicMeta, UnifiedRunnerLaunchSpec,
-    DEFAULT_RUNNER_PORT,
+    is_ephemeral_workspace_path, is_legacy_binding_migrated, legacy_agenthub_home_dir,
+    load_runner_prefs_from, osmat_home_root, osmat_runner_home_dir, read_freshest_local_web_token,
+    read_legacy_migration_marker, redact_diagnostic_endpoint_url, save_runner_prefs_to,
+    LegacyMigrationMarker, OsmatRunnerPrefs, RunnerPublicMeta, UnifiedRunnerLaunchSpec,
+    DEFAULT_RUNNER_PORT, LEGACY_MIGRATION_MARKER_FILE,
 };
 pub use discovery::{
     discover_local_agent_providers, file_modified_epoch_ms, filter_clean_workspaces,
@@ -37,7 +39,8 @@ pub use lifecycle::{
     RUNNER_PREFS_SAVE_FAILED_MSG,
 };
 pub use migration::{
-    migrate_legacy_config_between, migrate_legacy_runtime_state_between, LegacyMigrationReport,
+    clear_runner_binding, migrate_legacy_config_between, migrate_legacy_runtime_state_between,
+    write_legacy_migration_marker, LegacyMigrationReport,
 };
 pub use osmat_win_driver::{
     build_doctor_report, collect_system_snapshot, DesktopHostDoctorReport, DeviceSystemSnapshot,

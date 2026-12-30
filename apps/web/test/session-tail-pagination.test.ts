@@ -558,5 +558,125 @@ describe('tail-first session pagination client and store hydration', () => {
       ),
     );
     expect(loadingHtml).toContain('正在加载更早消息…');
+
+    const errorHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(OsmatRemoteTimeline, {
+          store: { ...store, activeSessionPagination: { ...pagination, olderHistoryError: 'load_failed' } },
+          isMobile: false,
+        }),
+      ),
+    );
+    expect(errorHtml).toContain('role="alert"');
+    expect(errorHtml).toContain('重试加载更早消息');
+  });
+
+  it('keeps rendered entries intact and surfaces clearable olderHistoryError on non-destructive loadFullHistory and loadOlderHistory HTTP 500', async () => {
+    await connectServerHub();
+    const allEntries = makeLinearEntries(140, 'err');
+    let failMode: 'none' | 'older' | 'full' = 'none';
+    let resolveDeferredFull: ((res: Response) => void) | null = null;
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = new URL(String(input), 'http://127.0.0.1:4390');
+      const isTail = url.searchParams.get('tail') === '1';
+      const hasOffset = url.searchParams.has('offset');
+      if (isTail) {
+        return Response.json({
+          ok: true,
+          session: makeSession('sess-err', allEntries.slice(40), allEntries.at(-1)!.id),
+          totalEntries: 140,
+          offset: 40,
+          limit: 100,
+          hasMore: true,
+        });
+      }
+      if (hasOffset) {
+        if (failMode === 'older') return new Response('Internal Error', { status: 500 });
+        return Response.json({
+          ok: true,
+          session: makeSession('sess-err', allEntries.slice(0, 40), allEntries.at(-1)!.id),
+          totalEntries: 140,
+          offset: 0,
+          limit: 40,
+          hasMore: false,
+        });
+      }
+      if (failMode === 'full') return new Response('Internal Error', { status: 500 });
+      return await new Promise<Response>((resolve) => {
+        resolveDeferredFull = resolve;
+      });
+    }));
+
+    let sessions: PersistentChatSession[] = [makeSession('sess-err', [], allEntries.at(-1)!.id)];
+    const sessionsRef = { current: sessions };
+    const setSessions = (next: PersistentChatSession[] | ((prev: PersistentChatSession[]) => PersistentChatSession[])) => {
+      sessions = typeof next === 'function' ? next(sessions) : next;
+      sessionsRef.current = sessions;
+    };
+    const setHistory = vi.fn();
+
+    const { render } = mountPaginationHook({
+      sessionsRef,
+      setSessions,
+      activeSessionIdRef: { current: 'sess-err' },
+      selectSessionSeqRef: { current: 0 },
+      gatewayScopeSeqRef: { current: 0 },
+      deletedSessionIdsRef: { current: new Set<string>() },
+      streamingRunRef: { current: null },
+      getLiveEntries: () => [],
+      setHistory,
+    });
+
+    await render().loadHistory('sess-err');
+    expect(sessions[0]!.entries).toHaveLength(100);
+    setHistory.mockClear();
+
+    // 1. loadOlderHistory HTTP 500 clears loadingOlder and sets olderHistoryError without losing entries.
+    failMode = 'older';
+    expect(await render().loadOlderHistory('sess-err')).toBe(false);
+    expect(sessions[0]!.entries).toHaveLength(100);
+    expect(render().paginationBySession['sess-err']).toMatchObject({
+      loadedOffset: 40,
+      hasMoreOlder: true,
+      loadingOlder: false,
+      olderHistoryError: 'load_failed',
+    });
+
+    // 2. loadFullHistory HTTP 500 is non-destructive (never sets full-screen loading/failed).
+    failMode = 'full';
+    expect(await render().loadFullHistory('sess-err')).toBeNull();
+    expect(setHistory).not.toHaveBeenCalled();
+    expect(sessions[0]!.entries).toHaveLength(100);
+    expect(render().paginationBySession['sess-err']).toMatchObject({
+      loadedOffset: 40,
+      hasMoreOlder: true,
+      loadingOlder: false,
+      olderHistoryError: 'load_failed',
+    });
+
+    // 3. Retry loadFullHistory sets loadingOlder=true while in-flight, then commits all 140 entries and clears error.
+    failMode = 'none';
+    const fullPromise = render().loadFullHistory('sess-err');
+    expect(setHistory).not.toHaveBeenCalled();
+    expect(render().paginationBySession['sess-err']).toMatchObject({
+      loadingOlder: true,
+      olderHistoryError: null,
+    });
+    expect(resolveDeferredFull).not.toBeNull();
+    resolveDeferredFull!(Response.json({ ok: true, session: makeSession('sess-err', allEntries, allEntries.at(-1)!.id) }));
+
+    const fullLoaded = await fullPromise;
+    expect(fullLoaded?.entries).toHaveLength(140);
+    expect(sessions[0]!.entries).toHaveLength(140);
+    expect(render().paginationBySession['sess-err']).toMatchObject({
+      totalEntries: 140,
+      loadedOffset: 0,
+      hasMoreOlder: false,
+      loadingOlder: false,
+      olderHistoryError: null,
+    });
   });
 });

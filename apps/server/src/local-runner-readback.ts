@@ -464,11 +464,7 @@ export async function readSessionDirect(params: {
     eventsTranslated.body.snapshot_required === true ||
     eventsTranslated.body.truncated === true;
   if (isSnapshotReset) {
-    const resetCursor =
-      typeof eventsTranslated.body.cursor === 'number' && Number.isSafeInteger(eventsTranslated.body.cursor)
-        ? eventsTranslated.body.cursor
-        : undefined;
-    replyDeltaCache?.clearSession(runnerId, cleanHub, resetCursor);
+    replyDeltaCache?.clearSession(runnerId, cleanHub);
   }
   const frames = Array.isArray(eventsTranslated.body.events)
     ? (eventsTranslated.body.events as Array<{ cursor: number; payload: Record<string, unknown> }>)

@@ -272,6 +272,19 @@ describe('consumeSseResponse framing and comments', () => {
   });
 });
 
+it('reports the selected DAG mode when compiling a weak model plan offline', async () => {
+  const events: NormalizedRunStreamEvent[] = [];
+  await streamProductRun(baseStreamParams(new AbortController().signal, event => events.push(event), {
+    connectionMode: 'browser-local',
+    harnessMode: 'omo-dag',
+    strengthProfile: 'weak-omo',
+    permissionPolicy: 'plan',
+  }));
+  expect(events.find(event => event.type === 'run_start')).toMatchObject({ resolvedMode: 'omo-dag' });
+  const compiled = events.find(event => event.type === 'prompt_compiled');
+  expect(compiled?.prompt.combinedText).toContain('<plan_mode_readonly>');
+});
+
 describe('post-terminal stream close handling', () => {
   it('runAttachActiveRunLoop returns true cleanly when stream throws after run_done or run_error', async () => {
     for (const terminalType of ['run_done', 'run_error'] as const) {

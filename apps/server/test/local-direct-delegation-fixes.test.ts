@@ -379,28 +379,32 @@ describe('local-direct delegation fixes (cursor scoping, suffix dedup, pre-deliv
     }
 
     // 3. Advance journal to completion (cursor 3: 'hello world', cursor 4: turn/completed)
-    //    Concurrent reads at after=1, after=2, after=0, plus a stale after=9999 reset must not interfere
+    //    Concurrent and repeated reads at after=1, after=2, after=0 must replay identically
     visibleCursor = 4;
-    const [tail1a, tail1b, tail2a, tail2b, full0, staleReset] = await Promise.all([
+    const [tail1a, tail1b, tail2a, tail2b, full0] = await Promise.all([
       localClient.readSessionDirect(runnerId, hubSessionId, 1),
       localClient.readSessionDirect(runnerId, hubSessionId, 1),
       localClient.readSessionDirect(runnerId, hubSessionId, 2),
       localClient.readSessionDirect(runnerId, hubSessionId, 2),
       localClient.readSessionDirect(runnerId, hubSessionId, 0),
-      localClient.readSessionDirect(runnerId, hubSessionId, 9999),
     ]);
     expect(tail1a.body.replies).toEqual([{ cursor: 3, text: 'world', itemId: 'item-r' }]);
     expect(tail1b.body.replies).toEqual([{ cursor: 3, text: 'world', itemId: 'item-r' }]);
     expect(tail2a.body.replies).toEqual([{ cursor: 3, text: 'rld', itemId: 'item-r' }]);
     expect(tail2b.body.replies).toEqual([{ cursor: 3, text: 'rld', itemId: 'item-r' }]);
     expect(full0.body.replies).toEqual([{ cursor: 3, text: 'hello world', itemId: 'item-r' }]);
-    expect(staleReset.body.reset).toBe(true);
 
-    // 4. Subsequent retry of completion page after turn/completed and stale reset still replays identically
+    // 4. Subsequent retry of completion page after turn/completed still replays identically
     const tail1Retry = await localClient.readSessionDirect(runnerId, hubSessionId, 1);
     const tail2Retry = await localClient.readSessionDirect(runnerId, hubSessionId, 2);
     expect(tail1Retry.body.replies).toEqual([{ cursor: 3, text: 'world', itemId: 'item-r' }]);
     expect(tail2Retry.body.replies).toEqual([{ cursor: 3, text: 'rld', itemId: 'item-r' }]);
+
+    // 5. A snapshot_required reset unconditionally evicts cached session deltas so post-reset reads never slice against stale prefixes
+    const staleReset = await localClient.readSessionDirect(runnerId, hubSessionId, 9999);
+    expect(staleReset.body.reset).toBe(true);
+    const afterReset = await localClient.readSessionDirect(runnerId, hubSessionId, 1);
+    expect(afterReset.body.replies).toEqual([{ cursor: 3, text: 'hello world', itemId: 'item-r' }]);
   });
 
   it('maps pre-delivery 503 errors to definite rejected status while keeping post-send 502/504/command_timeout as indeterminate', async () => {

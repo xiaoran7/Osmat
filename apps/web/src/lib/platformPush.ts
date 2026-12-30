@@ -22,6 +22,7 @@ export const PLATFORM_PUSH_OWNER_STORAGE_KEY = 'osmat.v26.platform-push-owner';
 export const OSMAT_PUSH_SUBSCRIPTION_CHANGED_MESSAGE = 'osmat:push-subscription-changed';
 export const PLATFORM_PUSH_ROTATION_HANDOFF_CACHE = 'osmat-push-rotation-handoff-v1';
 export const PLATFORM_PUSH_ROTATION_HANDOFF_KEY = '/__osmat_push_rotation_handoff__';
+export const PLATFORM_PUSH_OWNER_CACHE_KEY = '/__osmat_push_owner__';
 
 interface StoredPushOwnerRecord {
   userId: string;
@@ -124,6 +125,33 @@ async function clearPendingPushRotation(): Promise<void> {
   }
 }
 
+async function writeSwPushOwnerCache(userId: string, endpoint: string): Promise<void> {
+  const storage = getCacheStorageSafe();
+  if (!storage || typeof Response === 'undefined') return;
+  try {
+    const cache = await storage.open(PLATFORM_PUSH_ROTATION_HANDOFF_CACHE);
+    await cache.put(
+      PLATFORM_PUSH_OWNER_CACHE_KEY,
+      new Response(JSON.stringify({ userId, endpoint }), {
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+  } catch {
+    /* ignore storage restrictions */
+  }
+}
+
+async function clearSwPushOwnerCache(): Promise<void> {
+  const storage = getCacheStorageSafe();
+  if (!storage) return;
+  try {
+    const cache = await storage.open(PLATFORM_PUSH_ROTATION_HANDOFF_CACHE);
+    await cache.delete(PLATFORM_PUSH_OWNER_CACHE_KEY);
+  } catch {
+    /* ignore storage restrictions */
+  }
+}
+
 async function reconcilePendingPushRotation(
   currentUserId: string,
   activeEndpoint: string,
@@ -151,6 +179,7 @@ async function reconcilePendingPushRotation(
   if (!writeStoredPushOwner(cleanUserId, pending.endpoint)) {
     return false;
   }
+  await writeSwPushOwnerCache(cleanUserId, pending.endpoint);
   await clearPendingPushRotation();
   return true;
 }
@@ -243,6 +272,33 @@ export async function inspectPlatformWebPush(currentUserId?: string): Promise<Pl
   }
 }
 
+export async function teardownForeignPlatformWebPush(
+  currentUserId: string | null | undefined,
+): Promise<boolean> {
+  const cleanUserId = currentUserId?.trim() ?? '';
+  if (!cleanUserId) return false;
+  const owner = readStoredPushOwner();
+  if (owner && owner.userId === cleanUserId) {
+    await writeSwPushOwnerCache(owner.userId, owner.endpoint);
+    return false;
+  }
+  clearStoredPushOwner();
+  await clearPendingPushRotation();
+  await clearSwPushOwnerCache();
+  if (!isWebPushSupported()) return false;
+  try {
+    const reg =
+      (await navigator.serviceWorker.getRegistration('/sw.js')) ??
+      (await navigator.serviceWorker.getRegistration());
+    const sub = reg ? await reg.pushManager.getSubscription() : null;
+    if (!sub) return false;
+    await sub.unsubscribe().catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function enablePlatformWebPush(currentUserId?: string): Promise<PlatformWebPushStatus> {
   if (!isWebPushSupported()) return 'unsupported';
   const perm = await Notification.requestPermission();
@@ -253,13 +309,24 @@ export async function enablePlatformWebPush(currentUserId?: string): Promise<Pla
   if (!vapidKey) return 'disabled';
   const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
   await navigator.serviceWorker.ready;
+  const cleanUserId = currentUserId?.trim() ?? '';
   let sub = await reg.pushManager.getSubscription();
   let createdLocally = false;
-  if (sub && !subscriptionMatchesVapidKey(sub, vapidKey)) {
-    await sub.unsubscribe().catch(() => {});
-    clearStoredPushOwner();
-    await clearPendingPushRotation();
-    sub = null;
+  if (sub) {
+    if (cleanUserId) {
+      await reconcilePendingPushRotation(cleanUserId, sub.endpoint);
+    }
+    const owner = readStoredPushOwner();
+    const ownerMatches =
+      !cleanUserId ||
+      (owner !== null && owner.userId === cleanUserId && owner.endpoint === sub.endpoint);
+    if (!subscriptionMatchesVapidKey(sub, vapidKey) || !ownerMatches) {
+      await sub.unsubscribe().catch(() => {});
+      clearStoredPushOwner();
+      await clearPendingPushRotation();
+      await clearSwPushOwnerCache();
+      sub = null;
+    }
   }
   if (!sub) {
     sub = await reg.pushManager.subscribe({
@@ -284,11 +351,12 @@ export async function enablePlatformWebPush(currentUserId?: string): Promise<Pla
       body: JSON.stringify(payload),
     });
     if (!res.ok) throw new Error(`push_save_${res.status}`);
-    const cleanUserId = currentUserId?.trim() ?? '';
     if (cleanUserId && endpoint) {
       writeStoredPushOwner(cleanUserId, endpoint);
+      await writeSwPushOwnerCache(cleanUserId, endpoint);
     } else {
       clearStoredPushOwner();
+      await clearSwPushOwnerCache();
     }
     await clearPendingPushRotation();
     return 'subscribed';
@@ -305,16 +373,21 @@ export async function disablePlatformWebPush(
 ): Promise<PlatformWebPushStatus> {
   clearStoredPushOwner();
   await clearPendingPushRotation();
+  await clearSwPushOwnerCache();
   if (!isWebPushSupported()) return 'unsupported';
   const reg = await navigator.serviceWorker.getRegistration('/sw.js') ?? (await navigator.serviceWorker.getRegistration());
   const sub = reg ? await reg.pushManager.getSubscription() : null;
   if (sub) {
     if (!options?.skipServerDelete) {
-      await platformFetch('/v1/push/subscriptions', {
-        method: 'DELETE',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ endpoint: sub.endpoint }),
-      }).catch(() => {});
+      try {
+        await platformFetch('/v1/push/subscriptions', {
+          method: 'DELETE',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ endpoint: sub.endpoint }),
+        });
+      } catch {
+        /* always proceed to local browser unsubscribe */
+      }
     }
     await sub.unsubscribe().catch(() => {});
   }
@@ -332,7 +405,9 @@ function syncRotatedPlatformPushOwner(data: unknown, currentUserId: string): boo
   const owner = readStoredPushOwner();
   if (!owner || owner.userId !== cleanUserId) return false;
   if (oldEndpoint && owner.endpoint !== oldEndpoint) return false;
-  return writeStoredPushOwner(cleanUserId, endpoint);
+  if (!writeStoredPushOwner(cleanUserId, endpoint)) return false;
+  void writeSwPushOwnerCache(cleanUserId, endpoint);
+  return true;
 }
 
 async function reconcilePendingPushRotationFromServiceWorker(

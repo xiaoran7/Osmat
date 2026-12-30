@@ -261,8 +261,9 @@ class AgentHubGetAccountFenceTest {
             releaseWrite.countDown()
 
             val postRes = postFuture.get(5, TimeUnit.SECONDS)
-            assertTrue("POST must return its real 200 response", postRes.ok)
-            assertEquals(200, postRes.status)
+            assertFalse("Stale Account A POST must be fenced on account switch", postRes.ok)
+            assertEquals(499, postRes.status)
+            assertTrue(postRes.bodyJson.contains("CLIENT_ABORTED"))
             assertEquals("Non-idempotent POST must execute exactly once", 1, writeCount.get())
             assertEquals("Stale FCM sync callback must be skipped after account switch", 0, fcmCallbackCount.get())
         } finally {

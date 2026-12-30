@@ -72,6 +72,7 @@ class OnDeviceAgentRunner(
         val effort: String? = null,
         val truncateBeforeEntryId: String? = null,
         val enableApprovals: Boolean = true,
+        val contextWindow: Int? = null,
         val thresholdPct: Int = 78,
         val keepRecentTurns: Int = 2,
         val initialSessionEpoch: Long? = null,
@@ -246,6 +247,7 @@ class OnDeviceAgentRunner(
 
         fun buildPrompt() = OnDeviceAgentHelpers.buildSystemPrompt(configStore, storedCfg.startInstruction, resolvedMode, resolvedPermissionPolicy)
         var systemPrompt = buildPrompt()
+        val usageAcc = OnDeviceAgentEventSupport.RunUsageAccumulator()
         var checkpointNumber = 0
         fun stageCheckpoint(note: String, keep: Int, foldOnly: Boolean = false, overflowRecovery: Boolean = false): OnDeviceCompactionSupport.StagedCompaction {
             sanitizeLiveConversation()
@@ -279,6 +281,7 @@ class OnDeviceAgentRunner(
                 isCancelled = isWireCancelled,
             ) ?: return null
             checkpointNumber += 1
+            usageAcc.resetThresholdBaseline()
             if (!staged.foldOnly) systemPrompt = buildPrompt()
             OnDeviceAgentEventSupport.emitCompaction(emit, params.runId, params.sessionId, trigger, committed)
             return committed
@@ -339,7 +342,7 @@ class OnDeviceAgentRunner(
         fun estimateTokens() = OnDeviceAgentHelpers.estimateConversationTokens(systemPrompt, conversation, resolvedProtocol) +
             contextTools.active.sumOf { it.description.length + it.inputSchema.toString().length } / 4
         var lastCheckSize = 0
-        val contextWindow = OnDeviceAgentHelpers.estimateContextWindow(resolvedModel)
+        val contextWindow = params.contextWindow?.takeIf { it > 0 } ?: OnDeviceAgentHelpers.estimateContextWindow(resolvedModel)
         val thinkingBudget = OnDeviceAgentHelpers.resolveThinkingBudget(resolvedEffort, resolvedProtocol, resolvedModel)
 
         val fullAssistantReply = StringBuilder()
@@ -347,7 +350,6 @@ class OnDeviceAgentRunner(
         var latestUserPrompt = params.prompt
         var completedTurns = 0
         var endedOnToolExecution = false
-        val usageAcc = OnDeviceAgentEventSupport.RunUsageAccumulator()
         var lastCallSig: String? = null
         var consecutiveRepeats = 0
         var boulderNudgeSent = false
@@ -357,12 +359,8 @@ class OnDeviceAgentRunner(
         fun emitLoopRunError(turn: Int, code: String, message: String, aborted: Boolean = false) {
             val includeUsage = completedTurns > 0 || usageAcc.hasRecordedUsage
             OnDeviceAgentEventSupport.emitRunError(
-                emit = emit,
-                runId = params.runId,
-                sessionId = params.sessionId,
-                turn = turn,
-                code = code,
-                message = message,
+                emit = emit, runId = params.runId, sessionId = params.sessionId,
+                turn = turn, code = code, message = message,
                 usage = if (includeUsage) usageAcc.totalUsage() else null,
                 lastTurnUsage = if (includeUsage) usageAcc.lastTurnUsage else null,
                 aborted = aborted,
@@ -398,10 +396,10 @@ class OnDeviceAgentRunner(
                 emit("turn_start", buildJsonObject { put("type", "turn_start"); put("runId", params.runId); put("sessionId", params.sessionId); put("turn", turn) })
 
                 if (params.thresholdPct > 0) {
-                    val size = estimateTokens()
-                    if (size > contextWindow * params.thresholdPct / 100 && size > lastCheckSize) {
-                        checkpoint("threshold", "Earlier context", params.keepRecentTurns)
-                        lastCheckSize = estimateTokens()
+                    val size = usageAcc.calibratedContextTokens(estimateTokens())
+                    if (size.toLong() > contextWindow.toLong() * params.thresholdPct / 100L && size > lastCheckSize) {
+                        val outcome = checkpoint("threshold", "Earlier context", params.keepRecentTurns)
+                        lastCheckSize = if (outcome.compacted) estimateTokens() else size
                     }
                 }
                 fun invokeTurn(
@@ -423,8 +421,9 @@ class OnDeviceAgentRunner(
                     },
                 )
 
+                val turnBaseline = estimateTokens()
                 var turnOutcome = invokeTurn()
-                usageAcc.record(turnOutcome.usage)
+                usageAcc.record(turnOutcome.usage, turnBaseline)
                 checkCancelled()
                 if (!turnOutcome.ok && OnDeviceAgentHelpers.isContextOverflowError(turnOutcome.statusCode, turnOutcome.errorMessage)) {
                     val staged = stageCheckpoint("Context limit", 1, overflowRecovery = true)
@@ -434,6 +433,7 @@ class OnDeviceAgentRunner(
                         checkCancelled()
                         if (turnOutcome.ok && !isWireCancelled()) {
                             commitCheckpoint("overflow-recovery", staged)
+                            usageAcc.recordThresholdUsage(turnOutcome.usage, estimateTokens())
                         }
                     }
                 }
@@ -479,7 +479,7 @@ class OnDeviceAgentRunner(
                 pendingPersist.add(SecureConfigStore.StoredSessionMessage(
                     role = "assistant", content = turnOutcome.text, timestampMs = System.currentTimeMillis(),
                     entryId = assistantEntryId, modelId = resolvedModel, thinking = turnOutcome.thinking,
-                    thinkingBlocks = turnOutcome.thinkingBlocks.map { SecureConfigStore.StoredThinkingBlock(it.thinking, it.signature, it.redactedData) },
+                    thinkingBlocks = turnOutcome.thinkingBlocks.map(OnDeviceAgentHelpers::toStoredThinkingBlock),
                     reasoningContent = turnOutcome.reasoningContent,
                     toolCalls = normalizedCalls.map {
                         val persistedArgs = if (isMemoryManageToolName(it.name)) {
@@ -548,15 +548,16 @@ class OnDeviceAgentRunner(
                         call.name == "context_checkpoint" || call.name == "tool_search" ->
                             contextTools.execute(
                                 call,
-                                estimateTokens(),
+                                usageAcc.calibratedContextTokens(estimateTokens()),
                                 contextWindow,
-                                usageAcc.totalUsage(),
+                                usageAcc.thresholdUsage,
                                 activeAgentHubAccount = pcAccountBefore,
                             ) {
                                 configStore.getSession(params.sessionId)?.messages.orEmpty() + pendingPersist
                             }
                         else -> runGuardedToolCall(
                             params, resolvedPermissionPolicy, runControl, sessionAllowedTools, grantedAllowedToolsInRun, sessionEpoch, turn, call,
+                            expectedPcAccount = pcAccountBefore, activeAgentHubAccount = ::activeAgentHubAccount,
                             onTodoUpdated = { todos ->
                                 currentTodos = todos
                                 emit("todo_update", buildJsonObject { put("type", "todo_update"); put("runId", params.runId); put("sessionId", params.sessionId); put("todos", todos) })
@@ -704,9 +705,9 @@ class OnDeviceAgentRunner(
         runControl: AgentRunControl?,
         sessionAllowedTools: MutableSet<String>,
         grantedAllowedToolsInRun: MutableSet<String>,
-        sessionEpoch: Long,
-        turn: Int,
-        call: PhoneDirectWireClient.AgentToolCall,
+        sessionEpoch: Long, turn: Int, call: PhoneDirectWireClient.AgentToolCall,
+        expectedPcAccount: AgentHubAccountScope?,
+        activeAgentHubAccount: () -> AgentHubAccountScope?,
         onTodoUpdated: (JsonArray) -> Unit,
         onShellDelta: (String, String) -> Unit,
         checkCancelled: suspend () -> Unit,
@@ -724,6 +725,7 @@ class OnDeviceAgentRunner(
                 val denied = dec.reason?.takeIf { it.isNotBlank() } ?: "用户拒绝执行工具 ${call.name}。"
                 return Triple("blocked", false, buildJsonObject { put("ok", false); put("code", "USER_DENIED_APPROVAL"); put("error", "[USER_DENIED_APPROVAL] $denied") }.toString())
             }
+            OnDeviceToolPersistenceSupport.checkRemotePcAccountFence(call.name, expectedPcAccount, activeAgentHubAccount())?.let { return it }
             if (dec.allowInSession && approvalReq.code != "HIGH_RISK_SHELL_APPROVAL") {
                 sessionAllowedTools.add(call.name)
                 grantedAllowedToolsInRun.add(call.name)
@@ -734,11 +736,10 @@ class OnDeviceAgentRunner(
                 }
             }
         }
+        OnDeviceToolPersistenceSupport.checkRemotePcAccountFence(call.name, expectedPcAccount, activeAgentHubAccount())?.let { return it }
         val currentJob = currentCoroutineContext()[Job]
-        val isCancelled: () -> Boolean = {
-            runControl?.isCancelled?.invoke() == true ||
-                currentJob?.isCancelled == true ||
-                Thread.currentThread().isInterrupted
+        val isCancelled = {
+            runControl?.isCancelled?.invoke() == true || currentJob?.isCancelled == true || Thread.currentThread().isInterrupted
         }
         val (ok, rawOut) = if (call.name == "pc_list_devices" || call.name == "pc_control") {
             crossDeviceBridge?.executePcTool(call.name, call.arguments, isCancelled, runControl?.onAbortableConnection)

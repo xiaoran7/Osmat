@@ -7,25 +7,13 @@
 import type { DesktopRunnerStatus } from './agenthub-runner-sidecar.js';
 import {
   asObj,
-  buildGatewayDegradationMeta,
-  buildLocalDirectDiscovery,
-  buildWorkspacePathToIdMap,
-  inferProviderFromBinding,
   localWorkspaces,
-  mergeLocalRunnerHelloCapabilities,
-  mergeRunnerWorkspaces,
-  normalizeProviderHint,
-  normalizeProviderSessionKey,
-  projectLocalRunnerCapabilities,
-  sanitizeCloudWorkspaceLabels,
   unwrapDaemonResult,
 } from './local-runner-merge.js';
-import { mergeModelCatalogs, normalizeModelsPayload } from './local-runner-models.js';
+import { normalizeModelsPayload } from './local-runner-models.js';
 import {
   detectBindingHostGenerationMismatch,
-  isLocalBindingTurnActive,
   LOCAL_UNBOUND_RUNNER_ID,
-  type LocalDirectHttpResult,
 } from './local-runner-protocol.js';
 
 export const LOCAL_SNAPSHOT_TTL_MS = 2_000;
@@ -80,6 +68,46 @@ export interface LocalRunnerLightSnapshot {
   cursor: number;
 }
 
+export interface LocalRunnerSessionSnapshot extends LocalRunnerLightSnapshot {
+  workspaces: string[];
+  workspaceLabels: Record<string, string>;
+  codexTurnSteer?: boolean;
+}
+
+export type LocalRunnerWorkspaceMeta = Pick<LocalRunnerSessionSnapshot, 'workspaces' | 'workspaceLabels'> &
+  Partial<Pick<LocalRunnerLiveSnapshot, 'availableAgents' | 'codexTurnSteer'>>;
+
+export const ABORT_RACE_SIGNAL = Symbol('abort_race_signal');
+
+export async function raceWithAbortSignal<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T | typeof ABORT_RACE_SIGNAL> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return ABORT_RACE_SIGNAL;
+  }
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<typeof ABORT_RACE_SIGNAL>((resolve) => {
+    onAbort = () => {
+      void promise.catch(() => undefined);
+      resolve(ABORT_RACE_SIGNAL);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, abortPromise]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+export async function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | null> {
+  const res = await raceWithAbortSignal(promise, signal);
+  return res === ABORT_RACE_SIGNAL ? null : res;
+}
+
 export function buildLocalRunnerIdentity(
   status: VerifiedLocalRunnerStatus,
   defaultRunnerId = LOCAL_UNBOUND_RUNNER_ID,
@@ -110,7 +138,13 @@ export function isCacheableLocalLiveSnapshot(snap: LocalRunnerLiveSnapshot | nul
   return true;
 }
 
-export function toLocalLightSnapshot(snap: LocalRunnerLiveSnapshot): LocalRunnerLightSnapshot {
+export function isCacheableLocalSessionSnapshot(snap: LocalRunnerSessionSnapshot | null | undefined): boolean {
+  if (!snap) return false;
+  if (detectBindingHostGenerationMismatch(snap.hostGeneration, snap.sessions)) return false;
+  return true;
+}
+
+export function toLocalLightSnapshot(snap: LocalRunnerLightSnapshot): LocalRunnerLightSnapshot {
   return {
     runnerId: snap.runnerId,
     deviceName: snap.deviceName,
@@ -121,6 +155,46 @@ export function toLocalLightSnapshot(snap: LocalRunnerLiveSnapshot): LocalRunner
     pendingQuestions: snap.pendingQuestions,
     cursor: snap.cursor,
   };
+}
+
+export function selectFreshCachedSessionSnapshot(
+  cachedSession: CachedSnapshotEntry<LocalRunnerSessionSnapshot> | null,
+  cachedLive: CachedSnapshotEntry<LocalRunnerLiveSnapshot> | null,
+  expectedIdentity?: LocalRunnerIdentity | null,
+  now = Date.now(),
+): LocalRunnerSessionSnapshot | null {
+  const session =
+    cachedSession &&
+    now - cachedSession.at < LOCAL_SNAPSHOT_TTL_MS &&
+    isCacheableLocalSessionSnapshot(cachedSession.snap) &&
+    (!expectedIdentity || matchesLocalRunnerIdentity(cachedSession.snap, expectedIdentity))
+      ? cachedSession
+      : null;
+  const live =
+    cachedLive &&
+    now - cachedLive.at < LOCAL_SNAPSHOT_TTL_MS &&
+    isCacheableLocalSessionSnapshot(cachedLive.snap) &&
+    (!expectedIdentity || matchesLocalRunnerIdentity(cachedLive.snap, expectedIdentity))
+      ? cachedLive
+      : null;
+  if (session && (!live || session.at >= live.at)) return session.snap;
+  if (live) {
+    const s = live.snap;
+    return {
+      runnerId: s.runnerId,
+      deviceName: s.deviceName,
+      hostGeneration: s.hostGeneration,
+      port: s.port,
+      workspaces: s.workspaces,
+      workspaceLabels: s.workspaceLabels,
+      sessions: s.sessions,
+      pendingApprovals: s.pendingApprovals,
+      pendingQuestions: s.pendingQuestions,
+      cursor: s.cursor,
+      ...(typeof s.codexTurnSteer === 'boolean' ? { codexTurnSteer: s.codexTurnSteer } : {}),
+    };
+  }
+  return null;
 }
 
 export function getFreshCachedLiveCatalog(
@@ -254,6 +328,144 @@ export async function reconcileLocalSnapshotGenerationMismatch(params: {
   return { status: refreshed, payload: nextPayload, allowCache };
 }
 
+export function parseLocalSessionSnapshot(params: {
+  status: VerifiedLocalRunnerStatus;
+  statusResJson: unknown;
+  snapResJson: unknown;
+  defaultRunnerId?: string;
+}): LocalRunnerSessionSnapshot | null {
+  const { status, statusResJson, snapResJson, defaultRunnerId = LOCAL_UNBOUND_RUNNER_ID } = params;
+  const payload = extractLocalSnapshotPayload(snapResJson);
+  if (!payload) return null;
+  const statusObj = unwrapDaemonResult(statusResJson) ?? {};
+  const hostGeneration =
+    typeof statusObj.host_generation === 'string' && statusObj.host_generation.trim()
+      ? statusObj.host_generation.trim()
+      : status.hostGeneration;
+  const { workspaces, workspaceLabels } = localWorkspaces(statusObj.workspaces);
+  return {
+    runnerId: status.deviceId?.trim() || defaultRunnerId,
+    deviceName: status.deviceName?.trim() || '本机 osmat-runner',
+    port: status.port,
+    hostGeneration,
+    workspaces,
+    workspaceLabels,
+    sessions: payload.sessions,
+    pendingApprovals: payload.pendingApprovals,
+    pendingQuestions: payload.pendingQuestions,
+    cursor: payload.cursor,
+  };
+}
+
+async function reconcileStatusSnapshotCore<T extends LocalRunnerLightSnapshot>(params: {
+  initialStatus: VerifiedLocalRunnerStatus;
+  parsed: T;
+  getVerifiedStatus: () => Promise<VerifiedLocalRunnerStatus | null>;
+  refetch: (refreshed: VerifiedLocalRunnerStatus) => Promise<T | null>;
+  filterOnPersistentMismatch: boolean;
+  defaultRunnerId: string;
+}): Promise<{ snapshot: T; stable: boolean }> {
+  const { initialStatus, parsed, getVerifiedStatus, refetch, filterOnPersistentMismatch, defaultRunnerId } = params;
+  const refreshed = await getVerifiedStatus();
+  if (!refreshed) {
+    return {
+      snapshot: filterOnPersistentMismatch
+        ? { ...parsed, sessions: filterBindingsMatchingHostGeneration(parsed.hostGeneration, parsed.sessions) }
+        : parsed,
+      stable: false,
+    };
+  }
+  const initialRunnerId = initialStatus.deviceId?.trim() || defaultRunnerId;
+  const refreshedRunnerId = refreshed.deviceId?.trim() || defaultRunnerId;
+  const needsRetry =
+    refreshed.port !== initialStatus.port ||
+    refreshed.hostGeneration !== initialStatus.hostGeneration ||
+    refreshedRunnerId !== initialRunnerId ||
+    parsed.hostGeneration !== initialStatus.hostGeneration ||
+    parsed.hostGeneration !== refreshed.hostGeneration ||
+    detectBindingHostGenerationMismatch(refreshed.hostGeneration, parsed.sessions);
+  if (!needsRetry) return { snapshot: parsed, stable: true };
+
+  const retryParsed = await refetch(refreshed);
+  if (!retryParsed) {
+    const sessions = filterOnPersistentMismatch
+      ? filterBindingsMatchingHostGeneration(refreshed.hostGeneration, parsed.sessions)
+      : parsed.sessions;
+    return {
+      snapshot: {
+        ...parsed,
+        runnerId: refreshedRunnerId,
+        deviceName: refreshed.deviceName?.trim() || '本机 osmat-runner',
+        port: refreshed.port,
+        hostGeneration: refreshed.hostGeneration,
+        sessions,
+      },
+      stable: false,
+    };
+  }
+  const retryDrifted = retryParsed.hostGeneration !== refreshed.hostGeneration;
+  const retryMismatch =
+    detectBindingHostGenerationMismatch(refreshed.hostGeneration, retryParsed.sessions) ||
+    detectBindingHostGenerationMismatch(retryParsed.hostGeneration, retryParsed.sessions);
+  if (retryDrifted || retryMismatch) {
+    const sessions = filterOnPersistentMismatch
+      ? filterBindingsMatchingHostGeneration(retryParsed.hostGeneration, retryParsed.sessions)
+      : retryParsed.sessions;
+    return { snapshot: { ...retryParsed, sessions }, stable: false };
+  }
+  return { snapshot: retryParsed, stable: true };
+}
+
+export async function loadLocalSessionSnapshot(params: {
+  status: VerifiedLocalRunnerStatus;
+  fetchSessionResponses: (port: number) => Promise<{
+    statusRes: { ok: boolean; json: unknown | null };
+    snapRes: { ok: boolean; json: unknown | null };
+  }>;
+  getVerifiedStatus: (force: boolean) => Promise<VerifiedLocalRunnerStatus | null>;
+  onMismatchBeforeReconcile: () => { isCurrent: boolean; beforeInv: number; afterInv: number };
+  defaultRunnerId?: string;
+}): Promise<{ snapshot: LocalRunnerSessionSnapshot; allowCache: boolean; selfInv?: { beforeInv: number; afterInv: number } } | null> {
+  const defaultRunnerId = params.defaultRunnerId ?? LOCAL_UNBOUND_RUNNER_ID;
+  const { statusRes, snapRes } = await params.fetchSessionResponses(params.status.port);
+  if (!snapRes.ok) return null;
+  const parsed = parseLocalSessionSnapshot({
+    status: params.status,
+    statusResJson: statusRes.ok ? statusRes.json : null,
+    snapResJson: snapRes.json,
+    defaultRunnerId,
+  });
+  if (!parsed) return null;
+  const drifted = parsed.hostGeneration !== params.status.hostGeneration;
+  const mismatch = detectBindingHostGenerationMismatch(parsed.hostGeneration, parsed.sessions);
+  if (!drifted && !mismatch) {
+    return { snapshot: parsed, allowCache: isCacheableLocalSessionSnapshot(parsed) };
+  }
+  const { isCurrent, beforeInv, afterInv } = params.onMismatchBeforeReconcile();
+  const { snapshot, stable } = await reconcileStatusSnapshotCore({
+    initialStatus: params.status,
+    parsed,
+    getVerifiedStatus: () => params.getVerifiedStatus(!isCurrent),
+    filterOnPersistentMismatch: true,
+    defaultRunnerId,
+    refetch: async (refreshed) => {
+      const retry = await params.fetchSessionResponses(refreshed.port);
+      if (!retry.snapRes.ok) return null;
+      return parseLocalSessionSnapshot({
+        status: refreshed,
+        statusResJson: retry.statusRes.ok ? retry.statusRes.json : null,
+        snapResJson: retry.snapRes.json,
+        defaultRunnerId,
+      });
+    },
+  });
+  return {
+    snapshot,
+    allowCache: isCurrent && stable && isCacheableLocalSessionSnapshot(snapshot),
+    selfInv: { beforeInv, afterInv },
+  };
+}
+
 export function parseLocalLiveSnapshot(params: {
   status: VerifiedLocalRunnerStatus;
   statusResJson: unknown;
@@ -323,50 +535,17 @@ export async function reconcileLocalLiveCatalogMismatch(params: {
   allowLiveCache: boolean;
   allowLightCache: boolean;
 }> {
-  const {
-    initialStatus,
-    parsed,
-    getVerifiedStatus,
-    fetchCatalog,
-    filterOnPersistentMismatch = true,
-    defaultRunnerId = LOCAL_UNBOUND_RUNNER_ID,
-  } = params;
-  const refreshed = await getVerifiedStatus();
-  if (!refreshed) {
-    return {
-      snapshot: filterOnPersistentMismatch
-        ? { ...parsed, sessions: filterBindingsMatchingHostGeneration(parsed.hostGeneration, parsed.sessions) }
-        : parsed,
-      allowLiveCache: false,
-      allowLightCache: false,
-    };
-  }
-
-  const initialRunnerId = initialStatus.deviceId?.trim() || defaultRunnerId;
-  const refreshedRunnerId = refreshed.deviceId?.trim() || defaultRunnerId;
-  const statusChanged =
-    refreshed.port !== initialStatus.port ||
-    refreshed.hostGeneration !== initialStatus.hostGeneration ||
-    refreshedRunnerId !== initialRunnerId;
-  const parsedDrifted =
-    parsed.hostGeneration !== initialStatus.hostGeneration ||
-    parsed.hostGeneration !== refreshed.hostGeneration;
-  const needsRetry =
-    statusChanged ||
-    parsedDrifted ||
-    detectBindingHostGenerationMismatch(refreshed.hostGeneration, parsed.sessions);
-
-  if (!needsRetry) {
-    return {
-      snapshot: parsed,
-      allowLiveCache: isCacheableLocalLiveSnapshot(parsed),
-      allowLightCache: true,
-    };
-  }
-
-  const retry = await fetchCatalog(refreshed.port);
-  const retryParsed = retry.snapRes.ok
-    ? parseLocalLiveSnapshot({
+  const defaultRunnerId = params.defaultRunnerId ?? LOCAL_UNBOUND_RUNNER_ID;
+  const { snapshot, stable } = await reconcileStatusSnapshotCore({
+    initialStatus: params.initialStatus,
+    parsed: params.parsed,
+    getVerifiedStatus: params.getVerifiedStatus,
+    filterOnPersistentMismatch: params.filterOnPersistentMismatch ?? true,
+    defaultRunnerId,
+    refetch: async (refreshed) => {
+      const retry = await params.fetchCatalog(refreshed.port);
+      if (!retry.snapRes.ok) return null;
+      return parseLocalLiveSnapshot({
         status: refreshed,
         statusResJson: retry.statusRes.json,
         snapResJson: retry.snapRes.json,
@@ -374,310 +553,23 @@ export async function reconcileLocalLiveCatalogMismatch(params: {
         discoverResJson: retry.discoverRes.json,
         modelsResJson: retry.modelsRes?.json,
         defaultRunnerId,
-      })
-    : null;
-  if (!retryParsed) {
-    const sessions = filterOnPersistentMismatch
-      ? filterBindingsMatchingHostGeneration(refreshed.hostGeneration, parsed.sessions)
-      : parsed.sessions;
-    return {
-      snapshot: {
-        ...parsed,
-        runnerId: refreshedRunnerId,
-        deviceName: refreshed.deviceName?.trim() || '本机 osmat-runner',
-        port: refreshed.port,
-        hostGeneration: refreshed.hostGeneration,
-        sessions,
-      },
-      allowLiveCache: false,
-      allowLightCache: false,
-    };
-  }
-
-  const retryDrifted = retryParsed.hostGeneration !== refreshed.hostGeneration;
-  const retryMismatch =
-    detectBindingHostGenerationMismatch(refreshed.hostGeneration, retryParsed.sessions) ||
-    detectBindingHostGenerationMismatch(retryParsed.hostGeneration, retryParsed.sessions);
-  if (retryDrifted || retryMismatch) {
-    const sessions = filterOnPersistentMismatch
-      ? filterBindingsMatchingHostGeneration(retryParsed.hostGeneration, retryParsed.sessions)
-      : retryParsed.sessions;
-    return {
-      snapshot: { ...retryParsed, sessions },
-      allowLiveCache: false,
-      allowLightCache: false,
-    };
-  }
-
-  return {
-    snapshot: retryParsed,
-    allowLiveCache: isCacheableLocalLiveSnapshot(retryParsed),
-    allowLightCache: true,
-  };
-}
-
-export function syncCachedCloudWorkspaceLabels(
-  cache: Map<string, string>,
-  cloudWorkspaces: unknown,
-  cloudLabels?: Record<string, string> | null,
-): Record<string, string> | null {
-  if (Array.isArray(cloudWorkspaces)) {
-    const activeIds = new Set<string>();
-    for (const item of cloudWorkspaces) {
-      if (typeof item !== 'string') continue;
-      const ws = item.trim();
-      if (ws) activeIds.add(ws);
-    }
-    for (const [pathKey, wsId] of cache.entries()) {
-      if (!activeIds.has(wsId)) cache.delete(pathKey);
-    }
-  }
-  const sanitized = sanitizeCloudWorkspaceLabels(cloudWorkspaces, cloudLabels);
-  for (const [pathKey, wsId] of buildWorkspacePathToIdMap(sanitized)) {
-    cache.set(pathKey, wsId);
-  }
-  return sanitized;
-}
-
-export function upsertLocalRunnerEntry(params: {
-  baseRunners: Array<Record<string, unknown>>;
-  live: LocalRunnerLightSnapshot;
-  local?: LocalRunnerLiveSnapshot;
-  fresh?: LocalRunnerLiveSnapshot;
-}): { prevCloudLabels: Record<string, string> | null; prevCloudWorkspaces: string[] | null } {
-  const { baseRunners, live, local, fresh } = params;
-  const existingRunnerIdx = baseRunners.findIndex((r) => String(r.runner_id ?? r.id ?? '') === live.runnerId);
-  const localCaps = projectLocalRunnerCapabilities(local?.codexTurnSteer);
-  if (existingRunnerIdx >= 0) {
-    const prev = baseRunners[existingRunnerIdx]!;
-    const prevHello = asObj(prev.hello);
-    const prevCloudWorkspaces = Array.isArray(prevHello?.workspaces)
-      ? prevHello.workspaces.filter((w): w is string => typeof w === 'string')
-      : null;
-    const prevLabels = asObj(prevHello?.workspace_labels) as Record<string, string> | null;
-    const prevCloudLabels = sanitizeCloudWorkspaceLabels(prevCloudWorkspaces, prevLabels);
-    const mergedWs = local
-      ? mergeRunnerWorkspaces(prevHello?.workspaces, prevCloudLabels, local.workspaces, local.workspaceLabels)
-      : null;
-    baseRunners[existingRunnerIdx] = {
-      ...prev,
-      online: true,
-      local_direct: true,
-      ...localCaps,
-      host_generation: live.hostGeneration,
-      device_name: prev.device_name ?? live.deviceName,
-      hello: {
-        ...mergeLocalRunnerHelloCapabilities(prevHello, local?.codexTurnSteer),
-        host_generation: live.hostGeneration,
-        pending_approvals: live.pendingApprovals,
-        pending_questions: live.pendingQuestions,
-        ...(mergedWs ? { workspaces: mergedWs.workspaces, workspace_labels: mergedWs.workspaceLabels } : {}),
-        ...(local?.availableAgents.length ? { available_agents: local.availableAgents } : {}),
-      },
-    };
-    return { prevCloudLabels, prevCloudWorkspaces };
-  }
-
-  baseRunners.unshift({
-    runner_id: live.runnerId,
-    online: true,
-    local_direct: true,
-    host_generation: live.hostGeneration,
-    device_name: live.deviceName,
-    ...localCaps,
-    hello: {
-      host_generation: live.hostGeneration,
-      device_name: live.deviceName,
-      workspaces: local?.workspaces,
-      workspace_labels: local?.workspaceLabels,
-      available_agents: local?.availableAgents,
-      pending_approvals: live.pendingApprovals,
-      pending_questions: live.pendingQuestions,
-      ...(fresh?.candidates ? { discovery: { candidates: fresh.candidates, has_more: fresh.discoveryPartial } } : {}),
+      });
     },
   });
-  return { prevCloudLabels: null, prevCloudWorkspaces: null };
-}
-
-export function buildLocalConversationSnapshotResponse(params: {
-  localId: string;
-  cleanHub: string;
-  matchedBinding: Record<string, unknown> | null;
-  liveCursor: number;
-  items: unknown[];
-}): LocalDirectHttpResult {
-  const { localId, cleanHub, matchedBinding, liveCursor, items } = params;
-  const snapshotCursor = isLocalBindingTurnActive(matchedBinding) ? 0 : liveCursor;
-  const snapshotEnvelope = {
-    cursor: snapshotCursor,
-    runner_id: localId,
-    payload: {
-      type: 'event',
-      event: {
-        kind: 'history/snapshot',
-        hub_session_id: cleanHub,
-        ...(matchedBinding ? { binding: matchedBinding } : {}),
-        raw: { params: { items } },
-      },
-    },
-  };
   return {
-    handled: true,
-    status: 200,
-    body: {
-      ok: true,
-      local_direct: true,
-      events: [snapshotEnvelope],
-      cursor: snapshotCursor,
-      server_cursor: snapshotCursor,
-      has_more: false,
-    },
+    snapshot,
+    allowLiveCache: stable && isCacheableLocalLiveSnapshot(snapshot),
+    allowLightCache: stable,
   };
 }
 
-export function buildEnrichedRunnerHelloResponse(params: {
-  cloudStatus: number;
-  cloudBody: Record<string, unknown>;
-  cloudHello: Record<string, unknown>;
-  cloudDiscovery: Record<string, unknown> | null;
-  live: LocalRunnerLiveSnapshot;
-  mergedWorkspaces: string[];
-  mergedLabels: Record<string, string>;
-  mergedCandidates: Array<Record<string, unknown>> | undefined;
-  osmatModels: Array<Record<string, unknown>>;
-  localOnly: boolean;
-  cloudRetryAfterMs?: number;
-}): { status: number; body: Record<string, unknown> } {
-  const {
-    cloudStatus, cloudBody, cloudHello, cloudDiscovery, live,
-    mergedWorkspaces, mergedLabels, mergedCandidates, osmatModels, localOnly, cloudRetryAfterMs,
-  } = params;
-  const cloudOk = cloudStatus >= 200 && cloudStatus < 300;
-  const cloudAgents = Array.isArray(cloudHello.available_agents)
-    ? cloudHello.available_agents.map((a) => asObj(a)).filter((a): a is Record<string, unknown> => Boolean(a))
-    : [];
-  const availableAgents = live.availableAgents.length ? [...live.availableAgents] : cloudAgents;
-  if (!availableAgents.some((a) => String(a.id ?? '').toLowerCase() === 'osmat')) {
-    availableAgents.push({ id: 'osmat', label: 'Osmat', kind: 'plugin', available: true, launchable: true });
-  }
-  const mergedModels = mergeModelCatalogs(normalizeModelsPayload(cloudHello.models), live.models, osmatModels);
-  const gatewayMeta = buildGatewayDegradationMeta(cloudStatus, cloudBody, localOnly, cloudRetryAfterMs);
-  return {
-    status: 200,
-    body: {
-      ...(cloudOk ? cloudBody : {}),
-      ok: true,
-      local_direct: true,
-      ...(gatewayMeta ?? {}),
-      runner_id: live.runnerId,
-      online: true,
-      ...projectLocalRunnerCapabilities(live.codexTurnSteer),
-      hello: {
-        ...mergeLocalRunnerHelloCapabilities(cloudHello, live.codexTurnSteer),
-        host_generation: live.hostGeneration,
-        device_name: typeof cloudHello.device_name === 'string' && cloudHello.device_name ? cloudHello.device_name : live.deviceName,
-        workspaces: mergedWorkspaces,
-        workspace_labels: mergedLabels,
-        available_agents: availableAgents,
-        ...(mergedModels ? { models: mergedModels } : {}),
-        pending_approvals: live.pendingApprovals,
-        pending_questions: live.pendingQuestions,
-        discovery: buildLocalDirectDiscovery(cloudDiscovery, live, mergedCandidates),
-      },
-    },
-  };
-}
-
-export function accountSwitchedEnrichmentResult(): { status: number; body: Record<string, unknown> } {
-  return {
-    status: 401,
-    body: {
-      ok: false,
-      error: 'AGENTHUB_ACCOUNT_SWITCHED',
-      message: 'Account session changed during local enrichment.',
-    },
-  };
-}
-
-export function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | null> {
-  if (!signal) return promise;
-  if (signal.aborted) {
-    void promise.catch(() => null);
-    return Promise.resolve(null);
-  }
-  return new Promise<T | null>((resolve, reject) => {
-    let settled = false;
-    const onAbort = (): void => {
-      if (settled) return;
-      settled = true;
-      resolve(null);
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      },
-    );
-  });
-}
-
-export function resolveConversationHintFromLight(params: {
-  light: LocalRunnerLightSnapshot;
-  cleanHub: string;
-  fastPreviewOnly: boolean;
-  provider: string;
-  providerSessionId: string;
-}): {
-  activeConflict: boolean;
-  matchedBinding: Record<string, unknown> | null;
-  provider: string;
-  providerSessionId: string;
-  liveCursor: number;
-} {
-  let { provider, providerSessionId } = params;
-  const matchedBinding = params.light.sessions.find((session) => session.hub_session_id === params.cleanHub) ?? null;
-  if (matchedBinding) {
-    if (!params.fastPreviewOnly && isLocalBindingTurnActive(matchedBinding)) {
-      return { activeConflict: true, matchedBinding, provider, providerSessionId, liveCursor: params.light.cursor };
-    }
-    if (typeof matchedBinding.provider_session_id === 'string' && matchedBinding.provider_session_id.trim()) {
-      providerSessionId = matchedBinding.provider_session_id.trim();
-    }
-    const bindingProvider = normalizeProviderHint(matchedBinding.provider) || normalizeProviderHint(matchedBinding.agent);
-    if (bindingProvider) provider = bindingProvider;
-    else if (!provider) provider = inferProviderFromBinding(matchedBinding);
-  }
-  return { activeConflict: false, matchedBinding, provider, providerSessionId, liveCursor: params.light.cursor };
-}
-
-export function resolveConversationHintFromLive(params: {
-  live: LocalRunnerLiveSnapshot;
-  cleanHub: string;
-  provider: string;
-  providerSessionId: string;
-}): { provider: string; providerSessionId: string; liveCursor: number } {
-  let { provider, providerSessionId } = params;
-  const targetId = providerSessionId || params.cleanHub;
-  const targetKey = normalizeProviderSessionKey(targetId);
-  const cand = params.live.candidates?.find(
-    (candidate) => targetKey && normalizeProviderSessionKey(candidate.provider_session_id) === targetKey,
-  );
-  if (cand) {
-    if (!providerSessionId) {
-      providerSessionId = typeof cand.provider_session_id === 'string' && cand.provider_session_id.trim()
-        ? cand.provider_session_id.trim()
-        : targetId;
-    }
-    if (!provider) provider = normalizeProviderHint(cand.provider);
-  }
-  return { provider, providerSessionId, liveCursor: params.live.cursor };
-}
+export {
+  accountSwitchedEnrichmentResult,
+  buildEnrichedRemoteSessionsResponse,
+  buildEnrichedRunnerHelloResponse,
+  buildLocalConversationSnapshotResponse,
+  resolveConversationHintFromLight,
+  resolveConversationHintFromLive,
+  syncCachedCloudWorkspaceLabels,
+  upsertLocalRunnerEntry,
+} from './local-runner-enrichment.js';

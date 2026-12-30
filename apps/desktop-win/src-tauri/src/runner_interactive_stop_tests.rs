@@ -222,3 +222,192 @@ fn manual_start_protects_starting_managed_child_within_grace_and_reaps_after_exp
     ));
     assert!(reprobed && child_slot.lock().unwrap().is_none() && dropped.load(Ordering::SeqCst));
 }
+
+fn stub_live_probe(
+    port_occupied_by_other: bool,
+    running_processes: Vec<osmat_runner::DetectedRunnerProcess>,
+) -> osmat_runner::LocalRunnerLiveProbe {
+    let first = running_processes.first().cloned();
+    osmat_runner::LocalRunnerLiveProbe {
+        port: 4200,
+        http_reachable: first.is_some(),
+        http_starting: false,
+        http_host_not_running: false,
+        http_unauthorized: false,
+        port_occupied_by_other,
+        remote_connected: None,
+        remote_enabled: None,
+        remote_endpoint: None,
+        remote_transport: None,
+        host_generation: None,
+        advertised_workspaces: Vec::new(),
+        running_processes,
+        running_pid: first.as_ref().map(|p| p.pid),
+        running_exe_path: first.as_ref().map(|p| p.exe_path.clone()),
+        running_kind: first
+            .as_ref()
+            .map(|p| p.kind.clone())
+            .unwrap_or_else(|| "none".to_string()),
+        duplicate_runners_detected: false,
+        legacy_autostart_entries: Vec::new(),
+    }
+}
+
+fn stub_legacy_proc() -> osmat_runner::DetectedRunnerProcess {
+    osmat_runner::DetectedRunnerProcess {
+        pid: 4242,
+        name: "agenthub-runner.exe".to_string(),
+        exe_path: "C:\\Legacy\\agenthub-runner.exe".to_string(),
+        kind: "legacy-agenthub-runner".to_string(),
+    }
+}
+
+#[test]
+fn takeover_clears_stale_stop_flag_after_preconditions_and_passes_start_guard() {
+    let shutting_down = AtomicBool::new(false);
+    let stop_requested = AtomicBool::new(true);
+    let lifecycle_gen = AtomicU64::new(7);
+    let op_gen = lifecycle_gen.load(Ordering::SeqCst);
+    let live = stub_live_probe(false, vec![stub_legacy_proc()]);
+
+    let procs = runner_takeover::prepare_legacy_takeover(
+        &live,
+        op_gen,
+        &shutting_down,
+        &stop_requested,
+        &lifecycle_gen,
+    )
+    .expect("valid legacy takeover preconditions must succeed and clear stale stop flag");
+
+    assert_eq!(procs.len(), 1);
+    assert_eq!(procs[0].pid, 4242);
+    assert!(
+        !stop_requested.load(Ordering::SeqCst),
+        "stale RUNNER_STOP_REQUESTED must be cleared right before legacy termination"
+    );
+    let commit = check_startup_generation(op_gen, &shutting_down, &stop_requested, &lifecycle_gen);
+    assert_eq!(commit, StartupCommitOutcome::Committed);
+    assert!(outcome_for_startup_abort(commit).is_none());
+}
+
+#[test]
+fn takeover_failed_preconditions_leave_stop_flag_unchanged() {
+    let shutting_down = AtomicBool::new(false);
+    let stop_requested = AtomicBool::new(true);
+    let lifecycle_gen = AtomicU64::new(3);
+    let op_gen = lifecycle_gen.load(Ordering::SeqCst);
+
+    let conflict_live = stub_live_probe(true, vec![stub_legacy_proc()]);
+    let conflict_err = runner_takeover::prepare_legacy_takeover(
+        &conflict_live,
+        op_gen,
+        &shutting_down,
+        &stop_requested,
+        &lifecycle_gen,
+    )
+    .expect_err("port conflict must fail takeover preconditions");
+    assert!(matches!(
+        conflict_err,
+        runner_takeover::LegacyTakeoverPrepError::Precondition("RUNNER_PORT_CONFLICT", _)
+    ));
+    assert!(
+        stop_requested.load(Ordering::SeqCst),
+        "RUNNER_PORT_CONFLICT must leave RUNNER_STOP_REQUESTED unchanged"
+    );
+
+    let non_legacy_live = stub_live_probe(
+        false,
+        vec![osmat_runner::DetectedRunnerProcess {
+            pid: 9001,
+            name: "osmat-runner.exe".to_string(),
+            exe_path: "C:\\Osmat\\osmat-runner.exe".to_string(),
+            kind: "osmat-runner".to_string(),
+        }],
+    );
+    let non_legacy_err = runner_takeover::prepare_legacy_takeover(
+        &non_legacy_live,
+        op_gen,
+        &shutting_down,
+        &stop_requested,
+        &lifecycle_gen,
+    )
+    .expect_err("non-legacy occupant must fail takeover preconditions");
+    assert!(matches!(
+        non_legacy_err,
+        runner_takeover::LegacyTakeoverPrepError::Precondition("NON_LEGACY_PORT_OCCUPANT", _)
+    ));
+    assert!(
+        stop_requested.load(Ordering::SeqCst),
+        "NON_LEGACY_PORT_OCCUPANT must leave RUNNER_STOP_REQUESTED unchanged"
+    );
+}
+
+#[test]
+fn takeover_concurrent_generation_bump_and_shutdown_still_abort() {
+    let shutting_down = AtomicBool::new(false);
+    let stop_requested = AtomicBool::new(true);
+    let lifecycle_gen = AtomicU64::new(10);
+    let op_gen = lifecycle_gen.load(Ordering::SeqCst);
+    let live = stub_live_probe(false, vec![stub_legacy_proc()]);
+
+    // Concurrent stop bumped lifecycle_gen before prepare_legacy_takeover ran:
+    // must abort with Superseded (RUNNER_STOP_REQUESTED) without clearing stop_requested.
+    lifecycle_gen.fetch_add(1, Ordering::SeqCst);
+    let err = runner_takeover::prepare_legacy_takeover(
+        &live,
+        op_gen,
+        &shutting_down,
+        &stop_requested,
+        &lifecycle_gen,
+    )
+    .expect_err("superseded op_gen must abort before terminating legacy runner");
+    assert_eq!(
+        err,
+        runner_takeover::LegacyTakeoverPrepError::Lifecycle(StartupCommitOutcome::Superseded)
+    );
+    assert!(
+        stop_requested.load(Ordering::SeqCst),
+        "superseded takeover must leave RUNNER_STOP_REQUESTED unchanged"
+    );
+    let abort = outcome_for_startup_abort(StartupCommitOutcome::Superseded)
+        .expect("superseded takeover must return abort outcome");
+    assert_eq!(abort.error.as_deref(), Some("RUNNER_STOP_REQUESTED"));
+
+    // Concurrent stop arriving AFTER stale stop_requested was cleared still aborts via op_gen.
+    let op_gen2 = lifecycle_gen.load(Ordering::SeqCst);
+    runner_takeover::prepare_legacy_takeover(
+        &live,
+        op_gen2,
+        &shutting_down,
+        &stop_requested,
+        &lifecycle_gen,
+    )
+    .expect("matching op_gen should clear stale stop flag");
+    assert!(!stop_requested.load(Ordering::SeqCst));
+
+    lifecycle_gen.fetch_add(1, Ordering::SeqCst);
+    let post_bump =
+        check_startup_generation(op_gen2, &shutting_down, &stop_requested, &lifecycle_gen);
+    assert_eq!(post_bump, StartupCommitOutcome::Superseded);
+    let post_abort = outcome_for_startup_abort(post_bump)
+        .expect("post-clear generation bump must still abort before start");
+    assert_eq!(post_abort.error.as_deref(), Some("RUNNER_STOP_REQUESTED"));
+
+    // App shutdown must abort with APP_SHUTTING_DOWN and leave stop_requested intact.
+    stop_requested.store(true, Ordering::SeqCst);
+    shutting_down.store(true, Ordering::SeqCst);
+    let op_gen3 = lifecycle_gen.load(Ordering::SeqCst);
+    let shutdown_err = runner_takeover::prepare_legacy_takeover(
+        &live,
+        op_gen3,
+        &shutting_down,
+        &stop_requested,
+        &lifecycle_gen,
+    )
+    .expect_err("app shutdown must abort takeover");
+    assert_eq!(
+        shutdown_err,
+        runner_takeover::LegacyTakeoverPrepError::Lifecycle(StartupCommitOutcome::ShuttingDown)
+    );
+    assert!(stop_requested.load(Ordering::SeqCst));
+}

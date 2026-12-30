@@ -9,6 +9,7 @@
 import { useEffect, useLayoutEffect, useRef } from 'react';
 import { computeDeterministicPrefixHash } from '@osmat/harness/prefix-hash';
 import { registerAgentHubFcmToken } from '../lib/agenthubRemoteClient';
+import { resolveRunnerlessRemoteSession } from '../lib/remoteDeepLink';
 import type { ConnectionRuntimeMode } from '../types/product';
 import { androidWorkBridge } from './notificationsBridge';
 import { readNotificationPermissionState } from './uiPreferences';
@@ -325,7 +326,10 @@ interface PendingAgentHubDeepLink {
   accountScopeKey: string;
   baselineSessionKey: string;
   waitForHydration: boolean;
+  awaitingRefresh: boolean;
+  refreshed: boolean;
   timer: ReturnType<typeof setTimeout>;
+  settleTimer?: ReturnType<typeof setTimeout>;
 }
 
 export function useAndroidPushAndDeepLink(params: {
@@ -338,6 +342,7 @@ export function useAndroidPushAndDeepLink(params: {
   activeSessionKey?: string;
   agentHubSessions: ReadonlyArray<{ runnerId: string; hubSessionId: string }>;
   pendingDeepLinkTimeoutMs?: number;
+  onRefreshSnapshot?: (opts?: { forceHello?: boolean }) => Promise<void> | void;
   onOpenRemoteSession: (runnerId: string, hubSessionId: string) => void;
   onOpenAgentHubLobby: () => void;
   onOpenLocalSession: (sessionId: string) => void;
@@ -346,6 +351,7 @@ export function useAndroidPushAndDeepLink(params: {
   const handlersRef = useRef(params);
   handlersRef.current = params;
   const pendingDeepLinkRef = useRef<PendingAgentHubDeepLink | null>(null);
+  const refreshInFlightRef = useRef<{ scope: string; promise: Promise<void> } | null>(null);
   const lastNotifPermStateRef = useRef<string | null>(null);
   const accountScopeKey = buildAgentHubFcmAccountScope(params.agentHubAccountScope);
   const accountScopeKeyRef = useRef(accountScopeKey);
@@ -356,6 +362,7 @@ export function useAndroidPushAndDeepLink(params: {
     const pending = pendingDeepLinkRef.current;
     if (!pending) return;
     clearTimeout(pending.timer);
+    if (pending.settleTimer !== undefined) clearTimeout(pending.settleTimer);
     pendingDeepLinkRef.current = null;
   };
 
@@ -412,14 +419,23 @@ export function useAndroidPushAndDeepLink(params: {
       const h = handlersRef.current;
       h.onCloseSettings();
       if (target.kind === 'agenthub') {
-        const rid = target.runnerId || h.agentHubSessions.find((s) => s.hubSessionId === target.hubSessionId)?.runnerId || '';
-        if (rid) {
-          h.onOpenRemoteSession(rid, target.hubSessionId);
+        if (target.runnerId) {
+          h.onOpenRemoteSession(target.runnerId, target.hubSessionId);
+          return;
+        }
+        const resolved = resolveRunnerlessRemoteSession(target.hubSessionId, h.agentHubSessions);
+        if (h.agentHubHydrated && resolved.status === 'unique') {
+          h.onOpenRemoteSession(resolved.session.runnerId, target.hubSessionId);
+          return;
+        }
+        if (resolved.status === 'ambiguous' && h.agentHubHydrated) {
+          h.onOpenAgentHubLobby();
           return;
         }
         const currentAccountScopeKey = accountScopeKeyRef.current;
         const timeoutMs = Math.max(0, h.pendingDeepLinkTimeoutMs ?? DEFAULT_PENDING_DEEP_LINK_TIMEOUT_MS);
         const baselineSessionKey = h.activeSessionKey ?? h.floatingSessionKey;
+        const shouldRefresh = Boolean(h.agentHubHydrated && h.onRefreshSnapshot && resolved.status === 'missing');
         const timer = setTimeout(() => {
           const pending = pendingDeepLinkRef.current;
           if (!pending || pending.hubSessionId !== target.hubSessionId) return;
@@ -427,16 +443,58 @@ export function useAndroidPushAndDeepLink(params: {
             clearPendingDeepLink();
             return;
           }
-          pendingDeepLinkRef.current = null;
+          clearPendingDeepLink();
           handlersRef.current.onOpenAgentHubLobby();
         }, timeoutMs);
-        pendingDeepLinkRef.current = {
+        const nextPending: PendingAgentHubDeepLink = {
           hubSessionId: target.hubSessionId,
           accountScopeKey: currentAccountScopeKey,
           baselineSessionKey,
           waitForHydration: !h.agentHubHydrated,
+          awaitingRefresh: shouldRefresh,
+          refreshed: shouldRefresh,
           timer,
         };
+        pendingDeepLinkRef.current = nextPending;
+        if (shouldRefresh && h.onRefreshSnapshot) {
+          const refreshFn = h.onRefreshSnapshot;
+          let refresh = refreshInFlightRef.current;
+          if (refresh?.scope !== currentAccountScopeKey) {
+            const promise = (async () => {
+              try {
+                await refreshFn();
+              } catch {
+                // ignore refresh errors and settle against latest snapshot
+              }
+            })();
+            refresh = { scope: currentAccountScopeKey, promise };
+            refreshInFlightRef.current = refresh;
+          }
+          void refresh.promise.then(() => {
+            if (refreshInFlightRef.current === refresh) refreshInFlightRef.current = null;
+            if (pendingDeepLinkRef.current !== nextPending) return;
+            nextPending.awaitingRefresh = false;
+            nextPending.settleTimer = setTimeout(() => {
+              if (pendingDeepLinkRef.current !== nextPending) return;
+              const latest = handlersRef.current;
+              const latestObservedSessionKey = latest.activeSessionKey ?? latest.floatingSessionKey;
+              if (
+                nextPending.accountScopeKey !== accountScopeKeyRef.current ||
+                latestObservedSessionKey !== nextPending.baselineSessionKey
+              ) {
+                clearPendingDeepLink();
+                return;
+              }
+              const postRefresh = resolveRunnerlessRemoteSession(nextPending.hubSessionId, latest.agentHubSessions);
+              clearPendingDeepLink();
+              if (latest.agentHubHydrated && postRefresh.status === 'unique') {
+                latest.onOpenRemoteSession(postRefresh.session.runnerId, nextPending.hubSessionId);
+              } else {
+                latest.onOpenAgentHubLobby();
+              }
+            }, 0);
+          });
+        }
       } else {
         h.onOpenLocalSession(target.sessionId);
       }
@@ -460,13 +518,16 @@ export function useAndroidPushAndDeepLink(params: {
       clearPendingDeepLink();
       return;
     }
-    const match = params.agentHubSessions.find((s) => s.hubSessionId === pending.hubSessionId && Boolean(s.runnerId));
-    if (match) {
+    const resolved = resolveRunnerlessRemoteSession(pending.hubSessionId, params.agentHubSessions);
+    if (params.agentHubHydrated && resolved.status === 'unique') {
       clearPendingDeepLink();
-      handlersRef.current.onOpenRemoteSession(match.runnerId, pending.hubSessionId);
+      handlersRef.current.onOpenRemoteSession(resolved.session.runnerId, pending.hubSessionId);
       return;
     }
-    if (pending.waitForHydration && params.agentHubHydrated) {
+    if (
+      (!pending.awaitingRefresh && pending.refreshed) ||
+      (params.agentHubHydrated && (pending.waitForHydration || resolved.status === 'ambiguous'))
+    ) {
       clearPendingDeepLink();
       handlersRef.current.onOpenAgentHubLobby();
     }

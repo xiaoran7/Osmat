@@ -581,6 +581,7 @@ export function SettingsBackgroundSheet({
         <SegmentedControl<BackgroundMode>
           ariaLabel={t.rowBackground}
           value={bg.mode}
+          wrapOnMobile
           onChange={handleModeChange}
           options={[
             { value: 'none', label: t.bgModeNone },
@@ -615,6 +616,7 @@ export function SettingsBackgroundSheet({
                   <button
                     key={item.id}
                     type="button"
+                    aria-pressed={bg.preset === item.id}
                     className={`bg-preset-card${bg.preset === item.id ? ' active' : ''}`}
                     onClick={() => updateUiPrefs((p) => ({ ...p, background: { ...p.background, preset: item.id } }))}
                   >

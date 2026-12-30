@@ -18,6 +18,7 @@ import {
   estimateEntryPayloadTokens,
   projectSessionBranch,
 } from './pi-sovereign.js';
+import { estimateDocumentChars } from './document-tokens.js';
 import { normalizeWorkspacePath } from './workspace-path.js';
 
 export {
@@ -60,7 +61,7 @@ export function estimateTranscriptTokens(
     if (msg.role !== 'assistant') {
       chars += (msg.images?.length ?? 0) * ESTIMATED_TOKENS_PER_IMAGE * 4;
       if (msg.role === 'user' && msg.documents?.length) {
-        for (const doc of msg.documents) chars += (doc.extractedText?.length ?? ESTIMATED_TOKENS_PER_IMAGE * 8);
+        for (const doc of msg.documents) chars += estimateDocumentChars(doc);
       }
       continue;
     }
@@ -654,8 +655,10 @@ function estimateCutEntryTokens(entry: SessionTreeEntry, protocol?: WireProtocol
   const stamped = typeof entry.tokenEstimate === 'number' && entry.tokenEstimate > 0 ? entry.tokenEstimate : 0;
   if (hasAssistantThinkingOrToolPayload(entry)) {
     const payloadTokens = estimateEntryPayloadTokens(entry, protocol);
-    if (protocol) return payloadTokens;
-    return Math.max(stamped, payloadTokens);
+    return protocol ? payloadTokens : Math.max(stamped, payloadTokens);
+  }
+  if (entry.kind === 'user' && entry.documents?.length) {
+    return Math.max(stamped, estimateEntryPayloadTokens(entry, protocol));
   }
   return stamped > 0 ? stamped : estimateEntryPayloadTokens(entry, protocol);
 }

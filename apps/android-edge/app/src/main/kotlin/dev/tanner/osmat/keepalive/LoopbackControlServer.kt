@@ -163,6 +163,7 @@ class LoopbackControlServer(
         nowPlayingController = nowPlayingController, agentHubClient = agentHubClient,
         nativeAgentHubStream = nativeAgentHubStream, crossDeviceBridge = crossDeviceBridge,
         magpieClient = magpieClient, dovetClient = dovetClient,
+        onQuiesceRemotePcApprovals = { runRegistry.rejectPendingRemotePcApprovals() },
     )
 
     private val connectionPool = ThreadPoolExecutor(

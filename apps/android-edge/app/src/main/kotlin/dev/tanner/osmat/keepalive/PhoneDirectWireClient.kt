@@ -116,6 +116,7 @@ open class PhoneDirectWireClient(
         val thinking: String = "",
         val signature: String = "",
         val redactedData: String = "",
+        val thoughtSignature: String = "",
         val reasoningDetail: JsonObject? = null,
         val reasoningDetailOrigin: String = "",
     )
@@ -472,7 +473,7 @@ open class PhoneDirectWireClient(
                             }
                             "text" -> block["text"].strOrNull()?.let(st::emitText)
                             "tool_use" -> {
-                                onFirstDelta()
+                                st.onFirstDelta()
                                 st.toolAccumulators[idx] = PhoneWireSseProcessors.ToolAccumulator(
                                     id = block["id"].strOrNull() ?: "toolu_$idx",
                                     name = block["name"].strOrNull().orEmpty(),
@@ -499,7 +500,7 @@ open class PhoneDirectWireClient(
                             }
                             "text_delta" -> delta["text"].strOrNull()?.let(st::emitText)
                             "input_json_delta" -> delta["partial_json"].strOrNull()?.let {
-                                onFirstDelta(); st.toolAccumulators[idx]?.args?.append(it)
+                                st.onFirstDelta(); st.toolAccumulators[idx]?.args?.append(it)
                             }
                         }
                     }
@@ -555,7 +556,7 @@ open class PhoneDirectWireClient(
                         val calls = delta["tool_calls"].arrOrNull()
                         calls?.forEachIndexed { arrPos, tcEl ->
                             val tcObj = tcEl.objOrNull() ?: return@forEachIndexed
-                            onFirstDelta()
+                            st.onFirstDelta()
                             val explicitIdx = tcObj["index"].intOrNull()
                             val incomingId = tcObj["id"].strOrNull().orEmpty()
                             val existingById = if (incomingId.isNotEmpty()) slotsById[incomingId] else null
@@ -594,17 +595,7 @@ open class PhoneDirectWireClient(
                         }
                     }
                     firstChoice?.get("finish_reason").strOrNull()?.takeIf { it.isNotEmpty() }?.let { fr ->
-                        st.sawChatFinishOrDone = true
-                        if (fr == "content_filter") {
-                            if (st.streamError == null) st.streamError = "Chat Completions stream blocked by content_filter"
-                            st.explicitStopReason = "error"
-                        } else {
-                            st.explicitStopReason = when (fr) {
-                                "length" -> "length"
-                                "tool_calls", "function_call" -> "tool_use"
-                                else -> if (st.toolAccumulators.isNotEmpty() || st.emittedCalls.isNotEmpty()) "tool_use" else "end_turn"
-                            }
-                        }
+                        PhoneWireSseProcessors.recordChatFinishReason(st, fr)
                     }
                     PhoneWireSseProcessors.recordChatUsage(st, payload)
                 }
@@ -674,7 +665,7 @@ open class PhoneDirectWireClient(
                     if (st.streamError == null) st.streamError = "Wire request cancelled."
                     break
                 }
-                if (!st.sawAnyFrame) throw e
+                if (!st.firstDeltaEmitted) throw e
                 if (st.streamError == null) st.streamError = e.message?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName
                 break
             }

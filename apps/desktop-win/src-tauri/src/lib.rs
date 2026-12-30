@@ -12,6 +12,7 @@ mod node_probe;
 pub mod power_wake;
 pub mod runner_runtime;
 pub mod single_instance;
+pub mod taskbar_status;
 mod toast_activation;
 pub(crate) mod tray_and_selftest;
 pub mod webview_recovery;
@@ -100,7 +101,7 @@ pub(crate) fn request_app_quit(app: &AppHandle) {
         power_wake::unregister_system_power_listener();
         stop_managed_runner();
         stop_managed_hub_child();
-        power_wake::notify_watchdog_wake();
+        power_wake::notify_all_watchdogs_wake();
         QUIT_CLEANUP_DONE.store(true, Ordering::SeqCst);
         handle.exit(0);
     });
@@ -336,6 +337,7 @@ fn release_main_webview_for_generation(app: &AppHandle, expected_generation: Opt
     }
     webview_recovery::on_window_released();
     reset_emitted_maximized_state();
+    taskbar_status::reset();
     clear_caption_hit_rects();
     if let Some(win) = app.get_webview_window("main") {
         window_state::capture_and_persist_window_placement(&win);
@@ -384,6 +386,7 @@ pub(crate) fn force_release_dead_main_webview(app: &AppHandle, expected_generati
     window_lifecycle::on_release_window();
     webview_recovery::on_window_released();
     reset_emitted_maximized_state();
+    taskbar_status::reset();
     clear_caption_hit_rects();
     if let Some(win) = app.get_webview_window("main") {
         window_state::capture_and_persist_window_placement(&win);
@@ -617,11 +620,15 @@ pub fn run_desktop_host() {
                         );
                         handle_main_window_metric_event(window, event);
                     }
-                    WindowEvent::Focused(true) => {
-                        window_state::consume_deferred_restore_maximized_on_user_interaction();
+                    WindowEvent::Focused(focused) => {
+                        if *focused {
+                            window_state::consume_deferred_restore_maximized_on_user_interaction();
+                        }
+                        taskbar_status::on_window_focused(window, *focused);
                     }
                     WindowEvent::Destroyed => {
                         reset_emitted_maximized_state();
+                        taskbar_status::reset();
                         window.state::<dictation::Dictation>().cancel();
                         let _ = window_lifecycle::notify_main_window_destroyed();
                     }
@@ -667,6 +674,7 @@ pub fn run_desktop_host() {
             host_commands::osmat_get_local_hub_token,
             host_commands::osmat_notify_desktop,
             host_commands::osmat_take_pending_notification_target,
+            taskbar_status::osmat_set_taskbar_status,
             desktop_actions::osmat_open_external,
             file_links::osmat_file_link,
             host_commands::osmat_runner_status,
@@ -759,7 +767,7 @@ pub fn run_desktop_host() {
                     power_wake::unregister_system_power_listener();
                     stop_managed_runner();
                     stop_managed_hub_child();
-                    power_wake::notify_watchdog_wake();
+                    power_wake::notify_all_watchdogs_wake();
                     QUIT_CLEANUP_DONE.store(true, Ordering::SeqCst);
                 }
                 window_lifecycle::ExitRequestedAction::AllowExit => {
@@ -776,7 +784,7 @@ pub fn run_desktop_host() {
             if !QUIT_CLEANUP_STARTED.swap(true, Ordering::SeqCst) {
                 stop_managed_runner();
                 stop_managed_hub_child();
-                power_wake::notify_watchdog_wake();
+                power_wake::notify_all_watchdogs_wake();
                 QUIT_CLEANUP_DONE.store(true, Ordering::SeqCst);
             }
         }

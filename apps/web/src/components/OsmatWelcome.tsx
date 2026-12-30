@@ -14,6 +14,7 @@ import { jumpToUrgentIntervention, shouldSuppressWelcomeUrgentBanner } from '../
 import { intentPreloadHandlers, preloadSettingsPage } from '../utils/viewPreloader';
 import { BrandLogo } from './BrandLogo';
 import { IconChevronRight, IconShieldKey } from './Icons';
+import { QuickProviderSetupCard } from './QuickProviderSetupCard';
 
 export type WelcomeGatewayBannerState =
   | { kind: 'none' }
@@ -152,6 +153,7 @@ export const OsmatWelcome = memo(function OsmatWelcome({
     showInAppBanner,
     hasRemoteUrgent: Boolean(topUrgent),
     hasPrimaryNativeApproval: Boolean(primaryNativeApproval),
+    isMobile,
     drawerOpen: Boolean(store.drawerOpen),
   });
   const urgentLabel = !topUrgent
@@ -187,7 +189,7 @@ export const OsmatWelcome = memo(function OsmatWelcome({
         )}
       </div>
 
-      {needsConnectionSetup || gatewayBanner.kind !== 'none' ? (
+      {gatewayBanner.kind !== 'none' ? (
         <button
           type="button"
           className="welcome-gateway-banner"
@@ -202,6 +204,8 @@ export const OsmatWelcome = memo(function OsmatWelcome({
           </span>
           <IconChevronRight size={16} />
         </button>
+      ) : needsConnectionSetup ? (
+        <QuickProviderSetupCard store={store} onOpenModelSettings={onOpenModelSettings} />
       ) : null}
 
       {topUrgent && !suppressUrgentInline ? (

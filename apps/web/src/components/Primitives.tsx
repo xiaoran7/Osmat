@@ -73,6 +73,7 @@ export function SegmentedControl<T extends string>({
   onChange,
   compact = false,
   scrollable,
+  wrapOnMobile = false,
   mode = 'radio',
   idPrefix,
   panelId,
@@ -84,6 +85,7 @@ export function SegmentedControl<T extends string>({
   onChange: (next: T) => void;
   compact?: boolean;
   scrollable?: boolean;
+  wrapOnMobile?: boolean;
   mode?: 'radio' | 'tab';
   idPrefix?: string;
   panelId?: (value: T) => string;
@@ -117,7 +119,7 @@ export function SegmentedControl<T extends string>({
       role={isTabMode ? 'tablist' : 'radiogroup'}
       aria-label={ariaLabel}
       aria-disabled={disabled || undefined}
-      className={`ht-seg-track${compact ? ' is-compact' : ''}${isScrollable ? ' is-scrollable' : ''}`}
+      className={`ht-seg-track${compact ? ' is-compact' : ''}${isScrollable ? ' is-scrollable' : ''}${wrapOnMobile ? ' is-mobile-wrap' : ''}`}
     >
       {options.map((opt, idx) => {
         const selected = opt.value === value;
@@ -452,10 +454,16 @@ export function SettingsSwitchRow({
 export function SettingsFieldRow({
   title,
   detail,
+  descriptionId,
+  error,
+  errorId,
   children,
 }: {
   title: string;
   detail?: string;
+  descriptionId?: string;
+  error?: string;
+  errorId?: string;
   children: ReactNode;
 }) {
   return (
@@ -464,7 +472,15 @@ export function SettingsFieldRow({
         <span className="ht-row-title">{title}</span>
         {detail && <DetailHelpToggletip title={title} detail={detail} />}
       </div>
+      {detail && descriptionId ? (
+        <span id={descriptionId} className="visually-hidden">{detail}</span>
+      ) : null}
       {children}
+      {error ? (
+        <span id={errorId} role="alert" className="muted-text" style={{ color: 'var(--danger-ink)', fontSize: 12 }}>
+          {error}
+        </span>
+      ) : null}
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { computeDeterministicPrefixHash } from '@osmat/harness/prefix-hash';
 import { isAnyLiveExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
+import { registerPlatformTenantCacheResetHook } from '../lib/platformCacheReset';
 import type { OsmatProductStore } from '../types/product';
 import { safeGetStorage, safeSetStorage } from '../utils/experienceContinuity';
 import { knownSessionEntryCount } from './productSessionTree';
@@ -34,6 +35,15 @@ export function SessionReadProvider({ store, hub, activeKey, children }: {
   const key = useMemo(() => `osmat:session-read:${computeDeterministicPrefixHash(scope)}`, [scope]);
   const markers = useMemo(() => loadMarkers(key), [key]);
   const [unread, setUnread] = useState(new Set<string>());
+
+  useEffect(
+    () =>
+      registerPlatformTenantCacheResetHook(() => {
+        markers.clear();
+        setUnread((previous) => (previous.size === 0 ? previous : new Set()));
+      }),
+    [markers],
+  );
   const remote = !!hub.activeSession;
   const visible = activeKey && !store.drawerOpen && !store.settingsOpen && !store.commandPaletteOpen &&
     (remote ? hub.historyVerified && !hub.loadingHistory && !hub.historyFailed && !hub.fromCache : !store.sessionHistory && !hub.activeTarget);

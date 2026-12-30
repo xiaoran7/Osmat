@@ -141,5 +141,9 @@ export function codexDisplayItem(item: MergedRemoteTranscriptItem): MergedRemote
   if (parts.length !== 2) return item;
   const entries = parts[0]!.split(/^## /m).slice(1);
   if (!entries.length || !entries.every(file => /^Image attachment: true\s*$/m.test(file))) return item;
-  return imagePrompt(item, parts[1]!.trim(), entries.length);
+  const imageNames = entries
+    .map(file => (file.split(/\r?\n/, 1)[0] ?? '').replace(/:\s+.*$|:(?:[A-Za-z]:)?[\\/].*$/, '').trim())
+    .filter(Boolean);
+  const display = imagePrompt(item, parts[1]!.trim(), entries.length);
+  return imageNames.length === entries.length ? { ...display, imageNames } : display;
 }

@@ -248,12 +248,12 @@ describe('@osmat/server atomic legacy runner JSON validation and exact OSMAT_RUN
       device_name: 'Osmat-PC',
     });
 
-    // First-time empty-dir migration is unaffected even when legacy identity.json is missing
+    // Empty osmat_dir without a valid legacy identity.json must block orphan device.json/binding.json
     const emptyOsmatDir = join(root, 'empty-osmat');
     mkdirSync(emptyOsmatDir, { recursive: true });
     const emptyMig = migrateLegacyRunnerConfigToDir(emptyOsmatDir, legacyDir);
-    expect(emptyMig.migratedFiles).toEqual(['device.json', 'binding.json']);
-    expect(emptyMig.skippedFiles).toEqual([]);
+    expect(emptyMig.migratedFiles).toEqual([]);
+    expect(emptyMig.skippedFiles).toEqual(['device.json', 'binding.json']);
 
     // 3. Same-device newer legacy files still refresh cleanly
     writeWithMtime(join(legacyDir, 'identity.json'), JSON.stringify(osmatIdentity), 15_000);

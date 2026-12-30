@@ -47,7 +47,7 @@ import {
   readJsonFileSafe, writeAtomicUtf8Sync,
   type PersistedCheckpointRecord,
 } from './product-store-io.js';
-import { DiskSkillSynchronizer } from './skill-sync.js';
+import { DiskSkillSynchronizer, computeEnabledSkillsDigest, type SkillPromptCacheOptions } from './skill-sync.js';
 import { applySessionAppendMutation } from './session-append-helpers.js';
 import {
   buildSessionPageFromFull, hasSessionBranches, tryBuildColdSessionPage,
@@ -88,6 +88,7 @@ export class ProductStore {
   private settings: ProductSettings;
   private readonly runRegistry = new ProductRunRegistry();
   private readonly skillSync: DiskSkillSynchronizer;
+  private enabledSkillsDigest: string;
   private readonly writer: ProductStoreAsyncWriter | null = null;
   private revision = 1;
 
@@ -188,25 +189,31 @@ export class ProductStore {
       }
     }
     this.skillSync = new DiskSkillSynchronizer(homeLayout?.skillsDir ?? null);
+    this.enabledSkillsDigest = computeEnabledSkillsDigest(this.skillsRegistry.list().filter((s) => s.source !== 'project'));
   }
 
-  private commitSkillList(list: SkillDocument[]): void {
-    this.promptCache.invalidateAll();
+  private commitSkillList(list: SkillDocument[], options?: SkillPromptCacheOptions): void {
+    const nextDigest = computeEnabledSkillsDigest(list);
+    const enabledMetadataChanged = nextDigest !== this.enabledSkillsDigest;
+    this.enabledSkillsDigest = nextDigest;
+    if (enabledMetadataChanged && options?.invalidatePromptCache !== false) {
+      this.promptCache.invalidateAll();
+    }
     this.bumpRevision();
     if (this.sqlite) this.sqlite.setKvJson('skills', list);
     else this.writer?.markSkillsDirty();
   }
 
-  private commitGlobalSkills = (): void => {
-    this.commitSkillList(this.skillsRegistry.list().filter((s) => s.source !== 'project'));
+  private commitGlobalSkills = (options?: SkillPromptCacheOptions): void => {
+    this.commitSkillList(this.skillsRegistry.list().filter((s) => s.source !== 'project'), options);
   };
 
-  private syncDiskSkillsIfStale(force = false): void {
-    this.skillSync.reconcileIfStale(this.skillsRegistry, this.commitGlobalSkills, force);
+  private syncDiskSkillsIfStale(force = false, options?: SkillPromptCacheOptions): void {
+    this.skillSync.reconcileIfStale(this.skillsRegistry, () => this.commitGlobalSkills(options), force);
   }
 
-  async syncDiskSkillsIfStaleAsync(force = false): Promise<boolean> {
-    return this.skillSync.reconcileIfStaleAsync(this.skillsRegistry, this.commitGlobalSkills, force);
+  async syncDiskSkillsIfStaleAsync(force = false, options?: SkillPromptCacheOptions): Promise<boolean> {
+    return this.skillSync.reconcileIfStaleAsync(this.skillsRegistry, () => this.commitGlobalSkills(options), force);
   }
 
   get skillsDir(): string | null { return this.osmatHome?.skillsDir ?? null; }
@@ -316,8 +323,8 @@ export class ProductStore {
     }
   }
 
-  persistSkills(): void {
-    this.skillSync.persist(this.skillsRegistry, (list) => this.commitSkillList(list));
+  persistSkills(options?: SkillPromptCacheOptions): void {
+    this.skillSync.persist(this.skillsRegistry, (list) => this.commitSkillList(list, options));
   }
 
   /** Fast O(S log S) zero-entry projection for sidebar & bootstrap (zero entry deep-clones or disk reads). */
@@ -669,17 +676,17 @@ export class ProductStore {
     if (!options?.skipSync) this.syncDiskSkillsIfStale();
     return this.skillsRegistry.view(id);
   }
-  createSkill(input: { id?: string; name: string; category?: SkillCategory; summary: string; content: string; autoLoad?: boolean; enabled?: boolean; requiresTools?: string[] }) {
-    return this.skillSync.mutate(this.skillsRegistry, this.commitGlobalSkills, (list) => this.commitSkillList(list), { kind: 'create', input });
+  createSkill(input: { id?: string; name: string; category?: SkillCategory; summary: string; content: string; autoLoad?: boolean; enabled?: boolean; requiresTools?: string[] }, options?: SkillPromptCacheOptions) {
+    return this.skillSync.mutate(this.skillsRegistry, () => this.commitGlobalSkills(options), (list) => this.commitSkillList(list, options), { kind: 'create', input });
   }
-  patchSkill(id: string, patch: Partial<Pick<SkillDocument, 'name' | 'summary' | 'content' | 'category' | 'autoLoad' | 'enabled' | 'requiresTools'>>) {
-    return this.skillSync.mutate(this.skillsRegistry, this.commitGlobalSkills, (list) => this.commitSkillList(list), { kind: 'patch', id, patch });
+  patchSkill(id: string, patch: Partial<Pick<SkillDocument, 'name' | 'summary' | 'content' | 'category' | 'autoLoad' | 'enabled' | 'requiresTools'>>, options?: SkillPromptCacheOptions) {
+    return this.skillSync.mutate(this.skillsRegistry, () => this.commitGlobalSkills(options), (list) => this.commitSkillList(list, options), { kind: 'patch', id, patch });
   }
-  toggleSkill(id: string, enabled: boolean) {
-    return this.skillSync.mutate(this.skillsRegistry, this.commitGlobalSkills, (list) => this.commitSkillList(list), { kind: 'toggle', id, enabled });
+  toggleSkill(id: string, enabled: boolean, options?: SkillPromptCacheOptions) {
+    return this.skillSync.mutate(this.skillsRegistry, () => this.commitGlobalSkills(options), (list) => this.commitSkillList(list, options), { kind: 'toggle', id, enabled });
   }
-  deleteSkill(id: string) {
-    return this.skillSync.mutate(this.skillsRegistry, this.commitGlobalSkills, (list) => this.commitSkillList(list), { kind: 'delete', id });
+  deleteSkill(id: string, options?: SkillPromptCacheOptions) {
+    return this.skillSync.mutate(this.skillsRegistry, () => this.commitGlobalSkills(options), (list) => this.commitSkillList(list, options), { kind: 'delete', id });
   }
 
   getSettings(): ProductSettings {

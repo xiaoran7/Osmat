@@ -221,21 +221,21 @@ describe('archivedSessionsStore — offline pending queue & mirror generation fe
     expect(sendCalls).toHaveLength(1);
   });
 
-  it('handles interleaved desktop restore, stale receipts, and preserves newer scoped pending entries', async () => {
+  it('handles interleaved desktop restore, stale receipts, and prioritizes offline pending over pre-disconnect scoped pending', async () => {
     const scope = 'acct-interleaved';
     const origin = 'https://gw.example.com';
     const runners = [{ id: 'r1' }];
 
-    // Seed a newer scoped pending entry (seq: 10) and an older offlinePending entry (seq: 3) for the same key,
-    // plus an offlinePending entry (seq: 4) for a desktop-restored session.
+    // Seed a pre-disconnect scoped pending entry (seq: 10) and a post-restart offlinePending entry (seq: 3)
+    // for the same key, plus an offlinePending entry (seq: 4) for a desktop-restored session.
     localStorage.setItem(
       `${LEGACY_KEY}.${scope}.pending`,
-      JSON.stringify({ 'h:r1:scoped-newer': { archived: false, seq: 10 } }),
+      JSON.stringify({ 'h:r1:scoped-stale': { archived: false, seq: 10 } }),
     );
     localStorage.setItem(
       OFFLINE_PENDING_KEY,
       JSON.stringify({
-        'h:r1:scoped-newer': { archived: true, seq: 3 },
+        'h:r1:scoped-stale': { archived: true, seq: 3 },
         'h:r1:desktop-restored': { archived: true, seq: 4 },
       }),
     );
@@ -252,35 +252,35 @@ describe('archivedSessionsStore — offline pending queue & mirror generation fe
       return Promise.resolve({
         scope: sc,
         revision: 12,
-        keys: ['h:r1:desktop-restored', 'h:r1:extra'],
+        keys: ['h:r1:scoped-stale', 'h:r1:desktop-restored', 'h:r1:extra'],
       });
     };
 
     // Reconnect against revision 9 where desktop restored h:r1:desktop-restored (absent from server snapshot).
-    const firstSync = syncRemoteArchives({ scope, revision: 9, keys: ['h:r1:scoped-newer'] }, runners, sendPatch, undefined, origin);
+    const firstSync = syncRemoteArchives({ scope, revision: 9, keys: [] }, runners, sendPatch, undefined, origin);
     await Promise.resolve();
 
-    // Newer scoped pending entry (archived: false) must NOT be overwritten by older offlinePending (archived: true).
+    // Offline pending entry (archived: true) overrides pre-disconnect scoped pending (archived: false) even with lower seq.
     expect(sendCalls).toEqual([
-      { 'h:r1:scoped-newer': false, 'h:r1:desktop-restored': true },
+      { 'h:r1:scoped-stale': true, 'h:r1:desktop-restored': true },
     ]);
     // Both runner-matching entries were removed from offlinePending.
     expect(JSON.parse(localStorage.getItem(OFFLINE_PENDING_KEY) || '{}')).toEqual({});
 
     // While patch 1 is still in flight, user archives h:r1:extra and a stale snapshot (revision 7) arrives.
-    writeArchivedRemoteSessionKeys(new Set(['h:r1:desktop-restored', 'h:r1:extra']));
+    writeArchivedRemoteSessionKeys(new Set(['h:r1:scoped-stale', 'h:r1:desktop-restored', 'h:r1:extra']));
     expect(await syncRemoteArchives({ scope, revision: 7, keys: [] }, runners, sendPatch, undefined, origin)).toBe('noop');
     expect(readArchivedRemoteSessionKeys().has('h:r1:desktop-restored')).toBe(true);
     expect(readArchivedRemoteSessionKeys().has('h:r1:extra')).toBe(true);
 
     // Delayed receipt for patch 1 arrives; h:r1:extra remains pending and immediately flushes in patch 2.
-    resolvePatch1({ scope, revision: 10, keys: ['h:r1:desktop-restored'] });
+    resolvePatch1({ scope, revision: 10, keys: ['h:r1:scoped-stale', 'h:r1:desktop-restored'] });
     expect(await firstSync).toBe('synced');
     expect(sendCalls).toEqual([
-      { 'h:r1:scoped-newer': false, 'h:r1:desktop-restored': true },
+      { 'h:r1:scoped-stale': true, 'h:r1:desktop-restored': true },
       { 'h:r1:extra': true },
     ]);
-    expect([...readArchivedRemoteSessionKeys()].sort()).toEqual(['h:r1:desktop-restored', 'h:r1:extra']);
+    expect([...readArchivedRemoteSessionKeys()].sort()).toEqual(['h:r1:desktop-restored', 'h:r1:extra', 'h:r1:scoped-stale']);
     expect(JSON.parse(localStorage.getItem(`${LEGACY_KEY}.${scope}.pending`) || '{}')).toEqual({});
     expect(await flushArchiveChanges()).toBe('noop');
     expect(sendCalls).toHaveLength(2);
@@ -426,5 +426,99 @@ describe('archivedSessionsStore — offline pending queue & mirror generation fe
     await Promise.resolve();
     await Promise.resolve();
     expect(JSON.parse(localStorage.getItem(nativeKey) || '[]')).toEqual(['local-1']);
+  });
+
+  it('Repro 1A: flushes offline unarchive (seq: 1) after cold reload over pre-disconnect scoped pending (seq: 5)', async () => {
+    const scope = 'acct-restart-repro1a';
+    const origin = 'https://gw.example.com';
+    const runners = [{ id: 'r1' }];
+    const key = 'h:r1:session-1';
+
+    // Pre-disconnect scoped pending has seq: 5 (archived: true) and offline local cache shows key archived.
+    localStorage.setItem(`${LEGACY_KEY}.${scope}.pending`, JSON.stringify({ [key]: { archived: true, seq: 5 } }));
+    localStorage.setItem(LEGACY_KEY, JSON.stringify([key]));
+
+    // Cold reload resets module-level nextMutationSeq back to 0.
+    resetArchivedRemoteSessionCacheForTests();
+    expect(getActiveArchiveScope()).toBe(LEGACY_KEY);
+
+    // User unarchives the session while offline -> offlinePending gets seq: 1 (archived: false).
+    writeArchivedRemoteSessionKeys(new Set());
+    expect(JSON.parse(localStorage.getItem(OFFLINE_PENDING_KEY) || '{}')).toEqual({
+      [key]: { archived: false, seq: 1, opId: expect.any(String) },
+    });
+
+    const serverKeys = new Set<string>([key]);
+    let rev = 4;
+    const sendCalls: Array<Record<string, boolean>> = [];
+    const sendPatch = async (sc: string, changes: Record<string, boolean>) => {
+      sendCalls.push({ ...changes });
+      for (const [k, archived] of Object.entries(changes)) {
+        if (archived) serverKeys.add(k);
+        else serverKeys.delete(k);
+      }
+      rev += 1;
+      return { scope: sc, revision: rev, keys: [...serverKeys] };
+    };
+
+    // Reconnect: offline unarchive must override stale scoped seq: 5, flush archived: false, and converge unarchived.
+    const status = await syncRemoteArchives({ scope, revision: rev, keys: [...serverKeys] }, runners, sendPatch, undefined, origin);
+    expect(status).toBe('synced');
+    expect(sendCalls).toEqual([{ [key]: false }]);
+    expect(readArchivedRemoteSessionKeys().has(key)).toBe(false);
+    expect(JSON.parse(localStorage.getItem(OFFLINE_PENDING_KEY) || '{}')).toEqual({});
+    expect(JSON.parse(localStorage.getItem(`${LEGACY_KEY}.${scope}.pending`) || '{}')).toEqual({});
+  });
+
+  it('Repro 1B: migrates offline archive and restore keys into legacy gateway scope on snapshot === null without network writes', async () => {
+    const origin = 'https://legacy-gw.example.com';
+    const runners = [{ id: 'r1' }];
+    let sendCalls = 0;
+    const sendPatch = async (sc: string) => {
+      sendCalls += 1;
+      return { scope: sc, revision: 1, keys: [] };
+    };
+    const warnings: Array<string | undefined> = [];
+
+    // User archives r1:s1 and r2:other offline while disconnected.
+    disconnectArchiveSync();
+    writeArchivedRemoteSessionKeys(new Set(['h:r1:s1', 'h:r2:other']));
+    expect(JSON.parse(localStorage.getItem(OFFLINE_PENDING_KEY) || '{}')).toMatchObject({
+      'h:r1:s1': { archived: true },
+      'h:r2:other': { archived: true },
+    });
+
+    // Connect to an older gateway (snapshot === null) with only runner r1 connected.
+    const res = await syncRemoteArchives(null, runners, sendPatch, (kind) => warnings.push(kind), origin, 'acct-a');
+    expect(res).toBe('unsupported');
+    expect(sendCalls).toBe(0);
+    expect(warnings).toEqual(['unsupported']);
+    expect(getArchiveSyncCapability()).toMatchObject({
+      status: 'unsupported',
+      localOnly: true,
+      reason: 'missing_archives_capability',
+    });
+
+    // r1:s1 migrated into legacyScopedKey and stays visible; r2:other remains in offlinePending and LEGACY_KEY.
+    expect([...readArchivedRemoteSessionKeys()]).toEqual(['h:r1:s1']);
+    expect(JSON.parse(localStorage.getItem(OFFLINE_PENDING_KEY) || '{}')).toMatchObject({
+      'h:r2:other': { archived: true },
+    });
+    expect(JSON.parse(localStorage.getItem(OFFLINE_PENDING_KEY) || '{}')['h:r1:s1']).toBeUndefined();
+    expect(JSON.parse(localStorage.getItem(LEGACY_KEY) || '[]')).toEqual(['h:r2:other']);
+
+    // Account B on the same legacy gateway does not inherit Account A's migrated key.
+    await syncRemoteArchives(null, runners, sendPatch, undefined, origin, 'acct-b');
+    expect([...readArchivedRemoteSessionKeys()]).toEqual([]);
+    expect(sendCalls).toBe(0);
+
+    // Offline restore also applies when reconnecting to the same legacy gateway.
+    disconnectArchiveSync();
+    localStorage.setItem(LEGACY_KEY, JSON.stringify(['h:r1:s1', 'h:r2:other']));
+    resetArchivedRemoteSessionCacheForTests();
+    writeArchivedRemoteSessionKeys(new Set(['h:r2:other']));
+    await syncRemoteArchives(null, runners, sendPatch, undefined, origin, 'acct-a');
+    expect([...readArchivedRemoteSessionKeys()]).toEqual([]);
+    expect(sendCalls).toBe(0);
   });
 });

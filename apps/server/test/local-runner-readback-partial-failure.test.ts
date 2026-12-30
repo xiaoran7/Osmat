@@ -303,20 +303,14 @@ describe('Local-direct readback partial failures and post-reset delta cache evic
     expect(pAfterReset.body.replies).toEqual([{ cursor: 12, text: 'Hello world!', itemId: 'item-1' }]);
   });
 
-  it('evicts only the targeted session in LocalReplyDeltaCache.clearSession and respects maxRetainedCursor', () => {
+  it('evicts only the targeted session unconditionally in LocalReplyDeltaCache.clearSession', () => {
     const cache = new LocalReplyDeltaCache(16);
     cache.recordDelta('runner-1', 'session-a', 'item-1', 10, 'Alpha ');
     cache.recordDelta('runner-1', 'session-a', 'item-2', 11, 'Beta ');
     cache.recordDelta('runner-1', 'session-b', 'item-1', 10, 'Other ');
     cache.recordDelta('runner-2', 'session-a', 'item-1', 10, 'AnotherRunner ');
 
-    // Non-regressing reset cursor (>= max cached cursor 11) preserves replayable entries
-    cache.clearSession('runner-1', 'session-a', 11);
-    expect(cache.getPrefixAtOrBefore('runner-1', 'session-a', 'item-1', 100)).toBe('Alpha ');
-    expect(cache.size).toBe(4);
-
-    // Regressing reset cursor (< 11) evicts only the targeted session
-    cache.clearSession('runner-1', 'session-a', 2);
+    cache.clearSession('runner-1', 'session-a');
 
     expect(cache.getPrefixAtOrBefore('runner-1', 'session-a', 'item-1', 100)).toBe('');
     expect(cache.getPrefixAtOrBefore('runner-1', 'session-a', 'item-2', 100)).toBe('');
@@ -324,7 +318,6 @@ describe('Local-direct readback partial failures and post-reset delta cache evic
     expect(cache.getPrefixAtOrBefore('runner-2', 'session-a', 'item-1', 100)).toBe('AnotherRunner ');
     expect(cache.size).toBe(2);
 
-    // Unconditional clearSession (no maxRetainedCursor) evicts regardless of cursor
     cache.clearSession('runner-1', 'session-b');
     expect(cache.getPrefixAtOrBefore('runner-1', 'session-b', 'item-1', 100)).toBe('');
     expect(cache.size).toBe(1);

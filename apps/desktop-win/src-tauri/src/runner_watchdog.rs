@@ -17,7 +17,7 @@ pub(super) fn spawn_runner_watchdog_once() {
             if !APP_SHUTTING_DOWN.load(Ordering::SeqCst)
                 && WATCHDOG_RESET_GEN.load(Ordering::SeqCst) == wd.last_seen_gen()
             {
-                let _ = global_wake().wait_or_wake(wd.poll_interval());
+                let _ = runner_wake().wait_or_wake(wd.poll_interval());
             }
             if APP_SHUTTING_DOWN.load(Ordering::SeqCst) {
                 break;
@@ -130,7 +130,7 @@ pub(super) fn spawn_runner_watchdog_once() {
                 && !RUNNER_STOP_REQUESTED.load(Ordering::SeqCst)
                 && WATCHDOG_RESET_GEN.load(Ordering::SeqCst) == wd.last_seen_gen()
             {
-                let _ = global_wake().wait_or_wake(decision.delay);
+                let _ = runner_wake().wait_or_wake(decision.delay);
             }
             if APP_SHUTTING_DOWN.load(Ordering::SeqCst)
                 || RUNNER_STOP_REQUESTED.load(Ordering::SeqCst)

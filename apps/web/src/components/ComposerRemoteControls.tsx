@@ -495,7 +495,7 @@ export interface AgentHubComposerProps {
   onInterrupt: () => void;
   onRetryQueued?: () => void;
   onFlushQueuedNow: () => void;
-  onEditQueued: () => void;
+  onEditQueued: () => boolean | Promise<boolean | void> | void;
   onCancelQueued: () => void;
   onToast?: (message: string) => void;
   isInputActiveRef?: MutableRefObject<() => boolean>;

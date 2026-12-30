@@ -358,7 +358,7 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
 .ht-row-host > :not(.ht-row-stretch-btn) { position: relative; z-index: 2; pointer-events: none; }
 .ht-detail-help-anchor { display: inline-flex; align-items: center; flex-shrink: 0; pointer-events: auto; }
 .ht-detail-help-trigger {
-  display: inline-flex; align-items: center; justify-content: center;
+  position: relative; display: inline-flex; align-items: center; justify-content: center;
   width: 32px; height: 32px; padding: 0; border-radius: 50%;
   border: 0; background: transparent;
   color: var(--remote-muted); font-size: 10.5px; font-weight: 600; line-height: 1;
@@ -368,6 +368,12 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
 .ht-detail-help-trigger:hover,
 .ht-detail-help-trigger[aria-expanded="true"] {
   border-color: var(--cds-clay); color: var(--cds-clay-ink); background: var(--cds-clay-soft);
+}
+@media (pointer: coarse) {
+  .ht-detail-help-trigger::after {
+    content: ""; position: absolute; top: 50%; left: 50%;
+    width: var(--osmat-target-coarse); height: var(--osmat-target-coarse); transform: translate(-50%, -50%);
+  }
 }
 .ht-detail-help-popover {
   width: max-content; max-width: min(300px, calc(100vw / var(--osmat-css-zoom, 1) - 28px));
@@ -498,6 +504,23 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
 
 @media (max-width: 700px), (pointer: coarse) and (max-height: 700px) {
   .settings-md-detail { padding: 14px calc(14px + var(--safe-right)) calc(32px + var(--safe-bottom)) calc(14px + var(--safe-left)); }
+}
+
+@media (max-width: 520px) {
+  .ht-seg-track.is-mobile-wrap {
+    flex-wrap: wrap;
+    overflow: visible;
+    scroll-snap-type: none;
+    overscroll-behavior-x: auto;
+    border-radius: 16px;
+  }
+  .ht-seg-track.is-mobile-wrap .ht-seg-btn {
+    flex: 1 0 auto;
+    min-width: 0;
+    min-height: 36px;
+    border-radius: 12px;
+    scroll-snap-align: none;
+  }
 }
 
 @media (max-width: 440px) {

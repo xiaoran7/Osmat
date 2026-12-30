@@ -2,12 +2,8 @@ import { extractEventTurnId } from '@xiaoran7/agenthub-remote-core/fold';
 import { toCoreRemoteEvent, type RemoteEventEnvelope } from '../lib/agenthubRemoteFold';
 import { isCodexInterruptContext } from '../lib/codexTranscript';
 import { terminalFailure } from '../lib/remoteTurnRetry';
-import {
-  completedMessageEntryMatches,
-  extractCompletedMessageText,
-  sameEventValue,
-  toolIdentityMatches,
-} from './agentHubEventCompare';
+import { extractCompletedMessageText, sameEventValue } from './agentHubEventCompare';
+import { createSnapshotIndex, type SnapshotIndex } from './agentHubSnapshotIndex';
 
 export type HistoryItem = {
   id?: string;
@@ -119,6 +115,8 @@ function latestFinalAnswerForTurn(
 function collectEventMarkers(events: readonly RemoteEventEnvelope[], before: HistoryItem[] | null) {
   const knownTurns = new Set<string>();
   const knownMessageIds = new Set<string>();
+  const beforeTurns = new Set<string>();
+  const beforeMessageIds = new Set<string>();
   const trailingTurns: string[] = [];
   const trailingMessageIds: string[] = [];
   let latestTurn: string | undefined;
@@ -128,6 +126,7 @@ function collectEventMarkers(events: readonly RemoteEventEnvelope[], before: His
     for (const item of before) {
       if (item?.turn_id) {
         knownTurns.add(item.turn_id);
+        beforeTurns.add(item.turn_id);
         latestTurn = item.turn_id;
       } else if (item?.role === 'user') {
         latestTurn = undefined;
@@ -135,6 +134,7 @@ function collectEventMarkers(events: readonly RemoteEventEnvelope[], before: His
       if (isMessageItem(item)) {
         if (typeof item.id === 'string' && item.id) {
           knownMessageIds.add(item.id);
+          beforeMessageIds.add(item.id);
           latestMessageId = item.id;
         } else {
           latestMessageId = undefined;
@@ -167,7 +167,16 @@ function collectEventMarkers(events: readonly RemoteEventEnvelope[], before: His
     }
   }
 
-  return { knownTurns, knownMessageIds, trailingTurns, trailingMessageIds, latestTurn, latestMessageId };
+  return {
+    knownTurns,
+    knownMessageIds,
+    beforeTurns,
+    beforeMessageIds,
+    trailingTurns,
+    trailingMessageIds,
+    latestTurn,
+    latestMessageId,
+  };
 }
 
 export function shouldRejectRegressiveBackgroundSnapshot(
@@ -210,8 +219,8 @@ export function shouldRejectRegressiveBackgroundSnapshot(
 
   // Shorter-prefix snapshot guard for both gateway and direct connections.
   if (!before || after.length >= before.length) return false;
-  if (nextMarkers.trailingTurns.some(t => !before.some(item => item?.turn_id === t)) ||
-      nextMarkers.trailingMessageIds.some(id => !before.some(item => isMessageItem(item) && item.id === id))) {
+  if (nextMarkers.trailingTurns.some(t => !prevMarkers.beforeTurns.has(t)) ||
+      nextMarkers.trailingMessageIds.some(id => !prevMarkers.beforeMessageIds.has(id))) {
     return false;
   }
   return after.every((item, index) => sameEventValue(item, before[index]));
@@ -228,15 +237,6 @@ function extractFrameItemId(params: Record<string, unknown> | undefined): string
   if (typeof params.itemId === 'string' && params.itemId) return params.itemId;
   if (typeof params.item_id === 'string' && params.item_id) return params.item_id;
   return undefined;
-}
-
-function matchesEntryIdForTurn(
-  entry: HistoryItem,
-  itemId: string,
-  turnId: string | undefined,
-): boolean {
-  if (entry.id !== itemId) return false;
-  return !(turnId && entry.turn_id) || entry.turn_id === turnId;
 }
 
 function scopedItemKey(itemId: string, turnId: string | undefined): string {
@@ -295,33 +295,24 @@ function analyzeConfirmedEvents(
   events: RemoteEventEnvelope[],
   items: HistoryItem[],
   before?: HistoryItem[] | null,
+  afterIndex: SnapshotIndex = createSnapshotIndex(items),
 ): ConfirmedEventAnalysis {
   const claimedToolIndices = new Set<number>();
   if (before?.length) {
     for (const prevEntry of before) {
       if (prevEntry.kind !== 'tool' || prevEntry.status === 'running') continue;
       if (prevEntry.id) {
-        const byId = items.findIndex((entry, idx) =>
-          !claimedToolIndices.has(idx) &&
-          entry.kind === 'tool' &&
-          entry.status !== 'running' &&
-          matchesEntryIdForTurn(entry, prevEntry.id!, prevEntry.turn_id),
-        );
-        if (byId >= 0) {
-          claimedToolIndices.add(byId);
+        if (afterIndex.claimCompletedToolById(prevEntry.id, prevEntry.turn_id, claimedToolIndices) >= 0) {
           continue;
         }
       }
       if (!prevEntry.turn_id) continue;
-      const bySig = items.findIndex((entry, idx) =>
-        !claimedToolIndices.has(idx) &&
-        entry.kind === 'tool' &&
-        entry.status !== 'running' &&
-        (!prevEntry.id || !entry.id) &&
-        entry.turn_id === prevEntry.turn_id &&
-        toolIdentityMatches(prevEntry as Record<string, unknown>, entry),
+      afterIndex.claimCompletedToolByFallback(
+        prevEntry as Record<string, unknown>,
+        prevEntry.id,
+        prevEntry.turn_id,
+        claimedToolIndices,
       );
-      if (bySig >= 0) claimedToolIndices.add(bySig);
     }
   }
 
@@ -363,17 +354,16 @@ function analyzeConfirmedEvents(
     if (isCompletedMessageItem(item)) {
       const role = item.type === 'agentMessage' ? 'assistant' : 'user';
       const text = extractCompletedMessageText(item);
-      const matched = items.some(entry =>
-        completedMessageEntryMatches(entry, role, text, Boolean(itemId && matchesEntryIdForTurn(entry, itemId, turn)), turn),
+      const matched = Boolean(
+        (itemId && afterIndex.hasCompletedMessageByIdForTurn(itemId, turn, role, text)) ||
+        (turn && text && afterIndex.hasMessageByTurnRoleText(turn, role, text)),
       );
       if (matched) markConfirmed(i, itemId, turn, role);
       continue;
     }
     if (!isToolItemPayload(item)) continue;
     if (itemId) {
-      const byId = items.findIndex(entry =>
-        entry.kind === 'tool' && entry.status !== 'running' && matchesEntryIdForTurn(entry, itemId, turn),
-      );
+      const byId = afterIndex.findCompletedToolById(itemId, turn);
       if (byId >= 0) {
         claimedToolIndices.add(byId);
         markConfirmed(i, itemId, turn, 'tool');
@@ -381,16 +371,7 @@ function analyzeConfirmedEvents(
       }
     }
     if (!turn) continue;
-    const byFallback = items.findIndex((entry, idx) =>
-      !claimedToolIndices.has(idx) &&
-      entry.kind === 'tool' &&
-      entry.status !== 'running' &&
-      (!itemId || !entry.id) &&
-      entry.turn_id === turn &&
-      toolIdentityMatches(item, entry),
-    );
-    if (byFallback >= 0) {
-      claimedToolIndices.add(byFallback);
+    if (afterIndex.claimCompletedToolByFallback(item, itemId, turn, claimedToolIndices) >= 0) {
       markConfirmed(i, itemId, turn, 'tool');
     }
   }
@@ -588,6 +569,7 @@ function snapshotConfirmsStreamingTail(
   before: HistoryItem[] | null,
   after: HistoryItem[],
   missing: readonly ScopedTailFrame[],
+  afterIndex: SnapshotIndex,
 ): boolean {
   const streamTurns = new Set<string>();
   const itemlessStreamTurns = new Set<string>();
@@ -633,11 +615,12 @@ function snapshotConfirmsStreamingTail(
   }
 
   if (streamItems.size > 0) {
+    const beforeIndex = before ? createSnapshotIndex(before) : null;
     let allConfirmed = true;
     let allUnconfirmedAreTrimmedTools = true;
     for (const { itemId, turnId, hasStreamedOutput } of streamItems.values()) {
-      const entry = after.find(item => matchesEntryIdForTurn(item, itemId, turnId));
-      const prior = before?.find(item => matchesEntryIdForTurn(item, itemId, turnId));
+      const entry = afterIndex.findFirstByIdForTurn(itemId, turnId);
+      const prior = beforeIndex?.findFirstByIdForTurn(itemId, turnId);
       const emptyRunningTool = Boolean(
         hasStreamedOutput && entry?.kind === 'tool' && entry.status === 'running' && !hasNonEmptyBody(entry, true),
       );
@@ -694,7 +677,8 @@ export function missingStreamContent(events: RemoteEventEnvelope[], snapshot: Re
   const tail = index < 0 ? events : events.slice(index + 1);
   if (!hasTranscriptContent(tail)) return false;
   const before = index >= 0 ? extractSnapshotItemsArray(events[index]) : null;
-  const analysis = analyzeConfirmedEvents(tail, after, before);
+  const afterIndex = createSnapshotIndex(after);
+  const analysis = analyzeConfirmedEvents(tail, after, before, afterIndex);
   const completedFrames: ScopedTailFrame[] = [];
   const streamingMissing: ScopedTailFrame[] = [];
   let hasUnconfirmedTurnFailed = false;
@@ -714,7 +698,7 @@ export function missingStreamContent(events: RemoteEventEnvelope[], snapshot: Re
     return hasUnconfirmedTurnFailed ? !snapshotAdvancesPast(before, after) : false;
   }
   if (before && sameEventValue(before, after)) return true;
-  if (!completedFrames.length) return !snapshotConfirmsStreamingTail(before, after, streamingMissing);
+  if (!completedFrames.length) return !snapshotConfirmsStreamingTail(before, after, streamingMissing, afterIndex);
   if (!before) return true;
   const lastTurnIndex = findLastTurnIndex(after);
   const lastTurn = lastTurnIndex >= 0 ? after[lastTurnIndex]!.turn_id : undefined;
@@ -770,6 +754,6 @@ export function missingStreamContent(events: RemoteEventEnvelope[], snapshot: Re
       });
     }
   }
-  if (streamingToCheck.length > 0 && !snapshotConfirmsStreamingTail(before, after, streamingToCheck)) return true;
+  if (streamingToCheck.length > 0 && !snapshotConfirmsStreamingTail(before, after, streamingToCheck, afterIndex)) return true;
   return false;
 }

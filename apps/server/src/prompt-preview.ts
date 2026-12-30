@@ -47,8 +47,9 @@ export function resolvePreviewPrompt(params: {
   branchKey?: string;
   compileParams: CompileSystemPromptParams;
   invalidate?: boolean;
+  unfreezeSnapshots?: boolean;
 }): { prompt: CompiledSystemPrompt; fromCache: boolean } {
-  const { liveCache, sessionId, branchKey, compileParams, invalidate } = params;
+  const { liveCache, sessionId, branchKey, compileParams, invalidate, unfreezeSnapshots } = params;
   if (!sessionId) {
     const configurationHash = computePromptConfigurationHash(compileParams);
     const prompt = compileThreeTierSystemPrompt(compileParams);
@@ -58,8 +59,10 @@ export function resolvePreviewPrompt(params: {
 
   // Active live session: strictly read-only on `liveCache` (never write or invalidate).
   if (liveCache.has(sessionId, branchKey)) {
-    if (!invalidate) {
-      return previewSessionPrompt(liveCache, sessionId, compileParams, branchKey);
+    if (!unfreezeSnapshots) {
+      return previewSessionPrompt(liveCache, sessionId, compileParams, branchKey, {
+        forceRecompile: Boolean(invalidate),
+      });
     }
     const configurationHash = computePromptConfigurationHash(compileParams);
     const prompt = compileThreeTierSystemPrompt({
@@ -72,7 +75,7 @@ export function resolvePreviewPrompt(params: {
 
   // Cold preview-only session: preserve preview freeze/invalidation in an isolated cache without writing to `liveCache`.
   const previewCache = getIsolatedPreviewCache(liveCache);
-  if (invalidate) previewCache.invalidate(sessionId, branchKey);
+  if (invalidate || unfreezeSnapshots) previewCache.invalidate(sessionId, branchKey);
   const lastLivePrefixHash = liveCache.getLastPrefixHash?.(sessionId, branchKey);
   return previewCache.getOrCompile(
     sessionId,

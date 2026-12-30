@@ -157,6 +157,7 @@ fn dispatch_external_open_choose_maps_channel_results_dropped_sender_and_dispatc
 fn toast_treats_message_as_text() {
     let target = DesktopNotificationTarget {
         session_id: Some("ah:r1::s1".into()),
+        approval_id: Some("ap&1".into()),
         runner_id: Some("r1".into()),
         hub_session_id: None,
         question_id: Some("q&1".into()),
@@ -166,6 +167,7 @@ fn toast_treats_message_as_text() {
     assert!(content.contains("&lt;/text&gt;  &lt;actions/&gt;"));
     assert!(content.contains(r#"<toast launch=""#));
     assert!(content.contains("&quot;sessionId&quot;:&quot;ah:r1::s1&quot;"));
+    assert!(content.contains("&quot;approvalId&quot;:&quot;ap&amp;1&quot;"));
     assert!(!content.contains("<audio"));
     let xml = XmlDocument::new().unwrap();
     xml.LoadXml(&HSTRING::from(content)).unwrap();
@@ -223,6 +225,7 @@ fn notification_target_normalizes_and_roundtrips_pending_slot() {
     let _ = take_pending_notification_target();
     assert!(DesktopNotificationTarget {
         session_id: Some("   ".into()),
+        approval_id: Some("  ".into()),
         runner_id: None,
         hub_session_id: Some("".into()),
         question_id: None,
@@ -232,12 +235,14 @@ fn notification_target_normalizes_and_roundtrips_pending_slot() {
 
     store_pending_notification_target(DesktopNotificationTarget {
         session_id: Some(" ah:r1::s1 ".into()),
+        approval_id: Some(" ap-9 ".into()),
         runner_id: Some(" r1 ".into()),
         hub_session_id: Some(" s1 ".into()),
         question_id: Some(" q-42 ".into()),
     });
     let taken = take_pending_notification_target().expect("pending target");
     assert_eq!(taken.session_id.as_deref(), Some("ah:r1::s1"));
+    assert_eq!(taken.approval_id.as_deref(), Some("ap-9"));
     assert_eq!(taken.runner_id.as_deref(), Some("r1"));
     assert_eq!(taken.hub_session_id.as_deref(), Some("s1"));
     assert_eq!(taken.question_id.as_deref(), Some("q-42"));
@@ -248,12 +253,14 @@ fn notification_target_normalizes_and_roundtrips_pending_slot() {
 fn desktop_notification_click_script_serializes_camel_case_payload() {
     let target = DesktopNotificationTarget {
         session_id: None,
+        approval_id: Some("ap1".into()),
         runner_id: Some("r1".into()),
         hub_session_id: Some("s1".into()),
         question_id: Some("q1".into()),
     };
     let script = desktop_notification_click_script(&target).expect("script");
     assert!(script.contains("osmat-desktop-notification-click"));
+    assert!(script.contains("\"approvalId\":\"ap1\""));
     assert!(script.contains("\"runnerId\":\"r1\""));
     assert!(script.contains("\"hubSessionId\":\"s1\""));
     assert!(script.contains("\"questionId\":\"q1\""));

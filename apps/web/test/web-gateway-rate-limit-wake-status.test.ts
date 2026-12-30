@@ -489,6 +489,7 @@ describe('Area 3: Wake burst coalescing (1.00x), pageshow restore, and post-wake
 
 describe('Area 4: server-hub degraded status accuracy and offline_cached bilingual banner', () => {
   const degradedPhases: ReadonlyArray<Exclude<AgentHubGatewayPhase, 'live' | 'unconfigured' | 'connecting'>> = [
+    'offline',
     'offline_cached',
     'auth_required',
     'reconnecting',

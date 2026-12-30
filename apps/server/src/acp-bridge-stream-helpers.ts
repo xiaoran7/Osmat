@@ -6,29 +6,47 @@
  */
 
 /**
- * Generates `fetchHubActiveSession(sid, timeoutMs)` for `agenthub/history` and `session/load`,
+ * Generates the zero-dependency JS Hub error parser helpers embedded into
+ * the standalone ACP plugin bridge (`index.mjs`), preserving Hub `code`,
+ * `message`, and `error` fields with a clean HTTP status fallback.
+ */
+export function buildAcpBridgeHubErrorSnippet(): string {
+  return `function formatHubError(data, status, fallback) {
+  const code = typeof data?.code === 'string' && data.code.trim() ? data.code.trim() : '';
+  const message = typeof data?.message === 'string' && data.message.trim() ? data.message.trim() : '';
+  const error = typeof data?.error === 'string' && data.error.trim() ? data.error.trim() : '';
+  const detail = message || error;
+  const suffix = ' (HTTP ' + status + ')';
+  if (code && detail) {
+    return (detail.includes(code) ? detail : code + ': ' + detail) + suffix;
+  }
+  if (detail) return detail + suffix;
+  if (code) return code + suffix;
+  return fallback + suffix;
+}
+
+async function readHubErrorMessage(res, fallback) {
+  const data = await res.json().catch(() => null);
+  return formatHubError(data, res.status, fallback);
+}`;
+}
+
+/**
+ * Generates `fetchHubActiveSession(sid, timeoutMs, fallback)` for `agenthub/history` and `session/load`,
  * mapping HTTP 404 to JSON-RPC `-32004` and other Hub failures, invalid JSON, or timeouts to `-32000`.
  */
 export function buildAcpBridgeSessionFetchSnippet(): string {
-  return `async function fetchHubActiveSession(sid, timeoutMs) {
+  return `async function fetchHubActiveSession(sid, timeoutMs, fallback = 'Osmat Hub request failed') {
   try {
     const r = await hubFetch('/v1/sessions/' + encodeURIComponent(sid) + '?branch=active', { method: 'GET' }, timeoutMs);
     if (!r.ok) {
       if (r.status === 404) {
         return { ok: false, code: -32004, message: 'Session not found: ' + sid };
       }
-      const errBody = await r.json().catch(() => null);
-      const detail = typeof errBody?.message === 'string' && errBody.message.trim()
-        ? errBody.message.trim()
-        : typeof errBody?.error === 'string' && errBody.error.trim()
-          ? errBody.error.trim()
-          : '';
       return {
         ok: false,
         code: -32000,
-        message: detail
-          ? 'Osmat Hub request failed (HTTP ' + r.status + '): ' + detail
-          : 'Osmat Hub request failed (HTTP ' + r.status + ')',
+        message: await readHubErrorMessage(r, fallback),
       };
     }
     let data = null;

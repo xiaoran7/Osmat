@@ -42,9 +42,9 @@ class AndroidGeminiAndFallbackCompactionTest {
             PhoneDirectWireClient.AgentMessage.Assistant(
                 content = "Initial answer",
                 thinkingBlocks = listOf(
-                    PhoneDirectWireClient.AgentThinkingBlock(thinking = thinking, signature = signature),
-                    PhoneDirectWireClient.AgentThinkingBlock(thinking = "", signature = "tail_sig_1234"),
-                    PhoneDirectWireClient.AgentThinkingBlock(thinking = "unsigned_ignored_".repeat(50), signature = "   "),
+                    PhoneDirectWireClient.AgentThinkingBlock(thinking = thinking, thoughtSignature = signature),
+                    PhoneDirectWireClient.AgentThinkingBlock(thinking = "", thoughtSignature = "tail_sig_1234"),
+                    PhoneDirectWireClient.AgentThinkingBlock(thinking = "unsigned_ignored_".repeat(50), thoughtSignature = "   "),
                     PhoneDirectWireClient.AgentThinkingBlock(thinking = "redacted_ignored", signature = "sig_r", redactedData = redacted),
                 ),
             ),
