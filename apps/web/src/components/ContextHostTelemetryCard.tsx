@@ -20,6 +20,7 @@ import {
   formatCompactPower,
   meterTone,
   resolveEffectiveHostTelemetryTarget,
+  resolveHostTelemetryOnline,
   resolveLocalRunnerReadiness,
   resolveLocalRunnerReadinessDisplay,
   shortCpuLabel,
@@ -53,7 +54,8 @@ export interface ContextHostTelemetryCardProps {
   onOpenAgentHubRunner?: () => void;
   onBeforeNavigate?: () => void;
   onBindWorkstation?: () => void;
-  variant?: 'compact' | 'spacious';
+  variant?: 'compact' | 'spacious' | 'drawer';
+  refreshSignal?: number;
 }
 
 export function ContextHostTelemetryCard({
@@ -64,6 +66,7 @@ export function ContextHostTelemetryCard({
   onBeforeNavigate,
   onBindWorkstation,
   variant = 'compact',
+  refreshSignal = 0,
 }: ContextHostTelemetryCardProps) {
   const { locale } = useI18n();
   const isEn = locale === 'en';
@@ -230,6 +233,15 @@ export function ContextHostTelemetryCard({
     void probeLocalRunner();
   }, [agentHub?.runners, canQueryLocalHost, localRunnerId, probeLocalRunner]);
 
+  const prevRefreshSignalRef = useRef(refreshSignal);
+  useEffect(() => {
+    if (refreshSignal === prevRefreshSignalRef.current) return;
+    prevRefreshSignalRef.current = refreshSignal;
+    if (refreshSignal <= 0) return;
+    void loadSnapshot(true);
+    if (canQueryLocalHost) void probeLocalRunner();
+  }, [canQueryLocalHost, loadSnapshot, probeLocalRunner, refreshSignal]);
+
   const handleLaunchRemoteDesktop = () => {
     if (!effectiveTarget || !remoteDesktop) return;
     if (!effectiveTarget.runnerId) {
@@ -263,8 +275,10 @@ export function ContextHostTelemetryCard({
     effectiveTarget?.isLocalHost && !effectiveTarget.runnerId && activeSnapshot?.hostname
       ? activeSnapshot.hostname
       : (effectiveTarget?.deviceName ?? (isEn ? 'Workstation' : '电脑工作站'));
+  const snapshotFreshness = { stale: showStale, hasError: Boolean(errorMsg) };
+  const telemetryOnline = resolveHostTelemetryOnline(effectiveTarget, activeSnapshot, snapshotFreshness);
   const powerLabel = formatCompactPower(activeSnapshot, isEn);
-  const activityLabel = formatCompactActivity(activeSnapshot, Boolean(effectiveTarget?.online), isEn);
+  const activityLabel = formatCompactActivity(activeSnapshot, telemetryOnline, isEn);
   const cpuPct = toNullablePct(activeSnapshot?.cpu.usagePct);
   const memPct = toNullablePct(activeSnapshot?.memory.usedPct);
   const diskPct = toNullablePct(activeSnapshot?.disk.usedPct);
@@ -283,35 +297,42 @@ export function ContextHostTelemetryCard({
 
   return (
     <section
-      className={`ctx-host-section${variant === 'spacious' ? ' is-spacious' : ''}`}
+      className={`ctx-host-section${variant === 'spacious' ? ' is-spacious' : variant === 'drawer' ? ' is-drawer' : ''}`}
       aria-label={sectionHeading}
     >
-      <div className="ctx-section-head">
-        <span className="ctx-section-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-          <IconMonitor size={14} />
-          <span>{sectionHeading}</span>
-        </span>
-        {effectiveTarget && canRetryProbe ? (
-          <button
-            type="button"
-            className="ctx-host-refresh-btn"
-            aria-label={isEn ? 'Refresh host telemetry' : '刷新电脑硬件信息'}
-            title={isEn ? 'Refresh host telemetry' : '刷新电脑硬件信息'}
-            disabled={loading}
-            onClick={() => {
-              void loadSnapshot(true);
-              if (canQueryLocalHost) void probeLocalRunner();
-            }}
-          >
-            <IconRefresh size={13} className={loading ? 'is-spinning' : undefined} />
-          </button>
-        ) : null}
-      </div>
+      {variant !== 'drawer' ? (
+        <div className="ctx-section-head">
+          <span className="ctx-section-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <IconMonitor size={14} />
+            <span>{sectionHeading}</span>
+          </span>
+          {effectiveTarget && canRetryProbe ? (
+            <button
+              type="button"
+              className="ctx-host-refresh-btn"
+              aria-label={isEn ? 'Refresh host telemetry' : '刷新电脑硬件信息'}
+              title={isEn ? 'Refresh host telemetry' : '刷新电脑硬件信息'}
+              disabled={loading}
+              onClick={() => {
+                void loadSnapshot(true);
+                if (canQueryLocalHost) void probeLocalRunner();
+              }}
+            >
+              <IconRefresh size={13} className={loading ? 'is-spinning' : undefined} />
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       {targets.length > 1 ? (
         <div className="ctx-host-switcher" role="group" aria-label={isEn ? 'Select computer' : '选择电脑'}>
           {targets.map((item) => {
             const active = effectiveTarget?.deviceKey === item.deviceKey;
+            const chipOnline = resolveHostTelemetryOnline(
+              item,
+              active ? activeSnapshot : null,
+              active ? snapshotFreshness : { stale: false, hasError: false },
+            );
             const fullTitle = item.disambiguator ? `${item.deviceName} (${item.disambiguator})` : item.deviceName;
             return (
               <button
@@ -322,7 +343,7 @@ export function ContextHostTelemetryCard({
                 title={fullTitle}
                 onClick={() => setSelectedKey(item.isLocalHost ? 'local-host' : item.deviceKey)}
               >
-                <span className={`remote-status-dot ${item.online ? 'online' : ''}`} />
+                <span className={`remote-status-dot ${chipOnline ? 'online' : ''}`} />
                 <span className="ctx-host-chip-label">{item.deviceName}</span>
                 {item.disambiguator ? (
                   <span className={`ctx-host-chip-suffix${item.isLocalHost ? '' : ' mono'}`}>{item.disambiguator}</span>
@@ -336,9 +357,13 @@ export function ContextHostTelemetryCard({
       {!effectiveTarget ? (
         <div className="ctx-host-card">
           <p className="ctx-section-caption">
-            {isEn
-              ? 'Connect an AgentHub workstation in Settings to inspect PC hardware and open Remote Control.'
-              : '绑定电脑工作站后，可在此实时查看硬件负载并一键进入远程操控。'}
+            {onBindWorkstation
+              ? (isEn
+                ? 'Bind an Osmat workstation in Settings to inspect PC hardware and open Remote Control.'
+                : '前往设置绑定 Osmat 电脑工作站后，可在此查看硬件负载并开启远程操控。')
+              : (isEn
+                ? 'Generate a binding code above or sign in on Osmat Desktop to inspect PC hardware and open Remote Control.'
+                : '在上方生成绑定码，或在电脑端 Osmat 直接登录账号，即可查看硬件负载并开启远程操控。')}
           </p>
           {onBindWorkstation && <button
             type="button"
@@ -356,7 +381,7 @@ export function ContextHostTelemetryCard({
         <div className="ctx-host-card">
           <div className="ctx-host-head">
             <div className="ctx-host-identity">
-              <span className={`remote-status-dot ${effectiveTarget.online ? 'online' : ''}`} />
+              <span className={`remote-status-dot ${telemetryOnline ? 'online' : ''}`} />
               <strong
                 className="ctx-host-name"
                 title={effectiveTarget.disambiguator ? `${displayName} (${effectiveTarget.disambiguator})` : displayName}
@@ -487,14 +512,14 @@ export function ContextHostTelemetryCard({
               <div className="osmat-skeleton-card" style={{ height: 28 }} />
             </div>
           ) : (
-            <div className="ctx-host-error" role={errorMsg || !effectiveTarget.online ? 'alert' : undefined}>
+            <div className="ctx-host-error" role={errorMsg || (!targetIsLocalHost && !effectiveTarget.online) ? 'alert' : undefined}>
               <p className="ctx-section-caption ctx-host-error-msg">
                 {errorMsg ||
                   (!targetIsLocalHost && !targetRunnerId
                     ? (isEn
                         ? 'Runner not bound on this workstation. Sign in and start Osmat on that computer first.'
                         : '该工作站尚未绑定 osmat-runner，请先在电脑端登录并启动 Osmat。')
-                    : !effectiveTarget.online
+                    : !targetIsLocalHost && !effectiveTarget.online
                       ? (isEn
                           ? 'Workstation is offline. Confirm Osmat is running on the remote PC, then retry.'
                           : '该工作站当前离线，请确认远端电脑已运行 Osmat 后重试。')

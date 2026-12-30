@@ -115,7 +115,11 @@ export function hydrateRunnersHello(
         });
       }
       if (runner) {
-        const helloOpts = { stale: helloStartCursor < globalCursorRef.current, prevGenById: new Map([[id, current.hostGeneration ?? expectedGen]]) };
+        const helloOpts = {
+          stale: helloStartCursor < globalCursorRef.current,
+          helloStartCursor,
+          prevGenById: new Map([[id, current.hostGeneration ?? expectedGen]]),
+        };
         setGlobalApprovals((prev) => reconcileRunnerInterventions(prev, updatedById, (fresh) =>
           (fresh.pendingApprovals ?? []).map((app) => [interventionKey(fresh.id, app.hubSessionId, app.approvalId), { ...app, runnerId: fresh.id }]), helloOpts));
         setGlobalQuestions((prev) => reconcileRunnerInterventions(prev, updatedById, (fresh) =>

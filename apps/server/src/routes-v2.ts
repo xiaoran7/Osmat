@@ -371,7 +371,7 @@ export async function handleOsmatV2Route(
     const deliveryPreference =
       body.deliveryPreference === 'background_post' || body.deliveryPreference === 'foreground' ? body.deliveryPreference : 'auto';
     const evaluation = evaluateWindowsDesktopAction({
-      targetExe: typeof body.targetExe === 'string' && body.targetExe.trim() ? body.targetExe : 'chrome.exe',
+      targetExe: typeof body.targetExe === 'string' ? body.targetExe : '',
       windowClass,
       action,
       deliveryPreference,

@@ -3,6 +3,7 @@ import { writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
+import { stripLeadingSlashWindowsDrivePath } from '@osmat/harness';
 import type { BrowserContext, Dialog, Page } from 'playwright-core';
 import { readControlElementValue } from './control-browser-readback.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
@@ -249,9 +250,11 @@ function isPrivateFile(path: string): boolean {
 
 async function uploadFiles(value: unknown): Promise<string[]> {
   if (!Array.isArray(value) || !value.length || value.length > 10) throw invalidInput('请提供 1 到 10 个文件路径。');
-  return Promise.all(value.map(async (path: unknown) => {
+  return Promise.all(value.map(async (rawPath: unknown) => {
+    if (typeof rawPath !== 'string') throw invalidInput('文件路径须为本机的绝对路径。');
+    const path = stripLeadingSlashWindowsDrivePath(rawPath, process.platform);
     // Merely looking up a network path makes Windows sign in to that server.
-    if (typeof path !== 'string' || !isAbsoluteWorkspacePath(path) || NETWORK_PATH.test(path) || hasInvalidPathChars(path)) throw invalidInput('文件路径须为本机的绝对路径。');
+    if (!isAbsoluteWorkspacePath(path) || NETWORK_PATH.test(path) || hasInvalidPathChars(path)) throw invalidInput('文件路径须为本机的绝对路径。');
     // Refused before the lookup, so the answer does not tell whether the file exists.
     if (isPrivateFile(path)) throw invalidInput(`不能上传受保护的文件：${path}`);
     const real = await realpath(path).catch(() => undefined);

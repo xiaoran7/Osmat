@@ -339,6 +339,7 @@ describe('Per-call workspace MCP trust & canonical pool scope isolation', () => 
       mcpServers: { wsStdio: { command: process.execPath, args: [serverScript] } },
     });
     expect((await saveLocalMcpConfigAndReload('workspace', initialWs, { osmatHomeDir: home, workspaceRoot: proj })).ok).toBe(true);
+    expect(approveProjectMcpConfig(proj, home).ok).toBe(true);
 
     const runtime = buildLocalMcpToolsRuntime({ osmatHomeDir: home, workspaceRoot: proj });
     expect(runtime).not.toBeNull();
@@ -351,11 +352,12 @@ describe('Per-call workspace MCP trust & canonical pool scope isolation', () => 
     expect(getLocalMcpPoolStats().stdioCount).toBe(1);
     const spawnsBeforeDisable = readSpawnCount(spawnLog);
 
-    // Disable in workspace config via management API (re-approves .Osmat/mcp.json)
+    // Disable in workspace config via management API, then explicitly re-approve to verify disabled status
     const disabledWs = JSON.stringify({
       mcpServers: { wsStdio: { command: process.execPath, args: [serverScript], enabled: false } },
     });
     expect((await saveLocalMcpConfigAndReload('workspace', disabledWs, { osmatHomeDir: home, workspaceRoot: proj })).ok).toBe(true);
+    expect(approveProjectMcpConfig(proj, home).ok).toBe(true);
     expect(getLocalMcpPoolStats().stdioCount).toBe(0);
 
     for (const input of [
@@ -725,7 +727,7 @@ describe('Per-call workspace MCP trust & canonical pool scope isolation', () => 
     }
   });
 
-  it('still auto-approves first-time workspace .Osmat/mcp.json creation and preserves approval when editing an approved config', async () => {
+  it('requires explicit trust approval on first-time workspace creation and after editing an approved config', async () => {
     const root = makeTempDir('osmat-mcp-approved-edit-');
     const osmatHome = join(root, 'osmat-home');
     const proj = join(root, 'proj');
@@ -736,7 +738,7 @@ describe('Per-call workspace MCP trust & canonical pool scope isolation', () => 
     mkdirSync(proj, { recursive: true });
     writeStdioCounterServer(serverScript, spawnLog);
 
-    // 1. First-time creation when .Osmat/mcp.json does not exist yet
+    // 1. First-time creation when .Osmat/mcp.json does not exist yet stays unapproved and unspawned
     const created = await saveLocalMcpConfigAndReload(
       'workspace',
       JSON.stringify({
@@ -747,15 +749,22 @@ describe('Per-call workspace MCP trust & canonical pool scope isolation', () => 
       { osmatHomeDir: osmatHome, workspaceRoot: proj },
     );
     expect(created.ok).toBe(true);
-    expect(isProjectMcpApproved(proj, osmatHome)).toBe(true);
-    expect(readSpawnCount(spawnLog)).toBeGreaterThan(0);
+    expect(isProjectMcpApproved(proj, osmatHome)).toBe(false);
+    expect(readSpawnCount(spawnLog)).toBe(0);
     if (created.ok) {
       expect(created.servers).toEqual([
-        expect.objectContaining({ name: 'wsTool', scope: 'workspace', status: 'connected' }),
+        expect.objectContaining({ name: 'wsTool', scope: 'workspace', status: 'unapproved' }),
       ]);
     }
 
-    // 2. Editing an already-approved .Osmat/mcp.json preserves approval with updated hash
+    // Explicit approval connects and spawns
+    const approvedV1 = await trustWorkspaceLocalMcpConfig(true, { osmatHomeDir: osmatHome, workspaceRoot: proj });
+    expect(approvedV1.ok).toBe(true);
+    expect(isProjectMcpApproved(proj, osmatHome)).toBe(true);
+    const spawnsAfterV1 = readSpawnCount(spawnLog);
+    expect(spawnsAfterV1).toBeGreaterThan(0);
+
+    // 2. Editing an already-approved .Osmat/mcp.json invalidates the previous SHA-256 and requires re-approval
     const updated = await saveLocalMcpConfigAndReload(
       'workspace',
       JSON.stringify({
@@ -766,10 +775,11 @@ describe('Per-call workspace MCP trust & canonical pool scope isolation', () => 
       { osmatHomeDir: osmatHome, workspaceRoot: proj },
     );
     expect(updated.ok).toBe(true);
-    expect(isProjectMcpApproved(proj, osmatHome)).toBe(true);
+    expect(isProjectMcpApproved(proj, osmatHome)).toBe(false);
+    expect(readSpawnCount(spawnLog)).toBe(spawnsAfterV1);
     if (updated.ok) {
       expect(updated.servers).toEqual([
-        expect.objectContaining({ name: 'wsTool', scope: 'workspace', status: 'connected' }),
+        expect.objectContaining({ name: 'wsTool', scope: 'workspace', status: 'unapproved' }),
       ]);
     }
   });

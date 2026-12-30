@@ -253,7 +253,7 @@ function normalizeServerEntry(rawName: string, rawVal: unknown): NormalizedServe
       envKeys: env ? Object.keys(env).sort() : [],
       headerKeys: [],
       disabled,
-      fingerprint: `stdio:${command}\0${JSON.stringify(args)}\0${cwd ?? ''}\0${hashCanonicalMap(env, false)}\0${disabled ? '1' : '0'}`,
+      fingerprint: `stdio:${command}\0${JSON.stringify(args)}\0${cwd ?? ''}\0${hashCanonicalMap(env, false)}\0${rawTimeout ?? ''}\0${disabled ? '1' : '0'}`,
     };
   }
 
@@ -277,7 +277,7 @@ function normalizeServerEntry(rawName: string, rawVal: unknown): NormalizedServe
       envKeys: [],
       headerKeys: headers ? Object.keys(headers).sort() : [],
       disabled,
-      fingerprint: `http:${rawUrl}\0${hashCanonicalMap(headers, true)}\0${disabled ? '1' : '0'}`,
+      fingerprint: `http:${rawUrl}\0${hashCanonicalMap(headers, true)}\0${rawTimeout ?? ''}\0${disabled ? '1' : '0'}`,
     };
   }
 
@@ -351,10 +351,11 @@ function readExistingServerNames(filePath: string | null): Set<string> {
   try {
     const raw = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
     const parsed = JSON.parse(raw) as unknown;
-    if (!isPlainRecord(parsed) || !isPlainRecord(parsed.mcpServers)) return names;
-    for (const key of Object.keys(parsed.mcpServers)) {
+    if (!isPlainRecord(parsed)) return names;
+    const serverMap = isPlainRecord(parsed.mcpServers) ? parsed.mcpServers : parsed;
+    for (const [key, val] of Object.entries(serverMap)) {
       const trimmed = key.trim();
-      if (trimmed) names.add(trimmed);
+      if (trimmed && isPlainRecord(val)) names.add(trimmed);
     }
   } catch {
     // Ignore invalid existing file during read-only conflict lookup
@@ -388,9 +389,10 @@ export function discoverLocalMcpConfigs(options: LocalMcpDiscoveryOptions = {}):
     });
     if (!scan.found || scan.malformed) continue;
 
+    const sourceFingerprints = new Set<string>();
     for (const item of scan.entries) {
       if (seenFingerprints.has(item.fingerprint)) continue;
-      seenFingerprints.add(item.fingerprint);
+      sourceFingerprints.add(item.fingerprint);
       candidates.push({
         sourceId: desc.id,
         sourceLabel: desc.label,
@@ -408,6 +410,9 @@ export function discoverLocalMcpConfigs(options: LocalMcpDiscoveryOptions = {}):
           workspace: workspaceNames.has(item.name),
         },
       });
+    }
+    for (const fp of sourceFingerprints) {
+      seenFingerprints.add(fp);
     }
   }
 

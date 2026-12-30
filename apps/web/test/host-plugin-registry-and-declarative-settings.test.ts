@@ -101,8 +101,12 @@ function collectElements(node: ReactNode, out: ReactElement[] = []): ReactElemen
     for (const child of node) collectElements(child, out);
   } else if (isValidElement(node)) {
     out.push(node);
-    const props = node.props as { children?: ReactNode };
-    if (props?.children !== undefined) collectElements(props.children, out);
+    if (node.type === SettingsFieldRow) {
+      collectElements(SettingsFieldRow(node.props as Parameters<typeof SettingsFieldRow>[0]), out);
+    } else {
+      const props = node.props as { children?: ReactNode };
+      if (props?.children !== undefined) collectElements(props.children, out);
+    }
   }
   return out;
 }
@@ -114,6 +118,7 @@ function findElement(
   return collectElements(tree).find(predicate);
 }
 import type { PluginSettingsFieldDescriptor } from '@osmat/protocol';
+import { SettingsFieldRow } from '../src/components/Primitives';
 import {
   createHostPluginRegistry,
   type HostPluginEntry,

@@ -6,7 +6,7 @@
  * - Enforces mandatory redaction with zero opt-in secret export toggle.
  * Author: Tanner
  */
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { version as APP_VERSION } from '../../package.json';
 import { useI18n, type OsmatLocale } from '../i18n/messages';
 import { fetchProductJson, resolveHubApiUrl } from '../state/productApiClient';
@@ -197,9 +197,25 @@ export function SettingsDiagnosticsCard({
   const { locale } = useI18n();
   const isEn = locale === 'en';
   const [busyAction, setBusyAction] = useState<'export' | 'copy' | null>(null);
+  const mountedRef = useRef(true);
+  const activeControllerRef = useRef<AbortController | null>(null);
 
-  const fetchMergedBundle = async (): Promise<MergedDiagnosticsBundle | null> => {
-    const res = await fetchProductJson(resolveHubApiUrl('/v1/diagnostics/bundle'), { method: 'GET' }, 15_000);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      activeControllerRef.current?.abort();
+      activeControllerRef.current = null;
+    };
+  }, []);
+
+  const fetchMergedBundle = async (signal: AbortSignal): Promise<MergedDiagnosticsBundle | null> => {
+    const res = await fetchProductJson(
+      resolveHubApiUrl('/v1/diagnostics/bundle'),
+      { method: 'GET', signal },
+      15_000,
+    );
+    if (signal.aborted || !mountedRef.current) return null;
     if (!res.ok || !isPlainRecord(res.data) || res.data.$schema !== OSMAT_DIAGNOSTICS_SCHEMA) {
       const msg = typeof res.data?.message === 'string'
         ? res.data.message
@@ -213,10 +229,12 @@ export function SettingsDiagnosticsCard({
 
   const handleExportJson = async () => {
     if (busyAction) return;
+    const controller = new AbortController();
+    activeControllerRef.current = controller;
     setBusyAction('export');
     try {
-      const bundle = await fetchMergedBundle();
-      if (!bundle) return;
+      const bundle = await fetchMergedBundle(controller.signal);
+      if (!bundle || controller.signal.aborted || !mountedRef.current) return;
       const blob = new Blob([`${JSON.stringify(bundle, null, 2)}\n`], {
         type: 'application/json;charset=utf-8',
       });
@@ -230,25 +248,38 @@ export function SettingsDiagnosticsCard({
       URL.revokeObjectURL(url);
       store.pushToast(isEn ? 'Exported redacted diagnostics JSON' : '已导出脱敏诊断包 JSON');
     } finally {
-      setBusyAction(null);
+      if (activeControllerRef.current === controller) {
+        activeControllerRef.current = null;
+      }
+      if (mountedRef.current) {
+        setBusyAction(null);
+      }
     }
   };
 
   const handleCopySummary = async () => {
     if (busyAction) return;
+    const controller = new AbortController();
+    activeControllerRef.current = controller;
     setBusyAction('copy');
     try {
-      const bundle = await fetchMergedBundle();
-      if (!bundle) return;
+      const bundle = await fetchMergedBundle(controller.signal);
+      if (!bundle || controller.signal.aborted || !mountedRef.current) return;
       const summary = formatDiagnosticsSummary(bundle);
       const copied = await copyTextToClipboard(summary);
+      if (controller.signal.aborted || !mountedRef.current) return;
       store.pushToast(
         copied
           ? (isEn ? 'Copied redacted diagnostics summary' : '已复制脱敏诊断摘要')
           : (isEn ? 'Unable to access clipboard; export JSON instead.' : '无法访问剪贴板，请改用导出 JSON。'),
       );
     } finally {
-      setBusyAction(null);
+      if (activeControllerRef.current === controller) {
+        activeControllerRef.current = null;
+      }
+      if (mountedRef.current) {
+        setBusyAction(null);
+      }
     }
   };
 

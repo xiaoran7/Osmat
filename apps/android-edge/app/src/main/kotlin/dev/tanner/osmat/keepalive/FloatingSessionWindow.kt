@@ -64,6 +64,7 @@ internal class FloatingSessionWindow(
             syncBrowserLifecycle(isExpanded)
         },
         onDockChanged = onDockChanged,
+        onLayoutChanged = { owner.pushSafeAreaInsetsToWebView() },
     )
     private val controls = WorkOverlayControls(owner, ::back, ::returnToApp, root::collapse, onClose, root.dragListener())
 

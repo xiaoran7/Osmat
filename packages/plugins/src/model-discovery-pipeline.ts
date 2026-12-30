@@ -18,7 +18,7 @@ import {
   resolveTierFromScore,
   type RawModelMetadata,
 } from './model-catalog.js';
-import { isGeminiEndpointBase } from './wire-protocol-helpers.js';
+import { isAnthropicEndpointBase, isGeminiEndpointBase } from './wire-protocol-helpers.js';
 
 export interface BuildModelProbeHeadersOptions {
   baseUrl: string;
@@ -33,6 +33,7 @@ export interface BuildModelProbeHeadersOptions {
 export interface ParseDiscoveredModelsOptions {
   baseUrl?: string;
   isGeminiEndpoint?: boolean;
+  isAnthropicEndpoint?: boolean;
   tierOverrides?: Record<string, ModelCapabilityTier>;
   builtinCatalog?: readonly ModelDescriptor[];
   gatewayAdapter?: GatewayModelAdapter;
@@ -51,14 +52,25 @@ export function extractRawModelsPayload(payload: unknown): unknown[] | null {
 export function normalizeDiscoveredRawModel(
   item: unknown,
   isGeminiEndpoint = false,
+  isAnthropicEndpoint = false,
 ): RawModelMetadata | null {
   const normalized = normalizeRawModel(item);
-  if (!normalized || !isGeminiEndpoint) return normalized;
-  return {
-    ...normalized,
-    ...(normalized.owned_by ? {} : { owned_by: 'google' }),
-    ...(!normalized.native_endpoints && !normalized.endpoints ? { native_endpoints: ['/v1beta/models'] } : {}),
-  };
+  if (!normalized) return null;
+  if (isGeminiEndpoint) {
+    return {
+      ...normalized,
+      ...(normalized.owned_by ? {} : { owned_by: 'google' }),
+      ...(!normalized.native_endpoints && !normalized.endpoints ? { native_endpoints: ['/v1beta/models'] } : {}),
+    };
+  }
+  if (isAnthropicEndpoint) {
+    return {
+      ...normalized,
+      ...(normalized.owned_by ? {} : { owned_by: 'anthropic' }),
+      ...(!normalized.native_endpoints && !normalized.endpoints ? { native_endpoints: ['/v1/messages'] } : {}),
+    };
+  }
+  return normalized;
 }
 
 export function isChatCapableDiscoveredModel(item: unknown): item is RawModelMetadata {
@@ -131,10 +143,13 @@ export function backfillModelDescriptorFromBuiltin(
   builtin: ModelDescriptor,
 ): ModelDescriptor {
   const needsModalities = Boolean(live.modalitiesUnknown);
-  const needsReasoning = Boolean(live.reasoningUnknown) && builtin.reasoning;
+  const clearsReasoningUnknown = Boolean(live.reasoningUnknown) && !builtin.reasoningUnknown;
+  const needsReasoning = clearsReasoningUnknown && builtin.reasoning;
   const effectiveReasoning = live.reasoning || needsReasoning;
   const needsEfforts =
     Boolean(live.supportedEffortsUnknown) && effectiveReasoning && builtin.supportedEfforts.length > 0;
+  const clearsEffortsUnknown =
+    needsEfforts || (Boolean(live.supportedEffortsUnknown) && !effectiveReasoning && !builtin.reasoning);
   const needsContext = Boolean(live.contextWindowUnknown);
   const needsMaxOut = Boolean(live.maxOutputTokensUnknown);
   const needsDisplayName = live.displayName === live.id && builtin.displayName !== builtin.id;
@@ -144,6 +159,8 @@ export function backfillModelDescriptorFromBuiltin(
     !needsModalities &&
     !needsEfforts &&
     !needsReasoning &&
+    !clearsReasoningUnknown &&
+    !clearsEffortsUnknown &&
     !needsContext &&
     !needsMaxOut &&
     !needsDisplayName &&
@@ -168,8 +185,8 @@ export function backfillModelDescriptorFromBuiltin(
   if (needsModalities) delete merged.modalitiesUnknown;
   if (needsContext) delete merged.contextWindowUnknown;
   if (needsMaxOut) delete merged.maxOutputTokensUnknown;
-  if (needsReasoning) delete merged.reasoningUnknown;
-  if (needsEfforts) delete merged.supportedEffortsUnknown;
+  if (clearsReasoningUnknown) delete merged.reasoningUnknown;
+  if (clearsEffortsUnknown) delete merged.supportedEffortsUnknown;
 
   if (needsDisplayName || needsReasoning || needsEfforts || needsContext || needsMaxOut) {
     const pinnedOverride = extractPinnedTierOverride(live);
@@ -223,6 +240,8 @@ export function parseDiscoveredModelsPayload(
   const rawList = extractRawModelsPayload(payload);
   if (!rawList) return [];
   const isGemini = options?.isGeminiEndpoint ?? (options?.baseUrl ? isGeminiEndpointBase(options.baseUrl) : false);
+  const isAnthropic =
+    options?.isAnthropicEndpoint ?? (options?.baseUrl ? isAnthropicEndpointBase(options.baseUrl) : false);
   const preservePreclassified = options?.preservePreclassified !== false;
   let builtinCatalog = options?.builtinCatalog;
 
@@ -234,7 +253,7 @@ export function parseDiscoveredModelsPayload(
       }
       continue;
     }
-    const normalized = normalizeDiscoveredRawModel(item, isGemini);
+    const normalized = normalizeDiscoveredRawModel(item, isGemini, isAnthropic);
     if (!normalized || !isChatCapableDiscoveredModel(normalized)) continue;
     const classified = classifyModel(normalized, options?.tierOverrides?.[normalized.id]);
     if (!builtinCatalog) {

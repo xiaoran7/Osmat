@@ -145,6 +145,7 @@ internal object SessionMutationFencing {
             messages = slicedMessages,
             pinned = false,
             archived = false,
+            groupId = source.groupId,
             harnessMode = source.harnessMode,
             executionPlane = source.executionPlane,
             strengthProfile = source.strengthProfile,

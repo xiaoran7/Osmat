@@ -290,4 +290,48 @@ describe('AgentHubRunnerSidecarCard hostNotRunning badge and button gating', () 
     expect(refreshAfter).toBeDefined();
     expect(refreshAfter?.props.disabled).toBe(false);
   });
+
+  it('renders dedicated Starting badge and disables Start button while runnerStarting is true', async () => {
+    const startingManaged = makeStatus({
+      state: 'stopped',
+      running: false,
+      managedByOsmat: true,
+      runnerStarting: true,
+      binaryFound: true,
+      pid: 4242,
+    });
+    expect(resolveRunnerStateBadge(startingManaged, 'zh')).toEqual({ cls: 'pill-warn', label: '启动中…' });
+    expect(resolveRunnerStateBadge(startingManaged, 'en')).toEqual({ cls: 'pill-warn', label: 'Starting…' });
+
+    const startingExternalOutsidePath = makeStatus({
+      state: 'binary_missing',
+      running: false,
+      managedByOsmat: false,
+      runnerStarting: true,
+      binaryFound: false,
+      pid: null,
+    });
+    expect(resolveRunnerStateBadge(startingExternalOutsidePath, 'zh')).toEqual({ cls: 'pill-warn', label: '启动中…' });
+
+    // Higher-priority portOccupiedByOther and hostNotRunning still take precedence over runnerStarting.
+    expect(
+      resolveRunnerStateBadge(makeStatus({ ...startingManaged, portOccupiedByOther: true }), 'zh'),
+    ).toEqual({ cls: 'pill-warn', label: '端口被其他进程占用' });
+    expect(
+      resolveRunnerStateBadge(makeStatus({ ...startingManaged, hostNotRunning: true }), 'zh'),
+    ).toEqual({ cls: 'pill-warn', label: '主循环未响应' });
+
+    const { tree } = await renderLoadedCard(startingManaged);
+    const pills = findElements(
+      tree,
+      (el) => el.type === 'span' && typeof el.props.className === 'string' && el.props.className.includes('pill'),
+    );
+    expect(pills.some((p) => getText(p.props.children).includes('启动中…'))).toBe(true);
+
+    const buttons = findButtons(tree);
+    const startBtn = buttons.find((b) => getText(b.props.children).includes('启动中…'));
+    expect(startBtn).toBeDefined();
+    expect(startBtn?.props.disabled).toBe(true);
+    expect(startBtn?.props['aria-busy']).toBe(true);
+  });
 });

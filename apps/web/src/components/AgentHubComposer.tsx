@@ -33,6 +33,7 @@ import { resolveRemoteAgentModelOptions } from '../lib/agenthubWorkspaceFormat';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { useComboboxAria } from '../utils/useAccessibleOverlay';
 import { canAutoFocusInput, keepComposerButtonTarget, useImeCompositionGuard } from '../utils/useImeCompositionGuard';
+import { useFloatingOverlayMode } from '../utils/useFloatingOverlayMode';
 import { useTextareaAutoResize } from '../utils/useTextareaAutoResize';
 import { useComposerPopoverStyle } from './ComposerModelPopover';
 import {
@@ -59,8 +60,7 @@ import {
   REMOTE_PAYLOAD_TOO_LARGE_ZH,
 } from '../lib/composerSubmitPreflight';
 import type { QuotedSnippet } from '../types/product';
-import { ComposerFoldedPill } from './ComposerAuxiliaryBars';
-import { ComposerInput, ComposerPermissionButton, ComposerPromptSuggestion, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
+import { ComposerFloatingActions, ComposerInput, ComposerPermissionButton, ComposerPromptSuggestion, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
 import { useComposerPromptControl } from './ComposerPromptToolbarControl';
 import { resolveVisibleComposerPromptSuggestion } from '../lib/promptSuggestion';
 import {
@@ -154,8 +154,8 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   onToast,
   isInputActiveRef,
   folded = false,
-  hasSharedDraftConflict = false,
-  onExpandFolded,
+  hasSharedDraftConflict: _hasSharedDraftConflict = false,
+  onExpandFolded: _onExpandFolded,
 }: AgentHubComposerProps) {
   const inputId = useId();
   const locale = isEn ? 'en' : 'zh';
@@ -200,20 +200,9 @@ export const AgentHubComposer = memo(function AgentHubComposer({
   const intakeQueueRef = useRef<SerializedAttachmentQueue | null>(null);
   if (!intakeQueueRef.current) intakeQueueRef.current = createSerializedAttachmentQueue();
   const canSend = Boolean(promptDraft.trim() || attachments.length > 0 || hasQuotes);
-  const hasQueuedItem = Boolean(
-    queuedPrompt || queuedAttachmentCount > 0 || queuedState || sendingQueued || queueMutating,
-  );
-  const collapsed = Boolean(
-    folded &&
-      isMobile &&
-      !canSend &&
-      !hasQueuedItem &&
-      !hasSharedDraftConflict &&
-      !isRemoteRunning &&
-      !turnTransition &&
-      !voice.active,
-  );
-  useTextareaAutoResize(textareaRef, promptDraft, stageVisible && !collapsed);
+  const floatingOverlay = useFloatingOverlayMode();
+  const compactFloating = Boolean(folded || floatingOverlay);
+  useTextareaAutoResize(textareaRef, promptDraft, stageVisible);
   const voiceActiveRef = useRef(voice.active);
   voiceActiveRef.current = voice.active;
   useEffect(() => {
@@ -228,14 +217,14 @@ export const AgentHubComposer = memo(function AgentHubComposer({
 
   const [openPopover, setOpenPopover] = useState<'attach' | 'perm' | 'model' | 'context' | null>(null);
   useEffect(() => {
-    if (!stageVisible || collapsed) {
+    if (!stageVisible) {
       imeGuard.reset();
       setOpenPopover(null);
     }
-  }, [stageVisible, collapsed, imeGuard]);
+  }, [stageVisible, imeGuard]);
   const popoverStyle = useComposerPopoverStyle({
     open: openPopover === 'attach' || openPopover === 'perm',
-    anchorRef: openPopover === 'attach' ? plusBtnRef : permBtnRef,
+    anchorRef: openPopover === 'attach' || compactFloating ? plusBtnRef : permBtnRef,
     composerCardRef: formRef,
     isMobile,
     desiredDesktopWidth: openPopover === 'attach' ? 216 : 228,
@@ -545,13 +534,26 @@ export const AgentHubComposer = memo(function AgentHubComposer({
     });
   };
 
-  if (collapsed) {
-    return (
-      <div className="composer-folded-row">
-        <ComposerFoldedPill onExpand={() => onExpandFolded?.()} />
-      </div>
-    );
-  }
+  const plusOpen = attachMenuOpen || (compactFloating && permMenuOpen);
+  const plusControl = (
+    <button
+      ref={plusBtnRef}
+      type="button"
+      className={`composer-tool-btn is-icon-only is-add-plus${plusOpen ? ' active' : ''}`}
+      aria-expanded={plusOpen}
+      aria-label={copy.attachFile}
+      title={copy.attachFileHint}
+      onClick={() => setOpenPopover((prev) => (prev === 'attach' || (compactFloating && prev === 'perm') ? null : 'attach'))}
+    >
+      <IconPlus size={compactFloating ? 18 : 20} />
+    </button>
+  );
+  const sendActionLabel = writeBlocked && writeBlockedReason
+    ? writeBlockedReason
+    : willSendNow
+      ? (allowSteer ? copy.sendSteer : copy.sendBtn)
+      : copy.addToQueue;
+  const stopActionDisabled = turnTransition === 'stopping' || (cmdBusy && turnTransition !== 'starting');
 
   return (
     <div className="remote-composer-shell ah-composer-shell" onMouseDownCapture={keepComposerButtonTarget} onClickCapture={keepComposerButtonTarget}>
@@ -597,7 +599,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
         getOptionId={slashCombobox.getOptionId}
       />
 
-      <form ref={formRef} className="remote-composer-card ah-composer-card" onSubmit={handleFormSubmit}
+      <form ref={formRef} className={`remote-composer-card ah-composer-card${compactFloating ? ' is-floating-compact' : ''}`} onSubmit={handleFormSubmit}
         onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
         onDrop={event => {
           if (!event.dataTransfer.files.length) return;
@@ -674,9 +676,19 @@ export const AgentHubComposer = memo(function AgentHubComposer({
               </div>
             )}
           </>}
-          context={<RemoteContextButton usage={contextUsage} cumulative={session.totalTokens} model={session.model}
+          context={!compactFloating && <RemoteContextButton usage={contextUsage} cumulative={session.totalTokens} model={session.model}
             open={openPopover === 'context'} isEn={isEn} isMobile={isMobile} card={formRef}
             toggle={() => setOpenPopover(prev => prev === 'context' ? null : 'context')} />}
+          trailing={compactFloating ? <ComposerFloatingActions
+            voice={voice}
+            plusControl={plusControl}
+            canSend={canSend && !writeBlocked && !turnTransition}
+            sendDisabled={queueMutating}
+            sendLabel={sendActionLabel}
+            onStop={canInterruptTurn ? onInterrupt : undefined}
+            stopDisabled={stopActionDisabled}
+            stopLabel={copy.stopBtn}
+          /> : undefined}
         >
           <textarea
             ref={textareaRef}
@@ -692,7 +704,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
                     ? copy.remoteOfflinePlaceholder
                     : !willSendNow && canEnqueuePrompt
                       ? copy.remoteQueuePlaceholder
-                      : copy.composerPlaceholder
+                      : compactFloating ? copy.composerFolded : copy.composerPlaceholder
             }
             title={runnerLabel}
             value={promptDraft}
@@ -715,22 +727,12 @@ export const AgentHubComposer = memo(function AgentHubComposer({
           />
         </ComposerInput>
 
-        <ComposerToolbar voice={voice} promptPicker={promptControl.toolbarConfig} canSend={canSend && !writeBlocked && !turnTransition} sendDisabled={queueMutating}
-          sendLabel={writeBlocked && writeBlockedReason ? writeBlockedReason : willSendNow ? (allowSteer ? copy.sendSteer : copy.sendBtn) : copy.addToQueue}
+        {!compactFloating && <ComposerToolbar voice={voice} promptPicker={promptControl.toolbarConfig} canSend={canSend && !writeBlocked && !turnTransition} sendDisabled={queueMutating}
+          sendLabel={sendActionLabel}
           onStop={canInterruptTurn ? onInterrupt : undefined}
-          stopDisabled={turnTransition === 'stopping' || (cmdBusy && turnTransition !== 'starting')}
+          stopDisabled={stopActionDisabled}
           stopLabel={copy.stopBtn}>
-          <button
-            ref={plusBtnRef}
-            type="button"
-            className={`composer-tool-btn is-icon-only is-add-plus${attachMenuOpen ? ' active' : ''}`}
-            aria-expanded={attachMenuOpen}
-            aria-label={copy.attachFile}
-            title={copy.attachFileHint}
-            onClick={() => setOpenPopover((prev) => (prev === 'attach' ? null : 'attach'))}
-          >
-            <IconPlus size={20} />
-          </button>
+          {plusControl}
 
           <div className="ah-composer-tools-left">
             <RemoteModelControl agentLabel={session.agent || 'AgentHub'} selectedModelId={selectedModel}
@@ -743,12 +745,12 @@ export const AgentHubComposer = memo(function AgentHubComposer({
                 onClick={() => setOpenPopover(prev => prev === 'perm' ? null : 'perm')} />
             </div>
           </div>
-        </ComposerToolbar>
+        </ComposerToolbar>}
       </form>
       <AgentHubComposerPopover
         openPopover={attachMenuOpen || permMenuOpen ? openPopover : null}
         popoverRef={popoverRef}
-        triggerRef={openPopover === 'attach' ? plusBtnRef : permBtnRef}
+        triggerRef={openPopover === 'attach' || compactFloating ? plusBtnRef : permBtnRef}
         popoverStyle={popoverStyle}
         isEn={isEn}
         permissionMode={permissionMode}
@@ -763,6 +765,7 @@ export const AgentHubComposer = memo(function AgentHubComposer({
           setOpenPopover(null);
         }}
         onOpenSlash={hasSlashCommands ? openSlashMenu : undefined}
+        onOpenPermission={compactFloating ? () => setOpenPopover('perm') : undefined}
         onSelectPermission={setPermissionMode}
         onClose={() => setOpenPopover(null)}
       />

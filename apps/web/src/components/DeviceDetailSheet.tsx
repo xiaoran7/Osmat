@@ -12,6 +12,7 @@ import { formatSampledAtLabel, formatStorageBytes } from '../lib/remoteDesktopCl
 import { useHostTelemetry } from '../state/useHostTelemetry';
 import type { ActiveDeviceDetailTarget, RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import { useNativeModalDialog } from '../utils/useNativeModalDialog';
+import { resolveHostTelemetryOnline } from './contextHostTelemetryHelpers';
 import {
   IconAlertFence,
   IconCheck,
@@ -122,8 +123,12 @@ export function DeviceDetailSheet({
     );
   }
 
+  const telemetryOnline = resolveHostTelemetryOnline(target, activeSnapshot, {
+    stale: showStale,
+    hasError: Boolean(errorMsg),
+  });
   const powerLabel = formatPowerLabel(activeSnapshot, isEn);
-  const activityLabel = formatActivityLabel(activeSnapshot, target.online, isEn);
+  const activityLabel = formatActivityLabel(activeSnapshot, telemetryOnline, isEn);
   const osSubtitle = activeSnapshot
     ? `${activeSnapshot.osName}${activeSnapshot.osVersion ? ` · ${activeSnapshot.osVersion}` : ''}`
     : (target.isLocalHost ? (isEn ? 'Local Workstation' : '本机工作站') : (isEn ? 'AgentHub Workstation' : 'AgentHub 远端工作站'));
@@ -163,7 +168,7 @@ export function DeviceDetailSheet({
             <div className="dev-detail-head-left">
               <div className="dev-detail-avatar" aria-hidden="true">
                 <IconMonitor size={24} />
-                <span className={`dev-detail-avatar-dot${target.online ? ' is-online' : ''}`} />
+                <span className={`dev-detail-avatar-dot${telemetryOnline ? ' is-online' : ''}`} />
               </div>
               <div className="dev-detail-title-col">
                 <div className="dev-detail-title-row">
@@ -455,7 +460,7 @@ export function DeviceDetailSheet({
                     {canLaunchRemote
                       ? (isEn ? 'Public · Runner Auth' : '公网直连 · 复用 Runner 认证')
                       : target.runnerId
-                        ? (isEn ? 'Runner Offline' : '工作站当前离线')
+                        ? (isEn ? 'Runner Offline' : target.isLocalHost ? '远端通道离线' : '工作站当前离线')
                         : (isEn ? 'Runner Not Bound' : '未绑定 osmat-runner')}
                   </span>
                 </span>

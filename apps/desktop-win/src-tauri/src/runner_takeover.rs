@@ -3,6 +3,27 @@
 
 use super::*;
 
+fn enter_legacy_takeover_guard(
+    shutting_down: &AtomicBool,
+    stop_requested: &AtomicBool,
+    lifecycle_gen: &AtomicU64,
+) -> Result<u64, Box<RunnerActionOutcome>> {
+    let op_gen = lifecycle_gen.load(Ordering::SeqCst);
+    if let Some(outcome) = check_shutdown_guard(shutting_down) {
+        return Err(Box::new(outcome));
+    }
+    stop_requested.store(false, Ordering::SeqCst);
+    if let Some(outcome) = outcome_for_startup_abort(check_startup_generation(
+        op_gen,
+        shutting_down,
+        stop_requested,
+        lifecycle_gen,
+    )) {
+        return Err(Box::new(outcome));
+    }
+    Ok(op_gen)
+}
+
 /// Safely cuts over this machine from an external standalone `agenthub-runner.exe` to
 /// Osmat-managed `osmat-runner.exe` using the unified `~/.Osmat/runner/` store.
 pub fn takeover_legacy_runner(disable_legacy_autostart: bool) -> RunnerActionOutcome {
@@ -12,10 +33,14 @@ pub fn takeover_legacy_runner(disable_legacy_autostart: bool) -> RunnerActionOut
     WATCHDOG_RESET_GEN.fetch_add(1, Ordering::SeqCst);
     notify_watchdog_wake();
     let _guard = runner_op_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let op_gen = RUNNER_LIFECYCLE_GEN.load(Ordering::SeqCst);
-    if let Some(outcome) = check_shutdown_guard(&APP_SHUTTING_DOWN) {
-        return outcome;
-    }
+    let op_gen = match enter_legacy_takeover_guard(
+        &APP_SHUTTING_DOWN,
+        &RUNNER_STOP_REQUESTED,
+        &RUNNER_LIFECYCLE_GEN,
+    ) {
+        Ok(op_gen) => op_gen,
+        Err(outcome) => return *outcome,
+    };
     if is_managed_runner_alive().is_some() {
         return RunnerActionOutcome {
             ok: true,
@@ -122,4 +147,152 @@ pub fn takeover_legacy_runner(disable_legacy_autostart: bool) -> RunnerActionOut
         outcome.status = get_osmat_runner_status();
     }
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::outcome_for_startup_abort;
+    use super::enter_legacy_takeover_guard;
+    use osmat_runner::{
+        check_startup_generation, wait_for_legacy_runner_release, LegacyTakeoverWaitOutcome,
+        StartupCommitOutcome,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn stop_then_takeover_clears_stale_stop_flag_and_passes_start_phase_guard() {
+        let shutting_down = AtomicBool::new(false);
+        let stop_requested = AtomicBool::new(true);
+        let lifecycle_gen = AtomicU64::new(1);
+
+        let op_gen = enter_legacy_takeover_guard(&shutting_down, &stop_requested, &lifecycle_gen)
+            .expect("prior stop must not block takeover entry");
+        assert_eq!(op_gen, 1);
+        assert!(
+            !stop_requested.load(Ordering::SeqCst),
+            "takeover entry must clear stale RUNNER_STOP_REQUESTED"
+        );
+
+        let mut polls = 0u32;
+        let wait_outcome = wait_for_legacy_runner_release(
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+            op_gen,
+            &shutting_down,
+            &lifecycle_gen,
+            || {
+                polls += 1;
+                polls < 2
+            },
+            |_| {},
+        );
+        assert_eq!(wait_outcome, LegacyTakeoverWaitOutcome::Released);
+
+        let commit =
+            check_startup_generation(op_gen, &shutting_down, &stop_requested, &lifecycle_gen);
+        assert_eq!(commit, StartupCommitOutcome::Committed);
+        assert!(outcome_for_startup_abort(commit).is_none());
+    }
+
+    #[test]
+    fn concurrent_stop_during_release_wait_supersedes_takeover_after_entry_reset() {
+        let op_lock = Arc::new(Mutex::new(()));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let stop_requested = Arc::new(AtomicBool::new(true));
+        let lifecycle_gen = Arc::new(AtomicU64::new(1));
+        let wait_entered = Arc::new(AtomicBool::new(false));
+
+        let op_bg = op_lock.clone();
+        let sd_bg = shutting_down.clone();
+        let stop_bg = stop_requested.clone();
+        let gen_bg = lifecycle_gen.clone();
+        let entered_bg = wait_entered.clone();
+
+        let takeover = thread::spawn(move || {
+            let _guard = op_bg.lock().unwrap_or_else(|e| e.into_inner());
+            let op_gen = enter_legacy_takeover_guard(&sd_bg, &stop_bg, &gen_bg)
+                .expect("stale stop flag must be cleared on takeover entry");
+            entered_bg.store(true, Ordering::SeqCst);
+            wait_for_legacy_runner_release(
+                Duration::from_secs(4),
+                Duration::from_millis(20),
+                op_gen,
+                &sd_bg,
+                &gen_bg,
+                || true,
+                thread::sleep,
+            )
+        });
+
+        while !wait_entered.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !stop_requested.load(Ordering::SeqCst),
+            "entry reset must have cleared stale stop flag before wait"
+        );
+
+        let started = Instant::now();
+        lifecycle_gen.fetch_add(1, Ordering::SeqCst);
+        let _stop_guard = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "concurrent stop must abort legacy release wait promptly"
+        );
+        let wait_outcome = takeover
+            .join()
+            .expect("takeover thread must finish cleanly");
+        assert_eq!(wait_outcome, LegacyTakeoverWaitOutcome::Superseded);
+    }
+
+    #[test]
+    fn concurrent_stop_before_start_phase_guard_aborts_with_stop_requested() {
+        let shutting_down = AtomicBool::new(false);
+        let stop_requested = AtomicBool::new(true);
+        let lifecycle_gen = AtomicU64::new(2);
+
+        let op_gen = enter_legacy_takeover_guard(&shutting_down, &stop_requested, &lifecycle_gen)
+            .expect("stale stop flag must be cleared on takeover entry");
+        assert!(!stop_requested.load(Ordering::SeqCst));
+
+        let wait_outcome = wait_for_legacy_runner_release(
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+            op_gen,
+            &shutting_down,
+            &lifecycle_gen,
+            || false,
+            |_| {},
+        );
+        assert_eq!(wait_outcome, LegacyTakeoverWaitOutcome::Released);
+
+        // Concurrent interactive Stop bumps lifecycle_gen right before check_start_phase_guard.
+        lifecycle_gen.fetch_add(1, Ordering::SeqCst);
+        let commit =
+            check_startup_generation(op_gen, &shutting_down, &stop_requested, &lifecycle_gen);
+        assert_eq!(commit, StartupCommitOutcome::Superseded);
+        let abort = outcome_for_startup_abort(commit)
+            .expect("superseded takeover must abort before starting osmat-runner");
+        assert!(!abort.ok);
+        assert_eq!(abort.error.as_deref(), Some("RUNNER_STOP_REQUESTED"));
+    }
+
+    #[test]
+    fn takeover_entry_refuses_shutdown_without_clearing_stop_flag() {
+        let shutting_down = AtomicBool::new(true);
+        let stop_requested = AtomicBool::new(true);
+        let lifecycle_gen = AtomicU64::new(3);
+
+        let err = enter_legacy_takeover_guard(&shutting_down, &stop_requested, &lifecycle_gen)
+            .expect_err("APP_SHUTTING_DOWN must refuse takeover entry");
+        assert!(!err.ok);
+        assert_eq!(err.error.as_deref(), Some("APP_SHUTTING_DOWN"));
+        assert!(
+            stop_requested.load(Ordering::SeqCst),
+            "APP_SHUTTING_DOWN=true must never clear RUNNER_STOP_REQUESTED"
+        );
+    }
 }

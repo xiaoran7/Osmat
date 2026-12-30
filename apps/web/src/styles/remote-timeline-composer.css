@@ -3,12 +3,13 @@
    Author: Tanner
    ========================================================================== */
 
-.remote-session-view { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; position: relative; }
+.remote-session-view { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; isolation: isolate; }
 .remote-main { --chat-width: clamp(760px, 66vw, 1000px); --chat-inset: 20px; }
 .remote-scroll-area {
   flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable both-edges;
-  padding: 14px max(0px, calc(var(--chat-inset) - var(--chat-gutter, 0px))) 0;
-  scroll-padding-bottom: calc(96px + var(--safe-bottom)); display: flex; flex-direction: column;
+  padding: 14px max(0px, calc(var(--chat-inset) - var(--chat-gutter, 0px))) var(--composer-overlap, 0px);
+  margin-bottom: calc(-1 * var(--composer-overlap, 0px));
+  scroll-padding-bottom: max(96px + var(--safe-bottom), var(--composer-overlap, 0px)); display: flex; flex-direction: column;
 }
 
 /* Welcome View (`ui-design` Rules 4, 5, 7) */
@@ -55,11 +56,11 @@
 .remote-message.user, .ah-user-bubble {
   align-self: flex-end; width: fit-content; max-width: min(86%, 620px);
   background: var(--remote-user-msg-bg); border: 1px solid var(--remote-user-msg-border);
-  border-radius: 18px 18px 6px 18px; padding: 10px 15px; font-size: 0.96875rem; line-height: 1.6; color: var(--remote-ink); overflow-wrap: anywhere;
+  border-radius: 18px 18px 6px 18px; padding: 10px 15px; font-size: 0.90625rem; line-height: 1.72; color: var(--remote-ink); overflow-wrap: anywhere;
 }
 .remote-message.user > .remote-message-body { padding: 0; border: 0; background: transparent; }
 .remote-message.assistant, .ah-assistant-body {
-  font-size: 1rem; line-height: 1.65; color: var(--remote-ink); overflow-wrap: anywhere;
+  font-size: 0.90625rem; line-height: 1.78; color: var(--remote-ink); overflow-wrap: anywhere;
 }
 .remote-turn-tag { margin-bottom: 4px; font-size: 0.8125rem; font-weight: 500; color: var(--remote-muted); }
 .remote-turn-marker { width: 6px; height: 6px; border-radius: 50%; background: var(--cds-clay); flex-shrink: 0; }
@@ -72,14 +73,13 @@
 .remote-msg-copy-btn.copied { color: var(--remote-green); }
 .remote-code-block, .remote-tool-output {
   margin: 0; padding: 9px 12px; border-radius: 8px; background: var(--remote-code-bg); border: 1px solid var(--remote-line);
-  font-family: var(--font-mono); font-size: 0.84375rem; line-height: 1.56; color: var(--remote-ink); overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  font-family: var(--font-mono); font-size: 0.8125rem; line-height: 1.62; color: var(--remote-ink); overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .remote-notice {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 10px 14px;
   border-radius: 12px; border: 1px solid var(--remote-line); background: var(--remote-surface); font-size: 0.78125rem; color: var(--remote-secondary);
 }
 .remote-notice button { min-height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--remote-line); background: var(--cds-surface-1); color: var(--remote-ink); font-size: 0.75rem; cursor: pointer; }
-.composer-folded-row { display: flex; align-items: center; gap: 6px; }
 .remote-scroll-bottom-btn {
   position: absolute; bottom: 12px; left: 50%; translate: -50% 0; z-index: 15;
   display: inline-flex; align-items: center; gap: 7px;
@@ -151,9 +151,11 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
 
 /* Floating 20px Capsule RemoteComposer — Slim Wide Top Workspace Rail & Single-Row Bottom Toolbar */
 .remote-composer-dock {
+  position: relative; pointer-events: none;
   flex-shrink: 0; width: 100%; max-width: calc(var(--chat-width) + 2 * var(--chat-inset));
   margin: 0 auto; padding: 8px var(--chat-inset) calc(14px + var(--safe-bottom));
 }
+.remote-composer-dock > * { pointer-events: auto; }
 .remote-console[data-embed="artifact"]:not([data-right-docked="true"]) .remote-composer-dock {
   padding-bottom: calc(52px + var(--safe-bottom));
 }
@@ -183,16 +185,15 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
 .composer-workspace-pill {
   display: inline-flex; align-items: center; gap: 6px; height: 32px; min-width: 0; max-width: min(320px, 100%); padding: 0 11px;
   border-radius: 999px; border: 1px solid transparent;
-  background: color-mix(in oklab, var(--remote-ink) 5%, transparent);
+  background: color-mix(in oklab, var(--remote-ink) 5%, var(--remote-bg));
   color: var(--remote-secondary); font: inherit; font-size: 0.8125rem; font-weight: 500; line-height: 1.4;
   white-space: nowrap; cursor: pointer;
   transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 .composer-workspace-pill > :not(.composer-tool-label), .composer-tool-btn > svg { flex: none; }
 @media (hover: hover) {
-  .composer-workspace-pill:hover, .composer-tool-btn:hover {
-    background: var(--remote-hover); color: var(--remote-ink);
-  }
+  .composer-workspace-pill:hover { background: color-mix(in oklab, var(--remote-ink) 9%, var(--remote-bg)); color: var(--remote-ink); }
+  .composer-tool-btn:hover { background: var(--remote-hover); color: var(--remote-ink); }
 }
 .composer-git-pill.is-dirty { color: var(--cds-clay-ink); }
 .composer-git-badge, .composer-git-sync { font-size: 0.7rem; opacity: 0.85; }
@@ -420,7 +421,8 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
 
 @media (max-width: 700px) {
   .remote-main { --chat-inset: 12px; }
-  .remote-message.user, .ah-user-bubble { font-size: 0.9375rem; padding: 9px 13px; }
+  .remote-message.user, .ah-user-bubble { font-size: 0.875rem; line-height: 1.74; padding: 9px 13px; }
+  .remote-message.assistant, .ah-assistant-body { font-size: 0.875rem; line-height: 1.8; }
   .remote-scroll-area { padding-top: 8px; }
   .remote-welcome { padding: 12px 0 20px; }
   .remote-welcome-chips { grid-template-columns: 1fr; gap: 12px; margin-top: 18px; }
@@ -760,7 +762,7 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
 }
 :root[data-osmat-floating] .composer-workspace-bar { flex-shrink: 0; }
 :root[data-osmat-floating] .composer-workspace-pill { height: 28px; padding-inline: 8px; font-size: 0.75rem; }
-:root[data-osmat-floating] .remote-composer-card {
+:root[data-osmat-floating] .remote-composer-card:not(.is-floating-compact) {
   --extra-lines: 3lh; padding: 6px 5px; border-radius: 18px; min-height: 0; max-height: 100%; overflow: hidden;
 }
 :root[data-osmat-floating] .composer-attachment-row { flex-shrink: 0; gap: 4px; }
@@ -770,8 +772,8 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
 :root[data-osmat-floating] .composer-image-remove { width: 34px; height: 34px; padding: 3px; }
 :root[data-osmat-floating] .composer-image-remove > span { width: 22px; height: 22px; }
 :root[data-osmat-floating] .ah-composer-attachments { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; }
-:root[data-osmat-floating] .remote-composer-input-wrapper { flex: 0 1 auto; min-height: var(--composer-control); overflow: hidden; }
-:root[data-osmat-floating] .remote-composer-card:has(.composer-attachment-row) { --extra-lines: 2lh; }
+:root[data-osmat-floating] .remote-composer-card:not(.is-floating-compact) .remote-composer-input-wrapper { flex: 0 1 auto; min-height: var(--composer-control); overflow: hidden; }
+:root[data-osmat-floating] .remote-composer-card:not(.is-floating-compact):has(.composer-attachment-row) { --extra-lines: 2lh; }
 :root[data-osmat-floating] .remote-composer-toolbar { flex-shrink: 0; }
 :root[data-osmat-floating] :is(.remote-composer-left, .ah-composer-tools-left) { --option-gap: 2px; }
 
@@ -784,13 +786,13 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
   .remote-composer-card textarea { --extra-lines: 3lh; }
   .remote-composer-card:has(.composer-attachment-row) textarea { --extra-lines: 2lh; }
 }
-@media (max-height: 360px) and (max-width: 480px) {
+@media (max-height: 440px) {
   :root[data-osmat-floating] .welcome-minimal-hero { display: none; }
   :root[data-osmat-floating] .remote-welcome.is-minimal-home { margin: 0 auto; padding: 2px 2px 4px; gap: 4px; }
   :root[data-osmat-floating] .composer-image-thumbnail { flex: 0 0 44px; }
   :root[data-osmat-floating] .composer-image-thumbnail .ah-msg-image-btn { width: 44px; height: 44px; }
   :root[data-osmat-floating] .composer-image-remove { width: 30px; height: 30px; padding: 2px; }
   :root[data-osmat-floating] .composer-image-remove > span { width: 20px; height: 20px; }
-  .remote-composer-card textarea { --extra-lines: 1lh; }
-  .remote-composer-card:has(.composer-attachment-row) textarea { --extra-lines: 0px; }
+  :root[data-osmat-floating] .remote-composer-card textarea { --extra-lines: 1lh; }
+  :root[data-osmat-floating] .remote-composer-card:has(.composer-attachment-row) textarea { --extra-lines: 0px; }
 }

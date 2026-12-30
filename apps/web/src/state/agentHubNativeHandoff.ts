@@ -12,6 +12,15 @@ export interface ExplicitRemoteSelectionResult {
   nativeId?: string;
 }
 
+export function resolveVerifiedLocalRunnerId(
+  runners: readonly Pick<RemoteRunnerInfo, 'id' | 'localDirect'>[],
+  verifiedLocalRunnerId: string | null | undefined,
+  fromCache: boolean,
+): string | undefined {
+  if (fromCache || !verifiedLocalRunnerId) return undefined;
+  return runners.find(r => r.id === verifiedLocalRunnerId && r.localDirect)?.id;
+}
+
 export function applyExplicitRemoteSelection(
   target: ActiveRemoteTarget,
   state: {
@@ -19,12 +28,13 @@ export function applyExplicitRemoteSelection(
     runners: readonly Pick<RemoteRunnerInfo, 'id' | 'localDirect'>[];
     sessions: readonly Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId' | 'providerSessionId' | 'agent'>[];
     fromCache: boolean;
+    verifiedLocalRunnerId: string | null;
     activeTargetRef?: { current: ActiveRemoteTarget | null };
     onSelectNative?: (sessionId: string) => void;
     setActiveTarget: (updater: (prev: ActiveRemoteTarget | null) => ActiveRemoteTarget | null) => void;
   },
 ): ExplicitRemoteSelectionResult {
-  const localId = state.fromCache ? undefined : state.runners.find(r => r.localDirect)?.id;
+  const localId = resolveVerifiedLocalRunnerId(state.runners, state.verifiedLocalRunnerId, state.fromCache);
   const match = state.sessions.find(s => s.runnerId === target.runnerId && s.hubSessionId === target.hubSessionId);
   const nativeId = localId ? nativeSessionId(state.nativeIds, localId, match) : undefined;
   if (nativeId && state.onSelectNative) {

@@ -45,6 +45,7 @@ import { useRealElapsedLabel, useStabilizedStatusLabel } from './LiveTurnProgres
 import { resolveOsmatTheme, type OsmatThemeMode } from './Primitives';
 import { SessionExportMenu } from './SessionExportMenu';
 import { SessionActionsMenu } from './SessionActionsMenu';
+import { supportsSidechat } from './Sidechat';
 
 export interface OsmatRemoteHeaderProps {
   store: OsmatProductStore;
@@ -108,13 +109,14 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
   const remoteSession = !inPluginStage ? agentHub?.activeSession ?? null : null;
   const activeSession = remoteSession || inPluginStage ? null : store.activeSession;
   const hasActiveChat = Boolean(activeSession || remoteSession);
+  const canSidechat = hasActiveChat && supportsSidechat(store.connectionMode);
   const chatKey = JSON.stringify([store.connectionMode, store.gatewayBaseUrl, agentHub?.endpointKey, store.settings?.agentHubAuthFingerprint,
     remoteSession?.runnerId, remoteSession?.hubSessionId, activeSession?.sessionId]);
   const sidechatOpen = store.rightSidebarOpen && store.rightSidebarTab === 'sidechat';
   const openSidechat = () => sidechatOpen ? store.setRightSidebarOpen(false) : store.openContextSidebar('sidechat');
   useEffect(() => {
-    if (!hasActiveChat && sidechatOpen) store.setRightSidebarOpen(false);
-  }, [hasActiveChat, sidechatOpen, store.setRightSidebarOpen]);
+    if (!canSidechat && sidechatOpen) store.setRightSidebarOpen(false);
+  }, [canSidechat, sidechatOpen, store.setRightSidebarOpen]);
   const sessionCheckpointCount = activeSession
     ? store.checkpoints.filter((c) => c.sessionId === activeSession.sessionId).length
     : 0;
@@ -439,10 +441,12 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
                 <span>{t.findInChat}</span>
               </button>
 
-              <button type="button" className={`header-action-pill${sidechatOpen ? ' active' : ''}`}
-                aria-expanded={sidechatOpen} aria-controls="osmat-context-sidebar" onClick={openSidechat}>
-                <IconChat size={15} /><span>{isEn ? 'Sidechat' : '侧聊'}</span>
-              </button>
+              {canSidechat && (
+                <button type="button" className={`header-action-pill${sidechatOpen ? ' active' : ''}`}
+                  aria-expanded={sidechatOpen} aria-controls="osmat-context-sidebar" onClick={openSidechat}>
+                  <IconChat size={15} /><span>{isEn ? 'Sidechat' : '侧聊'}</span>
+                </button>
+              )}
               <SessionExportMenu variant="pill" onSelectAction={handleHeaderExport} />
             </>
           ) : null}
@@ -474,6 +478,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
             key={chatKey}
             store={store}
             agentHub={agentHub}
+            activeRemoteSession={remoteSession}
             isMobile={isMobile}
             hasActiveChat={hasActiveChat}
             dark={resolvedTheme === 'dark'}
@@ -481,7 +486,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
             onTheme={onToggleQuickTheme}
             onFind={() => store.setFindInChatOpen(!store.findInChatOpen)}
             onExport={handleHeaderExport}
-            onSidechat={openSidechat}
+            onSidechat={canSidechat ? openSidechat : undefined}
             onOpenDesktop={onOpenDesktop}
             onManageRemote={onManageRemote}
           />

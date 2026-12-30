@@ -550,6 +550,14 @@
   background: var(--cds-clay);
   border-color: var(--cds-clay);
 }
+.composer-auto-approve-switch[aria-busy="true"] {
+  cursor: progress;
+  border-style: dashed;
+}
+.composer-auto-approve-switch:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
 .composer-auto-approve-thumb {
   width: 14px;
   height: 14px;

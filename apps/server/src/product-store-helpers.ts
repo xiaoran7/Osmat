@@ -25,6 +25,7 @@ import { sameGenerationParams } from './generation-params-helpers.js';
 import type { ProductSqliteEngine, SessionSearchHit, SessionSummaryRow } from './product-sqlite.js';
 import { beginCorruptSqliteQuarantine, extractRawSnippet, isCorruptSqliteError } from './product-sqlite-schema.js';
 import { hasSessionBranches } from './session-page-helpers.js';
+import type { SteerRunConfig } from './steer-config.js';
 import {
   VALID_MODES,
   VALID_PLANES,
@@ -81,6 +82,7 @@ export interface ActiveRunController {
   steerQueue: WireUserMessage[];
   steerClosed?: boolean;
   acceptsSteerImages?: boolean;
+  lockedConfig?: SteerRunConfig;
   events: Array<{ seq: number; event: RunStreamSseEvent }>;
   lastSeq: number;
   maxEvictedSeq: number;

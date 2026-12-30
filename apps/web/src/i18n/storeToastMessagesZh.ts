@@ -11,6 +11,7 @@ export const STORE_TOAST_MESSAGES_ZH = {
   toastConnectionInterrupted: (detail: string) => `连接中断：${detail}`,
   toastDisconnectedBackgroundRunning: '连接已断开，任务仍在后台运行，恢复连接或切回页面后将自动续接',
   toastSteerKeptInQueue: '未能立即发送，消息已保留在队列中',
+  toastSteerConfigChangedQueued: '当前回复的配置已变更，消息已排入队列，将在下一轮按新配置发送',
   toastGenerationStopped: '已停止当前生成',
   toastGenerationStopUnconfirmed: '未能确认任务已停止，请刷新会话核对',
   toastRunAlreadyActive: '当前已有对话正在运行，请稍候或先中止',
@@ -84,6 +85,9 @@ export const STORE_TOAST_MESSAGES_ZH = {
   workspaceFilesReadFileFailed: '无法读取文件',
   workspaceFilesQuoteToChat: '引用到对话',
   toastFileQuoted: (filePath: string) => `已引用 ${filePath}`,
+
+  // Web Push & remote deep links
+  toastRemoteDeepLinkUnavailable: '该通知对应的工作站或会话在当前工作区不可用，请检查工作区切换或设备列表',
 } as const;
 
 export type StoreToastMessages = {

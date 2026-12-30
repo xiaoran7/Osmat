@@ -486,6 +486,11 @@
   overflow-wrap: anywhere;
   word-break: break-word;
 }
+.ah-sb-banner-action {
+  align-self: flex-start;
+  min-height: var(--osmat-target-min, 24px);
+  padding: 2px 0;
+}
 .ah-sb-error-details {
   display: block;
   width: 100%;

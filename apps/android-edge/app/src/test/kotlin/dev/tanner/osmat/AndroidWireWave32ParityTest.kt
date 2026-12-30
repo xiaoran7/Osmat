@@ -234,8 +234,10 @@ class AndroidWireWave32ParityTest {
         assertEquals("final answer", outSig.text)
         assertEquals(2, outSig.thinkingBlocks.size)
         assertEquals("", outSig.thinkingBlocks[0].thinking)
-        assertEquals("sig_text_only", outSig.thinkingBlocks[0].signature)
-        assertEquals("sig_trailing", outSig.thinkingBlocks[1].signature)
+        assertEquals("", outSig.thinkingBlocks[0].signature)
+        assertEquals("sig_text_only", outSig.thinkingBlocks[0].thoughtSignature)
+        assertEquals("", outSig.thinkingBlocks[1].signature)
+        assertEquals("sig_trailing", outSig.thinkingBlocks[1].thoughtSignature)
         assertEquals(80, outSig.usage.inputTokens)
         assertEquals(50, outSig.usage.outputTokens) // 35 thoughts + 15 candidates preserved across split frames
 

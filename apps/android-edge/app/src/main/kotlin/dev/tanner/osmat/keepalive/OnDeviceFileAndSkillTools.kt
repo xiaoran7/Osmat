@@ -65,6 +65,7 @@ internal object OnDeviceFileAndSkillTools {
         val category: String = "custom",
         val content: String = "",
         val enabled: Boolean = true,
+        val autoLoad: Boolean = false,
         val builtIn: Boolean = false,
         val source: String = "user",
         val updatedAt: String = "",
@@ -72,10 +73,13 @@ internal object OnDeviceFileAndSkillTools {
         fun toJsonObject(): JsonObject = buildJsonObject {
             put("id", id)
             put("name", name)
+            put("summary", description)
             put("description", description)
             put("category", category)
             put("content", content)
             put("enabled", enabled)
+            put("autoLoad", autoLoad)
+            put("builtin", builtIn)
             put("builtIn", builtIn)
             put("source", source)
             put("updatedAt", updatedAt.ifBlank { Instant.now().toString() })
@@ -207,6 +211,7 @@ internal object OnDeviceFileAndSkillTools {
         category: String,
         content: String,
         enabled: Boolean,
+        autoLoad: Boolean = false,
     ): Pair<StoredSkillDocument, List<StoredSkillDocument>> {
         val cleanName = name.trim().ifEmpty { id.trim() }.take(80)
         val cleanId = id.trim()
@@ -220,6 +225,7 @@ internal object OnDeviceFileAndSkillTools {
             category = category.trim().ifEmpty { "custom" }.take(32),
             content = content.take(MAX_SKILL_CONTENT_CHARS),
             enabled = enabled,
+            autoLoad = autoLoad,
             builtIn = false,
             source = "user",
             updatedAt = Instant.now().toString(),
@@ -266,9 +272,10 @@ internal object OnDeviceFileAndSkillTools {
         category: String,
         content: String,
         enabled: Boolean = true,
+        autoLoad: Boolean = false,
     ): Pair<StoredSkillDocument, List<StoredSkillDocument>> = synchronized(skillsLock) {
         val current = loadSkillsEntryLocked(configStore).skills
-        upsertSkillLocked(configStore, current, id, name, description, category, content, enabled)
+        upsertSkillLocked(configStore, current, id, name, description, category, content, enabled, autoLoad)
     }
 
     private fun patchSkillWithList(
@@ -278,16 +285,26 @@ internal object OnDeviceFileAndSkillTools {
     ): Pair<StoredSkillDocument?, List<StoredSkillDocument>> = synchronized(skillsLock) {
         val current = loadSkillsEntryLocked(configStore).skills
         val existing = current.firstOrNull { it.id == skillId }
-        if (body["content"].strOrNull() != null || body["name"].strOrNull() != null || existing == null) {
+        val hasMetadataOrContentUpdate =
+            body["name"].strOrNull() != null ||
+                body["content"].strOrNull() != null ||
+                body["summary"].strOrNull() != null ||
+                body["description"].strOrNull() != null ||
+                body["category"].strOrNull() != null ||
+                body["autoLoad"].boolOrNull() != null
+        if (hasMetadataOrContentUpdate || existing == null) {
             upsertSkillLocked(
                 configStore = configStore,
                 current = current,
                 id = skillId,
                 name = body["name"].strOrNull() ?: existing?.name ?: skillId,
-                description = body["description"].strOrNull() ?: existing?.description.orEmpty(),
+                description = body["summary"].strOrNull()
+                    ?: body["description"].strOrNull()
+                    ?: existing?.description.orEmpty(),
                 category = body["category"].strOrNull() ?: existing?.category ?: "custom",
                 content = body["content"].strOrNull() ?: existing?.content.orEmpty(),
                 enabled = body["enabled"].boolOrNull() ?: existing?.enabled ?: true,
+                autoLoad = body["autoLoad"].boolOrNull() ?: existing?.autoLoad ?: false,
             )
         } else {
             toggleSkillLocked(configStore, current, skillId, body["enabled"].boolOrNull() ?: !existing.enabled)
@@ -302,7 +319,8 @@ internal object OnDeviceFileAndSkillTools {
         category: String,
         content: String,
         enabled: Boolean = true,
-    ): StoredSkillDocument = upsertSkillWithList(configStore, id, name, description, category, content, enabled).first
+        autoLoad: Boolean = false,
+    ): StoredSkillDocument = upsertSkillWithList(configStore, id, name, description, category, content, enabled, autoLoad).first
 
     fun toggleSkill(configStore: SecureConfigStore, id: String, enabled: Boolean): StoredSkillDocument? = synchronized(skillsLock) {
         val current = loadSkillsEntryLocked(configStore).skills
@@ -352,10 +370,11 @@ internal object OnDeviceFileAndSkillTools {
                     configStore = configStore,
                     id = id,
                     name = name,
-                    description = body["description"].strOrNull().orEmpty(),
+                    description = body["summary"].strOrNull() ?: body["description"].strOrNull().orEmpty(),
                     category = body["category"].strOrNull() ?: "custom",
                     content = content,
                     enabled = body["enabled"].boolOrNull() ?: true,
+                    autoLoad = body["autoLoad"].boolOrNull() ?: false,
                 )
                 respond(200, buildJsonObject {
                     put("ok", true)

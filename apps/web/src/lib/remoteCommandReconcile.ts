@@ -407,7 +407,6 @@ export function applyAcceptedTurnStartToSessions(
       controlConnected: true,
       ...(nextTurn ? { executionState: 'running', currentTurnId: turnId, failedTurnId: undefined } : {}),
       ...(nextBindingStateAtMs !== undefined ? { bindingStateAtMs: nextBindingStateAtMs } : {}),
-      ...(shouldStamp ? { bindingCursor: undefined } : {}),
     };
   });
 }

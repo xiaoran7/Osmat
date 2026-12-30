@@ -5,7 +5,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createElement } from 'react';
+import { createElement, type Context, type ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MagpieDashboardSnapshot, PublicMagpiePluginConfig } from '@osmat/protocol';
@@ -66,6 +66,20 @@ vi.mock('react', async (importOriginal) => {
       if (!h || h.initialTabOverride !== undefined) return actual.useEffect(fn, deps);
       h.effects.push(fn);
     },
+    useId() {
+      const h = harnessBox.current;
+      if (!h || h.initialTabOverride !== undefined) return actual.useId();
+      return ':r-magpie:';
+    },
+    useContext<T>(ctx: Context<T>) {
+      const h = harnessBox.current;
+      if (!h || h.initialTabOverride !== undefined) return actual.useContext(ctx);
+      if (ctx === (I18nContext as unknown as Context<T>)) {
+        const catalog = getMessages('zh');
+        return { locale: 'zh', t: catalog, m: catalog, setLocale: () => {} } as unknown as T;
+      }
+      return (ctx as unknown as { _currentValue: T })._currentValue;
+    },
   };
 });
 
@@ -74,7 +88,7 @@ import { DEFAULT_MAGPIE_PUBLIC_CONFIG, fetchMagpieDashboard } from '../src/lib/m
 import { MagpieStage } from '../src/components/MagpieStage';
 import { MagpieTelemetrySheet } from '../src/components/MagpieTelemetrySheet';
 import { OsmatRemoteHeader } from '../src/components/OsmatRemoteHeader';
-import { I18nProvider } from '../src/i18n/messages';
+import { I18nContext, I18nProvider, getMessages } from '../src/i18n/messages';
 import { useMagpiePluginStore, type MagpiePluginStore } from '../src/state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../src/types/product';
 
@@ -564,7 +578,69 @@ describe('Magpie state, errors, ARIA, and touch target hardening', () => {
     expect(sheetMcpHtml).toMatch(/<button[^>]*disabled=""[^>]*><span>启用<\/span><\/button>/);
   });
 
-  it('expands header icon, stage tab, and header pill touch targets to >= 44px on coarse pointer and narrow viewports', () => {
+  it('focuses the model search input when clicking non-button areas of .mp-model-search and keeps clear button independent', () => {
+    const findEl = (node: unknown, pred: (el: ReactElement<Record<string, unknown>>) => boolean): ReactElement<Record<string, unknown>> | null => {
+      if (!node || typeof node !== 'object') return null;
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const hit = findEl(item, pred);
+          if (hit) return hit;
+        }
+        return null;
+      }
+      const el = node as ReactElement<Record<string, unknown>>;
+      if (el.props && pred(el)) return el;
+      return el.props?.children ? findEl(el.props.children, pred) : null;
+    };
+
+    const harness: HookHarness = { states: ['models'], refs: [], stateIdx: 0, refIdx: 0, effects: [] };
+    harnessBox.current = harness;
+    const renderStage = () => {
+      harness.stateIdx = 0;
+      harness.refIdx = 0;
+      harness.effects = [];
+      return MagpieStage({
+        store: makeProductStoreStub(),
+        magpiePlugin: makeStoreStub(),
+        onBackToChat: () => {},
+      });
+    };
+
+    let tree = renderStage();
+    const searchBox = findEl(tree, (el) => el.props.className === 'mp-model-search');
+    const searchInput = findEl(searchBox, (el) => el.type === 'input' && el.props.type === 'search');
+    expect(searchBox).toBeTruthy();
+    expect(searchInput).toBeTruthy();
+
+    // Type a query so the clear button renders
+    (searchInput!.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: 'gpt' } });
+    tree = renderStage();
+
+    const activeSearchBox = findEl(tree, (el) => el.props.className === 'mp-model-search')!;
+    const clearBtn = findEl(activeSearchBox, (el) => el.type === 'button' && el.props.className === 'remote-search-clear');
+    expect(clearBtn).toBeTruthy();
+
+    const onContainerClick = activeSearchBox.props.onClick as (e: unknown) => void;
+    const focusSpy = vi.fn();
+    const currentTarget = { querySelector: (sel: string) => (sel === 'input' ? { focus: focusSpy } : null) };
+
+    // Clicking the search icon / wrapper padding delegates focus to the input
+    onContainerClick({ target: { closest: () => null }, currentTarget });
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+
+    // Clicking inside the clear button or input does not hijack focus
+    onContainerClick({ target: { closest: (sel: string) => (sel.includes('button') ? {} : null) }, currentTarget });
+    onContainerClick({ target: { closest: (sel: string) => (sel.includes('input') ? {} : null) }, currentTarget });
+    expect(focusSpy).toHaveBeenCalledTimes(1);
+
+    // Clicking the clear button clears the search value
+    (clearBtn!.props.onClick as () => void)();
+    tree = renderStage();
+    const clearedInput = findEl(tree, (el) => el.type === 'input' && el.props.type === 'search')!;
+    expect(clearedInput.props.value).toBe('');
+  });
+
+  it('expands header icon, stage tab, model search input/clear button, and header pill touch targets to >= 44px on coarse pointer and narrow viewports', () => {
     const stageCss = readFileSync(resolve(process.cwd(), 'apps/web/src/styles/magpie-stage.css'), 'utf8');
     const headerCss = readFileSync(resolve(process.cwd(), 'apps/web/src/styles/ux-v269.css'), 'utf8');
     const pluginCss = readFileSync(resolve(process.cwd(), 'apps/web/src/styles/magpie-plugin.css'), 'utf8');
@@ -572,6 +648,8 @@ describe('Magpie state, errors, ARIA, and touch target hardening', () => {
     expect(stageCss).toContain('@media (pointer: coarse), (max-width: 700px)');
     expect(headerCss).toMatch(/\.remote-icon-btn,[^{}]*\.mp-header-icon-btn\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/);
     expect(stageCss).toMatch(/\.mp-stage-tab\s*\{\s*min-height:\s*44px;/);
+    expect(stageCss).toMatch(/\.mp-model-search input[\s\S]*?min-height:\s*44px;/);
+    expect(stageCss).toMatch(/\.mp-model-search \.remote-search-clear\s*\{[\s\S]*?width:\s*44px;[\s\S]*?height:\s*44px;[\s\S]*?min-width:\s*44px;[\s\S]*?min-height:\s*44px;/);
     expect(pluginCss).toContain('@media (pointer: coarse), (max-width: 700px)');
     expect(pluginCss).toMatch(/\.mp-header-pill\s*\{\s*min-height:\s*44px;/);
   });

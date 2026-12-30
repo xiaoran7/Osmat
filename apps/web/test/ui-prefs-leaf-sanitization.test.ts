@@ -293,4 +293,119 @@ describe('UI preference leaf sanitization on hydration', () => {
     expect(readStoredUiPrefs().locale).toBe('en');
     expect(readStoredUiPrefs({ includeQuery: false }).locale).toBe('zh');
   });
+
+  it('sanitizes background and crossDevice leaves on boot, clamps backdrop numbers, rejects invalid hex/HH:MM, and logs a diagnostic warning', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    stubStorage({
+      pureBlack: 'false',
+      background: {
+        glassSchemaVer: 7,
+        mode: 'diy',
+        preset: 'invalid-preset',
+        diyColorA: '#12ab34',
+        diyColorB: 'red); background-image: url(evil)',
+        diyColorC: '#12345',
+        motionSpeed: 'turbo',
+        strength: 'extreme',
+        acrylicBlurPx: 999999,
+        glassAlpha: 2.5,
+        specularPct: -20,
+        veilPct: -500,
+        mediaKind: 'audio',
+        mediaExternalUrl: 'javascript:alert(1)',
+        hasStoredBlob: 'false',
+        mediaRevision: { bad: true },
+        extraBgKey: 'drop-me',
+      },
+      notifications: {
+        notifSchemaVer: CURRENT_NOTIF_SCHEMA_VER,
+        quietHoursEnabled: true,
+        quietHoursStart: '25:99',
+        quietHoursEnd: '07:45',
+      },
+      crossDevice: {
+        enablePcControlTools: false,
+        enablePhoneControlTools: 'yes',
+        allowRemoteDeviceControl: 'false',
+        reuseRunnerForRemoteControl: 0,
+        extraCrossKey: 'drop-me',
+      },
+    });
+
+    const prefs = readStoredUiPrefs();
+    expect(prefs.pureBlack).toBe(false);
+    expect(prefs.background).toEqual({
+      mode: 'diy',
+      preset: DEFAULT_UI_PREFS.background.preset,
+      diyColorA: '#12ab34',
+      diyColorB: DEFAULT_UI_PREFS.background.diyColorB,
+      diyColorC: DEFAULT_UI_PREFS.background.diyColorC,
+      motionSpeed: DEFAULT_UI_PREFS.background.motionSpeed,
+      strength: DEFAULT_UI_PREFS.background.strength,
+      acrylicBlurPx: 48,
+      glassAlpha: 1,
+      specularPct: 0,
+      veilPct: 0,
+      glassSchemaVer: 7,
+      mediaKind: null,
+      mediaExternalUrl: '',
+      hasStoredBlob: false,
+      mediaRevision: '',
+    });
+    expect('extraBgKey' in prefs.background).toBe(false);
+    expect(prefs.notifications.quietHoursEnabled).toBe(true);
+    expect(prefs.notifications.quietHoursStart).toBe(DEFAULT_UI_PREFS.notifications.quietHoursStart);
+    expect(prefs.notifications.quietHoursEnd).toBe('07:45');
+    expect(prefs.crossDevice).toEqual({
+      enablePcControlTools: false,
+      enablePhoneControlTools: DEFAULT_UI_PREFS.crossDevice!.enablePhoneControlTools,
+      allowRemoteDeviceControl: false,
+      reuseRunnerForRemoteControl: DEFAULT_UI_PREFS.crossDevice!.reuseRunnerForRemoteControl,
+    });
+    expect('extraCrossKey' in (prefs.crossDevice ?? {})).toBe(false);
+
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    const warningMsg = String(warnSpy.mock.calls[0]?.[0] ?? '');
+    expect(warningMsg).toContain('background.acrylicBlurPx');
+    expect(warningMsg).toContain('background.veilPct');
+    expect(warningMsg).toContain('background.diyColorB');
+    expect(warningMsg).toContain('notifications.quietHoursStart');
+    expect(warningMsg).toContain('crossDevice.allowRemoteDeviceControl');
+
+    // Clean payload with valid hex colors, HH:MM quiet hours, and booleans emits no warning
+    warnSpy.mockClear();
+    stubStorage({
+      paletteVer: 2,
+      background: {
+        glassSchemaVer: 7,
+        mode: 'diy',
+        diyColorA: '#abc',
+        diyColorB: '#aabbccdd',
+        diyColorC: '#112233',
+        acrylicBlurPx: 24,
+        glassAlpha: 0.5,
+        specularPct: 50,
+        veilPct: 20,
+      },
+      notifications: {
+        notifSchemaVer: CURRENT_NOTIF_SCHEMA_VER,
+        quietHoursStart: '00:00',
+        quietHoursEnd: '23:59',
+      },
+      crossDevice: {
+        enablePcControlTools: true,
+        enablePhoneControlTools: false,
+        allowRemoteDeviceControl: false,
+        reuseRunnerForRemoteControl: true,
+      },
+    });
+    const clean = readStoredUiPrefs();
+    expect(clean.background.diyColorA).toBe('#abc');
+    expect(clean.background.diyColorB).toBe('#aabbccdd');
+    expect(clean.background.diyColorC).toBe('#112233');
+    expect(clean.notifications.quietHoursStart).toBe('00:00');
+    expect(clean.notifications.quietHoursEnd).toBe('23:59');
+    expect(clean.crossDevice?.enablePhoneControlTools).toBe(false);
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
 });

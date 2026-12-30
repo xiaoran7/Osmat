@@ -472,7 +472,7 @@ strong, b { font-weight: 600; }
   padding: 2px 0 2px 13px;
   color: var(--remote-secondary);
 }
-.cds-thinking-text .remote-md-content { color: inherit; font-size: 0.90625rem; line-height: 1.7; }
+.cds-thinking-text .remote-md-content { color: inherit; font-size: 0.84375rem; line-height: 1.76; }
 .cds-thinking-text :is(.md-h1, .md-h2, .md-h3, .md-h4) {
   font-size: 1.07em;
   margin: 1em 0 0.4em;

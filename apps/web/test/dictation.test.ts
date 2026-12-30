@@ -242,7 +242,7 @@ describe('composer dictation', () => {
         ),
       );
       expect(observedVoiceScopes.at(-1)).toBeTruthy();
-      expect(activeHtml).not.toContain('composer-folded-row');
+      expect(activeHtml).toContain('is-floating-compact');
       expect(activeHtml).toContain('composer-dictation');
       expect(activeHtml).toContain('<textarea');
 
@@ -260,8 +260,10 @@ describe('composer dictation', () => {
         ),
       );
       expect(observedVoiceScopes.at(-1)).toBeTruthy();
-      expect(idleFoldedHtml).toContain('composer-folded-row');
-      expect(idleFoldedHtml).not.toContain('<textarea');
+      expect(idleFoldedHtml).toContain('is-floating-compact');
+      expect(idleFoldedHtml).toContain('<textarea');
+      expect(idleFoldedHtml).toContain('is-add-plus');
+      expect(idleFoldedHtml).not.toContain('remote-composer-folded');
     } finally {
       mockedVoiceActive = null;
       observedVoiceScopes.length = 0;

@@ -10,7 +10,7 @@ import { useRemoteTimelineFind } from '../lib/remoteChatFind';
 import { isLiveWaitingExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
 import { AgentHubControlStrip, useSessionControl } from './AgentHubControlStrip';
 import { resolveCodexControlView } from '../lib/codexControlView';
-import { resolveAnchoredRemoteTurnStart } from '../lib/liveTurnProgress';
+import { resolveAnchoredRemoteTurnStart, setRemoteTurnAnchorObserved } from '../lib/liveTurnProgress';
 import { reconnectLabel } from '../lib/remoteTurnRetry';
 import {
   isOpaqueWorkspaceId,
@@ -18,6 +18,7 @@ import {
   resolveRemoteAgentModelOptions,
 } from '../lib/agenthubWorkspaceFormat';
 import type { OsmatChatUiPrefs } from '../state/uiPreferences';
+import { clearActiveRemoteControl, setActiveRemoteControl } from '../state/activeRemoteControlBridge';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { buildSessionDraftScopeKey } from '../state/useSharedDraft';
 import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
@@ -28,7 +29,6 @@ import { setQuestionDraft, useQuestionDrafts } from '../state/questionDraftStore
 import { localPageUrl } from '../utils/externalLinks';
 import { resolveHubApiUrl } from '../state/productApiClient';
 import { useOsmatChatViewportStage } from '../utils/useChatViewportStage';
-import { isFocusedTextareaIn, useMobileComposerFold } from '../utils/useMobileComposerFold';
 import type { AgentHubComposerSubmitPayload } from './AgentHubComposer';
 import { AgentHubComposerDock, type ComposerDraftHandoff } from './AgentHubComposerDock';
 import { AgentHubSwarmPanel } from './AgentHubSwarmPanel';
@@ -145,18 +145,17 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const waiting = isLiveWaitingExecutionState(session.executionState) || activePendingApprovals.length > 0 || activePendingQuestions.length > 0;
   const { composerDockRef, interventionsRef } = useRemoteInterventionFocusHandoff(session.runnerId, activePendingApprovals, activePendingQuestions);
   const getScrollHost = useCallback(() => scrollRef.current, []);
-  const composerFold = useMobileComposerFold({
-    enabled: isMobile && stageVisible !== false,
-    resetKey: sessionScopeKey,
-    getScrollHost,
-    isPromptFocused: () => isFocusedTextareaIn(composerDockRef.current),
-    onScroll,
-  });
   const activeTurnKey = session.currentTurnId || '';
   const remoteTurnStartedAtMs = useMemo(
     () => resolveAnchoredRemoteTurnStart(sessionScopeKey, activeTurnKey, isRemoteRunning, session.lastActivityAtMs, undefined, { isWaiting: waiting }),
     [activeTurnKey, isRemoteRunning, session.lastActivityAtMs, sessionScopeKey, waiting],
   );
+  useEffect(() => {
+    setRemoteTurnAnchorObserved(sessionScopeKey, true);
+    return () => {
+      setRemoteTurnAnchorObserved(sessionScopeKey, false);
+    };
+  }, [sessionScopeKey]);
 
   const lastItemLen = (activeItems.at(-1)?.text.length ?? 0) + (activeItems.at(-1)?.output?.length ?? 0);
   const contentVersion = `${activeItems.length}:${activePendingApprovals.length}:${activePendingQuestions.length}:${isRemoteRunning ? 1 : 0}:${showToolActivity ? 1 : 0}:${showReasoning ? 1 : 0}:${mergeAdjacentTools ? 1 : 0}:${showTimestamps ? 1 : 0}:${textSize ?? ''}`;
@@ -440,6 +439,38 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   );
   const lastItemIsAssistant = lastActiveItem?.kind === 'assistant';
   const localOnline = resolvedRunner?.localDirect && resolvedRunner.online;
+  const controlConnected = agentHub.streamState === 'connected' || Boolean(localOnline);
+  const controlOffline = !agentHub.browserOnline || !session.online;
+  const bridgeSessionKey = `${session.runnerId}::${session.hubSessionId}`;
+  useEffect(() => {
+    if (stageVisible === false || childPreview) {
+      clearActiveRemoteControl(bridgeSessionKey);
+      return;
+    }
+    setActiveRemoteControl({
+      sessionKey: bridgeSessionKey,
+      workspace: readableWsPath,
+      connected: controlConnected,
+      offline: controlOffline,
+      statusNote: slimStatusNote,
+      canRelease,
+      canAcquire: canTakeoverIdleCodex,
+      busy: cmdBusy,
+      pending: control.pending,
+      released: control.released,
+      label: control.label,
+      takeoverLabel: control.takeoverLabel,
+      stopLabel: control.stopLabel,
+      onAcquire: () => { void recoveryRef.current.start('acquire'); },
+      onRelease: () => { void recoveryRef.current.start('release'); },
+      onStop: () => { recoveryRef.current.stop(); },
+    });
+    return () => clearActiveRemoteControl(bridgeSessionKey);
+  }, [
+    bridgeSessionKey, stageVisible, childPreview, readableWsPath, controlConnected, controlOffline,
+    slimStatusNote, canRelease, canTakeoverIdleCodex, cmdBusy, control.pending, control.released,
+    control.label, control.takeoverLabel, control.stopLabel,
+  ]);
   const disconnected = agentHub.streamState === 'disconnected' && isRemoteRunning;
   const retryingText = isRemoteRunning && !waiting ? reconnectLabel(agentHub, isEn) : null;
   const renderProgress = (streamingAnswer: boolean) => (
@@ -469,9 +500,9 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
         deviceName={runnerLabel} online={session.online && agentHub.browserOnline}
         onView={viewDesktop} onClose={() => setPageUrl('')} />}
       <div className="remote-session-view">
-        {showContext && !childPreview && <AgentHubControlStrip control={control} canRelease={canRelease} canAcquire={canTakeoverIdleCodex}
+        {showContext && !childPreview && (control.pending || Boolean(control.notice)) && <AgentHubControlStrip control={control} canRelease={canRelease} canAcquire={canTakeoverIdleCodex}
           busy={cmdBusy} statusNote={slimStatusNote} workspace={readableWsPath} isEn={isEn}
-          connected={agentHub.streamState === 'connected' || !!localOnline} offline={!agentHub.browserOnline || !session.online} />}
+          connected={controlConnected} offline={controlOffline} />}
         <AgentHubSwarmPanel
           sessions={agentHub.sessions}
           selectRemoteSession={agentHub.selectRemoteSession}
@@ -482,7 +513,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
           isEn={isEn}
         />
         <RemoteLinkContext.Provider value={remoteLinks}>
-        <div ref={scrollRef} className="remote-scroll-area ah-stage-scroll" onScroll={composerFold.onScroll}>
+        <div ref={scrollRef} className="remote-scroll-area ah-stage-scroll" onScroll={onScroll}>
           {findInChatOpen ? <TimelineFindBar {...find.findBarProps} /> : null}
           <div ref={stageInnerRef} className="ah-stage-inner" id="osmat-stage-heading" tabIndex={-1} role="region" aria-label={readableWsPath}>
             <div role="status" aria-live="polite" aria-atomic="true" className="visually-hidden">{find.announcedFindStatus}</div>
@@ -654,8 +685,6 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
           runningSend={chatPrefs?.runningSend}
           suggestedReplies={showSuggestedReplies}
           syncDrafts={chatPrefs?.syncDrafts === true}
-          folded={composerFold.folded}
-          onExpandFolded={composerFold.expand}
           onDispatchPayload={dispatchPayload}
         />}
       </div>

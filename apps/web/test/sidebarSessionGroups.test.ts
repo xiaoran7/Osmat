@@ -79,24 +79,36 @@ const GROUPS: SessionGroup[] = [
 ];
 
 describe('buildGroupedSidebarEntries', () => {
-  it('lifts pinned local and remote sessions above collapsed groups exactly once and excludes archived pins', () => {
-    const local = makeLocal('native', 'Local', 'g_front');
-    if (local.kind === 'local') local.session.pinned = true;
-    const remote = makeRemote('remote', 'Remote');
+  it('keeps ungrouped pinned sessions at top while placing grouped pinned sessions inside their assigned folder', () => {
+    const groupedPinnedLocal = makeLocal('native', 'Local', 'g_front');
+    if (groupedPinnedLocal.kind === 'local') groupedPinnedLocal.session.pinned = true;
+    const unpinnedInFront = makeLocal('front2', 'Front Unpinned', 'g_front');
+    const ungroupedPinnedRemote = makeRemote('remote_pin', 'Remote Pin');
+    const groupedPinnedRemote = makeRemote('remote_grp', 'Remote Grouped');
     const archived = makeRemote('archived', 'Archived');
     const normal = makeLocal('normal', 'Normal');
-    const tabs = partitionConversationsByTab([normal, local, remote, archived], item => item === archived, () => true);
-    expect(tabs.pinned).toEqual([local, remote]);
+    const tabs = partitionConversationsByTab(
+      [normal, unpinnedInFront, groupedPinnedLocal, ungroupedPinnedRemote, groupedPinnedRemote, archived],
+      item => item === archived,
+      item => item === ungroupedPinnedRemote || item === groupedPinnedRemote,
+    );
+    expect(tabs.pinned).toEqual([groupedPinnedLocal, ungroupedPinnedRemote, groupedPinnedRemote]);
     expect(tabs.archived).toEqual([archived]);
     const grouped = buildGroupedSidebarEntries({
       items: tabs.active,
       pinned: new Set(tabs.pinned),
-      groups: GROUPS, collapsedGroupIds: new Set(['g_front']),
-      getRemoteGroupId: () => 'g_infra',
+      groups: GROUPS,
+      collapsedGroupIds: new Set(),
+      getRemoteGroupId: (ref) => (ref.hubSessionId === 'remote_grp' ? 'g_infra' : null),
       batchMode: false, searchQuery: '', showArchived: false, isEn: true,
     });
-    expect(grouped.entries.slice(0, 2)).toEqual([local, remote]);
-    expect(grouped.entries.filter(item => item.kind !== 'group-header')).toEqual([local, remote, normal]);
+    // Ungrouped pinned session leads above folders; grouped pinned sessions stay inside their folders (sorted first).
+    expect(grouped.entries[0]).toBe(ungroupedPinnedRemote);
+    const frontIdx = grouped.entries.findIndex((e) => e.kind === 'group-header' && e.groupId === 'g_front');
+    expect(grouped.entries[frontIdx + 1]).toBe(groupedPinnedLocal);
+    expect(grouped.entries[frontIdx + 2]).toBe(unpinnedInFront);
+    const infraIdx = grouped.entries.findIndex((e) => e.kind === 'group-header' && e.groupId === 'g_infra');
+    expect(grouped.entries[infraIdx + 1]).toBe(groupedPinnedRemote);
   });
 
   it('returns flat list when no groups exist or when viewing Archived tab', () => {

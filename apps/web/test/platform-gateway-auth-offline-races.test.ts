@@ -158,6 +158,7 @@ vi.mock('../src/lib/gatewayBootPreload', async (importOriginal) => {
 vi.mock('../src/lib/platformPush', () => ({
   attachPlatformWebPushSubscriptionSync: () => () => {},
   disablePlatformWebPush: vi.fn(async () => undefined),
+  teardownForeignPlatformWebPush: vi.fn(async () => false),
 }));
 
 vi.mock('../src/lib/remoteDeepLink', () => ({

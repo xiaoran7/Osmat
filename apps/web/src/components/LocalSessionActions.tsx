@@ -69,12 +69,14 @@ export function LocalSessionActions({
   onRename,
   onFork,
   groups,
+  currentGroupId,
   onMoveToGroup,
   onCreateGroup,
 }: SessionProps & {
   onRename: () => void;
   onFork?: () => void;
   groups?: readonly SessionGroup[];
+  currentGroupId?: string | null;
   onMoveToGroup?: (groupId: string | null) => void;
   onCreateGroup?: () => void;
 }) {
@@ -130,6 +132,16 @@ export function LocalSessionActions({
             onClick={event => { event?.stopPropagation?.(); closeAndRestoreFocus(); void store.togglePinSession(id); }}>
             {session.pinned ? t.unpinChat : t.pinChat}
           </button>
+          {onMoveToGroup ? (
+            <SessionMoveToGroupMenu
+              groups={groups ?? []}
+              currentGroupId={currentGroupId !== undefined ? currentGroupId : session.groupId}
+              isEn={locale === 'en'}
+              onMoveToGroup={onMoveToGroup}
+              onCreateGroup={onCreateGroup}
+              onAfterSelect={closeAndRestoreFocus}
+            />
+          ) : null}
           <button type="button" role="menuitem" className="session-menu-item"
             onClick={event => { event?.stopPropagation?.(); closeAndRestoreFocus(); void store.exportSessionMarkdown(id); }}>
             {t.exportMd}
@@ -142,16 +154,6 @@ export function LocalSessionActions({
             onClick={event => { event?.stopPropagation?.(); closeAndRestoreFocus(); void store.exportSession?.(id, 'copy-markdown'); }}>
             {t.copyAsMarkdown}
           </button>
-          {onMoveToGroup ? (
-            <SessionMoveToGroupMenu
-              groups={groups ?? []}
-              currentGroupId={session.groupId}
-              isEn={locale === 'en'}
-              onMoveToGroup={onMoveToGroup}
-              onCreateGroup={onCreateGroup}
-              onAfterSelect={closeAndRestoreFocus}
-            />
-          ) : null}
           <button type="button" role="menuitem" className="session-menu-item"
             onClick={event => { event?.stopPropagation?.(); closeAndRestoreFocus(); void store.exportSession?.(id, 'html'); }}>
             {t.exportHtml}

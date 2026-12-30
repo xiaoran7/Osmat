@@ -422,7 +422,7 @@ describe('Cross-home MCP pool scope reconciliation & workspace hash tracking', (
     }
   });
 
-  it('evicts only disabled server on partial workspace edit while keeping homeA surviving server intact when unapproved homeB reloads', async () => {
+  it('requires explicit approval after a workspace edit and isolates the newly approved server from other homes', async () => {
     const root = makeTempDir('osmat-mcp-crosshome-partial-');
     const homeA = join(root, 'home-a');
     const homeB = join(root, 'home-b');
@@ -455,7 +455,6 @@ describe('Cross-home MCP pool scope reconciliation & workspace hash tracking', (
     const dropPid = extractPid(dropRes!.content);
     expect(getLocalMcpPoolStats()).toEqual({ stdioCount: 2, httpCount: 0 });
 
-    // homeA disables srvDrop while keeping srvKeep enabled (auto-reapproved for homeA).
     const saved = await saveLocalMcpConfigAndReload(
       'workspace',
       JSON.stringify({
@@ -467,13 +466,20 @@ describe('Cross-home MCP pool scope reconciliation & workspace hash tracking', (
       { osmatHomeDir: homeA, workspaceRoot: projA },
     );
     expect(saved.ok).toBe(true);
-    expect(getLocalMcpPoolStats()).toEqual({ stdioCount: 1, httpCount: 0 });
+    expect(isProjectMcpApproved(projA, homeA)).toBe(false);
+    expect(isProjectMcpApproved(projA, homeB)).toBe(false);
+    expect(getLocalMcpPoolStats()).toEqual({ stdioCount: 0, httpCount: 0 });
     await expect.poll(() => isPidAlive(dropPid), { timeout: 2000 }).toBe(false);
-    expect(isPidAlive(keepPid)).toBe(true);
+    await expect.poll(() => isPidAlive(keepPid), { timeout: 2000 }).toBe(false);
 
-    // Unapproved homeB reloading projA must NOT evict homeA's surviving srvKeep.
+    const approved = await trustWorkspaceLocalMcpConfig(true, { osmatHomeDir: homeA, workspaceRoot: projA });
+    expect(approved.ok).toBe(true);
+    const refreshed = buildLocalMcpToolsRuntime({ osmatHomeDir: homeA, workspaceRoot: projA, ownerId: 'partial-a' })!;
+    const result = await refreshed.execute({ name: 'local_mcp', input: { server: 'srvKeep', action: 'call_tool', tool: 'probe', arguments: {} } });
+    const newPid = extractPid(result!.content);
+    expect(getLocalMcpPoolStats()).toEqual({ stdioCount: 1, httpCount: 0 });
     expect(loadLocalMcpServers({ osmatHomeDir: homeB, workspaceRoot: projA })).toEqual([]);
     expect(getLocalMcpPoolStats()).toEqual({ stdioCount: 1, httpCount: 0 });
-    expect(isPidAlive(keepPid)).toBe(true);
+    expect(isPidAlive(newPid)).toBe(true);
   });
 });

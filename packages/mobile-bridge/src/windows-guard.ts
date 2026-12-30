@@ -20,21 +20,40 @@ export const FLOOR_JOB_ISOLATION_POLICY =
 export const PROTECTED_VAULT_OR_UAC_EXECUTABLES = [
   'keepassxc.exe',
   'keepass.exe',
+  'consent.exe',
+  'logonui.exe',
   '1password.exe',
   'bitwarden.exe',
+  'credentialuibroker.exe',
+  'smartscreen.exe',
   'enpass.exe',
   'dashlane.exe',
   'nordpass.exe',
   'protonpass.exe',
-  'consent.exe',
-  'credentialuibroker.exe',
-  'smartscreen.exe',
+  'roboform.exe',
+  'keeper.exe',
+  'bioiso.exe',
+  'ngciso.exe',
+  'pinentry.exe',
+  'pinentry-w32.exe',
+  'git-credential-manager.exe',
+  'ssh-askpass.exe',
+  'msmpeng.exe',
+  'securityhealthui.exe',
+  'securityhealthsystray.exe',
   'lsass.exe',
-  'logonui.exe',
+] as const;
+
+export const SELF_OSMAT_BINARIES = [
+  'osmat.exe',
+  'osmat-desktop.exe',
+  'osmat-win-driver.exe',
+  'osmat-runner.exe',
+  'agenthub-runner.exe',
 ] as const;
 
 const PROTECTED_EXE_SET = new Set<string>(PROTECTED_VAULT_OR_UAC_EXECUTABLES);
-const SELF_OSMAT_BINARIES = new Set<string>(['osmat.exe', 'osmat-desktop.exe', 'osmat-win-driver.exe']);
+const SELF_OSMAT_BINARY_SET = new Set<string>(SELF_OSMAT_BINARIES);
 
 const SILENT_DROP_WINDOW_CLASSES = new Set<WindowsWindowClass>([
   'Chrome_WidgetWin_1',
@@ -47,15 +66,17 @@ function normalizeExeBasename(targetExe: string): string {
   const trimmed = targetExe.trim().replace(/^["']+|["']+$/g, '').trim();
   if (!trimmed) return '';
   const parts = trimmed.split(/[\\/]/);
-  const base = (parts.at(-1) ?? trimmed).toLowerCase();
+  const base = (parts.at(-1) ?? trimmed).trim().toLowerCase();
+  if (!base || base === '.exe') return '';
   return base.endsWith('.exe') ? base : `${base}.exe`;
 }
 
 /**
  * Clean-room Win32 11-Stage Safety Gate & Non-Focus-Stealing TargetTraits Router.
  * Enforces fail-closed blocking on password vaults, UAC/system security surfaces,
- * SelfSet terminal/agent windows, UIPI integrity mismatches, and corrupt/dropped
- * background PostMessageW calls before routing across L0 CDP, L1 UIA, or L2 Two-Hop SendInput.
+ * SelfSet terminal/agent windows, unverified process identities, UIPI integrity mismatches,
+ * and corrupt/dropped background PostMessageW calls before routing across L0 CDP, L1 UIA,
+ * or L2 Two-Hop SendInput.
  */
 export function evaluateWindowsDesktopAction(
   params: EvaluateWindowsDesktopActionParams,
@@ -95,7 +116,7 @@ export function evaluateWindowsDesktopAction(
     };
   }
 
-  if (params.isSelfProcessOrTerminal === true || SELF_OSMAT_BINARIES.has(exeBasename)) {
+  if (params.isSelfProcessOrTerminal === true || SELF_OSMAT_BINARY_SET.has(exeBasename)) {
     return {
       allowed: false,
       blockedStage: 'Gate4_SelfSetPromptInjection',
@@ -105,6 +126,19 @@ export function evaluateWindowsDesktopAction(
       auditLogPolicy,
       explanation:
         `Fail-closed at Gate 4 SelfSet guard: ${params.targetExe} belongs to Osmat's own process tree or attached terminal, blocking recursive self-prompt injection.`,
+    };
+  }
+
+  if (!exeBasename || exeBasename === 'unknown.exe') {
+    return {
+      allowed: false,
+      blockedStage: 'Gate4_UnverifiedProcessIdentity',
+      selectedRoute: 'BLOCKED_FAIL_CLOSED',
+      twoHopBarrierRequired: false,
+      floorJobIsolation: FLOOR_JOB_ISOLATION_POLICY,
+      auditLogPolicy,
+      explanation:
+        `Fail-closed at Gate 4: unable to verify target executable (${params.targetExe.trim() || 'empty'}).`,
     };
   }
 

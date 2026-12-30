@@ -259,6 +259,7 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
                 store={localActions}
                 onFork={onForkSession ? () => onForkSession(item.session.sessionId) : undefined}
                 groups={groups}
+                currentGroupId={currentGroupId}
                 onMoveToGroup={onMoveToGroup ? (gid) => onMoveToGroup(item, gid) : undefined}
                 onCreateGroup={onCreateGroupForItem ? () => onCreateGroupForItem(item) : undefined}
                 onRename={() => onStartRename(item.session.sessionId)}

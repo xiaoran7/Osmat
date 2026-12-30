@@ -343,6 +343,58 @@ export async function setDesktopLaunchAtLogin(enabled: boolean): Promise<Desktop
   }
 }
 
+export interface DesktopGlobalHotkeyStatus {
+  enabled: boolean;
+  accelerator: string;
+  registered: boolean;
+  errorCode?: string;
+  error?: string;
+}
+
+export interface DesktopGlobalHotkeyUpdateResult extends DesktopGlobalHotkeyStatus {
+  ok: boolean;
+}
+
+export async function getDesktopGlobalHotkey(): Promise<DesktopGlobalHotkeyStatus | null> {
+  if (!isTauriDesktopHost()) return null;
+  try {
+    return await invokeTauriCommand<DesktopGlobalHotkeyStatus>('osmat_get_global_hotkey');
+  } catch {
+    return null;
+  }
+}
+
+export async function setDesktopGlobalHotkey(
+  enabled: boolean,
+  accelerator: string,
+): Promise<DesktopGlobalHotkeyUpdateResult> {
+  if (!isTauriDesktopHost()) {
+    return {
+      ok: false,
+      enabled: false,
+      accelerator,
+      registered: false,
+      errorCode: 'host_unavailable',
+      error: 'Desktop host unavailable',
+    };
+  }
+  try {
+    return await invokeTauriCommand<DesktopGlobalHotkeyUpdateResult>('osmat_set_global_hotkey', {
+      enabled,
+      accelerator,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      enabled: false,
+      accelerator,
+      registered: false,
+      errorCode: 'ipc_error',
+      error: err instanceof Error ? err.message : String(err || 'IPC error'),
+    };
+  }
+}
+
 export async function closeDesktopWindow(): Promise<boolean> {
   if (!isTauriDesktopHost()) return false;
   flushPreReleaseSync();

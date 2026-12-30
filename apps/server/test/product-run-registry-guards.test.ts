@@ -443,6 +443,7 @@ describe('ProductRunRegistry controller-identity guards and immutable replay', (
           afterSeq: testCase.expectedAfterSeq,
           oldestRetainedSeq: 80,
           latestSeq: 1102,
+          finished: false,
           message: `Requested cursor ${testCase.expectedAfterSeq} was evicted from run replay buffer; resync session state.`,
         });
         expect(ctrl.subscribers.size).toBe(0);
@@ -464,6 +465,64 @@ describe('ProductRunRegistry controller-identity guards and immutable replay', (
       expect(okRes.rawChunks[0]).toMatch(/^id: 80\n/);
       okRes.emit('close');
       expect(ctrl.subscribers.size).toBe(0);
+    } finally {
+      productStore.close();
+    }
+  });
+
+  it('reports finished: true in HTTP 410 replay_gap JSON once an evicted run completes', async () => {
+    const productStore = new ProductStore();
+    const mockHubStore = {} as unknown as OsmatHubStore;
+    const options = { productStore } as unknown as Parameters<typeof handleDetachedRunControlRoute>[5];
+    const ctrl = productStore.registerRun('run_gap_finished', 'sess_gap_finished');
+
+    try {
+      productStore.pushRunEvent(
+        ctrl.runId,
+        { type: 'run_start', sessionId: 'sess_gap_finished', runId: ctrl.runId, mode: 'pi-sovereign', modelId: 'm1' },
+        ctrl,
+      );
+      for (let i = 0; i < 1101; i += 1) {
+        productStore.pushRunEvent(
+          ctrl.runId,
+          {
+            type: 'text_delta',
+            sessionId: 'sess_gap_finished',
+            turn: 1,
+            delta: `chunk-${i}`,
+          },
+          ctrl,
+        );
+      }
+      productStore.pushRunEvent(
+        ctrl.runId,
+        { type: 'run_done', sessionId: 'sess_gap_finished', turnsExecuted: 1, resolvedModel: 'm1' },
+        ctrl,
+      );
+      productStore.finishRun(ctrl.runId, 'completed', ctrl);
+
+      const res = new MockSseResponse();
+      const handled = await handleDetachedRunControlRoute(
+        createMockGetRequest(`/v1/runs/${ctrl.runId}/events?after=0`),
+        res as unknown as ServerResponse,
+        `/v1/runs/${ctrl.runId}/events`,
+        'GET',
+        mockHubStore,
+        options,
+      );
+      expect(handled).toBe(true);
+      expect(res.statusCode).toBe(410);
+      expect(JSON.parse(res.rawChunks.join(''))).toEqual({
+        ok: false,
+        error: 'replay_gap',
+        resyncRequired: true,
+        runId: ctrl.runId,
+        afterSeq: 0,
+        oldestRetainedSeq: 81,
+        latestSeq: 1103,
+        finished: true,
+        message: 'Requested cursor 0 was evicted from run replay buffer; resync session state.',
+      });
     } finally {
       productStore.close();
     }

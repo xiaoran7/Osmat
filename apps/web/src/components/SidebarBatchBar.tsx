@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { SessionGroup } from '@osmat/protocol';
 import type { Conversation } from '../lib/conversationList';
-import { IconFolder, IconTrash } from './Icons';
+import { IconFolder, IconFolderPlus, IconTrash } from './Icons';
 import { BottomSheet } from './Primitives';
 import { useSidebarMenu } from './SidebarGroupSection';
 
@@ -28,6 +28,7 @@ export interface SidebarBatchBarProps {
   deleting?: boolean;
   groups?: readonly SessionGroup[];
   onApplyBatchMoveToGroup?: (groupId: string | null) => void;
+  onCreateGroupForBatch?: () => void;
   onToggleSelectAll: () => void;
   onApplyArchive: () => void;
   onConfirmDelete: (snapshot?: readonly Conversation[]) => Promise<void> | void;
@@ -39,6 +40,7 @@ interface BatchMoveToGroupButtonProps {
   selectedCount: number;
   groups: readonly SessionGroup[];
   onApplyBatchMoveToGroup: (groupId: string | null) => void;
+  onCreateGroupForBatch?: () => void;
 }
 
 function BatchMoveToGroupButton({
@@ -47,6 +49,7 @@ function BatchMoveToGroupButton({
   selectedCount,
   groups,
   onApplyBatchMoveToGroup,
+  onCreateGroupForBatch,
 }: BatchMoveToGroupButtonProps) {
   const [moveMenuOpen, setMoveMenuOpen] = useState(false);
   const closeMoveMenu = useCallback(() => setMoveMenuOpen(false), []);
@@ -99,6 +102,20 @@ function BatchMoveToGroupButton({
           >
             <span className="session-menu-subitem-name">{isEn ? 'Ungrouped' : '未分组'}</span>
           </button>
+          {onCreateGroupForBatch ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="session-menu-item"
+              onClick={() => {
+                closeMoveMenu();
+                onCreateGroupForBatch();
+              }}
+            >
+              <IconFolderPlus size={13} />
+              <span className="session-menu-subitem-name">{isEn ? 'New folder…' : '新建分组…'}</span>
+            </button>
+          ) : null}
         </>
       ) : null}
     </>
@@ -117,6 +134,7 @@ export function SidebarBatchBar({
   deleting = false,
   groups,
   onApplyBatchMoveToGroup,
+  onCreateGroupForBatch,
   onToggleSelectAll,
   onApplyArchive,
   onConfirmDelete,
@@ -176,13 +194,14 @@ export function SidebarBatchBar({
             : (isEn ? `Select visible (${visibleCount})` : `全选当前 (${visibleCount})`)}
         </button>
         <div className="ah-sb-batch-actions">
-          {!showArchived && onApplyBatchMoveToGroup && groups && groups.length > 0 ? (
+          {!showArchived && onApplyBatchMoveToGroup && ((groups && groups.length > 0) || onCreateGroupForBatch) ? (
             <BatchMoveToGroupButton
               isEn={isEn}
               disabled={selectedCount === 0 || isDeleting}
               selectedCount={selectedCount}
-              groups={groups}
+              groups={groups ?? []}
               onApplyBatchMoveToGroup={onApplyBatchMoveToGroup}
+              onCreateGroupForBatch={onCreateGroupForBatch}
             />
           ) : null}
           <button

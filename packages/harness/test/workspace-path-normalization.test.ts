@@ -12,6 +12,7 @@ import {
   normalizeWorkspacePath,
   rehydratePriorReadState,
   routeTaskAndModel,
+  stripLeadingSlashWindowsDrivePath,
   verifyReadBeforeWriteLock,
 } from '../src/index.js';
 
@@ -231,6 +232,28 @@ describe('normalizeWorkspacePath', () => {
     expect(normalizeWorkspacePath('src/../../outside.ts')).toBe('../outside.ts');
     expect(normalizeWorkspacePath('../../outside.ts')).toBe('../../outside.ts');
     expect(normalizeWorkspacePath('..')).toBe('..');
+  });
+});
+
+describe('stripLeadingSlashWindowsDrivePath', () => {
+  it('strips a single leading slash or backslash before a Windows drive root when platform is win32 or omitted', () => {
+    expect(stripLeadingSlashWindowsDrivePath('/D:/repo/a.ts')).toBe('D:/repo/a.ts');
+    expect(stripLeadingSlashWindowsDrivePath('\\D:\\repo\\a.ts')).toBe('D:\\repo\\a.ts');
+    expect(stripLeadingSlashWindowsDrivePath('/d:\\repo\\a.ts', 'win32')).toBe('d:\\repo\\a.ts');
+    expect(stripLeadingSlashWindowsDrivePath('\\C:/ws/a.ts', 'win32')).toBe('C:/ws/a.ts');
+    expect(stripLeadingSlashWindowsDrivePath('D:/repo/a.ts', 'win32')).toBe('D:/repo/a.ts');
+  });
+
+  it('preserves UNC prefixes, double leading slashes, MSYS paths, and non-win32 POSIX paths', () => {
+    expect(stripLeadingSlashWindowsDrivePath('//server/share/a.ts')).toBe('//server/share/a.ts');
+    expect(stripLeadingSlashWindowsDrivePath('\\\\server\\share\\a.ts')).toBe('\\\\server\\share\\a.ts');
+    expect(stripLeadingSlashWindowsDrivePath('//D:/repo/a.ts', 'win32')).toBe('//D:/repo/a.ts');
+    expect(stripLeadingSlashWindowsDrivePath('\\\\D:\\repo\\a.ts', 'win32')).toBe('\\\\D:\\repo\\a.ts');
+    expect(stripLeadingSlashWindowsDrivePath('/d/repo/a.ts', 'win32')).toBe('/d/repo/a.ts');
+    expect(stripLeadingSlashWindowsDrivePath('/D:', 'win32')).toBe('/D:');
+    expect(stripLeadingSlashWindowsDrivePath('/Users/tanner/a.ts', 'win32')).toBe('/Users/tanner/a.ts');
+    expect(stripLeadingSlashWindowsDrivePath('/D:/repo/a.ts', 'linux')).toBe('/D:/repo/a.ts');
+    expect(stripLeadingSlashWindowsDrivePath('\\D:\\repo\\a.ts', 'darwin')).toBe('\\D:\\repo\\a.ts');
   });
 });
 

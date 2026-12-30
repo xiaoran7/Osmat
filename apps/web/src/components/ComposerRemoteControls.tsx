@@ -24,7 +24,7 @@ import { useComposerPopoverFocus, useComposerPopoverStyle } from './ComposerMode
 import { ComposerModelControl } from './ComposerEffortOptions';
 import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { buildMenuContainerProps } from '../utils/useAccessibleOverlay';
-import { IconCheck, IconClose, IconImage, IconPaperclip, IconSearch, IconSlash, IconSpark, IconStop } from './Icons';
+import { IconCheck, IconClose, IconImage, IconPaperclip, IconSearch, IconShieldKey, IconSlash, IconSpark, IconStop } from './Icons';
 import { ComposerPermissionButton } from './ComposerToolbar';
 import { ModelVendorIcon } from './ModelVendorIcon';
 import { ScrollableCodeRegion } from './ScrollableCodeRegion';
@@ -339,6 +339,7 @@ export function AgentHubComposerPopover({
   onInsertMemory,
   onStop,
   onOpenSlash,
+  onOpenPermission,
   onSelectPermission,
   onClose,
 }: {
@@ -354,6 +355,7 @@ export function AgentHubComposerPopover({
   onInsertMemory?: (text: string) => void;
   onStop?: () => void;
   onOpenSlash?: () => void;
+  onOpenPermission?: () => void;
   onSelectPermission: (next: ComposerPermission) => void;
   onClose: () => void;
 }) {
@@ -391,6 +393,10 @@ export function AgentHubComposerPopover({
         {onOpenSlash && <button type="button" className="ah-composer-popover-item" onClick={onOpenSlash}>
           <IconSlash size={14} />
           <span>{isEn ? 'Native slash commands (/)' : '原生斜杠命令 (/)'}</span>
+        </button>}
+        {onOpenPermission && <button type="button" className="ah-composer-popover-item" onClick={onOpenPermission}>
+          <IconShieldKey size={14} />
+          <span>{isEn ? 'Permission mode' : '权限模式'}</span>
         </button>}
         {onStop && <button type="button" className="ah-composer-popover-item" onClick={() => { onClose(); onStop(); }}>
           <IconStop size={14} />

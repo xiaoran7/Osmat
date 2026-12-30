@@ -233,6 +233,16 @@ export function RemoteSessionRowMenu({
               <span>{pinned ? t.unpinChat : t.pinChat}</span>
             </button>
           )}
+          {onMoveToGroup ? (
+            <SessionMoveToGroupMenu
+              groups={groups ?? []}
+              currentGroupId={currentGroupId}
+              isEn={isEn}
+              onMoveToGroup={onMoveToGroup}
+              onCreateGroup={onCreateGroup}
+              onAfterSelect={closeAndRestoreFocus}
+            />
+          ) : null}
           <button
             type="button"
             role="menuitem"
@@ -272,16 +282,6 @@ export function RemoteSessionRowMenu({
             <IconCopy size={14} />
             <span>{t.copyAsMarkdown}</span>
           </button>
-          {onMoveToGroup ? (
-            <SessionMoveToGroupMenu
-              groups={groups ?? []}
-              currentGroupId={currentGroupId}
-              isEn={isEn}
-              onMoveToGroup={onMoveToGroup}
-              onCreateGroup={onCreateGroup}
-              onAfterSelect={closeAndRestoreFocus}
-            />
-          ) : null}
           <button
             type="button"
             role="menuitem"

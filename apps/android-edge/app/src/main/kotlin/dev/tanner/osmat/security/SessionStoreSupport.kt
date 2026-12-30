@@ -175,6 +175,7 @@ internal object SessionStoreSupport {
             messages = trimmedMsgs,
             pinned = current?.pinned ?: false,
             archived = current?.archived ?: false,
+            groupId = current?.groupId.orEmpty(),
             harnessMode = harnessMode?.trim()?.takeIf { it.isNotEmpty() } ?: current?.harnessMode ?: "pi-sovereign",
             executionPlane = current?.executionPlane ?: "phone-direct-api",
             strengthProfile = current?.strengthProfile.orEmpty(),
@@ -194,6 +195,7 @@ internal object SessionStoreSupport {
         title: String? = null,
         pinned: Boolean? = null,
         archived: Boolean? = null,
+        groupId: String? = null,
         modelId: String? = null,
         harnessMode: String? = null,
         executionPlane: String? = null,
@@ -215,6 +217,7 @@ internal object SessionStoreSupport {
             updatedAt = nextUpdatedAt,
             pinned = pinned ?: base.pinned,
             archived = archived ?: base.archived,
+            groupId = groupId?.trim() ?: base.groupId,
             harnessMode = harnessMode?.trim()?.ifEmpty { base.harnessMode } ?: base.harnessMode,
             executionPlane = executionPlane?.trim()?.ifEmpty { base.executionPlane } ?: base.executionPlane,
             strengthProfile = strengthProfile?.trim() ?: base.strengthProfile,
@@ -435,6 +438,7 @@ internal object SessionStoreSupport {
     ): JsonObject = buildJsonObject {
         put("id", record.id); put("sessionId", record.id); put("title", record.title); put("modelId", record.modelId)
         put("createdAt", record.createdAt); put("updatedAt", record.updatedAt); put("pinned", record.pinned); put("archived", record.archived)
+        put("groupId", if (record.groupId.isNotBlank()) JsonPrimitive(record.groupId) else JsonNull)
         put("harnessMode", record.harnessMode); put("executionPlane", record.executionPlane); put("strengthProfile", record.strengthProfile)
         put("effort", record.effort)
         put("messageCount", record.messages.size)

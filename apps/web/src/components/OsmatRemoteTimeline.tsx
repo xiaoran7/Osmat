@@ -246,7 +246,13 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     return (el.closest('.remote-scroll-area') as HTMLElement | null) ?? el.parentElement ?? el;
   }, []);
 
-  const contentVersion = `${entries.length}:${activeTodos.length}:${isStreamingSession ? 1 : 0}:${session?.activeLeafId ?? ''}:${windowPrefKey}:${showTimestamps ? 1 : 0}:${textSize ?? ''}`;
+  const liveCompareSubmission = liveCompareRun
+    ? (liveCompareRun.compareGroupId || liveCompareRun.userEntryId || `compare:${liveCompareRun.startedAtMs}`)
+    : undefined;
+  const liveCompareStatusKey = liveCompareRun
+    ? `${liveCompareRun.compareGroupId}:${liveCompareRun.targets.map((t) => t.status).join(',')}`
+    : '';
+  const contentVersion = `${entries.length}:${activeTodos.length}:${isStreamingSession ? 1 : 0}:${liveCompareStatusKey}:${session?.activeLeafId ?? ''}:${windowPrefKey}:${showTimestamps ? 1 : 0}:${textSize ?? ''}`;
 
   const viewportStage = useOsmatChatViewportStage({
     getScrollHost: getScrollContainer,
@@ -254,7 +260,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     hasItems: turns.length > 0 || isStreamingSession,
     isLoading: store.sessionHistory === 'loading' && !entries.length,
     contentVersion,
-    submission: liveRun?.submittedEntryId,
+    submission: liveRun?.submittedEntryId ?? liveCompareSubmission,
     historyStart: hiddenEarlierCount,
   });
   useBranchPagerFocusRestore(timelineRef, sessionId, session?.activeLeafId);
@@ -423,6 +429,20 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     },
     [sessionId, retryCompareTarget],
   );
+  const handleStopCompareTarget = useCallback(
+    (runId: string) => {
+      void abortCompareTarget?.(runId);
+    },
+    [abortCompareTarget],
+  );
+  const stableStopCompareTarget = abortCompareTarget ? handleStopCompareTarget : undefined;
+  const handleStopCompareAll = useCallback(
+    (compareGroupId: string) => {
+      void abortCompareGroup?.(compareGroupId);
+    },
+    [abortCompareGroup],
+  );
+  const stableStopCompareAll = abortCompareGroup ? handleStopCompareAll : undefined;
 
   if (!session) return null;
 
@@ -461,9 +481,11 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
           showReasoning={showReasoning}
           findQuery={findQuery}
           onPromoteEntry={handlePromoteCompareEntry}
-          onStopTarget={abortCompareTarget ? (rid) => { void abortCompareTarget(rid); } : undefined}
-          onStopAll={abortCompareGroup ? (gid) => { void abortCompareGroup(gid); } : undefined}
+          onStopTarget={stableStopCompareTarget}
+          onStopAll={stableStopCompareAll}
           onRetryTarget={handleRetryCompareTarget}
+          onStreamingFrame={viewportStage.notifyStreamingFrame}
+          onKeepAnchorPosition={viewportStage.keepAnchorPosition}
         />
       ) : null}
     </>
@@ -568,6 +590,8 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
           compareSiblingMap={compareSiblingMap}
           onPromoteCompareEntry={handlePromoteCompareEntry}
           onRetryCompareTarget={retryCompareTarget ? handleRetryCompareTarget : undefined}
+          onKeepAnchorPosition={viewportStage.keepAnchorPosition}
+          onStreamingFrame={viewportStage.notifyStreamingFrame}
           isStreamingSession={isStreamingSession}
           isAnySessionStreaming={isAnySessionStreaming}
           isMobile={isMobile}

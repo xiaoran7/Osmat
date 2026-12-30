@@ -27,6 +27,9 @@ internal object PcSessionContextSupport {
 
     private val json = Json { ignoreUnknownKeys = true }
     private val UNRESOLVED_COMMAND_STATUSES = setOf("queued", "indeterminate", "pending")
+    private val ACTIVE_COMMAND_STATUSES = setOf("accepted", "running", "queued", "pending", "indeterminate")
+    private val PRIORITY_ACTIVE_STATUSES = setOf("accepted", "running")
+    private val TERMINAL_SESSION_STATES = setOf("idle", "completed", "failed", "cancelled")
     private val REMOTE_PC_TOOL_NAMES = setOf("pc_control", "pc_list_devices")
 
     data class SanitizedToolResult(
@@ -59,6 +62,7 @@ internal object PcSessionContextSupport {
     private data class PcSessionMergeState(
         val runnerId: String,
         val hubSessionId: String,
+        val workspaceId: String? = null,
         val cursor: Long,
         val commandId: String? = null,
         val status: String? = null,
@@ -67,6 +71,14 @@ internal object PcSessionContextSupport {
         val hasMore: Boolean = false,
         val agentHubOrigin: String? = null,
         val agentHubAuthFingerprint: String? = null,
+    )
+
+    private data class ParsedPcControlPayload(
+        val root: JsonObject,
+        val data: JsonObject,
+        val runnerId: String,
+        val hubSessionId: String,
+        val cursor: Long,
     )
 
     fun isRemotePcToolName(toolName: String?): Boolean =
@@ -311,12 +323,34 @@ internal object PcSessionContextSupport {
     }
 
     private fun isUnresolvedCommandStatus(status: String?): Boolean =
-        status.isNullOrBlank() || status.lowercase() in UNRESOLVED_COMMAND_STATUSES
+        status.isNullOrBlank() || status.lowercase(Locale.US) in UNRESOLVED_COMMAND_STATUSES
 
-    private fun isPrioritySession(state: PcSessionMergeState): Boolean =
-        (state.commandId != null && isUnresolvedCommandStatus(state.status)) ||
-            state.state.equals("running", ignoreCase = true) ||
+    private fun resolveCarryoverState(
+        incomingState: String?,
+        prevState: String?,
+        incomingCommandId: String?,
+        prevCommandId: String?,
+        incomingStatus: String?,
+    ): String? {
+        if (incomingState != null) return incomingState
+        if (prevState == null) return null
+        val isNewCommand = incomingCommandId != null && incomingCommandId != prevCommandId
+        val hasActiveStatus = incomingStatus != null && incomingStatus.lowercase(Locale.US) in ACTIVE_COMMAND_STATUSES
+        if ((isNewCommand || hasActiveStatus) && !prevState.equals("running", ignoreCase = true)) {
+            return null
+        }
+        return prevState
+    }
+
+    private fun isPrioritySession(state: PcSessionMergeState): Boolean {
+        val stateLower = state.state?.lowercase(Locale.US)
+        val statusLower = state.status?.lowercase(Locale.US)
+        return (state.commandId != null && isUnresolvedCommandStatus(state.status)) ||
+            stateLower == "running" ||
+            (statusLower != null && statusLower in PRIORITY_ACTIVE_STATUSES &&
+                (stateLower == null || stateLower !in TERMINAL_SESSION_STATES)) ||
             state.hasMore
+    }
 
     private fun JsonElement?.strOrNull(): String? {
         val prim = this as? JsonPrimitive ?: return null
@@ -337,16 +371,17 @@ internal object PcSessionContextSupport {
         msg: SecureConfigStore.StoredSessionMessage,
         activeAccount: AgentHubAccountScope? = null,
         toolCallNames: Map<String, String> = emptyMap(),
-    ): JsonObject? {
+    ): ParsedPcControlPayload? {
         if (!SessionStoreSupport.isToolRole(msg.role)) return null
         if (!resolveStoredToolName(msg, toolCallNames).equals("pc_control", ignoreCase = true)) return null
-        val obj = runCatching { json.parseToJsonElement(msg.content) as? JsonObject }.getOrNull() ?: return null
-        if (activeAccount != null && !pcSessionMatchesAccount(obj, activeAccount)) return null
-        val runner = obj["runnerId"].strOrNull()?.trim().orEmpty()
-        val hub = obj["hubSessionId"].strOrNull()?.trim().orEmpty()
-        val cursor = obj["cursor"].nonNegativeLongOrNull() ?: return null
+        val root = runCatching { json.parseToJsonElement(msg.content) as? JsonObject }.getOrNull() ?: return null
+        if (activeAccount != null && !pcSessionMatchesAccount(root, activeAccount)) return null
+        val data = (root["data"] as? JsonObject) ?: root
+        val runner = data["runnerId"].strOrNull()?.trim().orEmpty()
+        val hub = data["hubSessionId"].strOrNull()?.trim().orEmpty()
+        val cursor = data["cursor"].nonNegativeLongOrNull() ?: return null
         if (runner.isEmpty() || hub.isEmpty()) return null
-        return obj
+        return ParsedPcControlPayload(root = root, data = data, runnerId = runner, hubSessionId = hub, cursor = cursor)
     }
 
     fun hasFoldablePcControl(
@@ -384,6 +419,7 @@ internal object PcSessionContextSupport {
             sessionMap[key] = PcSessionMergeState(
                 runnerId = runner,
                 hubSessionId = hub,
+                workspaceId = saved["workspaceId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() },
                 cursor = cursor,
                 commandId = saved["commandId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() },
                 status = saved["status"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() },
@@ -398,10 +434,12 @@ internal object PcSessionContextSupport {
         val resolvedToolCallNames = toolCallNames ?: buildToolCallNameIndex(messages)
         var sawPcControl = false
         for (entry in messages) {
-            val page = parsePcControlObject(entry, activeAccount, resolvedToolCallNames) ?: continue
-            val runner = page["runnerId"].strOrNull()?.trim().orEmpty()
-            val hub = page["hubSessionId"].strOrNull()?.trim().orEmpty()
-            val rawCursor = page["cursor"].nonNegativeLongOrNull() ?: continue
+            val parsed = parsePcControlObject(entry, activeAccount, resolvedToolCallNames) ?: continue
+            val root = parsed.root
+            val page = parsed.data
+            val runner = parsed.runnerId
+            val hub = parsed.hubSessionId
+            val rawCursor = parsed.cursor
             sawPcControl = true
 
             val key = runner to hub
@@ -410,12 +448,17 @@ internal object PcSessionContextSupport {
             val cursor = if (prev != null && !isReset) maxOf(prev.cursor, rawCursor) else rawCursor
             val isLocal = page["local"].isStrictJsonTrue()
             val hasMore = page["has_more"].isStrictJsonTrue()
+            val incomingWorkspaceId = page["workspaceId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: root["workspaceId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
             val incomingCommandId = page["commandId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
             val incomingStatus = page["status"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
             val incomingState = page["state"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
             val incomingCode = page["code"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
-            val incomingOrigin = page[PC_SESSION_ORIGIN_KEY].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
-            val incomingFp = page[PC_SESSION_AUTH_FP_KEY].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: root["code"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            val incomingOrigin = root[PC_SESSION_ORIGIN_KEY].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: page[PC_SESSION_ORIGIN_KEY].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            val incomingFp = root[PC_SESSION_AUTH_FP_KEY].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: page[PC_SESSION_AUTH_FP_KEY].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
 
             val mergedCommandId: String?
             val mergedStatus: String?
@@ -448,10 +491,11 @@ internal object PcSessionContextSupport {
             sessionMap[key] = PcSessionMergeState(
                 runnerId = runner,
                 hubSessionId = hub,
+                workspaceId = incomingWorkspaceId ?: prev?.workspaceId,
                 cursor = cursor,
                 commandId = mergedCommandId,
                 status = mergedStatus,
-                state = incomingState ?: prev?.state,
+                state = resolveCarryoverState(incomingState, prev?.state, incomingCommandId, prev?.commandId, incomingStatus),
                 code = mergedCode,
                 hasMore = hasMore,
                 agentHubOrigin = incomingOrigin ?: prev?.agentHubOrigin,
@@ -463,6 +507,7 @@ internal object PcSessionContextSupport {
             buildJsonObject {
                 put("runnerId", s.runnerId)
                 put("hubSessionId", s.hubSessionId)
+                s.workspaceId?.let { put("workspaceId", it) }
                 put("after", s.cursor)
                 s.commandId?.let { put("commandId", it) }
                 s.status?.let { put("status", it) }

@@ -54,7 +54,7 @@ class OnDeviceAgentRunner(
         wireClient,
         posixShell.workspaceRoot,
         runsActive,
-        headers = { url, hdrs -> resolveMagpieHeadersAndMcp(url, hdrs) },
+        headers = { url, hdrs -> OnDeviceAgentEventSupport.resolveMagpieHeadersAndMcp(configStore, magpieClient, url, hdrs) },
     )
 
     data class AgentRunParams(
@@ -322,13 +322,14 @@ class OnDeviceAgentRunner(
             entryId = "${params.runId}_user", imageCount = params.images.size, dreamEligible = useDreams,
         ))
         val mpExtraHeaders = LinkedHashMap<String, String>()
-        val enabledMcpServers = resolveMagpieHeadersAndMcp(resolvedBaseUrl, mpExtraHeaders, params.sessionId)
+        val enabledMcpServers = OnDeviceAgentEventSupport.resolveMagpieHeadersAndMcp(configStore, magpieClient, resolvedBaseUrl, mpExtraHeaders, params.sessionId)
         val registeredTools = OnDeviceToolCatalog.buildRegisteredToolSpecs(
             configStore = configStore,
             magpieClient = magpieClient,
             dovetClient = dovetClient,
             crossDeviceBridge = crossDeviceBridge,
             enabledMagpieMcpServersOverride = enabledMcpServers,
+            permissionPolicy = params.permissionPolicy,
         )
         val contextTools = OnDeviceToolCatalog.buildContextTools(
             registeredTools = registeredTools,
@@ -336,6 +337,7 @@ class OnDeviceAgentRunner(
             keepRecentTurns = params.keepRecentTurns,
             sessionMessages = existingSession?.messages.orEmpty(),
             activeAccount = activeAgentHubAccount(),
+            permissionPolicy = params.permissionPolicy,
         )
         fun estimateTokens() = OnDeviceAgentHelpers.estimateConversationTokens(systemPrompt, conversation, resolvedProtocol) +
             contextTools.active.sumOf { it.description.length + it.inputSchema.toString().length } / 4
@@ -481,7 +483,7 @@ class OnDeviceAgentRunner(
                 pendingPersist.add(SecureConfigStore.StoredSessionMessage(
                     role = "assistant", content = turnOutcome.text, timestampMs = System.currentTimeMillis(),
                     entryId = assistantEntryId, modelId = resolvedModel, thinking = turnOutcome.thinking,
-                    thinkingBlocks = turnOutcome.thinkingBlocks.map { SecureConfigStore.StoredThinkingBlock(it.thinking, it.signature, it.redactedData) },
+                    thinkingBlocks = turnOutcome.thinkingBlocks.map(OnDeviceAgentHelpers::toStoredThinkingBlock),
                     reasoningContent = turnOutcome.reasoningContent,
                     toolCalls = normalizedCalls.map {
                         val persistedArgs = if (isMemoryManageToolName(it.name)) {
@@ -713,6 +715,9 @@ class OnDeviceAgentRunner(
         onShellDelta: (String, String) -> Unit,
         checkCancelled: suspend () -> Unit,
     ): Triple<String, Boolean, String> {
+        if (OnDeviceToolCatalog.isPlanMode(params.permissionPolicy) && !OnDeviceToolCatalog.isPlanModeReadonlyToolCall(call.name, call.arguments)) {
+            return OnDeviceToolCatalog.buildPlanModeBlockedResult(call.name)
+        }
         val approvalReq = if (params.enableApprovals && runControl?.awaitApproval != null) {
             OnDeviceAgentHelpers.evaluateToolApproval(call.name, call.arguments, resolvedPermissionPolicy, sessionAllowedTools)
         } else null
@@ -753,26 +758,6 @@ class OnDeviceAgentRunner(
             else -> "failed"
         }
         return Triple(status, ok, rawOut)
-    }
-
-    private fun resolveMagpieHeadersAndMcp(
-        resolvedBaseUrl: String,
-        targetHeaders: MutableMap<String, String>,
-        sessionId: String? = null,
-    ): List<String> {
-        val mpCfg = configStore.getMagpiePluginConfig()
-        val client = magpieClient ?: return emptyList()
-        if (!mpCfg.enabled) return emptyList()
-        val effMp = client.resolveEffectiveConnection()
-        if (effMp.baseUrl.isNotBlank() && HttpOriginGuard.isSameOrigin(resolvedBaseUrl, effMp.baseUrl)) {
-            if (!sessionId.isNullOrBlank()) targetHeaders["X-Magpie-Session"] = sessionId.trim()
-            if (effMp.pinnedAccount.isNotBlank()) targetHeaders["X-Magpie-Account"] = effMp.pinnedAccount
-            if (resolvedBaseUrl.startsWith("https://", ignoreCase = true) && effMp.cfClientId.isNotBlank() && effMp.cfClientSecret.isNotBlank()) {
-                targetHeaders["CF-Access-Client-Id"] = effMp.cfClientId
-                targetHeaders["CF-Access-Client-Secret"] = effMp.cfClientSecret
-            }
-        }
-        return mpCfg.enabledMcpServers
     }
 
     companion object {

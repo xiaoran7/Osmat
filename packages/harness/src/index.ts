@@ -20,6 +20,14 @@ export {
 } from './pi-sovereign.js';
 
 export {
+  ESTIMATED_TOKENS_PER_NATIVE_DOCUMENT,
+  estimateDocumentChars,
+  estimateDocumentTokens,
+  estimateDocumentsTokens,
+} from './document-tokens.js';
+export type { DocumentTokenLike } from './document-tokens.js';
+
+export {
   checkNoSleepPollingCommand,
   computeLineHash2,
   formatHashlines,
@@ -123,6 +131,7 @@ export {
 export type { ToolDispatchOutcome } from './production-tools.js';
 export type { UnifiedDiffOptions, UnifiedDiffResult } from './unified-diff.js';
 
+export { stripLeadingSlashWindowsDrivePath } from './workspace-path.js';
 export {
   MAX_CHECKPOINT_CACHE_CHARS,
   buildHarnessToolSchemas,
@@ -217,3 +226,10 @@ export {
   substitutePromptVariables,
   substituteSlashCommandTemplate,
 } from './prompt-variables.js';
+
+export { extractShellIgnoreTargets } from './shell-ignore-guard.js';
+export type {
+  ShellIgnoreExtractionResult,
+  ShellIgnoreTarget,
+  ShellIgnoreTargetKind,
+} from './shell-ignore-guard.js';

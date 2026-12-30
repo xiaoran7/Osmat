@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OsmatHubStore, createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 import { discoverMagpieModelsReadOnly, invalidateMagpieDiscoveryCache } from '../src/routes-v2.js';
+import { resolveModelDescriptor } from '../src/magpie-model-discovery.js';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
@@ -323,5 +324,129 @@ describe('@osmat/server settings URL validation and discovery epoch isolation', 
     });
     expect(afterRace.models.map((m) => m.id)).toEqual(['openai/gpt-5-fresh']);
     expect(fetchCount).toBe(3);
+  });
+
+  it('classifies native Anthropic discovered models and non-builtin fallback descriptors as anthropic-messages', async () => {
+    const store = new OsmatHubStore();
+    const anthropicFetch: typeof fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            { id: 'claude-opus-4-6', display_name: 'Claude Opus 4.6' },
+            { id: 'claude-future-nonbuiltin', display_name: 'Claude Future' },
+          ],
+        }),
+        { status: 200, headers: JSON_HEADERS },
+      )) as typeof fetch;
+
+    const discovered = await discoverMagpieModelsReadOnly(
+      store,
+      'https://api.anthropic.com',
+      'sk-ant-test',
+      anthropicFetch,
+      { useCache: false },
+    );
+    expect(discovered.connected).toBe(true);
+    expect(discovered.models.find((m) => m.id === 'claude-opus-4-6')?.preferredWireApi).toBe('anthropic-messages');
+    expect(discovered.models.find((m) => m.id === 'claude-future-nonbuiltin')?.preferredWireApi).toBe('anthropic-messages');
+
+    const nonBuiltinAnthropic = await resolveModelDescriptor({
+      requestedModelId: 'claude-brand-new-2026',
+      store,
+      upstreamBaseUrl: 'https://api.anthropic.com/v1',
+      upstreamApiKey: 'sk-ant-test',
+      probeLiveMagpie: false,
+    });
+    expect(nonBuiltinAnthropic.preferredWireApi).toBe('anthropic-messages');
+
+    const nonBuiltinGemini = await resolveModelDescriptor({
+      requestedModelId: 'gemini-future-preview',
+      store,
+      upstreamBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      upstreamApiKey: 'AIza-test',
+      probeLiveMagpie: false,
+    });
+    expect(nonBuiltinGemini.preferredWireApi).toBe('gemini-generate-content');
+  });
+
+  it('isolates active-profile discovery cache and in-flight promises from ad-hoc POST /v1/models/probe and unrelated forced refreshes', async () => {
+    const store = new OsmatHubStore();
+    invalidateMagpieDiscoveryCache(store);
+    const activeUrl = 'http://127.0.0.1:3425';
+    const draftUrl = 'http://127.0.0.1:3426';
+
+    let nowMs = 1_700_100_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+    let activeFetches = 0;
+    let draftFetches = 0;
+    let resolveInFlightActive!: (res: Response) => void;
+    const inFlightActivePromise = new Promise<Response>((resolve) => {
+      resolveInFlightActive = resolve;
+    });
+
+    const stubFetch: typeof fetch = (async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(activeUrl)) {
+        activeFetches += 1;
+        return inFlightActivePromise;
+      }
+      if (url.startsWith(draftUrl)) {
+        draftFetches += 1;
+        return makeModelsResponse(['draft/custom-model']);
+      }
+      return makeModelsResponse(['unexpected/model']);
+    }) as typeof fetch;
+
+    vi.stubGlobal('fetch', stubFetch);
+
+    // 1. Start concurrent active-profile discovery (in-flight)
+    const activePromise1 = discoverMagpieModelsReadOnly(store, activeUrl, 'sk-active', undefined, {
+      useCache: true,
+    });
+    expect(activeFetches).toBe(1);
+
+    // 2. Run stateless ad-hoc probe (same options as POST /v1/models/probe) for a draft URL
+    const draftProbe = await discoverMagpieModelsReadOnly(store, draftUrl, 'sk-draft', undefined, {
+      useCache: false,
+      bypassCache: true,
+    });
+    expect(draftProbe.connected).toBe(true);
+    expect(draftProbe.models.map((m) => m.id)).toEqual(['draft/custom-model']);
+    expect(draftFetches).toBe(1);
+
+    // 3. Also run a non-stateless forced refresh for an unrelated key; active in-flight must stay intact
+    const unrelatedForced = await discoverMagpieModelsReadOnly(store, draftUrl, 'sk-other', undefined, {
+      useCache: false,
+    });
+    expect(unrelatedForced.connected).toBe(true);
+    expect(draftFetches).toBe(2);
+
+    // 4. Second concurrent caller for active profile must STILL coalesce on the original in-flight promise
+    const activePromise2 = discoverMagpieModelsReadOnly(store, activeUrl, 'sk-active', undefined, {
+      useCache: true,
+    });
+    expect(activeFetches).toBe(1);
+
+    // 5. Resolve active in-flight probe; its result must populate the active cache (epoch was not bumped)
+    resolveInFlightActive(makeModelsResponse(['openai/gpt-5.4-active']));
+    const [res1, res2] = await Promise.all([activePromise1, activePromise2]);
+    expect(res1.models.map((m) => m.id)).toEqual(['openai/gpt-5.4-active']);
+    expect(res2.models.map((m) => m.id)).toEqual(['openai/gpt-5.4-active']);
+
+    // 6. Subsequent cached read for active profile hits cache with 0 extra fetches
+    nowMs += 1_000;
+    const cachedActive = await discoverMagpieModelsReadOnly(store, activeUrl, 'sk-active', undefined, {
+      useCache: true,
+    });
+    expect(cachedActive.models.map((m) => m.id)).toEqual(['openai/gpt-5.4-active']);
+    expect(activeFetches).toBe(1);
+
+    // 7. Draft probe did NOT pollute cache for (draftUrl, 'sk-draft')
+    const draftCacheCheck = await discoverMagpieModelsReadOnly(store, draftUrl, 'sk-draft', undefined, {
+      useCache: true,
+    });
+    expect(draftCacheCheck.connected).toBe(true);
+    expect(draftFetches).toBe(3);
   });
 });

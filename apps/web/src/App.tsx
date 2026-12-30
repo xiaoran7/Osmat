@@ -6,13 +6,14 @@ import { DynamicBackdrop } from './components/DynamicBackdrop';
 import { bindExternalLinks, localPageUrl } from './utils/externalLinks';
 import { resolveHubApiUrl } from './state/productApiClient';
 import { LazyStageSlot } from './components/LazyStageSlot';
-import { Sidechat } from './components/Sidechat';
+import { Sidechat, supportsSidechat } from './components/Sidechat';
 import { OsmatRemoteComposer } from './components/OsmatRemoteComposer';
 import { OsmatRemoteHeader } from './components/OsmatRemoteHeader';
 import { OsmatRemoteSidebar } from './components/OsmatRemoteSidebar';
 import { OsmatWelcome } from './components/OsmatWelcome';
 import { ProductToastViewport } from './components/ProductToastViewport';
 import { SettingsLoadingShell } from './components/SettingsLoadingShell';
+import { resolveAuthSettingsTarget } from './components/SidebarStatusBanner';
 import {
   applyOsmatTheme,
   readStoredOsmatTheme,
@@ -30,7 +31,6 @@ import { useAgentHubStore } from './state/useAgentHubStore';
 import { useDeferredOptionalPlugins } from './state/useDeferredOptionalPlugins';
 import { useProductStore } from './state/useProductStore';
 import { useRemoteDesktopStore } from './state/useRemoteDesktopStore';
-import { useMobileComposerFold } from './utils/useMobileComposerFold';
 import {
   readPersistedStageState,
   writePersistedStageState,
@@ -231,21 +231,19 @@ export function App() {
     }),
   });
 
-  const openSettingsAt = useCallback(
-    (category: SettingsCategoryId, subView?: string) => {
-      settingsNavSeqRef.current += 1;
-      setSettingsCategory(category);
-      setSettingsNavTarget({
-        category,
-        ...(subView ? { subView } : {}),
-        seq: settingsNavSeqRef.current,
-      });
-      store.setSettingsOpen(true);
-    },
-    [store],
-  );
+  const openSettingsAt = useCallback((category: SettingsCategoryId, subView?: string) => {
+    settingsNavSeqRef.current += 1;
+    setSettingsCategory(category);
+    setSettingsNavTarget({ category, ...(subView ? { subView } : {}), seq: settingsNavSeqRef.current });
+    store.setSettingsOpen(true);
+  }, [store]);
   openModelSettingsRef.current = () => openSettingsAt('connection', 'model');
   const openGatewaySettings = () => store.connectionMode === 'platform-gateway' ? openSettingsAt('remote') : openSettingsAt('connection', 'agenthub');
+  const openAuthSettings = useCallback(() => {
+    if (store.drawerOpen) store.setDrawerOpen(false);
+    const target = resolveAuthSettingsTarget(store.connectionMode);
+    openSettingsAt(target.category, target.subView);
+  }, [openSettingsAt, store]);
 
   const switchPrimaryStage = useCallback(
     (nextStage: PrimaryStageId, opts?: { clearRemote?: boolean }) => {
@@ -466,7 +464,7 @@ export function App() {
     `${primaryStage}:${store.activeSessionId}:${store.sidebarCollapsed}:${store.rightSidebarOpen}:${store.settingsOpen}:${settingsWarmed}:${prefs.chat.zoomPct}`,
   );
 
-  const rightDocked = store.rightSidebarOpen && store.rightSidebarTab !== 'host' && !isMobile && !isCompactOverlay;
+  const rightDocked = store.rightSidebarOpen && !isMobile && !isCompactOverlay;
   const enabledStagePlugins = pluginRegistry.resolveSlots('stage');
   const activePluginStage =
     !showRemoteSession && effectivePrimaryStage !== 'local'
@@ -474,13 +472,6 @@ export function App() {
       : undefined;
   const isLocalStageVisible = !showRemoteSession && !activePluginStage && !store.settingsOpen;
   const localScrollRef = useRef<HTMLDivElement | null>(null);
-  const nativeComposerFold = useMobileComposerFold({
-    enabled: isMobile && isLocalStageVisible && Boolean(store.activeSession),
-    resetKey: store.activeSessionId ?? '',
-    getScrollHost: () => localScrollRef.current,
-    isPromptFocused: () => typeof document !== 'undefined' && document.activeElement?.id === 'osmat-remote-prompt',
-    onScroll: handleChatScroll,
-  });
   const handleBringDovetToChat = useCallback((label: string, text: string) => {
     store.addQuote(label, text);
     switchPrimaryStage('local', { clearRemote: true });
@@ -499,8 +490,8 @@ export function App() {
     agentHubConfigured: agentHub.configured, agentHubFcmEnabled: Boolean(prefs.notifications.agentHubFcmEnabled),
     agentHubSessions: agentHub.sessions, agentHubHydrated: agentHub.lastSyncedAt !== null && !agentHub.loading && !agentHub.fromCache,
     onOpenRemoteSession: openRemoteSessionWithTransition, onOpenAgentHubLobby: openAgentHubSidebar,
-    onOpenLocalSession: openLocalSessionWithTransition,
-    onCloseSettings: closeSettingsAndOverlays,
+    onOpenLocalSession: openLocalSessionWithTransition, onCloseSettings: closeSettingsAndOverlays,
+    onRefreshSnapshot: agentHub.refreshSnapshot,
   });
   useWebPushDeepLink({
     connectionMode: store.connectionMode,
@@ -514,8 +505,8 @@ export function App() {
     onOpenRemoteSession: openRemoteSessionWithTransition,
     onClearRemoteTarget: agentHub.clearRemoteTarget,
     onCloseSettings: closeSettingsAndOverlays,
+    onToast: store.pushToast,
   });
-
   const agentHubRef = useRef(agentHub);
   agentHubRef.current = agentHub;
   useEffect(() => {
@@ -552,6 +543,7 @@ export function App() {
           primaryStage={effectivePrimaryStage}
           onSwitchStage={switchPrimaryStage}
           onOpenRemoteSession={openRemoteSessionWithTransition}
+          onOpenAuthSettings={openAuthSettings}
           onForkSession={openForkSession}
           isMobile={isMobile}
         />
@@ -623,7 +615,7 @@ export function App() {
                 inert={(showRemoteSession || Boolean(activePluginStage)) || undefined}
               >
                 <div className="remote-session-view">
-                  <div ref={localScrollRef} className={`remote-scroll-area${store.activeSession === null ? ' is-welcome-centered' : ''}`} onScroll={nativeComposerFold.onScroll}>
+                  <div ref={localScrollRef} className={`remote-scroll-area${store.activeSession === null ? ' is-welcome-centered' : ''}`} onScroll={handleChatScroll}>
                     {store.activeSession === null ? (
                       <OsmatWelcome
                         store={store}
@@ -670,10 +662,8 @@ export function App() {
                       onOpenRemoteSession={openRemoteSessionWithTransition}
                       isMobile={isMobile}
                       stageVisible={isLocalStageVisible}
-                      folded={nativeComposerFold.folded}
                       runningSend={prefs.chat.runningSend}
                       suggestedReplies={prefs.chat.suggestedReplies}
-                      onExpandFolded={nativeComposerFold.expand}
                       onOpenForkDialog={() => { if (store.activeSession) setForkSessionId(store.activeSession.sessionId); }}
                     />
                   </div>
@@ -681,7 +671,7 @@ export function App() {
               </div>
             </div>
 
-            {hasActiveChat && <Sidechat host={sidechatHost} store={store} remote={agentHub} isEn={prefs.locale === 'en'}
+            {hasActiveChat && supportsSidechat(store.connectionMode) && <Sidechat host={sidechatHost} store={store} remote={agentHub} isEn={prefs.locale === 'en'}
               key={JSON.stringify([activeKey, store.connectionMode, store.gatewayBaseUrl, store.settings?.agentHubAuthFingerprint, agentHub.endpointKey, agentHub.draftScope?.account])} />}
             {store.rightSidebarOpen ? (
               <LazyStageSlot scope="context-sidebar" locale={prefs.locale} loadingLabel={msg.lazyLoadingSidebar} fallbackVariant="sidebar" onDismiss={() => store.setRightSidebarOpen(false)}>

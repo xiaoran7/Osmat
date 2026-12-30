@@ -4,9 +4,7 @@
  * pre-auth service worker message syncing.
  * Author: Tanner
  */
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import vm from 'node:vm';
+import { loadOwnedPushWorker as loadServiceWorker } from './helpers/ownedPushWorker';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const harness = vi.hoisted(() => ({
@@ -87,28 +85,6 @@ function resetHarness() {
   harness.refIdx = 0;
   harness.effIdx = 0;
   harness.rerender = () => {};
-}
-
-function loadServiceWorker(origin = 'https://gateway.osmat.example') {
-  const swPath = resolve(process.cwd(), 'apps/web/public/sw.js');
-  const source = readFileSync(swPath, 'utf8');
-  const listeners = new Map<string, Array<(event: unknown) => void>>();
-  const showNotification = vi.fn(async () => undefined);
-  const matchAll = vi.fn(async () => [] as Array<Record<string, unknown>>);
-  const openWindow = vi.fn(async () => null);
-  const selfObj = {
-    location: { origin },
-    skipWaiting: vi.fn(),
-    clients: { claim: vi.fn(), matchAll, openWindow },
-    registration: { showNotification },
-    addEventListener: (type: string, fn: (event: unknown) => void) => {
-      const list = listeners.get(type) ?? [];
-      list.push(fn);
-      listeners.set(type, list);
-    },
-  };
-  vm.runInNewContext(source, { self: selfObj, URL, URLSearchParams });
-  return { listeners, showNotification, matchAll, openWindow };
 }
 
 async function dispatchPush(

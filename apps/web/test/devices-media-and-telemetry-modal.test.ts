@@ -2,7 +2,7 @@
  * Behavioral regression tests for:
  * - DevicesAndNodesPage handleMedia surfacing { ok: false, error } transport/HTTP failures
  *   in role="alert" while preserving prior mediaReceipt and distinguishing genuine no-active-session responses
- * - HostTelemetryModal "Open in Settings" button accessible name (aria-label + title) across locales
+ * - OsmatContextSidebar host slide-out drawer "Open in Settings" button accessible name (aria-label + title) across locales
  * Author: Tanner
  */
 import { createElement, isValidElement, type ReactElement, type ReactNode } from 'react';
@@ -133,6 +133,14 @@ vi.mock('react', async (importOriginal) => {
         h.pendingEffects.push({ idx, fn, deps });
       }
     },
+    useLayoutEffect(fn: () => void | (() => void), deps?: unknown[]) {
+      if (!h.active) return actual.useLayoutEffect(fn, deps);
+      const idx = h.effectCursor++;
+      const prev = h.effects[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        h.pendingEffects.push({ idx, fn, deps });
+      }
+    },
     useId() {
       if (!h.active) return actual.useId();
       return `:media-modal-test-${++h.idCounter}:`;
@@ -145,7 +153,7 @@ vi.mock('react', async (importOriginal) => {
 });
 
 import { DevicesAndNodesPage } from '../src/components/DevicesAndNodesPage';
-import { HostTelemetryModal } from '../src/components/HostTelemetryModal';
+import { OsmatContextSidebar } from '../src/components/OsmatContextSidebar';
 import { I18nContext, I18nProvider, getMessages } from '../src/i18n/messages';
 import type { OsmatProductStore } from '../src/types/product';
 
@@ -367,7 +375,7 @@ describe('DevicesAndNodesPage media transport error surfacing', () => {
   });
 });
 
-describe('HostTelemetryModal mobile settings button accessible name', () => {
+describe('OsmatContextSidebar host slide-out drawer settings button accessible name', () => {
   beforeEach(() => {
     resetHarness('zh');
   });
@@ -376,23 +384,33 @@ describe('HostTelemetryModal mobile settings button accessible name', () => {
     unmountHarness();
   });
 
-  it('renders aria-label and title on the settings button in both zh and en locales and invokes callbacks on click', () => {
-    const store = makeDeviceStore();
-    const onClose = vi.fn();
+  it('renders host status inside the slide-out drawer with aria-label/title on settings button across locales', () => {
+    const setRightSidebarOpen = vi.fn();
+    const store = {
+      ...makeDeviceStore(),
+      rightSidebarOpen: true,
+      rightSidebarTab: 'host' as const,
+      setRightSidebarOpen,
+      checkpoints: [],
+      sessions: [],
+      activeSession: null,
+      streamingRun: null,
+    } as unknown as OsmatProductStore;
     const onOpenSettingsHost = vi.fn();
 
     const zhHtml = renderToStaticMarkup(
       createElement(
         I18nProvider,
         { locale: 'zh', setLocale: () => {} },
-        createElement(HostTelemetryModal, {
-          open: true,
-          onClose,
+        createElement(OsmatContextSidebar, {
           store,
+          isMobile: true,
           onOpenSettingsHost,
         }),
       ),
     );
+    expect(zhHtml).toContain('osmat-context-sidebar is-chat-drawer');
+    expect(zhHtml).not.toContain('host-telemetry-dialog');
     expect(zhHtml).toContain('aria-label="在设置中管理"');
     expect(zhHtml).toContain('title="在设置中管理"');
 
@@ -400,10 +418,9 @@ describe('HostTelemetryModal mobile settings button accessible name', () => {
       createElement(
         I18nProvider,
         { locale: 'en', setLocale: () => {} },
-        createElement(HostTelemetryModal, {
-          open: true,
-          onClose,
+        createElement(OsmatContextSidebar, {
           store,
+          isMobile: true,
           onOpenSettingsHost,
         }),
       ),
@@ -411,12 +428,11 @@ describe('HostTelemetryModal mobile settings button accessible name', () => {
     expect(enHtml).toContain('aria-label="Open in Settings"');
     expect(enHtml).toContain('title="Open in Settings"');
 
-    // Interactive click still closes modal and navigates to settings
+    // Interactive click closes drawer and navigates to settings
     const view = renderWithHarness(() =>
-      HostTelemetryModal({
-        open: true,
-        onClose,
+      OsmatContextSidebar({
         store,
+        isMobile: true,
         onOpenSettingsHost,
       }),
     );
@@ -424,7 +440,7 @@ describe('HostTelemetryModal mobile settings button accessible name', () => {
     expect(settingsBtn).not.toBeNull();
     expect(settingsBtn?.props.title).toBe('在设置中管理');
     settingsBtn!.props.onClick?.();
-    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(setRightSidebarOpen).toHaveBeenCalledWith(false);
     expect(onOpenSettingsHost).toHaveBeenCalledTimes(1);
   });
 });

@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import vm from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { loadOwnedPushWorker } from './helpers/ownedPushWorker';
 import {
   OSMAT_PUSH_SUBSCRIPTION_CHANGED_MESSAGE,
   PLATFORM_PUSH_OWNER_STORAGE_KEY,
@@ -125,7 +126,7 @@ function loadServiceWorker(options?: {
 }
 
 async function dispatchPush(
-  sw: ReturnType<typeof loadServiceWorker>,
+  sw: ReturnType<typeof loadOwnedPushWorker>,
   payload: Record<string, unknown>,
 ) {
   const pushHandler = sw.listeners.get('push')?.[0];
@@ -176,7 +177,7 @@ describe('sw.js push renotify and pushsubscriptionchange rotation', () => {
   });
 
   it('passes renotify: true on sequential push alerts while preserving tag resolution and zero fetch handler', async () => {
-    const sw = loadServiceWorker();
+    const sw = loadOwnedPushWorker();
     expect(sw.listeners.has('fetch')).toBe(false);
 
     await dispatchPush(sw, {

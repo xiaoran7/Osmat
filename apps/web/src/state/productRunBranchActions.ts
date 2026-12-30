@@ -108,6 +108,7 @@ export function useProductRunBranchActions(deps: ProductRunBranchActionsDeps) {
     const overrideModelId = opts?.modelId?.trim() || undefined;
     return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, userEntry.content ?? '', sid, {
       ...(userEntry.images && userEntry.images.length > 0 ? { images: userEntry.images } : {}),
+      ...(userEntry.documents && userEntry.documents.length > 0 ? { documents: userEntry.documents } : {}),
       ...(overrideModelId ? { modelId: overrideModelId, persistModel: false } : {}),
       ...branchOpts,
     });
@@ -129,6 +130,7 @@ export function useProductRunBranchActions(deps: ProductRunBranchActionsDeps) {
       : { truncateBeforeEntryId: target.id };
     return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, clean, sid, {
       ...(target.images && target.images.length > 0 ? { images: target.images } : {}),
+      ...(target.documents && target.documents.length > 0 ? { documents: target.documents } : {}),
       ...branchOpts,
     });
   }, [activeSessionIdRef, connectionMode, pushToast, sendPromptRef, sessionsRef, startingRunRef, streamingRunRef]);
@@ -151,6 +153,7 @@ export function useProductRunBranchActions(deps: ProductRunBranchActionsDeps) {
           : { truncateBeforeEntryId: e.id };
         return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, e.content ?? '', sid, {
           ...(e.images && e.images.length > 0 ? { images: e.images } : {}),
+          ...(e.documents && e.documents.length > 0 ? { documents: e.documents } : {}),
           ...branchOpts,
         });
       }

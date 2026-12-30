@@ -440,6 +440,7 @@ describe('rAF batcher per-session active-events isolation', () => {
         runners: [runnerLocal],
         sessions,
         fromCache: false,
+        verifiedLocalRunnerId: RUNNER_ID,
         activeTargetRef,
         onSelectNative: (id) => { nativeSelected.push(id); },
         setActiveTarget: () => {},

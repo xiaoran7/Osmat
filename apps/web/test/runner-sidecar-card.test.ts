@@ -731,7 +731,7 @@ describe('AgentHubRunnerSidecarCard Tauri schema alignment and IPC envelopes', (
     expect(pushToast).toHaveBeenCalledWith(expect.stringContaining('osmat_runner_start failed'));
     expect(pushToast).toHaveBeenCalledWith(expect.stringContaining('osmat_runner_stop failed'));
     expect(pushToast).toHaveBeenCalledWith(expect.stringContaining('osmat_runner_migrate_legacy_config failed'));
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.filter(([u]) => !String(u).includes('/v1/desktop/osmat-runner/status'))).toEqual([]);
   });
 
   it('scopes busyAction labels & aria-busy to active button, stabilizes WindowsControlPanel key, and renders SettingsSwitchRow', async () => {

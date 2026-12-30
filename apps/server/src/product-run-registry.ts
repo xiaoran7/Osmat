@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import type { RunStreamSseEvent, ToolApprovalDecision, WireUserMessage } from '@osmat/protocol';
 import type { ActiveRunController, ActiveRunSummary, PendingRunApprovalState } from './product-store-helpers.js';
+import { findSteerConfigMismatch, type SteerRunConfig } from './steer-config.js';
 
 export type { ActiveRunController, ActiveRunSummary, PendingRunApprovalState };
 
@@ -364,12 +365,16 @@ export class ProductRunRegistry {
     return ctrl?.sessionId === sessionId && ctrl.status === 'completed' ? ctrl.promptSuggestion : undefined;
   }
 
-  enqueueSteer(runId: string, message: WireUserMessage) {
+  enqueueSteer(runId: string, message: WireUserMessage, expectedConfig?: SteerRunConfig) {
     const ctrl = this.getActiveRun(runId);
     if (!ctrl || ctrl.abortController.signal.aborted || ctrl.status === 'completed' || ctrl.status === 'failed') {
       return { error: 'run_not_active', status: 404 } as const;
     }
     if (ctrl.steerClosed) return { error: 'steer_closed', status: 409 } as const;
+    const mismatchField = findSteerConfigMismatch(ctrl.lockedConfig, expectedConfig);
+    if (mismatchField) {
+      return { error: 'steer_config_mismatch', status: 409, mismatchField } as const;
+    }
     if (message.images?.length && !ctrl.acceptsSteerImages) {
       return { error: 'steer_images_unavailable', status: 409 } as const;
     }

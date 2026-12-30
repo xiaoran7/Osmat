@@ -399,6 +399,7 @@ export function useComposerPopoverFocus({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || imeGuard.isComposingKeyEvent(event)) return;
       if (event.key === 'Escape') {
+        if (queryVisiblePopoverElement(container, '[role="tooltip"].is-open')) return;
         keyboardDismissRef.current = true;
         pointerOutsideRef.current = false;
         if (onEscapeRef.current) {
@@ -410,6 +411,7 @@ export function useComposerPopoverFocus({
       if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
       const target = event.target as HTMLElement | null;
       if (!target || target.tagName !== 'BUTTON') return;
+      if (target.closest?.('[role="radiogroup"], [role="listbox"], [role="tablist"]')) return;
       const items = Array.from(container.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'))
         .filter((item) => !isHiddenInPopover(item, container));
       const index = items.indexOf(target as HTMLButtonElement);
@@ -431,7 +433,7 @@ export function useComposerPopoverFocus({
       container.removeEventListener('focusout', onFocusOut);
       container.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, ready, containerRef]);
+  }, [open, ready, focusKey, containerRef]);
 }
 
 export function ComposerModelList({
@@ -467,16 +469,17 @@ export function ComposerModelList({
     setQuery('');
   }, [activeProfileId]);
 
-  const handleSelectProfile = (target: ModelProviderProfile) =>
-    selectModelProfile(storeRef.current, target, {
+  const isSwitchingProfile = switchingProfileId !== null;
+  const handleSelectProfile = (target: ModelProviderProfile) => {
+    if (isSwitchingProfile || switchingRef.current) return Promise.resolve(false);
+    return selectModelProfile(storeRef.current, target, {
       activeProfileId,
       lock: switchingRef,
       onSwitchingChange: (profileId) => {
         if (mountedRef.current) setSwitchingProfileId(profileId);
       },
     });
-
-  const isSwitchingProfile = switchingProfileId !== null;
+  };
   const trimmed = query.trim();
   const filteredModels = trimmed
     ? store.models.filter((m) => {
@@ -515,7 +518,7 @@ export function ComposerModelList({
                   type="button"
                   className={`ctx-agent-pill composer-profile-pill${active ? ' active' : ''}`}
                   aria-pressed={active}
-                  disabled={isSwitchingProfile}
+                  aria-busy={isSwitchingProfile}
                   title={profile.name}
                   onClick={() => void handleSelectProfile(profile)}
                 >

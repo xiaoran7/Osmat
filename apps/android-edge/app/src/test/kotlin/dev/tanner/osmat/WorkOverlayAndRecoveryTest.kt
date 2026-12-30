@@ -14,6 +14,7 @@ import dev.tanner.osmat.keepalive.WorkOverlayControls
 import dev.tanner.osmat.security.SecureConfigStore
 import dev.tanner.osmat.security.SessionStoreSupport
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Test
@@ -69,14 +70,18 @@ class WorkOverlayAndRecoveryTest {
         val seed = listOf(SecureConfigStore.StoredSessionRecord(id = "one", title = "One", modelId = "base", createdAt = 1L, updatedAt = 1L))
         assertNull(SessionStoreSupport.patchMetadataInList(seed, "missing", "base", title = "Ghost"))
         val (_, sessions) = requireNotNull(SessionStoreSupport.patchMetadataInList(
-            seed, "one", "base", modelId = "next", harnessMode = "auto", effort = "high",
+            seed, "one", "base", modelId = "next", harnessMode = "auto", effort = "high", groupId = "grp_alpha",
         ))
         val (updated, all) = requireNotNull(SessionStoreSupport.patchMetadataInList(sessions, "one", "base", pinned = true))
         assertEquals("next", updated.modelId)
         assertEquals("auto", updated.harnessMode)
         assertEquals("high", updated.effort)
-        val (reset, _) = requireNotNull(SessionStoreSupport.patchMetadataInList(all, "one", "base", effort = ""))
+        assertEquals("grp_alpha", updated.groupId)
+        assertEquals("grp_alpha", updated.toJson(includeEntries = false)["groupId"]?.toString()?.trim('"'))
+        val (reset, _) = requireNotNull(SessionStoreSupport.patchMetadataInList(all, "one", "base", effort = "", groupId = ""))
         assertEquals("", reset.effort)
+        assertEquals("", reset.groupId)
+        assertEquals(JsonNull, reset.toJson(includeEntries = false)["groupId"])
     }
 
     @Test

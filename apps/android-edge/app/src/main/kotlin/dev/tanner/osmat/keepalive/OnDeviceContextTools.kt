@@ -168,13 +168,16 @@ internal fun sessionContext(
 }
 
 internal class OnDeviceContextTools(
-    private val catalog: List<AgentToolSpec>,
+    catalog: List<AgentToolSpec>,
     minimal: Boolean,
     private val keepRecentTurns: Int,
+    planMode: Boolean = false,
 ) {
+    private val catalog: List<AgentToolSpec> =
+        if (planMode) catalog.filter { it.name in OnDeviceToolCatalog.PLAN_MODE_CATALOG_TOOLS } else catalog
     private val core = setOf("read_file", "write_file", "edit_file", "exec_shell", "phone_screen_launch",
         "phone_screen_observe", "phone_screen_act", "memory_manage", "tool_search", "context_checkpoint")
-    val active = catalog.filterTo(mutableListOf()) { !minimal || it.name in core }
+    val active = this.catalog.filterTo(mutableListOf()) { !minimal || it.name in core || (planMode && it.name == "todo_write") }
     private fun activate(query: String): List<AgentToolSpec> {
         val trimmed = query.trim()
         val matched = when {

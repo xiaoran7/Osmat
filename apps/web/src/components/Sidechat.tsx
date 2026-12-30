@@ -9,9 +9,15 @@ import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import { IconArrowUp, IconStop, IconTrash } from './Icons';
 import { MarkdownView } from './MarkdownView';
+import { JumpToLatest } from './TimelineMessageActions';
+import { useSidechatScrollStage } from '../utils/useSidechatScrollStage';
 import '../styles/sidechat.css';
 
 type Message = { role: 'user' | 'assistant'; content: string };
+
+export function supportsSidechat(mode: OsmatProductStore['connectionMode']) {
+  return mode === 'server-hub' || mode === 'android-standalone';
+}
 
 function recentText(store: OsmatProductStore, remote?: AgentHubGlobalStore) {
   const entries = remote?.activeSession
@@ -35,9 +41,12 @@ export function Sidechat({ host, store, remote, isEn }: {
   const [error, setError] = useState('');
   const imeGuard = useImeCompositionGuard({ scopeKey: Boolean(host) });
   useEffect(() => () => request.current?.abort(), []);
-  useEffect(() => {
-    if (log.current) log.current.scrollTop = log.current.scrollHeight;
-  }, [history, pending, host]);
+  const { showScrollToBottom, scrollToBottom } = useSidechatScrollStage({
+    logRef: log,
+    host,
+    hasContent: history.length > 0 || Boolean(pending) || Boolean(error),
+    contentVersion: `${history.length}:${pending}:${error}`,
+  });
   if (!host) return null;
 
   const send = async () => {
@@ -77,16 +86,19 @@ export function Sidechat({ host, store, remote, isEn }: {
   };
   return createPortal(
       <>
-        <div className="sidechat-log" ref={log} role="log">
-          {!history.length && !pending && <div className="sidechat-empty">
-            <strong>{isEn ? 'Ask a side question' : '想顺便问点什么？'}</strong>
-            <span>{isEn ? 'Uses the default model. No tools or changes to the main task.' : '默认模型回答，不调用工具，不打断主任务。'}</span>
-          </div>}
-          {history.map((item, index) => item.role === 'user'
-            ? <p key={index} className="sidechat-question">{item.content}</p>
-            : <MarkdownView key={index} content={item.content} />)}
-          {pending && <><p className="sidechat-question">{pending}</p><span className="osmat-text-shimmer">{isEn ? 'Answering…' : '正在回答…'}</span></>}
-          {error && <div role="alert">{error}</div>}
+        <div className="sidechat-log-wrap">
+          <div className="sidechat-log" ref={log} role="log">
+            {!history.length && !pending && <div className="sidechat-empty">
+              <strong>{isEn ? 'Ask a side question' : '想顺便问点什么？'}</strong>
+              <span>{isEn ? 'Uses the default model. No tools or changes to the main task.' : '默认模型回答，不调用工具，不打断主任务。'}</span>
+            </div>}
+            {history.map((item, index) => item.role === 'user'
+              ? <p key={index} className="sidechat-question">{item.content}</p>
+              : <MarkdownView key={index} content={item.content} />)}
+            {pending && <><p className="sidechat-question">{pending}</p><span className="osmat-text-shimmer">{isEn ? 'Answering…' : '正在回答…'}</span></>}
+            {error && <div role="alert">{error}</div>}
+          </div>
+          {showScrollToBottom && <JumpToLatest isEn={isEn} running={Boolean(pending)} onClick={scrollToBottom} />}
         </div>
         <div className="sidechat-context">
           <label>

@@ -413,6 +413,10 @@ export function inferProviderFromBinding(binding: Record<string, unknown>): stri
   return 'codex';
 }
 
+function isReleasingControlExecutionState(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().toLowerCase() === 'releasing_control';
+}
+
 function resolveMergedDesktopActive(
   prev: Record<string, unknown>,
   prevBinding: Record<string, unknown>,
@@ -420,8 +424,10 @@ function resolveMergedDesktopActive(
   controlConnected: unknown,
   incomingStale: boolean,
   incomingNewer = false,
+  resolvedExecState?: unknown,
 ): boolean | undefined {
   if (controlConnected === true) return false;
+  if (!incomingStale && isReleasingControlExecutionState(resolvedExecState)) return false;
   if (!incomingStale && typeof binding.desktop_active === 'boolean') return binding.desktop_active;
   if (incomingNewer) return false;
   if (typeof prevBinding.desktop_active === 'boolean') return prevBinding.desktop_active;
@@ -448,7 +454,8 @@ export function normalizeLocalSessionBinding(
     ? (resolvePreferredWorkspacePath(undefined, binding.workspace_path, pathToWsId) ?? '')
     : '';
   const controlConnected = Boolean(binding.control_connected);
-  const desktopActive = controlConnected
+  const releasingControl = isReleasingControlExecutionState(binding.execution_state);
+  const desktopActive = controlConnected || releasingControl
     ? false
     : typeof binding.desktop_active === 'boolean'
       ? binding.desktop_active
@@ -615,8 +622,9 @@ export function mergeDedupedRemoteSessions(
           });
       if (crossIdPrecedence?.keepExisting) {
         const prevControlConnected = Boolean(prevBinding.control_connected ?? prev.control_connected);
+        const prevReleasingControl = isReleasingControlExecutionState(prevBinding.execution_state ?? prev.execution_state);
         const clearPrevDesktopActive =
-          prevControlConnected && (prev.desktop_active === true || prevBinding.desktop_active === true);
+          (prevControlConnected || prevReleasingControl) && (prev.desktop_active === true || prevBinding.desktop_active === true);
         setAt(existingIdx, {
           ...prev,
           provider: typeof prev.provider === 'string' && prev.provider ? prev.provider : provider,
@@ -646,6 +654,9 @@ export function mergeDedupedRemoteSessions(
       const resolvedControlConnected = effectiveIncomingStale
         ? (prev.control_connected ?? prevBinding.control_connected ?? binding.control_connected)
         : (binding.control_connected ?? prev.control_connected);
+      const resolvedExecState = effectiveIncomingStale
+        ? (prev.execution_state ?? prevBinding.execution_state ?? binding.execution_state)
+        : (binding.execution_state ?? prev.execution_state);
       const resolvedDesktopActive = resolveMergedDesktopActive(
         prev,
         prevBinding,
@@ -653,10 +664,8 @@ export function mergeDedupedRemoteSessions(
         resolvedControlConnected,
         effectiveIncomingStale,
         incomingNewer || prevGenerationStale,
+        resolvedExecState,
       );
-      const resolvedExecState = effectiveIncomingStale
-        ? (prev.execution_state ?? prevBinding.execution_state ?? binding.execution_state)
-        : (binding.execution_state ?? prev.execution_state);
       const resolvedTitle = effectiveIncomingStale
         ? pickPreferredCandidateTitle(prevBinding, binding)
         : pickPreferredCandidateTitle(binding, prevBinding);

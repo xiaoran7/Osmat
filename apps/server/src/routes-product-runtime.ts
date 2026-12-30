@@ -53,6 +53,7 @@ import { suggestNextPrompt } from './prompt-suggestion.js';
 import { resolveWorkspaceSkillsAsync } from './skill-sync.js';
 import { resolveModelDescriptor, type MagpieDiscoveryOutcome } from './magpie-model-discovery.js';
 import { parseRequestedPermissionPolicy, resolveRuntimePermissionConfig } from './runtime-permission-policy.js';
+import { parseExpectedSteerConfig, resolveEffectiveHarnessMode } from './steer-config.js';
 import { parseGenerationParamsFromBody, resolveRunGenerationParams } from './generation-params-helpers.js';
 import { handleCompareRuntimeRoute } from './routes-compare-runtime.js';
 import { discoverMagpieModelsReadOnly, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
@@ -63,12 +64,6 @@ export { getOrCreateWorkspaceOps, probeHostCapabilities };
 function conversationDate(createdAt?: string): string {
   const start = createdAt ? Date.parse(createdAt) : NaN;
   return formatShanghaiDate(Number.isFinite(start) ? new Date(start) : undefined);
-}
-
-function resolveEffectiveHarnessMode(baseMode: HarnessMode, strengthProfile?: ModelStrengthProfile): HarnessMode {
-  if (strengthProfile === 'strong-pi') return 'pi-sovereign';
-  if (strengthProfile === 'weak-omo') return baseMode === 'omo-dag' ? 'omo-dag' : 'omo-guarded';
-  return baseMode;
 }
 
 export async function handleProductRuntimeRoute(
@@ -107,6 +102,10 @@ export async function handleProductRuntimeRoute(
         : (existingSession?.strengthProfile ?? 'auto');
     const rawMode: HarnessMode = typeof body.harnessMode === 'string' ? (body.harnessMode as HarnessMode) : (existingSession?.harnessMode ?? settings.defaultHarnessMode);
     const harnessMode = resolveEffectiveHarnessMode(rawMode, strengthProfile);
+    const { permissionPolicy } = resolveRuntimePermissionConfig({
+      requestedPolicy: parseRequestedPermissionPolicy(body.permissionPolicy),
+      requestedMode: harnessMode,
+    });
     const executionPlane: ExecutionPlane = typeof body.executionPlane === 'string' ? (body.executionPlane as ExecutionPlane) : (existingSession?.executionPlane ?? settings.defaultExecutionPlane);
     // A standalone preview may ignore an unknown path. Session previews must match execution.
     const resolvedWsRoot = !sessionId && typeof body.workspacePath === 'string'
@@ -128,7 +127,7 @@ export async function handleProductRuntimeRoute(
         fetchImpl: options.fetchImpl,
       }),
       probeHostCapabilities(options, previewRoot),
-      resolveWorkspaceSkillsAsync(productStore, previewRoot),
+      resolveWorkspaceSkillsAsync(productStore, previewRoot, { invalidatePromptCache: false }),
     ]);
     const diy = { ...store.getDiyProfile(), defaultExecutionPlane: executionPlane };
     const samplePrompt = typeof body.prompt === 'string' && body.prompt.trim() ? body.prompt.trim() : 'Inspect workspace and verify changes.';
@@ -143,7 +142,7 @@ export async function handleProductRuntimeRoute(
     const extraTools = composeExtraToolRuntimes([magpieRuntime, ...sessionToolRuntimes(options, previewRoot, sessionId ?? '')]).extraTools ?? [];
     const { activeTools, deferredToolPool, toolSchemaMap } = initializeLoopToolSurface({
       decision, surface: decision.executionPlane === 'phone-direct-api' ? 'android' : 'desktop', adbConnected,
-      subagentDepth: 0, readonlySubagent: false,
+      subagentDepth: 0, readonlySubagent: false, permissionPolicy,
       options: { tieredTools: useTieredTools, extraTools, allowedToolNames: leadRunLimits(options.teams, sessionId ?? '')?.toolNames, priorEntries: existingSession?.entries, activeLeafId: effectiveActiveLeafId },
     });
     const deferredTools = deferredToolPool.filter((tool) => !toolSchemaMap.has(tool.name));
@@ -153,14 +152,15 @@ export async function handleProductRuntimeRoute(
     const resolvedRules = resolveEnabledProjectRules(productStore.osmatHome?.rootDir, previewRoot);
 
     const compileParams = {
-      model, decision, diy, strengthProfile, capabilities, agentsMdContent: resolvedRules.content,
+      model, decision, diy, strengthProfile, permissionPolicy, capabilities, agentsMdContent: resolvedRules.content,
       skills: scopedSkills.skills,
       memory: own.memoryStore.getState(),
       startInstruction: own.startInstruction, activeToolNames: activeTools.map(tool => tool.name), toolSchemas: activeTools, registeredTools, conversationDate: conversationDate(existingSession?.createdAt),
     };
     const branchKey = deriveBranchPromptKey(existingSession?.entries ?? [], effectiveActiveLeafId);
     const { prompt: basePrompt, fromCache } = resolvePreviewPrompt({
-      liveCache: productStore.promptCache, sessionId, branchKey, compileParams, invalidate: body.invalidate === true,
+      liveCache: productStore.promptCache, sessionId, branchKey, compileParams,
+      invalidate: body.invalidate === true, unfreezeSnapshots: body.unfreezeSnapshots === true,
     });
     const prompt = { ...basePrompt, deferredToolNames, registeredTools, rulesSummary: resolvedRules.summary };
     sendJson(res, 200, { ok: true, ...(sessionId ? { sessionId } : {}), fromCache, prompt, ...prompt });
@@ -228,11 +228,24 @@ export async function handleProductRuntimeRoute(
       sendJson(res, 400, { ok: false, error: 'invalid_message', message: 'Non-empty steer message is required.' });
       return true;
     }
+    const parsedExpectedConfig = parseExpectedSteerConfig(body.expectedConfig);
+    if (!parsedExpectedConfig.ok) {
+      sendJson(res, 400, { ok: false, error: parsedExpectedConfig.error });
+      return true;
+    }
     const steerId = typeof body.steerId === 'string' && body.steerId.length <= 128 ? body.steerId : undefined;
     const defaultSteerText = documents && !images ? '请分析附带的文档。' : '请分析附带的图片。';
-    const enq = productStore.enqueueSteer(runId, { role: 'user', content: msg.trim() || defaultSteerText, images, documents, steerId });
+    const enq = productStore.enqueueSteer(
+      runId,
+      { role: 'user', content: msg.trim() || defaultSteerText, images, documents, steerId },
+      parsedExpectedConfig.config,
+    );
     if (enq.error) {
-      sendJson(res, enq.status, { ok: false, error: enq.error });
+      sendJson(res, enq.status, {
+        ok: false,
+        error: enq.error,
+        ...('mismatchField' in enq && enq.mismatchField ? { mismatchField: enq.mismatchField } : {}),
+      });
       return true;
     }
     sendJson(res, 200, { ok: true, runId, sessionId: enq.sessionId, queuedCount: enq.queuedCount });
@@ -515,7 +528,7 @@ export async function handleProductRuntimeRoute(
               onDiscovery: (outcome) => { liveDiscovery = outcome; },
             }),
         probeHostCapabilities(options, effectiveWsRoot),
-        resolveWorkspaceSkillsAsync(productStore, effectiveWsRoot),
+        resolveWorkspaceSkillsAsync(productStore, effectiveWsRoot, { invalidatePromptCache: false }),
       ]));
 
       const effectiveDiy = { ...store.getDiyProfile(), defaultExecutionPlane: requestedPlane };
@@ -565,6 +578,15 @@ export async function handleProductRuntimeRoute(
         disableApprovals: body.disableApprovals === true,
         enableApprovals: body.enableApprovals === true,
       });
+      runCtrl.lockedConfig = {
+        modelId: model.id,
+        ...(effectiveModelId ? { requestedModelId: effectiveModelId } : {}),
+        effort: decision.recommendedEffort,
+        requestedEffort,
+        harnessMode: decision.resolvedMode,
+        requestedHarnessMode: requestedMode,
+        permissionPolicy: effectivePermissionPolicy,
+      };
       let availableModels: ModelDescriptor[] | undefined;
       if (!manual && decision.resolvedMode === 'omo-dag') {
         const discovered = liveDiscovery

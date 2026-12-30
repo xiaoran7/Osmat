@@ -453,6 +453,11 @@ function unavailableReason(choice: RemoteAgentChoice, isEn: boolean) {
   if (choice.brandId === 'antigravity' && choice.reason === 'runtime_not_found') {
     return isEn ? 'This workstation could not find the Antigravity desktop service or the agy CLI.' : '工作站未检测到 Antigravity 桌面服务或 agy 命令行工具。';
   }
+  if (choice.brandId === 'claude' && choice.reason === 'binary_not_found') {
+    return isEn
+      ? 'Claude Code CLI not found. Install the claude CLI or open the Code tab once in Claude Desktop.'
+      : '未检测到 Claude Code 命令行工具，请安装 claude CLI 或在 Claude Desktop 中打开一次 Code 标签页。';
+  }
   if (choice.reason === 'binary_not_found') return isEn ? 'Not detected on this device' : '这台设备上未检测到该 Agent';
   return isEn ? 'Unavailable for new chats' : '暂时无法新建对话';
 }

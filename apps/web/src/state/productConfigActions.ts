@@ -706,10 +706,12 @@ export async function removeFcmDeviceToken(deviceId: string): Promise<{ ok: bool
 export async function sendFcmPushNotification(params: {
   title?: string;
   body?: string;
-  type?: 'reply' | 'approval' | 'error' | 'test' | 'alert';
+  type?: 'reply' | 'approval' | 'cancel_approval' | 'question' | 'cancel_question' | 'error' | 'test' | 'alert';
   sessionId?: string;
   runId?: string;
+  turnId?: string;
   approvalId?: string;
+  questionId?: string;
   deviceId?: string;
   test?: boolean;
   suppressWhenPcActive?: boolean;

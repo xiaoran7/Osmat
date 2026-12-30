@@ -320,7 +320,7 @@ describe('Unified useComposerPopoverFocus regressions', () => {
 
     // First Escape returns to overview submenu without closing popover
     const firstPrevent = vi.fn();
-    container.dispatch('keydown', { key: 'Escape', target: getActive(), preventDefault: firstPrevent });
+    findNode(root, (n) => n.listeners.has('keydown'))!.dispatch('keydown', { key: 'Escape', target: getActive(), preventDefault: firstPrevent });
     expect(firstPrevent).toHaveBeenCalledTimes(1);
     expect(onClose).not.toHaveBeenCalled();
 
@@ -330,7 +330,7 @@ describe('Unified useComposerPopoverFocus regressions', () => {
 
     // Second Escape closes popover and restores focus to trigger button on unmount
     const secondPrevent = vi.fn();
-    container.dispatch('keydown', { key: 'Escape', target: getActive(), preventDefault: secondPrevent });
+    findNode(root, (n) => n.listeners.has('keydown'))!.dispatch('keydown', { key: 'Escape', target: getActive(), preventDefault: secondPrevent });
     expect(secondPrevent).toHaveBeenCalledTimes(1);
     expect(onClose).toHaveBeenCalledTimes(1);
     unmountHarness(h);

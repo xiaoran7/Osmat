@@ -607,7 +607,7 @@
 }
 .ah-swarm-head {
   width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  min-height: 38px; padding: 7px 12px; border: 0; background: transparent; color: var(--remote-ink);
+  min-height: 38px; padding: 7px 12px; border: 0; border-radius: 11px; background: transparent; color: var(--remote-ink);
   font: inherit; cursor: pointer; text-align: left;
 }
 .ah-swarm-head:hover { background: var(--remote-hover); }
@@ -647,14 +647,29 @@
   width: 100%; font-size: 11px; color: var(--remote-secondary);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.ah-swarm-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--remote-muted); }
+.ah-swarm-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--remote-muted); box-sizing: border-box; }
 .ah-swarm-dot.is-running { background: var(--cds-clay); box-shadow: 0 0 0 2px var(--cds-clay-soft); }
 .ah-swarm-dot.is-waiting { background: var(--remote-green); }
-.ah-swarm-dot.is-killed, .ah-swarm-dot.is-stopped { opacity: 0.5; }
+.ah-swarm-dot.is-stopped { background: var(--remote-muted); }
+.ah-swarm-dot.is-killed { background: transparent; border: 1.5px solid var(--remote-muted); }
+.ah-swarm-error {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 10px; border-radius: 9px; border: 1px solid var(--danger-border);
+  background: var(--danger-tint); color: var(--danger-ink); font-size: 11.5px; font-weight: 500;
+}
+.ah-swarm-error.is-collapsed { margin: 0 10px 8px; }
+.ah-swarm-error-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ah-swarm-error-retry {
+  display: inline-flex; align-items: center; justify-content: center; height: 24px; padding: 0 9px;
+  border-radius: 7px; border: 1px solid var(--remote-line); background: var(--remote-surface);
+  color: var(--remote-ink); font-size: 11px; font-weight: 500; white-space: nowrap; cursor: pointer; flex-shrink: 0;
+}
+.ah-swarm-error-retry:hover:not(:disabled) { border-color: var(--cds-clay); background: var(--remote-hover); }
+.ah-swarm-error-retry:disabled { opacity: 0.55; cursor: default; }
 .ah-swarm-board {
   border-radius: 9px; border: 1px solid var(--remote-line); background: var(--remote-surface); padding: 6px 10px;
 }
-.ah-swarm-board > summary { font-size: 11.5px; font-weight: 500; color: var(--remote-secondary); cursor: pointer; user-select: none; }
+.ah-swarm-board > summary { font-size: 11.5px; font-weight: 500; color: var(--remote-secondary); cursor: pointer; user-select: none; border-radius: 6px; }
 .ah-swarm-board-list { display: flex; flex-direction: column; gap: 7px; margin-top: 8px; max-height: 220px; overflow-y: auto; overscroll-behavior: contain; }
 .ah-swarm-board-item { display: flex; flex-direction: column; gap: 2px; padding-top: 6px; border-top: 1px solid var(--remote-line); }
 .ah-swarm-board-item:first-child { padding-top: 0; border-top: 0; }
@@ -670,6 +685,14 @@
 }
 .ah-swarm-back-btn:hover:not(:disabled) { border-color: var(--cds-clay); background: var(--remote-hover); }
 .ah-swarm-back-btn:disabled { opacity: 0.55; cursor: default; }
+.ah-swarm-head:focus-visible,
+.ah-swarm-back-btn:focus-visible,
+.ah-swarm-member:focus-visible,
+.ah-swarm-board > summary:focus-visible,
+.ah-swarm-error-retry:focus-visible {
+  outline: 2px solid var(--cds-clay);
+  outline-offset: -2px;
+}
 @media (pointer: coarse) {
-  .ah-swarm-head, .ah-swarm-back-btn { min-height: 44px; }
+  .ah-swarm-head, .ah-swarm-back-btn, .ah-swarm-member, .ah-swarm-board > summary, .ah-swarm-error-retry { min-height: 44px; }
 }

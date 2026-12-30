@@ -387,7 +387,7 @@ describe('ComposerModelList saved provider profile switcher', () => {
 
     const treeWhileSwitching = renderList(h, store);
     const buttonsWhileSwitching = getProfileButtons(treeWhileSwitching);
-    expect(buttonsWhileSwitching.every((b) => b.props.disabled === true)).toBe(true);
+    expect(buttonsWhileSwitching.every((b) => b.props['aria-busy'] === true && !b.props.disabled)).toBe(true);
     const statusNodes = collectElements(treeWhileSwitching, (el) => el.props.role === 'status');
     expect(statusNodes).toHaveLength(1);
 
@@ -397,7 +397,7 @@ describe('ComposerModelList saved provider profile switcher', () => {
     });
 
     const treeAfter = renderList(h, store);
-    expect(getProfileButtons(treeAfter).every((b) => !b.props.disabled)).toBe(true);
+    expect(getProfileButtons(treeAfter).every((b) => b.props['aria-busy'] === false && !b.props.disabled)).toBe(true);
     expect(collectElements(treeAfter, (el) => el.props.role === 'status')).toHaveLength(0);
   });
 

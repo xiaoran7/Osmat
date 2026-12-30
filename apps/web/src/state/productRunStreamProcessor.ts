@@ -58,6 +58,7 @@ export interface CompiledPromptScope {
   modelId?: string;
   strengthProfile?: ModelStrengthProfile;
   harnessMode?: HarnessMode;
+  permissionPolicy?: PermissionPolicy | null;
   executionPlane?: ExecutionPlane;
   workspacePath?: string;
 }
@@ -77,6 +78,7 @@ export function buildCompiledPromptScopeKey(scope: CompiledPromptScope): string 
     scope.modelId ?? '',
     scope.strengthProfile ?? 'auto',
     scope.harnessMode ?? 'auto',
+    scope.permissionPolicy === 'plan' ? 'plan' : '',
     scope.executionPlane ?? '',
     scope.workspacePath ?? '',
   ]);

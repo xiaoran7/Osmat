@@ -12,6 +12,19 @@
   padding: 6px 13px 4px; font-size: .8125rem; color: var(--remote-secondary);
   text-overflow: ellipsis; white-space: nowrap; overflow: hidden;
 }
+.session-actions-ws-row {
+  display: flex; align-items: center; gap: 7px; padding: 6px 10px 4px; min-width: 0;
+  font-size: .8125rem; color: var(--remote-secondary);
+}
+.session-actions-ws-path {
+  flex: 1 1 auto; min-width: 0; font-family: var(--font-mono); font-size: .75rem;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.session-actions-ws-badge {
+  flex: none; padding: 1px 6px; border-radius: 999px; font-size: .6875rem; font-weight: 500;
+  background: var(--well-bg, var(--cds-surface-0)); color: var(--remote-secondary);
+}
+.session-actions-ws-badge.is-offline { background: var(--danger-tint); color: var(--danger-ink); }
 .session-actions-menu hr { border: 0; border-top: 1px solid var(--remote-line); margin: 5px 12px; }
 .session-actions-menu button, .sidechat button {
   display: flex; align-items: center; justify-content: center; gap: 13px; padding: 0;
@@ -27,7 +40,17 @@
   .session-actions-menu button:hover, .sidechat-context button:hover { background: var(--remote-hover); }
 }
 .sidechat { display: flex; flex: 1; min-height: 0; flex-direction: column; color: var(--remote-ink); }
-.sidechat-log { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 10px; overflow-wrap: anywhere; }
+.sidechat-log-wrap { position: relative; display: flex; flex: 1; min-height: 0; }
+.sidechat-log { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: 10px; overflow-wrap: anywhere; }
+.sidechat .remote-scroll-bottom-btn {
+  display: inline-flex; width: auto; height: auto; min-height: 40px; gap: 7px; padding: 0 15px;
+  border: 1px solid var(--remote-line-strong); border-radius: 999px;
+  background: var(--remote-surface); color: var(--remote-ink);
+  font-size: 0.8125rem; font-weight: 500;
+}
+@media (hover: hover) and (pointer: fine) {
+  .sidechat .remote-scroll-bottom-btn:hover { background: var(--remote-user-msg-bg); color: var(--cds-clay-ink); }
+}
 .sidechat-empty { display: grid; place-content: center; text-align: center; gap: 8px; min-height: 100%; }
 .sidechat-empty strong { font-size: 1.125rem; font-weight: 600; }
 .sidechat-empty span, .sidechat-context { color: var(--remote-secondary); font-size: .8125rem; }

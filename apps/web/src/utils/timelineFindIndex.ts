@@ -9,6 +9,7 @@ import { visitMarkdownHighlightSegments } from '../components/markdownInlinePars
 import { extractAllToolDiffs } from '../lib/universalDiffParser';
 import { countChatFindMatches, hasChatFindMatch } from './chatFindMatch';
 import { markProgrammaticInnerScroll } from './toolOutputWindow';
+import { chatReadingHeight } from './chatViewportAnchors';
 
 export interface TimelineFindMatch {
   blockId: string;
@@ -411,7 +412,7 @@ export function scrollFindMarkIntoHost(
   if (markRect.height <= 0 && markRect.width <= 0) return false;
   const maxTop = Math.max(0, host.scrollHeight - host.clientHeight);
   const markTopInHost = host.scrollTop + (markRect.top - hostRect.top) / zoom;
-  const centeredTop = markTopInHost - Math.max(0, (host.clientHeight - markRect.height / zoom) / 2);
+  const centeredTop = markTopInHost - Math.max(0, (chatReadingHeight(host, zoom) - markRect.height / zoom) / 2);
   host.scrollTop = Math.max(0, Math.min(Math.round(centeredTop), maxTop));
   return true;
 }

@@ -672,7 +672,7 @@ fn windows_msix_claude_roots_in_discovers_packaged_profiles() {
     fs::create_dir_all(packages.join("Microsoft.WindowsTerminal_123/LocalCache")).unwrap();
 
     let roots = windows_msix_claude_roots_in(dir.path());
-    assert_eq!(roots.len(), 4);
+    assert_eq!(roots.len(), 8);
     assert!(
         roots
             .iter()
@@ -684,6 +684,14 @@ fn windows_msix_claude_roots_in_discovers_packaged_profiles() {
                 PathBuf::from("LocalCache")
                     .join("Roaming")
                     .join("Claude-3p"),
+            )
+    }));
+    assert!(roots.iter().any(|p| {
+        p.ends_with("LocalCache/Roaming/Claude Nest")
+            || p.ends_with(
+                PathBuf::from("LocalCache")
+                    .join("Roaming")
+                    .join("Claude Nest"),
             )
     }));
 }

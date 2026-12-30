@@ -4,6 +4,7 @@
 mod desktop_actions;
 mod dictation;
 mod file_links;
+pub mod global_hotkey;
 mod host_commands;
 pub mod host_runtime;
 pub mod hub_auth;
@@ -11,6 +12,7 @@ mod node_probe;
 pub mod power_wake;
 pub mod runner_runtime;
 pub mod single_instance;
+pub mod taskbar_status;
 mod toast_activation;
 pub(crate) mod tray_and_selftest;
 pub mod webview_recovery;
@@ -69,6 +71,10 @@ pub(crate) fn is_quit_requested() -> bool {
     QUIT_REQUESTED.load(Ordering::SeqCst)
 }
 
+pub(crate) fn is_close_to_tray_enabled() -> bool {
+    CLOSE_TO_TRAY_ENABLED.load(Ordering::SeqCst)
+}
+
 pub(crate) fn mark_quit_requested() {
     QUIT_REQUESTED.store(true, Ordering::SeqCst);
 }
@@ -89,6 +95,7 @@ pub(crate) fn request_app_quit(app: &AppHandle) {
     let handle = app.clone();
     thread::spawn(move || {
         shutdown_active_single_instance_server();
+        global_hotkey::shutdown_global_hotkey();
         toast_activation::shutdown_toast_activator();
         let _ = release_main_webview(&handle);
         power_wake::unregister_system_power_listener();
@@ -330,6 +337,7 @@ fn release_main_webview_for_generation(app: &AppHandle, expected_generation: Opt
     }
     webview_recovery::on_window_released();
     reset_emitted_maximized_state();
+    taskbar_status::reset();
     clear_caption_hit_rects();
     if let Some(win) = app.get_webview_window("main") {
         window_state::capture_and_persist_window_placement(&win);
@@ -378,6 +386,7 @@ pub(crate) fn force_release_dead_main_webview(app: &AppHandle, expected_generati
     window_lifecycle::on_release_window();
     webview_recovery::on_window_released();
     reset_emitted_maximized_state();
+    taskbar_status::reset();
     clear_caption_hit_rects();
     if let Some(win) = app.get_webview_window("main") {
         window_state::capture_and_persist_window_placement(&win);
@@ -611,11 +620,15 @@ pub fn run_desktop_host() {
                         );
                         handle_main_window_metric_event(window, event);
                     }
-                    WindowEvent::Focused(true) => {
-                        window_state::consume_deferred_restore_maximized_on_user_interaction();
+                    WindowEvent::Focused(focused) => {
+                        if *focused {
+                            window_state::consume_deferred_restore_maximized_on_user_interaction();
+                        }
+                        taskbar_status::on_window_focused(window, *focused);
                     }
                     WindowEvent::Destroyed => {
                         reset_emitted_maximized_state();
+                        taskbar_status::reset();
                         window.state::<dictation::Dictation>().cancel();
                         let _ = window_lifecycle::notify_main_window_destroyed();
                     }
@@ -661,6 +674,7 @@ pub fn run_desktop_host() {
             host_commands::osmat_get_local_hub_token,
             host_commands::osmat_notify_desktop,
             host_commands::osmat_take_pending_notification_target,
+            taskbar_status::osmat_set_taskbar_status,
             desktop_actions::osmat_open_external,
             file_links::osmat_file_link,
             host_commands::osmat_runner_status,
@@ -672,6 +686,8 @@ pub fn run_desktop_host() {
             host_commands::osmat_runner_takeover_legacy,
             host_commands::osmat_get_launch_at_login,
             host_commands::osmat_set_launch_at_login,
+            host_commands::osmat_get_global_hotkey,
+            host_commands::osmat_set_global_hotkey,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -714,6 +730,7 @@ pub fn run_desktop_host() {
             if is_self_test {
                 spawn_self_test_runner(handle, opts.self_test_out.clone(), opts.self_test_stdout);
             } else if !QUIT_REQUESTED.load(Ordering::SeqCst) {
+                global_hotkey::init_global_hotkey(handle.clone());
                 // Start `osmat-runner` immediately without waiting for Codex CLI update latency
                 thread::spawn(|| {
                     let _ = ensure_osmat_runner_online_if_enabled();
@@ -744,6 +761,7 @@ pub fn run_desktop_host() {
             ) {
                 window_lifecycle::ExitRequestedAction::PreventExit => api.prevent_exit(),
                 window_lifecycle::ExitRequestedAction::RunCleanupAndAllowExit => {
+                    global_hotkey::shutdown_global_hotkey();
                     toast_activation::shutdown_toast_activator();
                     shutdown_active_single_instance_server();
                     power_wake::unregister_system_power_listener();
@@ -759,6 +777,7 @@ pub fn run_desktop_host() {
             }
         }
         RunEvent::Exit => {
+            global_hotkey::shutdown_global_hotkey();
             toast_activation::shutdown_toast_activator();
             shutdown_active_single_instance_server();
             power_wake::unregister_system_power_listener();

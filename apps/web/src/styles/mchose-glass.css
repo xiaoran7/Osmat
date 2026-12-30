@@ -12,7 +12,6 @@
   display: inline-flex; align-items: center; gap: 2px; padding: 3px;
   border-radius: 999px; border: 1px solid var(--remote-line); background: var(--well-bg); flex-shrink: 0;
 }
-.remote-main > header .mobile-menu-btn,
 .remote-main > header .expand-btn {
   border: 1px solid var(--remote-line); background: var(--well-bg);
 }
@@ -135,7 +134,7 @@
 
 /* 4. MCHOSE Floating Glass Top Bar (Stage Switcher, Utility Capsule, Menu & Window Circles) */
 :root[data-glass-active="true"] :is(
-  .header-glass-group, .remote-main > header .mobile-menu-btn,
+  .header-glass-group,
   .remote-main > header .expand-btn, .ht-settings-header .remote-icon-btn,
   .header-action-pill, .mp-header-pill, .header-back-btn
 ) {
@@ -151,7 +150,6 @@
 /* Override legacy white-icon fallback on default wallpaper so icons inside pearlescent glass stay crisp dark */
 :root[data-glass-active="true"][data-backdrop-kind="default"]:not([data-theme="dark"]):not([data-ultra-glass="true"]) :is(
   .remote-main > header .header-glass-group .remote-icon-btn,
-  .remote-main > header .mobile-menu-btn,
   .remote-main > header .expand-btn,
   .remote-main > header .win-caption-btn,
   .ht-settings-header .remote-icon-btn,
@@ -167,7 +165,6 @@
 }
 :root[data-glass-active="true"] :is(
   .header-glass-group .remote-icon-btn,
-  .remote-main > header .mobile-menu-btn,
   .remote-main > header .expand-btn,
   .ht-settings-header .remote-icon-btn
 ):hover {
@@ -278,7 +275,7 @@
   .todo-progress-card, .compaction-checkpoint, .stat-tile, .gate-callout, .dag-node,
   .m4-stage-card, .m4-relay-stage, .m4-choice-card, .skill-card, .memory-meter,
   .workspace-disclosure, .terminal-well, .product-tablist, .timeline-find-bar, .remote-notice,
-  .remote-approval, .composer-approval-bar, .composer-queue-bar, .remote-composer-folded,
+  .remote-approval, .composer-approval-bar, .composer-queue-bar,
   .sidebar-empty-card, .remote-attention-queue, .remote-account-card, .tool-group-pill,
   .dovet-empty, .dovet-composer, .mp-card, .mp-kpi-tile, .mp-probe-box,
   .ah-hub-hero, .ah-runner-card, .ah-hub-empty-card, .ah-history-disclosure-btn,
@@ -294,7 +291,7 @@
 :root[data-glass-active="true"] :is(
   .ah-session-card, .ah-history-card, .ah-tool-card:not(.is-compact),
   .ah-hub-approval-row, .dovet-msg-card, .mp-ledger-row, .mp-mcp-row,
-  .sidebar-ws-runner-row, .sidebar-ws-error, .sidebar-ws-history-item, .ctx-host-card
+  .sidebar-ws-runner-row, .sidebar-ws-error, .sidebar-ws-history-item, .ctx-host-section:not(.is-drawer) .ctx-host-card
 ) {
   background: var(--mg-card); border-color: var(--mg-border-soft);
   box-shadow: var(--mg-shadow);
@@ -319,7 +316,7 @@
 }
 :root[data-glass-active="true"] :is(
   dialog.v2-dialog, dialog.osmat-dialog, dialog.local-int-dialog,
-  .dev-detail-dialog, dialog.dovet-native-dialog, .host-telemetry-dialog
+  .dev-detail-dialog, dialog.dovet-native-dialog
 )::backdrop {
   backdrop-filter: none; -webkit-backdrop-filter: none;
 }
@@ -499,7 +496,7 @@
 
 @media (forced-colors: active) {
   :root[data-glass-active="true"] :is(
-    .header-glass-group, .remote-main > header .mobile-menu-btn,
+    .header-glass-group,
     .remote-main > header .expand-btn, .win-caption-btn,
     .remote-composer-card, .ah-composer-card, .welcome-gateway-banner, .ht-section-card, .ah-hub-hero,
     .composer-model-popover, .remote-attach-popover, .ht-sheet-panel, .product-toast

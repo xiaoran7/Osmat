@@ -13,6 +13,8 @@ import { resolveWireWorkspaceId } from './agenthubSessionTree';
 import { resolveRunnerRemoteAgents } from './agenthubWorkspaceFormat';
 import { exceedsUtf8Bytes, type RemoteRunnerInfo } from './agenthubRemoteClient';
 import { runningSendIntent } from './sendIntent';
+import { runWithDocumentSubmitPreflight, type DocumentSubmitModelLike } from './documentSubmitPreflight';
+import type { DocumentExtractFetchFn } from './documentAttachmentIntake';
 import { readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
 import type { RemoteLaunchTarget } from '../components/ComposerRemoteTargetPicker';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
@@ -733,10 +735,14 @@ export function submitMidRunPrompt(params: {
   composerTextRef: MutableRefObject<string>;
   draftScopeKey: string;
   draftScopeKeyRef: MutableRefObject<string>;
+  activeModel?: DocumentSubmitModelLike | null;
+  docPreflightRef?: MutableRefObject<boolean>;
+  extractFetchImpl?: DocumentExtractFetchFn;
 }): void {
   const {
     rawText, alternate = false, alreadyExpanded = false, runningSend, locale, store,
     attachedImages, composerTextRef, draftScopeKey, draftScopeKeyRef,
+    activeModel, docPreflightRef, extractFetchImpl,
   } = params;
   const trimmed = rawText.trim();
   const text = trimmed ? (alreadyExpanded ? trimmed : expandSlashCommandPrompt(trimmed, store.commands ?? []).text) : '';
@@ -751,24 +757,39 @@ export function submitMidRunPrompt(params: {
   const submittedQuoteIds = store.quotes.map((q) => q.id);
   const submittedImageIds = attachedImages.map((img) => img.id);
   const documents = store.attachedDocuments ?? [];
-  const queuedDocs = documents.length
-    ? documents.map(({ mediaType, dataBase64, name, extractedText }) => ({ mediaType, dataBase64, name, extractedText }))
-    : undefined;
-  const clearSubmitted = () => {
-    const clearLiveText = draftScopeKeyRef.current === submittedScopeKey
-      && shouldClearSubmittedDraft(composerTextRef.current, submittedDraft);
-    clearAcceptedLocalDraft(submittedScopeKey, submittedDraft, draftScopeKeyRef.current, composerTextRef);
-    if (clearLiveText) store.setComposerText('');
-    if (submittedQuoteIds.length > 0) store.clearQuotes(submittedSessionId, submittedQuoteIds);
-    if (submittedImageIds.length > 0) store.clearImageAttachments?.(submittedSessionId, submittedImageIds);
-    if (queuedDocs) store.clearDocumentAttachments?.(submittedSessionId, documents.map(doc => doc.id));
-  };
-  if (runningSendIntent(runningSend, alternate) === 'queue') {
-    if (queuedDocs) store.enqueuePrompt(fullText, activeSid, queuedImgs, queuedDocs);
-    else store.enqueuePrompt(fullText, activeSid, queuedImgs);
-    clearSubmitted();
-    store.pushToast(locale === 'en' ? 'Queued for next turn' : '已排入下一轮自动发送');
-  } else {
-    void store.steerActiveRun(fullText, queuedImgs, { targetSessionId: activeSid, onAccepted: clearSubmitted, ...(queuedDocs ? { documents: queuedDocs } : {}) });
-  }
+  runWithDocumentSubmitPreflight({
+    documents,
+    activeModel,
+    connectionMode: store.connectionMode,
+    isEn: locale === 'en',
+    inFlightRef: docPreflightRef,
+    scopeKey: submittedScopeKey,
+    scopeKeyRef: draftScopeKeyRef,
+    fetchImpl: extractFetchImpl,
+    onError: store.pushToast,
+    onReady: (resolvedDocuments) => {
+      const queuedDocs = resolvedDocuments?.length
+        ? resolvedDocuments
+        : documents.length
+          ? documents.map(({ mediaType, dataBase64, name, extractedText }) => ({ mediaType, dataBase64, name, extractedText }))
+          : undefined;
+      const clearSubmitted = () => {
+        const clearLiveText = draftScopeKeyRef.current === submittedScopeKey
+          && shouldClearSubmittedDraft(composerTextRef.current, submittedDraft);
+        clearAcceptedLocalDraft(submittedScopeKey, submittedDraft, draftScopeKeyRef.current, composerTextRef);
+        if (clearLiveText) store.setComposerText('');
+        if (submittedQuoteIds.length > 0) store.clearQuotes(submittedSessionId, submittedQuoteIds);
+        if (submittedImageIds.length > 0) store.clearImageAttachments?.(submittedSessionId, submittedImageIds);
+        if (queuedDocs) store.clearDocumentAttachments?.(submittedSessionId, documents.map(doc => doc.id));
+      };
+      if (runningSendIntent(runningSend, alternate) === 'queue') {
+        if (queuedDocs) store.enqueuePrompt(fullText, activeSid, queuedImgs, queuedDocs);
+        else store.enqueuePrompt(fullText, activeSid, queuedImgs);
+        clearSubmitted();
+        store.pushToast(locale === 'en' ? 'Queued for next turn' : '已排入下一轮自动发送');
+      } else {
+        void store.steerActiveRun(fullText, queuedImgs, { targetSessionId: activeSid, onAccepted: clearSubmitted, ...(queuedDocs ? { documents: queuedDocs } : {}) });
+      }
+    },
+  });
 }

@@ -78,6 +78,7 @@ async function controlCommand(
     const queued = response.data;
     if (queued?.status !== 'queued' || queued.client_cmd_id !== cmdId) return 'command_outcome_unknown';
     progress('queued');
+    let missingCommandPolls = 0;
     for (;;) {
       await pause(800, signal);
       let detail;
@@ -88,11 +89,23 @@ async function controlCommand(
         return 'command_outcome_unknown';
       }
       if (!detail.ok) return 'command_outcome_unknown';
-      const match = detail.data?.commands?.find(({ command }) => command.client_cmd_id === cmdId);
-      if (match && (match.command.host_generation !== hostGeneration || match.command.hub_session_id !== hubSessionId)) {
+      const liveBinding = detail.data?.binding;
+      if (
+        liveBinding === null ||
+        (liveBinding && (liveBinding.hub_session_id !== hubSessionId || liveBinding.host_generation !== hostGeneration))
+      ) {
         return 'command_outcome_unknown';
       }
-      if (match?.receipt) {
+      const match = detail.data?.commands?.find(({ command }) => command.client_cmd_id === cmdId);
+      if (!match) {
+        if (!liveBinding || ++missingCommandPolls >= 3) return 'command_outcome_unknown';
+        continue;
+      }
+      missingCommandPolls = 0;
+      if (match.command.host_generation !== hostGeneration || match.command.hub_session_id !== hubSessionId) {
+        return 'command_outcome_unknown';
+      }
+      if (match.receipt) {
         receipt = { ...match.receipt, client_cmd_id: cmdId, code: match.receipt.code ?? undefined };
         break;
       }

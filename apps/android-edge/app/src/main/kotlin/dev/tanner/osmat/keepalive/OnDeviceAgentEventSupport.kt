@@ -1,5 +1,7 @@
 package dev.tanner.osmat.keepalive
 
+import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
+import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -193,5 +195,27 @@ internal object OnDeviceAgentEventSupport {
             put("status", status); put("ok", ok); put("isError", !ok); put("durationMs", durationMs)
             put("output", safeOutput); put("outputPreview", safeOutput.take(600))
         })
+    }
+
+    fun resolveMagpieHeadersAndMcp(
+        configStore: SecureConfigStore,
+        magpieClient: MagpieCloudGatewayClient?,
+        resolvedBaseUrl: String,
+        targetHeaders: MutableMap<String, String>,
+        sessionId: String? = null,
+    ): List<String> {
+        val mpCfg = configStore.getMagpiePluginConfig()
+        val client = magpieClient ?: return emptyList()
+        if (!mpCfg.enabled) return emptyList()
+        val effMp = client.resolveEffectiveConnection()
+        if (effMp.baseUrl.isNotBlank() && HttpOriginGuard.isSameOrigin(resolvedBaseUrl, effMp.baseUrl)) {
+            if (!sessionId.isNullOrBlank()) targetHeaders["X-Magpie-Session"] = sessionId.trim()
+            if (effMp.pinnedAccount.isNotBlank()) targetHeaders["X-Magpie-Account"] = effMp.pinnedAccount
+            if (resolvedBaseUrl.startsWith("https://", ignoreCase = true) && effMp.cfClientId.isNotBlank() && effMp.cfClientSecret.isNotBlank()) {
+                targetHeaders["CF-Access-Client-Id"] = effMp.cfClientId
+                targetHeaders["CF-Access-Client-Secret"] = effMp.cfClientSecret
+            }
+        }
+        return mpCfg.enabledMcpServers
     }
 }

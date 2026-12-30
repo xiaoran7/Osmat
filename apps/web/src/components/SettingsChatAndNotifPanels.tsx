@@ -363,7 +363,7 @@ export function SettingsChatPanel({
               icon={<IconFileText size={15} />}
               title={isEn ? 'Skills & Tools' : '技能与工具'}
               detail={store.connectionMode === 'server-hub' || store.connectionMode === 'android-standalone'
-                ? (isEn ? 'Manage skills, tools and workspace memory' : '管理技能、工具范围、工作区记忆和自动梦游')
+                ? (isEn ? 'Manage skills, tools and workspace memory' : '管理技能、工具范围、工作区记忆和自动整理记忆')
                 : (isEn ? 'Manage skills and inspect their registered tool descriptions' : '管理可用技能，点击可查看对应工具与描述')}
               value={isEn ? `${enabledSkills} enabled` : `${enabledSkills} 项启用`}
               onClick={() => { captureOpener(); setSubView('skills'); }}

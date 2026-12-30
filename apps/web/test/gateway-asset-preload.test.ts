@@ -24,22 +24,33 @@ describe('Gateway cold-boot asset and preload diet', () => {
     vi.restoreAllMocks();
   });
 
-  it('declares 192x192 any maskable icon in manifest.webmanifest and aligns index.html and sw.js icons with public assets', () => {
+  it('declares separate any and maskable icons (including 512x512) in manifest.webmanifest and aligns index.html and sw.js icons with public assets', () => {
     const manifest = JSON.parse(readFileSync(resolve(PUBLIC_DIR, 'manifest.webmanifest'), 'utf8')) as {
       icons?: Array<{ src?: string; sizes?: string; type?: string; purpose?: string }>;
     };
     const icons = manifest.icons ?? [];
     expect(icons).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ src: '/icons/osma-icon-64.png', sizes: '64x64', type: 'image/png' }),
-        expect.objectContaining({ src: '/icons/osma-icon-128.png', sizes: '128x128', type: 'image/png', purpose: 'any maskable' }),
-        expect.objectContaining({ src: '/icons/osma-icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any maskable' }),
+        expect.objectContaining({ src: '/icons/osma-icon-64.png', sizes: '64x64', type: 'image/png', purpose: 'any' }),
+        expect.objectContaining({ src: '/icons/osma-icon-128.png', sizes: '128x128', type: 'image/png', purpose: 'any' }),
+        expect.objectContaining({ src: '/icons/osma-icon-128.png', sizes: '128x128', type: 'image/png', purpose: 'maskable' }),
+        expect.objectContaining({ src: '/icons/osma-icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' }),
+        expect.objectContaining({ src: '/icons/osma-icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'maskable' }),
+        expect.objectContaining({ src: '/icons/osma-icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' }),
+        expect.objectContaining({ src: '/icons/osma-icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' }),
       ]),
     );
     for (const icon of icons) {
+      expect(icon.purpose).not.toBe('any maskable');
+      expect(['any', 'maskable']).toContain(icon.purpose);
       expect(icon.src).toMatch(/^\/icons\/.+\.png$/);
       expect(existsSync(resolve(PUBLIC_DIR, icon.src!.replace(/^\//, '')))).toBe(true);
     }
+
+    const icon512 = readFileSync(resolve(PUBLIC_DIR, 'icons/osma-icon-512.png'));
+    expect(icon512.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    expect(icon512.readUInt32BE(16)).toBe(512);
+    expect(icon512.readUInt32BE(20)).toBe(512);
 
     const indexHtml = readFileSync(resolve(WEB_ROOT, 'index.html'), 'utf8');
     expect(indexHtml).toContain('<link rel="icon" type="image/png" sizes="64x64" href="./icons/osma-icon-64.png" />');

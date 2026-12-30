@@ -40,6 +40,7 @@ import { createProxyAwareServerFetch } from './outbound-http.js';
 import { killProcessTreeSafe } from './process-tree.js';
 import { executeSafeWebFetch, executeSafeWebSearch, stripHtmlToCleanText, validateSafePublicUrl } from './ssrf-fetch.js';
 import { Utf8TailRing } from './utf8-output.js';
+import { validateShellCommandAgainstOsmatIgnore } from './workspace-ignore.js';
 import { hasForbiddenPathSegment, isPathInsideRoot, isRelativeEscape } from './workspace-path-guard.js';
 
 export { executeSafeWebFetch, executeSafeWebSearch, stripHtmlToCleanText, validateSafePublicUrl };
@@ -264,6 +265,12 @@ export async function executeInteractiveTerminal(
   if (ctx.shellError && (!usesGuardedHostRunner || ctx.shellError !== ctx.workspace.shellError)) {
     const blocked = await ctx.shellError(command, activeCwd);
     if (blocked) return blockedResult(blocked);
+  }
+  if (engine === 'host-shell' || engine === 'builtin-shell') {
+    const ignoreBlocked = validateShellCommandAgainstOsmatIgnore(ctx.workspace.rootDir, command, activeCwd);
+    if (ignoreBlocked) {
+      return { ok: false, engine, cwd: activeCwd, exitCode: 126, stdout: '', stderr: ignoreBlocked, durationMs: 0, timedOut: false };
+    }
   }
 
   if (ctx.signal?.aborted) {

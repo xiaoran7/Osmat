@@ -342,11 +342,54 @@ mark.chat-find-mark.is-active { background: #a84b00; color: #ffffff; box-shadow:
 }
 .todo-progress-card { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 13px; border: 1px solid var(--remote-line); background: var(--remote-surface); box-shadow: var(--cds-shadow-sm); }
 
-/* Composer: Folded Pill, Inline Approval, Quote Tray, Queue Bar & Steer/Queue */
-.remote-composer-folded {
-  display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 42px; padding: 0 16px;
-  border-radius: 999px; border: 1px solid var(--remote-line-strong); background: var(--remote-surface);
-  color: var(--remote-muted); font-size: 14px; box-shadow: var(--cds-shadow-sm); cursor: pointer;
+/* Composer: Floating Compact Real Capsule, Inline Approval, Quote Tray, Queue Bar & Steer/Queue */
+:root[data-osmat-floating] .remote-composer-card.is-floating-compact,
+.remote-composer-card.is-floating-compact {
+  background: var(--remote-surface);
+  border-radius: 24px;
+  padding: 4px 5px 4px 12px;
+  gap: 4px;
+  min-height: 0;
+  max-height: 100%;
+  overflow: hidden;
+}
+.remote-composer-card.is-floating-compact .remote-composer-input-wrapper {
+  flex: 0 1 auto;
+  align-items: flex-end;
+  min-height: 36px;
+  gap: 4px;
+  overflow: hidden;
+}
+.remote-composer-card.is-floating-compact textarea {
+  min-height: 36px;
+  --extra-lines: 2lh;
+  font-size: 0.9375rem;
+  line-height: 1.45;
+  padding: 0 4px;
+  border-block: max(0px, (36px - 1lh) / 2) solid transparent;
+}
+.composer-floating-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  height: 36px;
+}
+.remote-composer-card.is-floating-compact .composer-tool-btn.is-add-plus,
+.remote-composer-card.is-floating-compact .composer-tool-btn.composer-mic,
+.remote-composer-card.is-floating-compact .remote-send-btn,
+.remote-composer-card.is-floating-compact .remote-interrupt-btn {
+  width: 34px;
+  height: 34px;
+}
+.remote-composer-card.is-floating-compact .composer-tool-btn.is-add-plus {
+  background: transparent;
+  color: var(--remote-secondary);
+}
+.remote-composer-card.is-floating-compact .composer-tool-btn.is-add-plus:hover,
+.remote-composer-card.is-floating-compact .composer-tool-btn.is-add-plus.active {
+  background: var(--remote-hover);
+  color: var(--remote-ink);
 }
 .composer-approval-bar {
   display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; padding: 12px 14px;
@@ -422,6 +465,11 @@ mark.chat-find-mark.is-active { background: #a84b00; color: #ffffff; box-shadow:
 .cmdk-search-row:focus-within { border-color: var(--cds-clay-ink); }
 .cmdk-search-row input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 16px; color: var(--remote-ink); }
 .cmdk-search-row input::-webkit-search-cancel-button { appearance: none; }
+.cmdk-search-row .cmdk-search-clear { color: var(--remote-secondary); border-radius: 8px; }
+.cmdk-search-row .cmdk-search-clear:focus-visible { outline: 2px solid var(--cds-clay); outline-offset: 2px; }
+@media (pointer: coarse) {
+  .cmdk-search-row .cmdk-search-clear { min-width: 44px; min-height: 44px; }
+}
 .cmdk-modes { display: flex; gap: 6px; margin-inline: 14px; }
 .cmdk-modes button, .cmdk-filter {
   color: var(--remote-secondary); font-size: .875rem; font-weight: 500; border: 0; border-radius: 18px;

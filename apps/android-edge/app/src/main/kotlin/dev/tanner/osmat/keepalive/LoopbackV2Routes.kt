@@ -131,6 +131,7 @@ internal class LoopbackV2Routes(
                     crossDeviceBridge = crossDeviceBridge,
                     sessionId = req.query["sessionId"],
                     harnessMode = req.query["harnessMode"],
+                    permissionPolicy = req.query["permissionPolicy"],
                 )
                 respond(200, snapshot.toJsonString())
                 return true

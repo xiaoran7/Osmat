@@ -11,7 +11,7 @@
   overscroll-behavior: contain;
 }
 .remote-modal-card:not(dialog) { animation: ht-fade-in 0.1s ease-out both; }
-:where(.host-telemetry-dialog, .ah-image-lightbox):not([open]) { transition: none; }
+.ah-image-lightbox:not([open]) { transition: none; }
 dialog:modal, dialog::backdrop { overscroll-behavior: contain; }
 dialog::backdrop { overflow: hidden; }
 dialog.osmat-dialog:not([open]) { display: none; }
@@ -20,7 +20,7 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
 /* Unified progressive top-layer <dialog> & ::backdrop entry/exit (@starting-style + allow-discrete) */
 :where(
   dialog.osmat-dialog, dialog.v2-dialog, dialog.local-int-dialog, .ctx-collab-dialog,
-  .host-telemetry-dialog, .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
+  .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
 ) {
   opacity: 0;
   transition-property: opacity, display, overlay;
@@ -30,17 +30,17 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
 }
 :where(
   dialog.osmat-dialog, dialog.v2-dialog, dialog.local-int-dialog, .ctx-collab-dialog,
-  .host-telemetry-dialog, .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
+  .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
 )[open] { opacity: 1; }
 @starting-style {
   :where(
     dialog.osmat-dialog, dialog.v2-dialog, dialog.local-int-dialog, .ctx-collab-dialog,
-    .host-telemetry-dialog, .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
+    .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
   )[open] { opacity: 0; }
 }
 :where(
   dialog.osmat-dialog, dialog.v2-dialog, dialog.local-int-dialog, .ctx-collab-dialog,
-  .host-telemetry-dialog, .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
+  .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
 )::backdrop {
   opacity: 0;
   transition-property: opacity, display, overlay;
@@ -50,19 +50,19 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
 }
 :where(
   dialog.osmat-dialog, dialog.v2-dialog, dialog.local-int-dialog, .ctx-collab-dialog,
-  .host-telemetry-dialog, .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
+  .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
 )[open]::backdrop { opacity: 1; }
 @starting-style {
   :where(
     dialog.osmat-dialog, dialog.v2-dialog, dialog.local-int-dialog, .ctx-collab-dialog,
-    .host-telemetry-dialog, .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
+    .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
   )[open]::backdrop { opacity: 0; }
 }
 @media (prefers-reduced-motion: no-preference) {
   .remote-modal-card:not(dialog) { animation: message-fade-up 0.2s var(--ease-out) both; }
   :where(
     dialog.osmat-dialog, dialog.v2-dialog, dialog.local-int-dialog, .ctx-collab-dialog,
-    .host-telemetry-dialog, .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
+    .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
   ) {
     translate: 0 10px;
     scale: 0.985;
@@ -72,12 +72,12 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
   }
   :where(
     dialog.osmat-dialog, dialog.v2-dialog, dialog.local-int-dialog, .ctx-collab-dialog,
-    .host-telemetry-dialog, .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
+    .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
   )[open] { translate: 0 0; scale: 1; }
   @starting-style {
     :where(
       dialog.osmat-dialog, dialog.v2-dialog, dialog.local-int-dialog, .ctx-collab-dialog,
-      .host-telemetry-dialog, .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
+      .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
     )[open] { translate: 0 10px; scale: 0.985; }
   }
 }

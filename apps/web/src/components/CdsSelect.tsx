@@ -11,6 +11,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { getActiveCssZoom } from '../utils/tauriHostBridge';
+import { useComboboxAria } from '../utils/useAccessibleOverlay';
 import { registerOverlayBackHandler } from './Primitives';
 
 export interface CdsSelectOption {
@@ -257,8 +258,13 @@ export function CdsSelect({
     }
   };
 
-  const activeDescendant =
-    open && effectiveActiveIndex >= 0 ? `${listId}-opt-${effectiveActiveIndex}` : undefined;
+  const combobox = useComboboxAria({
+    open,
+    activeIndex: effectiveActiveIndex,
+    itemCount: options.length,
+    listboxId: listId,
+    autocomplete: 'none',
+  });
 
   return (
     <>
@@ -266,11 +272,7 @@ export function CdsSelect({
         id={id}
         ref={triggerRef}
         type="button"
-        role="combobox"
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        aria-controls={open ? listId : undefined}
-        aria-activedescendant={activeDescendant}
+        {...combobox.comboboxProps}
         aria-label={label}
         title={`${label}：${selectedOption?.label ?? ''}`}
         disabled={disabled || options.length === 0}
@@ -306,7 +308,7 @@ export function CdsSelect({
         ? createPortal(
             <div
               ref={menuRef}
-              id={listId}
+              id={combobox.listboxId}
               role="listbox"
               aria-label={label}
               tabIndex={-1}
@@ -329,11 +331,8 @@ export function CdsSelect({
                 return (
                   <button
                     key={`${opt.value}-${idx}`}
-                    id={`${listId}-opt-${idx}`}
+                    {...combobox.getOptionProps(idx, { selected: isSelected })}
                     data-opt-idx={idx}
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
                     className={`cds-select-option ${isSelected ? 'selected' : ''} ${
                       isActive ? 'active' : ''
                     }`}

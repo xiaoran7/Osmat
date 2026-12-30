@@ -56,7 +56,7 @@ internal data class RemoteWork(
     val active get() = running || waiting
     val completed get() = state in setOf("idle", "completed", "done")
     val failed get() = state == "error" || state == "failed"
-    val stopped get() = state in setOf("interrupted", "stopped", "cancelled", "canceled", "exited", "terminated")
+    val stopped get() = state in setOf("interrupted", "stopped", "cancelled", "canceled", "exited", "terminated", "releasing_control")
 
     fun matchesTurn(otherTurn: String) = turnId.isBlank() || otherTurn.isBlank() || turnId == otherTurn
 
@@ -715,7 +715,7 @@ internal class RemoteWorkMonitor(
                 }
                 val state = when {
                     session.flag("online") == false || runner?.flag("online") == false -> "workstation_offline"
-                    !work.matchesTurn(turn) -> "stopped"
+                    !work.matchesTurn(turn) || raw == "releasing_control" -> "stopped"
                     nativeId.isNotBlank() && (raw == "idle" || raw == "unknown" || raw == "running") -> {
                         val hello = previews.getOrPut(work.runnerId) {
                             (runner?.get("hello") as? JsonObject)?.takeIf { it["discovery"] is JsonObject }

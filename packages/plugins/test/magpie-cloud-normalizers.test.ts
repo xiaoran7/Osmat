@@ -411,7 +411,7 @@ it('separates whole-day bucket overlap from exact event-timestamp cutoffs and pr
   const middayMs = Date.parse('2026-12-25T12:00:00Z');
   const midnightMs = Date.parse('2026-12-25T00:00:00Z');
 
-  // 1. Whole-day buckets (YYYY-MM-DD): half-open [ts, ts + DAY_MS) overlaps [cutoffMs, nowMs] iff ts <= nowMs && ts + DAY_MS > cutoffMs
+  // 1. Whole-day buckets (YYYY-MM-DD): half-open [ts, ts + DAY_MS) overlaps [cutoffMs, nowMs + 14h] iff ts <= nowMs + 14h && ts + DAY_MS > cutoffMs
   const dayBucketPayload = {
     series: [
       { time: '2026-11-24', calls: 10, input: 1000, output: 100 },
@@ -421,7 +421,7 @@ it('separates whole-day bucket overlap from exact event-timestamp cutoffs and pr
       { time: '2026-12-23', calls: 3, input: 300, output: 30 },
       { time: '2026-12-24', calls: 2, input: 200, output: 20 },
       { time: '2026-12-25', calls: 1, input: 100, output: 10 },
-      { time: '2026-12-26', calls: 8, input: 800, output: 80 },
+      { time: '2026-12-27', calls: 8, input: 800, output: 80 },
     ],
   };
   expect(normalizeUsageSummary(dayBucketPayload, '24h', middayMs).requests).toBe(3);
@@ -431,7 +431,7 @@ it('separates whole-day bucket overlap from exact event-timestamp cutoffs and pr
   // Exact midnight boundary: 2026-12-23 ends at 2026-12-24T00:00:00Z == cutoffMs, so excluded from 24h
   expect(normalizeUsageSummary(dayBucketPayload, '24h', midnightMs).requests).toBe(3);
 
-  // 2. Event timestamps (ISO datetime): cutoffMs <= ts <= nowMs without + DAY_MS extension
+  // 2. Event timestamps (ISO datetime): cutoffMs <= ts <= nowMs + 5m without + DAY_MS extension
   const eventPayload = {
     series: [
       { time: '2026-11-25T11:59:59Z', calls: 10, input: 1000, output: 100 },
@@ -441,7 +441,7 @@ it('separates whole-day bucket overlap from exact event-timestamp cutoffs and pr
       { time: '2026-12-24T11:59:59Z', calls: 3, input: 300, output: 30 },
       { time: '2026-12-24T12:00:00Z', calls: 1, input: 100, output: 10 },
       { time: '2026-12-25T12:00:00Z', calls: 2, input: 200, output: 20 },
-      { time: '2026-12-25T12:00:01Z', calls: 8, input: 800, output: 80 },
+      { time: '2026-12-25T12:06:00Z', calls: 8, input: 800, output: 80 },
     ],
   };
   expect(normalizeUsageSummary(eventPayload, '24h', middayMs).requests).toBe(3);
@@ -586,4 +586,52 @@ it('derives totalTokens from summed normalized byProvider buckets when top-level
     nowMs,
   );
   expect(explicitSummary.totalTokens).toBe(9999);
+});
+
+it('accepts UTC+ date-only buckets up to +14h and ISO clock skew up to +5m while rejecting far-future entries', () => {
+  const utc8MorningNowMs = Date.parse('2026-12-28T17:00:00Z');
+
+  // 1. UTC+8 gateway local morning date-only bucket (2026-12-29 is +7h ahead of 2026-12-28T17:00:00Z)
+  const utc8Bucket = summarizeUsageWindowFromSeries(
+    { series: [{ time: '2026-12-29', calls: 10, input: 1000, output: 200, cost: 0.5 }] },
+    '24h',
+    utc8MorningNowMs,
+  );
+  expect(utc8Bucket).toMatchObject({ requests: 10, totalTokens: 1200, costUsd: 0.5 });
+
+  // 2. UTC+14 exact boundary (+14h accepted, +14h00m01s rejected)
+  const utc14BoundaryNowMs = Date.parse('2026-12-28T10:00:00Z');
+  const utc14Accepted = summarizeUsageWindowFromSeries(
+    { series: [{ time: '2026-12-29', calls: 4, input: 400, output: 100, cost: 0.2 }] },
+    '24h',
+    utc14BoundaryNowMs,
+  );
+  expect(utc14Accepted).toMatchObject({ requests: 4, totalTokens: 500, costUsd: 0.2 });
+
+  const utc14Exceeded = summarizeUsageWindowFromSeries(
+    { series: [{ time: '2026-12-29', calls: 4, input: 400, output: 100, cost: 0.2 }] },
+    '24h',
+    utc14BoundaryNowMs - 1000,
+  );
+  expect(utc14Exceeded).toMatchObject({ requests: 0, totalTokens: 0, costUsd: 0 });
+
+  // 3. ISO timestamp minor clock lead (+5s and exact +5m accepted, >+5m rejected)
+  const isoClockLead = summarizeUsageWindowFromSeries(
+    {
+      series: [
+        { time: '2026-12-28T17:00:05Z', calls: 3, input: 300, output: 100, cost: 0.25 },
+        { time: '2026-12-28T17:05:00Z', calls: 2, input: 200, output: 50, cost: 0.125 },
+        { time: '2026-12-28T17:05:01Z', calls: 9, input: 900, output: 100, cost: 0.9 },
+        { time: '2026-12-28T17:06:00Z', calls: 11, input: 1100, output: 100, cost: 1.1 },
+      ],
+    },
+    '24h',
+    utc8MorningNowMs,
+  );
+  expect(isoClockLead).toMatchObject({ requests: 5, totalTokens: 650, costUsd: 0.375 });
+
+  // 4. Unparseable-only series still returns null (parseableCount === 0)
+  expect(
+    summarizeUsageWindowFromSeries({ series: [{ time: 'not-a-date', calls: 2, input: 100, output: 20 }] }, '24h', utc8MorningNowMs),
+  ).toBeNull();
 });

@@ -54,27 +54,27 @@ export function useSidebarMenu(open: boolean, onClose: () => void, ariaLabel: st
         below = sidebar.clientHeight - bottom - parseFloat(inset.paddingBottom);
       }
       const up = below < popup.scrollHeight && above > below;
-      const available = Math.floor(up ? above : below);
-      let height = 0;
-      for (const item of popup.querySelectorAll<HTMLElement>(':scope > *')) {
-        const end = item.offsetTop + item.offsetHeight + 5;
-        if (end > available) break;
-        height = end;
-      }
+      const available = Math.max(0, Math.floor(up ? above : below));
       popup.style.top = up ? 'auto' : `${sidebar.scrollTop + bottom}px`;
       popup.style.bottom = up ? `${sidebar.clientHeight - sidebar.scrollTop - top}px` : 'auto';
-      popup.style.maxHeight = `${height || Math.max(0, available)}px`;
+      popup.style.maxHeight = `${available}px`;
     };
     place();
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(place);
     if (tree) observer?.observe(tree);
     if (sidebar) observer?.observe(sidebar);
     if (trigger) observer?.observe(trigger);
+    if (popup) observer?.observe(popup);
+    const mutationObserver = popup && typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(place)
+      : null;
+    if (popup && mutationObserver) mutationObserver.observe(popup, { childList: true, subtree: true });
     tree?.addEventListener('scroll', onClose);
     sidebar?.addEventListener('scroll', onClose);
     return () => {
       unregister();
       observer?.disconnect();
+      mutationObserver?.disconnect();
       tree?.removeEventListener('scroll', onClose);
       sidebar?.removeEventListener('scroll', onClose);
       document.removeEventListener('pointerdown', outside);
@@ -330,7 +330,7 @@ export function SessionMoveToGroupMenu({
   const normalizedCurrent = typeof currentGroupId === 'string' && currentGroupId.trim() ? currentGroupId.trim() : null;
 
   return (
-    <div className="session-menu-group-block" role="none">
+    <div className="session-menu-group-block" role="none" onClick={(event) => event.stopPropagation()}>
       <div className="session-menu-divider" role="separator" />
       <button
         type="button"

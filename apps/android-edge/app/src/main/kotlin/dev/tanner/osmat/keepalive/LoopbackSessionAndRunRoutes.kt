@@ -98,6 +98,7 @@ internal class LoopbackSessionAndRunRoutes(
                             id = id,
                             title = title,
                             modelId = modelId,
+                            groupId = body["groupId"].strOrNull()?.trim().orEmpty(),
                             harnessMode = body["harnessMode"].strOrNull()?.trim()?.ifEmpty { "auto" } ?: "auto",
                             executionPlane = body["executionPlane"].strOrNull()?.trim()?.ifEmpty { "phone-direct-api" } ?: "phone-direct-api",
                             strengthProfile = body["strengthProfile"].strOrNull()?.trim().orEmpty(),
@@ -266,12 +267,18 @@ internal class LoopbackSessionAndRunRoutes(
                     val allowedToolsList = body["allowedTools"].arrOrNull()
                         ?.mapNotNull { it.strOrNull()?.trim()?.takeIf(String::isNotEmpty) }
                         ?.distinct()
+                    val groupIdPatch = when {
+                        !body.containsKey("groupId") -> null
+                        body["groupId"] is JsonNull -> ""
+                        else -> body["groupId"].strOrNull()?.trim() ?: ""
+                    }
                     val updated = try {
                         configStore.patchSessionMetadata(
                             sessionId = sessionId,
                             title = body["title"].strOrNull(),
                             pinned = body["pinned"].boolOrNull(),
                             archived = body["archived"].boolOrNull(),
+                            groupId = groupIdPatch,
                             modelId = body["modelId"].strOrNull(),
                             harnessMode = body["harnessMode"].strOrNull(),
                             executionPlane = body["executionPlane"].strOrNull(),
@@ -765,6 +772,7 @@ internal class LoopbackSessionAndRunRoutes(
         put("afterSeq", afterSeq)
         sub.oldestRetainedSeq?.let { put("oldestRetainedSeq", it) }
         put("latestSeq", sub.latestSeq)
+        put("finished", sub.finished)
         put(
             "message",
             "Requested cursor $afterSeq was evicted from run replay buffer; resync session state.",

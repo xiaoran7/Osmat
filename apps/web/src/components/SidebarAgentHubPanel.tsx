@@ -93,6 +93,7 @@ export interface SidebarAgentHubPanelProps {
   onOpenLocalSession?: (sessionId: string) => void;
   onOpenLocalSessionEntry?: (sessionId: string, entryId?: string, query?: string) => void;
   onOpenRemoteSession?: (runnerId: string, hubSessionId: string) => void;
+  onOpenAuthSettings?: () => void;
   onForkSession?: (sessionId: string) => void;
 }
 
@@ -108,6 +109,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   onOpenLocalSession,
   onOpenLocalSessionEntry,
   onOpenRemoteSession,
+  onOpenAuthSettings,
   onForkSession,
 }: SidebarAgentHubPanelProps) {
   const { locale, t } = useI18n();
@@ -122,8 +124,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   );
   const [selectedRunnerId, setSelectedRunnerId] = useState('all');
   const [selectedAgentId, setSelectedAgentId] = useState<string>('all');
-  const searchQuery = product.sessionSearchQuery;
-  const setSearchQuery = product.setSessionSearchQuery;
+  const { sessionSearchQuery: searchQuery, setSessionSearchQuery: setSearchQuery } = product;
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [visibleCount, setVisibleCount] = useState<number>(PAGE_SIZE);
   const [expandClicks, setExpandClicks] = useState<number>(0);
@@ -771,7 +772,10 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
             ) : null}
           </div>
         )}
-        <SidebarStatusBanner error={hub.error} gatewayPhase={hub.gatewayPhase} isEn={isEn} />
+        <SidebarStatusBanner
+          error={hub.error} gatewayPhase={hub.gatewayPhase} isEn={isEn} onSignIn={onOpenAuthSettings}
+          onRetry={hub.refreshSnapshot ? () => void hub.refreshSnapshot?.({ forceHello: true }) : undefined}
+        />
       </nav>
       {batchMode && (
         <SidebarBatchBar
@@ -780,6 +784,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
           remoteSelectedCount={batchSelection.remoteSelectedCount} allVisibleSelected={batchSelection.allVisibleSelected}
           selectedItems={batchSelection.selectedItems} deleting={batchDeleting}
           groups={sessionGroups} onApplyBatchMoveToGroup={(gid) => { void handleApplyBatchMoveToGroup(gid); }}
+          onCreateGroupForBatch={() => { groupCtl.openCreateDialogForBatch(batchSelection.selectedItems); }}
           onToggleSelectAll={toggleAllVisibleBatch} onApplyArchive={() => { void handleApplyBatchArchive(); }}
           onConfirmDelete={handleApplyBatchDelete}
         />

@@ -424,7 +424,12 @@ export async function handleCollabRoute(
     const slotId = decodeURIComponent(slotDiffMatch[1]!);
     const out = await runtime.slots.getSlotDiff(slotId);
     if (!out.ok || !out.diff) {
-      sendJson(res, 404, { ok: false, error: 'slot_not_found', message: out.error });
+      const isDiffFailed = out.errorCode === 'git_diff_failed';
+      sendJson(res, isDiffFailed ? 500 : 404, {
+        ok: false,
+        error: isDiffFailed ? 'git_diff_failed' : 'slot_not_found',
+        message: out.error,
+      });
       return true;
     }
     sendJson(res, 200, { ok: true, diff: out.diff });
