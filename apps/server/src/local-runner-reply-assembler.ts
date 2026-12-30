@@ -79,21 +79,7 @@ export class LocalReplyDeltaCache {
     return prefix;
   }
 
-  public clearSession(runnerId: string, hubSessionId: string, maxRetainedCursor?: number): void {
-    if (maxRetainedCursor !== undefined) {
-      let regressed = false;
-      for (const entry of this.entries.values()) {
-        if (entry.runnerId !== runnerId || entry.hubSessionId !== hubSessionId) continue;
-        for (const cursor of entry.segments.keys()) {
-          if (cursor > maxRetainedCursor) {
-            regressed = true;
-            break;
-          }
-        }
-        if (regressed) break;
-      }
-      if (!regressed) return;
-    }
+  public clearSession(runnerId: string, hubSessionId: string): void {
     for (const [key, entry] of this.entries) {
       if (entry.runnerId === runnerId && entry.hubSessionId === hubSessionId) {
         this.entries.delete(key);

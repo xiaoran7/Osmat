@@ -376,6 +376,7 @@ export function stabilizeSessions(
   snapshotCursor?: number,
   cursorReset?: boolean,
   retainedSessionKeys?: ReadonlySet<string>,
+  localDirectSessionKeys?: ReadonlySet<string>,
 ): RemoteSessionInfo[] {
   if (prev === next) return prev;
   const prevByKey = new Map(prev.map((s) => [`${s.runnerId}::${s.hubSessionId}`, s]));
@@ -383,7 +384,7 @@ export function stabilizeSessions(
   const stabilized = next.map((incoming, idx) => {
     const key = `${incoming.runnerId}::${incoming.hubSessionId}`;
     const old = prevByKey.get(key);
-    const session = preserveFinishedCodexTurn(old, reconcileSessionSnapshot(old, incoming, snapshotStartedAt, snapshotCursor, cursorReset, retainedSessionKeys?.has(key)));
+    const session = preserveFinishedCodexTurn(old, reconcileSessionSnapshot(old, incoming, snapshotStartedAt, snapshotCursor, cursorReset, retainedSessionKeys?.has(key), localDirectSessionKeys?.has(key)));
     if (old && sessionEqual(old, session)) {
       if (prev[idx] !== old) allSame = false;
       return old;

@@ -9,6 +9,8 @@ import { createPortal } from 'react-dom';
 import type { ModelDescriptor } from '@osmat/protocol';
 import { parseModelMentionsFromPrompt } from '../lib/composerMentionProviders';
 import { clearAcceptedLocalDraft, shouldClearSubmittedDraft } from '../lib/composerSubmitPreflight';
+import { runWithDocumentSubmitPreflight, type DocumentSubmitModelLike } from '../lib/documentSubmitPreflight';
+import type { DocumentExtractFetchFn } from '../lib/documentAttachmentIntake';
 import { triggerOsmatHaptic } from '../state/uiPreferences';
 import type { OsmatProductStore } from '../types/product';
 import { handleRovingSelectionKeyDown, resolveRovingTabIndex } from '../utils/useAccessibleOverlay';
@@ -47,6 +49,10 @@ export function submitLocalOrComparePrompt(params: {
   submittedScopeKey: string;
   draftScopeKeyRef: MutableRefObject<string>;
   composerTextRef: MutableRefObject<string>;
+  activeModel?: DocumentSubmitModelLike | null;
+  isEn?: boolean;
+  docPreflightRef?: MutableRefObject<boolean>;
+  extractFetchImpl?: DocumentExtractFetchFn;
 }): void {
   const {
     store,
@@ -57,6 +63,10 @@ export function submitLocalOrComparePrompt(params: {
     submittedScopeKey,
     draftScopeKeyRef,
     composerTextRef,
+    activeModel,
+    isEn = false,
+    docPreflightRef,
+    extractFetchImpl,
   } = params;
   const onAccepted = () => {
     triggerOsmatHaptic('confirm');
@@ -72,7 +82,23 @@ export function submitLocalOrComparePrompt(params: {
     });
     return;
   }
-  void store.sendPrompt(params.expandedPrompt, undefined, { onAccepted });
+  runWithDocumentSubmitPreflight({
+    documents: store.attachedDocuments ?? [],
+    activeModel,
+    connectionMode: store.connectionMode,
+    isEn,
+    inFlightRef: docPreflightRef,
+    scopeKey: submittedScopeKey,
+    scopeKeyRef: draftScopeKeyRef,
+    fetchImpl: extractFetchImpl,
+    onError: store.pushToast,
+    onReady: (resolvedDocuments) => {
+      void store.sendPrompt(params.expandedPrompt, undefined, {
+        onAccepted,
+        ...(resolvedDocuments?.length ? { documents: resolvedDocuments } : {}),
+      });
+    },
+  });
 }
 
 export interface MultiModelTargetPickerProps {

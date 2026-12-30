@@ -21,6 +21,13 @@ export interface BridgeEmergencyStopResult {
   message?: string;
 }
 
+export interface BridgeBiometricApprovalResult {
+  ok: boolean;
+  nonce?: string;
+  error?: string;
+  message?: string;
+}
+
 export interface ShizukuApprovalSignedEvent {
   ok: boolean;
   action: string;
@@ -75,6 +82,29 @@ export function parseBridgeEmergencyStopResult(raw: unknown): BridgeEmergencySto
     };
   } catch {
     return null;
+  }
+}
+
+export function parseBridgeBiometricApprovalResult(raw: unknown): BridgeBiometricApprovalResult {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return { ok: false, error: 'invalid_bridge_response' };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, error: 'invalid_bridge_response' };
+    }
+    const nonce = typeof parsed.nonce === 'string' && parsed.nonce.trim() ? parsed.nonce.trim() : undefined;
+    const error = typeof parsed.error === 'string' && parsed.error.trim() ? parsed.error.trim() : undefined;
+    const message = typeof parsed.message === 'string' && parsed.message.trim() ? parsed.message.trim() : undefined;
+    return {
+      ok: parsed.ok === true,
+      ...(nonce ? { nonce } : {}),
+      ...(error ? { error } : {}),
+      ...(message ? { message } : {}),
+    };
+  } catch {
+    return { ok: false, error: 'invalid_bridge_response' };
   }
 }
 

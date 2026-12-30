@@ -31,6 +31,13 @@ import java.util.Locale
  * Author: Tanner
  */
 internal object OnDeviceAgentHelpers {
+    fun toStoredThinkingBlock(block: PhoneDirectWireClient.AgentThinkingBlock) =
+        SecureConfigStore.StoredThinkingBlock(
+            thinking = block.thinking, signature = block.signature, redactedData = block.redactedData,
+            thoughtSignature = block.thoughtSignature, reasoningDetail = block.reasoningDetail,
+            reasoningDetailOrigin = block.reasoningDetailOrigin,
+        )
+
 
     private val json = Json { ignoreUnknownKeys = true }
     private val VALID_IMAGE_MIMES = setOf("image/png", "image/jpeg", "image/webp", "image/gif")
@@ -282,7 +289,16 @@ internal object OnDeviceAgentHelpers {
                             thoughtSignature = tc.thoughtSignature,
                         )
                     }
-                    val thinkingBlocks = m.thinkingBlocks.map { PhoneDirectWireClient.AgentThinkingBlock(it.thinking, it.signature, it.redactedData) }
+                    val thinkingBlocks = m.thinkingBlocks.map {
+                        PhoneDirectWireClient.AgentThinkingBlock(
+                            thinking = it.thinking,
+                            signature = it.signature,
+                            redactedData = it.redactedData,
+                            thoughtSignature = it.thoughtSignature,
+                            reasoningDetail = it.reasoningDetail,
+                            reasoningDetailOrigin = it.reasoningDetailOrigin,
+                        )
+                    }
                     if (m.content.isNotEmpty() || calls.isNotEmpty() || thinkingBlocks.isNotEmpty() || m.reasoningContent.isNotEmpty()) {
                         out.add(PhoneDirectWireClient.AgentMessage.Assistant(m.content, calls, thinkingBlocks, m.reasoningContent))
                         for (tc in calls) pendingCalls[tc.id] = tc.name
@@ -434,11 +450,14 @@ internal object OnDeviceAgentHelpers {
                         chars += m.reasoningContent.length
                     }
                     if (protocol == null || protocol == PhoneDirectWireClient.WireProtocol.MESSAGES) {
-                        for (tb in m.thinkingBlocks) chars += tb.thinking.length + tb.signature.length + tb.redactedData.length
+                        for (tb in m.thinkingBlocks) {
+                            chars += tb.thinking.length + tb.signature.length + tb.redactedData.length
+                            if (protocol == null) chars += tb.thoughtSignature.length
+                        }
                     } else if (protocol == PhoneDirectWireClient.WireProtocol.GEMINI) {
                         for (tb in m.thinkingBlocks) {
-                            if (tb.redactedData.isEmpty() && tb.signature.isNotBlank()) {
-                                chars += tb.thinking.length + tb.signature.length
+                            if (tb.reasoningDetail == null && tb.reasoningDetailOrigin.isBlank() && tb.redactedData.isEmpty() && tb.thoughtSignature.isNotBlank()) {
+                                chars += tb.thinking.length + tb.thoughtSignature.length
                             }
                         }
                     }

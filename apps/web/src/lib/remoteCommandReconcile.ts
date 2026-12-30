@@ -122,9 +122,13 @@ export function getSendPromptBlockReason(
   executionState: string | undefined,
   hostGen: string,
   sessionLocked: boolean,
+  desktopOccupied = false,
 ): string | null {
   if (executionState === 'releasing_control') {
     return '会话正在释放控制权，请稍候重试';
+  }
+  if (desktopOccupied) {
+    return 'Codex 桌面端正在占用此会话，请先在桌面端关闭或释放后再发送';
   }
   if (!hostGen) {
     return '该 Runner 尚未就绪（缺少 host_generation），请稍候自动同步';

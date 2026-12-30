@@ -30,6 +30,35 @@ export function normalizeDesktopNotificationTarget(
   return Object.keys(normalized).length > 0 ? normalized : undefined;
 }
 
+export interface DesktopTaskbarStatusPayload {
+  busy: boolean;
+  waitingCount: number;
+  unreadErrorCount: number;
+  attentionSeq: number;
+}
+
+export async function syncDesktopTaskbarStatus(
+  payload: DesktopTaskbarStatusPayload,
+): Promise<boolean> {
+  if (!isTauriDesktopHost()) return false;
+  const normalizeCount = (value: number): number =>
+    Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+  try {
+    return Boolean(
+      await invokeTauriCommand<boolean>('osmat_set_taskbar_status', {
+        status: {
+          busy: Boolean(payload.busy),
+          waitingCount: normalizeCount(payload.waitingCount),
+          unreadErrorCount: normalizeCount(payload.unreadErrorCount),
+          attentionSeq: normalizeCount(payload.attentionSeq),
+        },
+      }),
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function notifyDesktopNative(
   title: string,
   body: string,

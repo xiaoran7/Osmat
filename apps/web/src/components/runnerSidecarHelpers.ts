@@ -6,6 +6,7 @@
 import { getMessages, type OsmatLocale } from '../i18n/messages';
 import { fetchWithAndroidLoopbackAuth, resolveHubApiUrl } from '../state/productApiClient';
 import { createBoundedAbort, raceWithAbortSignal } from '../utils/boundedAbort';
+import { OSMAT_POWER_RESUMED_EVENT } from '../utils/experienceContinuity';
 import type {
   DesktopOsmatRunnerStatus,
   DesktopRunnerActionOutcome,
@@ -113,6 +114,39 @@ export function mergeHubAccountBindingStatus(
   return next;
 }
 
+export async function enrichTauriRunnerStatusWithHubBinding(
+  nativeStatus: DesktopOsmatRunnerStatus,
+  options: {
+    hasAgentHubAuth: boolean;
+    agentHubBaseUrl: string;
+    signal: AbortSignal;
+  },
+): Promise<DesktopOsmatRunnerStatus> {
+  if (
+    !options.hasAgentHubAuth ||
+    !nativeStatus.boundGateway ||
+    isGatewayMismatch(nativeStatus.boundGateway, options.agentHubBaseUrl) ||
+    typeof nativeStatus.accountBindingMismatch === 'boolean'
+  ) {
+    return nativeStatus;
+  }
+  try {
+    const hubRes = await fetchWithAndroidLoopbackAuth(
+      resolveHubApiUrl('/v1/desktop/osmat-runner/status'),
+      { signal: options.signal },
+    );
+    const hubData = (await raceWithAbortSignal(hubRes.json(), options.signal).catch(() => null)) as {
+      runner?: DesktopOsmatRunnerStatus;
+    } | null;
+    if (hubRes.ok && hubData?.runner) {
+      return mergeHubAccountBindingStatus(nativeStatus, hubData.runner);
+    }
+  } catch {
+    // Best-effort account mismatch merge; preserve Tauri IPC status.
+  }
+  return nativeStatus;
+}
+
 export function resolveRunnerBindAction(
   status: DesktopOsmatRunnerStatus | null,
   hasAgentHubAuth: boolean | undefined,
@@ -133,6 +167,23 @@ export function resolveRunnerBindAction(
     return { forceRebind: true, idleLabel: m.ahRunnerRebindIdle, busyLabel: m.ahRunnerRebindBusy };
   }
   return null;
+}
+
+export function subscribeWakeRefresh(onResume: () => void): () => void {
+  const doc = typeof document !== 'undefined' ? document : null;
+  const win = typeof window !== 'undefined' ? window : null;
+  const handleResume = () => {
+    if (doc && doc.visibilityState !== 'visible') return;
+    onResume();
+  };
+  doc?.addEventListener?.('visibilitychange', handleResume);
+  win?.addEventListener?.('online', handleResume);
+  win?.addEventListener?.(OSMAT_POWER_RESUMED_EVENT, handleResume);
+  return () => {
+    doc?.removeEventListener?.('visibilitychange', handleResume);
+    win?.removeEventListener?.('online', handleResume);
+    win?.removeEventListener?.(OSMAT_POWER_RESUMED_EVENT, handleResume);
+  };
 }
 
 export function formatLocalClockTime(ms: number): string {

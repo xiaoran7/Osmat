@@ -13,6 +13,7 @@ import { OsmatRemoteSidebar } from './components/OsmatRemoteSidebar';
 import { OsmatWelcome } from './components/OsmatWelcome';
 import { ProductToastViewport } from './components/ProductToastViewport';
 import { SettingsLoadingShell } from './components/SettingsLoadingShell';
+import { resolveAuthSettingsTarget } from './components/SidebarStatusBanner';
 import {
   applyOsmatTheme,
   readStoredOsmatTheme,
@@ -230,21 +231,19 @@ export function App() {
     }),
   });
 
-  const openSettingsAt = useCallback(
-    (category: SettingsCategoryId, subView?: string) => {
-      settingsNavSeqRef.current += 1;
-      setSettingsCategory(category);
-      setSettingsNavTarget({
-        category,
-        ...(subView ? { subView } : {}),
-        seq: settingsNavSeqRef.current,
-      });
-      store.setSettingsOpen(true);
-    },
-    [store],
-  );
+  const openSettingsAt = useCallback((category: SettingsCategoryId, subView?: string) => {
+    settingsNavSeqRef.current += 1;
+    setSettingsCategory(category);
+    setSettingsNavTarget({ category, ...(subView ? { subView } : {}), seq: settingsNavSeqRef.current });
+    store.setSettingsOpen(true);
+  }, [store]);
   openModelSettingsRef.current = () => openSettingsAt('connection', 'model');
   const openGatewaySettings = () => store.connectionMode === 'platform-gateway' ? openSettingsAt('remote') : openSettingsAt('connection', 'agenthub');
+  const openAuthSettings = useCallback(() => {
+    if (store.drawerOpen) store.setDrawerOpen(false);
+    const target = resolveAuthSettingsTarget(store.connectionMode);
+    openSettingsAt(target.category, target.subView);
+  }, [openSettingsAt, store]);
 
   const switchPrimaryStage = useCallback(
     (nextStage: PrimaryStageId, opts?: { clearRemote?: boolean }) => {
@@ -491,8 +490,8 @@ export function App() {
     agentHubConfigured: agentHub.configured, agentHubFcmEnabled: Boolean(prefs.notifications.agentHubFcmEnabled),
     agentHubSessions: agentHub.sessions, agentHubHydrated: agentHub.lastSyncedAt !== null && !agentHub.loading && !agentHub.fromCache,
     onOpenRemoteSession: openRemoteSessionWithTransition, onOpenAgentHubLobby: openAgentHubSidebar,
-    onOpenLocalSession: openLocalSessionWithTransition,
-    onCloseSettings: closeSettingsAndOverlays,
+    onOpenLocalSession: openLocalSessionWithTransition, onCloseSettings: closeSettingsAndOverlays,
+    onRefreshSnapshot: agentHub.refreshSnapshot,
   });
   useWebPushDeepLink({
     connectionMode: store.connectionMode,
@@ -506,8 +505,8 @@ export function App() {
     onOpenRemoteSession: openRemoteSessionWithTransition,
     onClearRemoteTarget: agentHub.clearRemoteTarget,
     onCloseSettings: closeSettingsAndOverlays,
+    onToast: store.pushToast,
   });
-
   const agentHubRef = useRef(agentHub);
   agentHubRef.current = agentHub;
   useEffect(() => {
@@ -544,6 +543,7 @@ export function App() {
           primaryStage={effectivePrimaryStage}
           onSwitchStage={switchPrimaryStage}
           onOpenRemoteSession={openRemoteSessionWithTransition}
+          onOpenAuthSettings={openAuthSettings}
           onForkSession={openForkSession}
           isMobile={isMobile}
         />

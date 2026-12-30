@@ -452,10 +452,16 @@ export function SettingsSwitchRow({
 export function SettingsFieldRow({
   title,
   detail,
+  descriptionId,
+  error,
+  errorId,
   children,
 }: {
   title: string;
   detail?: string;
+  descriptionId?: string;
+  error?: string;
+  errorId?: string;
   children: ReactNode;
 }) {
   return (
@@ -464,7 +470,15 @@ export function SettingsFieldRow({
         <span className="ht-row-title">{title}</span>
         {detail && <DetailHelpToggletip title={title} detail={detail} />}
       </div>
+      {detail && descriptionId ? (
+        <span id={descriptionId} className="visually-hidden">{detail}</span>
+      ) : null}
       {children}
+      {error ? (
+        <span id={errorId} role="alert" className="muted-text" style={{ color: 'var(--danger-ink)', fontSize: 12 }}>
+          {error}
+        </span>
+      ) : null}
     </div>
   );
 }

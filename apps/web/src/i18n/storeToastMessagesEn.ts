@@ -87,4 +87,7 @@ export const STORE_TOAST_MESSAGES_EN = {
   workspaceFilesReadFileFailed: 'Unable to read file',
   workspaceFilesQuoteToChat: 'Quote in chat',
   toastFileQuoted: (filePath: string) => `Quoted ${filePath}`,
+
+  // Web Push & remote deep links
+  toastRemoteDeepLinkUnavailable: 'The workstation or session from this notification is unavailable in the current workspace. Check the workspace switcher or devices list.',
 } as const satisfies StoreToastMessages;

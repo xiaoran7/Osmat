@@ -8,10 +8,15 @@ import { setBootstrapSwrTenantScope } from '../state/bootstrapSwrCache';
 import { clearPlatformTenantCaches } from './platformCacheReset';
 import { markGatewayAuthHint } from './gatewayBootPreload';
 import { fetchPlatformAccount, logoutPlatformAccount, type PlatformAccountView } from './platformGateway';
-import { disablePlatformWebPush } from './platformPush';
+import { disablePlatformWebPush, teardownForeignPlatformWebPush } from './platformPush';
 
 export function resolvePlatformTenantScope(account: PlatformAccountView | null | undefined): string {
   return account ? `${account.user.user_id}:${account.workspace?.workspace_owner_id ?? ''}` : '';
+}
+
+function resolveScopeUserId(scope: string): string {
+  const sep = scope.indexOf(':');
+  return sep >= 0 ? scope.slice(0, sep) : scope;
 }
 
 export async function performPlatformSignOut(): Promise<void> {
@@ -35,6 +40,7 @@ export function applyFetchedPlatformAccount(next: PlatformAccountView | null): P
   setBootstrapSwrTenantScope(scope);
   if (next) {
     markGatewayAuthHint();
+    void teardownForeignPlatformWebPush(next.user.user_id).catch(() => {});
   } else {
     clearPlatformTenantCaches();
     void disablePlatformWebPush({ skipServerDelete: true }).catch(() => {});
@@ -45,10 +51,20 @@ export function applyFetchedPlatformAccount(next: PlatformAccountView | null): P
 export function usePlatformTenantScope() {
   const lastScopeRef = useRef('');
   const applyAccountScope = useCallback((next: PlatformAccountView | null | undefined) => {
+    const prevScope = lastScopeRef.current;
     const nextScope = resolvePlatformTenantScope(next);
-    if (lastScopeRef.current && lastScopeRef.current !== nextScope) {
+    if (prevScope && prevScope !== nextScope) {
       clearPlatformTenantCaches();
-      if (next) markGatewayAuthHint();
+      const prevUserId = resolveScopeUserId(prevScope);
+      const nextUserId = next?.user.user_id ?? '';
+      if (next) {
+        markGatewayAuthHint();
+        if (prevUserId && prevUserId !== nextUserId) {
+          void teardownForeignPlatformWebPush(nextUserId).catch(() => {});
+        }
+      } else {
+        void disablePlatformWebPush({ skipServerDelete: true }).catch(() => {});
+      }
     }
     lastScopeRef.current = nextScope;
     setBootstrapSwrTenantScope(nextScope);

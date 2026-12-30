@@ -4,9 +4,8 @@
  * - Enforces `realpath` containment (blocks symlink escape) and bounded chunk reads (blocks large-file OOM)
  * Author: Tanner
  */
-import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { lstat, mkdir, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { lstat, mkdir, readdir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, parse, relative, resolve } from 'node:path';
 import type {
@@ -16,6 +15,7 @@ import type {
   WorkspaceTreeFileItem,
 } from '@osmat/protocol';
 import { decodeUtf8Prefix, isDirectoryAsync, mapWithConcurrency, pathExists, readFilePrefix, safeRealpath, safeRealpathAsync } from './workspace-fs-helpers.js';
+import { readWorkspaceGitMetadata, type WorkspaceGitMeta } from './workspace-git-meta.js';
 import {
   canonicalizeSegment, expandHomeDir, FORBIDDEN_PATH_SEGMENTS, hasForbiddenPathSegment, hasInvalidPathChars,
   IGNORED_TREE_DIRS, isAbsoluteWorkspacePath, isPathInsideRoot, isProtectedSystemPath, isSensitivePreviewFile, makeWorkspaceId,
@@ -23,163 +23,11 @@ import {
 
 const MAX_PREVIEW_BYTES = 64 * 1024;
 const MAX_PREVIEW_CHARS = 24_000;
-const GIT_META_TTL_MS = 6_000;
 
-interface WorkspaceGitMeta {
-  isGitRepo: boolean;
-  gitBranch?: string;
-  gitDirtyCount?: number;
-  gitAhead?: number;
-  gitBehind?: number;
-  gitRepoName?: string;
-  gitLastCommitHash?: string;
-  gitLastCommitSubject?: string;
-}
-
-const gitMetaCache = new Map<string, { at: number; meta: WorkspaceGitMeta }>();
-
-function execGitBrief(cwd: string, args: string[], timeoutMs = 1_100): Promise<string | null> {
-  return new Promise((done) => {
-    execFile('git', args, { cwd, windowsHide: true, timeout: timeoutMs, maxBuffer: 128 * 1024 }, (err, stdout) => {
-      done(err ? null : String(stdout ?? ''));
-    });
-  });
-}
-
-function parseRepoNameFromRemote(rawUrl: string): string | undefined {
-  const clean = rawUrl.trim().replace(/\.git$/i, '');
-  if (!clean) return undefined;
-  // Strip any embedded credentials (`https://user:pass@host/owner/repo`)
-  const scpMatch = /^(?:[^@\s]+@)?([^:\s/]+):([^/\s]+\/[^/\s]+)$/.exec(clean);
-  if (scpMatch) return scpMatch[2]!.replace(/^\/+/, '');
-  try {
-    const u = new URL(clean);
-    const segs = u.pathname.split('/').filter(Boolean);
-    if (segs.length >= 2) return `${segs[segs.length - 2]}/${segs[segs.length - 1]}`;
-    return segs[0] || u.hostname;
-  } catch {
-    return undefined;
-  }
-}
-
-async function readFastGitHeadAndOrigin(cwd: string): Promise<{ isGitRepo: boolean; branch?: string; repoName?: string }> {
-  const dotGit = join(cwd, '.git');
-  let st;
-  try {
-    st = await stat(dotGit);
-  } catch {
-    return { isGitRepo: false };
-  }
-  try {
-    let gitDir = dotGit;
-    if (st.isFile()) {
-      const ptr = (await readFile(dotGit, 'utf8')).trim();
-      if (ptr.startsWith('gitdir:')) {
-        gitDir = resolve(cwd, ptr.slice(7).trim());
-      }
-    }
-    let branch: string | undefined;
-    const headRaw = await readFile(join(gitDir, 'HEAD'), 'utf8').catch(() => null);
-    if (headRaw !== null) {
-      const head = headRaw.trim();
-      if (head.startsWith('ref: refs/heads/')) branch = head.slice('ref: refs/heads/'.length).trim() || undefined;
-      else if (head.length >= 7) branch = head.slice(0, 7);
-    }
-    let repoName: string | undefined;
-    let cfgText = await readFile(join(gitDir, 'config'), 'utf8').catch(() => null);
-    if (cfgText === null) {
-      const commonRel = (await readFile(join(gitDir, 'commondir'), 'utf8').catch(() => '')).trim();
-      if (commonRel) cfgText = await readFile(join(resolve(gitDir, commonRel), 'config'), 'utf8').catch(() => null);
-    }
-    if (cfgText !== null) {
-      const remoteOriginBlock = /\[remote\s+"origin"\]([\s\S]*?)(?:\n\[|$)/.exec(cfgText);
-      const urlMatch = remoteOriginBlock ? /^\s*url\s*=\s*(.+)$/m.exec(remoteOriginBlock[1]!) : null;
-      if (urlMatch?.[1]) repoName = parseRepoNameFromRemote(urlMatch[1]);
-    }
-    return { isGitRepo: true, branch, repoName };
-  } catch {
-    return { isGitRepo: true };
-  }
-}
-
-async function readWorkspaceGitMetadata(cwd: string, force = false): Promise<WorkspaceGitMeta> {
-  const cached = gitMetaCache.get(cwd);
-  if (!force && cached && Date.now() - cached.at < GIT_META_TTL_MS) return { ...cached.meta };
-
-  const fast = await readFastGitHeadAndOrigin(cwd);
-  if (!fast.isGitRepo) {
-    const nonGit: WorkspaceGitMeta = { isGitRepo: false };
-    gitMetaCache.set(cwd, { at: Date.now(), meta: nonGit });
-    return nonGit;
-  }
-
-  const [statusRaw, logRaw] = await Promise.all([
-    execGitBrief(cwd, ['status', '--porcelain=v1', '-b']),
-    execGitBrief(cwd, ['log', '-1', '--format=%h\t%s']),
-  ]);
-
-  let gitBranch = fast.branch;
-  let gitDirtyCount: number | undefined;
-  let gitAhead: number | undefined;
-  let gitBehind: number | undefined;
-
-  if (statusRaw !== null) {
-    const lines = statusRaw.split(/\r?\n/);
-    let dirty = 0;
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i]!;
-      if (i === 0 && line.startsWith('## ')) {
-        const rest = line.slice(3).trim();
-        const bracketMatch = /\[([^\]]+)\]\s*$/.exec(rest);
-        if (bracketMatch?.[1]) {
-          const aheadM = /ahead\s+(\d+)/i.exec(bracketMatch[1]);
-          const behindM = /behind\s+(\d+)/i.exec(bracketMatch[1]);
-          if (aheadM) gitAhead = Number.parseInt(aheadM[1]!, 10);
-          if (behindM) gitBehind = Number.parseInt(behindM[1]!, 10);
-        }
-        const beforeBracket = bracketMatch ? rest.slice(0, bracketMatch.index).trim() : rest;
-        const dots = beforeBracket.indexOf('...');
-        const rawBranch = (dots === -1 ? beforeBracket : beforeBracket.slice(0, dots))
-          .replace(/^No commits yet on /, '')
-          .trim();
-        if (rawBranch && !rawBranch.startsWith('HEAD (')) gitBranch = rawBranch;
-        else if (rawBranch.startsWith('HEAD (') && !gitBranch) gitBranch = 'HEAD';
-      } else if (line.trim().length > 0) {
-        dirty += 1;
-      }
-    }
-    gitDirtyCount = dirty;
-  }
-
-  let gitLastCommitHash: string | undefined;
-  let gitLastCommitSubject: string | undefined;
-  if (logRaw && logRaw.trim()) {
-    const firstLine = logRaw.split(/\r?\n/, 1)[0] ?? '';
-    const tabIdx = firstLine.indexOf('\t');
-    if (tabIdx > 0) {
-      gitLastCommitHash = firstLine.slice(0, tabIdx).trim() || undefined;
-      gitLastCommitSubject = firstLine.slice(tabIdx + 1).trim().slice(0, 120) || undefined;
-    }
-  }
-
-  const meta: WorkspaceGitMeta = {
-    isGitRepo: true,
-    ...(gitBranch ? { gitBranch } : {}),
-    ...(gitDirtyCount !== undefined ? { gitDirtyCount } : {}),
-    ...(gitAhead !== undefined && gitAhead > 0 ? { gitAhead } : {}),
-    ...(gitBehind !== undefined && gitBehind > 0 ? { gitBehind } : {}),
-    ...(fast.repoName ? { gitRepoName: fast.repoName } : {}),
-    ...(gitLastCommitHash ? { gitLastCommitHash } : {}),
-    ...(gitLastCommitSubject ? { gitLastCommitSubject } : {}),
-  };
-
-  if (gitMetaCache.size >= 64) {
-    const oldest = gitMetaCache.keys().next().value;
-    if (oldest !== undefined) gitMetaCache.delete(oldest);
-  }
-  gitMetaCache.set(cwd, { at: Date.now(), meta });
-  return { ...meta };
-}
+export type RegisteredWorkspaceResolution =
+  | { status: 'ok'; path: string }
+  | { status: 'missing'; path: string }
+  | { status: 'unregistered' };
 
 const GIT_PROBE_CONCURRENCY = 4;
 const BROWSE_PROBE_CONCURRENCY = 8;
@@ -306,7 +154,7 @@ export class RegisteredWorkspaceBrowser {
     await mapWithConcurrency(list, GIT_PROBE_CONCURRENCY, async (ws) => {
       ws.exists = await pathExists(ws.path);
       if (ws.exists) {
-        applyGitMeta(ws, await readWorkspaceGitMetadata(ws.path, forceRefresh));
+        applyGitMeta(ws, await readWorkspaceGitMetadata(ws.path, forceRefresh, (p) => this.isProtectedPath(p)));
       } else {
         applyGitMeta(ws, { isGitRepo: false });
       }
@@ -321,7 +169,7 @@ export class RegisteredWorkspaceBrowser {
     const id = makeWorkspaceId(resolved);
     const isGlobal = this.workspaces.has(id);
     const entry = isGlobal ? this.registerWorkspace(resolved, true) : this.registerScopedEntry(resolved, true);
-    applyGitMeta(entry, await readWorkspaceGitMetadata(resolved, forceRefresh));
+    applyGitMeta(entry, await readWorkspaceGitMetadata(resolved, forceRefresh, (p) => this.isProtectedPath(p)));
     return { ...entry };
   }
 
@@ -426,7 +274,7 @@ export class RegisteredWorkspaceBrowser {
       return { ok: false, created: false, error: 'forbidden_workspace_path', message: '该目录解析后落入受保护路径，禁止选择。' };
     }
     const entry = this.registerWorkspace(abs, true);
-    applyGitMeta(entry, await readWorkspaceGitMetadata(abs, true));
+    applyGitMeta(entry, await readWorkspaceGitMetadata(abs, true, (p) => this.isProtectedPath(p)));
     this.persistWorkspaces();
     return { ok: true, created, workspace: { ...entry } };
   }
@@ -499,22 +347,31 @@ export class RegisteredWorkspaceBrowser {
     );
   }
 
-  public async resolveRegisteredWorkspacePathAsync(pathOrId?: string): Promise<string | null> {
+  public async resolveRegisteredWorkspaceStatusAsync(pathOrId?: string): Promise<RegisteredWorkspaceResolution> {
     const clean = pathOrId?.trim() || this.defaultWorkspaceRoot;
     const byId = this.workspaces.get(clean) ?? this.scopedWorkspaces.get(clean);
     const abs = byId?.path ?? resolve(clean);
     const lookupId = makeWorkspaceId(abs);
-    const direct = this.workspaces.get(lookupId) ?? this.scopedWorkspaces.get(lookupId);
-    if (direct && relative(direct.path, abs) === '') return (await pathExists(direct.path)) ? direct.path : null;
+    const direct = byId ?? this.workspaces.get(lookupId) ?? this.scopedWorkspaces.get(lookupId);
+    if (direct && relative(direct.path, abs) === '') {
+      return (await pathExists(direct.path))
+        ? { status: 'ok', path: direct.path }
+        : { status: 'missing', path: direct.path };
+    }
     const real = await safeRealpathAsync(abs);
-    if (!real) return null;
+    if (!real) return { status: 'unregistered' };
     for (const pool of [this.workspaces.values(), this.scopedWorkspaces.values()]) {
       for (const ws of pool) {
         const registered = await safeRealpathAsync(ws.path);
-        if (registered && relative(registered, real) === '') return ws.path;
+        if (registered && relative(registered, real) === '') return { status: 'ok', path: ws.path };
       }
     }
-    return null;
+    return { status: 'unregistered' };
+  }
+
+  public async resolveRegisteredWorkspacePathAsync(pathOrId?: string): Promise<string | null> {
+    const resolved = await this.resolveRegisteredWorkspaceStatusAsync(pathOrId);
+    return resolved.status === 'ok' ? resolved.path : null;
   }
 
   public async browseDirectory(rawPath?: string): Promise<WorkspaceBrowseResult> {
@@ -581,10 +438,14 @@ export class RegisteredWorkspaceBrowser {
     subPath?: string,
     recursive = false,
   ): Promise<{ ok: boolean; error?: string; workspacePath?: string; files: WorkspaceTreeFileItem[]; truncated?: boolean }> {
-    const root = await this.resolveRegisteredWorkspacePathAsync(workspacePath);
-    if (!root) {
+    const resolved = await this.resolveRegisteredWorkspaceStatusAsync(workspacePath);
+    if (resolved.status === 'unregistered') {
       return { ok: false, error: 'workspace_not_registered', files: [] };
     }
+    if (resolved.status === 'missing') {
+      return { ok: false, error: 'workspace_missing', workspacePath: resolved.path, files: [] };
+    }
+    const root = resolved.path;
     const realRoot = await safeRealpathAsync(root);
     if (!realRoot) return { ok: false, error: 'workspace_missing', workspacePath: root, files: [] };
 
@@ -707,11 +568,15 @@ export class RegisteredWorkspaceBrowser {
     workspacePath: string | undefined,
     relFile: string,
   ): Promise<{ ok: boolean; status: number; error?: string; path: string; content: string; truncated: boolean }> {
-    const root = await this.resolveRegisteredWorkspacePathAsync(workspacePath);
+    const resolved = await this.resolveRegisteredWorkspaceStatusAsync(workspacePath);
     const clean = relFile.replace(/^[/\\]+/, '');
-    if (!root) {
+    if (resolved.status === 'unregistered') {
       return { ok: false, status: 403, error: 'workspace_not_registered', path: clean, content: '未注册的工作区目录，已拦截读取', truncated: false };
     }
+    if (resolved.status === 'missing') {
+      return { ok: false, status: 404, error: 'workspace_missing', path: clean, content: '工作区目录不存在', truncated: false };
+    }
+    const root = resolved.path;
     const realRoot = await safeRealpathAsync(root);
     if (!realRoot) {
       return { ok: false, status: 404, error: 'workspace_missing', path: clean, content: '工作区目录不存在', truncated: false };

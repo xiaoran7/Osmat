@@ -6,6 +6,7 @@
  * Author: Tanner
  */
 import { useEffect, useRef, useState } from 'react';
+import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import { isPlatformGatewayBuild, usePlatformGateway } from '../lib/platformGateway';
 import {
   claimWebPushDeepLinkConsumer,
@@ -36,6 +37,7 @@ export interface UseWebPushDeepLinkParams {
   onOpenRemoteSession: (runnerId: string, hubSessionId: string) => void;
   onClearRemoteTarget: () => void;
   onCloseSettings: () => void;
+  onToast?: (message: string) => void;
 }
 
 interface PendingDeepLinkState {
@@ -74,6 +76,7 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
     onOpenRemoteSession,
     onClearRemoteTarget,
     onCloseSettings,
+    onToast,
   } = params;
   const isGateway = connectionMode === 'platform-gateway';
   const { account } = usePlatformGateway();
@@ -82,6 +85,7 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
 
   const initialTargetRef = useRef<RemoteDeepLinkTarget | null>(null);
   const commitPendingTargetRef = useRef<RemoteDeepLinkTarget | null>(null);
+  const notifiedUnresolvedPendingRef = useRef<PendingDeepLinkState | null>(null);
   const [pending, setPending] = useState<PendingDeepLinkState | null>(() => {
     if (typeof window === 'undefined') return null;
     if (!isGateway && !isPlatformGatewayBuild()) return null;
@@ -101,6 +105,7 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
     onOpenRemoteSession,
     onClearRemoteTarget,
     onCloseSettings,
+    onToast,
   });
   latestRef.current = {
     isGateway,
@@ -113,6 +118,7 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
     onOpenRemoteSession,
     onClearRemoteTarget,
     onCloseSettings,
+    onToast,
   };
 
   useEffect(() => {
@@ -208,6 +214,10 @@ export function useWebPushDeepLink(params: UseWebPushDeepLinkParams): void {
       return;
     }
     commitPendingTargetRef.current = null;
+    if (notifiedUnresolvedPendingRef.current !== pending) {
+      notifiedUnresolvedPendingRef.current = pending;
+      latestRef.current.onToast?.(getActiveStoreMessages().toastRemoteDeepLinkUnavailable);
+    }
     setPending((prev) => (prev === pending ? null : prev));
     if (pending.source === 'query') {
       latestRef.current.onClearRemoteTarget();

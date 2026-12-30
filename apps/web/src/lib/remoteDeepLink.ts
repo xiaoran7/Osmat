@@ -64,6 +64,31 @@ export function parseServiceWorkerDeepLinkMessage(data: unknown, origin: string)
   return { runnerId, sessionId };
 }
 
+export type RunnerlessSessionResolution =
+  | { status: 'unique'; session: RemoteSessionRef }
+  | { status: 'missing' }
+  | { status: 'ambiguous' };
+
+export function resolveRunnerlessRemoteSession(
+  hubSessionId: string,
+  sessions: ReadonlyArray<RemoteSessionRef>,
+): RunnerlessSessionResolution {
+  const sessionId = trimmed(hubSessionId);
+  if (!sessionId) return { status: 'missing' };
+  let uniqueMatch: RemoteSessionRef | null = null;
+  for (const s of sessions) {
+    if (s.hubSessionId !== sessionId) continue;
+    const rid = trimmed(s.runnerId);
+    if (!rid) continue;
+    if (!uniqueMatch) {
+      uniqueMatch = { runnerId: rid, hubSessionId: s.hubSessionId };
+    } else if (uniqueMatch.runnerId !== rid) {
+      return { status: 'ambiguous' };
+    }
+  }
+  return uniqueMatch ? { status: 'unique', session: uniqueMatch } : { status: 'missing' };
+}
+
 export function resolveRemoteDeepLinkTarget(
   target: RemoteDeepLinkTarget,
   sessions: ReadonlyArray<RemoteSessionRef>,
@@ -75,8 +100,8 @@ export function resolveRemoteDeepLinkTarget(
     const exact = sessions.find((s) => s.runnerId === runnerId && s.hubSessionId === sessionId);
     return exact ? { runnerId: exact.runnerId, hubSessionId: exact.hubSessionId } : null;
   }
-  const bySession = sessions.find((s) => s.hubSessionId === sessionId);
-  return bySession ? { runnerId: bySession.runnerId, hubSessionId: bySession.hubSessionId } : null;
+  const resolved = resolveRunnerlessRemoteSession(sessionId, sessions);
+  return resolved.status === 'unique' ? resolved.session : null;
 }
 
 export function buildRemoteDeepLinkSearch(currentSearch: string, target: RemoteSessionRef | null): string {

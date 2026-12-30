@@ -6,7 +6,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateRawSync, deflateSync } from 'node:zlib';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MAX_EXTRACT_DOCUMENT_BYTES } from '@osmat/protocol';
 import { clearDocumentExtractCache, extractDocumentText } from '../src/document-extractor.js';
 import { createOsmatServer, createServerHostToolHandlers, type OsmatServerHandle } from '../src/index.js';
@@ -374,5 +374,91 @@ describe('@osmat/server document extraction, HTTP API validation & workspace rea
     expect(wsRead.ok).toBe(true);
     expect(wsRead.content).toContain('[Extracted PDF document: bfrange-boundary.pdf');
     expect(wsRead.content).toContain(expected);
+  });
+
+  it('preserves attached documents and resolved harnessMode in /v1/runs/stream pre-stream error fallback', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'osmat-doc-fallback-'));
+    tempDirs.push(dir);
+    const server = createOsmatServer({
+      port: 0,
+      workspaceDir: dir,
+      dataDir: join(dir, '.osmat-data'),
+      skipAdbProbe: true,
+      autoStartRunner: false,
+    });
+    activeServers.push(server);
+    const { url } = await server.start(0, '127.0.0.1');
+
+    const pdfB64 = buildSimplePdf([{ body: 'BT /F1 12 Tf (Fallback PDF body) Tj ET' }]).toString('base64');
+    const spy = vi.spyOn(server.collab, 'prepareRunWorkspace').mockImplementation(() => {
+      throw new Error('simulated pre-stream startup failure');
+    });
+
+    try {
+      const runOmo = await fetch(`${url}/v1/runs/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: 'Analyze attached PDF',
+          harnessMode: 'omo-guarded',
+          modelId: 'gpt-4o',
+          documents: [{ mediaType: 'application/pdf', dataBase64: pdfB64, name: 'spec.pdf', extractedText: 'Fallback PDF body' }],
+        }),
+      });
+      expect(runOmo.status).toBe(200);
+      const omoSessionId = runOmo.headers.get('x-osmat-session-id');
+      expect(omoSessionId).toBeTruthy();
+      const omoSse = await runOmo.text();
+      expect(omoSse).toContain('simulated pre-stream startup failure');
+
+      const omoSessionRes = await fetch(`${url}/v1/sessions/${encodeURIComponent(omoSessionId!)}`);
+      expect(omoSessionRes.status).toBe(200);
+      const { session: omoSession } = (await omoSessionRes.json()) as {
+        session: {
+          entries: Array<{ kind: string; harnessMode: string; documents?: Array<{ name?: string; dataBase64: string; extractedText?: string }> }>;
+        };
+      };
+      expect(omoSession.entries).toHaveLength(1);
+      expect(omoSession.entries[0]!.kind).toBe('user');
+      expect(omoSession.entries[0]!.harnessMode).toBe('omo-guarded');
+      expect(omoSession.entries[0]!.documents).toHaveLength(1);
+      expect(omoSession.entries[0]!.documents![0]).toMatchObject({
+        name: 'spec.pdf',
+        dataBase64: pdfB64,
+        extractedText: 'Fallback PDF body',
+      });
+
+      const runAuto = await fetch(`${url}/v1/runs/stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: 'Auto mode pre-stream failure',
+          harnessMode: 'auto',
+          modelId: 'gpt-4o',
+          documents: [{ mediaType: 'application/pdf', dataBase64: pdfB64, name: 'auto.pdf' }],
+        }),
+      });
+      expect(runAuto.status).toBe(200);
+      const autoSessionId = runAuto.headers.get('x-osmat-session-id');
+      expect(autoSessionId).toBeTruthy();
+      await runAuto.text();
+
+      const autoSessionRes = await fetch(`${url}/v1/sessions/${encodeURIComponent(autoSessionId!)}`);
+      expect(autoSessionRes.status).toBe(200);
+      const { session: autoSession } = (await autoSessionRes.json()) as {
+        session: {
+          entries: Array<{ kind: string; harnessMode: string; documents?: Array<{ name?: string; dataBase64: string }> }>;
+        };
+      };
+      expect(autoSession.entries).toHaveLength(1);
+      expect(autoSession.entries[0]!.harnessMode).toBe('pi-sovereign');
+      expect(autoSession.entries[0]!.documents).toHaveLength(1);
+      expect(autoSession.entries[0]!.documents![0]).toMatchObject({
+        name: 'auto.pdf',
+        dataBase64: pdfB64,
+      });
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

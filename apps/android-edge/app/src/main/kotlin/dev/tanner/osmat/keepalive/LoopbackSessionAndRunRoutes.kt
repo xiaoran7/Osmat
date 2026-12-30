@@ -570,6 +570,7 @@ internal class LoopbackSessionAndRunRoutes(
         val modelId = body["modelId"].strOrNull() ?: body["model"].strOrNull()
         val wireProtocol = body["wireProtocol"].strOrNull()
         val policy = body["contextPolicy"].objOrNull()
+        val contextWindow = body["contextWindow"].intOrNull()?.takeIf { it > 0 }
 
         val params = OnDeviceAgentRunner.AgentRunParams(
             runId = requestedRunId,
@@ -584,6 +585,7 @@ internal class LoopbackSessionAndRunRoutes(
             maxTurns = maxTurns,
             images = images,
             harnessMode = harnessMode,
+            contextWindow = contextWindow,
             thresholdPct = policy?.get("thresholdPct").intOrNull()?.takeIf { it == 0 || it in 10..100 } ?: 78,
             keepRecentTurns = policy?.get("keepRecentTurns").intOrNull()?.takeIf { it in 1..20 } ?: 2,
             permissionPolicy = permissionPolicy,
@@ -770,6 +772,7 @@ internal class LoopbackSessionAndRunRoutes(
         put("afterSeq", afterSeq)
         sub.oldestRetainedSeq?.let { put("oldestRetainedSeq", it) }
         put("latestSeq", sub.latestSeq)
+        put("finished", sub.finished)
         put(
             "message",
             "Requested cursor $afterSeq was evicted from run replay buffer; resync session state.",

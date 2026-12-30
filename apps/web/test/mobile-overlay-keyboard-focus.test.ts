@@ -62,6 +62,16 @@ vi.mock('react', async (importOriginal) => {
       const cleanup = fn();
       h.effects[idx] = { fn, deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined };
     },
+    useLayoutEffect(fn: () => void | (() => void), deps?: unknown[]) {
+      const h = harnessBox.current;
+      if (!h) return actual.useLayoutEffect(fn, deps);
+      const idx = h.effIdx++;
+      const prev = h.effects[idx];
+      if (prev && deps && prev.deps && depsEqual(prev.deps, deps)) return;
+      prev?.cleanup?.();
+      const cleanup = fn();
+      h.effects[idx] = { fn, deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined };
+    },
   };
 });
 

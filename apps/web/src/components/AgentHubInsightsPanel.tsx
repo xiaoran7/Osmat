@@ -24,8 +24,9 @@ import {
   formatOptionalCount,
   formatOptionalErrors,
   formatOptionalUsd,
+  pluginBusyKey,
 } from '../lib/agenthubInsightsFormatting';
-import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
+import { buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';
 import {
   formatOutputSpeed,
   runRemotePluginAction,
@@ -38,7 +39,7 @@ import {
   type RemoteUsageSummaryRunnerItem,
   type UsagePeriod,
 } from '../lib/agenthubRemoteClient';
-export { formatInsightsCacheHitRate };
+export { formatInsightsCacheHitRate, pluginBusyKey };
 import '../i18n/registerAgentHubPanelMessages';
 import { getMessages, useI18n, type OsmatLocale } from '../i18n/messages';
 import { IconAlertFence, IconCheck, IconRefresh } from './Icons';
@@ -87,6 +88,7 @@ export function resolveInsightsOutputSpeed(
 export interface AgentHubInsightsPanelProps {
   endpointKey?: string;
   runners: ReadonlyArray<RemoteRunnerInfo>;
+  verifiedLocalRunnerId?: string | null;
   onToast: (message: string) => void;
 }
 
@@ -112,8 +114,9 @@ export function formatInsightsFetchedAt(fetchedAt: number | null): string | null
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-export function AgentHubInsightsPanel({ endpointKey, runners, onToast }: AgentHubInsightsPanelProps) {
+export function AgentHubInsightsPanel({ endpointKey, runners, verifiedLocalRunnerId, onToast }: AgentHubInsightsPanelProps) {
   const { locale, m } = useI18n();
+  const isEn = locale === 'en';
   const [subTab, setSubTab] = useState<InsightsSubTab>('usage');
   const [period, setPeriod] = useState<UsagePeriod>('7d');
   const [scopeRunnerId, setScopeRunnerId] = useState<string>('all');
@@ -332,7 +335,7 @@ export function AgentHubInsightsPanel({ endpointKey, runners, onToast }: AgentHu
   const handleTogglePlugin = async (plugin: RemotePluginItem) => {
     const originScopeRunnerId = scopeRunnerId;
     const mutatedRunnerId = plugin.runner_id ?? (originScopeRunnerId !== 'all' ? originScopeRunnerId : undefined);
-    setPluginBusyId(plugin.id);
+    setPluginBusyId(pluginBusyKey(plugin));
     try {
       const nextEnabled = plugin.enabled === false;
       const res = await toggleRemotePlugin(plugin.id, nextEnabled);
@@ -416,15 +419,16 @@ export function AgentHubInsightsPanel({ endpointKey, runners, onToast }: AgentHu
     [usageDigest, locale],
   );
   const runnerDisplayLabels = useMemo(
-    () => buildDeviceDisplayLabelMap(runners.map((r) => ({ id: r.id, name: r.deviceName }))),
-    [runners],
+    () => buildRunnerDeviceLabelMap(runners, isEn, verifiedLocalRunnerId),
+    [runners, isEn, verifiedLocalRunnerId],
   );
   const summaryRunnerDisplayLabels = useMemo(
-    () => buildDeviceDisplayLabelMap([
-      ...runners.map((r) => ({ id: r.id, name: r.deviceName })),
-      ...summaryRunners.map((r) => ({ id: r.runner, name: r.device_name })),
-    ]),
-    [runners, summaryRunners],
+    () => buildRunnerDeviceLabelMap(
+      [...runners, ...summaryRunners.map((r) => ({ id: r.runner, deviceName: r.device_name }))],
+      isEn,
+      verifiedLocalRunnerId,
+    ),
+    [runners, summaryRunners, isEn, verifiedLocalRunnerId],
   );
   const capFallbackLabel = useMemo(() => {
     if (subTab !== 'capabilities' || scopeRunnerId !== 'all' || !selectedCapRunner) return null;
@@ -743,26 +747,33 @@ export function AgentHubInsightsPanel({ endpointKey, runners, onToast }: AgentHu
           {plugins.length === 0 ? (
             <div className="muted-text" style={{ fontSize: 13 }}>{m.ahInsightsNoPlugins}</div>
           ) : (
-            plugins.map((p) => (
-              <div key={`${p.runner_id ?? 'hub'}-${p.id}`} className="stat-tile" style={{ gap: 6 }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                    <strong style={{ fontSize: 13 }}>{p.label || p.name || p.id}</strong>
-                    {p.version ? <span className="pill pill-muted mono">{p.version}</span> : null}
+            plugins.map((p) => {
+              const busyKey = pluginBusyKey(p);
+              const runnerLabel = scopeRunnerId === 'all' && p.runner_id
+                ? (runnerDisplayLabels.get(p.runner_id) ?? p.runner_id)
+                : null;
+              return (
+                <div key={busyKey} className="stat-tile" style={{ gap: 6 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 13 }}>{p.label || p.name || p.id}</strong>
+                      {runnerLabel ? <span className="pill pill-muted">{runnerLabel}</span> : null}
+                      {p.version ? <span className="pill pill-muted mono">{p.version}</span> : null}
+                    </div>
+                    <button
+                      type="button"
+                      className={`btn btn-compact ${p.enabled === false ? 'btn-primary' : 'btn-subtle'}`}
+                      disabled={pluginBusyId !== null}
+                      onClick={() => void handleTogglePlugin(p)}
+                    >
+                      {p.enabled !== false ? <IconCheck size={12} /> : null}
+                      <span>{pluginBusyId === busyKey ? m.ahInsightsWorking : p.enabled === false ? m.ahInsightsEnableAction : m.ahInsightsDisableAction}</span>
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    className={`btn btn-compact ${p.enabled === false ? 'btn-primary' : 'btn-subtle'}`}
-                    disabled={pluginBusyId !== null}
-                    onClick={() => void handleTogglePlugin(p)}
-                  >
-                    {p.enabled !== false ? <IconCheck size={12} /> : null}
-                    <span>{pluginBusyId === p.id ? m.ahInsightsWorking : p.enabled === false ? m.ahInsightsEnableAction : m.ahInsightsDisableAction}</span>
-                  </button>
+                  {p.description ? <span className="muted-text" style={{ fontSize: 12 }}>{p.description}</span> : null}
                 </div>
-                {p.description ? <span className="muted-text" style={{ fontSize: 12 }}>{p.description}</span> : null}
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       )}
