@@ -136,6 +136,7 @@ export type ControlBrowserErrorCode =
   | 'ACTION_TIMEOUT'
   | 'BROWSER_DISCONNECTED'
   | 'BROWSER_MISSING'
+  | 'NAVIGATION_FAILED'
   | 'TAB_UNAVAILABLE'
   | 'STALE_SNAPSHOT'
   | 'INVALID_INPUT';
@@ -602,17 +603,48 @@ export class ControlBrowser {
       try {
         await page.goto(url, { waitUntil: 'domcontentloaded' });
       } catch (error) {
+        const disconnected = !this.context?.browser()?.isConnected();
+        if (action === 'open') {
+          if (typeof tabId === 'number') this.tabs.delete(tabId);
+          this.snapshots.delete(page);
+          if (!page.isClosed()) await page.close().catch(() => undefined);
+          if (!this.tabs.size) await this.close().catch(() => undefined);
+        }
         if (error instanceof ControlBrowserError) throw error;
-        if (isTimeoutError(error)) {
-          throw new ControlBrowserError('ACTION_TIMEOUT: 页面导航超时，请重新获取快照或检查地址后重试。', {
-            code: 'ACTION_TIMEOUT',
-            actionDispatched: false,
-            doNotReplay: false,
-            retryAction: 'snapshot',
+        if (disconnected) {
+          throw new ControlBrowserError('BROWSER_DISCONNECTED: 请用 open 重新连接。', {
+            code: 'BROWSER_DISCONNECTED',
+            retryAction: 'control_status',
             cause: error,
           });
         }
-        this.rethrowSessionError(page, error);
+        if (action === 'navigate' && isPageClosedOrUnavailable(page, error)) {
+          this.rethrowSessionError(page, error);
+        }
+        const retryAction: ControlBrowserRetryAction = action === 'open' ? 'none' : 'snapshot';
+        if (isTimeoutError(error)) {
+          const message = action === 'open'
+            ? 'ACTION_TIMEOUT: 页面导航超时，请检查地址后重试。'
+            : 'ACTION_TIMEOUT: 页面导航超时，请重新获取快照或检查地址后重试。';
+          throw new ControlBrowserError(message, {
+            code: 'ACTION_TIMEOUT',
+            actionDispatched: false,
+            doNotReplay: false,
+            retryAction,
+            cause: error,
+          });
+        }
+        const detail = (error instanceof Error ? error.message : String(error)).split(/\r?\n/)[0]?.trim();
+        throw new ControlBrowserError(
+          detail ? `NAVIGATION_FAILED: 页面导航失败（${detail}）。` : 'NAVIGATION_FAILED: 页面导航失败，请检查地址或网络状态后重试。',
+          {
+            code: 'NAVIGATION_FAILED',
+            actionDispatched: false,
+            doNotReplay: false,
+            retryAction,
+            cause: error,
+          },
+        );
       }
     } else if (action === 'scroll' && ref === undefined) {
       if (typeof input.deltaY !== 'number' || !Number.isSafeInteger(input.deltaY) || !input.deltaY) {

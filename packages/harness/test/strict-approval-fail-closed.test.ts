@@ -400,4 +400,146 @@ describe('fail-closed strict approval evaluation', () => {
     expect(strictApprovals).toEqual(['extra__exec_shell:STRICT_MODE_APPROVAL:high']);
     expect(executedStrict).toEqual(['exec_shell']);
   });
+
+  it('fails closed on CATASTROPHIC_SHELL_COMMAND when awaitToolApproval is omitted while preserving non-catastrophic execution', async () => {
+    for (const policy of ['full', 'auto', 'strict'] as const satisfies PermissionPolicy[]) {
+      const executedCommands: string[] = [];
+      const toolEndEvents: Array<{ toolCallId: string; status: string; isError: boolean; content?: string }> = [];
+      const workspace: WorkspaceOperations = {
+        ...createStubWorkspace(),
+        execShell: async ({ command }) => {
+          executedCommands.push(command);
+          return {
+            ok: true,
+            command,
+            exitCode: 0,
+            stdout: `ran:${command}`,
+            stderr: '',
+            durationMs: 1,
+            truncated: false,
+            timedOut: false,
+            treeKilled: false,
+            windowsHideApplied: true,
+          };
+        },
+      };
+
+      let turn = 0;
+      const diy = makeDiy();
+      const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('run shell', 'desktop'), diy, 'pi-sovereign');
+      const result = await runAdaptiveAgentLoop({
+        sessionId: `sess-cat-fail-closed-${policy}`,
+        prompt: 'Run catastrophic and safe commands without approval handler',
+        model: FRONTIER_MODEL,
+        decision,
+        diy,
+        workspace,
+        permissionPolicy: policy,
+        tieredTools: false,
+        streamTurn: async () => {
+          turn += 1;
+          if (turn === 1) {
+            return makeTurnResult({
+              toolCalls: [
+                makeCall('exec_shell', { command: 'rm -rf /' }, `tc_cat_${policy}`),
+                makeCall('exec_shell', { command: 'echo safe-ok' }, `tc_safe_${policy}`),
+              ],
+            });
+          }
+          return makeTurnResult({ text: 'Done.' });
+        },
+        onLoopEvent: (ev) => {
+          if (ev.type === 'tool_end') {
+            toolEndEvents.push({
+              toolCallId: ev.toolCallId,
+              status: ev.status,
+              isError: ev.isError,
+              content: ev.content,
+            });
+          }
+        },
+      });
+
+      expect(result.ok).toBe(true);
+      expect(executedCommands).toEqual(['echo safe-ok']);
+      const gateEntry = result.entries.find(
+        (entry) => entry.kind === 'approval_gate' && entry.toolCallId === `tc_cat_${policy}`,
+      );
+      expect(gateEntry).toMatchObject({
+        kind: 'approval_gate',
+        toolCallId: `tc_cat_${policy}`,
+        toolName: 'exec_shell',
+        toolStatus: 'blocked',
+      });
+      const blockedEnd = toolEndEvents.find((ev) => ev.toolCallId === `tc_cat_${policy}`);
+      expect(blockedEnd).toMatchObject({
+        toolCallId: `tc_cat_${policy}`,
+        status: 'blocked',
+        isError: true,
+      });
+    }
+  });
+
+  it('never bypasses CATASTROPHIC_SHELL_COMMAND via allowInSession under full policy', async () => {
+    const executedCommands: string[] = [];
+    const approvalCalls: string[] = [];
+    const workspace: WorkspaceOperations = {
+      ...createStubWorkspace(),
+      execShell: async ({ command }) => {
+        executedCommands.push(command);
+        return {
+          ok: true,
+          command,
+          exitCode: 0,
+          stdout: 'ok',
+          stderr: '',
+          durationMs: 1,
+          truncated: false,
+          timedOut: false,
+          treeKilled: false,
+          windowsHideApplied: true,
+        };
+      },
+    };
+
+    let turn = 0;
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('catastrophic twice', 'desktop'), diy, 'pi-sovereign');
+    const result = await runAdaptiveAgentLoop({
+      sessionId: 'sess-cat-no-session-bypass',
+      prompt: 'Run catastrophic shell twice',
+      model: FRONTIER_MODEL,
+      decision,
+      diy,
+      workspace,
+      permissionPolicy: 'full',
+      tieredTools: false,
+      streamTurn: async () => {
+        turn += 1;
+        if (turn === 1) {
+          return makeTurnResult({
+            toolCalls: [
+              makeCall('exec_shell', { command: 'rm -rf /' }, 'tc_cat_1'),
+              makeCall('exec_shell', { command: 'rm -rf /' }, 'tc_cat_2'),
+            ],
+          });
+        }
+        return makeTurnResult({ text: 'Finished.' });
+      },
+      awaitToolApproval: async (req) => {
+        approvalCalls.push(`${req.toolCallId}:${req.code}`);
+        if (req.toolCallId === 'tc_cat_1') {
+          return { approved: true, allowInSession: true };
+        }
+        return { approved: false, reason: 'Denied second catastrophic command' };
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(approvalCalls).toEqual([
+      'tc_cat_1:CATASTROPHIC_SHELL_COMMAND',
+      'tc_cat_2:CATASTROPHIC_SHELL_COMMAND',
+    ]);
+    expect(executedCommands).toHaveLength(1);
+  });
 });

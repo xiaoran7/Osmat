@@ -446,7 +446,7 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
       let body = '';
       for await (const chunk of req) body += chunk;
       received.push(JSON.parse(body));
-      res.end(req.url === '/v1/sessions' ? JSON.stringify({ session: { sessionId: 'test' } }) : '');
+      res.end(req.url === '/v1/sessions' ? JSON.stringify({ session: { sessionId: 'test' } }) : 'event: run_done\ndata: {}\n\n');
     });
     rawServers.push(hub);
     await new Promise<void>(resolve => hub.listen(0, '127.0.0.1', resolve));

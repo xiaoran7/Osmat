@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.util.Locale
 
 /**
  * Shared runtime tool-catalog builder for Android on-device execution and `GET /v1/tools`.
@@ -46,10 +47,25 @@ internal object OnDeviceToolCatalog {
         }.toString()
     }
 
-    fun resolveHarnessMode(raw: String?): String = when (raw?.trim()?.lowercase()) {
-        "omo-guarded" -> "omo-guarded"
-        "omo-dag" -> "omo-dag"
-        else -> "pi-sovereign"
+    fun resolveHarnessMode(raw: String?, fallback: String? = null): String {
+        val candidate = raw?.trim()?.takeIf { it.isNotEmpty() } ?: fallback?.trim()
+        return when (candidate?.lowercase(Locale.US)) {
+            "omo-guarded" -> "omo-guarded"
+            "omo-dag" -> "omo-dag"
+            else -> "pi-sovereign"
+        }
+    }
+
+    fun resolvePermissionPolicy(requested: String?, resolvedMode: String): String {
+        val explicit = requested?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+        if (explicit != null) return explicit
+        return if (resolvedMode == "omo-guarded") "strict" else "auto"
+    }
+
+    fun resolveEffort(requested: String?, sessionEffort: String?): String? = when {
+        requested == null -> sessionEffort?.trim()?.takeIf { it.isNotEmpty() }
+        requested.isBlank() -> null
+        else -> requested.trim()
     }
 
     fun buildRegisteredToolSpecs(
@@ -99,15 +115,16 @@ internal object OnDeviceToolCatalog {
         sessionId: String? = null,
         harnessMode: String? = null,
     ): Snapshot {
-        val resolvedMode = resolveHarnessMode(harnessMode)
+        val cleanSessionId = sessionId?.trim()?.takeIf { it.isNotEmpty() }
+        val session = cleanSessionId?.let { configStore.getSession(it) }
+        val resolvedMode = resolveHarnessMode(harnessMode, fallback = session?.harnessMode)
         val registeredTools = buildRegisteredToolSpecs(
             configStore = configStore,
             magpieClient = magpieClient,
             dovetClient = dovetClient,
             crossDeviceBridge = crossDeviceBridge,
         )
-        val cleanSessionId = sessionId?.trim()?.takeIf { it.isNotEmpty() }
-        val sessionMessages = cleanSessionId?.let { configStore.getSession(it)?.messages }.orEmpty()
+        val sessionMessages = session?.messages.orEmpty()
         val activeAccount = if (crossDeviceBridge == null) {
             null
         } else {

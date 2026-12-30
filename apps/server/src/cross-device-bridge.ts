@@ -8,6 +8,7 @@
  * Author: Tanner
  */
 import { existsSync, mkdirSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import type { WireToolSchema } from '@osmat/protocol';
 import type { AgentHubGatewayClient } from './agenthub-client.js';
@@ -79,8 +80,10 @@ export interface LocalPhoneExecutorAdapter {
 }
 
 function isStrictPrivateOrTailnetHost(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const raw = hostname.toLowerCase();
+  const h = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
   if (h === 'localhost' || h === '::1' || h.endsWith('.ts.net')) return true;
+  if (isIP(h) === 6 && /^f[cd][0-9a-f]{2}:/.test(h)) return true;
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
   if (!m) return false;
   const [a, b, c, d] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
@@ -110,6 +113,7 @@ export function sanitizeRemoteControlUrl(
     }
     const isTailnet = isStrictPrivateOrTailnetHost(host);
     if (requiredScope === 'tailnet' && !isTailnet) return { isTailnet: false, normalized: '' };
+    if (requiredScope === 'public' && isTailnet) return { isTailnet: false, normalized: '' };
     const effectiveScope = requiredScope ?? (isTailnet ? 'tailnet' : 'public');
     const allowedProtos =
       kind === 'coord'

@@ -551,9 +551,9 @@ export function mergeDedupedRemoteSessions(
       const existing = merged[existingIdx]!;
       if (shouldReplaceDedupedBaseSession(existing, s, effectiveRunnerHostGenerations.get(rid.trim()))) {
         merged[existingIdx] = s;
-        if (hubKey) sessionIdxByKey.set(hubKey, existingIdx);
-        if (provKey) sessionIdxByProviderKey.set(provKey, existingIdx);
       }
+      if (hubKey) sessionIdxByKey.set(hubKey, existingIdx);
+      if (provKey) sessionIdxByProviderKey.set(provKey, existingIdx);
       continue;
     }
     const nextIdx = merged.length;

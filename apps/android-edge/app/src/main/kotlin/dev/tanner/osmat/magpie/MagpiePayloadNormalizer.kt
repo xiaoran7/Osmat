@@ -533,7 +533,7 @@ internal object MagpiePayloadNormalizer {
         val usageObj = if (usage.ok) normalizeUsageSummary(json.parseObjectOrNull(stripLeadingBom(usage.bodyJson)), window) else null
         fun parseEl(raw: String): JsonElement? = runCatching { json.parseToJsonElement(stripLeadingBom(raw).trim()) }.getOrNull()
 
-        val anyOk = hello.ok || limit.ok || statusline.ok || quotas.ok || accounts.ok ||
+        val anyOk = limit.ok || statusline.ok || quotas.ok || accounts.ok ||
             usage.ok || requests.ok || concurrency.ok || trace.ok || mcp.ok
         val invalidResponse = !anyOk && resMap.values.any { it.errorCode == "MAGPIE_INVALID_RESPONSE" }
         val snapshot = buildJsonObject {

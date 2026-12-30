@@ -10,6 +10,8 @@ import android.os.Bundle
 import androidx.core.app.NotificationCompat
 import dev.tanner.osmat.R
 import dev.tanner.osmat.privilege.ShizukuBinderManager
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -26,15 +28,11 @@ class ApprovalActionReceiver : BroadcastReceiver() {
         val action = intent?.action ?: return
 
         if (action == ACTION_EMERGENCY_STOP) {
-            ShizukuBinderManager.triggerEmergencyKillSwitch(context)
-            val payload = buildJsonObject {
-                put("ok", true)
-                put("action", "emergency_stop")
-                put("disarmed", true)
-                put("source", "notification_kill_switch")
-                put("timestampMs", System.currentTimeMillis())
-            }.toString()
-            OsmatKeepAliveService.sharedStreamHub.publish("shizuku.emergency_stopped", payload)
+            handleEmergencyStop(
+                triggerKillSwitch = { ShizukuBinderManager.triggerEmergencyKillSwitch(context) },
+                abortActiveRuns = { reason -> OsmatKeepAliveService.abortAllActiveRuns(reason) },
+                publish = { event, payload -> OsmatKeepAliveService.sharedStreamHub.publish(event, payload) },
+            )
             return
         }
 
@@ -285,6 +283,26 @@ class ApprovalActionReceiver : BroadcastReceiver() {
 
         internal fun shouldBlockApprovalWhileLocked(action: String, isKeyguardLocked: Boolean): Boolean =
             action == ACTION_APPROVE && isKeyguardLocked
+
+        internal fun handleEmergencyStop(
+            triggerKillSwitch: () -> Unit,
+            abortActiveRuns: (reason: String) -> List<String>,
+            publish: (event: String, payload: String) -> Unit,
+            nowMs: Long = System.currentTimeMillis(),
+        ): List<String> {
+            val abortedRuns = abortActiveRuns("Emergency stop activated from notification.")
+            triggerKillSwitch()
+            val payload = buildJsonObject {
+                put("ok", true)
+                put("action", "emergency_stop")
+                put("disarmed", true)
+                put("source", "notification_kill_switch")
+                put("abortedRuns", buildJsonArray { abortedRuns.forEach(::add) })
+                put("timestampMs", nowMs)
+            }.toString()
+            publish("shizuku.emergency_stopped", payload)
+            return abortedRuns
+        }
 
         internal fun handleInlineDecision(
             action: String,

@@ -212,7 +212,7 @@ class AndroidCrossDeviceBridgeTest {
         val tempDir = Files.createTempDirectory("osmat-fence-redact-").toFile()
         try {
             val screenshotCalls = AtomicInteger(0)
-            val controller = ShizukuController(isKeyguardLockedProvider = { false })
+            val controller = ShizukuController(isKeyguardLockedProvider = { false }).also(::armController)
             val paymentXml = """
                 <hierarchy>
                   <node text="立即支付 ¥9999.00" class="android.widget.Button" package="com.jingdong.app.mall" clickable="true" enabled="true" bounds="[100,1800][980,1920]" />

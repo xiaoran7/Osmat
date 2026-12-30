@@ -7,10 +7,14 @@ import dev.tanner.osmat.keepalive.PhoneDirectWireClient.AgentWireRequest
 import dev.tanner.osmat.keepalive.PhoneDirectWireClient.WireProtocol
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedReader
+import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.InputStreamReader
 import java.io.Reader
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
@@ -278,5 +282,164 @@ class AndroidWireSseErrorAndRefusalParityTest {
         } finally {
             server.stop(0)
         }
+    }
+
+    private fun oneByteUtf8Reader(rawSse: String): BufferedReader {
+        val delegate = ByteArrayInputStream(rawSse.toByteArray(StandardCharsets.UTF_8))
+        val singleByteStream = object : InputStream() {
+            override fun read(): Int = delegate.read()
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (len <= 0) return 0
+                val v = delegate.read()
+                if (v == -1) return -1
+                b[off] = v.toByte()
+                return 1
+            }
+        }
+        return BufferedReader(InputStreamReader(singleByteStream, StandardCharsets.UTF_8))
+    }
+
+    @Test
+    fun responsesTextCollector_preservesMultiItemTextAcrossDeltaModesAndSingleByteUtf8() {
+        val outputJson = """[{"type":"message","id":"item-0","content":[{"type":"output_text","text":"前言"}]},{"type":"message","id":"item-1","content":[{"type":"output_text","text":"完整答案"}]}]"""
+        for (mode in listOf("none", "prefix", "complete")) {
+            val frames = mutableListOf<String>()
+            if (mode != "none") {
+                val deltaText = if (mode == "prefix") "前" else "前言"
+                frames.add("""event: response.output_text.delta""" + "\n" + """data: {"type":"response.output_text.delta","item_id":"item-0","delta":"$deltaText"}""")
+                frames.add("""event: response.output_item.done""" + "\n" + """data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"item-0","content":[{"type":"output_text","text":"前言"}]}}""")
+            }
+            frames.add("""event: response.completed""" + "\n" + """data: {"type":"response.completed","response":{"status":"completed","output":$outputJson}}""")
+            val rawSse = frames.joinToString("\n\n") + "\n\n"
+            val deltas = ArrayList<String>()
+            val out = wire.parseSseReaderForTest(
+                oneByteUtf8Reader(rawSse),
+                WireProtocol.RESPONSES,
+                onTextDelta = { deltas.add(it) },
+            )
+            assertTrue("mode=$mode err=${out.errorMessage}", out.ok)
+            assertEquals("mode=$mode", "前言完整答案", out.text)
+            assertEquals("mode=$mode", out.text, deltas.joinToString(""))
+        }
+
+        // Non-prefix final text in response.completed is ignored instead of duplicating or corrupting streamed text
+        val nonPrefixSse = listOf(
+            """event: response.output_text.delta""" + "\n" + """data: {"type":"response.output_text.delta","item_id":"item-x","delta":"streamed_abc"}""",
+            """event: response.completed""" + "\n" + """data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","id":"item-x","content":[{"type":"output_text","text":"different_xyz"}]}]}}""",
+        ).joinToString("\n\n") + "\n\n"
+        val nonPrefixOut = wire.parseSsePayloadForTest(nonPrefixSse, WireProtocol.RESPONSES)
+        assertTrue(nonPrefixOut.ok)
+        assertEquals("streamed_abc", nonPrefixOut.text)
+    }
+
+    @Test
+    fun responsesEofAndDoneFallback_rejectsDeltaOnlyDisconnectAndGuardsLifecycleStart() {
+        // 1. Delta-only disconnect without response.created/in_progress or terminal event fails with Unexpected EOF
+        val deltaOnly = wire.parseSsePayloadForTest(
+            """event: response.output_text.delta""" + "\n" + """data: {"type":"response.output_text.delta","delta":"partial"}""" + "\n\n",
+            WireProtocol.RESPONSES,
+        )
+        assertFalse(deltaOnly.ok)
+        assertEquals("error", deltaOnly.stopReason)
+        assertEquals("partial", deltaOnly.text)
+        assertTrue(deltaOnly.errorMessage.orEmpty().contains("Unexpected EOF"))
+
+        // 2. [DONE] fallback succeeds only when no lifecycle start event was observed
+        val doneFallback = wire.parseSsePayloadForTest(
+            """data: {"type":"response.output_text.delta","delta":"via_done"}""" + "\n\n" + "data: [DONE]\n\n",
+            WireProtocol.RESPONSES,
+        )
+        assertTrue("err=${doneFallback.errorMessage}", doneFallback.ok)
+        assertEquals("via_done", doneFallback.text)
+
+        // 3. [DONE] does NOT mask missing terminal event after response.created
+        val doneAfterStart = wire.parseSsePayloadForTest(
+            listOf(
+                """event: response.created""" + "\n" + """data: {"type":"response.created","response":{"id":"r_1"}}""",
+                """event: response.output_text.delta""" + "\n" + """data: {"type":"response.output_text.delta","delta":"cut_mid"}""",
+                """data: [DONE]""",
+            ).joinToString("\n\n") + "\n\n",
+            WireProtocol.RESPONSES,
+        )
+        assertFalse(doneAfterStart.ok)
+        assertEquals("error", doneAfterStart.stopReason)
+        assertEquals("cut_mid", doneAfterStart.text)
+        assertTrue(doneAfterStart.errorMessage.orEmpty().contains("Unexpected EOF"))
+
+        // 4. [DONE]-only stream with no JSON events still fails with no events
+        val doneOnly = wire.parseSsePayloadForTest("data: [DONE]\n\n", WireProtocol.RESPONSES)
+        assertFalse(doneOnly.ok)
+        assertTrue(doneOnly.errorMessage.orEmpty().contains("no events"))
+    }
+
+    @Test
+    fun anthropicMessageDelta_preservesPositivePromptAndCacheUsageAcrossZeroUpdates() {
+        // 1. Zero prompt/cache fields with positive output_tokens in message_delta preserve message_start totals
+        val preserved = wire.parseSsePayloadForTest(
+            listOf(
+                """event: message_start""" + "\n" + """data: {"type":"message_start","message":{"id":"m1","usage":{"input_tokens":12000,"cache_read_input_tokens":48000,"cache_creation_input_tokens":2000,"output_tokens":1}}}""",
+                """event: message_delta""" + "\n" + """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":85}}""",
+                """event: message_stop""" + "\n" + """data: {"type":"message_stop"}""",
+            ).joinToString("\n\n") + "\n\n",
+            WireProtocol.MESSAGES,
+        )
+        assertTrue(preserved.ok)
+        assertEquals(12000, preserved.usage.inputTokens)
+        assertEquals(85, preserved.usage.outputTokens)
+        assertEquals(48000, preserved.usage.cacheReadTokens)
+        assertEquals(2000, preserved.usage.cacheWriteTokens)
+        assertEquals(62000, preserved.usage.totalInputTokens)
+        assertEquals(62000, preserved.usage.cacheInputTokens)
+
+        // 2. All-zero message_delta after positive message_start leaves prior positive usage untouched
+        val allZero = wire.parseSsePayloadForTest(
+            listOf(
+                """event: message_start""" + "\n" + """data: {"type":"message_start","message":{"id":"m2","usage":{"input_tokens":12000,"cache_read_input_tokens":48000,"cache_creation_input_tokens":2000}}}""",
+                """event: message_delta""" + "\n" + """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}""",
+                """event: message_stop""" + "\n" + """data: {"type":"message_stop"}""",
+            ).joinToString("\n\n") + "\n\n",
+            WireProtocol.MESSAGES,
+        )
+        assertTrue(allZero.ok)
+        assertEquals(12000, allZero.usage.inputTokens)
+        assertNull(allZero.usage.outputTokens)
+        assertEquals(48000, allZero.usage.cacheReadTokens)
+        assertEquals(2000, allZero.usage.cacheWriteTokens)
+        assertEquals(62000, allZero.usage.totalInputTokens)
+        assertEquals(62000, allZero.usage.cacheInputTokens)
+
+        // 3. Positive message_delta updates still override message_start values
+        val updated = wire.parseSsePayloadForTest(
+            listOf(
+                """event: message_start""" + "\n" + """data: {"type":"message_start","message":{"id":"m3","usage":{"input_tokens":1000,"cache_read_input_tokens":500,"output_tokens":1}}}""",
+                """event: message_delta""" + "\n" + """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":1500,"cache_read_input_tokens":800,"cache_creation_input_tokens":200,"output_tokens":90}}""",
+                """event: message_stop""" + "\n" + """data: {"type":"message_stop"}""",
+            ).joinToString("\n\n") + "\n\n",
+            WireProtocol.MESSAGES,
+        )
+        assertTrue(updated.ok)
+        assertEquals(1500, updated.usage.inputTokens)
+        assertEquals(90, updated.usage.outputTokens)
+        assertEquals(800, updated.usage.cacheReadTokens)
+        assertEquals(200, updated.usage.cacheWriteTokens)
+        assertEquals(2500, updated.usage.totalInputTokens)
+        assertEquals(2500, updated.usage.cacheInputTokens)
+
+        // 4. Omitted message_start usage still records zero fields from message_delta
+        val zeroOnly = wire.parseSsePayloadForTest(
+            listOf(
+                """event: message_start""" + "\n" + """data: {"type":"message_start","message":{"id":"m4"}}""",
+                """event: message_delta""" + "\n" + """data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":0,"output_tokens":0}}""",
+                """event: message_stop""" + "\n" + """data: {"type":"message_stop"}""",
+            ).joinToString("\n\n") + "\n\n",
+            WireProtocol.MESSAGES,
+        )
+        assertTrue(zeroOnly.ok)
+        assertEquals(0, zeroOnly.usage.inputTokens)
+        assertEquals(0, zeroOnly.usage.outputTokens)
+        assertNull(zeroOnly.usage.cacheReadTokens)
+        assertNull(zeroOnly.usage.cacheWriteTokens)
+        assertEquals(0, zeroOnly.usage.totalInputTokens)
+        assertNull(zeroOnly.usage.cacheInputTokens)
     }
 }

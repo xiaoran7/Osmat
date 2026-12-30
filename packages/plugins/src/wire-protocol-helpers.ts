@@ -28,18 +28,41 @@ export function isSseDoneSentinel(data: string): boolean {
   return data.length <= 16 && (data === '[DONE]' || data.trim() === '[DONE]');
 }
 
+export function guardUsageCount(
+  next: unknown,
+  prev: number,
+  preservePositive: boolean,
+  reported: boolean | undefined,
+): number | undefined {
+  if (typeof next !== 'number') return undefined;
+  if (preservePositive && next <= 0 && (prev > 0 || Boolean(reported))) return undefined;
+  return next;
+}
+
 export function createResponseTextCollector(emit: (text: string) => void) {
   const byId = new Map<string, string>();
   const byIndex = new Map<number, string>();
+  let anonymous = '';
   const append = (id: unknown, index: unknown, text: string, final: boolean) => {
     const key = typeof id === 'string' && id ? id : undefined;
-    const position = typeof index === 'number' ? index : key ? undefined : 0;
-    const previous = (key && byId.get(key)) ?? (position !== undefined ? byIndex.get(position) : undefined) ?? '';
+    const position = typeof index === 'number' ? index : undefined;
+    if (!final && !key && position === undefined) {
+      anonymous += text;
+      if (text) emit(text);
+      return;
+    }
+    const tracked = (key ? byId.get(key) : undefined) ?? (position !== undefined ? byIndex.get(position) : undefined);
+    let previous = tracked ?? '';
+    if (final && tracked === undefined && anonymous.length > 0 && text.startsWith(anonymous)) {
+      previous = anonymous;
+      if (key || position !== undefined) anonymous = '';
+    }
     if (final && !text.startsWith(previous)) return;
     const delta = final ? text.slice(previous.length) : text;
     const next = final ? text : previous + delta;
     if (key) byId.set(key, next);
     if (position !== undefined) byIndex.set(position, next);
+    if (final && !key && position === undefined) anonymous = next;
     if (delta) emit(delta);
   };
   return {

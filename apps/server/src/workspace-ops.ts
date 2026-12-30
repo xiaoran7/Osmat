@@ -334,7 +334,7 @@ export class NodeWorkspaceOperations implements WorkspaceOperations {
       const docRes = tryReadWorkspaceDocument(rawBuf, resolved.relPath, params, (p, t) => this.setReadToken(p, t));
       if (docRes) return docRes;
       if (isBinaryBuffer(rawBuf)) {
-        return failRead(resolved.relPath, `File "${resolved.relPath}" appears to be binary (contains NUL bytes) and cannot be read as UTF-8 text.`);
+        return failRead(resolved.relPath, `File "${resolved.relPath}" appears to be binary (contains NUL bytes or invalid UTF-8) and cannot be read as UTF-8 text.`);
       }
       const raw = rawBuf.toString('utf8');
       const lineEnding: 'LF' | 'CRLF' = raw.includes('\r\n') ? 'CRLF' : 'LF';

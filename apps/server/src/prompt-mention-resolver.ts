@@ -9,7 +9,7 @@ import { readdir, stat } from 'node:fs/promises';
 import { relative, resolve } from 'node:path';
 import { sharedBgProcessManager, type BackgroundProcessManager } from './bg-process-manager.js';
 import { executeSafeWebFetch, type DnsLookupAllFn } from './ssrf-fetch.js';
-import { readFilePrefix, safeRealpathAsync } from './workspace-fs-helpers.js';
+import { decodeUtf8Prefix, readFilePrefix, safeRealpathAsync } from './workspace-fs-helpers.js';
 import { collectWorkspaceGitDiff } from './workspace-git-diff.js';
 import {
   IGNORED_TREE_DIRS,
@@ -294,10 +294,10 @@ async function resolveFileOrDirMention(
     if (!prefix) {
       return { ...mention, ok: false, error: `Unable to read file "${checked.relPath}".` };
     }
-    if (prefix.slice.includes(0)) {
+    const text = decodeUtf8Prefix(prefix.slice, prefix.truncated);
+    if (text === null) {
       return { ...mention, ok: false, error: `Binary file skipped: "${checked.relPath}".` };
     }
-    const text = prefix.slice.toString('utf8');
     return {
       ...mention,
       target: checked.relPath,

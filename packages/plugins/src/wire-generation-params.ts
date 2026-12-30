@@ -118,12 +118,16 @@ export function resolveAnthropicGenerationFields(
       budgetTokens = Math.max(1024, safeMaxTokens - 1024);
     }
   }
+  const clampedTemp =
+    !enableThinking && params.temperature !== undefined
+      ? Math.min(1, Math.max(0, params.temperature))
+      : undefined;
   return {
     max_tokens: safeMaxTokens,
     enableThinking,
     budgetTokens,
-    ...(!enableThinking && params.temperature !== undefined ? { temperature: params.temperature } : {}),
-    ...(!enableThinking && params.topP !== undefined ? { top_p: params.topP } : {}),
+    ...(clampedTemp !== undefined ? { temperature: clampedTemp } : {}),
+    ...(!enableThinking && clampedTemp === undefined && params.topP !== undefined ? { top_p: params.topP } : {}),
   };
 }
 

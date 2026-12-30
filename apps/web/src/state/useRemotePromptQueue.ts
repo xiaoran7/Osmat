@@ -17,9 +17,24 @@ import {
   writeQueueRetryJournalEntry,
 } from '../lib/remoteInFlightJournal';
 import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT } from '../utils/experienceContinuity';
+import {
+  classifyRemoteQueueError,
+  consumeRemoteEnqueueOutcome,
+  recordRemoteEnqueueOutcome,
+  remoteQueuePath,
+  type RemoteEnqueueOutcome,
+  type RemoteQueueTarget,
+} from './remoteQueueOutcome';
+
+export {
+  consumeRemoteEnqueueOutcome,
+  recordRemoteEnqueueOutcome,
+  remoteQueuePath,
+  type RemoteEnqueueOutcome,
+};
 
 export type RemoteDraft = Pick<SendRemotePromptOptions, 'attachments' | 'model' | 'effort' | 'permissionMode'> & { prompt: string };
-type Target = Pick<RemoteSessionInfo, 'runnerId' | 'hubSessionId'>;
+type Target = RemoteQueueTarget;
 export type RemoteQueueEntry = {
   id: string; state: 'waiting' | 'sending' | 'failed'; error?: string;
   command: {
@@ -41,20 +56,6 @@ export type RemoteQueueScope = {
 };
 export type RemoteQueueActionBody = { action: 'list' | 'enqueue' | 'remove' | 'steer'; id?: string; command?: unknown; turn?: string };
 export type QueueRetryEntry = { body: string; id: string; hydrated?: boolean };
-export type RemoteEnqueueOutcome = 'accepted' | 'not_delivered' | 'conflict' | 'indeterminate';
-const lastEnqueueOutcomeByPath = new Map<string, RemoteEnqueueOutcome>();
-
-export function recordRemoteEnqueueOutcome(path: string, outcome: RemoteEnqueueOutcome): void {
-  if (!path) return;
-  lastEnqueueOutcomeByPath.set(path, outcome);
-}
-
-export function consumeRemoteEnqueueOutcome(target: Target): RemoteEnqueueOutcome | undefined {
-  const path = remoteQueuePath(target);
-  const outcome = lastEnqueueOutcomeByPath.get(path);
-  lastEnqueueOutcomeByPath.delete(path);
-  return outcome;
-}
 const ON_BEFORE_DISPATCH = Symbol('onBeforeDispatch');
 const ON_OUTCOME = Symbol('onOutcome');
 const RECONCILE_BEFORE_DISPATCH = Symbol('reconcileBeforeDispatch');
@@ -77,21 +78,6 @@ export function hydrateRemoteQueueRetryMap(
 type Attachments = NonNullable<RemoteDraft['attachments']>;
 const EMPTY_ITEMS: RemoteQueueEntry[] = [];
 const EMPTY_ATTACHMENTS: Attachments = [];
-const DETERMINISTIC_QUEUE_ERRORS = new Set([
-  'payload_too_large',
-  'HTTP_413',
-  'queue_full',
-  'authentication_required',
-]);
-
-function isDeterministicQueueError(code: string): boolean {
-  if (DETERMINISTIC_QUEUE_ERRORS.has(code)) return true;
-  return /^HTTP_4\d\d$/.test(code) && code !== 'HTTP_408' && code !== 'HTTP_409' && code !== 'HTTP_429';
-}
-
-export function remoteQueuePath(target: Target) {
-  return `/sessions/${encodeURIComponent(target.runnerId)}/${encodeURIComponent(target.hubSessionId)}/queue`;
-}
 
 export function queueCommand(draft: RemoteDraft) {
   return {
@@ -361,9 +347,10 @@ export async function executeRemoteQueueRequest(
         return true;
       } catch (error) {
         const code = error instanceof Error ? error.message : '';
-        const isConflict = code === 'queue_conflict';
+        const outcome = classifyRemoteQueueError(error);
+        const isConflict = outcome === 'conflict';
         const isQueueFull = code === 'queue_full';
-        const isIndeterminate = !isConflict && !isDeterministicQueueError(code);
+        const isIndeterminate = outcome === 'indeterminate';
         if ((isConflict || isQueueFull || isIndeterminate) && isScopeValid()) {
           try {
             const refreshed = await requestJson<RemoteQueueSnapshot>(
@@ -412,7 +399,7 @@ export async function executeRemoteQueueRequest(
             // Refresh failed; fall through to show the write error toast.
           }
         }
-        reportOutcome(isConflict ? 'conflict' : isIndeterminate ? 'indeterminate' : 'not_delivered');
+        reportOutcome(outcome);
         deps.toast(formatRemoteQueueError(code, deps.isEn));
         return false;
       }

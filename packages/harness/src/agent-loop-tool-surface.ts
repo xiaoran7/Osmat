@@ -308,7 +308,7 @@ export async function enforcePreToolApprovalGate(params: {
   emitToolExchange: (call: WireToolCall, status: 'completed' | 'blocked' | 'failed', content: string, isError: boolean) => void;
   emitToolEnd: (call: WireToolCall, status: 'completed' | 'blocked' | 'failed', isError: boolean, content: string) => void;
 }): Promise<PreToolApprovalOutcome> {
-  if (params.permissionPolicy === 'plan' || !params.options.awaitToolApproval) return 'proceed';
+  if (params.permissionPolicy === 'plan') return 'proceed';
   const approvalReq = evaluateToolApprovalRequirement({
     call: params.call,
     policy: params.permissionPolicy,
@@ -317,6 +317,23 @@ export async function enforcePreToolApprovalGate(params: {
     extraToolAliases: params.extraToolAliases,
   });
   if (!approvalReq) return 'proceed';
+  if (!params.options.awaitToolApproval) {
+    if (approvalReq.code === 'CATASTROPHIC_SHELL_COMMAND') {
+      const blockedMsg = `[APPROVAL_REQUIRED] ${approvalReq.reason} (no interactive approval handler available; blocked fail-closed).`;
+      params.appendEntry({
+        kind: 'approval_gate',
+        title: `Approval Required (${params.call.name})`,
+        toolCallId: params.call.id,
+        toolName: params.call.name,
+        toolStatus: 'blocked',
+        content: blockedMsg,
+      });
+      params.emitToolExchange(params.call, 'blocked', blockedMsg, true);
+      params.emitToolEnd(params.call, 'blocked', true, blockedMsg);
+      return 'blocked';
+    }
+    return 'proceed';
+  }
   let decisionRes: Awaited<ReturnType<NonNullable<LiveAgentLoopOptions['awaitToolApproval']>>>;
   try {
     decisionRes = await params.options.awaitToolApproval({

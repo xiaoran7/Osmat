@@ -26,6 +26,14 @@ internal object ShizukuDisplayInspector {
         "mResumedActivity:",
         "mFocusedApp=",
     )
+    private val SUPERVISOR_BOUNDARY_PREFIXES = listOf(
+        "KeyguardController:",
+        "LockTaskController:",
+        "ActivityTaskSupervisor",
+        "mGlobalConfiguration",
+        "mTopFocusedDisplayId=",
+        "FocusedDisplay",
+    )
 
     internal const val NOTE_VD_TOP_UNKNOWN = "virtual_display_top_unknown"
     internal const val NOTE_UI_DUMP_ERROR_PREFIX = "ui_dump_error:"
@@ -41,23 +49,49 @@ internal object ShizukuDisplayInspector {
         val activities: Set<String> get() = components.mapTo(LinkedHashSet()) { it.second }
     }
 
-    fun isActivityDumpRelevantLine(line: String): Boolean =
-        DISPLAY_HEADER_REGEX.containsMatchIn(line) ||
-            RESUMED_LINE_MARKERS.any { marker -> line.contains(marker) }
+    private fun leadingIndent(line: String): Int {
+        var idx = 0
+        while (idx < line.length && line[idx].isWhitespace()) idx++
+        return idx
+    }
+
+    private fun isSupervisorBoundaryHeader(trimmedLine: String): Boolean =
+        SUPERVISOR_BOUNDARY_PREFIXES.any { prefix -> trimmedLine.startsWith(prefix) }
+
+    fun isActivityDumpRelevantLine(line: String): Boolean {
+        if (line.isBlank()) return false
+        val indent = leadingIndent(line)
+        if (indent == 0) return true
+        if (DISPLAY_HEADER_REGEX.containsMatchIn(line)) return true
+        if (isSupervisorBoundaryHeader(line.substring(indent))) return true
+        return RESUMED_LINE_MARKERS.any { marker -> line.contains(marker) }
+    }
 
     fun parseVisibleComponentsForDisplay(dumpsysOutput: String, targetDisplayId: Int): List<Pair<String, String>> {
         if (dumpsysOutput.isBlank() || targetDisplayId < 0) return emptyList()
         var currentDisplayId: Int? = null
+        var currentDisplayIndent: Int? = null
         val topResumed = LinkedHashSet<Pair<String, String>>()
         val otherResumed = LinkedHashSet<Pair<String, String>>()
 
         for (rawLine in dumpsysOutput.lineSequence()) {
+            if (rawLine.isBlank()) continue
             val headerMatch = DISPLAY_HEADER_REGEX.find(rawLine)
             if (headerMatch != null) {
-                currentDisplayId = headerMatch.groupValues[1].toIntOrNull()
+                val parsedId = headerMatch.groupValues[1].toIntOrNull()
+                currentDisplayId = parsedId
+                currentDisplayIndent = if (parsedId != null) leadingIndent(rawLine) else null
                 continue
             }
-            if (currentDisplayId != targetDisplayId) continue
+            val activeDisplayId = currentDisplayId ?: continue
+            val indent = leadingIndent(rawLine)
+            val activeIndent = currentDisplayIndent ?: 0
+            if (indent <= activeIndent || isSupervisorBoundaryHeader(rawLine.substring(indent))) {
+                currentDisplayId = null
+                currentDisplayIndent = null
+                continue
+            }
+            if (activeDisplayId != targetDisplayId) continue
 
             if (RESUMED_LINE_MARKERS.any { marker -> rawLine.contains(marker) }) {
                 val compMatch = COMPONENT_TOKEN_REGEX.find(rawLine) ?: continue

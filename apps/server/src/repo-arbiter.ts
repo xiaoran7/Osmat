@@ -31,6 +31,7 @@ import {
   evaluateLeaseShellGate,
   evaluateLeaseWriteGate,
   isImplicitOrdinaryLease,
+  LivenessPruneGuard,
   listExplicitScopedSiblingsOnWorkspace,
   normalizeWorkspacePath,
   prepareCachedStatement,
@@ -41,65 +42,27 @@ import {
   rowToLease,
   rowToLedgerEntry,
   rowToResourceLock,
-  runInImmediateTransaction,
   trimRepoChangeLedger,
+  type AcquireLeaseInput,
+  type AcquireLeaseOutcome,
+  type RecordChangeInput,
+  type RepoArbiterOptions,
   type RepoIdentity,
 } from './repo-arbiter-schema.js';
 export { ArbiterWorkspaceOps, type ArbiterWorkspaceOpsOptions } from './arbiter-workspace-ops.js';
-export { normalizeWorkspacePath, resolveCanonicalRepoIdentity, type RepoIdentity };
+export {
+  normalizeWorkspacePath,
+  resolveCanonicalRepoIdentity,
+  type AcquireLeaseInput,
+  type AcquireLeaseOutcome,
+  type RecordChangeInput,
+  type RepoArbiterOptions,
+  type RepoIdentity,
+};
 
 const DEFAULT_LEASE_TTL_MS = 2 * 60 * 60 * 1000;
 const DEFAULT_RESOURCE_TTL_MS = 3 * 60 * 1000;
 const MAX_LEDGER_PER_REPO = 1000;
-
-export interface RepoArbiterOptions {
-  ownerPid?: number;
-  ownerInstanceId?: string;
-  isRunActive?: (runId: string) => boolean;
-  isPidAlive?: (pid: number) => boolean;
-}
-
-export interface AcquireLeaseInput {
-  runId: string;
-  sessionId?: string;
-  repoKey: string;
-  workspacePath: string;
-  slotId?: string;
-  mode: CollabDispatchMode;
-  implicit?: boolean;
-  agentLabel: string;
-  taskTitle: string;
-  intentSummary?: string;
-  writeScope?: WriteScopeSpec;
-  ttlMs?: number;
-  force?: boolean;
-  ownerPid?: number | null;
-  ownerInstanceId?: string | null;
-}
-
-export interface AcquireLeaseOutcome {
-  ok: boolean;
-  lease?: CollabWriteLease;
-  code?: 'LEASE_SCOPE_OVERLAP' | 'INVALID_WORKTREE_SLOT';
-  reason?: string;
-  conflictingLeases?: CollabWriteLease[];
-}
-
-export interface RecordChangeInput {
-  repoKey: string;
-  workspacePath?: string;
-  relPath: string;
-  prevHash: string;
-  nextHash: string;
-  authorRunId: string;
-  authorSessionId?: string;
-  authorLabel?: string;
-  taskTitle?: string;
-  intentSummary?: string;
-  additions?: number;
-  deletions?: number;
-  changedSummary?: string;
-}
 
 export class RepoArbiter {
   readonly dbPath: string;
@@ -108,6 +71,7 @@ export class RepoArbiter {
   private readonly db: SqliteDatabaseLike;
   private readonly isRunActive?: (runId: string) => boolean;
   private readonly isPidAlive: (pid: number) => boolean;
+  private readonly pruneGuard: LivenessPruneGuard;
   private readonly pathLocks = new Map<string, Promise<void>>();
   private closed = false;
 
@@ -118,6 +82,7 @@ export class RepoArbiter {
     this.ownerInstanceId = options?.ownerInstanceId?.trim() || `arb_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.isRunActive = options?.isRunActive;
     this.isPidAlive = options?.isPidAlive ?? defaultIsPidAlive;
+    this.pruneGuard = new LivenessPruneGuard(options?.pruneCooldownMs);
     if (dataDir && dataDir.trim()) {
       mkdirSync(dataDir.trim(), { recursive: true, mode: 0o700 });
       this.dbPath = join(dataDir.trim(), 'osmat-collab.db');
@@ -175,15 +140,20 @@ export class RepoArbiter {
     }
   }
 
-  pruneExpired(nowIso = new Date().toISOString()): void {
+  pruneExpired(nowIso = new Date().toISOString(), options?: { throttle?: boolean; inTransaction?: boolean }): void {
     if (this.closed) return;
-    pruneCollabLiveness(this.db, {
-      nowIso,
-      ownerPid: this.ownerPid,
-      ownerInstanceId: this.ownerInstanceId,
-      isPidAlive: this.isPidAlive,
-      isRunActive: this.isRunActive,
-    });
+    this.pruneGuard.run(
+      this.db,
+      {
+        nowIso,
+        ownerPid: this.ownerPid,
+        ownerInstanceId: this.ownerInstanceId,
+        isPidAlive: this.isPidAlive,
+        isRunActive: this.isRunActive,
+        inTransaction: options?.inTransaction,
+      },
+      options?.throttle === true,
+    );
   }
 
   releaseInstanceOwned(): { leases: number; resourceLocks: number } {
@@ -195,26 +165,28 @@ export class RepoArbiter {
     return prepareCachedStatement(this.db, sql);
   }
 
-  private getLeaseRaw(runId: string): CollabWriteLease | null {
-    const row = this.stmt('SELECT * FROM write_leases WHERE run_id = ?').get(runId);
+  private getLeaseRaw(runId: string, nowIso = new Date().toISOString()): CollabWriteLease | null {
+    const row = this.stmt('SELECT * FROM write_leases WHERE run_id = ? AND expires_at > ?').get(runId, nowIso);
     return row ? rowToLease(row) : null;
   }
 
-  private listActiveLeasesRaw(repoKey?: string): CollabWriteLease[] {
+  private listActiveLeasesRaw(repoKey?: string, nowIso = new Date().toISOString()): CollabWriteLease[] {
     const rows = repoKey
-      ? this.stmt('SELECT * FROM write_leases WHERE repo_key = ? ORDER BY created_at DESC').all(repoKey)
-      : this.stmt('SELECT * FROM write_leases ORDER BY created_at DESC').all();
+      ? this.stmt('SELECT * FROM write_leases WHERE repo_key = ? AND expires_at > ? ORDER BY created_at DESC').all(repoKey, nowIso)
+      : this.stmt('SELECT * FROM write_leases WHERE expires_at > ? ORDER BY created_at DESC').all(nowIso);
     return rows.map(rowToLease);
   }
 
   getLease(runId: string): CollabWriteLease | null {
-    this.pruneExpired();
-    return this.getLeaseRaw(runId);
+    const nowIso = new Date().toISOString();
+    this.pruneExpired(nowIso, { throttle: true });
+    return this.getLeaseRaw(runId, nowIso);
   }
 
   listActiveLeases(repoKey?: string): CollabWriteLease[] {
-    this.pruneExpired();
-    return this.listActiveLeasesRaw(repoKey);
+    const nowIso = new Date().toISOString();
+    this.pruneExpired(nowIso, { throttle: true });
+    return this.listActiveLeasesRaw(repoKey, nowIso);
   }
 
   acquireLease(input: AcquireLeaseInput): AcquireLeaseOutcome {
@@ -243,18 +215,21 @@ export class RepoArbiter {
     const agentLabel = input.agentLabel.trim() || 'osmat';
     const scopeJson = JSON.stringify(scope);
 
-    return runInImmediateTransaction(this.db, () => {
+    return this.pruneGuard.runImmediateTransaction(this.db, () => {
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
       const expiresAt = new Date(nowMs + ttlMs).toISOString();
-      this.pruneExpired(nowIso);
+      const pruned = this.pruneGuard.isDue();
+      this.pruneExpired(nowIso, { throttle: true, inTransaction: true });
       if (input.mode === 'scoped_shared' && !input.force && !isImplicit) {
-        const siblingShared = listExplicitScopedSiblingsOnWorkspace(
-          this.listActiveLeasesRaw(input.repoKey),
-          cleanRunId,
-          targetWorkspacePath,
-        );
-        const conflicts = siblingShared.filter((l) => doWriteScopesOverlap(l.writeScope, scope));
+        const findConflicts = () =>
+          listExplicitScopedSiblingsOnWorkspace(this.listActiveLeasesRaw(input.repoKey, nowIso), cleanRunId, targetWorkspacePath)
+            .filter((l) => doWriteScopesOverlap(l.writeScope, scope));
+        let conflicts = findConflicts();
+        if (conflicts.length > 0 && !pruned) {
+          this.pruneExpired(nowIso, { throttle: false, inTransaction: true });
+          conflicts = findConflicts();
+        }
         if (conflicts.length > 0) {
           return {
             ok: false,
@@ -318,29 +293,31 @@ export class RepoArbiter {
   }
 
   renewLease(runId: string, expectedLeaseId?: string, ttlMs?: number): CollabWriteLease | null {
-    this.pruneExpired();
-    const clean = runId.trim();
-    const cleanLeaseId = expectedLeaseId?.trim();
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
+    this.pruneExpired(nowIso, { throttle: true });
+    const clean = runId.trim();
+    const cleanLeaseId = expectedLeaseId?.trim();
     const effectiveTtl = Math.max(10_000, Math.min(ttlMs ?? DEFAULT_LEASE_TTL_MS, 24 * 60 * 60 * 1000));
     const expiresAt = new Date(nowMs + effectiveTtl).toISOString();
     const res = cleanLeaseId
-      ? this.stmt('UPDATE write_leases SET updated_at = ?, heartbeat_at = ?, expires_at = ? WHERE run_id = ? AND lease_id = ?').run(
+      ? this.stmt('UPDATE write_leases SET updated_at = ?, heartbeat_at = ?, expires_at = ? WHERE run_id = ? AND lease_id = ? AND expires_at > ?').run(
           nowIso,
           nowIso,
           expiresAt,
           clean,
           cleanLeaseId,
+          nowIso,
         )
-      : this.stmt('UPDATE write_leases SET updated_at = ?, heartbeat_at = ?, expires_at = ? WHERE run_id = ?').run(
+      : this.stmt('UPDATE write_leases SET updated_at = ?, heartbeat_at = ?, expires_at = ? WHERE run_id = ? AND expires_at > ?').run(
           nowIso,
           nowIso,
           expiresAt,
           clean,
+          nowIso,
         );
     if (Number(res.changes ?? 0) === 0) return null;
-    return this.getLeaseRaw(clean);
+    return this.getLeaseRaw(clean, nowIso);
   }
 
   releaseLease(runId: string, expectedLeaseId?: string): boolean {
@@ -452,7 +429,8 @@ export class RepoArbiter {
     expectedReadHash?: string;
     fileExists?: boolean;
   }): ArbiterWriteCheckResult {
-    this.pruneExpired();
+    const nowIso = new Date().toISOString();
+    this.pruneExpired(nowIso, { throttle: true });
     const normPath = normalizeCollabRelPath(params.relPath);
     if (!normPath) {
       return {
@@ -462,12 +440,12 @@ export class RepoArbiter {
         recoveryInstruction: 'Provide a valid workspace-relative path inside the repository root.',
       };
     }
-    const lease = this.getLeaseRaw(params.runId);
+    const lease = this.getLeaseRaw(params.runId, nowIso);
     const caseInsensitive = process.platform === 'win32';
     const targetWorkspacePath = normalizeWorkspacePath(
       params.workspacePath?.trim() ? params.workspacePath : lease?.workspacePath,
     );
-    const activeLeases = !lease || isImplicitOrdinaryLease(lease) ? this.listActiveLeasesRaw(params.repoKey) : [];
+    const activeLeases = !lease || isImplicitOrdinaryLease(lease) ? this.listActiveLeasesRaw(params.repoKey, nowIso) : [];
     const writeGate = evaluateLeaseWriteGate({
       runId: params.runId,
       normPath,
@@ -503,7 +481,7 @@ export class RepoArbiter {
       const sameSessionStale = !recordedHash && latestIsSameSession && latestChange!.nextHash !== effectiveDiskHash;
       const latestSibling = siblingChanges[0];
       const activeDeleter = params.fileExists === false && latestSibling?.nextHash === 'DELETED'
-        ? this.getLeaseRaw(latestSibling.authorRunId)
+        ? this.getLeaseRaw(latestSibling.authorRunId, nowIso)
         : null;
       const activeDeleterWorkspace = activeDeleter ? normalizeWorkspacePath(activeDeleter.workspacePath) : '';
       const unreadSiblingEdited = !recordedHash && !sameSessionContinuity && (
@@ -694,12 +672,19 @@ export class RepoArbiter {
     const holderLabel = params.holderLabel?.trim() || params.holderRunId;
     const ownerPid = params.ownerPid !== undefined ? params.ownerPid : this.ownerPid;
 
-    return runInImmediateTransaction(this.db, () => {
+    return this.pruneGuard.runImmediateTransaction(this.db, () => {
       const nowMs = Date.now();
       const acquiredAt = new Date(nowMs).toISOString();
       const expiresAt = new Date(nowMs + ttlMs).toISOString();
-      this.pruneExpired(acquiredAt);
-      const existingRow = this.stmt('SELECT * FROM resource_locks WHERE lock_key = ?').get(lockKey);
+      const pruned = this.pruneGuard.isDue();
+      this.pruneExpired(acquiredAt, { throttle: true, inTransaction: true });
+      const getActiveLock = () =>
+        this.stmt('SELECT * FROM resource_locks WHERE lock_key = ? AND expires_at > ?').get(lockKey, acquiredAt);
+      let existingRow = getActiveLock();
+      if (existingRow && String(existingRow.holder_run_id) !== params.holderRunId && !pruned) {
+        this.pruneExpired(acquiredAt, { throttle: false, inTransaction: true });
+        existingRow = getActiveLock();
+      }
       if (existingRow) {
         const existing = rowToResourceLock(existingRow);
         if (existing.holderRunId !== params.holderRunId) {
@@ -713,7 +698,10 @@ export class RepoArbiter {
       }
       let ownerInstanceId: string | null = params.ownerInstanceId ?? null;
       if (params.ownerInstanceId === undefined) {
-        const holderLease = this.stmt('SELECT owner_instance_id FROM write_leases WHERE run_id = ?').get(params.holderRunId);
+        const holderLease = this.stmt('SELECT owner_instance_id FROM write_leases WHERE run_id = ? AND expires_at > ?').get(
+          params.holderRunId,
+          acquiredAt,
+        );
         ownerInstanceId = typeof holderLease?.owner_instance_id === 'string' && holderLease.owner_instance_id
           ? holderLease.owner_instance_id
           : null;
@@ -746,19 +734,19 @@ export class RepoArbiter {
     holderRunId: string;
     ttlMs?: number;
   }): ResourceLockLease | null {
-    this.pruneExpired();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    this.pruneExpired(nowIso, { throttle: true });
     const resName = params.resourceName.trim().toLowerCase().replace(/[^a-z0-9._:-]+/g, '-').slice(0, 64);
     if (!resName) return null;
     const lockKey = `${params.repoKey}::${resName}`;
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
     const ttlMs = Math.max(5_000, Math.min(params.ttlMs ?? DEFAULT_RESOURCE_TTL_MS, 60 * 60 * 1000));
     const expiresAt = new Date(nowMs + ttlMs).toISOString();
     const res = this.stmt(
-      'UPDATE resource_locks SET heartbeat_at = ?, expires_at = ? WHERE lock_key = ? AND holder_run_id = ?',
-    ).run(nowIso, expiresAt, lockKey, params.holderRunId);
+      'UPDATE resource_locks SET heartbeat_at = ?, expires_at = ? WHERE lock_key = ? AND holder_run_id = ? AND expires_at > ?',
+    ).run(nowIso, expiresAt, lockKey, params.holderRunId, nowIso);
     if (Number(res.changes ?? 0) === 0) return null;
-    const row = this.stmt('SELECT * FROM resource_locks WHERE lock_key = ?').get(lockKey);
+    const row = this.stmt('SELECT * FROM resource_locks WHERE lock_key = ? AND expires_at > ?').get(lockKey, nowIso);
     return row ? rowToResourceLock(row) : null;
   }
 
@@ -772,8 +760,11 @@ export class RepoArbiter {
   }
 
   listResourceLocks(repoKey: string): ResourceLockLease[] {
-    this.pruneExpired();
-    const rows = this.stmt('SELECT * FROM resource_locks WHERE repo_key = ? ORDER BY acquired_at DESC').all(repoKey);
+    const nowIso = new Date().toISOString();
+    this.pruneExpired(nowIso, { throttle: true });
+    const rows = this.stmt(
+      'SELECT * FROM resource_locks WHERE repo_key = ? AND expires_at > ? ORDER BY acquired_at DESC',
+    ).all(repoKey, nowIso);
     return rows.map(rowToResourceLock);
   }
 }

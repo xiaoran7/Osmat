@@ -119,8 +119,12 @@ class DovetGatewayClient(
         clearAuthCode: Boolean = false,
     ): CallResult {
         val cfg = getConfig()
+        val rawDraftServerUrl = serverUrlOverride?.trim().orEmpty()
+        if (!cfg.enabled && rawDraftServerUrl.isEmpty()) {
+            return CallResult(false, 403, DovetHttpTransport.disabledProbeBody())
+        }
         val overrideBase = try {
-            serverUrlOverride?.trim()?.takeIf { it.isNotEmpty() }?.let(DovetGuards::validateServerUrl)
+            rawDraftServerUrl.takeIf { it.isNotEmpty() }?.let(DovetGuards::validateServerUrl)
         } catch (e: DovetGuards.DovetUrlException) {
             return errorResult(400, e.code, e.message)
         }

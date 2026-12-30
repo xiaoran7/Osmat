@@ -599,8 +599,9 @@ class MainActivity : FragmentActivity() {
                 container.addView(fresh, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             }
             shouldClearHistoryOnNextFinish = true
-            if (plan.mode == WebViewRecoveryHelper.SurfaceRecoveryMode.FALLBACK_ONLY) {
+            val recoveryAction = if (plan.mode == WebViewRecoveryHelper.SurfaceRecoveryMode.FALLBACK_ONLY) {
                 webView?.let(::loadAssetFallback)
+                WebViewRecoveryHelper.LoopbackRecoveryAction.RENDER_FALLBACK_ONLY
             } else {
                 WebViewRecoveryHelper.executeLoopbackRecovery(
                     serviceBound = serviceBound,
@@ -615,7 +616,7 @@ class MainActivity : FragmentActivity() {
                     },
                 )
             }
-            if (overlaySnapshot != null) OsmatWorkOverlayManager.restoreAfterRecovery(this, lifecycle.currentState, overlaySnapshot, pendingDeepLinkSessionKey)
+            if (overlaySnapshot != null) OsmatWorkOverlayManager.restoreAfterRecovery(this, lifecycle.currentState, overlaySnapshot, pendingDeepLinkSessionKey, recoveryAction)
             if (WebViewRecoveryHelper.shouldPauseRecoveredWebView(lifecycle.currentState, OsmatWorkOverlayManager.showingSession)) {
                 webView?.let { wv -> runCatching { wv.onPause(); wv.pauseTimers() } }
             }
@@ -633,6 +634,7 @@ class MainActivity : FragmentActivity() {
             val bootUrl = target.buildBootUrl()
             currentMainFrameUrl = bootUrl
             wv.loadUrl(bootUrl)
+            OsmatWorkOverlayManager.consumeDeferredRecovery(this, lifecycle.currentState, wv)
         } else {
             loadAssetFallback(wv)
         }
@@ -700,7 +702,7 @@ class MainActivity : FragmentActivity() {
 
     internal fun floatingBrowser(): WebView? = webView?.takeIf {
         !isFinishing && !isDestroyed && it.parent === rootContainer &&
-            WebViewSecurityPolicy.isTrustedBridgeOrigin(it.url ?: currentMainFrameUrl, loadedLoopbackPort)
+            WebViewRecoveryHelper.isTrustedFloatingBrowserOrigin(it.url, currentMainFrameUrl, loadedLoopbackPort)
     }
 
     internal fun getSafeAreaInsetsJson(): String = if (OsmatWorkOverlayManager.hasSessionWindow) {

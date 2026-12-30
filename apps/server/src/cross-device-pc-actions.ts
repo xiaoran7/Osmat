@@ -51,6 +51,18 @@ function parseValidCursor(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
+function syntheticLocalRunnerOfflineResult(includeData = false): CrossDeviceToolResult {
+  const message = 'Local osmat-runner is offline.';
+  return {
+    ok: false,
+    code: 'runner_offline',
+    error: 'runner_offline',
+    status: 503,
+    message,
+    ...(includeData ? { data: { status: 503, code: 'runner_offline', error: 'runner_offline', message } } : {}),
+  };
+}
+
 function isEphemeralRemoteWorkspace(wsId: string, label?: string): boolean {
   const idLower = wsId.toLowerCase();
   if (
@@ -148,6 +160,9 @@ async function resolveOnlineRunnerTarget(params: {
   if (isLocalRunner) {
     sessionsSnap = await localRunnerDirect!.enrichRemoteSessionsResponse(503, {}, 'catalog');
   } else {
+    if (isSyntheticLocalRunnerId(runnerId)) {
+      return { ok: false, result: syntheticLocalRunnerOfflineResult() };
+    }
     const sessionsProxy = await agentHubClient.proxyJson('GET', '/v3/remote/sessions', undefined, signal ? { signal } : {});
     if (!sessionsProxy.ok && sessionsProxy.status === 499) {
       return {
@@ -179,6 +194,9 @@ async function resolveOnlineRunnerTarget(params: {
   const targetRaw = runners.find((r) => String(r.runner_id ?? r.id ?? '') === runnerId);
   const target = targetRaw ? extractRunnerMeta(targetRaw) : null;
   if (!target || !target.online) {
+    if (isSyntheticLocalRunnerId(runnerId)) {
+      return { ok: false, result: syntheticLocalRunnerOfflineResult() };
+    }
     return {
       ok: false,
       result: { ok: false, code: 'RUNNER_OFFLINE', message: `Target PC "${runnerId}" is offline or unreachable.` },
@@ -279,10 +297,6 @@ async function submitRunnerCommand(params: {
     fellBackFromLocal = true;
   }
 
-  const targetsExistingSession = command.action !== 'connect' || command.mode !== 'create';
-  const needsFallbackCursorHydration =
-    fellBackFromLocal && cursor === 0 && (localCursor !== undefined || targetsExistingSession);
-
   if (signal?.aborted) {
     return {
       ok: false,
@@ -291,6 +305,13 @@ async function submitRunnerCommand(params: {
       message: 'Client disconnected.',
     };
   }
+  if (isSyntheticLocalRunnerId(runnerId)) {
+    return syntheticLocalRunnerOfflineResult();
+  }
+
+  const targetsExistingSession = command.action !== 'connect' || command.mode !== 'create';
+  const needsFallbackCursorHydration =
+    fellBackFromLocal && cursor === 0 && (localCursor !== undefined || targetsExistingSession);
 
   let resolvedCloudCursor = cursor;
   if (needsFallbackCursorHydration) {
@@ -457,6 +478,12 @@ export async function executePcControlAction(params: {
         return validateAndEnrichReadSessionPage({ runnerId, hubSessionId: hub, after, commandId, body: localPage.body });
       }
     }
+    if (signal?.aborted) {
+      return { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' };
+    }
+    if (isSyntheticLocalRunnerId(runnerId)) {
+      return syntheticLocalRunnerOfflineResult(true);
+    }
     const path = `/v3/remote/sessions/${encodeURIComponent(runnerId)}/${encodeURIComponent(hub)}`;
     const query = new URLSearchParams({ after: String(after) });
     if (commandId) query.set('commandId', commandId);
@@ -530,13 +557,7 @@ export async function executePcControlAction(params: {
       }
     }
     if (isSyntheticLocalRunnerId(runnerId)) {
-      return {
-        ok: false,
-        code: 'runner_offline',
-        error: 'runner_offline',
-        status: 503,
-        message: 'Local osmat-runner is offline.',
-      };
+      return syntheticLocalRunnerOfflineResult();
     }
     const res = await agentHubClient.proxyJson(
       'GET',

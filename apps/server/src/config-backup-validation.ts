@@ -13,6 +13,7 @@ import {
   resolveRedactedUrl,
   SENSITIVE_KEY_RE,
   SENSITIVE_VALUE_RE,
+  type AutoApproveCategory,
   type AutoApproveSettings,
   type ConfigBackupValidationIssue,
   type ConfigRestoreMode,
@@ -20,10 +21,16 @@ import {
   type DomainDiffSummary,
   type ExecutionPlane,
   type HarnessMode,
+  type PromptSnippet,
+  type SessionGroup,
 } from '@osmat/protocol';
 import { validateSlashCommandSlug } from '@osmat/harness';
 import { validateLocalMcpJsonText } from './local-mcp-management.js';
 import { validateBackupUiPreferences } from './config-backup-ui-prefs.js';
+import {
+  validateBackupPromptSnippets,
+  validateBackupSessionGroups,
+} from './config-backup-settings-merge.js';
 import { isMaskedApiKeyPlaceholder } from './magpie-model-discovery.js';
 import { MAX_PROFILES, type StoredModelProviderProfile } from './model-provider-profiles.js';
 import { validateConfigBaseUrl, type OsmatConfigDiagnostic } from './osmat-home.js';
@@ -90,6 +97,8 @@ export interface ConfigBackupSettingsPayload {
   fcmEnabled: boolean;
   notificationsEnabled: boolean;
   autoApprove: AutoApproveSettings;
+  sessionGroups?: SessionGroup[];
+  promptSnippets?: PromptSnippet[];
 }
 
 export interface OsmatConfigBackupBundle {
@@ -267,6 +276,8 @@ const CONFIG_BACKUP_SETTINGS_KEYS: ReadonlyArray<keyof ConfigBackupSettingsPaylo
   'fcmEnabled',
   'notificationsEnabled',
   'autoApprove',
+  'sessionGroups',
+  'promptSnippets',
 ];
 
 function pushUrlDiagnostics(
@@ -315,6 +326,7 @@ export function validateConfigBackupBundle(
       ok: true;
       bundle: OsmatConfigBackupBundle;
       providedSettingsKeys: ReadonlySet<keyof ConfigBackupSettingsPayload>;
+      providedAutoApproveKeys: ReadonlySet<AutoApproveCategory>;
     }
   | { ok: false; issues: ConfigBackupValidationIssue[] } {
   const issues: ConfigBackupValidationIssue[] = [];
@@ -349,6 +361,8 @@ export function validateConfigBackupBundle(
   if (issues.length > 0) return { ok: false, issues };
 
   const rawSettings = raw.settings;
+  let normalizedSessionGroups: SessionGroup[] = [];
+  let normalizedPromptSnippets: PromptSnippet[] = [];
   if (!isPlainRecord(rawSettings)) {
     issues.push({
       code: 'INVALID_SETTINGS',
@@ -472,6 +486,8 @@ export function validateConfigBackupBundle(
         });
       }
     }
+    normalizedSessionGroups = validateBackupSessionGroups(rawSettings.sessionGroups, issues);
+    normalizedPromptSnippets = validateBackupPromptSnippets(rawSettings.promptSnippets, issues);
   }
 
   if (raw.mcpServers !== undefined) {
@@ -539,6 +555,14 @@ export function validateConfigBackupBundle(
       providedSettingsKeys.add(key);
     }
   }
+  const providedAutoApproveKeys = new Set<AutoApproveCategory>();
+  if (isPlainRecord(s.autoApprove)) {
+    for (const [key, val] of Object.entries(s.autoApprove)) {
+      if (KNOWN_AUTO_APPROVE_KEYS.has(key) && typeof val === 'boolean') {
+        providedAutoApproveKeys.add(key as AutoApproveCategory);
+      }
+    }
+  }
   const normalizedProfiles: StoredModelProviderProfile[] = Array.isArray(s.modelProfiles)
     ? (s.modelProfiles as Array<Record<string, unknown>>).map((p) => ({
         id: stripCredentialCrLf(String(p.id ?? '')),
@@ -554,6 +578,7 @@ export function validateConfigBackupBundle(
   return {
     ok: true,
     providedSettingsKeys,
+    providedAutoApproveKeys,
     bundle: {
       $schema: OSMAT_BACKUP_SCHEMA,
       schemaVersion: OSMAT_BACKUP_SCHEMA_VERSION,
@@ -581,6 +606,8 @@ export function validateConfigBackupBundle(
         fcmEnabled: typeof s.fcmEnabled === 'boolean' ? s.fcmEnabled : defaults.fcmEnabled,
         notificationsEnabled: typeof s.notificationsEnabled === 'boolean' ? s.notificationsEnabled : defaults.notificationsEnabled,
         autoApprove: normalizeAutoApproveSettings(s.autoApprove as Partial<AutoApproveSettings> | undefined),
+        sessionGroups: normalizedSessionGroups,
+        promptSnippets: normalizedPromptSnippets,
       },
       mcpServers: isPlainRecord(raw.mcpServers) ? (raw.mcpServers as Record<string, ConfigBackupMcpServerEntry>) : {},
       commands: validatedCommands,

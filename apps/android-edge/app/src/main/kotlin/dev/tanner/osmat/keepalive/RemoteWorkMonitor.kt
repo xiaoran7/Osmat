@@ -278,14 +278,7 @@ internal class RemoteWorkMonitor(
             retractClearedInterventions(work, updated)
             changed = true
         }
-        if (changed) {
-            if (background && client != null && networkAvailable) {
-                refreshAuthoritativeState()
-            } else {
-                sync()
-                refreshAuthoritativeState()
-            }
-        }
+        if (changed) syncAfterInterventionCleared()
     }
 
     fun cancelQuestionFromPush(questionId: String, sessionKey: String?, turnId: String = "") {
@@ -312,7 +305,7 @@ internal class RemoteWorkMonitor(
                 val updated = work.copy(state = "running", questionId = "")
                 watching[key] = updated
                 retractClearedInterventions(work, updated)
-                sync()
+                syncAfterInterventionCleared()
             } else if (cleanId.isEmpty() || exactMatches.size > 1 || hasBlankQuestionId) {
                 refreshAuthoritativeState()
             }
@@ -333,8 +326,20 @@ internal class RemoteWorkMonitor(
                 needsRefresh = true
             }
         }
-        if (changed) sync()
-        if (needsRefresh) refreshAuthoritativeState()
+        if (changed) {
+            syncAfterInterventionCleared()
+        } else if (needsRefresh) {
+            refreshAuthoritativeState()
+        }
+    }
+
+    private fun syncAfterInterventionCleared() {
+        if (background && client != null && networkAvailable) {
+            refreshAuthoritativeState()
+        } else {
+            sync()
+            refreshAuthoritativeState()
+        }
     }
 
     private fun refreshAuthoritativeState() {
@@ -742,7 +747,7 @@ internal class RemoteWorkMonitor(
                     val effectiveTurn = turn.ifBlank { work.turnId }
                     WorkApproval.remote(hello, work.hubSessionId, effectiveTurn, generation)
                 } else null
-                val questionId = if (state == "waiting_input") {
+                val question = if (state == "waiting_input") {
                     val hello = (runner?.get("hello") as? JsonObject)?.takeIf { it["pending_questions"] is JsonArray }
                         ?: previews[work.runnerId]?.takeIf { it["pending_questions"] is JsonArray }
                         ?: fetchedHellos.getOrPut(work.runnerId) {
@@ -750,12 +755,14 @@ internal class RemoteWorkMonitor(
                         }
                     val generation = binding.text("host_generation").ifBlank { hello.text("host_generation") }
                     val effectiveTurn = turn.ifBlank { work.turnId }
-                    remoteQuestionId(hello, work.hubSessionId, effectiveTurn, generation)
-                } else ""
+                    RemoteQuestionIdentity.resolve(hello, work.hubSessionId, effectiveTurn, generation)
+                } else null
                 changes[key] = work.copy(
-                    state = state, turnId = work.turnId.ifBlank { turn }.ifBlank { approval?.turnId.orEmpty() }, start = false,
+                    state = state,
+                    turnId = work.turnId.ifBlank { turn }.ifBlank { approval?.turnId.orEmpty() }.ifBlank { question?.turnId.orEmpty() },
+                    start = false,
                     approval = approval,
-                    questionId = questionId,
+                    questionId = question?.questionId.orEmpty(),
                     activityAtMs = activity,
                     step = if (stale) "" else work.step,
                     steps = if (stale) work.steps.map { if (it.status == "running") it.copy(status = "previous") else it } else work.steps,
@@ -766,22 +773,6 @@ internal class RemoteWorkMonitor(
                 next.takeIf { it.state != work.state || it.turnId != work.turnId || it.activityAtMs != work.activityAtMs ||
                     it.approval != work.approval || it.questionId != work.questionId }
             }
-        }
-
-        internal fun remoteQuestionId(hello: JsonObject?, session: String, turn: String, generation: String): String {
-            if (generation.isBlank() || session.isBlank()) return ""
-            val pending = hello?.get("pending_questions") as? JsonArray ?: return ""
-            val candidates = pending.filterIsInstance<JsonObject>().filter {
-                it.text("hub_session_id") == session &&
-                    it.text("host_generation") == generation &&
-                    it.text("question_id").isNotEmpty()
-            }
-            val matched = if (turn.isNotBlank()) {
-                candidates.filter { it.text("turn_id") == turn }
-            } else {
-                candidates
-            }
-            return matched.singleOrNull()?.text("question_id").orEmpty()
         }
     }
 }

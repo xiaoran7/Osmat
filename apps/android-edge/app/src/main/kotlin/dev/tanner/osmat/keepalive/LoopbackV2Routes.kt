@@ -12,6 +12,7 @@ import dev.tanner.osmat.privilege.NowPlayingController
 import dev.tanner.osmat.privilege.ShizukuBinderManager
 import dev.tanner.osmat.privilege.ShizukuStepExecutor
 import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
+import dev.tanner.osmat.push.InterventionNotificationReconciler
 import dev.tanner.osmat.push.OsmatPushManager
 import dev.tanner.osmat.security.BiometricGuard
 import dev.tanner.osmat.security.GatewayModelProfiles
@@ -87,6 +88,7 @@ internal class LoopbackV2Routes(
         OsmatPushManager.resetAgentHubSyncState()
         OsmatWorkOverlayManager.resetRemoteAccountState()
         DeepLinkAccountFence.resetForAccountSwitch()
+        InterventionNotificationReconciler.resetForAccountSwitch()
         AgentHubFcmPayloadHandler.resetForAccountSwitch(context)
         OsmatPushManager.unregisterCachedTokenAsync(context, previousHubConfig)
     }

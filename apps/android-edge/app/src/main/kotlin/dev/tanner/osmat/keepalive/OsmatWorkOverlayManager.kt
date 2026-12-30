@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.webkit.WebView
 import androidx.annotation.AnyThread
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -58,6 +59,8 @@ object OsmatWorkOverlayManager {
     private val json = Json { ignoreUnknownKeys = true }
     private val mainHandler: Handler? by lazy { runCatching { Looper.getMainLooper()?.let(::Handler) }.getOrNull() }
     private val stealthHideDepth = AtomicInteger(0)
+    @Volatile private var deferredRecovery: WebViewRecoveryHelper.DeferredOverlayRecovery? = null
+    internal val hasDeferredRecovery get() = deferredRecovery != null
     @Volatile private var fileChooserHidden = false
     @Volatile private var restoreExpandedOnNextBackground = false
     @Volatile private var fileChooserActiveCheck: (() -> Boolean)? = null
@@ -260,6 +263,7 @@ object OsmatWorkOverlayManager {
         abandonFileChooser: () -> Unit = ::abandonActiveFileChooser,
     ) {
         if (!interactive) {
+            deferredRecovery = null
             fileChooserHidden = false
             restoreExpandedOnNextBackground = false
             abandonFileChooser()
@@ -404,14 +408,40 @@ object OsmatWorkOverlayManager {
         )
 
     internal fun restoreAfterRecovery(
-        owner: MainActivity,
+        owner: MainActivity?,
         lifecycleState: Lifecycle.State,
         snapshot: WebViewRecoveryHelper.OverlayRecoverySnapshot,
         sessionKey: String?,
+        loopbackAction: WebViewRecoveryHelper.LoopbackRecoveryAction = WebViewRecoveryHelper.LoopbackRecoveryAction.LOAD_LIVE_TARGET,
+        reopen: (String?, Boolean) -> Boolean = { key, expand -> owner != null && reopenSessionWindowAfterRecovery(owner, key, expand) },
     ): Boolean {
         val action = WebViewRecoveryHelper.resolveOverlayRecoveryAction(lifecycleState, snapshot)
+        if (!action.shouldReopen) {
+            deferredRecovery = null
+            return false
+        }
+        val reopened = reopen(sessionKey, action.expand)
+        deferredRecovery = if (WebViewRecoveryHelper.shouldDeferOverlayRecovery(lifecycleState, snapshot, reopened, loopbackAction)) {
+            WebViewRecoveryHelper.DeferredOverlayRecovery(snapshot, sessionKey)
+        } else null
+        return reopened
+    }
+
+    internal fun consumeDeferredRecovery(
+        owner: MainActivity?,
+        lifecycleState: Lifecycle.State,
+        webView: WebView? = null,
+        reopen: (String?, Boolean) -> Boolean = { key, expand -> owner != null && reopenSessionWindowAfterRecovery(owner, key, expand) },
+        isShowingSession: () -> Boolean = { showingSession },
+        resumeWebView: () -> Unit = { webView?.let { wv -> runCatching { wv.onResume(); wv.resumeTimers() } } },
+    ): Boolean {
+        val pending = deferredRecovery ?: return false
+        deferredRecovery = null
+        val action = WebViewRecoveryHelper.resolveOverlayRecoveryAction(lifecycleState, pending.snapshot)
         if (!action.shouldReopen) return false
-        return reopenSessionWindowAfterRecovery(owner, sessionKey, action.expand)
+        val reopened = reopen(pending.sessionKey, action.expand)
+        if (reopened && isShowingSession()) resumeWebView()
+        return reopened
     }
 
     internal fun reopenSessionWindowAfterRecovery(
@@ -500,6 +530,7 @@ object OsmatWorkOverlayManager {
     internal fun isOverlayHiddenNow(): Boolean = stealthHideDepth.get() > 0 || fileChooserHidden
 
     internal fun closeSessionWindow() {
+        deferredRecovery = null
         val window = sessionWindow
         sessionWindow = null
         showingSession = false
@@ -548,6 +579,7 @@ object OsmatWorkOverlayManager {
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_ENABLED, enabled).apply()
         if (!enabled) {
+            deferredRecovery = null
             restoreExpandedOnNextBackground = false
             mainHandler?.post { closeSessionWindow() }
         }

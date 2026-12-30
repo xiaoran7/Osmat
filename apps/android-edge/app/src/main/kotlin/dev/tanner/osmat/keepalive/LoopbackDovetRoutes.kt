@@ -79,6 +79,10 @@ internal class LoopbackDovetRoutes(
 
         if (req.method == "POST" && req.path == "/v1/plugins/dovet/probe") {
             val body = parseBody(req.body) ?: return reply(400, """{"ok":false,"error":"invalid_json"}""")
+            val rawDraftServerUrl = body["serverUrl"].strOrNull()?.trim().orEmpty()
+            if (!dovetClient.getConfig().enabled && rawDraftServerUrl.isEmpty()) {
+                return reply(403, DovetHttpTransport.disabledProbeBody())
+            }
             val res = dovetClient.probe(
                 serverUrlOverride = body["serverUrl"].strOrNull(),
                 authCodeOverride = body["authCode"].strOrNull(),

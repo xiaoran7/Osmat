@@ -550,9 +550,9 @@ internal class LoopbackSessionAndRunRoutes(
         val sessionId = body["sessionId"].strOrNull()?.trim()?.ifEmpty { "default" } ?: "default"
         val maxTurns = body["maxTurns"].intOrNull() ?: OnDeviceAgentRunner.DEFAULT_MAX_TURNS
         val truncateBeforeEntryId = body["truncateBeforeEntryId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
-        val harnessMode = body["harnessMode"].strOrNull()?.trim()?.ifEmpty { "auto" } ?: "auto"
-        val permissionPolicy = body["permissionPolicy"].strOrNull()?.trim()?.ifEmpty { "auto" } ?: "auto"
-        val effort = body["effort"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        val harnessMode = body["harnessMode"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        val permissionPolicy = body["permissionPolicy"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        val effort = body["effort"].strOrNull()?.trim()
         val enableApprovals = body["disableApprovals"].boolOrNull() != true
         val apiBaseUrl = body["apiBaseUrl"].strOrNull()
             ?: body["upstreamBaseUrl"].strOrNull()

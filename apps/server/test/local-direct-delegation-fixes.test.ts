@@ -494,9 +494,24 @@ describe('local-direct delegation fixes (cursor scoping, suffix dedup, pre-deliv
       expect(res.data).toMatchObject({ runnerId, hubSessionId: 'hub-503', cursor: 7, status: 'rejected', local: true });
 
       const cmdId = String((res.data as Record<string, unknown>).commandId);
-      const readBack = await localClient.readSessionDirect(runnerId, 'hub-503', 7, cmdId);
-      expect(readBack.status).toBe(200);
-      expect(readBack.body).toMatchObject({ commandId: cmdId, status: 'rejected', code });
+      const readBackBeforeRetry = await localClient.readSessionDirect(runnerId, 'hub-503', 7, cmdId);
+      expect(readBackBeforeRetry.status).toBe(502);
+      expect(readBackBeforeRetry.body).toMatchObject({ ok: false, code: 'COMMAND_STATUS_UNAVAILABLE' });
+
+      nextExecuteResponse = {
+        httpStatus: 200,
+        body: { result: { client_cmd_id: cmdId, hub_session_id: 'hub-503', status: 'accepted' } },
+      };
+      const retryRes = await localClient.executeCommandDirect(runnerId, {
+        client_cmd_id: cmdId,
+        hub_session_id: 'hub-503',
+        command: { action: 'send', text: 'hello' },
+      });
+      expect(retryRes.status).toBe(200);
+      expect(retryRes.body).toMatchObject({ ok: true });
+      const readBackAfterRetry = await localClient.readSessionDirect(runnerId, 'hub-503', 7, cmdId);
+      expect(readBackAfterRetry.status).toBe(200);
+      expect(readBackAfterRetry.body).toMatchObject({ commandId: cmdId, status: 'accepted' });
     }
 
     // Post-send command_timeout (504) and 502 remain indeterminate

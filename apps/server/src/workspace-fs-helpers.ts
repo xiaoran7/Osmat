@@ -60,6 +60,49 @@ export async function readFilePrefix(path: string, limit: number) {
   }
 }
 
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function findUtf8TruncatedEnd(buf: Uint8Array): number {
+  const end = buf.length;
+  if (end === 0) return 0;
+  let i = end - 1;
+  while (i > 0 && end - 1 - i < 3 && (buf[i]! & 0xc0) === 0x80) {
+    i -= 1;
+  }
+  const lead = buf[i]!;
+  let expectedLen = 0;
+  if (lead < 0x80) expectedLen = 1;
+  else if (lead >= 0xc2 && lead <= 0xdf) expectedLen = 2;
+  else if (lead >= 0xe0 && lead <= 0xef) expectedLen = 3;
+  else if (lead >= 0xf0 && lead <= 0xf4) expectedLen = 4;
+  else return end;
+
+  const actualLen = end - i;
+  if (actualLen >= expectedLen) return end;
+  if (actualLen >= 2) {
+    const second = buf[i + 1]!;
+    if (
+      (lead === 0xe0 && second < 0xa0) ||
+      (lead === 0xed && second > 0x9f) ||
+      (lead === 0xf0 && second < 0x90) ||
+      (lead === 0xf4 && second > 0x8f)
+    ) {
+      return end;
+    }
+  }
+  return i;
+}
+
+export function decodeUtf8Prefix(buf: Uint8Array, truncated = false): string | null {
+  if (buf.includes(0)) return null;
+  const slice = truncated ? buf.subarray(0, findUtf8TruncatedEnd(buf)) : buf;
+  try {
+    return UTF8_FATAL_DECODER.decode(slice);
+  } catch {
+    return null;
+  }
+}
+
 export async function safeRealpathAsync(target: string): Promise<string | null> {
   try {
     return await realpath(target);

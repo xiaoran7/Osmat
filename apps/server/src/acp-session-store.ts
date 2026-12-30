@@ -357,16 +357,25 @@ export class AcpSessionStore {
       },
     });
     this.stmtInsertSession = this.db.prepare(`
-      INSERT OR REPLACE INTO acp_sessions (
+      INSERT INTO acp_sessions (
         session_id, cwd, title, model_id, harness_mode, cancelled,
         created_at, updated_at, last_accessed_at, history_count
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET
+        cwd = excluded.cwd,
+        title = excluded.title,
+        model_id = excluded.model_id,
+        harness_mode = excluded.harness_mode,
+        cancelled = excluded.cancelled,
+        updated_at = excluded.updated_at,
+        last_accessed_at = excluded.last_accessed_at,
+        history_count = MAX(acp_sessions.history_count, excluded.history_count)
     `);
     this.stmtListSessions = this.db.prepare(`
       SELECT session_id, cwd, title, model_id, harness_mode, cancelled,
              created_at, updated_at, last_accessed_at, history_count
       FROM acp_sessions
-      WHERE session_id LIKE 'osmat_%'
+      WHERE session_id >= 'osmat_' AND session_id < 'osmat\`'
       ORDER BY updated_at DESC
     `);
     this.stmtGetSession = this.db.prepare(`

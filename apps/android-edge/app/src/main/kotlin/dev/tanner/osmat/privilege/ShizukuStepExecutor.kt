@@ -4,6 +4,7 @@ import android.content.Context
 import dev.tanner.osmat.keepalive.OsmatWorkOverlayManager
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -177,30 +178,27 @@ class ShizukuStepExecutor(
         includeScreenshot: Boolean = false,
         displayMode: String? = null,
     ): JsonObject = mutex.withLock {
-        val status = backend.refreshStatus()
-        if (!status.binderAlive) {
-            return@withLock errorJson("SHIZUKU_NOT_RUNNING", status.lastError ?: "Shizuku service is not running.", recoverable = true)
+        val job = currentCoroutineContext().job
+        backend.attachStepJob(job)
+        try {
+            checkActuationPreflight()?.let { return@withLock it }
+            val requestedMode = displayMode?.trim().orEmpty()
+            val activeVdId = (virtualDisplaySession?.displayId ?: backend.activeDisplayId())?.takeIf { it > 0 }
+            val targetDisplayId = when {
+                requestedMode.isEmpty() -> activeVdId ?: 0
+                requestedMode.equals(MODE_MAIN_SCREEN, ignoreCase = true) -> 0
+                requestedMode.equals(MODE_VIRTUAL_DISPLAY, ignoreCase = true) -> activeVdId ?: return@withLock errorJson(
+                    "VIRTUAL_DISPLAY_UNAVAILABLE",
+                    "No active VirtualDisplay session is available to observe.",
+                    recoverable = true,
+                )
+                else -> activeVdId ?: 0
+            }
+            val modeLabel = if (targetDisplayId > 0) MODE_VIRTUAL_DISPLAY else MODE_MAIN_SCREEN
+            observeInternal(targetDisplayId, modeLabel, includeScreenshot)
+        } finally {
+            backend.attachStepJob(null)
         }
-        if (!status.permissionGranted) {
-            return@withLock errorJson("SHIZUKU_PERMISSION_NEEDED", "Shizuku permission has not been granted.", recoverable = true)
-        }
-        if (controller.isKeyguardLocked()) {
-            return@withLock errorJson("USER_UNLOCK_REQUIRED", "Device keyguard is locked; unlock screen to observe.", recoverable = true)
-        }
-        val requestedMode = displayMode?.trim().orEmpty()
-        val activeVdId = (virtualDisplaySession?.displayId ?: backend.activeDisplayId())?.takeIf { it > 0 }
-        val targetDisplayId = when {
-            requestedMode.isEmpty() -> activeVdId ?: 0
-            requestedMode.equals(MODE_MAIN_SCREEN, ignoreCase = true) -> 0
-            requestedMode.equals(MODE_VIRTUAL_DISPLAY, ignoreCase = true) -> activeVdId ?: return@withLock errorJson(
-                "VIRTUAL_DISPLAY_UNAVAILABLE",
-                "No active VirtualDisplay session is available to observe.",
-                recoverable = true,
-            )
-            else -> activeVdId ?: 0
-        }
-        val modeLabel = if (targetDisplayId > 0) MODE_VIRTUAL_DISPLAY else MODE_MAIN_SCREEN
-        observeInternal(targetDisplayId, modeLabel, includeScreenshot)
     }
 
     suspend fun executeActions(
@@ -478,6 +476,14 @@ class ShizukuStepExecutor(
         modeLabel: String,
         includeScreenshot: Boolean,
     ): JsonObject = withDisplay0OverlayHidden(displayId, enabled = includeScreenshot) {
+        currentCoroutineContext().ensureActive()
+        if (!controller.isArmed) {
+            return@withDisplay0OverlayHidden errorJson(
+                "SHIZUKU_DISARMED",
+                "Shizuku actuator is disarmed; arm before observing screen.",
+                recoverable = true,
+            )
+        }
         val (w, h) = backend.displaySize(displayId)
         val parsed = captureParsedTree(displayId, modeLabel, w, h)
         val fence = evaluateFence(parsed)
@@ -600,6 +606,7 @@ class ShizukuStepExecutor(
                 fallbackActivity = activeActivity,
             )
         }
+        currentCoroutineContext().ensureActive()
         val dump = withDisplay0OverlayHidden(0) { backend.dumpUiXml(0) }
         val parsed = ShizukuDisplayInspector.buildMainDisplayScreen(
             query = query,

@@ -26,6 +26,7 @@ import type {
 import { globToRegExp, normalizeSearchSubPath } from '@osmat/harness';
 import { streamWireModelTurn } from '@osmat/plugins';
 import type { AdbCommandRunner } from './android-apk-inspector.js';
+import type { GuardedShellRunner, ShellErrorFn } from './arbiter-shell-helpers.js';
 import {
   NO_ADB_TERMINAL_STDERR,
   createAdbPhoneHandlers,
@@ -208,11 +209,13 @@ function resolveInitialSessionCwd(
 export type ServerHostToolWorkspace = Pick<WorkspaceOperations, 'readFile'> & {
   readonly rootDir: string;
   listFilePaths(subPath?: string): Promise<string[]>;
+  shellError?: ShellErrorFn;
+  runGuardedShell?: GuardedShellRunner;
 };
 
 export interface InteractiveTerminalContext {
-  workspace: Pick<ServerHostToolWorkspace, 'rootDir'>;
-  shellError?: (command: string, cwd?: string) => string | undefined;
+  workspace: Pick<ServerHostToolWorkspace, 'rootDir' | 'shellError' | 'runGuardedShell'>;
+  shellError?: ShellErrorFn;
   sessionCwds: Map<string, string>;
   skipAdbProbe?: boolean;
   adbBinPath?: string;
@@ -245,9 +248,22 @@ export async function executeInteractiveTerminal(
     };
   }
 
-  const blocked = ctx.shellError?.(command, activeCwd);
-  if (blocked) {
-    return { ok: false, engine, cwd: activeCwd, exitCode: 126, stdout: '', stderr: blocked, durationMs: 0, timedOut: false };
+  const blockedResult = (reason: string): TerminalExecResult => ({
+    ok: false,
+    engine,
+    cwd: activeCwd,
+    exitCode: 126,
+    stdout: '',
+    stderr: reason,
+    durationMs: 0,
+    timedOut: false,
+  });
+
+  const usesGuardedHostRunner =
+    engine !== 'shizuku-shell' && engine !== 'termux' && typeof ctx.workspace.runGuardedShell === 'function';
+  if (ctx.shellError && (!usesGuardedHostRunner || ctx.shellError !== ctx.workspace.shellError)) {
+    const blocked = await ctx.shellError(command, activeCwd);
+    if (blocked) return blockedResult(blocked);
   }
 
   if (ctx.signal?.aborted) {
@@ -320,112 +336,136 @@ export async function executeInteractiveTerminal(
     };
   }
 
-  const isWin = process.platform === 'win32';
-  const wrappedScript = isWin
-    ? `$__u8 = [System.Text.UTF8Encoding]::new($false); [Console]::InputEncoding = $__u8; [Console]::OutputEncoding = $__u8; $OutputEncoding = $__u8; $global:LASTEXITCODE = 0\n${command}\n$__osmat_ec = if ($global:LASTEXITCODE -ne 0) { [int]$global:LASTEXITCODE } elseif ($?) { 0 } else { 1 }\n[Console]::Out.WriteLine("${PWD_SENTINEL}$((Get-Location).Path)")\nexit $__osmat_ec`
-    : `${command}\n__osmat_ec=$?\nprintf '\\n${PWD_SENTINEL}%s\\n' "$(pwd)"\nexit $__osmat_ec`;
-
-  let child: ReturnType<typeof spawn>;
-  try {
-    child = spawn(
-      isWin ? 'powershell.exe' : '/bin/sh',
-      isWin ? ['-NoProfile', '-NonInteractive', '-Command', wrappedScript] : ['-lc', wrappedScript],
-      { cwd: activeCwd, windowsHide: true, detached: !isWin, stdio: ['ignore', 'pipe', 'pipe'] },
-    );
-  } catch (err) {
-    return {
-      ok: false,
-      engine,
-      cwd: activeCwd,
-      exitCode: 1,
-      stdout: '',
-      stderr: err instanceof Error ? err.message : String(err),
-      durationMs: Math.round(performance.now() - startedAt),
-      timedOut: false,
-    };
-  }
-
-  return new Promise<TerminalExecResult>((resolveExec) => {
-    const stdoutRing = new Utf8TailRing(MAX_TERMINAL_OUTPUT_BYTES);
-    const stderrRing = new Utf8TailRing(MAX_TERMINAL_OUTPUT_BYTES);
-    let timedOut = false;
-    let settled = false;
-    let killed = false;
-
-    child.stdout?.on('data', (c: Buffer) => { stdoutRing.push(c); });
-    child.stderr?.on('data', (c: Buffer) => { stderrRing.push(c); });
-
-    const finalize = (exitCode: number, extraStderr?: string): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      ctx.signal?.removeEventListener('abort', onAbort);
-
-      let cleanStdout = stdoutRing.toUtf8().replace(/\r\n/g, '\n');
-      let nextCwd = activeCwd;
-      const sentinelIdx = cleanStdout.lastIndexOf(PWD_SENTINEL);
-      if (sentinelIdx !== -1) {
-        const after = cleanStdout.slice(sentinelIdx + PWD_SENTINEL.length);
-        const nl = after.indexOf('\n');
-        const reportedPwd = (nl === -1 ? after : after.slice(0, nl)).trim();
-        cleanStdout = cleanStdout.slice(0, sentinelIdx).replace(/\n$/, '');
-        if (reportedPwd) {
-          nextCwd = clampCwdToWorkspace(ctx.workspace.rootDir, reportedPwd);
-        }
-      }
-      ctx.sessionCwds.set(sessionKey, nextCwd);
-
-      const cleanStderr = [stderrRing.toUtf8().replace(/\r\n/g, '\n').trimEnd(), extraStderr ?? ''].filter(Boolean).join('\n');
-      resolveExec({
-        ok: exitCode === 0 && !timedOut && !killed,
-        engine,
-        cwd: nextCwd,
-        exitCode,
-        stdout: cleanStdout.trimEnd(),
-        stderr: cleanStderr,
-        durationMs: Math.round(performance.now() - startedAt),
-        timedOut,
-      });
-    };
-
-    const killTree = (isTimeout: boolean): void => {
-      if (settled || killed) return;
-      if (isTimeout) timedOut = true;
-      killed = true;
-      const exitCode = isTimeout ? 124 : 130;
-      const reason = isTimeout ? `Command timed out after ${timeoutMs}ms` : 'Command aborted';
-      const finishTeardown = (extraStderr: string): void => {
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        finalize(exitCode, extraStderr);
-      };
-      void killProcessTreeSafe(child.pid ?? null, child).then(
-        () => finishTeardown(reason),
-        (err: unknown) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          finishTeardown(msg ? `${reason}: ${msg}` : reason);
-        },
-      );
-    };
-
-    const onAbort = () => killTree(false);
-    const timer = setTimeout(() => killTree(true), timeoutMs);
-    timer.unref();
-    child.once('error', (err) => finalize(1, err.message));
-    child.once('close', (code) => {
-      if (!killed) finalize(code ?? 1);
-    });
+  const runHostShell = (): Promise<TerminalExecResult> => {
     if (ctx.signal?.aborted) {
-      killTree(false);
-      return;
+      return Promise.resolve({
+        ok: false,
+        engine,
+        cwd: activeCwd,
+        exitCode: 130,
+        stdout: '',
+        stderr: 'Command aborted',
+        durationMs: Math.round(performance.now() - startedAt),
+        timedOut: false,
+      });
     }
-    ctx.signal?.addEventListener('abort', onAbort, { once: true });
-  });
+    const isWin = process.platform === 'win32';
+    const wrappedScript = isWin
+      ? `$__u8 = [System.Text.UTF8Encoding]::new($false); [Console]::InputEncoding = $__u8; [Console]::OutputEncoding = $__u8; $OutputEncoding = $__u8; $global:LASTEXITCODE = 0\n${command}\n$__osmat_ec = if ($global:LASTEXITCODE -ne 0) { [int]$global:LASTEXITCODE } elseif ($?) { 0 } else { 1 }\n[Console]::Out.WriteLine("${PWD_SENTINEL}$((Get-Location).Path)")\nexit $__osmat_ec`
+      : `${command}\n__osmat_ec=$?\nprintf '\\n${PWD_SENTINEL}%s\\n' "$(pwd)"\nexit $__osmat_ec`;
+
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(
+        isWin ? 'powershell.exe' : '/bin/sh',
+        isWin ? ['-NoProfile', '-NonInteractive', '-Command', wrappedScript] : ['-lc', wrappedScript],
+        { cwd: activeCwd, windowsHide: true, detached: !isWin, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+    } catch (err) {
+      return Promise.resolve({
+        ok: false,
+        engine,
+        cwd: activeCwd,
+        exitCode: 1,
+        stdout: '',
+        stderr: err instanceof Error ? err.message : String(err),
+        durationMs: Math.round(performance.now() - startedAt),
+        timedOut: false,
+      });
+    }
+
+    return new Promise<TerminalExecResult>((resolveExec) => {
+      const stdoutRing = new Utf8TailRing(MAX_TERMINAL_OUTPUT_BYTES);
+      const stderrRing = new Utf8TailRing(MAX_TERMINAL_OUTPUT_BYTES);
+      let timedOut = false;
+      let settled = false;
+      let killed = false;
+
+      child.stdout?.on('data', (c: Buffer) => { stdoutRing.push(c); });
+      child.stderr?.on('data', (c: Buffer) => { stderrRing.push(c); });
+
+      const finalize = (exitCode: number, extraStderr?: string): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        ctx.signal?.removeEventListener('abort', onAbort);
+
+        let cleanStdout = stdoutRing.toUtf8().replace(/\r\n/g, '\n');
+        let nextCwd = activeCwd;
+        const sentinelIdx = cleanStdout.lastIndexOf(PWD_SENTINEL);
+        if (sentinelIdx !== -1) {
+          const after = cleanStdout.slice(sentinelIdx + PWD_SENTINEL.length);
+          const nl = after.indexOf('\n');
+          const reportedPwd = (nl === -1 ? after : after.slice(0, nl)).trim();
+          cleanStdout = cleanStdout.slice(0, sentinelIdx).replace(/\n$/, '');
+          if (reportedPwd) {
+            nextCwd = clampCwdToWorkspace(ctx.workspace.rootDir, reportedPwd);
+          }
+        }
+        ctx.sessionCwds.set(sessionKey, nextCwd);
+
+        const cleanStderr = [stderrRing.toUtf8().replace(/\r\n/g, '\n').trimEnd(), extraStderr ?? ''].filter(Boolean).join('\n');
+        resolveExec({
+          ok: exitCode === 0 && !timedOut && !killed,
+          engine,
+          cwd: nextCwd,
+          exitCode,
+          stdout: cleanStdout.trimEnd(),
+          stderr: cleanStderr,
+          durationMs: Math.round(performance.now() - startedAt),
+          timedOut,
+        });
+      };
+
+      const killTree = (isTimeout: boolean): void => {
+        if (settled || killed) return;
+        if (isTimeout) timedOut = true;
+        killed = true;
+        const exitCode = isTimeout ? 124 : 130;
+        const reason = isTimeout ? `Command timed out after ${timeoutMs}ms` : 'Command aborted';
+        const finishTeardown = (extraStderr: string): void => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finalize(exitCode, extraStderr);
+        };
+        void killProcessTreeSafe(child.pid ?? null, child).then(
+          () => finishTeardown(reason),
+          (err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            finishTeardown(msg ? `${reason}: ${msg}` : reason);
+          },
+        );
+      };
+
+      const onAbort = () => killTree(false);
+      const timer = setTimeout(() => killTree(true), timeoutMs);
+      timer.unref();
+      child.once('error', (err) => finalize(1, err.message));
+      child.once('close', (code) => {
+        if (!killed) finalize(code ?? 1);
+      });
+      if (ctx.signal?.aborted) {
+        killTree(false);
+        return;
+      }
+      ctx.signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  };
+
+  if (usesGuardedHostRunner) {
+    return ctx.workspace.runGuardedShell!({
+      command,
+      cwd: activeCwd,
+      onBlocked: blockedResult,
+      execute: runHostShell,
+    });
+  }
+  return runHostShell();
 }
 
 export interface ServerHostToolHandlerOptions extends Partial<ExtendedHostToolHandlers> {
   workspace: ServerHostToolWorkspace;
-  shellError?: (command: string, cwd?: string) => string | undefined;
+  shellError?: ShellErrorFn;
   desktopBridge?: DesktopNativeBridge;
   sessionId?: string;
   sessionCwds?: Map<string, string>;
@@ -679,7 +719,7 @@ export function createServerHostToolHandlers(options: ServerHostToolHandlerOptio
         const st = await stat(join(options.workspace.rootDir, readRes.path)).catch(() => null);
         const error = st && st.size > 8 * 1024 * 1024
           ? `File "${readRes.path}" (${Math.round(st.size / (1024 * 1024))} MiB) exceeds 8 MiB code_outline limit.`
-          : `File "${readRes.path}" appears to be binary (contains NUL bytes) and cannot be outlined as UTF-8 text.`;
+          : `File "${readRes.path}" appears to be binary (contains NUL bytes or invalid UTF-8) and cannot be outlined as UTF-8 text.`;
         return { ok: false, path: readRes.path, symbols: [], error };
       }
       const outlined = extractCodeOutlineFromText(readRes.path, readRes.content);

@@ -3,6 +3,7 @@ export {
   PI_CORE_TOOLS,
   PLUGIN_RELAY_TOOLS,
   analyzeTaskPrompt,
+  reconcileDecisionForModel,
   resolveEffectiveModelTier,
   resolveEscalatedEffort,
   routeTaskAndModel,

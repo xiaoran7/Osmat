@@ -21,8 +21,8 @@ import { runningSendIntent } from '../lib/sendIntent';
 import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { OptimisticRemoteAttachment } from '../state/agentHubFsm';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
+import { runRemoteEnqueueWithOutcome } from '../state/remoteQueueOutcome';
 import {
-  consumeRemoteEnqueueOutcome,
   formatRemoteQueueError,
   isIndeterminateRemoteQueueError,
   type RemoteEnqueueOutcome,
@@ -457,10 +457,10 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   }, [activeDraftScopeKey, addQuote, clearSharedDraft, draftHandoffRef, flushDraftNow, markDraftMigrated, queue, sessionScopeKey]);
 
   const handleComposerSubmit = useCallback(
-    async (payload: AgentHubComposerSubmitPayload, shouldQueue = true, wasSlashCommand = false) => {
+    (payload: AgentHubComposerSubmitPayload, shouldQueue = true, wasSlashCommand = false): Promise<void> => {
       const original = draftRef.current;
       const capturedScopeKey = sessionScopeKey;
-      if (inFlightSubmitScopes.has(capturedScopeKey)) return;
+      if (inFlightSubmitScopes.has(capturedScopeKey)) return Promise.resolve();
       const currentQuotes = quotesRef.current;
       const rawIsGoal = (codexGoal || canSendGoalNow) && isCodexGoalCommand(payload.prompt);
       if (rawIsGoal && (currentQuotes.length > 0 || (payload.attachments?.length ?? 0) > 0)) {
@@ -471,7 +471,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
               ? (isEn ? 'Send quotes in a separate message.' : '引用请单独发送')
               : (isEn ? 'Send images in a separate message.' : '图片请单独发送'),
         );
-        return;
+        return Promise.resolve();
       }
       const mergedPrompt = currentQuotes.length > 0
         ? formatQuotedPrompt(payload.prompt, currentQuotes)
@@ -487,7 +487,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
         permissionMode: payload.permissionMode,
       })) {
         pushToast?.(isEn ? REMOTE_PAYLOAD_TOO_LARGE_EN : REMOTE_PAYLOAD_TOO_LARGE_ZH);
-        return;
+        return Promise.resolve();
       }
       const nextPayload: AgentHubComposerSubmitPayload = mergedPrompt === payload.prompt
         ? payload
@@ -502,7 +502,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
       });
       if (desktopOccupied || (!goal && !canDeliverNow && !allowSteerNow && !canEnqueuePrompt)) {
         if (writeBlockedReason) pushToast?.(writeBlockedReason);
-        return;
+        return Promise.resolve();
       }
       const defer = !goal && !canDeliverNow && !allowSteerNow;
       inFlightSubmitScopes.add(capturedScopeKey);
@@ -519,50 +519,61 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
           writeSessionDraft(capturedScopeKey, original);
         }
       };
-      let accepted = false;
-      let enqueueOutcome: RemoteEnqueueOutcome | undefined;
-      let directOutcome: boolean | 'failed_optimistic' = false;
-      try {
-        if (defer) {
-          consumeRemoteEnqueueOutcome(session);
-          accepted = await queue.enqueue(nextPayload);
-          enqueueOutcome = consumeRemoteEnqueueOutcome(session);
-        } else {
-          directOutcome = await onDispatchPayload(nextPayload, !goal && allowSteerNow);
-          accepted = directOutcome === true;
+      const finishSubmit = (
+        accepted: boolean,
+        enqueueOutcome: RemoteEnqueueOutcome | undefined,
+        directOutcome: boolean | 'failed_optimistic',
+      ) => {
+        inFlightSubmitScopes.delete(capturedScopeKey);
+        inFlightSubmittedDraftByScope.delete(capturedScopeKey);
+        if (!accepted) {
+          const deterministicNonDelivery = defer
+            ? enqueueOutcome !== 'indeterminate'
+            : directOutcome !== 'failed_optimistic' || !hasDirectPromptCmdId(session.runnerId, session.hubSessionId);
+          if (deterministicNonDelivery) restoreDraftIfUnchanged();
+          return;
         }
-      } catch (err) {
+        if (defer) triggerTactileFeedback('confirm');
+        const submittedIds = currentQuotes.length > 0 ? new Set(currentQuotes.map((q) => q.id)) : null;
+        if (submittedIds) {
+          const remaining = readRemoteSessionQuotes(capturedScopeKey).filter((q) => !submittedIds.has(q.id));
+          writeRemoteSessionQuotes(capturedScopeKey, remaining);
+        }
+        const activeDock = activeDockByScope.get(capturedScopeKey);
+        if (activeDock) {
+          activeDock.syncAcceptedSubmit(original, submittedIds);
+        } else {
+          clearScopedSessionDraft(session, draftScope, original);
+          if (readSessionDraft(capturedScopeKey) === original) writeSessionDraft(capturedScopeKey, '');
+          sharedDraft.clear();
+        }
+        if (payload.attachments) queue.setAttachments(files => files.filter(file => !payload.attachments?.includes(file)));
+      };
+      const failSubmit = (err: unknown): never => {
+        inFlightSubmitScopes.delete(capturedScopeKey);
         inFlightSubmittedDraftByScope.delete(capturedScopeKey);
         restoreDraftIfUnchanged();
         throw err;
-      } finally {
+      };
+      try {
+        if (defer) {
+          return runRemoteEnqueueWithOutcome(
+            session,
+            () => queue.enqueue(nextPayload),
+            ({ accepted, outcome }) => finishSubmit(accepted, outcome, false),
+            failSubmit,
+          );
+        }
+        return onDispatchPayload(nextPayload, !goal && allowSteerNow).then(
+          (directOutcome) => finishSubmit(directOutcome === true, undefined, directOutcome),
+          failSubmit,
+        );
+      } catch (err) {
         inFlightSubmitScopes.delete(capturedScopeKey);
         inFlightSubmittedDraftByScope.delete(capturedScopeKey);
+        restoreDraftIfUnchanged();
+        return Promise.reject(err);
       }
-      if (!accepted) {
-        const deterministicNonDelivery = defer
-          ? enqueueOutcome !== 'indeterminate'
-          : directOutcome !== 'failed_optimistic' || !hasDirectPromptCmdId(session.runnerId, session.hubSessionId);
-        if (deterministicNonDelivery) {
-          restoreDraftIfUnchanged();
-        }
-        return;
-      }
-      if (defer) triggerTactileFeedback('confirm');
-      const submittedIds = currentQuotes.length > 0 ? new Set(currentQuotes.map((q) => q.id)) : null;
-      if (submittedIds) {
-        const remaining = readRemoteSessionQuotes(capturedScopeKey).filter((q) => !submittedIds.has(q.id));
-        writeRemoteSessionQuotes(capturedScopeKey, remaining);
-      }
-      const activeDock = activeDockByScope.get(capturedScopeKey);
-      if (activeDock) {
-        activeDock.syncAcceptedSubmit(original, submittedIds);
-      } else {
-        clearScopedSessionDraft(session, draftScope, original);
-        if (readSessionDraft(capturedScopeKey) === original) writeSessionDraft(capturedScopeKey, '');
-        sharedDraft.clear();
-      }
-      if (payload.attachments) queue.setAttachments(files => files.filter(file => !payload.attachments?.includes(file)));
     },
     [canDeliverNow, canEnqueuePrompt, canSendGoalNow, canSteer, codexGoal, desktopOccupied, draftScope, isEn, onDispatchPayload, pushToast, queue, session, sessionScopeKey, sharedDraft, writeBlockedReason],
   );
@@ -657,14 +668,20 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
         return;
       }
       let outcome: boolean | 'failed_optimistic' = false;
+      let enqueueOutcome: RemoteEnqueueOutcome | undefined;
       try {
-        outcome = canDirectNow
-          ? await onDispatchPayload(payload, !goal && allowSteerNow)
-          : await queue.enqueue(payload);
+        if (canDirectNow) {
+          outcome = await onDispatchPayload(payload, !goal && allowSteerNow);
+        } else {
+          ({ accepted: outcome, outcome: enqueueOutcome } = await runRemoteEnqueueWithOutcome(
+            capturedTarget,
+            () => queue.enqueue(payload),
+          ));
+        }
       } catch {
         outcome = false;
       }
-      if (outcome === 'failed_optimistic') return;
+      if (outcome === 'failed_optimistic' || (!canDirectNow && enqueueOutcome === 'indeterminate')) return;
       const stillSameScope = mountedRef.current && activeScopeKeyRef.current === capturedScopeKey;
       if (outcome) {
         if (stillSameScope) triggerTactileFeedback('confirm');

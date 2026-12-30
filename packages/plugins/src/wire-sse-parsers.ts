@@ -4,6 +4,7 @@ import {
   createResponseTextCollector,
   forEachJsonSsePayload,
   formatStructuredWireError,
+  guardUsageCount,
 } from './wire-protocol-helpers.js';
 
 /**
@@ -232,18 +233,30 @@ function createTurnCollector(ctx: SseParserContext) {
       state.toolCalls.push(call);
       ctx.onEvent?.({ type: 'tool_call_ready', call });
     },
-    updateUsage(inp?: unknown, out?: unknown, read?: unknown, write?: unknown, separateCache = false): void {
+    updateUsage(
+      inp?: unknown,
+      out?: unknown,
+      read?: unknown,
+      write?: unknown,
+      separateCache = false,
+      preservePositive = false,
+    ): void {
+      const rep = state.usage.reported;
+      const gInp = guardUsageCount(inp, state.usage.inputTokens, preservePositive, rep);
+      const gOut = guardUsageCount(out, state.usage.outputTokens, preservePositive, rep);
+      const gRead = guardUsageCount(read, state.usage.cacheReadTokens, preservePositive, rep);
+      const gWrite = guardUsageCount(write, state.usage.cacheWriteTokens, preservePositive, rep);
       let hasNumeric = false;
-      if (typeof inp === 'number') { state.usage.inputTokens = inp; hasNumeric = true; }
-      if (typeof out === 'number') { state.usage.outputTokens = out; hasNumeric = true; }
-      if (typeof read === 'number') { state.usage.cacheReadTokens = read; hasNumeric = true; }
-      if (typeof write === 'number') { state.usage.cacheWriteTokens = write; hasNumeric = true; }
+      if (gInp !== undefined) { state.usage.inputTokens = gInp; hasNumeric = true; }
+      if (gOut !== undefined) { state.usage.outputTokens = gOut; hasNumeric = true; }
+      if (gRead !== undefined) { state.usage.cacheReadTokens = gRead; hasNumeric = true; }
+      if (gWrite !== undefined) { state.usage.cacheWriteTokens = gWrite; hasNumeric = true; }
       if (!hasNumeric) return;
       state.usage.reported = true;
       const { inputTokens, cacheReadTokens, cacheWriteTokens } = state.usage;
       const totalPrompt = inputTokens + (separateCache ? cacheReadTokens + cacheWriteTokens : 0);
       state.usage.totalInputTokens = totalPrompt;
-      if (typeof read === 'number' || typeof write === 'number' || state.usage.cacheInputTokens !== undefined) {
+      if (gRead !== undefined || gWrite !== undefined || state.usage.cacheInputTokens !== undefined) {
         state.usage.cacheInputTokens = totalPrompt;
       }
       ctx.onEvent?.({ type: 'usage', usage: { ...state.usage } });
@@ -274,21 +287,10 @@ export async function parseAnthropicMessagesSse(
   const applyUsage = (rawUsage: unknown, preservePositive = false): void => {
     const u = asRecord(rawUsage);
     if (!u) return;
-    const guard = (next: unknown, prev: number): unknown =>
-      preservePositive && typeof next === 'number' && next <= 0 && (prev > 0 || col.state.usage.reported)
-        ? undefined
-        : next;
-    col.updateUsage(
-      guard(u.input_tokens, col.state.usage.inputTokens),
-      guard(u.output_tokens, col.state.usage.outputTokens),
-      guard(u.cache_read_input_tokens, col.state.usage.cacheReadTokens),
-      guard(u.cache_creation_input_tokens, col.state.usage.cacheWriteTokens),
-      true,
-    );
+    col.updateUsage(u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens, true, preservePositive);
   };
 
   let sawAnyFrame = false;
-  let sawMessageStart = false;
   let sawTerminalStop = false;
 
   try {
@@ -301,7 +303,6 @@ export async function parseAnthropicMessagesSse(
         const idx = typeof payload.index === 'number' ? payload.index : 0;
 
         if (ev === 'message_start') {
-          sawMessageStart = true;
           const msg = asRecord(payload.message);
           if (nonEmptyStr(msg?.model)) col.state.payloadModel = String(msg?.model);
           applyUsage(msg?.usage);
@@ -425,8 +426,10 @@ export async function parseAnthropicMessagesSse(
 
   if (!col.state.streamError && !sawAnyFrame) {
     col.state.streamError = 'Unexpected EOF: Anthropic SSE stream closed with no events';
-  } else if (!col.state.streamError && (activeTools.size > 0 || (sawMessageStart && !sawTerminalStop))) {
+    col.setStop('error');
+  } else if (!col.state.streamError && (activeTools.size > 0 || !sawTerminalStop)) {
     col.state.streamError = 'Unexpected EOF: Anthropic SSE stream closed before terminal event';
+    col.setStop('error');
   }
   if (!col.state.streamError) {
     for (const [, p] of activeTools) col.addToolCall(p.id, p.name, p.chunks.join(''), p.initialInput);
@@ -622,6 +625,7 @@ export async function parseOpenAiResponsesSse(
 
   if (!col.state.streamError && !sawAnyFrame) {
     col.state.streamError = 'Unexpected EOF: OpenAI Responses SSE stream closed with no events';
+    col.setStop('error');
   } else if (!col.state.streamError && (pendingItems.size > 0 || !sawResponseTerminal)) {
     col.state.streamError = 'Unexpected EOF: OpenAI Responses SSE stream closed before terminal event';
     col.setStop('error');
@@ -645,7 +649,6 @@ export async function parseOpenAiCompletionsSse(
   let nextSlot = 0;
   let unflushedCount = 0;
   let sawAnyFrame = false;
-  let sawAnyChoice = false;
   let sawFinishOrDone = false;
 
   const flushTools = (): void => {
@@ -677,7 +680,6 @@ export async function parseOpenAiCompletionsSse(
     if (nonEmptyStr(payload.model)) col.state.payloadModel = String(payload.model);
 
     const choice = Array.isArray(payload.choices) ? asRecord(payload.choices[0]) : undefined;
-    if (choice) sawAnyChoice = true;
     const delta = asRecord(choice?.delta);
     if (delta) {
       const plainThinking = nonEmptyStr(delta.reasoning_content) || nonEmptyStr(delta.reasoning);
@@ -760,7 +762,7 @@ export async function parseOpenAiCompletionsSse(
               ? hit
               : undefined
       );
-      col.updateUsage(total, u.completion_tokens, hit, write);
+      col.updateUsage(total, u.completion_tokens, hit, write, false, true);
     }
       },
       () => {
@@ -780,8 +782,10 @@ export async function parseOpenAiCompletionsSse(
   }
   if (!col.state.streamError && !sawAnyFrame) {
     col.state.streamError = 'Unexpected EOF: Chat Completions SSE stream closed with no events';
-  } else if (!col.state.streamError && sawAnyChoice && !sawFinishOrDone) {
+    col.setStop('error');
+  } else if (!col.state.streamError && !sawFinishOrDone) {
     col.state.streamError = 'Unexpected EOF: Chat Completions SSE stream closed before finish_reason or [DONE]';
+    col.setStop('error');
   }
   if (!col.state.streamError) flushTools();
   return col.finish();

@@ -499,7 +499,12 @@ export class ProductStore {
     return found ? cloneSession(found) : undefined;
   }
 
-  branchSession(sessionId: string, entryId?: string, newTitle?: string, opts?: { beforeEntryId?: string }): PersistentChatSession | undefined {
+  branchSession(
+    sessionId: string,
+    entryId?: string,
+    newTitle?: string,
+    opts?: { beforeEntryId?: string; groupId?: string | null },
+  ): PersistentChatSession | undefined {
     const source = this.getOrLoadSessionRef(sessionId.trim());
     if (!source) return undefined;
     const input = buildBranchedSessionInput(source, entryId, newTitle, opts);
@@ -757,6 +762,10 @@ export class ProductStore {
 
   abortAllActiveRuns(): void {
     this.runRegistry.abortAllActiveRuns();
+  }
+
+  abortAndDrainActiveRuns(timeoutMs?: number) {
+    return this.runRegistry.abortAndDrainActiveRuns(timeoutMs);
   }
 
   async flush(): Promise<void> {

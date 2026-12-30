@@ -6,8 +6,14 @@
  */
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { normalizeAutoApproveSettings } from '@osmat/protocol';
+import {
+  normalizeAutoApproveSettings,
+  normalizePromptSnippets,
+  normalizeSessionGroups,
+  type AutoApproveCategory,
+} from '@osmat/protocol';
 import { serializeSlashCommandMarkdown, validateSlashCommandSlug } from '@osmat/harness';
+import { applyAutoApproveAndCollectionPlan } from './config-backup-settings-merge.js';
 import {
   extractValidProfileOrigin,
   MAX_PROFILES,
@@ -166,12 +172,13 @@ export function buildSettingsRestorePlan(params: {
   current: ProductSettings;
   bundle: OsmatConfigBackupBundle;
   providedSettingsKeys: ReadonlySet<keyof ConfigBackupSettingsPayload>;
+  providedAutoApproveKeys: ReadonlySet<AutoApproveCategory>;
   mode: ConfigRestoreMode;
   redactedFields: string[];
   warnings: ConfigRestorePreview['warnings'];
   reconfigureIssues: ConfigBackupValidationIssue[];
 }): { ok: true; result: SettingsPlanResult } | { ok: false; issues: ConfigBackupValidationIssue[] } {
-  const { current, bundle, providedSettingsKeys, mode, redactedFields, warnings, reconfigureIssues } = params;
+  const { current, bundle, providedSettingsKeys, providedAutoApproveKeys, mode, redactedFields, warnings, reconfigureIssues } = params;
   const hasKey = (k: keyof ConfigBackupSettingsPayload): boolean =>
     mode === 'replace' || providedSettingsKeys.has(k);
 
@@ -596,13 +603,18 @@ export function buildSettingsRestorePlan(params: {
       settingsChangedFields.push('sidebarPages');
     }
   }
-  if (hasKey('autoApprove')) {
-    const normalizedAutoApprove = normalizeAutoApproveSettings(bundle.settings.autoApprove);
-    settingsPatch.autoApprove = normalizedAutoApprove;
-    if (JSON.stringify(normalizeAutoApproveSettings(current.autoApprove)) !== JSON.stringify(normalizedAutoApprove)) {
-      settingsChangedFields.push('autoApprove');
-    }
-  }
+  const collectionPlan = applyAutoApproveAndCollectionPlan({
+    current,
+    incomingAutoApprove: bundle.settings.autoApprove,
+    incomingSessionGroups: bundle.settings.sessionGroups,
+    incomingPromptSnippets: bundle.settings.promptSnippets,
+    hasKey,
+    providedAutoApproveKeys,
+    mode,
+    settingsPatch,
+    settingsChangedFields,
+  });
+  if (!collectionPlan.ok) return collectionPlan;
 
   return {
     ok: true,
@@ -652,6 +664,8 @@ export function buildSettingsRollbackPatch(prev: ProductSettings): SettingsResto
     fcmEnabled: prev.fcmEnabled,
     notificationsEnabled: prev.notificationsEnabled,
     autoApprove: normalizeAutoApproveSettings(prev.autoApprove),
+    sessionGroups: normalizeSessionGroups(prev.sessionGroups),
+    promptSnippets: normalizePromptSnippets(prev.promptSnippets),
   };
 }
 

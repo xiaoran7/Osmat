@@ -525,13 +525,14 @@ class SecureConfigStore private constructor(
         activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
         expectedEpoch: Long? = null,
         allowedTools: List<String>? = null,
+        harnessMode: String? = null,
     ): SessionAppendResult = synchronized(sessionIoLock) {
         if (expectedEpoch != null && !sessionEpochs.matches(sessionId, expectedEpoch)) {
             return@synchronized SessionAppendResult.Fenced(expectedEpoch, sessionEpochs.current(sessionId))
         }
         val previous = ensureSessionsLoaded()
         val (updated, all) = SessionStoreSupport.appendStructuredMessagesToList(
-            previous, sessionId, modelId, newMessages, todos, titleHint, activeAccount, allowedTools,
+            previous, sessionId, modelId, newMessages, todos, titleHint, activeAccount, allowedTools, harnessMode,
         )
         commitSessionUpdate(updated, previous, all)
         SessionAppendResult.Appended(updated)

@@ -49,6 +49,8 @@ describe('OsmatDiskPersistence directory init, retry backoff, and events rotatio
   const cleanups: Array<() => void> = [];
 
   afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
     while (cleanups.length > 0) {
       cleanups.pop()?.();
     }
@@ -216,5 +218,73 @@ describe('OsmatDiskPersistence directory init, retry backoff, and events rotatio
       'events.jsonl',
       'events.jsonl.1',
     ]);
+  });
+
+  it('respects pending retry backoff under continuous writes while keeping explicit flush() immediate', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const dataDir = makeTempRoot('osmat-persist-backoff-guard-');
+    let failWrites = true;
+    let drainAttempts = 0;
+
+    const persistence = new OsmatDiskPersistence(dataDir, {
+      debounceMs: 60,
+      retryBaseMs: 200,
+      retryMaxMs: 1_000,
+    });
+    persistence.bindSnapshotProvider(() => {
+      drainAttempts += 1;
+      if (failWrites) throw new Error('simulated hub persistence failure');
+      return makeSnapshot(drainAttempts);
+    });
+
+    vi.useFakeTimers();
+
+    // t=0ms: schedule write -> initial debounced drain runs at t=60ms and arms 200ms retry (t=260ms)
+    persistence.scheduleSave();
+    await vi.advanceTimersByTimeAsync(60);
+    expect(drainAttempts).toBe(1);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls[0]?.[0]).toContain('[osmat] Disk persistence write failed');
+
+    // Continuously schedule writes and events during the 200ms backoff window (t=70..259ms)
+    for (let step = 0; step < 3; step += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+      persistence.scheduleSave();
+      persistence.appendEvent(makeEvent(step + 1, `during-backoff-1-${step}`));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(drainAttempts).toBe(1);
+    }
+    await vi.advanceTimersByTimeAsync(19);
+    expect(drainAttempts).toBe(1);
+
+    // t=260ms: first backoff retry fires and arms 400ms retry (t=660ms)
+    await vi.advanceTimersByTimeAsync(1);
+    expect(drainAttempts).toBe(2);
+
+    // Continuously write during the 400ms backoff window (t=270..659ms)
+    for (let step = 0; step < 6; step += 1) {
+      await vi.advanceTimersByTimeAsync(10);
+      persistence.scheduleSave();
+      persistence.appendEvent(makeEvent(step + 10, `during-backoff-2-${step}`));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(drainAttempts).toBe(2);
+    }
+    await vi.advanceTimersByTimeAsync(39);
+    expect(drainAttempts).toBe(2);
+
+    // t=660ms: second backoff retry fires and arms 800ms retry (t=1460ms)
+    await vi.advanceTimersByTimeAsync(1);
+    expect(drainAttempts).toBe(3);
+
+    // Explicit flush() must bypass the pending retryTimer and fail fast
+    await expect(persistence.flush()).rejects.toThrow('simulated hub persistence failure');
+    expect(drainAttempts).toBe(4);
+
+    // Once fault clears, explicit flush() persists immediately
+    failWrites = false;
+    await persistence.flush();
+    expect(drainAttempts).toBe(5);
+    const persisted = JSON.parse(readFileSync(persistence.statePath, 'utf8')) as PersistedHubSnapshot;
+    expect(persisted.nextSeq).toBe(5);
   });
 });

@@ -194,6 +194,14 @@ class LoopbackControlServer(
         },
     )
 
+    private val emergencyStopCallback: () -> Unit = {
+        runRegistry.abortAllActiveRuns("Emergency stop activated.")
+    }
+
+    init {
+        shizukuManager.registerEmergencyStopCallback(emergencyStopCallback)
+    }
+
     val boundPort: Int
         get() = socketLifecycle.boundPort
 
@@ -231,6 +239,7 @@ class LoopbackControlServer(
     }
 
     override fun close() {
+        shizukuManager.unregisterEmergencyStopCallback(emergencyStopCallback)
         agentRunner.dreams.close()
         runRegistry.close()
         crossDeviceBridge.close()

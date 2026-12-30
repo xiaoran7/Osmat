@@ -367,7 +367,7 @@ describe('LocalOsmatRunnerDirectClient.fetchLocalEventsFallback pagination', () 
     expect(accumulated.map((e) => e.cursor)).toEqual([513, 514, 515, 516, 517, 518, 519, 520]);
     expect((accumulated[7]?.payload?.event as Record<string, unknown>)?.kind).toBe('turn/completed');
 
-    // 2) 10 consecutive full pages of hub_other -> stops at 8 raw pages (cursor=2048) with has_more=false
+    // 2) 10 consecutive full pages of hub_other -> stops at 8 raw pages (cursor=2048) and signals snapshot recovery
     matchAtCursor = 0;
     omitTopLevelCursor = false;
     seenAfter.length = 0;
@@ -377,6 +377,8 @@ describe('LocalOsmatRunnerDirectClient.fetchLocalEventsFallback pagination', () 
     expect(capped.body.events).toEqual([]);
     expect(capped.body.cursor).toBe(2048);
     expect(capped.body.server_cursor).toBe(2048);
+    expect(capped.body.truncated).toBe(true);
+    expect(capped.body.snapshot_required).toBe(true);
     expect(capped.body.has_more).toBe(false);
 
     // 3) snapshot_required encountered after skipping an empty other-session page still propagates cleanly
@@ -393,5 +395,109 @@ describe('LocalOsmatRunnerDirectClient.fetchLocalEventsFallback pagination', () 
       server_cursor: 600,
       has_more: false,
     });
+  });
+
+  it('invalidates snapshot caches and signals snapshot_required on 8-page cap and non-advancing cursor, but not on normal empty pages', async () => {
+    let snapshotCalls = 0;
+    let mode: 'cap' | 'stalled' | 'normal_empty' = 'cap';
+    const runnerId = 'runner_snap_invalidation';
+    const mockRunner = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (url.pathname === '/api/snapshot') {
+        snapshotCalls += 1;
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({
+          type: 'snapshot',
+          result: { cursor: 2048, sessions: [{ hub_session_id: 'hub_target', agent: 'codex', execution_state: 'idle' }] },
+        }));
+        return;
+      }
+      if (url.pathname === '/api/events') {
+        const after = Number(url.searchParams.get('after') ?? '0');
+        if (mode === 'stalled') {
+          res.writeHead(200, JSON_HEADERS);
+          res.end(JSON.stringify({
+            type: 'events',
+            result: { status: 'events', cursor: after, has_more: true, events: [] },
+          }));
+          return;
+        }
+        if (mode === 'normal_empty') {
+          res.writeHead(200, JSON_HEADERS);
+          res.end(JSON.stringify({
+            type: 'events',
+            result: { status: 'events', cursor: after + 10, has_more: false, events: [] },
+          }));
+          return;
+        }
+        const events = makeJournalEvents(256, 'hub_other').map((ev, idx) => ({ ...ev, cursor: after + idx + 1 }));
+        res.writeHead(200, JSON_HEADERS);
+        res.end(JSON.stringify({
+          type: 'events',
+          result: { status: 'events', cursor: after + 256, events },
+        }));
+        return;
+      }
+      res.writeHead(404, JSON_HEADERS);
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+    servers.push(mockRunner);
+    await new Promise<void>((done) => mockRunner.listen(0, '127.0.0.1', () => done()));
+    const port = (mockRunner.address() as AddressInfo).port;
+    const client = new LocalOsmatRunnerDirectClient({
+      runnerSidecar: {
+        getStatus: async () => ({ running: true, port, deviceId: runnerId, hostGeneration: 'gen-1' }),
+        getCandidateLocalWebTokens: () => [],
+      } as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'],
+      productStore: {} as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['productStore'],
+    });
+
+    // Warm light snapshot cache via enrichRemoteSessionsResponse
+    await client.enrichRemoteSessionsResponse(200, { ok: true, runners: [{ id: runnerId }], sessions: [] });
+    expect(snapshotCalls).toBe(1);
+    await client.enrichRemoteSessionsResponse(200, { ok: true, runners: [{ id: runnerId }], sessions: [] });
+    expect(snapshotCalls).toBe(1);
+
+    // 1) Normal empty page with has_more=false does NOT invalidate snapshot cache or set snapshot_required
+    mode = 'normal_empty';
+    const normalEmpty = await client.fetchLocalEventsFallback(runnerId, 100, 1000, 'hub_target');
+    expect(normalEmpty.body.truncated).toBeUndefined();
+    expect(normalEmpty.body.snapshot_required).toBeUndefined();
+    expect(normalEmpty.body.has_more).toBe(false);
+    expect(normalEmpty.body.cursor).toBe(110);
+    await client.enrichRemoteSessionsResponse(200, { ok: true, runners: [{ id: runnerId }], sessions: [] });
+    expect(snapshotCalls).toBe(1);
+
+    // 2) 8-page empty cap sets truncated + snapshot_required and invalidates snapshot cache
+    mode = 'cap';
+    const capped = await client.fetchLocalEventsFallback(runnerId, 0, 1000, 'hub_target');
+    expect(capped.body).toMatchObject({
+      ok: true,
+      local_direct: true,
+      truncated: true,
+      snapshot_required: true,
+      events: [],
+      cursor: 2048,
+      server_cursor: 2048,
+      has_more: false,
+    });
+    await client.enrichRemoteSessionsResponse(200, { ok: true, runners: [{ id: runnerId }], sessions: [] });
+    expect(snapshotCalls).toBe(2);
+
+    // 3) Non-advancing cursor with has_more=true sets truncated + snapshot_required and invalidates snapshot cache
+    mode = 'stalled';
+    const stalled = await client.fetchLocalEventsFallback(runnerId, 120, 1000, 'hub_target');
+    expect(stalled.body).toMatchObject({
+      ok: true,
+      local_direct: true,
+      truncated: true,
+      snapshot_required: true,
+      events: [],
+      cursor: 120,
+      server_cursor: 120,
+      has_more: false,
+    });
+    await client.enrichRemoteSessionsResponse(200, { ok: true, runners: [{ id: runnerId }], sessions: [] });
+    expect(snapshotCalls).toBe(3);
   });
 });

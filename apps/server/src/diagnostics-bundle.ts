@@ -537,13 +537,13 @@ async function buildRunnerSummary(ctx: DiagnosticsBundleContext): Promise<Diagno
 async function buildHostDriverSummary(ctx: DiagnosticsBundleContext): Promise<DiagnosticsHostDriverSummary> {
   try {
     const report: DesktopHostDoctorReport = await ctx.desktopBridge.doctor();
-    if (!report.driverAvailable) {
+    if (!report.ok || !report.driverAvailable) {
       return {
         status: 'unavailable',
         driverAvailable: false,
         platform: report.platform,
-        dpiAwareness: report.dpiAwareness === 'Unavailable' ? null : report.dpiAwareness,
-        integrityLevel: report.integrityLevel === 'Unknown' ? null : report.integrityLevel,
+        dpiAwareness: null,
+        integrityLevel: null,
         floorJobKernelVerified: null,
         antiFlashCloakSupported: null,
         snapLayoutsSupported: null,

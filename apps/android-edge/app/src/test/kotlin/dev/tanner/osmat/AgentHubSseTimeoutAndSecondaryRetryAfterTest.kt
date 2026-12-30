@@ -117,7 +117,7 @@ class AgentHubSseTimeoutAndSecondaryRetryAfterTest {
     }
 
     @Test
-    fun sseProxyUses10sPreHeaderTimeoutAndRaisesTo65sOnlyAfterValid200SseHeaders() {
+    fun sseProxyConfigures65sReadTimeoutBeforeConnectWithoutPostHeaderMutation() {
         val (dir, store) = newStore("osmat-sse-timeout-")
         try {
             store.saveAgentHubConfig(baseUrl = "http://127.0.0.1:4399", token = "tok-1")
@@ -136,14 +136,8 @@ class AgentHubSseTimeoutAndSecondaryRetryAfterTest {
             )
             val okOut = ByteArrayOutputStream()
             okClient.proxySseStream("", null, okOut, "127.0.0.1", 4391)
-            assertEquals(AgentHubGatewayClient.SSE_PRE_HEADER_READ_TIMEOUT_MS, okConn.readTimeoutDuringStatusRead)
-            assertEquals(
-                listOf(
-                    AgentHubGatewayClient.SSE_PRE_HEADER_READ_TIMEOUT_MS,
-                    AgentHubGatewayClient.SSE_READ_TIMEOUT_MS,
-                ),
-                okConn.readTimeoutHistory,
-            )
+            assertEquals(AgentHubGatewayClient.SSE_READ_TIMEOUT_MS, okConn.readTimeoutDuringStatusRead)
+            assertEquals(listOf(AgentHubGatewayClient.SSE_READ_TIMEOUT_MS), okConn.readTimeoutHistory)
             assertTrue(okOut.toString(StandardCharsets.UTF_8.name()).contains("HTTP/1.1 200 OK"))
 
             lateinit var htmlConn: RecordingSseConnection
@@ -159,8 +153,8 @@ class AgentHubSseTimeoutAndSecondaryRetryAfterTest {
             )
             val htmlOut = ByteArrayOutputStream()
             htmlClient.proxySseStream("", null, htmlOut, "127.0.0.1", 4391)
-            assertEquals(AgentHubGatewayClient.SSE_PRE_HEADER_READ_TIMEOUT_MS, htmlConn.readTimeoutDuringStatusRead)
-            assertEquals(listOf(AgentHubGatewayClient.SSE_PRE_HEADER_READ_TIMEOUT_MS), htmlConn.readTimeoutHistory)
+            assertEquals(AgentHubGatewayClient.SSE_READ_TIMEOUT_MS, htmlConn.readTimeoutDuringStatusRead)
+            assertEquals(listOf(AgentHubGatewayClient.SSE_READ_TIMEOUT_MS), htmlConn.readTimeoutHistory)
             assertTrue(htmlOut.toString(StandardCharsets.UTF_8.name()).contains("HTTP/1.1 502"))
 
             val nativeConn = NativeAgentHubStreamPolicy.openUpstreamSseConnection(
@@ -170,7 +164,7 @@ class AgentHubSseTimeoutAndSecondaryRetryAfterTest {
                 attachCredentials = {},
             )
             try {
-                assertEquals(AgentHubGatewayClient.SSE_PRE_HEADER_READ_TIMEOUT_MS, nativeConn.readTimeout)
+                assertEquals(AgentHubGatewayClient.SSE_READ_TIMEOUT_MS, nativeConn.readTimeout)
             } finally {
                 runCatching { nativeConn.disconnect() }
             }
@@ -204,7 +198,7 @@ class AgentHubSseTimeoutAndSecondaryRetryAfterTest {
             val out = ByteArrayOutputStream()
             client.proxySseStream("", null, out, "127.0.0.1", 4391)
             assertEquals(RetryAfterHeaderCodec.MAX_ERROR_BODY_BYTES, errConn.bytesReadFromErrorStream)
-            assertEquals(listOf(AgentHubGatewayClient.SSE_PRE_HEADER_READ_TIMEOUT_MS), errConn.readTimeoutHistory)
+            assertEquals(listOf(AgentHubGatewayClient.SSE_READ_TIMEOUT_MS), errConn.readTimeoutHistory)
             val wire = out.toString(StandardCharsets.UTF_8.name())
             assertTrue(wire.startsWith("HTTP/1.1 503"))
             assertTrue(wire.contains("Retry-After: 30\r\n"))

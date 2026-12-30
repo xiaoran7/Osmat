@@ -513,7 +513,7 @@ object NativeAgentHubStreamPolicy {
     fun openUpstreamSseConnection(
         targetUrl: String,
         connectTimeoutMs: Int,
-        readTimeoutMs: Int = AgentHubGatewayClient.SSE_PRE_HEADER_READ_TIMEOUT_MS,
+        readTimeoutMs: Int = AgentHubGatewayClient.SSE_READ_TIMEOUT_MS,
         sentCursor: String?,
         attachCredentials: (HttpURLConnection) -> Unit,
     ): HttpURLConnection = (URI(targetUrl).toURL().openConnection() as HttpURLConnection).apply {

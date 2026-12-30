@@ -8,6 +8,7 @@ import {
 } from './wire-sse-parsers.js';
 import {
   forEachJsonSsePayload,
+  guardUsageCount,
   modelSupportsImageInput,
   modelSupportsPdfInput,
   normalizeWireEndpointBase,
@@ -214,7 +215,6 @@ export async function parseGeminiGenerateContentSse(
   const thinkingBlocks: WireThinkingBlock[] = [];
   let pendingThoughtText = '';
   let sawAnyFrame = false;
-  let sawAnyCandidate = false;
   let explicitStop = false;
   let latestCandidatesTokens: number | undefined;
   let latestThoughtsTokens: number | undefined;
@@ -254,7 +254,6 @@ export async function parseGeminiGenerateContentSse(
 
         const candidates = Array.isArray(payload.candidates) ? payload.candidates : [];
         const cand = asRecord(candidates[0]);
-        if (cand) sawAnyCandidate = true;
         const content = asRecord(cand?.content);
         const parts = Array.isArray(content?.parts) ? content.parts : [];
 
@@ -334,27 +333,32 @@ export async function parseGeminiGenerateContentSse(
 
         const usage = asRecord(payload.usageMetadata);
         if (usage) {
+          const rep = outcome.usage.reported;
           let hasNumericUsage = false;
-          if (typeof usage.promptTokenCount === 'number') {
+          const promptTokens = guardUsageCount(usage.promptTokenCount, outcome.usage.inputTokens, true, rep);
+          if (promptTokens !== undefined) {
             sawPromptTokenCount = true;
-            outcome.usage.inputTokens = usage.promptTokenCount;
-            outcome.usage.totalInputTokens = usage.promptTokenCount;
+            outcome.usage.inputTokens = promptTokens;
+            outcome.usage.totalInputTokens = promptTokens;
             hasNumericUsage = true;
           }
-          if (typeof usage.candidatesTokenCount === 'number') {
-            latestCandidatesTokens = usage.candidatesTokenCount;
+          const candTokens = guardUsageCount(usage.candidatesTokenCount, latestCandidatesTokens ?? 0, true, rep);
+          if (candTokens !== undefined) {
+            latestCandidatesTokens = candTokens;
             hasNumericUsage = true;
           }
-          if (typeof usage.thoughtsTokenCount === 'number') {
-            latestThoughtsTokens = usage.thoughtsTokenCount;
+          const thoughtTokens = guardUsageCount(usage.thoughtsTokenCount, latestThoughtsTokens ?? 0, true, rep);
+          if (thoughtTokens !== undefined) {
+            latestThoughtsTokens = thoughtTokens;
             hasNumericUsage = true;
           }
           if (latestCandidatesTokens !== undefined || latestThoughtsTokens !== undefined) {
             outcome.usage.outputTokens = (latestCandidatesTokens ?? 0) + (latestThoughtsTokens ?? 0);
           }
-          if (typeof usage.cachedContentTokenCount === 'number') {
+          const cachedTokens = guardUsageCount(usage.cachedContentTokenCount, outcome.usage.cacheReadTokens, true, rep);
+          if (cachedTokens !== undefined) {
             sawCachedContentTokenCount = true;
-            outcome.usage.cacheReadTokens = usage.cachedContentTokenCount;
+            outcome.usage.cacheReadTokens = cachedTokens;
             hasNumericUsage = true;
           }
           if (sawCachedContentTokenCount && sawPromptTokenCount) {
@@ -377,8 +381,12 @@ export async function parseGeminiGenerateContentSse(
   }
   if (!outcome.streamError && !sawAnyFrame) {
     outcome.streamError = 'Unexpected EOF: Gemini SSE stream closed with no events';
-  } else if (!outcome.streamError && sawAnyCandidate && !explicitStop) {
+    outcome.stopReason = 'error';
+    explicitStop = true;
+  } else if (!outcome.streamError && !explicitStop) {
     outcome.streamError = 'Unexpected EOF: Gemini SSE stream closed before finishReason';
+    outcome.stopReason = 'error';
+    explicitStop = true;
   }
   if (!explicitStop) {
     outcome.stopReason = outcome.toolCalls.length > 0 ? 'tool_use' : 'end_turn';

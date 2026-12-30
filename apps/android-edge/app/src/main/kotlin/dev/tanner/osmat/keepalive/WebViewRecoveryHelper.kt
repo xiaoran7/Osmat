@@ -395,7 +395,7 @@ internal object WebViewRecoveryHelper {
         onRenderFallback: () -> Unit,
         onBindService: () -> Unit,
         onServerRestarted: (Int) -> Unit,
-    ) {
+    ): LoopbackRecoveryAction {
         val decision = resolveLoopbackRecoveryDecision(
             serviceBound = serviceBound,
             hasService = service != null,
@@ -416,6 +416,7 @@ internal object WebViewRecoveryHelper {
             }
             LoopbackRecoveryAction.RENDER_FALLBACK_ONLY -> onRenderFallback()
         }
+        return decision.action
     }
 
     fun resolveRecoverySessionKey(
@@ -428,6 +429,11 @@ internal object WebViewRecoveryHelper {
     data class OverlayRecoverySnapshot(
         val hadOverlay: Boolean,
         val wasShowingOverlay: Boolean,
+    )
+
+    data class DeferredOverlayRecovery(
+        val snapshot: OverlayRecoverySnapshot,
+        val sessionKey: String?,
     )
 
     data class OverlayRecoveryAction(
@@ -444,6 +450,40 @@ internal object WebViewRecoveryHelper {
         }
         return OverlayRecoveryAction(shouldReopen = true, expand = snapshot.wasShowingOverlay)
     }
+
+    fun shouldDeferOverlayRecovery(
+        lifecycleState: Lifecycle.State,
+        snapshot: OverlayRecoverySnapshot,
+        reopenedImmediately: Boolean,
+        loopbackAction: LoopbackRecoveryAction,
+    ): Boolean = !reopenedImmediately &&
+        resolveOverlayRecoveryAction(lifecycleState, snapshot).shouldReopen &&
+        (loopbackAction == LoopbackRecoveryAction.RENDER_FALLBACK_AND_BIND_SERVICE ||
+            loopbackAction == LoopbackRecoveryAction.RENDER_FALLBACK_AND_RESTART_SERVER)
+
+    fun resolveFloatingBrowserOriginUrl(
+        webViewUrl: String?,
+        currentMainFrameUrl: String?,
+        loadedLoopbackPort: Int,
+    ): String? {
+        val raw = webViewUrl?.trim()?.takeIf(String::isNotEmpty)
+        return if (raw == null || (loadedLoopbackPort > 0 && raw == FALLBACK_BASE_URL)) {
+            currentMainFrameUrl
+        } else {
+            raw
+        }
+    }
+
+    fun isTrustedFloatingBrowserOrigin(
+        webViewUrl: String?,
+        currentMainFrameUrl: String?,
+        loadedLoopbackPort: Int,
+        loopbackHost: String = LoopbackControlServer.LOOPBACK_HOST,
+    ): Boolean = WebViewSecurityPolicy.isTrustedBridgeOrigin(
+        resolveFloatingBrowserOriginUrl(webViewUrl, currentMainFrameUrl, loadedLoopbackPort),
+        loadedLoopbackPort,
+        loopbackHost,
+    )
 
     fun shouldPauseRecoveredWebView(
         lifecycleState: Lifecycle.State,

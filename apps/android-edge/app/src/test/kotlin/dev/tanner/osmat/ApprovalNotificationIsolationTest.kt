@@ -10,6 +10,7 @@ import dev.tanner.osmat.keepalive.AndroidRunRegistry
 import dev.tanner.osmat.keepalive.ApprovalActionReceiver
 import dev.tanner.osmat.keepalive.OsmatKeepAliveService
 import dev.tanner.osmat.keepalive.OsmatNotificationHelper
+import dev.tanner.osmat.keepalive.RemoteQuestionIdentity
 import dev.tanner.osmat.keepalive.RemoteWork
 import dev.tanner.osmat.keepalive.RemoteWorkMonitor
 import dev.tanner.osmat.keepalive.WorkApproval
@@ -463,14 +464,17 @@ class ApprovalNotificationIsolationTest {
             assertEquals("running", monitor.visibleWork().first { it.key == workWithoutId.key }.state)
             assertEquals("", monitor.visibleWork().first { it.key == workWithoutId.key }.questionId)
 
-            // Multiple concurrent pending_questions in reconcile leaves questionId blank so cancel triggers refresh
+            // Multiple concurrent pending_questions select primary pending question deterministically
             val multiQuestionHello = Json.parseToJsonElement(
                 """{"pending_questions":[
                     {"hub_session_id":"hub-q","turn_id":"turn-q","host_generation":"g1","question_id":"q-1"},
                     {"hub_session_id":"hub-q","turn_id":"turn-q","host_generation":"g1","question_id":"q-2"}
                 ]}""",
             ) as JsonObject
-            assertEquals("", RemoteWorkMonitor.remoteQuestionId(multiQuestionHello, "hub-q", "turn-q", "g1"))
+            assertEquals(
+                RemoteQuestionIdentity(questionId = "q-1", turnId = "turn-q"),
+                RemoteQuestionIdentity.resolve(multiQuestionHello, "hub-q", "turn-q", "g1"),
+            )
             monitor.bind(null)
         } finally {
             tempDir.deleteRecursively()

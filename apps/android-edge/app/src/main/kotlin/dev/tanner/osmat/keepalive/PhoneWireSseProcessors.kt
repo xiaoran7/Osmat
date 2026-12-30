@@ -36,6 +36,48 @@ internal object PhoneWireSseProcessors {
         var doneArgs: String = "",
     )
 
+    internal class ResponseTextCollector(
+        private val emit: (String) -> Unit,
+    ) {
+        private val byId = HashMap<String, String>()
+        private val byIndex = HashMap<Int, String>()
+
+        private fun append(id: String?, index: Int?, text: String, final: Boolean) {
+            val key = id?.takeIf { it.isNotEmpty() }
+            val position = index ?: if (key != null) null else 0
+            val previous = key?.let { byId[it] } ?: position?.let { byIndex[it] } ?: ""
+            if (final && !text.startsWith(previous)) return
+            val delta = if (final) text.substring(previous.length) else text
+            val next = if (final) text else previous + delta
+            if (key != null) byId[key] = next
+            if (position != null) byIndex[position] = next
+            if (delta.isNotEmpty()) emit(delta)
+        }
+
+        fun delta(payload: JsonObject) {
+            payload["delta"].strOrNull()?.let {
+                append(payload["item_id"].strOrNull(), payload["output_index"].intOrNull(), it, final = false)
+            }
+        }
+
+        fun complete(item: JsonObject, index: Int?) {
+            val content = item["content"].arrOrNull() ?: return
+            val text = buildString {
+                for (raw in content) {
+                    val part = raw.objOrNull() ?: continue
+                    val pt = part["type"].strOrNull()
+                    if (pt == "refusal") {
+                        val refusal = part["refusal"].strOrNull()
+                        if (refusal != null) append(refusal) else part["text"].strOrNull()?.let(::append)
+                    } else if (pt == "output_text" || pt == "text") {
+                        part["text"].strOrNull()?.let(::append)
+                    }
+                }
+            }
+            append(item["id"].strOrNull(), index, text, final = true)
+        }
+    }
+
     internal class SseParseState(
         val onFirstDelta: () -> Unit,
         val onThinkingDelta: (String) -> Unit,
@@ -47,6 +89,7 @@ internal object PhoneWireSseProcessors {
         val thinkingBuf = StringBuilder()
         val reasoningBuf = StringBuilder()
         val textBuf = StringBuilder()
+        val responseTextCollector = ResponseTextCollector(::emitText)
         val pendingGeminiThought = StringBuilder()
         val thinkingBlocks = ArrayList<PhoneDirectWireClient.AgentThinkingBlock>(2)
         val indexedThinkingBlocks = ArrayList<IndexedThinkingBlock>(2)
@@ -131,6 +174,24 @@ internal object PhoneWireSseProcessors {
         return "{}"
     }
 
+    internal fun recordAnthropicUsage(
+        st: SseParseState,
+        usage: JsonObject?,
+        preservePositive: Boolean = false,
+    ) {
+        if (usage == null) return
+        val reported = st.inTokens != null || st.outTokens != null || st.cacheReadTokens != null || st.cacheWriteTokens != null
+        fun guard(next: Int?, prev: Int?): Int? {
+            if (next == null) return null
+            if (preservePositive && next <= 0 && ((prev ?: 0) > 0 || reported)) return null
+            return next
+        }
+        guard(usage["input_tokens"].intOrNull(), st.inTokens)?.let { st.inTokens = it }
+        guard(usage["output_tokens"].intOrNull(), st.outTokens)?.let { st.outTokens = it }
+        guard(usage["cache_read_input_tokens"].intOrNull(), st.cacheReadTokens)?.let { st.cacheReadTokens = it }
+        guard(usage["cache_creation_input_tokens"].intOrNull(), st.cacheWriteTokens)?.let { st.cacheWriteTokens = it }
+    }
+
     fun recordChatUsage(state: SseParseState, payload: JsonObject) {
         val usage = payload["usage"].objOrNull() ?: return
         val details = usage["prompt_tokens_details"].objOrNull()
@@ -190,7 +251,7 @@ internal object PhoneWireSseProcessors {
     internal fun processResponsesEvent(st: SseParseState, evType: String, payload: JsonObject) {
         when (evType) {
             "response.created", "response.in_progress" -> st.sawResponsesStart = true
-            "response.output_text.delta", "response.refusal.delta" -> payload["delta"].strOrNull()?.let(st::emitText)
+            "response.output_text.delta", "response.refusal.delta" -> st.responseTextCollector.delta(payload)
             "response.reasoning_summary_text.delta", "response.reasoning_text.delta" ->
                 payload["delta"].strOrNull()?.let { st.emitThinking(it, trackReasoning = true) }
             "response.output_item.added" -> {
@@ -223,7 +284,9 @@ internal object PhoneWireSseProcessors {
             }
             "response.output_item.done" -> {
                 val item = payload["item"].objOrNull()
-                if (item != null && item["type"].strOrNull() == "function_call") {
+                if (item != null && item["type"].strOrNull() == "message") {
+                    st.responseTextCollector.complete(item, payload["output_index"].intOrNull())
+                } else if (item != null && item["type"].strOrNull() == "function_call") {
                     st.onFirstDelta()
                     val itemId = item["id"].strOrNull().orEmpty()
                     val rawOutIdx = payload["output_index"].intOrNull()
@@ -248,13 +311,8 @@ internal object PhoneWireSseProcessors {
                         pending?.keys?.forEach { st.pendingResponses.remove(it) }
                         val rawArgs = resolveResponsesToolArgs(item["arguments"].strOrNull(), pending)
                         st.finalizeCall(cid, item["name"].strOrNull()?.ifBlank { null } ?: pending?.name.orEmpty(), rawArgs, null, "")
-                    } else if (item["type"].strOrNull() == "message" && st.textBuf.isEmpty()) {
-                        item["content"].arrOrNull()?.forEach { pEl ->
-                            val p = pEl.objOrNull() ?: return@forEach
-                            val pt = p["type"].strOrNull()
-                            if (pt == "output_text" || pt == "text") p["text"].strOrNull()?.let(st::emitText)
-                            else if (pt == "refusal") (p["refusal"].strOrNull() ?: p["text"].strOrNull())?.let(st::emitText)
-                        }
+                    } else if (item["type"].strOrNull() == "message") {
+                        st.responseTextCollector.complete(item, outIdx)
                     }
                 }
                 st.pendingResponses.clear()

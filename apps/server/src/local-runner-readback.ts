@@ -11,6 +11,7 @@ import { validateAndEnrichReadSessionPage } from './cross-device-session-helpers
 import { asObj, unwrapDaemonResult } from './local-runner-merge.js';
 import {
   extractReceiptsFromRawEvents,
+  isHostGenerationMismatchCode,
   isIndeterminateHttpStatus,
   normalizeReceiptStatus,
   PRE_DELIVERY_LOCAL_ERROR_CODES,
@@ -26,6 +27,7 @@ import {
 } from './local-runner-reply-assembler.js';
 
 import {
+  AbortScope,
   clientAbortedHttpResult,
   combineAbortSignals,
   fetchLocalCsrfToken,
@@ -37,6 +39,7 @@ import {
 
 export type { LocalApiRequester, LocalApiResponse, LocalReceiptStatus };
 export {
+  AbortScope,
   clientAbortedHttpResult,
   combineAbortSignals,
   fetchLocalCsrfToken,
@@ -85,7 +88,11 @@ export class LocalCommandReceiptBuffer {
     return `${runnerId}\0${commandId}`;
   }
 
-  public record(entry: Omit<LocalCommandReceiptRecord, 'recorded_at'> & { recorded_at?: number }): boolean {
+  public record(
+    entry: Omit<LocalCommandReceiptRecord, 'recorded_at'> & { recorded_at?: number },
+    expectedClearEpoch?: number,
+  ): boolean {
+    if (expectedClearEpoch !== undefined && expectedClearEpoch !== this.clearEpoch) return false;
     const cmdId = entry.client_cmd_id.trim();
     const cleanRunner = entry.runner_id.trim();
     if (!cmdId || !cleanRunner) return false;
@@ -230,7 +237,9 @@ export class LocalCommandReceiptBuffer {
     runnerId: string,
     rawEvents: unknown[],
     fallbackHubSessionId?: string,
+    expectedClearEpoch?: number,
   ): number {
+    if (expectedClearEpoch !== undefined && expectedClearEpoch !== this.clearEpoch) return 0;
     const cleanRunner = runnerId.trim();
     if (!cleanRunner) return 0;
     const extracted = extractReceiptsFromRawEvents(rawEvents, fallbackHubSessionId);
@@ -245,7 +254,7 @@ export class LocalCommandReceiptBuffer {
         ...(item.message ? { message: item.message } : {}),
         ...(item.error ? { error: item.error } : {}),
         receipt: item.receipt,
-      });
+      }, expectedClearEpoch);
       if (recorded) ingested += 1;
     }
     return ingested;
@@ -261,6 +270,28 @@ export class LocalCommandReceiptBuffer {
   }
 }
 
+function isRetryableLocalExecuteError(result: LocalDirectHttpResult): boolean {
+  const body = result.body;
+  if (result.status === 503 && body.pre_delivery === true) return true;
+  if (result.status === 409) {
+    const receiptObj = asObj(body.receipt);
+    const code =
+      typeof receiptObj?.code === 'string' && receiptObj.code.trim()
+        ? receiptObj.code.trim()
+        : typeof body.error === 'string' && body.error.trim()
+          ? body.error.trim()
+          : undefined;
+    const error =
+      typeof receiptObj?.error === 'string' && receiptObj.error.trim()
+        ? receiptObj.error.trim()
+        : typeof body.error === 'string' && body.error.trim()
+          ? body.error.trim()
+          : undefined;
+    if (isHostGenerationMismatchCode(code) || isHostGenerationMismatchCode(error)) return true;
+  }
+  return false;
+}
+
 export function recordTranslatedLocalExecuteReceipt(params: {
   buffer: LocalCommandReceiptBuffer;
   runnerId: string;
@@ -269,6 +300,7 @@ export function recordTranslatedLocalExecuteReceipt(params: {
   hostGeneration?: unknown;
   command?: unknown;
   anchorCursor?: number;
+  expectedClearEpoch?: number;
   result: LocalDirectHttpResult;
 }): void {
   const cmdId = typeof params.clientCmdId === 'string' ? params.clientCmdId.trim() : '';
@@ -300,17 +332,17 @@ export function recordTranslatedLocalExecuteReceipt(params: {
       status: receiptStatus === 'running' || receiptStatus === 'succeeded' ? receiptStatus : 'accepted',
       ...meta,
       ...(receiptObj ? { receipt: receiptObj } : {}),
-    });
+    }, params.expectedClearEpoch);
     return;
   }
 
-  const isPreDeliveryRejection = params.result.status === 503 && body.pre_delivery === true;
+  if (isRetryableLocalExecuteError(params.result)) return;
+
   const isIndeterminate =
-    !isPreDeliveryRejection &&
-    (body.indeterminate === true ||
-      body.error === 'indeterminate' ||
-      body.error === 'command_outcome_unknown' ||
-      isIndeterminateHttpStatus(params.result.status));
+    body.indeterminate === true ||
+    body.error === 'indeterminate' ||
+    body.error === 'command_outcome_unknown' ||
+    isIndeterminateHttpStatus(params.result.status);
   const nonOkStatus: LocalReceiptStatus = isIndeterminate
     ? 'indeterminate'
     : receiptStatus === 'failed' || receiptStatus === 'cancelled'
@@ -351,7 +383,7 @@ export function recordTranslatedLocalExecuteReceipt(params: {
     ...(message ? { message } : {}),
     ...(error ? { error } : {}),
     ...(receiptObj ? { receipt: receiptObj } : {}),
-  });
+  }, params.expectedClearEpoch);
 }
 
 function resolveBindingState(binding: Record<string, unknown> | null, inferredState: string | null): string {
@@ -379,9 +411,11 @@ export async function readSessionDirect(params: {
   after: number;
   commandId?: string;
   signal?: AbortSignal;
+  expectedClearEpoch?: number;
 }): Promise<LocalDirectHttpResult> {
   const { requestLocalApi, receiptBuffer, replyDeltaCache, port, runnerId, hubSessionId, after, commandId, signal } = params;
   if (signal?.aborted) return clientAbortedHttpResult(true);
+  const clearEpoch = params.expectedClearEpoch ?? receiptBuffer.getClearEpoch();
 
   const cleanHub = hubSessionId.trim();
   const cleanCmdId = commandId?.trim() ?? '';
@@ -442,7 +476,7 @@ export async function readSessionDirect(params: {
     after,
   });
 
-  receiptBuffer.ingestRawEventReceipts(runnerId, rawEvents, cleanHub);
+  receiptBuffer.ingestRawEventReceipts(runnerId, rawEvents, cleanHub, clearEpoch);
 
   let receiptMatch: { status: LocalReceiptStatus; code?: string } | null = null;
   if (cleanCmdId) {
@@ -648,10 +682,22 @@ export function finalizeLocalExecuteResult(params: {
   hostGeneration?: unknown;
   command?: unknown;
   anchorCursor?: number;
+  expectedClearEpoch?: number;
   buffer: LocalCommandReceiptBuffer;
   onInvalidateRunnerStatus?: () => void;
 }): LocalExecuteTranslation {
-  const { res, localId, hubSessionId, clientCmdId, hostGeneration, command, anchorCursor, buffer, onInvalidateRunnerStatus } = params;
+  const {
+    res,
+    localId,
+    hubSessionId,
+    clientCmdId,
+    hostGeneration,
+    command,
+    anchorCursor,
+    expectedClearEpoch,
+    buffer,
+    onInvalidateRunnerStatus,
+  } = params;
   const resObj = asObj(res.json);
   if (res.status === 499 && resObj?.pre_send_abort === true) {
     return {
@@ -684,6 +730,7 @@ export function finalizeLocalExecuteResult(params: {
       hostGeneration,
       command,
       anchorCursor,
+      expectedClearEpoch,
       result,
     });
     return { result, invalidateRunnerStatus: false, invalidateSnapshots: true };
@@ -692,15 +739,18 @@ export function finalizeLocalExecuteResult(params: {
   if (translated.invalidateRunnerStatus) {
     onInvalidateRunnerStatus?.();
   }
-  recordTranslatedLocalExecuteReceipt({
-    buffer,
-    runnerId: localId,
-    hubSessionId,
-    clientCmdId,
-    hostGeneration,
-    command,
-    anchorCursor,
-    result: translated.result,
-  });
+  if (!isRetryableLocalExecuteError(translated.result)) {
+    recordTranslatedLocalExecuteReceipt({
+      buffer,
+      runnerId: localId,
+      hubSessionId,
+      clientCmdId,
+      hostGeneration,
+      command,
+      anchorCursor,
+      expectedClearEpoch,
+      result: translated.result,
+    });
+  }
   return translated;
 }

@@ -251,7 +251,7 @@ export function ComposerRemoteTargetPicker({
       <div className="composer-remote-section-label">
         <span>{isEn ? 'Workstation' : '目标工作站'}</span>
         <span className="tabular muted-text">
-          {agentHub.onlineRunners.length}/{allRunners.length} {isEn ? 'online' : '在线'}
+          {allRunners.filter((r) => r.online).length}/{allRunners.length} {isEn ? 'online' : '在线'}
         </span>
       </div>
       <div

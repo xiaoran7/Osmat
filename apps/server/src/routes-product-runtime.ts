@@ -27,7 +27,7 @@ import {
   createDetachedRunEventSink, dispatchRunOutcomeFcmPush, handleDetachedRunControlRoute,
   sanitizeIncomingDocuments, sanitizeIncomingImages,
 } from './product-run-stream.js';
-import { MAX_RUN_BODY_BYTES, type ActiveRunController } from './product-run-registry.js';
+import { MAX_RUN_BODY_BYTES, RunIdConflictError, type ActiveRunController } from './product-run-registry.js';
 import { createMultiProtocolWireStreamer, createServerHostToolHandlers, executeInteractiveTerminal } from './production-executors.js';
 import { botRunContext } from './routes-bots.js';
 import { leadRunLimits } from './routes-teams.js';
@@ -675,11 +675,20 @@ export async function handleProductRuntimeRoute(
       const runCtrl = activeRunCtrl;
       if (!runCtrl || !activeSink) {
         if (!res.headersSent) {
-          sendJson(res, 500, {
-            ok: false,
-            error: 'run_start_failed',
-            message: err instanceof Error ? err.message : String(err),
-          });
+          if (err instanceof RunIdConflictError) {
+            sendJson(res, 409, {
+              ok: false,
+              error: err.code,
+              runId: err.runId,
+              message: err.message,
+            });
+          } else {
+            sendJson(res, 500, {
+              ok: false,
+              error: 'run_start_failed',
+              message: err instanceof Error ? err.message : String(err),
+            });
+          }
         }
         return true;
       }

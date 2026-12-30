@@ -740,7 +740,7 @@ class SessionDiskStoreTest {
     }
 
     @Test
-    fun legacyMigrationThrowsIOExceptionWhenLegacyFileDeleteFails() {
+    fun legacyMigrationSucceedsAndKeepsPendingEvictionsWhenLegacyFileDeleteFails() {
         val dir = newTempDir()
         try {
             val kept = sampleSession("keep_del_fail", 4_000L, "kept")
@@ -757,13 +757,14 @@ class SessionDiskStoreTest {
                     else Files.deleteIfExists(file.toPath())
                 },
             )
-            var thrown: IOException? = null
-            try {
-                store.loadAll()
-            } catch (err: IOException) {
-                thrown = err
-            }
-            assertNotNull("Expected IOException when legacy sessions.json delete fails", thrown)
+            val loaded = store.loadAll()
+            assertEquals(listOf("keep_del_fail"), loaded.map { it.id })
+            assertTrue(store.sessionFile(kept.id).isFile)
+            assertTrue(File(dir, SessionDiskStore.LEGACY_SESSIONS_FILE).isFile)
+            assertTrue(pendingFile.isFile)
+
+            // Reconciling while legacy sessions.json still cannot be unlinked must keep pending evictions intact
+            store.reconcilePendingEvictions()
             assertTrue(File(dir, SessionDiskStore.LEGACY_SESSIONS_FILE).isFile)
             assertTrue(pendingFile.isFile)
         } finally {

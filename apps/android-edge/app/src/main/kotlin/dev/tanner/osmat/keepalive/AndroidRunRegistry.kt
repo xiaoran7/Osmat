@@ -502,6 +502,16 @@ class AndroidRunRegistry(
         return true to target.sessionId
     }
 
+    fun abortAllActiveRuns(reason: String = "Emergency stop activated."): List<String> {
+        val snapshot = synchronized(lock) { activeRuns.values.toList() }
+        val abortedIds = ArrayList<String>(snapshot.size)
+        for (entry in snapshot) {
+            cancelEntryExecution(entry, reason)
+            abortedIds.add(entry.runId)
+        }
+        return abortedIds
+    }
+
     fun abortSessionRun(sessionId: String): Boolean {
         val target = synchronized(lock) { activeRunsBySession[sessionId.trim()] } ?: return false
         cancelEntryExecution(target, "Session run aborted.")

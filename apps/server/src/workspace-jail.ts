@@ -9,13 +9,16 @@ import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 
+import { decodeUtf8Prefix } from './workspace-fs-helpers.js';
 import { hasForbiddenPathSegment, isPathInsideRoot, isRelativeEscape } from './workspace-path-guard.js';
 
 export const MAX_READ_FILE_BYTES = 16 * 1024 * 1024;
 export const BINARY_CHECK_BYTES = 8_192;
 
 export function isBinaryBuffer(buf: Buffer): boolean {
-  return buf.subarray(0, Math.min(BINARY_CHECK_BYTES, buf.length)).includes(0);
+  const truncated = buf.length > BINARY_CHECK_BYTES;
+  const sniff = truncated ? buf.subarray(0, BINARY_CHECK_BYTES) : buf;
+  return decodeUtf8Prefix(sniff, truncated) === null;
 }
 
 /** Count lines directly over raw UTF-8 Buffer bytes without decoding or regex splitting; returns undefined if binary (NUL byte). */
@@ -52,11 +55,11 @@ export async function readBoundedTextFile(
     };
   }
   const buf = await readFile(absPath);
-  if (isBinaryBuffer(buf)) {
+  if (decodeUtf8Prefix(buf, false) === null) {
     const verb = action === 'edit' ? 'edited' : 'overwritten';
     return {
       ok: false,
-      error: `File "${relPath}" appears to be binary (contains NUL bytes) and cannot be ${verb} as UTF-8 text.`,
+      error: `File "${relPath}" appears to be binary (contains NUL bytes or invalid UTF-8) and cannot be ${verb} as UTF-8 text.`,
     };
   }
   return { ok: true, buf };

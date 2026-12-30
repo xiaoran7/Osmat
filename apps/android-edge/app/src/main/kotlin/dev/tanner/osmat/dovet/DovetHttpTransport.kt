@@ -432,6 +432,14 @@ internal object DovetHttpTransport {
         put("message", message)
     }.toString()
 
+    fun disabledProbeBody(): String = buildJsonObject {
+        put("ok", false)
+        put("code", "DOVET_PLUGIN_DISABLED")
+        put("error", "DOVET_PLUGIN_DISABLED")
+        put("enabled", false)
+        put("message", "Dovet 跨端互传插件尚未启用，请先启用插件或显式提供探测地址。")
+    }.toString()
+
     fun abortedDeliverBody(json: Json, committedTextMsgId: Int?, committedTextUrl: String?): String {
         val body = errorBody("DOVET_ABORTED", "上传 Dovet 文件已取消 (DOVET_ABORTED)")
         return if (committedTextMsgId != null) {

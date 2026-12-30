@@ -247,7 +247,7 @@ class RunnerlessInterventionCancelTest {
 
         monitor.cancelQuestionFromPush("q-shared", sessionKey = "ah::hub-1", turnId = "turn-1")
         runCurrent()
-        assertEquals(3, refreshPolls)
+        assertEquals(4, refreshPolls)
         assertEquals("running", monitor.visibleWork().first { it.key == workPc1.key }.state)
         assertEquals("", monitor.visibleWork().first { it.key == workPc1.key }.questionId)
         assertEquals("waiting_input", monitor.visibleWork().first { it.key == workPc2.key }.state)

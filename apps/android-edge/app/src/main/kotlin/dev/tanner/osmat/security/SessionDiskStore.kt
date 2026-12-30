@@ -25,9 +25,11 @@ internal class SessionDiskStore(
     val sessionsDir: File get() = File(storageDir, SESSIONS_DIR_NAME)
     val legacyFile: File get() = File(storageDir, LEGACY_SESSIONS_FILE)
     val pendingEvictionsFile: File get() = File(storageDir, PENDING_EVICTIONS_FILE)
+    private val legacyTmpFile: File get() = File(storageDir, "$LEGACY_SESSIONS_FILE.tmp")
 
     private val pendingEvictionIds = LinkedHashSet<String>()
     private val cleanSessionIds = HashSet<String>()
+    private var legacyCleanupPending = false
 
     fun sessionFile(sessionId: String): File = File(sessionsDir, sessionFileName(sessionId))
 
@@ -66,7 +68,11 @@ internal class SessionDiskStore(
      * durably recorded (so the caller can keep memory consistent and fail fast).
      */
     fun evictSessions(evictedIds: Collection<String>): Set<String> {
-        if (evictedIds.isEmpty() && pendingEvictionIds.isEmpty()) return emptySet()
+        if (legacyCleanupPending) {
+            cleanupLegacyFiles()
+        }
+        val legacyPresent = legacyFile.exists()
+        if (evictedIds.isEmpty() && (pendingEvictionIds.isEmpty() || legacyPresent)) return emptySet()
         val previouslyPending = HashSet(pendingEvictionIds)
         val candidates = LinkedHashSet<String>(pendingEvictionIds.size + evictedIds.size)
         candidates.addAll(pendingEvictionIds)
@@ -75,7 +81,11 @@ internal class SessionDiskStore(
         val newlyFailed = LinkedHashSet<String>()
         for (id in candidates) {
             runCatching { deleteSession(id) }
-                .onSuccess { pendingEvictionIds.remove(id) }
+                .onSuccess {
+                    if (!legacyPresent) {
+                        pendingEvictionIds.remove(id)
+                    }
+                }
                 .onFailure { err ->
                     pendingEvictionIds.add(id)
                     if (id !in previouslyPending) {
@@ -93,9 +103,29 @@ internal class SessionDiskStore(
     }
 
     fun reconcilePendingEvictions() {
-        if (pendingEvictionIds.isNotEmpty()) {
+        if (legacyCleanupPending) {
+            cleanupLegacyFiles()
+        }
+        if (pendingEvictionIds.isNotEmpty() && !legacyFile.exists()) {
             evictSessions(emptyList())
         }
+    }
+
+    private fun deleteLegacyFileGuarded(file: File): Boolean {
+        if (!file.exists()) return true
+        return runCatching {
+            deleteFileStrictly(file)
+        }.onFailure { err ->
+            runCatching {
+                Log.w(LOG_TAG, "Failed to delete legacy session file ${file.name}; will retry later", err)
+            }
+        }.isSuccess
+    }
+
+    private fun cleanupLegacyFiles() {
+        val legacyDeleted = deleteLegacyFileGuarded(legacyFile)
+        val tmpDeleted = deleteLegacyFileGuarded(legacyTmpFile)
+        legacyCleanupPending = !legacyDeleted || !tmpDeleted
     }
 
     private fun deleteFileStrictly(file: File) {
@@ -144,6 +174,7 @@ internal class SessionDiskStore(
     }.isSuccess
 
     fun loadAll(): List<SecureConfigStore.StoredSessionRecord> {
+        legacyCleanupPending = false
         loadPendingEvictions()
         val byId = LinkedHashMap<String, SecureConfigStore.StoredSessionRecord>()
         readExistingSessions(byId)
@@ -179,12 +210,12 @@ internal class SessionDiskStore(
                     }
                 }
                 if (allMigrated) {
-                    deleteFileStrictly(legacyFile)
-                    val legacyTmp = File(storageDir, "$LEGACY_SESSIONS_FILE.tmp")
-                    if (legacyTmp.exists()) {
-                        deleteFileStrictly(legacyTmp)
-                    }
+                    cleanupLegacyFiles()
                 }
+            }
+        } else if (!legacyFile.exists() && legacyTmpFile.exists()) {
+            if (!deleteLegacyFileGuarded(legacyTmpFile)) {
+                legacyCleanupPending = true
             }
         }
 
@@ -193,7 +224,7 @@ internal class SessionDiskStore(
                 byId.remove(id)
             }
             if (!legacyFile.exists()) {
-                reconcilePendingEvictions()
+                evictSessions(emptyList())
             }
         }
 

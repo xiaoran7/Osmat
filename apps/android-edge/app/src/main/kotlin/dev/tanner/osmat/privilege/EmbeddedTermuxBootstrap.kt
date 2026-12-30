@@ -552,8 +552,8 @@ class EmbeddedTermuxBootstrap(
         private const val SECOND_STAGE_REL_PATH = "etc/termux/termux-bootstrap/second-stage/termux-bootstrap-second-stage.sh"
         private const val SECOND_STAGE_LOCK_REL_PATH = "$SECOND_STAGE_REL_PATH.lock"
         private const val SECOND_STAGE_TIMEOUT_SECONDS = 90L
-        private const val STOCK_TERMUX_USR_PREFIX = "/data/data/com.termux/files/usr/"
-        private const val STOCK_TERMUX_CACHE_PREFIX = "/data/data/com.termux/cache/"
+        private const val STOCK_TERMUX_USR_ROOT = "/data/data/com.termux/files/usr"
+        private const val STOCK_TERMUX_CACHE_ROOT = "/data/data/com.termux/cache"
         private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
 
         internal fun moveWithAtomicFallback(
@@ -569,9 +569,7 @@ class EmbeddedTermuxBootstrap(
         }
 
         internal fun rewriteStockTermuxPaths(text: String, prefixRoot: String, cacheRoot: String): String {
-            if (!text.contains(STOCK_TERMUX_USR_PREFIX) && !text.contains(STOCK_TERMUX_CACHE_PREFIX)) return text
-            val usrRepl = "$prefixRoot/"
-            val cacheRepl = "$cacheRoot/"
+            if (!text.contains(STOCK_TERMUX_USR_ROOT) && !text.contains(STOCK_TERMUX_CACHE_ROOT)) return text
             val out = StringBuilder(text.length + 64)
             var idx = 0
             var lineIndex = 0
@@ -580,9 +578,9 @@ class EmbeddedTermuxBootstrap(
                 val lineEnd = if (nl >= 0) nl + 1 else text.length
                 val line = text.substring(idx, lineEnd)
                 if (lineIndex == 0 && line.startsWith("#!")) {
-                    out.append(line.replace(STOCK_TERMUX_USR_PREFIX, usrRepl).replace(STOCK_TERMUX_CACHE_PREFIX, cacheRepl))
+                    rewriteShebangLine(line, prefixRoot, cacheRoot, out)
                 } else {
-                    rewriteLine(line, usrRepl, cacheRepl, out)
+                    rewriteLine(line, prefixRoot, cacheRoot, out)
                 }
                 idx = lineEnd
                 lineIndex++
@@ -590,40 +588,64 @@ class EmbeddedTermuxBootstrap(
             return out.toString()
         }
 
-        private fun rewriteLine(line: String, usrRepl: String, cacheRepl: String, out: StringBuilder) {
+        private fun matchStockTermuxRoot(line: String, index: Int): String? {
+            val candidate = when {
+                line.startsWith(STOCK_TERMUX_USR_ROOT, index) -> STOCK_TERMUX_USR_ROOT
+                line.startsWith(STOCK_TERMUX_CACHE_ROOT, index) -> STOCK_TERMUX_CACHE_ROOT
+                else -> return null
+            }
+            val nextIndex = index + candidate.length
+            if (nextIndex < line.length) {
+                val nextChar = line[nextIndex]
+                if (nextChar != '/' && !isUnquotedTokenBoundary(nextChar)) return null
+            }
+            return candidate
+        }
+
+        private fun rewriteShebangLine(line: String, prefixRoot: String, cacheRoot: String, out: StringBuilder) {
+            var i = 0
+            while (i < line.length) {
+                val stockRoot = matchStockTermuxRoot(line, i)
+                if (stockRoot != null) {
+                    out.append(if (stockRoot == STOCK_TERMUX_USR_ROOT) prefixRoot else cacheRoot)
+                    i += stockRoot.length
+                } else {
+                    out.append(line[i])
+                    i++
+                }
+            }
+        }
+
+        private fun rewriteLine(line: String, prefixRoot: String, cacheRoot: String, out: StringBuilder) {
             var quote = '\u0000'
             var escaped = false
             var i = 0
             while (i < line.length) {
                 if (!escaped) {
-                    val stockPrefix = when {
-                        line.startsWith(STOCK_TERMUX_USR_PREFIX, i) -> STOCK_TERMUX_USR_PREFIX
-                        line.startsWith(STOCK_TERMUX_CACHE_PREFIX, i) -> STOCK_TERMUX_CACHE_PREFIX
-                        else -> null
-                    }
-                    if (stockPrefix != null) {
-                        val repl = if (stockPrefix == STOCK_TERMUX_USR_PREFIX) usrRepl else cacheRepl
+                    val stockRoot = matchStockTermuxRoot(line, i)
+                    if (stockRoot != null) {
+                        val repl = if (stockRoot == STOCK_TERMUX_USR_ROOT) prefixRoot else cacheRoot
                         val escapeBackslash = !isWindowsStylePath(repl)
-                        val afterPrefix = i + stockPrefix.length
+                        val afterRoot = i + stockRoot.length
                         when {
                             quote == '\'' -> {
                                 out.append(repl.replace("'", "'\\''"))
-                                i = afterPrefix
+                                i = afterRoot
                             }
                             quote == '"' -> {
                                 out.append(escapeForDoubleQuotes(repl, escapeBackslash))
-                                i = afterPrefix
+                                i = afterRoot
                             }
                             !needsShellQuoting(repl, escapeBackslash) -> {
                                 out.append(repl)
-                                i = afterPrefix
+                                i = afterRoot
                             }
                             else -> {
-                                var end = afterPrefix
+                                var end = afterRoot
                                 while (end < line.length && !isUnquotedTokenBoundary(line[end])) end++
                                 out.append('"')
                                 out.append(escapeForDoubleQuotes(repl, escapeBackslash))
-                                out.append(line, afterPrefix, end)
+                                out.append(line, afterRoot, end)
                                 out.append('"')
                                 i = end
                             }

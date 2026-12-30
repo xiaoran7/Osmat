@@ -8,7 +8,7 @@ import { execFile, spawn } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
 import { relative, resolve } from 'node:path';
 import { buildUnifiedDiffPatch } from '@osmat/harness';
-import { mapWithConcurrency, pathExists, readFilePrefix, safeRealpathAsync } from './workspace-fs-helpers.js';
+import { decodeUtf8Prefix, mapWithConcurrency, pathExists, readFilePrefix, safeRealpathAsync } from './workspace-fs-helpers.js';
 import { hasForbiddenPathSegment, isPathInsideRoot, isSensitivePreviewFile } from './workspace-path-guard.js';
 
 export interface WorkspaceGitFileDiff {
@@ -443,7 +443,8 @@ async function readUntrackedFileDiff(
   if (!prefix) return null;
   const { slice, truncated } = prefix;
   const normRel = relPath.replace(/\\/g, '/');
-  if (slice.includes(0)) {
+  const text = decodeUtf8Prefix(slice, truncated);
+  if (text === null) {
     return {
       filePath: normRel,
       status: 'untracked',
@@ -452,7 +453,6 @@ async function readUntrackedFileDiff(
       patch: buildBinaryPatch(normRel, true, false),
     };
   }
-  const text = slice.toString('utf8');
   const built = buildUnifiedDiffPatch(normRel, '', text, false, {
     maxPatchLines: MAX_PATCH_LINES_PER_FILE,
   });
@@ -482,7 +482,8 @@ async function readRecreatedFileDiff(
   if (!prefix) return null;
   const headRes = hasHead ? await execGit(gitRoot, ['show', `HEAD:${gitRelPath}`]) : { ok: false, stdout: '' };
   const normRel = wsRelPath.replace(/\\/g, '/');
-  if (prefix.slice.includes(0) || (headRes.ok && headRes.stdout.includes('\0'))) {
+  const text = decodeUtf8Prefix(prefix.slice, prefix.truncated);
+  if (text === null || (headRes.ok && headRes.stdout.includes('\0'))) {
     return {
       filePath: normRel,
       status: 'modified',
@@ -501,7 +502,7 @@ async function readRecreatedFileDiff(
       truncated: true,
     };
   }
-  const built = buildUnifiedDiffPatch(normRel, headRes.ok ? headRes.stdout : '', prefix.slice.toString('utf8'), headRes.ok, {
+  const built = buildUnifiedDiffPatch(normRel, headRes.ok ? headRes.stdout : '', text, headRes.ok, {
     maxPatchLines: MAX_PATCH_LINES_PER_FILE,
   });
   const isTruncated = prefix.truncated || built.patch.endsWith('\n... (diff patch truncated)');

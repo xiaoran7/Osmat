@@ -425,31 +425,41 @@ export async function handleEmbeddedAgentHubRoute(
     if (cmdMatch) {
       const targetRunnerId = decodeURIComponent(cmdMatch[1]!);
       const body = await readJsonBody(req, 30_000, MAX_REMOTE_COMMAND_BYTES);
-      const direct = localDirect ? await localDirect.executeCommandDirect(targetRunnerId, body) : null;
-      if (direct?.handled) {
-        sendJson(res, direct.status, direct.body);
+      return withClientAbort(res, async (signal) => {
+        if (signal.aborted) return true;
+        const direct = localDirect ? await localDirect.executeCommandDirect(targetRunnerId, body, signal) : null;
+        if (direct?.handled) {
+          if (!res.writableEnded && !res.destroyed && !signal.aborted) {
+            sendJson(res, direct.status, direct.body);
+          }
+          return true;
+        }
+        if (signal.aborted) return true;
+        if (isSyntheticLocalRunnerId(targetRunnerId)) return sendSyntheticRunnerUnavailable(res);
+        const rawCmd = localDirect ? (body.command as Record<string, unknown> | undefined) : undefined;
+        if (rawCmd?.action === 'connect' && !isRemoteWorkspaceId(rawCmd.workspace_path)) {
+          if (!res.writableEnded && !res.destroyed) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'workspace_not_authorized',
+              message: '当前会话目录尚未映射为工作站有效工作区标识，请刷新工作站或重试。',
+            });
+          }
+          return true;
+        }
+        const proxied = await agentHubClient.proxyJson('POST', `${safePath}${forwardSearch}`, body);
+        const response = proxied.ok
+          ? normalizeCommandReceiptResponse(proxied.status, proxied.body, {
+            runnerId: targetRunnerId,
+            fallbackHubSessionId: body.hub_session_id,
+            fallbackCommandId: body.client_cmd_id,
+          })
+          : { status: proxied.status, body: proxied.body };
+        if (!res.writableEnded && !res.destroyed) {
+          sendJson(res, response.status, response.body, mergeProxyHeaders(proxied));
+        }
         return true;
-      }
-      if (isSyntheticLocalRunnerId(targetRunnerId)) return sendSyntheticRunnerUnavailable(res);
-      const rawCmd = localDirect ? (body.command as Record<string, unknown> | undefined) : undefined;
-      if (rawCmd?.action === 'connect' && !isRemoteWorkspaceId(rawCmd.workspace_path)) {
-        sendJson(res, 400, {
-          ok: false,
-          error: 'workspace_not_authorized',
-          message: '当前会话目录尚未映射为工作站有效工作区标识，请刷新工作站或重试。',
-        });
-        return true;
-      }
-      const proxied = await agentHubClient.proxyJson('POST', `${safePath}${forwardSearch}`, body);
-      const response = proxied.ok
-        ? normalizeCommandReceiptResponse(proxied.status, proxied.body, {
-          runnerId: targetRunnerId,
-          fallbackHubSessionId: body.hub_session_id,
-          fallbackCommandId: body.client_cmd_id,
-        })
-        : { status: proxied.status, body: proxied.body };
-      sendJson(res, response.status, response.body, mergeProxyHeaders(proxied));
-      return true;
+      });
     }
 
     // Merge live local `osmat-runner` status & bindings into `/v3/remote/sessions` (prefetch local in parallel with cloud).

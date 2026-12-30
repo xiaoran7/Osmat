@@ -397,7 +397,7 @@ export async function reconcileLocalLiveCatalogMismatch(params: {
     detectBindingHostGenerationMismatch(retryParsed.hostGeneration, retryParsed.sessions);
   if (retryDrifted || retryMismatch) {
     const sessions = filterOnPersistentMismatch
-      ? filterBindingsMatchingHostGeneration(refreshed.hostGeneration, retryParsed.sessions)
+      ? filterBindingsMatchingHostGeneration(retryParsed.hostGeneration, retryParsed.sessions)
       : retryParsed.sessions;
     return {
       snapshot: { ...retryParsed, sessions },

@@ -316,4 +316,95 @@ describe('OsmatAcpServer scoped background process and MCP pool disposal', () =>
     assertPidExited(sharedPid);
     expect(getLocalMcpPoolStats().stdioCount).toBe(0);
   });
+
+  it('rejects post-dispose RPCs fast without touching closed sessionStore and cancels queued prompts without spawning tools', async () => {
+    const root = makeTempDir('osmat-acp-post-dispose-');
+    const dataDir = join(root, 'data');
+    const proj = join(root, 'proj');
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(proj, { recursive: true });
+
+    let streamTurnCalls = 0;
+    let markFirstTurnStarted!: () => void;
+    const firstTurnStarted = new Promise<void>((r) => { markFirstTurnStarted = r; });
+
+    const acp = new OsmatAcpServer(DEFAULT_DIY_PROFILE, {
+      dataDir,
+      streamTurn: async (req) => {
+        streamTurnCalls += 1;
+        if (streamTurnCalls === 1) {
+          markFirstTurnStarted();
+          await new Promise<void>((resolve) => {
+            if (req.signal?.aborted) { resolve(); return; }
+            req.signal?.addEventListener('abort', () => resolve(), { once: true });
+          });
+          return {
+            ok: false,
+            protocolUsed: 'openai-responses',
+            stopReason: 'cancelled',
+            text: '',
+            thinking: '',
+            toolCalls: [],
+            errorMessage: 'aborted',
+            resolvedModel: 'anthropic/claude-opus-4-6',
+            resolvedProvider: 'anthropic',
+            ttftMs: 1,
+            usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          };
+        }
+        throw new Error('Queued prompt must not invoke streamTurn after dispose() starts');
+      },
+    });
+
+    const [newRaw] = await acp.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: proj } }),
+    );
+    const sid = (JSON.parse(newRaw!) as { result: { sessionId: string } }).result.sessionId;
+
+    // Queue two prompts on the same session: P1 starts running, P2 waits on sessionLocks.
+    const p1Promise = acp.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: sid, prompt: 'first' } }),
+    );
+    const p2Promise = acp.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: sid, prompt: 'queued' } }),
+    );
+    await firstTurnStarted;
+
+    // Start dispose() while P1 is active and P2 is queued.
+    const disposePromise = acp.dispose();
+
+    // Post-dispose requests with id fail fast with -32000; notifications emit nothing.
+    const [postNewRaw] = await acp.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'session/new', params: { cwd: proj } }),
+    );
+    const [postLoadRaw] = await acp.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'session/load', params: { sessionId: sid } }),
+    );
+    const postNotifOut = await acp.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: sid } }),
+    );
+    expect(JSON.parse(postNewRaw!)).toMatchObject({ id: 4, error: { code: -32000 } });
+    expect(JSON.parse(postLoadRaw!)).toMatchObject({ id: 5, error: { code: -32000 } });
+    expect(postNotifOut).toEqual([]);
+
+    const [p1Lines, p2Lines] = await Promise.all([p1Promise, p2Promise]);
+    await disposePromise;
+
+    const p2Reply = JSON.parse(p2Lines.at(-1)!) as { id: number; result?: { stopReason: string; sessionId: string } };
+    expect(p2Reply).toMatchObject({ id: 3, result: { stopReason: 'cancelled', sessionId: sid } });
+    expect(p1Lines.length).toBeGreaterThan(0);
+    expect(streamTurnCalls).toBe(1);
+
+    // After dispose() completes (SQLite store closed), RPCs still fail fast with -32000 rather than throwing SQLITE_MISUSE.
+    const [afterCloseDiscover] = await acp.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'agenthub/discover', params: {} }),
+    );
+    const [afterClosePrompt] = await acp.handleRpcLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'session/prompt', params: { sessionId: sid, prompt: 'late' } }),
+    );
+    expect(JSON.parse(afterCloseDiscover!)).toMatchObject({ id: 6, error: { code: -32000 } });
+    expect(JSON.parse(afterClosePrompt!)).toMatchObject({ id: 7, error: { code: -32000 } });
+    expect(streamTurnCalls).toBe(1);
+    expect(getLocalMcpPoolStats().stdioCount).toBe(0);
+  });
 });

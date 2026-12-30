@@ -139,6 +139,11 @@ internal object PcSessionContextSupport {
         return pcSessionMatchesAccount(item, activeAccount)
     }
 
+    private fun isLegacyFoldedContextCheckpoint(rawContent: String): Boolean =
+        rawContent.startsWith("[Folded ") &&
+            !rawContent.contains(PC_SESSION_ORIGIN_KEY) &&
+            !rawContent.contains(PC_SESSION_AUTH_FP_KEY)
+
     fun sanitizeContextCheckpointContentForAccount(
         rawContent: String,
         isError: Boolean,
@@ -146,12 +151,17 @@ internal object PcSessionContextSupport {
     ): SanitizedToolResult {
         if (activeAccount == null) return SanitizedToolResult(rawContent, isError, redacted = false)
         val parsed = runCatching { json.parseToJsonElement(rawContent) }.getOrNull()
-            ?: return SanitizedToolResult(
+        if (parsed == null) {
+            if (isLegacyFoldedContextCheckpoint(rawContent)) {
+                return SanitizedToolResult(rawContent, isError, redacted = false)
+            }
+            return SanitizedToolResult(
                 content = redactedCrossAccountToolContent(CONTEXT_CHECKPOINT_TOOL_NAME),
                 isError = true,
                 redacted = true,
                 fullyRedacted = true,
             )
+        }
         return when (parsed) {
             is JsonArray -> {
                 if (parsed.isEmpty()) return SanitizedToolResult(rawContent, isError, redacted = false)

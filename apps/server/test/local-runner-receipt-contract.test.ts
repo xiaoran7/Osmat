@@ -210,7 +210,7 @@ describe('local runner receipt status contract', () => {
     }
   });
 
-  it('classifies HTTP 408 and 429 as indeterminate and persists anchor_cursor while keeping pre-delivery 503 rejected', () => {
+  it('classifies HTTP 408 and 429 as indeterminate and persists anchor_cursor while skipping pre-delivery 503 receipt poisoning', () => {
     const buffer = new LocalCommandReceiptBuffer();
 
     for (const [idx, httpStatus] of [408, 429].entries()) {
@@ -246,9 +246,19 @@ describe('local runner receipt status contract', () => {
         body: { ok: false, local_direct: true, pre_delivery: true, error: 'daemon_starting' },
       },
     });
-    const preDelivery = buffer.get('runner-1', 'cmd-pre-503');
-    expect(preDelivery?.status).toBe('rejected');
-    expect(preDelivery?.anchor_cursor).toBeUndefined();
+    expect(buffer.get('runner-1', 'cmd-pre-503')).toBeNull();
+    recordTranslatedLocalExecuteReceipt({
+      buffer,
+      runnerId: 'runner-1',
+      hubSessionId: 'hub-408',
+      clientCmdId: 'cmd-pre-503',
+      result: {
+        handled: true,
+        status: 200,
+        body: { ok: true, local_direct: true, receipt: { client_cmd_id: 'cmd-pre-503', status: 'accepted' } },
+      },
+    });
+    expect(buffer.get('runner-1', 'cmd-pre-503')?.status).toBe('accepted');
   });
 
   it('resolves pending indeterminate receipts on failed, succeeded, cancelled, and running frames and serves them via readSessionDirect', async () => {
