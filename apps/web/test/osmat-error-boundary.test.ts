@@ -165,6 +165,43 @@ describe('OsmatErrorBoundary locale resolution & sanitization', () => {
     expect(sanitizeDiagnosticText(cleanMixed)).toBe(cleanMixed);
   });
 
+  it('redacts multi-item Cookie and Set-Cookie headers and avoids matching across newlines', () => {
+    const markerA = 'synth_web_alpha_111';
+    const markerB = 'synth_web_beta_222';
+    const markerC = 'synth_web_gamma_333';
+    const markerSet = 'synth_web_set_444';
+
+    const multiline = [
+      'Upstream request failed',
+      `Cookie: alpha=${markerA}; beta=${markerB}; gamma=${markerC}`,
+      'status=502 route=/v1/chat timeoutMs=15000',
+      `cookie: first=${markerA}; second=${markerB}`,
+      `COOKIE: x=${markerA}; y=${markerB}; z=${markerC}`,
+      `Set-Cookie: sid=${markerSet}; Path=/; HttpOnly; SameSite=Lax`,
+      'Cookie:   ',
+      'next_line_ok=true',
+      'token:',
+      'safe_next_line_value',
+    ].join('\r\n');
+
+    const once = sanitizeDiagnosticText(multiline);
+    expect(sanitizeDiagnosticText(once)).toBe(once);
+    for (const marker of [markerA, markerB, markerC, markerSet]) {
+      expect(once).not.toContain(marker);
+    }
+    expect(once).toContain('Cookie: [REDACTED]\nstatus=502 route=/v1/chat timeoutMs=15000');
+    expect(once).toContain('cookie: [REDACTED]');
+    expect(once).toContain('COOKIE: [REDACTED]');
+    expect(once).toContain('Set-Cookie: [REDACTED]');
+    expect(once).toContain('next_line_ok=true');
+    expect(once).toContain('token:\nsafe_next_line_value');
+
+    expect(sanitizeDiagnosticText(`{"cookie":"alpha=${markerA}; beta=${markerB}"}`)).toBe(
+      '{"cookie":"[REDACTED]"}',
+    );
+    expect(sanitizeDiagnosticText('{cookie: null, ok: true}')).toBe('{cookie: null, ok: true}');
+  });
+
   it('formats structured diagnostic reports with timestamp, scope, version, user-agent, stack, and componentStack', () => {
     const report = formatDiagnosticReport({
       scope: 'agenthub-stage',

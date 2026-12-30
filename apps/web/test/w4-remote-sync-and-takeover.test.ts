@@ -422,7 +422,7 @@ describe('Wave 4 deterministic sorting (#53) & multi-workstation sidebar/handoff
     const nativeIds = new Set(['native1']);
 
     applyExplicitRemoteSelection({ runnerId: 'pc-local', hubSessionId: 'hub-1' }, {
-      nativeIds, runners, sessions, fromCache: true,
+      nativeIds, runners, sessions, fromCache: true, verifiedLocalRunnerId: 'pc-local',
       onSelectNative: id => selectedNative.push(id),
       setActiveTarget: updater => { activeTarget = updater(activeTarget); },
     });
@@ -430,7 +430,7 @@ describe('Wave 4 deterministic sorting (#53) & multi-workstation sidebar/handoff
     expect(activeTarget).toEqual({ runnerId: 'pc-local', hubSessionId: 'hub-1' });
 
     applyExplicitRemoteSelection({ runnerId: 'pc-local', hubSessionId: 'hub-1' }, {
-      nativeIds, runners, sessions, fromCache: false,
+      nativeIds, runners, sessions, fromCache: false, verifiedLocalRunnerId: 'pc-local',
       onSelectNative: id => selectedNative.push(id),
       setActiveTarget: updater => { activeTarget = updater(activeTarget); },
     });

@@ -293,17 +293,14 @@ dialog.v2-dialog:where(.shortcuts-dialog) { width: min(620px, calc(100vw / var(-
   height: 0; overflow: visible; flex: none;
 }
 .timeline-find-bar {
-  display: flex; align-items: center; gap: 6px; padding: 8px 12px;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 8px 12px;
   border-radius: 12px; border: 1px solid var(--cds-clay); background: var(--remote-surface); box-shadow: var(--cds-shadow-md);
   animation: osmat-fade-in 0.1s ease-out both;
 }
 @media (prefers-reduced-motion: no-preference) {
   .timeline-find-bar { animation: cds-menu-drop var(--dur-base) var(--ease-out) both; }
 }
-.composer-ws-search:has(input:focus-visible) {
-  outline: 2px solid var(--cds-clay-ink);
-  outline-offset: -2px;
-}
+.composer-ws-popover .composer-ws-search:has(input:focus-visible) { outline: 2px solid var(--cds-clay-ink); outline-offset: -2px; }
 .timeline-find-bar input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 13.5px; color: var(--remote-ink); }
 .timeline-find-bar input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
 .timeline-find-count { white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -314,6 +311,15 @@ dialog.v2-dialog:where(.shortcuts-dialog) { width: min(620px, calc(100vw / var(-
 }
 .timeline-find-nav-btn:hover:not(:disabled) { background: var(--cds-alpha-1); border-color: var(--remote-line-strong); }
 .timeline-find-nav-btn:disabled { opacity: 0.42; cursor: not-allowed; }
+.timeline-find-history-row {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px;
+  flex: 1 0 100%; min-width: 0; padding-top: 6px; border-top: 1px solid var(--remote-line);
+  font-size: 12px; font-weight: 400; color: var(--remote-secondary);
+}
+.timeline-find-history-status { min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.timeline-find-history-status.is-error { color: var(--danger-ink); font-weight: 500; }
+.timeline-find-history-btn { flex: none; min-height: 28px; padding: 0 10px; font-size: 12px; font-weight: 500; color: var(--remote-ink); border-color: var(--remote-line-strong); }
+.timeline-find-history-btn[aria-busy="true"] { cursor: progress; }
 mark.chat-find-mark { background: rgba(246, 200, 95, 0.45); color: #3b2600; padding: 0 3px; border-radius: 4px; font-weight: 500; }
 mark.chat-find-mark.is-active { background: #a84b00; color: #ffffff; box-shadow: 0 0 0 1.5px rgba(168, 75, 0, 0.35); }
 :root[data-theme="dark"] mark.chat-find-mark { background: rgba(245, 190, 66, 0.32); color: #fde9b2; }
@@ -465,6 +471,11 @@ mark.chat-find-mark.is-active { background: #a84b00; color: #ffffff; box-shadow:
 .cmdk-search-row:focus-within { border-color: var(--cds-clay-ink); }
 .cmdk-search-row input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 16px; color: var(--remote-ink); }
 .cmdk-search-row input::-webkit-search-cancel-button { appearance: none; }
+.cmdk-search-row .cmdk-search-clear { color: var(--remote-secondary); border-radius: 8px; }
+.cmdk-search-row .cmdk-search-clear:focus-visible { outline: 2px solid var(--cds-clay); outline-offset: 2px; }
+@media (pointer: coarse) {
+  .cmdk-search-row .cmdk-search-clear { min-width: 44px; min-height: 44px; }
+}
 .cmdk-modes { display: flex; gap: 6px; margin-inline: 14px; }
 .cmdk-modes button, .cmdk-filter {
   color: var(--remote-secondary); font-size: .875rem; font-weight: 500; border: 0; border-radius: 18px;
@@ -491,6 +502,8 @@ mark.chat-find-mark.is-active { background: #a84b00; color: #ffffff; box-shadow:
   .timeline-find-bar { gap: 4px; padding: 4px 6px; }
   .timeline-find-bar .timeline-find-nav-btn { height: 34px; width: 34px; border: 0; }
   .timeline-find-bar input { font-size: 16px; }
+  .timeline-find-history-row { padding-top: 5px; gap: 6px; }
+  .timeline-find-history-btn { min-height: 32px; }
   .cmdk-item { min-height: 46px; border-radius: 12px; font-size: 15px; }
   .cmdk-item .pill { border: 0; background: transparent; color: var(--remote-secondary); font-size: 12px; }
   .cmdk-item:active { background: var(--remote-hover); }

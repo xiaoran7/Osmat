@@ -25,6 +25,7 @@ const TENANT_LOCAL_STORAGE_KEYS: readonly string[] = [
   'osmat.v25.bootstrap-swr',
   'osmat.v25.stage-state',
   'osmat.v25.session-drafts',
+  'osmat.v25.scroll-positions',
   'osmat.draft-sync-lru',
   'osmat.remote-inflight-cmds.v1',
   'osmat.v26.remote-launch-agent',
@@ -47,6 +48,7 @@ const ARCHIVED_REMOTE_SCOPE_KEY = `${ARCHIVED_REMOTE_KEY_PREFIX}.scope`;
 const REMOTE_GROUPS_KEY_PREFIX = 'osmat.remoteSessionGroups.v1';
 const REMOTE_GROUPS_SCOPE_KEY = `${REMOTE_GROUPS_KEY_PREFIX}.scope`;
 const REMOTE_LAUNCH_AGENT_KEY_PREFIX = 'osmat.v26.remote-launch-agent.';
+const SESSION_READ_KEY_PREFIX = 'osmat:session-read:';
 const REMOTE_COMPOSER_SCOPES = new Set(['target', 'pending', 'session', 'remote', 'permission']);
 
 export function isRemoteComposerStorageKey(key: string): boolean {
@@ -66,7 +68,8 @@ export function isTenantScopedDynamicKey(key: string): boolean {
     key.startsWith(REMOTE_LAUNCH_AGENT_KEY_PREFIX) ||
     key.startsWith(DRAFT_SYNC_KEY_PREFIX) ||
     key.startsWith(ARCHIVED_REMOTE_KEY_PREFIX) ||
-    key.startsWith(REMOTE_GROUPS_KEY_PREFIX)
+    key.startsWith(REMOTE_GROUPS_KEY_PREFIX) ||
+    key.startsWith(SESSION_READ_KEY_PREFIX)
   );
 }
 

@@ -39,6 +39,7 @@ internal class MobileNodeRelayWorker(
     private val powerPolicy: MobileNodeRelayPowerPolicy = MobileNodeRelayPowerPolicy(),
     private val createCommandExecutor: () -> ExecutorService = { defaultCommandExecutor() },
     private val monotonicClockMs: () -> Long = { defaultMonotonicClockMs() },
+    private val nowNanos: () -> Long = System::nanoTime,
 ) : AutoCloseable {
 
     private val stateLock = Any()
@@ -67,6 +68,9 @@ internal class MobileNodeRelayWorker(
     @Volatile
     private var commandExecutor: ExecutorService? = null
 
+    @Volatile
+    private var cooldownUntilNanos: Long = 0L
+
     @Synchronized
     fun start() {
         if (!relayRunning.compareAndSet(false, true)) return
@@ -85,6 +89,7 @@ internal class MobileNodeRelayWorker(
     @Synchronized
     fun stop() {
         if (!relayRunning.compareAndSet(true, false)) return
+        cooldownUntilNanos = 0L
         synchronized(stateLock) {
             resetGeneration += 1L
             seenCommandIds.clear()
@@ -100,6 +105,7 @@ internal class MobileNodeRelayWorker(
     }
 
     fun wake() {
+        cooldownUntilNanos = 0L
         synchronized(stateLock) {
             authPaused = false
             redirectPaused = false
@@ -108,6 +114,7 @@ internal class MobileNodeRelayWorker(
     }
 
     fun suspendForAccountChange() {
+        cooldownUntilNanos = 0L
         synchronized(stateLock) {
             resetGeneration += 1L
             seenCommandIds.clear()
@@ -129,6 +136,7 @@ internal class MobileNodeRelayWorker(
             if (accountSwitchSuspendCount == 0) {
                 authPaused = false
                 redirectPaused = false
+                cooldownUntilNanos = 0L
                 true
             } else {
                 false
@@ -140,6 +148,7 @@ internal class MobileNodeRelayWorker(
     }
 
     fun resetForAccountChange() {
+        cooldownUntilNanos = 0L
         synchronized(stateLock) {
             resetGeneration += 1L
             seenCommandIds.clear()
@@ -196,6 +205,7 @@ internal class MobileNodeRelayWorker(
         res.status == 502 && isRedirectBlockedResponse(res)
 
     fun setNetworkAvailable(available: Boolean, networkChanged: Boolean = false) {
+        if (!available) cooldownUntilNanos = 0L
         val (abortAndWake, wakeOnly) = synchronized(stateLock) {
             val prev = networkAvailable
             networkAvailable = available
@@ -223,6 +233,9 @@ internal class MobileNodeRelayWorker(
     fun setScreenInteractive(interactive: Boolean) {
         val prev = screenInteractive.getAndSet(interactive)
         if (prev == interactive) return
+        if (interactive && NativeAgentHubStreamPolicy.isCooldownActive(cooldownUntilNanos, nowNanos())) {
+            return
+        }
         screenGeneration.incrementAndGet()
         if (powerPolicy.shouldPauseRelay(interactive)) {
             runCatching { activeRelayAbortHook?.invoke() }
@@ -356,8 +369,7 @@ internal class MobileNodeRelayWorker(
                     continue
                 }
                 if (!hbRes.ok) {
-                    val expectedSeq = if (hbRes.status == 429) currentWakeSeq() else hbWakeSeq
-                    waitInterruptibly(computeFailureDelayMs(hbRes, errorBackoffMs), expectedSeq)
+                    waitFailureBackoff(hbRes, errorBackoffMs, hbWakeSeq)
                     errorBackoffMs = powerPolicy.nextErrorBackoffMs(errorBackoffMs, screenInteractive.get())
                     continue
                 }
@@ -421,8 +433,7 @@ internal class MobileNodeRelayWorker(
                 continue
             }
             if (!pollRes.ok) {
-                val expectedSeq = if (pollRes.status == 429) currentWakeSeq() else pollWakeSeq
-                waitInterruptibly(computeFailureDelayMs(pollRes, errorBackoffMs), expectedSeq)
+                waitFailureBackoff(pollRes, errorBackoffMs, pollWakeSeq)
                 errorBackoffMs = powerPolicy.nextErrorBackoffMs(errorBackoffMs, screenInteractive.get())
                 continue
             }
@@ -617,6 +628,24 @@ internal class MobileNodeRelayWorker(
             val delayMs = if (result != null) computeFailureDelayMs(result, fallbackBackoffMs) else fallbackBackoffMs
             if (!AgentHubHttpCancelSupport.sleepWithCancel(delayMs, isCancelledCheck)) return
         }
+    }
+
+    private fun waitFailureBackoff(
+        res: AgentHubGatewayClient.GatewayCallResult,
+        errorBackoffMs: Long,
+        preRequestWakeSeq: Long,
+    ) {
+        if (res.status != 429 && currentWakeSeq() != preRequestWakeSeq) return
+        val trackCooldown = res.status == 429 || res.status == 503
+        NativeAgentHubStreamPolicy.waitBackoffOrCooldown(
+            delayMs = computeFailureDelayMs(res, errorBackoffMs),
+            trackCooldown = trackCooldown,
+            nowNanos = nowNanos,
+            setCooldownDeadline = { cooldownUntilNanos = it },
+            getCooldownDeadline = { cooldownUntilNanos },
+            shouldContinue = { relayRunning.get() && isNetworkAvailable() && !isAccountSwitchSuspended() },
+            awaitMs = { ms -> waitInterruptibly(ms, if (trackCooldown) currentWakeSeq() else preRequestWakeSeq) },
+        )
     }
 
     internal fun computeFailureDelayMs(

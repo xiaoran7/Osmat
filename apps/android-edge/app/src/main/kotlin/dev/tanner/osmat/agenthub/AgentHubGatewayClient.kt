@@ -78,6 +78,8 @@ class AgentHubGatewayClient(
 
     internal fun activeSseStreamCount(): Int = activeSseConnections.activeCount
 
+    internal fun currentAccountGeneration(): Long = accountGeneration.get()
+
     fun statusJson(): JsonObject = statusProbeResult().body
 
     internal fun statusProbeResult(): AgentHubStatusProbe.StatusProbeResult =
@@ -261,9 +263,11 @@ class AgentHubGatewayClient(
         isCancelled: (() -> Boolean)? = null,
         onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
         allowRetry: Boolean = true,
+        expectedAccountGen: Long? = null,
     ): GatewayCallResult {
         if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled)) return AgentHubHttpCancelSupport.clientAbortedResult(preSend = true)
-        val requestAccountGen = accountGeneration.get()
+        val requestAccountGen = expectedAccountGen ?: accountGeneration.get()
+        if (accountGeneration.get() != requestAccountGen) return AgentHubHttpCancelSupport.clientAbortedResult(preSend = true)
         val requestTransportGen = activeGetConnections.currentGeneration()
         val cfg = configStore.getAgentHubConfig()
         val validated = validateBaseUrl(cfg.baseUrl)
@@ -360,7 +364,7 @@ class AgentHubGatewayClient(
         onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     ): GatewayCallResult {
         val effectiveCancelled = AgentHubHttpCancelSupport.effectiveCancelCheck(
-            upperMethod, isCancelled, activeGetConnections, requestTransportGen,
+            upperMethod, isCancelled, activeGetConnections, requestTransportGen, accountGeneration::get, requestAccountGen,
         )
         val maxAttempts = if (allowRetry) MAX_IDEMPOTENT_GET_ATTEMPTS else 1
         var lastResult: GatewayCallResult? = null
@@ -399,8 +403,11 @@ class AgentHubGatewayClient(
                     shouldDisconnect = true
                     return AgentHubHttpCancelSupport.clientAbortedResult(preSend = true)
                 }
-                if (conn.doOutput && requestBody != null) {
-                    conn.outputStream.use { it.write(requestBody.toByteArray(StandardCharsets.UTF_8)) }
+                if (conn.doOutput && requestBody != null &&
+                    !AgentHubHttpCancelSupport.writeBodyIfNotCancelled(conn, requestBody, effectiveCancelled, abortedByHook)
+                ) {
+                    shouldDisconnect = true
+                    return AgentHubHttpCancelSupport.clientAbortedResult(preSend = true)
                 }
                 val code = readValidResponseCode(conn)
                 if (code in 300..399) {
@@ -435,7 +442,7 @@ class AgentHubGatewayClient(
                     lastResult = res
                     continue
                 }
-                val fenced = AgentHubHttpCancelSupport.fenceCompletedGetResult(
+                val fenced = AgentHubHttpCancelSupport.fenceCompletedResult(
                     upperMethod, res, accountGeneration.get(), requestAccountGen, effectiveCancelled, abortedByHook,
                 )
                 if (fenced !== res) shouldDisconnect = true

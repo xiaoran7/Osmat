@@ -3,6 +3,7 @@ import {
   formatRemoteErrorCode, makeClientCmdId, type RemoteBinding, type RemoteRunnerInfo, type RemoteSessionInfo,
 } from './agenthubRemoteClient';
 import { buildTakeControlCommand, enrichSessionsWithRunners, isCodexNativeThreadId, isTerminalExecutionState } from './agenthubSessionTree';
+import { isSettledReleaseBinding } from './codexControlView';
 
 export function isIdleState(state?: string) {
   const value = state?.trim().toLowerCase() ?? '';
@@ -154,7 +155,13 @@ export async function releaseSessionControl(
     binding = detail.data.binding;
     confirmedAt = Date.now();
   }
-  if (binding.control_connected !== false || !binding.execution_state) throw Error(unknown);
+  if (!isSettledReleaseBinding({
+    controlConnected: binding.control_connected,
+    executionState: binding.execution_state,
+    currentTurnId: binding.current_turn_id,
+  })) {
+    throw Error(unknown);
+  }
   return { ...session, controlConnected: false, executionState: binding.execution_state, currentTurnId: binding.current_turn_id, confirmedAt };
 }
 

@@ -163,6 +163,7 @@ class LoopbackControlServer(
         nowPlayingController = nowPlayingController, agentHubClient = agentHubClient,
         nativeAgentHubStream = nativeAgentHubStream, crossDeviceBridge = crossDeviceBridge,
         magpieClient = magpieClient, dovetClient = dovetClient,
+        onQuiesceRemotePcApprovals = { runRegistry.rejectPendingRemotePcApprovals() },
     )
 
     private val connectionPool = ThreadPoolExecutor(
@@ -519,7 +520,22 @@ class LoopbackControlServer(
                     return
                 }
 
-        val prompt = payloadObj["prompt"].strOrNull()?.trim().orEmpty()
+        val respondErr: (Int, String) -> Unit = { status, body -> respondJson(output, status, body) }
+        val documents = PhoneWireDocuments.parseOrRespond(payloadObj, respondErr) ?: return
+        val parsedGen = PhoneWireGenerationParams.parseOrRespond(payloadObj, respondErr) ?: return
+        val sessionId = payloadObj["sessionId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        val effectiveGen = PhoneWireGenerationParams.resolveEffective(
+            if (parsedGen.hasField) parsedGen.value else PhoneWireGenerationParams.extractTopLevel(payloadObj),
+            if (!parsedGen.hasField && sessionId != null) configStore.getSession(sessionId)?.generationParams else null,
+        )
+        val modelMaxOutputTokens = PhoneWireGenerationParams.parseModelMaxOutputTokens(payloadObj)
+        val supportsPdfInput = payloadObj["supportsPdfInput"].boolOrNull() != false
+
+        val prompt = PhoneWireDocuments.resolveDefaultPrompt(
+            payloadObj["prompt"].strOrNull().orEmpty(),
+            hasImages = false,
+            hasDocuments = documents.isNotEmpty(),
+        )
         if (prompt.isEmpty()) {
             respondJson(output, 400, """{"ok":false,"error":"prompt_required"}""")
             return
@@ -573,6 +589,13 @@ class LoopbackControlServer(
                         modelId = modelId,
                         prompt = prompt,
                         protocol = PhoneDirectWireClient.WireProtocol.resolveEffectiveProtocol(wireName, magpieUrl, modelId),
+                        sessionId = sessionId,
+                        temperature = effectiveGen?.temperature,
+                        topP = effectiveGen?.topP,
+                        maxOutputTokens = effectiveGen?.maxOutputTokens,
+                        modelMaxOutputTokens = modelMaxOutputTokens,
+                        documents = documents,
+                        supportsPdfInput = supportsPdfInput,
                     ),
                 ) { delta ->
                     streamHub.publish(

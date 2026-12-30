@@ -410,7 +410,7 @@ class AndroidFoldRedactionParityTest {
                           "hello": {
                             "device_name": "TelemetryBox",
                             "host_generation": "hg-9",
-                            "workspaces": ["ws-main"]
+                            "workspaces": ["ws-main-0123456789abcdef"]
                           }
                         }
                       ],

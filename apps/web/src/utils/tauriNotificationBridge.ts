@@ -7,6 +7,7 @@ import { invokeTauriCommand, isTauriDesktopHost } from './tauriHostBridge';
 
 export interface DesktopNotificationTarget {
   sessionId?: string;
+  approvalId?: string;
   runnerId?: string;
   hubSessionId?: string;
   questionId?: string;
@@ -19,15 +20,46 @@ export function normalizeDesktopNotificationTarget(
 ): DesktopNotificationTarget | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const sessionId = typeof raw.sessionId === 'string' ? raw.sessionId.trim() : '';
+  const approvalId = typeof raw.approvalId === 'string' ? raw.approvalId.trim() : '';
   const runnerId = typeof raw.runnerId === 'string' ? raw.runnerId.trim() : '';
   const hubSessionId = typeof raw.hubSessionId === 'string' ? raw.hubSessionId.trim() : '';
   const questionId = typeof raw.questionId === 'string' ? raw.questionId.trim() : '';
   const normalized: DesktopNotificationTarget = {};
   if (sessionId) normalized.sessionId = sessionId;
+  if (approvalId) normalized.approvalId = approvalId;
   if (runnerId) normalized.runnerId = runnerId;
   if (hubSessionId) normalized.hubSessionId = hubSessionId;
   if (questionId) normalized.questionId = questionId;
   return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
+export interface DesktopTaskbarStatusPayload {
+  busy: boolean;
+  waitingCount: number;
+  unreadErrorCount: number;
+  attentionSeq: number;
+}
+
+export async function syncDesktopTaskbarStatus(
+  payload: DesktopTaskbarStatusPayload,
+): Promise<boolean> {
+  if (!isTauriDesktopHost()) return false;
+  const normalizeCount = (value: number): number =>
+    Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+  try {
+    return Boolean(
+      await invokeTauriCommand<boolean>('osmat_set_taskbar_status', {
+        status: {
+          busy: Boolean(payload.busy),
+          waitingCount: normalizeCount(payload.waitingCount),
+          unreadErrorCount: normalizeCount(payload.unreadErrorCount),
+          attentionSeq: normalizeCount(payload.attentionSeq),
+        },
+      }),
+    );
+  } catch {
+    return false;
+  }
 }
 
 export async function notifyDesktopNative(

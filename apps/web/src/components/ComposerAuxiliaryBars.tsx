@@ -654,7 +654,7 @@ export function ComposerQueuedBar({
   running: boolean;
   onPromoteToSteer?: (id: string) => Promise<void>;
   onRemoveItem?: (id: string) => void;
-  onEditItem?: (id: string) => void;
+  onEditItem?: (id: string) => boolean | Promise<boolean | void> | void;
   onCancel: () => void;
 }) {
   const { locale } = useI18n();

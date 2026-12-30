@@ -18,7 +18,6 @@ import {
   invalidateRemotePluginsCache,
 } from '../lib/agenthubInsightsCache';
 import {
-  flattenRemotePlugins,
   formatInsightsCacheHitRate,
   formatOptionalCallsShort,
   formatOptionalCompactTokens,
@@ -34,12 +33,13 @@ import {
   toggleRemotePlugin,
   type RemoteCapabilitiesResponse,
   type RemotePluginItem,
+  type RemotePluginsResponse,
   type RemoteRunnerInfo,
   type RemoteUsageDigest,
   type RemoteUsageSummaryRunnerItem,
   type UsagePeriod,
 } from '../lib/agenthubRemoteClient';
-export { flattenRemotePlugins, formatInsightsCacheHitRate, pluginBusyKey };
+export { formatInsightsCacheHitRate, pluginBusyKey };
 import '../i18n/registerAgentHubPanelMessages';
 import { getMessages, useI18n, type OsmatLocale } from '../i18n/messages';
 import { IconAlertFence, IconCheck, IconRefresh } from './Icons';
@@ -93,6 +93,19 @@ export interface AgentHubInsightsPanelProps {
 }
 
 export type InsightsSubTab = 'usage' | 'capabilities' | 'plugins';
+
+export function flattenRemotePlugins(payload: RemotePluginsResponse | null | undefined): RemotePluginItem[] {
+  if (!payload) return [];
+  const flat: RemotePluginItem[] = Array.isArray(payload.plugins) ? [...payload.plugins] : [];
+  if (flat.length === 0 && Array.isArray(payload.runners)) {
+    for (const r of payload.runners) {
+      for (const p of r.plugins ?? []) {
+        flat.push({ ...p, runner_id: p.runner_id ?? r.runner_id ?? r.id });
+      }
+    }
+  }
+  return flat;
+}
 
 export function formatInsightsFetchedAt(fetchedAt: number | null): string | null {
   if (fetchedAt === null || !Number.isFinite(fetchedAt)) return null;
@@ -410,10 +423,11 @@ export function AgentHubInsightsPanel({ endpointKey, runners, verifiedLocalRunne
     [runners, isEn, verifiedLocalRunnerId],
   );
   const summaryRunnerDisplayLabels = useMemo(
-    () => buildRunnerDeviceLabelMap([
-      ...runners,
-      ...summaryRunners.map((r) => ({ id: r.runner, deviceName: r.device_name })),
-    ], isEn, verifiedLocalRunnerId),
+    () => buildRunnerDeviceLabelMap(
+      [...runners, ...summaryRunners.map((r) => ({ id: r.runner, deviceName: r.device_name }))],
+      isEn,
+      verifiedLocalRunnerId,
+    ),
     [runners, summaryRunners, isEn, verifiedLocalRunnerId],
   );
   const capFallbackLabel = useMemo(() => {
@@ -735,7 +749,7 @@ export function AgentHubInsightsPanel({ endpointKey, runners, verifiedLocalRunne
           ) : (
             plugins.map((p) => {
               const busyKey = pluginBusyKey(p);
-              const runnerBadge = scopeRunnerId === 'all' && p.runner_id
+              const runnerLabel = scopeRunnerId === 'all' && p.runner_id
                 ? (runnerDisplayLabels.get(p.runner_id) ?? p.runner_id)
                 : null;
               return (
@@ -743,8 +757,8 @@ export function AgentHubInsightsPanel({ endpointKey, runners, verifiedLocalRunne
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
                       <strong style={{ fontSize: 13 }}>{p.label || p.name || p.id}</strong>
+                      {runnerLabel ? <span className="pill pill-muted">{runnerLabel}</span> : null}
                       {p.version ? <span className="pill pill-muted mono">{p.version}</span> : null}
-                      {runnerBadge ? <span className="pill pill-muted">{runnerBadge}</span> : null}
                     </div>
                     <button
                       type="button"

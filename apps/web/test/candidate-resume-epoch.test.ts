@@ -119,6 +119,7 @@ function setupHarness(opts?: {
         runners: [runner],
         sessions: params.sessionsRef.current,
         fromCache: false,
+        verifiedLocalRunnerId: runner.localDirect ? runner.id : null,
         onSelectNative: opts?.onSelectNative,
         setActiveTarget,
       },

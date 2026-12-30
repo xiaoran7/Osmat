@@ -176,4 +176,130 @@ describe('Windows interpreter & PowerShell prefix-flag guard', () => {
     expect(isOpaqueInterpreterRule('ps_set-content')).toBe(false);
     expect(isOpaqueInterpreterRule('shell_rm')).toBe(false);
   });
+
+  it('blocks compact cmd /c, /k, and /r bypass forms while preserving safe static invocations', () => {
+    const allowedScope = { allowGlobs: ['allowed/**'] };
+
+    for (const cmd of [
+      'cmd /cdel protected/secret.txt',
+      'cmd /k"echo x > protected/out.txt"',
+      'cmd /r"del protected/secret.txt"',
+      'cmd /C"del protected/secret.txt"',
+      'cmd /c%CMD%',
+      'cmd /c"%CMD%"',
+    ]) {
+      const readonlyRes = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(readonlyRes.blocked, `readonly: ${cmd}`).toBe(true);
+      expect(readonlyRes.code, `readonly: ${cmd}`).toBe('READONLY_MODE');
+
+      const scopedRes = detectDestructiveGitCommand(cmd, 'scoped_shared', allowedScope);
+      expect(scopedRes.blocked, `scoped_shared: ${cmd}`).toBe(true);
+      expect(scopedRes.code, `scoped_shared: ${cmd}`).toBe('OUT_OF_SCOPE');
+    }
+
+    for (const cmd of ['cmd /c"git push --force"', 'cmd /k"git push origin main"', 'cmd /c%CMD%', 'cmd /c"%CMD%"']) {
+      const worktreeRes = detectDestructiveGitCommand(cmd, 'isolated_worktree');
+      expect(worktreeRes.blocked, `isolated_worktree: ${cmd}`).toBe(true);
+      expect(worktreeRes.code, `isolated_worktree: ${cmd}`).toBe('DESTRUCTIVE_GIT_BLOCKED');
+    }
+
+    for (const cmd of ['cmd /c"dir src"', 'cmd /c"git status"']) {
+      expect(detectDestructiveGitCommand(cmd, 'readonly').blocked, `readonly: ${cmd}`).toBe(false);
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', allowedScope).blocked, `scoped_shared: ${cmd}`).toBe(false);
+      expect(detectDestructiveGitCommand(cmd, 'isolated_worktree').blocked, `isolated_worktree: ${cmd}`).toBe(false);
+    }
+  });
+
+  it('blocks abbreviated PowerShell file-output and path flags without misclassifying safe flags', () => {
+    const allowedScope = { allowGlobs: ['allowed/**'] };
+
+    for (const cmd of [
+      'iwr https://example.com -OutF protected/out.txt',
+      'irm https://example.com -OutF:protected/out.txt',
+      'Invoke-WebRequest https://example.com -outfi protected/out.txt',
+      'Tee-Object -Variable v -File:protected/out.txt',
+      'Tee-Object -Var v -f protected/out.txt',
+      'Out-File -File:protected/out.txt',
+      'Set-Content -Lit protected/out.txt "data"',
+      'rm -Lit protected/out.txt',
+      'cp allowed/a.txt -Dest protected/b.txt',
+      'mv allowed/a.txt -Dest:protected/b.txt',
+      'Expand-Archive allowed/a.zip -DestP protected/dir',
+      'Rename-Item allowed/a.txt -New ../protected/b.txt',
+    ]) {
+      const readonlyRes = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(readonlyRes.blocked, `readonly: ${cmd}`).toBe(true);
+      expect(readonlyRes.code, `readonly: ${cmd}`).toBe('READONLY_MODE');
+
+      const scopedRes = detectDestructiveGitCommand(cmd, 'scoped_shared', allowedScope);
+      expect(scopedRes.blocked, `scoped_shared: ${cmd}`).toBe(true);
+      expect(scopedRes.code, `scoped_shared: ${cmd}`).toBe('OUT_OF_SCOPE');
+    }
+
+    for (const cmd of ['iwr https://example.com -UseBasicParsing', 'Tee-Object -Variable v', 'Tee-Object -Var v']) {
+      expect(detectDestructiveGitCommand(cmd, 'readonly').blocked, `readonly: ${cmd}`).toBe(false);
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', allowedScope).blocked, `scoped_shared: ${cmd}`).toBe(false);
+    }
+
+    for (const cmd of ['Remove-Item -Force src/auth.ts', 'Remove-Item -Filter *.log src/auth.ts']) {
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', AUTH_SCOPE).blocked, `scoped_shared: ${cmd}`).toBe(false);
+    }
+  });
+
+  it('validates robocopy source and destination on /MOV and /MOVE while allowing in-scope /E copies', () => {
+    const allowedScope = { allowGlobs: ['allowed/**'] };
+
+    for (const cmd of [
+      'robocopy protected allowed/sub /MOV',
+      'robocopy protected allowed/sub /MOVE',
+      'robocopy protected allowed/sub /mov /E',
+      'robocopy /MOVE protected allowed/sub',
+    ]) {
+      const readonlyRes = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(readonlyRes.blocked, `readonly: ${cmd}`).toBe(true);
+      expect(readonlyRes.code, `readonly: ${cmd}`).toBe('READONLY_MODE');
+
+      const scopedRes = detectDestructiveGitCommand(cmd, 'scoped_shared', allowedScope);
+      expect(scopedRes.blocked, `scoped_shared: ${cmd}`).toBe(true);
+      expect(scopedRes.code, `scoped_shared: ${cmd}`).toBe('OUT_OF_SCOPE');
+    }
+
+    expect(detectDestructiveGitCommand('robocopy protected allowed/sub /E', 'scoped_shared', allowedScope).blocked).toBe(false);
+    expect(detectDestructiveGitCommand('robocopy allowed/src allowed/sub /MOV', 'scoped_shared', allowedScope).blocked).toBe(false);
+    expect(detectDestructiveGitCommand('robocopy protected allowed/sub /E', 'readonly').code).toBe('READONLY_MODE');
+  });
+
+  it('blocks opaque Windows interpreters and bare Windows shells inside find -exec while allowing static reads', () => {
+    for (const cmd of [
+      `find . -exec powershell -EncodedCommand ${B64_PAYLOAD} \\;`,
+      'find . -exec pwsh -File scripts/run.ps1 \\;',
+      'find . -exec cmd /c %CMD% \\;',
+      'find . -exec Start-Process git -ArgumentList push \\;',
+    ]) {
+      const worktreeRes = detectDestructiveGitCommand(cmd, 'isolated_worktree');
+      expect(worktreeRes.blocked, `isolated_worktree: ${cmd}`).toBe(true);
+      expect(worktreeRes.code, `isolated_worktree: ${cmd}`).toBe('DESTRUCTIVE_GIT_BLOCKED');
+
+      const readonlyRes = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(readonlyRes.blocked, `readonly: ${cmd}`).toBe(true);
+      expect(readonlyRes.code, `readonly: ${cmd}`).toBe('READONLY_MODE');
+
+      const scopedRes = detectDestructiveGitCommand(cmd, 'scoped_shared', AUTH_SCOPE);
+      expect(scopedRes.blocked, `scoped_shared: ${cmd}`).toBe(true);
+      expect(scopedRes.code, `scoped_shared: ${cmd}`).toBe('OUT_OF_SCOPE');
+    }
+
+    for (const cmd of ['find . -exec cmd \\;', 'find . -exec powershell \\;', 'find . -exec pwsh \\;']) {
+      for (const mode of ['readonly', 'scoped_shared', 'isolated_worktree'] as const) {
+        const res = detectDestructiveGitCommand(cmd, mode, mode === 'scoped_shared' ? AUTH_SCOPE : undefined);
+        expect(res.blocked, `${mode}: ${cmd}`).toBe(true);
+        expect(res.code, `${mode}: ${cmd}`).toBe('DESTRUCTIVE_GIT_BLOCKED');
+      }
+    }
+
+    const safeFind = 'find . -exec powershell -Command "Get-Content src/auth.ts" \\;';
+    expect(detectDestructiveGitCommand(safeFind, 'readonly').blocked).toBe(false);
+    expect(detectDestructiveGitCommand(safeFind, 'scoped_shared', AUTH_SCOPE).blocked).toBe(false);
+    expect(detectDestructiveGitCommand(safeFind, 'isolated_worktree').blocked).toBe(false);
+  });
 });

@@ -79,7 +79,7 @@ internal object PhoneWireSseProcessors {
     }
 
     internal class SseParseState(
-        val onFirstDelta: () -> Unit,
+        private val onFirstDeltaCallback: () -> Unit,
         val onThinkingDelta: (String) -> Unit,
         val onTextDelta: (String) -> Unit,
         val baseUrl: String = "",
@@ -117,6 +117,7 @@ internal object PhoneWireSseProcessors {
                 field = value
                 if (value != null) cacheReported = true
             }
+        var firstDeltaEmitted = false
         var sawAnyFrame = false
         var sawAnthropicStart = false
         var sawAnthropicTerminal = false
@@ -127,6 +128,11 @@ internal object PhoneWireSseProcessors {
         var sawAnyGeminiCandidate = false
         var sawGeminiFinish = false
         var geminiCallSeq = 0
+
+        fun onFirstDelta() {
+            firstDeltaEmitted = true
+            onFirstDeltaCallback()
+        }
 
         fun emitThinking(delta: String, trackReasoning: Boolean = false) {
             if (delta.isEmpty()) return
@@ -172,6 +178,23 @@ internal object PhoneWireSseProcessors {
         if (itemTrimmed.isNotEmpty()) return itemArgs
         if (initArgs.trim().isNotEmpty()) return initArgs
         return "{}"
+    }
+
+    fun recordChatFinishReason(st: SseParseState, finishReason: String) {
+        st.sawChatFinishOrDone = true
+        when (finishReason) {
+            "content_filter" -> {
+                if (st.streamError == null) st.streamError = "Chat Completions stream blocked by content_filter"
+                st.explicitStopReason = "error"
+            }
+            "error" -> {
+                if (st.streamError == null) st.streamError = "Chat Completions stream terminated with error"
+                st.explicitStopReason = "error"
+            }
+            "length" -> st.explicitStopReason = "length"
+            "tool_calls", "function_call" -> st.explicitStopReason = "tool_use"
+            else -> st.explicitStopReason = if (st.toolAccumulators.isNotEmpty() || st.emittedCalls.isNotEmpty()) "tool_use" else "end_turn"
+        }
     }
 
     internal fun recordAnthropicUsage(
@@ -380,7 +403,7 @@ internal object PhoneWireSseProcessors {
                     st.thinkingBlocks.add(
                         PhoneDirectWireClient.AgentThinkingBlock(
                             thinking = st.pendingGeminiThought.toString(),
-                            signature = partThoughtSig,
+                            thoughtSignature = partThoughtSig,
                         ),
                     )
                     st.pendingGeminiThought.setLength(0)
@@ -395,7 +418,7 @@ internal object PhoneWireSseProcessors {
                     st.thinkingBlocks.add(
                         PhoneDirectWireClient.AgentThinkingBlock(
                             thinking = "",
-                            signature = partThoughtSig,
+                            thoughtSignature = partThoughtSig,
                         ),
                     )
                 }

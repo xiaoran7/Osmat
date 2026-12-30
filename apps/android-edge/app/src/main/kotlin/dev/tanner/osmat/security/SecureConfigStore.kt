@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import dev.tanner.osmat.keepalive.HttpOriginGuard
 import dev.tanner.osmat.keepalive.LoopbackHttpSupport
+import dev.tanner.osmat.keepalive.WireGenerationParams
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -164,7 +165,14 @@ class SecureConfigStore private constructor(
     )
 
     @Serializable
-    data class StoredThinkingBlock(val thinking: String = "", val signature: String = "", val redactedData: String = "")
+    data class StoredThinkingBlock(
+        val thinking: String = "",
+        val signature: String = "",
+        val redactedData: String = "",
+        val thoughtSignature: String = "",
+        val reasoningDetail: JsonObject? = null,
+        val reasoningDetailOrigin: String = "",
+    )
 
     @Serializable
     data class StoredTodoItem(val id: String, val title: String, val status: String = "pending")
@@ -217,6 +225,7 @@ class SecureConfigStore private constructor(
         val todos: List<StoredTodoItem> = emptyList(),
         val effort: String = "",
         val allowedTools: List<String> = emptyList(),
+        val generationParams: WireGenerationParams? = null,
     ) {
         internal fun toJson(
             includeEntries: Boolean = true,
@@ -526,6 +535,8 @@ class SecureConfigStore private constructor(
         activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
         expectedEpoch: Long? = null,
         allowedTools: List<String>? = null,
+        generationParams: WireGenerationParams? = null,
+        updateGenerationParams: Boolean = false,
         harnessMode: String? = null,
     ): SessionAppendResult = synchronized(sessionIoLock) {
         if (expectedEpoch != null && !sessionEpochs.matches(sessionId, expectedEpoch)) {
@@ -533,7 +544,8 @@ class SecureConfigStore private constructor(
         }
         val previous = ensureSessionsLoaded()
         val (updated, all) = SessionStoreSupport.appendStructuredMessagesToList(
-            previous, sessionId, modelId, newMessages, todos, titleHint, activeAccount, allowedTools, harnessMode,
+            previous, sessionId, modelId, newMessages, todos, titleHint, activeAccount, allowedTools,
+            generationParams, updateGenerationParams, harnessMode,
         )
         commitSessionUpdate(updated, previous, all)
         SessionAppendResult.Appended(updated)
@@ -571,6 +583,8 @@ class SecureConfigStore private constructor(
         todos: List<StoredTodoItem>? = null,
         effort: String? = null,
         allowedTools: List<String>? = null,
+        generationParams: WireGenerationParams? = null,
+        updateGenerationParams: Boolean = false,
     ): StoredSessionRecord? = synchronized(sessionIoLock) {
         val previous = ensureSessionsLoaded()
         val (updated, all) = SessionStoreSupport.patchMetadataInList(
@@ -578,7 +592,8 @@ class SecureConfigStore private constructor(
             title = title, pinned = pinned, archived = archived, groupId = groupId, modelId = modelId,
             harnessMode = harnessMode, executionPlane = executionPlane,
             strengthProfile = strengthProfile, todos = todos, effort = effort,
-            allowedTools = allowedTools,
+            allowedTools = allowedTools, generationParams = generationParams,
+            updateGenerationParams = updateGenerationParams,
         ) ?: return@synchronized null
         commitSessionUpdate(updated, previous, all)
         updated

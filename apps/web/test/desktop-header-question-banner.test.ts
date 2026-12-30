@@ -209,7 +209,7 @@ describe('OsmatRemoteHeader remote question fallback banner', () => {
     expect(approvalPriority.html).not.toContain('Workstation question:');
   });
 
-  it('hides bannerRemoteQuestion when store.pendingApprovals has a native approval even if store.pendingApproval is null', () => {
+  it('shows remote banners on desktop even with a native approval, while mobile prioritizes the native approval banner', () => {
     const question = {
       questionId: 'q-103',
       hubSessionId: 'hub-other',
@@ -221,6 +221,13 @@ describe('OsmatRemoteHeader remote question fallback banner', () => {
       options: [],
       multiSelect: false,
     };
+    const remoteApproval = {
+      approvalId: 'ap-103',
+      hubSessionId: 'hub-other',
+      runnerId: 'runner-1',
+      toolName: 'run_shell',
+      description: 'npm run deploy',
+    } as unknown as AgentHubGlobalStore['allPendingApprovals'][number];
     const nativeApproval = {
       id: 'native-app-1',
       runId: 'run-1',
@@ -232,8 +239,10 @@ describe('OsmatRemoteHeader remote question fallback banner', () => {
       createdAt: 1_700_000_000_000,
     };
 
-    const rendered = renderHeaderTree({
+    // Desktop (isMobile: false): native banner is hidden on desktop, so remote question banner must still show
+    const desktopQuestion = renderHeaderTree({
       locale: 'en',
+      isMobile: false,
       store: {
         pendingApproval: null,
         pendingApprovals: [nativeApproval] as unknown as OsmatProductStore['pendingApprovals'],
@@ -242,7 +251,42 @@ describe('OsmatRemoteHeader remote question fallback banner', () => {
         allPendingQuestions: [question],
       },
     });
-    expect(rendered.html).not.toContain('Workstation question:');
-    expect(rendered.html).not.toContain('remote-mobile-attention-banner');
+    expect(desktopQuestion.html).toContain('remote-mobile-attention-banner is-urgent');
+    expect(desktopQuestion.html).toContain('Workstation question: Deploy target');
+
+    // Desktop (isMobile: false): remote approval banner also shows even when native approval is pending
+    const desktopApproval = renderHeaderTree({
+      locale: 'en',
+      isMobile: false,
+      store: {
+        pendingApproval: null,
+        pendingApprovals: [nativeApproval] as unknown as OsmatProductStore['pendingApprovals'],
+      },
+      agentHub: {
+        allPendingApprovals: [remoteApproval],
+        allPendingQuestions: [question],
+      },
+    });
+    expect(desktopApproval.html).toContain('remote-mobile-attention-banner is-urgent');
+    expect(desktopApproval.html).toContain('Workstation approval: run_shell');
+    expect(desktopApproval.html).not.toContain('Workstation question:');
+
+    // Mobile (isMobile: true): native approval banner takes priority and hides remote banners even if store.pendingApproval is null
+    const mobileNative = renderHeaderTree({
+      locale: 'en',
+      isMobile: true,
+      store: {
+        pendingApproval: null,
+        pendingApprovals: [nativeApproval] as unknown as OsmatProductStore['pendingApprovals'],
+      },
+      agentHub: {
+        allPendingApprovals: [remoteApproval],
+        allPendingQuestions: [question],
+      },
+    });
+    expect(mobileNative.html).toContain('remote-mobile-attention-banner');
+    expect(mobileNative.html).toContain('Run shell command');
+    expect(mobileNative.html).not.toContain('Workstation approval:');
+    expect(mobileNative.html).not.toContain('Workstation question:');
   });
 });

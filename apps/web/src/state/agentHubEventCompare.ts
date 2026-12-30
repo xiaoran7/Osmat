@@ -43,7 +43,7 @@ function normalizeArgsString(raw: string): string | null {
   return trimmed;
 }
 
-function toolNameTokens(value: Record<string, unknown>): Set<string> {
+export function getToolNameTokens(value: Record<string, unknown>): Set<string> {
   const names = new Set<string>();
   const push = (v: unknown) => {
     if (typeof v === 'string' && v.trim()) names.add(v.trim());
@@ -61,7 +61,7 @@ function toolNameTokens(value: Record<string, unknown>): Set<string> {
   return names;
 }
 
-function toolArgsSignature(value: Record<string, unknown>, isSnapshotEntry: boolean): string | null {
+export function getToolArgsSignature(value: Record<string, unknown>, isSnapshotEntry: boolean): string | null {
   if (typeof value.command === 'string' && value.command.trim()) {
     return normalizeArgsString(value.command);
   }
@@ -130,11 +130,11 @@ export function completedMessageEntryMatches(
 }
 
 export function toolIdentityMatches(item: Record<string, unknown>, entry: Record<string, unknown>): boolean {
-  const itemArgs = toolArgsSignature(item, false);
-  const entryArgs = toolArgsSignature(entry, true);
+  const itemArgs = getToolArgsSignature(item, false);
+  const entryArgs = getToolArgsSignature(entry, true);
   if (itemArgs !== entryArgs) return false;
-  const itemNames = toolNameTokens(item);
-  const entryNames = toolNameTokens(entry);
+  const itemNames = getToolNameTokens(item);
+  const entryNames = getToolNameTokens(entry);
   if (itemNames.size > 0 && entryNames.size > 0) {
     for (const name of itemNames) {
       if (entryNames.has(name)) return true;

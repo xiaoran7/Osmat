@@ -190,6 +190,7 @@ export function reconcileSessionSnapshot(
   snapshotCursor?: number,
   cursorReset = false,
   retained = false,
+  allowCursorlessDowngrade = false,
 ): RemoteSessionInfo {
   if (retained) {
     if (old && old.online && incoming.online) return old;
@@ -219,7 +220,7 @@ export function reconcileSessionSnapshot(
         ) {
           return old;
         }
-      } else if (oldCursor !== undefined && snapCursor === undefined && passiveDowngrade) {
+      } else if (oldCursor !== undefined && snapCursor === undefined && passiveDowngrade && !allowCursorlessDowngrade) {
         return old;
       } else if (snapshotStartedAt !== undefined && oldAtMs > snapshotStartedAt) {
         return old;
@@ -231,25 +232,31 @@ export function reconcileSessionSnapshot(
       old.executionState !== incoming.executionState ||
       (old.currentTurnId ?? null) !== (incoming.currentTurnId ?? null);
     const fenceableTransition = isFenceableStateTransition(old, incoming);
+    const clearStaleCloudCursor = allowCursorlessDowngrade && snapCursor === undefined && changed;
+    const restampRecoveredCloudCursor =
+      oldCursor === undefined && snapCursor !== undefined && isOwnedOrTurnBearingSession(incoming);
     const nextBindingCursor =
-      fenceableTransition || oldCursor !== undefined
-        ? (changed || isFenceableActiveSession(incoming)
-            ? maxPositiveCursor(oldCursor, snapCursor)
-            : oldCursor)
-        : undefined;
+      clearStaleCloudCursor
+        ? undefined
+        : fenceableTransition || oldCursor !== undefined
+          ? (changed || isFenceableActiveSession(incoming) || restampRecoveredCloudCursor
+              ? maxPositiveCursor(oldCursor, snapCursor)
+              : oldCursor)
+          : undefined;
+    const base = nextBindingCursor === undefined ? clearSessionBindingCursor(incoming) : incoming;
     if (old.bindingStateAtMs !== undefined || (changed && fenceableTransition)) {
       const nextAtMs =
         changed && snapshotStartedAt !== undefined
           ? Math.max(snapshotStartedAt, oldAtMs)
           : old.bindingStateAtMs;
       return {
-        ...incoming,
+        ...base,
         ...(nextAtMs !== undefined ? { bindingStateAtMs: nextAtMs } : {}),
         ...(nextBindingCursor !== undefined ? { bindingCursor: nextBindingCursor } : {}),
         ...(incoming.controlConnected ? { desktopActive: false } : {}),
       };
     }
-    const stamped = stampActiveSessionTimestamp(incoming, snapshotStartedAt);
+    const stamped = stampActiveSessionTimestamp(base, snapshotStartedAt);
     return nextBindingCursor !== undefined && stamped.bindingCursor !== nextBindingCursor
       ? { ...stamped, bindingCursor: nextBindingCursor }
       : stamped;

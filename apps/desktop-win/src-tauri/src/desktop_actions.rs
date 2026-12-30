@@ -113,6 +113,8 @@ pub struct DesktopNotificationTarget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_session_id: Option<String>,
@@ -134,11 +136,13 @@ impl DesktopNotificationTarget {
         };
         let normalized = Self {
             session_id: clean(self.session_id),
+            approval_id: clean(self.approval_id),
             runner_id: clean(self.runner_id),
             hub_session_id: clean(self.hub_session_id),
             question_id: clean(self.question_id),
         };
         if normalized.session_id.is_none()
+            && normalized.approval_id.is_none()
             && normalized.runner_id.is_none()
             && normalized.hub_session_id.is_none()
             && normalized.question_id.is_none()

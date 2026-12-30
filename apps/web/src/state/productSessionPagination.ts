@@ -32,6 +32,7 @@ export interface SessionPaginationState {
   loadedOffset: number;
   hasMoreOlder: boolean;
   loadingOlder: boolean;
+  olderHistoryError?: string | null;
   siblingBranches?: Record<string, BranchSiblingInfo>;
 }
 
@@ -163,16 +164,20 @@ export function prependOlderSessionEntries(
 ): SessionTreeEntry[] {
   if (olderEntries.length === 0) return currentEntries.slice();
   if (currentEntries.length === 0) return olderEntries.slice();
-  const merged: SessionTreeEntry[] = [];
-  const seen = new Set<string>();
+  const existingIds = new Set(currentEntries.map((entry) => entry.id));
+  const toPrepend: SessionTreeEntry[] = [];
+  const seenOlder = new Set<string>();
   for (const entry of olderEntries) {
-    if (seen.has(entry.id)) continue;
-    seen.add(entry.id);
-    merged.push(entry);
+    if (existingIds.has(entry.id) || seenOlder.has(entry.id)) continue;
+    seenOlder.add(entry.id);
+    toPrepend.push(entry);
   }
+  if (toPrepend.length === 0) return currentEntries.slice();
+  const merged = [...toPrepend];
+  const seenCurrent = new Set<string>();
   for (const entry of currentEntries) {
-    if (seen.has(entry.id)) continue;
-    seen.add(entry.id);
+    if (seenCurrent.has(entry.id)) continue;
+    seenCurrent.add(entry.id);
     merged.push(entry);
   }
   return merged;
@@ -252,6 +257,33 @@ export function useProductSessionPagination(deps: {
     paginationBySessionRef.current = {};
     setPaginationBySessionState({});
   }, []);
+
+  const markSessionHistoryComplete = useCallback((sessionId: string, entryCount: number) => {
+    const sid = sessionId.trim();
+    if (!sid) return;
+    const totalEntries = Number.isFinite(entryCount) ? Math.max(0, Math.trunc(entryCount)) : 0;
+    const nextEntry: SessionPaginationState = {
+      totalEntries,
+      loadedOffset: 0,
+      hasMoreOlder: false,
+      loadingOlder: false,
+    };
+    paginationBySessionRef.current = { ...paginationBySessionRef.current, [sid]: nextEntry };
+    updatePagination((prev) => {
+      const existing = prev[sid];
+      if (
+        existing &&
+        existing.totalEntries === totalEntries &&
+        existing.loadedOffset === 0 &&
+        !existing.hasMoreOlder &&
+        !existing.loadingOlder &&
+        !existing.siblingBranches
+      ) {
+        return prev;
+      }
+      return { ...prev, [sid]: nextEntry };
+    });
+  }, [updatePagination]);
 
   const captureRunPage = useCallback<CaptureRunPage>((id) => {
     const scope = captureGatewayScopeGuard(gatewayScopeSeqRef);
@@ -363,20 +395,54 @@ export function useProductSessionPagination(deps: {
     return result;
   }, [readTail, selectSessionSeqRef]);
 
-  const loadFullHistory = useCallback(async (id: string): Promise<PersistentChatSession | null> => {
+  const loadFullHistory = useCallback(async (sessionId?: string): Promise<PersistentChatSession | null> => {
+    const id = (sessionId ?? activeSessionIdRef.current).trim();
+    if (!id || deletedSessionIdsRef.current.has(id)) return null;
+    const before = sessionsRef.current.find((s) => s.sessionId === id);
+    const hasLoadedEntries = Boolean(before && before.entries.length > 0);
+    if (hasLoadedEntries && paginationBySessionRef.current[id]?.loadingOlder) return null;
+
     const seq = ++selectSessionSeqRef.current;
     olderLoadSeqRef.current += 1;
     selectSessionAbortRef.current?.abort();
     const ctrl = new AbortController();
     selectSessionAbortRef.current = ctrl;
-    setHistory({ id, state: 'loading' });
-    const before = sessionsRef.current.find((s) => s.sessionId === id);
+
+    const setInlinePaginationState = (loading: boolean, error: string | null) => {
+      updatePagination((prev) => {
+        const existing = prev[id];
+        if (!existing && !loading && !error) return prev;
+        return {
+          ...prev,
+          [id]: {
+            totalEntries: existing?.totalEntries ?? before?.entries.length ?? 0,
+            loadedOffset: existing?.loadedOffset ?? 0,
+            hasMoreOlder: existing?.hasMoreOlder ?? true,
+            ...(existing?.siblingBranches ? { siblingBranches: existing.siblingBranches } : {}),
+            loadingOlder: loading,
+            olderHistoryError: error,
+          },
+        };
+      });
+    };
+
+    if (hasLoadedEntries) {
+      setInlinePaginationState(true, null);
+    } else {
+      setHistory({ id, state: 'loading' });
+    }
+
     const fresh = await fetchProductSession(id, ctrl.signal).catch(() => null);
     if (seq !== selectSessionSeqRef.current || activeSessionIdRef.current !== id || deletedSessionIdsRef.current.has(id)) {
+      if (hasLoadedEntries) setInlinePaginationState(false, null);
       return null;
     }
     if (!fresh || fresh.sessionId !== id || !Array.isArray(fresh.entries)) {
-      setHistory({ id, state: 'failed' });
+      if (hasLoadedEntries) {
+        setInlinePaginationState(false, 'load_failed');
+      } else {
+        setHistory({ id, state: 'failed' });
+      }
       return null;
     }
     return commitLoadedSession(id, fresh, before, {
@@ -384,8 +450,9 @@ export function useProductSessionPagination(deps: {
       loadedOffset: 0,
       hasMoreOlder: false,
       loadingOlder: false,
+      olderHistoryError: null,
     });
-  }, [activeSessionIdRef, commitLoadedSession, deletedSessionIdsRef, selectSessionSeqRef, sessionsRef, setHistory]);
+  }, [activeSessionIdRef, commitLoadedSession, deletedSessionIdsRef, selectSessionSeqRef, sessionsRef, setHistory, updatePagination]);
 
   const loadOlderHistory = useCallback(async (sessionId?: string): Promise<boolean> => {
     const sid = (sessionId ?? activeSessionIdRef.current).trim();
@@ -408,7 +475,7 @@ export function useProductSessionPagination(deps: {
     updatePagination((prev) => {
       const existing = prev[sid];
       if (!existing) return prev;
-      return { ...prev, [sid]: { ...existing, loadingOlder: true } };
+      return { ...prev, [sid]: { ...existing, loadingOlder: true, olderHistoryError: null } };
     });
 
     const page = await fetchProductSessionPage(sid, {
@@ -417,26 +484,49 @@ export function useProductSessionPagination(deps: {
       limit: nextLimit,
     }).catch(() => null);
 
-    const clearLoading = () => {
+    const clearLoading = (error: string | null = null) => {
       updatePagination((prev) => {
         const existing = prev[sid];
-        if (!existing || !existing.loadingOlder) return prev;
-        return { ...prev, [sid]: { ...existing, loadingOlder: false } };
+        if (!existing || (!existing.loadingOlder && (existing.olderHistoryError ?? null) === error)) return prev;
+        return { ...prev, [sid]: { ...existing, loadingOlder: false, olderHistoryError: error } };
       });
     };
 
     if (!scopeGuard.isCurrent() || olderLoadSeqRef.current !== loadSeq || deletedSessionIdsRef.current.has(sid)) {
-      clearLoading();
+      clearLoading(null);
       return false;
     }
+    if (!paginationBySessionRef.current[sid]?.hasMoreOlder) return false;
     if (!page || page.session.sessionId !== sid || !Array.isArray(page.session.entries)) {
-      clearLoading();
+      clearLoading('load_failed');
       return false;
     }
 
     const latestSession = sessionsRef.current.find((s) => s.sessionId === sid);
     if (!latestSession || latestSession.activeLeafId !== expectedLeafId || page.session.activeLeafId !== expectedLeafId) {
-      clearLoading();
+      clearLoading(null);
+      return false;
+    }
+
+    const existingIds = new Set(latestSession.entries.map((entry) => entry.id));
+    const hasNewOlderEntry = page.session.entries.some((entry) => !existingIds.has(entry.id));
+    if (!hasNewOlderEntry) {
+      const alreadyComplete = latestSession.entries.length >= page.totalEntries;
+      updatePagination((prev) => {
+        const existing = prev[sid];
+        if (!existing) return prev;
+        const nextLoadedOffset = alreadyComplete ? 0 : Math.min(existing.loadedOffset, page.offset);
+        return {
+          ...prev,
+          [sid]: {
+            ...existing,
+            totalEntries: Math.max(existing.totalEntries, page.totalEntries, latestSession.entries.length),
+            loadedOffset: nextLoadedOffset,
+            hasMoreOlder: alreadyComplete ? false : nextLoadedOffset > 0,
+            loadingOlder: false,
+          },
+        };
+      });
       return false;
     }
 
@@ -463,6 +553,7 @@ export function useProductSessionPagination(deps: {
           loadedOffset: page.offset,
           hasMoreOlder: page.offset > 0,
           loadingOlder: false,
+          olderHistoryError: null,
           ...(mergedSiblings ? { siblingBranches: mergedSiblings } : {}),
         },
       };
@@ -479,6 +570,7 @@ export function useProductSessionPagination(deps: {
     loadHistory,
     loadFullHistory,
     loadOlderHistory,
+    markSessionHistoryComplete,
     resetPagination,
   };
 }

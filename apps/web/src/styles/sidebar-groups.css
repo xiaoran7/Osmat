@@ -255,3 +255,49 @@
   font-weight: 500;
   color: var(--danger-ink);
 }
+
+.session-preview {
+  position: fixed; z-index: 110; width: 328px; box-sizing: border-box; padding: 13px 15px;
+  display: flex; flex-direction: column; gap: 8px;
+  background: var(--cds-surface-popover, var(--remote-surface));
+  border: 1px solid var(--remote-line); border-radius: 15px;
+  box-shadow: var(--cds-shadow-popover, var(--cds-shadow-md));
+  color: var(--remote-secondary); font-size: .8125rem; line-height: 1.5;
+  overflow: hidden auto; overscroll-behavior: contain; scrollbar-width: thin;
+}
+.session-preview > * { flex: none; }
+.session-preview-head, .session-preview-line {
+  display: flex; align-items: flex-start; gap: 9px; min-width: 0;
+}
+.session-preview-head { align-items: baseline; justify-content: space-between; }
+.session-preview-head strong {
+  font-size: .875rem; font-weight: 600; color: var(--remote-ink);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.session-preview time, .session-preview-line .tabular {
+  flex: none; font-size: .75rem; white-space: nowrap; color: var(--remote-muted);
+}
+.session-preview-summary, .session-preview-line span:not(.tabular) {
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow-wrap: anywhere; overflow: hidden;
+}
+.session-preview-meta {
+  display: grid; gap: 8px; margin-top: 3px; padding-top: 11px;
+  border-top: 1px solid var(--remote-line);
+}
+.session-preview-line svg { flex: none; margin-top: 2px; }
+.session-preview-line.is-live { color: var(--remote-ink); }
+@media (prefers-reduced-motion: no-preference) {
+  .session-preview { animation: osmat-fade-in .12s ease-out both; }
+  .session-preview-eye { animation: preview-blink 3.6s ease-in-out infinite; }
+  .session-preview-eye circle { animation: preview-look 3.6s ease-in-out infinite; }
+}
+@keyframes preview-blink {
+  0%, 46%, 52%, 100% { transform: scaleY(1); }
+  49% { transform: scaleY(.12); }
+}
+@keyframes preview-look {
+  0%, 40%, 55%, 100% { transform: translateX(0); }
+  13%, 27% { transform: translateX(2.5px); }
+  67%, 80% { transform: translateX(-2.5px); }
+}

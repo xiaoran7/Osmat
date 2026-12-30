@@ -26,7 +26,7 @@ export interface AsyncDrainSchedulerOptions {
  * Single-flight debounced async drain scheduler with exponential retry backoff.
  * - Background mutations coalesce under `debounceMs` unless a retry backoff timer is active.
  * - Background failures cancel any pending debounce timer and arm exponential retry backoff.
- * - Explicit `flush()` clears both timers and runs immediately (fail-fast on error).
+ * - Explicit `flush()` clears both timers, runs immediately, and re-arms retry backoff if its own drain fails (fail-fast to caller).
  */
 export class AsyncDrainScheduler {
   private readonly debounceMs: number;
@@ -65,7 +65,13 @@ export class AsyncDrainScheduler {
     this.clearDebounceTimer();
     this.clearRetryTimer();
     while (this.drainPromise !== null || this.hasPending()) {
-      await this.startDrain();
+      const ownsDrain = this.drainPromise === null;
+      try {
+        await this.startDrain();
+      } catch (err) {
+        if (ownsDrain) this.handleDrainFailure(err);
+        throw err;
+      }
     }
   }
 

@@ -1,9 +1,14 @@
 package dev.tanner.osmat.agenthub
 
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /**
  * Pure runner metadata extraction, ephemeral workspace filtering, and canonical path
@@ -15,6 +20,8 @@ import kotlinx.serialization.json.JsonPrimitive
  * Author: Tanner
  */
 internal object AndroidCrossDeviceWorkspaceResolver {
+
+    val REMOTE_WORKSPACE_ID_RE = Regex("^ws-[A-Za-z0-9_-]{1,24}-[0-9a-f]{16}$")
 
     private val DRIVE_SPACE_RE = Regex("^([A-Za-z]):\\s+")
     private val DRIVE_SLASHES_RE = Regex("^([A-Za-z]):/+")
@@ -87,6 +94,20 @@ internal object AndroidCrossDeviceWorkspaceResolver {
         return norm
     }
 
+    fun isValidRemoteWorkspaceId(wsId: String): Boolean = REMOTE_WORKSPACE_ID_RE.matches(wsId)
+
+    fun resolveValidWorkspaceId(
+        runner: JsonObject,
+        hello: JsonObject?,
+        requestedWs: String,
+    ): String? {
+        val validIds = extractWorkspacesArray(runner, hello)
+            .orEmpty()
+            .mapNotNull { it.asStringOrNull()?.trim()?.takeIf(::isValidRemoteWorkspaceId) }
+        val labels = extractWorkspaceLabels(runner, hello)
+        return resolveWorkspaceId(validIds, labels, requestedWs)
+    }
+
     fun resolveWorkspaceId(wsIds: List<String>, labels: JsonObject?, requestedWs: String): String? {
         if (wsIds.isEmpty()) return null
         val trimmed = requestedWs.trim()
@@ -118,4 +139,102 @@ internal object AndroidCrossDeviceWorkspaceResolver {
             retryAfter = if (res.status == 429) res.retryAfter else null,
         )
     }
+
+    fun extractPeersPcsArray(
+        sessRes: AgentHubGatewayClient.GatewayCallResult,
+        json: Json,
+    ): JsonArray = runCatching {
+        if (!sessRes.ok) return@runCatching buildJsonArray {}
+        val root = json.parseToJsonElement(sessRes.bodyJson).asJsonObjectOrNull() ?: return@runCatching buildJsonArray {}
+        buildJsonArray {
+            root["runners"].asJsonArrayOrNull()?.forEach { elem ->
+                val r = elem.asJsonObjectOrNull() ?: return@forEach
+                val id = r["runner_id"].asStringOrNull() ?: r["id"].asStringOrNull() ?: return@forEach
+                val hello = r["hello"].asJsonObjectOrNull()
+                val name = hello?.get("device_name").asStringOrNull()?.takeIf { it.isNotBlank() }
+                    ?: hello?.get("deviceName").asStringOrNull()?.takeIf { it.isNotBlank() }
+                    ?: r["device_name"].asStringOrNull()?.takeIf { it.isNotBlank() }
+                    ?: r["deviceName"].asStringOrNull()?.takeIf { it.isNotBlank() }
+                    ?: id
+                val workspaces = hello?.get("workspaces").asJsonArrayOrNull()
+                    ?: r["workspaces"].asJsonArrayOrNull()
+                add(buildJsonObject {
+                    put("id", id)
+                    put("kind", "pc")
+                    put("name", name)
+                    put("online", r["online"].asBooleanOrNull() == true)
+                    put("transport", "platform-runner")
+                    if (workspaces != null) put("workspaces", workspaces)
+                })
+            }
+        }
+    }.getOrDefault(buildJsonArray {})
+
+    fun extractPeersPhonesArray(
+        mobileRes: AgentHubGatewayClient.GatewayCallResult,
+        json: Json,
+    ): JsonArray = runCatching {
+        if (!mobileRes.ok) return@runCatching buildJsonArray {}
+        val root = json.parseToJsonElement(mobileRes.bodyJson).asJsonObjectOrNull() ?: return@runCatching buildJsonArray {}
+        val nodes = root["nodes"].asJsonArrayOrNull() ?: root["phones"].asJsonArrayOrNull()
+        buildJsonArray {
+            nodes?.forEach { elem ->
+                val n = elem.asJsonObjectOrNull() ?: return@forEach
+                val id = n["node_id"].asStringOrNull() ?: n["id"].asStringOrNull() ?: return@forEach
+                val name = n["device_name"].asStringOrNull()?.takeIf { it.isNotBlank() }
+                    ?: n["name"].asStringOrNull()?.takeIf { it.isNotBlank() }
+                    ?: id
+                add(buildJsonObject {
+                    put("id", id)
+                    put("kind", "phone")
+                    put("name", name)
+                    put("online", n["online"].asBooleanOrNull() == true)
+                    put("transport", "platform-mobile-node")
+                    n["capabilities"].asJsonArrayOrNull()?.let { put("capabilities", it) }
+                })
+            }
+        }
+    }.getOrDefault(buildJsonArray {})
+
+    private const val ACCOUNT_SWITCHED_BODY =
+        """{"ok":false,"code":"ACCOUNT_SWITCHED","error":"ACCOUNT_SWITCHED","message":"Account switched during cross-device request."}"""
+
+    fun accountSwitchedToolError(): AndroidCrossDevicePcClient.PcToolExecutionResult =
+        AndroidCrossDevicePcClient.PcToolExecutionResult(
+            ok = false,
+            bodyJson = ACCOUNT_SWITCHED_BODY,
+            httpStatus = 409,
+        )
+
+    fun accountSwitchedGatewayError(): AgentHubGatewayClient.GatewayCallResult =
+        AgentHubGatewayClient.GatewayCallResult(
+            ok = false,
+            status = 409,
+            bodyJson = ACCOUNT_SWITCHED_BODY,
+        )
+
+    fun accountSwitchedRemoteControlOutcome(
+        runnerId: String,
+        deviceName: String,
+    ): AndroidCrossDevicePcClient.RemoteControlSessionOutcome =
+        AndroidCrossDevicePcClient.RemoteControlSessionOutcome(
+            status = 409,
+            payload = buildJsonObject {
+                put("ok", false)
+                put("source", "manual")
+                put("runnerId", runnerId)
+                put("deviceName", deviceName)
+                put("deviceCode", "")
+                put("tailnetCoordUrl", "")
+                put("tailnetRelayUrl", "")
+                put("publicCoordUrl", "")
+                put("publicRelayUrl", "")
+                put("hostRunning", JsonNull)
+                put("requiresPin", true)
+                put("status", 409)
+                put("code", "ACCOUNT_SWITCHED")
+                put("error", "ACCOUNT_SWITCHED")
+                put("message", "Account switched during cross-device request.")
+            },
+        )
 }

@@ -38,7 +38,7 @@ pub use crate::desktop_actions::{
     format_launch_at_login_command, get_launch_at_login, set_launch_at_login,
 };
 use crate::host_runtime::osmat_local_data_dir;
-use crate::power_wake::{global_wake, notify_watchdog_wake};
+use crate::power_wake::{notify_runner_watchdog_wake, runner_wake};
 
 #[path = "runner_process_hygiene.rs"]
 mod runner_process_hygiene;
@@ -245,7 +245,7 @@ pub fn stop_managed_runner() {
         &RUNNER_STOP_REQUESTED,
         &WATCHDOG_ARMED,
         &RUNNER_LIFECYCLE_GEN,
-        notify_watchdog_wake,
+        notify_runner_watchdog_wake,
         reap_managed_runner_locked,
     );
 }
@@ -359,7 +359,7 @@ fn start_osmat_runner_locked(
     }
     if bump_reset_gen {
         WATCHDOG_RESET_GEN.fetch_add(1, Ordering::SeqCst);
-        notify_watchdog_wake();
+        notify_runner_watchdog_wake();
     }
     if clear_stop {
         RUNNER_STOP_REQUESTED.store(false, Ordering::SeqCst);
@@ -650,7 +650,7 @@ fn stop_osmat_runner_locked() -> RunnerActionOutcome {
         set_last_error,
         || {
             bump_lifecycle_gen();
-            notify_watchdog_wake();
+            notify_runner_watchdog_wake();
         },
         get_osmat_runner_status,
     )
@@ -658,7 +658,7 @@ fn stop_osmat_runner_locked() -> RunnerActionOutcome {
 
 pub fn stop_osmat_runner_interactive() -> RunnerActionOutcome {
     bump_lifecycle_gen();
-    notify_watchdog_wake();
+    notify_runner_watchdog_wake();
     let _guard = runner_op_lock().lock().unwrap_or_else(|e| e.into_inner());
     stop_osmat_runner_locked()
 }
@@ -668,7 +668,7 @@ pub fn restart_osmat_runner() -> RunnerActionOutcome {
         return outcome;
     }
     WATCHDOG_RESET_GEN.fetch_add(1, Ordering::SeqCst);
-    notify_watchdog_wake();
+    notify_runner_watchdog_wake();
     let env_auto_start = env::var("OSMAT_AUTO_START_RUNNER").ok();
     run_atomic_runner_restart(
         runner_op_lock(),
@@ -684,7 +684,7 @@ pub fn restart_osmat_runner() -> RunnerActionOutcome {
         || can_auto_ensure_now(env_auto_start.as_deref()),
         || {
             spawn_runner_watchdog_once();
-            notify_watchdog_wake();
+            notify_runner_watchdog_wake();
         },
     )
 }
@@ -709,7 +709,7 @@ pub fn ensure_osmat_runner_online_if_enabled() -> OsmatRunnerStatus {
                 )
             {
                 spawn_runner_watchdog_once();
-                notify_watchdog_wake();
+                notify_runner_watchdog_wake();
             }
         },
         || {
@@ -724,7 +724,7 @@ pub fn ensure_osmat_runner_online_if_enabled() -> OsmatRunnerStatus {
                 )
             {
                 spawn_runner_watchdog_once();
-                notify_watchdog_wake();
+                notify_runner_watchdog_wake();
             }
             res.status
         },
@@ -754,7 +754,7 @@ fn arm_runner_watchdog_for_mode(binary_found: bool, clear_stop: bool, wake: bool
         if armed {
             spawn_runner_watchdog_once();
             if wake {
-                notify_watchdog_wake();
+                notify_runner_watchdog_wake();
             }
         }
     }

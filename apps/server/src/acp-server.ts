@@ -37,6 +37,9 @@ import {
   asObject,
   attachAcpStdioServer,
   extractPromptPayload,
+  formatRpcError,
+  formatRpcResult,
+  hasSameUrlOrigin,
   isCancelRpcLine,
   normalizeAcpSessionId,
   readAcpMetaString,
@@ -55,6 +58,7 @@ import { createMultiProtocolWireStreamer, createServerHostToolHandlers } from '.
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
 import { CollabRuntime, parseDispatchMode, parseWriteScopeInput } from './routes-collab.js';
 import { SERVER_VERSION } from './routes-v2.js';
+import { parseRequestedPermissionPolicy } from './runtime-permission-policy.js';
 import { NodeWorkspaceOperations } from './workspace-ops.js';
 
 export interface OsmatAcpServerOptions {
@@ -88,25 +92,6 @@ interface JsonRpcRequest {
   id?: string | number | null;
   method?: unknown;
   params?: unknown;
-}
-
-function formatRpcResult(id: string | number | null, result: unknown): string {
-  return JSON.stringify({ jsonrpc: '2.0', id, result });
-}
-
-function formatRpcError(id: string | number | null, code: number, message: string): string {
-  return JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } });
-}
-
-function hasSameUrlOrigin(candidateUrl: string | undefined, storedUrl: string | undefined): boolean {
-  const a = candidateUrl?.trim();
-  const b = storedUrl?.trim();
-  if (!a || !b) return false;
-  try {
-    return new URL(a).origin.toLowerCase() === new URL(b).origin.toLowerCase();
-  } catch {
-    return false;
-  }
 }
 
 const MAX_ACP_SESSIONS = 256;
@@ -478,6 +463,17 @@ export class OsmatAcpServer {
       emit(formatRpcError(reqId, -32602, 'Invalid params: non-empty prompt is required.'));
       return out;
     }
+    const requestedPermissionPolicy = parseRequestedPermissionPolicy(params.permissionPolicy);
+    if (params.permissionPolicy !== undefined && !requestedPermissionPolicy) {
+      emit(
+        formatRpcError(
+          reqId,
+          -32602,
+          'Invalid params: permissionPolicy must be one of "plan", "strict", "auto", or "full".',
+        ),
+      );
+      return out;
+    }
     const promptText = rawPromptText || DEFAULT_ACP_IMAGE_PROMPT;
 
     const requestedBaseUrl = readStringParam(params, 'apiBaseUrl', 'baseUrl');
@@ -642,6 +638,7 @@ export class OsmatAcpServer {
           readonly: prep.mode === 'readonly',
         }),
       ]);
+      const coordinationContext = prep.coordinationContext?.trim();
       const loopRes = await runAdaptiveAgentLoop({
         prompt: promptText,
         ...(promptImages ? { images: promptImages } : {}),
@@ -651,11 +648,13 @@ export class OsmatAcpServer {
         availableModels: [model],
         diy: this.diyProfile,
         streamTurn: this.streamTurn,
-        tieredTools: true,
+        tieredTools: params.tieredTools !== false,
         contextPolicy: parseContextPolicy(params.contextPolicy),
+        ...(requestedPermissionPolicy ? { permissionPolicy: requestedPermissionPolicy } : {}),
         promptCache: this.promptCache,
         memoryStore: session.memoryStore,
         skillsRegistry: session.skillsRegistry,
+        ...(coordinationContext ? { coordinationContext } : {}),
         ...(refreshed.agentsMdContent ? { agentsMdContent: refreshed.agentsMdContent } : {}),
         workspace: prep.workspace,
         hostHandlers,
@@ -691,7 +690,7 @@ export class OsmatAcpServer {
         session.cancelled ||
         abort.signal.aborted ||
         (this.cancelGenerations.get(session.sessionId) ?? 0) !== expectedCancelGen;
-      settleCompletedAcpTurn({
+      const persistedTurn = settleCompletedAcpTurn({
         session,
         store: this.sessionStore,
         snap: preTurnSnap,
@@ -707,15 +706,17 @@ export class OsmatAcpServer {
         return out;
       }
 
-      if (loopRes.turnsExecuted > 0) {
-        pushUpdate('usage_update', buildAcpUsageUpdatePayload(loopRes, model.contextWindow));
-      } else {
-        const compactionUsage = buildAcpCompactionUsageUpdatePayload(
-          loopRes.entries.slice(preTurnSnap.priorEntryCount),
-          model.contextWindow,
-        );
-        if (compactionUsage) {
-          pushUpdate('usage_update', compactionUsage);
+      if (!wasCancelled || persistedTurn) {
+        if (loopRes.turnsExecuted > 0) {
+          pushUpdate('usage_update', buildAcpUsageUpdatePayload(loopRes, model.contextWindow));
+        } else {
+          const compactionUsage = buildAcpCompactionUsageUpdatePayload(
+            loopRes.entries.slice(preTurnSnap.priorEntryCount),
+            model.contextWindow,
+          );
+          if (compactionUsage) {
+            pushUpdate('usage_update', compactionUsage);
+          }
         }
       }
 

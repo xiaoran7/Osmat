@@ -1,6 +1,8 @@
 package dev.tanner.osmat.keepalive
 
 import dev.tanner.osmat.agenthub.NativeAgentHubStreamPolicy
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -485,4 +487,23 @@ internal object LoopbackHttpCodec {
         "wasm" -> "application/wasm"
         else -> "application/octet-stream"
     }
+
+    internal fun buildReplayGapErrorJson(
+        runId: String,
+        afterSeq: Long,
+        sub: AndroidRunRegistry.SubscriptionResult,
+    ): String = buildJsonObject {
+        put("ok", false)
+        put("error", "replay_gap")
+        put("resyncRequired", true)
+        put("runId", runId)
+        put("afterSeq", afterSeq)
+        sub.oldestRetainedSeq?.let { put("oldestRetainedSeq", it) }
+        put("latestSeq", sub.latestSeq)
+        put("finished", sub.finished)
+        put(
+            "message",
+            "Requested cursor $afterSeq was evicted from run replay buffer; resync session state.",
+        )
+    }.toString()
 }

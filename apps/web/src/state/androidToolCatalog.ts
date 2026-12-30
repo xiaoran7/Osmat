@@ -26,7 +26,7 @@ export interface AndroidToolCatalogFetchDeps {
   ) => Promise<{ ok: boolean; status: number; data: Record<string, unknown> | null }>;
 }
 
-export function resolveAndroidEffectiveHarnessMode(
+export function resolveStandaloneHarnessMode(
   harnessMode: HarnessMode,
   strengthProfile?: ModelStrengthProfile,
 ): HarnessMode {
@@ -67,7 +67,7 @@ export async function fetchAndroidLiveToolCatalog(
   const query = new URLSearchParams();
   const cleanSessionId = params.sessionId?.trim();
   if (cleanSessionId) query.set('sessionId', cleanSessionId);
-  query.set('harnessMode', resolveAndroidEffectiveHarnessMode(params.harnessMode, params.strengthProfile));
+  query.set('harnessMode', resolveStandaloneHarnessMode(params.harnessMode, params.strengthProfile));
   const path = `/v1/tools?${query.toString()}`;
   const url = deps.resolveAndroidNativeUrl(path) ?? deps.resolveHubApiUrl(path);
   const res = await deps.fetchJson(url, { method: 'GET' }, 2_500);

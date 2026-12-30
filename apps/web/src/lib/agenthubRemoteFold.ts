@@ -17,6 +17,7 @@ import { collectTurnRetries, transientFailure, type TurnRetries, type TurnRetry 
 import { parseDiscoverySubagents, parseParentProviderSessionId } from './agenthubSubagentTree';
 import {
   conversationItems,
+  extractCommandAttachmentImages,
   groupConversationItems,
   latestPlanStepsForScope,
   remoteError,
@@ -585,6 +586,21 @@ function mapCoreConversationItem(item: ConversationItem): RemoteTranscriptItem {
 
 const normalizeUserCompareText = (raw: string) => raw.trim().replace(/\s+/g, ' ');
 
+function userCompareKey(
+  display: { text: string; imageNames?: string[]; missingImageCount?: number },
+  images?: ReadonlyArray<MessageImage>,
+): string {
+  const text = normalizeUserCompareText(display.text);
+  if (text) return `t:${text}`;
+  if (display.imageNames?.length) return `img:names:${JSON.stringify(display.imageNames)}`;
+  if (images?.length) {
+    const names = images.map(img => img.name?.trim()).filter((name): name is string => Boolean(name));
+    if (names.length === images.length) return `img:names:${JSON.stringify(names)}`;
+    return `img:payload:${JSON.stringify(images.map(img => [img.name ?? '', img.media_type, img.data]))}`;
+  }
+  return (display.missingImageCount ?? 0) > 0 ? `img:count:${display.missingImageCount}` : '';
+}
+
 export function dedupeAdjacentReplayUserItems(
   items: ReadonlyArray<RemoteTranscriptItem>,
   commands: ReadonlyArray<RemoteCommandRecord> = [],
@@ -595,38 +611,42 @@ export function dedupeAdjacentReplayUserItems(
     if (!cmd?.command?.client_cmd_id || cmd.receipt?.status === 'rejected' || cmd.receipt?.status === 'failed') continue;
     const turn = cmd.receipt?.result?.turn?.id;
     if (turn) commandTurns.set(cmd.command.client_cmd_id, turn);
-    const norm = normalizeUserCompareText(commandPrompt(cmd)?.text ?? '');
-    if (!norm) continue;
-    const ids = commandIds.get(norm) ?? new Set<string>();
+    const prompt = commandPrompt(cmd);
+    if (!prompt) continue;
+    const { images, nonImageLabels } = extractCommandAttachmentImages(prompt.attachments);
+    const promptText = [nonImageLabels.join(' '), prompt.text].filter(Boolean).join('\n');
+    const key = userCompareKey(codexDisplayItem({ id: cmd.command.client_cmd_id, kind: 'user', text: promptText, images }), images);
+    if (!key) continue;
+    const ids = commandIds.get(key) ?? new Set<string>();
     ids.add(cmd.command.client_cmd_id);
-    commandIds.set(norm, ids);
+    commandIds.set(key, ids);
   }
 
   const out: RemoteTranscriptItem[] = [];
   const replaySlot = replayUserSlots(commands);
-  let previousText = '';
+  let previousKey = '';
   let adjacentCount = 0;
   for (const item of items) {
     if (item.kind !== 'user') {
       out.push(item);
-      previousText = '';
+      previousKey = '';
       continue;
     }
     if (!item.images?.length && isCodexInterruptContext(item.text)) continue;
     const display = codexDisplayItem(item);
-    const text = normalizeUserCompareText(display.text);
+    const key = userCompareKey(display, item.images);
     const turnId = item.turnId || commandTurns.get(item.id);
     const matches = (slot: number) => {
       const prior = out[slot];
       if (prior?.kind !== 'user') return false;
       const previous = codexDisplayItem(prior);
-      if (normalizeUserCompareText(previous.text) !== text) return false;
+      if (!key || userCompareKey(previous, prior.images) !== key) return false;
       if (previous.imageNames && display.imageNames && JSON.stringify(previous.imageNames) !== JSON.stringify(display.imageNames)) return false;
       return !prior.images?.length || !item.images?.length || sameTranscriptImages(prior.images, item.images) ||
         Boolean(turnId && turnId === prior.turnId && (commandTurns.has(prior.id) || commandTurns.has(item.id)));
     };
-    const adjacent = (!turnId || !out.at(-1)?.turnId) && text && text === previousText &&
-      adjacentCount >= (commandIds.get(text)?.size ?? 1) && matches(out.length - 1);
+    const adjacent = (!turnId || !out.at(-1)?.turnId) && Boolean(key) && key === previousKey &&
+      adjacentCount >= (commandIds.get(key)?.size ?? 1) && matches(out.length - 1);
     const position = adjacent ? out.length - 1 : out.length;
     const slot = turnId ? replaySlot(item, turnId, position, matches) : position;
     const prior = out[slot];
@@ -636,8 +656,8 @@ export function dedupeAdjacentReplayUserItems(
       continue;
     }
     out.push(turnId && !item.turnId ? { ...item, turnId } : item);
-    adjacentCount = previousText === text ? adjacentCount + 1 : 1;
-    previousText = text;
+    adjacentCount = previousKey === key ? adjacentCount + 1 : 1;
+    previousKey = key;
   }
   return out;
 }

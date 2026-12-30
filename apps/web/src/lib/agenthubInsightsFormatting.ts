@@ -9,7 +9,6 @@ import {
   formatCompactTokens,
   formatUsd,
   type RemotePluginItem,
-  type RemotePluginsResponse,
   type RemoteUsageDigest,
   type RemoteUsageRankRow,
 } from './agenthubRemoteClient';
@@ -26,6 +25,10 @@ export interface InsightsCacheHitRateOptions {
 const EXCLUSIVE_PROVIDER_RE = /(?:^|[\s/_:.-])(?:anthropic|claude)(?:$|[\s/_:.-])|^claude-/i;
 const INCLUSIVE_PROVIDER_RE =
   /(?:^|[\s/_:.-])(?:openai|gemini|google|codex|chatgpt|deepseek|qwen|mistral|xai|grok|groq|moonshot|kimi|glm|zhipu|minimax|doubao)(?:$|[\s/_:.-])|^(?:gpt-|o[134](?:-|$)|gemini-|codex)/i;
+
+export function pluginBusyKey(plugin: Pick<RemotePluginItem, 'id' | 'runner_id'>): string {
+  return JSON.stringify([plugin.runner_id ?? null, plugin.id]);
+}
 
 export function asFiniteNonNegative(value: number | undefined | null): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
@@ -200,21 +203,4 @@ export function formatInsightsCacheHitRate(
     return safeRead === 0 && safeIn > 0 ? '0%' : '--';
   }
   return formatRatioPercent(safeRead, computeRowPromptTokens(safeIn, safeRead, safeWrite, 'exclusive'));
-}
-
-export function pluginBusyKey(plugin: Pick<RemotePluginItem, 'id' | 'runner_id'>): string {
-  return JSON.stringify([plugin.runner_id ?? null, plugin.id]);
-}
-
-export function flattenRemotePlugins(payload: RemotePluginsResponse | null | undefined): RemotePluginItem[] {
-  if (!payload) return [];
-  const flat: RemotePluginItem[] = Array.isArray(payload.plugins) ? [...payload.plugins] : [];
-  if (flat.length === 0 && Array.isArray(payload.runners)) {
-    for (const r of payload.runners) {
-      for (const p of r.plugins ?? []) {
-        flat.push({ ...p, runner_id: p.runner_id ?? r.runner_id ?? r.id });
-      }
-    }
-  }
-  return flat;
 }

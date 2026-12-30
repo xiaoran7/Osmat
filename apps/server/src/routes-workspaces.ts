@@ -124,7 +124,20 @@ export async function handleWorkspaceRoute(
 
   if (method === 'GET' && pathname === '/v1/workspaces/diff') {
     const rawWs = reqUrl.searchParams.get('workspacePath') ?? undefined;
-    let resolvedRoot = await workspaceBrowser.resolveRegisteredWorkspacePathAsync(rawWs);
+    const resolved = await workspaceBrowser.resolveRegisteredWorkspaceStatusAsync(rawWs);
+    if (resolved.status === 'missing') {
+      sendJson(res, 404, {
+        ok: false,
+        error: 'workspace_missing',
+        workspacePath: resolved.path,
+        isGitRepo: false,
+        totalAdded: 0,
+        totalRemoved: 0,
+        files: [],
+      });
+      return true;
+    }
+    let resolvedRoot: string | null = resolved.status === 'ok' ? resolved.path : null;
     if (!resolvedRoot && rawWs?.trim() && ctx.localRunnerDirect) {
       const liveSnap = await ctx.localRunnerDirect.fetchLiveSnapshot().catch(() => null);
       const absReq = resolve(rawWs.trim());

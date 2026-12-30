@@ -1,4 +1,3 @@
-import { isQuotaExhausted } from '@osmat/protocol';
 import type {
   WireConversationMessage,
   WireProtocol,
@@ -24,7 +23,6 @@ import {
 import {
   attachAnthropicUserCacheBreakpoint,
   buildWireErrorTurnResult,
-  collectWireSecretsToRedact,
   createAnthropicToolIdNormalizer,
   extractHttpErrorDetail,
   hasUnsignedAnthropicToolContinuation,
@@ -61,11 +59,14 @@ import {
   describeFetchError,
   type FetchErrorInfo,
   OSMAT_FRESH_SOCKET_SYMBOL,
-  parseRetryAfterMs,
   redactSecretsInErrorText,
   RETRYABLE_TRANSIENT_HTTP_STATUSES,
   sanitizeUrlForError,
 } from './http-resilience.js';
+import {
+  collectWirePoolSecretsToRedact,
+  createWireKeyPoolController,
+} from './wire-key-pool.js';
 
 /**
  * Multi-Protocol SSE Wire Client (`v2.11.7`):
@@ -500,19 +501,6 @@ export function buildWireRequestBody(
   return buildOpenAiCompletionsBody(request);
 }
 
-function resolveWireRetryDelayMs(headers: Headers, fallbackMs: number): number {
-  const rawMs = headers.get('retry-after-ms')?.trim();
-  if (rawMs) {
-    const ms = Number(rawMs);
-    if (Number.isFinite(ms) && ms >= 0) {
-      return Math.min(WIRE_MAX_RETRY_AFTER_MS, Math.max(100, Math.round(ms)));
-    }
-  }
-  const parsedMs = parseRetryAfterMs(headers.get('retry-after'), WIRE_MAX_RETRY_AFTER_MS);
-  if (parsedMs === null) return fallbackMs;
-  return Math.min(WIRE_MAX_RETRY_AFTER_MS, Math.max(100, parsedMs));
-}
-
 function waitAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
   if (signal?.aborted) return Promise.resolve(false);
   return new Promise<boolean>((resolve) => {
@@ -556,15 +544,24 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
   const body = buildWireRequestBody(request, protocol);
   const bodyJson = JSON.stringify(body);
   const fetchFn = request.fetchImpl ?? fetch;
-  let secretsToRedact = collectWireSecretsToRedact(request.apiKey, request.extraHeaders);
+  const keyPool = createWireKeyPoolController(request.apiKey, request.apiKeyPool, WIRE_MAX_RETRIES);
+  let secretsToRedact = collectWirePoolSecretsToRedact(request.apiKey, request.apiKeyPool, request.extraHeaders);
 
   const startedAt = nowMs();
   let firstDeltaMs: number | undefined;
   const markFirstDelta = (): void => {
     if (firstDeltaMs === undefined) firstDeltaMs = Math.max(1, Math.round(nowMs() - startedAt));
   };
+  const waitForNetworkRetry = async (): Promise<boolean> => {
+    if (request.signal?.aborted) return false;
+    const retry = keyPool.onTransientNetworkError(firstDeltaMs);
+    if (!retry.canRetry) return false;
+    const base = WIRE_RETRY_DELAYS_MS[retry.retryIndex] ?? 1500;
+    return waitAbortable(Math.round(base * (0.5 + Math.random() * 0.5)), request.signal);
+  };
 
-  for (let attempt = 0; attempt <= WIRE_MAX_RETRIES; attempt += 1) {
+  for (let dispatch = 0; dispatch < keyPool.maxDispatches; dispatch += 1) {
+    const activeApiKey = keyPool.currentKey();
     let headerModel: string | null = null;
     let resolvedProvider = request.model.provider;
     let partialOutcome: ProtocolParseOutcome | undefined;
@@ -581,14 +578,14 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
       }
 
       const headers = buildWireRequestHeaders({
-        apiKey: request.apiKey,
+        apiKey: activeApiKey,
         sessionId: request.sessionId,
         protocol,
         endpointBase: request.endpointBase,
         extraHeaders: request.extraHeaders,
         gatewayAdapter: request.gatewayAdapter,
       });
-      secretsToRedact = collectWireSecretsToRedact(request.apiKey, headers);
+      secretsToRedact = collectWirePoolSecretsToRedact(activeApiKey, keyPool.candidates, headers);
 
       const headerCtrl = new AbortController();
       const headerTimer = setTimeout(() => {
@@ -603,7 +600,7 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
         redirect: 'manual',
         signal: fetchSig,
       };
-      if (attempt > 0) {
+      if (dispatch > 0) {
         attemptInit[OSMAT_FRESH_SOCKET_SYMBOL] = true;
       }
       let res: Response;
@@ -635,10 +632,19 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
 
       if (!res.ok) {
         const rawErr = await res.text().catch(() => '');
-        if (RETRYABLE_TRANSIENT_HTTP_STATUSES.has(res.status) && !isQuotaExhausted(rawErr) &&
-            attempt < WIRE_MAX_RETRIES && firstDeltaMs === undefined) {
-          const delayMs = resolveWireRetryDelayMs(res.headers, WIRE_RETRY_DELAYS_MS[attempt] ?? 1500);
-          const waited = await waitAbortable(delayMs, request.signal);
+        const decision = keyPool.onHttpFailure({
+          status: res.status,
+          rawErr,
+          headers: res.headers,
+          retryableStatuses: RETRYABLE_TRANSIENT_HTTP_STATUSES,
+          retryDelaysMs: WIRE_RETRY_DELAYS_MS,
+          maxRetryAfterMs: WIRE_MAX_RETRY_AFTER_MS,
+          firstDeltaMs,
+        });
+        if (decision.failureInfo) request.onApiKeyFailure?.(decision.failureInfo);
+        if (decision.action === 'switch_key') continue;
+        if (decision.action === 'wait_retry') {
+          const waited = await waitAbortable(decision.delayMs, request.signal);
           if (waited) continue;
           if (request.signal?.aborted) {
             const msg = 'Wire request aborted during retry backoff';
@@ -712,12 +718,7 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
 
       if (outcome.streamError) {
         const isUnexpectedEof = outcome.streamError.startsWith('Unexpected EOF:');
-        if (isUnexpectedEof && firstDeltaMs === undefined && attempt < WIRE_MAX_RETRIES && !request.signal?.aborted) {
-          const base = WIRE_RETRY_DELAYS_MS[attempt] ?? 1500;
-          const jittered = Math.round(base * (0.5 + Math.random() * 0.5));
-          const waited = await waitAbortable(jittered, request.signal);
-          if (waited) continue;
-        }
+        if (isUnexpectedEof && await waitForNetworkRetry()) continue;
         const safeStreamError = request.signal?.aborted
           ? 'Wire request aborted during retry backoff'
           : redactSecretsInErrorText(outcome.streamError, secretsToRedact);
@@ -760,12 +761,7 @@ export async function streamWireModelTurn(request: WireTurnRequest): Promise<Wir
     } catch (err) {
       const info = describeFetchError(err, WIRE_HEADER_TIMEOUT_MS, secretsToRedact);
       const transient = isTransientWireNetworkError(info);
-      if (!request.signal?.aborted && attempt < WIRE_MAX_RETRIES && firstDeltaMs === undefined && transient) {
-        const base = WIRE_RETRY_DELAYS_MS[attempt] ?? 1500;
-        const jittered = Math.round(base * (0.5 + Math.random() * 0.5));
-        const waited = await waitAbortable(jittered, request.signal);
-        if (waited) continue;
-      }
+      if (transient && await waitForNetworkRetry()) continue;
       const safeDetail = redactSecretsInErrorText(info.detail, secretsToRedact);
       const errorMessage = request.signal?.aborted
         ? `Wire request aborted: ${safeDetail}`

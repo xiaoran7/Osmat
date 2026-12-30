@@ -80,6 +80,8 @@ export async function handleNotificationsRoute(
       body.type === 'reply' ||
       body.type === 'approval' ||
       body.type === 'cancel_approval' ||
+      body.type === 'question' ||
+      body.type === 'cancel_question' ||
       body.type === 'error' ||
       body.type === 'test' ||
       body.type === 'alert'
@@ -91,7 +93,9 @@ export async function handleNotificationsRoute(
       type,
       sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
       runId: typeof body.runId === 'string' ? body.runId : undefined,
+      turnId: typeof body.turnId === 'string' ? body.turnId : undefined,
       approvalId: typeof body.approvalId === 'string' ? body.approvalId : undefined,
+      questionId: typeof body.questionId === 'string' ? body.questionId : undefined,
       deviceId: typeof body.deviceId === 'string' ? body.deviceId : undefined,
       suppressWhenPcActive: !isTest && body.suppressWhenPcActive === true,
     });

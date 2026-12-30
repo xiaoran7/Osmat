@@ -35,7 +35,7 @@ import { formatDeviceTargetLabel } from '../lib/agenthubRunnerLabels';
 import { DesktopStream, guardDesktopStreamCallbacks, untilVisible } from '../lib/remoteDesktopStream';
 import type { ActiveDeviceDetailTarget } from '../state/useRemoteDesktopStore';
 import { registerOverlayBackHandler } from './Primitives';
-import { useRemoteLandscape } from './useRemoteLandscape';
+import { useRemoteLandscape, useRemoteMobileControls } from './useRemoteLandscape';
 import { RemoteDesktopCanvasSurface, type RemoteDesktopSurfaceHandle } from './RemoteDesktopCanvasSurface';
 import { RemoteDesktopMobileDock, RemoteDesktopStageBanners, RemoteDesktopStatusCard, RemoteDesktopTopbar, RemoteDesktopWindowsDrawer } from './RemoteDesktopStageChrome';
 
@@ -53,7 +53,9 @@ const streamMaxWidth = (quality: RemoteQualityPreset): number => (quality === 'h
 
 export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }: RemoteDesktopStageProps) {
   const runnerId = target.runnerId?.trim() ?? '';
-  const [mobileControls] = useState(() => isMobile || window.matchMedia('(pointer: coarse)').matches);
+  const mobileControls = useRemoteMobileControls(isMobile);
+  const mobileControlsRef = useRef(mobileControls);
+  mobileControlsRef.current = mobileControls;
   const [panel, setPanel] = useState<'keys' | 'mouse' | null>(null);
   const [connecting, setConnecting] = useState(true);
   const [connected, setConnected] = useState(false);
@@ -107,6 +109,10 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
   onToastRef.current = onToast;
 
   const { landscape, toggleLandscape } = useRemoteLandscape(mobileControls, overlayRef, isEn, onToast);
+
+  useEffect(() => {
+    if (!mobileControls) setPanel(null);
+  }, [mobileControls]);
 
   const wakeCaptureLoop = useCallback(() => {
     if (wakeTimerRef.current !== null) {
@@ -393,10 +399,8 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
         const preset = qualityRef.current;
         const maxWidth = autoDownscaled
           ? (preset === 'hd' ? 960 : 640)
-          : (preset === 'hd' ? 1440 : (mobileControls ? 840 : 1024));
-        const jpegQuality = autoDownscaled
-          ? (preset === 'hd' ? 60 : 46)
-          : (preset === 'hd' ? 74 : 58);
+          : (preset === 'hd' ? 1440 : (mobileControlsRef.current ? 840 : 1024));
+        const jpegQuality = autoDownscaled ? (preset === 'hd' ? 60 : 46) : (preset === 'hd' ? 74 : 58);
         const started = performance.now();
         const capturedWindow = activeHwndRef.current;
         const requestEpoch = frameEpochRef.current;
@@ -407,12 +411,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
         try {
           frameRes = await captureRunnerDesktopFrame(
             runnerId,
-            {
-              maxWidth,
-              quality: jpegQuality,
-              hwnd: capturedWindow ?? undefined,
-              lastHash: lastHashRef.current || undefined,
-            },
+            { maxWidth, quality: jpegQuality, hwnd: capturedWindow ?? undefined, lastHash: lastHashRef.current || undefined },
             AbortSignal.any([ctrl.signal, reqCtrl.signal]), isEn,
           );
         } finally {
@@ -552,7 +551,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       surfaceControlRef.current?.releaseAllInputs();
       resetSessionState();
     };
-  }, [cancelPendingInputs, cancelPendingWindowSwitch, isEn, mobileControls, refreshWindows, releaseInputsBeforeTransition, runnerId, sessionNonce, syncHudFps, wakeCaptureLoop]);
+  }, [cancelPendingInputs, cancelPendingWindowSwitch, isEn, refreshWindows, releaseInputsBeforeTransition, runnerId, sessionNonce, syncHudFps, wakeCaptureLoop]);
 
   const handleSendInput = useCallback(
     (input: RunnerDesktopInputPayload) => {

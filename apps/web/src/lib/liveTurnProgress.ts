@@ -238,6 +238,11 @@ interface RemoteTurnAnchorEntry {
 
 const REMOTE_TURN_ANCHORS = new Map<string, RemoteTurnAnchorEntry>();
 
+export function readRemoteTurnStart(scopeKey: string, turnId?: string | null): number | undefined {
+  const anchor = REMOTE_TURN_ANCHORS.get(scopeKey);
+  if (anchor?.wasRunning && (!turnId || anchor.turnKey === turnId)) return anchor.startedAtMs;
+}
+
 function normalizeActivityMs(value: number | null | undefined): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
 }

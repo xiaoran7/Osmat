@@ -8,10 +8,14 @@ import { describe, expect, it } from 'vitest';
 import { normalizeLatexDelimiters } from '@xiaoran7/agenthub-remote-core/chat-ux';
 import { normalizeMarkdownLineEndings } from '../src/components/MarkdownExtras';
 import {
+  extractDisplayMathBody,
   extractInlineMathBody,
+  INLINE_MATH_SPAN_SOURCE,
   INLINE_MATH_TOKEN_SOURCE,
   splitInlineMathSegments,
 } from '../src/components/MarkdownMath';
+import { AgentHubThinkingAccordion } from '../src/components/AgentHubThinkingAccordion';
+import { scanInlineMarkdown, type InlineMarkdownTokenKind } from '../src/components/markdownInlineParser';
 import { countMarkdownOccurrences } from '../src/utils/timelineFindIndex';
 import {
   MarkdownView,
@@ -414,5 +418,375 @@ describe('CJK currency lookahead & inline double-dollar math', () => {
     const markCount = (findHtml.match(/class="chat-find-mark"/g) ?? []).length;
     expect(markCount).toBe(2);
     expect(countMarkdownOccurrences(findDoc, '$10元')).toBe(markCount);
+  });
+
+  it('guards internal unescaped $$ in extractDisplayMathBody across MarkdownView, AgentHubThinkingAccordion, and Find-in-Chat', () => {
+    const multiLineDoc = '$$a + b$$ 和 $$c + d$$';
+    expect(extractDisplayMathBody(multiLineDoc)).toBeNull();
+    expect(extractDisplayMathBody('$$a + b \\\\$$ 和 $$c + d$$')).toBeNull();
+    expect(extractDisplayMathBody('$$a + \\$$')).toBeNull();
+    expect(extractDisplayMathBody('$$a \\\\$$')).toBe('a \\\\');
+
+    const alignedBlock = '$$\n\\begin{aligned}\na &= 1 \\\\\nb &= 2\n\\end{aligned}\n$$';
+    expect(extractDisplayMathBody(alignedBlock)).toContain('\\begin{aligned}');
+    expect(extractDisplayMathBody(alignedBlock)).toContain('a &= 1 \\\\');
+
+    const mdHtml = renderToStaticMarkup(
+      createElement(MarkdownView, { content: multiLineDoc, isStreaming: false, findQuery: '和' }),
+    );
+    expect(mdHtml).not.toContain('md-math-block');
+    expect(mdHtml).toContain('<code class="md-math-inline md-math-fallback">a + b</code>');
+    expect(mdHtml).toContain('<code class="md-math-inline md-math-fallback">c + d</code>');
+    const mdMarks = (mdHtml.match(/class="chat-find-mark"/g) ?? []).length;
+    expect(mdMarks).toBe(1);
+    expect(countMarkdownOccurrences(multiLineDoc, '和')).toBe(mdMarks);
+
+    const thinkingHtml = renderToStaticMarkup(
+      createElement(AgentHubThinkingAccordion, {
+        text: multiLineDoc,
+        defaultOpen: true,
+        isLive: false,
+        findQuery: '和',
+      }),
+    );
+    expect(thinkingHtml).not.toContain('md-math-block');
+    expect(thinkingHtml).toContain('<code class="md-math-inline md-math-fallback">a + b</code>');
+    expect(thinkingHtml).toContain('<code class="md-math-inline md-math-fallback">c + d</code>');
+    expect((thinkingHtml.match(/class="chat-find-mark"/g) ?? []).length).toBe(1);
+  });
+
+  it('handles even-backslash escapes and digit-space-variable formulas while keeping currency safe', () => {
+    const mathCases: Array<{ input: string; expectedMath: string[] }> = [
+      { input: '公式 $2 x + 1$ 与 $2 x+1$ 与 $2 x-1$ 与 $2 x-y$ 与 $3 a = 6$。', expectedMath: ['2 x + 1', '2 x+1', '2 x-1', '2 x-y', '3 a = 6'] },
+      { input: '虚数与矩阵 $2 i + 1$、$2 I + J$、$3 I_0$、$2 I\'(t)$、$2 × x$。', expectedMath: ['2 i + 1', '2 I + J', '3 I_0', "2 I'(t)", '2 × x'] },
+      { input: '反斜杠 \\\\$x + 1$ 与 $a \\\\$ 以及 $$a \\\\$$。', expectedMath: ['x + 1', 'a \\\\', 'a \\\\'] },
+      { input: '转义美元 $$a + \\$10$$ 仍可渲染。', expectedMath: ['a + \\$10'] },
+    ];
+    for (const tc of mathCases) {
+      const segments = splitInlineMathSegments(tc.input);
+      expect(segments?.filter((s) => s.type === 'math').map((s) => s.value)).toEqual(tc.expectedMath);
+
+      const html = renderToStaticMarkup(
+        createElement(MarkdownView, { content: tc.input, isStreaming: false }),
+      );
+      for (const math of tc.expectedMath) {
+        const escaped = math.replace(/'/g, '&#x27;');
+        expect(html).toContain(`<code class="md-math-inline md-math-fallback">${escaped}</code>`);
+      }
+    }
+
+    expect(splitInlineMathSegments('价格 $10 元，单价 $10 per month')).toBeNull();
+    expect(splitInlineMathSegments('Costs $10 a month and $20 a year.')).toBeNull();
+    expect(splitInlineMathSegments('Costs $10 and $20')).toBeNull();
+    expect(splitInlineMathSegments('The $5 I paid and $10 i saved.')).toBeNull();
+    expect(splitInlineMathSegments('转义 \\$10、\\$x\\$ 与 \\\\\\$x$')).toBeNull();
+
+    // English prices followed by I/i pronoun phrases or contractions must not swallow subsequent math delimiters
+    const pronounPriceCases: Array<{ input: string; expectedMath: string; priceQuery: string }> = [
+      { input: 'The $5 I paid for the book; formula ($x$).', expectedMath: 'x', priceQuery: '$5' },
+      { input: 'The $12.50 i spent today; formula ($x + 1$).', expectedMath: 'x + 1', priceQuery: '$12.50' },
+      { input: "The $5 I've paid so far; formula ($a + b$).", expectedMath: 'a + b', priceQuery: '$5' },
+      { input: "The $5 I'm paying and $10 I'll owe; formula ($y$).", expectedMath: 'y', priceQuery: '$5' },
+      { input: 'The $5 I’d pay; formula ($z$).', expectedMath: 'z', priceQuery: '$5' },
+    ];
+    for (const tc of pronounPriceCases) {
+      const segments = splitInlineMathSegments(tc.input);
+      expect(segments?.filter((s) => s.type === 'math').map((s) => s.value)).toEqual([tc.expectedMath]);
+      const html = renderToStaticMarkup(
+        createElement(MarkdownView, { content: tc.input, isStreaming: false, findQuery: tc.priceQuery }),
+      );
+      expect(html).toContain(`<code class="md-math-inline md-math-fallback">${tc.expectedMath}</code>`);
+      expect(html).not.toContain(`${tc.expectedMath}$`);
+      const marks = (html.match(/class="chat-find-mark"/g) ?? []).length;
+      expect(marks).toBe(1);
+      expect(countMarkdownOccurrences(tc.input, tc.priceQuery)).toBe(1);
+    }
+
+    const pronounTokens: Array<[InlineMarkdownTokenKind, string]> = [];
+    scanInlineMarkdown('The $5 I paid for the book; formula ($x$).', 0, (kind, value) => {
+      pronounTokens.push([kind, value]);
+    });
+    expect(pronounTokens).toEqual([
+      ['plain', 'The $5 I paid for the book; formula ('],
+      ['math', 'x'],
+      ['plain', ').'],
+    ]);
+
+    // Hyphenated (ASCII + U+2010/U+2011), technical, abbreviated, and unwhitelisted prose after prices must not swallow later formulas
+    for (const item of [
+      'T-shirt', 'T\u2010shirt', 'T\u2011shirt', 'e-bike', 'e\u2011bike', 'X-ray', 'X\u2011ray',
+      'U-lock', 'U\u2011lock', 'açaí', 'açaí'.normalize('NFD'), 'B&B', 'U.S. stamp', "O'Reilly",
+      'C++ book', 'C# course', 'A+ rating', 'I, personally, paid', 'B2B plan', 'Q/A session', '3D model', 'S/M hoodie',
+    ]) {
+      const sample = `A $5 ${item}; formula ($x$).`;
+      const segs = splitInlineMathSegments(sample);
+      expect(segs).toEqual([
+        { type: 'text', value: `A $5 ${item}; formula (` },
+        { type: 'math', value: 'x' },
+        { type: 'text', value: ').' },
+      ]);
+      const tokens: Array<[InlineMarkdownTokenKind, string]> = [];
+      scanInlineMarkdown(sample, 0, (kind, value) => {
+        tokens.push([kind, value]);
+      });
+      expect(tokens).toEqual([
+        ['plain', `A $5 ${item}; formula (`],
+        ['math', 'x'],
+        ['plain', ').'],
+      ]);
+    }
+
+    // Valid digit-starting math immediately adjacent to punctuation and another formula must remain intact
+    expect(splitInlineMathSegments('$2 x + 1$,$3 a = 6$')).toEqual([
+      { type: 'math', value: '2 x + 1' },
+      { type: 'text', value: ',' },
+      { type: 'math', value: '3 a = 6' },
+    ]);
+    expect(splitInlineMathSegments('$2 x + 1$($y$)')).toEqual([
+      { type: 'math', value: '2 x + 1' },
+      { type: 'text', value: '(' },
+      { type: 'math', value: 'y' },
+      { type: 'text', value: ')' },
+    ]);
+
+    const spanProbe = new RegExp(`(?:${INLINE_MATH_SPAN_SOURCE})|()`);
+    expect(spanProbe.exec('')?.length).toBe(2);
+  });
+
+  it('renders bold and italic emphasis wrapping math with * or _ and preserves 1:1 Find-in-Chat and linear runtime', () => {
+    const emphDoc = '**$f^*(x) = a * b$** __$x_1 + x_2$__ *$a * b$* _$x_1$_ **$$f^*(x) = a * b$$**';
+    const html = renderToStaticMarkup(
+      createElement(MarkdownView, { content: emphDoc, isStreaming: false }),
+    );
+    expect(html).toContain('<strong><code class="md-math-inline md-math-fallback">f^*(x) = a * b</code></strong>');
+    expect(html).toContain('<strong><code class="md-math-inline md-math-fallback">x_1 + x_2</code></strong>');
+    expect(html).toContain('<em><code class="md-math-inline md-math-fallback">a * b</code></em>');
+    expect(html).toContain('<em><code class="md-math-inline md-math-fallback">x_1</code></em>');
+    expect(html).not.toContain('**<code');
+    expect(html).not.toContain('__<code');
+
+    const thinkingHtml = renderToStaticMarkup(
+      createElement(AgentHubThinkingAccordion, { text: emphDoc, defaultOpen: true, isLive: false }),
+    );
+    expect(thinkingHtml).toContain('<strong><code class="md-math-inline md-math-fallback">f^*(x) = a * b</code></strong>');
+    expect(thinkingHtml).toContain('<strong><code class="md-math-inline md-math-fallback">x_1 + x_2</code></strong>');
+
+    const mixedCurrencyBold = '**价格$10元，公式$x * y$**';
+    const mixedHtml = renderToStaticMarkup(
+      createElement(MarkdownView, { content: mixedCurrencyBold, isStreaming: false, findQuery: '$10元' }),
+    );
+    expect(mixedHtml).toContain(
+      '<strong><span>价格<mark class="chat-find-mark">$10元</mark>，公式</span><code class="md-math-inline md-math-fallback">x * y</code></strong>',
+    );
+    expect(countMarkdownOccurrences(mixedCurrencyBold, '$10元')).toBe(1);
+
+    const findEmphDoc = '**重点：$f^*(x) = a * b$（重点）** 与 __重点：$x_1 + x_2$__';
+    const findEmphHtml = renderToStaticMarkup(
+      createElement(MarkdownView, { content: findEmphDoc, isStreaming: false, findQuery: '重点' }),
+    );
+    const findEmphMarks = (findEmphHtml.match(/class="chat-find-mark"/g) ?? []).length;
+    expect(findEmphMarks).toBe(3);
+    expect(countMarkdownOccurrences(findEmphDoc, '重点')).toBe(findEmphMarks);
+
+    // Pathological unclosed emphasis + math inputs must complete in linear time (no ReDoS)
+    const pathologicalInputs = [
+      '**' + '$a * b * c '.repeat(500),
+      '**' + '$a$ '.repeat(500),
+      '**' + '$$a '.repeat(500),
+      '**' + '$10** '.repeat(500),
+      '*' + '$5* '.repeat(500),
+      '*$5* '.repeat(500),
+      '*$5*USD; formula ($x$) '.repeat(500),
+      '$5 B2B ($x$) '.repeat(500),
+      '*' + '$f^*(x) '.repeat(500),
+      '_' + '$x_{i+1} '.repeat(500),
+    ];
+    const startMs = performance.now();
+    for (const input of pathologicalInputs) {
+      expect(countMarkdownOccurrences(input, 'nope')).toBe(0);
+    }
+    expect(performance.now() - startMs).toBeLessThan(250);
+
+    // Streaming cache monotonicity across all new cases
+    const streamDoc = [
+      '$$a + b$$ 和 $$c + d$$',
+      '',
+      '**$f^*(x) = a * b$** 与 __$x_1 + x_2$__，公式 $2 x + 1$ 与 \\\\$x + 1$、$a \\\\$、$$a \\\\$$。',
+    ].join('\n');
+    const replay = replayStreaming(streamDoc, 5);
+    expect(replay.invalidations).toBe(0);
+    expect(replay.blocks).toEqual(splitMarkdownBlocks(streamDoc));
+  });
+
+  it('prevents inline math candidates from crossing enclosing emphasis boundaries around prices and adjacent formulas', () => {
+    const cases: Array<{
+      input: string;
+      expectedEmph: string;
+      expectedMath: string;
+      findQuery: string;
+      expectedMarks: number;
+    }> = [
+      {
+        input: '**only $10**,$x$',
+        expectedEmph: '<strong>only $10</strong>',
+        expectedMath: '<code class="md-math-inline md-math-fallback">x</code>',
+        findQuery: '$10',
+        expectedMarks: 1,
+      },
+      {
+        input: '**price $10.00** ($x$)',
+        expectedEmph: '<strong>price $10.00</strong>',
+        expectedMath: '<code class="md-math-inline md-math-fallback">x</code>',
+        findQuery: '$10.00',
+        expectedMarks: 1,
+      },
+      {
+        input: '*$5*,$x$',
+        expectedEmph: '<em>$5</em>',
+        expectedMath: '<code class="md-math-inline md-math-fallback">x</code>',
+        findQuery: '$5',
+        expectedMarks: 1,
+      },
+      {
+        input: '*$5* ($x$)',
+        expectedEmph: '<em>$5</em>',
+        expectedMath: '<code class="md-math-inline md-math-fallback">x</code>',
+        findQuery: '$5',
+        expectedMarks: 1,
+      },
+      {
+        input: 'Cost: *$5*USD; formula ($x$)',
+        expectedEmph: '<em>$5</em>',
+        expectedMath: '<code class="md-math-inline md-math-fallback">x</code>',
+        findQuery: '$5',
+        expectedMarks: 1,
+      },
+      {
+        input: '*$5*kg ($x+1$)',
+        expectedEmph: '<em>$5</em>',
+        expectedMath: '<code class="md-math-inline md-math-fallback">x+1</code>',
+        findQuery: '$5',
+        expectedMarks: 1,
+      },
+      {
+        input: 'Cost: *$5*USD; formula ($x$) *note*',
+        expectedEmph: '<em>$5</em>',
+        expectedMath: '<code class="md-math-inline md-math-fallback">x</code>',
+        findQuery: '$5',
+        expectedMarks: 1,
+      },
+      {
+        input: '*$5*USD; formula ($x$) and ($y$) *note*',
+        expectedEmph: '<em>$5</em>',
+        expectedMath: '<code class="md-math-inline md-math-fallback">y</code>',
+        findQuery: '$5',
+        expectedMarks: 1,
+      },
+      {
+        input: '*$5*USD and *$a*b$*',
+        expectedEmph: '<em>$5</em>',
+        expectedMath: '<em><code class="md-math-inline md-math-fallback">a*b</code></em>',
+        findQuery: '$5',
+        expectedMarks: 1,
+      },
+      {
+        input: '__only $10__,$x$',
+        expectedEmph: '<strong>only $10</strong>',
+        expectedMath: '<code class="md-math-inline md-math-fallback">x</code>',
+        findQuery: '$10',
+        expectedMarks: 1,
+      },
+      {
+        input: '_$5_,$x$',
+        expectedEmph: '<em>$5</em>',
+        expectedMath: '<code class="md-math-inline md-math-fallback">x</code>',
+        findQuery: '$5',
+        expectedMarks: 1,
+      },
+      {
+        input: '~~$10~~,$x$',
+        expectedEmph: '<del>$10</del>',
+        expectedMath: '<code class="md-math-inline md-math-fallback">x</code>',
+        findQuery: '$10',
+        expectedMarks: 1,
+      },
+      {
+        input: '==$10==,$x$',
+        expectedEmph: '<mark class="md-mark">$10</mark>',
+        expectedMath: '<code class="md-math-inline md-math-fallback">x</code>',
+        findQuery: '$10',
+        expectedMarks: 1,
+      },
+      {
+        input: '***$10***,$x$',
+        expectedEmph: '<strong><em>$10</em></strong>',
+        expectedMath: '<code class="md-math-inline md-math-fallback">x</code>',
+        findQuery: '$10',
+        expectedMarks: 1,
+      },
+    ];
+
+    for (const tc of cases) {
+      const html = renderToStaticMarkup(
+        createElement(MarkdownView, { content: tc.input, isStreaming: false }),
+      );
+      expect(html).toContain(tc.expectedEmph);
+      expect(html).toContain(tc.expectedMath);
+      expect(html).not.toContain('x$');
+
+      const findHtml = renderToStaticMarkup(
+        createElement(MarkdownView, { content: tc.input, isStreaming: false, findQuery: tc.findQuery }),
+      );
+      const marks = (findHtml.match(/class="chat-find-mark"/g) ?? []).length;
+      expect(marks).toBe(tc.expectedMarks);
+      expect(countMarkdownOccurrences(tc.input, tc.findQuery)).toBe(marks);
+    }
+
+    const multiPriceDoc = '**cost $5** and **price $10.00** ($x$)';
+    const thinkingHtml = renderToStaticMarkup(
+      createElement(AgentHubThinkingAccordion, {
+        text: multiPriceDoc,
+        defaultOpen: true,
+        isLive: false,
+        findQuery: '$10.00',
+      }),
+    );
+    expect(thinkingHtml).toContain('<strong><span>cost $5</span></strong>');
+    expect(thinkingHtml).toContain('<mark class="chat-find-mark">$10.00</mark>');
+    expect(thinkingHtml).toContain('<code class="md-math-inline md-math-fallback">x</code>');
+    expect(countMarkdownOccurrences(multiPriceDoc, '$10.00')).toBe(1);
+
+    // Direct tokenizer check matching reviewer repro for unit-adjacent italic prices
+    const tokens: Array<[InlineMarkdownTokenKind, string]> = [];
+    scanInlineMarkdown('Cost: *$5*USD; formula ($x$)', 0, (kind, value) => {
+      tokens.push([kind, value]);
+    });
+    expect(tokens).toEqual([
+      ['plain', 'Cost: '],
+      ['italic', '$5'],
+      ['plain', 'USD; formula ('],
+      ['math', 'x'],
+      ['plain', ')'],
+    ]);
+
+    // Valid italic math containing tight * / _ (superscripts, multiplication, braced/macro subscripts) must stay intact
+    const validItalicMathCases: Array<[string, string]> = [
+      ['*$f^*(x)$*', '<em><code class="md-math-inline md-math-fallback">f^*(x)</code></em>'],
+      ['*$f^{*}(x)$*', '<em><code class="md-math-inline md-math-fallback">f^{*}(x)</code></em>'],
+      ['*$A^*$*', '<em><code class="md-math-inline md-math-fallback">A^*</code></em>'],
+      ['*$a*b$*', '<em><code class="md-math-inline md-math-fallback">a*b</code></em>'],
+      ['*$5*(x+1)$*', '<em><code class="md-math-inline md-math-fallback">5*(x+1)</code></em>'],
+      ['*see $a*b$,$c$*', '<em>see <code class="md-math-inline md-math-fallback">a*b</code>,<code class="md-math-inline md-math-fallback">c</code></em>'],
+      ['*$a*b$* and *$c*d$*', '<em><code class="md-math-inline md-math-fallback">a*b</code></em> and <em><code class="md-math-inline md-math-fallback">c*d</code></em>'],
+      ['_$x_{i+1}$_', '<em><code class="md-math-inline md-math-fallback">x_{i+1}</code></em>'],
+      ['_$x_\\alpha$_', '<em><code class="md-math-inline md-math-fallback">x_\\alpha</code></em>'],
+    ];
+    for (const [input, expected] of validItalicMathCases) {
+      const html = renderToStaticMarkup(
+        createElement(MarkdownView, { content: input, isStreaming: false }),
+      );
+      expect(html).toContain(expected);
+      expect(countMarkdownOccurrences(input, '$')).toBe(0);
+    }
   });
 });

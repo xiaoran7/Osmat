@@ -18,6 +18,7 @@ export interface ParsedHeredoc {
 export interface ParsedSegment {
   tokens: ShellToken[];
   redirections: ShellToken[];
+  inputRedirections: ShellToken[];
   missingRedirTarget: boolean;
   nestedCommands: string[];
   heredocs: ParsedHeredoc[];
@@ -294,6 +295,7 @@ export function tokenizeSegments(input: string): {
   let unclosedQuote = false;
   let tokens: ShellToken[] = [];
   let redirections: ShellToken[] = [];
+  let inputRedirections: ShellToken[] = [];
   let missingRedirTarget = false;
   let expectingRedirTarget = false;
   let expectingInputRedir = false;
@@ -316,6 +318,7 @@ export function tokenizeSegments(input: string): {
     if (
       tokens.length > 0 ||
       redirections.length > 0 ||
+      inputRedirections.length > 0 ||
       missingRedirTarget ||
       nestedCommands.length > 0 ||
       heredocs.length > 0 ||
@@ -325,6 +328,7 @@ export function tokenizeSegments(input: string): {
       segments.push({
         tokens,
         redirections,
+        inputRedirections,
         missingRedirTarget,
         nestedCommands,
         heredocs,
@@ -337,6 +341,7 @@ export function tokenizeSegments(input: string): {
       });
       tokens = [];
       redirections = [];
+      inputRedirections = [];
       nestedCommands = [];
       heredocs = [];
       hereStrings = [];
@@ -406,6 +411,7 @@ export function tokenizeSegments(input: string): {
                 segments.push({
                   tokens: [],
                   redirections: [],
+                  inputRedirections: [],
                   missingRedirTarget: false,
                   nestedCommands: bodyNested,
                   heredocs: [],
@@ -648,6 +654,7 @@ export function tokenizeSegments(input: string): {
       hereStrings.push(tok);
       expectingHereString = false;
     } else if (expectingInputRedir) {
+      inputRedirections.push(tok);
       expectingInputRedir = false;
     } else {
       tokens.push(tok);

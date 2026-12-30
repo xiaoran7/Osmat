@@ -705,7 +705,7 @@ describe('PlatformDevicesPanel post-unmount mutation guards', () => {
     expect(store.pushToast).not.toHaveBeenCalled();
   });
 
-  it('skips post-unmount loadDevices() and toasts when handleConfirmRevoke settles after unmount', async () => {
+  it('skips post-unmount loadDevices() while still emitting confirmation toast when handleConfirmRevoke resolves after unmount', async () => {
     const revokeDeferred = createDeferred<Response>();
     let deviceFetchCount = 0;
     vi.stubGlobal(
@@ -767,8 +767,8 @@ describe('PlatformDevicesPanel post-unmount mutation guards', () => {
     await revokePromise;
     await flushMicrotasks();
 
-    // Must not call loadDevices() again or pushToast after unmount
+    // Must not call loadDevices() again after unmount, while still emitting confirmation toast
     expect(deviceFetchCount).toBe(1);
-    expect(store.pushToast).not.toHaveBeenCalled();
+    expect(store.pushToast).toHaveBeenCalledWith('Device revoked');
   });
 });

@@ -293,8 +293,8 @@ class AndroidCrossDeviceBridgeTest {
                           "hello": {
                             "device_name": "Workstation-Alpha",
                             "host_generation": "hg-99",
-                            "workspaces": ["ws-alpha", "ws-beta"],
-                            "workspace_labels": {"ws-alpha": "D:/ProjA", "ws-beta": "D:/ProjB"}
+                            "workspaces": ["ws-alpha-0123456789abcdef", "ws-beta-0123456789abcdef"],
+                            "workspace_labels": {"ws-alpha-0123456789abcdef": "D:/ProjA", "ws-beta-0123456789abcdef": "D:/ProjB"}
                           }
                         },
                         {
@@ -302,7 +302,7 @@ class AndroidCrossDeviceBridgeTest {
                           "online": true,
                           "hello": {
                             "device_name": "MissingGenBox",
-                            "workspaces": ["ws-1"]
+                            "workspaces": ["ws-1-0123456789abcdef"]
                           }
                         },
                         {
@@ -390,6 +390,7 @@ class AndroidCrossDeviceBridgeTest {
             assertEquals(newCmdEnvelope["hub_session_id"], queued["hubSessionId"])
             assertEquals(newCmdEnvelope["client_cmd_id"], queued["commandId"])
             assertEquals("queued", queued["status"]?.jsonPrimitive?.content)
+            assertEquals("ws-beta-0123456789abcdef", queued["workspaceId"]?.jsonPrimitive?.contentOrNull)
             assertFalse("accepted" in queued)
             fun readCommand(commandId: String) = bridge.executePcTool("pc_control", buildJsonObject {
                 put("runnerId", "pc-1")
@@ -412,7 +413,7 @@ class AndroidCrossDeviceBridgeTest {
             val newCmd = newCmdEnvelope["command"]!!.jsonObject
             assertEquals("connect", newCmd["action"]?.jsonPrimitive?.contentOrNull)
             assertEquals("create", newCmd["mode"]?.jsonPrimitive?.contentOrNull)
-            assertEquals("ws-beta", newCmd["workspace_path"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("ws-beta-0123456789abcdef", newCmd["workspace_path"]?.jsonPrimitive?.contentOrNull)
             assertEquals("codex", newCmd["agent_type"]?.jsonPrimitive?.contentOrNull)
             assertEquals("run unit tests", newCmd["initial_prompt"]!!.jsonObject["text"]?.jsonPrimitive?.contentOrNull)
 
@@ -461,20 +462,19 @@ class AndroidCrossDeviceBridgeTest {
             assertFalse(okNoGen)
             assertTrue(bodyNoGen.contains("MISSING_HOST_GENERATION"))
 
-            // 4. Empty workspaces -> fail clearly with NO_AUTHORIZED_WORKSPACE; invalid workspace -> INVALID_WORKSPACE
+            // 4. Empty or invalid workspace -> fail clearly with INVALID_WORKSPACE_ID
             val (okNoWs, bodyNoWs) = bridge.executePcTool(
                 "pc_control",
                 buildJsonObject { put("runnerId", "pc-no-ws"); put("action", "dispatch_session"); put("prompt", "hi") },
             )!!
             assertFalse(okNoWs)
-            assertTrue(bodyNoWs.contains("NO_AUTHORIZED_WORKSPACE"))
-
+            assertTrue(bodyNoWs.contains("INVALID_WORKSPACE_ID"))
             val (okBadWs, bodyBadWs) = bridge.executePcTool(
                 "pc_control",
                 buildJsonObject { put("runnerId", "pc-1"); put("action", "dispatch_session"); put("prompt", "hi"); put("workspacePath", "ws-nope") },
             )!!
             assertFalse(okBadWs)
-            assertTrue(bodyBadWs.contains("INVALID_WORKSPACE"))
+            assertTrue(bodyBadWs.contains("INVALID_WORKSPACE_ID"))
 
             // 5. Telemetry endpoint uses /system, returns RUNNER_NOT_FOUND (or upstream code) on 404, and UNSUPPORTED_GATEWAY_FEATURE only on 501
             val (okSys, bodySys) = bridge.executePcTool(
@@ -544,8 +544,8 @@ class AndroidCrossDeviceBridgeTest {
             assertTrue(invBody.contains("RUNNER_OFFLINE"))
 
             assertTrue(bridge.tryHandleLoopbackRoute("POST", "/v1/cross-device/invoke", """{"tool":"pc_control","input":{"runnerId":"pc-no-ws","action":"dispatch_session","prompt":"hi"}}""") { st, p -> invStatus = st; invBody = p })
-            assertEquals(502, invStatus)
-            assertTrue(invBody.contains("NO_AUTHORIZED_WORKSPACE"))
+            assertEquals(400, invStatus)
+            assertTrue(invBody.contains("INVALID_WORKSPACE_ID"))
 
             assertTrue(bridge.tryHandleLoopbackRoute("POST", "/v1/cross-device/invoke", """{"tool":"pc_control","input":{"runnerId":"pc-no-gen","action":"dispatch_session","prompt":"hi"}}""") { st, p -> invStatus = st; invBody = p })
             assertEquals(502, invStatus)
@@ -702,7 +702,7 @@ class AndroidCrossDeviceBridgeTest {
                           "hello": {
                             "device_name": "AbortBox",
                             "host_generation": "hg-abort",
-                            "workspaces": ["ws-1"]
+                            "workspaces": ["ws-1-0123456789abcdef"]
                           }
                         }
                       ],

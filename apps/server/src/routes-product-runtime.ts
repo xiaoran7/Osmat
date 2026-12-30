@@ -10,7 +10,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { classifyRunError, deriveBranchPromptKey, isReasoningEffort, parseContextPolicy, resolveBranchTodos } from '@osmat/protocol';
 import type {
   ExecutionPlane, HarnessMode, ModelDescriptor, ModelStrengthProfile,
-  TerminalEngineKind,
+  ResolvedHarnessMode, TerminalEngineKind,
 } from '@osmat/protocol';
 import {
   analyzeTaskPrompt, formatShanghaiDate, initializeLoopToolSurface,
@@ -38,6 +38,7 @@ import { sessionToolRuntimes } from './session-tool-runtimes.js';
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
 import {
   attachGatewayAdapterToStreamTurn,
+  attachKeyPoolToStreamTurn,
   isFallbackMagpieAllowed,
   resolveFallbackMagpieUrl,
   resolveGatewayAdapter,
@@ -102,6 +103,10 @@ export async function handleProductRuntimeRoute(
         : (existingSession?.strengthProfile ?? 'auto');
     const rawMode: HarnessMode = typeof body.harnessMode === 'string' ? (body.harnessMode as HarnessMode) : (existingSession?.harnessMode ?? settings.defaultHarnessMode);
     const harnessMode = resolveEffectiveHarnessMode(rawMode, strengthProfile);
+    const { permissionPolicy } = resolveRuntimePermissionConfig({
+      requestedPolicy: parseRequestedPermissionPolicy(body.permissionPolicy),
+      requestedMode: harnessMode,
+    });
     const executionPlane: ExecutionPlane = typeof body.executionPlane === 'string' ? (body.executionPlane as ExecutionPlane) : (existingSession?.executionPlane ?? settings.defaultExecutionPlane);
     // A standalone preview may ignore an unknown path. Session previews must match execution.
     const resolvedWsRoot = !sessionId && typeof body.workspacePath === 'string'
@@ -123,7 +128,7 @@ export async function handleProductRuntimeRoute(
         fetchImpl: options.fetchImpl,
       }),
       probeHostCapabilities(options, previewRoot),
-      resolveWorkspaceSkillsAsync(productStore, previewRoot),
+      resolveWorkspaceSkillsAsync(productStore, previewRoot, { invalidatePromptCache: false }),
     ]);
     const diy = { ...store.getDiyProfile(), defaultExecutionPlane: executionPlane };
     const samplePrompt = typeof body.prompt === 'string' && body.prompt.trim() ? body.prompt.trim() : 'Inspect workspace and verify changes.';
@@ -138,7 +143,7 @@ export async function handleProductRuntimeRoute(
     const extraTools = composeExtraToolRuntimes([magpieRuntime, ...sessionToolRuntimes(options, previewRoot, sessionId ?? '')]).extraTools ?? [];
     const { activeTools, deferredToolPool, toolSchemaMap } = initializeLoopToolSurface({
       decision, surface: decision.executionPlane === 'phone-direct-api' ? 'android' : 'desktop', adbConnected,
-      subagentDepth: 0, readonlySubagent: false,
+      subagentDepth: 0, readonlySubagent: false, permissionPolicy,
       options: { tieredTools: useTieredTools, extraTools, allowedToolNames: leadRunLimits(options.teams, sessionId ?? '')?.toolNames, priorEntries: existingSession?.entries, activeLeafId: effectiveActiveLeafId },
     });
     const deferredTools = deferredToolPool.filter((tool) => !toolSchemaMap.has(tool.name));
@@ -148,14 +153,15 @@ export async function handleProductRuntimeRoute(
     const resolvedRules = resolveEnabledProjectRules(productStore.osmatHome?.rootDir, previewRoot);
 
     const compileParams = {
-      model, decision, diy, strengthProfile, capabilities, agentsMdContent: resolvedRules.content,
+      model, decision, diy, strengthProfile, permissionPolicy, capabilities, agentsMdContent: resolvedRules.content,
       skills: scopedSkills.skills,
       memory: own.memoryStore.getState(),
       startInstruction: own.startInstruction, activeToolNames: activeTools.map(tool => tool.name), toolSchemas: activeTools, registeredTools, conversationDate: conversationDate(existingSession?.createdAt),
     };
     const branchKey = deriveBranchPromptKey(existingSession?.entries ?? [], effectiveActiveLeafId);
     const { prompt: basePrompt, fromCache } = resolvePreviewPrompt({
-      liveCache: productStore.promptCache, sessionId, branchKey, compileParams, invalidate: body.invalidate === true,
+      liveCache: productStore.promptCache, sessionId, branchKey, compileParams,
+      invalidate: body.invalidate === true, unfreezeSnapshots: body.unfreezeSnapshots === true,
     });
     const prompt = { ...basePrompt, deferredToolNames, registeredTools, rulesSummary: resolvedRules.summary };
     sendJson(res, 200, { ok: true, ...(sessionId ? { sessionId } : {}), fromCache, prompt, ...prompt });
@@ -367,6 +373,7 @@ export async function handleProductRuntimeRoute(
     }
     const effectiveActiveLeafId = hasBranchParent ? branchParent : session.activeLeafId;
     let streamedPersistCount = 0;
+    let fallbackHarnessMode: ResolvedHarnessMode = requestedMode === 'auto' ? 'pi-sovereign' : requestedMode;
 
     const runEpoch = productStore.getSessionEpoch(session.sessionId);
     const maxTurns = typeof body.maxTurns === 'number' && Number.isFinite(body.maxTurns) ? Math.max(1, Math.min(64, Math.floor(body.maxTurns))) : 25;
@@ -477,10 +484,22 @@ export async function handleProductRuntimeRoute(
           : typeof body.apiKey === 'string' && body.apiKey.trim()
             ? body.apiKey
             : '';
-      const { apiKey, hasExplicitKey: hasExplicitRunKey } = resolveUpstreamApiKey({
+      const activeProfile =
+        (settings.modelProfiles ?? []).find((p) => p.id === settings.activeModelProfileId) ??
+        settings.modelProfiles?.[0];
+      const {
+        apiKey,
+        apiKeyPool,
+        enabledPoolKeys,
+        poolScopeKey,
+        hasExplicitKey: hasExplicitRunKey,
+        allowStoredKey,
+      } = resolveUpstreamApiKey({
         endpointBase,
         storedBaseUrl: configuredStoredBase,
         storedApiKey: settings.upstreamApiKey,
+        storedApiKeys: activeProfile?.apiKeys,
+        profileId: activeProfile?.id,
         requestedBaseOverride,
         rawExplicitKey: rawRunKey,
       });
@@ -523,13 +542,14 @@ export async function handleProductRuntimeRoute(
               onDiscovery: (outcome) => { liveDiscovery = outcome; },
             }),
         probeHostCapabilities(options, effectiveWsRoot),
-        resolveWorkspaceSkillsAsync(productStore, effectiveWsRoot),
+        resolveWorkspaceSkillsAsync(productStore, effectiveWsRoot, { invalidatePromptCache: false }),
       ]));
 
       const effectiveDiy = { ...store.getDiyProfile(), defaultExecutionPlane: requestedPlane };
       const taskProfile = analyzeTaskPrompt(effectivePrompt, requestedPlane === 'phone-direct-api' ? 'android' : 'desktop');
       if (attachedImages) taskProfile.hasVisualInput = true;
       const decision = routeTaskAndModel(model, taskProfile, effectiveDiy, requestedMode);
+      fallbackHarnessMode = decision.resolvedMode;
       runCtrl.acceptsSteerImages = !decision.enabledGuards.includes('multimodal-context-firewall');
       if (isReasoningEffort(requestedEffort) && model.supportedEfforts.includes(requestedEffort)) {
         decision.recommendedEffort = requestedEffort;
@@ -558,7 +578,14 @@ export async function handleProductRuntimeRoute(
       });
 
       const baseStreamTurn = createMultiProtocolWireStreamer(options.streamTurnOverride, options.fetchImpl);
-      const streamTurnWithAdapter = attachGatewayAdapterToStreamTurn(baseStreamTurn, gatewayAdapter, endpointBase);
+      const streamTurnWithPool = !hasExplicitRunKey && allowStoredKey && enabledPoolKeys.length > 0
+        ? attachKeyPoolToStreamTurn(baseStreamTurn, {
+            poolScopeKey,
+            enabledPoolKeys,
+            initialCandidates: apiKeyPool,
+          })
+        : baseStreamTurn;
+      const streamTurnWithAdapter = attachGatewayAdapterToStreamTurn(streamTurnWithPool, gatewayAdapter, endpointBase);
 
       const composedExtras = composeExtraToolRuntimes([
         options.magpiePlugin?.createMcpToolRuntime(options.fetchImpl) ?? null,
@@ -725,7 +752,8 @@ export async function handleProductRuntimeRoute(
               title: 'User Prompt',
               content: effectivePrompt, memoryWorkspace: null,
               ...(attachedImages ? { images: attachedImages } : {}),
-              harnessMode: 'pi-sovereign',
+              ...(attachedDocuments ? { documents: attachedDocuments } : {}),
+              harnessMode: fallbackHarnessMode,
               modelId: requestedModelId || settings.defaultModelId,
             },
           ],

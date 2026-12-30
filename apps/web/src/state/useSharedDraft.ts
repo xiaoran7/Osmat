@@ -91,6 +91,7 @@ export function migrateSharedDraftSyncState(
 }
 
 const endpointCapabilities = new Map<string, DraftEndpointCapability>();
+const inferredUnsupportedEndpoints = new Set<string>();
 const capabilityListeners = new Set<() => void>();
 let capabilityResetGen = 0;
 const draftEditGenerations = new Map<string, number>();
@@ -142,13 +143,43 @@ export function getDraftEndpointCapability(endpoint?: string): DraftEndpointCapa
 
 export function setDraftEndpointCapability(endpoint: string | undefined, capability: DraftEndpointCapability): void {
   const key = normalizeDraftEndpoint(endpoint);
+  inferredUnsupportedEndpoints.delete(key);
   if (endpointCapabilities.get(key) === capability) return;
   endpointCapabilities.set(key, capability);
   notifyDraftCapabilityListeners();
 }
 
+export function syncDraftEndpointCapabilityFromSnapshot(
+  endpoint: string | undefined,
+  snapshot: {
+    gateway?: unknown;
+    error?: unknown;
+    archives?: unknown;
+    sessions?: ReadonlyArray<{ composer?: unknown }>;
+  },
+): void {
+  if (snapshot.gateway || snapshot.error || snapshot.archives === undefined) return;
+  const key = normalizeDraftEndpoint(endpoint);
+  const current = endpointCapabilities.get(key) ?? 'unknown';
+  if (snapshot.archives === null) {
+    const hasComposerField = Boolean(snapshot.sessions?.some((session) => session.composer !== undefined));
+    if (!hasComposerField && current === 'unknown') {
+      inferredUnsupportedEndpoints.add(key);
+      endpointCapabilities.set(key, 'unsupported');
+      notifyDraftCapabilityListeners();
+    }
+    return;
+  }
+  if (current === 'unsupported' && inferredUnsupportedEndpoints.has(key)) {
+    inferredUnsupportedEndpoints.delete(key);
+    endpointCapabilities.delete(key);
+    notifyDraftCapabilityListeners();
+  }
+}
+
 export function resetDraftEndpointCapabilities(): void {
   capabilityResetGen += 1;
+  inferredUnsupportedEndpoints.clear();
   if (endpointCapabilities.size === 0) return;
   endpointCapabilities.clear();
   notifyDraftCapabilityListeners();

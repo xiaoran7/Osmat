@@ -368,6 +368,9 @@ describe('ACP bridge approval auto-denial, per-session concurrency & stdin EOF c
       dataDir,
       streamTurn: async (req) => {
         const text = JSON.stringify(req.messages);
+        if (text.includes('STDIO_FAST_B')) {
+          return makeTurnResult(req, { stopReason: 'end_turn', text: 'B fast' });
+        }
         if (text.includes('STDIO_SLOW_A')) {
           markAStarted();
           await new Promise<void>((resolveWait) => {

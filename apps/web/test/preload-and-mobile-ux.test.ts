@@ -428,7 +428,7 @@ describe('@osmat/web preload, popover bounds & desktop/mobile UX regressions', (
       setRightSidebarWidth: () => {},
       pushToast: () => {},
       selectWorkspacePath: async () => {},
-      refreshWorkspaceGit: async () => null,
+      refreshWorkspaceGit: async () => ({ ok: false, error: '', aborted: false }),
     } as unknown as OsmatProductStore;
 
     const desktopSidebarHtml = renderToStaticMarkup(

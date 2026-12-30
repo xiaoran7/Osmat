@@ -4,7 +4,7 @@
 use crate::host_runtime::{
     ensure_local_hub_online_for_watchdog, generate_csprng_hex_token, is_local_hub_healthy,
 };
-use crate::power_wake::{global_wake, notify_watchdog_wake, PowerWakeSignal};
+use crate::power_wake::{hub_wake, notify_hub_watchdog_wake, PowerWakeSignal};
 use osmat_runner::watchdog::{COOLDOWN_RETRY_SECS, FAST_BACKOFFS_MS, HEALTHY_RESET_SECS};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -19,7 +19,7 @@ static HUB_WATCHDOG_RESET_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn reset_hub_watchdog_backoff() {
     HUB_WATCHDOG_RESET_EPOCH.fetch_add(1, Ordering::SeqCst);
-    notify_watchdog_wake();
+    notify_hub_watchdog_wake();
 }
 
 pub fn local_hub_api_token() -> &'static str {
@@ -319,7 +319,7 @@ pub fn spawn_hub_watchdog_once(stop_flag: &'static AtomicBool) {
         .spawn(move || {
             run_hub_watchdog_loop(
                 stop_flag,
-                global_wake(),
+                hub_wake(),
                 &HUB_WATCHDOG_RESET_EPOCH,
                 || {
                     is_local_hub_healthy(600)

@@ -4,24 +4,53 @@
 use super::*;
 
 fn enter_legacy_takeover_guard(
+    op_gen: u64,
     shutting_down: &AtomicBool,
     stop_requested: &AtomicBool,
     lifecycle_gen: &AtomicU64,
-) -> Result<u64, Box<RunnerActionOutcome>> {
-    let op_gen = lifecycle_gen.load(Ordering::SeqCst);
-    if let Some(outcome) = check_shutdown_guard(shutting_down) {
-        return Err(Box::new(outcome));
+) -> Result<(), StartupCommitOutcome> {
+    if shutting_down.load(Ordering::SeqCst) {
+        return Err(StartupCommitOutcome::ShuttingDown);
+    }
+    if lifecycle_gen.load(Ordering::SeqCst) != op_gen {
+        return Err(StartupCommitOutcome::Superseded);
     }
     stop_requested.store(false, Ordering::SeqCst);
-    if let Some(outcome) = outcome_for_startup_abort(check_startup_generation(
-        op_gen,
-        shutting_down,
-        stop_requested,
-        lifecycle_gen,
-    )) {
-        return Err(Box::new(outcome));
+    match check_startup_generation(op_gen, shutting_down, stop_requested, lifecycle_gen) {
+        StartupCommitOutcome::Committed => Ok(()),
+        StartupCommitOutcome::ShuttingDown => {
+            stop_requested.store(true, Ordering::SeqCst);
+            Err(StartupCommitOutcome::ShuttingDown)
+        }
+        abort => Err(abort),
     }
-    Ok(op_gen)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LegacyTakeoverPrepError {
+    Precondition(&'static str, String),
+    Lifecycle(StartupCommitOutcome),
+}
+
+/// Validates shutdown, legacy takeover preconditions, and `op_gen` right before terminating
+/// legacy processes, then clears any stale `RUNNER_STOP_REQUESTED` flag from an earlier stop.
+pub(super) fn prepare_legacy_takeover(
+    live: &osmat_runner::LocalRunnerLiveProbe,
+    op_gen: u64,
+    shutting_down: &AtomicBool,
+    stop_requested: &AtomicBool,
+    lifecycle_gen: &AtomicU64,
+) -> Result<Vec<osmat_runner::DetectedRunnerProcess>, LegacyTakeoverPrepError> {
+    if shutting_down.load(Ordering::SeqCst) {
+        return Err(LegacyTakeoverPrepError::Lifecycle(
+            StartupCommitOutcome::ShuttingDown,
+        ));
+    }
+    let legacy_procs = validate_legacy_takeover_preconditions(live)
+        .map_err(|(code, msg)| LegacyTakeoverPrepError::Precondition(code, msg))?;
+    enter_legacy_takeover_guard(op_gen, shutting_down, stop_requested, lifecycle_gen)
+        .map_err(LegacyTakeoverPrepError::Lifecycle)?;
+    Ok(legacy_procs)
 }
 
 /// Safely cuts over this machine from an external standalone `agenthub-runner.exe` to
@@ -31,16 +60,12 @@ pub fn takeover_legacy_runner(disable_legacy_autostart: bool) -> RunnerActionOut
         return outcome;
     }
     WATCHDOG_RESET_GEN.fetch_add(1, Ordering::SeqCst);
-    notify_watchdog_wake();
+    notify_runner_watchdog_wake();
     let _guard = runner_op_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let op_gen = match enter_legacy_takeover_guard(
-        &APP_SHUTTING_DOWN,
-        &RUNNER_STOP_REQUESTED,
-        &RUNNER_LIFECYCLE_GEN,
-    ) {
-        Ok(op_gen) => op_gen,
-        Err(outcome) => return *outcome,
-    };
+    let op_gen = RUNNER_LIFECYCLE_GEN.load(Ordering::SeqCst);
+    if let Some(outcome) = check_shutdown_guard(&APP_SHUTTING_DOWN) {
+        return outcome;
+    }
     if is_managed_runner_alive().is_some() {
         return RunnerActionOutcome {
             ok: true,
@@ -63,12 +88,26 @@ pub fn takeover_legacy_runner(disable_legacy_autostart: bool) -> RunnerActionOut
     let osmat_dir = osmat_runner_home_dir();
     let legacy_dir = legacy_agenthub_home_dir();
     let live = probe_local_runner_live(port, &osmat_dir, &legacy_dir);
-    if let Some(outcome) = check_shutdown_guard(&APP_SHUTTING_DOWN) {
-        return outcome;
-    }
-    let legacy_procs = match validate_legacy_takeover_preconditions(&live) {
+    let legacy_procs = match prepare_legacy_takeover(
+        &live,
+        op_gen,
+        &APP_SHUTTING_DOWN,
+        &RUNNER_STOP_REQUESTED,
+        &RUNNER_LIFECYCLE_GEN,
+    ) {
         Ok(procs) => procs,
-        Err((code, msg)) => return runner_err_refresh(code, msg),
+        Err(LegacyTakeoverPrepError::Precondition(code, msg)) => {
+            return runner_err_refresh(code, msg);
+        }
+        Err(LegacyTakeoverPrepError::Lifecycle(abort)) => {
+            return outcome_for_startup_abort(abort).unwrap_or_else(|| {
+                runner_err(
+                    "RUNNER_STOP_REQUESTED",
+                    "接管过程中已收到停止请求，已中止接管旧版 Runner".to_string(),
+                    get_osmat_runner_status(),
+                )
+            });
+        }
     };
 
     let terminated_pids: Vec<u32> = legacy_procs.iter().map(|p| p.pid).collect();
@@ -168,7 +207,8 @@ mod tests {
         let stop_requested = AtomicBool::new(true);
         let lifecycle_gen = AtomicU64::new(1);
 
-        let op_gen = enter_legacy_takeover_guard(&shutting_down, &stop_requested, &lifecycle_gen)
+        let op_gen = lifecycle_gen.load(Ordering::SeqCst);
+        enter_legacy_takeover_guard(op_gen, &shutting_down, &stop_requested, &lifecycle_gen)
             .expect("prior stop must not block takeover entry");
         assert_eq!(op_gen, 1);
         assert!(
@@ -213,7 +253,8 @@ mod tests {
 
         let takeover = thread::spawn(move || {
             let _guard = op_bg.lock().unwrap_or_else(|e| e.into_inner());
-            let op_gen = enter_legacy_takeover_guard(&sd_bg, &stop_bg, &gen_bg)
+            let op_gen = gen_bg.load(Ordering::SeqCst);
+            enter_legacy_takeover_guard(op_gen, &sd_bg, &stop_bg, &gen_bg)
                 .expect("stale stop flag must be cleared on takeover entry");
             entered_bg.store(true, Ordering::SeqCst);
             wait_for_legacy_runner_release(
@@ -254,7 +295,8 @@ mod tests {
         let stop_requested = AtomicBool::new(true);
         let lifecycle_gen = AtomicU64::new(2);
 
-        let op_gen = enter_legacy_takeover_guard(&shutting_down, &stop_requested, &lifecycle_gen)
+        let op_gen = lifecycle_gen.load(Ordering::SeqCst);
+        enter_legacy_takeover_guard(op_gen, &shutting_down, &stop_requested, &lifecycle_gen)
             .expect("stale stop flag must be cleared on takeover entry");
         assert!(!stop_requested.load(Ordering::SeqCst));
 
@@ -286,8 +328,9 @@ mod tests {
         let stop_requested = AtomicBool::new(true);
         let lifecycle_gen = AtomicU64::new(3);
 
-        let err = enter_legacy_takeover_guard(&shutting_down, &stop_requested, &lifecycle_gen)
+        let abort = enter_legacy_takeover_guard(3, &shutting_down, &stop_requested, &lifecycle_gen)
             .expect_err("APP_SHUTTING_DOWN must refuse takeover entry");
+        let err = outcome_for_startup_abort(abort).unwrap();
         assert!(!err.ok);
         assert_eq!(err.error.as_deref(), Some("APP_SHUTTING_DOWN"));
         assert!(

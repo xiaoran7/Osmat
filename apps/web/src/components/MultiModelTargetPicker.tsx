@@ -7,10 +7,13 @@
 import { memo, useId, useMemo, useRef, type MutableRefObject, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import type { ModelDescriptor } from '@osmat/protocol';
-import { parseModelMentionsFromPrompt } from '../lib/composerMentionProviders';
-import { clearAcceptedLocalDraft, shouldClearSubmittedDraft } from '../lib/composerSubmitPreflight';
+import { parseModelMentionsFromPrompt, stripModelMentionsFromPrompt } from '../lib/composerMentionProviders';
+import { clearSubmittedComposerText } from '../lib/composerSubmitPreflight';
+import { runWithDocumentSubmitPreflight, type DocumentSubmitModelLike } from '../lib/documentSubmitPreflight';
+import type { DocumentExtractFetchFn } from '../lib/documentAttachmentIntake';
 import { triggerOsmatHaptic } from '../state/uiPreferences';
 import type { OsmatProductStore } from '../types/product';
+import { writeSessionDraft } from '../utils/experienceContinuity';
 import { handleRovingSelectionKeyDown, resolveRovingTabIndex } from '../utils/useAccessibleOverlay';
 import { useComposerPopoverStyle, useComposerPopoverFocus } from './ComposerModelPopover';
 import { IconCheck, IconClose, IconLayers } from './Icons';
@@ -25,9 +28,13 @@ export function resolveEffectiveCompareTargets(
   models: ReadonlyArray<Pick<ModelDescriptor, 'id' | 'displayName'>>,
 ): { modelIds: string[]; mentionedModelIds: string[]; cleanedPrompt: string } {
   const { mentionedModelIds, cleanedPrompt } = parseModelMentionsFromPrompt(composerText, models);
+  const validModelIds = models.length > 0 ? new Set(models.map((m) => m.id)) : null;
+  const activePickerIds = validModelIds
+    ? pickerModelIds.filter((id) => validModelIds.has(id.trim()))
+    : pickerModelIds;
   const seen = new Set<string>();
   const merged: string[] = [];
-  for (const id of [...pickerModelIds, ...mentionedModelIds]) {
+  for (const id of [...activePickerIds, ...mentionedModelIds]) {
     const clean = id.trim();
     if (!clean || seen.has(clean)) continue;
     seen.add(clean);
@@ -35,6 +42,48 @@ export function resolveEffectiveCompareTargets(
     if (merged.length >= MAX_COMPARE_TARGETS) break;
   }
   return { modelIds: merged, mentionedModelIds, cleanedPrompt };
+}
+
+export function resolveLocalSubmissionTargets(params: {
+  alreadyExpanded: boolean;
+  rawText: string;
+  pickerModelIds: readonly string[];
+  models: ReadonlyArray<Pick<ModelDescriptor, 'id' | 'displayName'>>;
+  compareTargets: { modelIds: string[]; mentionedModelIds: string[]; cleanedPrompt: string };
+}): { compareModelIds: string[]; cleanedPrompt: string; expandedPrompt?: string } {
+  if (!params.alreadyExpanded) {
+    return {
+      compareModelIds: params.compareTargets.modelIds,
+      cleanedPrompt: params.compareTargets.cleanedPrompt,
+    };
+  }
+  const expandedTargets = resolveEffectiveCompareTargets(params.pickerModelIds, params.rawText, params.models);
+  return {
+    compareModelIds: expandedTargets.modelIds,
+    cleanedPrompt: expandedTargets.cleanedPrompt,
+    expandedPrompt: expandedTargets.cleanedPrompt,
+  };
+}
+
+export function updateCompareSelectionAndDraft(params: {
+  store: Pick<OsmatProductStore, 'compareModelIds' | 'setCompareModelIds' | 'models' | 'setComposerText'>;
+  composerTextRef: MutableRefObject<string>;
+  draftScopeKey: string;
+  removeModelId?: string;
+}): void {
+  const { store, composerTextRef, draftScopeKey, removeModelId } = params;
+  const validModelIds = store.models.length > 0 ? new Set(store.models.map((m) => m.id)) : null;
+  const nextPickerIds = removeModelId === undefined
+    ? []
+    : (store.compareModelIds ?? []).filter((m) => m !== removeModelId && (!validModelIds || validModelIds.has(m.trim())));
+  store.setCompareModelIds?.(nextPickerIds);
+  const currentText = composerTextRef.current;
+  const nextText = stripModelMentionsFromPrompt(currentText, store.models, removeModelId);
+  if (nextText !== currentText) {
+    composerTextRef.current = nextText;
+    writeSessionDraft(draftScopeKey, nextText);
+    store.setComposerText(nextText);
+  }
 }
 
 export function submitLocalOrComparePrompt(params: {
@@ -47,6 +96,10 @@ export function submitLocalOrComparePrompt(params: {
   submittedScopeKey: string;
   draftScopeKeyRef: MutableRefObject<string>;
   composerTextRef: MutableRefObject<string>;
+  activeModel?: DocumentSubmitModelLike | null;
+  isEn?: boolean;
+  docPreflightRef?: MutableRefObject<boolean>;
+  extractFetchImpl?: DocumentExtractFetchFn;
 }): void {
   const {
     store,
@@ -57,13 +110,20 @@ export function submitLocalOrComparePrompt(params: {
     submittedScopeKey,
     draftScopeKeyRef,
     composerTextRef,
+    activeModel,
+    isEn = false,
+    docPreflightRef,
+    extractFetchImpl,
   } = params;
   const onAccepted = () => {
     triggerOsmatHaptic('confirm');
-    clearAcceptedLocalDraft(submittedScopeKey, submittedDraft, draftScopeKeyRef.current, composerTextRef);
-    if (draftScopeKeyRef.current === submittedScopeKey && shouldClearSubmittedDraft(composerTextRef.current, submittedDraft)) {
-      store.setComposerText('');
-    }
+    clearSubmittedComposerText({
+      submittedScopeKey,
+      submittedDraft,
+      currentScopeKey: draftScopeKeyRef.current,
+      composerTextRef,
+      setComposerText: store.setComposerText,
+    });
   };
   if (compareModelIds.length >= MIN_COMPARE_TARGETS && store.sendComparePrompt) {
     void store.sendComparePrompt([...compareModelIds], {
@@ -72,7 +132,23 @@ export function submitLocalOrComparePrompt(params: {
     });
     return;
   }
-  void store.sendPrompt(params.expandedPrompt, undefined, { onAccepted });
+  runWithDocumentSubmitPreflight({
+    documents: store.attachedDocuments ?? [],
+    activeModel,
+    connectionMode: store.connectionMode,
+    isEn,
+    inFlightRef: docPreflightRef,
+    scopeKey: submittedScopeKey,
+    scopeKeyRef: draftScopeKeyRef,
+    fetchImpl: extractFetchImpl,
+    onError: store.pushToast,
+    onReady: (resolvedDocuments) => {
+      void store.sendPrompt(params.expandedPrompt, undefined, {
+        onAccepted,
+        ...(resolvedDocuments?.length ? { documents: resolvedDocuments } : {}),
+      });
+    },
+  });
 }
 
 export interface MultiModelTargetPickerProps {
@@ -104,7 +180,11 @@ export const MultiModelTargetPicker = memo(function MultiModelTargetPicker({
   const headingId = `osmat-compare-picker-title-${autoId}`;
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
-  const selectedSet = useMemo(() => new Set(selectedModelIds), [selectedModelIds]);
+  const activeSelectedIds = useMemo(() => {
+    const validIds = new Set(models.map((m) => m.id));
+    return selectedModelIds.filter((id) => validIds.has(id.trim()));
+  }, [models, selectedModelIds]);
+  const selectedSet = useMemo(() => new Set(activeSelectedIds), [activeSelectedIds]);
   const isRendered = models.length >= MIN_COMPARE_TARGETS;
   const popoverStyle = useComposerPopoverStyle({
     open: open && isRendered, anchorRef: wrapRef, composerCardRef, isMobile, desiredDesktopWidth: 312,
@@ -122,14 +202,14 @@ export const MultiModelTargetPicker = memo(function MultiModelTargetPicker({
 
   const toggleModel = (modelId: string) => {
     if (selectedSet.has(modelId)) {
-      onChangeSelected(selectedModelIds.filter((id) => id !== modelId));
+      onChangeSelected(activeSelectedIds.filter((id) => id !== modelId));
       return;
     }
-    if (selectedModelIds.length >= MAX_COMPARE_TARGETS) return;
-    onChangeSelected([...selectedModelIds, modelId]);
+    if (activeSelectedIds.length >= MAX_COMPARE_TARGETS) return;
+    onChangeSelected([...activeSelectedIds, modelId]);
   };
 
-  const count = selectedModelIds.length;
+  const count = activeSelectedIds.length;
   const active = count >= MIN_COMPARE_TARGETS;
   const rovingOptionStates = models.map((m) => {
     const checked = selectedSet.has(m.id);

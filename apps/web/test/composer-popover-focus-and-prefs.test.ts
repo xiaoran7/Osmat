@@ -3,7 +3,6 @@
  * - Shared `useComposerPopoverFocus` focus entry, Arrow/Home/End navigation, and Escape trigger restoration
  *   across all 6 portaled composer popovers
  * - `RemoteModelList` IME post-composition Enter suppression via `useImeCompositionGuard`
- * - `ComposerModelControl` closing cleanly when switching from an effort-capable model to a non-effort model
  * - `useRemoteComposerPreferences` preserving pending pre-folder `permissionMode` across model/effort updates
  * Author: Tanner
  */
@@ -661,7 +660,7 @@ describe('RemoteModelList IME guard', () => {
         agentLabel: 'Codex', selectedModelId: '', effort: '', supportedEfforts: undefined,
         modelOptions: options, open: true, isEn: true, isMobile: false,
         composerCardRef: { current: null }, onToggle: onClose, onSelectModel, onSelectEffort: () => {},
-      }) as ReactElement<{ children: (back: () => void) => ReactElement }>;
+      }) as ReactElement<{ children: (close: () => void) => ReactElement }>;
       const listEl = controlTree.props.children(onClose);
       const rendered = renderWithHarness(h, () => (listEl.type as (p: unknown) => ReactElement)(listEl.props));
       flushEffects(h);
@@ -695,22 +694,22 @@ describe('RemoteModelList IME guard', () => {
   });
 });
 
-describe('ComposerModelControl non-effort model close', () => {
-  it('closes cleanly when switching from an effort-capable model to a non-effort model, and stays open for effort-capable models', () => {
+describe('ComposerModelControl independent pickers', () => {
+  it('closes after picking any model and only opens effort from its own trigger', () => {
     const { makeEl } = setupFakeDom();
     const h = createHookHarness();
     const cardRef = { current: makeEl('div') as unknown as HTMLElement };
     let open = true;
     let supported: readonly string[] | undefined = ['low', 'medium', 'high'];
     const onToggle = vi.fn(() => { open = !open; });
-    let capturedBack: ((adjustable: boolean) => void) | null = null;
+    let closeModel: () => void;
 
     const renderControl = () => {
       const tree = renderWithHarness(h, () =>
         ComposerModelControl({
           open, onToggle, isMobile: false, composerCardRef: cardRef, value: 'medium', supported,
           isEn: true, modelLabel: supported ? 'Reasoning Model' : 'Fast Model', onSelect: () => {},
-          children: (back) => { capturedBack = back; return null; },
+          children: (close) => { closeModel = close; return 'Model list'; },
         }),
       );
       buildFakeTree(tree, makeEl);
@@ -720,26 +719,29 @@ describe('ComposerModelControl non-effort model close', () => {
 
     renderControl();
     let tree = renderControl();
-    expect(findElements(tree, (el) => el.type === ComposerEffortOptions)[0]!.props.modelListOpen).toBe(true);
-    expect(capturedBack).not.toBeNull();
-
-    // Switching to another effort-capable model returns to effort view without closing
+    const buttons = () => findElements(tree, el => el.type === 'button').map(el => el.props);
+    const effort = () => findElements(tree, el => el.type === ComposerEffortOptions);
+    const list = () => findElements(tree, el => el.props.className === 'ah-model-list');
+    expect(list()).toHaveLength(1);
+    expect(effort()).toHaveLength(0);
     supported = ['low', 'high'];
-    capturedBack!(true);
+    closeModel!();
     tree = renderControl();
-    expect(findElements(tree, (el) => el.type === ComposerEffortOptions)[0]!.props.modelListOpen).toBe(false);
-    expect(onToggle).not.toHaveBeenCalled();
-    expect(open).toBe(true);
-
-    // Switching to a non-effort model closes cleanly
+    expect(open).toBe(false);
+    (buttons()[1]!.onClick as () => void)();
     tree = renderControl();
-    const effortEl2 = findElements(tree, (el) => el.type === ComposerEffortOptions)[0]!;
-    (effortEl2.props.onOpenModel as () => void)();
-    renderControl();
+    expect(buttons().map(button => button['aria-expanded'])).toEqual([false, true]);
+    expect(effort()).toHaveLength(1);
+    expect(list()).toHaveLength(0);
+    (buttons()[0]!.onClick as () => void)();
+    tree = renderControl();
+    expect(buttons().map(button => button['aria-expanded'])).toEqual([true, false]);
+    expect(effort()).toHaveLength(0);
+    expect(list()).toHaveLength(1);
     supported = undefined;
-    capturedBack!(false);
-    renderControl();
-    expect(onToggle).toHaveBeenCalledTimes(1);
+    closeModel!();
+    tree = renderControl();
+    expect(buttons()).toHaveLength(1);
     expect(open).toBe(false);
     unmountHarness(h);
   });

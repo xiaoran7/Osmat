@@ -105,9 +105,9 @@ export const KEYBOARD_SHORTCUTS: readonly ShortcutEntry[] = [
   {
     id: 'composer-model-effort',
     group: 'chat-composer',
-    label: { en: 'Switch model & thinking effort', zh: '切换模型与思考强度' },
+    label: { en: 'Switch model', zh: '切换模型' },
     bindings: [['Ctrl', 'Shift', 'M']],
-    keywords: 'model effort thinking reasoning switch 模型 思考 强度 切换',
+    keywords: 'model switch 模型 切换',
     customizable: true,
   },
   {

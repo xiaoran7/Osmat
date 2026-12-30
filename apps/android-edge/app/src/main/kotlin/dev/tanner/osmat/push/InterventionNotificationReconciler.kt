@@ -203,6 +203,14 @@ internal object InterventionNotificationReconciler {
         }
     }
 
+    internal data class Snapshot(
+        val sessionsPayload: String?,
+        val fetchHello: (String) -> String? = { null },
+    )
+
+    @Volatile
+    internal var snapshotFetcherForTest: ((Context) -> Snapshot?)? = null
+
     internal fun reconcileAsync(
         config: Config,
         context: Context,
@@ -218,21 +226,15 @@ internal object InterventionNotificationReconciler {
         val work = Runnable {
             runCatching {
                 if (accountEpoch.get() != epoch) return@runCatching
-                val (sessionsPayload, fetchHello) = if (fetchSnapshot != null) {
-                    fetchSnapshot()
-                } else {
-                    val store = SecureConfigStore.getInstance(appCtx)
-                    val gateway = AgentHubGatewayClient(store)
-                    val timeoutMs = RemoteWorkMonitor.STATUS_CHECK_MS.toInt()
-                    val sessionsResp = gateway.proxyJson("GET", "/v3/remote/sessions", null, timeoutMs)
-                    if (!sessionsResp.ok) return@runCatching
-                    sessionsResp.bodyJson to { runnerId: String ->
-                        if (accountEpoch.get() != epoch) {
-                            null
-                        } else {
-                            val path = "/v3/remote/runners/${MobileNodeRelayWorker.encodeSegment(runnerId)}/hello"
-                            gateway.proxyJson("GET", path, null, timeoutMs).takeIf { it.ok }?.bodyJson
-                        }
+                val (sessionsPayload, fetchHello) = when {
+                    fetchSnapshot != null -> fetchSnapshot()
+                    snapshotFetcherForTest != null -> {
+                        val snapshot = snapshotFetcherForTest?.invoke(appCtx) ?: return@runCatching
+                        snapshot.sessionsPayload to snapshot.fetchHello
+                    }
+                    else -> {
+                        val snapshot = fetchGatewaySnapshot(appCtx, epoch) ?: return@runCatching
+                        snapshot.sessionsPayload to snapshot.fetchHello
                     }
                 }
                 if (accountEpoch.get() != epoch) return@runCatching
@@ -247,14 +249,12 @@ internal object InterventionNotificationReconciler {
                 for (entry in resolved) {
                     if (accountEpoch.get() != epoch) return@runCatching
                     val entryTurn = entry.turnId?.trim().orEmpty()
-                    if (entryTurn.isNotEmpty()) {
-                        AgentHubFcmPayloadHandler.recordCancelTombstone(
-                            kind = config.tombstoneKind,
-                            targetId = targetId,
-                            sessionKey = entry.sessionId,
-                            turnId = entryTurn,
-                        )
-                    }
+                    AgentHubFcmPayloadHandler.recordCancelTombstone(
+                        kind = config.tombstoneKind,
+                        targetId = targetId,
+                        sessionKey = entry.sessionId,
+                        turnId = entryTurn,
+                    )
                     AgentHubFcmPayloadHandler.untrackActiveInterventionNotification(entry.id)
                     AgentHubFcmPayloadHandler.untrackActiveAgentHubNotification(entry.id)
                     cancelNotification(appCtx, entry.id)
@@ -270,6 +270,22 @@ internal object InterventionNotificationReconciler {
             Thread(work, config.daemonThreadName).apply { isDaemon = true }.start()
         } else {
             work.run()
+        }
+    }
+
+    private fun fetchGatewaySnapshot(appCtx: Context, epoch: Long): Snapshot? {
+        val store = SecureConfigStore.getInstance(appCtx)
+        val gateway = AgentHubGatewayClient(store)
+        val timeoutMs = RemoteWorkMonitor.STATUS_CHECK_MS.toInt()
+        val sessionsResp = gateway.proxyJson("GET", "/v3/remote/sessions", null, timeoutMs)
+        if (!sessionsResp.ok) return null
+        return Snapshot(sessionsPayload = sessionsResp.bodyJson) { runnerId ->
+            if (accountEpoch.get() != epoch) {
+                null
+            } else {
+                val path = "/v3/remote/runners/${MobileNodeRelayWorker.encodeSegment(runnerId)}/hello"
+                gateway.proxyJson("GET", path, null, timeoutMs).takeIf { it.ok }?.bodyJson
+            }
         }
     }
 

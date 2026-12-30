@@ -20,13 +20,14 @@ import {
   formatCompactPower,
   meterTone,
   resolveEffectiveHostTelemetryTarget,
+  resolveHostTelemetryOnline,
   resolveLocalRunnerReadiness,
   resolveLocalRunnerReadinessDisplay,
   shortCpuLabel,
   toNullablePct,
   type LocalRunnerReadiness,
 } from './contextHostTelemetryHelpers';
-import { createBoundedAbort, raceWithAbortSignal } from './runnerSidecarHelpers';
+import { createBoundedAbort, raceWithAbortSignal, subscribeWakeRefresh } from './runnerSidecarHelpers';
 import {
   IconCpu,
   IconHardDrive,
@@ -73,7 +74,8 @@ export function ContextHostTelemetryCard({
   const canQueryLocalHost =
     !showMobileOnly &&
     store.connectionMode !== 'android-standalone' &&
-    store.connectionMode !== 'platform-gateway';
+    store.connectionMode !== 'platform-gateway' &&
+    store.connectionMode !== 'browser-local';
   const [localHostname, setLocalHostname] = useState<string>('');
   const [localRunnerId, setLocalRunnerId] = useState<string>('');
 
@@ -177,7 +179,10 @@ export function ContextHostTelemetryCard({
       if (!mountedRef.current || signal.aborted || seq !== runnerProbeSeqRef.current) return;
       const url = resolveHubApiUrl('/v1/desktop/osmat-runner/status');
       const res = await fetchWithAndroidLoopbackAuth(url, { signal });
-      const data = (await raceWithAbortSignal(res.json(), signal).catch(() => null)) as {
+      const data = (await raceWithAbortSignal(res.json(), signal).catch((jsonErr) => {
+        if (signal.aborted || bound.isTimedOut()) throw jsonErr;
+        return null;
+      })) as {
         runner?: {
           running?: boolean;
           deviceId?: string | null;
@@ -189,9 +194,19 @@ export function ContextHostTelemetryCard({
       if (res.ok && data?.runner) {
         setLocalRunnerReadiness(resolveLocalRunnerReadiness(data.runner));
         setLocalRunnerId(data.runner.deviceId?.trim() ?? '');
+      } else {
+        setLocalRunnerReadiness(null);
+        setLocalRunnerId('');
       }
     } catch {
-      /* ignore offline or timed-out runner probe */
+      if (
+        mountedRef.current &&
+        seq === runnerProbeSeqRef.current &&
+        (!bound.ctrl.signal.aborted || bound.isTimedOut())
+      ) {
+        setLocalRunnerReadiness(null);
+        setLocalRunnerId('');
+      }
     } finally {
       bound.cleanup();
       if (runnerProbeAbortRef.current === bound.ctrl) {
@@ -218,9 +233,14 @@ export function ContextHostTelemetryCard({
       runnerProbeSeqRef.current += 1;
       runnerProbeAbortRef.current?.abort();
       runnerProbeAbortRef.current = null;
+      setLocalRunnerReadiness(null);
+      setLocalRunnerId('');
       return;
     }
     void probeLocalRunner();
+    return subscribeWakeRefresh(() => {
+      void probeLocalRunner();
+    });
   }, [canQueryLocalHost, agentHubAuthFingerprint, agentHubBaseUrl, probeLocalRunner]);
 
   const prevRunnersRef = useRef(agentHub?.runners);
@@ -274,8 +294,10 @@ export function ContextHostTelemetryCard({
     effectiveTarget?.isLocalHost && !effectiveTarget.runnerId && activeSnapshot?.hostname
       ? activeSnapshot.hostname
       : (effectiveTarget?.deviceName ?? (isEn ? 'Workstation' : '电脑工作站'));
+  const snapshotFreshness = { stale: showStale, hasError: Boolean(errorMsg) };
+  const telemetryOnline = resolveHostTelemetryOnline(effectiveTarget, activeSnapshot, snapshotFreshness);
   const powerLabel = formatCompactPower(activeSnapshot, isEn);
-  const activityLabel = formatCompactActivity(activeSnapshot, Boolean(effectiveTarget?.online), isEn);
+  const activityLabel = formatCompactActivity(activeSnapshot, telemetryOnline, isEn);
   const cpuPct = toNullablePct(activeSnapshot?.cpu.usagePct);
   const memPct = toNullablePct(activeSnapshot?.memory.usedPct);
   const diskPct = toNullablePct(activeSnapshot?.disk.usedPct);
@@ -325,6 +347,11 @@ export function ContextHostTelemetryCard({
         <div className="ctx-host-switcher" role="group" aria-label={isEn ? 'Select computer' : '选择电脑'}>
           {targets.map((item) => {
             const active = effectiveTarget?.deviceKey === item.deviceKey;
+            const chipOnline = resolveHostTelemetryOnline(
+              item,
+              active ? activeSnapshot : null,
+              active ? snapshotFreshness : { stale: false, hasError: false },
+            );
             const fullTitle = item.disambiguator ? `${item.deviceName} (${item.disambiguator})` : item.deviceName;
             return (
               <button
@@ -335,7 +362,7 @@ export function ContextHostTelemetryCard({
                 title={fullTitle}
                 onClick={() => setSelectedKey(item.isLocalHost ? 'local-host' : item.deviceKey)}
               >
-                <span className={`remote-status-dot ${item.online ? 'online' : ''}`} />
+                <span className={`remote-status-dot ${chipOnline ? 'online' : ''}`} />
                 <span className="ctx-host-chip-label">{item.deviceName}</span>
                 {item.disambiguator ? (
                   <span className={`ctx-host-chip-suffix${item.isLocalHost ? '' : ' mono'}`}>{item.disambiguator}</span>
@@ -373,7 +400,7 @@ export function ContextHostTelemetryCard({
         <div className="ctx-host-card">
           <div className="ctx-host-head">
             <div className="ctx-host-identity">
-              <span className={`remote-status-dot ${effectiveTarget.online ? 'online' : ''}`} />
+              <span className={`remote-status-dot ${telemetryOnline ? 'online' : ''}`} />
               <strong
                 className="ctx-host-name"
                 title={effectiveTarget.disambiguator ? `${displayName} (${effectiveTarget.disambiguator})` : displayName}
@@ -504,14 +531,14 @@ export function ContextHostTelemetryCard({
               <div className="osmat-skeleton-card" style={{ height: 28 }} />
             </div>
           ) : (
-            <div className="ctx-host-error" role={errorMsg || !effectiveTarget.online ? 'alert' : undefined}>
+            <div className="ctx-host-error" role={errorMsg || (!targetIsLocalHost && !effectiveTarget.online) ? 'alert' : undefined}>
               <p className="ctx-section-caption ctx-host-error-msg">
                 {errorMsg ||
                   (!targetIsLocalHost && !targetRunnerId
                     ? (isEn
                         ? 'Runner not bound on this workstation. Sign in and start Osmat on that computer first.'
                         : '该工作站尚未绑定 osmat-runner，请先在电脑端登录并启动 Osmat。')
-                    : !effectiveTarget.online
+                    : !targetIsLocalHost && !effectiveTarget.online
                       ? (isEn
                           ? 'Workstation is offline. Confirm Osmat is running on the remote PC, then retry.'
                           : '该工作站当前离线，请确认远端电脑已运行 Osmat 后重试。')

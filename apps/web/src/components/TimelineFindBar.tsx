@@ -168,12 +168,49 @@ export function useActiveFindMark({
   ]);
 }
 
+export interface FindStatusPaginationOptions {
+  hasMoreOlder?: boolean;
+  unloadedOlderCount?: number;
+  loadingOlderHistory?: boolean;
+  olderHistoryError?: string | null;
+}
+
 export function formatFindStatusAnnouncement(
   findQuery: string,
   totalCount: number,
   locale: 'zh' | 'en',
+  opts?: FindStatusPaginationOptions,
 ): string {
   if (!findQuery) return '';
+  if (opts?.hasMoreOlder) {
+    if (opts.loadingOlderHistory) {
+      return locale === 'en'
+        ? `Loading full history to search for "${findQuery}"`
+        : `正在加载完整历史以搜索 "${findQuery}"`;
+    }
+    if (opts.olderHistoryError) {
+      return locale === 'en'
+        ? `Could not load earlier history for "${findQuery}"`
+        : `加载更早历史失败，无法继续搜索 "${findQuery}"`;
+    }
+    const count = opts.unloadedOlderCount && opts.unloadedOlderCount > 0 ? opts.unloadedOlderCount : 0;
+    if (totalCount === 0) {
+      return locale === 'en'
+        ? (count > 0
+          ? `No matches in loaded messages for "${findQuery}". ${count} earlier ${count === 1 ? 'message' : 'messages'} not loaded yet.`
+          : `No matches in loaded messages for "${findQuery}". Earlier messages are not loaded yet.`)
+        : (count > 0
+          ? `已加载消息中未找到 "${findQuery}"，另有 ${count} 条更早消息未加载`
+          : `已加载消息中未找到 "${findQuery}"，还有更早消息未加载`);
+    }
+    return locale === 'en'
+      ? (count > 0
+        ? `${totalCount} ${totalCount === 1 ? 'match' : 'matches'} in loaded messages for "${findQuery}". ${count} earlier ${count === 1 ? 'message' : 'messages'} not loaded yet.`
+        : `${totalCount} ${totalCount === 1 ? 'match' : 'matches'} in loaded messages for "${findQuery}". Earlier messages are not loaded yet.`)
+      : (count > 0
+        ? `已加载消息中找到 ${totalCount} 处 "${findQuery}" 匹配，另有 ${count} 条更早消息未加载`
+        : `已加载消息中找到 ${totalCount} 处 "${findQuery}" 匹配，还有更早消息未加载`);
+  }
   if (totalCount === 0) {
     return locale === 'en'
       ? `No matches for "${findQuery}"`
@@ -196,6 +233,11 @@ export interface TimelineFindBarProps {
   clearLabel: string;
   closeLabel: string;
   fallbackFocusRef?: RefObject<HTMLElement | null>;
+  hasMoreOlder?: boolean;
+  unloadedOlderCount?: number;
+  loadingOlderHistory?: boolean;
+  olderHistoryError?: string | null;
+  onLoadFullHistory?: () => void;
   onQueryChange: (value: string) => void;
   onStep: (delta: 1 | -1) => void;
   onClear: () => void;
@@ -222,6 +264,11 @@ export interface UseTimelineFindControllerOptions<TUnit> {
   onExpandHistoryForMatch: (targetStart: number) => void;
   onExternalQueryChange?: (next: string) => void;
   onCleanupCache?: () => void;
+  hasMoreOlder?: boolean;
+  unloadedOlderCount?: number;
+  loadingOlderHistory?: boolean;
+  olderHistoryError?: string | null;
+  onLoadFullHistory?: () => Promise<boolean> | boolean | void;
   onClose: () => void;
 }
 
@@ -254,6 +301,11 @@ export function useTimelineFindController<TUnit,>({
   onExpandHistoryForMatch,
   onExternalQueryChange,
   onCleanupCache = clearMarkdownSegmentsCache,
+  hasMoreOlder,
+  unloadedOlderCount,
+  loadingOlderHistory,
+  olderHistoryError,
+  onLoadFullHistory,
   onClose,
 }: UseTimelineFindControllerOptions<TUnit>): TimelineFindControllerResult {
   const [localFindQuery, setLocalFindQuery] = useState<string>(() => externalQuery);
@@ -263,6 +315,8 @@ export function useTimelineFindController<TUnit,>({
 
   useTimelineFindCacheCleanup(isOpen, scopeKey, onCleanupCache);
   const activeKey = useRef('');
+  const autoLoadedQueryKeyRef = useRef('');
+  const pendingRevealAfterFullLoadRef = useRef(false);
 
   const lastExternalQueryRef = useRef(externalQuery);
   const prevIsOpenRef = useRef(isOpen);
@@ -282,6 +336,8 @@ export function useTimelineFindController<TUnit,>({
     if (prevScopeRef.current === scopeKey) return;
     prevScopeRef.current = scopeKey;
     activeKey.current = '';
+    autoLoadedQueryKeyRef.current = '';
+    pendingRevealAfterFullLoadRef.current = false;
     setLocalFindQuery('');
     setDebouncedFindQuery('');
     setActiveMatchIndex(0);
@@ -313,8 +369,10 @@ export function useTimelineFindController<TUnit,>({
 
   const prevFindQueryRef = useRef(findQuery);
   const previousOptions = useRef(optionsKey);
+  const prevHasMoreOlderRef = useRef(hasMoreOlder);
   const queryChanged = prevFindQueryRef.current !== findQuery;
-  const flush = !findQuery || queryChanged || previousOptions.current !== optionsKey;
+  const paginationChanged = prevHasMoreOlderRef.current !== hasMoreOlder;
+  const flush = !findQuery || queryChanged || previousOptions.current !== optionsKey || paginationChanged;
   const indexedUnits = flush ? units : syncedUnits ?? units;
   const findIndex = useMemo(
     () => buildIndex(indexedUnits, findQuery, cache),
@@ -323,6 +381,7 @@ export function useTimelineFindController<TUnit,>({
 
   useEffect(() => {
     previousOptions.current = optionsKey;
+    prevHasMoreOlderRef.current = hasMoreOlder;
     if (flush) {
       cancelRefresh();
       if (findQuery || syncedUnits) setSyncedUnits(findQuery ? units : null);
@@ -332,16 +391,31 @@ export function useTimelineFindController<TUnit,>({
         setSyncedUnits(latestUnits.current);
       }, FIND_STREAM_REFRESH_COALESCE_MS);
     }
-  }, [units, syncedUnits, flush, optionsKey, findQuery, cancelRefresh]);
+  }, [units, syncedUnits, flush, optionsKey, hasMoreOlder, findQuery, cancelRefresh]);
 
   useEffect(() => {
     if (prevFindQueryRef.current === findQuery) return;
     prevFindQueryRef.current = findQuery;
     activeKey.current = '';
+    pendingRevealAfterFullLoadRef.current = false;
     setActiveMatchIndex(0);
     if (findQuery) setRevealToken((tok) => tok + 1);
     else setRevealToken(0);
   }, [findQuery]);
+
+  useEffect(() => {
+    if (!pendingRevealAfterFullLoadRef.current) return;
+    if (!findQuery) {
+      pendingRevealAfterFullLoadRef.current = false;
+      return;
+    }
+    if (findIndex.totalCount > 0) {
+      pendingRevealAfterFullLoadRef.current = false;
+      setRevealToken((tok) => tok + 1);
+    } else if (!hasMoreOlder && !loadingOlderHistory) {
+      pendingRevealAfterFullLoadRef.current = false;
+    }
+  }, [findIndex.totalCount, findQuery, hasMoreOlder, loadingOlderHistory]);
 
   const clampedMatchIndex = useMemo(
     () => queryChanged ? 0 : resolveAnchoredFindMatchIndex(findIndex.matches, activeKey.current, activeMatchIndex),
@@ -377,7 +451,12 @@ export function useTimelineFindController<TUnit,>({
     notifyStreamingFrame,
   });
 
-  const findStatusAnnouncement = formatFindStatusAnnouncement(findQuery, findIndex.totalCount, locale);
+  const findStatusAnnouncement = formatFindStatusAnnouncement(findQuery, findIndex.totalCount, locale, {
+    hasMoreOlder,
+    unloadedOlderCount,
+    loadingOlderHistory,
+    olderHistoryError,
+  });
   const [announcedFindStatus, setAnnouncedFindStatus] = useState(findStatusAnnouncement);
   useEffect(() => {
     if (!findStatusAnnouncement) {
@@ -397,6 +476,14 @@ export function useTimelineFindController<TUnit,>({
     [onExternalQueryChange],
   );
 
+  const handleLoadFullHistory = useCallback(() => {
+    if (!onLoadFullHistory || !hasMoreOlder || loadingOlderHistory) return;
+    if (findIndex.totalCount === 0) {
+      pendingRevealAfterFullLoadRef.current = true;
+    }
+    void onLoadFullHistory();
+  }, [findIndex.totalCount, hasMoreOlder, loadingOlderHistory, onLoadFullHistory]);
+
   const stepFindMatch = useCallback(
     (delta: 1 | -1) => {
       if (!findQuery) return;
@@ -404,19 +491,44 @@ export function useTimelineFindController<TUnit,>({
       const latest = latestUnits.current;
       const index = latest === indexedUnits ? findIndex : buildIndex(latest, findQuery, cache);
       if (latest !== indexedUnits) setSyncedUnits(latest);
-      if (!index.totalCount) return;
+      if (!index.totalCount) {
+        if (hasMoreOlder && onLoadFullHistory && !loadingOlderHistory && !olderHistoryError) {
+          const autoKey = `${scopeKey}\u0000${findQuery}`;
+          if (autoLoadedQueryKeyRef.current !== autoKey) {
+            autoLoadedQueryKeyRef.current = autoKey;
+            pendingRevealAfterFullLoadRef.current = true;
+            void onLoadFullHistory();
+          }
+        }
+        return;
+      }
       const current = resolveAnchoredFindMatchIndex(index.matches, activeKey.current, clampedMatchIndex);
       const next = stepFindMatchIndex(current, index.totalCount, delta);
       activeKey.current = getFindMatchStableKey(index.matches[next] ?? null);
       setActiveMatchIndex(next);
       setRevealToken((tok) => tok + 1);
     },
-    [findQuery, cancelRefresh, indexedUnits, findIndex, buildIndex, cache, clampedMatchIndex],
+    [
+      findQuery,
+      cancelRefresh,
+      indexedUnits,
+      findIndex,
+      buildIndex,
+      cache,
+      clampedMatchIndex,
+      hasMoreOlder,
+      onLoadFullHistory,
+      loadingOlderHistory,
+      olderHistoryError,
+      scopeKey,
+    ],
   );
 
   const handleClear = useCallback(() => {
     cancelRefresh();
     activeKey.current = '';
+    autoLoadedQueryKeyRef.current = '';
+    pendingRevealAfterFullLoadRef.current = false;
     lastExternalQueryRef.current = '';
     setLocalFindQuery('');
     setDebouncedFindQuery('');
@@ -441,6 +553,11 @@ export function useTimelineFindController<TUnit,>({
     clearLabel,
     closeLabel,
     fallbackFocusRef: timelineRef,
+    hasMoreOlder,
+    unloadedOlderCount,
+    loadingOlderHistory,
+    olderHistoryError,
+    onLoadFullHistory: onLoadFullHistory ? handleLoadFullHistory : undefined,
     onQueryChange: handleQueryChange,
     onStep: stepFindMatch,
     onClear: handleClear,
@@ -467,6 +584,11 @@ export const TimelineFindBar = memo(function TimelineFindBar({
   clearLabel,
   closeLabel,
   fallbackFocusRef,
+  hasMoreOlder,
+  unloadedOlderCount = 0,
+  loadingOlderHistory,
+  olderHistoryError,
+  onLoadFullHistory,
   onQueryChange,
   onStep,
   onClear,
@@ -577,6 +699,56 @@ export const TimelineFindBar = memo(function TimelineFindBar({
         >
           {closeLabel}
         </button>
+        {activeQuery && hasMoreOlder && onLoadFullHistory ? (
+          <div className="timeline-find-history-row">
+            {olderHistoryError ? (
+              <>
+                <span className="timeline-find-history-status is-error" role="alert">
+                  {locale === 'en' ? 'Could not load earlier history.' : '更早历史加载失败'}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-compact timeline-find-history-btn"
+                  disabled={Boolean(loadingOlderHistory)}
+                  onClick={onLoadFullHistory}
+                >
+                  {locale === 'en' ? 'Retry' : '重试'}
+                </button>
+              </>
+            ) : loadingOlderHistory ? (
+              <>
+                <span className="timeline-find-history-status" aria-busy="true">
+                  {locale === 'en' ? 'Loading full history…' : '正在加载完整历史…'}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-compact timeline-find-history-btn"
+                  disabled
+                  aria-busy="true"
+                >
+                  {locale === 'en' ? 'Loading…' : '加载中…'}
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="timeline-find-history-status">
+                  {unloadedOlderCount > 0
+                    ? (locale === 'en'
+                      ? `${unloadedOlderCount} earlier ${unloadedOlderCount === 1 ? 'entry' : 'entries'} not loaded`
+                      : `另有 ${unloadedOlderCount} 条更早记录未加载`)
+                    : (locale === 'en' ? 'Earlier history not loaded' : '尚有更早历史未加载')}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-compact timeline-find-history-btn"
+                  onClick={onLoadFullHistory}
+                >
+                  {locale === 'en' ? 'Load full history' : '加载完整历史'}
+                </button>
+              </>
+            )}
+          </div>
+        ) : null}
       </div>
     </div>
   );

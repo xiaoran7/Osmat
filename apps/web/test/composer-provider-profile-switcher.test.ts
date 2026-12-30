@@ -189,7 +189,7 @@ const STRENGTH_ITEMS = [{ value: 'auto' as const, label: 'Auto', desc: 'Auto' }]
 function renderList(
   h: HookHarness,
   store: OsmatProductStore,
-  callbacks?: { onBack?: () => void; onClose?: () => void },
+  onClose = vi.fn(),
 ) {
   const tree = renderWithHarness(h, () =>
     ComposerModelList({
@@ -198,8 +198,7 @@ function renderList(
       onAdvOpenChange: vi.fn(),
       strengthItems: STRENGTH_ITEMS,
       onSelectAgent: vi.fn(),
-      onBack: callbacks?.onBack ?? vi.fn(),
-      onClose: callbacks?.onClose ?? vi.fn(),
+      onClose,
     }),
   );
   flushEffects(h);
@@ -272,7 +271,6 @@ describe('ComposerModelList saved provider profile switcher', () => {
   it('switches profiles via updateSettings and refreshBootstrap, selects defaultModelId, and keeps popover open', async () => {
     const h = createHookHarness();
     harnesses.push(h);
-    const onBack = vi.fn();
     const onClose = vi.fn();
     const profiles = [
       makeProfile({ id: 'p-openai', name: 'OpenAI', presetId: 'openai', defaultModelId: 'gpt-4.1' }),
@@ -286,7 +284,7 @@ describe('ComposerModelList saved provider profile switcher', () => {
       settings: { ...makeStore().settings, modelProfiles: profiles, activeModelProfileId: 'p-openai' },
     });
 
-    const tree = renderList(h, store, { onBack, onClose });
+    const tree = renderList(h, store, onClose);
     const buttons = getProfileButtons(tree);
     buttons[1].props.onClick?.();
 
@@ -297,10 +295,9 @@ describe('ComposerModelList saved provider profile switcher', () => {
     expect(store.updateSettings).toHaveBeenCalledTimes(1);
     expect(store.updateSettings).toHaveBeenCalledWith({ activeModelProfileId: 'p-deepseek' });
     expect(store.refreshBootstrap).toHaveBeenCalledTimes(1);
-    expect(onBack).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
 
-    const afterTree = renderList(h, store, { onBack, onClose });
+    const afterTree = renderList(h, store, onClose);
     expect(getProfileButtons(afterTree).every((b) => !b.props.disabled)).toBe(true);
   });
 

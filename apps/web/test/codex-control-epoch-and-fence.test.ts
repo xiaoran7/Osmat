@@ -64,6 +64,7 @@ function createSelectRemoteSessionHarness(opts: {
   sessions?: RemoteSessionInfo[];
   nativeIds?: Set<string>;
   fromCache?: boolean;
+  verifiedLocalRunnerId?: string | null;
   onSelectNative?: (id: string) => void;
 }) {
   const navigationEpochRef = { current: 1 };
@@ -78,6 +79,7 @@ function createSelectRemoteSessionHarness(opts: {
         runners: opts.runners ?? [baseRunner],
         sessions: opts.sessions ?? [baseSession],
         fromCache: opts.fromCache ?? false,
+        verifiedLocalRunnerId: opts.verifiedLocalRunnerId ?? null,
         activeTargetRef,
         onSelectNative: opts.onSelectNative,
         setActiveTarget: (updater) => {
@@ -220,6 +222,7 @@ describe('Same-session navigationEpochRef guard & control merge fencing', () => 
       runners: [{ ...baseRunner, localDirect: true }],
       sessions: [baseSession, { ...baseSession, hubSessionId: 'hub-2' }, nativeSession],
       nativeIds: new Set(['local-1']),
+      verifiedLocalRunnerId: 'pc',
       onSelectNative,
     });
 

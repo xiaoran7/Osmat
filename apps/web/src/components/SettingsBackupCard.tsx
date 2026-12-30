@@ -31,9 +31,16 @@ import {
   isPlainRecord,
   type ConfigRestoreMode as RestoreMode,
   type ConfigRestorePreview as BackupRestorePreview,
-  type ConfigBackupValidationIssue as BackupValidationIssue,
   type DomainDiffSummary,
 } from '@osmat/protocol';
+import {
+  classifyRestoreFailure,
+  createInvalidPreviewAlert,
+  createPartialRefreshAlert,
+  createValidationAlert,
+  isConfigRestorePreview,
+  type BackupRestoreAlert,
+} from './settingsBackupRestoreState';
 import {
   mergeRestoredUiPrefs,
   sanitizeUiPrefsForBackup,
@@ -82,7 +89,7 @@ export function SettingsBackupCard({
   const [selectedFileName, setSelectedFileName] = useState('');
   const [pendingBundle, setPendingBundle] = useState<Record<string, unknown> | null>(null);
   const [preview, setPreview] = useState<BackupRestorePreview | null>(null);
-  const [issues, setIssues] = useState<BackupValidationIssue[]>([]);
+  const [alert, setAlert] = useState<BackupRestoreAlert | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [applying, setApplying] = useState(false);
 
@@ -149,7 +156,7 @@ export function SettingsBackupCard({
     const controller = new AbortController();
     dryRunAbortRef.current = controller;
     setPreviewing(true);
-    setIssues([]);
+    setAlert(null);
     setPreview(null);
     try {
       const res = await fetchProductJson(
@@ -164,20 +171,14 @@ export function SettingsBackupCard({
       );
       if (!mountedRef.current || dryRunSeqRef.current !== seq || controller.signal.aborted) return;
       if (!res.ok || !res.data?.ok) {
-        const rawIssues = Array.isArray(res.data?.issues) ? (res.data.issues as BackupValidationIssue[]) : [];
-        if (rawIssues.length > 0) {
-          setIssues(rawIssues);
-        } else {
-          setIssues([{
-            code: String(res.data?.error ?? 'RESTORE_PREVIEW_FAILED'),
-            path: '$',
-            message: typeof res.data?.message === 'string' ? res.data.message : 'Failed to validate backup file.',
-            messageZh: typeof res.data?.messageZh === 'string' ? res.data.messageZh : '备份文件校验失败，请检查文件格式。',
-          }]);
-        }
+        setAlert(classifyRestoreFailure('dryRun', res));
         return;
       }
-      setPreview(res.data.preview as BackupRestorePreview);
+      if (!isConfigRestorePreview(res.data.preview)) {
+        setAlert(createInvalidPreviewAlert());
+        return;
+      }
+      setPreview(res.data.preview);
     } finally {
       if (dryRunAbortRef.current === controller) {
         dryRunAbortRef.current = null;
@@ -194,17 +195,17 @@ export function SettingsBackupCard({
     if (!file) return;
     const token = invalidateDryRunPreview();
     setSelectedFileName(file.name);
-    setIssues([]);
+    setAlert(null);
     setPreview(null);
     setPendingBundle(null);
 
     if (file.size > 1_048_576) {
-      setIssues([{
+      setAlert(createValidationAlert([{
         code: 'PAYLOAD_TOO_LARGE',
         path: '$',
         message: 'Backup file exceeds the 1 MiB size limit.',
         messageZh: '备份文件超过 1 MiB 大小限制。',
-      }]);
+      }]));
       return;
     }
 
@@ -215,22 +216,22 @@ export function SettingsBackupCard({
       parsed = JSON.parse(text);
     } catch {
       if (!mountedRef.current || dryRunSeqRef.current !== token) return;
-      setIssues([{
+      setAlert(createValidationAlert([{
         code: 'INVALID_JSON',
         path: '$',
         message: 'Selected file is not valid JSON.',
         messageZh: '所选文件不是有效的 JSON 格式。',
-      }]);
+      }]));
       return;
     }
 
     if (!isPlainRecord(parsed)) {
-      setIssues([{
+      setAlert(createValidationAlert([{
         code: 'INVALID_BUNDLE_ROOT',
         path: '$',
         message: 'Backup file root must be a JSON object.',
         messageZh: '备份文件根节点必须是 JSON 对象。',
-      }]);
+      }]));
       return;
     }
 
@@ -252,13 +253,13 @@ export function SettingsBackupCard({
     setSelectedFileName('');
     setPendingBundle(null);
     setPreview(null);
-    setIssues([]);
+    setAlert(null);
   };
 
   const handleConfirmRestore = async () => {
     if (!pendingBundle || !preview || previewing || applying || preview.mode !== restoreMode) return;
     setApplying(true);
-    setIssues([]);
+    setAlert(null);
     try {
       const res = await fetchProductJson(
         resolveHubApiUrl('/v1/config/restore'),
@@ -271,26 +272,33 @@ export function SettingsBackupCard({
       );
       if (!res.ok || !res.data?.ok) {
         if (!mountedRef.current) return;
-        const rawIssues = Array.isArray(res.data?.issues) ? (res.data.issues as BackupValidationIssue[]) : [];
-        setIssues(rawIssues.length > 0 ? rawIssues : [{
-          code: String(res.data?.error ?? 'RESTORE_FAILED'),
-          path: '$',
-          message: typeof res.data?.message === 'string' ? res.data.message : 'Restore failed.',
-          messageZh: typeof res.data?.messageZh === 'string' ? res.data.messageZh : '恢复配置失败。',
-        }]);
+        const nextAlert = classifyRestoreFailure('apply', res);
+        if (nextAlert.kind === 'uncertain_apply') {
+          handleCancelRestore();
+        }
+        setAlert(nextAlert);
         return;
       }
 
       if (isPlainRecord(pendingBundle.uiPreferences)) {
         updateUiPrefs((prev) => mergeRestoredUiPrefs(prev, pendingBundle.uiPreferences as Record<string, unknown>, restoreMode));
       }
-      await Promise.all([
-        store.refreshBootstrap(),
-        store.refreshCommands?.() ?? Promise.resolve(),
+      const refreshResults = await Promise.allSettled([
+        Promise.resolve().then(() => store.refreshBootstrap()),
+        Promise.resolve().then(() => store.refreshCommands?.()),
       ]);
       if (!mountedRef.current) return;
       handleCancelRestore();
-      store.pushToast(isEn ? 'Configuration restored successfully' : '配置备份已恢复并生效');
+      if (refreshResults.some((item) => item.status === 'rejected' || item.value?.ok === false)) {
+        setAlert(createPartialRefreshAlert());
+        store.pushToast(
+          isEn
+            ? 'Configuration restored, but refreshing settings failed. Please refresh the page.'
+            : '配置已恢复，但刷新状态失败，请手动刷新页面。',
+        );
+      } else {
+        store.pushToast(isEn ? 'Configuration restored successfully' : '配置备份已恢复并生效');
+      }
     } finally {
       if (mountedRef.current) {
         setApplying(false);
@@ -403,18 +411,26 @@ export function SettingsBackupCard({
         />
       </SettingsFieldRow>
 
-      {issues.length > 0 ? (
-        <div className="settings-backup-notice is-error" role="alert">
+      {alert ? (
+        <div
+          className={`settings-backup-notice ${alert.tone === 'warn' ? 'is-warn' : 'is-error'}`}
+          role={alert.role}
+        >
           <IconAlertFence size={15} />
           <div className="settings-backup-notice-body">
-            <strong>{isEn ? 'Backup validation failed (no files modified)' : '备份校验未通过（未修改任何文件）'}</strong>
-            <ul className="settings-backup-list">
-              {issues.slice(0, 6).map((issue, idx) => (
-                <li key={`${issue.code}-${idx}`}>
-                  <code>{issue.path}</code>: {isEn ? issue.message : issue.messageZh}
-                </li>
-              ))}
-            </ul>
+            <strong>{isEn ? alert.titleEn : alert.titleZh}</strong>
+            {alert.detailEn || alert.detailZh ? (
+              <div>{isEn ? alert.detailEn : alert.detailZh}</div>
+            ) : null}
+            {alert.issues && alert.issues.length > 0 ? (
+              <ul className="settings-backup-list">
+                {alert.issues.slice(0, 6).map((issue, idx) => (
+                  <li key={`${issue.code}-${idx}`}>
+                    <code>{issue.path}</code>: {isEn ? issue.message : issue.messageZh}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
           </div>
         </div>
       ) : null}

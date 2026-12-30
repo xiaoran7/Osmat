@@ -86,6 +86,11 @@ export function restoreFindBarFocus(
 
 export function resolveJumpToLatestFallback(host: HTMLElement | null | undefined): HTMLElement | null {
   if (!host) return null;
+  const sidechatRoot = typeof host.closest === 'function' ? host.closest<HTMLElement>('.sidechat') : null;
+  if (sidechatRoot) {
+    const sidechatInput = sidechatRoot.querySelector<HTMLElement>('form textarea:not(:disabled)') ?? null;
+    if (sidechatInput) return sidechatInput;
+  }
   const stageRoot =
     (typeof host.closest === 'function' ? host.closest<HTMLElement>('.ah-stage-root, .osmat-stage-pane') : null)
     ?? host.parentElement?.parentElement

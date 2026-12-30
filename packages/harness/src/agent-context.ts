@@ -39,6 +39,19 @@ export interface CheckpointRequest {
   keyDecisions?: string[];
 }
 
+function buildRecallSearchText(entry: SessionTreeEntry): string {
+  const parts: string[] = [];
+  if (entry.content) parts.push(entry.content);
+  if (entry.documents?.length) {
+    for (const doc of entry.documents) {
+      const extracted = doc.extractedText?.trim();
+      if (!extracted) continue;
+      parts.push(doc.name ? `[Document: ${doc.name}]\n${extracted}` : `[Document]\n${extracted}`);
+    }
+  }
+  return parts.join('\n\n');
+}
+
 export function recallSession(entries: SessionTreeEntry[], leaf: string | null, query: string) {
   const term = query.trim().toLowerCase();
   const branch = sessionBranch(entries, leaf);
@@ -46,12 +59,14 @@ export function recallSession(entries: SessionTreeEntry[], leaf: string | null, 
   const matches = [];
   for (const entry of branch.reverse()) {
     if (entry.kind !== 'user' && entry.kind !== 'assistant' && entry.kind !== 'tool_result') continue;
-    if (entry.toolName === 'context_checkpoint' || !entry.content) continue;
+    if (entry.toolName === 'context_checkpoint') continue;
     if (entry.kind === 'tool_result' && isPrivateMemoryToolEntry(entry, taintedToolCallIds)) continue;
-    const index = entry.content.toLowerCase().indexOf(term);
+    const searchable = buildRecallSearchText(entry);
+    if (!searchable) continue;
+    const index = searchable.toLowerCase().indexOf(term);
     if (index < 0) continue;
     matches.push({ id: entry.id, role: entry.kind, tool: entry.toolName,
-      text: entry.content.slice(Math.max(0, index - 120), index + 360) });
+      text: searchable.slice(Math.max(0, index - 120), index + 360) });
     if (matches.length === 6) break;
   }
   return matches;

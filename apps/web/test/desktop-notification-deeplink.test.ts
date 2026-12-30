@@ -12,6 +12,7 @@ const harness = vi.hoisted(() => ({
   refIdx: 0,
   effects: [] as Array<{ deps?: unknown[]; cleanup?: () => void }>,
   effIdx: 0,
+  contextOverrides: new Map<unknown, unknown>(),
   rerender: () => {},
 }));
 
@@ -19,6 +20,10 @@ vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
   return {
     ...actual,
+    createContext: (def: unknown) => ({ _def: def }),
+    useContext: (ctx: { _def?: unknown }) =>
+      harness.contextOverrides.has(ctx) ? harness.contextOverrides.get(ctx) : ctx._def,
+    useSyncExternalStore: (_sub: unknown, getSnap: () => unknown) => getSnap(),
     useState: (init: unknown) => {
       const idx = harness.stateIdx++;
       if (!(idx in harness.states)) {
@@ -58,6 +63,7 @@ vi.mock('react', async (importOriginal) => {
 });
 
 import { applyExplicitRemoteSelection } from '../src/state/agentHubNativeHandoff';
+import { setReviewedNativeApprovalKey } from '../src/state/nativeApprovalStore';
 import type { ActiveRemoteTarget } from '../src/state/useAgentHubActions';
 import {
   useDesktopNotificationDeepLink,
@@ -75,6 +81,7 @@ function unmountHarness() {
   harness.effects.length = 0;
   harness.states.length = 0;
   harness.refs.length = 0;
+  harness.contextOverrides.clear();
   harness.stateIdx = 0;
   harness.refIdx = 0;
   harness.effIdx = 0;
@@ -142,6 +149,7 @@ describe('desktop notification deep-link hydration guard', () => {
   afterEach(() => {
     resetHarness();
     clearPendingDesktopNotificationTargetCache();
+    setReviewedNativeApprovalKey(null);
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -199,6 +207,7 @@ describe('desktop notification deep-link hydration guard', () => {
       agentHubConfigured: true,
       agentHubFromCache: false,
       agentHubLastSyncedAt: 1_700_000_000_000,
+      agentHubSessions: [{ runnerId: 'win-1', hubSessionId: 'hub-42' }],
     });
     expect(onOpenRemoteSession).toHaveBeenCalledTimes(1);
     expect(onOpenRemoteSession).toHaveBeenCalledWith('win-1', 'hub-42');
@@ -245,6 +254,7 @@ describe('desktop notification deep-link hydration guard', () => {
     mounted.rerender({
       agentHubFromCache: false,
       agentHubLastSyncedAt: 2000,
+      agentHubSessions: [{ runnerId: 'win-new', hubSessionId: 'hub-new' }],
     });
     expect(onOpenRemoteSession).toHaveBeenCalledTimes(1);
     expect(onOpenRemoteSession).toHaveBeenCalledWith('win-new', 'hub-new');
@@ -282,6 +292,7 @@ describe('desktop notification deep-link hydration guard', () => {
             },
           ],
           fromCache,
+          verifiedLocalRunnerId: 'local-runner',
           activeTargetRef,
           onSelectNative,
           setActiveTarget: (updater) => {
@@ -336,6 +347,7 @@ describe('desktop notification deep-link hydration guard', () => {
       agentHubConfigured: true,
       agentHubFromCache: false,
       agentHubLastSyncedAt: 2500,
+      agentHubSessions: [{ runnerId: 'local-runner', hubSessionId: 'hub-native-1' }],
     });
     expect(onOpenRemoteSession).toHaveBeenCalledTimes(1);
     expect(onOpenRemoteSession).toHaveBeenCalledWith('local-runner', 'hub-native-1');
@@ -444,6 +456,7 @@ describe('desktop notification deep-link hydration guard', () => {
       agentHubConfigured: true,
       agentHubFromCache: false,
       agentHubLastSyncedAt: 2_500,
+      agentHubSessions: [{ runnerId: 'win-1', hubSessionId: 'hub-async-restore' }],
     });
     expect(onOpenRemoteSession).toHaveBeenCalledTimes(1);
     expect(onOpenRemoteSession).toHaveBeenCalledWith('win-1', 'hub-async-restore');
@@ -586,6 +599,7 @@ describe('desktop notification deep-link hydration guard', () => {
       agentHubConfigured: true,
       agentHubFromCache: false,
       agentHubLastSyncedAt: 5_000,
+      agentHubSessions: [{ runnerId: 'win-live', hubSessionId: 'hub-live' }],
       onOpenRemoteSession,
       onOpenLocalSession,
     });

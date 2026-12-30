@@ -123,9 +123,10 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
   const resolvedTheme = resolveOsmatTheme(themeMode);
   const nativeApprovals = getNativeApprovalsList(store);
   const primaryNativeApproval = selectPrimaryNativeApproval(nativeApprovals, store.activeSession?.sessionId);
+  const suppressRemoteBannerForMobileNative = isMobile && Boolean(primaryNativeApproval);
   const remotePendingCount = (agentHub?.allPendingApprovals.length ?? 0) + (agentHub?.allPendingQuestions.length ?? 0);
   const totalBadgeCount = nativeApprovals.length + remotePendingCount;
-  const bannerRemoteApproval = !primaryNativeApproval
+  const bannerRemoteApproval = !suppressRemoteBannerForMobileNative
     ? agentHub?.allPendingApprovals.find(
         (a) =>
           !remoteSession ||
@@ -133,7 +134,7 @@ export const OsmatRemoteHeader = memo(function OsmatRemoteHeader({
           (a.runnerId && a.runnerId !== remoteSession.runnerId),
       ) ?? null
     : null;
-  const bannerRemoteQuestion = !primaryNativeApproval && !bannerRemoteApproval
+  const bannerRemoteQuestion = !suppressRemoteBannerForMobileNative && !bannerRemoteApproval
     ? agentHub?.allPendingQuestions.find(
         (q) =>
           !remoteSession ||

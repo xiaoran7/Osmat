@@ -222,7 +222,7 @@ internal class OnDeviceContextTools(
         call: AgentToolCall,
         estimatedTokens: Int,
         contextWindow: Int,
-        usage: AgentTokenUsage,
+        usage: AgentTokenUsage?,
         activeAgentHubAccount: AgentHubAccountScope? = null,
         history: () -> List<StoredSessionMessage>,
     ): Triple<String, Boolean, String> {
@@ -240,11 +240,19 @@ internal class OnDeviceContextTools(
             }
             else -> when (val action = args["action"].strOrNull()) {
                 "inspect" -> buildJsonObject {
+                    val reportedUsage = usage?.takeIf { OnDeviceAgentEventSupport.hasUsageMetrics(it) }
                     put("estimatedTokens", estimatedTokens)
                     put("window", contextWindow)
-                    if ((usage.cacheInputTokens ?: 0) > 0) {
-                        usage.cacheInputTokens?.let { put("cacheInputTokens", it) }
-                        usage.cacheReadTokens?.let { put("cacheReadTokens", it) }
+                    put("usageReported", reportedUsage != null)
+                    if (reportedUsage != null) {
+                        OnDeviceAgentEventSupport.resolveReportedPromptTokens(reportedUsage)?.let {
+                            put("reportedPromptTokens", it)
+                        }
+                        if ((reportedUsage.cacheInputTokens ?: 0) > 0) {
+                            reportedUsage.cacheInputTokens?.let { put("cacheInputTokens", it) }
+                            reportedUsage.cacheReadTokens?.let { put("cacheReadTokens", it) }
+                            reportedUsage.cacheWriteTokens?.takeIf { it > 0 }?.let { put("cacheWriteTokens", it) }
+                        }
                     }
                 }
                 "recall" -> {

@@ -20,6 +20,7 @@ import type {
 } from '@osmat/protocol';
 import type { ConnectionRuntimeMode, MainPageId, ProductEffortLevel, ProductSettingsState } from '../types/product';
 import { getSessionActiveBranchEntries } from './productSessionTree';
+import { resolveStandaloneHarnessMode } from './androidToolCatalog';
 import { resolveUnifiedWebEndpointAndProfiles, sanitizeProfilesForStorage } from './modelProviderProfiles';
 import {
   buildAttachEventsHeaders, fetchWithHeaderTimeout, fetchWithLoopbackTokenRetry, runAttachActiveRunLoop,
@@ -55,16 +56,12 @@ export const EMPTY_DECLARATIVE_MEMORY: DeclarativeMemoryState = {
   updatedAt: '',
 };
 
-type HarnessModule = typeof import('@osmat/harness');
-let harnessPromise: Promise<HarnessModule> | null = null;
-function loadHarness(): Promise<HarnessModule> {
-  if (!harnessPromise) {
-    harnessPromise = import('@osmat/harness').catch((err) => {
-      harnessPromise = null;
-      throw err;
-    });
-  }
-  return harnessPromise;
+let harnessPromise: Promise<typeof import('@osmat/harness')> | null = null;
+function loadHarness() {
+  return harnessPromise ??= import('@osmat/harness').catch((err) => {
+    harnessPromise = null;
+    throw err;
+  });
 }
 
 const VALID_PAGES = new Set<MainPageId>(['chat', 'terminal', 'prompts', 'devices']);
@@ -115,6 +112,14 @@ export async function getStandaloneMemoryStore(seed?: { memoryRaw?: string; user
   const { DeclarativeMemoryStore: StoreCtor } = await loadHarness();
   if (seed) { localMemoryStore = new StoreCtor(seed); return localMemoryStore; }
   if (!localMemoryStore) localMemoryStore = new StoreCtor(readLocalJson(LS_PRODUCT_KEYS.memory, {}));
+  return localMemoryStore;
+}
+
+export function finishStandaloneMemoryWrite(expected: DeclarativeMemoryStore, saved?: DeclarativeMemoryStore) {
+  if (saved && localMemoryStore === expected) {
+    localMemoryStore = saved;
+    clearStandaloneMemoryStorage();
+  }
   return localMemoryStore;
 }
 
@@ -312,30 +317,28 @@ export function saveStandaloneSessionTurn(
 }
 
 export async function compileStandalonePrompt(params: {
-  sessionId?: string; modelId: string; strengthProfile?: ModelStrengthProfile; harnessMode: HarnessMode; executionPlane: ExecutionPlane;
+  sessionId?: string; modelId: string; strengthProfile?: ModelStrengthProfile; harnessMode: HarnessMode; permissionPolicy?: PermissionPolicy | null; executionPlane: ExecutionPlane;
   startInstruction: string; memory: DeclarativeMemoryState; skills: SkillDocument[];
   hostCapabilities: ProductHostCapabilities; models: ModelDescriptor[]; invalidate?: boolean;
 }): Promise<CompiledSystemPrompt> {
   const {
-    SessionPromptCache: CacheCtor,
-    analyzeTaskPrompt,
-    buildHarnessToolSchemas,
-    compileThreeTierSystemPrompt,
-    routeTaskAndModel,
+    SessionPromptCache: CacheCtor, analyzeTaskPrompt, routeTaskAndModel,
+    compileThreeTierSystemPrompt, initializeLoopToolSurface,
   } = await loadHarness();
   if (!localPromptCache) localPromptCache = new CacheCtor();
   const effectiveModelId = params.modelId.trim() || params.models[0]?.id || 'default';
   const model = params.models.find((m) => m.id === effectiveModelId) ?? classifyModel({ id: effectiveModelId });
   const diy = { ...DEFAULT_DIY_PROFILE, defaultExecutionPlane: params.executionPlane };
   const surface = params.hostCapabilities.platform === 'android' ? 'android' : 'desktop';
-  const effectiveMode: HarnessMode =
-    params.strengthProfile === 'strong-pi' ? 'pi-sovereign'
-      : params.strengthProfile === 'weak-omo' ? (params.harnessMode === 'omo-dag' ? 'omo-dag' : 'omo-guarded')
-      : params.harnessMode;
+  const effectiveMode = resolveStandaloneHarnessMode(params.harnessMode, params.strengthProfile);
+  const permissionPolicy = params.permissionPolicy ?? undefined;
   const decision = routeTaskAndModel(model, analyzeTaskPrompt('Inspect workspace and execute task.', surface), diy, effectiveMode);
-  const activeTools = buildHarnessToolSchemas(decision, { tiered: true, surface });
+  const { activeTools } = initializeLoopToolSurface({
+    decision, surface, adbConnected: false, subagentDepth: 0, readonlySubagent: false, permissionPolicy,
+    options: { tieredTools: true },
+  });
   const args = {
-    model, decision, diy, strengthProfile: params.strengthProfile, capabilities: params.hostCapabilities, skills: params.skills,
+    model, decision, diy, strengthProfile: params.strengthProfile, permissionPolicy, capabilities: params.hostCapabilities, skills: params.skills,
     memory: params.memory, startInstruction: params.startInstruction,
     activeToolNames: activeTools.map((t) => t.name), toolSchemas: activeTools,
   };
@@ -545,20 +548,19 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
     const [memStore, skillReg] = await Promise.all([getStandaloneMemoryStore(), getStandaloneSkillsRegistry()]);
     const promptObj = await compileStandalonePrompt({
       sessionId: params.sessionId, modelId: params.modelId, strengthProfile: params.strengthProfile, harnessMode: params.harnessMode,
-      executionPlane: params.executionPlane, startInstruction: params.settings.startInstruction,
+      permissionPolicy: params.permissionPolicy, executionPlane: params.executionPlane, startInstruction: params.settings.startInstruction,
       memory: memStore.getState(), skills: skillReg.list(),
       hostCapabilities: params.hostCapabilities, models: params.models,
     });
-    const resolvedMode = params.strengthProfile === 'strong-pi' ? 'pi-sovereign'
-      : params.strengthProfile === 'weak-omo' ? 'omo-guarded'
-      : params.harnessMode === 'auto' ? 'pi-sovereign' : params.harnessMode;
+    const effectiveMode = resolveStandaloneHarnessMode(params.harnessMode, params.strengthProfile);
+    const resolvedMode = effectiveMode === 'auto' ? 'pi-sovereign' : effectiveMode;
     params.onEvent({ type: 'run_start', runId: params.runId, sessionId: params.sessionId, modelId: params.modelId, resolvedMode, executionPlane: params.executionPlane, timestamp: new Date().toISOString() });
     params.onEvent({ type: 'prompt_compiled', runId: params.runId, sessionId: params.sessionId, prompt: promptObj, fromCache: false });
     if (params.signal.aborted) return;
     const tierLabel = promptObj.tierArchitecture === 'omo-weak' ? '弱模型 OMO 护栏分层' : '强模型 Pi 极简分层';
     const note = `当前处于离线预览模式，尚未连接到本机服务或手机本地引擎。\n\n已按 **${tierLabel}** 完成提示词与工具装配（共启用 \`${promptObj.activeToolNames.length}\` 项工具，缓存指纹 \`${promptObj.stablePrefixHash}\`）。启动本机服务或在设置中填写模型地址后即可开始完整执行。`;
     params.onEvent({ type: 'text_delta', runId: params.runId, sessionId: params.sessionId, turn: 1, delta: note });
-    params.onEvent({ type: 'run_done', runId: params.runId, sessionId: params.sessionId, turnsExecuted: 0, resolvedModel: params.modelId, usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }, finalText: note });
+    params.onEvent({ type: 'run_done', runId: params.runId, sessionId: params.sessionId, turnsExecuted: 0, resolvedModel: params.modelId, usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reported: false }, finalText: note });
     return;
   }
 
@@ -625,14 +627,13 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
     Boolean(effectiveRunId) &&
     /\/v1\/runs\/stream(?:\?.*)?$/.test(params.streamUrl);
   if (!canResume) {
-    if (streamErr) throw streamErr;
-    return;
+    throw streamErr ?? new Error('SSE stream ended before completion');
   }
   const eventsUrl = params.streamUrl.replace(
     /\/v1\/runs\/stream(?:\?.*)?$/,
     `/v1/runs/${encodeURIComponent(effectiveRunId)}/events?after=${lastSeq}`,
   );
-  await attachActiveProductRunStream({
+  const attachedCompleted = await attachActiveProductRunStream({
     eventsUrl,
     sessionId: headerSid,
     modelId: params.modelId,
@@ -643,7 +644,7 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
     idleTimeoutMs: params.idleTimeoutMs,
     initialLastSeq: lastSeq,
   });
-  if (sawTerminal || params.signal.aborted) return;
+  if (attachedCompleted || sawTerminal || params.signal.aborted) return;
   throw streamErr ?? new Error('SSE stream ended before completion');
 }
 

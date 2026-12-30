@@ -85,6 +85,9 @@ export const STORE_TOAST_MESSAGES_ZH = {
   workspaceFilesReadFileFailed: '无法读取文件',
   workspaceFilesQuoteToChat: '引用到对话',
   toastFileQuoted: (filePath: string) => `已引用 ${filePath}`,
+
+  // Web Push & remote deep links
+  toastRemoteDeepLinkUnavailable: '该通知对应的工作站或会话在当前工作区不可用，请检查工作区切换或设备列表',
 } as const;
 
 export type StoreToastMessages = {

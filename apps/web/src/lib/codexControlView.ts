@@ -5,6 +5,7 @@
 import type { RemoteRunnerInfo, RemoteSessionInfo } from './agenthubRemoteClient';
 import { sameProviderSessionId } from './agenthubSessionTree';
 import { idleCodexBinding, isIdleState } from './codexTakeover';
+import { getSendPromptBlockReason } from './remoteCommandReconcile';
 import { transitionControlFsm, type AgentHubControlPhase, type OptimisticRemotePrompt } from '../state/agentHubFsm';
 import {
   isActiveSessionState,
@@ -72,6 +73,124 @@ export type ConfirmedControlBinding = Pick<
   'hubSessionId' | 'hostGeneration' | 'providerSessionId' | 'controlConnected' | 'executionState' | 'currentTurnId'
 >;
 
+export interface ReleaseBindingState {
+  controlConnected: boolean;
+  executionState?: string | null;
+  currentTurnId?: string | null;
+}
+
+export const RELEASING_CONTROL_BLOCK_REASON_ZH = '会话正在释放控制权，请稍候重试';
+export const DESKTOP_OCCUPIED_BLOCK_REASON_ZH = 'Codex 桌面端正在占用此会话，请先在桌面端关闭或释放后再发送';
+
+/**
+ * Returns true only when a release binding has truly settled: control is disconnected,
+ * execution state is non-empty and not transitional (`releasing_control`, `connecting`,
+ * `starting`, `awaiting_*`), and no active execution state or `currentTurnId` remains.
+ */
+export function isSettledReleaseBinding(binding: ReleaseBindingState): boolean {
+  if (binding.controlConnected !== false) return false;
+  const state = binding.executionState?.trim().toLowerCase() ?? '';
+  if (
+    !state ||
+    state === 'releasing_control' ||
+    state === 'connecting' ||
+    state === 'starting' ||
+    state.startsWith('awaiting_')
+  ) {
+    return false;
+  }
+  return !isActiveSessionState({
+    executionState: state,
+    currentTurnId: binding.currentTurnId ?? null,
+  });
+}
+
+export function isCodexDesktopOccupied(
+  session:
+    | Pick<
+        RemoteSessionInfo,
+        'agent' | 'controlConnected' | 'online' | 'executionState' | 'hostGeneration' | 'providerSessionId' | 'desktopActive'
+      >
+    | null
+    | undefined,
+  runner?: Pick<RemoteRunnerInfo, 'hostGeneration' | 'candidates'> | null,
+): boolean {
+  if (!session || session.agent !== 'codex' || session.controlConnected || !session.online) return false;
+  if (session.executionState === 'releasing_control') return false;
+  if (session.desktopActive) return true;
+  const pid = session.providerSessionId?.trim().toLowerCase();
+  if (!pid || !runner?.candidates?.length) return false;
+  const sameGeneration =
+    !runner.hostGeneration || !session.hostGeneration || runner.hostGeneration === session.hostGeneration;
+  if (!sameGeneration) return false;
+  return runner.candidates.some(
+    (cand) =>
+      cand.provider === 'codex' &&
+      cand.providerSessionId.toLowerCase() === pid &&
+      cand.desktopActive === true,
+  );
+}
+
+export function getLiveSessionWriteBlockReason(
+  sessions: readonly RemoteSessionInfo[],
+  runnerId: string,
+  hubSessionId: string,
+  runner?: Pick<RemoteRunnerInfo, 'hostGeneration' | 'candidates'> | null,
+): string | null {
+  const live = sessions.find((item) => item.runnerId === runnerId && item.hubSessionId === hubSessionId);
+  if (!live) return null;
+  if (live.executionState === 'releasing_control') return RELEASING_CONTROL_BLOCK_REASON_ZH;
+  if (isCodexDesktopOccupied(live, runner)) return DESKTOP_OCCUPIED_BLOCK_REASON_ZH;
+  return null;
+}
+
+export function resolveLivePromptWriteGuard(
+  sessions: readonly RemoteSessionInfo[],
+  target: RemoteSessionInfo,
+  runners: readonly RemoteRunnerInfo[],
+  sessionLocked: boolean,
+): {
+  session: RemoteSessionInfo;
+  runner: RemoteRunnerInfo | undefined;
+  hostGen: string;
+  blockReason: string | null;
+} {
+  const session =
+    sessions.find((item) => item.runnerId === target.runnerId && item.hubSessionId === target.hubSessionId) ??
+    target;
+  const runner = runners.find((item) => item.id === session.runnerId);
+  const hostGen = runner?.hostGeneration || session.hostGeneration || '';
+  const blockReason = getSendPromptBlockReason(
+    session.executionState,
+    hostGen,
+    sessionLocked,
+    isCodexDesktopOccupied(session, runner),
+  );
+  return { session, runner, hostGen, blockReason };
+}
+
+export function getLiveSessionPromptBlockReason(
+  sessions: readonly RemoteSessionInfo[],
+  runnerId: string,
+  hubSessionId: string,
+  runners: readonly RemoteRunnerInfo[],
+  hostGen: string,
+  sessionLocked: boolean,
+  fallbackSession?: RemoteSessionInfo | null,
+): string | null {
+  const live =
+    sessions.find((item) => item.runnerId === runnerId && item.hubSessionId === hubSessionId) ??
+    fallbackSession ??
+    null;
+  const runner = runners.find((item) => item.id === runnerId) ?? null;
+  return getSendPromptBlockReason(
+    live?.executionState,
+    hostGen,
+    sessionLocked,
+    isCodexDesktopOccupied(live, runner),
+  );
+}
+
 function isFullRemoteSession(
   value: ConfirmedControlBinding | RemoteSessionInfo,
 ): value is RemoteSessionInfo {
@@ -91,6 +210,14 @@ export function applyConfirmedControlToSessions(
   confirmed: ConfirmedControlBinding | RemoteSessionInfo,
   confirmedAt: number,
 ): RemoteSessionInfo[] {
+  const confirmedState = confirmed.executionState?.trim().toLowerCase() ?? '';
+  const isIntermediateRelease =
+    !confirmed.controlConnected &&
+    confirmedState === 'releasing_control' &&
+    !confirmed.currentTurnId?.trim();
+  if (!confirmed.controlConnected && !isSettledReleaseBinding(confirmed) && !isIntermediateRelease) {
+    return sessions as RemoteSessionInfo[];
+  }
   let matched = false;
   let changed = false;
   const next = sessions.map((item) => {
@@ -156,13 +283,7 @@ export function isAlreadyConvergedControl(
   if (confirmed.controlConnected) {
     return isIdleState(item.executionState) && !item.desktopActive;
   }
-  const itemState = item.executionState?.trim().toLowerCase() ?? '';
-  return (
-    itemState !== 'releasing_control' &&
-    itemState !== 'connecting' &&
-    !item.desktopActive &&
-    !isActiveSessionState(item)
-  );
+  return isSettledReleaseBinding(confirmed) && isSettledReleaseBinding(item) && !item.desktopActive;
 }
 
 export interface ConfirmedControlApplication {
@@ -277,9 +398,8 @@ export function resolveSessionControlTransition(
   const nextExecutionState = next.executionState?.trim().toLowerCase() ?? '';
   const converged =
     hasActiveRequest &&
-    nextExecutionState !== 'releasing_control' &&
-    ((activeMode === 'acquire' && next.controlConnected) ||
-      (activeMode === 'release' && !next.controlConnected));
+    ((activeMode === 'acquire' && next.controlConnected && nextExecutionState !== 'releasing_control') ||
+      (activeMode === 'release' && isSettledReleaseBinding(next)));
   if (converged) {
     return { abortActive: true, clearProgress: true, notice: 'clear', clearReleased, converged: true };
   }
@@ -355,24 +475,7 @@ export function resolveCodexControlView(input: CodexControlViewInput): CodexCont
   );
 
   const isControlled = session.controlConnected;
-  const pid = session.providerSessionId?.trim().toLowerCase();
-  const sameGeneration = !runner?.hostGeneration || !session.hostGeneration || runner.hostGeneration === session.hostGeneration;
-  const candidateDesktopActive = Boolean(
-    pid &&
-      sameGeneration &&
-      runner?.candidates?.some(
-        (cand) =>
-          cand.provider === 'codex' &&
-          cand.providerSessionId.toLowerCase() === pid &&
-          cand.desktopActive === true,
-      ),
-  );
-  const desktopOccupied =
-    session.agent === 'codex' &&
-    !isControlled &&
-    session.online &&
-    !effectiveReleasing &&
-    (Boolean(session.desktopActive) || candidateDesktopActive);
+  const desktopOccupied = !effectiveReleasing && isCodexDesktopOccupied(session, runner);
 
   const canDeliverNow =
     !desktopOccupied &&

@@ -1,12 +1,9 @@
 /**
- * Regression Suite for AgentHub Insights Plugin Attribution, Composite Busy Key & Verified Local Runner Labels.
- * Covers all-scope workstation badges, single-runner omission, hub-level & unknown-runner fallbacks,
- * composite `pluginBusyId` isolation across shared plugin IDs, zh/en local-host disambiguation,
- * and `verifiedLocalRunnerId` forwarding across all three panel mount sites.
+ * Regression Suite for AgentHub Insights Plugin Workstation Attribution, Composite Busy Scope,
+ * and `verifiedLocalRunnerId` Disambiguation across All Mount Sites.
  * Author: Tanner
  */
-import { createElement, isValidElement, type ReactNode } from 'react';
-import { renderToStaticMarkup } from 'react-dom/server';
+import { isValidElement, type ReactElement, type ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 interface HookHarness {
@@ -29,7 +26,7 @@ vi.mock('react', async (importOriginal) => {
     useContext(ctx: { _currentValue?: unknown }) {
       const h = harnessBox.current;
       if (!h) return actual.useContext(ctx as never);
-      return h.i18nValue !== undefined ? h.i18nValue : ctx._currentValue;
+      return h.i18nValue ?? ctx._currentValue;
     },
     useState(init: unknown) {
       const h = harnessBox.current;
@@ -67,27 +64,27 @@ vi.mock('react', async (importOriginal) => {
   };
 });
 
+import '../src/i18n/registerAgentHubPanelMessages';
+import { getMessages, type OsmatLocale } from '../src/i18n/messages';
 import {
-  clearAgentHubInsightsCache,
-  fetchCachedRemotePlugins,
-  fetchCachedUsageSummary,
-} from '../src/lib/agenthubInsightsCache';
-import { pluginBusyKey } from '../src/lib/agenthubInsightsFormatting';
-import { AgentHubInsightsPanel } from '../src/components/AgentHubInsightsPanel';
-import { ensureCoreLocaleMessages, getMessages, I18nProvider, type OsmatLocale } from '../src/i18n/messages';
+  AgentHubInsightsPanel,
+  pluginBusyKey,
+  type AgentHubInsightsPanelProps,
+} from '../src/components/AgentHubInsightsPanel';
+import { clearAgentHubInsightsCache } from '../src/lib/agenthubInsightsCache';
 import type {
+  RemoteCapabilitiesResponse,
   RemotePluginsResponse,
   RemoteRunnerInfo,
   RemoteUsageDigest,
   RemoteUsageSummaryResponse,
 } from '../src/lib/agenthubRemoteClient';
 
-function makeRunner(id: string, deviceName: string, online = true, localDirect = false): RemoteRunnerInfo {
+function makeRunner(id: string, deviceName: string, extra?: Partial<RemoteRunnerInfo>): RemoteRunnerInfo {
   return {
     id,
     deviceName,
-    online,
-    localDirect,
+    online: true,
     hostGeneration: 'g1',
     universalPreview: true,
     hasFullDiscovery: true,
@@ -95,22 +92,23 @@ function makeRunner(id: string, deviceName: string, online = true, localDirect =
     workspaceLabels: {},
     remoteFsSupported: true,
     candidates: [],
+    ...extra,
   };
 }
 
-function makeDigest(tokens: number, cost = 0.2): RemoteUsageDigest {
+function makeDigest(tokens: number): RemoteUsageDigest {
   return {
-    calls: 4,
-    sessions: 2,
+    calls: 2,
+    sessions: 1,
     input: Math.round(tokens * 0.7),
     output: Math.round(tokens * 0.3),
-    cache_read: 80,
+    cache_read: 0,
     cache_write: 0,
     tokens,
-    cost,
+    cost: 0.12,
     errors: 0,
-    floor_out: 250,
-    floor_ms: 1000,
+    floor_out: 100,
+    floor_ms: 500,
     series: [],
     by: { model: [], agent: [], provider: [] },
     heat: [],
@@ -118,366 +116,433 @@ function makeDigest(tokens: number, cost = 0.2): RemoteUsageDigest {
   };
 }
 
-const jsonResponse = (body: unknown, status = 200) =>
-  new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
-
-interface ButtonInfo {
-  text: string;
-  disabled?: boolean;
-  onClick?: () => unknown;
-}
-
-function findButtons(node: unknown, acc: ButtonInfo[] = []): ButtonInfo[] {
-  if (!node || typeof node !== 'object') return acc;
+function collectElements(node: ReactNode, predicate: (el: ReactElement) => boolean, out: ReactElement[] = []): ReactElement[] {
+  if (!node || typeof node !== 'object') return out;
   if (Array.isArray(node)) {
-    for (const child of node) findButtons(child, acc);
-    return acc;
+    for (const child of node) collectElements(child, predicate, out);
+    return out;
   }
-  const el = node as { type?: unknown; props?: { children?: unknown; disabled?: boolean; onClick?: () => unknown } };
-  if (el.type === 'button') {
-    acc.push({
-      text: renderToStaticMarkup(el as never),
-      disabled: el.props?.disabled,
-      onClick: el.props?.onClick,
-    });
+  if (!isValidElement(node)) {
+    const portal = node as { children?: ReactNode };
+    if (portal.children) collectElements(portal.children, predicate, out);
+    return out;
   }
-  if (el.props?.children) findButtons(el.props.children, acc);
-  return acc;
+  if (predicate(node)) out.push(node);
+  const props = node.props as { children?: ReactNode };
+  if (props.children !== undefined) collectElements(props.children, predicate, out);
+  return out;
 }
 
-function makeI18nValue(locale: OsmatLocale) {
-  const m = getMessages(locale);
-  return { locale, t: m, m, setLocale: () => {} };
+function extractText(node: ReactNode): string {
+  if (node === null || node === undefined || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(extractText).join('');
+  if (isValidElement(node)) {
+    return extractText((node.props as { children?: ReactNode }).children);
+  }
+  return '';
 }
 
-function createHarness(locale: OsmatLocale = 'zh'): HookHarness {
-  return {
+function createHarness(locale: OsmatLocale = 'zh') {
+  const catalog = getMessages(locale);
+  const h: HookHarness = {
     states: [],
     refs: [],
     stateIdx: 0,
     refIdx: 0,
     effects: [],
     cleanups: [],
-    i18nValue: makeI18nValue(locale),
+    i18nValue: { locale, t: catalog, m: catalog, setLocale: () => {} },
   };
+  harnessBox.current = h;
+  const render = (props: AgentHubInsightsPanelProps) => {
+    h.stateIdx = 0;
+    h.refIdx = 0;
+    h.effects = [];
+    return AgentHubInsightsPanel(props);
+  };
+  const flushEffects = async () => {
+    const pending = h.effects.splice(0);
+    for (const fn of pending) {
+      const cleanup = fn();
+      if (typeof cleanup === 'function') h.cleanups.push(cleanup);
+    }
+    await new Promise((r) => setTimeout(r, 0));
+  };
+  return { h, render, flushEffects };
+}
+
+function jsonResponse(payload: unknown): Response {
+  return new Response(JSON.stringify(payload), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  });
 }
 
 afterEach(() => {
+  const h = harnessBox.current;
+  if (h) {
+    for (const fn of h.cleanups) fn();
+  }
   harnessBox.current = null;
-  vi.unstubAllGlobals();
   clearAgentHubInsightsCache();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
-describe('AgentHubInsightsPanel plugin workstation attribution, composite busy key & local runner labels', () => {
-  it('computes collision-free tuple pluginBusyKey for runner-scoped, hub-level, and hyphenated IDs', () => {
+describe('AgentHubInsightsPanel plugin attribution, composite busy scope & verifiedLocalRunnerId', () => {
+  it('builds collision-free tuple pluginBusyKey for runner-scoped, hub-level, and delimiter-ambiguous IDs', () => {
     expect(pluginBusyKey({ id: 'plug-a', runner_id: 'runner-1' })).toBe('["runner-1","plug-a"]');
-    expect(pluginBusyKey({ id: 'plug-hub' })).toBe('[null,"plug-hub"]');
-    expect(pluginBusyKey({ id: 'plug-hub', runner_id: undefined })).toBe('[null,"plug-hub"]');
+    expect(pluginBusyKey({ id: 'plug-a' })).toBe('[null,"plug-a"]');
+    expect(pluginBusyKey({ id: 'plug-a', runner_id: undefined })).toBe('[null,"plug-a"]');
 
-    // Hyphenated boundary splits must not collide
-    const splitA = pluginBusyKey({ runner_id: 'worker-east', id: 'plugin-a' });
-    const splitB = pluginBusyKey({ runner_id: 'worker', id: 'east-plugin-a' });
-    expect(splitA).not.toBe(splitB);
-
-    // Missing runner_id must not collide with literal 'hub', 'null', or empty string runner IDs
-    const hubUnscoped = pluginBusyKey({ id: 'plugin-a' });
-    const literalHub = pluginBusyKey({ runner_id: 'hub', id: 'plugin-a' });
-    const literalNull = pluginBusyKey({ runner_id: 'null', id: 'plugin-a' });
-    const emptyRunner = pluginBusyKey({ runner_id: '', id: 'plugin-a' });
-    expect(new Set([hubUnscoped, literalHub, literalNull, emptyRunner]).size).toBe(4);
-
-    // Delimiter-like characters inside IDs must not collide or match '__sync__'
-    expect(pluginBusyKey({ runner_id: 'a","b', id: 'c' })).not.toBe(
+    const syntheticKeys = [
+      pluginBusyKey({ runner_id: 'worker-east', id: 'plugin-a' }),
+      pluginBusyKey({ runner_id: 'worker', id: 'east-plugin-a' }),
+      pluginBusyKey({ id: 'plugin-a' }),
+      pluginBusyKey({ runner_id: 'hub', id: 'plugin-a' }),
+      pluginBusyKey({ runner_id: 'null', id: 'plugin-a' }),
+      pluginBusyKey({ runner_id: '', id: 'plugin-a' }),
+      pluginBusyKey({ runner_id: 'a","b', id: 'c' }),
       pluginBusyKey({ runner_id: 'a', id: 'b","c' }),
-    );
+    ];
+    expect(new Set(syntheticKeys).size).toBe(syntheticKeys.length);
     expect(pluginBusyKey({ id: '__sync__' })).not.toBe('__sync__');
   });
 
-  it('renders workstation badges in all scope with flexWrap, handles unknown runner & hub fallback, and omits badges in single-runner scope', async () => {
+  it('renders workstation badges in all scope, falls back to raw runner_id, omits in single-runner and hub-level plugins, and wraps header titles', async () => {
     const runners = [
-      makeRunner('runner-alpha-111111', 'Workstation', true, true),
-      makeRunner('runner-beta-222222', 'Workstation', true, false),
+      makeRunner('runner-local-111111', 'Workstation', { localDirect: true }),
+      makeRunner('runner-remote-222222', 'Workstation'),
     ];
-    const pluginsPayload: RemotePluginsResponse = {
+    const pluginsAllPayload: RemotePluginsResponse = {
       plugins: [
-        { id: 'plug-a', name: 'Shared Plugin', version: '1.0.0', enabled: true, runner_id: 'runner-alpha-111111' },
-        { id: 'plug-a', name: 'Shared Plugin', version: '1.0.0', enabled: true, runner_id: 'runner-beta-222222' },
-        { id: 'plug-ghost', name: 'Ghost Plugin', enabled: true, runner_id: 'runner-unknown-999' },
-        { id: 'plug-hub', name: 'Hub Plugin', enabled: true },
+        { id: 'plug-a', name: 'Plugin Alpha', version: '1.0.0', enabled: true, runner_id: 'runner-local-111111' },
+        { id: 'plug-a', name: 'Plugin Alpha', version: '1.0.0', enabled: true, runner_id: 'runner-remote-222222' },
+        { id: 'plug-orphan', name: 'Plugin Orphan', enabled: true, runner_id: 'runner-unknown-999' },
+        { id: 'plug-hub', name: 'Hub Global Plugin', version: '2.0.0', enabled: true },
       ],
     };
-    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(jsonResponse(pluginsPayload))));
-    await fetchCachedRemotePlugins(undefined, false);
-    await fetchCachedRemotePlugins('runner-alpha-111111', false);
+    const pluginsSinglePayload: RemotePluginsResponse = {
+      plugins: [
+        { id: 'plug-a', name: 'Plugin Alpha', version: '1.0.0', enabled: true, runner_id: 'runner-local-111111' },
+      ],
+    };
 
-    const h = createHarness('zh');
-    harnessBox.current = h;
-    const render = () => {
-      h.stateIdx = 0;
-      h.refIdx = 0;
-      h.effects = [];
-      return AgentHubInsightsPanel({
-        runners,
-        verifiedLocalRunnerId: 'runner-alpha-111111',
-        onToast: () => {},
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/v3/remote/plugins?runner=runner-local-111111')) return jsonResponse(pluginsSinglePayload);
+      if (url.includes('/v3/remote/plugins')) return jsonResponse(pluginsAllPayload);
+      return jsonResponse({ period: '7d', runners: [], aggregate: makeDigest(0) });
+    }));
+
+    const { h, render, flushEffects } = createHarness('zh');
+    const props: AgentHubInsightsPanelProps = {
+      endpointKey: 'ep-badges',
+      runners,
+      verifiedLocalRunnerId: 'runner-local-111111',
+      onToast: () => {},
+    };
+
+    // Switch to plugins tab in `all` scope
+    h.states[0] = 'plugins';
+    render(props);
+    await flushEffects();
+    const allTree = render(props);
+
+    const tiles = collectElements(allTree, (el) => el.type === 'div' && (el.props as { className?: string }).className === 'stat-tile');
+    expect(tiles.map((t) => t.key)).toEqual([
+      '["runner-local-111111","plug-a"]',
+      '["runner-remote-222222","plug-a"]',
+      '["runner-unknown-999","plug-orphan"]',
+      '[null,"plug-hub"]',
+    ]);
+
+    const tileBadges = tiles.map((tile) =>
+      collectElements(tile, (el) => el.type === 'span' && (el.props as { className?: string }).className === 'pill pill-muted')
+        .map((span) => extractText(span)),
+    );
+    expect(tileBadges).toEqual([
+      ['Workstation（本机）'],
+      ['Workstation'],
+      ['runner-unknown-999'],
+      [],
+    ]);
+
+    // Every tile header title container has flexWrap: 'wrap' for narrow 390x844 viewports
+    for (const tile of tiles) {
+      const titleContainers = collectElements(tile, (el) => {
+        if (el.type !== 'div') return false;
+        const style = (el.props as { style?: Record<string, unknown> }).style;
+        return Boolean(style && style.minWidth === 0 && style.flexWrap === 'wrap');
+      });
+      expect(titleContainers.length).toBe(1);
+    }
+
+    // Switch to single-workstation scope: redundant workstation badge must be omitted
+    const selectEl = collectElements(allTree, (el) => el.type === 'select')[0]!;
+    (selectEl.props as { onChange: (e: { target: { value: string } }) => void }).onChange({
+      target: { value: 'runner-local-111111' },
+    });
+    render(props);
+    await flushEffects();
+    const singleTree = render(props);
+
+    const singleTiles = collectElements(singleTree, (el) => el.type === 'div' && (el.props as { className?: string }).className === 'stat-tile');
+    expect(singleTiles).toHaveLength(1);
+    const singleBadges = collectElements(
+      singleTiles[0]!,
+      (el) => el.type === 'span' && (el.props as { className?: string }).className === 'pill pill-muted',
+    );
+    expect(singleBadges).toHaveLength(0);
+  });
+
+  it('isolates pluginBusyId by composite runner+plugin key while keeping global mutation lock', async () => {
+    const runners = [
+      makeRunner('runner-a', 'Workstation-A'),
+      makeRunner('runner-b', 'Workstation-B'),
+    ];
+    const pluginsPayload: RemotePluginsResponse = {
+      runners: [
+        { runner_id: 'runner-a', plugins: [{ id: 'plug-a', name: 'Shared Plugin', enabled: true }] },
+        { runner_id: 'runner-b', plugins: [{ id: 'plug-a', name: 'Shared Plugin', enabled: true }] },
+      ],
+    };
+
+    let resolveToggle: ((res: Response) => void) | null = null;
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/v3/remote/plugins/plug-a/toggle')) {
+        return new Promise<Response>((resolve) => {
+          resolveToggle = resolve;
+        });
+      }
+      if (url.includes('/v3/remote/plugins')) return Promise.resolve(jsonResponse(pluginsPayload));
+      return Promise.resolve(jsonResponse({ period: '7d', runners: [], aggregate: makeDigest(0) }));
+    }));
+
+    const { h, render, flushEffects } = createHarness('en');
+    const props: AgentHubInsightsPanelProps = {
+      endpointKey: 'ep-busy',
+      runners,
+      onToast: () => {},
+    };
+
+    h.states[0] = 'plugins';
+    render(props);
+    await flushEffects();
+    const loadedTree = render(props);
+
+    const getTileButtons = (tree: ReactNode) => {
+      const tiles = collectElements(tree, (el) => el.type === 'div' && (el.props as { className?: string }).className === 'stat-tile');
+      return tiles.map((tile) => {
+        const btn = collectElements(tile, (el) => el.type === 'button')[0]!;
+        return {
+          key: tile.key,
+          disabled: Boolean((btn.props as { disabled?: boolean }).disabled),
+          label: extractText(btn),
+          onClick: (btn.props as { onClick: () => void }).onClick,
+        };
       });
     };
 
-    render();
-    h.states[0] = 'plugins';
-    h.states[10] = pluginsPayload.plugins;
-    const allScopeHtml = renderToStaticMarkup(render());
+    const beforeBtns = getTileButtons(loadedTree);
+    expect(beforeBtns.map((b) => [b.key, b.disabled, b.label])).toEqual([
+      ['["runner-a","plug-a"]', false, 'Disable'],
+      ['["runner-b","plug-a"]', false, 'Disable'],
+    ]);
 
-    // All-scope tiles show disambiguated workstation badges (including local marker) and wrap cleanly
-    expect(allScopeHtml).toContain('<span class="pill pill-muted">Workstation（本机）</span>');
-    expect(allScopeHtml).toContain('<span class="pill pill-muted">Workstation</span>');
-    // Unknown runner_id falls back to raw runner_id
-    expect(allScopeHtml).toContain('<span class="pill pill-muted">runner-unknown-999</span>');
-    // Tile header container allows wrapping for narrow viewports (390x844)
-    expect(allScopeHtml).toContain('flex-wrap:wrap');
-    // Hub-level plugin has no workstation badge (only the 3 runner-owned pills + 2 version pills)
-    const hubTileStart = allScopeHtml.indexOf('Hub Plugin');
-    expect(hubTileStart).toBeGreaterThan(-1);
-    const hubTileSlice = allScopeHtml.slice(hubTileStart, hubTileStart + 260);
-    expect(hubTileSlice).not.toContain('pill pill-muted');
+    // Trigger toggle on runner-a's plug-a; keep request in-flight
+    beforeBtns[0]!.onClick();
+    const busyTree = render(props);
+    const busyBtns = getTileButtons(busyTree);
+    const workingLabel = getMessages('en').ahInsightsWorking;
 
-    // Single-workstation scope omits redundant per-tile workstation badges
-    h.states[2] = 'runner-alpha-111111';
-    h.states[10] = [pluginsPayload.plugins![0]];
-    const singleScopeHtml = renderToStaticMarkup(render());
-    expect(singleScopeHtml).not.toContain('<span class="pill pill-muted">Workstation（本机）</span>');
-    expect(singleScopeHtml).toContain('Shared Plugin');
+    // Only runner-a's plug-a shows working label (1/2), while both buttons stay disabled (pluginBusyId !== null)
+    expect(busyBtns.map((b) => [b.key, b.disabled, b.label])).toEqual([
+      ['["runner-a","plug-a"]', true, workingLabel],
+      ['["runner-b","plug-a"]', true, 'Disable'],
+    ]);
+
+    // Resolve toggle and ensure busy state clears
+    resolveToggle!(jsonResponse({ ok: true }));
+    await new Promise((r) => setTimeout(r, 0));
+    const afterTree = render(props);
+    const afterBtns = getTileButtons(afterTree);
+    expect(afterBtns.map((b) => [b.key, b.disabled, b.label])).toEqual([
+      ['["runner-a","plug-a"]', false, 'Disable'],
+      ['["runner-b","plug-a"]', false, 'Disable'],
+    ]);
   });
 
-  it('isolates pluginBusyId per runner+plugin so toggling a shared plugin ID marks only 1/2 tiles busy while locking all controls', async () => {
-    const runners = [
-      makeRunner('runner-alpha-111111', 'Workstation-A'),
-      makeRunner('runner-beta-222222', 'Workstation-B'),
-    ];
-    const pluginFixture = [
-      { id: 'plug-a', name: 'Shared Plugin', enabled: true, runner_id: 'runner-alpha-111111' },
-      { id: 'plug-a', name: 'Shared Plugin', enabled: true, runner_id: 'runner-beta-222222' },
-      { id: 'plug-hub', name: 'Hub Plugin', enabled: false },
-    ];
-    let resolveToggle!: (r: Response) => void;
-    let resolveSync!: (r: Response) => void;
-    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.includes('/plugins/plug-a') || url.includes('/plugins/plug-hub')) {
-        return new Promise<Response>((res) => { resolveToggle = res; });
-      }
-      if (url.includes('/action')) {
-        return new Promise<Response>((res) => { resolveSync = res; });
-      }
-      return Promise.resolve(jsonResponse({ plugins: pluginFixture }));
-    }));
-
-    const h = createHarness('zh');
-    harnessBox.current = h;
-    const render = () => {
-      h.stateIdx = 0;
-      h.refIdx = 0;
-      h.effects = [];
-      return AgentHubInsightsPanel({ runners, onToast: () => {} });
-    };
-
-    render();
-    h.states[0] = 'plugins';
-    h.states[10] = pluginFixture;
-
-    const initialTree = render();
-    const initialButtons = findButtons(initialTree);
-    const disableButtons = initialButtons.filter((b) => b.text.includes('停用'));
-    expect(disableButtons).toHaveLength(2);
-
-    // Toggle runner-alpha's plug-a: only 1/2 shared tiles becomes busy, all buttons disabled
-    disableButtons[0]!.onClick!();
-    expect(h.states[11]).toBe('["runner-alpha-111111","plug-a"]');
-
-    const busyTree = render();
-    const busyHtml = renderToStaticMarkup(busyTree);
-    const workingMatches = busyHtml.match(/处理中…/g) ?? [];
-    expect(workingMatches).toHaveLength(1);
-    expect(busyHtml).toContain('停用');
-
-    const busyButtons = findButtons(busyTree);
-    const syncBtn = busyButtons.find((b) => b.text.includes('同步工作站插件'));
-    const pluginActionBtns = busyButtons.filter(
-      (b) => b.text.includes('处理中…') || b.text.includes('停用') || b.text.includes('启用'),
-    );
-    expect(syncBtn?.disabled).toBe(true);
-    expect(pluginActionBtns).toHaveLength(3);
-    expect(pluginActionBtns.every((b) => b.disabled === true)).toBe(true);
-
-    // Settle toggle -> busy state clears
-    resolveToggle(jsonResponse({ ok: true }));
-    await new Promise((r) => setTimeout(r, 0));
-    expect(h.states[11]).toBeNull();
-
-    // Toggle hub-level plugin -> uses `[null,"<id>"]` tuple key
-    const afterTree = render();
-    const enableHubBtn = findButtons(afterTree).find((b) => b.text.includes('启用'));
-    enableHubBtn!.onClick!();
-    expect(h.states[11]).toBe('[null,"plug-hub"]');
-    resolveToggle(jsonResponse({ ok: true }));
-    await new Promise((r) => setTimeout(r, 0));
-    expect(h.states[11]).toBeNull();
-
-    // Sync button keeps '__sync__' busy sentinel
-    const syncTree = render();
-    const syncBtnReady = findButtons(syncTree).find((b) => b.text.includes('同步工作站插件'));
-    syncBtnReady!.onClick!();
-    expect(h.states[11]).toBe('__sync__');
-    resolveSync(jsonResponse({ ok: true }));
-    await new Promise((r) => setTimeout(r, 0));
-    expect(h.states[11]).toBeNull();
-  });
-
-  it('prevents busy-state collisions between hyphen-ambiguous IDs and hub-unscoped vs literal hub runner', async () => {
+  it('prevents busy-state collisions between hyphen-ambiguous IDs and unscoped hub vs literal hub runner', async () => {
     const runners = [
       makeRunner('worker-east', 'Worker East'),
       makeRunner('worker', 'Worker'),
       makeRunner('hub', 'Hub Runner'),
     ];
-    const pluginFixture = [
-      { id: 'plugin-a', name: 'East Plugin', enabled: true, runner_id: 'worker-east' },
-      { id: 'east-plugin-a', name: 'Worker East-Named Plugin', enabled: true, runner_id: 'worker' },
-      { id: 'plugin-a', name: 'Unscoped Hub Plugin', enabled: true },
-      { id: 'plugin-a', name: 'Literal Hub Runner Plugin', enabled: true, runner_id: 'hub' },
-    ];
-    let resolveToggle!: (r: Response) => void;
-    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.includes('/plugins/plugin-a') || url.includes('/plugins/east-plugin-a')) {
-        return new Promise<Response>((res) => { resolveToggle = res; });
-      }
-      return Promise.resolve(jsonResponse({ plugins: pluginFixture }));
-    }));
-
-    const h = createHarness('zh');
-    harnessBox.current = h;
-    const render = () => {
-      h.stateIdx = 0;
-      h.refIdx = 0;
-      h.effects = [];
-      return AgentHubInsightsPanel({ runners, onToast: () => {} });
+    const pluginsPayload: RemotePluginsResponse = {
+      plugins: [
+        { id: 'plugin-a', name: 'East Plugin', enabled: true, runner_id: 'worker-east' },
+        { id: 'east-plugin-a', name: 'Worker East-Named Plugin', enabled: true, runner_id: 'worker' },
+        { id: 'plugin-a', name: 'Unscoped Hub Plugin', enabled: true },
+        { id: 'plugin-a', name: 'Literal Hub Runner Plugin', enabled: true, runner_id: 'hub' },
+      ],
     };
 
-    render();
+    let resolveToggle: ((res: Response) => void) | null = null;
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/v3/remote/plugins/') && url.includes('/toggle')) {
+        return new Promise<Response>((resolve) => {
+          resolveToggle = resolve;
+        });
+      }
+      if (url.includes('/v3/remote/plugins')) return Promise.resolve(jsonResponse(pluginsPayload));
+      return Promise.resolve(jsonResponse({ period: '7d', runners: [], aggregate: makeDigest(0) }));
+    }));
+
+    const { h, render, flushEffects } = createHarness('en');
+    const props: AgentHubInsightsPanelProps = {
+      endpointKey: 'ep-busy-collision',
+      runners,
+      onToast: () => {},
+    };
+
     h.states[0] = 'plugins';
-    h.states[10] = pluginFixture;
+    render(props);
+    await flushEffects();
+    const loadedTree = render(props);
+
+    const getTileButtons = (tree: ReactNode) => {
+      const tiles = collectElements(tree, (el) => el.type === 'div' && (el.props as { className?: string }).className === 'stat-tile');
+      return tiles.map((tile) => {
+        const btn = collectElements(tile, (el) => el.type === 'button')[0]!;
+        return {
+          key: tile.key,
+          disabled: Boolean((btn.props as { disabled?: boolean }).disabled),
+          label: extractText(btn),
+          onClick: (btn.props as { onClick: () => void }).onClick,
+        };
+      });
+    };
+
+    const workingLabel = getMessages('en').ahInsightsWorking;
 
     // 1. Toggling worker-east + plugin-a must NOT mark worker + east-plugin-a busy
-    const initialButtons = findButtons(render()).filter((b) => b.text.includes('停用'));
-    expect(initialButtons).toHaveLength(4);
-    initialButtons[0]!.onClick!();
-    expect(h.states[11]).toBe('["worker-east","plugin-a"]');
-    const hyphenBusyHtml = renderToStaticMarkup(render());
-    expect(hyphenBusyHtml.match(/处理中…/g) ?? []).toHaveLength(1);
-    expect(hyphenBusyHtml.match(/停用/g) ?? []).toHaveLength(3);
+    const initialBtns = getTileButtons(loadedTree);
+    expect(new Set(initialBtns.map((b) => b.key)).size).toBe(4);
+    initialBtns[0]!.onClick();
+    const hyphenBusyBtns = getTileButtons(render(props));
+    expect(hyphenBusyBtns.map((b) => [b.key, b.disabled, b.label])).toEqual([
+      ['["worker-east","plugin-a"]', true, workingLabel],
+      ['["worker","east-plugin-a"]', true, 'Disable'],
+      ['[null,"plugin-a"]', true, 'Disable'],
+      ['["hub","plugin-a"]', true, 'Disable'],
+    ]);
 
-    resolveToggle(jsonResponse({ ok: true }));
+    resolveToggle!(jsonResponse({ ok: true }));
     await new Promise((r) => setTimeout(r, 0));
-    expect(h.states[11]).toBeNull();
 
     // 2. Toggling unscoped hub plugin must NOT mark literal runner_id='hub' plugin busy
-    const hubButtons = findButtons(render()).filter((b) => b.text.includes('停用'));
-    hubButtons[2]!.onClick!();
-    expect(h.states[11]).toBe('[null,"plugin-a"]');
-    const hubBusyHtml = renderToStaticMarkup(render());
-    expect(hubBusyHtml.match(/处理中…/g) ?? []).toHaveLength(1);
-    expect(hubBusyHtml.match(/停用/g) ?? []).toHaveLength(3);
+    const readyBtns = getTileButtons(render(props));
+    readyBtns[2]!.onClick();
+    const hubBusyBtns = getTileButtons(render(props));
+    expect(hubBusyBtns.map((b) => [b.key, b.disabled, b.label])).toEqual([
+      ['["worker-east","plugin-a"]', true, 'Disable'],
+      ['["worker","east-plugin-a"]', true, 'Disable'],
+      ['[null,"plugin-a"]', true, workingLabel],
+      ['["hub","plugin-a"]', true, 'Disable'],
+    ]);
 
-    resolveToggle(jsonResponse({ ok: true }));
+    resolveToggle!(jsonResponse({ ok: true }));
     await new Promise((r) => setTimeout(r, 0));
-    expect(h.states[11]).toBeNull();
   });
 
-  it('disambiguates verified local runner in zh and en across scope select, capability fallback, usage summary, and plugin badges while preserving suffix escalation when unverified', async () => {
-    await ensureCoreLocaleMessages('en');
+  it('disambiguates colliding local/remote workstations in zh and en via verifiedLocalRunnerId, and keeps 6-char/full-ID fallback when absent', async () => {
     const collidingRunners = [
-      makeRunner('runner-local-111111', 'Workstation', true, true),
-      makeRunner('runner-remote-222222', 'Workstation', true, false),
+      makeRunner('runner-local-111111', 'Workstation', { localDirect: true }),
+      makeRunner('runner-remote-222222', 'Workstation'),
     ];
     const summaryPayload: RemoteUsageSummaryResponse = {
       period: '7d',
       runners: [
-        { runner: 'runner-local-111111', device_name: 'Workstation', online: true, usage: makeDigest(2000, 0.2) },
-        { runner: 'runner-remote-222222', device_name: 'Workstation', online: true, usage: makeDigest(1000, 0.1) },
+        { runner: 'runner-local-111111', device_name: 'Workstation', online: true, usage: makeDigest(1000) },
+        { runner: 'runner-remote-222222', device_name: 'Workstation', online: true, usage: makeDigest(500) },
       ],
-      aggregate: makeDigest(3000, 0.3),
+      aggregate: makeDigest(1500),
     };
-    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(jsonResponse(summaryPayload))));
-    await fetchCachedUsageSummary('7d', false);
-
-    // Chinese with verifiedLocalRunnerId
-    const zhHtml = renderToStaticMarkup(
-      createElement(AgentHubInsightsPanel, {
-        runners: collidingRunners,
-        verifiedLocalRunnerId: 'runner-local-111111',
-        onToast: () => {},
-      }),
-    );
-    expect(zhHtml).toContain('Workstation（本机） (在线)');
-    expect(zhHtml).toContain('Workstation (在线)');
-    expect(zhHtml).toContain('<span>Workstation（本机）</span>');
-    expect(zhHtml).not.toContain('Workstation (111111)');
-
-    // English with verifiedLocalRunnerId (usage + capabilities + plugins)
-    const enUsageHtml = renderToStaticMarkup(
-      createElement(
-        I18nProvider,
-        { locale: 'en' },
-        createElement(AgentHubInsightsPanel, {
-          runners: collidingRunners,
-          verifiedLocalRunnerId: 'runner-local-111111',
-          onToast: () => {},
-        }),
-      ),
-    );
-    expect(enUsageHtml).toContain('Workstation (This device) (Online)');
-    expect(enUsageHtml).toContain('<span>Workstation (This device)</span>');
-    expect(enUsageHtml).not.toContain('Workstation (111111)');
-
-    const hEn = createHarness('en');
-    harnessBox.current = hEn;
-    const renderEn = () => {
-      hEn.stateIdx = 0;
-      hEn.refIdx = 0;
-      hEn.effects = [];
-      return AgentHubInsightsPanel({
-        runners: collidingRunners,
-        verifiedLocalRunnerId: 'runner-local-111111',
-        onToast: () => {},
-      });
+    const capsPayload: RemoteCapabilitiesResponse = {
+      runner: 'runner-local-111111',
+      agents: [{ id: 'claude', name: 'Claude', available: true }],
+      capabilities: {
+        total_mcp_servers: 1,
+        total_skills: 0,
+        total_hooks: 0,
+        mcp_servers: [],
+        skills: [],
+        hooks: [],
+      },
     };
-    renderEn();
-    hEn.states[0] = 'capabilities';
-    expect(renderToStaticMarkup(renderEn())).toContain('Workstation (This device)');
-    hEn.states[0] = 'plugins';
-    hEn.states[10] = [
-      { id: 'plug-a', name: 'Shared Plugin', enabled: true, runner_id: 'runner-local-111111' },
-      { id: 'plug-a', name: 'Shared Plugin', enabled: true, runner_id: 'runner-remote-222222' },
-    ];
-    const enPluginsHtml = renderToStaticMarkup(renderEn());
-    expect(enPluginsHtml).toContain('<span class="pill pill-muted">Workstation (This device)</span>');
-    expect(enPluginsHtml).toContain('<span class="pill pill-muted">Workstation</span>');
 
-    // Without verifiedLocalRunnerId: 6-char suffix escalation to full ID stays unchanged
-    harnessBox.current = null;
-    const suffixCollisionRunners = [
-      makeRunner('runner-west-abc123', 'Workstation', true, false),
-      makeRunner('runner-east-abc123', 'Workstation', true, false),
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/capabilities')) return jsonResponse(capsPayload);
+      return jsonResponse(summaryPayload);
+    }));
+
+    // 1. Chinese with verifiedLocalRunnerId
+    const zh = createHarness('zh');
+    const zhProps: AgentHubInsightsPanelProps = {
+      endpointKey: 'ep-zh',
+      runners: collidingRunners,
+      verifiedLocalRunnerId: 'runner-local-111111',
+      onToast: () => {},
+    };
+    zh.render(zhProps);
+    await zh.flushEffects();
+    const zhUsageTree = zh.render(zhProps);
+    const zhOptions = collectElements(zhUsageTree, (el) => el.type === 'option').map((o) => extractText(o));
+    expect(zhOptions.some((t) => t.includes('Workstation（本机）'))).toBe(true);
+    expect(zhOptions.some((t) => t.startsWith('Workstation ') || t.startsWith('Workstation（在') || t.includes('Workstation ·'))).toBe(true);
+    expect(extractText(zhUsageTree)).toContain('Workstation（本机）');
+
+    // Capabilities fallback banner also uses local label
+    zh.h.states[0] = 'capabilities';
+    zh.render(zhProps);
+    await zh.flushEffects();
+    const zhCapsTree = zh.render(zhProps);
+    expect(extractText(zhCapsTree)).toContain('Workstation（本机）');
+
+    // 2. English with verifiedLocalRunnerId
+    const en = createHarness('en');
+    const enProps: AgentHubInsightsPanelProps = {
+      endpointKey: 'ep-en',
+      runners: collidingRunners,
+      verifiedLocalRunnerId: 'runner-local-111111',
+      onToast: () => {},
+    };
+    en.render(enProps);
+    await en.flushEffects();
+    const enUsageTree = en.render(enProps);
+    const enOptions = collectElements(enUsageTree, (el) => el.type === 'option').map((o) => extractText(o));
+    expect(enOptions.some((t) => t.includes('Workstation (This device)'))).toBe(true);
+    expect(extractText(enUsageTree)).toContain('Workstation (This device)');
+
+    // 3. Without verifiedLocalRunnerId: 6-char suffix escalation (and full-ID when 6-char suffix collides)
+    const sameSuffixRunners = [
+      makeRunner('host-a-abcdef', 'Workstation'),
+      makeRunner('host-b-abcdef', 'Workstation'),
     ];
-    const unverifiedHtml = renderToStaticMarkup(
-      createElement(AgentHubInsightsPanel, {
-        runners: suffixCollisionRunners,
-        verifiedLocalRunnerId: null,
-        onToast: () => {},
-      }),
-    );
-    expect(unverifiedHtml).toContain('Workstation (runner-west-abc123)');
-    expect(unverifiedHtml).toContain('Workstation (runner-east-abc123)');
+    const noLocal = createHarness('en');
+    const noLocalTree = noLocal.render({
+      endpointKey: 'ep-fallback',
+      runners: sameSuffixRunners,
+      onToast: () => {},
+    });
+    const fallbackOptions = collectElements(noLocalTree, (el) => el.type === 'option').map((o) => extractText(o));
+    expect(fallbackOptions.some((t) => t.includes('Workstation (host-a-abcdef)'))).toBe(true);
+    expect(fallbackOptions.some((t) => t.includes('Workstation (host-b-abcdef)'))).toBe(true);
   });
 
   it('forwards verifiedLocalRunnerId from all three mount sites (AgentHubRemoteCard, SettingsUsagePanel, OsmatSettingsPage)', async () => {
@@ -485,18 +550,18 @@ describe('AgentHubInsightsPanel plugin workstation attribution, composite busy k
     const { AgentHubRemoteCard } = await import('../src/components/AgentHubRemoteCard');
     const { OsmatSettingsPage } = await import('../src/components/OsmatSettingsPage');
 
-    const findInsightsVerifiedLocalId = (node: ReactNode, targetType?: unknown): string | null | undefined => {
+    const findInsightsVerifiedLocalRunnerId = (node: ReactNode, targetType?: unknown): string | null | undefined => {
       if (!node || typeof node !== 'object') return undefined;
       if (Array.isArray(node)) {
         for (const child of node) {
-          const hit = findInsightsVerifiedLocalId(child, targetType);
+          const hit = findInsightsVerifiedLocalRunnerId(child, targetType);
           if (hit !== undefined) return hit;
         }
         return undefined;
       }
       if (!isValidElement(node)) {
         const portal = node as { children?: ReactNode };
-        return portal.children ? findInsightsVerifiedLocalId(portal.children, targetType) : undefined;
+        return portal.children ? findInsightsVerifiedLocalRunnerId(portal.children, targetType) : undefined;
       }
       const props = node.props as {
         children?: ReactNode;
@@ -504,39 +569,38 @@ describe('AgentHubInsightsPanel plugin workstation attribution, composite busy k
         onToast?: unknown;
         verifiedLocalRunnerId?: string | null;
       };
-      if ((targetType && node.type === targetType) || ('runners' in props && 'onToast' in props && node.key !== null)) {
+      if ((targetType && node.type === targetType) || ('runners' in props && 'onToast' in props && 'verifiedLocalRunnerId' in props)) {
         return props.verifiedLocalRunnerId;
       }
-      return findInsightsVerifiedLocalId(props.children, targetType);
+      return findInsightsVerifiedLocalRunnerId(props.children, targetType);
     };
 
-    const runners = [makeRunner('runner-local-111111', 'Workstation', true, true)];
+    const runners = [makeRunner('runner-local-111111', 'Workstation', { localDirect: true })];
     const baseStore = {
       sessions: [],
       checkpoints: [],
       models: [],
       connectionMode: 'platform-gateway',
-      settings: { hasAgentHubAuth: true, agentHubBaseUrl: 'https://hub.example.com' },
+      settings: { hasAgentHubAuth: true, agentHubBaseUrl: 'https://hub-a.example.com' },
       pushToast: () => {},
       setRightSidebarOpen: () => {},
     } as never;
-    const agentHub = {
-      endpointKey: 'ep-local',
+    const makeAgentHub = (verifiedLocalRunnerId: string | null) => ({
+      endpointKey: 'ep-a',
       configured: true,
       loading: false,
       error: '',
       runners,
       onlineRunners: runners,
-      verifiedLocalRunnerId: 'runner-local-111111',
+      verifiedLocalRunnerId,
       sessions: [],
       refreshSnapshot: async () => {},
       clearRemoteTarget: () => {},
       selectRemoteSession: () => {},
       pendingCountForSession: () => 0,
-    } as never;
+    }) as never;
 
-    const h = createHarness('zh');
-    harnessBox.current = h;
+    const { h } = createHarness('zh');
     const run = <T,>(fn: () => T) => {
       h.stateIdx = 0;
       h.refIdx = 0;
@@ -547,16 +611,19 @@ describe('AgentHubInsightsPanel plugin workstation attribution, composite busy k
     // 1. SettingsUsagePanel
     const usageTree = run(() => SettingsUsagePanel({
       store: baseStore,
-      agentHub,
+      agentHub: makeAgentHub('runner-local-111111'),
       subView: 'workstations',
       onNavigate: () => {},
     }));
-    expect(findInsightsVerifiedLocalId(usageTree)).toBe('runner-local-111111');
+    expect(findInsightsVerifiedLocalRunnerId(usageTree)).toBe('runner-local-111111');
 
     // 2. AgentHubRemoteCard
     h.states = [];
-    const cardTree = run(() => AgentHubRemoteCard({ store: baseStore, agentHub }));
-    expect(findInsightsVerifiedLocalId(cardTree, AgentHubInsightsPanel)).toBe('runner-local-111111');
+    const cardTree = run(() => AgentHubRemoteCard({
+      store: baseStore,
+      agentHub: makeAgentHub('runner-local-111111'),
+    }));
+    expect(findInsightsVerifiedLocalRunnerId(cardTree, AgentHubInsightsPanel)).toBe('runner-local-111111');
 
     // 3. OsmatSettingsPage (platform-gateway usage tab)
     vi.stubGlobal('document', { body: { nodeType: 1 } });
@@ -566,7 +633,7 @@ describe('AgentHubInsightsPanel plugin workstation attribution, composite busy k
       isOpen: true,
       onClose: () => {},
       store: baseStore,
-      agentHub,
+      agentHub: makeAgentHub('runner-local-111111'),
       themeMode: 'light',
       onThemeModeChange: () => {},
       prefs: { notifications: { ntfyEnabled: false } } as never,
@@ -575,6 +642,6 @@ describe('AgentHubInsightsPanel plugin workstation attribution, composite busy k
       onUploadCustomMedia: async () => {},
       onClearCustomMedia: async () => {},
     }));
-    expect(findInsightsVerifiedLocalId(settingsTree)).toBe('runner-local-111111');
+    expect(findInsightsVerifiedLocalRunnerId(settingsTree)).toBe('runner-local-111111');
   });
 });

@@ -16,7 +16,9 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.Reader
+import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -282,6 +284,176 @@ class AndroidWireSseErrorAndRefusalParityTest {
         } finally {
             server.stop(0)
         }
+    }
+
+    private fun runWithChunkedSseServer(
+        handler: (attempt: Int) -> Pair<String, Boolean>,
+        block: (port: Int, hits: AtomicInteger) -> Unit,
+    ) {
+        val hits = AtomicInteger(0)
+        val closed = AtomicBoolean(false)
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val worker = Thread {
+            while (!closed.get()) {
+                val sock = try {
+                    server.accept()
+                } catch (_: IOException) {
+                    break
+                }
+                sock.use { s ->
+                    val input = s.getInputStream()
+                    val headerBuf = StringBuilder()
+                    while (!headerBuf.endsWith("\r\n\r\n")) {
+                        val b = input.read()
+                        if (b < 0) break
+                        headerBuf.append(b.toChar())
+                    }
+                    val contentLen = Regex("""(?im)^content-length:\s*(\d+)""")
+                        .find(headerBuf)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                    var remaining = contentLen
+                    val drain = ByteArray(1024)
+                    while (remaining > 0) {
+                        val n = input.read(drain, 0, minOf(drain.size, remaining))
+                        if (n < 0) break
+                        remaining -= n
+                    }
+                    val (payload, finishChunked) = handler(hits.incrementAndGet())
+                    val bytes = payload.toByteArray(StandardCharsets.UTF_8)
+                    val out = s.getOutputStream()
+                    out.write(
+                        ("HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: text/event-stream; charset=utf-8\r\n" +
+                            "Transfer-Encoding: chunked\r\n" +
+                            "Connection: close\r\n\r\n" +
+                            "${bytes.size.toString(16)}\r\n").toByteArray(StandardCharsets.US_ASCII),
+                    )
+                    out.write(bytes)
+                    out.write(if (finishChunked) "\r\n0\r\n\r\n".toByteArray(StandardCharsets.US_ASCII) else "\r\n".toByteArray(StandardCharsets.US_ASCII))
+                    out.flush()
+                }
+            }
+        }
+        worker.isDaemon = true
+        worker.start()
+        try {
+            block(server.localPort, hits)
+        } finally {
+            closed.set(true)
+            runCatching { server.close() }
+            worker.join(2_000L)
+        }
+    }
+
+    @Test
+    fun preDeltaIoExceptionAfterMetadataFrames_retriesForAnthropicAndResponsesButNotAfterToolDelta() {
+        // 1. Anthropic: IOException after message_start (pre-delta) retries and recovers on attempt 2
+        val anthOkSse = listOf(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_ok\"}}",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"anth_recovered\"}}",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}",
+        ).joinToString("\n\n") + "\n\n"
+        runWithChunkedSseServer(
+            handler = { attempt ->
+                if (attempt == 1) {
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_pre\"}}\n\n" to false
+                } else {
+                    anthOkSse to true
+                }
+            },
+        ) { port, hits ->
+            val out = wire.streamAgentTurn(
+                AgentWireRequest(
+                    baseUrl = "http://127.0.0.1:$port/v1",
+                    apiKey = "sk-anth-retry",
+                    modelId = "claude-sonnet-4-5",
+                    messages = listOf(AgentMessage.User("hi")),
+                    protocol = WireProtocol.MESSAGES,
+                ),
+            )
+            assertTrue("Expected Anthropic pre-delta retry recovery, err=${out.errorMessage}", out.ok)
+            assertEquals("anth_recovered", out.text)
+            assertEquals(2, hits.get())
+        }
+
+        // 2. OpenAI Responses: IOException after response.created (pre-delta) retries and recovers on attempt 2
+        val respOkSse = listOf(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r_ok\"}}",
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"resp_recovered\"}",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}",
+        ).joinToString("\n\n") + "\n\n"
+        runWithChunkedSseServer(
+            handler = { attempt ->
+                if (attempt == 1) {
+                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r_pre\"}}\n\n" to false
+                } else {
+                    respOkSse to true
+                }
+            },
+        ) { port, hits ->
+            val out = wire.streamAgentTurn(
+                AgentWireRequest(
+                    baseUrl = "http://127.0.0.1:$port/v1",
+                    apiKey = "sk-resp-retry",
+                    modelId = "gpt-5",
+                    messages = listOf(AgentMessage.User("hi")),
+                    protocol = WireProtocol.RESPONSES,
+                ),
+            )
+            assertTrue("Expected Responses pre-delta retry recovery, err=${out.errorMessage}", out.ok)
+            assertEquals("resp_recovered", out.text)
+            assertEquals(2, hits.get())
+        }
+
+        // 3. Post-tool-delta IOException must NOT retry (firstDeltaEmitted == true)
+        val toolDropSse = listOf(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_tool\"}}",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tool_1\",\"name\":\"read_file\"}}",
+        ).joinToString("\n\n") + "\n\n"
+        runWithChunkedSseServer(handler = { toolDropSse to false }) { port, hits ->
+            val out = wire.streamAgentTurn(
+                AgentWireRequest(
+                    baseUrl = "http://127.0.0.1:$port/v1",
+                    apiKey = "sk-tool-noretry",
+                    modelId = "claude-sonnet-4-5",
+                    messages = listOf(AgentMessage.User("run tool")),
+                    protocol = WireProtocol.MESSAGES,
+                ),
+            )
+            assertFalse(out.ok)
+            assertEquals("error", out.stopReason)
+            assertEquals("Must not retry after tool_use delta", 1, hits.get())
+            assertTrue("Unfinished tool must be suppressed on IOException", out.toolCalls.isEmpty())
+        }
+    }
+
+    @Test
+    fun chatCompletionsFinishReasonError_failsStreamSuppressesUnfinishedToolsAndPreservesEarlierError() {
+        val errorFinish = wire.parseSsePayloadForTest(
+            listOf(
+                """data: {"choices":[{"delta":{"content":"partial ","tool_calls":[{"index":0,"id":"call_cut","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}""",
+                """data: {"choices":[{"delta":{},"finish_reason":"error"}]}""",
+                """data: [DONE]""",
+            ).joinToString("\n\n") + "\n\n",
+            WireProtocol.CHAT_COMPLETIONS,
+        )
+        assertFalse(errorFinish.ok)
+        assertEquals("error", errorFinish.stopReason)
+        assertTrue(errorFinish.errorMessage.orEmpty().contains("error"))
+        assertEquals("partial ", errorFinish.text)
+        assertTrue("Unfinished tool must not be flushed when finish_reason == error", errorFinish.toolCalls.isEmpty())
+
+        val earlierErrorPreserved = wire.parseSsePayloadForTest(
+            listOf(
+                """data: {"error":{"message":"upstream_provider_failure"}}""",
+                """data: {"choices":[{"delta":{},"finish_reason":"error"}]}""",
+                """data: [DONE]""",
+            ).joinToString("\n\n") + "\n\n",
+            WireProtocol.CHAT_COMPLETIONS,
+        )
+        assertFalse(earlierErrorPreserved.ok)
+        assertEquals("error", earlierErrorPreserved.stopReason)
+        assertEquals("upstream_provider_failure", earlierErrorPreserved.errorMessage)
     }
 
     private fun oneByteUtf8Reader(rawSse: String): BufferedReader {

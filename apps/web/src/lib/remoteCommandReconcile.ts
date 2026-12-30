@@ -91,15 +91,23 @@ export function buildOptimisticSendPromptEntry(params: {
   };
 }
 
-export type ExtractedRemoteCommandReceipt = NonNullable<RemoteCommandRecord['receipt']> & {
+export type ExtractedRemoteCommandReceipt = Omit<NonNullable<RemoteCommandRecord['receipt']>, 'result'> & {
   client_cmd_id?: string;
   hub_session_id?: string;
+  result?: NonNullable<NonNullable<RemoteCommandRecord['receipt']>['result']> & {
+    response_sent?: boolean;
+    [key: string]: unknown;
+  };
 };
 
-export function extractRemoteCommandReceipt(result: {
-  data?: { receipt?: Partial<ExtractedRemoteCommandReceipt> } | null;
+export interface RemoteCommandReceiptCarrier {
+  data?: { receipt?: Partial<ExtractedRemoteCommandReceipt> | null } | null;
   errorPayload?: Record<string, unknown> | null;
-} | null | undefined): ExtractedRemoteCommandReceipt | undefined {
+}
+
+export function extractRemoteCommandReceipt(
+  result: RemoteCommandReceiptCarrier | null | undefined,
+): ExtractedRemoteCommandReceipt | undefined {
   if (!result) return undefined;
   if (result.data?.receipt && typeof result.data.receipt === 'object') {
     return result.data.receipt as ExtractedRemoteCommandReceipt;
@@ -109,6 +117,21 @@ export function extractRemoteCommandReceipt(result: {
   const candidate = raw as Record<string, unknown>;
   if (typeof candidate.status !== 'string') return undefined;
   return candidate as unknown as ExtractedRemoteCommandReceipt;
+}
+
+export function hasTerminalCommandReceipt(
+  res: RemoteCommandReceiptCarrier | null | undefined,
+  activeCmdId?: string,
+): boolean {
+  const receipt = extractRemoteCommandReceipt(res);
+  if (!receipt) return false;
+  if (receipt.client_cmd_id && activeCmdId && receipt.client_cmd_id !== activeCmdId) {
+    return false;
+  }
+  return (
+    isTerminalFailureReceiptStatus(receipt.status) ||
+    (receipt.status?.trim().toLowerCase() === 'accepted' && receipt.result?.response_sent === false)
+  );
 }
 
 export function retainUnreconciled(prompts: OptimisticRemotePrompt[], excludeId?: string): OptimisticRemotePrompt[] {
@@ -122,9 +145,13 @@ export function getSendPromptBlockReason(
   executionState: string | undefined,
   hostGen: string,
   sessionLocked: boolean,
+  desktopOccupied = false,
 ): string | null {
   if (executionState === 'releasing_control') {
     return '会话正在释放控制权，请稍候重试';
+  }
+  if (desktopOccupied) {
+    return 'Codex 桌面端正在占用此会话，请先在桌面端关闭或释放后再发送';
   }
   if (!hostGen) {
     return '该 Runner 尚未就绪（缺少 host_generation），请稍候自动同步';

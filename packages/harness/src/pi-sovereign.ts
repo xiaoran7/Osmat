@@ -11,6 +11,7 @@ import {
   type WireProtocol
 } from '@osmat/protocol';
 import { PI_CORE_TOOLS } from './adaptive-router.js';
+import { estimateDocumentsTokens } from './document-tokens.js';
 import { verifyClaimReceipt } from './omo-guards.js';
 
 const IMMUTABLE_PREFIX_KEYS = new Set(['core_identity', 'system_root', 'immutable_preamble']);
@@ -131,7 +132,9 @@ export function estimateEntryPayloadTokens(entry: SessionTreeEntry, protocol?: W
 
   const imageTokens =
     entry.kind !== 'assistant' ? (entry.images?.length ?? 0) * ESTIMATED_TOKENS_PER_IMAGE : 0;
-  return Math.max(12, Math.ceil(textLen / 4) + 12) + imageTokens;
+  const documentTokens =
+    entry.kind === 'user' ? estimateDocumentsTokens(entry.documents) : 0;
+  return Math.max(12, Math.ceil(textLen / 4) + 12) + imageTokens + documentTokens;
 }
 
 export function estimateEntryTokens(entry: SessionTreeEntry): number {

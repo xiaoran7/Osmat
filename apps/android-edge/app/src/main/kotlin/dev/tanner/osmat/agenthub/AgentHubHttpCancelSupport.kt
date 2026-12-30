@@ -135,25 +135,53 @@ internal object AgentHubHttpCancelSupport {
     }
 
     /**
-     * Combines caller cancellation with transport-generation invalidation strictly for idempotent
-     * `GET` requests. Non-idempotent writes (`POST`/`PUT`/`DELETE`) never abort on handover.
+     * Combines caller cancellation with account-generation fencing for all methods and
+     * transport-generation invalidation strictly for idempotent `GET` requests.
+     * Non-idempotent writes (`POST`/`PUT`/`DELETE`) never abort on network handover,
+     * but do abort when `accountGeneration` changes.
      */
     fun effectiveCancelCheck(
         upperMethod: String,
         isCancelled: (() -> Boolean)?,
         activeGets: ActiveSseConnectionRegistry,
         transportGeneration: Long,
-    ): (() -> Boolean)? {
-        if (upperMethod != "GET") return isCancelled
-        return { isCancelled?.invoke() == true || !activeGets.isGenerationCurrent(transportGeneration) }
+        currentAccountGen: () -> Long,
+        requestAccountGen: Long,
+    ): () -> Boolean {
+        if (upperMethod != "GET") {
+            return { isCancelled?.invoke() == true || currentAccountGen() != requestAccountGen }
+        }
+        return {
+            isCancelled?.invoke() == true ||
+                currentAccountGen() != requestAccountGen ||
+                !activeGets.isGenerationCurrent(transportGeneration)
+        }
     }
 
     /**
-     * Discards a completed `GET` result if the account generation or cancellation/transport state
-     * changed while the response body was being read. Non-idempotent writes (`POST`/`PUT`/`DELETE`)
-     * stay write-once and are never converted to `499 CLIENT_ABORTED`.
+     * Checks cancellation and account generation right before writing a request body so
+     * `POST`/`PUT` calls abort pre-send without transmitting stale credentials.
      */
-    fun fenceCompletedGetResult(
+    fun writeBodyIfNotCancelled(
+        conn: HttpURLConnection,
+        requestBody: String,
+        isCancelled: (() -> Boolean)?,
+        abortedByHook: AtomicBoolean,
+    ): Boolean {
+        if (isRequestCancelled(isCancelled, abortedByHook)) {
+            abortedByHook.set(true)
+            runCatching { conn.disconnect() }
+            return false
+        }
+        conn.outputStream.use { it.write(requestBody.toByteArray(StandardCharsets.UTF_8)) }
+        return true
+    }
+
+    /**
+     * Discards a completed response if the account generation changed (for all methods, including
+     * `POST`/`PUT`/`DELETE`) or if a `GET` request was cancelled or invalidated by transport handover.
+     */
+    fun fenceCompletedResult(
         upperMethod: String,
         result: AgentHubGatewayClient.GatewayCallResult,
         currentAccountGen: Long,
@@ -161,8 +189,10 @@ internal object AgentHubHttpCancelSupport {
         effectiveCancelled: (() -> Boolean)?,
         abortedByHook: AtomicBoolean,
     ): AgentHubGatewayClient.GatewayCallResult {
-        if (upperMethod != "GET") return result
-        if (currentAccountGen != requestAccountGen || isRequestCancelled(effectiveCancelled, abortedByHook)) {
+        if (currentAccountGen != requestAccountGen) {
+            return clientAbortedResult()
+        }
+        if (upperMethod == "GET" && isRequestCancelled(effectiveCancelled, abortedByHook)) {
             return clientAbortedResult()
         }
         return result
@@ -177,6 +207,7 @@ internal object AgentHubHttpCancelSupport {
         isCancelled: (() -> Boolean)?,
         onAbortableConnection: (((() -> Unit)?) -> Unit)?,
         abortedByHook: AtomicBoolean,
+        requestFinished: AtomicBoolean? = null,
     ): Boolean {
         if (onAbortableConnection == null) {
             if (isRequestCancelled(isCancelled, abortedByHook)) {
@@ -186,9 +217,24 @@ internal object AgentHubHttpCancelSupport {
             }
             return true
         }
+        val retryScheduled = AtomicBoolean(false)
         val abortHook: () -> Unit = {
             abortedByHook.set(true)
             runCatching { conn.disconnect() }
+            if (requestFinished != null && !requestFinished.get() && retryScheduled.compareAndSet(false, true)) {
+                Thread({
+                    for (i in 0 until 10) {
+                        if (requestFinished.get()) break
+                        try {
+                            Thread.sleep(25L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        if (requestFinished.get()) break
+                        runCatching { conn.disconnect() }
+                    }
+                }, "osmat-http-abort-retry").apply { isDaemon = true; start() }
+            }
         }
         onAbortableConnection.invoke(abortHook)
         if (isRequestCancelled(isCancelled, abortedByHook)) {

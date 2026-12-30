@@ -12,7 +12,15 @@ import {
   splitTableCells,
   type NestedListItemNode,
 } from './MarkdownExtras';
-import { extractDisplayMathBody, extractInlineMathBody, INLINE_MATH_TOKEN_SOURCE } from './MarkdownMath';
+import {
+  buildInlineMathSpanSource,
+  extractDisplayMathBody,
+  extractInlineMathBody,
+  INLINE_MATH_SPAN_SOURCE,
+  INLINE_MATH_TOKEN_SOURCE,
+  isCurrencyStealingSubsequentMath,
+  type MathSuffixMemo,
+} from './MarkdownMath';
 
 const BARE_URL_CJK_STOP =
   '\\u3001\\u3002\\u3008-\\u3011\\u3014-\\u301b\\u301d-\\u301f' +
@@ -21,12 +29,136 @@ const BARE_URL_CJK_STOP =
 const MD_IMAGE_TOKEN_SOURCE = '!\\[([^\\]\\n]*)\\]\\(((?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
 const MD_LINK_TOKEN_SOURCE = '\\[([^\\]\\n]+)\\]\\((<[^<>\\n]+>|(?:[\\\\/]?[a-zA-Z]:[\\\\/](?:[^()\\n]|\\([^()\\n]*\\))+)|(?:\\/(?!\\/|\\\\|\\s)(?:[^()/\\n]|\\([^()/\\n]*\\))+\\/(?:[^()\\n]|\\([^()\\n]*\\))+)|(?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
 
-function inlineSpanAtom(delimiter: string) {
-  return '(?:`[^`\\n]+`|`(?![^`\\n]+`)|\\\\.|[^`\\\\\\n' + delimiter + '])';
+function inlineSpanAtom(delimiter: string, closingBoundary?: string) {
+  const mathSpan = buildInlineMathSpanSource(closingBoundary);
+  return (
+    '(?:`[^`\\n]+`|`(?![^`\\n]+`)|' +
+    mathSpan +
+    '|(?!(?:' +
+    mathSpan +
+    '))\\$|\\\\.|[^`\\\\$\\n' +
+    delimiter +
+    '])'
+  );
 }
 
-const INLINE_SPAN_ATOM = inlineSpanAtom('*');
-const INLINE_UNDERSCORE_ATOM = inlineSpanAtom('_');
+const INLINE_BOLD_ITALIC_STAR_ATOM = inlineSpanAtom('*', '\\*\\*\\*');
+const INLINE_BOLD_ITALIC_UNDERSCORE_ATOM = inlineSpanAtom('_', '___(?![A-Za-z0-9_])');
+const INLINE_BOLD_STAR_ATOM = inlineSpanAtom('*', '\\*\\*');
+const INLINE_BOLD_UNDERSCORE_ATOM = inlineSpanAtom('_', '__(?![A-Za-z0-9_])');
+const INLINE_ITALIC_STAR_PLAIN_ATOM = '(?:`[^`\\n]+`|`(?![^`\\n]+`)|\\\\.|[^`\\\\\\n*])';
+const INLINE_ITALIC_STAR_MATH_ATOM = inlineSpanAtom('*');
+const INLINE_ITALIC_UNDERSCORE_ATOM = inlineSpanAtom('_', '(?<!\\s)_(?![A-Za-z0-9_{\\\\])');
+
+const INLINE_MATH_SPAN_STICKY_RE = new RegExp(INLINE_MATH_SPAN_SOURCE, 'y');
+const INLINE_ITALIC_STAR_MATH_STICKY_RE = new RegExp(
+  `(?<!\\*)\\*(?!\\s)${INLINE_ITALIC_STAR_MATH_ATOM}+?(?<!\\s)\\*(?!\\*)`,
+  'y',
+);
+
+function countUnmatchedMathDollars(text: string, from: number, limit: number): number {
+  let unmatched = 0;
+  let pos = from;
+  while (pos < limit) {
+    const ch = text[pos];
+    if (ch === '\\') {
+      pos += 2;
+      continue;
+    }
+    if (ch === '`') {
+      const closeTick = text.indexOf('`', pos + 1);
+      if (closeTick !== -1 && closeTick < limit) {
+        pos = closeTick + 1;
+        continue;
+      }
+      pos += 1;
+      continue;
+    }
+    if (ch === '$') {
+      INLINE_MATH_SPAN_STICKY_RE.lastIndex = pos;
+      const m = INLINE_MATH_SPAN_STICKY_RE.exec(text);
+      if (m && INLINE_MATH_SPAN_STICKY_RE.lastIndex <= limit && extractInlineMathBody(m[0])) {
+        pos = INLINE_MATH_SPAN_STICKY_RE.lastIndex;
+        continue;
+      }
+      unmatched += 1;
+    }
+    pos += 1;
+  }
+  return unmatched;
+}
+
+/**
+ * Resolves single-`*` italic spans containing `$` without overloading a character-class
+ * exclusion on `*`. Plain italic (`*$5*`) is matched first so unit-adjacent prices like
+ * `*$5*USD; formula ($x$)` and `*$5*kg ($x+1$)` close cleanly; if the plain span has an
+ * unclosed `$` that forms a valid math-aware italic span (`*$a*b$*`, `*$f^*(x)$*`) without
+ * stealing the opening `$` of a later math span, expands to the math-aware closing `*`.
+ */
+function resolveItalicStarWithMath(
+  text: string,
+  start: number,
+  plainEnd: number,
+  state: { noClosingDollarBefore: number },
+): number {
+  const nlIdx = text.indexOf('\n', plainEnd);
+  const lineEnd = nlIdx === -1 ? text.length : nlIdx;
+  if (plainEnd >= lineEnd || plainEnd <= state.noClosingDollarBefore) return plainEnd;
+  const nextDollar = text.indexOf('$', plainEnd);
+  if (nextDollar === -1 || nextDollar >= lineEnd) return plainEnd;
+
+  let pos = start + 1;
+  const innerEnd = plainEnd - 1;
+  while (pos < innerEnd) {
+    const ch = text[pos];
+    if (ch === '\\') {
+      pos += 2;
+      continue;
+    }
+    if (ch === '`') {
+      const closeTick = text.indexOf('`', pos + 1);
+      if (closeTick !== -1 && closeTick < innerEnd) {
+        pos = closeTick + 1;
+        continue;
+      }
+      pos += 1;
+      continue;
+    }
+    if (ch === '$') {
+      INLINE_MATH_SPAN_STICKY_RE.lastIndex = pos;
+      const mathMatch = INLINE_MATH_SPAN_STICKY_RE.exec(text);
+      if (mathMatch && extractInlineMathBody(mathMatch[0])) {
+        const mathEnd = INLINE_MATH_SPAN_STICKY_RE.lastIndex;
+        if (mathEnd <= innerEnd) {
+          pos = mathEnd;
+          continue;
+        }
+        INLINE_ITALIC_STAR_MATH_STICKY_RE.lastIndex = start;
+        const fullMatch = INLINE_ITALIC_STAR_MATH_STICKY_RE.exec(text);
+        if (!fullMatch) return plainEnd;
+        const mathItalicEnd = INLINE_ITALIC_STAR_MATH_STICKY_RE.lastIndex;
+        if (mathEnd === mathItalicEnd - 1) return mathItalicEnd;
+
+        const crossDollarIdx = mathMatch[0].startsWith('$$') ? mathEnd - 2 : mathEnd - 1;
+        INLINE_MATH_SPAN_STICKY_RE.lastIndex = crossDollarIdx;
+        const stolenMatch = INLINE_MATH_SPAN_STICKY_RE.exec(text);
+        if (!stolenMatch || !extractInlineMathBody(stolenMatch[0])) {
+          return mathItalicEnd;
+        }
+        const limit = Math.min(lineEnd, Math.max(mathItalicEnd, INLINE_MATH_SPAN_STICKY_RE.lastIndex));
+        const unmatchedFromCross = countUnmatchedMathDollars(text, crossDollarIdx, limit);
+        const unmatchedAfterCross = countUnmatchedMathDollars(text, crossDollarIdx + 1, limit);
+        return unmatchedFromCross < unmatchedAfterCross ? plainEnd : mathItalicEnd;
+      }
+      if (!/\$(?!\d)/.test(text.slice(plainEnd, lineEnd))) {
+        state.noClosingDollarBefore = lineEnd;
+        return plainEnd;
+      }
+    }
+    pos += 1;
+  }
+  return plainEnd;
+}
 
 const INLINE_TOKEN_SOURCE = [
   '(`{2,})([^\\n]+?)\\1',
@@ -38,16 +170,16 @@ const INLINE_TOKEN_SOURCE = [
   '<sup>([^<\\n]+?)<\\/sup>',
   '<sub>([^<\\n]+?)<\\/sub>',
   MD_IMAGE_TOKEN_SOURCE,
-  `\\*\\*\\*${INLINE_SPAN_ATOM}+?\\*\\*\\*`,
-  `(?<![A-Za-z0-9_])___${INLINE_UNDERSCORE_ATOM}+?___(?![A-Za-z0-9_])`,
-  `\\*\\*${INLINE_SPAN_ATOM}+?\\*\\*`,
-  `(?<![A-Za-z0-9_])__${INLINE_UNDERSCORE_ATOM}+?__(?![A-Za-z0-9_])`,
-  `~~${inlineSpanAtom('~')}+?~~`,
-  `==${inlineSpanAtom('=')}+?==`,
+  `\\*\\*\\*${INLINE_BOLD_ITALIC_STAR_ATOM}+?\\*\\*\\*`,
+  `(?<![A-Za-z0-9_])___${INLINE_BOLD_ITALIC_UNDERSCORE_ATOM}+?___(?![A-Za-z0-9_])`,
+  `\\*\\*${INLINE_BOLD_STAR_ATOM}+?\\*\\*`,
+  `(?<![A-Za-z0-9_])__${INLINE_BOLD_UNDERSCORE_ATOM}+?__(?![A-Za-z0-9_])`,
+  `~~${inlineSpanAtom('~', '~~')}+?~~`,
+  `==${inlineSpanAtom('=', '==')}+?==`,
   MD_LINK_TOKEN_SOURCE,
   '<((?:https?:\\/\\/|mailto:)[^\\s<>]+)>',
-  `(?<!\\*)\\*(?!\\s)${INLINE_SPAN_ATOM}+?(?<!\\s)\\*(?!\\*)`,
-  `(?<![A-Za-z0-9_])_(?!\\s)${INLINE_UNDERSCORE_ATOM}+?(?<!\\s)_(?![A-Za-z0-9_])`,
+  `(?<!\\*)\\*(?!\\s)(?:${INLINE_ITALIC_STAR_PLAIN_ATOM}+?(?<!\\s)\\*(?!\\*)|${INLINE_ITALIC_STAR_MATH_ATOM}+?(?<!\\s)\\*(?!\\*))`,
+  `(?<![A-Za-z0-9_])_(?!\\s)${INLINE_ITALIC_UNDERSCORE_ATOM}+?(?<!\\s)_(?![A-Za-z0-9_])`,
   `\\bhttps?:\\/\\/[^\\s<>()${BARE_URL_CJK_STOP}]+(?:\\([^\\s<>()${BARE_URL_CJK_STOP}]*\\)|[^\\s<>().,!?;:'"\\]}${BARE_URL_CJK_STOP}])`,
 ].join('|');
 
@@ -91,15 +223,32 @@ export function scanInlineMarkdown(
   }
 
   let lastIndex = 0;
+  const italicMathState = { noClosingDollarBefore: -1 };
+  let mathSuffixMemo: MathSuffixMemo | undefined;
   const regex = INLINE_TOKEN_POOL[depth]!;
   regex.lastIndex = 0;
   let match: RegExpExecArray | null;
 
   while ((match = regex.exec(text)) !== null) {
+    const raw = match[0];
+    if (
+      raw.startsWith('$') &&
+      !raw.startsWith('$$') &&
+      raw.endsWith('$') &&
+      raw.length >= 3 &&
+      isCurrencyStealingSubsequentMath(
+        text,
+        regex.lastIndex,
+        raw,
+        (mathSuffixMemo ??= new Map()),
+      )
+    ) {
+      regex.lastIndex = match.index + 1;
+      continue;
+    }
     if (match.index > lastIndex) {
       emit('plain', text.slice(lastIndex, match.index));
     }
-    const raw = match[0];
     if (match[1] && match[2] !== undefined) {
       let inner = match[2];
       if (inner.length >= 2 && inner.startsWith(' ') && inner.endsWith(' ') && /[^\s]/.test(inner)) {
@@ -155,6 +304,15 @@ export function scanInlineMarkdown(
       (raw.startsWith('*') && raw.endsWith('*') && raw.length >= 3) ||
       (raw.startsWith('_') && raw.endsWith('_') && raw.length >= 3)
     ) {
+      if (raw.startsWith('*') && raw.includes('$')) {
+        const expandedEnd = resolveItalicStarWithMath(text, match.index, regex.lastIndex, italicMathState);
+        if (expandedEnd > regex.lastIndex) {
+          regex.lastIndex = expandedEnd;
+          emit('italic', text.slice(match.index + 1, expandedEnd - 1));
+          lastIndex = regex.lastIndex;
+          continue;
+        }
+      }
       emit('italic', raw.slice(1, -1));
     } else if (/^https?:\/\//i.test(raw)) {
       emit('url', raw);
