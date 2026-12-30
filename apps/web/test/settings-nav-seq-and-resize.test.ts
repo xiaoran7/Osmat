@@ -136,6 +136,7 @@ async function mountSettingsHarness(opts: { isMobile?: boolean; open?: boolean; 
   });
 
   const { OsmatSettingsPage } = await import('../src/components/OsmatSettingsPage');
+  const { SettingsChatPanel } = await import('../src/components/SettingsChatAndNotifPanels');
   const { SettingsConnectionPanel } = await import('../src/components/SettingsConnectionPanel');
   const { SettingsPluginsPanel } = await import('../src/components/SettingsPluginsAndSystemPanels');
   const { SettingsUsagePanel } = await import('../src/components/SettingsUsagePanel');
@@ -184,8 +185,9 @@ async function mountSettingsHarness(opts: { isMobile?: boolean; open?: boolean; 
     const mobileIndexRows = elements.filter((e) => Boolean(e.props['data-settings-cat']));
     const connPanel = elements.find((e) => e.type === SettingsConnectionPanel);
     const pluginsPanel = elements.find((e) => e.type === SettingsPluginsPanel);
+    const chatPanel = elements.find((e) => e.type === SettingsChatPanel);
     const usagePanel = elements.find((e) => e.type === SettingsUsagePanel);
-    return { elements, detailInner, searchInput, mobileIndexRows, connPanel, pluginsPanel, usagePanel };
+    return { elements, detailInner, searchInput, mobileIndexRows, connPanel, pluginsPanel, chatPanel, usagePanel };
   };
 
   const unmount = () => {
@@ -436,6 +438,185 @@ describe('OsmatSettingsPage sequence-gated shortcut handling & resize continuity
       }
     } finally {
       h.unmount();
+    }
+  });
+
+  it('clears stale plugin, connection, and chat subview targets after typing and clearing search', async () => {
+    const h = await mountSettingsHarness({ isMobile: false });
+    try {
+      // 1. pluginSubTarget via externalNavTarget -> search -> clear button
+      const pluginTarget = { category: 'plugins' as const, subView: 'magpie', seq: 1 };
+      h.render({ externalNavTarget: pluginTarget });
+      let view = h.render({ externalNavTarget: pluginTarget });
+      expect(view.pluginsPanel?.props.initialSubView).toBe('magpie');
+      expect(view.pluginsPanel?.props.initialSubViewSeq).toBe(1);
+
+      (view.searchInput!.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: 'theme' } });
+      view = h.render({ externalNavTarget: pluginTarget });
+      expect(view.detailInner?.key).toBe('search');
+      const clearBtn = view.elements.find((e) => String(e.props.className ?? '').includes('remote-search-clear'));
+      expect(clearBtn).toBeDefined();
+      (clearBtn!.props.onClick as () => void)();
+      view = h.render({ externalNavTarget: pluginTarget });
+      expect(view.detailInner?.key).toBe('plugins:0');
+      expect(view.pluginsPanel?.props.initialSubView).toBeUndefined();
+      expect(view.pluginsPanel?.props.initialSubViewSeq).toBe(0);
+
+      // 2. connSubTarget via externalNavTarget -> search -> input onChange('')
+      const connTarget = { category: 'connection' as const, subView: 'model', seq: 2 };
+      h.render({ externalNavTarget: connTarget });
+      view = h.render({ externalNavTarget: connTarget });
+      expect(view.connPanel?.props.initialSubView).toBe('model');
+      expect(view.connPanel?.props.initialSubViewSeq).toBe(2);
+
+      (view.searchInput!.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: 'mcp' } });
+      view = h.render({ externalNavTarget: connTarget });
+      expect(view.detailInner?.key).toBe('search');
+      (view.searchInput!.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: '' } });
+      view = h.render({ externalNavTarget: connTarget });
+      expect(view.detailInner?.key).toBe('connection:0');
+      expect(view.connPanel?.props.initialSubView).toBeUndefined();
+      expect(view.connPanel?.props.initialSubViewSeq).toBe(0);
+
+      // 3. chatSubTarget via externalNavTarget -> search -> consumeTopOverlayBack
+      const chatTarget = { category: 'chat' as const, subView: 'web-search', seq: 3 };
+      h.render({ externalNavTarget: chatTarget });
+      view = h.render({ externalNavTarget: chatTarget });
+      expect(view.chatPanel?.props.initialSubView).toBe('web-search');
+      expect(view.chatPanel?.props.initialSubViewSeq).toBe(3);
+
+      (view.searchInput!.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: 'notify' } });
+      view = h.render({ externalNavTarget: chatTarget });
+      expect(view.detailInner?.key).toBe('search');
+      h.consumeTopOverlayBack();
+      view = h.render({ externalNavTarget: chatTarget });
+      expect(view.detailInner?.key).toBe('chat:0');
+      expect(view.chatPanel?.props.initialSubView).toBeUndefined();
+      expect(view.chatPanel?.props.initialSubViewSeq).toBe(0);
+
+      // 4. Fresh externalNavTarget jump still passes positive seq and opens target subview
+      const freshTarget = { category: 'plugins' as const, subView: 'dovet', seq: 4 };
+      h.render({ externalNavTarget: freshTarget });
+      view = h.render({ externalNavTarget: freshTarget });
+      expect(view.pluginsPanel?.props.initialSubView).toBe('dovet');
+      expect(view.pluginsPanel?.props.initialSubViewSeq).toBe(4);
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it('clears targets set by openPlatformLogin and onOpenPluginConfig on search and preserves fresh jumps', async () => {
+    const h = await mountSettingsHarness({ isMobile: false });
+    try {
+      const selectUsage = (view: ReturnType<typeof h.render>) => {
+        const navButtons = view.elements.filter((e) => String(e.props.className ?? '').includes('settings-md-nav-item'));
+        const usageBtn = navButtons.find((btn) =>
+          collectElements(btn.props.children as ReactNode).some((c) => String(c.props.children ?? '').includes('用量')),
+        );
+        expect(usageBtn).toBeDefined();
+        (usageBtn!.props.onClick as () => void)();
+        return h.render();
+      };
+
+      // 1. openPlatformLogin -> search -> clear button resets connSubTarget
+      let view = selectUsage(h.render());
+      (view.usagePanel!.props.onOpenPlatformLogin as () => void)();
+      view = h.render();
+      expect(view.detailInner?.key).toBe('connection:0');
+      expect(view.connPanel?.props.initialSubView).toBe('agenthub');
+      expect(view.connPanel?.props.initialSubViewSeq).toBe(1);
+
+      (view.searchInput!.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: 'theme' } });
+      view = h.render();
+      const clearBtn = view.elements.find((e) => String(e.props.className ?? '').includes('remote-search-clear'));
+      (clearBtn!.props.onClick as () => void)();
+      view = h.render();
+      expect(view.connPanel?.props.initialSubView).toBeUndefined();
+      expect(view.connPanel?.props.initialSubViewSeq).toBe(0);
+
+      // Fresh openPlatformLogin after reset still passes positive seq
+      view = selectUsage(view);
+      (view.usagePanel!.props.onOpenPlatformLogin as () => void)();
+      view = h.render();
+      expect(view.connPanel?.props.initialSubView).toBe('agenthub');
+      expect(view.connPanel?.props.initialSubViewSeq).toBe(1);
+
+      // 2. onOpenPluginConfig -> search -> Back resets pluginSubTarget
+      view = selectUsage(view);
+      (view.usagePanel!.props.onOpenPluginConfig as (pluginId: string) => void)('magpie');
+      view = h.render();
+      expect(view.detailInner?.key).toBe('plugins:0');
+      expect(view.pluginsPanel?.props.initialSubView).toBe('magpie');
+      expect(view.pluginsPanel?.props.initialSubViewSeq).toBe(1);
+
+      (view.searchInput!.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: 'theme' } });
+      view = h.render();
+      h.consumeTopOverlayBack();
+      view = h.render();
+      expect(view.pluginsPanel?.props.initialSubView).toBeUndefined();
+      expect(view.pluginsPanel?.props.initialSubViewSeq).toBe(0);
+
+      // Fresh onOpenPluginConfig after reset still passes positive seq
+      view = selectUsage(view);
+      (view.usagePanel!.props.onOpenPluginConfig as (pluginId: string) => void)('runner');
+      view = h.render();
+      expect(view.pluginsPanel?.props.initialSubView).toBe('runner');
+      expect(view.pluginsPanel?.props.initialSubViewSeq).toBe(1);
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it('clears stale subview targets when returning to searchOrigin or mobile category index', async () => {
+    const desktop = await mountSettingsHarness({ isMobile: false });
+    try {
+      // Search -> open usage from search (sets searchOrigin) -> openPluginConfig -> Back to searchOrigin -> Back to clear search
+      let view = desktop.render();
+      (view.searchInput!.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: '用量' } });
+      view = desktop.render();
+      const usageRow = view.mobileIndexRows.find((r) => r.props['data-settings-cat'] === 'usage');
+      expect(usageRow).toBeDefined();
+      (usageRow!.props.onClick as () => void)();
+      view = desktop.render();
+      (view.usagePanel!.props.onOpenPluginConfig as (pluginId: string) => void)('magpie');
+      view = desktop.render();
+      expect(view.pluginsPanel?.props.initialSubView).toBe('magpie');
+      expect(view.pluginsPanel?.props.initialSubViewSeq).toBe(1);
+
+      desktop.consumeTopOverlayBack();
+      view = desktop.render();
+      expect(view.detailInner?.key).toBe('search');
+      expect(view.searchInput?.props.value).toBe('用量');
+
+      desktop.consumeTopOverlayBack();
+      view = desktop.render();
+      expect(view.detailInner?.key).toBe('plugins:0');
+      expect(view.pluginsPanel?.props.initialSubView).toBeUndefined();
+      expect(view.pluginsPanel?.props.initialSubViewSeq).toBe(0);
+    } finally {
+      desktop.unmount();
+    }
+
+    const mobile = await mountSettingsHarness({ isMobile: true });
+    try {
+      const target = { category: 'connection' as const, subView: 'gateway', seq: 1 };
+      mobile.render({ isMobile: true, externalNavTarget: target });
+      let view = mobile.render({ isMobile: true, externalNavTarget: target });
+      expect(view.connPanel?.props.initialSubView).toBe('gateway');
+      expect(view.connPanel?.props.initialSubViewSeq).toBe(1);
+
+      // Mobile back to category index clears connSubTarget
+      mobile.consumeTopOverlayBack();
+      view = mobile.render({ isMobile: true, externalNavTarget: target });
+      expect(view.detailInner?.key).toBe('index');
+
+      // Resizing to desktop remounts connection panel at root, not stale 'gateway'
+      view = mobile.render({ isMobile: false, externalNavTarget: target });
+      expect(view.detailInner?.key).toBe('connection:0');
+      expect(view.connPanel?.props.initialSubView).toBeUndefined();
+      expect(view.connPanel?.props.initialSubViewSeq).toBe(0);
+    } finally {
+      mobile.unmount();
     }
   });
 });
